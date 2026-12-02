@@ -22,6 +22,7 @@ use super::net::Conn;
 use super::pool::PoolLog;
 use super::rng::Rng;
 use super::{Faults, Report};
+use crate::admin::Health;
 use crate::protocol::Storages;
 
 /// A task of the simulation.
@@ -120,6 +121,8 @@ pub(crate) struct ServerState {
     pub(crate) generation: u32,
     pub(crate) up: bool,
     pub(crate) storages: Option<Arc<Storages>>,
+    /// The admin port of the server process, with its feeds.
+    pub(crate) health: Option<Arc<Health>>,
     /// The store of the server process, while it is up.
     pub(crate) store: Option<Arc<Store>>,
     /// The store did not open again: the run stops.
@@ -240,6 +243,11 @@ pub(crate) struct State {
     /// The locks that the finishes on each connection handed off, by the
     /// id of the connection, since its client took the count.
     pub(crate) handed: BTreeMap<u64, usize>,
+    /// The tid of each message that the consumer of the feed got, in the
+    /// order of arrival.
+    pub(crate) feed_tids: Vec<u64>,
+    /// The streams of the feed that the consumer opened.
+    pub(crate) feed_streams: usize,
 }
 
 /// What the pools of a run delivered, and the counts of their holds.
@@ -393,6 +401,9 @@ impl State {
             handoffs: 0,
             syncs: 0,
             synced_commits: 0,
+            feed_tids: std::mem::take(&mut self.feed_tids),
+            store_tids: Vec::new(),
+            feed_streams: self.feed_streams,
         }
     }
 }
@@ -479,6 +490,8 @@ impl Shared {
                 interrupted_split_finishes: 0,
                 interrupted_split_votes: 0,
                 handed: BTreeMap::new(),
+                feed_tids: Vec::new(),
+                feed_streams: 0,
             }),
             ready: Ready::default(),
             permits: IdSet::default(),

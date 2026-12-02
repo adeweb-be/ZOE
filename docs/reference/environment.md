@@ -44,6 +44,7 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_CONFIG` | `zoe serve` | the configuration file |
 | `ZOE_LISTEN` | `zoe serve` | the address of the ZEO port |
 | `ZOE_ADMIN_LISTEN` | `zoe serve` | the address of the admin port |
+| `ZOE_FEED_CONNECTIONS` | `zoe serve` | the most streams of the feed at once |
 | `ZOE_INVALIDATION_QUEUE_SIZE` | `zoe serve` | the most transactions that `getInvalidations` covers |
 | `ZOE_INVALIDATION_AGE` | `zoe serve` | the age under which `getInvalidations` covers every transaction |
 | `ZOE_CLIENT_QUEUE_SIZE` | `zoe serve` | the most messages that wait for one client |
@@ -65,6 +66,9 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_CLASSES` | `zoe verify` | the file of the classes of the application |
 | `ZOE_BACKUP` | `zoe verify` | the backup directory to compare with the store |
 | `ZOE_SCRATCH` | `zoe verify` | the directory of the copy of `--backup` |
+| `ZOE_ADMIN` | `zoe feed` | the address of the admin port of the server |
+| `ZOE_STORAGE_NAME` | `zoe feed` | the storage name of the feed; `1` when not set |
+| `ZOE_AFTER` | `zoe feed` | the tid after which the feed starts |
 | `ZOE_TO` | `zoe backup` | the backup directory |
 | `ZOE_FROM` | `zoe restore` | the backup directory |
 

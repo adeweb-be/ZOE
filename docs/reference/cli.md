@@ -1,17 +1,17 @@
 # The `zoe` command
 
-`zoe` is one binary with nine subcommands. This page gives each subcommand, each of its options, the environment twin of each option, its default and the exit codes. ADR 0028 records the decisions of the command.
+`zoe` is one binary with ten subcommands. This page gives each subcommand, each of its options, the environment twin of each option, its default and the exit codes. ADR 0028 records the decisions of the command.
 
 ## Entry points
 
 | Entry point | What it runs |
 | --- | --- |
 | the `zoe` binary | every subcommand |
-| the console script `zoe` of the `zoedb` wheel | the same code as the binary, without `serve` and `mcp` |
+| the console script `zoe` of the `zoedb` wheel | the same code as the binary, without `serve`, `mcp` and `feed` |
 | `python -m zoe` | the console script |
 | `python -m zoe.serve -C FILE` | `zoe serve`, with the `<zoe-server>` section of a ZConfig file (see [zope.conf sections](zope-conf.md#zoe-server)) |
 
-The extension module of the wheel has no server and no MCP server. So `zoe serve` and `zoe mcp` through the console script fail with exit code 1, write a message that names the `zoe` binary, and create nothing.
+The extension module of the wheel has no server, no MCP server and no feed. So `zoe serve`, `zoe mcp` and `zoe feed` through the console script fail with exit code 1, write a message that names the `zoe` binary, and create nothing.
 
 `zoe --help` and `zoe <subcommand> --help` give the help on stdout. `zoe --version` gives the version. Both exit with 0. `zoe` with no argument writes the help to stderr and exits with 2.
 
@@ -85,7 +85,8 @@ Serve stores with the ZEO 6 msgpack protocol until SIGTERM or SIGINT, each store
 | `--storage NAME=PATH` | `ZOE_STORAGE` | none | A store under the storage name `NAME`, which a client gives to `register`. Repeat the option for more stores. The twin gives one store. |
 | `--config FILE` | `ZOE_CONFIG` | none | The [configuration file](config-file.md), a TOML file of options and stores. A file that does not read or parse, or an unknown key, is a usage error. |
 | `--listen ADDRESS` | `ZOE_LISTEN` | `127.0.0.1:8100` | The address of the ZEO port: `HOST:PORT` with an IP address, or the path of a unix domain socket. A value with a `/` is a path, such as `./zeo.sock`. A port of 0 takes a free port. The server binds a relative path as it is, so the path must be shorter than 108 bytes. At its start, the server removes a socket file on which no process accepts connections, and fails when a process accepts there. At its stop, it removes its socket file. TLS needs `HOST:PORT`. |
-| `--admin-listen HOST:PORT` | `ZOE_ADMIN_LISTEN` | none: no admin port | The address of the admin port, an HTTP port with `/healthz`, `/readyz` and `/metrics` (see [Admin port, metrics and logs](metrics.md)). A port of 0 takes a free port. |
+| `--admin-listen HOST:PORT` | `ZOE_ADMIN_LISTEN` | none: no admin port | The address of the admin port, an HTTP port with `/healthz`, `/readyz`, `/metrics` and `/feed` (see [Admin port, metrics and logs](metrics.md)). A port of 0 takes a free port. |
+| `--feed-connections STREAMS` | `ZOE_FEED_CONNECTIONS` | `32` | The most streams of `GET /feed` that the admin port serves at once, for all the storages together, 1 or more. A request past it gets 503 `busy`. A stream does not take one of the 64 connections of the probes. |
 | `--invalidation-queue-size TRANSACTIONS` | `ZOE_INVALIDATION_QUEUE_SIZE` | `100000` | The most transactions that `getInvalidations` covers. A client that reconnects further behind gets nil and verifies its cache. |
 | `--invalidation-age SECONDS` | `ZOE_INVALIDATION_AGE` | `0`, off | Past `--invalidation-queue-size`, `getInvalidations` also covers every transaction after the tid of a client when the time of that tid is less than this before the clock of the server, as the key `invalidation-age` of ZEO's `<zeo>` section. |
 | `--client-queue-size MESSAGES` | `ZOE_CLIENT_QUEUE_SIZE` | `1000`, at least 1 | The most messages that wait in the hub queue of one connection. Past it, the server closes the connection, and the client reconnects and verifies its cache. |
@@ -125,6 +126,25 @@ Serve the read-only ops tools of a store to an agent, over MCP on stdin and stdo
 | --- | --- | --- | --- |
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. The command opens it for reads only, and holds the lock of the store. |
 | `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store. The tools `verify` and `space` read the blob files there. For a store with blobs whose blob directory has no layout file, `verify` is a tool error. |
+
+## `zoe feed`
+
+Print the committed transactions of a storage of `zoe serve` after a tid, one JSON line each, from the feed of its admin port, and follow the new ones until the command ends (ADR 0062). [Protocol](protocol.md#the-feed) gives the feed and its messages.
+
+- The command sends `GET /feed` to the admin port, and prints each message on a line of stdout, byte for byte as the server sent it. It flushes stdout after each line, and prints no empty line.
+- When the stream ends, or no byte comes for 60 seconds, the command connects again from the tid of the last line that it printed. It waits 1 second before it connects again, and doubles the wait after each connect that fails or gets 503, up to 30 seconds. A message resets the wait. So a restart of the server loses no line and prints no line twice.
+- A reply 400, 404 or 410 ends the command with 1, and its message names the error and its keys, such as the `first` tid of a 410. A reader that closes stdout ends the command with 0.
+- To resume after the command ends, give the tid of the last line that the consumer handled to `--after`.
+
+```text
+zoe feed --admin 127.0.0.1:8101 --after 0x00 | jq -c '[.tid, .objects]'
+```
+
+| Option | Twin | Default | Value |
+| --- | --- | --- | --- |
+| `--admin HOST:PORT` | `ZOE_ADMIN` | necessary | The address of the admin port of the server, the `--admin-listen` of `zoe serve`. |
+| `--storage-name NAME` | `ZOE_STORAGE_NAME` | `1` | The storage name, as a client gives it to `register`. `1` is the name of the store of `zoe serve --path`. |
+| `--after TID` | `ZOE_AFTER` | necessary | The tid after which the feed starts: the tid of the last message that the consumer handled, as `0x` and 1 to 16 hexadecimal digits. `0x00` gives every transaction that the store holds. |
 
 ## `zoe verify`
 

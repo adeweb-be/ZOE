@@ -48,7 +48,7 @@ Some parts of the design that a user can look for:
 
 - a backup through the server, and a continuous backup;
 - a Helm chart, and servers with replicas;
-- the change feed, `zoe admin` and the maintenance mode of the server;
+- `zoe admin` and the maintenance mode of the server;
 - Loupe on a server, and an editor of records;
 - `zoe mcp` against a server;
 - the reload of a TLS certificate without a restart.

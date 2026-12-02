@@ -1,6 +1,6 @@
 //! The admin port of `zoe serve`: a small HTTP/1.1 server for the probes
 //! of a supervisor, such as the liveness and readiness probes of
-//! Kubernetes.
+//! Kubernetes, and for the feed.
 //!
 //! - `GET /healthz` gives 200 while every store is open.
 //! - `GET /readyz` gives 200 when every store loaded its last tid and its
@@ -8,25 +8,36 @@
 //!   Otherwise it gives 503.
 //! - `GET /metrics` gives the metrics of each storage in the Prometheus
 //!   text format once every store is open, and 503 before.
-//! - Each other path gives 404. A known path with a method other than
-//!   `GET` or `HEAD` gives 405.
+//! - `GET /feed?storage=NAME&from=TID` streams the transactions of a
+//!   storage after `from`, one JSON object per line (`feed`, ADR 0062). It
+//!   takes only `GET`, and its refusals are JSON objects.
+//! - Each other path gives 404. A probe with a method other than `GET` or
+//!   `HEAD` gives 405.
 //!
 //! The body of the probes is plain text, one line for each storage. A reply to `HEAD`
 //! has no body, whatever its status. The server reads one request on each
-//! connection, sends one reply and closes the connection.
+//! connection, sends one reply and closes the connection. A stream of the
+//! feed is one reply that lasts until the stream ends.
 //! It never speaks ZEO on this port. The admin port is not a task of the
 //! stop: it answers 503 to `/readyz` from the stop signal on, and closes
 //! when the runtime stops, before the stores close.
+//!
+//! The port serves at most `MAX_CONNECTIONS` connections at once. A stream
+//! of the feed gives its place back when it starts, and takes a place of
+//! the feeds (`--feed-connections`). So the streams never hold a place of
+//! the probes.
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, watch};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
+use crate::feed::{self, Feeds};
 use crate::protocol;
 use crate::protocol::metrics::{self, Exported};
+use crate::runtime::{Runtime, Tokio};
 
 /// The longest request head, in bytes, with the empty line at its end. A
 /// longer head gets 431.
@@ -53,6 +64,8 @@ pub(crate) struct Health {
     metrics: OnceLock<Vec<Exported>>,
     /// The stop signal of the server. `true` from the stop on.
     stopping: watch::Receiver<bool>,
+    /// The feeds of the storages. It is empty until every store is open.
+    feeds: OnceLock<Arc<Feeds>>,
 }
 
 /// What the server found when it opened one store.
@@ -72,7 +85,13 @@ impl Health {
             stores: OnceLock::new(),
             metrics: OnceLock::new(),
             stopping,
+            feeds: OnceLock::new(),
         })
+    }
+
+    /// Record the feeds of the storages, once every store is open.
+    pub(crate) fn feeds(&self, feeds: Feeds) {
+        let _ = self.feeds.set(Arc::new(feeds));
     }
 
     /// Record that every store is open. The open of a store loads its last
@@ -141,11 +160,12 @@ fn lines(stores: &[StoreHealth], state: impl Fn(&StoreHealth) -> &'static str) -
 
 /// The status of a reply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Status {
+pub(crate) enum Status {
     Ok,
     BadRequest,
     NotFound,
     MethodNotAllowed,
+    Gone,
     HeadTooLarge,
     Unavailable,
 }
@@ -158,6 +178,7 @@ impl Status {
             Self::BadRequest => (400, "Bad Request"),
             Self::NotFound => (404, "Not Found"),
             Self::MethodNotAllowed => (405, "Method Not Allowed"),
+            Self::Gone => (410, "Gone"),
             Self::HeadTooLarge => (431, "Request Header Fields Too Large"),
             Self::Unavailable => (503, "Service Unavailable"),
         }
@@ -169,17 +190,17 @@ const TEXT: &str = "text/plain; charset=utf-8";
 
 /// An HTTP reply.
 #[derive(Debug, PartialEq, Eq)]
-struct Reply {
-    status: Status,
-    content_type: &'static str,
+pub(crate) struct Reply {
+    pub(crate) status: Status,
+    pub(crate) content_type: &'static str,
     /// The header lines after the standard ones, each with its `\r\n`.
-    headers: &'static str,
-    body: String,
+    pub(crate) headers: &'static str,
+    pub(crate) body: String,
 }
 
 impl Reply {
     /// Return a plain text reply.
-    fn text(status: Status, body: impl Into<String>) -> Self {
+    pub(crate) fn text(status: Status, body: impl Into<String>) -> Self {
         Self {
             status,
             content_type: TEXT,
@@ -190,7 +211,7 @@ impl Reply {
 
     /// Return the bytes of the reply. A reply to `HEAD` has no body, but
     /// keeps the length of the body.
-    fn bytes(&self, head_only: bool) -> Vec<u8> {
+    pub(crate) fn bytes(&self, head_only: bool) -> Vec<u8> {
         let (code, reason) = self.status.line();
         let mut out = format!(
             "HTTP/1.1 {code} {reason}\r\n\
@@ -211,28 +232,59 @@ impl Reply {
     }
 }
 
-/// Return the reply to the request head `head`.
-fn respond(health: &Health, head: &[u8]) -> Reply {
-    let bad = || Reply::text(Status::BadRequest, "bad request\n");
+/// What the port does with a request.
+#[derive(Debug)]
+enum Answer {
+    /// Send this reply and close.
+    Reply(Reply),
+    /// Serve a stream of the feed.
+    Feed(feed::Query),
+}
+
+/// Return the method and the target of the request line of `head`, or
+/// `None` when the line is not a request line of HTTP/1.
+fn request_line(head: &[u8]) -> Option<(&str, &str)> {
     let line = head.split(|&byte| byte == b'\n').next().unwrap_or_default();
-    let Ok(line) = std::str::from_utf8(line) else {
-        return bad();
-    };
+    let line = std::str::from_utf8(line).ok()?;
     let mut parts = line.trim_end_matches('\r').split(' ');
     let (Some(method), Some(target), Some(version), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
-        return bad();
+        return None;
     };
-    if !version.starts_with("HTTP/1.") {
-        return bad();
+    version.starts_with("HTTP/1.").then_some((method, target))
+}
+
+/// Return the path of the target of a request, without its query.
+fn path_of(target: &str) -> &str {
+    target.split_once('?').map_or(target, |(path, _)| path)
+}
+
+/// Return what the port does with the request head `head`. `more` tells
+/// if bytes came after the head.
+fn route(health: &Health, head: &[u8], more: bool) -> Answer {
+    match request_line(head) {
+        Some((method, target)) if path_of(target) == "/feed" => {
+            match feed::request(method, target, head, more) {
+                Ok(query) => Answer::Feed(query),
+                Err(reply) => Answer::Reply(reply),
+            }
+        }
+        _ => Answer::Reply(respond(health, head)),
     }
-    let path = target.split_once('?').map_or(target, |(path, _)| path);
-    let reply = match path {
+}
+
+/// Return the reply of a probe to the request head `head`.
+fn respond(health: &Health, head: &[u8]) -> Reply {
+    let Some((method, target)) = request_line(head) else {
+        return Reply::text(Status::BadRequest, "bad request\n");
+    };
+    let reply = match path_of(target) {
         "/healthz" => health.live(),
         "/readyz" => health.ready(),
         "/metrics" => health.metrics(),
-        // Each new path of the admin port goes here.
+        // Each new probe of the admin port goes here. A call of ADR 0062,
+        // section 12, goes to `route`.
         _ => return Reply::text(Status::NotFound, "not found\n"),
     };
     match method {
@@ -290,17 +342,20 @@ fn scan(head: &[u8], from: usize) -> Scan {
 /// Serve the admin port on `listener` until the runtime stops.
 pub(crate) async fn serve(listener: TcpListener, health: Arc<Health>) {
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let runtime: Arc<dyn Runtime> = Arc::new(Tokio);
     loop {
         let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
             return;
         };
         match listener.accept().await {
-            Ok((stream, _)) => {
-                let health = Arc::clone(&health);
-                tokio::spawn(async move {
-                    let _ = tokio::time::timeout(READ_TIMEOUT, answer(stream, &health)).await;
-                    drop(permit);
-                });
+            Ok((stream, peer)) => {
+                tokio::spawn(connection(
+                    stream,
+                    peer.to_string(),
+                    Arc::clone(&health),
+                    Arc::clone(&runtime),
+                    Some(permit),
+                ));
             }
             Err(error) => {
                 tracing::warn!("admin accept failed: {error}");
@@ -310,18 +365,51 @@ pub(crate) async fn serve(listener: TcpListener, health: Arc<Health>) {
     }
 }
 
-/// Read one request head from `stream`, send the reply and close.
-async fn answer(mut stream: TcpStream, health: &Health) {
+/// Serve one connection of the admin port on `stream`, from the client
+/// `peer`. Read one request head within `READ_TIMEOUT`, then send the
+/// reply and close, or serve a stream of the feed. `place` is the place
+/// of the connection among `MAX_CONNECTIONS`, which a stream gives back
+/// when it starts.
+pub(crate) async fn connection<S>(
+    mut stream: S,
+    peer: String,
+    health: Arc<Health>,
+    runtime: Arc<dyn Runtime>,
+    place: Option<OwnedSemaphorePermit>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let query = tokio::select! {
+        biased;
+        query = answer(&mut stream, &health) => query,
+        () = runtime.sleep(READ_TIMEOUT) => None,
+    };
+    drop(place);
+    if let Some(query) = query {
+        let feeds = health.feeds.get().cloned();
+        feed::serve(stream, peer, query, feeds, runtime).await;
+    }
+}
+
+/// Read one request head from `stream`. Send the reply and close, or
+/// return the query of a stream of the feed.
+async fn answer<S>(stream: &mut S, health: &Health) -> Option<feed::Query>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut head = Vec::with_capacity(1024);
     let mut buffer = [0; 1024];
     let reply = loop {
         let from = head.len();
         match stream.read(&mut buffer).await {
-            Ok(0) | Err(_) => return,
+            Ok(0) | Err(_) => return None,
             Ok(n) => head.extend_from_slice(&buffer[..n]),
         }
         match scan(&head, from) {
-            Scan::End(end) => break respond(health, &head[..end]),
+            Scan::End(end) => match route(health, &head[..end], head.len() > end) {
+                Answer::Reply(reply) => break reply,
+                Answer::Feed(query) => return Some(query),
+            },
             Scan::TooLarge => break Reply::text(Status::HeadTooLarge, "request head too large\n"),
             Scan::More => {}
         }
@@ -333,10 +421,13 @@ async fn answer(mut stream: TcpStream, health: &Health) {
     {
         let _ = stream.shutdown().await;
     }
+    None
 }
 
 #[cfg(test)]
 mod tests {
+    use tokio::net::TcpStream;
+
     use super::*;
 
     fn health(locks: &[bool]) -> (watch::Sender<bool>, Arc<Health>) {
@@ -457,6 +548,31 @@ mod tests {
         ] {
             assert_eq!(code(&respond(&health, head)), 400, "{head:?}");
         }
+    }
+
+    #[test]
+    fn a_request_for_the_feed_is_a_query_or_a_json_refusal() {
+        let (_stop, health) = health(&[true]);
+        let head = b"GET /feed?storage=1&from=0x00 HTTP/1.1\r\nHost: zoe\r\n\r\n";
+        match route(&health, head, false) {
+            Answer::Feed(query) => assert_eq!(query.storage, "1"),
+            Answer::Reply(reply) => panic!("{reply:?}"),
+        }
+        let refused = |head: &[u8], more| match route(&health, head, more) {
+            Answer::Reply(reply) => reply,
+            Answer::Feed(query) => panic!("{query:?}"),
+        };
+        let reply = refused(head, true);
+        assert_eq!(
+            (code(&reply), reply.content_type),
+            (400, "application/json")
+        );
+        let reply = refused(b"POST /feed?storage=1&from=0x00 HTTP/1.1\r\n\r\n", false);
+        assert_eq!((code(&reply), reply.headers), (405, "Allow: GET\r\n"));
+        let reply = refused(b"GET /feed?storage=1 HTTP/1.1\r\n\r\n", false);
+        assert_eq!(code(&reply), 400);
+        // A path that only starts with /feed is another path.
+        assert_eq!(code(&refused(b"GET /feeds HTTP/1.1\r\n\r\n", false)), 404);
     }
 
     #[test]

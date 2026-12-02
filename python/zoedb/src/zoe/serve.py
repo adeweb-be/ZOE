@@ -44,6 +44,7 @@ KEYS = (
     "blob-dir",
     "listen",
     "admin-listen",
+    "feed-connections",
     "invalidation-queue-size",
     "invalidation-age",
     "client-queue-size",

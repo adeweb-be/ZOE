@@ -105,6 +105,7 @@ An unknown key, a bad boolean, a storage without a path and a storage name that 
 | `blob-dir` | `--blob-dir` | The blob directory of the store of `path`. |
 | `listen` | `--listen` | The address of the ZEO port, `HOST:PORT` or the path of a unix domain socket. The default is `127.0.0.1:8100`. |
 | `admin-listen` | `--admin-listen` | The address of the admin port. Without it, the server opens no admin port. |
+| `feed-connections` | `--feed-connections` | The most streams of the feed at once, 1 or more. The default is 32. |
 | `invalidation-queue-size` | `--invalidation-queue-size` | The most transactions that `getInvalidations` covers. |
 | `invalidation-age` | `--invalidation-age` | The age under which `getInvalidations` covers every transaction, in whole seconds. 0, the default, turns it off. |
 | `client-queue-size` | `--client-queue-size` | The most messages that wait for one client. |
