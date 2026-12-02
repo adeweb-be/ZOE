@@ -15,7 +15,7 @@
 //! transaction after it once. A start tid whose row a pack removed gets 410
 //! with the first tid that the store holds.
 //!
-//! `zoe feed --admin HOST:PORT --storage NAME --from TID` prints the lines
+//! `zoe feed --admin HOST:PORT --storage-name NAME --after TID` prints the lines
 //! of the stream, and connects again from its last tid when the stream
 //! ends.
 
@@ -919,8 +919,8 @@ fn zoe_feed_prints_the_lines_of_the_stream_and_connects_again_after_a_restart() 
     let lines: Vec<Vec<u8>> = (0..3).map(|_| stream.raw()).collect();
     drop(stream);
 
-    // `--storage` is `1` by default.
-    let mut command = zoe_command(&["feed", "--admin", &address, "--from", "0x00"], &[]);
+    // `--storage-name` is `1` by default.
+    let mut command = zoe_command(&["feed", "--admin", &address, "--after", "0x00"], &[]);
     command.stderr(Stdio::inherit());
     let (mut child, stdout) = spawn_until_output(&mut command);
     let printed = lines_of(stdout);
@@ -949,16 +949,16 @@ fn zoe_feed_refuses_a_bad_start() {
     let address = admin(&server).to_string();
 
     let output = zoe(&["feed", "--admin", &address], &[]);
-    assert_exit(&output, 2, "zoe feed without --from");
+    assert_exit(&output, 2, "zoe feed without --after");
 
     let output = zoe(
         &[
             "feed",
             "--admin",
             &address,
-            "--storage",
+            "--storage-name",
             "nope",
-            "--from",
+            "--after",
             "0x00",
         ],
         &[],

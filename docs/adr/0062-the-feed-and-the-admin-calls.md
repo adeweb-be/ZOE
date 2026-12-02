@@ -1,6 +1,6 @@
 # 0062. The feed and the admin calls: a stream of JSON lines on the admin port, and the rule of the admin calls
 
-Status: proposed. The checkpoint of step 1 of ZOE-328. It adds a public wire contract on the admin port of `zoe serve`: the resource `GET /feed`, the form of its messages, its errors and its bound, and the rule that the later calls of the admin port follow (ZOE-347, ZOE-357). It adds the subcommand `zoe feed`, in the `zoe` binary only, and two metrics. It changes no on-disk format, no message of the ZEO port and no public Python API. It records the decision Q3 of the plan of phase 7 (#689) and the point 2 that the human confirmed there.
+Status: accepted. The checkpoint of step 1 of ZOE-328; the human accepted it with the answers that "Decisions of the human at the checkpoint" lists. It adds a public wire contract on the admin port of `zoe serve`: the resource `GET /feed`, the form of its messages, its errors and its bound, and the rule that the later calls of the admin port follow (ZOE-347, ZOE-357). It adds the subcommand `zoe feed`, in the `zoe` binary only, the option `--feed-connections` of `zoe serve` with its keys, and two metrics. It changes no on-disk format, no message of the ZEO port and no public Python API. It records the decision Q3 of the plan of phase 7 (#689) and the point 2 that the human confirmed there.
 
 ## Context
 
@@ -26,6 +26,13 @@ These come from Q3 and from the confirmed point 2 of the plan. This record does 
 - A consumer keeps its own tid and passes it at each connect. The store keeps a position only for a named consumer, with ZOE-334.
 - A transaction without a record gives a message with no pair. A deletion has no class.
 - A start tid that a pack removed gets an error with the first tid that is left.
+
+### Decisions of the human at the checkpoint
+
+- A `from` before the pack watermark whose row the store holds starts a stream (section 6).
+- The bound of the streams is an option of `zoe serve`, `--feed-connections`, 32 by default (section 7).
+- The heartbeat is an empty line (section 2).
+- The options of `zoe feed` take names that no other subcommand uses: `--storage-name` and `--after` (section 10). The query parameters of `GET /feed` stay `storage` and `from`.
 
 ### 1. The resource
 
@@ -117,12 +124,12 @@ The server reads the pack watermark W and the row at `from` before the head, on 
 
 `from=0x00` never gets 410. A `from` at or after W never gets 410: a pack removes no row after W, and keeps the row at W.
 
-A `from` before W whose row the store holds starts a stream. A pack can have removed other rows between it and W: a row goes only when each of its records is gone, because a later record at or before W replaced it, or the garbage collection of the pack removed it. The stream gives the rows that the store holds when it reads them. Question 1 asks whether to refuse this case too.
+A `from` before W whose row the store holds starts a stream. A pack can have removed other rows between it and W: a row goes only when each of its records is gone, because a later record at or before W replaced it, or the garbage collection of the pack removed it. The stream gives the rows that the store holds when it reads them. So a consumer that keeps a state, as an indexer or a cache purger does, misses nothing that it needs. A refusal of every `0 < from < W` would need the watermark and the rows in one snapshot to be exact under a pack that runs during a replay, and the iterator of the core does not give that.
 
 ### 7. The bound
 
-- The server serves at most 32 streams at once, for all its storages together. A constant, as the 64 connections of the probes are. A request past it gets 503 `busy`.
-- A request for `/feed` reads its head as any request: in one of the 64 places of the port, within 2 seconds. When the stream starts, it gives its place back and takes a place of the 32. So 32 streams never hold a probe, and the probes keep their bound and their replies.
+- The server serves at most `--feed-connections` streams at once (`ZOE_FEED_CONNECTIONS`, 32 by default, at least 1; `ServeOptions::feed_connections`), for all its storages together. It is a key of the configuration file of `zoe serve` and of `<zoe-server>`, as each option of `zoe serve` is. A request past it gets 503 `busy`.
+- A request for `/feed` reads its head as any request: in one of the 64 places of the port, within 2 seconds. When the stream starts, it gives its place back and takes a place of the feeds. So the streams never hold a probe, and the probes keep their bound and their replies.
 - A stream holds its place until it ends (section 2). A consumer that closes gives it back at once, and the write wait of 60 seconds bounds a consumer that reads nothing.
 
 ### 8. What "acknowledge by tid" means here
@@ -142,10 +149,10 @@ The consumer acknowledges by the `from` of its next connect. The server keeps no
 ### 10. `zoe feed`
 
 ```
-zoe feed --admin HOST:PORT [--storage NAME] --from TID
+zoe feed --admin HOST:PORT [--storage-name NAME] --after TID
 ```
 
-- `--admin` (`ZOE_ADMIN`) is the admin address of the server. `--storage` (`ZOE_STORAGE`) is the storage name, `1` by default, the name of the store of `zoe serve --path`. `--from` (`ZOE_FROM`) is the start tid in ZODB form. `--admin` and `--from` are necessary.
+- `--admin` (`ZOE_ADMIN`) is the admin address of the server. `--storage-name` (`ZOE_STORAGE_NAME`) is the storage name, `1` by default, the name of the store of `zoe serve --path`. `--after` (`ZOE_AFTER`) is the start tid in ZODB form: the `from` of the first request. `--admin` and `--after` are necessary. No other subcommand uses these three names, so their twins mean one thing.
 - It prints each message on a line of stdout, byte for byte as the server sent it, and flushes after each line. It prints no empty line.
 - When the stream ends, or no byte comes for 60 seconds, it connects again from the tid of the last line that it printed. It waits 1 second before a connect, and doubles the wait after each connect that fails or gets 503, up to 30 seconds. A message resets the wait.
 - A reply 400, 404 or 410 ends it with 1, and its message on stderr names the error and its keys. A usage error ends it with 2. A reader that closes stdout ends it with 0.
@@ -172,7 +179,7 @@ ZOE-347 (`zoe admin drain`, `resume`) and ZOE-357 (the clients, the lock table) 
 8. **No wait for a commit.** A call never makes a commit, the hub or a ZEO client wait. It takes no lock that a vote, a finish or the hub takes, except for a read of a state under the mutex that guards it. It reads a store on the read pool.
 9. **What a reply holds.** A reply holds no pickle bytes. Only the feed carries the user, the description and the extension of a transaction. A log line of the admin port holds none of them.
 10. **Changes.** A change is additive: a new key in a reply, a new optional parameter, a new call. A consumer ignores a key that it does not know. Any other change needs an ADR.
-11. **The command line.** Each call has a subcommand that calls it, in the `zoe` binary only, with `--admin HOST:PORT` (`ZOE_ADMIN`): `zoe feed`, and `zoe admin NAME` for the calls.
+11. **The command line.** Each call has a subcommand that calls it, in the `zoe` binary only, with `--admin HOST:PORT` (`ZOE_ADMIN`): `zoe feed`, and `zoe admin NAME` for the calls. A subcommand names the storage with `--storage-name NAME` (`ZOE_STORAGE_NAME`), as `zoe feed` does.
 12. **Access.** The port stays plain HTTP, without authentication, on a private address. Access to the port gives the user names and the descriptions of every transaction, and the drain of each storage. Loupe on another machine reaches it through a tunnel.
 
 ### 13. The specification
@@ -181,6 +188,7 @@ Step 5 of ZOE-328 writes these changes:
 
 - "Change feed": the sentence that names a gRPC stream and a WebSocket becomes the stream of this record, with its message and its start rule.
 - "Health, metrics, shutdown": the admin port serves `/feed`, with its own bound, and the rule of the admin calls; the two metrics.
+- The tables of the options of `zoe serve`: `--feed-connections`; `docs/reference/cli.md`, `config-file.md`, `environment.md` and `zope-conf.md`.
 - The naming table and "Status": `zoe feed` is built; `docs/reference/protocol.md` gets a section for the feed; `docs/reference/cli.md` and `docs/reference/metrics.md`; `crates/zoe-server/CLAUDE.md`.
 
 ## Consequences
@@ -192,7 +200,7 @@ Step 5 of ZOE-328 writes these changes:
 - A slice reads whole records to decode their classes. A read of the class pickle alone, in the core, would lower that cost; it is not part of this record.
 - The admin port now gives the user names and the descriptions of the transactions. It belongs on a private address more than before.
 - The simulator can run a consumer of the feed, because the stream code runs on the runtime trait.
-- Two twins of `zoe feed` share their names with options of other subcommands: `ZOE_STORAGE` is `NAME=PATH` in `zoe serve`, and `ZOE_FROM` is a directory in `zoe restore`. Each process reads only its own subcommand (question 4).
+- The options of `zoe feed` differ from the query parameters of `GET /feed`: `--storage-name` gives `storage`, and `--after` gives `from`. Their twins `ZOE_STORAGE_NAME` and `ZOE_AFTER` mean nothing else, where `ZOE_STORAGE` is `NAME=PATH` in `zoe serve` and `ZOE_FROM` is a directory in `zoe restore`.
 
 ## Alternatives
 
@@ -202,10 +210,3 @@ Step 5 of ZOE-328 writes these changes:
 - **A first JSON line with the state of the stream**, in place of the header `Zoe-Last-Tid`. Each consumer would have to tell it from a message, and `zoe feed` would print it at each connect.
 - **Chunked transfer encoding.** It tells a clean end from a cut. The consumer does the same in both cases: it connects again from its tid.
 - **A key per consumer in the store now.** That is the outbox of ZOE-334.
-
-## Questions for the human
-
-1. **A `from` before the pack watermark whose row the store holds.** (a) Start the stream, and give the rows that the store holds: the record above. (b) Refuse every `0 < from < W` with 410, so that a stream never skips a row that a pack removed. (c) As (a), and add the header `Zoe-Pack-Watermark` to the head, so that a consumer can tell. Recommendation: (a). It is the confirmed rule. It is exact for each consumer that does not fall behind a pack. A row that a pack removes holds only records that later records replaced or that the garbage collection removed, so a consumer that keeps a state, as an indexer or a cache purger does, misses nothing that it needs. (b) needs the watermark and the rows in one snapshot to be exact under a pack that runs during a replay, and the iterator of the core does not give that.
-2. **The bound of the feeds.** (a) A constant of 32 streams for the server: the record above. (b) An option `--feed-connections` with its twin, a key of the configuration file and of `<zoe-server>`. Recommendation: (a). The consumers are few, the 64 of the probes are a constant too, and an option adds a key to the Python configuration, outside the fence of this card.
-3. **The heartbeat.** (a) An empty line after 15 seconds without a line: the record above. (b) A JSON object, for example `{"heartbeat":"0x..."}` with the last published tid. Recommendation: (a). `jq` and most readers of JSON lines skip an empty line, the body holds only messages, and `zoe feed` prints the lines of the server unchanged.
-4. **The twins `ZOE_STORAGE` and `ZOE_FROM` of `zoe feed`.** (a) Keep the rule of ADR 0028: the twin is the name of the option. (b) Other option names for `zoe feed`. Recommendation: (a). The card names the options, and a server and a consumer run as two processes with their own environments.
