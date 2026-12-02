@@ -20,6 +20,8 @@
 mod admin;
 pub mod cli;
 mod defaults;
+#[cfg(feature = "serve")]
+mod feed;
 #[cfg(all(feature = "serve", any(test, feature = "fuzz")))]
 pub use protocol::fuzz;
 #[cfg(feature = "serve")]

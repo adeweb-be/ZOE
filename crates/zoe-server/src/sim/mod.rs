@@ -13,7 +13,8 @@
 //! runs `protocol::serve_stream`, the session of the server and the core,
 //! and each client runs `zoe-client`. Both reach their tasks, their
 //! threads, the network and the time through a runtime trait, and the
-//! simulator gives its own runtime.
+//! simulator gives its own runtime. With `Simulation::feed`, a consumer
+//! reads the feed on the admin port, which runs `admin::connection`.
 //!
 //! The driver is an executor of its own. It polls the tasks and runs the
 //! blocking threads of the server and the fold of the store one at a time.
@@ -27,6 +28,7 @@
 mod client;
 mod common;
 mod disk;
+mod feed;
 mod net;
 mod pool;
 mod rng;
@@ -44,9 +46,13 @@ use std::time::Duration;
 use zoe_core::vfs::MemVfs;
 use zoe_core::{Clock, Oid, Options, Store, Tid};
 
-use crate::protocol::{NamedStorage, Pool, Queues, STORAGE_NAME, Storages};
+use crate::admin::Health;
+use crate::defaults;
+use crate::feed::Feeds;
+use crate::protocol::{NamedStorage, Pool, Queues, STORAGE_NAME, Stopping, Storages};
 use client::SimClient;
 use disk::{Caches, CheckClock, SimClock, SimVfs};
+use feed::SimFeed;
 use pool::SimPoolClient;
 use rng::Rng;
 pub(crate) use world::handed_off;
@@ -65,6 +71,10 @@ const BATON_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The longest one-way delay of a frame when `Faults::delay` is `None`.
 const DEFAULT_DELAY: Duration = Duration::from_millis(2);
+
+/// The longest simulated time that the consumer of the feed takes to catch
+/// up after the clients end.
+const CATCH_UP: Duration = Duration::from_secs(600);
 
 /// The directory of the store, as the status of the server names it. It
 /// does not exist: the store is on a `MemVfs`, so `get_info` gives the
@@ -231,6 +241,15 @@ pub struct Report {
     pub syncs: u64,
     /// The commits that these syncs made durable.
     pub synced_commits: u64,
+    /// With `Simulation::feed`, the tid of each message that the consumer
+    /// of the feed got, in the order of arrival, over all its streams.
+    pub feed_tids: Vec<u64>,
+    /// The tid of each transaction row of the store after the run, in tid
+    /// order.
+    pub store_tids: Vec<u64>,
+    /// With `Simulation::feed`, the streams that the consumer opened: each
+    /// one got the head of a reply 200.
+    pub feed_streams: usize,
 }
 
 /// A run of the server and its clients.
@@ -253,6 +272,8 @@ pub struct Simulation {
     slow_syncs: bool,
     /// The clients are split writers of one tree, with `split_merges` on.
     split_merges: bool,
+    /// A consumer reads the feed of the storage.
+    feed: bool,
 }
 
 impl Simulation {
@@ -270,6 +291,7 @@ impl Simulation {
             hot_length: false,
             slow_syncs: false,
             split_merges: false,
+            feed: false,
         }
     }
 
@@ -356,6 +378,19 @@ impl Simulation {
     #[must_use]
     pub fn split_merges(mut self, split_merges: bool) -> Self {
         self.split_merges = split_merges;
+        self
+    }
+
+    /// With `true`, a consumer reads `GET /feed` of the storage on the
+    /// admin port, from tid 0. When its stream ends, as at a crash, it
+    /// connects again with the tid of the last message that it got. After
+    /// the clients end, the run goes on until the consumer holds the last
+    /// tid of the store and no commit runs, then stops the server. The
+    /// report gives the tids that the consumer got (`Report::feed_tids`)
+    /// and the tids of the store (`Report::store_tids`).
+    #[must_use]
+    pub fn feed(mut self, feed: bool) -> Self {
+        self.feed = feed;
         self
     }
 
@@ -499,6 +534,20 @@ impl Driver {
             };
             state.spawn(&self.shared.ready, Owner::Client(id), task);
         }
+        if self.plan.feed {
+            // The consumer is the client after the writers. No partition
+            // cuts it.
+            let consumer = SimFeed {
+                shared: Arc::clone(&self.shared),
+                id: clients,
+            };
+            let mut state = self.shared.lock();
+            state.spawn(
+                &self.shared.ready,
+                Owner::Client(clients),
+                Box::pin(consumer.run()),
+            );
+        }
         self.adopt();
         let mut steps = 0u64;
         while self.shared.lock().clients_done < clients {
@@ -508,6 +557,9 @@ impl Driver {
             if !self.step() {
                 self.advance();
             }
+        }
+        if self.plan.feed {
+            self.catch_up();
         }
         // The end of the run is a crash too. Then the store opens from what
         // is durable, and every acknowledged commit must be there.
@@ -534,7 +586,49 @@ impl Driver {
         (report.syncs, report.synced_commits) = self.syncs;
         report.crashes = self.crashes;
         report.crash_phases = std::mem::take(&mut self.crash_phases);
+        report.store_tids = tids.into_iter().collect();
         report
+    }
+
+    /// Run until the consumer of the feed got the last tid of the store
+    /// and no commit runs, or until the store does not open again. A
+    /// commit runs while a thread of a writer of the current server
+    /// process runs or waits.
+    fn catch_up(&mut self) {
+        let consumer = self.plan.clients;
+        let deadline = self.shared.now() + CATCH_UP;
+        loop {
+            {
+                let state = self.shared.lock();
+                if state.server.halted {
+                    return;
+                }
+                let generation = state.server.generation;
+                let committing = state.threads.values().any(|thread| {
+                    thread.generation == generation
+                        && thread.client.is_some_and(|client| client != consumer)
+                });
+                let last = state
+                    .server
+                    .store
+                    .as_ref()
+                    .filter(|_| state.server.up)
+                    .map(|store| store.last_transaction().0);
+                let got = state.feed_tids.last().copied().unwrap_or(0);
+                if !committing && last == Some(got) {
+                    return;
+                }
+            }
+            assert!(
+                self.shared.now() < deadline,
+                "the consumer of the feed does not catch up:\n{}",
+                self.tail()
+            );
+            self.fire_timers();
+            if !self.step() {
+                self.advance();
+            }
+        }
     }
 
     /// Open the store on the current disk, and accept connections.
@@ -560,9 +654,22 @@ impl Driver {
                 )
                 .started_at(start)
                 .in_memory();
-                let storages = Storages::new(vec![Arc::new(storage)], Queues::DEFAULT.client)
-                    .with_pool(Pool::new(SIM_POOL));
+                let storage = Arc::new(storage);
+                let pool = Pool::new(SIM_POOL);
+                // No stop of the server comes: the simulator stops a server
+                // by a crash or at the end of a run.
+                let (_, never) = Stopping::new();
+                let (_, ready) = tokio::sync::watch::channel(false);
+                let health = Health::new(ready);
+                health.feeds(Feeds::new(
+                    vec![storage.exported()],
+                    pool.clone(),
+                    never,
+                    defaults::FEED_CONNECTIONS,
+                ));
+                let storages = Storages::new(vec![storage], Queues::DEFAULT.client).with_pool(pool);
                 state.server.storages = Some(Arc::new(storages));
+                state.server.health = Some(health);
                 state.server.up = true;
                 state.trace(format!("server {why}"));
                 let checking = state.tree_root.filter(|_| self.crashes > 0);
@@ -904,7 +1011,11 @@ impl Driver {
                 self.syncs.1 += commits as u64;
             }
             state.server.up = false;
-            let process = (state.server.storages.take(), state.server.store.take());
+            let process = (
+                state.server.storages.take(),
+                state.server.store.take(),
+                state.server.health.take(),
+            );
             state.server.generation += 1;
             let conns: Vec<u64> = state
                 .conns

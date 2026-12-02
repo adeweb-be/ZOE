@@ -21,3 +21,8 @@ pub(crate) const READ_ONLY: bool = false;
 
 /// A pack collects garbage.
 pub(crate) const PACK_GC: bool = true;
+
+/// The most streams of the feed that the admin port serves at once, for
+/// all the storages together.
+pub(crate) const FEED_CONNECTIONS: std::num::NonZeroUsize =
+    std::num::NonZeroUsize::new(32).unwrap();

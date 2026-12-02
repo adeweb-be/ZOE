@@ -88,6 +88,7 @@
   - [0059. The catalog mirror](adr/0059-the-catalog-mirror.md)
   - [0060. The native text index: the text deltas, ZOE format 4, tantivy and ZoeTextIndex](adr/0060-the-native-text-index.md)
   - [0061. The security index: the inherited inputs of `allowedRolesAndUsers`](adr/0061-the-security-index.md)
+  - [0062. The feed and the admin calls](adr/0062-the-feed-and-the-admin-calls.md)
   - [0063. Forks: an overlay store over a base store at a fixed tid](adr/0063-forks.md)
 
 # Reference

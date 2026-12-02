@@ -97,6 +97,18 @@ pub(super) struct ServeArgs {
     #[arg(long, env = "ZOE_ADMIN_LISTEN", value_name = "HOST:PORT")]
     admin_listen: Option<SocketAddr>,
 
+    /// The most streams of GET /feed that the admin port serves at once,
+    /// for all the storages together, 1 or more. A request past it gets
+    /// 503. A stream does not take a place of the probes.
+    #[arg(
+        long,
+        env = "ZOE_FEED_CONNECTIONS",
+        value_name = "STREAMS",
+        default_value_t = defaults::FEED_CONNECTIONS,
+        value_parser = clap::value_parser!(NonZeroUsize)
+    )]
+    feed_connections: NonZeroUsize,
+
     /// The most transactions that getInvalidations covers. A client that
     /// reconnects further behind gets nil and verifies its cache.
     #[arg(
@@ -825,6 +837,7 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
     if let Some(addr) = args.admin_listen {
         options = options.admin_listen(addr);
     }
+    options = options.feed_connections(args.feed_connections);
     if let Some(bytes) = args.max_frame_size.and_then(NonZeroU32::new) {
         options = options.max_frame_size(bytes);
     }
@@ -1052,6 +1065,16 @@ mod tests {
         let args = serve(&["--blocking-threads", "1"]).unwrap();
         assert_eq!(args.blocking_threads, NonZeroUsize::new(1));
         let error = serve(&["--blocking-threads", "0"]).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    #[test]
+    fn the_feed_connections_are_32_by_default_and_never_0() {
+        let args = serve(&[]).unwrap();
+        assert_eq!(args.feed_connections, NonZeroUsize::new(32).unwrap());
+        let args = serve(&["--feed-connections", "1"]).unwrap();
+        assert_eq!(args.feed_connections, NonZeroUsize::MIN);
+        let error = serve(&["--feed-connections", "0"]).unwrap_err();
         assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
     }
 
