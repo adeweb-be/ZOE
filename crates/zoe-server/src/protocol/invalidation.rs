@@ -50,10 +50,16 @@
 //! publication, outside the mutex, the hub hands them the tid of each
 //! commit that it published. The hand-off only records the tid, so the hub
 //! never waits for the mirrors.
+//!
+//! The streams of the feed follow the hub too (`watch`): a watch holds the
+//! last published tid. The hub moves it after each publication, outside
+//! the mutex, and only forward. The watch holds no queue, so the hub never
+//! waits for a stream. Its tid is never past the last published tid.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
+use tokio::sync::watch;
 use zoe_catalog::Mirrors;
 use zoe_core::Tid;
 
@@ -121,6 +127,8 @@ pub(crate) struct Invalidations {
     state: Mutex<State>,
     /// The catalog mirrors of the store, once they start.
     follower: OnceLock<Arc<Mirrors>>,
+    /// The last published tid, for the streams of the feed.
+    last: watch::Sender<Tid>,
 }
 
 /// The state of the hub. Under its mutex, only a `loadBefore` reply takes
@@ -150,7 +158,14 @@ impl Invalidations {
                 next: 0,
             }),
             follower: OnceLock::new(),
+            last: watch::Sender::new(last),
         }
+    }
+
+    /// Return a watch of the last published tid. Its tid only moves
+    /// forward, after each publication.
+    pub(crate) fn watch(&self) -> watch::Receiver<Tid> {
+        self.last.subscribe()
     }
 
     /// Hand the tid of each later publication to `mirrors`. The first
@@ -259,7 +274,7 @@ impl Invalidations {
     /// that waits for it.
     pub(crate) fn publish(&self, commit: Commit) {
         let mut tids = Vec::new();
-        let (follower, overflows) = {
+        let (follower, overflows, published) = {
             let mut state = self.lock();
             // Under the mutex: a follower that comes later reads the last
             // published tid after this publication.
@@ -277,15 +292,24 @@ impl Invalidations {
                     tids.push(state.published);
                 }
             }
-            (follower, overflows)
+            (follower, overflows, state.published)
         };
-        // Hand the tids to the mirrors and write the log line after the
-        // release of the mutex.
+        // Hand the tids to the mirrors and the feed, and write the log line
+        // after the release of the mutex.
         if let Some(mirrors) = follower {
             for tid in tids {
                 mirrors.committed(tid.0);
             }
         }
+        // Two publications can reach this point in either order, so the
+        // watch keeps the higher tid.
+        self.last.send_if_modified(|last| {
+            let later = published > *last;
+            if later {
+                *last = published;
+            }
+            later
+        });
         log_overflows(overflows);
     }
 
@@ -482,6 +506,21 @@ mod tests {
         hub.publish(writer.commit(7, 8));
         assert!(gone.take().is_empty());
         assert_eq!(writer.take().len(), 6);
+    }
+
+    #[test]
+    fn the_watch_moves_to_each_published_tid_and_never_past_it() {
+        let hub = Invalidations::new(Tid(1));
+        let writer = Client::new(&hub, 10);
+        let mut watch = hub.watch();
+        assert_eq!(*watch.borrow_and_update(), Tid(1));
+        // The commit 3 waits for the commit 2: the watch does not move.
+        hub.publish(writer.commit(2, 3));
+        assert!(!watch.has_changed().unwrap());
+        hub.publish(writer.commit(1, 2));
+        assert!(watch.has_changed().unwrap());
+        assert_eq!(*watch.borrow_and_update(), Tid(3));
+        assert_eq!(hub.published(), Tid(3));
     }
 
     #[test]

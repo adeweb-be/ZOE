@@ -1,6 +1,6 @@
 //! The simulated network: TCP connections between a client and the
 //! server, with a delay on each frame, seeded losses, partitions and
-//! closes.
+//! closes. A client connects to the ZEO port or to the admin port.
 //!
 //! A connection keeps the order of its bytes, as TCP does. A lost frame
 //! breaks the connection: both ends see a reset, as when TCP gives up. A
@@ -84,6 +84,9 @@ fn name(payload: &[u8]) -> String {
 pub(crate) struct Conn {
     pub(crate) client: usize,
     pub(crate) generation: u32,
+    /// The connection goes to the admin port: its bytes are HTTP, not
+    /// frames of ZEO.
+    admin: bool,
     to_client: Pipe,
     to_server: Pipe,
     /// A reset broke the connection.
@@ -94,10 +97,11 @@ pub(crate) struct Conn {
 }
 
 impl Conn {
-    fn new(client: usize, generation: u32) -> Self {
+    fn new(client: usize, generation: u32, admin: bool) -> Self {
         Self {
             client,
             generation,
+            admin,
             to_client: Pipe::default(),
             to_server: Pipe::default(),
             reset: false,
@@ -256,12 +260,26 @@ impl SimStream {
             return;
         };
         let client = conn.client;
-        let names = conn.pipe(to_client).frames(&bytes);
+        let admin = conn.admin;
+        // The bytes of the admin port are not frames: they count for no
+        // fault of the plan.
+        let names = if admin {
+            Vec::new()
+        } else {
+            conn.pipe(to_client).frames(&bytes)
+        };
         let (from, to) = if to_client {
             ("s".to_owned(), format!("c{client}"))
         } else {
             (format!("c{client}"), "s".to_owned())
         };
+        if admin {
+            let lines = bytes.iter().filter(|&&byte| byte == b'\n').count();
+            state.trace(format!(
+                "net {from}>{to} admin {} bytes, {lines} line ends",
+                bytes.len()
+            ));
+        }
         let mut planned = Vec::new();
         for name in names {
             state.frames += 1;
@@ -380,6 +398,19 @@ impl AsyncWrite for SimStream {
 /// Connect `client` to the server. The server gets a connection task of
 /// its current generation, as an accept gives it.
 pub(crate) async fn connect(shared: &Arc<Shared>, client: usize) -> io::Result<SimStream> {
+    connect_to(shared, client, false).await
+}
+
+/// Connect `client` to the admin port of the server. The server gets a
+/// task of its current generation that serves the connection, as the
+/// admin port starts it.
+pub(crate) async fn connect_admin(shared: &Arc<Shared>, client: usize) -> io::Result<SimStream> {
+    connect_to(shared, client, true).await
+}
+
+/// Connect `client` to the ZEO port of the server, or to its admin port
+/// when `admin` is true.
+async fn connect_to(shared: &Arc<Shared>, client: usize, admin: bool) -> io::Result<SimStream> {
     let delay = shared.lock().latency();
     sleep(shared, delay).await;
     let cut = {
@@ -392,22 +423,30 @@ pub(crate) async fn connect(shared: &Arc<Shared>, client: usize) -> io::Result<S
         return Err(io::ErrorKind::TimedOut.into());
     }
     let mut state = shared.lock();
-    let storages = match state.server.storages.clone() {
-        Some(storages) if state.server.up => storages,
+    let served = match (&state.server.storages, &state.server.health) {
+        (Some(storages), Some(health)) if state.server.up => {
+            (Arc::clone(storages), Arc::clone(health))
+        }
         _ => {
             state.trace(format!("c{client} connect refused"));
             return Err(io::ErrorKind::ConnectionRefused.into());
         }
     };
     let generation = state.server.generation;
-    let conn = state.new_conn(Conn::new(client, generation));
-    state.trace(format!("c{client} connects: connection {conn}"));
+    let conn = state.new_conn(Conn::new(client, generation, admin));
+    let port = if admin { " to the admin port" } else { "" };
+    state.trace(format!("c{client} connects{port}: connection {conn}"));
     let end = |client_side| SimStream {
         shared: Arc::clone(shared),
         conn,
         client_side,
     };
-    let task = server::accept(shared, client, conn, generation, end(false), storages);
+    let (storages, health) = served;
+    let task = if admin {
+        server::accept_admin(shared, client, conn, generation, end(false), health)
+    } else {
+        server::accept(shared, client, conn, generation, end(false), storages)
+    };
     state.spawn(&shared.ready, Owner::Server(generation), task);
     Ok(end(true))
 }

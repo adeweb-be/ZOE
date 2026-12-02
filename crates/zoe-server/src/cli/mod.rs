@@ -18,6 +18,7 @@ mod catalog;
 #[cfg(feature = "serve")]
 mod config;
 mod convert;
+mod feed;
 mod mcp;
 mod migrate;
 mod pack;
@@ -108,6 +109,10 @@ enum Command {
     /// Serve the read-only ops tools of a store to an agent, over MCP on
     /// stdin and stdout.
     Mcp(mcp::McpArgs),
+    /// Print the committed transactions of a storage of zoe serve after a
+    /// tid, one JSON line each, from its admin port, and follow the new
+    /// ones.
+    Feed(feed::FeedArgs),
     /// Check the checksums, the blob files, the references and the classes
     /// of a store, or compare the dumps of a backup directory with it, and
     /// change nothing. Exit with 1 on a finding.
@@ -134,6 +139,7 @@ impl Command {
             Self::Pack(_) => "pack",
             Self::Serve(_) => "serve",
             Self::Mcp(_) => "mcp",
+            Self::Feed(_) => "feed",
             Self::Verify(_) => "verify",
             Self::Backup(_) => "backup",
             Self::Restore(_) => "restore",
@@ -303,6 +309,7 @@ fn run(cli: &Cli, clock: &dyn Clock, out: &mut dyn Write) -> i32 {
         Command::Pack(args) => pack::run(args, clock, out),
         Command::Serve(args) => serve::run(args, out),
         Command::Mcp(args) => mcp::run(args),
+        Command::Feed(args) => feed::run(args, out),
         Command::Verify(args) => verify::run(args, out),
         Command::Backup(args) => backup::run(args, out),
         Command::Restore(args) => restore::run(args, out),

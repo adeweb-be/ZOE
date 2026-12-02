@@ -179,6 +179,10 @@ pub(crate) struct Metrics {
     /// The checks of the merges of shadow mode, by tier (1, 2) and by
     /// whether the records are the same (`true`, `false`).
     pub(crate) shadow_verifications: [[AtomicU64; 2]; 2],
+    /// The open streams of the feed of the storage.
+    pub(crate) feed_clients: AtomicU64,
+    /// The messages that the streams of the feed of the storage wrote.
+    pub(crate) feed_messages: AtomicU64,
 }
 
 impl Metrics {
@@ -251,6 +255,8 @@ impl Default for Metrics {
             conflicts_native: AtomicU64::new(0),
             structural_merges: Default::default(),
             shadow_verifications: Default::default(),
+            feed_clients: AtomicU64::new(0),
+            feed_messages: AtomicU64::new(0),
         }
     }
 }
@@ -518,6 +524,20 @@ pub(crate) fn render(storages: &[Exported]) -> String {
         "The commits that the write-ahead log holds and the tables do not hold yet, in bytes.",
         &Exported::backlog_bytes,
     );
+    scalar(
+        &mut out,
+        "zoe_feed_clients",
+        "gauge",
+        "The number of open streams of the feed of the storage on the admin port.",
+        &|s| get(&s.metrics.feed_clients),
+    );
+    scalar(
+        &mut out,
+        "zoe_feed_messages_total",
+        "counter",
+        "The number of messages that the streams of the feed of the storage wrote, without the heartbeats.",
+        &|s| get(&s.metrics.feed_messages),
+    );
     out
 }
 
@@ -587,7 +607,7 @@ mod tests {
         ]));
         one.metrics.locks_handed_off(2);
         let text = render(&[one, exported("a\"b")]);
-        assert_eq!(text.matches("# TYPE ").count(), 21);
+        assert_eq!(text.matches("# TYPE ").count(), 23);
         assert!(
             text.contains(
                 "zoe_writes_on_get_total{storage=\"1\",class=\"persistent.mapping.PersistentMapping\"} 3\n"
