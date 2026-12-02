@@ -284,6 +284,59 @@ pub(crate) struct Storage {
 }
 
 impl Storage {
+    /// Make the storage of the open store `store`, whose last transaction
+    /// is `last`, in the directory `path`.
+    fn from_store(
+        py: Python<'_>,
+        store: Store,
+        last: Tid,
+        path: PathBuf,
+        read_only: bool,
+        resolution_log: Option<Arc<ResolutionLog>>,
+        mut catalog_config: CatalogConfig,
+    ) -> PyResult<Self> {
+        let shared = Arc::new(Shared::new(store));
+        signals::register(&shared);
+        if let Err(error) = signals::install(py) {
+            // The table is empty, so `shared` holds no Python reference.
+            // The store closes without the GIL.
+            py.detach(move || drop(shared));
+            return Err(error);
+        }
+        // The text indexes of the catalogs live in `text/` of the store
+        // directory. A read-only storage writes nothing there.
+        catalog_config.text = zoe_catalog::text::TextConfig {
+            dir: Some(path.clone()),
+            read_only,
+        };
+        let storage = Self {
+            shared,
+            path: path.to_string_lossy().into_owned(),
+            read_only,
+            published: Published::new(last),
+            sweeper: Mutex::new(None),
+            resolution_log,
+            server_writes: AtomicBool::new(false),
+            catalog: Mutex::new(None),
+            catalog_config,
+        };
+        let store = storage.opened(py)?;
+        let (ephemeral, registered) = py.detach(move || {
+            let ephemeral = store.has_ephemeral_namespaces().unwrap_or(false);
+            let registered = store
+                .kv_scan(Flavour::Durable, zoe_catalog::NAMESPACE, None, None, 1)
+                .is_ok_and(|keys| !keys.is_empty());
+            (ephemeral, registered)
+        });
+        if ephemeral {
+            storage.start_sweeper(py);
+        }
+        if registered {
+            storage.start_catalog(py);
+        }
+        Ok(storage)
+    }
+
     /// Fail with `ReadOnlyError` when the storage is read-only.
     fn writable(&self, py: Python<'_>) -> PyResult<()> {
         if self.read_only {
@@ -447,6 +500,15 @@ impl Storage {
     /// default of the store, 1 GiB. The core takes it as
     /// `Options::cache_size`.
     ///
+    /// With `fork_of`, an open storage, the call makes a new fork of that
+    /// store in `path` at its last transaction, and opens it. The fork
+    /// reads the records of `fork_of` up to that transaction and writes
+    /// into `path` only. `fork_of` must stay open while the fork is open.
+    /// Its later commits stay out of the fork, but a namespace that it
+    /// writes then fails its reads in the fork. With `durable` false, the
+    /// fork syncs no file: a crash can leave it in any state. A test fork
+    /// needs no more.
+    ///
     /// The open installs the handlers of SIGTERM and SIGHUP that close the
     /// stores of the process, each only when its action is the default
     /// (see `signals`).
@@ -457,7 +519,7 @@ impl Storage {
         structural_merge_classes = None, posting_dicts = None, resolution_log = None,
         catalog_memory = None,
         catalog_window_tids = None, catalog_window_seconds = None, catalog_rebase_rows = None,
-        catalog_wait = None
+        catalog_wait = None, fork_of = None, durable = true
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -478,8 +540,10 @@ impl Storage {
         catalog_window_seconds: Option<f64>,
         catalog_rebase_rows: Option<u64>,
         catalog_wait: Option<f64>,
+        fork_of: Option<Py<Storage>>,
+        durable: bool,
     ) -> PyResult<Self> {
-        let mut catalog_config = catalog_config(
+        let catalog_config = catalog_config(
             catalog_memory,
             catalog_window_tids,
             catalog_window_seconds,
@@ -538,6 +602,13 @@ impl Storage {
         }
         options.blob_dir = blob_dir;
         options.pack_gc = pack_gc;
+        let base = match &fork_of {
+            Some(base) => {
+                let base = base.get();
+                Some((base.opened(py)?, PathBuf::from(&base.path)))
+            }
+            None => None,
+        };
         let (store, last, path) = py
             .detach(|| {
                 // A read-only storage creates no directory. It does not use
@@ -560,52 +631,31 @@ impl Storage {
                 // The blob paths that the storage gives do not depend on the
                 // current directory.
                 let path = std::path::absolute(&path)?;
-                let store = Store::open_with(&path, options)?;
+                let store = match base {
+                    Some((base, base_path)) => {
+                        let vfs = if durable {
+                            zoe_core::vfs::OsVfs::new(&path)?
+                        } else {
+                            zoe_core::vfs::OsVfs::unsynced(&path)?
+                        };
+                        base.fork_in(vfs, options, &base_path)?
+                    }
+                    None => Store::open_with(&path, options)?,
+                };
                 let last = store.last_transaction();
                 let path = fs::canonicalize(&path)?;
                 Ok::<_, ZoeError>((store, last, path))
             })
             .map_err(|error| core(py, error))?;
-        let shared = Arc::new(Shared::new(store));
-        signals::register(&shared);
-        if let Err(error) = signals::install(py) {
-            // The table is empty, so `shared` holds no Python reference.
-            // The store closes without the GIL.
-            py.detach(move || drop(shared));
-            return Err(error);
-        }
-        // The text indexes of the catalogs live in `text/` of the store
-        // directory. A read-only storage writes nothing there.
-        catalog_config.text = zoe_catalog::text::TextConfig {
-            dir: Some(path.clone()),
+        Self::from_store(
+            py,
+            store,
+            last,
+            path,
             read_only,
-        };
-        let storage = Self {
-            shared,
-            path: path.to_string_lossy().into_owned(),
-            read_only,
-            published: Published::new(last),
-            sweeper: Mutex::new(None),
             resolution_log,
-            server_writes: AtomicBool::new(false),
-            catalog: Mutex::new(None),
             catalog_config,
-        };
-        let store = storage.opened(py)?;
-        let (ephemeral, registered) = py.detach(move || {
-            let ephemeral = store.has_ephemeral_namespaces().unwrap_or(false);
-            let registered = store
-                .kv_scan(Flavour::Durable, zoe_catalog::NAMESPACE, None, None, 1)
-                .is_ok_and(|keys| !keys.is_empty());
-            (ephemeral, registered)
-        });
-        if ephemeral {
-            storage.start_sweeper(py);
-        }
-        if registered {
-            storage.start_catalog(py);
-        }
-        Ok(storage)
+        )
     }
 
     /// Return the name of the storage: the path of its directory.
@@ -2162,4 +2212,28 @@ fn directory_size(dir: &Path) -> io::Result<u64> {
         }
     }
     Ok(size)
+}
+
+/// Make a new fork of the store in `base` in the new directory `path`, at
+/// the transaction `at` or at the last one, and return its fork tid. The
+/// call opens `base` read-only with a shared lock, so it writes nothing
+/// there and fails while a writer holds `base`. `base_blob_dir` is the blob
+/// directory of `base` when it is not in `base`; the fork records it.
+#[pyfunction]
+#[pyo3(signature = (base, path, *, at = None, base_blob_dir = None))]
+pub(crate) fn _create_fork<'py>(
+    py: Python<'py>,
+    base: PathBuf,
+    path: PathBuf,
+    at: Option<Bound<'py, PyAny>>,
+    base_blob_dir: Option<PathBuf>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let at = match at {
+        Some(value) => Some(Tid(u64_of(&value)?)),
+        None => None,
+    };
+    let tid = py
+        .detach(|| Store::create_fork(&base, &path, at, base_blob_dir.as_deref()))
+        .map_err(|error| core(py, error))?;
+    Ok(p64(py, tid.0))
 }

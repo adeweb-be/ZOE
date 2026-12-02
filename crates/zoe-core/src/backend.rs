@@ -326,6 +326,12 @@ pub trait Backend: Send + Sync {
         let _ = hook;
     }
 
+    /// Return the overlay of a fork: the backend of the folder of the fork
+    /// alone. A store that is not a fork gives `None`.
+    fn overlay(&self) -> Option<&dyn Backend> {
+        None
+    }
+
     /// Leave the deferred commits that are not durable to the next open:
     /// stop the work of the backend, and never make them durable, not even
     /// at the close. The store calls it when it cannot place the waiting

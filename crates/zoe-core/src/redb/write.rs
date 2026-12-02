@@ -48,6 +48,8 @@ pub(super) struct RedbWrite<'a> {
     /// The next oid that `meta` held when the write began, read at the
     /// first put. No record has this oid or a greater one.
     fresh: Option<Oid>,
+    /// The fork tid of the overlay of a fork.
+    fork_tid: Option<Tid>,
 }
 
 /// What a write did to the records of one oid.
@@ -76,6 +78,7 @@ impl<'a> RedbWrite<'a> {
             pack_watermark: None,
             touched: BTreeMap::new(),
             fresh: None,
+            fork_tid: backend.fork_tid,
         }
     }
 
@@ -87,7 +90,7 @@ impl<'a> RedbWrite<'a> {
         oid: Oid,
         removed: bool,
     ) -> Result<()> {
-        Self::touch_put(touched, records, oid, Tid::ZERO, None, removed)
+        Self::touch_put(touched, records, oid, Tid::ZERO, None, removed, false)
     }
 
     /// Note that the write touches `oid`, as `touch` does. `prev` is the
@@ -101,14 +104,18 @@ impl<'a> RedbWrite<'a> {
         prev: Tid,
         fresh: Option<Oid>,
         removed: bool,
+        in_base: bool,
     ) -> Result<()> {
         let entry = match touched.entry(oid) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
-                let before = match fresh {
-                    Some(fresh) if oid >= fresh => false,
-                    _ => has_records_from(records, oid, prev)?,
-                };
+                // A record whose previous serial is in the base of a fork
+                // changes an object that the view of the fork holds.
+                let before = in_base
+                    || match fresh {
+                        Some(fresh) if oid >= fresh => false,
+                        _ => has_records_from(records, oid, prev)?,
+                    };
                 entry.insert(Touched {
                     before,
                     removed: false,
@@ -117,6 +124,12 @@ impl<'a> RedbWrite<'a> {
         };
         entry.removed |= removed;
         Ok(())
+    }
+
+    /// Tell if `prev`, the previous serial of a record, is a record of the
+    /// base of a fork.
+    fn in_base(&self, prev: Tid) -> bool {
+        prev != Tid::ZERO && self.fork_tid.is_some_and(|tid| prev <= tid)
     }
 
     /// Return the next oid that `meta` held when the write began. It
@@ -137,8 +150,17 @@ impl<'a> RedbWrite<'a> {
     fn put_record_frame(&mut self, oid: Oid, tid: Tid, frame: &[u8]) -> Result<()> {
         let fresh = self.fresh()?;
         let prev = format::frame_prev(frame);
+        let in_base = self.in_base(prev);
         let mut records = self.txn.open_table(RECORDS).map_err(backend)?;
-        Self::touch_put(&mut self.touched, &records, oid, prev, fresh, false)?;
+        Self::touch_put(
+            &mut self.touched,
+            &records,
+            oid,
+            prev,
+            fresh,
+            false,
+            in_base,
+        )?;
         records
             .insert(&format::record_key(oid, tid), frame)
             .map_err(backend)?;
@@ -267,12 +289,22 @@ impl WriteTxn for RedbWrite<'_> {
         new: &mut dyn Iterator<Item = Result<NewPayload<'_>>>,
     ) -> Result<()> {
         let fresh = self.fresh()?;
+        let fork_tid = self.fork_tid;
         // The two tables stay open for all the records of the call.
         let mut records = self.txn.open_table(RECORDS).map_err(backend)?;
         let mut index = self.txn.open_table(TXN_OIDS).map_err(backend)?;
         for record in new {
             let (oid, prev, payload) = record?;
-            Self::touch_put(&mut self.touched, &records, oid, prev, fresh, false)?;
+            let in_base = prev != Tid::ZERO && fork_tid.is_some_and(|f| prev <= f);
+            Self::touch_put(
+                &mut self.touched,
+                &records,
+                oid,
+                prev,
+                fresh,
+                false,
+                in_base,
+            )?;
             let key = format::record_key(oid, tid);
             let (space, branch) = (KeySpace::Records, format::MAIN_BRANCH);
             let frame = match payload {

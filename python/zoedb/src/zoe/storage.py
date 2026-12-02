@@ -228,6 +228,15 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
     def _release_intents(self, owner):
         self._unlock_intent(owner)
 
+    def fork(self, path, *, durable=True):
+        """Make a new fork of this store in `path` at its last transaction,
+        and return its storage. This storage must stay open while the fork
+        is open. The fork reads this store as of that transaction. With
+        `durable` false, the fork syncs no file, as a test fork needs."""
+        return type(self)(
+            path, fork_of=self, durable=durable, native_reader=self.native_reader
+        )
+
     def close(self):
         """Release the intent locks of the default owner, which hold a share
         of the store, then close the storage."""

@@ -11,6 +11,7 @@ mod blob;
 mod clock;
 mod commit;
 mod error;
+mod fork;
 mod format;
 mod guard;
 mod kv;

@@ -213,6 +213,15 @@ pub struct PackCap {
 }
 
 impl PackCap {
+    /// Return a cap that holds no store: the base of a fork that this
+    /// process opened for reads only, which no pack of the process reaches.
+    pub(crate) fn detached() -> Self {
+        Self {
+            caps: Arc::new(Mutex::new(Caps::default())),
+            id: 0,
+        }
+    }
+
     /// Move the cap forward to `tid`. A tid before the tid of the cap
     /// changes nothing.
     pub fn advance(&self, tid: Tid) {
@@ -341,6 +350,13 @@ impl Store {
         batch: usize,
         mut between: impl FnMut(),
     ) -> Result<PackReport> {
+        // The pack of an overlay must mark through its base and remove
+        // rows of the overlay only. The prototype does not have it.
+        if self.backend.fork.is_some() {
+            return Err(ZoeError::Format(
+                "the prototype does not pack a fork".into(),
+            ));
+        }
         self.pack_or_stop(
             at,
             batch,
@@ -475,6 +491,11 @@ impl Store {
     /// run with `Format`. A record that fails its checksum fails it with
     /// `CorruptRecord`.
     pub fn pack_dry_run(&self, at: Tid) -> Result<PackReport> {
+        if self.backend.fork.is_some() {
+            return Err(ZoeError::Format(
+                "the prototype does not pack a fork".into(),
+            ));
+        }
         let _running = lock(&self.packing.running);
         let last = (*self.lock_sequencer()).ok_or(ZoeError::Halted)?;
         let at = self.packing.capped(at);
