@@ -13,13 +13,14 @@ So a port of 0 gives a free port, and a supervisor reads the address. With a uni
 
 ## Admin port
 
-`--admin-listen HOST:PORT` (`ZOE_ADMIN_LISTEN`, the key `admin-listen`) opens the admin port, a small HTTP/1.1 server for the probes of a supervisor. Without it, the server opens no admin port.
+`--admin-listen HOST:PORT` (`ZOE_ADMIN_LISTEN`, the key `admin-listen`) opens the admin port, a small HTTP/1.1 server for the probes of a supervisor and for the feed. Without it, the server opens no admin port.
 
 - The port binds after the ZEO port and before the stores open. A port that does not bind fails the start, and the server creates no store.
 - The port never speaks ZEO and stays plain HTTP, also when the ZEO port speaks TLS.
 - It reads one request on each connection, sends one reply and closes the connection.
 - The request head must arrive within 2 seconds, with at most 8 KiB. A longer head gets 431. A slower client gets no reply.
 - It serves at most 64 connections at once. So put it on a private address, never on a public one.
+- A stream of `GET /feed` reads its head in one of these 64 places, then moves to a place of the feed, at most `--feed-connections` at once (see [Protocol](protocol.md#the-feed)). The feed gives the user and the description of each transaction: one more reason for a private address.
 - It answers until the end of a stop.
 
 | Path | 200 | 503 | Body |
@@ -28,7 +29,7 @@ So a port of 0 gives a free port, and a supervisor reads the address. With a uni
 | `/readyz` | when every store is open, its open loaded its last tid, and its lock table held no entry after the open | before; from the stop signal on; and when the lock table of a store held entries at the open | one line for each storage, `NAME: ready` or `NAME: not ready: the lock table held entries at the open`, or `starting`, or `stopping` |
 | `/metrics` | once every store is open | before every store is open | with 200, the metrics in the Prometheus text format, with the content type `text/plain; version=0.0.4; charset=utf-8`; with 503, `starting` |
 
-A known path with a method other than `GET` or `HEAD` gets 405. Another path gets 404. A request head that does not parse gets 400. A reply to `HEAD` has no body.
+`/feed` is a stream of JSON lines, and its errors are JSON objects (see [Protocol](protocol.md#the-feed)). A known path with a method other than `GET` or `HEAD` gets 405, and `/feed` takes `GET` only. Another path gets 404. A request head that does not parse gets 400. A reply to `HEAD` has no body.
 
 ## Metrics
 
@@ -56,6 +57,8 @@ Each metric has the label `storage`, the storage name. A duration is a histogram
 | `zoe_writes_on_get_total` | counter | `storage`, `class` | The records that the transactions of GET and HEAD requests committed, by class. `zoe.plone` marks such a transaction with the key `zoe.request_method` of its extension. A deletion and a pickle whose class does not decode count nothing. The metric has no sample before the first such record. |
 | `zoe_clients_connected` | gauge | `storage` | The connections that registered. |
 | `zoe_invalidation_queue_depth` | gauge | `storage` | The messages that wait in the deepest hub queue among the connections of the storage. |
+| `zoe_feed_clients` | gauge | `storage` | The open streams of the feed of the storage. |
+| `zoe_feed_messages_total` | counter | `storage` | The messages that the streams of the feed of the storage wrote. |
 | `zoe_backlog_bytes` | gauge | `storage` | The backlog of the write-ahead log, in bytes: the commits that the log holds and the tables do not hold yet. |
 | `zoe_catalog_queries_total` | counter | `storage`, `path` | The `catalog_query` calls that the catalog mirrors of the store read (ADR 0059). `path="native"`: the mirror answered. `path="python"`: the reply gave a reason of the server. |
 | `zoe_catalog_query_latency_seconds` | histogram | `storage` | The time of each catalog query in the server, its wait for the mirror included. |
@@ -92,6 +95,9 @@ Some lines that an operator looks for:
 | ERROR | `the open cut the damaged last entry of the write-ahead log: the commits after previous_tid up to last_tid are lost` | `storage`, `previous_tid`, `last_tid` |
 | ERROR | `transaction timeout after the vote: closing the connection` | `seconds` |
 | INFO | `no frame within the idle timeout: closing the connection` | `client` |
+| INFO | `a stream of the feed starts` | `storage`, `client`, `from` |
+| INFO | `a stream of the feed ends:` and the reason | `storage`, `client`, `from`, `last_tid`, `messages` |
+| WARN | `the feed cannot read the store:` and the error | `storage` |
 | WARN | `the shutdown timeout ends: closing the connections that remain` | none |
 
 ## Traces

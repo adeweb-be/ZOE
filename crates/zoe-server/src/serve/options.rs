@@ -132,6 +132,7 @@ pub struct ServeOptions {
     pub(super) storages: Vec<StorageOptions>,
     pub(super) listen: Address,
     pub(super) admin_listen: Option<SocketAddr>,
+    pub(super) feed_connections: NonZeroUsize,
     pub(super) queues: Queues,
     pub(super) lock_timeout: Option<Duration>,
     pub(super) cache_size: Option<usize>,
@@ -173,6 +174,7 @@ impl ServeOptions {
             storages: storages.into_iter().collect(),
             listen: Address::Tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
             admin_listen: None,
+            feed_connections: defaults::FEED_CONNECTIONS,
             queues: Queues::DEFAULT,
             lock_timeout: None,
             cache_size: None,
@@ -205,11 +207,20 @@ impl ServeOptions {
     }
 
     /// Open the admin port on `addr`: an HTTP port with `/healthz`,
-    /// `/readyz` and `/metrics`. A port of 0 takes a free port. Without this call, the
+    /// `/readyz`, `/metrics` and `/feed`. A port of 0 takes a free port. Without this call, the
     /// server opens no admin port.
     #[must_use]
     pub fn admin_listen(mut self, addr: SocketAddr) -> Self {
         self.admin_listen = Some(addr);
+        self
+    }
+
+    /// Serve at most `streams` streams of the feed at once on the admin
+    /// port, for all the storages together. A request past it gets 503.
+    /// Without this call, the bound is 32.
+    #[must_use]
+    pub fn feed_connections(mut self, streams: NonZeroUsize) -> Self {
+        self.feed_connections = streams;
         self
     }
 

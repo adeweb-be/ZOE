@@ -48,6 +48,7 @@ use tokio::sync::watch;
 use zoe_core::{Options, Store, ZoeError};
 
 use crate::admin::{self, Health, StoreHealth};
+use crate::feed::Feeds;
 use crate::protocol::{self, NamedStorage, Pool, ResolutionLog, Stopping, Storages};
 use crate::tls::Tls;
 pub use crate::tls::TlsOptions;
@@ -305,9 +306,16 @@ impl Server {
             protocol::stop_catalogs(&storages);
             return Err(error);
         }
-        health.measured(storages.iter().map(|storage| storage.exported()).collect());
-        let storages = Storages::new(storages, options.queues.client)
-            .with_pool(Pool::new(options.pool_threads()));
+        let exported: Vec<_> = storages.iter().map(|storage| storage.exported()).collect();
+        health.measured(exported.clone());
+        let pool = Pool::new(options.pool_threads());
+        health.feeds(Feeds::new(
+            exported,
+            pool.clone(),
+            stopping.clone(),
+            options.feed_connections,
+        ));
+        let storages = Storages::new(storages, options.queues.client).with_pool(pool);
         let storages = Arc::new(storages);
         // The expired keys of the ephemeral namespaces go once a minute.
         runtime.spawn(protocol::sweep::run(

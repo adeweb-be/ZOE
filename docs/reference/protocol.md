@@ -1,6 +1,6 @@
 # Protocol
 
-`zoe serve` speaks the ZEO 6 protocol, so an unmodified `ZEO.ClientStorage` connects. This page gives the methods of the protocol, what `zoe serve` does with each group, and the ZOE extensions. The [technical specification](../spec/technical-specification.md) gives the full contract, and `docs/spikes/zeo-wire.md` the shapes of the messages.
+`zoe serve` speaks the ZEO 6 protocol, so an unmodified `ZEO.ClientStorage` connects. This page gives the methods of the protocol, what `zoe serve` does with each group, the ZOE extensions, and the feed of the admin port. The [technical specification](../spec/technical-specification.md) gives the full contract, and `docs/spikes/zeo-wire.md` the shapes of the messages.
 
 ## Who talks to whom
 
@@ -88,3 +88,68 @@ The extension `text` stages the text deltas of a catalog in the transaction of t
 - `text_query(catalog, tid, clause, filter)` runs on the read pool. `clause` is the text clause without `k`, `filter` nil or the rids as signed 32-bit big-endian ints in one bin. The reply is `{"tid", "r", "sc"}`: every hit in the filter in rid order, and its integer score, each as a bin of signed 32-bit big-endian ints.
 - `text_info(catalog, index, tid, rid)` runs on the read pool. `rid` is an int or nil. The reply is `{"tid", "docs", "words", "lang", "text"}`: the documents of the index at the snapshot, the distinct words of the index at its tid, and the language and the live text of `rid` at the snapshot, or nil.
 - Each reply can be the error form `{"tid", "e", "why"}`. A clause or an argument of another form fails the call with `ValueError`, and the connection stays open. A reply holds at most 16 MiB; a larger one is `too_large`.
+
+## The feed
+
+The admin port of `zoe serve` (`--admin-listen`) serves the feed of each storage: a resumable stream of its committed transactions, as JSON lines over plain HTTP/1.1 (ADR 0062). The feed is not part of the ZEO protocol. A consumer needs only an HTTP client and a JSON parser, such as `curl -N` and `jq`. `zoe feed` reads the feed from the command line (see [The zoe command](cli.md#zoe-feed)).
+
+```text
+GET /feed?storage=NAME&from=TID HTTP/1.1
+```
+
+| Parameter | Value |
+| --- | --- |
+| `storage` | The storage name, as `register` takes it. It is necessary. |
+| `from` | A tid in ZODB form, `0x` and 1 to 16 hexadecimal digits. It is necessary. The stream starts after it: give the tid of the last message that the consumer handled. `0x00` gives every transaction that the store holds. A tid above the last commit waits for the next commit. |
+
+The query has the form encoding of HTML forms. An unknown or a repeated parameter gets 400, and so does `consumer`, which ADR 0064 keeps for the named consumers. A request has no body.
+
+### The stream
+
+The reply starts with this head:
+
+```text
+HTTP/1.1 200 OK
+Content-Type: application/x-ndjson
+Cache-Control: no-store
+Connection: close
+Zoe-Last-Tid: 0x03f1a2b3c4d5e6f7
+```
+
+- `Zoe-Last-Tid` is the last tid that the server published when the stream started. The replay of the rows of the store ends there. Then each later commit comes after the server published it to the ZEO clients.
+- The body is a sequence of lines, each with its `\n`: one message for each transaction, in tid order, each transaction once, or an empty line. The server sends an empty line after 15 seconds without a line. A consumer skips it.
+- The body has no length: it ends when the server closes the connection. The server closes it at its stop, when the consumer closes its side or sends a byte, when the store closes, when a read of the store fails, and when a write waits 60 seconds for the consumer.
+- A consumer that sees the end of a stream, or no byte for 60 seconds, connects again with the tid of the last message that it handled. The server keeps no position for a consumer.
+
+### The message
+
+```json
+{"tid":"0x03f1a2b3c4d5e6f7","user":"admin","description":"/site/front-page","extension":{"zoe.request_method":"POST"},"objects":[["0x00","persistent.mapping.PersistentMapping"],["0x1f",null]]}
+```
+
+| Key | Value |
+| --- | --- |
+| `tid` | The tid of the transaction, in ZODB form. |
+| `user`, `description` | The user name and the description of the transaction, as text. Each byte sequence that is not UTF-8 becomes U+FFFD. |
+| `extension` | The JSON of the decoded extension dict: `{}` for an empty extension, and `null` for an extension that does not decode. `None` and a float that is not finite become `null`, `bytes` a string with the rule of `user`, a tuple or a list an array, a dict an object. |
+| `objects` | The pair `[oid, class]` of each record of the transaction that the store holds, in oid order. The class is `module.name`, from the class pickle of the record, never from its state. A deletion has `null`, and a class pickle that names no class or does not decode has `"<unknown>"`. A transaction without a record has `[]`. |
+
+The keys come in this order. A message holds no pickle bytes. A transaction at or before the pack watermark shows the records that the pack left. A later version can add a key, and a consumer ignores a key that it does not know.
+
+A consumer that stores the tid of each message in the same transaction as its own effects handles each transaction exactly once, through its own crashes and those of the server. The server sends only the commits that it made durable and published. After a SIGKILL and a restart, a stream from the tid of the consumer replays each commit that the server made durable but did not publish, and no other. A consumer that stores its tid after its effects handles a transaction again after a crash between the two.
+
+### The errors
+
+An error comes before the head of a stream, as one reply with `Content-Type: application/json` and a JSON object: `error`, a stable code, and `message`, a text for a person. Some errors add keys.
+
+| Status | `error` | When | Other keys |
+| --- | --- | --- | --- |
+| 400 | `bad_request` | a missing or bad `storage` or `from`, an unknown or a repeated parameter, a request with a body | |
+| 404 | `unknown_storage` | `storage` names no storage of the server | |
+| 405 | `method_not_allowed` | a method other than `GET`; the head has `Allow: GET` | |
+| 410 | `packed` | `from` is before the pack watermark, and a pack removed its row | `first`, the oldest tid that the store holds, or `null`; `watermark`, the pack watermark |
+| 503 | `starting` | the stores are not all open | |
+| 503 | `stopping` | the stop signal came | |
+| 503 | `busy` | `--feed-connections` streams are open; the head has `Retry-After: 1` | |
+
+`from=0x00`, a `from` at or after the pack watermark, and a `from` before it whose row the store holds start a stream, which gives the rows that the store holds when it reads them. After a 410, the consumer decides: a feed from `0x00` gives each row that the store holds, as a new consumer gets.

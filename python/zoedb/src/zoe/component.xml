@@ -367,6 +367,12 @@
         opens no admin port.
       </description>
     </key>
+    <key name="feed-connections" datatype="string">
+      <description>
+        The most streams of the feed that the admin port serves at once,
+        for all the storages together. The default is 32.
+      </description>
+    </key>
     <key name="invalidation-queue-size" datatype="string">
       <description>
         The most transactions that getInvalidations covers.

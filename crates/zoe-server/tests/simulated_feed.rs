@@ -24,10 +24,6 @@
 //! runs one seed. A failing seed prints `ZOE_SIM_SEED=<seed>` and
 //! reproduces.
 
-// The simulator has no consumer of the feed: this attribute keeps the file
-// out of the build until it has one.
-#![cfg(any())]
-
 use zoe_server::sim::{Faults, Report, Simulation};
 
 fn seeds() -> Vec<u64> {
