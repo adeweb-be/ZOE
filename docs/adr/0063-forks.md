@@ -70,7 +70,7 @@ The base open of a fork takes a shared `flock` on the lock file of the base. A w
 - a writer open of the base fails with `Locked` while a fork holds it, and a fork open fails with `Locked` while a writer holds the base;
 - a fork cannot read a base that a `zoe serve` or an instance holds. `zoe replay` and the rehearsal run on a copy of the store, or on a store that no process holds.
 
-The read-only open of a store that is not a fork keeps the exclusive lock. A fork never writes a byte of its base: the base open writes nothing, and every write of the fork goes to the overlay. The prototype checks the bytes of every file of the base before and after each probe.
+The read-only open of a store that is not a fork keeps the exclusive lock. A fork never writes a byte of its base: the base open writes nothing, and every write of the fork goes to the overlay. The prototype checks the bytes of every file of the base before and after each probe that opens the base through a fork folder.
 
 ### 4. Reads through a fork
 

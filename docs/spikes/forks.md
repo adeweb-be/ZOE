@@ -10,7 +10,7 @@ Card ZOE-323; requirement F24, the sections "Forks", "Data model" and "Record fr
 - **A Plone test class on stacked forks.** 120 tests of plone.restapi (`TestUsersEndpoint` and `TestSearchFunctional`) pass on stacked unsynced forks, five levels deep, 124 forks in all: 12.48 and 12.88 s, against 12.34 and 12.86 s on stacked `DemoStorage`s. The set-up of the Plone fixture takes 2.69 s on forks and 3.05 to 3.16 s on `DemoStorage`s.
 - **The depth.** A load of an object of the base through 8 stacked forks costs 5.7 µs, and 0.83 µs on the base.
 - **The rehearsal.** On a synthetic Plone site whose registry is in a durable namespace, with its profile version lowered from 6112 to 6025, `portal_migration.upgrade()` runs its 15 steps on a fork, with no error, the registry read and written, the catalog mirror of the fork with no mismatch, and the blobs read from the base. The base keeps every byte. A fork whose base wrote the registry after F fails its first read of the registry. Without that rule, the fork would read the registry of a later time.
-- **The base never changes.** Every probe hashes every file of the base before and after: no fork changed a byte.
+- **The base never changes.** Each probe that opens the base through a fork folder hashes every file of the base before and after: no fork changed a byte. A fork of an open storage shares the writer open of its base, whose own open and close write the header of its database file even when idle; there the probes compare the records of the base instead.
 
 ## Question
 
