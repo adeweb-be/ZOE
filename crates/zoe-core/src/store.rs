@@ -17,7 +17,7 @@ use crate::guard::Guardrails;
 use crate::lock::LockManager;
 use crate::merge::StructuralMerges;
 use crate::merge::policy::{Policy, PolicyCache};
-use crate::pack::PackState;
+use crate::pack::{PackCap, PackState};
 use crate::redb::RedbBackend;
 use crate::sequence::{Sequence, Sequences};
 use crate::types::{Oid, Tid};
@@ -325,6 +325,28 @@ pub(crate) struct Opened {
     backend: Box<dyn Backend>,
     pub(crate) blobs: BlobStore,
     pub(crate) staging: StagingArea,
+    /// The base of a fork, or `None`. It drops after the overlay.
+    pub(crate) fork: Option<crate::fork::ForkLink>,
+}
+
+impl Opened {
+    /// Return the blob store that holds the blob files of `tid`: the store
+    /// of the base for a tid at or before the fork tid.
+    pub(crate) fn blob_store(&self, tid: Tid) -> &BlobStore {
+        match &self.fork {
+            Some(link) if tid <= link.tid => link.base.blob_store(tid),
+            _ => &self.blobs,
+        }
+    }
+
+    /// Return the branch id of the frames that this store writes: 0 for a
+    /// store, the depth of the fork for a fork.
+    pub(crate) fn branch(&self) -> u32 {
+        match &self.fork {
+            Some(link) => link.base.branch() + 1,
+            None => 0,
+        }
+    }
 }
 
 impl Deref for Opened {
@@ -466,6 +488,22 @@ impl Store {
         options: Options,
         relocated: Relocation,
     ) -> Result<Self> {
+        Self::open_parts_with(vfs, clock, options, relocated, None, None)
+    }
+
+    /// Open the store in `vfs` as `open_parts` does. `create` writes a new
+    /// fork in place of a new store: the view of the base at the fork tid,
+    /// and the fork rows. `given` is the base of a fork that this process
+    /// holds open, with the cap of its packs. Without it, the open of a
+    /// fork opens its base from the path in its rows.
+    fn open_parts_with<V: Vfs>(
+        vfs: V,
+        clock: impl Clock + 'static,
+        options: Options,
+        relocated: Relocation,
+        create: Option<(Tid, Oid, u64, crate::fork::ForkRows)>,
+        given: Option<(Arc<Opened>, PackCap)>,
+    ) -> Result<Self> {
         crate::wal::check_settings(&options.write_log)?;
         if !vfs.exists(DATABASE)? {
             if vfs.exists(NEW_DATABASE)? {
@@ -474,7 +512,12 @@ impl Store {
             let db = redb::Builder::new()
                 .create_with_backend(vfs.open(NEW_DATABASE)?)
                 .map_err(|e| ZoeError::Backend(Box::new(e)))?;
-            RedbBackend::initialise(&db)?;
+            match &create {
+                Some((tid, next_oid, count, rows)) => {
+                    RedbBackend::initialise_fork(&db, *tid, *next_oid, *count, &rows.encode())?
+                }
+                None => RedbBackend::initialise(&db)?,
+            }
             drop(db);
             vfs.rename(NEW_DATABASE, DATABASE)?;
         }
@@ -491,7 +534,21 @@ impl Store {
             .map_err(|e| ZoeError::Backend(Box::new(e)))?;
         // The open checks the format of the database before it creates
         // anything for the log.
-        let backend = RedbBackend::open(db)?.with_compression(options.compression);
+        let mut backend = RedbBackend::open(db)?.with_compression(options.compression);
+        let rows = crate::fork::ForkRows::read(|key| backend.meta_row(key))?;
+        let base = match (&rows, given) {
+            (None, _) => None,
+            (Some(rows), Some((base, cap))) => Some((base, Some(cap), rows.tid)),
+            (Some(rows), None) => {
+                let path = crate::fork::base_path(&vfs.path(""), rows);
+                let (base, _, _) = Self::open_base(&path, rows.base_blob_dir.clone())?;
+                crate::fork::check_base(&**base, rows)?;
+                Some((base, None, rows.tid))
+            }
+        };
+        if let Some((_, _, tid)) = &base {
+            backend = backend.with_fork_tid(*tid);
+        }
         let clock: Arc<dyn Clock> = Arc::new(clock);
         let dir: Arc<dyn Dir> = Arc::new(vfs);
         let logged = Logged::open(
@@ -501,14 +558,170 @@ impl Store {
             options.write_log.clone(),
         )?;
         let next_oid = logged.next_oid();
+        let (backend, link): (Box<dyn Backend>, _) = match base {
+            None => (Box::new(logged), None),
+            Some((base, cap, tid)) => {
+                let fork = crate::fork::ForkBackend::new(Box::new(logged), Arc::clone(&base), tid)?;
+                let link = crate::fork::ForkLink {
+                    tid,
+                    base,
+                    _cap: cap,
+                };
+                (Box::new(fork), Some(link))
+            }
+        };
         Self::assemble(
-            Box::new(logged),
+            backend, next_oid, dir, clock, options, false, relocated, link,
+        )
+    }
+
+    /// Open the store in the directory `dir` as the base of a fork: for
+    /// reads only, under a shared lock, from its tables alone. A base that
+    /// is a fork opens its own base. Return the opened base, its next oid,
+    /// and the last tid of its log.
+    ///
+    /// The tables of a base hold every commit up to the fork tid: `zoe
+    /// fork` refuses a base whose log holds a commit that its tables do not
+    /// hold. So a fork never reads the log of its base.
+    fn open_base(dir: &Path, blob_dir: Option<PathBuf>) -> Result<(Arc<Opened>, Oid, Tid)> {
+        let options = Options {
+            blob_dir,
+            ..Options::default()
+        };
+        let relocated = relocation(&options, |parent| {
+            Ok(Box::new(blob::ReadOnlyDir::new(parent)))
+        })?;
+        let vfs = OsVfs::existing_shared(dir, DATABASE)?;
+        let path = vfs.path(DATABASE);
+        let db = match read_only_database(&path, None) {
+            Ok(db) => db,
+            Err(redb::DatabaseError::RepairAborted) => return Err(ZoeError::NotClosedCleanly),
+            Err(e) => return Err(ZoeError::Backend(Box::new(e))),
+        };
+        let backend = RedbBackend::open_read_only(db)?;
+        let next_oid = backend.next_oid()?;
+        let unfolded =
+            crate::wal::read_only_check(dir, crate::backend::Backend::last_tid(&backend))?;
+        let log_tid = if unfolded {
+            Tid::MAX
+        } else {
+            Backend::last_tid(&backend)
+        };
+        let rows = crate::fork::ForkRows::read(|key| backend.meta_row(key))?;
+        let (backend, link): (Box<dyn Backend>, _) = match rows {
+            None => (Box::new(backend), None),
+            Some(rows) => {
+                let path = crate::fork::base_path(dir, &rows);
+                let (base, _, _) = Self::open_base(&path, rows.base_blob_dir.clone())?;
+                crate::fork::check_base(&**base, &rows)?;
+                let fork =
+                    crate::fork::ForkBackend::new(Box::new(backend), Arc::clone(&base), rows.tid)?;
+                let link = crate::fork::ForkLink {
+                    tid: rows.tid,
+                    base,
+                    _cap: None,
+                };
+                (Box::new(fork), Some(link))
+            }
+        };
+        let dir: Arc<dyn Dir> = Arc::new(vfs);
+        let store = Self::assemble(
+            backend,
             next_oid,
             dir,
-            clock,
+            Arc::new(SystemClock),
             options,
-            false,
+            true,
             relocated,
+            link,
+        )?;
+        Ok((Arc::clone(&store.backend), next_oid, log_tid))
+    }
+
+    /// Make the fork `fork` of the store in the directory `base` at the
+    /// tid `at`, or at its last tid: the view of the base as of the newest
+    /// transaction at or before `at`. Return the fork tid.
+    ///
+    /// The call writes only the new folder `fork`, which must not exist or
+    /// be empty. It reads the base under a shared lock and writes no byte
+    /// of it. Its time does not grow with the base: it reads the newest
+    /// transaction row, the `meta` rows and, for a tid before the last tid,
+    /// the transaction index after the tid. `base_blob_dir` is the blob
+    /// directory of the base when it is not `blobs` in its folder.
+    pub fn create_fork(
+        base: &Path,
+        fork: &Path,
+        at: Option<Tid>,
+        base_blob_dir: Option<&Path>,
+    ) -> Result<Tid> {
+        let base = std::fs::canonicalize(base)?;
+        let base_blob_dir = base_blob_dir.map(std::path::absolute).transpose()?;
+        let (opened, next_oid, log_tid) = Self::open_base(&base, base_blob_dir.clone())?;
+        let last = opened.last_tid();
+        if log_tid != last {
+            return Err(ZoeError::NotClosedCleanly);
+        }
+        let at = at.unwrap_or(last);
+        let (tid, proof) = crate::fork::fork_point(&**opened, at)?;
+        let watermark = opened.pack_watermark()?;
+        if watermark > tid {
+            return Err(ZoeError::Format(format!(
+                "the base was packed at {watermark:?}, after the fork tid {tid:?}"
+            )));
+        }
+        let count =
+            crate::fork::count_at(&**opened, tid, opened.object_count().unwrap_or_default())?;
+        if fork.exists() && std::fs::read_dir(fork)?.next().is_some() {
+            let text = format!("{} exists and is not empty", fork.display());
+            return Err(ZoeError::Io(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                text,
+            )));
+        }
+        let rows = crate::fork::ForkRows {
+            base,
+            tid,
+            base_txn: proof,
+            branch: opened.branch() + 1,
+            base_blob_dir,
+        };
+        let vfs = OsVfs::new(fork)?;
+        let store = Self::open_parts_with(
+            vfs,
+            SystemClock,
+            Options::default(),
+            None,
+            Some((tid, next_oid, count, rows)),
+            Some((opened, PackCap::detached())),
+        )?;
+        drop(store);
+        Ok(tid)
+    }
+
+    /// Open a new fork of this store at its last tid, in `vfs`, an empty
+    /// directory or a `MemVfs`. The fork reads this open store, which must
+    /// stay open: the fork holds a share of it and caps its packs at the
+    /// fork tid. `path` names the store in the fork rows.
+    pub fn fork_in<V: Vfs>(&self, vfs: V, options: Options, path: &Path) -> Result<Self> {
+        let base = Arc::clone(&self.backend);
+        let (tid, proof) = crate::fork::fork_point(&**base, base.last_tid())?;
+        let count = crate::fork::count_at(&**base, tid, base.object_count().unwrap_or_default())?;
+        let next_oid = Oid(self.next_oid.load(Ordering::Relaxed));
+        let rows = crate::fork::ForkRows {
+            base: path.to_owned(),
+            tid,
+            base_txn: proof,
+            branch: base.branch() + 1,
+            base_blob_dir: None,
+        };
+        let cap = self.pack_cap(tid);
+        Self::open_parts_with(
+            vfs,
+            SystemClock,
+            options,
+            None,
+            Some((tid, next_oid, count, rows)),
+            Some((base, cap)),
         )
     }
 
@@ -682,15 +895,33 @@ impl Store {
             backend = RedbBackend::open_read_only(db)?;
         }
         let next_oid = backend.next_oid()?;
+        let rows = crate::fork::ForkRows::read(|key| backend.meta_row(key))?;
+        let (backend, link): (Box<dyn Backend>, _) = match rows {
+            None => (Box::new(backend), None),
+            Some(rows) => {
+                let path = crate::fork::base_path(dir, &rows);
+                let (base, _, _) = Self::open_base(&path, rows.base_blob_dir.clone())?;
+                crate::fork::check_base(&**base, &rows)?;
+                let fork =
+                    crate::fork::ForkBackend::new(Box::new(backend), Arc::clone(&base), rows.tid)?;
+                let link = crate::fork::ForkLink {
+                    tid: rows.tid,
+                    base,
+                    _cap: None,
+                };
+                (Box::new(fork), Some(link))
+            }
+        };
         let dir: Arc<dyn Dir> = Arc::new(vfs);
         let mut store = Self::assemble(
-            Box::new(backend),
+            backend,
             next_oid,
             dir,
             Arc::new(SystemClock),
             options,
             true,
             relocated,
+            link,
         )?;
         store.repaired = repaired;
         Ok(store)
@@ -726,6 +957,7 @@ impl Store {
         options: Options,
         read_only: bool,
         relocated: Relocation,
+        fork: Option<crate::fork::ForkLink>,
     ) -> Result<Self> {
         let last_tid = backend.last_tid();
         // The store directory is held once. The blob store and the staging
@@ -738,10 +970,13 @@ impl Store {
             backend,
             blobs: BlobStore::new(blob_dir),
             staging: StagingArea::new(dir, options.staging_memory, read_only),
+            fork,
         });
         // `Opened` holds the database and the directory here, so an error
         // drops them in order: the database closes before the lock goes.
-        opened.blobs.open(&**opened, read_only)?;
+        // The blob store of a fork holds the blob files of the overlay only.
+        let owner: &dyn Backend = opened.backend.overlay().unwrap_or(&**opened);
+        opened.blobs.open(owner, read_only)?;
         opened.backend.set_before_sync(opened.blobs.before_sync());
         // The staging area of a read-only store removes no leftover and
         // creates no spill file.
@@ -1030,7 +1265,7 @@ impl Store {
     /// `InvalidData`. A missing file is `CorruptBlob`.
     pub fn open_blob(&self, oid: Oid, tid: Tid) -> Result<BlobReader> {
         let record = self.blob_record(oid, tid)?;
-        self.blobs().reader(oid, tid, record)
+        self.backend.blob_store(tid).reader(oid, tid, record)
     }
 
     /// Read the whole blob that `tid` wrote for `oid`, and check its size
@@ -1050,7 +1285,7 @@ impl Store {
     /// file is read-only. A read through the path checks no hash.
     pub fn blob_path(&self, oid: Oid, tid: Tid) -> Result<PathBuf> {
         self.blob_record(oid, tid)?;
-        self.blobs().path(oid, tid)
+        self.backend.blob_store(tid).path(oid, tid)
     }
 
     /// Fail with `MissingBlobDir` when the store has blob records and its
@@ -1068,7 +1303,7 @@ impl Store {
     /// no byte of the file. A missing blob record is `NotFound`.
     pub fn has_blob_file(&self, oid: Oid, tid: Tid) -> Result<bool> {
         self.blob_record(oid, tid)?;
-        self.blobs().has_file(oid, tid)
+        self.backend.blob_store(tid).has_file(oid, tid)
     }
 
     /// Return the blob store.
@@ -1456,6 +1691,7 @@ mod tests {
             backend: Box::new(faulty),
             blobs: BlobStore::new(Arc::new(MemVfs::new())),
             staging: StagingArea::new(Arc::new(MemVfs::new()), 0, false),
+            fork: None,
         });
         (store, faults)
     }

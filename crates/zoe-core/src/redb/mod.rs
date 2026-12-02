@@ -277,6 +277,9 @@ pub(crate) struct RedbBackend {
     before_sync: OnceLock<Arc<dyn BeforeSync>>,
     /// How new records are written.
     compression: Compression,
+    /// The fork tid when the store is the overlay of a fork. A record whose
+    /// previous serial is at or before it changes an object of the base.
+    fork_tid: Option<Tid>,
 }
 
 impl RedbBackend {
@@ -301,6 +304,48 @@ impl RedbBackend {
                 .map_err(backend)?;
         }
         txn.commit().map_err(backend)
+    }
+
+    /// Write the tables and the `meta` rows of an empty fork: the rows of
+    /// `initialise` with `last_tid`, `next_oid` and `object_count` of the
+    /// view of the base at the fork tid, then the rows of the fork in
+    /// `rows`, in one write transaction.
+    pub(crate) fn initialise_fork(
+        db: &Database,
+        last_tid: Tid,
+        next_oid: Oid,
+        object_count: u64,
+        rows: &[(&str, Vec<u8>)],
+    ) -> Result<()> {
+        let txn = db.begin_write().map_err(backend)?;
+        {
+            txn.open_table(RECORDS).map_err(backend)?;
+            txn.open_table(TXN_OIDS).map_err(backend)?;
+            txn.open_table(BLOBS).map_err(backend)?;
+            txn.open_table(TXNS).map_err(backend)?;
+            txn.open_table(SEQUENCES).map_err(backend)?;
+            text::create(&txn)?;
+            let mut meta = txn.open_table(META).map_err(backend)?;
+            meta.insert(META_FORMAT, format::FORMAT_NAME)
+                .map_err(backend)?;
+            meta.insert(META_LAST_TID, &format::encode_u64(last_tid.0)[..])
+                .map_err(backend)?;
+            meta.insert(META_NEXT_OID, &format::encode_u64(next_oid.0)[..])
+                .map_err(backend)?;
+            meta.insert(META_OBJECT_COUNT, &format::encode_u64(object_count)[..])
+                .map_err(backend)?;
+            for (key, value) in rows {
+                meta.insert(*key, &value[..]).map_err(backend)?;
+            }
+        }
+        txn.commit().map_err(backend)
+    }
+
+    /// Return the value of the row `key` of `meta`, or `None`.
+    pub(crate) fn meta_row(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        let txn = self.db.begin_read().map_err(backend)?;
+        let meta = txn.open_table(META).map_err(backend)?;
+        Ok(meta.get(key).map_err(backend)?.map(|v| v.value().to_vec()))
     }
 
     /// Open a store that `initialise` wrote, and check its format.
@@ -387,6 +432,7 @@ impl RedbBackend {
             unsynced: AtomicBool::new(false),
             before_sync: OnceLock::new(),
             compression: Compression::default(),
+            fork_tid: None,
         };
         Ok((backend, previous))
     }
@@ -431,6 +477,14 @@ impl RedbBackend {
     pub(crate) fn with_compression(self, compression: Compression) -> Self {
         Self {
             compression,
+            ..self
+        }
+    }
+
+    /// Make the backend the overlay of a fork at `tid`.
+    pub(crate) fn with_fork_tid(self, tid: Tid) -> Self {
+        Self {
+            fork_tid: Some(tid),
             ..self
         }
     }

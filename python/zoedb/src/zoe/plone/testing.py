@@ -127,6 +127,9 @@ class BaseStorage(Layer):
             registry.unregisterHandler(handler, required)
         del self._handlers
         zodb.stackDemoStorage = self._stack
+        if _TEST_FORK.get("count"):
+            count = _TEST_FORK["count"]
+            print(f"zoe.plone.testing: {count} forks in place of DemoStorages")
         self._storage.close()
         shutil.rmtree(self._directory, ignore_errors=True)
         del self._storage, self._stack, self._directory
@@ -139,10 +142,40 @@ class BaseStorage(Layer):
         their storages many times. With `db`, the base is the storage of
         `db`, as plone.testing does.
         """
+        if os.environ.get("ZOE_PLONE_FORKS"):
+            below = self._storage if db is None else db.storage
+            if hasattr(below, "fork"):
+                path = tempfile.mkdtemp(prefix="fork-", dir=self._directory)
+                _TEST_FORK["count"] = _TEST_FORK.get("count", 0) + 1
+                return DB(_TestFork(path, fork_of=below, durable=False))
         if db is not None:
             return self._stack(db, name)
         storage = DemoStorage(name=name, base=self._storage, close_base_on_close=False)
         return DB(storage)
+
+
+def _test_fork_class():
+    import zoe
+
+    class TestFork(zoe.Storage):
+        """A fork that a test layer stacks. Its close removes its directory."""
+
+        def close(self):
+            path = self.getName()
+            super().close()
+            shutil.rmtree(path, ignore_errors=True)
+
+    return TestFork
+
+
+def _TestFork(path, **options):
+    cls = _TEST_FORK.get("cls")
+    if cls is None:
+        cls = _TEST_FORK["cls"] = _test_fork_class()
+    return cls(path, **options)
+
+
+_TEST_FORK = {}
 
 
 class ZoeStorage(BaseStorage):
