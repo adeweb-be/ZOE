@@ -1,6 +1,6 @@
 # Finding: forks, the overlay store over a base store at a fixed tid
 
-Card ZOE-323; requirement F24, the sections "Forks", "Data model" and "Record framing" of the specification, the harness line "Forks" of "G. Operations", ADR 0020 (the branch id), ADR 0060 (the text index of a fork), and the rows Q2 and Q6 of the plan of phase 7. The prototype and its scripts are on the branch `spike/ZOE-323` at [`443fe015`](https://github.com/adeweb-be/ZOE/tree/443fe0150f850266542cacbc3b4296754b0e6320), not for merge. The decision that follows is ADR 0063 (proposed). It ends with the section "What format 5 declares".
+Card ZOE-323; requirement F24, the sections "Forks", "Data model" and "Record framing" of the specification, the harness line "Forks" of "G. Operations", ADR 0020 (the branch id), ADR 0060 (the text index of a fork), and the rows Q2 and Q6 of the plan of phase 7. The prototype and its scripts are on the branch `spike/ZOE-323` at [`443fe015`](https://github.com/adeweb-be/ZOE/tree/443fe0150f850266542cacbc3b4296754b0e6320), not for merge. The decision that follows is ADR 0063 (accepted). It ends with the section "What format 5 declares".
 
 **Verdict.** A fork is a store folder of its own, the overlay, with five rows of `meta` that name its base, the fork tid F, a proof of the base and a branch id. Its backend reads the overlay first, then the base as of F, and writes into the overlay only. The base opens read-only with a shared lock, so many forks read one base in one process or in many, and no writer holds the base meanwhile. The key spaces without history need a rule each: a sequence gives the larger end of the overlay and the base, and a namespace is copied whole into the overlay at the first write of the fork to it; until then a durable namespace reads through only when the base did not write it after F, else its reads fail. A fork on disk is cheap when it syncs nothing, so the test layers stack such forks at about the cost of a `DemoStorage`. The rehearsal of an upgrade works on a fork of a store that no process holds, at its last tid.
 
@@ -106,7 +106,7 @@ So a rehearsal works on a fork at the last tid of a copy, which no process write
 ### 5. Writes
 
 - **The first tid** of the overlay is after F: the sequencer of the overlay starts at F. Its later tids can repeat tids of the base after F, in an old fork, and the tids of a sibling fork. Nothing reads a tid of one store against a tid of the other, but encryption must (section 10).
-- **The branch id.** The prototype writes `fork_branch` as the depth (1 for a fork of a store that is not a fork) and still writes 0 into each frame; no read checks it. The depth is not unique: two siblings have the same. ADR 0063 proposes a random non-zero id per overlay, written in each frame of the overlay and checked at each read of a frame, so a file of another store in the folder fails its first read.
+- **The branch id.** The prototype writes `fork_branch` as the depth (1 for a fork of a store that is not a fork) and still writes 0 into each frame; no read checks it. The depth is not unique: two siblings have the same. ADR 0063 gives a random non-zero id per overlay, written in each frame of the overlay and checked at each read of a frame, so a file of another store in the folder fails its first read.
 - **A deletion** of an object of the base writes a deletion record in the overlay. The read of the fork stops there and raises, the base keeps its record, and the object count does not change (probe `a_fork_deletes_an_object_of_the_base_and_refuses_a_pack`).
 - **The new oids** of the overlay start at the next oid of the base at the creation. The count of an object in the overlay checks whether the base holds its oid at or before F (`redb/write.rs`, `in_base`).
 - **The pack of an overlay** is not in the prototype: a pack of a fork fails. Its mark must read through the fork, and its sweep must read the record keys of the overlay only. One rule is new: an oid that the base holds keeps its newest revision of the overlay at the pack tid, also when no object reaches it, else the record of the base reads again. ADR 0063, section 7, gives the rules.
@@ -190,6 +190,8 @@ The constraints for ZOE-325:
 | The test forks | (a) unsynced on disk; (b) in memory; (c) synced on disk | (a): 1 ms a test; (b) gives ZODB no blob path; (c) costs 120 ms or more a test |
 | The proof of the base | (a) the hash of the transaction row at F; (b) a store id row in every store | (a): no new row in the base |
 | The cards | (a) the namespaces and the sequences in ZOE-330, the pack of an overlay in ZOE-331; (b) the plan | (a), with the reasons of ADR 0063, section 13 |
+
+ADR 0063, accepted, takes the recommendation of each row.
 
 ## What did not run
 

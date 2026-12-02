@@ -1,6 +1,6 @@
 # 0063. Forks: an overlay store over a base store at a fixed tid
 
-Status: proposed. Card ZOE-323, a spike (finding: `docs/spikes/forks.md`; prototype: branch `spike/ZOE-323`). This record gives the design of the forks of F24 and the section of ZOE format 5 that forks need. It changes the data model (five rows of `meta`, the branch id of a frame, one row of `kv_ephemeral`) and pack, two red zones. It adds the subcommand `zoe fork` and a public Python API: `zoe.Storage.fork`, `zoe.fork`, and the fork option of `zoe.plone.testing`. It changes no wire message.
+Status: accepted. Card ZOE-323, a spike (finding: `docs/spikes/forks.md`; prototype: branch `spike/ZOE-323`). This record gives the design of the forks of F24 and the section of ZOE format 5 that forks need. It changes the data model (five rows of `meta`, the branch id of a frame, one row of `kv_ephemeral`) and pack, two red zones. It adds the subcommand `zoe fork` and a public Python API: `zoe.Storage.fork`, `zoe.fork`, and the fork option of `zoe.plone.testing`. It changes no wire message.
 
 ## Context
 
@@ -21,7 +21,7 @@ The facts of the finding (prototype on `spike/ZOE-323`, on the reference machine
 
 ## Decision
 
-### Decisions for the human
+### Decisions taken at the checkpoint
 
 1. **The lock of the base.** A fork opens its base read-only with a shared lock. Many forks read one base, in one process or in many. No writer holds the base meanwhile, and a fork cannot open a base that a server or an instance holds. `zoe replay` and the rehearsal run on a copy of the store (section 3).
 2. **The key spaces without history.** A rule for each key space (section 5): a sequence gives the larger end of the overlay and of the base; a namespace is copied into the overlay at the first write of the fork to it; a durable namespace that the base wrote after the fork tid, and that the fork did not copy, fails its reads.
@@ -30,6 +30,7 @@ The facts of the finding (prototype on `spike/ZOE-323`, on the reference machine
 5. **The proof of the base.** A hash of the transaction row of the base at the fork tid, checked at each open (section 2). No new row in the base.
 6. **The names**: `zoe fork`, `zoe.Storage.fork`, `zoe.fork`, `install(forks=True)` and `ZOE_PLONE_FORKS` (section 12).
 7. **The split of the cards** (section 13): the namespaces and the sequences move from ZOE-331 into ZOE-330, and the pack of an overlay moves from ZOE-330 to ZOE-331.
+8. **The tools on a fork** (section 10): `zoe backup` refuses a fork; `zoe convert --to-data-fs` keeps a fork whole, the base at F and the overlay in one `Data.fs`.
 
 ### 1. The folder of a fork
 
@@ -164,12 +165,12 @@ A fork in memory gives ZODB no path for `loadBlob`, so the test layers use unsyn
 
 ### 13. The cards
 
-The plan splits the forks into ZOE-330 (the overlay store, `zoe fork`, the open in both modes), ZOE-331 (the namespaces, the sequences, the text deltas and the mirrors of a fork, and the tools), ZOE-332 (the test layers) and ZOE-333 (the rehearsal). This record proposes another split of ZOE-330 and ZOE-331:
+The plan splits the forks into ZOE-330 (the overlay store, `zoe fork`, the open in both modes), ZOE-331 (the namespaces, the sequences, the text deltas and the mirrors of a fork, and the tools), ZOE-332 (the test layers) and ZOE-333 (the rehearsal). This record splits ZOE-330 and ZOE-331 in another way:
 
 - **ZOE-330**: the overlay store, both ways to make a fork, the open paths and their refusals, the lock of the base, the branch id, the sequences and the namespaces (section 5), `zoe fork`, `zoe.fork`, `zoe.Storage.fork`. The pack of a fork fails with `Fork`.
 - **ZOE-331**: the pack of an overlay (section 7, red zone `pack/`), the text index of a fork, the mirror of a fork, and the tools (section 10).
 
-The reasons: the namespace rule is a part of the read path of the overlay (about 150 lines of the prototype). Every Plone site with a backend of `zoe.plone` has a durable namespace, so the interim refusal of ZOE-330 (plan, point 5) would refuse them all, and ZOE-339 (replay), which waits only for ZOE-330, would not run on them. The pack of an overlay is not on the path of a rehearsal or a replay: those forks live for one run. ZOE-332 and ZOE-333 wait for ZOE-331 in both splits, so the path to G1 does not change. If the human keeps the split of the plan, it works too: the interim refusal of ZOE-330 then holds until ZOE-331.
+The reasons: the namespace rule is a part of the read path of the overlay (about 150 lines of the prototype). Every Plone site with a backend of `zoe.plone` has a durable namespace, so the interim refusal of ZOE-330 (plan, point 5) would refuse them all, and ZOE-339 (replay), which waits only for ZOE-330, would not run on them. The pack of an overlay is not on the path of a rehearsal or a replay: those forks live for one run. ZOE-332 and ZOE-333 wait for ZOE-331 in both splits, so the path to G1 does not change.
 
 ## Consequences
 
