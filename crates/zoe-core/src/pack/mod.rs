@@ -567,7 +567,14 @@ impl Store {
             return Ok(PackReport::default());
         }
         let mut pack = Pack::new(self, at.min(last), None);
+        let started = std::time::Instant::now();
         pack.mark_roots(last)?;
+        let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        SPIKE_MARK_MICROS.store(micros, std::sync::atomic::Ordering::Relaxed);
+        SPIKE_REACHABLE.store(
+            pack.reachable.len() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         loop {
             let planned = pack.plan_deltas(BATCH)?;
             if planned.is_empty() {
