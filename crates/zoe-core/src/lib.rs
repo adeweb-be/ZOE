@@ -10,6 +10,7 @@ mod backend;
 mod blob;
 mod clock;
 mod commit;
+pub mod crypt;
 mod error;
 mod format;
 mod guard;

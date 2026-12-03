@@ -266,6 +266,7 @@ impl BlobStore {
             file: Some(file),
             hasher: blake3::Hasher::new(),
             size: 0,
+            sealer: crate::crypt::active().map(crate::crypt::BlobSealer::new),
         })
     }
 
@@ -291,6 +292,11 @@ impl BlobStore {
     /// the rename leaves the file in its place. After the rename, the blob
     /// owns the file: an error drops the blob, and that removes the file.
     pub(crate) fn take(&self, store: Weak<Opened>, path: &Path) -> Result<PendingBlob> {
+        if crate::crypt::active().is_some() {
+            return Err(ZoeError::Protocol(
+                "an encrypted store takes no plain blob file by rename",
+            ));
+        }
         self.make_ready()?;
         let name = self.temp_name(path).ok_or(ZoeError::Protocol(
             "the blob file is not in the blob temporary directory",
@@ -327,6 +333,11 @@ impl BlobStore {
         oid: Oid,
         name: &str,
     ) -> Result<PendingBlob> {
+        if crate::crypt::active().is_some() {
+            return Err(ZoeError::Protocol(
+                "an encrypted store has no shared blob directory",
+            ));
+        }
         if !is_shared_name(name) {
             return Err(ZoeError::Protocol(
                 "the blob file name is not a temporary name in the directory of its oid",
@@ -600,6 +611,13 @@ impl BlobStore {
             .dir
             .read_file(&blob_name(oid, tid))
             .map_err(|e| missing_is_corrupt(e, oid, tid))?;
+        let file: Box<dyn io::Read + Send> = match crate::crypt::active() {
+            Some(crypt) => Box::new(
+                crate::crypt::BlobOpener::new(file, crypt)
+                    .map_err(|_| ZoeError::CorruptBlob { oid, tid })?,
+            ),
+            None => file,
+        };
         Ok(BlobReader {
             file,
             hasher: blake3::Hasher::new(),

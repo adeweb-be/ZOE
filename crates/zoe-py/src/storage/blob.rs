@@ -6,7 +6,7 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use zoe_core::{BlobFile, Store, ZoeError};
+use zoe_core::{BlobFile, Oid, Store, Tid, ZoeError};
 
 use super::SharedTxn;
 use super::table::Entry;
@@ -85,4 +85,56 @@ fn blob_source(store: &Store, store_dir: &Path, path: &Path) -> Result<Source, F
         return Ok(Source::Store);
     }
     Ok(Source::Elsewhere)
+}
+
+/// Return the directory of the plain blob files of the encrypted store at
+/// `store_path` (spike): the files of uncommitted blobs that ZODB writes,
+/// in `tmp`, and the copies that `loadBlob` opens. It is outside the store
+/// directory: under `SPIKE_ENCRYPTION_PLAIN_DIR`, else the temporary directory of
+/// the system.
+pub(super) fn plain_dir(store_path: &str) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    store_path.hash(&mut hasher);
+    let base = std::env::var_os("SPIKE_ENCRYPTION_PLAIN_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join(format!("zoe-plain-{:016x}", hasher.finish()))
+}
+
+/// Return the path of a plain copy of the blob of `oid` at `serial`, in
+/// `dir`. Make the copy when it does not exist: open the sealed file,
+/// check each chunk and the hash of the plain bytes, then rename.
+pub(super) fn open_plain(
+    store: &Store,
+    dir: &Path,
+    oid: Oid,
+    serial: Tid,
+) -> zoe_core::Result<PathBuf> {
+    let path = dir.join(format!("{:016x}-{:016x}.blob", oid.0, serial.0));
+    if path.exists() {
+        return Ok(path);
+    }
+    fs::create_dir_all(dir)?;
+    let mut reader = store.open_blob(oid, serial)?;
+    let part = dir.join(format!(
+        "{:016x}-{:016x}.{:?}.part",
+        oid.0,
+        serial.0,
+        std::thread::current().id()
+    ));
+    let mut file = File::create(&part)?;
+    if let Err(e) = io::copy(&mut reader, &mut file) {
+        let _ = fs::remove_file(&part);
+        return Err(match e.kind() {
+            io::ErrorKind::InvalidData => ZoeError::CorruptBlob { oid, tid: serial },
+            _ => e.into(),
+        });
+    }
+    drop(file);
+    let mut permissions = fs::metadata(&part)?.permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&part, permissions)?;
+    fs::rename(&part, &path)?;
+    Ok(path)
 }
