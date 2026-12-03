@@ -249,18 +249,28 @@ fn main() {
     let baseline = Duration::from_secs(60);
     thread::sleep(baseline);
     phase.store(1, Ordering::Relaxed);
+    zoe_core::SPIKE_MARK_MICROS.store(0, Ordering::Relaxed);
+    // Phase 1 is the mark, phase 3 the batches: the pack sets the time of
+    // its mark when the mark ends.
+    let marked = || {
+        if zoe_core::SPIKE_MARK_MICROS.load(Ordering::Relaxed) != 0 {
+            phase.store(3, Ordering::Relaxed);
+        }
+    };
     let at = store.last_transaction();
     let started = Instant::now();
     let mut batches = 0u64;
     let mut first = None;
     let result = match mode {
         "paced" => store.pack_paced(at, step, || {
+            marked();
             batches += 1;
             first.get_or_insert(started.elapsed());
             thread::sleep(Duration::from_millis(pause_ms));
             started.elapsed() > limit
         }),
         _ => store.pack_until(at, || {
+            marked();
             batches += 1;
             first.get_or_insert(started.elapsed());
             started.elapsed() > limit
@@ -292,8 +302,14 @@ fn main() {
         }
     }
     let commits = writer.join().unwrap();
-    let secs = [baseline.as_secs_f64(), pack_secs, after.as_secs_f64()];
-    for (i, name) in ["baseline", "pack", "after"].iter().enumerate() {
+    let mark_secs = zoe_core::SPIKE_MARK_MICROS.load(Ordering::Relaxed) as f64 / 1e6;
+    let secs = [
+        baseline.as_secs_f64(),
+        mark_secs,
+        after.as_secs_f64(),
+        pack_secs - mark_secs,
+    ];
+    for (i, name) in ["baseline", "mark", "after", "batches"].iter().enumerate() {
         eprintln!("{}", reads[i].line(&format!("{name} loadBefore"), secs[i]));
         eprintln!("{}", commits[i].line(&format!("{name} commit"), secs[i]));
     }
