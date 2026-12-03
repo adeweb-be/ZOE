@@ -155,6 +155,32 @@ impl<S: Deref<Target = Store>> Txn<S> {
         self.stage_kv(flavour, row, Some(value), ttl_ms, stored_bytes)
     }
 
+    /// Stage a message of the outbox: `payload` on `topic`. The message
+    /// commits with the transaction, after its deltas. It takes no lock. A
+    /// topic of 0 or more than 255 bytes, or a payload of more than 1 MiB,
+    /// is `InvalidKv`. A call after the vote, or in a restore transaction,
+    /// is `Protocol`.
+    pub fn outbox_put(&mut self, topic: &[u8], payload: &[u8]) -> Result<()> {
+        self.check_thread()?;
+        if self.is_restore() {
+            return Err(ZoeError::Protocol("a message in a restore transaction"));
+        }
+        if self.locked() {
+            return Err(ZoeError::Protocol("a message after vote"));
+        }
+        if topic.is_empty() || topic.len() > 255 {
+            return Err(ZoeError::InvalidKv("a topic has 1 to 255 bytes"));
+        }
+        if payload.len() > crate::outbox::MAX_MESSAGE {
+            return Err(ZoeError::InvalidKv("a message has at most 1 MiB"));
+        }
+        self.stored_bytes = self
+            .stored_bytes
+            .saturating_add((topic.len() + payload.len()) as u64);
+        self.staged.put_message(topic, payload);
+        Ok(())
+    }
+
     /// Stage a delete of `key` in the namespace `name` of `flavour`, with
     /// the rules of `kv_set`. The finish removes the row. A delete of a key
     /// that has no row does nothing.

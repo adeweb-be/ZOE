@@ -752,6 +752,10 @@ impl Backend for Logged {
         core.redb.kv_expiry_has(key)
     }
 
+    fn redb_database(&self) -> Option<std::sync::Arc<::redb::Database>> {
+        self.core.redb.redb_database()
+    }
+
     fn has_kv(&self, flavour: Flavour) -> Result<bool> {
         let core = &self.core;
         let index = match flavour {

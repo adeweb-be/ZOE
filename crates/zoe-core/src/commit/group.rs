@@ -406,6 +406,10 @@ fn plan(
             // The key of the delta ends in the tid.
             estimate += KV_OP_FIXED + (key.len() + 8 + staged.payload_len()) as u64;
         }
+        for (topic, payload) in member.staged.messages() {
+            // The key of a message: the topic, the tid and the index.
+            estimate += KV_OP_FIXED + (1 + topic.len() + 12 + payload.len()) as u64;
+        }
         for (flavour, key, value, delete) in member.staged.kv_lens() {
             let (key, value) = (key as u64, value as u64);
             estimate += if delete {
@@ -501,6 +505,10 @@ fn write(
         }
         write_kv(&mut *write, &member.staged, tid, now_ms)?;
         write_texts(&mut *write, store, &member.staged, tid, &mut written)?;
+        for (index, (topic, payload)) in member.staged.messages().enumerate() {
+            let key = crate::outbox::message_key(topic, tid, index as u32);
+            write.put_message(&key, payload)?;
+        }
     }
     if deferred {
         write.commit_deferred()?;

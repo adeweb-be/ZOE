@@ -438,6 +438,12 @@ pub trait Backend: Send + Sync {
     /// first commit that writes a key of the flavour creates it.
     fn has_kv(&self, flavour: Flavour) -> Result<bool>;
 
+    /// Return the redb database of the store, open for writes. The outbox
+    /// and the derivations of the prototype use it. The default has none.
+    fn redb_database(&self) -> Option<std::sync::Arc<::redb::Database>> {
+        None
+    }
+
     /// Return the newest delta of `prefix`, a key of `text_deltas` without
     /// its tid, whose tid is before `before`: its key and its frame, as
     /// stored. The caller checks the frame. A key that the scan gives
@@ -529,6 +535,8 @@ pub enum Framed<'a> {
     Kv(Flavour, &'a [u8], &'a [u8]),
     /// A delta, under its key in `text_deltas`.
     Text(&'a [u8], &'a [u8]),
+    /// A message, under its key in `outbox`.
+    Message(&'a [u8], &'a [u8]),
 }
 
 /// One backend write transaction. It holds the records, their keys in
@@ -632,6 +640,11 @@ pub trait WriteTxn {
                     .map_err(|_| crate::text::corrupt_key(key))?;
                 self.put_text(key, frame.prev, &frame.data)
             }
+            Framed::Message(key, bytes) => {
+                let frame = format::decode_frame(KeySpace::Outbox, key, bytes)
+                    .map_err(|_| ZoeError::Backend("a message fails its checksum".into()))?;
+                self.put_message(key, &frame.data)
+            }
         }
     }
 
@@ -689,6 +702,12 @@ pub trait WriteTxn {
     /// of its commit, with `payload` and the previous serial `prev`, and
     /// its key in `text_txn`. The backend encodes the payload with its own
     /// compression. The default fails: the backend keeps no delta.
+    /// Stage the message `payload` under `key`, a key of `outbox`
+    /// (prototype of ADR 0064).
+    fn put_message(&mut self, _key: &[u8], _payload: &[u8]) -> Result<()> {
+        Err(ZoeError::Backend("this backend has no outbox".into()))
+    }
+
     fn put_text(&mut self, _key: &[u8], _prev: Tid, _payload: &[u8]) -> Result<()> {
         Err(ZoeError::Backend("no text deltas in this backend".into()))
     }

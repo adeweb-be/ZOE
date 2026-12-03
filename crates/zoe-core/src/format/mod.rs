@@ -127,6 +127,12 @@ pub enum KeySpace {
     KvDurable = 8,
     /// The text deltas, in `text_deltas`.
     TextDeltas = 9,
+    /// The messages of the outbox, in `outbox`.
+    Outbox = 10,
+    /// The consumers of the outbox and of the feed, in `outbox_consumers`.
+    OutboxConsumers = 11,
+    /// The parts of the derivations, in `derivations`.
+    Derivations = 12,
 }
 
 impl KeySpace {

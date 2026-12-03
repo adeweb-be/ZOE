@@ -245,6 +245,9 @@ pub(crate) struct Staging {
     /// The deltas, by key of `text_deltas` without the tid. The order of
     /// the keys is the order of `text_deltas`.
     texts: BTreeMap<Vec<u8>, StagedText>,
+    /// The messages of the outbox, as topic and payload, in the order of
+    /// the calls. They stay in memory.
+    messages: Vec<(Vec<u8>, Vec<u8>)>,
     /// The bytes of the pickles in memory.
     in_memory: usize,
     /// The spill file. It exists after the first pickle that does not fit
@@ -469,6 +472,18 @@ impl Staging {
     /// Tell if the transaction stages a delta.
     pub(crate) fn has_texts(&self) -> bool {
         !self.texts.is_empty()
+    }
+
+    /// Stage the message `payload` on `topic`.
+    pub(crate) fn put_message(&mut self, topic: &[u8], payload: &[u8]) {
+        self.messages.push((topic.to_vec(), payload.to_vec()));
+    }
+
+    /// Return the staged messages, in the order of the calls.
+    pub(crate) fn messages(&self) -> impl Iterator<Item = (&[u8], &[u8])> + '_ {
+        self.messages
+            .iter()
+            .map(|(topic, payload)| (topic.as_slice(), payload.as_slice()))
     }
 
     /// Return the payload of `staged`, a staged delta: `None` for an

@@ -16,6 +16,7 @@ mod guard;
 mod kv;
 mod lock;
 pub mod merge;
+pub mod outbox;
 mod pack;
 mod read;
 mod redb;

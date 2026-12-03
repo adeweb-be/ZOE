@@ -948,6 +948,210 @@ impl Storage {
         )
     }
 
+    /// Tell if the store has the outbox (prototype of ADR 0064).
+    fn outbox_supported(&self) -> bool {
+        true
+    }
+
+    /// Tell if the store has the derivations (prototype of ADR 0064).
+    fn derivations_supported(&self) -> bool {
+        true
+    }
+
+    /// Stage the message `payload` on `topic` in `transaction`. The message
+    /// commits with the transaction.
+    fn outbox_put(
+        &self,
+        py: Python<'_>,
+        topic: &[u8],
+        payload: &[u8],
+        transaction: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        self.stage_kv(py, transaction, |txn| Ok(txn.outbox_put(topic, payload)?))
+    }
+
+    /// Subscribe the consumer `consumer` to `topic`. Return its position,
+    /// as 8 bytes.
+    fn outbox_subscribe<'py>(
+        &self,
+        py: Python<'py>,
+        topic: &[u8],
+        consumer: &[u8],
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let store = self.opened(py)?;
+        let tid = py
+            .detach(move || store.outbox_subscribe(topic, consumer))
+            .map_err(|e| core(py, e))?;
+        Ok(p64(py, tid.0))
+    }
+
+    /// Remove the consumer `consumer` of `topic`.
+    fn outbox_unsubscribe(&self, py: Python<'_>, topic: &[u8], consumer: &[u8]) -> PyResult<bool> {
+        let store = self.opened(py)?;
+        py.detach(move || store.outbox_unsubscribe(topic, consumer))
+            .map_err(|e| core(py, e))
+    }
+
+    /// Read the messages of `topic` after `after`, or after the position of
+    /// `consumer`: a list of `(tid, index, payload)`.
+    #[pyo3(signature = (topic, consumer, after = None, limit = 1000))]
+    fn outbox_read<'py>(
+        &self,
+        py: Python<'py>,
+        topic: &[u8],
+        consumer: &[u8],
+        after: Option<&Bound<'py, PyAny>>,
+        limit: usize,
+    ) -> PyResult<Vec<MessageRow<'py>>> {
+        let after = after.map(|after| u64_of(after).map(Tid)).transpose()?;
+        let store = self.opened(py)?;
+        let messages = py
+            .detach(move || store.outbox_read(topic, consumer, after, limit))
+            .map_err(|e| core(py, e))?;
+        Ok(messages
+            .into_iter()
+            .map(|m| (p64(py, m.tid.0), m.index, PyBytes::new(py, &m.payload)))
+            .collect())
+    }
+
+    /// Move the position of `consumer` of `topic` to `tid`. Return the new
+    /// position.
+    fn outbox_acknowledge<'py>(
+        &self,
+        py: Python<'py>,
+        topic: &[u8],
+        consumer: &[u8],
+        tid: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let tid = Tid(u64_of(tid)?);
+        let store = self.opened(py)?;
+        let position = py
+            .detach(move || store.outbox_acknowledge(topic, consumer, tid))
+            .map_err(|e| core(py, e))?;
+        Ok(p64(py, position.0))
+    }
+
+    /// Run one sweep step of the outbox. Return the removed messages and
+    /// the dropped consumers.
+    #[pyo3(signature = (limit = 1000, max_age = 604800.0))]
+    fn outbox_sweep(&self, py: Python<'_>, limit: usize, max_age: f64) -> PyResult<(u64, u64)> {
+        let store = self.opened(py)?;
+        let swept = py
+            .detach(move || store.outbox_sweep(limit, Duration::from_secs_f64(max_age)))
+            .map_err(|e| core(py, e))?;
+        Ok((swept.removed, swept.dropped))
+    }
+
+    /// Return the consumers: a list of `(topic, name, position, dropped)`.
+    fn outbox_consumers<'py>(&self, py: Python<'py>) -> PyResult<Vec<ConsumerRow<'py>>> {
+        let store = self.opened(py)?;
+        let consumers = py
+            .detach(move || store.outbox_consumers())
+            .map_err(|e| core(py, e))?;
+        Ok(consumers
+            .into_iter()
+            .map(|c| {
+                (
+                    PyBytes::new(py, &c.topic),
+                    PyBytes::new(py, &c.name),
+                    p64(py, c.position.0),
+                    c.dropped,
+                )
+            })
+            .collect())
+    }
+
+    /// Put the derivation `kind`, `name` of the record `oid`, `tid`. The
+    /// write is outside any transaction. With `keep`, in seconds, the write
+    /// removes the values of the same oid and kind whose record died more
+    /// than `keep` seconds ago.
+    #[pyo3(signature = (oid, tid, kind, name, value, keep = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn derivation_put<'py>(
+        &self,
+        py: Python<'py>,
+        oid: &Bound<'py, PyAny>,
+        tid: &Bound<'py, PyAny>,
+        kind: &str,
+        name: &[u8],
+        value: &[u8],
+        keep: Option<f64>,
+    ) -> PyResult<()> {
+        let (oid, tid) = (Oid(u64_of(oid)?), Tid(u64_of(tid)?));
+        let keep = keep.map(Duration::from_secs_f64);
+        let store = self.opened(py)?;
+        py.detach(move || store.derivation_put(oid, tid, kind.as_bytes(), name, value, keep))
+            .map_err(|e| core(py, e))
+    }
+
+    /// Return the value of the derivation `kind`, `name` of the record
+    /// `oid`, `tid`, or `None`.
+    fn derivation_get<'py>(
+        &self,
+        py: Python<'py>,
+        oid: &Bound<'py, PyAny>,
+        tid: &Bound<'py, PyAny>,
+        kind: &str,
+        name: &[u8],
+    ) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        let (oid, tid) = (Oid(u64_of(oid)?), Tid(u64_of(tid)?));
+        let store = self.opened(py)?;
+        let value = py
+            .detach(move || store.derivation_get(oid, tid, kind.as_bytes(), name))
+            .map_err(|e| core(py, e))?;
+        Ok(value.map(|value| PyBytes::new(py, &value)))
+    }
+
+    /// Return the derivations of `kind` of `oid`: a list of `(tid, name,
+    /// length)`, newest tid first.
+    fn derivation_list<'py>(
+        &self,
+        py: Python<'py>,
+        oid: &Bound<'py, PyAny>,
+        kind: &str,
+    ) -> PyResult<Vec<DerivationRow<'py>>> {
+        let oid = Oid(u64_of(oid)?);
+        let store = self.opened(py)?;
+        let listed = py
+            .detach(move || store.derivation_list(oid, kind.as_bytes()))
+            .map_err(|e| core(py, e))?;
+        Ok(listed
+            .into_iter()
+            .map(|(tid, name, length)| (p64(py, tid.0), PyBytes::new(py, &name), length))
+            .collect())
+    }
+
+    /// Remove the derivation `kind`, `name` of the record `oid`, `tid`.
+    fn derivation_delete<'py>(
+        &self,
+        py: Python<'py>,
+        oid: &Bound<'py, PyAny>,
+        tid: &Bound<'py, PyAny>,
+        kind: &str,
+        name: &[u8],
+    ) -> PyResult<bool> {
+        let (oid, tid) = (Oid(u64_of(oid)?), Tid(u64_of(tid)?));
+        let store = self.opened(py)?;
+        py.detach(move || store.derivation_delete(oid, tid, kind.as_bytes(), name))
+            .map_err(|e| core(py, e))
+    }
+
+    /// Remove at most `limit` parts of the derivations of `kind`.
+    #[pyo3(signature = (kind, limit = 1000))]
+    fn derivation_drop(&self, py: Python<'_>, kind: &str, limit: usize) -> PyResult<u64> {
+        let store = self.opened(py)?;
+        py.detach(move || store.derivation_drop(kind.as_bytes(), limit))
+            .map_err(|e| core(py, e))
+    }
+
+    /// Return the bytes of the stored frames of the derivations and the
+    /// count of their parts.
+    fn derivation_bytes(&self, py: Python<'_>) -> PyResult<(u64, u64)> {
+        let store = self.opened(py)?;
+        py.detach(move || store.derivation_bytes())
+            .map_err(|e| core(py, e))
+    }
+
     /// Answer the catalog query `plan` on the catalog whose `Catalog`
     /// object has the oid `catalog`, as of the snapshot that ends before
     /// `tid`, as the tid of `loadBefore` (ADR 0059, section 9). `catalog`
@@ -1902,6 +2106,21 @@ impl Drop for Storage {
         drop(entries);
     }
 }
+
+/// A message of the outbox: its tid, its index and its payload.
+type MessageRow<'py> = (Bound<'py, PyBytes>, u32, Bound<'py, PyBytes>);
+
+/// A consumer of the outbox: its topic, its name, its position and its
+/// state.
+type ConsumerRow<'py> = (
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+    bool,
+);
+
+/// A derivation of an oid: its tid, its name and its length.
+type DerivationRow<'py> = (Bound<'py, PyBytes>, Bound<'py, PyBytes>, u64);
 
 /// The transactions that `_iterator` gives, in tid order.
 ///
