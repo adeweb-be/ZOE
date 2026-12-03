@@ -299,6 +299,11 @@ impl RedbBackend {
                 .map_err(backend)?;
             meta.insert(META_OBJECT_COUNT, &format::encode_u64(0)[..])
                 .map_err(backend)?;
+            if let Some(kek) = crate::crypt::spike_key()? {
+                let row = crate::crypt::new_key_row(&kek);
+                meta.insert(crate::crypt::META_ENCRYPTION, &row[..])
+                    .map_err(backend)?;
+            }
         }
         txn.commit().map_err(backend)
     }
@@ -342,6 +347,24 @@ impl RedbBackend {
             let read = |key: &str| -> Result<Option<Vec<u8>>> {
                 Ok(meta.get(key).map_err(backend)?.map(|v| v.value().to_vec()))
             };
+            // The key row comes first: every frame read below needs it.
+            match (
+                read(crate::crypt::META_ENCRYPTION)?,
+                crate::crypt::spike_key()?,
+            ) {
+                (None, None) => {}
+                (Some(row), Some(kek)) => crate::crypt::install(&kek, &row)?,
+                (Some(_), None) => {
+                    return Err(ZoeError::Format(
+                        "encryption: the store is encrypted, and no key was given".to_owned(),
+                    ));
+                }
+                (None, Some(_)) => {
+                    return Err(ZoeError::Format(
+                        "encryption: a key was given, and the store is not encrypted".to_owned(),
+                    ));
+                }
+            }
             let format_name = read(META_FORMAT)?.unwrap_or_default();
             let previous = format_name == format::PREVIOUS_FORMAT_NAME;
             if previous && !migrating {

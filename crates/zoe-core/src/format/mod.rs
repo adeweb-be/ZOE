@@ -248,6 +248,10 @@ pub(crate) fn append_frame_payload(
     codec: Codec,
     payload: &[u8],
 ) {
+    if let Some(crypt) = crate::crypt::active() {
+        append_sealed(out, crypt, space, key, branch, prev, codec, payload);
+        return;
+    }
     let payload_len = u32::try_from(payload.len()).expect("a payload fits in 4 GiB");
     let start = out.len();
     out.reserve(HEADER_LEN + payload.len());
@@ -263,6 +267,57 @@ pub(crate) fn append_frame_payload(
     let checksum = checksum(space, key, &out[start..start + 24], &[], payload);
     out.extend_from_slice(&checksum.to_le_bytes());
     out.extend_from_slice(payload);
+}
+
+/// Append to `out` the sealed frame of `payload`: the header with the flag
+/// `FLAG_SEALED`, then the nonce, the sealed payload and the tag. The
+/// associated data is the tag of `space`, `key`, then header bytes 0 to
+/// 23. The checksum covers the stored bytes, as for any frame.
+#[allow(clippy::too_many_arguments)]
+fn append_sealed(
+    out: &mut Vec<u8>,
+    crypt: &crate::crypt::Crypt,
+    space: KeySpace,
+    key: &[u8],
+    branch: u32,
+    prev: Tid,
+    codec: Codec,
+    payload: &[u8],
+) {
+    let stored_len = payload.len() + crate::crypt::SEAL_OVERHEAD;
+    let payload_len = u32::try_from(stored_len).expect("a payload fits in 4 GiB");
+    let start = out.len();
+    out.reserve(HEADER_LEN + stored_len);
+    out.push(FRAME_VERSION);
+    out.push(crate::crypt::FLAG_SEALED);
+    out.push(codec.byte());
+    out.push(0);
+    out.extend_from_slice(&branch.to_le_bytes());
+    out.extend_from_slice(&prev.0.to_le_bytes());
+    out.extend_from_slice(&payload_len.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    let aad = seal_aad(space, key, &out[start..start + 24]);
+    out.extend_from_slice(&[0; 8]);
+    crypt.seal_into(&aad, payload, out);
+    let sum = checksum(
+        space,
+        key,
+        &out[start..start + 24],
+        &[],
+        &out[start + HEADER_LEN..],
+    );
+    out[start + 24..start + HEADER_LEN].copy_from_slice(&sum.to_le_bytes());
+}
+
+/// Return the associated data of the seal of a frame: the tag of `space`,
+/// `key`, then header bytes 0 to 23.
+fn seal_aad(space: KeySpace, key: &[u8], header: &[u8]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(1 + key.len() + 24);
+    aad.push(space.tag());
+    aad.extend_from_slice(key);
+    aad.extend_from_slice(&header[..24]);
+    aad
 }
 
 /// Append to `out` the frame that `encode_frame_with` gives for `data` and
@@ -333,6 +388,16 @@ pub fn decode_frame<'a>(
     bytes: &'a [u8],
 ) -> Result<Frame<'a>, FrameError> {
     let (frame, payload) = check_frame(space, key, bytes)?;
+    if frame.flags == crate::crypt::FLAG_SEALED {
+        let crypt = crate::crypt::active().ok_or(FrameError::Checksum)?;
+        let aad = seal_aad(space, key, &bytes[..24]);
+        let plain = crypt.open(&aad, payload).ok_or(FrameError::Checksum)?;
+        let data = match frame.codec {
+            Codec::None => Cow::Owned(plain),
+            codec => Cow::Owned(codec::decode(codec, &plain)?.into_owned()),
+        };
+        return Ok(Frame { data, ..frame });
+    }
     Ok(Frame {
         data: codec::decode(frame.codec, payload)?,
         ..frame
@@ -371,7 +436,16 @@ fn check_frame<'a>(
     if checksum(space, key, &header[..24], slots, payload) != stored {
         return Err(FrameError::Checksum);
     }
-    for offset in [1, 3, 22, 23] {
+    // An encrypted store reads sealed frames only, and a plain store reads
+    // plain frames only. An unsealed frame in an encrypted store is a
+    // corrupt frame, never data.
+    match (header[1], crate::crypt::active().is_some()) {
+        (0, false) => {}
+        (crate::crypt::FLAG_SEALED, true) if slots_len == 0 => {}
+        (0, true) => return Err(FrameError::Checksum),
+        (value, _) => return Err(FrameError::Unsupported { offset: 1, value }),
+    }
+    for offset in [3, 22, 23] {
         if header[offset] != 0 {
             return Err(FrameError::Unsupported {
                 offset,

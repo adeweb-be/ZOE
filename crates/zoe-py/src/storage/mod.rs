@@ -1595,6 +1595,13 @@ impl Storage {
     ) -> PyResult<OsString> {
         let (oid, serial) = (Oid(u64_of(oid)?), Tid(u64_of(serial)?));
         let store = self.opened(py)?;
+        if zoe_core::crypt::encrypted() {
+            let dir = blob::plain_dir(&self.path);
+            let path = py
+                .detach(move || blob::open_plain(&store, &dir, oid, serial))
+                .map_err(|e| core(py, e))?;
+            return Ok(path.into_os_string());
+        }
         let path = py
             .detach(move || {
                 let path = store.blob_path(oid, serial)?;
@@ -1614,6 +1621,11 @@ impl Storage {
     fn temporary_directory(&self, py: Python<'_>) -> PyResult<OsString> {
         self.writable(py)?;
         let store = self.opened(py)?;
+        if zoe_core::crypt::encrypted() {
+            let dir = blob::plain_dir(&self.path).join("tmp");
+            fs::create_dir_all(&dir).map_err(|e| core(py, e.into()))?;
+            return Ok(dir.into_os_string());
+        }
         let path = py
             .detach(move || store.blob_temp_dir())
             .map_err(|e| core(py, e))?;

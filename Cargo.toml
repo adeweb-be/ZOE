@@ -37,6 +37,9 @@ pyo3 = "0.30"
 redb = "4.3"
 # The bitmaps of rows of the catalog mirror. Only zoe-catalog uses it.
 roaring = "0.12"
+# The seal of an encrypted store (spike): AES-256-GCM. rustls already
+# brings ring into the binary and the wheel.
+ring = "0.17"
 rmcp = { version = "3.5.1", default-features = false, features = ["server", "macros", "transport-io"] }
 # The msgpack values of the ZEO protocol.
 rmpv = "1.3"

@@ -24,6 +24,8 @@ pub struct BlobFile {
     pub(super) file: Option<Box<dyn WriteFile>>,
     pub(super) hasher: blake3::Hasher,
     pub(super) size: u64,
+    /// The seal of the file, in an encrypted store.
+    pub(super) sealer: Option<crate::crypt::BlobSealer>,
 }
 
 impl BlobFile {
@@ -54,6 +56,11 @@ impl BlobFile {
     pub(crate) fn close(mut self, store: &Arc<Opened>, sync: bool) -> Result<PendingBlob> {
         self.check_owner(store)?;
         let mut file = self.file.take().expect("a blob file is closed once");
+        if let Some(sealer) = self.sealer.as_mut() {
+            let mut out = Vec::new();
+            sealer.finish(&mut out);
+            file.write_all(&out)?;
+        }
         if sync {
             file.sync()?;
         } else {
@@ -78,7 +85,15 @@ impl Write for BlobFile {
             return Err(io::Error::other(ZoeError::Closed));
         }
         let file = self.file.as_mut().expect("a blob file is open until close");
-        let n = file.write(buf)?;
+        let n = match self.sealer.as_mut() {
+            Some(sealer) => {
+                let mut out = Vec::new();
+                sealer.update(buf, &mut out);
+                file.write_all(&out)?;
+                buf.len()
+            }
+            None => file.write(buf)?,
+        };
         self.hasher.update(&buf[..n]);
         self.size += n as u64;
         Ok(n)

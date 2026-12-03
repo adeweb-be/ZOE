@@ -12,6 +12,7 @@ publish.workspace = true
 blake3.workspace = true
 libc.workspace = true
 redb.workspace = true
+ring.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 xxhash-rust.workspace = true
