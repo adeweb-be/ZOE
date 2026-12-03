@@ -54,6 +54,28 @@ const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const KV_EPHEMERAL: TableDefinition<&[u8], &[u8]> = TableDefinition::new("kv_ephemeral");
 const KV_DURABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("kv_durable");
 const KV_EXPIRY: TableDefinition<&[u8], ()> = TableDefinition::new("kv_expiry");
+const PACK_WINDOW: TableDefinition<&[u8], &[u8]> = TableDefinition::new("pack_window");
+const PACK_MARKS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("pack_marks");
+const PACK_KEPT: TableDefinition<&[u8], &[u8]> = TableDefinition::new("pack_kept");
+
+/// Return the definition of a raw table whose keys are bytes.
+fn bytes_table(
+    table: crate::backend::RawTable,
+) -> Option<TableDefinition<'static, &'static [u8], &'static [u8]>> {
+    use crate::backend::RawTable;
+    match table {
+        RawTable::Window => Some(PACK_WINDOW),
+        RawTable::Marks => Some(PACK_MARKS),
+        RawTable::Kept => Some(PACK_KEPT),
+        RawTable::TextDeltas => Some(text::TEXT_DELTAS),
+        _ => None,
+    }
+}
+
+/// The error of a raw key of the wrong length.
+fn bad_key() -> ZoeError {
+    ZoeError::Format("a raw key of the wrong length".to_owned())
+}
 
 const META_FORMAT: &str = "format";
 const META_LAST_TID: &str = "last_tid";

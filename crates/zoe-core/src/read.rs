@@ -358,7 +358,12 @@ impl Store {
     /// Return the pickle that the transaction `tid` wrote for `oid`. Fail
     /// with `NotFound` when that record does not exist or is a deletion.
     pub fn load_serial(&self, oid: Oid, tid: Tid) -> Result<Vec<u8>> {
-        match self.backend.load_serial(oid, tid)? {
+        let data = match self.backend.load_serial(oid, tid)? {
+            Some(data) => Some(data),
+            // A revision that a mark keeps moved into `pack_kept`.
+            None => self.kept_record(oid, tid)?.map(|(data, _)| data),
+        };
+        match data {
             Some(data) if !data.is_empty() => Ok(data),
             _ => Err(ZoeError::NotFound { oid }),
         }
@@ -556,7 +561,10 @@ impl Store {
     /// blob record that does not pass its checksum is `CorruptBlob`. The
     /// call does not read the blob file: `verify_blob` reads it.
     pub fn load_blob(&self, oid: Oid, tid: Tid) -> Result<Option<BlobRecord>> {
-        self.backend.load_blob(oid, tid)
+        match self.backend.load_blob(oid, tid)? {
+            Some(blob) => Ok(Some(blob)),
+            None => Ok(self.kept_record(oid, tid)?.and_then(|(_, blob)| blob)),
+        }
     }
 
     /// Return the names of the sequences that have a row, in key order.

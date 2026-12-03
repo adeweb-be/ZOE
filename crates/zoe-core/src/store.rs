@@ -212,6 +212,13 @@ pub struct Options {
     /// Such a pack reads no reference. The store does not record this
     /// option. This is `pack-gc` in the configuration.
     pub pack_gc: bool,
+    /// The retention window of a pack (spike). `None` removes at once.
+    /// With a duration, a pack moves what it removes into the window, and
+    /// the window closes when it is older than the duration.
+    pub pack_retention: Option<Duration>,
+    /// True, the default, keeps the marked revisions (spike). False packs
+    /// as if no revision were marked.
+    pub pack_keep: bool,
     /// The structural merges (tier 1) of the conflict resolution: the
     /// mode of their classes, and the rules of ADR 0042. The default is
     /// tier 1 on for every class, and the rules off.
@@ -297,6 +304,8 @@ impl Default for Options {
             blob_dir: None,
             cache_size: None,
             pack_gc: true,
+            pack_retention: None,
+            pack_keep: true,
             structural_merges: StructuralMerges::default(),
             write_log: WriteLog::default(),
             _more: (),
@@ -358,6 +367,10 @@ pub struct Store {
     read_only: bool,
     /// True when a pack collects garbage. This is `Options::pack_gc`.
     pub(crate) pack_gc: bool,
+    /// `Options::pack_retention` (spike).
+    pub(crate) pack_retention: Option<Duration>,
+    /// `Options::pack_keep` (spike).
+    pub(crate) pack_keep: bool,
     /// True when the open repaired the store.
     repaired: bool,
     /// The state that a pack shares with the finishes. A finish takes its
@@ -758,6 +771,8 @@ impl Store {
             next_oid: AtomicU64::new(next_oid.0),
             read_only,
             pack_gc: options.pack_gc,
+            pack_retention: options.pack_retention,
+            pack_keep: options.pack_keep,
             repaired: false,
             packing: PackState::default(),
             sequences: Sequences::default(),

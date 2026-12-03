@@ -9,9 +9,10 @@ use redb::ReadableTable;
 
 use super::{
     BLOBS, META, META_LAST_TID, META_NEXT_OID, META_OBJECT_COUNT, META_PACK_WATERMARK, RECORDS,
-    RedbBackend, SEQUENCES, TXN_OIDS, TXNS, backend, decode_object_count, has_records,
-    has_records_from, kv, refused, text,
+    RedbBackend, SEQUENCES, TXN_OIDS, TXNS, backend, bad_key, bytes_table, decode_object_count,
+    has_records, has_records_from, kv, refused, text,
 };
+use crate::backend::RawTable;
 use crate::backend::{
     BeforeSync, BlobRecord, Framed, NewPayload, NewRecord, Payload, TxnMeta, TxnStatus, WriteTxn,
 };
@@ -43,6 +44,9 @@ pub(super) struct RedbWrite<'a> {
     written_tid: Option<Tid>,
     max_oid: Option<Oid>,
     pack_watermark: Option<Tid>,
+    /// The pack watermark that a revert sets, lower than the stored one.
+    /// `Tid::ZERO` removes the row.
+    watermark_set: Option<Tid>,
     /// Each oid that the write puts or removes a record of.
     touched: BTreeMap<Oid, Touched>,
     /// The next oid that `meta` held when the write began, read at the
@@ -74,6 +78,7 @@ impl<'a> RedbWrite<'a> {
             written_tid: None,
             max_oid: None,
             pack_watermark: None,
+            watermark_set: None,
             touched: BTreeMap::new(),
             fresh: None,
         }
@@ -183,6 +188,16 @@ impl<'a> RedbWrite<'a> {
             if let Some(tid) = self.pack_watermark {
                 meta.insert(META_PACK_WATERMARK, &format::encode_u64(tid.0)[..])
                     .map_err(backend)?;
+            }
+            match self.watermark_set {
+                Some(Tid::ZERO) => {
+                    meta.remove(META_PACK_WATERMARK).map_err(backend)?;
+                }
+                Some(tid) => {
+                    meta.insert(META_PACK_WATERMARK, &format::encode_u64(tid.0)[..])
+                        .map_err(backend)?;
+                }
+                None => {}
             }
             if let Some(tid) = self.written_tid {
                 meta.insert(META_LAST_TID, &format::encode_u64(tid.0)[..])
@@ -445,6 +460,73 @@ impl WriteTxn for RedbWrite<'_> {
         let mut meta = self.txn.open_table(META).map_err(backend)?;
         meta.insert(super::META_FORMAT, format::FORMAT_NAME)
             .map_err(backend)?;
+        Ok(())
+    }
+
+    fn raw_put(&mut self, table: RawTable, key: &[u8], value: &[u8]) -> Result<()> {
+        match table {
+            RawTable::Records => return Err(bad_key()),
+            RawTable::Blobs => {
+                let key: [u8; 16] = key.try_into().map_err(|_| bad_key())?;
+                let mut rows = self.txn.open_table(BLOBS).map_err(backend)?;
+                rows.insert(&key, value).map_err(backend)?;
+            }
+            RawTable::Txns => {
+                let key: [u8; 8] = key.try_into().map_err(|_| bad_key())?;
+                let mut rows = self.txn.open_table(TXNS).map_err(backend)?;
+                rows.insert(&key, value).map_err(backend)?;
+            }
+            RawTable::TextDeltas => text::put_frame(&self.txn, key, value)?,
+            other => {
+                let def = bytes_table(other).expect("a table of bytes");
+                let mut rows = self.txn.open_table(def).map_err(backend)?;
+                rows.insert(key, value).map_err(backend)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn raw_remove(&mut self, table: RawTable, key: &[u8]) -> Result<bool> {
+        let removed = match table {
+            RawTable::Records | RawTable::Blobs => {
+                let key: [u8; 16] = key.try_into().map_err(|_| bad_key())?;
+                let def = if table == RawTable::Records {
+                    RECORDS
+                } else {
+                    BLOBS
+                };
+                let mut rows = self.txn.open_table(def).map_err(backend)?;
+                rows.remove(&key).map_err(backend)?.is_some()
+            }
+            RawTable::Txns => {
+                let key: [u8; 8] = key.try_into().map_err(|_| bad_key())?;
+                let mut rows = self.txn.open_table(TXNS).map_err(backend)?;
+                rows.remove(&key).map_err(backend)?.is_some()
+            }
+            RawTable::TextDeltas => {
+                text::remove(&self.txn, key)?;
+                true
+            }
+            other => {
+                let def = bytes_table(other).expect("a table of bytes");
+                let mut rows = self.txn.open_table(def).map_err(backend)?;
+                rows.remove(key).map_err(backend)?.is_some()
+            }
+        };
+        Ok(removed)
+    }
+
+    fn put_record_back(&mut self, oid: Oid, tid: Tid, frame: &[u8]) -> Result<()> {
+        let counted = self.counted;
+        self.put_record_frame(oid, tid, frame)?;
+        // The log counted nothing for this record: the change of the count
+        // in memory takes it.
+        self.counted = counted;
+        Ok(())
+    }
+
+    fn set_pack_watermark(&mut self, tid: Tid) -> Result<()> {
+        self.watermark_set = Some(tid);
         Ok(())
     }
 

@@ -104,11 +104,23 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use zoe_pickle::{PersistentId, decode_class_name, persistent_ids};
 
-use crate::backend::TxnMeta;
+use crate::backend::{RawTable, TxnMeta, WriteTxn};
 use crate::error::{Result, ZoeError};
+use crate::format::pack as moved;
 use crate::format::text as keys;
+use crate::format::{self, KeySpace};
 use crate::store::Store;
 use crate::types::{Oid, Tid};
+
+mod safety;
+
+pub use safety::PackRevert;
+
+/// The time of the mark of the last pack, in microseconds (spike probe).
+pub static SPIKE_MARK_MICROS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The number of oids that the mark of the last pack reached (spike probe).
+pub static SPIKE_REACHABLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The oid of the root object.
 const ROOT: Oid = Oid(0);
@@ -148,6 +160,16 @@ pub struct PackReport {
     pub text_deltas: u64,
     /// The number of clear deltas that the pack removed.
     pub clear_deltas: u64,
+    /// The number of removed records that a mark keeps: they moved into
+    /// `pack_kept`. `records` counts them too.
+    pub kept: u64,
+    /// The size of the pickles of these records, in bytes.
+    pub kept_bytes: u64,
+    /// The number of kept revisions that no mark keeps any more, and that
+    /// the pack removed from `pack_kept`.
+    pub released: u64,
+    /// The number of rows that the pack moved into its window.
+    pub windowed: u64,
 }
 
 impl PackReport {
@@ -385,6 +407,47 @@ impl Store {
         at: Tid,
         batch: usize,
         after_caps: impl FnOnce(),
+        stop: impl FnMut() -> bool,
+    ) -> Result<PackReport> {
+        self.pack_run(at, batch, None, after_caps, stop)
+    }
+
+    /// Pack the store at `at` in steps of at most `step` units of work: a
+    /// step of the mark reads at most `step` records, and a batch removes
+    /// at most `step` records or text deltas. `pause` runs after each
+    /// step, with no lock held, so reads and commits run then.
+    /// A pause that returns true stops the pack after its batch with
+    /// `Closed`, as `pack_until` does.
+    pub fn pack_paced(
+        &self,
+        at: Tid,
+        step: usize,
+        mut pause: impl FnMut() -> bool,
+    ) -> Result<PackReport> {
+        let stopped = std::cell::Cell::new(false);
+        let mut pause = || {
+            if pause() {
+                stopped.set(true);
+            }
+        };
+        self.pack_run(
+            at,
+            step,
+            Some((step.max(1), &mut pause)),
+            || {},
+            || stopped.get(),
+        )
+    }
+
+    /// Pack the store at `at`, as `pack_or_stop` does. With `pace`, the
+    /// mark pauses after each step of reads, and each batch pauses after
+    /// it.
+    fn pack_run<'a>(
+        &'a self,
+        at: Tid,
+        batch: usize,
+        pace: Option<(usize, &'a mut dyn FnMut())>,
+        after_caps: impl FnOnce(),
         mut stop: impl FnMut() -> bool,
     ) -> Result<PackReport> {
         self.writable()?;
@@ -406,8 +469,26 @@ impl Store {
         // the write-ahead log none of them, before the mark: the pack
         // removes rows of the tables only (ADR 0056, section 15).
         self.backend.fold(last)?;
+        // The windows that the retention no longer keeps close first.
+        self.close_windows(self.now_ms())?;
         let mut pack = Pack::new(self, tid, (tid > watermark).then_some(tid));
+        pack.window = self.window_for(tid, watermark)?;
+        if pack.window.is_some() && tid > watermark {
+            pack.header = Some(moved::Header {
+                time_ms: self.now_ms(),
+                previous: watermark,
+                state: moved::OPEN,
+            });
+        }
+        pack.pace = pace;
+        let started = std::time::Instant::now();
         pack.mark_roots(last)?;
+        let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        SPIKE_MARK_MICROS.store(micros, std::sync::atomic::Ordering::Relaxed);
+        SPIKE_REACHABLE.store(
+            pack.reachable.len() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         // The deltas first, the text deltas in key order, then the clear
         // deltas in the last batch of the deltas.
         loop {
@@ -416,6 +497,7 @@ impl Store {
                 break;
             }
             batch_span(0, removals.len()).in_scope(|| pack.remove_deltas(removals))?;
+            pack.between_steps();
             if stop() {
                 return Err(ZoeError::Closed);
             }
@@ -439,12 +521,15 @@ impl Store {
                 break;
             }
             batch_span(removals.len(), 0).in_scope(|| pack.remove(removals))?;
+            pack.between_steps();
             if stop() {
                 return Err(ZoeError::Closed);
             }
         }
+        pack.sweep_kept(batch.max(1))?;
         let mut from = Tid::ZERO;
         while let Some(next) = pack.remove_empty_rows(from, batch.max(1))? {
+            pack.between_steps();
             if stop() {
                 return Err(ZoeError::Closed);
             }
@@ -501,7 +586,7 @@ impl Store {
             // The selection of a pack. No finish is noted for a dry run,
             // so the mark does not change, and each planned record stays.
             let removed = pack.confirm(planned);
-            pack.account(&removed);
+            pack.account(&removed, &HashSet::new());
         }
     }
 }
@@ -548,6 +633,17 @@ struct Pack<'s> {
     /// these tids stays, also when it keeps no record.
     kept_tids: HashSet<Tid>,
     report: PackReport,
+    /// The pack tid of the window that the batches move rows into. `None`
+    /// when the store keeps no window or the window closed.
+    window: Option<Tid>,
+    /// The window header that the batch with the watermark writes.
+    header: Option<moved::Header>,
+    /// True when the marks keep the revisions that they name.
+    keep: bool,
+    /// The step of the mark and the pause after each step.
+    pace: Option<(usize, &'s mut dyn FnMut())>,
+    /// The records that the mark read since the last pause.
+    ticks: usize,
 }
 
 /// One delta that a batch removes, or that a dry run reports.
@@ -608,7 +704,52 @@ impl<'s> Pack<'s> {
             deltas: DeltaScan::default(),
             kept_tids: HashSet::new(),
             report: PackReport::default(),
+            window: None,
+            header: None,
+            keep: store.pack_keep,
+            pace: None,
+            ticks: 0,
         }
+    }
+
+    /// Count one read of the mark, and pause after each step.
+    fn tick(&mut self) {
+        if let Some((step, pause)) = self.pace.as_mut() {
+            self.ticks += 1;
+            if self.ticks >= *step {
+                self.ticks = 0;
+                pause();
+            }
+        }
+    }
+
+    /// Pause after a batch of a paced pack.
+    fn between_steps(&mut self) {
+        if let Some((_, pause)) = self.pace.as_mut() {
+            self.ticks = 0;
+            pause();
+        }
+    }
+
+    /// Return the revisions of `removals` that a mark keeps. `removals` is
+    /// in key order. A pack with `keep` false keeps none.
+    fn marked(&self, removals: &[Removal]) -> Result<HashSet<(Oid, Tid)>> {
+        let mut out = HashSet::new();
+        let (Some(first), Some(last), true) = (removals.first(), removals.last(), self.keep) else {
+            return Ok(out);
+        };
+        let from = format::record_key(first.oid, first.tid);
+        let to = format::record_key(last.oid, Tid(last.tid.0.saturating_add(1)));
+        let rows = self
+            .store
+            .backend
+            .raw_range(RawTable::Marks, &from, Some(&to), usize::MAX)?;
+        for (key, _) in rows {
+            if let Some(revision) = moved::split_revision(&key) {
+                out.insert(revision);
+            }
+        }
+        Ok(out)
     }
 
     /// Mark the root and each object that a record after T, up to `last`,
@@ -632,6 +773,7 @@ impl<'s> Pack<'s> {
                     && let Some(data) = backend.load_serial(oid, tid)?
                 {
                     self.references(oid, tid, &data, &mut todo)?;
+                    self.tick();
                 }
             }
             from = end.0.checked_add(1).map(Oid);
@@ -650,6 +792,7 @@ impl<'s> Pack<'s> {
             if let Some(record) = self.store.backend.load_before(oid, before)? {
                 self.references(oid, record.tid, &record.data, &mut todo)?;
             }
+            self.tick();
         }
         Ok(())
     }
@@ -797,9 +940,19 @@ impl<'s> Pack<'s> {
     fn remove(&mut self, removals: Vec<Removal>) -> Result<()> {
         let store = self.store;
         let blobs = store.blobs();
+        // A kept or a moved revision keeps its blob file, so no intent
+        // names it.
+        let marked = self.marked(&removals)?;
         let mut by_tid: BTreeMap<Tid, Vec<Oid>> = BTreeMap::new();
-        for removal in removals.iter().filter(|r| r.blob.is_some()) {
-            by_tid.entry(removal.tid).or_default().push(removal.oid);
+        let for_good =
+            |r: &Removal, marked: &HashSet<(Oid, Tid)>| !marked.contains(&(r.oid, r.tid));
+        if self.window.is_none() {
+            for removal in removals
+                .iter()
+                .filter(|r| r.blob.is_some() && for_good(r, &marked))
+            {
+                by_tid.entry(removal.tid).or_default().push(removal.oid);
+            }
         }
         let mut intents = Vec::new();
         for (tid, oids) in &by_tid {
@@ -816,16 +969,28 @@ impl<'s> Pack<'s> {
             // No finish runs from here to the commit below.
             self.mark_written()?;
             let removed = self.confirm(removals);
-            self.commit(&removed, &mut sequencer)?;
+            // A mark that changed since the read above: the revision stays
+            // for a later pack.
+            let now = self.marked(&removed)?;
+            let key = |r: &Removal| (r.oid, r.tid);
+            let removed: Vec<Removal> = removed
+                .into_iter()
+                .filter(|r| marked.contains(&key(r)) == now.contains(&key(r)))
+                .collect();
+            self.commit(&removed, &marked, &mut sequencer)?;
             removed
         };
-        self.account(&removed);
+        self.account(&removed, &marked);
 
-        let files: Vec<(Oid, Tid)> = removed
-            .iter()
-            .filter(|r| r.blob.is_some())
-            .map(|r| (r.oid, r.tid))
-            .collect();
+        let files: Vec<(Oid, Tid)> = if self.window.is_some() {
+            Vec::new()
+        } else {
+            removed
+                .iter()
+                .filter(|r| r.blob.is_some() && for_good(r, &marked))
+                .map(|r| (r.oid, r.tid))
+                .collect()
+        };
         blobs.remove_files(&files)?;
         for intent in intents {
             blobs.finished(Some(intent));
@@ -841,8 +1006,32 @@ impl<'s> Pack<'s> {
     /// error in `finish` does. So it empties `sequencer`, and the store
     /// refuses every later finish and pack with `Halted` until it is
     /// reopened.
-    fn commit(&mut self, removed: &[Removal], sequencer: &mut Option<Tid>) -> Result<()> {
+    fn commit(
+        &mut self,
+        removed: &[Removal],
+        marked: &HashSet<(Oid, Tid)>,
+        sequencer: &mut Option<Tid>,
+    ) -> Result<()> {
         let backend = &self.store.backend;
+        // The stored frames of the records that move: into `pack_kept` when
+        // a mark keeps them, else into the window.
+        let mut frames = Vec::with_capacity(removed.len());
+        for r in removed {
+            let key = format::record_key(r.oid, r.tid);
+            let keep = marked.contains(&(r.oid, r.tid));
+            if keep || self.window.is_some() {
+                let record = backend
+                    .raw_get(RawTable::Records, &key)?
+                    .ok_or(ZoeError::NotFound { oid: r.oid })?;
+                let blob = match r.blob {
+                    Some(_) => backend.raw_get(RawTable::Blobs, &key)?,
+                    None => None,
+                };
+                frames.push(Some((keep, moved::encode_moved(&record, blob.as_deref()))));
+            } else {
+                frames.push(None);
+            }
+        }
         let mut counts: BTreeMap<Tid, u64> = BTreeMap::new();
         for removal in removed {
             *counts.entry(removal.tid).or_default() += 1;
@@ -859,22 +1048,50 @@ impl<'s> Pack<'s> {
                 .oid_count
                 .checked_sub(count)
                 .ok_or(ZoeError::CorruptTxn { tid })?;
-            rows.push((row, left));
+            let frame = match self.window {
+                Some(_) if left == 0 => backend.raw_get(RawTable::Txns, &format::txn_key(tid))?,
+                _ => None,
+            };
+            rows.push((row, left, frame));
         }
 
         let written = (|| {
             let mut write = backend.begin_write()?;
-            for removal in removed {
+            for (removal, frame) in removed.iter().zip(&frames) {
+                let key = format::record_key(removal.oid, removal.tid);
+                match frame {
+                    Some((true, payload)) => {
+                        let mut kept = self.tid.0.to_le_bytes().to_vec();
+                        kept.extend_from_slice(payload);
+                        put_framed(&mut *write, RawTable::Kept, KeySpace::PackKept, &key, &kept)?;
+                    }
+                    Some((false, payload)) => {
+                        let pack = self.window.expect("a moved record has a window");
+                        let key = moved::window_key(KeySpace::Records as u8, pack, &key);
+                        put_framed(
+                            &mut *write,
+                            RawTable::Window,
+                            KeySpace::PackWindow,
+                            &key,
+                            payload,
+                        )?;
+                        self.report.windowed += 1;
+                    }
+                    None => {}
+                }
                 write.remove_record(removal.oid, removal.tid)?;
                 if removal.blob.is_some() {
                     write.remove_blob(removal.oid, removal.tid)?;
                 }
             }
-            for (row, left) in rows {
+            for (row, left, frame) in rows {
                 // The row at T stays: a later backup and the clients name
                 // the last tid of a pack at the last tid. A row that keeps
                 // a delta stays too.
                 if left == 0 && row.tid != self.tid && !self.kept_tids.contains(&row.tid) {
+                    if let (Some(pack), Some(frame)) = (self.window, frame) {
+                        self.move_txn(&mut *write, pack, row.tid, &frame)?;
+                    }
                     write.remove_txn(row.tid)?;
                 } else {
                     write.replace_txn(&TxnMeta {
@@ -883,9 +1100,7 @@ impl<'s> Pack<'s> {
                     })?;
                 }
             }
-            if let Some(watermark) = self.watermark {
-                write.put_pack_watermark(watermark)?;
-            }
+            self.put_watermark(&mut *write)?;
             write.commit()
         })();
         if let Err(error) = written {
@@ -893,6 +1108,41 @@ impl<'s> Pack<'s> {
             return Err(error);
         }
         self.watermark = None;
+        self.header = None;
+        Ok(())
+    }
+
+    /// Stage the watermark, if it is due, with the header of the window.
+    fn put_watermark(&self, write: &mut (dyn WriteTxn + '_)) -> Result<()> {
+        if let Some(watermark) = self.watermark {
+            write.put_pack_watermark(watermark)?;
+            if let (Some(pack), Some(header)) = (self.window, &self.header) {
+                let key = moved::header_key(pack);
+                let payload = moved::encode_header(header);
+                put_framed(
+                    write,
+                    RawTable::Window,
+                    KeySpace::PackWindow,
+                    &key,
+                    &payload,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Stage the move of the transaction row `tid`, whose stored frame is
+    /// `frame`, into the window of `pack`.
+    fn move_txn(
+        &mut self,
+        write: &mut (dyn WriteTxn + '_),
+        pack: Tid,
+        tid: Tid,
+        frame: &[u8],
+    ) -> Result<()> {
+        let key = moved::window_key(KeySpace::Txns as u8, pack, &format::txn_key(tid));
+        put_framed(write, RawTable::Window, KeySpace::PackWindow, &key, frame)?;
+        self.report.windowed += 1;
         Ok(())
     }
 
@@ -930,13 +1180,22 @@ impl<'s> Pack<'s> {
         if empty.is_empty() {
             return Ok(None);
         }
+        let mut frames = Vec::new();
+        if self.window.is_some() {
+            for &tid in &empty {
+                frames.push(backend.raw_get(RawTable::Txns, &format::txn_key(tid))?);
+            }
+        }
         let mut sequencer = self.store.lock_sequencer();
         if sequencer.is_none() {
             return Err(ZoeError::Halted);
         }
         let written = (|| {
             let mut write = backend.begin_write()?;
-            for &tid in &empty {
+            for (i, &tid) in empty.iter().enumerate() {
+                if let (Some(pack), Some(Some(frame))) = (self.window, frames.get(i)) {
+                    self.move_txn(&mut *write, pack, tid, frame)?;
+                }
                 write.remove_txn(tid)?;
             }
             write.commit()
@@ -1108,14 +1367,29 @@ impl<'s> Pack<'s> {
             // No finish runs from here to the commit below.
             self.mark_written()?;
             let removed = self.confirm_deltas(removals);
+            let mut frames = Vec::new();
+            if self.window.is_some() {
+                for removal in &removed {
+                    frames.push(store.backend.raw_get(RawTable::TextDeltas, &removal.key)?);
+                }
+            }
             let written = (|| {
                 let mut write = store.backend.begin_write()?;
-                for removal in &removed {
+                for (i, removal) in removed.iter().enumerate() {
+                    if let (Some(pack), Some(Some(frame))) = (self.window, frames.get(i)) {
+                        let key = moved::window_key(KeySpace::TextDeltas as u8, pack, &removal.key);
+                        put_framed(
+                            &mut *write,
+                            RawTable::Window,
+                            KeySpace::PackWindow,
+                            &key,
+                            frame,
+                        )?;
+                        self.report.windowed += 1;
+                    }
                     write.remove_text(&removal.key)?;
                 }
-                if let Some(watermark) = self.watermark {
-                    write.put_pack_watermark(watermark)?;
-                }
+                self.put_watermark(&mut *write)?;
                 write.commit()
             })();
             if let Err(error) = written {
@@ -1125,6 +1399,7 @@ impl<'s> Pack<'s> {
                 return Err(error);
             }
             self.watermark = None;
+            self.header = None;
             removed
         };
         self.account_deltas(&removed);
@@ -1143,11 +1418,15 @@ impl<'s> Pack<'s> {
     }
 
     /// Add `removed` to the report.
-    fn account(&mut self, removed: &[Removal]) {
+    fn account(&mut self, removed: &[Removal], marked: &HashSet<(Oid, Tid)>) {
         let report = &mut self.report;
         for removal in removed {
             report.records += 1;
             report.bytes += removal.size;
+            if marked.contains(&(removal.oid, removal.tid)) {
+                report.kept += 1;
+                report.kept_bytes += removal.size;
+            }
             if removal.newest && removal.no_later && !self.written.contains(&removal.oid) {
                 report.objects += 1;
             }
@@ -1160,6 +1439,21 @@ impl<'s> Pack<'s> {
             class.bytes += removal.size;
         }
     }
+}
+
+/// Stage `payload` under `key` in `table`, in a frame of `space`.
+fn put_framed(
+    write: &mut (dyn WriteTxn + '_),
+    table: RawTable,
+    space: KeySpace,
+    key: &[u8],
+    payload: &[u8],
+) -> Result<()> {
+    write.raw_put(
+        table,
+        key,
+        &format::encode_frame(space, key, 0, Tid::ZERO, payload),
+    )
 }
 
 /// Return `module.name` of the class of the record `data`. Return

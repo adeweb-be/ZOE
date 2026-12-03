@@ -43,7 +43,7 @@ pub use kv::{
 };
 pub use lock::LockCancel;
 pub use merge::{Mode, Reason, Resolution, Resolved, StructuralMerges};
-pub use pack::{ClassTotals, PackCap, PackReport};
+pub use pack::{ClassTotals, PackCap, PackReport, PackRevert, SPIKE_MARK_MICROS, SPIKE_REACHABLE};
 pub use read::{CurrentRecord, HistoryEntry, LoadedRecord, RecordInfo, Transactions, TxnInfo};
 pub use sequence::Sequence;
 pub use store::{Migrated, Options, Store, WriteLog};

@@ -114,6 +114,29 @@ pub struct BatchPlan {
     pub(crate) deferred: bool,
 }
 
+/// A table that the pack-safety spike reads and writes as raw bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RawTable {
+    /// `records`.
+    Records,
+    /// `blobs`.
+    Blobs,
+    /// `txns`.
+    Txns,
+    /// `text_deltas`.
+    TextDeltas,
+    /// `pack_window`.
+    Window,
+    /// `pack_marks`.
+    Marks,
+    /// `pack_kept`.
+    Kept,
+}
+
+fn spike_unsupported() -> ZoeError {
+    ZoeError::Format("this backend has no raw access".to_owned())
+}
+
 /// The work that a backend runs before a durable commit that makes deferred
 /// commits durable. The blob store places the blobs that wait for that
 /// commit, so a durable blob record always has its file.
@@ -399,6 +422,23 @@ pub trait Backend: Send + Sync {
     #[cfg(feature = "testing")]
     fn remove_record_for_test(&self, _oid: Oid, _tid: Tid) -> Result<()> {
         Err(ZoeError::Backend("this backend has no test hooks".into()))
+    }
+
+    /// Return the bytes of the row `key` of `table`, as stored.
+    fn raw_get(&self, _table: RawTable, _key: &[u8]) -> Result<Option<Bytes>> {
+        Err(spike_unsupported())
+    }
+
+    /// Return at most `limit` rows of `table` from `from`, included, to
+    /// `to`, excluded, in key order, as stored.
+    fn raw_range(
+        &self,
+        _table: RawTable,
+        _from: &[u8],
+        _to: Option<&[u8]>,
+        _limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        Err(spike_unsupported())
     }
 
     /// Return the end of the reserved values of the sequence `name`: the
@@ -706,6 +746,29 @@ pub trait WriteTxn {
     /// empty. Only `zoe migrate` calls it. The default fails.
     fn migrate_format(&mut self) -> Result<()> {
         Err(ZoeError::Backend("no migration in this backend".into()))
+    }
+
+    /// Put `value` under `key` in `table`, as it is. A row of `txns` does
+    /// not move the last tid.
+    fn raw_put(&mut self, _table: RawTable, _key: &[u8], _value: &[u8]) -> Result<()> {
+        Err(spike_unsupported())
+    }
+
+    /// Remove the row `key` of `table`. Tell if it was there.
+    fn raw_remove(&mut self, _table: RawTable, _key: &[u8]) -> Result<bool> {
+        Err(spike_unsupported())
+    }
+
+    /// Put the record frame `frame` of `oid` at `tid` back, with its key in
+    /// the transaction index, and count its oid as a commit does.
+    fn put_record_back(&mut self, _oid: Oid, _tid: Tid, _frame: &[u8]) -> Result<()> {
+        Err(spike_unsupported())
+    }
+
+    /// Set the pack watermark to `tid`, lower or higher. `Tid::ZERO`
+    /// removes the row.
+    fn set_pack_watermark(&mut self, _tid: Tid) -> Result<()> {
+        Err(spike_unsupported())
     }
 
     /// Commit the staged writes. The writes are durable when this returns.
