@@ -324,6 +324,7 @@ impl WriteTxn for RedbWrite<'_> {
             }
             Framed::Kv(flavour, row, frame) => kv::put_frame(&self.txn, flavour, row, frame),
             Framed::Text(key, frame) => text::put_frame(&self.txn, key, frame),
+            Framed::Message(key, frame) => super::outbox::put_frame(&self.txn, key, frame),
         }
     }
 
@@ -354,6 +355,8 @@ impl WriteTxn for RedbWrite<'_> {
         if !removed {
             return Err(ZoeError::CorruptTxn { tid });
         }
+        // The derivations of a record go with it.
+        super::outbox::remove_derivations(&self.txn, oid, tid)?;
         Ok(())
     }
 
@@ -434,6 +437,10 @@ impl WriteTxn for RedbWrite<'_> {
 
     fn put_text(&mut self, key: &[u8], prev: Tid, payload: &[u8]) -> Result<()> {
         text::put(&self.txn, key, prev, payload, self.compression)
+    }
+
+    fn put_message(&mut self, key: &[u8], payload: &[u8]) -> Result<()> {
+        super::outbox::put(&self.txn, key, payload, self.compression)
     }
 
     fn remove_text(&mut self, key: &[u8]) -> Result<()> {

@@ -578,6 +578,13 @@ impl Backend for RedbBackend {
         kv::has(&self.db, flavour)
     }
 
+    fn redb_database(&self) -> Option<std::sync::Arc<::redb::Database>> {
+        match &self.db {
+            super::Db::ReadWrite(db) => Some(db.clone()),
+            super::Db::ReadOnly(_) => None,
+        }
+    }
+
     fn text_newest(&self, prefix: &[u8], before: Tid) -> Result<Option<(Bytes, Bytes)>> {
         text::newest(&self.db, prefix, before)
     }

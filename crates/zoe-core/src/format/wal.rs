@@ -277,6 +277,8 @@ pub(crate) enum OpKind {
     Expiry,
     /// A text delta or a clear delta.
     Text,
+    /// A message of the outbox (prototype of ADR 0064).
+    Message,
 }
 
 impl OpKind {
@@ -291,6 +293,7 @@ impl OpKind {
             OpKind::RemoveDurable => 7,
             OpKind::Expiry => 8,
             OpKind::Text => 9,
+            OpKind::Message => 10,
         }
     }
 
@@ -305,6 +308,7 @@ impl OpKind {
             7 => OpKind::RemoveDurable,
             8 => OpKind::Expiry,
             9 => OpKind::Text,
+            10 => OpKind::Message,
             _ => return None,
         })
     }
@@ -537,6 +541,27 @@ impl EntryBuilder {
         Ok(())
     }
 
+    /// Add the message `key`, a key of `outbox`, whose frame `frame`
+    /// appends to the bytes, to the current commit. The messages of a
+    /// commit come after its deltas.
+    pub(crate) fn message(
+        &mut self,
+        key: &[u8],
+        frame: impl FnOnce(&mut Vec<u8>),
+    ) -> Result<(), Refused> {
+        let tid = self.tid()?;
+        let key = self.keyed(OpKind::Message, key)?;
+        let frame = self.framed(frame);
+        self.push(Op {
+            kind: OpKind::Message,
+            tid,
+            oid: Oid(0),
+            key,
+            frame,
+        });
+        Ok(())
+    }
+
     fn key_only(&mut self, kind: OpKind, key: &[u8]) -> Result<(), Refused> {
         let tid = self.tid()?;
         let key = self.keyed(kind, key)?;
@@ -579,7 +604,7 @@ impl EntryBuilder {
     fn push(&mut self, op: Op) {
         let commit = self.commits.last().expect("an op follows a commit");
         debug_assert!(
-            op.kind == OpKind::Text
+            matches!(op.kind, OpKind::Text | OpKind::Message)
                 || self.ops[commit.ops.clone()]
                     .last()
                     .is_none_or(|last| last.kind != OpKind::Text),
@@ -649,7 +674,10 @@ pub(crate) fn parse(bytes: &[u8], header: &EntryHeader) -> Result<(Vec<Op>, Vec<
             _ => {
                 let len = u16_at(bytes, take(&mut at, 2)?.start) as usize;
                 op.key = take(&mut at, len)?;
-                if matches!(kind, OpKind::Ephemeral | OpKind::Durable | OpKind::Text) {
+                if matches!(
+                    kind,
+                    OpKind::Ephemeral | OpKind::Durable | OpKind::Text | OpKind::Message
+                ) {
                     let len = u32_at(bytes, take(&mut at, 4)?.start) as usize;
                     op.frame = take(&mut at, len)?;
                 }

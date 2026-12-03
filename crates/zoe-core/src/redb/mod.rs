@@ -39,6 +39,7 @@ use crate::format::{self, Compression, KeySpace};
 use crate::types::{Oid, Tid};
 
 mod kv;
+pub(crate) mod outbox;
 mod read;
 #[cfg(test)]
 mod tests;

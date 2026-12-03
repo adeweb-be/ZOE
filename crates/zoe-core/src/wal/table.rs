@@ -203,6 +203,8 @@ impl Table {
                         }
                         self.texts.insert(key.to_vec(), place);
                     }
+                    // The prototype indexes no message: a read folds first.
+                    OpKind::Message => {}
                     kind => {
                         let flavour = kind.flavour().expect("a namespace op");
                         let write = matches!(kind, OpKind::Ephemeral | OpKind::Durable);
@@ -307,6 +309,7 @@ impl Table {
                         }
                         self.texts.remove(key);
                     }
+                    OpKind::Message => {}
                     kind => {
                         let flavour = kind.flavour().expect("a namespace op");
                         let rows = &mut self.rows[index(flavour)];
