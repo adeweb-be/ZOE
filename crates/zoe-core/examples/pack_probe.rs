@@ -126,6 +126,12 @@ fn main() {
     let limit = Duration::from_secs(args.get(3).map_or(600, |s| s.parse().unwrap()));
     let step: usize = args.get(4).map_or(100, |s| s.parse().unwrap());
     let pause_ms: u64 = args.get(5).map_or(2, |s| s.parse().unwrap());
+    if mode == "migrate" {
+        let t = Instant::now();
+        let migrated = Store::migrate(dir);
+        eprintln!("migrate {:.1}s: {migrated:?}", t.elapsed().as_secs_f64());
+        return;
+    }
     let retention = (mode == "window").then_some(Duration::from_secs(86_400));
     let options = Options {
         pack_retention: retention,
@@ -146,6 +152,30 @@ fn main() {
         hwm_mb()
     );
     if mode == "info" {
+        return;
+    }
+    if mode == "churn" {
+        // Rewrite `limit` objects with their own data, 1,000 for each
+        // commit, so that a pack has old revisions to remove.
+        let n = limit.as_secs() as usize;
+        let oids = sample(&store, n);
+        let t = Instant::now();
+        for chunk in oids.chunks(1000) {
+            let mut txn = store.tpc_begin(b"churn", b"", b"").unwrap();
+            for &oid in chunk {
+                if let Ok((data, serial)) = store.load(oid) {
+                    txn.store(oid, serial, &data).unwrap();
+                }
+            }
+            txn.vote().unwrap();
+            txn.finish().unwrap();
+        }
+        eprintln!(
+            "churn {} objects in {:.1}s, objects={:?}",
+            oids.len(),
+            t.elapsed().as_secs_f64(),
+            store.object_count()
+        );
         return;
     }
     if mode == "dry" {
