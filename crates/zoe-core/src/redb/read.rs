@@ -13,9 +13,10 @@ use super::KV_EXPIRY;
 use super::write::RedbWrite;
 use super::{
     BLOBS, Bounds, Db, META, META_PACK_WATERMARK, RECORDS, RedbBackend, SEQUENCES, TXN_OIDS, TXNS,
-    backend, corrupt_index, corrupt_record, corrupt_txn, inside, kv, newest, open_optional,
-    refused, text,
+    backend, bad_key, bytes_table, corrupt_index, corrupt_record, corrupt_txn, inside, kv, newest,
+    open_optional, refused, text,
 };
+use crate::backend::RawTable;
 use crate::backend::{
     Backend, BeforeSync, BlobRecord, Bytes, Record, RecordEncoding, RecordMeta, TxnIter, TxnMeta,
     TxnRecords, WriteTxn,
@@ -505,6 +506,62 @@ impl Backend for RedbBackend {
     #[cfg(feature = "testing")]
     fn remove_record_for_test(&self, oid: Oid, tid: Tid) -> Result<()> {
         self.remove_for_test(RECORDS, &format::record_key(oid, tid), oid)
+    }
+
+    fn raw_get(&self, table: RawTable, key: &[u8]) -> Result<Option<Bytes>> {
+        let txn = self.db.begin_read().map_err(backend)?;
+        let value = match table {
+            RawTable::Records | RawTable::Blobs => {
+                let key: [u8; 16] = key.try_into().map_err(|_| bad_key())?;
+                let def = if table == RawTable::Records {
+                    RECORDS
+                } else {
+                    BLOBS
+                };
+                let Some(rows) = open_optional(&txn, def)? else {
+                    return Ok(None);
+                };
+                rows.get(&key).map_err(backend)?.map(|v| v.value().to_vec())
+            }
+            RawTable::Txns => {
+                let key: [u8; 8] = key.try_into().map_err(|_| bad_key())?;
+                let rows = txn.open_table(TXNS).map_err(backend)?;
+                rows.get(&key).map_err(backend)?.map(|v| v.value().to_vec())
+            }
+            other => {
+                let def = bytes_table(other).expect("a table of bytes");
+                let Some(rows) = open_optional(&txn, def)? else {
+                    return Ok(None);
+                };
+                rows.get(key).map_err(backend)?.map(|v| v.value().to_vec())
+            }
+        };
+        Ok(value)
+    }
+
+    fn raw_range(
+        &self,
+        table: RawTable,
+        from: &[u8],
+        to: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        let def = bytes_table(table).ok_or_else(bad_key)?;
+        let txn = self.db.begin_read().map_err(backend)?;
+        let Some(rows) = open_optional(&txn, def)? else {
+            return Ok(Vec::new());
+        };
+        let range = match to {
+            Some(to) => rows.range::<&[u8]>(from..to),
+            None => rows.range::<&[u8]>(from..),
+        }
+        .map_err(backend)?;
+        let mut out = Vec::new();
+        for entry in range.take(limit) {
+            let (key, value) = entry.map_err(backend)?;
+            out.push((key.value().to_vec(), value.value().to_vec()));
+        }
+        Ok(out)
     }
 
     fn sequence_end(&self, name: &str) -> Result<Option<u64>> {

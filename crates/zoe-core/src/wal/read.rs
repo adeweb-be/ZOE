@@ -469,6 +469,20 @@ impl Backend for Logged {
         self.core.redb.pack_watermark()
     }
 
+    fn raw_get(&self, table: crate::backend::RawTable, key: &[u8]) -> Result<Option<Bytes>> {
+        self.core.redb.raw_get(table, key)
+    }
+
+    fn raw_range(
+        &self,
+        table: crate::backend::RawTable,
+        from: &[u8],
+        to: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        self.core.redb.raw_range(table, from, to, limit)
+    }
+
     fn object_count(&self) -> Option<u64> {
         self.core.redb.object_count()
     }

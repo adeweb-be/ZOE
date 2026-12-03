@@ -68,6 +68,7 @@
 //! with an empty value and no frame. `text` gives their keys.
 
 pub mod blob;
+pub mod pack;
 pub(crate) mod text;
 pub(crate) mod wal;
 
@@ -127,6 +128,12 @@ pub enum KeySpace {
     KvDurable = 8,
     /// The text deltas, in `text_deltas`.
     TextDeltas = 9,
+    /// The rows of the retention window, in `pack_window` (spike).
+    PackWindow = 13,
+    /// The marks of the kept revisions, in `pack_marks` (spike).
+    PackMarks = 14,
+    /// The kept revisions that left `records`, in `pack_kept` (spike).
+    PackKept = 15,
 }
 
 impl KeySpace {
