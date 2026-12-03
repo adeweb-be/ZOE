@@ -552,6 +552,45 @@ fn corrupt() -> io::Error {
     )
 }
 
+/// Measure the encode and the decode of a frame of `size` bytes of data,
+/// `rounds` times each, in the key space `records` (spike). Return the
+/// mean time of one encode and of one decode, in nanoseconds. The frames
+/// are sealed when a store with a key is open in the process.
+pub fn spike_measure_frames(size: usize, rounds: u32) -> (f64, f64) {
+    use crate::format::{KeySpace, decode_frame, encode_frame};
+    use crate::types::Tid;
+    let data: Vec<u8> = (0..size).map(|i| (i * 31 % 251) as u8).collect();
+    let key = [7u8; 16];
+    let start = std::time::Instant::now();
+    let mut frame = Vec::new();
+    for _ in 0..rounds {
+        frame = std::hint::black_box(encode_frame(KeySpace::Records, &key, 0, Tid(1), &data));
+    }
+    let encode = start.elapsed().as_nanos() as f64 / f64::from(rounds);
+    let start = std::time::Instant::now();
+    for _ in 0..rounds {
+        let decoded = decode_frame(KeySpace::Records, &key, &frame).unwrap();
+        std::hint::black_box(decoded.data.len());
+    }
+    let decode = start.elapsed().as_nanos() as f64 / f64::from(rounds);
+    (encode, decode)
+}
+
+/// Measure the cost of a key of its own for each frame (spike): a BLAKE3
+/// derivation and the set-up of an AES-256-GCM key. Return nanoseconds.
+pub fn spike_measure_key_setup(rounds: u32) -> f64 {
+    let base = random::<32>();
+    let start = std::time::Instant::now();
+    for i in 0..rounds {
+        let key = blake3::keyed_hash(&base, &u64::from(i).to_le_bytes());
+        let aead = LessSafeKey::new(
+            UnboundKey::new(&AES_256_GCM, key.as_bytes()).expect("a key of 32 bytes"),
+        );
+        std::hint::black_box(&aead);
+    }
+    start.elapsed().as_nanos() as f64 / f64::from(rounds)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -617,43 +656,4 @@ mod tests {
         assert_eq!(row.len(), KEY_ROW_LEN);
         assert!(install(&other, &row).is_err());
     }
-}
-
-/// Measure the encode and the decode of a frame of `size` bytes of data,
-/// `rounds` times each, in the key space `records` (spike). Return the
-/// mean time of one encode and of one decode, in nanoseconds. The frames
-/// are sealed when a store with a key is open in the process.
-pub fn spike_measure_frames(size: usize, rounds: u32) -> (f64, f64) {
-    use crate::format::{KeySpace, decode_frame, encode_frame};
-    use crate::types::Tid;
-    let data: Vec<u8> = (0..size).map(|i| (i * 31 % 251) as u8).collect();
-    let key = [7u8; 16];
-    let start = std::time::Instant::now();
-    let mut frame = Vec::new();
-    for _ in 0..rounds {
-        frame = std::hint::black_box(encode_frame(KeySpace::Records, &key, 0, Tid(1), &data));
-    }
-    let encode = start.elapsed().as_nanos() as f64 / f64::from(rounds);
-    let start = std::time::Instant::now();
-    for _ in 0..rounds {
-        let decoded = decode_frame(KeySpace::Records, &key, &frame).unwrap();
-        std::hint::black_box(decoded.data.len());
-    }
-    let decode = start.elapsed().as_nanos() as f64 / f64::from(rounds);
-    (encode, decode)
-}
-
-/// Measure the cost of a key of its own for each frame (spike): a BLAKE3
-/// derivation and the set-up of an AES-256-GCM key. Return nanoseconds.
-pub fn spike_measure_key_setup(rounds: u32) -> f64 {
-    let base = random::<32>();
-    let start = std::time::Instant::now();
-    for i in 0..rounds {
-        let key = blake3::keyed_hash(&base, &u64::from(i).to_le_bytes());
-        let aead = LessSafeKey::new(
-            UnboundKey::new(&AES_256_GCM, key.as_bytes()).expect("a key of 32 bytes"),
-        );
-        std::hint::black_box(&aead);
-    }
-    start.elapsed().as_nanos() as f64 / f64::from(rounds)
 }
