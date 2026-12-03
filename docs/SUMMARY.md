@@ -89,6 +89,7 @@
   - [0060. The native text index: the text deltas, ZOE format 4, tantivy and ZoeTextIndex](adr/0060-the-native-text-index.md)
   - [0061. The security index: the inherited inputs of `allowedRolesAndUsers`](adr/0061-the-security-index.md)
   - [0062. The feed and the admin calls](adr/0062-the-feed-and-the-admin-calls.md)
+  - [0064. The outbox and the derivations](adr/0064-the-outbox-and-the-derivations.md)
 
 # Reference
 
@@ -118,6 +119,7 @@
   - [The cold build of the mirror waits on the sort of the keys of `object_provides`](findings/cold-build.md)
   - [A prefetch of the chain of a path saves 2 to 5 % of a cold Plone request](findings/path-prefetch.md)
   - [The order over several containers, the navigation and `navtree`](findings/order-over-several-containers.md)
+  - [The transactional outbox and the derivations, with plone.scale as the first consumer](spikes/outbox-and-derivations.md)
 - [Known upstream issues]()
   - [persistent loses the state of an object on CPython 3.14t](findings/persistent-inline-values.md)
   - [zodbpickle turns the GIL on at `import ZODB` on CPython 3.14t](findings/zodbpickle-free-threading.md)
