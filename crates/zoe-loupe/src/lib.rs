@@ -1,29 +1,37 @@
 //! The Rust side of Loupe, the desktop inspector. The window code lives
 //! in `apps/loupe/`.
 //!
+//! Loupe reads a [`Source`]: a store folder or a running server. The same
+//! screens read both, through the same calls.
+//!
 //! [`Folder`] opens a store folder for reads only and holds the lock of
-//! the store. It shows each object as an [`Object`]: the class, the oid,
-//! the serial, the size, the decoded state as JSON and the outbound
-//! references. It resolves the paths of a Plone site. It writes to the
-//! folder only to repair a store that a writer left open, at the open.
+//! the store. It writes to the folder only to repair a store that a writer
+//! left open, at the open. [`Server`] connects to a running server through
+//! `zoe-client`, over the ZEO protocol, as any client does, and only
+//! reads.
 //!
-//! Loupe also travels in time. [`Folder::as_of`] gives a [`Snapshot`]: the
-//! store as it was after a transaction. [`Folder::history`] lists the
-//! revisions of an object, and [`Folder::diff`] compares the decoded
-//! states of two revisions.
+//! Each object shows as an [`Object`]: the class, the oid, the serial, the
+//! size, the decoded state as JSON and the outbound references. Loupe
+//! resolves the paths of a Plone site.
 //!
-//! The space screen measures the store. [`Folder::space`] gives the space
-//! of each class, the blobs, the largest records and the growth.
-//! [`Folder::path_size`] and [`Folder::path_space`] give the size of a
-//! path and of its items. [`Folder::reclaimable`] gives what a pack would
-//! remove. A long call takes a progress function that can stop it.
+//! Loupe also travels in time. `as_of` gives a [`Snapshot`]: the store as
+//! it was after a transaction. `history` lists the revisions of an object,
+//! and `diff` compares the decoded states of two revisions.
+//!
+//! The space screen measures the store. `space` gives the space of each
+//! class, the blobs, the largest records and the growth. `path_size` and
+//! `path_space` give the size of a path and of its items.
+//! [`Folder::reclaimable`] gives what a pack would remove. A long call
+//! takes a progress function that can stop it.
 
 mod diff;
 mod folder;
 mod ids;
 mod model;
 mod path;
+mod server;
 mod snapshot;
+mod source;
 mod space;
 mod state;
 mod text;
@@ -34,7 +42,9 @@ pub use diff::Change;
 pub use folder::{Folder, HISTORY_LIMIT};
 pub use ids::{oid_repr, parse_oid, parse_tid, tid_repr};
 pub use model::{MAX_NOTE, Object, Reference, Revision, note};
+pub use server::{Server, Settings, TlsSettings};
 pub use snapshot::Snapshot;
+pub use source::{Source, Transactions};
 pub use space::{
     Growth, ITEM_LIMIT, Large, Others, PathItem, PathSpace, Progress, Reclaim, Space, Totals, Walk,
 };
@@ -90,6 +100,33 @@ pub enum Error {
     /// The progress function of a long call stopped it.
     #[error("the walk stopped before its end")]
     Stopped,
+
+    /// The connection to a server did not open. For example, the address
+    /// does not resolve, a TLS file does not read, or the server refuses
+    /// the connection, the handshake or the storage.
+    #[error("{address}: the connection failed: {message}")]
+    Connect {
+        /// The address of the settings.
+        address: String,
+        /// The reason, without key material.
+        message: String,
+    },
+
+    /// The connection to the server is lost or closed.
+    #[error("{address}: the connection to the server is lost")]
+    Disconnected {
+        /// The address of the settings.
+        address: String,
+    },
+
+    /// The server answered with an error, or broke the protocol.
+    #[error("{address}: {message}")]
+    Server {
+        /// The address of the settings.
+        address: String,
+        /// The error of the server, with its class.
+        message: String,
+    },
 }
 
 /// The result type of Loupe.

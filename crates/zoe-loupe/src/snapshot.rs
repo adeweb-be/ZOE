@@ -1,32 +1,32 @@
-//! A view of a store folder as of a tid, and the reads of a record in it.
+//! A view of a source as of a tid, and the reads of a record in it.
 //!
 //! Each read of a record goes through `Snapshot::load`, which loads with
-//! `load_before` at the tid of the view. The other reads change only what
+//! `load_before` at the tid of the view, from a folder or from a server. The other reads change only what
 //! they give for a record that does not decode, or for an oid without a
 //! record in the view.
 
 use zoe_core::{Oid, Tid, ZoeError};
 use zoe_pickle::Tree;
 
-use crate::folder::Folder;
 use crate::model::Object;
+use crate::source::Source;
 use crate::{Error, Result, path, state};
 
-/// A view of a store folder as of a tid. It shows each object as it was
-/// after the last transaction at or before that tid.
+/// A view of a store folder or of a server as of a tid. It shows each
+/// object as it was after the last transaction at or before that tid.
 ///
 /// Every read of a view loads with `load_before` at the same tid. So a
-/// view never mixes the revisions of two tids.
+/// view never mixes the revisions of two tids, on a server too.
 #[derive(Clone, Copy)]
 pub struct Snapshot<'a> {
-    folder: &'a Folder,
+    source: &'a dyn Source,
     tid: Tid,
 }
 
 impl<'a> Snapshot<'a> {
-    /// Return the view of `folder` as of `tid`.
-    pub(crate) fn new(folder: &'a Folder, tid: Tid) -> Self {
-        Snapshot { folder, tid }
+    /// Return the view of `source` as of `tid`.
+    pub(crate) fn new(source: &'a dyn Source, tid: Tid) -> Self {
+        Snapshot { source, tid }
     }
 }
 
@@ -102,8 +102,8 @@ impl Snapshot<'_> {
         // view includes its own tid. `Tid::MAX` is after every
         // transaction, so the saturated add loses no record.
         let before = Tid(self.tid.0.saturating_add(1));
-        match self.folder.store().load_before(oid, before)? {
-            Some(record) => Ok((record.data, record.serial)),
+        match self.source.load_before(oid, before)? {
+            Some(found) => Ok(found),
             None => Err(Error::NoRecordAsOf { oid, tid: self.tid }),
         }
     }
@@ -139,10 +139,12 @@ impl Snapshot<'_> {
             Ok(tree) => Ok(Some(tree)),
             // `load_before` gives `NotFound` for a deletion and for an oid
             // without a record. Only the oid of a deletion has a history.
-            Err(Error::Store(ZoeError::NotFound { .. }))
-                if self.folder.store().history(oid, 1).is_ok() =>
-            {
-                Ok(None)
+            Err(error @ Error::Store(ZoeError::NotFound { .. })) => {
+                match self.source.revisions(oid, 1) {
+                    Ok(_) => Ok(None),
+                    Err(Error::Store(ZoeError::NotFound { .. })) => Err(error),
+                    Err(other) => Err(other),
+                }
             }
             Err(error) => Err(error),
         }
@@ -173,7 +175,7 @@ mod tests {
     use zoe_pickle::testing::{record_with_put, reference_to_put as reference};
 
     use super::*;
-    use crate::fresh_dir;
+    use crate::{Folder, fresh_dir};
 
     #[test]
     fn a_view_before_the_first_record_of_an_object_has_no_record() {

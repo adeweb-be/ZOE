@@ -79,7 +79,10 @@ zoe-wire = { workspace = true, optional = true }
 # The reader of the files of `zoe export --parquet`.
 parquet.workspace = true
 rmpv.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+# The server mode of Loupe, in `tests/loupe_server.rs`.
+zoe-loupe.workspace = true
 # This crate with the simulator. Cargo builds dev-dependencies only for
 # tests, examples and benchmarks.
 zoe-server = { workspace = true, features = ["sim"] }

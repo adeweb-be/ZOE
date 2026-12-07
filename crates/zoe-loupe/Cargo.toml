@@ -9,11 +9,19 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+# The values of the calls of the server mode.
+rmpv.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+# The runtime of the client of the server mode.
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+# The client of the server mode.
+zoe-client.workspace = true
 zoe-core.workspace = true
 zoe-pickle.workspace = true
+# The class names of the errors of the server, and the ids on the wire.
+zoe-wire.workspace = true
 
 [dev-dependencies]
 # The test directories of `zoe_core::testing`, which the drop removes.

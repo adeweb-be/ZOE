@@ -3650,11 +3650,15 @@ dependencies = [
 name = "zoe-loupe"
 version = "0.0.0"
 dependencies = [
+ "rmpv",
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
+ "zoe-client",
  "zoe-core",
  "zoe-pickle",
+ "zoe-wire",
 ]
 
 [[package]]
@@ -3708,6 +3712,7 @@ dependencies = [
  "redb",
  "rmpv",
  "rustls",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-rustls",
