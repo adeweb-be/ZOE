@@ -18,12 +18,13 @@ The recipe builds a release app into `target/loupe` and starts it. The recipes o
 
 Type the path of a store folder in the field "Store folder" and press "Open", or press "Browse". Loupe holds the lock of the store while the folder is open. So stop the Zope instance or the server first, or open a copy of the store: a restore of a backup is one (see [Back up and restore](backup-restore.md)).
 
-Loupe writes nothing to a store that was closed cleanly. A store that a writer left open gets a repair at the open, and the window says so: `<path>: the store was not closed cleanly: repaired the store` (see [Verify and repair](verify-repair.md#a-store-that-was-not-closed-cleanly)).
+Loupe changes no byte of a store that was closed cleanly. It keeps its index of inbound references in the directory `loupe-index` of the store folder (see [The object browser](#the-object-browser)). A store that a writer left open gets a repair at the open, and the window says so: `<path>: the store was not closed cleanly: repaired the store` (see [Verify and repair](verify-repair.md#a-store-that-was-not-closed-cleanly)).
 
 ## The object browser
 
 - The tree starts at the root object. Below each object are the objects that it refers to.
 - The pane shows the class, the oid, the serial, the size, the decoded state and the references of one object. The pane shows the start of a large state, and a button shows all of it.
+- The inbound references of the object are the objects whose record refers to it. They come from an index that Loupe builds in the background the first time that it opens a folder, and keeps in the directory `loupe-index` of the folder. A later open reads the index and reads again only the objects that changed since, unless a pack ran: then Loupe builds the index again. While the index builds, the pane shows its progress and no list. The list is of the last transaction, whatever the field "As of" holds. A folder that Loupe cannot write shows no inbound references. You can remove `loupe-index` when Loupe does not have the folder open: the next open builds it again.
 - The field "Path" of the pane takes a path from the Zope application, such as `/Plone/news`. Press Enter to open that object.
 - The buttons "Objects" and "Space" switch between the object browser and the space screen.
 
@@ -49,4 +50,4 @@ Each measure reads the whole store, so it takes time on a large store. The scree
 
 ## Not built yet
 
-Loupe does not connect to a server, does not follow a live store, and does not edit. It shows no inbound references.
+Loupe does not connect to a server, does not follow a live store, and does not edit.
