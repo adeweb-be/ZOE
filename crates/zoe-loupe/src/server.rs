@@ -165,11 +165,9 @@ impl Server {
         let (address, host) = parse_address(&settings.address).map_err(failed)?;
         let mut endpoint = Endpoint::new(address);
         if let Some(tls) = &settings.tls {
-            let name = tls
-                .server_hostname
-                .clone()
-                .or(host)
-                .ok_or_else(|| failed("TLS on a unix domain socket needs the server name".into()))?;
+            let name = tls.server_hostname.clone().or(host).ok_or_else(|| {
+                failed("TLS on a unix domain socket needs the server name".into())
+            })?;
             let loaded = Tls::load(&tls.options()).map_err(failed)?;
             endpoint = endpoint
                 .tls(loaded, &name)
@@ -483,9 +481,11 @@ fn parse_address(text: &str) -> std::result::Result<(Address, Option<String>), S
         .map_err(|error| format!("the address does not resolve: {error}"))?
         .next()
         .ok_or_else(|| "the address does not resolve".to_owned())?;
-    let host = text
-        .rsplit_once(':')
-        .map(|(host, _)| host.trim_start_matches('[').trim_end_matches(']').to_owned());
+    let host = text.rsplit_once(':').map(|(host, _)| {
+        host.trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_owned()
+    });
     Ok((Address::Tcp(addr), host))
 }
 
@@ -557,7 +557,12 @@ mod tests {
 
     #[test]
     fn a_reply_of_record_iternext_is_a_current_record() {
-        let reply = Value::Array(vec![p64(1), p64(0x0100), Value::Binary(b"x".to_vec()), p64(3)]);
+        let reply = Value::Array(vec![
+            p64(1),
+            p64(0x0100),
+            Value::Binary(b"x".to_vec()),
+            p64(3),
+        ]);
         assert_eq!(
             current_record(&reply).unwrap(),
             CurrentRecord {
@@ -567,7 +572,12 @@ mod tests {
                 next: Some(Oid(3)),
             }
         );
-        let last = Value::Array(vec![p64(3), p64(0x0100), Value::Binary(Vec::new()), Value::Nil]);
+        let last = Value::Array(vec![
+            p64(3),
+            p64(0x0100),
+            Value::Binary(Vec::new()),
+            Value::Nil,
+        ]);
         assert_eq!(current_record(&last).unwrap().next, None);
         assert!(current_record(&Value::Nil).is_err());
     }
@@ -593,6 +603,9 @@ mod tests {
             ..TlsSettings::default()
         });
         let error = Server::connect(&settings).err().unwrap();
-        assert!(error.to_string().contains("/nonexistent/loupe.pem"), "{error}");
+        assert!(
+            error.to_string().contains("/nonexistent/loupe.pem"),
+            "{error}"
+        );
     }
 }

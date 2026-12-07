@@ -127,8 +127,14 @@ fn generate(dir: &Path) -> Generated {
 
     // The deletion: the last object of the fixture.
     let deleted = *oids.last().unwrap();
-    let serial = store.load_before(deleted, Tid::MAX).unwrap().unwrap().serial;
-    let mut txn = store.tpc_begin(b"editor", b"delete an object", b"").unwrap();
+    let serial = store
+        .load_before(deleted, Tid::MAX)
+        .unwrap()
+        .unwrap()
+        .serial;
+    let mut txn = store
+        .tpc_begin(b"editor", b"delete an object", b"")
+        .unwrap();
     txn.delete(deleted, serial).unwrap();
     txn.vote().unwrap();
     tids.push(txn.finish().unwrap());
@@ -268,7 +274,11 @@ fn the_screens_of_a_server_equal_the_screens_of_its_folder() {
     // Each history, and the diffs between its revisions, a deletion
     // included.
     for oid in generated.oids.iter().chain([&Oid(0xffff)]) {
-        assert_eq!(json(server.history(*oid)), json(folder.history(*oid)), "{oid:?}");
+        assert_eq!(
+            json(server.history(*oid)),
+            json(folder.history(*oid)),
+            "{oid:?}"
+        );
         let Ok(revisions) = folder.history(*oid) else {
             continue;
         };
@@ -312,7 +322,13 @@ fn the_space_of_a_server_equals_the_space_of_its_folder() {
         both.generated.tids.len()
     );
 
-    for path in ["/", "/plone", "/plone/folder", "/plone/big", "/plone/missing"] {
+    for path in [
+        "/",
+        "/plone",
+        "/plone/folder",
+        "/plone/big",
+        "/plone/missing",
+    ] {
         assert_eq!(
             json(server.path_space(path, go_on)),
             json(folder.path_space(path, go_on)),
@@ -360,7 +376,11 @@ fn a_commit_of_another_client_shows_at_the_last_tid_and_never_as_of_an_older_tid
     let server: &dyn Source = &loupe;
     let folder: &dyn Source = &both.folder;
     let old = server.last_transaction().unwrap();
-    let doc = server.latest().unwrap().resolve("/plone/folder/doc").unwrap();
+    let doc = server
+        .latest()
+        .unwrap()
+        .resolve("/plone/folder/doc")
+        .unwrap();
 
     // Another client writes a new revision of the document.
     let mut other = both.serve.client("1");
@@ -372,7 +392,10 @@ fn a_commit_of_another_client_shows_at_the_last_tid_and_never_as_of_an_older_tid
     let latest = server.latest().unwrap();
     let new = latest.object(doc.oid).unwrap();
     assert_eq!(new.serial, tid);
-    assert_eq!(new.class.as_deref(), Some("persistent.mapping.PersistentMapping"));
+    assert_eq!(
+        new.class.as_deref(),
+        Some("persistent.mapping.PersistentMapping")
+    );
     assert_eq!(latest.resolve("/plone/folder/doc").unwrap().serial, tid);
     let history = server.history(doc.oid).unwrap();
     assert_eq!(history[0].tid, tid);
@@ -484,7 +507,11 @@ fn signed(dir: &Path, name: &str, ca: &str, extensions: &str) {
     let subject = format!("/CN={name}");
     let (key, request) = (format!("{name}.key"), format!("{name}.csr"));
     let (ext, cert) = (format!("{name}.ext"), format!("{name}.pem"));
-    let (ca_cert, ca_key, serial) = (format!("{ca}.pem"), format!("{ca}.key"), format!("{ca}.srl"));
+    let (ca_cert, ca_key, serial) = (
+        format!("{ca}.pem"),
+        format!("{ca}.key"),
+        format!("{ca}.srl"),
+    );
     let mut args = vec!["req", "-subj", &subject];
     args.extend_from_slice(NEW_KEY);
     args.extend_from_slice(&["-keyout", &key, "-out", &request]);
