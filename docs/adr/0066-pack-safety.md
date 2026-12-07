@@ -1,6 +1,6 @@
 # 0066. Pack safety: the retention window, the marks of kept revisions, and the paced pack
 
-Status: proposed. Card ZOE-340, a spike (finding: `docs/spikes/pack-safety.md`; prototype: branch `spike/ZOE-340` at `e733d1b3`). This record amends ADR 0025. It gives the design of the retention window and of incremental pack of F26, the mark of a kept revision that the plan of phase 7 assigns to this spike (Q5), and the section of ZOE format 5 that the three mechanisms need. It changes the data model (three tables, two ops of the log) and pack, two red zones. It adds the flags `--revert` and `--keep` of `zoe pack`, the keys `pack-retention`, `pack-step` and `pack-pause`, two calls of a transaction on the wire, and a public Python API: `keep_revision` and `release_revision` of `zoe.Storage` and of `zoe.zeo.ClientStorage`.
+Status: accepted. Card ZOE-340, a spike (finding: `docs/spikes/pack-safety.md`; prototype: branch `spike/ZOE-340` at `e733d1b3`). This record amends ADR 0025. It gives the design of the retention window and of incremental pack of F26, the mark of a kept revision that the plan of phase 7 assigns to this spike (Q5), and the section of ZOE format 5 that the three mechanisms need. It changes the data model (three tables, two ops of the log) and pack, two red zones. It adds the flags `--revert` and `--keep` of `zoe pack`, the keys `pack-retention`, `pack-step` and `pack-pause`, two calls of a transaction on the wire, and a public Python API: `keep_revision` and `release_revision` of `zoe.Storage` and of `zoe.zeo.ClientStorage`.
 
 ## Context
 
