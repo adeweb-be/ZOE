@@ -14,7 +14,7 @@
 
 use rmpv::Value;
 use zoe_wire::extension::{
-    CATALOG_QUERY, KV, LOCK_INTENT, SEQUENCES, SERVER_WRITES, TEXT, TRACE_CONTEXT,
+    CATALOG_QUERY, DERIVATIONS, KV, LOCK_INTENT, SEQUENCES, SERVER_WRITES, TEXT, TRACE_CONTEXT,
 };
 
 use super::method::Method;
@@ -38,7 +38,10 @@ use super::method::Method;
 /// query of the catalog mirror of the store (ADR 0059). `text` adds the
 /// calls of the native text index (ADR 0060): `text_set`, `text_unindex`
 /// and `text_clear` in the transaction, `text_query` and `text_info` on the
-/// read pool.
+/// read pool. `derivations` adds the calls of the derivations of the
+/// records (ADR 0064): `derivation_get` and `derivation_list` on the read
+/// pool, `derivation_put`, `derivation_delete` and `derivation_drop` each
+/// on a thread of its own, all outside the transaction of the connection.
 pub(crate) const SERVED: &[&str] = &[
     SEQUENCES,
     LOCK_INTENT,
@@ -47,6 +50,7 @@ pub(crate) const SERVED: &[&str] = &[
     SERVER_WRITES,
     CATALOG_QUERY,
     TEXT,
+    DERIVATIONS,
 ];
 
 /// Return the names of the declaration `value`, the third argument of

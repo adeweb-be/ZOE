@@ -306,8 +306,11 @@ fn a_put_beside_50_writers_of_the_same_oid_makes_no_vote_fail_and_no_commit_wait
     let committed = Arc::new(AtomicUsize::new(0));
     let writers: Vec<_> = (0..WRITERS)
         .map(|_| {
-            let (store, turn, committed) =
-                (Arc::clone(&store), Arc::clone(&turn), Arc::clone(&committed));
+            let (store, turn, committed) = (
+                Arc::clone(&store),
+                Arc::clone(&turn),
+                Arc::clone(&committed),
+            );
             thread::spawn(move || -> Result<(), ZoeError> {
                 for _ in 0..COMMITS {
                     let _turn = turn.lock().unwrap();
@@ -343,12 +346,18 @@ fn a_put_beside_50_writers_of_the_same_oid_makes_no_vote_fail_and_no_commit_wait
     putter.join().unwrap().unwrap();
     testing::hold_puts(&store, None);
     assert!(putter_ok(&store, oid, first, &value));
-    assert_eq!(store.history(oid, 1_000).unwrap().len(), 1 + WRITERS * COMMITS);
+    assert_eq!(
+        store.history(oid, 1_000).unwrap().len(),
+        1 + WRITERS * COMMITS
+    );
 }
 
 /// Tell if the value of the put of the test of the writers reads back.
 fn putter_ok(store: &Store, oid: Oid, tid: Tid, value: &[u8]) -> bool {
-    store.derivation_get(oid, tid, "plone.scale", "uid").unwrap() == Some(value.to_vec())
+    store
+        .derivation_get(oid, tid, "plone.scale", "uid")
+        .unwrap()
+        == Some(value.to_vec())
 }
 
 #[test]
@@ -363,9 +372,8 @@ fn after_a_new_commit_the_derivation_of_the_old_tid_goes_by_its_retention() {
                 .derivation_put(oid, tid, kind, name, name.as_bytes(), keep)
                 .unwrap()
         };
-        let get = |tid: Tid, kind: &str, name: &str| {
-            store.derivation_get(oid, tid, kind, name).unwrap()
-        };
+        let get =
+            |tid: Tid, kind: &str, name: &str| store.derivation_get(oid, tid, kind, name).unwrap();
         put(t1, "plone.scale", "a", Some(DAY));
         put(t1, "plone.scale", "b", Some(DAY));
         put(t1, "zoe.vectors.m", "0", None);
@@ -523,7 +531,9 @@ fn the_crash_simulation_at_each_point_of_a_put_leaves_the_value_whole_or_absent(
         }
         if image.is_after("synced") {
             assert_eq!(
-                store.derivation_get(oid, tid, "plone.scale", "uid").unwrap(),
+                store
+                    .derivation_get(oid, tid, "plone.scale", "uid")
+                    .unwrap(),
                 Some(new.clone()),
                 "{image:?}"
             );

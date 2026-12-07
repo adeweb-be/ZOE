@@ -590,9 +590,7 @@ pub trait Backend: Send + Sync {
     /// default fails.
     #[cfg(feature = "testing")]
     fn write_derivation_stored(&self, _key: &[u8], _bytes: Option<&[u8]>) -> Result<()> {
-        Err(ZoeError::Backend(
-            "no test hook for the derivations".into(),
-        ))
+        Err(ZoeError::Backend("no test hook for the derivations".into()))
     }
 }
 

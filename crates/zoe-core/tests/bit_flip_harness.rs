@@ -1689,7 +1689,12 @@ fn derived_values(vfs: &MemVfs) -> Vec<DerivedValue> {
     let cases: [(Tid, &'static str, &'static str, Vec<u8>); 4] = [
         (first, "preview", "", Vec::new()),
         (first, "preview", "short", b"a short value".to_vec()),
-        (second, "scale", "thumb", b"a value that zstd shrinks ".repeat(40)),
+        (
+            second,
+            "scale",
+            "thumb",
+            b"a value that zstd shrinks ".repeat(40),
+        ),
         (second, "scale", "large", large),
     ];
     let values: Vec<DerivedValue> = cases

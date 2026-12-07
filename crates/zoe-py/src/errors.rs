@@ -1,5 +1,6 @@
 //! The exceptions that `zoe.Storage` raises: the exceptions of ZODB,
-//! `zoe.WrongThread` and `zoe.storage.Unavailable`. The native client also raises `ClientDisconnected`
+//! `zoe.WrongThread`, `zoe.storage.Unavailable` and
+//! `zoe.storage.CorruptDerivation`. The native client also raises `ClientDisconnected`
 //! of ZEO, and `LockError` of `zc.lockfile` for a cache file that another
 //! open holds.
 //!
@@ -46,6 +47,7 @@ exception!(undo_error, "ZODB.POSException", "UndoError");
 exception!(unsupported, "ZODB.POSException", "Unsupported");
 exception!(wrong_thread, "zoe.storage", "WrongThread");
 exception!(unavailable, "zoe.storage", "Unavailable");
+exception!(corrupt_derivation, "zoe.storage", "CorruptDerivation");
 exception!(
     client_disconnected_error,
     "ZEO.Exceptions",
@@ -96,6 +98,12 @@ pub(crate) fn unavailable_failure(py: Python<'_>, text: String) -> PyErr {
 /// at a snapshot that the text index refuses.
 pub(crate) fn read_conflict_failure(py: Python<'_>, text: String) -> PyErr {
     raise(read_conflict_error(py), (text,), None)
+}
+
+/// Return a `zoe.storage.CorruptDerivation` with the text `text`: a
+/// derivation that does not read (ADR 0064).
+pub(crate) fn corrupt_derivation_failure(py: Python<'_>, text: String) -> PyErr {
+    raise(corrupt_derivation(py), (text,), None)
 }
 
 /// Return a `StorageSystemError` of ZODB with the text `text`.
@@ -161,9 +169,11 @@ impl Failure {
             ZoeError::TextConflict { catalog } => {
                 conflict(py, conflict_error(py), catalog, None, None)
             }
-            ZoeError::InvalidKv(_) | ZoeError::InvalidText(_) => {
-                PyValueError::new_err(self.error.to_string())
-            }
+            ZoeError::InvalidKv(_)
+            | ZoeError::InvalidText(_)
+            | ZoeError::InvalidDerivation(_)
+            | ZoeError::NoRecord { .. } => PyValueError::new_err(self.error.to_string()),
+            ZoeError::CorruptDerivation { .. } => message(corrupt_derivation(py), &self.error),
             ZoeError::Locked
             | ZoeError::Closed
             | ZoeError::Format(_)

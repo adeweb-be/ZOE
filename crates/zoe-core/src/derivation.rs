@@ -198,8 +198,14 @@ fn decode_part(key: &[u8], bytes: &[u8], corrupt: impl FnOnce() -> ZoeError) -> 
 }
 
 /// Return the borrowed bounds of `from` and `to`.
-fn bounds<'a>(from: &'a Bound<Vec<u8>>, to: &'a Bound<Vec<u8>>) -> (Bound<&'a [u8]>, Bound<&'a [u8]>) {
-    (from.as_ref().map(Vec::as_slice), to.as_ref().map(Vec::as_slice))
+fn bounds<'a>(
+    from: &'a Bound<Vec<u8>>,
+    to: &'a Bound<Vec<u8>>,
+) -> (Bound<&'a [u8]>, Bound<&'a [u8]>) {
+    (
+        from.as_ref().map(Vec::as_slice),
+        to.as_ref().map(Vec::as_slice),
+    )
 }
 
 impl Store {
@@ -232,9 +238,8 @@ impl Store {
     ) -> Result<()> {
         self.writable()?;
         let prefix = value_prefix(oid, tid, kind, name)?;
-        let payloads = outbox::derivation_parts(value).ok_or(ZoeError::InvalidDerivation(
-            "a value is longer than 16 MiB",
-        ))?;
+        let payloads = outbox::derivation_parts(value)
+            .ok_or(ZoeError::InvalidDerivation("a value is longer than 16 MiB"))?;
         let compression = self.compression();
         let parts: Vec<(Vec<u8>, Vec<u8>)> = payloads
             .iter()
@@ -411,7 +416,9 @@ impl Store {
         let mut last: Option<Vec<u8>> = None;
         loop {
             let (start, end) = bounds(&from, &to);
-            let rows = self.backend.derivation_rows(start, end, false, SCAN_CHUNK)?;
+            let rows = self
+                .backend
+                .derivation_rows(start, end, false, SCAN_CHUNK)?;
             let full = rows.len() == SCAN_CHUNK;
             for (key, _) in &rows {
                 let value = &key[..key.len().saturating_sub(4)];
@@ -498,13 +505,14 @@ impl Store {
         let Some(value) = value else {
             return;
         };
-        let problem = value.problem().or_else(|| {
-            match self.backend.load_serial(value.oid, value.tid) {
-                Ok(Some(data)) if !data.is_empty() => None,
-                Ok(_) => Some("a value without its record".to_owned()),
-                Err(error) => Some(format!("its record does not read: {error}")),
-            }
-        });
+        let problem =
+            value
+                .problem()
+                .or_else(|| match self.backend.load_serial(value.oid, value.tid) {
+                    Ok(Some(data)) if !data.is_empty() => None,
+                    Ok(_) => Some("a value without its record".to_owned()),
+                    Err(error) => Some(format!("its record does not read: {error}")),
+                });
         match problem {
             Some(problem) => check.findings.push(DerivationFinding {
                 oid: Some(value.oid),

@@ -53,18 +53,25 @@ _zeo_logger = logging.getLogger("ZEO.ClientStorage")
 _MB = 1024**2
 
 # The extensions that the native client declares: those of the client of
-# ZEO, `server_writes` (ADR 0049), `catalog_query` (ADR 0059) and `text`
-# (ADR 0060). With
+# ZEO, `server_writes` (ADR 0049), `catalog_query` (ADR 0059), `text`
+# (ADR 0060) and `derivations` (ADR 0064). With
 # `server_writes`, the vote of the server can write a record that the
 # transaction did not store, and the finish gives every Connection of the
 # process every oid of the commit. The asyncio client does not keep that
 # promise, so it does not declare it. Only the native client gives
-# `catalog_query` and the text calls, so the asyncio client does not declare
-# them either.
+# `catalog_query`, the text calls and the derivations, so the asyncio
+# client does not declare them either.
 _SERVER_WRITES = "server_writes"
 _CATALOG_QUERY = "catalog_query"
 _TEXT = "text"
-_NATIVE_EXTENSIONS = (*EXTENSIONS, _SERVER_WRITES, _CATALOG_QUERY, _TEXT)
+_DERIVATIONS = "derivations"
+_NATIVE_EXTENSIONS = (
+    *EXTENSIONS,
+    _SERVER_WRITES,
+    _CATALOG_QUERY,
+    _TEXT,
+    _DERIVATIONS,
+)
 
 # The protocols of a server for which a `ClientStorage` without `native`
 # takes the asyncio client of ZEO inside: the pickle protocol of a stock
@@ -574,6 +581,7 @@ class _NativeClientStorage(zodb._IntentOwners, ClientStorage):
         # The answer of `catalog_supported` from the last server.
         self._catalog_accepted = False
         self._text_accepted = False
+        self._derivations_accepted = False
 
         from zoe import _zoe
 
@@ -1373,6 +1381,52 @@ class _NativeClientStorage(zodb._IntentOwners, ClientStorage):
         return self._with_server(
             lambda: self._native.text_info(catalog, index, tid, rid)
         )
+
+    # The derivations (ADR 0064). Each call runs outside any transaction,
+    # on the listener. The client caches no value.
+
+    def derivations_supported(self):
+        """Tell if the server accepted `derivations` on the connection.
+        While the client has no server, give the answer of the last server,
+        as `kv_supported` does."""
+        connected = self._native.is_connected()
+        extensions = self._native.extensions()
+        if extensions or (connected and self._native.is_connected()):
+            self._derivations_accepted = _DERIVATIONS in extensions
+        return self._derivations_accepted
+
+    def derivation_put(self, oid, tid, kind, name, value, keep=None):
+        """Put `value` under `(oid, tid, kind, name)` on the server, with
+        the arguments of `zoe.Storage.derivation_put`."""
+        self._with_server(
+            lambda: self._native.derivation_put(oid, tid, kind, name, value, keep),
+            again=True,
+        )
+
+    def derivation_get(self, oid, tid, kind, name):
+        """Return the value under `(oid, tid, kind, name)` as bytes, or
+        None, as `zoe.Storage.derivation_get` does."""
+        return self._with_server(
+            lambda: self._native.derivation_get(oid, tid, kind, name), again=True
+        )
+
+    def derivation_list(self, oid, kind):
+        """Return the values of `oid` and `kind`, as
+        `zoe.Storage.derivation_list` does."""
+        return self._with_server(
+            lambda: self._native.derivation_list(oid, kind), again=True
+        )
+
+    def derivation_delete(self, oid, tid, kind, name):
+        """Remove the value under `(oid, tid, kind, name)` on the server."""
+        self._with_server(
+            lambda: self._native.derivation_delete(oid, tid, kind, name), again=True
+        )
+
+    def derivation_drop(self, kind, limit=1000):
+        """Remove at most `limit` values of `kind` on the server, and return
+        the number that the server removed."""
+        return self._with_server(lambda: self._native.derivation_drop(kind, limit))
 
     # The owners of the early write-intent locks of `zodb._IntentOwners`
     # (ADR 0045). The first lock of an owner leases a connection of the

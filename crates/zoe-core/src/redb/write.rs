@@ -15,7 +15,8 @@ use super::{
     has_records_from, kv, refused, text,
 };
 use crate::backend::{
-    BeforeSync, BlobRecord, DerivationWrite, Framed, NewPayload, NewRecord, Payload, TxnMeta, TxnStatus, WriteTxn,
+    BeforeSync, BlobRecord, DerivationWrite, Framed, NewPayload, NewRecord, Payload, TxnMeta,
+    TxnStatus, WriteTxn,
 };
 use crate::error::{Result, ZoeError};
 use crate::format::{self, Compression, KeySpace};

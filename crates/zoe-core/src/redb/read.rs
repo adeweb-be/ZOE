@@ -11,14 +11,14 @@ use redb::ReadableTable;
 #[cfg(feature = "testing")]
 use super::KV_EXPIRY;
 use super::write::RedbWrite;
-use super::{derivation,
+use super::{
     BLOBS, Bounds, Db, META, META_PACK_WATERMARK, RECORDS, RedbBackend, SEQUENCES, TXN_OIDS, TXNS,
-    backend, corrupt_index, corrupt_record, corrupt_txn, inside, kv, newest, open_optional,
-    refused, text,
+    backend, corrupt_index, corrupt_record, corrupt_txn, derivation, inside, kv, newest,
+    open_optional, refused, text,
 };
 use crate::backend::{
-    Backend, BeforeSync, BlobRecord, Bytes, DerivationWrite, Record, RecordEncoding, RecordMeta, TxnIter, TxnMeta,
-    TxnRecords, Walk, WriteTxn,
+    Backend, BeforeSync, BlobRecord, Bytes, DerivationWrite, Record, RecordEncoding, RecordMeta,
+    TxnIter, TxnMeta, TxnRecords, Walk, WriteTxn,
 };
 use crate::clock::Clock;
 use crate::error::{Result, ZoeError};

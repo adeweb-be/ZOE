@@ -861,7 +861,10 @@ fn each_declaration_fails_every_kind_of_open_and_names_its_mechanism() {
             for (kind, open) in READ_ONLY {
                 assert!(open(&dir).is_ok(), "the {kind} open of a store with {name}");
             }
-            assert!(Store::open(&dir).is_ok(), "the writer open of a store with {name}");
+            assert!(
+                Store::open(&dir).is_ok(),
+                "the writer open of a store with {name}"
+            );
             continue;
         }
         every_open_refuses(&dir, name, mechanism);

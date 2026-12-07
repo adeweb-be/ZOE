@@ -168,9 +168,7 @@ fn next_record(
     let start = format::record_key(oid, Tid(tid.0 + 1));
     let end = format::record_key(oid, Tid::MAX);
     let records = txn.open_table(RECORDS).map_err(backend)?;
-    let mut scan = records
-        .range::<&[u8; 16]>(&start..=&end)
-        .map_err(backend)?;
+    let mut scan = records.range::<&[u8; 16]>(&start..=&end).map_err(backend)?;
     let from_tables = match scan.next() {
         Some(entry) => {
             let (key, _) = entry.map_err(backend)?;
@@ -301,7 +299,11 @@ fn retain(
 /// Stage the removal of every part of every value of the record of `oid`
 /// at `tid` in `txn`. Return the number of values and the change of the
 /// bytes of the rows. A store without the table removes nothing.
-pub(super) fn remove_record_values(txn: &WriteTransaction, oid: Oid, tid: Tid) -> Result<(u64, i64)> {
+pub(super) fn remove_record_values(
+    txn: &WriteTransaction,
+    oid: Oid,
+    tid: Tid,
+) -> Result<(u64, i64)> {
     if !has_table(txn)? {
         return Ok((0, 0));
     }

@@ -14,8 +14,8 @@ use std::ops::Bound::{self, Excluded, Included};
 use std::sync::{Arc, RwLockReadGuard};
 
 use crate::backend::{
-    Backend, BatchPlan, BeforeSync, BlobRecord, Bytes, DerivationWrite, Record, RecordEncoding, RecordMeta, TxnIter,
-    TxnMeta, TxnRecords, Walk, WriteTxn,
+    Backend, BatchPlan, BeforeSync, BlobRecord, Bytes, DerivationWrite, Record, RecordEncoding,
+    RecordMeta, TxnIter, TxnMeta, TxnRecords, Walk, WriteTxn,
 };
 use crate::clock::Clock;
 use crate::commit::Observer;

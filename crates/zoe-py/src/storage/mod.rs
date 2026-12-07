@@ -45,6 +45,12 @@
 //! the extension that runs no Python. The thread starts at the open of
 //! such a store, or at its first ephemeral write, and stops at the close.
 //!
+//! The derivations (ADR 0064): `derivation_put`, `derivation_get`,
+//! `derivation_list`, `derivation_delete` and `derivation_drop` run
+//! outside any transaction, each one call of the core. The first put also
+//! starts the thread of the sweep steps, whose step after a put makes the
+//! put durable.
+//!
 //! `table` holds the table of the open transactions and the part of the
 //! storage that the watcher shares. `resolution_log` holds the resolution
 //! log, and `blob` the take of a blob file.
@@ -76,6 +82,7 @@ use zoe_core::{
 };
 
 use crate::catalog;
+use crate::derivation;
 use crate::errors::{self, Failure, p64, u64_of};
 use crate::kv;
 use crate::publish::{Publication, Published};
@@ -979,6 +986,119 @@ impl Storage {
             transaction,
             |txn| Ok(txn.kv_delete(flavour, name, key)?),
         )
+    }
+
+    /// Put `value` under `(oid, tid, kind, name)`, outside any transaction
+    /// (ADR 0064). `oid` and `tid` are 8 bytes, `kind` is a str, `name`
+    /// and `value` are bytes. `keep` is the retention of the kind in
+    /// seconds, an int of 0 or more, or `None`. The put takes no lock,
+    /// sends no invalidation and makes no vote fail. A record that the
+    /// store does not hold, or holds as a deletion, raises `ValueError`,
+    /// and so does a name that is not UTF-8. A read-only storage raises
+    /// `ReadOnlyError`. The call releases the GIL.
+    #[pyo3(signature = (oid, tid, kind, name, value, keep = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn derivation_put(
+        &self,
+        py: Python<'_>,
+        oid: &Bound<'_, PyAny>,
+        tid: &Bound<'_, PyAny>,
+        kind: &str,
+        name: &[u8],
+        value: &[u8],
+        keep: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        self.writable(py)?;
+        let (oid, tid) = (Oid(u64_of(oid)?), Tid(u64_of(tid)?));
+        let (name, keep) = (derivation::name(name)?, derivation::keep(keep)?);
+        let store = self.opened(py)?;
+        py.detach(move || {
+            store.derivation_put(oid, tid, kind, name, value, keep.map(Duration::from_secs))
+        })
+        .map_err(|e| core(py, e))?;
+        // The sweep steps make the put durable.
+        self.start_sweeper(py);
+        Ok(())
+    }
+
+    /// Return the value under `(oid, tid, kind, name)` as bytes, or `None`.
+    /// A damaged value raises `zoe.storage.CorruptDerivation`, never
+    /// `None`. The call releases the GIL.
+    fn derivation_get<'py>(
+        &self,
+        py: Python<'py>,
+        oid: &Bound<'_, PyAny>,
+        tid: &Bound<'_, PyAny>,
+        kind: &str,
+        name: &[u8],
+    ) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        let (oid, tid) = (Oid(u64_of(oid)?), Tid(u64_of(tid)?));
+        let name = derivation::name(name)?;
+        let store = self.opened(py)?;
+        let value = py
+            .detach(move || store.derivation_get(oid, tid, kind, name))
+            .map_err(|e| core(py, e))?;
+        Ok(value.map(|value| PyBytes::new(py, &value)))
+    }
+
+    /// Return the values of `oid` and `kind`, of all the records of `oid`:
+    /// a list of `(tid, name, length)`, with `tid` and `name` as bytes,
+    /// newest tid first, at most 1,000. The call releases the GIL.
+    fn derivation_list<'py>(
+        &self,
+        py: Python<'py>,
+        oid: &Bound<'_, PyAny>,
+        kind: &str,
+    ) -> PyResult<derivation::Listed<'py>> {
+        let oid = Oid(u64_of(oid)?);
+        let store = self.opened(py)?;
+        let values = py
+            .detach(move || store.derivation_list(oid, kind))
+            .map_err(|e| core(py, e))?;
+        Ok(values
+            .iter()
+            .map(|value| {
+                let name = PyBytes::new(py, value.name.as_bytes());
+                (p64(py, value.tid.0), name, value.length)
+            })
+            .collect())
+    }
+
+    /// Remove the value under `(oid, tid, kind, name)`. A key without a
+    /// value changes nothing. A read-only storage raises `ReadOnlyError`.
+    /// The call releases the GIL.
+    fn derivation_delete(
+        &self,
+        py: Python<'_>,
+        oid: &Bound<'_, PyAny>,
+        tid: &Bound<'_, PyAny>,
+        kind: &str,
+        name: &[u8],
+    ) -> PyResult<()> {
+        self.writable(py)?;
+        let (oid, tid) = (Oid(u64_of(oid)?), Tid(u64_of(tid)?));
+        let name = derivation::name(name)?;
+        let store = self.opened(py)?;
+        py.detach(move || store.derivation_delete(oid, tid, kind, name))
+            .map_err(|e| core(py, e))
+    }
+
+    /// Remove at most `limit` values of `kind` in the whole store, and
+    /// return the number that it removed. Call it again until it returns
+    /// 0. A negative `limit` raises `ValueError`. A read-only storage
+    /// raises `ReadOnlyError`. The call releases the GIL.
+    #[pyo3(signature = (kind, limit = 1000))]
+    fn derivation_drop(&self, py: Python<'_>, kind: &str, limit: i64) -> PyResult<u64> {
+        self.writable(py)?;
+        let limit = usize::try_from(derivation::limit(limit)?).unwrap_or(usize::MAX);
+        let store = self.opened(py)?;
+        py.detach(move || store.derivation_drop(kind, limit))
+            .map_err(|e| core(py, e))
+    }
+
+    /// Tell if the storage has derivations: a `zoe.Storage` always has.
+    fn derivations_supported(&self) -> bool {
+        true
     }
 
     /// Answer the catalog query `plan` on the catalog whose `Catalog`

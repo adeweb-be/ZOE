@@ -42,6 +42,9 @@
 //!   conflict: a vote that failed with a conflict, or a transaction that
 //!   ended between the two votes, so that the client raised
 //!   `ConflictError`.
+//! - `zoe_derivations_total{kind, op}`: the puts of the derivations of
+//!   each kind, and the gets that found a value (`hit`) or none (`miss`)
+//!   (ADR 0064).
 //! - `zoe_writes_on_get_total{class}`: the records that the transactions
 //!   of GET and HEAD requests committed, by class (F32). `zoe.plone`
 //!   marks such a transaction with the key `zoe.request_method` of its
@@ -183,6 +186,9 @@ pub(crate) struct Metrics {
     /// The records that the transactions of GET and HEAD requests
     /// committed, by class.
     writes_on_get: Mutex<BTreeMap<String, u64>>,
+    /// The puts, the hits and the misses of the derivations, by kind and
+    /// by op.
+    derivations: Mutex<BTreeMap<(String, &'static str), u64>>,
     /// The oids in conflict that tier 1 or tier 2 merged in a vote that
     /// passed.
     pub(crate) conflicts_native: AtomicU64,
@@ -225,6 +231,24 @@ impl Metrics {
     /// Return the counts of the report.
     fn writes_on_get(&self) -> BTreeMap<String, u64> {
         self.writes_on_get
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Count one call of the derivations of `kind`: `op` is `put`, `hit`
+    /// or `miss`.
+    pub(crate) fn count_derivation(&self, kind: &str, op: &'static str) {
+        let mut counts = self
+            .derivations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *counts.entry((kind.to_owned(), op)).or_default() += 1;
+    }
+
+    /// Return the counts of the derivations.
+    fn derivations(&self) -> BTreeMap<(String, &'static str), u64> {
+        self.derivations
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -276,6 +300,7 @@ impl Default for Metrics {
             backlog_wait: Histogram::new(SECONDS),
             conflicts_raised: AtomicU64::new(0),
             writes_on_get: Mutex::new(BTreeMap::new()),
+            derivations: Mutex::new(BTreeMap::new()),
             conflicts_native: AtomicU64::new(0),
             structural_merges: Default::default(),
             shadow_verifications: Default::default(),
@@ -555,6 +580,19 @@ pub(crate) fn render(storages: &[Exported]) -> String {
         for (class, n) in storage.metrics.writes_on_get() {
             let class = escape(&class);
             let _ = writeln!(out, "{name}{{{labels},class=\"{class}\"}} {n}");
+        }
+    }
+    let name = "zoe_derivations_total";
+    head(
+        &mut out,
+        name,
+        "counter",
+        "The number of puts of the derivations, and of gets that found a value (hit) or none (miss), by kind.",
+    );
+    for (storage, labels) in &storages {
+        for ((kind, op), n) in storage.metrics.derivations() {
+            let kind = escape(&kind);
+            let _ = writeln!(out, "{name}{{{labels},kind=\"{kind}\",op=\"{op}\"}} {n}");
         }
     }
     scalar(
