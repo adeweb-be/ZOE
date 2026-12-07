@@ -40,6 +40,7 @@ use crate::types::{Oid, Tid};
 
 mod kv;
 mod read;
+mod scrub;
 #[cfg(test)]
 mod tests;
 pub(crate) mod text;

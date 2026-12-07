@@ -1071,6 +1071,32 @@ impl Store {
         self.blobs().has_file(oid, tid)
     }
 
+    /// Walk the whole store and check every checksum: the work of
+    /// `zoe scrub` (N13). Return the faults, each once, with the key space
+    /// and the key of each, never a payload.
+    ///
+    /// The walk reads each table in key order, a chunk at a time: the
+    /// records with their keys in the transaction index, the blob records
+    /// with their blob files, the transaction rows, the keys of the
+    /// transaction index with their records and rows, the sequence rows,
+    /// the rows of the namespaces, the deltas and the keys of `text_txn`.
+    /// Then it reads the entries of the write-ahead log after the folded
+    /// tid from the disk. It stops at no fault.
+    ///
+    /// The walk writes nothing and never takes the commit sequencer, so a
+    /// commit never waits for it, and a commit or a pack beside it makes
+    /// no fault. It needs no key. After each chunk, it calls `progress`
+    /// with the frames and the bytes that it read and the faults that it
+    /// found since the call before. `progress` paces the walk, with
+    /// [`crate::Pace`], and a `Break` stops it: the walk then gives
+    /// `Scrubbed::Stopped`.
+    pub fn scrub(
+        &self,
+        progress: &mut dyn FnMut(&crate::Progress<'_>) -> std::ops::ControlFlow<()>,
+    ) -> crate::Scrubbed {
+        crate::scrub::walk(self, progress)
+    }
+
     /// Return the blob store.
     pub(crate) fn blobs(&self) -> &BlobStore {
         &self.backend.blobs
