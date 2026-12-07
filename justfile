@@ -1046,8 +1046,18 @@ lock +packages:
     done
 
 # Run CI functions locally through Dagger. The default is check, test and docs.
+# The run stops at the first function that fails. `just ci loupe-e2e` runs
+# the end-to-end tests of Loupe in a Linux container.
 ci *functions="check test docs":
-    for f in {{ functions }}; do dagger call --mod ci "$f"; done
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for f in {{ functions }}; do
+        # The Dagger CLI puts a hyphen on each side of a digit in a function
+        # name: the function loupe_e2e is loupe-e-2-e. Give the name that
+        # the CLI expects.
+        f="$(printf '%s' "$f" | sed -E 's/([a-z])([0-9])/\1-\2/g; s/([0-9])([a-z])/\1-\2/g')"
+        dagger call --mod ci "$f"
+    done
 
 # Build the release artifacts. `just release` builds the static `zoe`
 # binary and the server image, as an OCI tarball, into target/dist through
