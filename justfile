@@ -36,6 +36,12 @@ test:
     ZOE_BINARY="$(cd "${CARGO_TARGET_DIR:-target}" && pwd)/debug/zoe" just _pytest "{{ pythons }}"
     just deploy check
 
+# Run the Rust tests of one crate, for the edit-test loop. The arguments
+# that follow go to cargo test: `just test-crate zoe-core --test guardrails`
+# runs one test target. `just test` runs every test.
+test-crate crate *args:
+    cargo test --locked -p {{ crate }} {{ args }}
+
 # Run pytest in the uv workspace of python/ on each interpreter of `only`,
 # with the pytest arguments that follow.
 _pytest only *args:
