@@ -312,6 +312,11 @@ impl Server {
         let exported: Vec<_> = storages.iter().map(|storage| storage.exported()).collect();
         health.measured(exported.clone());
         let pool = Pool::new(options.pool_threads());
+        health.calls(admin::Calls {
+            storages: exported.clone(),
+            pool: pool.clone(),
+            timeout: options.shutdown_timeout,
+        });
         health.feeds(Feeds::new(
             exported,
             pool.clone(),

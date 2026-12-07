@@ -48,7 +48,7 @@ pub(super) struct FeedArgs {
 }
 
 /// Read the value of `--admin`: `HOST:PORT`, with a port number.
-fn admin_address(value: &str) -> Result<String, String> {
+pub(super) fn admin_address(value: &str) -> Result<String, String> {
     match value.rsplit_once(':') {
         Some((host, port)) if !host.is_empty() && port.parse::<u16>().is_ok() => {
             Ok(value.to_owned())
@@ -79,7 +79,7 @@ pub(super) fn run(_args: &FeedArgs, _out: &mut dyn std::io::Write) -> Result<(),
 }
 
 #[cfg(feature = "serve")]
-mod client {
+pub(super) mod client {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpStream, ToSocketAddrs};
     use std::time::Duration;
@@ -136,16 +136,20 @@ mod client {
 
     /// Return the query of the feed of `storage` after `after`.
     fn query(storage: &str, after: Tid) -> String {
-        let mut text = String::from("storage=");
-        for byte in storage.bytes() {
+        format!("storage={}&from={}", encode(storage), after.repr())
+    }
+
+    /// Return `value` in the form encoding of a query: each byte other
+    /// than a letter, a digit, `-`, `.`, `_` and `~` as `%XX`.
+    pub(in crate::cli) fn encode(value: &str) -> String {
+        let mut text = String::new();
+        for byte in value.bytes() {
             if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
                 text.push(char::from(byte));
             } else {
                 text.push_str(&format!("%{byte:02X}"));
             }
         }
-        text.push_str("&from=");
-        text.push_str(&after.repr());
         text
     }
 
@@ -202,7 +206,7 @@ mod client {
     }
 
     /// Connect to the first address of `admin` that takes the connect.
-    fn open(admin: &str) -> Option<TcpStream> {
+    pub(in crate::cli) fn open(admin: &str) -> Option<TcpStream> {
         let addresses = admin.to_socket_addrs().ok()?;
         for address in addresses {
             if let Ok(stream) = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {

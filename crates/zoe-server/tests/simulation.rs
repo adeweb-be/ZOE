@@ -123,3 +123,34 @@ fn a_durability_bug_is_caught_and_its_seed_reproduces() {
     let again = run(seed);
     assert_eq!((again.lost, again.trace), (report.lost, report.trace));
 }
+
+/// A drain of the storage at a point of the schedule that the seed picks,
+/// under writers that commit (F27). The run posts `/admin/drain` on the
+/// admin port, checks the store when the report comes, keeps the storage
+/// drained for a time that the seed picks, then posts `/admin/resume`.
+/// The writers keep trying to connect while the storage is drained.
+///
+/// - `Simulation::drain(true)` adds the drain.
+/// - `Report::drains` counts the drains that gave a report.
+/// - `Report::drain_faults` lists each break, as text: a reply that is not
+///   200, a lock held after the report, and a commit after the last tid
+///   of the report before the resume.
+#[test]
+fn a_drain_at_a_random_point_loses_no_acknowledged_commit_and_leaves_no_lock_held() {
+    for seed in seeds() {
+        let report = Simulation::new(seed)
+            .clients(4)
+            .commits(100)
+            .drain(true)
+            .run();
+        assert!(report.acknowledged > 0, "ZOE_SIM_SEED={seed}");
+        assert_eq!(report.lost, 0, "ZOE_SIM_SEED={seed}");
+        assert_eq!(report.stale_reads, 0, "ZOE_SIM_SEED={seed}");
+        assert_eq!(report.drains, 1, "ZOE_SIM_SEED={seed}");
+        assert!(
+            report.drain_faults.is_empty(),
+            "ZOE_SIM_SEED={seed}: {:?}",
+            report.drain_faults
+        );
+    }
+}
