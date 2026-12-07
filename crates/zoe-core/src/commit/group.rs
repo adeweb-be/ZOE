@@ -190,6 +190,12 @@ impl GroupCommit {
     pub(super) fn joined(&self) -> u64 {
         self.lock().next
     }
+
+    /// Return true while a leader writes a batch.
+    #[cfg(test)]
+    pub(super) fn leading(&self) -> bool {
+        self.lock().leading
+    }
 }
 
 /// The batch of a leader. When it drops, it gives each member its outcome,
@@ -951,6 +957,10 @@ mod tests {
             let second = second.join().unwrap().unwrap();
             assert_eq!(second.natively_resolved(), [oid]);
             assert!(!first.is_finished());
+            // The first finish hands off the lock before it takes the lead.
+            // Wait until it leads, so the second finish joins the next
+            // batch.
+            wait_until(|| store.group.leading());
             let second = scope.spawn(move || second.finish_after());
             wait_until(|| store.group.joined() == joined + 2);
             drop(sequencer);
@@ -990,6 +1000,10 @@ mod tests {
             let sequencer = store.lock_sequencer();
             let joined = store.group.joined();
             let mut finishes = vec![scope.spawn(move || first.finish_after())];
+            // The first finish hands off the lock before it takes the lead.
+            // Wait until it leads, so the finishes after it join the next
+            // batch.
+            wait_until(|| store.group.leading());
             // Each finish hands the lock to the next vote.
             for (n, voter) in (2..).zip(voters) {
                 let txn = voter.join().unwrap();

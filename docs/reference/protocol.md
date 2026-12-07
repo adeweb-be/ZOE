@@ -151,5 +151,22 @@ An error comes before the head of a stream, as one reply with `Content-Type: app
 | 503 | `starting` | the stores are not all open | |
 | 503 | `stopping` | the stop signal came | |
 | 503 | `busy` | `--feed-connections` streams are open; the head has `Retry-After: 1` | |
+| 503 | `unavailable` | the read of the store before the head failed | |
 
 `from=0x00`, a `from` at or after the pack watermark, and a `from` before it whose row the store holds start a stream, which gives the rows that the store holds when it reads them. After a 410, the consumer decides: a feed from `0x00` gives each row that the store holds, as a new consumer gets.
+
+## The admin calls
+
+The admin port also takes calls that change the state of the server, by the rule of ADR 0062, section 12. A call is `POST /admin/NAME`; another method gets 405 with `Allow: POST`. Its parameters go in the query, with the form encoding of HTML forms; a request has no body, and an unknown or a repeated parameter gets 400 `bad_request`. `storage=NAME` names one storage; without it, the call acts on every storage of the server, in the order of the configuration. A reply is one JSON object with `Content-Type: application/json`. An error has the form of the errors of the feed: 400 `bad_request`, 404 `unknown_storage`, 409 `conflict` for a call that the state of a storage refuses, 503 `starting` before the stores open, and 503 `stopping` from the stop signal on. `zoe admin` calls them from the command line (see [The zoe command](cli.md#zoe-admin)).
+
+```text
+POST /admin/drain?storage=NAME&timeout=SECONDS HTTP/1.1
+POST /admin/resume?storage=NAME HTTP/1.1
+```
+
+| Call | Parameters | Reply |
+| --- | --- | --- |
+| `POST /admin/drain` | `storage`; `timeout`, the whole seconds that the transactions whose vote passed have to finish, the `--shutdown-timeout` of the server by default | when each storage is quiet, `{"storages": [{"storage", "state": "drained", "connections_closed", "transactions_finished", "transactions_aborted", "last_tid"}, ...]}`. A drain of a drained storage gives its report again. A failed check of the store gives 503 `unavailable`, and the storage stays in the drain: a new drain tries again. |
+| `POST /admin/resume` | `storage` | `{"storages": [{"storage", "state": "serving"}, ...]}`. While one of the storages drains, 409 `conflict`, and no storage changes. A resume of a storage that serves changes nothing. |
+
+During a drain and after it, the storage refuses `register` and each new transaction with `StorageError`. A stock client tries to register again later, as while a server is down. [Run a server](../guide/server.md#maintenance-mode) gives the steps of a drain.

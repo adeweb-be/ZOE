@@ -27,12 +27,15 @@ clap = { version = "4.6", features = ["derive", "env"] }
 futures = { version = "0.3.34", default-features = false, features = ["alloc"] }
 # The check of a result of zoe-bench against its JSON schema, in a test.
 # Without the features that fetch a schema over the network.
-jsonschema = { version = "0.61", default-features = false }
+jsonschema = { version = "0.64", default-features = false }
 libc = "0.2"
 # The OpenTelemetry traces of `zoe serve`. Only zoe-server uses them.
 opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "grpc-tonic", "http-proto", "http-json", "reqwest-blocking-client"] }
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace"] }
+# The Parquet writer of `zoe export`, without arrow and without codecs. Only
+# the `zoe` binary links it, through the feature `parquet` of zoe-server.
+parquet = { version = "60.2", default-features = false }
 pyo3 = "0.30"
 redb = "4.3"
 # The bitmaps of rows of the catalog mirror. Only zoe-catalog uses it.

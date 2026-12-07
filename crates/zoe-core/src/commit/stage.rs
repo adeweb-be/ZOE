@@ -37,7 +37,9 @@ impl<S: Deref<Target = Store>> Txn<S> {
     pub fn store(&mut self, oid: Oid, serial: Tid, data: &[u8]) -> Result<()> {
         self.check_store(oid, data)?;
         let stored_bytes = self.check_size(oid, data)?;
-        self.stage(oid, serial, data, false, stored_bytes)
+        self.stage(oid, serial, data, false, stored_bytes)?;
+        self.stores = true;
+        Ok(())
     }
 
     /// Stage a deletion of `oid`: a record with an empty pickle. `serial`
@@ -540,6 +542,7 @@ impl<S: Deref<Target = Store>> Txn<S> {
     ) -> Result<()> {
         self.stage(oid, serial, data, restored, stored_bytes)?;
         self.blobs.insert(oid, blob);
+        self.stores = true;
         Ok(())
     }
 
@@ -560,8 +563,11 @@ impl<S: Deref<Target = Store>> Txn<S> {
         let area = &self.store.backend.staging;
         self.staged
             .put(area, oid, current, data.unwrap_or_default(), true)?;
-        if data.is_none() {
-            self.blobs.remove(&oid);
+        match data {
+            None => {
+                self.blobs.remove(&oid);
+            }
+            Some(data) => self.stores |= !data.is_empty(),
         }
         Ok(())
     }

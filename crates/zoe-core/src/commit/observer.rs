@@ -61,6 +61,18 @@ pub trait Observer: Send + Sync {
     fn backlog_waited(&self, wait: Duration) {
         let _ = wait;
     }
+
+    /// A release logged `locks` locks held longer than `lock-warn`. The
+    /// thread that released them calls it after the release and its log
+    /// lines.
+    fn long_locks(&self, locks: u64) {
+        let _ = locks;
+    }
+
+    /// A transaction that was open longer than `transaction-warn` ended,
+    /// and the store logged it. The thread that ends the transaction calls
+    /// it after the log line.
+    fn slow_transaction(&self) {}
 }
 
 impl Store {
@@ -118,6 +130,8 @@ mod tests {
     struct Kept {
         batches: Mutex<Vec<usize>>,
         waits: Mutex<Vec<Duration>>,
+        long_locks: Mutex<Vec<u64>>,
+        slow_transactions: Mutex<usize>,
     }
 
     impl Observer for Kept {
@@ -127,6 +141,14 @@ mod tests {
 
         fn locks_acquired(&self, wait: Duration) {
             self.waits.lock().unwrap().push(wait);
+        }
+
+        fn long_locks(&self, locks: u64) {
+            self.long_locks.lock().unwrap().push(locks);
+        }
+
+        fn slow_transaction(&self) {
+            *self.slow_transactions.lock().unwrap() += 1;
         }
     }
 
@@ -178,5 +200,44 @@ mod tests {
         let waits = kept.waits.lock().unwrap();
         assert_eq!(waits.len(), 2);
         assert!(waits[1] >= Duration::from_millis(50), "{waits:?}");
+    }
+
+    #[test]
+    fn the_observer_gets_the_long_locks_and_the_slow_transactions() {
+        let (store, clock) = crate::testing::open_with_clock(crate::store::Options {
+            lock_warn: Some(Duration::from_secs(1)),
+            transaction_warn: Some(Duration::from_secs(1)),
+            ..crate::store::Options::default()
+        });
+        let kept = Arc::new(Kept::default());
+        store.set_observer(kept.clone());
+        let (a, b) = (store.new_oid().unwrap(), store.new_oid().unwrap());
+
+        // A quick commit tells nothing.
+        let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+        txn.store(a, Tid::ZERO, b"a").unwrap();
+        txn.vote().unwrap();
+        let serial = txn.finish().unwrap();
+        assert!(kept.long_locks.lock().unwrap().is_empty());
+        assert_eq!(*kept.slow_transactions.lock().unwrap(), 0);
+
+        // Two locks held past lock-warn, released by a finish.
+        let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+        txn.store(a, serial, b"b").unwrap();
+        txn.store(b, Tid::ZERO, b"b").unwrap();
+        txn.vote().unwrap();
+        clock.advance(Duration::from_secs(2));
+        txn.finish().unwrap();
+        assert_eq!(*kept.long_locks.lock().unwrap(), [2]);
+        assert_eq!(*kept.slow_transactions.lock().unwrap(), 1);
+
+        // One lock held past lock-warn, released by an abort.
+        let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+        txn.store(b, store.load(b).unwrap().1, b"c").unwrap();
+        txn.vote().unwrap();
+        clock.advance(Duration::from_secs(2));
+        txn.abort();
+        assert_eq!(*kept.long_locks.lock().unwrap(), [2, 1]);
+        assert_eq!(*kept.slow_transactions.lock().unwrap(), 2);
     }
 }

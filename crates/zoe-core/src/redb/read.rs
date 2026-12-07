@@ -18,8 +18,9 @@ use super::{
 };
 use crate::backend::{
     Backend, BeforeSync, BlobRecord, Bytes, Record, RecordEncoding, RecordMeta, TxnIter, TxnMeta,
-    TxnRecords, WriteTxn,
+    TxnRecords, Walk, WriteTxn,
 };
+use crate::clock::Clock;
 use crate::error::{Result, ZoeError};
 use crate::format::{self, KeySpace};
 use crate::kv::Flavour;
@@ -311,6 +312,10 @@ impl Backend for RedbBackend {
         Some(self.object_count.load(Ordering::Acquire))
     }
 
+    fn stored_bytes(&self, clock: &Arc<dyn Clock>) -> Option<(u64, Walk)> {
+        Some(RedbBackend::stored_bytes(self, clock))
+    }
+
     fn record_keys(&self, from: Oid, limit: usize) -> Result<Vec<(Oid, Tid)>> {
         let txn = self.db.begin_read().map_err(backend)?;
         let records = txn.open_table(RECORDS).map_err(backend)?;
@@ -410,6 +415,11 @@ impl Backend for RedbBackend {
                 let value = table.get(&format::txn_key(tid)).map_err(backend)?;
                 value.map(|v| v.value().to_vec())
             }
+            Key::Sequence(name) => {
+                let table = txn.open_table(SEQUENCES).map_err(backend)?;
+                let value = table.get(name).map_err(backend)?;
+                value.map(|v| v.value().to_vec())
+            }
         };
         Ok(value)
     }
@@ -438,6 +448,10 @@ impl Backend for RedbBackend {
                 table
                     .insert(&format::txn_key(tid), bytes)
                     .map_err(backend)?;
+            }
+            Key::Sequence(name) => {
+                let mut table = txn.open_table(SEQUENCES).map_err(backend)?;
+                table.insert(name, bytes).map_err(backend)?;
             }
         }
         txn.commit().map_err(backend)
@@ -524,6 +538,16 @@ impl Backend for RedbBackend {
                 refused(e, &format!("sequence row {name:?}"), corrupt)
             })?;
         Ok(Some(end))
+    }
+
+    fn scrub_rows(
+        &self,
+        table: crate::scrub::Table,
+        after: Option<&[u8]>,
+        limit: usize,
+        bytes: usize,
+    ) -> Result<Vec<crate::scrub::ScanRow>> {
+        self.scrub_chunk(table, after, limit, bytes)
     }
 
     fn sequence_names(&self) -> Result<Vec<String>> {
