@@ -162,6 +162,14 @@ pub trait Backend: Send + Sync {
     /// Return the tid of the last committed transaction.
     fn last_tid(&self) -> Tid;
 
+    /// Return the branch id that each frame of the store carries: the
+    /// branch id of an overlay (ADR 0063), or `MAIN_BRANCH` for a store
+    /// that is not a fork. A reader of a frame that the backend gives as it
+    /// is checks the frame with it. This default gives `MAIN_BRANCH`.
+    fn branch(&self) -> u32 {
+        crate::format::MAIN_BRANCH
+    }
+
     /// Open a write transaction of the tables. A pack batch, `sync`, a
     /// sequence reservation, a sweep step and a restore of durable rows
     /// open one.

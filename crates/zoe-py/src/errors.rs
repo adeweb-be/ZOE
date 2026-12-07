@@ -167,6 +167,7 @@ impl Failure {
             ZoeError::Locked
             | ZoeError::Closed
             | ZoeError::Format(_)
+            | ZoeError::Fork(_)
             | ZoeError::ReadOnly
             | ZoeError::NotClosedCleanly
             | ZoeError::RepairFailed(_)

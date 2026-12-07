@@ -17,6 +17,12 @@
 //! included. The store keeps this count in `object_count`, and a count
 //! that differs is a finding. A store without a count gives no finding.
 //!
+//! On a fork (ADR 0063), the store reads the base as of the fork tid
+//! through the overlay. So the walk checks the frames of the overlay and
+//! the frames of the base that the fork reads, and a reference of the
+//! overlay to an object of the base does not dangle. The report gives the
+//! fork rows: the base, the fork tid and the branch id of the overlay.
+//!
 //! A damaged write-ahead log fails the open of the tools with `CorruptTxn`
 //! (ADR 0056). `zoe verify` then reports the damage as the finding `log`
 //! ([`LogProblem`]), opens the tables alone with
@@ -26,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde_json::{Value, json};
-use zoe_core::{Held, Oid, PackReport, Store, StoredFormat, Tid, ZoeError};
+use zoe_core::{ForkInfo, Held, Oid, PackReport, Store, StoredFormat, Tid, ZoeError};
 use zoe_pickle::{decode_class_key, persistent_ids};
 
 use crate::walk::OidVersions;
@@ -173,6 +179,10 @@ pub struct Verification {
     /// whose format does not read gives `None`: that is no finding,
     /// because the open read it.
     pub format: Option<StoredFormat>,
+    /// The fork rows of a store that is a fork (ADR 0063): the base, the
+    /// fork tid and the branch id of the overlay. A store that is not a
+    /// fork gives `None`.
+    pub fork: Option<ForkInfo>,
 }
 
 /// The form of the oids and the tids in the JSON of a report.
@@ -201,8 +211,9 @@ impl Verification {
     /// findings, then `classes`, `unknown_classes`, `log`, the damage of
     /// the write-ahead log or null, and `format`, the format of the store
     /// or null: `{"name", "held": [{"name", "kind", "mechanism"}]}`, where
-    /// `kind` is `row`, `marker` or `table`. The oids and the tids have the
-    /// form `ids`. The caller adds its other keys.
+    /// `kind` is `row`, `marker` or `table`, and `fork`, the fork rows or
+    /// null: `{"base", "tid", "branch", "base_blob_dir"}`. The oids and the
+    /// tids have the form `ids`. The caller adds its other keys.
     pub fn to_json(&self, ids: IdForm, limit: usize) -> Value {
         let oid = |oid: Oid| match ids {
             IdForm::Number => json!(oid.0),
@@ -258,6 +269,14 @@ impl Verification {
                 .collect();
             json!({"name": format.name, "held": held})
         });
+        let fork = self.fork.as_ref().map(|fork| {
+            json!({
+                "base": fork.base.to_string_lossy(),
+                "tid": tid(fork.tid),
+                "branch": fork.branch,
+                "base_blob_dir": fork.base_blob_dir.as_ref().map(|dir| dir.to_string_lossy()),
+            })
+        });
         json!({
             "checksums": checksums,
             "blobs": blobs,
@@ -267,6 +286,7 @@ impl Verification {
             "unknown_classes": self.unknown_classes,
             "log": log,
             "format": format,
+            "fork": fork,
         })
     }
 }
@@ -291,6 +311,7 @@ pub fn missing_blob_dir(blobs: &Path) -> String {
 pub fn verify(store: &Store, known: Option<&BTreeSet<String>>) -> Verification {
     let mut report = Verification {
         format: store.stored_format().ok().flatten(),
+        fork: store.fork_info().cloned(),
         ..Verification::default()
     };
     rows(store, &mut report);

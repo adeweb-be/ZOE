@@ -56,7 +56,7 @@ mod _zoe {
     #[pymodule_export]
     use crate::sequence::Sequence;
     #[pymodule_export]
-    use crate::storage::{Intents, Storage, Transactions};
+    use crate::storage::{Intents, Storage, Transactions, create_fork};
 
     #[pymodule_init]
     fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {

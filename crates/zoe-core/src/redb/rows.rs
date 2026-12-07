@@ -355,9 +355,14 @@ pub(super) fn removed(key: usize, old: Option<usize>) -> i64 {
 
 /// Return the size of the blob file that the frame `frame` of the blob
 /// record under `key` records. A frame that does not decode records 0
-/// bytes, in the walk and in each write alike.
+/// bytes, in the walk and in each write alike. The size counts only for
+/// the quota, so the call takes the branch id of the frame as it is: the
+/// walk and the writes of an overlay give the same size.
 pub(crate) fn blob_size(key: &[u8], frame: &[u8]) -> u64 {
-    format::decode_frame(KeySpace::Blobs, key, frame)
+    let branch = frame.get(4..8).map_or(format::MAIN_BRANCH, |bytes| {
+        u32::from_le_bytes(bytes.try_into().unwrap())
+    });
+    format::decode_frame_in(KeySpace::Blobs, key, frame, branch)
         .ok()
         .and_then(|frame| format::blob::decode_blob(&frame.data).ok())
         .map_or(0, |blob| blob.size)

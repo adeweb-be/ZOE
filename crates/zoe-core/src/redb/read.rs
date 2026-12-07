@@ -34,7 +34,7 @@ impl Backend for RedbBackend {
         let start = format::record_key(oid, Tid::ZERO);
         let end = format::record_key(oid, tid);
         newest(&records, oid, &start..&end, |key, value| {
-            Self::record(oid, key, value)
+            self.record(oid, key, value)
         })
     }
 
@@ -58,7 +58,7 @@ impl Backend for RedbBackend {
         let records = txn.open_table(RECORDS).map_err(backend)?;
         let key = format::record_key(oid, tid);
         match records.get(&key).map_err(backend)? {
-            Some(value) => Ok(Some(Self::record(oid, &key, value.value())?.data)),
+            Some(value) => Ok(Some(self.record(oid, &key, value.value())?.data)),
             None => Ok(None),
         }
     }
@@ -70,7 +70,7 @@ impl Backend for RedbBackend {
         let Some(value) = records.get(&key).map_err(backend)? else {
             return Ok(None);
         };
-        let (_, frame) = Self::frame(oid, &key, value.value())?;
+        let (_, frame) = self.frame(oid, &key, value.value())?;
         Ok(Some(RecordEncoding {
             codec: frame.codec,
             stored_len: frame.stored_len as u64,
@@ -87,7 +87,7 @@ impl Backend for RedbBackend {
         let Some(value) = blobs.get(&key).map_err(backend)? else {
             return Ok(None);
         };
-        let blob = format::decode_frame(KeySpace::Blobs, &key, value.value())
+        let blob = format::decode_frame_in(KeySpace::Blobs, &key, value.value(), self.branch())
             .and_then(|frame| format::blob::decode_blob(&frame.data))
             .map_err(|e| {
                 let row = format!("blob record of oid {oid:?}, tid {tid:?}");
@@ -107,6 +107,10 @@ impl Backend for RedbBackend {
 
     fn last_tid(&self) -> Tid {
         Tid(self.last_tid.load(Ordering::Acquire))
+    }
+
+    fn branch(&self) -> u32 {
+        RedbBackend::branch(self)
     }
 
     fn begin_write(&self) -> Result<Box<dyn WriteTxn + '_>> {
@@ -140,7 +144,7 @@ impl Backend for RedbBackend {
             }
             let row = range.next()?.map_err(backend).and_then(|(key, value)| {
                 bounds.next(key.value(), corrupt_txn)?;
-                Ok(Self::txn_row(key.value(), value.value()))
+                Ok(self.txn_row(key.value(), value.value()))
             });
             Some(row.unwrap_or_else(|e| {
                 failed = true;
@@ -170,7 +174,7 @@ impl Backend for RedbBackend {
         {
             let (key, value) = entry.map_err(backend)?;
             bounds.next_back(key.value(), corrupt_txn)?;
-            rows.push(Self::txn_row(key.value(), value.value())?);
+            rows.push(self.txn_row(key.value(), value.value())?);
         }
         Ok(rows)
     }
@@ -191,7 +195,7 @@ impl Backend for RedbBackend {
         {
             let (key, value) = entry.map_err(backend)?;
             bounds.next_back(key.value(), corrupt_record(oid))?;
-            let record = Self::record(oid, key.value(), value.value())?;
+            let record = self.record(oid, key.value(), value.value())?;
             history.push(RecordMeta {
                 tid: record.tid,
                 prev: record.prev,
@@ -208,7 +212,7 @@ impl Backend for RedbBackend {
         let split = format::record_key(oid, tid);
         let end = format::record_key(oid, Tid::MAX);
         let before = newest(&records, oid, &start..&split, |key, value| {
-            Self::record(oid, key, value)
+            self.record(oid, key, value)
         })?;
         // The key of the next record gives its serial. Its frame is
         // verified and not decoded: the load returns no byte of it.
@@ -220,7 +224,7 @@ impl Backend for RedbBackend {
             Some(entry) => {
                 let (key, value) = entry.map_err(backend)?;
                 inside(key.value(), split..=end, corrupt_record(oid))?;
-                Some(Self::verified(oid, key.value(), value.value())?)
+                Some(self.verified(oid, key.value(), value.value())?)
             }
             None => None,
         };
@@ -294,7 +298,7 @@ impl Backend for RedbBackend {
         let first = format::record_key(oid, Tid::ZERO);
         let last = format::record_key(oid, Tid::MAX);
         newest(&records, oid, &first..=&last, |key, value| {
-            Ok((oid, Self::record(oid, key, value)?))
+            Ok((oid, self.record(oid, key, value)?))
         })
     }
 
@@ -365,7 +369,7 @@ impl Backend for RedbBackend {
         let txns = txn.open_table(TXNS).map_err(backend)?;
         let key = format::txn_key(tid);
         let row = match txns.get(&key).map_err(backend)? {
-            Some(value) => Self::txn_row(&key, value.value())?,
+            Some(value) => self.txn_row(&key, value.value())?,
             // A pack removes a row in the write that removes its last
             // index key.
             None if oids.is_empty() => return Ok(None),
@@ -379,7 +383,7 @@ impl Backend for RedbBackend {
                 .get(&key)
                 .map_err(backend)?
                 .ok_or(ZoeError::CorruptTxn { tid })?;
-            found.push((oid, Self::record(oid, &key, value.value())?.data));
+            found.push((oid, self.record(oid, &key, value.value())?.data));
         }
         Ok(Some((row, found)))
     }
@@ -542,14 +546,19 @@ impl Backend for RedbBackend {
         let Some(value) = sequences.get(name).map_err(backend)? else {
             return Ok(None);
         };
-        let end = format::decode_frame(KeySpace::Sequences, name.as_bytes(), value.value())
-            .and_then(|frame| format::decode_sequence(&frame.data))
-            .map_err(|e| {
-                let corrupt = ZoeError::CorruptSequence {
-                    name: name.to_owned(),
-                };
-                refused(e, &format!("sequence row {name:?}"), corrupt)
-            })?;
+        let end = format::decode_frame_in(
+            KeySpace::Sequences,
+            name.as_bytes(),
+            value.value(),
+            self.branch(),
+        )
+        .and_then(|frame| format::decode_sequence(&frame.data))
+        .map_err(|e| {
+            let corrupt = ZoeError::CorruptSequence {
+                name: name.to_owned(),
+            };
+            refused(e, &format!("sequence row {name:?}"), corrupt)
+        })?;
         Ok(Some(end))
     }
 

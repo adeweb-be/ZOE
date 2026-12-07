@@ -334,7 +334,8 @@ impl Store {
     /// pack with `Format` before the pack removes anything. Such a
     /// record committed during the pack stops the pack before its next
     /// batch. A halted store refuses the pack with `Halted`, and a
-    /// read-only store with `ReadOnly`.
+    /// read-only store with `ReadOnly`. A fork refuses every pack with
+    /// `Fork`, before the pack reads anything.
     pub fn pack_in_batches(
         &self,
         at: Tid,
@@ -376,6 +377,19 @@ impl Store {
         self.pack_or_stop(at, BATCH, after_caps, || false)
     }
 
+    /// Fail with `Fork` when the store is a fork: this build packs no
+    /// overlay, and a pack of a fork never removes a row of its base.
+    fn refuse_fork(&self) -> Result<()> {
+        match self.fork_info() {
+            Some(info) => Err(ZoeError::Fork(format!(
+                "a pack of a fork is not supported: the fork of {} at {} keeps every record",
+                info.base.display(),
+                info.tid.hex()
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// Pack the store at `at` in batches of at most `batch` records or text
     /// deltas, as `pack_in_batches` does. `after_caps` runs once after the
     /// pack read the caps. After each batch, stop with `Closed` when `stop`
@@ -387,6 +401,7 @@ impl Store {
         after_caps: impl FnOnce(),
         mut stop: impl FnMut() -> bool,
     ) -> Result<PackReport> {
+        self.refuse_fork()?;
         self.writable()?;
         let _running = lock(&self.packing.running);
         let (tid, last, watermark) = {
@@ -473,8 +488,10 @@ impl Store {
     ///
     /// A record that the mark reads and that does not decode fails the dry
     /// run with `Format`. A record that fails its checksum fails it with
-    /// `CorruptRecord`.
+    /// `CorruptRecord`. A fork refuses a dry run with `Fork`, as it
+    /// refuses a pack.
     pub fn pack_dry_run(&self, at: Tid) -> Result<PackReport> {
+        self.refuse_fork()?;
         let _running = lock(&self.packing.running);
         let last = (*self.lock_sequencer()).ok_or(ZoeError::Halted)?;
         let at = self.packing.capped(at);

@@ -107,22 +107,29 @@ fn fill(store: &Store) -> Base {
     txn.delete(b, tids[0]).unwrap();
     txn.vote().unwrap();
     tids.push(txn.finish().unwrap());
-    Base {
-        oids,
-        tids,
-        blob: (c, tids[2]),
-    }
+    let blob = (c, tids[2]);
+    Base { oids, tids, blob }
 }
+
+/// The answer of a `load_before`: the pickle and its serial, or none.
+type Load = Result<Option<(Vec<u8>, Tid)>, String>;
+
+/// One entry of a history: the tid, the user, the description, the size.
+type HistoryEntry = (Tid, Vec<u8>, Vec<u8>, u64);
+
+/// One transaction of the iterator: the tid, the user, the description,
+/// the extension and the records.
+type Transaction = (Tid, Vec<u8>, Vec<u8>, Vec<u8>, Vec<(Oid, Option<Vec<u8>>)>);
 
 /// The reads of a store as of `at`, for the oids of `base`: each call of
 /// the read API whose answer depends only on the commits at or before
 /// `at`.
 #[derive(Debug, PartialEq)]
 struct View {
-    loads: Vec<Result<Option<(Vec<u8>, Tid)>, String>>,
+    loads: Vec<Load>,
     serials: Vec<Result<Vec<u8>, String>>,
-    histories: Vec<Vec<(Tid, Vec<u8>, Vec<u8>, u64)>>,
-    transactions: Vec<(Tid, Vec<u8>, Vec<u8>, Vec<u8>, Vec<(Oid, Option<Vec<u8>>)>)>,
+    histories: Vec<Vec<HistoryEntry>>,
+    transactions: Vec<Transaction>,
     undo_log: Vec<(Tid, Vec<u8>, Vec<u8>)>,
     blob: Vec<u8>,
 }
@@ -368,7 +375,13 @@ fn a_commit_on_the_base_after_the_fork_tid_does_not_show_through_the_fork() {
     // A fork of an open store reads the store as of the fork tid, while
     // the store commits.
     let root = testing::fresh_dir("fork-base-moves");
-    let base_store = Store::open(root.join("base")).unwrap();
+    // No object of `fill` is reachable from the root. A pack without
+    // garbage collection keeps the newest record of each at the pack tid.
+    let options = Options {
+        pack_gc: false,
+        ..Options::default()
+    };
+    let base_store = Store::open_with(root.join("base"), options).unwrap();
     let base = fill(&base_store);
     let a = base.oids[0];
     let (_, serial) = base_store.load(a).unwrap();
@@ -395,10 +408,11 @@ fn a_commit_on_the_base_after_the_fork_tid_does_not_show_through_the_fork() {
     drop(store);
 
     // A fork from a folder reads the base as of its fork tid after the
-    // base moved on.
+    // base moved on. The pack above stopped at the first fork tid, so that
+    // tid is the oldest tid of a new fork.
     let fork_dir = root.join("folder-fork");
     drop(base_store);
-    let at = base.tids[1];
+    let at = fork_tid;
     let fork_tid = Store::create_fork(root.join("base"), &fork_dir, Some(at), None).unwrap();
     assert_eq!(fork_tid, at);
     let base_store = Store::open(root.join("base")).unwrap();
@@ -605,18 +619,7 @@ fn a_fork_refuses_a_base_that_was_not_closed_cleanly() {
     Store::create_fork(&base_dir, root.join("fork"), None, None).unwrap();
     // A base whose log holds commits that no fold wrote: a copy of the
     // folder of a writer that did not close.
-    let store = Store::open_with(
-        &base_dir,
-        Options {
-            write_log: zoe_core::WriteLog {
-                fold_bytes: 1 << 40,
-                fold_age: std::time::Duration::from_secs(3600),
-                ..zoe_core::WriteLog::default()
-            },
-            ..Options::default()
-        },
-    )
-    .unwrap();
+    let store = Store::open_with(&base_dir, held()).unwrap();
     let oid = new_oid(&store);
     commit(&store, oid, Tid::ZERO, &pickle(1));
     let copy = root.join("copy");

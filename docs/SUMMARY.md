@@ -12,6 +12,7 @@
 - [Convert](guide/convert.md)
 - [Back up and restore](guide/backup-restore.md)
 - [Pack](guide/pack.md)
+- [Forks](guide/forks.md)
 - [Verify and repair](guide/verify-repair.md)
 - [Deploy on a host](guide/deploy-host.md)
 - [Deploy on Kubernetes](guide/deploy-kubernetes.md)

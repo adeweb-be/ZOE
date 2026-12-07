@@ -5,7 +5,7 @@ The `zoe` command: the binary `zoe`, its subcommands, and the `zoe serve` proces
 ## Layout
 
 - `src/main.rs`: the binary `zoe`. It only calls `cli::main` and exits with its code.
-- `src/cli/`: `zoe_server::cli`, the command line. `mod.rs` parses and runs, `convert.rs` holds `zoe convert`, `pack.rs` holds `zoe pack`, `verify.rs` holds `zoe verify` and its `--backup`, `backup.rs` holds `zoe backup`, `restore.rs` holds `zoe restore`, `migrate.rs` holds `zoe migrate`, `rename_class.rs` holds `zoe rename-class`, `catalog.rs` holds `zoe catalog rebuild-text`, which calls `zoe_catalog::text::rebuild` (with the feature `text` in every build, so the console script has it too).
+- `src/cli/`: `zoe_server::cli`, the command line. `mod.rs` parses and runs, `convert.rs` holds `zoe convert`, `pack.rs` holds `zoe pack`, `verify.rs` holds `zoe verify` and its `--backup`, `backup.rs` holds `zoe backup`, `restore.rs` holds `zoe restore`, `migrate.rs` holds `zoe migrate`, `rename_class.rs` holds `zoe rename-class`, `fork.rs` holds `zoe fork`, which calls `Store::create_fork` and prints the fork tid, `catalog.rs` holds `zoe catalog rebuild-text`, which calls `zoe_catalog::text::rebuild` (with the feature `text` in every build, so the console script has it too).
 - `src/cli/scrub.rs`: `zoe scrub`. It opens the store with `verify::open_checked`, as `zoe verify` does, and runs `Store::scrub`.
 - `src/cli/export.rs`: `zoe export --parquet`. It opens the store with Loupe's `Folder::open` and calls `zoe_convert::export_parquet`. Without the feature `parquet` it fails with 1 and names the `zoe` binary. The feature `parquet` is on by default, and `zoe-py` turns it off, so the extension never links the Parquet writer.
 - `src/cli/feed.rs`: `zoe feed`, a blocking HTTP client of the feed on `std::net`. Without the feature `serve` it fails with 1 and names the `zoe` binary.
@@ -173,6 +173,7 @@ The `zoe` command: the binary `zoe`, its subcommands, and the `zoe serve` proces
 ## Tests
 
 - `tests/cli.rs` is the acceptance test of the binary and of `cli::main`.
+- `tests/fork.rs` is the acceptance test of `zoe fork` (ADR 0063): the subcommand and the reads of the fork, each refusal with the exit code 1 and no byte of the base changed, a base that a writer holds, the time of a fork that does not grow with the base, `zoe serve --path FORK` with a ZEO client, and `zoe verify` on a fork.
 - `tests/rename_class.rs` and `python/zoedb/tests/test_zoe_rename_class.py` are the acceptance tests of `zoe rename-class`. The Python test compares the records of the command with those of zodbupdate.
 - `tests/named_storages.rs` and `python/zoedb/tests/server/test_named_storages.py` are the acceptance tests of named storages and of the configuration file. `tests/serve_config.rs` tests the twins of the configuration file and of `--read-only`.
 - `python/zoedb/tests/server/test_read_only_server.py` is the acceptance test of read-only serving: `--read-only`, `read-only = true` of one store, the fallback of a stock client and the `ReadOnlyError` of each write call.

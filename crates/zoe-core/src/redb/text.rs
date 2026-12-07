@@ -161,19 +161,20 @@ pub(super) fn txn_keys(
 }
 
 /// Stage the delta `key` in `txn` with the frame of `payload`, whose
-/// previous serial is `prev`, and its key in `text_txn`. A key without a
-/// tid is a `Backend` error.
+/// previous serial is `prev` and whose branch id is `branch`, and its key
+/// in `text_txn`. A key without a tid is a `Backend` error.
 pub(super) fn put(
     txn: &WriteTransaction,
     key: &[u8],
     prev: Tid,
     payload: &[u8],
     compression: Compression,
+    branch: u32,
 ) -> Result<i64> {
     let frame = format::encode_frame_with(
         KeySpace::TextDeltas,
         key,
-        format::MAIN_BRANCH,
+        branch,
         prev,
         payload,
         compression,

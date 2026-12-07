@@ -29,10 +29,11 @@ use crate::types::{Oid, Tid};
 use super::table::{LogEntry, Picked, Table};
 use super::{Core, Logged};
 
-/// Decode the record frame `bytes` of `oid` at `tid`, and check it.
-fn record(oid: Oid, tid: Tid, bytes: &[u8]) -> Result<Record> {
+/// Decode the record frame `bytes` of `oid` at `tid`, and check it with
+/// the branch id `branch` of the store.
+fn record(oid: Oid, tid: Tid, bytes: &[u8], branch: u32) -> Result<Record> {
     let key = format::record_key(oid, tid);
-    let frame = format::decode_frame(KeySpace::Records, &key, bytes).map_err(|e| {
+    let frame = format::decode_frame_in(KeySpace::Records, &key, bytes, branch).map_err(|e| {
         refused(
             e,
             &format!("record of oid {oid:?}, tid {tid:?}"),
@@ -57,12 +58,18 @@ fn refused(error: format::FrameError, row: &str, corrupt: ZoeError) -> ZoeError 
     }
 }
 
-/// Decode the transaction row of the commit `tid` of the backlog.
-fn txn_row(entry: &LogEntry, ops: &std::ops::Range<usize>, tid: Tid) -> Result<TxnMeta> {
+/// Decode the transaction row of the commit `tid` of the backlog, and
+/// check it with the branch id `branch` of the store.
+fn txn_row(
+    entry: &LogEntry,
+    ops: &std::ops::Range<usize>,
+    tid: Tid,
+    branch: u32,
+) -> Result<TxnMeta> {
     let op = &entry.ops[ops.start];
     debug_assert_eq!(op.kind, OpKind::Txn);
     let key = format::txn_key(tid);
-    format::decode_frame(KeySpace::Txns, &key, entry.frame(op))
+    format::decode_frame_in(KeySpace::Txns, &key, entry.frame(op), branch)
         .and_then(|frame| format::decode_txn(tid, &frame.data))
         .map_err(|e| {
             refused(
@@ -108,6 +115,8 @@ struct Merged<'a> {
     /// are given.
     held: Option<Result<TxnMeta>>,
     tables_done: bool,
+    /// The branch id of the store.
+    branch: u32,
 }
 
 impl Iterator for Merged<'_> {
@@ -117,7 +126,7 @@ impl Iterator for Merged<'_> {
         loop {
             if self.held.is_some() || self.tables_done {
                 if let Some(commit) = self.backlog.pop_front() {
-                    return Some(txn_row(&commit.entry, &commit.ops, commit.tid));
+                    return Some(txn_row(&commit.entry, &commit.ops, commit.tid, self.branch));
                 }
                 if let Some(held) = self.held.take() {
                     return Some(held);
@@ -143,7 +152,7 @@ impl Backend for Logged {
         if let Some((p, table)) = core.view()
             && let Some((serial, frame)) = table.newest_before(oid, tid, p)
         {
-            return record(oid, serial, frame).map(Some);
+            return record(oid, serial, frame, self.branch()).map(Some);
         }
         core.redb.load_before(oid, tid)
     }
@@ -192,7 +201,7 @@ impl Backend for Logged {
         if let Some((p, table)) = core.view()
             && let Some(frame) = table.record(oid, tid, p)
         {
-            return record(oid, tid, frame).map(|record| Some(record.data));
+            return record(oid, tid, frame, self.branch()).map(|record| Some(record.data));
         }
         core.redb.load_serial(oid, tid)
     }
@@ -203,13 +212,15 @@ impl Backend for Logged {
             && let Some(bytes) = table.record(oid, tid, p)
         {
             let key = format::record_key(oid, tid);
-            let frame = format::decode_frame(KeySpace::Records, &key, bytes).map_err(|e| {
-                refused(
-                    e,
-                    &format!("record of oid {oid:?}, tid {tid:?}"),
-                    ZoeError::CorruptRecord { oid, tid },
-                )
-            })?;
+            let branch = self.branch();
+            let frame =
+                format::decode_frame_in(KeySpace::Records, &key, bytes, branch).map_err(|e| {
+                    refused(
+                        e,
+                        &format!("record of oid {oid:?}, tid {tid:?}"),
+                        ZoeError::CorruptRecord { oid, tid },
+                    )
+                })?;
             return Ok(Some(RecordEncoding {
                 codec: frame.codec,
                 stored_len: frame.stored_len as u64,
@@ -225,7 +236,7 @@ impl Backend for Logged {
             && let Some(bytes) = table.blob(oid, tid, p)
         {
             let key = format::record_key(oid, tid);
-            let blob = format::decode_frame(KeySpace::Blobs, &key, bytes)
+            let blob = format::decode_frame_in(KeySpace::Blobs, &key, bytes, self.branch())
                 .and_then(|frame| format::blob::decode_blob(&frame.data))
                 .map_err(|e| {
                     refused(
@@ -254,6 +265,10 @@ impl Backend for Logged {
 
     fn last_tid(&self) -> Tid {
         self.core.redb.last_tid().max(self.core.published())
+    }
+
+    fn branch(&self) -> u32 {
+        self.core.redb.branch()
     }
 
     fn begin_write(&self) -> Result<Box<dyn WriteTxn + '_>> {
@@ -320,6 +335,7 @@ impl Backend for Logged {
             last,
             held: None,
             tables_done: false,
+            branch: core.redb.branch(),
         })
     }
 
@@ -335,7 +351,7 @@ impl Backend for Logged {
                 if rows.len() == limit {
                     break;
                 }
-                rows.push(txn_row(entry, &commit.ops, commit.tid)?);
+                rows.push(txn_row(entry, &commit.ops, commit.tid, self.branch())?);
                 first = commit.tid;
             }
         }
@@ -354,7 +370,7 @@ impl Backend for Logged {
                 if history.len() == limit {
                     return Ok(history);
                 }
-                let read = record(oid, tid, frame)?;
+                let read = record(oid, tid, frame, self.branch())?;
                 history.push(RecordMeta {
                     tid,
                     prev: read.prev,
@@ -386,7 +402,7 @@ impl Backend for Logged {
             if let Some((serial, frame)) = table.newest_before(oid, tid, p) {
                 // The versions of the table are newer than each version that
                 // only the tables hold: no lookup in redb.
-                return Ok((Some(record(oid, serial, frame)?), next));
+                return Ok((Some(record(oid, serial, frame, self.branch())?), next));
             }
         }
         let (before, after) = core.redb.load_before_next(oid, tid)?;
@@ -452,7 +468,7 @@ impl Backend for Logged {
             let (serial, frame) = table
                 .newest_before(oid, Tid::MAX, p)
                 .expect("the oid has a version");
-            found = Some((oid, record(oid, serial, frame)?));
+            found = Some((oid, record(oid, serial, frame, self.branch())?));
         }
         if let Some((oid, _)) = &found
             && *oid == from
@@ -519,11 +535,12 @@ impl Backend for Logged {
         if let Some((p, table)) = core.view()
             && let Some((entry, commit)) = table.commit(tid, p)
         {
-            let row = txn_row(entry, &commit.ops, tid)?;
+            let row = txn_row(entry, &commit.ops, tid, self.branch())?;
             let mut records = Vec::with_capacity(commit.records);
             for op in &entry.ops[commit.ops.clone()] {
                 if op.kind == OpKind::Record {
-                    records.push((op.oid, record(op.oid, tid, entry.frame(op))?.data));
+                    let read = record(op.oid, tid, entry.frame(op), self.branch())?;
+                    records.push((op.oid, read.data));
                 }
             }
             records.sort_by_key(|&(oid, _)| oid);

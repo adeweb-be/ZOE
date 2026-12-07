@@ -4,7 +4,7 @@ The `zoedb` wheel gives the package `zoe`. The extension module `zoe._zoe` holds
 
 | Module | What it gives |
 | --- | --- |
-| `zoe` | `Storage`, `WrongThread`, `__version__` |
+| `zoe` | `Storage`, `WrongThread`, `fork`, `__version__` |
 | `zoe.storage` | the module of `zoe.Storage` and `zoe.WrongThread` |
 | `zoe.zeo` | `ClientStorage`, `Sequence`, `EXTENSIONS` |
 | `zoe.kv` | `Namespace`, `scan_all`, `SCAN_LIMIT`, `MAX_KEY`, `MAX_TTL` |
@@ -75,11 +75,22 @@ It implements `IBlobStorageRestoreable`, `IStorageCurrentRecordIteration`, `ISto
 | `unlock_intent(owner=None)` | Release every early write-intent lock of the owner. |
 | `new_intent_owner()` | Return a new owner of early write-intent locks. |
 | `bind_intent_owner(owner)` | Make `owner` the owner of the intent locks that the next `tpc_begin` of the calling thread adopts. `None` gives the default owner back. |
+| `fork(path, *, durable=True)` | Make a fork of the store at its last transaction in the new folder `path`, and return the storage of the fork, of the class of the storage (ADR 0063). The fork reads this store as of its last transaction, and writes only in `path`. While the fork is open, a pack of this store stops at the fork tid. With `durable=False`, the fork syncs no file: use it for a fork that a test throws away. See [Forks](../guide/forks.md). |
 | `cleanup()` | Close the storage and remove the store directory and the blob directory, as `cleanup` of FileStorage does. |
 
 Use `zoe.kv.Namespace` for the KV namespaces in an application: it joins the transaction of a connection.
 
 The open installs handlers of SIGTERM and SIGHUP that close the stores of the process, each only when the action of the signal is the default (ADR 0031).
+
+A fork folder opens as any store folder, read-only too. A `pack` of a fork raises `StorageError`.
+
+## `zoe.fork`
+
+```python
+zoe.fork(base, path, *, at=None, base_blob_dir=None)
+```
+
+Make a fork of the closed store in the folder `base`, in the new folder `path`, and return the fork tid as 8 bytes (ADR 0063). The fork tid is the newest tid of the base at or before `at`, 8 bytes, or the last tid of the base. `base_blob_dir` is the blob directory of the base when it is not `blobs` in `base`. A folder `path` that holds a file raises `OSError`. A missing base, a base that a writer holds, a base packed after the fork tid and an `at` before the first transaction of the base raise `StorageError`, and the call writes nothing. It is `zoe fork` of the command line (see [Forks](../guide/forks.md)).
 
 ## `zoe.WrongThread`
 

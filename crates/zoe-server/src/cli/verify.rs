@@ -292,6 +292,15 @@ fn write_json(out: &mut dyn Write, report: &Verification) -> io::Result<()> {
 /// Write the report for a person.
 fn write_text(out: &mut dyn Write, path: &Path, report: &Verification) -> io::Result<()> {
     writeln!(out, "Verified the store {}", path.display())?;
+    if let Some(fork) = &report.fork {
+        writeln!(
+            out,
+            "  fork of          {} at {}, branch {}",
+            fork.base.display(),
+            fork.tid.hex(),
+            fork.branch
+        )?;
+    }
     write_counts(
         out,
         COUNTS,
