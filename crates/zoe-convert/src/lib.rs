@@ -16,6 +16,10 @@
 //! [`records_of_classes`] finds the current records of some classes, from
 //! their class pickles, without Python.
 //!
+//! [`rename_classes`] rewrites the class names of the current records of a
+//! store with a map of class names, without Python, in transactions of the
+//! store.
+//!
 //! [`backup`] writes a dump of a store into a backup directory: a full
 //! dump the first time, then the transactions after the last dump, with
 //! their blobs and the ends of the sequences. [`restore`] rebuilds the
@@ -38,6 +42,7 @@ mod datafs;
 mod export;
 mod filestorage;
 mod fsutil;
+mod rename;
 mod report;
 #[cfg(test)]
 mod testing;
@@ -51,6 +56,10 @@ pub use classes::{ClassRecord, records_of_classes};
 pub use datafs::from_datafs;
 #[cfg(feature = "parquet")]
 pub use export::{ColumnType, Exported, export_parquet};
+pub use rename::{
+    ClassCounts, ClassMap, RENAME_BATCH, RENAME_USER, RenameReport, UnchangedRecord,
+    UnreadableRecord, rename_classes,
+};
 pub use report::{ProblemKind, Report};
 pub use to_datafs::to_datafs;
 pub use verify::{
