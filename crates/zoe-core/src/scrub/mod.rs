@@ -3,8 +3,8 @@
 //!
 //! The walk reads each table in key order, a chunk at a time: `records`,
 //! `blobs` with the file of each blob record, `txns`, `txn_oids`,
-//! `sequences`, `kv_ephemeral`, `kv_durable`, `text_deltas` and
-//! `text_txn`. Then it reads the entries of the write-ahead log after the
+//! `sequences`, `kv_ephemeral`, `kv_durable`, `text_deltas`, `text_txn`
+//! and `derivations`. Then it reads the entries of the write-ahead log after the
 //! folded tid, from the disk. It checks the checksum of each frame and the
 //! size and the BLAKE3 hash of each blob file. It checks that each record
 //! has its key in the transaction index, that each key of the index has
@@ -36,7 +36,7 @@ use xxhash_rust::xxh3::xxh3_64;
 
 use crate::backend::Bytes;
 use crate::error::ZoeError;
-use crate::format::{self, FrameError, KeySpace, text};
+use crate::format::{self, FrameError, KeySpace, outbox, text};
 use crate::kv::Flavour;
 use crate::store::Store;
 use crate::types::{Oid, Tid};
@@ -79,6 +79,8 @@ pub enum Space {
     /// The index of the deltas by tid, `text_txn`: a key without its
     /// delta, or a delta without its key.
     TextIndex,
+    /// The parts of the derivations, `derivations`.
+    Derivations,
     /// The entries of the write-ahead log after the folded tid.
     Log,
 }
@@ -97,6 +99,7 @@ impl Space {
             Space::KvDurable => "kv_durable",
             Space::TextDeltas => "text_deltas",
             Space::TextIndex => "text_txn",
+            Space::Derivations => "derivations",
             Space::Log => "log",
         }
     }
@@ -164,6 +167,19 @@ pub enum Row {
         /// The tid of the delta.
         tid: Tid,
     },
+    /// A part of a derivation.
+    Derivation {
+        /// The oid of the record.
+        oid: Oid,
+        /// The tid of the record.
+        tid: Tid,
+        /// The kind of the derivation.
+        kind: String,
+        /// The name of the derivation.
+        name: String,
+        /// The number of the part.
+        part: u32,
+    },
     /// A key that does not decode.
     Key {
         /// The xxh3-64 hash of the key.
@@ -205,6 +221,18 @@ impl fmt::Display for Row {
                     tid.hex()
                 )
             }
+            Row::Derivation {
+                oid,
+                tid,
+                kind,
+                name,
+                part,
+            } => write!(
+                f,
+                "oid {}, tid {}, kind {kind:?}, name {name:?}, part {part}",
+                oid.hex(),
+                tid.hex()
+            ),
             Row::Key { hash } => write!(f, "a key of xxh3-64 {hash:#018x}"),
             Row::Scan => f.write_str("the scan"),
         }
@@ -331,6 +359,8 @@ pub(crate) enum Table {
     TextDeltas,
     /// `text_txn`. The link is the delta of the key.
     TextTxn,
+    /// `derivations`.
+    Derivations,
 }
 
 /// A row that the scan of a link does not find.
@@ -404,6 +434,7 @@ impl Walk<'_, '_> {
         self.table(Table::Kv(Flavour::Durable), Self::kv_row)?;
         self.table(Table::TextDeltas, Self::delta)?;
         self.table(Table::TextTxn, Self::text_key)?;
+        self.table(Table::Derivations, Self::derivation)?;
         self.log()
     }
 
@@ -658,6 +689,14 @@ impl Walk<'_, '_> {
         ControlFlow::Continue(())
     }
 
+    /// Check a part of a derivation in `derivations`.
+    fn derivation(&mut self, _: Table, row: ScanRow) -> ControlFlow<()> {
+        if let Some(problem) = self.frame(KeySpace::Derivations, &row.key, &row.value) {
+            self.fault(Space::Derivations, derivation_row(&row.key), problem);
+        }
+        ControlFlow::Continue(())
+    }
+
     /// Check the entries of the write-ahead log after the folded tid.
     fn log(&mut self) -> ControlFlow<()> {
         let store = self.store;
@@ -698,6 +737,7 @@ fn space_of(table: Table) -> Space {
         Table::Kv(flavour) => Space::kv(flavour),
         Table::TextDeltas => Space::TextDeltas,
         Table::TextTxn => Space::TextIndex,
+        Table::Derivations => Space::Derivations,
     }
 }
 
@@ -739,6 +779,21 @@ fn delta_row(key: &[u8]) -> Row {
             index: parts.index.to_owned(),
             rid: parts.rid,
             tid,
+        },
+        None => key_row(key),
+    }
+}
+
+/// Return the row of the part of a derivation under `key`, a key of
+/// `derivations`.
+fn derivation_row(key: &[u8]) -> Row {
+    match outbox::split_derivation_key(key) {
+        Some(parts) => Row::Derivation {
+            oid: parts.oid,
+            tid: parts.tid,
+            kind: parts.kind.to_owned(),
+            name: parts.name.to_owned(),
+            part: parts.part,
         },
         None => key_row(key),
     }

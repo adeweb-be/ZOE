@@ -38,10 +38,19 @@
 //! index, the rid and the tid of the delta, never another text or an absent
 //! one, and `verify_text` reports it.
 //!
-//! The cases of the scrub flip bits in the stored frames, in the blob files
-//! and in the frames of the text deltas, one place at a time, and walk the
-//! store with `Store::scrub` after each flip: the report lists the damaged
-//! place once, with its key space and its key, and nothing else.
+//! The cases of the derivations flip bits in the frames of the parts of
+//! the values of `derivations`: every bit of a small frame and of the
+//! header of a large one, and seeded bits in the rest. Each read of the
+//! damaged value gives `CorruptDerivation` with its oid, its tid, its kind
+//! and its name, never an absent value or other bytes, each other value
+//! reads back exactly, and `verify_derivations` reports the damaged value
+//! alone. A part moved under the key of another part fails too.
+//!
+//! The cases of the scrub flip bits in the stored frames, in the blob files,
+//! in the frames of the text deltas and in the parts of the derivations,
+//! one place at a time, and walk the store with `Store::scrub` after each
+//! flip: the report lists the damaged place once, with its key space and
+//! its key, and nothing else.
 //!
 //! The cases of the declared `meta` rows of `ZOE format 5` flip a bit of
 //! the key or of the value of a row, one row at a time, with the other
@@ -1646,6 +1655,299 @@ fn the_scrub_lists_each_flip_in_a_frame_of_a_text_delta_and_nothing_else() {
     eprintln!(
         "scrub of flips in the frames of text deltas, {} build: {count} flips, each listed once",
         profile()
+    );
+    assert!(scrubbed(&store).1.is_empty());
+}
+
+/// The oid of the records of the cases of the derivations.
+const DERIVED: Oid = Oid(9);
+
+/// The frames up to this length take a flip of each of their bits. A
+/// longer frame takes a flip of each bit of its header, and seeded flips
+/// in the rest.
+const SMALL_FRAME: usize = 256;
+
+/// One value of the cases of the derivations, with the key and the stored
+/// bytes of each of its parts.
+struct DerivedValue {
+    tid: Tid,
+    kind: &'static str,
+    name: &'static str,
+    value: Vec<u8>,
+    parts: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+/// Commit two records of `DERIVED` into a new store in `vfs` and put the
+/// values of the cases: an empty value and a short value of the first
+/// record, a value that zstd shrinks and a value of 3 parts of the second.
+fn derived_values(vfs: &MemVfs) -> Vec<DerivedValue> {
+    let store = open_vfs(vfs.clone()).unwrap();
+    let first = testing::commit(&store, DERIVED, Tid::ZERO, b"first");
+    let second = testing::commit(&store, DERIVED, first, b"second");
+    let mut rng = Rng::new(0x5eed_00da_7a00);
+    let large: Vec<u8> = (0..70_000).map(|_| rng.below(256) as u8).collect();
+    let cases: [(Tid, &'static str, &'static str, Vec<u8>); 4] = [
+        (first, "preview", "", Vec::new()),
+        (first, "preview", "short", b"a short value".to_vec()),
+        (second, "scale", "thumb", b"a value that zstd shrinks ".repeat(40)),
+        (second, "scale", "large", large),
+    ];
+    let values: Vec<DerivedValue> = cases
+        .into_iter()
+        .map(|(tid, kind, name, value)| {
+            store
+                .derivation_put(DERIVED, tid, kind, name, &value, None)
+                .unwrap();
+            let count = value.len().div_ceil(32_000).max(1) as u32;
+            let parts = (0..count)
+                .map(|part| {
+                    let key = testing::derivation_key(DERIVED, tid, kind, name, part);
+                    let bytes = testing::read_derivation_frame(&store, &key).unwrap();
+                    (key, bytes)
+                })
+                .collect();
+            DerivedValue {
+                tid,
+                kind,
+                name,
+                value,
+                parts,
+            }
+        })
+        .collect();
+    // The frame of the value that zstd shrinks has codec 1.
+    assert_eq!(values[2].parts[0].1[2], 1);
+    assert_eq!(values[3].parts.len(), 3);
+    values
+}
+
+/// One flip of a part: the value, the part, the byte and the bit.
+#[derive(Clone, Copy, Debug)]
+struct PartFlip {
+    value: usize,
+    part: usize,
+    byte: usize,
+    bit: usize,
+}
+
+/// Return the flips of the cases: each bit of each frame of at most
+/// `SMALL_FRAME` bytes, each bit of the header of each longer frame, and
+/// `count` seeded flips in the longer frames.
+fn part_flips(values: &[DerivedValue], rng: &mut Rng, count: usize) -> Vec<PartFlip> {
+    let mut flips = Vec::new();
+    let mut large = Vec::new();
+    for (value, derived) in values.iter().enumerate() {
+        for (part, (_, bytes)) in derived.parts.iter().enumerate() {
+            let every = if bytes.len() <= SMALL_FRAME {
+                bytes.len()
+            } else {
+                large.push((value, part, bytes.len()));
+                testing::FRAME_HEADER_LEN
+            };
+            for byte in 0..every {
+                for bit in 0..8 {
+                    flips.push(PartFlip {
+                        value,
+                        part,
+                        byte,
+                        bit,
+                    });
+                }
+            }
+        }
+    }
+    for _ in 0..count {
+        let (value, part, len) = large[rng.below(large.len())];
+        flips.push(PartFlip {
+            value,
+            part,
+            byte: rng.below(len),
+            bit: rng.below(8),
+        });
+    }
+    flips
+}
+
+/// Tell if `error` is the `CorruptDerivation` of `value`.
+fn names_value(error: &ZoeError, value: &DerivedValue) -> bool {
+    matches!(
+        error,
+        ZoeError::CorruptDerivation { oid, tid, kind, name }
+            if *oid == DERIVED && *tid == value.tid && kind == value.kind && name == value.name
+    )
+}
+
+/// Return the list of `kind` that `values` give: the tid, the name and the
+/// length of each, newest tid first, then in the order of the names.
+fn listed_values(values: &[DerivedValue], kind: &str) -> Vec<(Tid, String, u64)> {
+    let mut listed: Vec<(Tid, String, u64)> = values
+        .iter()
+        .filter(|derived| derived.kind == kind)
+        .map(|derived| {
+            (
+                derived.tid,
+                derived.name.to_owned(),
+                derived.value.len() as u64,
+            )
+        })
+        .collect();
+    listed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    listed
+}
+
+/// Check every read of the values of `store`: the value `damaged`, whose
+/// part `part` is damaged, gives `CorruptDerivation` with its key, and
+/// every other value reads back exactly. `what` names the damage for a
+/// failure.
+fn check_values(store: &Store, values: &[DerivedValue], damaged: usize, part: usize, what: &str) {
+    let bad = &values[damaged];
+    for (n, derived) in values.iter().enumerate() {
+        let read = store.derivation_get(DERIVED, derived.tid, derived.kind, derived.name);
+        if n == damaged {
+            match read {
+                Err(error) => assert!(names_value(&error, bad), "{what}: {error}"),
+                Ok(read) => panic!("{what} went unseen: {:?}", read.map(|value| value.len())),
+            }
+        } else {
+            assert_eq!(read.unwrap().as_ref(), Some(&derived.value), "{what}");
+        }
+    }
+    for kind in ["preview", "scale"] {
+        let listed = store.derivation_list(DERIVED, kind);
+        // The list reads the length from part 0 alone.
+        if part == 0 && bad.kind == kind {
+            match listed {
+                Err(error) => assert!(names_value(&error, bad), "{what}: {error}"),
+                Ok(list) => panic!("{what}: the list of {kind} gave {list:?}"),
+            }
+            continue;
+        }
+        let listed: Vec<(Tid, String, u64)> = listed
+            .unwrap()
+            .into_iter()
+            .map(|derived| (derived.tid, derived.name, derived.length))
+            .collect();
+        assert_eq!(listed, listed_values(values, kind), "{what}");
+    }
+    let checked = store.verify_derivations().unwrap();
+    assert_eq!(checked.findings.len(), 1, "{what}: {:?}", checked.findings);
+    let finding = &checked.findings[0];
+    assert_eq!(
+        (
+            finding.oid,
+            finding.tid,
+            finding.kind.as_deref(),
+            finding.name.as_deref()
+        ),
+        (Some(DERIVED), Some(bad.tid), Some(bad.kind), Some(bad.name)),
+        "{what}"
+    );
+    for kind in ["preview", "scale"] {
+        let counted = checked.kinds.get(kind).map_or(0, |totals| totals.values);
+        let whole = values
+            .iter()
+            .enumerate()
+            .filter(|(n, derived)| *n != damaged && derived.kind == kind)
+            .count() as u64;
+        assert_eq!(counted, whole, "{what}");
+    }
+}
+
+/// A flip in a part of a derivation gives `CorruptDerivation` with the key
+/// of its value in every read of it, never an absent value or other bytes.
+/// Each other value reads back exactly, and `verify_derivations` reports
+/// the damaged value alone.
+#[test]
+fn flips_in_the_parts_of_derivations_give_corrupt_derivation_and_hide_nothing() {
+    let vfs = MemVfs::new();
+    let values = derived_values(&vfs);
+    let store = open_vfs(vfs).unwrap();
+    let seed = seed();
+    let flips = part_flips(&values, &mut Rng::new(seed), flips());
+    for at in &flips {
+        let (key, bytes) = &values[at.value].parts[at.part];
+        let what = format!(
+            "byte {} bit {} of part {} of {:?}, seed {seed:#x}",
+            at.byte, at.bit, at.part, values[at.value].name
+        );
+        let damaged = flip(bytes, at.byte, at.bit);
+        testing::write_derivation_frame(&store, key, Some(&damaged)).unwrap();
+        check_values(&store, &values, at.value, at.part, &what);
+        testing::write_derivation_frame(&store, key, Some(bytes)).unwrap();
+    }
+    eprintln!(
+        "bit flips in the parts of derivations, seed {seed:#x}, {} build: {} flips, every one CorruptDerivation",
+        profile(),
+        flips.len()
+    );
+    let checked = store.verify_derivations().unwrap();
+    assert!(checked.findings.is_empty(), "{checked:?}");
+}
+
+/// A part under the key of another part fails its checksum: the frame of a
+/// part moved to another part of its value, or to a part of another value,
+/// gives `CorruptDerivation`, never the bytes of the moved part.
+#[test]
+fn a_part_moved_under_the_key_of_another_part_gives_corrupt_derivation() {
+    let vfs = MemVfs::new();
+    let values = derived_values(&vfs);
+    let store = open_vfs(vfs).unwrap();
+    let moves = [
+        // Part 2 of the large value in the place of its part 1.
+        (3, 1, values[3].parts[2].1.clone()),
+        // Part 0 of the short value in the place of part 0 of the large one.
+        (3, 0, values[1].parts[0].1.clone()),
+        // Part 0 of the value that zstd shrinks in the place of the empty one.
+        (0, 0, values[2].parts[0].1.clone()),
+    ];
+    for (value, part, moved) in moves {
+        let (key, bytes) = &values[value].parts[part];
+        let what = format!("a frame moved to part {part} of {:?}", values[value].name);
+        testing::write_derivation_frame(&store, key, Some(&moved)).unwrap();
+        check_values(&store, &values, value, part, &what);
+        testing::write_derivation_frame(&store, key, Some(bytes)).unwrap();
+    }
+    assert!(store.verify_derivations().unwrap().findings.is_empty());
+}
+
+/// A flip in a part of a derivation is the one fault of the report of the
+/// scrub: it names the oid, the tid, the kind, the name and the part.
+#[test]
+fn the_scrub_lists_each_flip_in_a_part_of_a_derivation_and_nothing_else() {
+    let vfs = MemVfs::new();
+    let values = derived_values(&vfs);
+    let store = open_vfs(vfs).unwrap();
+    assert!(scrubbed(&store).1.is_empty());
+    let seed = seed();
+    let flips = part_flips(&values, &mut Rng::new(seed), flips());
+    for at in &flips {
+        let derived = &values[at.value];
+        let (key, bytes) = &derived.parts[at.part];
+        let expected = (
+            Space::Derivations,
+            Row::Derivation {
+                oid: DERIVED,
+                tid: derived.tid,
+                kind: derived.kind.to_owned(),
+                name: derived.name.to_owned(),
+                part: at.part as u32,
+            },
+        );
+        let damaged = flip(bytes, at.byte, at.bit);
+        testing::write_derivation_frame(&store, key, Some(&damaged)).unwrap();
+        let (report, faults) = scrubbed(&store);
+        testing::write_derivation_frame(&store, key, Some(bytes)).unwrap();
+        assert_eq!(
+            faults,
+            std::slice::from_ref(&expected),
+            "{at:?}, seed {seed:#x}: {:#?}",
+            report.faults
+        );
+    }
+    eprintln!(
+        "scrub of flips in the parts of derivations, seed {seed:#x}, {} build: {} flips, each listed once",
+        profile(),
+        flips.len()
     );
     assert!(scrubbed(&store).1.is_empty());
 }
