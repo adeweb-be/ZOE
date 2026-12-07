@@ -43,6 +43,14 @@
 //! | 7 | removal of a durable row | key length `u16`, key |
 //! | 8 | expiry key | key length `u16`, the key of `kv_expiry` |
 //! | 9 | delta | key length `u16`, the key of `text_deltas`, length `u32`, the frame |
+//! | 10 | message of the outbox | key length `u16`, the key of `outbox`, length `u32`, the frame |
+//! | 11 | mark | key length `u16`, the key of `pack_marks`, length `u32`, the frame |
+//! | 12 | removal of a mark | key length `u16`, the key of `pack_marks` |
+//!
+//! `ZOE format 5` declares the ops 10, 11 and 12 (ADR 0064, ADR 0066, ADR
+//! 0067). This build has neither the outbox nor the marks, so an entry
+//! with one of them breaks a rule: the open that reads it fails with
+//! `Format`, and the message names the mechanism.
 //!
 //! Each commit of the batch starts with its transaction row. Each op after
 //! it belongs to that commit: a record and a blob record have the tid of
@@ -626,8 +634,14 @@ pub(crate) fn parse(bytes: &[u8], header: &EntryHeader) -> Result<(Vec<Op>, Vec<
     for _ in 0..header.ops {
         let start = at;
         let kind = take(&mut at, 1)?;
-        let kind = OpKind::from_byte(bytes[kind.start])
-            .ok_or_else(|| format!("an op of the kind {}", bytes[kind.start]))?;
+        let byte = bytes[kind.start];
+        let kind = OpKind::from_byte(byte).ok_or_else(|| match super::declared::op(byte) {
+            Some(mechanism) => format!(
+                "an op of the kind {byte}, an op of {}, which this build does not have",
+                mechanism.name()
+            ),
+            None => format!("an op of the kind {byte}"),
+        })?;
         let mut op = Op {
             kind,
             tid: Tid::ZERO,
@@ -686,6 +700,48 @@ pub(crate) fn parse(bytes: &[u8], header: &EntryHeader) -> Result<(Vec<Op>, Vec<
         Some(_) => Err("the last transaction row is not the last tid of the entry".to_owned()),
         None => Err("an entry without a transaction row".to_owned()),
     }
+}
+
+/// Return the bytes of an op with a key: the kind, the length of `key` as
+/// a `u16`, `key`, then for `Some` the length of the frame as a `u32` and
+/// the frame. This build writes such an op only through the builder. The
+/// tests write the ops of format 5 that it does not write with it.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn keyed_op(kind: u8, key: &[u8], frame: Option<&[u8]>) -> Vec<u8> {
+    let len = u16::try_from(key.len()).expect("a key fits in 65,535 bytes");
+    let mut op = vec![kind];
+    op.extend_from_slice(&len.to_le_bytes());
+    op.extend_from_slice(key);
+    if let Some(frame) = frame {
+        let len = u32::try_from(frame.len()).expect("a frame fits in 4 GiB");
+        op.extend_from_slice(&len.to_le_bytes());
+        op.extend_from_slice(frame);
+    }
+    op
+}
+
+/// Return the bytes of `entry`, an entry whose header passes its
+/// checksum, with `op` after its last op, its op count and its body length
+/// raised, its checksums written again, and the zeros of the alignment.
+/// Return `None` for bytes that do not start with an entry. Only the
+/// tests call it, to write an op that this build does not write.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn with_op(entry: &[u8], op: &[u8]) -> Option<Vec<u8>> {
+    let header = EntryHeader::decode(entry)?;
+    let body_len = usize::try_from(header.body_len).ok()?;
+    let mut bytes = entry.get(..ENTRY_HEADER_LEN + body_len)?.to_vec();
+    bytes.extend_from_slice(op);
+    let body_len = (bytes.len() - ENTRY_HEADER_LEN) as u64;
+    bytes[4..8].copy_from_slice(&(header.ops + 1).to_le_bytes());
+    bytes[8..16].copy_from_slice(&body_len.to_le_bytes());
+    let (head, body) = bytes.split_at_mut(ENTRY_HEADER_LEN);
+    let sum = body_sum(&head[..40], body);
+    head[40..48].copy_from_slice(&sum.to_le_bytes());
+    let sum = xxh3_64(&head[..48]);
+    head[48..56].copy_from_slice(&sum.to_le_bytes());
+    let aligned = (bytes.len() as u64).next_multiple_of(ALIGN) as usize;
+    bytes.resize(aligned, 0);
+    Some(bytes)
 }
 
 fn u16_at(bytes: &[u8], at: usize) -> u16 {
@@ -886,6 +942,35 @@ mod tests {
         };
         let (bytes, header) = resealed(&damaged, 9, Tid(4), Tid(6));
         assert!(parse(&bytes, &header).is_err());
+    }
+
+    #[test]
+    fn an_op_of_format_5_names_its_mechanism() {
+        let mut builder = EntryBuilder::new(0);
+        builder
+            .txn(Tid(5), |b| b.extend_from_slice(b"row"))
+            .unwrap();
+        let mut entry = builder.finish();
+        entry.seal(1, Tid(4));
+        let header = EntryHeader::decode(&entry.bytes).unwrap();
+        assert!(parse(&entry.bytes, &header).is_ok());
+        for (op, mechanism) in [
+            (keyed_op(10, b"\x05topic", Some(b"frame")), "the outbox"),
+            (keyed_op(11, b"mark", Some(b"frame")), "the marks"),
+            (keyed_op(12, b"mark", None), "the marks"),
+        ] {
+            let bytes = with_op(&entry.bytes, &op).unwrap();
+            let header = EntryHeader::decode(&bytes).unwrap();
+            assert_eq!(header.ops, 2);
+            let rule = parse(&bytes, &header).unwrap_err();
+            assert!(
+                rule.contains(&format!("kind {}", op[0])) && rule.contains(mechanism),
+                "{rule}"
+            );
+        }
+        let bytes = with_op(&entry.bytes, &[13]).unwrap();
+        let header = EntryHeader::decode(&bytes).unwrap();
+        assert_eq!(parse(&bytes, &header).unwrap_err(), "an op of the kind 13");
     }
 
     /// Return an entry of one commit at `tid` with one delta whose key
