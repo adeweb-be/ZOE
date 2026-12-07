@@ -22,6 +22,7 @@ mod feed;
 mod mcp;
 mod migrate;
 mod pack;
+mod rename_class;
 mod restore;
 mod serve;
 mod verify;
@@ -129,6 +130,10 @@ enum Command {
     /// The tools of the catalogs of a store: rebuild-text rebuilds the
     /// text index of each registered catalog from the deltas.
     Catalog(catalog::CatalogArgs),
+    /// Rename classes in the current records of a store, from a map of old
+    /// and new class names, without Python. Exit with 1 when the rename
+    /// cannot change a record that names an old class.
+    RenameClass(rename_class::RenameClassArgs),
 }
 
 impl Command {
@@ -145,6 +150,7 @@ impl Command {
             Self::Restore(_) => "restore",
             Self::Migrate(_) => "migrate",
             Self::Catalog(_) => "catalog",
+            Self::RenameClass(_) => "rename-class",
         }
     }
 }
@@ -315,6 +321,7 @@ fn run(cli: &Cli, clock: &dyn Clock, out: &mut dyn Write) -> i32 {
         Command::Restore(args) => restore::run(args, out),
         Command::Migrate(args) => migrate::run(args, out),
         Command::Catalog(args) => catalog::run(args, out),
+        Command::RenameClass(args) => rename_class::run(args, out),
     };
     // The console script runs this code in the Python process. Nothing
     // flushes stdout there when the process ends, so flush it here.
