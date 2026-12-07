@@ -68,4 +68,6 @@ The records merge by theme. In a theme, one record holds the current decision, a
 | [0063](0063-forks.md) | Forks: an overlay store over a base store at a fixed tid, and their section of ZOE format 5 | accepted | |
 | [0064](0064-the-outbox-and-the-derivations.md) | The outbox and the derivations: messages that commit with their transaction, named consumers, values keyed by oid, tid and kind, and their section of ZOE format 5 | accepted | |
 | [0065](0065-encryption-at-rest.md) | Encryption at rest: sealed frames, sealed blob files and the keys of a store, and their section of ZOE format 5 | accepted | |
+| [0066](0066-pack-safety.md) | Pack safety: the retention window, the marks of kept revisions, and the paced pack, and their section of ZOE format 5 | accepted | |
 | [0067](0067-zoe-format-5.md) | ZOE format 5: every row, table, tag, flag and stored form of phase 7, declared at once | accepted | |
+| [0068](0068-replay.md) | Replay: the read set of a transaction, the record of a conflict, and `zoe replay` | accepted | |

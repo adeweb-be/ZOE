@@ -92,7 +92,9 @@
   - [0063. Forks: an overlay store over a base store at a fixed tid](adr/0063-forks.md)
   - [0064. The outbox and the derivations](adr/0064-the-outbox-and-the-derivations.md)
   - [0065. Encryption at rest: sealed frames, sealed blob files and the keys of a store](adr/0065-encryption-at-rest.md)
+  - [0066. Pack safety: the retention window, the marks of kept revisions, and the paced pack](adr/0066-pack-safety.md)
   - [0067. ZOE format 5: every row, table, tag, flag and stored form of phase 7](adr/0067-zoe-format-5.md)
+  - [0068. Replay: the read set of a transaction, the record of a conflict, and `zoe replay`](adr/0068-replay.md)
 
 # Reference
 
@@ -125,6 +127,8 @@
   - [Forks: the overlay store over a base store at a fixed tid](spikes/forks.md)
   - [The transactional outbox and the derivations, with plone.scale as the first consumer](spikes/outbox-and-derivations.md)
   - [Encryption at rest: sealed frames and sealed blob files](spikes/encryption-at-rest.md)
+  - [Pack safety: the retention window, the marked revisions and incremental pack](spikes/pack-safety.md)
+  - [Replay: the read set of a transaction and the record of a conflict](spikes/replay.md)
 - [Known upstream issues]()
   - [persistent loses the state of an object on CPython 3.14t](findings/persistent-inline-values.md)
   - [zodbpickle turns the GIL on at `import ZODB` on CPython 3.14t](findings/zodbpickle-free-threading.md)
