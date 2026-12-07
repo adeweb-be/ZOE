@@ -21,6 +21,9 @@
 //! So each open of a store holds a mutex. Each spawn holds the same mutex
 //! until the child is past `exec`: until the child writes to its stdout
 //! (`spawn_until_output`), answers a request, or ends (`output`).
+//! `Command::status` and `Command::output` spawn a child too. The start of
+//! a server in the test process opens its stores, so it holds the mutex
+//! too.
 
 // Each test binary uses a part of the helpers.
 #![allow(dead_code)]
