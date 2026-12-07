@@ -514,6 +514,7 @@ export function App() {
           <ObjectPane
             object={current}
             store={opens}
+            server={opened.mode === "server"}
             path={objectPath}
             onPathChange={setObjectPath}
             onGo={(path) => void go(path)}

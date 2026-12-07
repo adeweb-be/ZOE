@@ -1,6 +1,7 @@
 // The object pane: the path bar, then the class, the oid, the serial,
-// the size, the decoded state, the outbound references and the history
-// of one object.
+// the size, the decoded state, the outbound and inbound references and
+// the history of one object. A server has no reverse-reference index, so
+// the pane shows the inbound references for a store folder only.
 
 import { useMemo, useState } from "react";
 
@@ -8,6 +9,7 @@ import type { LoupeObject } from "./api";
 import { referenceClass } from "./api";
 import { formatState } from "./format";
 import { History } from "./History";
+import { Inbound } from "./Inbound";
 import { t } from "./i18n";
 
 /** The most characters of state that the pane shows before "Show all". */
@@ -17,6 +19,8 @@ interface Props {
   object: LoupeObject | null;
   /** The count of the opens of a source. A new open gets a new history. */
   store: number;
+  /** True when the source is a server. */
+  server: boolean;
   path: string;
   onPathChange: (path: string) => void;
   onGo: (path: string) => void;
@@ -28,6 +32,7 @@ interface Props {
 export function ObjectPane({
   object,
   store,
+  server,
   path,
   onPathChange,
   onGo,
@@ -112,6 +117,14 @@ export function ObjectPane({
                 </li>
               ))}
             </ul>
+          )}
+          {!server && (
+            <Inbound
+              key={`inbound:${store}:${object.oid}`}
+              oid={object.oid}
+              onSelect={onSelect}
+              onError={onError}
+            />
           )}
           <History
             key={`${store}:${object.oid}`}

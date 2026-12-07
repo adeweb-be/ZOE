@@ -59,6 +59,14 @@
   "object.refused": "zoe-pickle refuses this record: {error}",
   "object.references": "Outbound references",
   "object.noReferences": "No outbound references.",
+  "inbound.title": "Inbound references",
+  "inbound.loading": "Reading the inbound references.",
+  "inbound.building": "Loupe builds its index of inbound references in the background. The list shows when the index is whole.",
+  "inbound.buildingDone": "Loupe builds its index of inbound references in the background. Records read: {done}. The list shows when the index is whole.",
+  "inbound.failed": "The window cannot show inbound references. {message}",
+  "inbound.asOf": "The objects whose record refers to this object, as of the last transaction, {tid}. The \"as of\" field does not apply here.",
+  "inbound.none": "No inbound references.",
+  "inbound.partial": "The list shows {shown} of {count} objects.",
   "history.title": "History",
   "history.loading": "Reading the history.",
   "history.failed": "The window could not read the history. The error shows above.",
@@ -148,6 +156,7 @@
   "error.disconnected": "The connection to {address} is lost.",
   "error.server": "{address} answered with an error: {message}",
   "error.notOnServer": "A server has no call for this. Open the store folder.",
+  "error.indexNotWritten": "Loupe could not write its index of inbound references: {message}. Make the folder writable, or open a copy of it.",
   "error.other": "Unexpected error: {message}",
   "error.shown": "Error: {message}"
 }

@@ -7,7 +7,7 @@ use zoe_core::ZoeError;
 use zoe_loupe::{Error, oid_repr, tid_repr};
 
 /// An error of an IPC command.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum Failure {
     /// No folder is open and no server is connected.
@@ -41,6 +41,9 @@ pub(crate) enum Failure {
     Server { address: String, message: String },
     /// The command needs a store folder. A server has no call for it.
     NotOnServer,
+    /// The reverse-reference index cannot be written. `message` is the
+    /// text of the error, with the error of the system.
+    IndexNotWritten { message: String },
     /// Another error. `message` is the text of the error, for a report.
     Other { message: String },
 }
@@ -77,6 +80,9 @@ impl From<Error> for Failure {
             Error::Connect { address, message } => Failure::Connect { address, message },
             Error::Disconnected { address } => Failure::Disconnected { address },
             Error::Server { address, message } => Failure::Server { address, message },
+            error @ Error::Index { .. } => Failure::IndexNotWritten {
+                message: error.to_string(),
+            },
             other => Failure::other(other),
         }
     }

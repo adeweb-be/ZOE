@@ -19,11 +19,16 @@
 //! When the source closes, its jobs stop at their next step. The close of
 //! a folder waits for them, so that the store lock goes.
 //!
+//! The open of a folder also starts the job of the reverse-reference
+//! index, which `inbound` reads. The module `inbound` gives its rules.
+//! Only the close of the folder stops this job: `stop_jobs` does not.
+//!
 //! When the connection to a server closes and nothing closed it on
 //! purpose, the window gets the event `connection-lost`. The switch keeps
 //! its tid.
 
 mod failure;
+mod inbound;
 
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -41,6 +46,7 @@ use zoe_loupe::{
 };
 
 use crate::failure::Failure;
+use crate::inbound::Indexes;
 
 /// The event that carries the progress of a background job.
 const PROGRESS_EVENT: &str = "job-progress";
@@ -79,6 +85,9 @@ struct Open {
     /// Set to stop the jobs that run. A close sets it. `stop_jobs` sets it
     /// and puts a new flag in its place for the next jobs.
     stop: Arc<AtomicBool>,
+    /// Set by the close only. The job of the reverse-reference index of a
+    /// folder stops on it.
+    closed: Arc<AtomicBool>,
     /// The number of the open. A `connection-lost` event goes out only
     /// for the source that is open.
     number: u64,
@@ -124,6 +133,18 @@ impl Loupe {
     fn job_source(&self) -> Result<(Arc<dyn Source>, Arc<AtomicBool>), Failure> {
         match &*self.open() {
             Some(open) => Ok((open.source(), Arc::clone(&open.stop))),
+            None => Err(Failure::NotOpen),
+        }
+    }
+
+    /// Return the open store folder. A server fails with `notOnServer`.
+    fn folder(&self) -> Result<Arc<Folder>, Failure> {
+        match &*self.open() {
+            Some(Open {
+                opened: Opened::Folder(folder),
+                ..
+            }) => Ok(Arc::clone(folder)),
+            Some(_) => Err(Failure::NotOnServer),
             None => Err(Failure::NotOpen),
         }
     }
@@ -267,6 +288,7 @@ async fn run_job<T: Send + 'static>(
 /// fail at once.
 async fn close(open: Open) -> Result<(), Failure> {
     open.stop.store(true, Ordering::Relaxed);
+    open.closed.store(true, Ordering::Relaxed);
     match open.opened {
         Opened::Folder(folder) => {
             let folder = Arc::downgrade(&folder);
@@ -298,10 +320,17 @@ async fn close_open(loupe: &Loupe) -> Result<(), Failure> {
 /// Open the store folder `path` for reads only. Close the source that is
 /// open first, so that a lock goes. The "as of" switch holds nothing
 /// after the open. The open repairs a store that a writer left open, and
-/// `FolderInfo::repaired` tells the window.
+/// `FolderInfo::repaired` tells the window. Then start the job of the
+/// reverse-reference index of the folder.
 #[tauri::command]
-async fn open_folder(loupe: State<'_, Loupe>, path: String) -> Result<FolderInfo, Failure> {
+async fn open_folder(
+    app: AppHandle,
+    loupe: State<'_, Loupe>,
+    indexes: State<'_, Indexes>,
+    path: String,
+) -> Result<FolderInfo, Failure> {
     close_open(&loupe).await?;
+    let open = indexes.begin();
     let opening = path.clone();
     let folder = tauri::async_runtime::spawn_blocking(move || Folder::open(&opening))
         .await
@@ -311,12 +340,16 @@ async fn open_folder(loupe: State<'_, Loupe>, path: String) -> Result<FolderInfo
         last_tid: zoe_loupe::tid_repr(folder.last_tid()),
         repaired: folder.store().repaired(),
     };
+    let folder = Arc::new(folder);
+    let closed = Arc::new(AtomicBool::new(false));
     *loupe.open() = Some(Open {
-        opened: Opened::Folder(Arc::new(folder)),
+        opened: Opened::Folder(Arc::clone(&folder)),
         as_of: None,
         stop: Arc::new(AtomicBool::new(false)),
+        closed: Arc::clone(&closed),
         number: loupe.next_number(),
     });
+    inbound::start(&app, open, folder, closed, &info.path);
     Ok(info)
 }
 
@@ -354,9 +387,13 @@ async fn pick_file(app: AppHandle) -> Result<Option<String>, Failure> {
 async fn connect(
     app: AppHandle,
     loupe: State<'_, Loupe>,
+    indexes: State<'_, Indexes>,
     settings: Settings,
 ) -> Result<ServerInfo, Failure> {
     close_open(&loupe).await?;
+    // A server has no reverse-reference index. Drop the index of the
+    // folder.
+    indexes.begin();
     let connecting = settings.clone();
     let (server, last) = tauri::async_runtime::spawn_blocking(move || {
         let server = Server::connect(&connecting)?;
@@ -379,6 +416,7 @@ async fn connect(
         opened: Opened::Server { server, settings },
         as_of: None,
         stop: Arc::new(AtomicBool::new(false)),
+        closed: Arc::new(AtomicBool::new(false)),
         number,
     });
     watch(app, &watched, number);
@@ -386,10 +424,12 @@ async fn connect(
 }
 
 /// Close the source that is open: the connection to a server, or a
-/// folder. The jobs stop.
+/// folder. The jobs stop, and the index of a folder goes.
 #[tauri::command]
-async fn disconnect(loupe: State<'_, Loupe>) -> Result<(), Failure> {
-    close_open(&loupe).await
+async fn disconnect(loupe: State<'_, Loupe>, indexes: State<'_, Indexes>) -> Result<(), Failure> {
+    close_open(&loupe).await?;
+    indexes.begin();
+    Ok(())
 }
 
 /// Return the state of the connection to a server, or `None` when no
@@ -552,14 +592,7 @@ async fn stop_jobs(loupe: State<'_, Loupe>) -> Result<(), Failure> {
 #[tauri::command]
 async fn reclaimable(loupe: State<'_, Loupe>, tid: Option<String>) -> Result<Reclaim, Failure> {
     let at = tid.as_deref().map(zoe_loupe::parse_tid).transpose()?;
-    let folder = match &*loupe.open() {
-        Some(Open {
-            opened: Opened::Folder(folder),
-            ..
-        }) => Arc::clone(folder),
-        Some(_) => return Err(Failure::NotOnServer),
-        None => return Err(Failure::NotOpen),
-    };
+    let folder = loupe.folder()?;
     let result = tauri::async_runtime::spawn_blocking(move || {
         let last = folder.last_tid();
         let at = at.map_or(last, |at| at.min(last));
@@ -575,6 +608,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_store::Builder::default().build())
         .manage(Loupe::default())
+        .manage(Indexes::default())
         .invoke_handler(tauri::generate_handler![
             open_folder,
             pick_folder,
@@ -592,7 +626,8 @@ fn main() {
             space,
             path_space,
             stop_jobs,
-            reclaimable
+            reclaimable,
+            inbound::inbound
         ])
         .run(tauri::generate_context!())
         .expect("Loupe failed to start");
