@@ -51,6 +51,21 @@ pub(super) struct ServeArgs {
     #[arg(long, env = "ZOE_BLOB_DIR", value_name = "DIR")]
     blob_dir: Option<PathBuf>,
 
+    /// The quota of the store of --path, in bytes, 1 or more, with the
+    /// units of --cache-size, such as 10GB. A vote that stores a record or
+    /// a blob while the store holds its quota or more fails with
+    /// StorageError, which names the storage and quota. A read, a pack and
+    /// an undo never fail because of it. The key quota of a
+    /// [storages.NAME] table sets the quota of that store. No quota by
+    /// default.
+    #[arg(
+        long,
+        env = "ZOE_QUOTA",
+        value_name = "BYTES",
+        value_parser = size_limit
+    )]
+    quota: Option<u64>,
+
     /// A store that the server serves under the storage name NAME, which a
     /// client gives to register. Repeat the option to serve more stores.
     /// The twin gives one store. The server creates a store that does not
@@ -66,7 +81,7 @@ pub(super) struct ServeArgs {
     /// A TOML file of options. Its top-level keys are the options of zoe
     /// serve without --, except config and storage, such as listen =
     /// "127.0.0.1:8100". Each [storages.NAME] table adds a store, with the
-    /// keys path, blob-dir, read-only and pack-gc. An option on the command
+    /// keys path, blob-dir, read-only, pack-gc and quota. An option on the command
     /// line or in its twin wins over the file. An unknown key is an error.
     #[arg(long, env = "ZOE_CONFIG", value_name = "FILE")]
     config: Option<PathBuf>,
@@ -617,6 +632,8 @@ pub(super) struct Storage {
     /// False when a pack of the store keeps the objects that no reader can
     /// reach.
     pub(super) pack_gc: bool,
+    /// The quota of the store, in bytes. `None` sets no quota.
+    pub(super) quota: Option<u64>,
 }
 
 impl Storage {
@@ -629,6 +646,7 @@ impl Storage {
             blob_dir: None,
             read_only: defaults::READ_ONLY,
             pack_gc: defaults::PACK_GC,
+            quota: None,
         }
     }
 }
@@ -684,8 +702,9 @@ fn scrub_rate(value: &str) -> Result<NonZeroU64, String> {
         .ok_or_else(|| "the scrub rate is 1 byte or more in a second".to_owned())
 }
 
-/// Read a size limit of a store: a byte size of `byte_size`, 1 or more.
-fn size_limit(value: &str) -> Result<u64, String> {
+/// Read a size limit or a quota of a store: a byte size of `byte_size`, 1
+/// or more.
+pub(super) fn size_limit(value: &str) -> Result<u64, String> {
     u64::try_from(byte_size(value)?)
         .ok()
         .filter(|&bytes| bytes > 0)
@@ -826,8 +845,16 @@ fn storages(args: &ServeArgs, file: Vec<Storage>) -> Result<Vec<Storage>, String
                 .to_owned(),
         );
     }
+    if args.path.is_none() && args.quota.is_some() {
+        return Err(
+            "--quota is the quota of the store of --path: give --path too, \
+             or the key quota of a [storages.NAME] table"
+                .to_owned(),
+        );
+    }
     let path = args.path.iter().map(|path| Storage {
         blob_dir: args.blob_dir.clone(),
+        quota: args.quota,
         ..Storage::new(crate::protocol::STORAGE_NAME, path.clone())
     });
     let storages: Vec<Storage> = path
@@ -863,9 +890,12 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
     // installed the handlers.
     crate::serve::block_stop_signals()?;
     let storages = args.storages.iter().map(|storage| {
-        let options = StorageOptions::new(&storage.name, &storage.path)
+        let mut options = StorageOptions::new(&storage.name, &storage.path)
             .read_only(storage.read_only)
             .pack_gc(storage.pack_gc);
+        if let Some(bytes) = storage.quota {
+            options = options.quota(bytes);
+        }
         match &storage.blob_dir {
             Some(dir) => options.blob_dir(dir),
             None => options,
@@ -1484,6 +1514,30 @@ mod tests {
         let Command::Serve(args) = Cli::try_parse_from(line).unwrap().command else {
             panic!("not serve");
         };
+        let error = storages(&args, Vec::new()).unwrap_err();
+        assert!(error.contains("--path"), "{error}");
+    }
+
+    #[cfg(feature = "serve")]
+    #[test]
+    fn quota_is_the_quota_of_the_store_of_path() {
+        let args = serve(&["--quota", "10GB"]).unwrap();
+        let stores = storages(&args, Vec::new()).unwrap();
+        assert_eq!(stores[0].quota, Some(10 << 30));
+        assert_eq!(
+            storages(&serve(&[]).unwrap(), Vec::new()).unwrap()[0].quota,
+            None
+        );
+        for value in ["0", "1.5MB", "much"] {
+            let error = serve(&["--quota", value]).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+        }
+
+        let line = ["zoe", "serve", "--storage", "a=a", "--quota", "1MB"];
+        let Command::Serve(args) = Cli::try_parse_from(line).unwrap().command else {
+            panic!("not serve");
+        };
+        assert_eq!(args.storage[0].quota, None);
         let error = storages(&args, Vec::new()).unwrap_err();
         assert!(error.contains("--path"), "{error}");
     }

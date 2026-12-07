@@ -173,6 +173,7 @@ impl Failure {
             | ZoeError::TooLarge { .. }
             | ZoeError::KvTooLarge { .. }
             | ZoeError::TextTooLarge { .. }
+            | ZoeError::QuotaExceeded { .. }
             | ZoeError::MissingBlobDir { .. }
             | ZoeError::NotBlobDir { .. } => message(storage_error(py), &self.error),
             ZoeError::Halted

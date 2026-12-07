@@ -69,7 +69,7 @@ impl Transaction {
                 let voted = txn
                     .vote()
                     .map(|()| Voted::default())
-                    .map_err(|error| Fault::of_vote(&error, txn));
+                    .map_err(|error| Fault::of_vote(&error, txn, &storage.name));
                 // The second vote compares the merges of shadow mode with
                 // the records of the client: log and count what it found.
                 storage.metrics.count_verifications(txn.verifications());
@@ -83,7 +83,7 @@ impl Transaction {
             Ok(txn) => {
                 let voted = undo(txn, &undos).and_then(|(undone, seen)| {
                     attach(txn, jobs)?;
-                    let mut voted = vote_resolving(txn)?;
+                    let mut voted = vote_resolving(txn, &storage.name)?;
                     voted
                         .native
                         .retain(|oid| u64_of(oid).map_or(true, |oid| !seen.contains(&Oid(oid))));
@@ -196,11 +196,12 @@ fn undo(txn: &mut Txn<Arc<Store>>, ids: &[Value]) -> Result<(Vec<Oid>, HashSet<O
 /// merged, and each stale written oid that the client can resolve, as ZEO 6
 /// lists a conflict in the reply of `vote`: `{oid, serials: [committed,
 /// read], data}`. `data` is the pickle that the transaction stored. The
-/// client loads the two other states with `loadSerial`.
-fn vote_resolving(txn: &mut Txn<Arc<Store>>) -> Result<Voted, Fault> {
+/// client loads the two other states with `loadSerial`. `name` is the
+/// name of the storage.
+fn vote_resolving(txn: &mut Txn<Arc<Store>>, name: &str) -> Result<Voted, Fault> {
     let conflicts = txn
         .vote_resolving()
-        .map_err(|error| Fault::of_vote(&error, txn))?;
+        .map_err(|error| Fault::of_vote(&error, txn, name))?;
     let native = txn
         .natively_resolved()
         .into_iter()

@@ -624,3 +624,67 @@ def test_a_pickle_over_the_staging_memory_goes_to_a_spill_file(tmp_path):
         assert list((tmp_path / "staging").iterdir()) == []
     finally:
         storage.close()
+
+
+def test_quota_takes_its_key_its_twin_and_the_uri(tmp_path, monkeypatch):
+    captured(monkeypatch)
+    assert open_stanza(f"path {tmp_path}", "quota 10GB")["quota"] == 10 * 1024**3
+    monkeypatch.setenv(config.twin("quota"), "64KB")
+    assert open_stanza(f"path {tmp_path}")["quota"] == 64 * 1024
+    # A key of the section wins over its twin.
+    assert open_stanza(f"path {tmp_path}", "quota 1mb")["quota"] == 1024 * 1024
+    # Without the key and the twin, the storage has no quota.
+    monkeypatch.delenv(config.twin("quota"))
+    assert open_stanza(f"path {tmp_path}")["quota"] is None
+    factory, rest = config.resolve_uri(f"zoe://{tmp_path}?quota=2GB")
+    assert rest == {}
+    assert factory()["quota"] == 2 * 1024**3
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "much"])
+def test_a_bad_quota_names_the_key(tmp_path, value):
+    with pytest.raises(ValueError, match="quota"):
+        open_stanza(f"path {tmp_path}", f"quota {value}")
+
+
+def test_the_storage_refuses_a_quota_of_0(tmp_path):
+    import zoe
+
+    with pytest.raises(ValueError, match="quota"):
+        zoe.Storage(str(tmp_path / "store"), quota=0)
+    assert not (tmp_path / "store").exists()
+
+
+def test_a_vote_at_the_quota_raises_storage_error_and_a_pack_frees_room(tmp_path):
+    import ZODB
+    from ZODB.POSException import StorageError
+
+    import zoe
+
+    path = str(tmp_path / "store")
+    # The length of the database file of a new store, about 1 MiB, stands
+    # in for its rows until the walk of the tables ends: the quota is above
+    # it.
+    db = ZODB.DB(zoe.Storage(path, quota=2 * 1024 * 1024))
+    try:
+        commits = 0
+        with pytest.raises(StorageError, match="quota") as raised:
+            while commits < 64:
+                # Random bytes do not compress. Each commit writes a new
+                # revision of the root.
+                commit_value(db, "value", os.urandom(128 * 1024))
+                commits += 1
+        assert commits >= 8
+        assert path in str(raised.value)
+        # The refused vote wrote nothing, and the storage reads.
+        with db.transaction() as conn:
+            assert sorted(conn.root()) == ["value"]
+            assert len(conn.root()["value"]) == 128 * 1024
+        # A pack removes the old revisions of the root: the next commit
+        # passes.
+        db.pack()
+        commit_value(db, "value", b"after the pack")
+        with db.transaction() as conn:
+            assert conn.root()["value"] == b"after the pack"
+    finally:
+        db.close()

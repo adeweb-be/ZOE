@@ -24,8 +24,8 @@ The `zoedb` wheel gives the package `zoe`. The extension module `zoe._zoe` holds
 zoe.Storage(
     path, *, read_only=False, lock_timeout=None, blob_dir=None, pack_gc=True,
     compression=None, cache_size=None, max_record_size=None, max_transaction_size=None,
-    max_blob_size=None, staging_memory=None, structural_merges=None, structural_merge_classes=None,
-    posting_dicts=None, resolution_log=None, early_locks=False,
+    max_blob_size=None, staging_memory=None, quota=None, structural_merges=None,
+    structural_merge_classes=None, posting_dicts=None, resolution_log=None, early_locks=False,
     early_lock_classes=None, native_reader=True,
 )
 ```
@@ -45,6 +45,7 @@ A ZODB storage in the directory `path`, in this process. The open creates the di
 | `max_transaction_size` | `None`, no limit | The largest sum of the pickles of one transaction, an `int` of bytes, 1 or more. Blob bytes do not count. The `store` that passes it raises `StorageError`, whose text names `max-transaction-size`. 0 raises `ValueError`. |
 | `max_blob_size` | `None`, no limit | The longest blob that the store takes, an `int` of bytes, 1 or more. A longer blob raises `StorageError` at its `storeBlob`, whose text names `max-blob-size`. 0 raises `ValueError`. |
 | `staging_memory` | `None`, the default of the store: 16 MiB | The most bytes of staged pickles that one transaction keeps in memory, an `int`, 0 or more. The other pickles go to a spill file in `staging/` of the store. |
+| `quota` | `None`, no quota | The quota of the store, an `int` of bytes, 1 or more. A `tpc_vote` that stores a record or a blob while the store holds its quota or more raises `StorageError`, whose text names the path of the store and `quota`. It writes nothing and holds no lock. A read, a pack and an undo never check it, so a pack can free room. The quota counts the keys and the values of the rows of the store, the commits of the write-ahead log as the rows that they become, and the blob files. The disk use is higher by the overhead of redb. 0 raises `ValueError`. |
 | `structural_merges` | `None`, `"on"` | The mode of tier 1: `"on"`, `"shadow"` or `"off"`. |
 | `structural_merge_classes` | `None` | A dict of class, as `module.name`, to its own mode of tier 1. |
 | `posting_dicts` | `None`, `"off"` | The mode of the posting-dict rule and the first-key rule of ADR 0042. |

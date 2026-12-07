@@ -20,6 +20,9 @@
 //!   for the fold.
 //! - `zoe_backlog_bytes`: the bytes of the backlog, the commits that the
 //!   log holds and the tables do not, from `Store::backlog_bytes`.
+//! - `zoe_store_bytes`, `zoe_quota_bytes`: the bytes that the store holds,
+//!   as its quota counts them (`Store::stored_bytes`), and its quota, 0
+//!   without a quota (N16).
 //! - `zoe_lock_wait_seconds`: the time of each vote to take its locks.
 //! - `zoe_lock_handoffs_total`: the locks that a finish handed to the vote
 //!   at the head of their queues (ADR 0044).
@@ -335,8 +338,8 @@ pub(crate) struct Exported {
     pub(crate) stats: Arc<Stats>,
     pub(crate) metrics: Arc<Metrics>,
     pub(crate) hub: Arc<Invalidations>,
-    /// The store, for the gauge of its backlog. A weak reference does not
-    /// keep the store open.
+    /// The store, for the gauges of its backlog, its bytes and its quota. A
+    /// weak reference does not keep the store open.
     pub(crate) store: Weak<Store>,
     /// The counters of the catalog mirrors of the store, also before the
     /// mirrors start.
@@ -352,6 +355,21 @@ impl Exported {
         self.store
             .upgrade()
             .map_or(0, |store| store.backlog_bytes())
+    }
+
+    /// Return the bytes that the store holds, as its quota counts them, or
+    /// 0 when the store is closed. The first call on a store without a
+    /// quota starts the walk of its tables.
+    fn store_bytes(&self) -> u64 {
+        self.store.upgrade().map_or(0, |store| store.stored_bytes())
+    }
+
+    /// Return the quota of the store, or 0 when it has none or is closed.
+    fn quota_bytes(&self) -> u64 {
+        self.store
+            .upgrade()
+            .and_then(|store| store.quota())
+            .unwrap_or(0)
     }
 }
 
@@ -562,6 +580,20 @@ pub(crate) fn render(storages: &[Exported]) -> String {
     );
     scalar(
         &mut out,
+        "zoe_store_bytes",
+        "gauge",
+        "The bytes that the store holds, as its quota counts them: the keys and the values of its rows and its blob files, below the disk use by the overhead of redb.",
+        &Exported::store_bytes,
+    );
+    scalar(
+        &mut out,
+        "zoe_quota_bytes",
+        "gauge",
+        "The quota of the store, in bytes; 0 when the store has no quota.",
+        &Exported::quota_bytes,
+    );
+    scalar(
+        &mut out,
         "zoe_feed_clients",
         "gauge",
         "The number of open streams of the feed of the storage on the admin port.",
@@ -689,7 +721,7 @@ mod tests {
         one.metrics.long_locks(2);
         one.metrics.slow_transaction();
         let text = render(&[one, exported("a\"b")]);
-        assert_eq!(text.matches("# TYPE ").count(), 29);
+        assert_eq!(text.matches("# TYPE ").count(), 31);
         assert!(
             text.contains("zoe_long_locks_total{storage=\"1\"} 5\n"),
             "{text}"

@@ -184,7 +184,8 @@ impl Core {
 
     /// Insert the commits `commits` of `entry`, an entry of the log that is
     /// durable, into the table and the backlog, and count `new_oids` new
-    /// oids. Then store the published tid.
+    /// oids and the rows that the commits become. Then store the published
+    /// tid.
     fn publish(&self, entry: LogEntry, commits: &[wal::Commit], new_oids: u64) {
         let Some(last) = commits.last().map(|commit| commit.tid) else {
             return;
@@ -192,8 +193,9 @@ impl Core {
         let now = self.clock.monotonic();
         {
             let mut table = self.table.write().unwrap_or_else(PoisonError::into_inner);
-            table.publish(Arc::new(entry), commits, now, &self.counters);
+            let rows = table.publish(Arc::new(entry), commits, now, &self.counters);
             self.redb.add_objects(new_oids);
+            self.redb.add_logged(rows);
         }
         self.published.fetch_max(last.0, Ordering::AcqRel);
     }
@@ -300,6 +302,7 @@ impl Logged {
         let mut target = Tid::ZERO;
         let mut max_oid: Option<Oid> = None;
         let mut new = 0;
+        let mut rows = 0;
         for (entry, commits) in replayed.entries {
             for commit in &commits {
                 if commit.tid <= aged {
@@ -314,9 +317,10 @@ impl Logged {
                     }
                 }
             }
-            table.publish(Arc::new(entry), &commits, now, &counters);
+            rows += table.publish(Arc::new(entry), &commits, now, &counters);
         }
         redb.add_objects(new);
+        redb.add_logged(rows);
         let stored_next = redb.next_oid()?;
         let next_oid = match max_oid {
             Some(oid) => stored_next.max(Oid(oid.0.saturating_add(1))),

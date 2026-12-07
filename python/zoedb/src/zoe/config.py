@@ -132,6 +132,15 @@ def staging_memory(value):
     return size
 
 
+def quota(value):
+    """Return the quota of the store, in bytes, as ZConfig's byte-size
+    gives it, such as 10GB. Refuse 0 and less."""
+    size = stock_datatypes["byte-size"](value)
+    if size <= 0:
+        raise ValueError("a quota is 1 byte or more")
+    return size
+
+
 def catalog_memory(value):
     """Return the bound of the catalog mirrors of the store, in bytes, as
     ZConfig's byte-size gives it, such as 2GB. Refuse 0 and less."""
@@ -182,6 +191,7 @@ KEYS = {
     "max-transaction-size": size_limit,
     "max-blob-size": size_limit,
     "staging-memory": staging_memory,
+    "quota": quota,
     "structural-merges": merge_mode,
     "structural-merge-class": class_modes,
     "posting-dicts": merge_mode,
@@ -263,6 +273,7 @@ def open_storage(settings):
         max_transaction_size=settings.get("max-transaction-size"),
         max_blob_size=settings.get("max-blob-size"),
         staging_memory=settings.get("staging-memory"),
+        quota=settings.get("quota"),
         structural_merges=settings.get("structural-merges"),
         structural_merge_classes=settings.get("structural-merge-class"),
         posting_dicts=settings.get("posting-dicts"),

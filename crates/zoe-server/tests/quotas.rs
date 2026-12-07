@@ -12,6 +12,15 @@
 //! A lock held longer than `--lock-warn` counts in `zoe_long_locks_total`,
 //! and a transaction open longer than `--transaction-warn` in
 //! `zoe_slow_transactions_total`, by storage.
+//!
+//! `--quota` (`ZOE_QUOTA`, the key `quota` of the configuration file) gives
+//! the quota of the store of `--path`, and the key `quota` of a
+//! `[storages.NAME]` table the quota of that store. A vote that stores a
+//! record while its store holds its quota or more fails with
+//! `StorageError`, whose text names the storage and the key `quota`. The
+//! connection stays open, and the other storages go on.
+//! `zoe_store_bytes` gives the bytes that the store holds, and
+//! `zoe_quota_bytes` its quota, 0 without a quota, for each storage.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -223,6 +232,7 @@ fn a_size_that_does_not_parse_is_a_usage_error() {
         ("--max-transaction-size", "many"),
         ("--max-blob-size", "-1"),
         ("--staging-memory", "1TB"),
+        ("--quota", "0"),
     ] {
         let output = zoe(&["serve", "--path", s(&store), option, value], &[]);
         assert_exit(&output, 2, &format!("{option} {value}"));
@@ -258,6 +268,139 @@ fn samples(addr: SocketAddr) -> BTreeMap<String, f64> {
             (name.to_string(), value.parse().unwrap())
         })
         .collect()
+}
+
+/// Wait until the sample `name` of the storage `storage` is below
+/// `value`, and fail after 10 seconds.
+fn wait_below(addr: SocketAddr, name: &str, storage: &str, value: f64) {
+    let key = format!("{name}{{storage=\"{storage}\"}}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let found = samples(addr).get(&key).copied();
+        if found.is_some_and(|found| found < value) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{key} is {found:?}, not below {value}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Return the sample `name` of the storage `storage`.
+fn sample(addr: SocketAddr, name: &str, storage: &str) -> f64 {
+    let key = format!("{name}{{storage=\"{storage}\"}}");
+    let found = samples(addr).get(&key).copied();
+    found.unwrap_or_else(|| panic!("no sample {key}"))
+}
+
+/// The quota of the tests, in bytes: 64 KiB.
+const QUOTA: f64 = 65_536.0;
+
+/// Commit a record of 4 KiB for each oid of `oids` on `conn`, one
+/// transaction each, until a vote fails. Return the tids of the commits
+/// and the fault of the vote that failed, after the abort of its
+/// transaction.
+fn fill(conn: &mut Conn, oids: &[u64]) -> (Vec<u64>, Fault) {
+    let mut tids = Vec::new();
+    for &oid in oids {
+        let txn = tids.len() as i64 + 1;
+        match commit(conn, txn, &[(oid, 0, pickle(4096))]) {
+            Ok(tid) => tids.push(tid),
+            Err(fault) => {
+                conn.call("tpc_abort", vec![Value::from(txn)]).unwrap();
+                return (tids, fault);
+            }
+        }
+    }
+    panic!("the quota refused no vote in {} commits", oids.len());
+}
+
+#[test]
+fn a_storage_at_its_quota_refuses_the_vote_and_the_other_storage_commits() {
+    let dir = fresh_dir("quota");
+    let config = dir.join("zoe.toml");
+    let table = format!(
+        "[storages.full]\npath = \"{}\"\nquota = \"64KB\"\n",
+        s(&dir.join("full"))
+    );
+    std::fs::write(&config, table).unwrap();
+    let server = Server::start(
+        &[
+            "--path",
+            s(&dir.join("one")),
+            "--admin-listen",
+            "127.0.0.1:0",
+            "--config",
+            s(&config),
+        ],
+        &[],
+    );
+    let admin = server.admin.unwrap();
+    // Both storages give both metrics. A storage without a quota gives 0.
+    assert_eq!(sample(admin, "zoe_quota_bytes", "full"), QUOTA);
+    assert_eq!(sample(admin, "zoe_quota_bytes", "1"), 0.0);
+    // The walk of the tables at the open ends soon: the number of an empty
+    // store is then far below the quota.
+    wait_below(admin, "zoe_store_bytes", "full", QUOTA / 4.0);
+    wait_below(admin, "zoe_store_bytes", "1", QUOTA / 4.0);
+
+    // The store takes commits up to its quota, then refuses the vote.
+    let mut full = server.client("full");
+    let oids = new_oids(&mut full, 64);
+    let (tids, fault) = fill(&mut full, &oids);
+    assert!(tids.len() >= 8, "{} commits", tids.len());
+    assert_refused(&fault, "quota");
+    assert!(format!("{:?}", fault.args).contains("full"), "{fault:?}");
+    assert!(sample(admin, "zoe_store_bytes", "full") >= QUOTA);
+
+    // The refused vote wrote nothing, and the connection stays open: it
+    // reads, and its next vote fails the same way.
+    assert!(load(&mut full, oids[tids.len()]).is_err());
+    assert_eq!(load(&mut full, oids[0]).unwrap(), (pickle(4096), tids[0]));
+    let fault = commit(&mut full, 100, &[(oids[63], 0, pickle(100))]).unwrap_err();
+    assert_refused(&fault, "quota");
+    full.call("tpc_abort", vec![Value::from(100)]).unwrap();
+
+    // The other storage has no quota: it takes more than the quota of the
+    // first one.
+    let mut other = server.client("1");
+    let oids = new_oids(&mut other, 24);
+    for (n, &oid) in oids.iter().enumerate() {
+        commit(&mut other, n as i64 + 1, &[(oid, 0, pickle(4096))]).unwrap();
+    }
+    assert!(sample(admin, "zoe_store_bytes", "1") > QUOTA);
+    assert_eq!(sample(admin, "zoe_quota_bytes", "1"), 0.0);
+}
+
+#[test]
+fn quota_comes_from_the_command_line_its_twin_and_the_file() {
+    for source in SOURCES {
+        let dir = fresh_dir("quota-sources");
+        let store = dir.join("store");
+        let options = [("quota", "64KB"), ("admin-listen", "127.0.0.1:0")];
+        let server = start(&dir, &store, source, &options);
+        let admin = server.admin.unwrap();
+        assert_eq!(sample(admin, "zoe_quota_bytes", "1"), QUOTA, "{source:?}");
+        wait_below(admin, "zoe_store_bytes", "1", QUOTA / 4.0);
+        let mut conn = server.client("1");
+        let oids = new_oids(&mut conn, 64);
+        let (tids, fault) = fill(&mut conn, &oids);
+        assert!(tids.len() >= 8, "{source:?}: {} commits", tids.len());
+        assert_refused(&fault, "quota");
+        drop(server);
+    }
+}
+
+#[test]
+fn quota_without_path_is_a_usage_error() {
+    let dir = fresh_dir("quota-usage");
+    let store = dir.join("store");
+    let storage = format!("main={}", s(&store));
+    let output = zoe(&["serve", "--storage", &storage, "--quota", "1MB"], &[]);
+    assert_exit(&output, 2, "--quota without --path");
+    assert!(!store.exists(), "--quota without --path created the store");
 }
 
 /// Wait until the sample `name` of the storage `storage` is `value`, and

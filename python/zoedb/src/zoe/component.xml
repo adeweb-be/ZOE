@@ -120,6 +120,16 @@
         file in staging/ of the store. The default is 16MB.
       </description>
     </key>
+    <key name="quota" datatype="string">
+      <description>
+        The quota of the store, in bytes, 1 or more, such as 10GB. A vote
+        that stores a record or a blob while the store holds its quota or
+        more raises StorageError, which names the store and quota. The
+        quota counts the keys and the values of the rows of the store and
+        its blob files: the disk use is higher by the overhead of redb. No
+        quota by default.
+      </description>
+    </key>
     <key name="structural-merges" datatype="string">
       <description>
         The mode of the structural merges (tier 1) of each class that
@@ -352,6 +362,13 @@
         reach, and removes old revisions only.
       </description>
     </key>
+    <key name="quota" datatype="string">
+      <description>
+        The quota of this store, in bytes, 1 or more, such as 10GB. A vote
+        that stores into the store while it holds its quota or more fails
+        with StorageError. No quota by default.
+      </description>
+    </key>
   </sectiontype>
 
   <sectiontype name="zoe-server">
@@ -380,6 +397,14 @@
       <description>
         The directory of the blob files of the store of path. The default
         is the blobs directory in path. A leading ~ is the home directory.
+      </description>
+    </key>
+    <key name="quota" datatype="string">
+      <description>
+        The quota of the store of path, in bytes, 1 or more, such as 10GB.
+        A vote that stores into the store while it holds its quota or more
+        fails with StorageError. The quota key of a storage subsection sets
+        the quota of that store. No quota by default.
       </description>
     </key>
     <key name="listen" datatype="string">

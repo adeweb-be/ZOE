@@ -67,7 +67,7 @@ shutdown-timeout = "30s"
 zoe serve --config zoe.toml
 ```
 
-Each `[storages.NAME]` table adds a store under the storage name `NAME`, with its own `path`, `blob-dir`, `read-only` and `pack-gc`.
+Each `[storages.NAME]` table adds a store under the storage name `NAME`, with its own `path`, `blob-dir`, `read-only`, `pack-gc` and `quota`.
 
 For each option, the command line wins over the environment twin, `ZOE_*`, and the twin wins over the file. [The configuration file of zoe serve](../reference/config-file.md) gives the rules and a file with named stores.
 
@@ -102,11 +102,28 @@ The Python of the command needs the `zoedb` wheel. The wheel has no server, so `
 | `--lock-warn SECONDS`, `--transaction-warn SECONDS` | log each lock held, and each transaction open, longer than this; `zoe_long_locks_total` and `zoe_slow_transactions_total` count them |
 | `--max-record-size BYTES`, `--max-transaction-size BYTES`, `--max-blob-size BYTES` | refuse a record, a transaction or a blob over this size, such as `16MB`: the vote fails with `StorageError`, which names the key. No limit by default |
 | `--staging-memory BYTES` | change how many bytes of pickles one transaction keeps in memory before a spill file, 16 MiB by default |
+| `--quota BYTES` | refuse the votes that store into the store of `--path` while it holds this many bytes or more, such as `50GB`; see [Quotas](#quotas). No quota by default |
 | `--shutdown-timeout SECONDS` | change the longest time of a stop, 30 seconds by default |
 
 A boolean option alone means `true`. To give `false`, write it with `=`: `--pack-gc=false`. `--pack-gc false` is a usage error, and the command exits with 2.
 
 [The zoe command](../reference/cli.md#zoe-serve) lists every option of `zoe serve`, its twin and its default.
+
+## Quotas
+
+A quota keeps one store from filling the disk of the others. Give it with `--quota` for the store of `--path`, or with the key `quota` of a `[storages.NAME]` table:
+
+```toml
+[storages.catalog]
+path = "var/catalog"
+quota = "50GB"
+```
+
+When the store holds its quota or more, a vote that stores a record or a blob fails with `StorageError`. The text names the storage and `quota`. The vote writes nothing and holds no lock, and the connection stays open. The other storages of the server do not see it. A read, a pack and an undo never check the quota, so a pack frees room, and the next commits pass.
+
+The quota counts the bytes of the rows of the store: the keys and the values, the commits of the write-ahead log as the rows that they become, and the blob files. This number is below the disk use of the store by the overhead of redb: its branch pages, the free space in its pages and its free pages. The overhead is large: in a measure, a store of 1.1 GB of rows had a `zoe.redb` of 2.2 GB. So give the disk room for the quota and that overhead. `zoe_store_bytes` gives the number of each storage, and `zoe_quota_bytes` its quota: watch the two on the [metrics](../reference/metrics.md) to act before the votes fail.
+
+At the start, a thread counts the rows of each store with a quota. The start does not wait for it. Until the count ends, the length of `zoe.redb` stands in for the rows, so a store near its quota can refuse votes for that time.
 
 ## A unix domain socket
 

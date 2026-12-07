@@ -44,6 +44,7 @@ KEYS = {
     "max-transaction-size",
     "max-blob-size",
     "staging-memory",
+    "quota",
     "structural-merges",
     "structural-merge-class",
     "posting-dicts",

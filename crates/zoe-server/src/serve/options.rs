@@ -80,6 +80,7 @@ pub struct StorageOptions {
     pub(super) blob_dir: Option<PathBuf>,
     pub(super) read_only: bool,
     pub(super) pack_gc: bool,
+    pub(super) quota: Option<u64>,
 }
 
 impl StorageOptions {
@@ -92,7 +93,18 @@ impl StorageOptions {
             blob_dir: None,
             read_only: defaults::READ_ONLY,
             pack_gc: defaults::PACK_GC,
+            quota: None,
         }
+    }
+
+    /// Bound the store to `bytes`: a vote that stores a record or a blob
+    /// while the store holds `bytes` or more fails with `StorageError`,
+    /// which names the storage and the key `quota`. The store gets
+    /// `Options::quota`. Without this call, the store has no quota.
+    #[must_use]
+    pub fn quota(mut self, bytes: u64) -> Self {
+        self.quota = Some(bytes);
+        self
     }
 
     /// Keep the blob files of the store in `dir`. Each open of the store
@@ -568,6 +580,7 @@ impl ServeOptions {
         options.transaction_warn = self.transaction_warn;
         options.blob_dir.clone_from(&storage.blob_dir);
         options.pack_gc = self.pack_gc && storage.pack_gc;
+        options.quota = storage.quota;
         options.structural_merges = self.structural_merges.clone();
         options.structural_merges.resolution_log = self.resolution_log.is_some();
         options

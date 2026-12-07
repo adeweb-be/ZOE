@@ -65,6 +65,7 @@ pub(crate) struct Guardrails {
     max_record_size: Option<u64>,
     max_transaction_size: Option<u64>,
     max_blob_size: Option<u64>,
+    quota: Option<u64>,
     lock_warn: Option<Duration>,
     transaction_warn: Option<Duration>,
 }
@@ -75,9 +76,15 @@ impl Guardrails {
             max_record_size: options.max_record_size,
             max_transaction_size: options.max_transaction_size,
             max_blob_size: options.max_blob_size,
+            quota: options.quota,
             lock_warn: options.lock_warn,
             transaction_warn: options.transaction_warn,
         }
+    }
+
+    /// Return the quota of the store.
+    pub(crate) fn quota(&self) -> Option<u64> {
+        self.quota
     }
 
     /// Fail with `TooLarge` when the store of `oid` makes `size` bytes,
