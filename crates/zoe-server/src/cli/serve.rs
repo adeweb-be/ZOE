@@ -25,7 +25,7 @@
 
 use std::io::Write;
 use std::net::SocketAddr;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -331,6 +331,34 @@ pub(super) struct ServeArgs {
     )]
     transaction_timeout: Duration,
 
+    /// The time between two walks of the scrub of each store, in whole
+    /// seconds, such as 86400, 24h or 7d. A walk reads every frame and
+    /// every blob file of the store on a thread of its own, checks each
+    /// checksum and each blob hash, logs each fault at ERROR and counts it
+    /// in the metrics zoe_scrub_*. The first walk starts one interval
+    /// after the start, and each next one one interval after the end of
+    /// the one before. 0, the default, runs no walk.
+    #[arg(
+        long,
+        env = "ZOE_SCRUB_INTERVAL",
+        value_name = "SECONDS",
+        default_value = "0",
+        value_parser = whole_seconds
+    )]
+    scrub_interval: Duration,
+
+    /// The most bytes that a walk of the scrub reads in a second, 1 or
+    /// more, such as 16MB, with the units of --cache-size. The default is
+    /// 16MB.
+    #[arg(
+        long,
+        env = "ZOE_SCRUB_RATE",
+        value_name = "BYTES",
+        default_value_t = defaults::SCRUB_RATE,
+        value_parser = scrub_rate
+    )]
+    scrub_rate: NonZeroU64,
+
     /// The number of threads that run the calls that read, such as
     /// loadBefore, for all the connections together. The default is the
     /// number of cores. A transaction, a download and a pack each run on a
@@ -599,6 +627,14 @@ fn catalog_memory(value: &str) -> Result<usize, String> {
     }
 }
 
+/// Read the rate of the scrub: a byte size of `byte_size`, 1 or more.
+fn scrub_rate(value: &str) -> Result<NonZeroU64, String> {
+    u64::try_from(byte_size(value)?)
+        .ok()
+        .and_then(NonZeroU64::new)
+        .ok_or_else(|| "the scrub rate is 1 byte or more in a second".to_owned())
+}
+
 /// Read the rows past which a mirror rebases: a whole number, 1 or more. 0
 /// would rebase after each commit.
 fn rebase_rows(value: &str) -> Result<u64, String> {
@@ -837,7 +873,10 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
     if let Some(addr) = args.admin_listen {
         options = options.admin_listen(addr);
     }
-    options = options.feed_connections(args.feed_connections);
+    options = options
+        .feed_connections(args.feed_connections)
+        .scrub_interval(args.scrub_interval)
+        .scrub_rate(args.scrub_rate);
     if let Some(bytes) = args.max_frame_size.and_then(NonZeroU32::new) {
         options = options.max_frame_size(bytes);
     }
@@ -1076,6 +1115,24 @@ mod tests {
         assert_eq!(args.feed_connections, NonZeroUsize::MIN);
         let error = serve(&["--feed-connections", "0"]).unwrap_err();
         assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    #[test]
+    fn the_scrub_is_off_by_default_and_reads_16_mb_in_a_second() {
+        let args = serve(&[]).unwrap();
+        assert_eq!(args.scrub_interval, Duration::ZERO);
+        assert_eq!(args.scrub_rate, NonZeroU64::new(16 << 20).unwrap());
+        let args = serve(&["--scrub-interval", "24h", "--scrub-rate", "1MB"]).unwrap();
+        assert_eq!(args.scrub_interval, Duration::from_secs(86_400));
+        assert_eq!(args.scrub_rate, NonZeroU64::new(1 << 20).unwrap());
+        for value in ["0", "0MB", "1.5MB", "fast"] {
+            let error = serve(&["--scrub-rate", value]).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "{value}"
+            );
+        }
     }
 
     #[test]
