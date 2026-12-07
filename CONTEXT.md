@@ -186,6 +186,14 @@ _Avoid_: validation, proof
 A mode where a conflict tier computes its merge and writes it to the resolution log, and the conflict then goes on as without that tier, to show what merging would have done.
 _Avoid_: dry run (that word belongs to pack)
 
+**Read set**:
+The oids that a sampled transaction read, loaded or wrote in one Connection, each with the serial that it read, which the client puts in the transaction extension under `zoe.read_set` (ADR 0068).
+_Avoid_: access log, read log
+
+**Record of a conflict**:
+One JSON line that `zoe serve` or `zoe.Storage` writes into the file of `conflict-log` for a vote that ends in a conflict: the staged pickles with their serials, what the tiers did, the read-current oids, the read set and the fork tid, so that `zoe replay` raises the conflict again on a fork (ADR 0068).
+_Avoid_: conflict dump, conflict log line
+
 **Invalidation**:
 The message that tells every other client which oids a committed transaction changed.
 _Avoid_: cache purge, notification
@@ -283,6 +291,10 @@ _Avoid_: grace period, trash
 **Fork**:
 A copy-on-write store over a base store at a fixed tid; its writes never go back to the base.
 _Avoid_: branch, clone, snapshot
+
+**Fork tid**:
+The fixed tid F at which a fork reads its base (ADR 0063). For a record of a conflict, the newest committed serial that the vote met, at which each staged oid has the serial that the vote met (ADR 0068).
+_Avoid_: base tid, winning tid
 
 **Feed**:
 The resumable stream of committed transactions, from any tid, in commit order, exactly once.

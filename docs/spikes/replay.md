@@ -59,7 +59,7 @@ The cost is the walk of the whole ring at `tpc_begin`, not of the read set. The 
 | the mark and the walk, mean | 3.35 ms | 3.69 ms | 2.20 ms | 2.24 ms |
 | votes for each successful operation, in the steps | 2.28 | 2.31 | 2.23 | 2.27 |
 
-The time is the wall time of the code, so it holds the waits for the GIL that the other thread of the instance holds. A successful operation makes 2.2 to 2.3 votes, so the walks cost about 5 ms for each operation on runs 5 and 8, and 8 ms on runs 2 and 3, against a Zope CPU of about 220 to 240 ms for each operation. A transaction that writes nothing calls no `tpc_begin` of the Connection, so it pays only the draw and the mark.
+The time is the wall time of the code, so it holds the waits for the GIL that the other thread of the instance holds. At the medians, the walk costs about 0.2 µs for each live object of the cache: 1.77 ms for 8,851 objects, 1.56 ms for 7,701. So an operator picks the rate from the live objects of the caches of an instance. Every run sampled each transaction: no run used a rate below 1. A successful operation makes 2.2 to 2.3 votes, so the walks cost about 5 ms for each operation on runs 5 and 8, and 8 ms on runs 2 and 3, against a Zope CPU of about 220 to 240 ms for each operation. A transaction that writes nothing calls no `tpc_begin` of the Connection, so it pays only the draw and the mark.
 
 The runs with the read sets on and off do not separate this cost from the noise of the machine. Zope CPU in ms for each successful operation, and successful operations a second, from `just bench plone report`:
 
@@ -83,7 +83,7 @@ The flag bounds the cost by the share of the sampled transactions, and a limit o
 
 ### 2. Where the read set goes
 
-The read set goes in the transaction extension, under the key `zoe.read_set`: bytes, 16 bytes a pair (the oid, then the serial), in oid order. The native client sends the extension at `tpc_begin` as a msgpack map, and `zoe serve` pickles it into the transaction row. A stock server keeps it the same way.
+The read set goes in the transaction extension, under the key `zoe.read_set`: bytes, 16 bytes a pair (the oid, then the serial), in oid order. The native client sends the extension at `tpc_begin` as a msgpack map, and `zoe serve` pickles it into the transaction row. No run used a stock ZEO server. FileStorage refuses an extension of more than 65,535 bytes (`FileStorageError('too much extension data')`), and so does a `Data.fs` that `zoe convert --to-data-fs` writes (`TooLong`): a read set of 4,000 pairs, 64,000 bytes, stays under it.
 
 On the four runs with the read sets on, each of the 8,153 transaction rows of the runs held one (2,660, 2,252, 1,645 and 1,596). The ranges are over the four runs:
 
@@ -98,7 +98,7 @@ On the four runs with the read sets on, each of the 8,153 transaction rows of th
 
 So a sampled row grows by about 8 KB. The records of a commit of the runs hold 69.8 to 73.6 KB on average, and its read set 7.6 to 7.8 KB: the read set adds 10.5 to 10.9 % to the bytes of a commit. Half of the commits write less than 2.5 KB of records (the lock of the edit form, among others) and still read about 500 objects, so their read set is three times their records. The rate bounds the share of the rows that grow; a limit of pairs bounds one read set. The prototype sends no read set over 1,000,000 pairs; the runs met none over 544.
 
-The extension shows in `undoLog`, `undoInfo`, the iterators, a `Data.fs` that `zoe convert --to-data-fs` writes, and the feed, which writes bytes as text.
+The extension shows in `undoLog`, `undoInfo`, the iterators, a `Data.fs` that `zoe convert --to-data-fs` writes, and the feed, which writes bytes as text through `from_utf8_lossy`: a read set of 8 KB would give 8 to 24 KB of U+FFFD in each sampled message. ADR 0068 leaves the read set out of the feed.
 
 ### 3. The record of a conflict
 
@@ -152,7 +152,7 @@ With the order of the vote (the oids that tier 1 or 2 merged or refused, then th
 
 The probe gives no serials, so the match with the probe is by oid and class, as a multiset. A record of the side `server` matches its own conflict by oid, class and exception class.
 
-So `zoe replay` (ADR 0068, section 5) makes a fork at F, prints the read set, the read-current oids, the write set with the serials, stores the pickles again in the order of the vote, and votes. A conflict of the side `server` needs no Python: the vote of the fork runs tier 1 as the server did. A conflict of the side `client` needs the resolver of the class, so the binary shows it as listed, and the wheel (`--python`) raises it in the interpreter of the site.
+So `zoe replay` (ADR 0068, section 5) makes a fork at F, prints the read set, the read-current oids, the write set with the serials, stores the pickles again in the order of the vote, and votes. A conflict of the side `server` should need no Python, since the vote of the fork runs tier 1 as the server did. No run shows it: here ZODB's resolver of BTrees refused the conflicts that tier 1 had refused. A conflict of the side `client` needs the resolver of the class, so the binary shows it as listed, and the wheel (`--python`) raises it in the interpreter of the site.
 
 ### 5. The id of a conflict
 
@@ -172,7 +172,7 @@ A read set holds oids and serials only. The prototype puts no class, no user, no
 | Who records the conflict | (a) the server, in a file beside the store; (b) the client, in a file on each instance machine | (a): only the server knows what the tiers did, and the file is beside the store that `zoe replay` forks |
 | An encrypted store | (a) refuse the file of the records; (b) seal each record as a chunk of a sealed dump | (a): (b) is a new sealed file form, a decision of its own |
 | The id of a conflict | (a) the id of the record; (b) the tid that won; (c) the tid that won and the oid | (a): (b) and (c) are shared by several records on B5 |
-| The limit of one read set | (a) 10,000 pairs; (b) none | (a): 160 KB a row at most, about the records of the largest commits of `edit`; B5 met 544 at most |
+| The limit of one read set | (a) 4,000 pairs, the default and the most; (b) 10,000 pairs; (c) none | (a): 64,000 bytes, so the extension stays under the 65,535 bytes that a header of `Data.fs` and FileStorage hold; B5 met 544 at most |
 
 ADR 0068, proposed, takes the recommendation of each row.
 
