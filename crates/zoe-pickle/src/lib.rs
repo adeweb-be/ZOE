@@ -13,6 +13,10 @@
 //! to [`decode_record_with`]. No operation on a tree calls itself once per
 //! nesting level, so a deep value cannot overflow the call stack.
 //!
+//! [`rename_record`] renames classes in a record with a map of class
+//! names: each GLOBAL of an old class gets its new class, and every other
+//! byte stays. A name inside an opaque node is reported and not changed.
+//!
 //! [`persistent_ids`] lists the persistent references of a record, also
 //! those inside opaque nodes, for pack and the other tools that follow
 //! references. [`decode_class_name`] and [`decode_class_key`] read the
@@ -34,6 +38,7 @@ mod iterative;
 pub mod opcode;
 pub mod python;
 mod references;
+mod rename;
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub mod testing;
@@ -47,6 +52,7 @@ pub use decode::{
 pub use encode::encode_record;
 pub use error::Error;
 pub use references::{PersistentId, persistent_ids};
+pub use rename::{Named, Renamed, Renames, Renaming, rename_record};
 pub use text::{raw_unicode, unquote};
 pub use tree::{
     Batch, Bool, ByteString, Bytes, Dict, Float, Get, Global, Int, List, MemoForm, Node, Opaque,
