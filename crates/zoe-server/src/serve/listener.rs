@@ -185,8 +185,11 @@ pub(super) async fn accept(
             () = stopping.wait() => break,
             accepted = listener.accept() => accepted,
         };
+        // Each connection gets a signal of its own: the stop of the server,
+        // or the close of the connection by a drain of its storage.
         match accepted {
             Ok(Accepted::Unix(stream, path)) => {
+                let stopping = stopping.connection();
                 let connection = protocol::serve_unix_connection(
                     stream,
                     path,
@@ -195,15 +198,16 @@ pub(super) async fn accept(
                     idle_timeout,
                     stopping.clone(),
                 );
-                spawn_counted(&tasks, connection);
+                spawn_counted(&tasks, stopping, connection);
             }
             Ok(Accepted::Tcp(stream, peer)) => {
                 let _ = stream.set_nodelay(true);
                 let storages = Arc::clone(&storages);
-                let stopping = stopping.clone();
+                let stopping = stopping.connection();
                 match &tls {
                     Some(tls) => spawn_counted(
                         &tasks,
+                        stopping.clone(),
                         serve_tls(
                             stream,
                             peer.to_string(),
@@ -216,6 +220,7 @@ pub(super) async fn accept(
                     ),
                     None => spawn_counted(
                         &tasks,
+                        stopping.clone(),
                         protocol::serve_connection(
                             stream,
                             storages,
@@ -235,11 +240,21 @@ pub(super) async fn accept(
 }
 
 /// Spawn `connection` on tokio, and count it in `tasks` while it runs. The
-/// count starts before the spawn, so a stop waits for the connection.
-fn spawn_counted(tasks: &Arc<Tasks>, connection: impl Future<Output = ()> + Send + 'static) {
+/// count starts before the spawn, so a stop waits for the connection. A
+/// drain that drops the task of the connection through `stopping` drops
+/// it as the stop of the runtime does.
+fn spawn_counted(
+    tasks: &Arc<Tasks>,
+    stopping: Stopping,
+    connection: impl Future<Output = ()> + Send + 'static,
+) {
     let running = tasks.start();
     tokio::spawn(async move {
-        connection.await;
+        tokio::select! {
+            biased;
+            () = stopping.dropped() => {}
+            () = connection => {}
+        }
         drop(running);
     });
 }
