@@ -20,9 +20,15 @@
 //! `initialise` writes it, and each write that puts or removes records
 //! updates it.
 //!
+//! `ZOE format 5` declares six more tables and six more rows of `meta`
+//! (ADR 0067). This backend writes none of them. An open refuses a store
+//! that holds one, after the row `format` and before any other read
+//! (`declared`).
+//!
 //! `read` holds the `Backend` trait of the backend, `write` its write
-//! transaction, `kv` the tables of the KV namespaces and `text` the
-//! tables of the text deltas. `rows` keeps the bytes of the rows of the
+//! transaction, `kv` the tables of the KV namespaces, `text` the tables
+//! of the text deltas and `declared` the declared tables and the check of
+//! the declarations. `rows` keeps the bytes of the rows of the
 //! store, the number that the quota counts, and walks the tables once to
 //! count them.
 
@@ -41,6 +47,7 @@ use crate::error::{Result, ZoeError};
 use crate::format::{self, Compression, KeySpace};
 use crate::types::{Oid, Tid};
 
+mod declared;
 mod kv;
 mod read;
 mod rows;
@@ -319,7 +326,7 @@ impl RedbBackend {
 
     /// Open a store that `initialise` wrote, and check its format.
     pub(crate) fn open(db: Database) -> Result<Self> {
-        Self::open_db(Db::ReadWrite(Arc::new(db)), false).map(|(backend, _)| backend)
+        Self::open_db(Db::ReadWrite(Arc::new(db)), false)
     }
 
     /// Let `len`, the length of the database file at the open, stand in
@@ -329,20 +336,37 @@ impl RedbBackend {
         self
     }
 
-    /// Open a store for `zoe migrate`: a store of the format before this
-    /// one opens too. Return the backend, and true when the store has the
-    /// format before this one.
-    pub(crate) fn open_migrating(db: Database) -> Result<(Self, bool)> {
+    /// Return the name in the row `format` of the store in `db`, or the
+    /// empty name when the row is missing. The call reads no other row:
+    /// `zoe migrate` reads the name first (ADR 0067, section 2).
+    pub(crate) fn read_format(db: &impl ReadableDatabase) -> Result<Vec<u8>> {
+        let txn = db.begin_read().map_err(backend)?;
+        let meta = txn.open_table(META).map_err(backend)?;
+        let name = meta.get(META_FORMAT).map_err(backend)?;
+        Ok(name.map(|v| v.value().to_vec()).unwrap_or_default())
+    }
+
+    /// Open a store for `zoe migrate`: a store of `FORMAT_4_NAME` or of
+    /// `FORMAT_3_NAME` opens too, with the rules of its format.
+    pub(crate) fn open_migrating(db: Database) -> Result<Self> {
         Self::open_db(Db::ReadWrite(Arc::new(db)), true)
     }
 
     /// Open a store that `initialise` wrote, for reads only, and check its
     /// format. `begin_write` fails with `ReadOnly`.
     pub(crate) fn open_read_only(db: ReadOnlyDatabase) -> Result<Self> {
-        Self::open_db(Db::ReadOnly(Arc::new(db)), false).map(|(backend, _)| backend)
+        Self::open_db(Db::ReadOnly(Arc::new(db)), false)
     }
 
     /// Open the store in `db` and check its format.
+    ///
+    /// The open reads the row `format` first. A store of `FORMAT_4_NAME` or
+    /// of `FORMAT_3_NAME` fails with `Format`, and the message names `zoe
+    /// migrate`. With `migrating`, such a store opens. Any other format name
+    /// fails the open with `Format`. Then the open refuses a store that
+    /// holds a declaration of format 5 whose mechanism this build does not
+    /// have (`declared`), with `Format` that names the mechanism, before it
+    /// reads any other row.
     ///
     /// A store without the transaction index is not in this format. Its
     /// records have no index keys, so the open fails with `Format`.
@@ -352,31 +376,29 @@ impl RedbBackend {
     /// a second time. The row counts only when its frame passes the
     /// checksum under its key. So a damaged key cannot raise the last tid.
     ///
-    /// A store of the current format must have `object_count`. Any other
-    /// format name fails the open with `Format`. The message of the format
-    /// before this one names `zoe migrate`. With `migrating`, a store of
-    /// that format opens, and the call returns true for it.
-    fn open_db(db: Db, migrating: bool) -> Result<(Self, bool)> {
-        let (last_tid, object_count, previous) = {
+    /// A store must have `object_count`.
+    fn open_db(db: Db, migrating: bool) -> Result<Self> {
+        let (last_tid, object_count) = {
             let txn = db.begin_read().map_err(backend)?;
             let meta = txn.open_table(META).map_err(backend)?;
             let read = |key: &str| -> Result<Option<Vec<u8>>> {
                 Ok(meta.get(key).map_err(backend)?.map(|v| v.value().to_vec()))
             };
             let format_name = read(META_FORMAT)?.unwrap_or_default();
-            let previous = format_name == format::PREVIOUS_FORMAT_NAME;
-            if previous && !migrating {
+            let older = [format::FORMAT_4_NAME, format::FORMAT_3_NAME].contains(&&format_name[..]);
+            if older && !migrating {
                 return Err(ZoeError::Format(format!(
                     "{}: run `zoe migrate STORE` to move the store to {}",
                     String::from_utf8_lossy(&format_name),
                     String::from_utf8_lossy(format::FORMAT_NAME)
                 )));
             }
-            if format_name != format::FORMAT_NAME && !previous {
+            if format_name != format::FORMAT_NAME && !older {
                 return Err(ZoeError::Format(
                     String::from_utf8_lossy(&format_name).into_owned(),
                 ));
             }
+            declared::refuse_held(&txn)?;
             let object_count = decode_object_count(read(META_OBJECT_COUNT)?.as_deref())?;
             match txn.open_table(TXN_OIDS) {
                 Ok(_) => {}
@@ -391,15 +413,19 @@ impl RedbBackend {
                 .ok_or_else(|| ZoeError::Format("no last tid".to_owned()))?;
             let txns = txn.open_table(TXNS).map_err(backend)?;
             let last_row = txns.last().map_err(backend)?.filter(|(key, value)| {
-                // A frame of a newer format passed the checksum too.
+                // A frame of a newer format, or of another branch, passed
+                // the checksum too.
                 matches!(
                     format::decode_frame(KeySpace::Txns, key.value(), value.value()),
-                    Ok(_) | Err(format::FrameError::Unsupported { .. })
+                    Ok(_)
+                        | Err(
+                            format::FrameError::Unsupported { .. } | format::FrameError::Branch(_)
+                        )
                 )
             });
             let last_tid =
                 stored.max(last_row.map_or(0, |(key, _)| u64::from_be_bytes(*key.value())));
-            (last_tid, object_count, previous)
+            (last_tid, object_count)
         };
         let backend = Self {
             db,
@@ -410,7 +436,7 @@ impl RedbBackend {
             compression: Compression::default(),
             rows: rows::Number::default(),
         };
-        Ok((backend, previous))
+        Ok(backend)
     }
 
     /// Tell if the tables hold a deferred commit that no sync covered yet.

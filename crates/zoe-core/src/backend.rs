@@ -12,6 +12,7 @@ use std::sync::Arc;
 use crate::clock::Clock;
 use crate::commit::Observer;
 use crate::error::{Result, ZoeError};
+use crate::format::declared::StoredFormat;
 use crate::format::{self, Codec, KeySpace};
 use crate::kv::{Flavour, Swept};
 pub(crate) use crate::redb::Walk;
@@ -527,12 +528,29 @@ pub trait Backend: Send + Sync {
         Err(ZoeError::Backend("no text deltas in this backend".into()))
     }
 
-    /// Remove the tables of the deltas and write `format` in `meta`, as a
-    /// store of the format before this one has them. The test hook makes
-    /// such a store with it. The default fails.
+    /// Remove the tables of the deltas and write `ZOE format 3` in `meta`,
+    /// as a store of format 3 has them. The test hook makes such a store
+    /// with it. The default fails.
     #[cfg(feature = "testing")]
     fn write_previous_format_for_test(&self) -> Result<()> {
         Err(ZoeError::Backend("no text deltas in this backend".into()))
+    }
+
+    /// Return the format of the store: the name in the row `format`, and
+    /// the declarations of format 5 that the store holds (ADR 0067). The
+    /// default gives `None`: a backend without the row.
+    fn stored_format(&self) -> Result<Option<StoredFormat>> {
+        Ok(None)
+    }
+
+    /// Create the declared table `name` of format 5, empty, in a write
+    /// transaction of its own. A name that format 5 does not declare is a
+    /// `Backend` error. Only the test hook calls it. The default fails.
+    #[cfg(feature = "testing")]
+    fn create_table_for_test(&self, name: &str) -> Result<()> {
+        Err(ZoeError::Backend(
+            format!("no test hook to create the table {name}").into(),
+        ))
     }
 }
 
@@ -740,9 +758,11 @@ pub trait WriteTxn {
         Err(ZoeError::Backend("no text deltas in this backend".into()))
     }
 
-    /// Stage the move of a store of the format before this one to this
+    /// Stage the move of a store of format 4 or of format 3 to this
     /// format: the row `format` of `meta`, and the tables of the deltas,
-    /// empty. Only `zoe migrate` calls it. The default fails.
+    /// empty, when the store has none. A store of format 4 has them, so
+    /// the move writes only the row. Only `zoe migrate` calls it. The
+    /// default fails.
     fn migrate_format(&mut self) -> Result<()> {
         Err(ZoeError::Backend("no migration in this backend".into()))
     }

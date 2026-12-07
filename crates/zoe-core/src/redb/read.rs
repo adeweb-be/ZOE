@@ -22,6 +22,7 @@ use crate::backend::{
 };
 use crate::clock::Clock;
 use crate::error::{Result, ZoeError};
+use crate::format::declared::StoredFormat;
 use crate::format::{self, KeySpace};
 use crate::kv::Flavour;
 use crate::types::{Oid, Tid};
@@ -306,6 +307,18 @@ impl Backend for RedbBackend {
                 .map(Tid)
                 .ok_or_else(|| ZoeError::Format("pack watermark is not 8 bytes".to_owned())),
         }
+    }
+
+    fn stored_format(&self) -> Result<Option<StoredFormat>> {
+        let txn = self.db.begin_read().map_err(backend)?;
+        let name = {
+            let meta = txn.open_table(META).map_err(backend)?;
+            let name = meta.get(super::META_FORMAT).map_err(backend)?;
+            name.map(|v| String::from_utf8_lossy(v.value()).into_owned())
+                .unwrap_or_default()
+        };
+        let held = super::declared::held(&txn, false)?;
+        Ok(Some(StoredFormat { name, held }))
     }
 
     fn object_count(&self) -> Option<u64> {
@@ -648,9 +661,34 @@ impl Backend for RedbBackend {
         txn.delete_table(text::TEXT_TXN).map_err(backend)?;
         {
             let mut meta = txn.open_table(META).map_err(backend)?;
-            meta.insert(super::META_FORMAT, format::PREVIOUS_FORMAT_NAME)
+            meta.insert(super::META_FORMAT, format::FORMAT_3_NAME)
                 .map_err(backend)?;
         }
+        txn.commit().map_err(backend)
+    }
+
+    #[cfg(feature = "testing")]
+    fn create_table_for_test(&self, name: &str) -> Result<()> {
+        use super::declared::tables;
+        use crate::format::{outbox, window};
+        let Db::ReadWrite(db) = &self.db else {
+            return Err(ZoeError::ReadOnly);
+        };
+        let txn = db.begin_write().map_err(backend)?;
+        match name {
+            outbox::MESSAGES => txn.open_table(tables::OUTBOX).map(drop),
+            outbox::CONSUMERS => txn.open_table(tables::OUTBOX_CONSUMERS).map(drop),
+            outbox::DERIVATIONS => txn.open_table(tables::DERIVATIONS).map(drop),
+            window::WINDOW => txn.open_table(tables::PACK_WINDOW).map(drop),
+            window::MARKS => txn.open_table(tables::PACK_MARKS).map(drop),
+            window::KEPT => txn.open_table(tables::PACK_KEPT).map(drop),
+            _ => {
+                return Err(ZoeError::Backend(
+                    format!("format 5 declares no table {name}").into(),
+                ));
+            }
+        }
+        .map_err(backend)?;
         txn.commit().map_err(backend)
     }
 }

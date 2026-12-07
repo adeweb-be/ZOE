@@ -36,6 +36,7 @@ pub use blob::{BlobFile, BlobReader};
 pub use clock::{Clock, SystemClock, Waiter, civil_from_days, civil_from_tid, timestamp};
 pub use commit::{Encoded, Finished, IntentLocks, Observer, Txn};
 pub use error::{Result, ZoeError};
+pub use format::declared::{Declared, Held, Mechanism, StoredFormat};
 pub use format::{Codec, Compression};
 pub use guard::SizeLimit;
 pub use kv::{

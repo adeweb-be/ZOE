@@ -92,6 +92,7 @@
   - [0063. Forks: an overlay store over a base store at a fixed tid](adr/0063-forks.md)
   - [0064. The outbox and the derivations](adr/0064-the-outbox-and-the-derivations.md)
   - [0065. Encryption at rest: sealed frames, sealed blob files and the keys of a store](adr/0065-encryption-at-rest.md)
+  - [0067. ZOE format 5: every row, table, tag, flag and stored form of phase 7](adr/0067-zoe-format-5.md)
 
 # Reference
 

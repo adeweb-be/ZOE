@@ -54,6 +54,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use crate::backend::{BeforeSync, BlobRecord};
 use crate::error::{Result, ZoeError};
+use crate::format::FrameError;
 use crate::format::blob::{
     BLOB_DIR, LAYOUT, LAYOUT_FILE, NEW_LAYOUT_FILE, TMP_DIR, blob_name, decode_intent,
     encode_intent, intent_name, intent_tid, oid_dir,
@@ -816,11 +817,23 @@ impl BeforeSync for Waiting {
 }
 
 /// Read the intent file `name` of `tid` in `dir`, and return the oids that
-/// it names. Return `None` when the intent does not decode.
+/// it names. Return `None` when the intent does not decode. An intent that
+/// passes its checksum with a header that this build does not read, a
+/// flag, a codec or a branch id other than 0, fails with `Format`: a build
+/// with a mechanism of format 5 wrote it (ADR 0067).
 fn read_intent(dir: &dyn Dir, name: &str, tid: Tid) -> Result<Option<Vec<Oid>>> {
     let mut bytes = Vec::new();
     dir.read_file(name)?.read_to_end(&mut bytes)?;
-    Ok(decode_intent(tid, &bytes).ok())
+    match decode_intent(tid, &bytes) {
+        Ok(oids) => Ok(Some(oids)),
+        Err(FrameError::Unsupported { offset, value }) => Err(ZoeError::Format(format!(
+            "the intent file {name}: header byte {offset} is {value:#04x}, which this build cannot read"
+        ))),
+        Err(FrameError::Branch(branch)) => Err(ZoeError::Format(format!(
+            "the intent file {name}: the branch id is {branch}, and this build does not have forks"
+        ))),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Create the directory `name` in `dir`. A directory that another thread
