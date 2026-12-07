@@ -50,7 +50,7 @@ With two windows, only the one at W reverts: `only_the_window_at_the_watermark_r
 
 ## 3. The close (question 3)
 
-`pack-retention` is in days, an option of the open store as `pack-gc`; 0 keeps no window. The header holds the time of the pack, so a change of the retention applies to the open windows. Both the next pack and the sweep close: each pack closes the due windows before its mark (a pack with retention 0 closes all), and the sweep of `zoe serve` and of `zoe.Storage` closes them once a minute. A store that nobody packs then still frees its window.
+`pack-retention` is in days, an option of the open store as `pack-gc`; 0 keeps no window. In the prototype, the header holds the time of the pack, so a change of the retention applies to the open windows. Both the next pack and the sweep close: each pack closes the due windows before its mark (in the prototype, a pack with retention 0 closes all), and the sweep of `zoe serve` and of `zoe.Storage` closes them once a minute. A store that nobody packs then still frees its window. ADR 0066 departs from the prototype here: the header also holds a close time, the time of the pack plus the retention that the pack ran with, so a change of the retention changes no open window, and no open closes a window before its close time.
 
 The close removes the header first, in a write of its own, so a window is either revertible whole or closing. Then it removes the rows of the windows without a header in batches. The blob files that a pack names today in its intent files are named by the close instead: an intent file for the files of each batch before its write, the files removed after it, then the intent. The recovery of `blobs/tmp/` at the open needs no change, because a file of the window has no blob record. The pack itself writes no intent for a record that it moves, and removes no file.
 
@@ -138,13 +138,13 @@ What the numbers say:
 
 ## 8. What ZOE format 5 declares (question 8)
 
-ADR 0066, section "What format 5 declares": the table `pack_window` (tag 13) with its header and its rows, the table `pack_marks` (tag 14), the table `pack_kept` (tag 15), the ops 11 (a mark) and 12 (the removal of a mark) of the log, and the meaning of `pack_watermark`, which a revert can lower. No row of `meta`, no flag, and no state of a pack: question 5 keeps none in the store. The tags 10 to 12 and the op 10 belong to ADR 0064; ADR 0067 gives the final numbers if ADR 0065 takes any of 13 to 15 or of the ops 11 and 12. The prototype writes these bytes (`format/pack.rs` on the branch).
+ADR 0066, section "What format 5 declares": the table `pack_window` (tag 13) with its header and its rows, the table `pack_marks` (tag 14), the table `pack_kept` (tag 15), the ops 11 (a mark) and 12 (the removal of a mark) of the log, and the meaning of `pack_watermark`, which a revert can lower. No row of `meta`, no flag of its own, and no state of a pack: question 5 keeps none in the store. The tags 10 to 12 and the op 10 belong to ADR 0064; the tags 13 to 15 and the ops 11 and 12 are final. The prototype writes these bytes (`format/pack.rs` on the branch), with a header of 17 bytes: ADR 0066 adds the close time, 8 bytes more.
 
 ## 9. The other rules (question 9)
 
 - **A pack without garbage collection.** The same window and the same marks: the objects whose newest record at or before T is a deletion move into the window.
 - **The dumps.** A dump never holds the window. It holds the marks and the kept revisions, which a version needs: two entries and a new dump version, in ZOE-360. A chain started during the window lacks the records that a revert gives back: `zoe verify --backup` needs a rule for them (ZOE-341).
-- **`zoe scrub`.** It walks the frames of the three tables and the frames inside the payloads of `pack_window` and `pack_kept`.
+- **`zoe scrub`.** It walks the frames of the three tables and, in a plain store, the frames inside the payloads of `pack_window` and `pack_kept`. In an encrypted store, it checks each outer frame by its checksum and its flag, and opens no seal.
 - **A fork.** Section 4. The overlay packs with its own window and its own marks.
 - **An encrypted store (ZOE-325).** A moved frame keeps its bytes and its nonce, and comes back under its own key and key space, so it is never sealed again. The constraint for ADR 0065: the same key of these tables gets another payload over time (the state of a header, a header and rows written again at a pack tid that a revert gave back, a mark set, cleared and set again), so the nonce of a frame must not come from its key alone.
 
