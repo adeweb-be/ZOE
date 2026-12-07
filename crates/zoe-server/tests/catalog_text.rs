@@ -25,7 +25,7 @@ use zoe_server::serve::{ServeOptions, Server};
 
 mod common;
 
-use common::{Conn, Value, fresh_dir, open_store, p64, u64_of};
+use common::{Conn, Value, fresh_dir, open_store, p64, spawn_lock, u64_of};
 
 /// The longest wait of a test for the server.
 const WAIT: Duration = Duration::from_secs(30);
@@ -144,6 +144,13 @@ fn options(path: &Path) -> ServeOptions {
     ServeOptions::new(path).admin_listen(SocketAddr::from(([127, 0, 0, 1], 0)))
 }
 
+/// Start the server of `options` in the process. The start opens the
+/// store, so it holds the mutex of the spawns, as `open_store` does.
+fn start(options: ServeOptions) -> Server {
+    let _spawn = spawn_lock();
+    Server::start(options).unwrap()
+}
+
 /// Connect to `addr` and register with the storage `1`, declaring
 /// `extensions`.
 fn client(addr: SocketAddr, extensions: &[&str]) -> Conn {
@@ -236,7 +243,7 @@ fn deltas_commit_with_their_transaction_and_abort_with_it() {
     let dir = fresh_dir("text-commit");
     let path = dir.join("store");
     let (model, tid) = prepare(&path, 6, 4, true);
-    let server = Server::start(options(&path)).unwrap();
+    let server = start(options(&path));
     let mut conn = client(server.addr(), DECLARED);
     let catalog = model.oid();
     let q = clause("Title", atom(&["ruso"]));
@@ -286,7 +293,7 @@ fn a_text_conflict_fails_the_vote_of_the_second_client() {
     let dir = fresh_dir("text-conflict");
     let path = dir.join("store");
     let (model, _) = prepare(&path, 4, 4, true);
-    let server = Server::start(options(&path)).unwrap();
+    let server = start(options(&path));
     let catalog = model.oid();
     let mut first = client(server.addr(), DECLARED);
     let mut second = client(server.addr(), DECLARED);
@@ -320,7 +327,7 @@ fn a_connection_that_did_not_declare_text_gets_value_error() {
     let dir = fresh_dir("text-undeclared");
     let path = dir.join("store");
     let (model, tid) = prepare(&path, 4, 4, true);
-    let server = Server::start(options(&path)).unwrap();
+    let server = start(options(&path));
     let catalog = model.oid();
     let mut conn = client(server.addr(), &["kv", "catalog_query"]);
     let calls: Vec<(&str, Vec<Value>)> = vec![
@@ -433,7 +440,7 @@ fn zoe_serve_gives_the_replies_of_the_index_in_the_process() {
         ),
     ];
     let text = clause("Title", atom(&["mite"]));
-    let server = Server::start(options(&path)).unwrap();
+    let server = start(options(&path));
     let mut conn = client(server.addr(), DECLARED);
     answered(&mut conn, catalog, tid + 1, &text);
     let deadline = Instant::now() + WAIT;
@@ -459,7 +466,7 @@ fn zoe_serve_gives_the_replies_of_the_index_in_the_process() {
     }
     let served_text = text_query(&mut conn, catalog, tid + 1, &text);
     server.stop();
-    let store = Arc::new(Store::open(&path).unwrap());
+    let store = Arc::new(open_store(&path));
     let mirrors = in_process(&store, &path);
     assert!(mirrors.wait_for(catalog, WAIT, |s| s.is_some_and(|s| s.state == "ready")));
     let texts = mirrors.texts().unwrap();
@@ -526,7 +533,7 @@ fn while_the_directory_builds_a_text_clause_is_unavailable_and_a_plan_without_on
         ..Hooks::default()
     };
     let wait = Duration::from_millis(300);
-    let server = Server::start(options(&path).catalog_wait(wait).catalog_hooks(hooks)).unwrap();
+    let server = start(options(&path).catalog_wait(wait).catalog_hooks(hooks));
     hold.reached();
     let mut conn = client(server.addr(), DECLARED);
     let plain = plan(vec![of_type("Document")], None, 0);
@@ -590,7 +597,7 @@ fn a_reply_over_16_mib_gets_too_large() {
     // 180 rows of 100 KB each: 18 MB of cells.
     let (model, tid) = prepare(&path, 180, 100_000, true);
     let catalog = model.oid();
-    let server = Server::start(options(&path)).unwrap();
+    let server = start(options(&path));
     let mut conn = client(server.addr(), DECLARED);
     answered(
         &mut conn,
@@ -649,7 +656,7 @@ fn metrics_give_zoe_text_commit_lag_seconds() {
     let path = dir.join("store");
     let (model, tid) = prepare(&path, 4, 4, true);
     let catalog = model.oid();
-    let server = Server::start(options(&path)).unwrap();
+    let server = start(options(&path));
     let mut conn = client(server.addr(), DECLARED);
     answered(
         &mut conn,
@@ -698,7 +705,7 @@ fn tantivy_threads_child() {
     let path = dir.join("store");
     let registered = mode == "registered";
     let (model, tid) = prepare(&path, 4, 4, registered);
-    let server = Server::start(options(&path)).unwrap();
+    let server = start(options(&path));
     let mut conn = client(server.addr(), DECLARED);
     if registered {
         let reply = answered(
@@ -725,16 +732,18 @@ fn tantivy_threads_child() {
 #[test]
 fn the_threads_of_tantivy_start_with_a_registered_catalog() {
     for mode in ["registered", "none"] {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "tantivy_threads_child",
-                "--include-ignored",
-                "--nocapture",
-            ])
-            .env("ZOE_TEXT_THREADS", mode)
-            .status()
-            .unwrap();
+        // The child inherits the standard streams, so the output is empty.
+        let status = common::output(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tantivy_threads_child",
+                    "--include-ignored",
+                    "--nocapture",
+                ])
+                .env("ZOE_TEXT_THREADS", mode),
+        )
+        .status;
         assert!(status.success(), "{mode}");
     }
 }
