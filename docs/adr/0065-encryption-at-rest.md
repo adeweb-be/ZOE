@@ -254,8 +254,8 @@ Two files are never written for an encrypted store: the reverse index of Loupe, 
 
 ### 16. The cards
 
-- **ZOE-327** writes the declarations of "What format 5 declares", with the refusals of a build without the mechanism, and commits the known-answer vector of that section.
-- **ZOE-337** seals the frames, reads the keys, and adds `zoe rekey` with the amendment of ADR 0028 (section 7).
+- **ZOE-327** writes the declarations of "What format 5 declares", with the refusals of a build without the mechanism. It builds no seal and adds no crypto dependency (ADR 0067).
+- **ZOE-337** seals the frames, reads the keys, commits the known-answer vector with the script that computed it, and adds `zoe rekey` with the amendment of ADR 0028 (section 7).
 - **ZOE-338** seals the blob files and the dumps, refuses the text index, and runs the conformance suites on encrypted stores as D10 says. Its fence gains `crates/zoe-py/src/storage/**`, `python/zoedb/src/zoe/storage.py`, `config.py` and `component.xml`, for `plain-blob-dir` and `plain-blob-cache-size`; and `crates/zoe-loupe/src/inbound.rs` and `apps/loupe/src-tauri/src/inbound.rs`, for D8.
 
 ## Consequences
@@ -315,6 +315,6 @@ A store of format 4 that `zoe migrate` moves to format 5 gets no row `encryption
 
 The other sections of format 5 give each new frame the flag 0, and in a store with the row `encryption` the flag `0x01` and the sealed form above. The payload sizes that they give are sizes before the seal: a sealed frame is 28 bytes longer.
 
-**A known-answer vector.** ZOE-327 commits one test vector, computed from the construction of this record and not by the code under test: fixed values for the wrapping key, the data key, the nonce of the row, the seed of the nonces and the salt of each blob file; and the expected bytes of the row `encryption`, of one sealed frame, and of the sealed blob files of blobs of 0 and of 65,537 bytes. ZOE-327 commits it; ZOE-337 and ZOE-338 test bytes against it, not only round trips.
+**A known-answer vector.** ZOE-337 commits one test vector, with the script that computed it, computed from the construction of this record and not by the code under test: fixed values for the wrapping key, the data key, the nonce of the row, the seed of the nonces and the salt of each blob file; and the expected bytes of the row `encryption`, of one sealed frame, and of the sealed blob files of blobs of 0 and of 65,537 bytes. ZOE-337 and ZOE-338 test bytes against it, not only round trips.
 
 The sealed dump (section 11) is not part of the format of a store: it is the version `0x01` of `ZOESDMP`, an amendment of ADR 0030. The spill files (section 9) are never durable and are not part of the format.
