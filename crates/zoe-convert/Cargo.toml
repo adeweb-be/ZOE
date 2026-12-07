@@ -15,6 +15,9 @@ parquet = ["dep:parquet", "dep:zoe-loupe"]
 
 [dependencies]
 blake3.workspace = true
+# The check that the process of a check of a backup runs: `kill` with the
+# signal 0.
+libc.workspace = true
 # The writer of the Parquet export.
 parquet = { workspace = true, optional = true }
 # The JSON of Loupe for a value of the Parquet export.
