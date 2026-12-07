@@ -113,6 +113,34 @@ def cache_size(value):
     return size
 
 
+def size_limit(value):
+    """Return a size limit of the store, in bytes, as ZConfig's byte-size
+    gives it, such as 16MB. Refuse 0 and less."""
+    size = stock_datatypes["byte-size"](value)
+    if size <= 0:
+        raise ValueError("a size limit is 1 byte or more")
+    return size
+
+
+def staging_memory(value):
+    """Return the staged pickles that one transaction keeps in memory, in
+    bytes, as ZConfig's byte-size gives them, such as 16MB. Refuse less
+    than 0."""
+    size = stock_datatypes["byte-size"](value)
+    if size < 0:
+        raise ValueError("the staging memory is 0 or more bytes")
+    return size
+
+
+def quota(value):
+    """Return the quota of the store, in bytes, as ZConfig's byte-size
+    gives it, such as 10GB. Refuse 0 and less."""
+    size = stock_datatypes["byte-size"](value)
+    if size <= 0:
+        raise ValueError("a quota is 1 byte or more")
+    return size
+
+
 def catalog_memory(value):
     """Return the bound of the catalog mirrors of the store, in bytes, as
     ZConfig's byte-size gives it, such as 2GB. Refuse 0 and less."""
@@ -159,6 +187,11 @@ KEYS = {
     "pack-gc": stock_datatypes["boolean"],
     "compression": compression,
     "cache-size": cache_size,
+    "max-record-size": size_limit,
+    "max-transaction-size": size_limit,
+    "max-blob-size": size_limit,
+    "staging-memory": staging_memory,
+    "quota": quota,
     "structural-merges": merge_mode,
     "structural-merge-class": class_modes,
     "posting-dicts": merge_mode,
@@ -236,6 +269,11 @@ def open_storage(settings):
         pack_gc=settings.get("pack-gc", True),
         compression=settings.get("compression"),
         cache_size=settings.get("cache-size"),
+        max_record_size=settings.get("max-record-size"),
+        max_transaction_size=settings.get("max-transaction-size"),
+        max_blob_size=settings.get("max-blob-size"),
+        staging_memory=settings.get("staging-memory"),
+        quota=settings.get("quota"),
         structural_merges=settings.get("structural-merges"),
         structural_merge_classes=settings.get("structural-merge-class"),
         posting_dicts=settings.get("posting-dicts"),

@@ -81,6 +81,16 @@ impl Fault {
         Self::new(STORAGE_ERROR, text)
     }
 
+    /// The error of a `register` or of a transaction that the maintenance
+    /// mode of the storage `name` refuses: `StorageError`, the class of the
+    /// error of a pack that a stop of the server stops. A stock client
+    /// tries to register again later, as while a server is down.
+    pub(super) fn maintenance(name: &str) -> Self {
+        Self::storage(format!(
+            "the storage {name} is in maintenance mode until zoe admin resume"
+        ))
+    }
+
     /// An undo that `reason` refuses, on `oid` when an object stops it. A
     /// stock client rebuilds it as a `MultipleUndoErrors` of one error,
     /// which is an `UndoError`. Each error is `(oid, reason)`, as in the
@@ -181,12 +191,14 @@ impl Fault {
         }
     }
 
-    /// Return the exception of ZODB for an error of the vote of `txn`. A
-    /// conflict carries the serials of the stale oid. A `ConflictError`
-    /// also carries the class of the object that `txn` stored, and a
-    /// `ReadConflictError` has none, as in ZEO.
-    pub(super) fn of_vote(error: &ZoeError, txn: &Txn<Arc<Store>>) -> Self {
+    /// Return the exception of ZODB for an error of the vote of `txn` on the
+    /// storage `name`. A conflict carries the serials of the stale oid. A
+    /// `ConflictError` also carries the class of the object that `txn`
+    /// stored, and a `ReadConflictError` has none, as in ZEO. The refusal
+    /// of the quota is a `StorageError` whose text names the storage.
+    pub(super) fn of_vote(error: &ZoeError, txn: &Txn<Arc<Store>>, name: &str) -> Self {
         match *error {
+            ZoeError::QuotaExceeded { .. } => Self::storage(format!("storage {name}: {error}")),
             ZoeError::Conflict { oid } => Self::conflict(
                 CONFLICT_ERROR,
                 CONFLICT,

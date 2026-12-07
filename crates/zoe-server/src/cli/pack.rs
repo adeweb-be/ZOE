@@ -94,7 +94,7 @@ fn days_ago(now: SystemTime, days: u64) -> Tid {
 
 /// Open the existing store in `path` for writes, with `options`. A
 /// directory without a store fails, and the call creates nothing.
-fn open_existing(path: &Path, options: Options) -> Result<Store, Failure> {
+pub(super) fn open_existing(path: &Path, options: Options) -> Result<Store, Failure> {
     if !Store::exists(path) {
         return Err(Failure::Message(format!("no store in {}", path.display())));
     }

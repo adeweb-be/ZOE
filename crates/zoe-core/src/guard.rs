@@ -65,6 +65,7 @@ pub(crate) struct Guardrails {
     max_record_size: Option<u64>,
     max_transaction_size: Option<u64>,
     max_blob_size: Option<u64>,
+    quota: Option<u64>,
     lock_warn: Option<Duration>,
     transaction_warn: Option<Duration>,
 }
@@ -75,9 +76,15 @@ impl Guardrails {
             max_record_size: options.max_record_size,
             max_transaction_size: options.max_transaction_size,
             max_blob_size: options.max_blob_size,
+            quota: options.quota,
             lock_warn: options.lock_warn,
             transaction_warn: options.transaction_warn,
         }
+    }
+
+    /// Return the quota of the store.
+    pub(crate) fn quota(&self) -> Option<u64> {
+        self.quota
     }
 
     /// Fail with `TooLarge` when the store of `oid` makes `size` bytes,
@@ -127,10 +134,10 @@ impl Guardrails {
     ///
     /// The first `LOCK_LINES` such locks, in oid order, get a line each.
     /// Then one summary line gives the number of such locks and the
-    /// longest hold.
-    pub(crate) fn locks_released(&self, held: &[Held], now: SystemTime) {
+    /// longest hold. Return the number of such locks.
+    pub(crate) fn locks_released(&self, held: &[Held], now: SystemTime) -> u64 {
         let Some(warn) = self.lock_warn else {
-            return;
+            return 0;
         };
         let (mut locks, mut longest) = (0_u64, Duration::ZERO);
         for lock in held {
@@ -155,25 +162,33 @@ impl Guardrails {
                 "summary of the locks held past lock-warn"
             );
         }
+        locks
     }
 
     /// Log a transaction that began at `began` and ends at `now`, when it
     /// was open longer than `transaction-warn`. `ended` describes the
-    /// transaction.
-    pub(crate) fn transaction_ended(&self, began: SystemTime, now: SystemTime, ended: Ended) {
+    /// transaction. Return true when the transaction was logged.
+    pub(crate) fn transaction_ended(
+        &self,
+        began: SystemTime,
+        now: SystemTime,
+        ended: Ended,
+    ) -> bool {
         let Some(warn) = self.transaction_warn else {
-            return;
+            return false;
         };
         let duration = elapsed(began, now);
-        if duration > warn {
-            tracing::warn!(
-                duration_ms = millis(duration),
-                oids = ended.oids,
-                oid = ended.oid.map(|oid| oid.0),
-                tid = ended.tid.map(|tid| tid.0),
-                "transaction open past transaction-warn"
-            );
+        if duration <= warn {
+            return false;
         }
+        tracing::warn!(
+            duration_ms = millis(duration),
+            oids = ended.oids,
+            oid = ended.oid.map(|oid| oid.0),
+            tid = ended.tid.map(|tid| tid.0),
+            "transaction open past transaction-warn"
+        );
+        true
     }
 }
 
@@ -282,7 +297,8 @@ mod tests {
             },
         ];
         // At the release, `Oid(2)` was held exactly `lock-warn`.
-        let ((), events) = events_of(|| warn.locks_released(&held, at(1_500)));
+        let (locks, events) = events_of(|| warn.locks_released(&held, at(1_500)));
+        assert_eq!(locks, 2);
         let logged: Vec<_> = events
             .iter()
             .map(|e| (e.number("oid"), e.number("duration_ms")))
@@ -314,7 +330,8 @@ mod tests {
                 since: at(n),
             })
             .collect();
-        let ((), events) = events_of(|| warn.locks_released(&held, at(1_995)));
+        let (locks, events) = events_of(|| warn.locks_released(&held, at(1_995)));
+        assert_eq!(locks, 995);
         let oids: Vec<_> = events.iter().filter_map(|e| e.number("oid")).collect();
         assert_eq!(oids, (0..10).collect::<Vec<_>>());
         assert_eq!(events.len(), 11, "{events:?}");
@@ -335,10 +352,9 @@ mod tests {
             lock_warn: Some(Duration::ZERO),
             ..Options::default()
         });
-        let ((), events) = events_of(|| {
-            off.locks_released(&held, at(60_000));
-            on.locks_released(&held, at(0));
-        });
+        let (locks, events) =
+            events_of(|| off.locks_released(&held, at(60_000)) + on.locks_released(&held, at(0)));
+        assert_eq!(locks, 0);
         assert!(events.is_empty(), "{events:?}");
     }
 
@@ -354,13 +370,16 @@ mod tests {
             oid: Some(Oid(7)),
             tid: Some(Tid(99)),
         };
-        let ((), events) = events_of(|| {
-            warn.transaction_ended(at(0), at(2_000), committed);
-            warn.transaction_ended(at(0), at(2_001), committed);
-            warn.transaction_ended(at(5_000), at(0), committed);
-            off.transaction_ended(at(0), at(60_000), committed);
-            warn.transaction_ended(at(0), at(3_000), Ended::default());
+        let (logged, events) = events_of(|| {
+            [
+                warn.transaction_ended(at(0), at(2_000), committed),
+                warn.transaction_ended(at(0), at(2_001), committed),
+                warn.transaction_ended(at(5_000), at(0), committed),
+                off.transaction_ended(at(0), at(60_000), committed),
+                warn.transaction_ended(at(0), at(3_000), Ended::default()),
+            ]
         });
+        assert_eq!(logged, [false, true, false, false, true]);
         assert_eq!(events.len(), 2, "{events:?}");
         let event = &events[0];
         assert_eq!(event.level, Level::WARN);

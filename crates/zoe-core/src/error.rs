@@ -213,6 +213,18 @@ pub enum ZoeError {
         max: u64,
     },
 
+    /// The store holds as many bytes as its quota, or more, and the vote
+    /// stores a record or a blob. The vote writes nothing and holds no lock
+    /// after it. The message names the configuration key, `quota`.
+    #[error("vote refused: the store holds {bytes} bytes, at or over quota ({quota} bytes)")]
+    QuotaExceeded {
+        /// The bytes that the store holds, as `Store::stored_bytes` counts
+        /// them.
+        bytes: u64,
+        /// The quota, in bytes.
+        quota: u64,
+    },
+
     /// A thread that did not begin the transaction called `store`,
     /// `store_blob`, `restore`, `check_current_serial` or `vote`. The
     /// transaction refuses the call and does not change.

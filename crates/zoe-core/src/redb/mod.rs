@@ -22,7 +22,9 @@
 //!
 //! `read` holds the `Backend` trait of the backend, `write` its write
 //! transaction, `kv` the tables of the KV namespaces and `text` the
-//! tables of the text deltas.
+//! tables of the text deltas. `rows` keeps the bytes of the rows of the
+//! store, the number that the quota counts, and walks the tables once to
+//! count them.
 
 use std::ops::Bound::{self, Excluded};
 use std::ops::RangeBounds;
@@ -34,16 +36,21 @@ use redb::{
 };
 
 use crate::backend::{BeforeSync, Record, TxnMeta};
+use crate::clock::Clock;
 use crate::error::{Result, ZoeError};
 use crate::format::{self, Compression, KeySpace};
 use crate::types::{Oid, Tid};
 
 mod kv;
 mod read;
+mod rows;
+mod scrub;
 #[cfg(test)]
 mod tests;
 pub(crate) mod text;
 mod write;
+
+pub(crate) use rows::{Walk, blob_size};
 
 const RECORDS: TableDefinition<&[u8; 16], &[u8]> = TableDefinition::new("records");
 const TXN_OIDS: TableDefinition<&[u8; 16], ()> = TableDefinition::new("txn_oids");
@@ -242,13 +249,15 @@ fn decode_object_count(value: Option<&[u8]>) -> Result<u64> {
         .ok_or_else(|| ZoeError::Format("the object count is missing or is not 8 bytes".to_owned()))
 }
 
-/// The redb database of a store.
+/// The redb database of a store. The walk of the tables holds a share of
+/// it until its end.
+#[derive(Clone)]
 enum Db {
     /// The database is open for reads and writes. `RedbBackend::abandon`
     /// keeps a share of it, so that it never closes.
     ReadWrite(Arc<Database>),
     /// The database file is open read-only. Every write fails.
-    ReadOnly(ReadOnlyDatabase),
+    ReadOnly(Arc<ReadOnlyDatabase>),
 }
 
 impl Db {
@@ -262,6 +271,11 @@ impl Db {
 
 /// A store in one redb database.
 pub(crate) struct RedbBackend {
+    /// The bytes of the rows of the store, the number that the quota
+    /// counts. It drops before `db`, so the walk of the tables stops while
+    /// the backend holds the database, and the database closes on the
+    /// thread that drops the backend.
+    rows: rows::Number,
     db: Db,
     last_tid: AtomicU64,
     /// The object count in memory. Each write that changes records adds
@@ -308,6 +322,13 @@ impl RedbBackend {
         Self::open_db(Db::ReadWrite(Arc::new(db)), false).map(|(backend, _)| backend)
     }
 
+    /// Let `len`, the length of the database file at the open, stand in
+    /// for the bytes of the tables until the walk of the tables ends.
+    pub(crate) fn with_file_len(mut self, len: u64) -> Self {
+        self.rows = rows::Number::new(len);
+        self
+    }
+
     /// Open a store for `zoe migrate`: a store of the format before this
     /// one opens too. Return the backend, and true when the store has the
     /// format before this one.
@@ -318,7 +339,7 @@ impl RedbBackend {
     /// Open a store that `initialise` wrote, for reads only, and check its
     /// format. `begin_write` fails with `ReadOnly`.
     pub(crate) fn open_read_only(db: ReadOnlyDatabase) -> Result<Self> {
-        Self::open_db(Db::ReadOnly(db), false).map(|(backend, _)| backend)
+        Self::open_db(Db::ReadOnly(Arc::new(db)), false).map(|(backend, _)| backend)
     }
 
     /// Open the store in `db` and check its format.
@@ -387,6 +408,7 @@ impl RedbBackend {
             unsynced: AtomicBool::new(false),
             before_sync: OnceLock::new(),
             compression: Compression::default(),
+            rows: rows::Number::default(),
         };
         Ok((backend, previous))
     }
@@ -433,6 +455,31 @@ impl RedbBackend {
             compression,
             ..self
         }
+    }
+
+    /// Add `bytes`, the rows that the log counts for a batch that it
+    /// publishes, to the bytes of the rows of the store.
+    pub(crate) fn add_logged(&self, bytes: u64) {
+        self.rows.add_logged(bytes);
+    }
+
+    /// Return the bytes of the rows of the store now, and the state of the
+    /// walk of the tables. Start the walk on a thread of `clock` when it
+    /// did not start.
+    pub(crate) fn stored_bytes(&self, clock: &Arc<dyn Clock>) -> (u64, rows::Walk) {
+        self.rows.start(&self.db, clock);
+        (self.rows.bytes(), self.rows.walk())
+    }
+
+    /// Begin a write of a slice of the fold. `logged` is the bytes of the
+    /// rows that the log counted for the commits of the slice: the commit
+    /// of the write subtracts them.
+    pub(crate) fn begin_fold(&self, logged: u64) -> Result<Box<dyn crate::backend::WriteTxn + '_>> {
+        let Db::ReadWrite(db) = &self.db else {
+            return Err(ZoeError::ReadOnly);
+        };
+        let txn = db.begin_write().map_err(backend)?;
+        Ok(Box::new(write::RedbWrite::new(txn, self).logged(logged)))
     }
 
     /// Return the next oid that no committed record uses.

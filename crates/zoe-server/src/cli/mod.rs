@@ -13,16 +13,20 @@
 //! changes nothing on disk. `zoe serve` also reads its configuration file
 //! before it opens a file.
 
+mod admin;
 mod backup;
 mod catalog;
 #[cfg(feature = "serve")]
 mod config;
 mod convert;
+mod export;
 mod feed;
 mod mcp;
 mod migrate;
 mod pack;
+mod rename_class;
 mod restore;
+mod scrub;
 mod serve;
 mod verify;
 
@@ -113,15 +117,26 @@ enum Command {
     /// tid, one JSON line each, from its admin port, and follow the new
     /// ones.
     Feed(feed::FeedArgs),
+    /// Drain a storage of zoe serve into maintenance mode, or resume it,
+    /// through its admin port.
+    Admin(admin::AdminArgs),
     /// Check the checksums, the blob files, the references and the classes
     /// of a store, or compare the dumps of a backup directory with it, and
     /// change nothing. Exit with 1 on a finding.
     Verify(verify::VerifyArgs),
+    /// Walk every frame and every blob file of a store, check each checksum
+    /// and each blob hash, list every fault, and change nothing. Exit with
+    /// 1 on a fault.
+    Scrub(scrub::ScrubArgs),
     /// Write a dump of a store into a backup directory: the full dump the
     /// first time, then the transactions after the last dump.
     Backup(backup::BackupArgs),
     /// Rebuild a store from the dumps of a backup directory.
     Restore(restore::RestoreArgs),
+    /// Write the current records of one class, with the attributes that
+    /// --attribute names, as a Parquet file. Exit with 1 when a record of
+    /// the class does not decode.
+    Export(export::ExportArgs),
     /// Move a store that no process holds to the format of this build:
     /// ZOE format 3 to ZOE format 4. A store of ZOE format 4 stays as it
     /// is.
@@ -129,6 +144,10 @@ enum Command {
     /// The tools of the catalogs of a store: rebuild-text rebuilds the
     /// text index of each registered catalog from the deltas.
     Catalog(catalog::CatalogArgs),
+    /// Rename classes in the current records of a store, from a map of old
+    /// and new class names, without Python. Exit with 1 when the rename
+    /// cannot change a record that names an old class.
+    RenameClass(rename_class::RenameClassArgs),
 }
 
 impl Command {
@@ -140,11 +159,15 @@ impl Command {
             Self::Serve(_) => "serve",
             Self::Mcp(_) => "mcp",
             Self::Feed(_) => "feed",
+            Self::Admin(_) => "admin",
             Self::Verify(_) => "verify",
+            Self::Scrub(_) => "scrub",
             Self::Backup(_) => "backup",
             Self::Restore(_) => "restore",
+            Self::Export(_) => "export",
             Self::Migrate(_) => "migrate",
             Self::Catalog(_) => "catalog",
+            Self::RenameClass(_) => "rename-class",
         }
     }
 }
@@ -280,6 +303,17 @@ fn parse(args: Vec<OsString>) -> Result<Cli, clap::Error> {
     let mut command = Cli::command();
     let matches = command.try_get_matches_from_mut(&args)?;
     let cli = Cli::from_arg_matches(&matches).map_err(|error| error.format(&mut command))?;
+    if let Command::Export(options) = &cli.command {
+        export::check(options).map_err(|message| {
+            let subcommand = command.find_subcommand_mut("export");
+            match subcommand {
+                Some(subcommand) => {
+                    subcommand.error(clap::error::ErrorKind::ValueValidation, message)
+                }
+                None => command.error(clap::error::ErrorKind::ValueValidation, message),
+            }
+        })?;
+    }
     serve::configure(cli, &matches, args)
 }
 
@@ -310,11 +344,15 @@ fn run(cli: &Cli, clock: &dyn Clock, out: &mut dyn Write) -> i32 {
         Command::Serve(args) => serve::run(args, out),
         Command::Mcp(args) => mcp::run(args),
         Command::Feed(args) => feed::run(args, out),
+        Command::Admin(args) => admin::run(args, out),
         Command::Verify(args) => verify::run(args, out),
+        Command::Scrub(args) => scrub::run(args, out),
         Command::Backup(args) => backup::run(args, out),
         Command::Restore(args) => restore::run(args, out),
+        Command::Export(args) => export::run(args, out),
         Command::Migrate(args) => migrate::run(args, out),
         Command::Catalog(args) => catalog::run(args, out),
+        Command::RenameClass(args) => rename_class::run(args, out),
     };
     // The console script runs this code in the Python process. Nothing
     // flushes stdout there when the process ends, so flush it here.

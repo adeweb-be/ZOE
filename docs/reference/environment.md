@@ -14,7 +14,7 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | Variable | Read by | Value |
 | --- | --- | --- |
 | `ZOE_PATH` | every `zoe` subcommand, `<zoe>` | the directory of the store |
-| `ZOE_BLOB_DIR` | `zoe convert`, `zoe serve`, `zoe mcp`, `zoe verify`, `<zoe>` | the blob directory of the store |
+| `ZOE_BLOB_DIR` | `zoe convert`, `zoe serve`, `zoe mcp`, `zoe verify`, `zoe scrub`, `<zoe>` | the blob directory of the store |
 | `ZOE_BACKEND` | `<zoe>` | the backend of the store: `redb` |
 | `ZOE_LOCK_TIMEOUT` | `zoe serve`, `<zoe>` | the longest lock wait of a vote, in whole seconds |
 | `ZOE_EARLY_LOCKS` | `<zoe>` | a boolean: early write-intent locks of the hot classes |
@@ -38,7 +38,7 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_DATA_FS_BLOB_DIR` | `zoe convert` | the blob directory of the `Data.fs` |
 | `ZOE_FORCE` | `zoe convert` | a boolean: convert a store with the data of `zoe.plone` into a `Data.fs` |
 | `ZOE_DAYS` | `zoe pack` | pack as of this number of days ago |
-| `ZOE_DRY_RUN` | `zoe pack` | a boolean: report and change nothing |
+| `ZOE_DRY_RUN` | `zoe pack`, `zoe rename-class` | a boolean: report and change nothing |
 | `ZOE_CATALOG` | `zoe catalog rebuild-text` | the oid of the one catalog whose text index the command rebuilds |
 | `ZOE_STORAGE` | `zoe serve` | one store, as `NAME=PATH` |
 | `ZOE_CONFIG` | `zoe serve` | the configuration file |
@@ -49,6 +49,11 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_INVALIDATION_AGE` | `zoe serve` | the age under which `getInvalidations` covers every transaction |
 | `ZOE_CLIENT_QUEUE_SIZE` | `zoe serve` | the most messages that wait for one client |
 | `ZOE_CACHE_SIZE` | `zoe serve`, `<zoe>` | the page cache of each store, as a byte size such as `1GB`; `1GB` when not set |
+| `ZOE_MAX_RECORD_SIZE` | `zoe serve`, `<zoe>` | the longest pickle that each store takes, as a byte size; no limit when not set |
+| `ZOE_MAX_TRANSACTION_SIZE` | `zoe serve`, `<zoe>` | the largest sum of the pickles of one transaction, as a byte size; no limit when not set |
+| `ZOE_MAX_BLOB_SIZE` | `zoe serve`, `<zoe>` | the longest blob that each store takes, as a byte size; no limit when not set |
+| `ZOE_STAGING_MEMORY` | `zoe serve`, `<zoe>` | the staged pickles that one transaction keeps in memory, as a byte size; `16MB` when not set |
+| `ZOE_QUOTA` | `zoe serve`, `<zoe>` | the quota of the store, as a byte size; for `zoe serve`, the store of `--path` only; no quota when not set |
 | `ZOE_LOCK_WARN` | `zoe serve` | log each lock held longer than this |
 | `ZOE_TRANSACTION_WARN` | `zoe serve` | log each transaction open longer than this |
 | `ZOE_LOG_FORMAT` | `zoe serve` | `text` or `json` |
@@ -56,19 +61,27 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_SHUTDOWN_TIMEOUT` | `zoe serve` | the longest time of a stop |
 | `ZOE_IDLE_TIMEOUT` | `zoe serve` | the longest idle time of a connection |
 | `ZOE_TRANSACTION_TIMEOUT` | `zoe serve` | the longest time of a transaction after its vote |
+| `ZOE_SCRUB_INTERVAL` | `zoe serve` | the time between two walks of the scrub of each store; `0`, no walk, when not set |
+| `ZOE_SCRUB_RATE` | `zoe serve` | the most bytes that a walk of the scrub reads in a second; `16MB` when not set |
 | `ZOE_BLOCKING_THREADS` | `zoe serve` | the threads of the read pool |
 | `ZOE_SHARED_BLOB_DIR` | `zoe serve` | a boolean: accept `storeBlobShared` |
 | `ZOE_TLS_CERT` | `zoe serve` | the certificate chain of the server |
 | `ZOE_TLS_KEY` | `zoe serve` | the private key of the server |
 | `ZOE_TLS_CLIENT_CA` | `zoe serve` | the CA certificates of the clients |
 | `ZOE_TLS_READ_ONLY_CLIENT_CA` | `zoe serve` | the CA certificates of the read-only clients |
-| `ZOE_FORMAT` | `zoe verify` | the format of the report: `text` or `json` |
+| `ZOE_FORMAT` | `zoe verify`, `zoe scrub`, `zoe rename-class` | the format of the report: `text` or `json` |
 | `ZOE_CLASSES` | `zoe verify` | the file of the classes of the application |
 | `ZOE_BACKUP` | `zoe verify` | the backup directory to compare with the store |
 | `ZOE_SCRATCH` | `zoe verify` | the directory of the copy of `--backup` |
-| `ZOE_ADMIN` | `zoe feed` | the address of the admin port of the server |
-| `ZOE_STORAGE_NAME` | `zoe feed` | the storage name of the feed; `1` when not set |
+| `ZOE_ADMIN` | `zoe feed`, `zoe admin` | the address of the admin port of the server |
+| `ZOE_STORAGE_NAME` | `zoe feed`, `zoe admin` | the storage name: of the feed, `1` when not set; of an admin call, every storage when not set |
 | `ZOE_AFTER` | `zoe feed` | the tid after which the feed starts |
+| `ZOE_TIMEOUT` | `zoe admin drain` | the time that the voted transactions of a drain have to finish; the shutdown timeout of the server when not set |
+| `ZOE_MAP` | `zoe rename-class` | the map of the old and the new class names |
+| `ZOE_PARQUET` | `zoe export` | the Parquet file to write |
+| `ZOE_CLASS` | `zoe export` | the class of the records to export, as `module.name` |
+| `ZOE_ATTRIBUTE` | `zoe export` | the attributes to export, separated by commas |
+| `ZOE_AS_OF` | `zoe export` | the tid of the view of the export; the last tid when not set |
 | `ZOE_TO` | `zoe backup` | the backup directory |
 | `ZOE_FROM` | `zoe restore` | the backup directory |
 

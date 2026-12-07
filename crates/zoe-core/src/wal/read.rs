@@ -15,8 +15,9 @@ use std::sync::{Arc, RwLockReadGuard};
 
 use crate::backend::{
     Backend, BatchPlan, BeforeSync, BlobRecord, Bytes, Record, RecordEncoding, RecordMeta, TxnIter,
-    TxnMeta, TxnRecords, WriteTxn,
+    TxnMeta, TxnRecords, Walk, WriteTxn,
 };
+use crate::clock::Clock;
 use crate::commit::Observer;
 use crate::error::{Result, ZoeError};
 use crate::format::wal::OpKind;
@@ -473,6 +474,10 @@ impl Backend for Logged {
         self.core.redb.object_count()
     }
 
+    fn stored_bytes(&self, clock: &Arc<dyn Clock>) -> Option<(u64, Walk)> {
+        Some(self.core.redb.stored_bytes(clock))
+    }
+
     fn record_keys(&self, from: Oid, limit: usize) -> Result<Vec<(Oid, Tid)>> {
         let core = &self.core;
         let backlog = match core.view() {
@@ -580,6 +585,25 @@ impl Backend for Logged {
 
     fn sequence_names(&self) -> Result<Vec<String>> {
         self.core.redb.sequence_names()
+    }
+
+    fn scrub_rows(
+        &self,
+        table: crate::scrub::Table,
+        after: Option<&[u8]>,
+        limit: usize,
+        bytes: usize,
+    ) -> Result<Vec<crate::scrub::ScanRow>> {
+        // The tables alone: `scrub_log` reads the entries of the backlog
+        // from the disk.
+        self.core.redb.scrub_rows(table, after, limit, bytes)
+    }
+
+    fn scrub_log(
+        &self,
+        each: &mut dyn FnMut(crate::scrub::LogItem) -> std::ops::ControlFlow<()>,
+    ) -> std::ops::ControlFlow<()> {
+        self.scrub(each)
     }
 
     fn kv_row(&self, flavour: Flavour, row: &[u8]) -> Result<Option<Bytes>> {

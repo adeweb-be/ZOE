@@ -7,7 +7,7 @@ use zoe_core::ZoeError;
 use zoe_loupe::{Error, oid_repr, tid_repr};
 
 /// An error of an IPC command.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum Failure {
     /// No folder is open.
@@ -31,6 +31,9 @@ pub(crate) enum Failure {
     BadId { text: String },
     /// A background job stopped, because its folder closed.
     Stopped,
+    /// The reverse-reference index cannot be written. `message` is the
+    /// text of the error, with the error of the system.
+    IndexNotWritten { message: String },
     /// Another error. `message` is the text of the error, for a report.
     Other { message: String },
 }
@@ -64,6 +67,9 @@ impl From<Error> for Failure {
                 tid: tid_repr(tid),
             },
             Error::Stopped => Failure::Stopped,
+            error @ Error::Index { .. } => Failure::IndexNotWritten {
+                message: error.to_string(),
+            },
             other => Failure::other(other),
         }
     }

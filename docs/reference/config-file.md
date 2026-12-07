@@ -16,7 +16,7 @@ The stores add up. The server serves the store of `--path` under the storage nam
 ## Keys
 
 - The top-level keys are the long options of `zoe serve` without `--`, such as `listen` and `admin-listen` (see [The zoe command](cli.md#zoe-serve)). Three options are not keys: `config`, `storage` and `structural-merge-class`. The `[storages.NAME]` tables take the place of `--storage`, and the table `[structural-merge-classes]` the place of `--structural-merge-class`.
-- A key takes a string, an integer or a boolean, with the syntax of its option: `listen = "127.0.0.1:8100"`, `client-queue-size = 1000`, `feed-connections = 32`, `read-only = true`, `shutdown-timeout = "30s"`. The keys of the catalog mirrors are `catalog-memory`, `catalog-window-tids`, `catalog-window-seconds`, `catalog-rebase-rows` and `catalog-wait`: `catalog-memory = "2GB"`, `catalog-wait = "1s"`.
+- A key takes a string, an integer or a boolean, with the syntax of its option: `listen = "127.0.0.1:8100"`, `client-queue-size = 1000`, `feed-connections = 32`, `read-only = true`, `shutdown-timeout = "30s"`, `scrub-interval = "1d"`, `scrub-rate = "16MB"`. The keys of the catalog mirrors are `catalog-memory`, `catalog-window-tids`, `catalog-window-seconds`, `catalog-rebase-rows` and `catalog-wait`: `catalog-memory = "2GB"`, `catalog-wait = "1s"`. The guardrails of each store are `max-record-size`, `max-transaction-size`, `max-blob-size` and `staging-memory`: `max-record-size = "16MB"`, `staging-memory = 0`. The key `quota` is the quota of the store of `--path` only.
 - Each `[storages.NAME]` table adds a store under the storage name `NAME`.
 - The table `[structural-merge-classes]` gives the mode of classes of tier 1, as `CLASS = MODE`. When the command line or the twin gives `--structural-merge-class`, the server ignores this table.
 
@@ -26,6 +26,7 @@ The stores add up. The server serves the store of `--path` under the storage nam
 | `blob-dir` | `blobs` in `path` | The blob directory of the store, a string that is not empty. The store does not record it, so give the same one at each start. |
 | `read-only` | `false` | `true` or `false`. If true, the server serves this store for reads only. |
 | `pack-gc` | `true` | `true` or `false`. If false, a pack of this store removes old revisions only. A store packs with garbage collection only when this key and the option `pack-gc` are both true. |
+| `quota` | none: no quota | The quota of the store, 1 byte or more: a string with the syntax of `--quota`, such as `"50GB"`, or an integer of bytes. A vote that stores into the store while it holds its quota or more fails with `StorageError`, whose text names the storage and `quota`. |
 
 A relative path is relative to the working directory of the server.
 
@@ -53,8 +54,10 @@ path = "/var/lib/zoe"
 # clients reach.
 listen = "127.0.0.1:8100"
 
-# The admin port: /healthz, /readyz and /metrics. Put it on a private
-# address, never on a public one.
+# The admin port: the probes /healthz, /readyz and /metrics, the feed
+# /feed, and the admin calls /admin/drain and /admin/resume. It gives the
+# user and the description of each transaction, and drains a storage
+# without a password. Put it on a private address, never on a public one.
 admin-listen = "127.0.0.1:8101"
 
 # The stop on SIGTERM ends at this timeout. TimeoutStopSec of the systemd
@@ -82,4 +85,5 @@ path = "/var/zoe/main"
 path = "/var/zoe/catalog"
 blob-dir = "/var/zoe/catalog-blobs"
 read-only = false
+quota = "50GB"
 ```
