@@ -25,6 +25,11 @@ dev = [
     # The test of the posting-dict rule indexes documents with the text
     # index of Products.ZCatalog, Products.ZCTextIndex.
     "Products.ZCatalog",
+    # The test of `zoe export --parquet` reads the file with DuckDB. Its
+    # wheels use the stable ABI, which a free-threaded interpreter does not
+    # load, and no marker tells 3.14t from 3.14. So the lock file holds it
+    # for 3.12 and 3.13 only, and the other interpreters skip the test.
+    "duckdb; python_version < '3.14'",
 ]
 
 [tool.uv]

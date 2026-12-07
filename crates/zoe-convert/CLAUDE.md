@@ -1,6 +1,6 @@
 # zoe-convert
 
-Converters between `Data.fs` and ZOE stores, in both directions, and the verify, backup and restore of a store. There is no RelStorage converter and no ZOE-to-ZOE converter. Specification: "Loupe", section "Converters", and F14.
+Converters between `Data.fs` and ZOE stores, in both directions, the verify, backup and restore of a store, and the Parquet export of one class. There is no RelStorage converter and no ZOE-to-ZOE converter. Specification: "Loupe", sections "Converters" and "`zoe export`", F14 and F25.
 
 ## Invariants
 
@@ -79,6 +79,17 @@ Converters between `Data.fs` and ZOE stores, in both directions, and the verify,
 - The memory of `verify` grows with the number of oids and of references, not with the size of the records or of the transaction rows. The walk keeps 8 bytes for each oid with a current record. It keeps about 24 bytes for each reference to a later oid, in the list `ahead`, until the walk ends. ZODB gives a new object its oid when it pickles the parent, so nearly every reference in a store that ZODB builds points to a later oid.
 - A blob record without its record is not checked: no read of the store lists the blob records.
 - The walk counts the oids that have at least one record, deletions included. When the store has `object_count` and the walk read every record key, a count that differs is one finding, `Verification::count`. A store without a count (`Verification::object_count` is `None`) gets one line in the report, and that is no finding.
+
+## Export
+
+- `export_parquet` (`src/export.rs`) compiles only with the feature `parquet`, which brings the `parquet` crate, without arrow and without codecs, and `zoe-loupe`. Only the `zoe` binary turns it on, through the feature `parquet` of zoe-server. The extension module never links the Parquet writer: `cargo tree -p zoe-py -e normal` lists no `parquet` and no `arrow`.
+- The export only reads. It takes a `zoe_loupe::Folder`, which the CLI opens with the repairing read-only open, and changes nothing. It never unpickles: it reads each record with `zoe-pickle`, and a value that the tree does not model, as a `datetime`, through `zoe_pickle::python::Heap`.
+- The view has one tid: the `as_of` of the call, or the last tid when that is earlier. A tid before the pack watermark fails with `PackedAfter`. Of each oid, the newest record at or before the tid is the current record. A deletion is not one.
+- The file holds only the named class and the named attributes, with the columns `oid` and `tid` first. It holds no other value of a record.
+- Each column has one type. The export never coerces a value: a column of values of several kinds, and a value of a kind with no column type, are the JSON of Loupe for each value. A column with no value is JSON too. `ColumnType` lists the types.
+- The walk makes two passes over the record keys with `walk::OidVersions`: the first gives each column its type, the second writes the rows. The store holds its lock between the passes, so both see the same records. The memory holds one record, one JSON state of Loupe, and one row group: at most 65,536 rows (`GROUP_ROWS`) or 64 MiB of text and bytes values (`GROUP_BYTES`).
+- The JSON of a value comes from `Snapshot::object` of Loupe, the JSON of the whole state, read only for a row with a value in a JSON column. A record whose JSON does not give the value counts as not decoded.
+- A record whose class pickle or state does not decode, or whose state is not a dict, is no row: `Exported::not_decoded` counts it, and the CLI fails with 1 after it wrote the file. A store error and a failed write fail the export and remove the file. The file is synced before the call returns.
 
 ## Dumps
 
