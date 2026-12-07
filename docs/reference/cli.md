@@ -1,17 +1,17 @@
 # The `zoe` command
 
-`zoe` is one binary with twelve subcommands. This page gives each subcommand, each of its options, the environment twin of each option, its default and the exit codes. ADR 0028 records the decisions of the command.
+`zoe` is one binary with thirteen subcommands. This page gives each subcommand, each of its options, the environment twin of each option, its default and the exit codes. ADR 0028 records the decisions of the command.
 
 ## Entry points
 
 | Entry point | What it runs |
 | --- | --- |
 | the `zoe` binary | every subcommand |
-| the console script `zoe` of the `zoedb` wheel | the same code as the binary, without `serve`, `mcp`, `feed` and `export` |
+| the console script `zoe` of the `zoedb` wheel | the same code as the binary, without `serve`, `mcp`, `feed`, `export` and `admin` |
 | `python -m zoe` | the console script |
 | `python -m zoe.serve -C FILE` | `zoe serve`, with the `<zoe-server>` section of a ZConfig file (see [zope.conf sections](zope-conf.md#zoe-server)) |
 
-The extension module of the wheel has no server, no MCP server, no feed and no Parquet writer. So `zoe serve`, `zoe mcp`, `zoe feed` and `zoe export` through the console script fail with exit code 1, write a message that names the `zoe` binary, and create nothing.
+The extension module of the wheel has no server, no MCP server, no feed, no Parquet writer and no admin calls. So `zoe serve`, `zoe mcp`, `zoe feed`, `zoe export` and `zoe admin` through the console script fail with exit code 1, write a message that names the `zoe` binary, and create nothing.
 
 `zoe --help` and `zoe <subcommand> --help` give the help on stdout. `zoe --version` gives the version. Both exit with 0. `zoe` with no argument writes the help to stderr and exits with 2.
 
@@ -147,6 +147,25 @@ zoe feed --admin 127.0.0.1:8101 --after 0x00 | jq -c '[.tid, .objects]'
 | `--admin HOST:PORT` | `ZOE_ADMIN` | necessary | The address of the admin port of the server, the `--admin-listen` of `zoe serve`. |
 | `--storage-name NAME` | `ZOE_STORAGE_NAME` | `1` | The storage name, as a client gives it to `register`. `1` is the name of the store of `zoe serve --path`. |
 | `--after TID` | `ZOE_AFTER` | necessary | The tid after which the feed starts: the tid of the last message that the consumer handled, as `0x` and 1 to 16 hexadecimal digits. `0x00` gives every transaction that the store holds. |
+
+## `zoe admin`
+
+Call the admin port of `zoe serve` (ADR 0062, section 12). `zoe admin drain` puts a storage, or every storage, into maintenance mode, and `zoe admin resume` ends the mode (F27). The command sends `POST /admin/drain` or `POST /admin/resume` to the admin port, and prints the JSON object of the reply on stdout, byte for byte as the server sent it. A reply other than 200 ends the command with 1, and its message names the error of the reply, such as `unknown_storage` or `conflict`.
+
+- `zoe admin drain` returns when each storage is quiet: the server refuses new clients and new transactions, lets each transaction whose vote passed finish until the timeout, closes each connection of the storage as at a stop, and checks the store. The reply gives, for each storage, `connections_closed`, `transactions_finished`, `transactions_aborted` and `last_tid`. A drained storage keeps its store open, so no other process opens it. The process and its probes stay up; `/readyz` gives 503 with the line `NAME: drained`.
+- `zoe admin resume` lets the storage serve again. It fails with 1 while a drain of the storage runs (`conflict`).
+- [Server](../guide/server.md#maintenance-mode) gives the steps of a drain.
+
+```text
+zoe admin drain --admin 127.0.0.1:8101 --storage-name 1 --timeout 60
+zoe admin resume --admin 127.0.0.1:8101 --storage-name 1
+```
+
+| Option | Twin | Default | Value |
+| --- | --- | --- | --- |
+| `--admin HOST:PORT` | `ZOE_ADMIN` | necessary | The address of the admin port of the server, the `--admin-listen` of `zoe serve`. |
+| `--storage-name NAME` | `ZOE_STORAGE_NAME` | none: every storage | The storage name, as a client gives it to `register`. Without it, the call acts on every storage of the server. |
+| `--timeout SECONDS` | `ZOE_TIMEOUT` | the `--shutdown-timeout` of the server | `zoe admin drain` only: the time that the transactions whose vote passed have to finish. Then they abort. |
 
 ## `zoe verify`
 

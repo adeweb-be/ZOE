@@ -24,6 +24,13 @@ check:
     ruff format --check python ci/src deploy
     PYTHONPATH=bench/common/src python3.13 -m benchcommon.pins
 
+# Format the Rust code and the Python code in place, as `just check` checks
+# it.
+fmt:
+    cargo fmt --all
+    cargo fmt --manifest-path crates/zoe-server/fuzz/Cargo.toml
+    ruff format python ci/src deploy
+
 # Run the Rust tests, then the Python tests on every interpreter, then the
 # checks of the deployment files.
 test:
@@ -37,8 +44,8 @@ test:
     just deploy check
 
 # Run the Rust tests of one crate, for the edit-test loop. The arguments
-# after the crate go to cargo test: `just test-crate zoe-loupe --test
-# reverse_index`. `just test` runs every test.
+# that follow go to cargo test: `just test-crate zoe-core --test guardrails`
+# runs one test target. `just test` runs every test.
 test-crate crate *args:
     cargo test --locked -p {{ crate }} {{ args }}
 

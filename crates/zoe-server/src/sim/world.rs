@@ -248,6 +248,12 @@ pub(crate) struct State {
     pub(crate) feed_tids: Vec<u64>,
     /// The streams of the feed that the consumer opened.
     pub(crate) feed_streams: usize,
+    /// The drains of `Simulation::drain` that gave a report.
+    pub(crate) drains: usize,
+    /// What the actor of the drain found wrong.
+    pub(crate) drain_faults: Vec<String>,
+    /// The actor of the drain resumed the storage, or gave up.
+    pub(crate) drain_done: bool,
 }
 
 /// What the pools of a run delivered, and the counts of their holds.
@@ -404,6 +410,8 @@ impl State {
             feed_tids: std::mem::take(&mut self.feed_tids),
             store_tids: Vec::new(),
             feed_streams: self.feed_streams,
+            drains: self.drains,
+            drain_faults: std::mem::take(&mut self.drain_faults),
         }
     }
 }
@@ -492,6 +500,9 @@ impl Shared {
                 handed: BTreeMap::new(),
                 feed_tids: Vec::new(),
                 feed_streams: 0,
+                drains: 0,
+                drain_faults: Vec::new(),
+                drain_done: false,
             }),
             ready: Ready::default(),
             permits: IdSet::default(),

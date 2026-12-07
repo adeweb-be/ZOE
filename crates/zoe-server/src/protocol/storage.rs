@@ -1,6 +1,7 @@
 //! The stores that a server serves: each one under its name, with its
-//! counters, its metrics and its invalidations (`NamedStorage`), and the
-//! list of them that all the connections share (`Storages`).
+//! counters, its metrics, its invalidations and its maintenance mode
+//! (`NamedStorage`), and the list of them that all the connections share
+//! (`Storages`).
 
 use std::fs;
 use std::io;
@@ -17,6 +18,7 @@ use super::metrics::{Exported, Metrics};
 use super::pipeline::Pool;
 use super::resolution::ResolutionLog;
 use super::session;
+use super::session::maintenance::Maintenance;
 use super::status::{self, Stats};
 use crate::defaults;
 
@@ -81,6 +83,8 @@ pub(crate) struct NamedStorage {
     pub(crate) transaction_timeout: Option<Duration>,
     /// The host of the catalog mirrors of the store (ADR 0059).
     pub(super) catalog: Catalog,
+    /// The maintenance mode of the storage: a drain and a resume (F27).
+    pub(super) maintenance: Arc<Maintenance>,
     /// True when the store is on a `MemVfs` of the simulator, so it has no
     /// directory to measure.
     #[cfg(feature = "sim")]
@@ -109,6 +113,7 @@ impl NamedStorage {
             resolution_log: None,
             intent_hold: session::INTENT_HOLD,
             transaction_timeout: None,
+            maintenance: Arc::new(Maintenance::new()),
             #[cfg(feature = "sim")]
             in_memory: false,
         }
@@ -205,6 +210,7 @@ impl NamedStorage {
             hub: Arc::clone(&self.invalidations),
             store: Arc::downgrade(&self.store),
             catalog: self.catalog.counters(),
+            maintenance: Arc::clone(&self.maintenance),
         }
     }
 

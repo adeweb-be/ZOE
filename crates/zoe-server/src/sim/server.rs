@@ -121,15 +121,24 @@ pub(crate) fn accept(
         socket: None,
     };
     // No stop of the server comes: the simulator stops a server by a
-    // crash or at the end of a run.
+    // crash or at the end of a run. A drain closes the connection through
+    // its own signal, and can drop its task, as `zoe serve` does.
     let (_, never) = Stopping::new();
-    Box::pin(protocol::serve_stream(
+    let stopping = never.connection();
+    let serve = protocol::serve_stream(
         stream.clone(),
         stream,
         connection,
         storages,
-        never,
-    ))
+        stopping.clone(),
+    );
+    Box::pin(async move {
+        tokio::select! {
+            biased;
+            () = stopping.dropped() => {}
+            () = serve => {}
+        }
+    })
 }
 
 /// Return the task that serves the connection `conn` of `client` to the

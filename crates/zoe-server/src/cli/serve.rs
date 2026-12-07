@@ -601,7 +601,7 @@ fn class_mode(value: &str) -> Result<(String, Mode), String> {
 /// Parse a time in whole seconds, as ZConfig's `time-interval` does: a
 /// whole number, 0 or more, with the suffix `s`, `m`, `h` or `d` in any
 /// case, or none for seconds.
-fn whole_seconds(value: &str) -> Result<Duration, String> {
+pub(super) fn whole_seconds(value: &str) -> Result<Duration, String> {
     let text = value.trim().to_ascii_lowercase();
     let (number, unit) = match text.as_bytes().last() {
         Some(b's') => (&text[..text.len() - 1], 1),

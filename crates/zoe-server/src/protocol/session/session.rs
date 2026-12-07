@@ -13,6 +13,7 @@ use zoe_wire::p64;
 use super::args::{
     self, Args, bin_of, flavour_of, optional_bin, optional_tid, storage_name, str_of, truth, u64_of,
 };
+use super::maintenance::Joined;
 use super::{Fault, Outcome, Reply};
 use crate::protocol::blob::Download;
 use crate::protocol::clock;
@@ -70,6 +71,9 @@ struct Registration {
     /// The extensions that the server accepted from the declaration of
     /// the client, or none when the client declared nothing.
     extensions: Option<Vec<&'static str>>,
+    /// The place of the connection in the maintenance state of the
+    /// storage. A drain closes the connection through it.
+    _joined: Joined,
 }
 
 /// The state of one connection that all its calls share. The calls that
@@ -87,8 +91,8 @@ pub(crate) struct Session {
     /// The label that the client gave with `set_client_label`, for the log
     /// lines of the calls that start after it.
     pub(super) label: Mutex<Option<String>>,
-    /// The stop of the server. A pack stops between two batches when the
-    /// server stops.
+    /// The stop of the server, or the close of the connection by a drain.
+    /// A pack stops between two batches when either comes.
     pub(super) stopping: Stopping,
     /// The end of the connection ends the lock wait of each transaction of
     /// the session, also a wait that starts after the end.
@@ -100,7 +104,8 @@ pub(crate) struct Session {
 
 impl Session {
     /// Return the session of a connection to `storage`, whose frames go to
-    /// `outbox`. `stopping` is the stop of the server.
+    /// `outbox`. `stopping` is the stop of the server, or the close of the
+    /// connection.
     pub(crate) fn new(storage: Arc<NamedStorage>, outbox: Outbox, stopping: Stopping) -> Self {
         Self {
             store: Arc::clone(&storage.store),
@@ -454,12 +459,20 @@ impl Session {
         if !read_only && (self.storage.read_only || self.read_only_client) {
             return Err(Fault::read_only());
         }
+        // A storage in maintenance mode refuses the connection, so a client
+        // tries again later, as while a server is down.
+        let joined = self
+            .storage
+            .maintenance
+            .join(&self.stopping)
+            .ok_or_else(|| Fault::maintenance(&self.storage.name))?;
         // The client gets the invalidation of each commit after this tid.
         let (client, published) = self.storage.invalidations.subscribe(self.outbox.clone());
         let registration = Registration {
             client,
             read_only,
             extensions,
+            _joined: joined,
         };
         if self.registration.set(registration).is_err() {
             self.storage.invalidations.unsubscribe(client);
@@ -1059,8 +1072,9 @@ impl Session {
     /// read-only. A store that the server opened read-only refuses the pack
     /// with `ReadOnlyError`.
     ///
-    /// When the server stops, the pack stops between two batches and fails
-    /// with `StorageError`. It does not stop during the mark. The store
+    /// When the server stops, or a drain of the storage closes the
+    /// connection, the pack stops between two batches and fails with
+    /// `StorageError`. It does not stop during the mark. The store
     /// keeps what the pack did not remove, and the next pack removes it.
     fn pack(&self, args: Args<'_>) -> Result<Value, Fault> {
         // A pack deletes data. A read-only client may not pack. A
@@ -1089,7 +1103,13 @@ impl Session {
         let stopping = &self.stopping;
         self.store
             .pack_until(tid, || stopping.is_set())
-            .map_err(|error| Fault::of_pack(&error))?;
+            .map_err(|error| match error {
+                // A drain closed the connection, and the server goes on.
+                ZoeError::Closed if !self.storage.maintenance.serves() => {
+                    Fault::storage("pack stopped: the storage drains")
+                }
+                error => Fault::of_pack(&error),
+            })?;
         // `info` gives the sizes of the store. Sizes that do not read leave it
         // out, as for a commit.
         if let Ok(sizes) = self.sizes() {

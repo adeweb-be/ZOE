@@ -46,6 +46,8 @@
 //! - `zoe_clients_connected`: the connections that registered.
 //! - `zoe_invalidation_queue_depth`: the messages that wait in the deepest
 //!   hub queue among the connections of the storage.
+//! - `zoe_maintenance`: 1 while the storage drains or is drained, 0 while
+//!   it serves (F27).
 //! - `zoe_scrub_frames_total`, `zoe_scrub_faults`,
 //!   `zoe_scrub_last_end_seconds`: the frames that the walks of the scrub
 //!   read, the faults of the last whole walk, and the time of its end
@@ -60,6 +62,7 @@ use std::time::Duration;
 use zoe_core::Store;
 
 use super::invalidation::Invalidations;
+use super::session::maintenance::Maintenance;
 use super::status::Stats;
 
 /// The content type of the Prometheus text format.
@@ -321,6 +324,8 @@ pub(crate) struct Exported {
     /// The counters of the catalog mirrors of the store, also before the
     /// mirrors start.
     pub(crate) catalog: Arc<zoe_catalog::counts::Counters>,
+    /// The maintenance mode of the storage. It holds no store.
+    pub(crate) maintenance: Arc<Maintenance>,
 }
 
 impl Exported {
@@ -554,6 +559,13 @@ pub(crate) fn render(storages: &[Exported]) -> String {
     );
     scalar(
         &mut out,
+        "zoe_maintenance",
+        "gauge",
+        "1 while the storage drains or is drained (zoe admin drain), 0 while it serves.",
+        &|s| u64::from(!s.maintenance.serves()),
+    );
+    scalar(
+        &mut out,
         "zoe_scrub_frames_total",
         "counter",
         "The number of frames that the walks of the scrub of the store read.",
@@ -601,6 +613,7 @@ mod tests {
             hub: Arc::new(Invalidations::new(Tid::ZERO)),
             store: Weak::new(),
             catalog: Arc::default(),
+            maintenance: Arc::default(),
         }
     }
 
@@ -642,7 +655,7 @@ mod tests {
         ]));
         one.metrics.locks_handed_off(2);
         let text = render(&[one, exported("a\"b")]);
-        assert_eq!(text.matches("# TYPE ").count(), 26);
+        assert_eq!(text.matches("# TYPE ").count(), 27);
         assert!(
             text.contains(
                 "zoe_writes_on_get_total{storage=\"1\",class=\"persistent.mapping.PersistentMapping\"} 3\n"
