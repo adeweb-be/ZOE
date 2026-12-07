@@ -185,13 +185,80 @@ pub fn write_text_txn_key(store: &Store, key: &[u8], present: bool) -> Result<()
         .write_text_stored(true, key, present.then_some(&[][..]))
 }
 
-/// Make the store a store of the format before this one: remove the
-/// tables of the deltas and write the name of that format in `meta`. The
-/// open store keeps the state that it read at its open, so the change
-/// counts from the next open.
+/// Make the store a store of `ZOE format 3`: remove the tables of the
+/// deltas and write the name of that format in `meta`. The open store
+/// keeps the state that it read at its open, so the change counts from the
+/// next open. A store of `ZOE format 4` has the tables of this format, so
+/// `write_meta` of its name makes one.
 pub fn write_previous_format(store: &Store) -> Result<()> {
     store.fold()?;
     store.backend.write_previous_format_for_test()
+}
+
+/// Create the table `name` that `ZOE format 5` declares, empty, in
+/// `store`: `outbox`, `outbox_consumers`, `derivations`, `pack_window`,
+/// `pack_marks` or `pack_kept`. The hook checks nothing and changes no
+/// row. The open store keeps the state that it read at its open, so the
+/// change counts from the next open.
+pub fn create_table(store: &Store, name: &str) -> Result<()> {
+    store.fold()?;
+    store.backend.create_table_for_test(name)
+}
+
+/// Return the bytes of an op of the log with a key: the kind, the length
+/// of `key` as a `u16`, `key`, then for `Some` the length of the frame as
+/// a `u32` and the frame.
+pub fn log_op(kind: u8, key: &[u8], frame: Option<&[u8]>) -> Vec<u8> {
+    crate::format::wal::keyed_op(kind, key, frame)
+}
+
+/// Add `op`, the bytes of an op of an entry of the write-ahead log, after
+/// the last op of the newest entry of the log of the store in `vfs`, and
+/// write the checksums of the entry again. No store may have `vfs` open.
+/// The hook checks nothing: it writes an op that this build never writes.
+/// `log_op` gives the bytes of an op. A log without an entry is a
+/// `Backend` error.
+pub fn add_log_op(vfs: &MemVfs, op: &[u8]) -> Result<()> {
+    use redb::StorageBackend;
+
+    use crate::format::wal::{self, EntryHeader, SEGMENT_HEADER_LEN};
+
+    let mut newest: Option<(MemFile, u64, Vec<u8>, Tid)> = None;
+    for name in vfs.names() {
+        if !(name.starts_with("wal/") && name.ends_with(".wal")) {
+            continue;
+        }
+        let file = vfs.file(&name);
+        let mut bytes = vec![0; file.len()? as usize];
+        file.read(0, &mut bytes)?;
+        let mut at = SEGMENT_HEADER_LEN as usize;
+        while let Some(header) = bytes.get(at..).and_then(EntryHeader::decode) {
+            let Some(len) = header.len() else { break };
+            if newest.as_ref().is_none_or(|(.., last)| header.last > *last) {
+                let entry = bytes[at..].to_vec();
+                newest = Some((file.clone(), at as u64, entry, header.last));
+            }
+            at += len as usize;
+        }
+    }
+    let (file, at, entry, _) =
+        newest.ok_or_else(|| ZoeError::Backend("no entry in the write-ahead log".into()))?;
+    let entry = wal::with_op(&entry, op)
+        .ok_or_else(|| ZoeError::Backend("the entry does not read".into()))?;
+    file.write(at, &entry)?;
+    file.sync_data()?;
+    Ok(())
+}
+
+/// The declarations of `ZOE format 5` and the codec of the frames, for the
+/// tests of the format (ADR 0067).
+pub mod format {
+    pub use crate::format::declared::{self, Declared, Held, Mechanism};
+    pub use crate::format::{
+        FLAG_SEALED, FORMAT_3_NAME, FORMAT_4_NAME, FORMAT_NAME, Frame, FrameError, HEADER_LEN,
+        KeySpace, MAIN_BRANCH, decode_frame, encode_frame, encode_kv_ephemeral, fork, kv_key,
+        outbox, record_key, seal, txn_key, window,
+    };
 }
 
 /// A record that zstd shrinks, so that a store with compression keeps it

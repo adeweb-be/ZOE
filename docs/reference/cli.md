@@ -182,7 +182,7 @@ The check reads every row of `text_deltas` and `text_txn` too (ADR 0060). It che
 | --- | --- | --- | --- |
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. |
 | `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store. A store with blobs whose blob directory has no layout file fails the command before the check. |
-| `--format FORMAT` | `ZOE_FORMAT` | `text` | The format of the report: `text`, lines for a person, or `json`, one JSON document for a program, with oids and tids as integers. |
+| `--format FORMAT` | `ZOE_FORMAT` | `text` | The format of the report: `text`, lines for a person, or `json`, one JSON document for a program, with oids and tids as integers. The key `format` gives the format name of the store and each declaration of `ZOE format 5` that it holds, `{name, held: [{name, kind, mechanism}]}` (ADR 0067). |
 | `--classes FILE` | `ZOE_CLASSES` | none | A file of the classes that the application provides, one `module.name` on each line. A class of the store that the file does not name is a finding. It does not go with `--backup`. |
 | `--backup DIR` | `ZOE_BACKUP` | none | Compare the dumps of this backup directory with the store, in place of the check of the store. The command restores the dumps into a copy, opens the store read-only, compares the copy with the store up to the last tid of the dumps, and removes the copy. A difference is a finding. The comparison covers the text deltas and the live text of each document at the last tid of the dumps; a delta that a pack removed at or before the pack watermark is no difference, and a difference of a delta names the catalog, the index, the rid and the tid, never the text. |
 | `--scratch SCRATCH` | `ZOE_SCRATCH` | the temporary directory, `TMPDIR` | The directory of the copy of `--backup`, on a filesystem with room for the whole store. It needs `--backup`. The command removes the copy at the end, also when the check fails. |
@@ -275,9 +275,14 @@ Columns:
 
 ## `zoe migrate`
 
-Move a store to the format of this build: `ZOE format 3` to `ZOE format 4` (ADR 0060). The command runs on a store folder that no process holds: it takes the lock of the store, so a store that `zoe serve` or another process holds fails with 1. It opens the store with the rules of format 3, folds its write-ahead log, then writes the format name and creates the tables of the text deltas in one backend write with a sync. A crash during the command leaves a store of format 3, which the command moves on its next run, or a store of format 4. On a store of format 4 it changes nothing and exits with 0. Any other format fails with 1 and gets no write. A directory without a store fails with 1 and gets nothing.
+Move a store to the format of this build: `ZOE format 4` or `ZOE format 3` to `ZOE format 5` (ADR 0060, ADR 0067). The command runs on a store folder that no process holds: it takes the lock of the store, so a store that `zoe serve` or another process holds fails with 1. It reads the format name first, from a read-only open of the database. A store of format 5 that was closed cleanly gets no write: the command exits with 0 and changes no byte, whatever the store holds. A store that a crash left open gets its repair first.
 
-An open of a store of `ZOE format 3` by this build fails, and the message names `zoe migrate`.
+- A store of format 4: the command opens it with the rules of format 4, folds its write-ahead log, then writes the format name in one backend write with a sync. A crash during the command leaves a store of format 4, which the command moves on its next run, or a store of format 5.
+- A store of format 3: the command opens it with the rules of format 3, folds its write-ahead log, then writes the format name and creates the tables of the text deltas in one backend write with a sync. A crash leaves a store of format 3 or of format 5.
+- An entry of the log with an op of format 5, or a row or a table that format 5 declares, in a store of format 4 or 3 fails with 1 before any write.
+- Any other format fails with 1 and gets no write. A directory without a store fails with 1 and gets nothing.
+
+An open of a store of `ZOE format 4` or `ZOE format 3` by this build fails, and the message names `zoe migrate`. A store of format 5 that holds a row or a table of a mechanism that this build does not have (forks, the outbox, the derivations, encryption at rest, the retention window, the marks, the kept revisions) fails every open, and the message names the mechanism.
 
 | Argument | Twin | Default | Value |
 | --- | --- | --- | --- |

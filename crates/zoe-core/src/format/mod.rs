@@ -12,7 +12,7 @@
 //! | Offset | Size | Field |
 //! | --- | --- | --- |
 //! | 0 | 1 | frame version |
-//! | 1 | 1 | flags: 0; the encrypted flag is reserved for a later phase; no flag is defined yet |
+//! | 1 | 1 | flags: 0; `0x01` the sealed flag (`FLAG_SEALED`, ADR 0065), which this build refuses |
 //! | 2 | 1 | codec: 0 none, 1 zstd (see `codec`) |
 //! | 3 | 1 | reserved, 0 |
 //! | 4 | 4 | branch id |
@@ -66,10 +66,24 @@
 //! The text deltas have two key spaces (ADR 0060): `text_deltas`, whose
 //! frames have the tag 9, and `text_txn`, the index of the deltas by tid,
 //! with an empty value and no frame. `text` gives their keys.
+//!
+//! `ZOE format 5` (ADR 0067) declares the rows, the tables, the tags, the
+//! flag, the ops of the log and the stored forms of the mechanisms of
+//! phase 7: `fork` (ADR 0063), `outbox` (ADR 0064), `seal` (ADR 0065) and
+//! `window` (ADR 0066). This build has none of these mechanisms.
+//! `declared` lists the declarations that make an open refuse a store, and
+//! names the mechanism of each. A frame with a flag is `Unsupported`, and a
+//! frame whose branch id is not 0 is `Branch`, a damaged frame of its key
+//! space.
 
 pub mod blob;
+pub mod declared;
+pub mod fork;
+pub mod outbox;
+pub mod seal;
 pub(crate) mod text;
 pub(crate) mod wal;
+pub mod window;
 
 use std::borrow::Cow;
 
@@ -88,26 +102,38 @@ pub(crate) use codec::EMPTY_ZSTD_PAYLOADS;
 pub(crate) use codec::compressions;
 pub(crate) use codec::{decode as decode_payload, encode as encode_payload};
 
-/// The name and version of the format, in the `format` row of `meta`.
-/// A store of this format has the row `object_count` in `meta`, the
-/// tables `text_deltas` and `text_txn` (ADR 0060), and its write-ahead log
-/// in `wal/`, with the op of a delta (`wal`, ADR 0056). An open refuses a
-/// store with another name. `zoe migrate` moves a store of
-/// `PREVIOUS_FORMAT_NAME` to this format.
-pub const FORMAT_NAME: &[u8] = b"ZOE format 4";
+/// The name and version of the format, in the `format` row of `meta`
+/// (ADR 0067). A store of this format has the tables, the `meta` rows and
+/// the write-ahead log of `FORMAT_4_NAME`, and the declarations of
+/// `declared` when it uses their mechanisms. An open refuses a store with
+/// another name. `zoe migrate` moves a store of `FORMAT_4_NAME` or of
+/// `FORMAT_3_NAME` to this format.
+pub const FORMAT_NAME: &[u8] = b"ZOE format 5";
 
-/// The name of the format before `FORMAT_NAME`: the same tables without
-/// the text deltas, and the same log without the op of a delta. An open
-/// refuses it with a message that names `zoe migrate`.
-pub const PREVIOUS_FORMAT_NAME: &[u8] = b"ZOE format 3";
+/// The name of format 4: the row `object_count` in `meta`, the tables
+/// `text_deltas` and `text_txn` (ADR 0060), and the write-ahead log in
+/// `wal/` with the op of a delta (`wal`, ADR 0056). An open refuses it
+/// with a message that names `zoe migrate`.
+pub const FORMAT_4_NAME: &[u8] = b"ZOE format 4";
+
+/// The name of format 3: the tables of format 4 without the text deltas,
+/// and the same log without the op of a delta. An open refuses it with a
+/// message that names `zoe migrate`.
+pub const FORMAT_3_NAME: &[u8] = b"ZOE format 3";
+
+/// The flag of a sealed frame: header byte 1 (ADR 0065). Every other bit
+/// of the byte stays reserved. This build has no encryption at rest, so it
+/// refuses a frame with the flag, as it refuses every flag.
+pub const FLAG_SEALED: u8 = 0x01;
 
 /// The key space of a frame. Its tag is the first byte of the checksum
 /// input, so a frame verifies only in the key space that wrote it.
 ///
 /// A tag never changes, and no key space takes the tag of another, also
 /// after one is removed. 0 is not a tag. The tag 6 is reserved for the
-/// key space `vectors` that the specification plans. A later frame kind
-/// takes the next free tag: 10.
+/// key space `vectors` that the specification plans. The tags 10 to 15
+/// are the key spaces of format 5 (ADR 0067). A later frame kind takes the
+/// tag 16, with another format name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum KeySpace {
@@ -127,6 +153,20 @@ pub enum KeySpace {
     KvDurable = 8,
     /// The text deltas, in `text_deltas`.
     TextDeltas = 9,
+    /// The messages of the outbox, in `outbox` (ADR 0064).
+    Outbox = 10,
+    /// The consumers of the outbox, in `outbox_consumers` (ADR 0064).
+    OutboxConsumers = 11,
+    /// The parts of the values of the derivations, in `derivations`
+    /// (ADR 0064).
+    Derivations = 12,
+    /// The headers and the rows of the retention windows, in
+    /// `pack_window` (ADR 0066).
+    PackWindow = 13,
+    /// The marks of the revisions, in `pack_marks` (ADR 0066).
+    PackMarks = 14,
+    /// The kept revisions, in `pack_kept` (ADR 0066).
+    PackKept = 15,
 }
 
 impl KeySpace {
@@ -173,6 +213,9 @@ pub enum FrameError {
     /// not one standard zstd frame, does not state the data length, states
     /// 0 bytes or a length over the bound, or decodes to another length.
     Payload,
+    /// The branch id is not `MAIN_BRANCH`. This build has no forks (ADR
+    /// 0063), so the frame is a damaged frame of its key space.
+    Branch(u32),
 }
 
 /// A frame that `decode_frame` read, checked and decoded.
@@ -325,8 +368,9 @@ pub(crate) fn seal(space: KeySpace, key: &[u8], frame: &mut [u8]) {
 /// checksum.
 ///
 /// A frame with a flag, a codec that this code does not know or a non-zero
-/// reserved byte is refused. The typed-field slots are opaque, so slots
-/// of any length are accepted.
+/// reserved byte is refused with `Unsupported`. A frame whose branch id is
+/// not `MAIN_BRANCH` is refused with `Branch`. The typed-field slots are
+/// opaque, so slots of any length are accepted.
 pub fn decode_frame<'a>(
     space: KeySpace,
     key: &[u8],
@@ -383,10 +427,14 @@ fn check_frame<'a>(
         offset: 2,
         value: header[2],
     })?;
+    let branch = u32::from_le_bytes(header[4..8].try_into().unwrap());
+    if branch != MAIN_BRANCH {
+        return Err(FrameError::Branch(branch));
+    }
     let frame = Frame {
         flags: header[1],
         codec,
-        branch: u32::from_le_bytes(header[4..8].try_into().unwrap()),
+        branch,
         prev: Tid(u64::from_le_bytes(header[8..16].try_into().unwrap())),
         slots,
         stored_len: payload.len(),
@@ -692,7 +740,7 @@ mod tests {
     }
 
     /// Every key space of this build.
-    const SPACES: [KeySpace; 8] = [
+    const SPACES: [KeySpace; 14] = [
         KeySpace::Records,
         KeySpace::Blobs,
         KeySpace::Txns,
@@ -701,12 +749,18 @@ mod tests {
         KeySpace::KvEphemeral,
         KeySpace::KvDurable,
         KeySpace::TextDeltas,
+        KeySpace::Outbox,
+        KeySpace::OutboxConsumers,
+        KeySpace::Derivations,
+        KeySpace::PackWindow,
+        KeySpace::PackMarks,
+        KeySpace::PackKept,
     ];
 
     #[test]
     fn the_tags_of_the_key_spaces_never_change() {
         let tags = SPACES.map(KeySpace::tag);
-        assert_eq!(tags, [1, 2, 3, 4, 5, 7, 8, 9]);
+        assert_eq!(tags, [1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
     }
 
     #[test]

@@ -93,6 +93,7 @@
   - [0064. The outbox and the derivations](adr/0064-the-outbox-and-the-derivations.md)
   - [0065. Encryption at rest: sealed frames, sealed blob files and the keys of a store](adr/0065-encryption-at-rest.md)
   - [0066. Pack safety: the retention window, the marks of kept revisions, and the paced pack](adr/0066-pack-safety.md)
+  - [0067. ZOE format 5: every row, table, tag, flag and stored form of phase 7](adr/0067-zoe-format-5.md)
 
 # Reference
 

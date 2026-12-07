@@ -706,6 +706,7 @@ fn frame_problem(error: FrameError) -> &'static str {
     match error {
         FrameError::Unsupported { .. } => "the frame has a header byte that this build cannot read",
         FrameError::Version(_) => "the frame has a version byte that this build does not read",
+        FrameError::Branch(_) => "the frame has a branch id that this build does not read",
         _ => "the frame fails its checksum",
     }
 }

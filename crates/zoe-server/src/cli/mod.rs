@@ -138,8 +138,8 @@ enum Command {
     /// the class does not decode.
     Export(export::ExportArgs),
     /// Move a store that no process holds to the format of this build:
-    /// ZOE format 3 to ZOE format 4. A store of ZOE format 4 stays as it
-    /// is.
+    /// ZOE format 4 or ZOE format 3 to ZOE format 5. A store of ZOE format
+    /// 5 stays as it is.
     Migrate(migrate::MigrateArgs),
     /// The tools of the catalogs of a store: rebuild-text rebuilds the
     /// text index of each registered catalog from the deltas.
