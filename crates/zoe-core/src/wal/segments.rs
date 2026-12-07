@@ -59,6 +59,11 @@ impl Seg {
         self.len.load(Ordering::Acquire)
     }
 
+    /// Read `out.len()` bytes of the file at `offset`.
+    pub(super) fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+        self.file.read(offset, out)
+    }
+
     fn name(&self) -> String {
         wal::segment_name(self.number)
     }
@@ -88,6 +93,18 @@ struct Used {
     last: Tid,
     /// Its header failed at the open: the file is never used again.
     damaged: bool,
+}
+
+/// A use of a segment whose entries the tables may not hold yet, as the
+/// scrub reads it.
+pub(super) struct Use {
+    pub(super) seg: Arc<Seg>,
+    pub(super) epoch: u64,
+    /// The last tid of its entries.
+    pub(super) last: Tid,
+    /// The end of its last entry, for the current use. The entries of an
+    /// earlier use end at its last tid.
+    pub(super) end: Option<u64>,
 }
 
 /// The state of the segments.
@@ -258,6 +275,38 @@ impl Segments {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         crate::lock(&self.state)
+    }
+
+    /// Return the uses whose entries the tables may not hold yet, in epoch
+    /// order: each earlier use, then the current use. The scrub reads them.
+    pub(super) fn uses(&self) -> Vec<Use> {
+        let state = self.lock();
+        let used = state.used.iter().map(|used| Use {
+            seg: Arc::clone(&used.seg),
+            epoch: used.epoch,
+            last: used.last,
+            end: None,
+        });
+        let current = state.current.iter().map(|current| Use {
+            seg: Arc::clone(&current.seg),
+            epoch: current.epoch,
+            last: current.last,
+            end: Some(current.end),
+        });
+        used.chain(current).collect()
+    }
+
+    /// Tell if the segment `number` still holds the use `epoch`, as an
+    /// earlier use or as the current use. A use that the fold retired is
+    /// gone: a new use can write over its entries.
+    pub(super) fn holds(&self, number: u64, epoch: u64) -> bool {
+        let state = self.lock();
+        let held = |seg: &Seg, use_epoch: u64| seg.number == number && use_epoch == epoch;
+        state.used.iter().any(|used| held(&used.seg, used.epoch))
+            || state
+                .current
+                .as_ref()
+                .is_some_and(|current| held(&current.seg, current.epoch))
     }
 
     /// Tell if a spare is ready.

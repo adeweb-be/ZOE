@@ -38,6 +38,11 @@
 //! index, the rid and the tid of the delta, never another text or an absent
 //! one, and `verify_text` reports it.
 //!
+//! The cases of the scrub flip bits in the stored frames, in the blob files
+//! and in the frames of the text deltas, one place at a time, and walk the
+//! store with `Store::scrub` after each flip: the report lists the damaged
+//! place once, with its key space and its key, and nothing else.
+//!
 //! Every flip comes from a seeded generator, and the counts and a failure
 //! give the seed and the build profile. `ZOE_FLIP_SEED` sets another seed,
 //! and `ZOE_FLIPS` sets the number of flips of each run, for a longer
@@ -48,6 +53,7 @@ mod support;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::ops::ControlFlow;
 use std::panic::{self, AssertUnwindSafe};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Once, mpsc};
@@ -59,7 +65,10 @@ use support::Rng;
 use xxhash_rust::xxh3::{Xxh3, xxh3_64};
 use zoe_core::testing::{self, Key};
 use zoe_core::vfs::MemVfs;
-use zoe_core::{Codec, Compression, Oid, Options, Store, SystemClock, Tid, ZoeError};
+use zoe_core::{
+    Codec, Compression, Oid, Options, Row, ScrubReport, Scrubbed, Space, Store, SystemClock, Tid,
+    ZoeError,
+};
 
 /// The default seed of the flips.
 const SEED: u64 = 0x2545_f491_4f6c_dd1d;
@@ -1502,4 +1511,132 @@ fn flips_in_the_frames_of_text_deltas_give_corrupt_text_and_hide_nothing() {
             .map(|live| live.text),
         Some("short".to_owned())
     );
+}
+
+/// Walk `store` with the scrub to its end and return the key space and the
+/// row of each fault of the report.
+fn scrubbed(store: &Store) -> (ScrubReport, Vec<(Space, Row)>) {
+    let report = match store.scrub(&mut |_| ControlFlow::Continue(())) {
+        Scrubbed::Done(report) => report,
+        Scrubbed::Stopped(_) => panic!("nothing stopped the walk"),
+    };
+    let faults = report
+        .faults
+        .iter()
+        .map(|fault| (fault.space, fault.row.clone()))
+        .collect();
+    (report, faults)
+}
+
+/// A flip in a stored frame, of a record of either codec, of a transaction
+/// row or of a blob record, or in a blob file, is the one fault of the
+/// report of the scrub, with its key space and its key.
+#[test]
+fn the_scrub_lists_each_flip_in_a_stored_frame_or_a_blob_file_and_nothing_else() {
+    let fixture = Fixture::new();
+    let model = &fixture.model;
+    let vfs = filesystem(&fixture.files, fixture.database());
+    let store = open_vfs(vfs.clone()).unwrap();
+    let (report, faults) = scrubbed(&store);
+    assert!(faults.is_empty(), "the intact store: {:#?}", report.faults);
+    assert_eq!(report.blob_files, model.blobs.len() as u64);
+
+    let record = |oid: Oid, tid: Tid| Row::Record { oid, tid };
+    let mut targets: Vec<(Target, Vec<u8>, (Space, Row))> = Vec::new();
+    for &(oid, tid) in model.records.keys() {
+        let key = Key::Record(oid, tid);
+        let bytes = testing::read_frame(&store, key).unwrap();
+        targets.push((
+            Target::Frame(key),
+            bytes,
+            (Space::Records, record(oid, tid)),
+        ));
+    }
+    for &(oid, tid) in model.blobs.keys() {
+        let key = Key::Blob(oid, tid);
+        let bytes = testing::read_frame(&store, key).unwrap();
+        targets.push((Target::Frame(key), bytes, (Space::Blobs, record(oid, tid))));
+        let name = store.blob_path(oid, tid).unwrap();
+        let name = name.to_str().unwrap().to_owned();
+        let bytes = fixture.files[&name].clone();
+        targets.push((
+            Target::BlobFile(name),
+            bytes,
+            (Space::BlobFiles, record(oid, tid)),
+        ));
+    }
+    for &tid in model.txns.keys() {
+        let key = Key::Txn(tid);
+        let bytes = testing::read_frame(&store, key).unwrap();
+        targets.push((Target::Frame(key), bytes, (Space::Txns, Row::Txn { tid })));
+    }
+
+    let seed = seed();
+    let mut rng = Rng::new(seed);
+    let count = flips();
+    for n in 0..count {
+        let (target, bytes, expected) = &targets[rng.below(targets.len())];
+        let (byte, bit) = (rng.below(bytes.len()), rng.below(8));
+        write_target(&store, &vfs, target, &flip(bytes, byte, bit));
+        let (report, faults) = scrubbed(&store);
+        write_target(&store, &vfs, target, bytes);
+        assert_eq!(
+            faults,
+            std::slice::from_ref(expected),
+            "flip {n}: byte {byte} bit {bit} of {:?}, seed {seed:#x}, {} build: {:#?}",
+            expected.1,
+            profile(),
+            report.faults
+        );
+    }
+    eprintln!(
+        "scrub of flips in stored frames, seed {seed:#x}, {} build: {count} flips, each listed once",
+        profile()
+    );
+    assert!(scrubbed(&store).1.is_empty());
+}
+
+/// A flip in a frame of `text_deltas`, every bit of each frame one at a
+/// time, is the one fault of the report of the scrub: it names the catalog,
+/// the index, the rid and the tid of the delta.
+#[test]
+fn the_scrub_lists_each_flip_in_a_frame_of_a_text_delta_and_nothing_else() {
+    let vfs = MemVfs::new();
+    let frames = delta_frames(&vfs);
+    let store = open_vfs(vfs).unwrap();
+    assert!(scrubbed(&store).1.is_empty());
+    let mut count = 0;
+    for frame in &frames {
+        let index = if frame.rid.is_none() { "Body" } else { "Title" };
+        let expected = (
+            Space::TextDeltas,
+            Row::Text {
+                catalog: CATALOG,
+                index: index.to_owned(),
+                rid: frame.rid,
+                tid: frame.tid,
+            },
+        );
+        for byte in 0..frame.bytes.len() {
+            for bit in 0..8 {
+                testing::write_text_frame(&store, &frame.key, Some(&flip(&frame.bytes, byte, bit)))
+                    .unwrap();
+                count += 1;
+                let (report, faults) = scrubbed(&store);
+                assert_eq!(
+                    faults,
+                    std::slice::from_ref(&expected),
+                    "byte {byte} bit {bit} of the delta at {:?}: {:#?}",
+                    frame.tid,
+                    report.faults
+                );
+            }
+        }
+        testing::write_text_frame(&store, &frame.key, Some(&frame.bytes)).unwrap();
+    }
+    eprintln!(
+        "scrub of flips in the frames of text deltas, {} build: {count} flips, each listed once",
+        profile()
+    );
+    assert!(scrubbed(&store).1.is_empty());
 }

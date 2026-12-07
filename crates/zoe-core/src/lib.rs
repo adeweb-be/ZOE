@@ -19,6 +19,7 @@ pub mod merge;
 mod pack;
 mod read;
 mod redb;
+mod scrub;
 mod sequence;
 mod store;
 #[cfg(feature = "testing")]
@@ -45,6 +46,7 @@ pub use lock::LockCancel;
 pub use merge::{Mode, Reason, Resolution, Resolved, StructuralMerges};
 pub use pack::{ClassTotals, PackCap, PackReport};
 pub use read::{CurrentRecord, HistoryEntry, LoadedRecord, RecordInfo, Transactions, TxnInfo};
+pub use scrub::{Fault, Pace, Progress, Row, ScrubReport, Scrubbed, Space};
 pub use sequence::Sequence;
 pub use store::{Migrated, Options, Store, WriteLog};
 pub use text::{LiveText, TextChange, TextCheck, TextDelta, TextFinding, check_rid};

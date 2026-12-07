@@ -24,6 +24,13 @@ check:
     ruff format --check python ci/src deploy
     PYTHONPATH=bench/common/src python3.13 -m benchcommon.pins
 
+# Format the Rust code and the Python code in place, as `just check` checks
+# it.
+fmt:
+    cargo fmt --all
+    cargo fmt --manifest-path crates/zoe-server/fuzz/Cargo.toml
+    ruff format python ci/src deploy
+
 # Run the Rust tests, then the Python tests on every interpreter, then the
 # checks of the deployment files.
 test:
@@ -35,6 +42,12 @@ test:
     # The tests of the server run the `zoe` binary that cargo test built.
     ZOE_BINARY="$(cd "${CARGO_TARGET_DIR:-target}" && pwd)/debug/zoe" just _pytest "{{ pythons }}"
     just deploy check
+
+# Run the Rust tests of one crate, for the edit-test loop. The arguments
+# that follow go to cargo test: `just test-crate zoe-core --test guardrails`
+# runs one test target. `just test` runs every test.
+test-crate crate *args:
+    cargo test --locked -p {{ crate }} {{ args }}
 
 # Run pytest in the uv workspace of python/ on each interpreter of `only`,
 # with the pytest arguments that follow.
@@ -1014,15 +1027,18 @@ docs:
     mdbook build docs
 
 # Move each named package to its newest release in the lock file of each uv
-# project that locks it. The other packages and projects stay as they are.
-# The lock of ci/ reads ci/sdk, which `dagger develop --mod ci` writes.
+# project that locks it. A package that the pyproject.toml of a project names
+# and that its lock does not hold yet goes into the lock at its newest
+# release. The other packages and projects stay as they are. The lock of ci/
+# reads ci/sdk, which `dagger develop --mod ci` writes.
 lock +packages:
     #!/usr/bin/env bash
     set -euo pipefail
     for lock in $(git ls-files '*uv.lock'); do
         dir="$(dirname "$lock")"
         for pkg in {{ packages }}; do
-            if grep -qx "name = \"$pkg\"" "$lock"; then
+            if grep -qx "name = \"$pkg\"" "$lock" \
+                || grep -qE "^[[:space:]]*\"$pkg[][<>=!~; \"]" "$dir/pyproject.toml"; then
                 echo "== $dir: $pkg"
                 uv lock --directory "$dir" --upgrade-package "$pkg"
             fi

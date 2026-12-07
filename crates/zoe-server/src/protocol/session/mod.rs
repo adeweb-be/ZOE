@@ -31,12 +31,18 @@
 //! tier of the core merges fails the vote with `UndoError`: no Python runs
 //! on the server.
 //!
+//! A drain of the storage refuses `register` and each new transaction,
+//! lets the voted transactions finish, then closes each connection of the
+//! storage as at a stop (`maintenance`, F27).
+//!
 //! `fault` holds the exceptions for the client, `session` the calls that
 //! run on many threads, `transaction` the calls of the transaction,
-//! `vote` the vote, and `args` the readers of the arguments of a call.
+//! `vote` the vote, `maintenance` the maintenance mode of a storage, and
+//! `args` the readers of the arguments of a call.
 
 mod args;
 mod fault;
+pub(crate) mod maintenance;
 // The module holds `Session`, the type that gives this module its name.
 #[allow(clippy::module_inception)]
 mod session;

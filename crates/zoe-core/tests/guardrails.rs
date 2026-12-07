@@ -3,6 +3,12 @@
 //! error before anything is written. A lock held past `lock-warn` and a
 //! transaction open past `transaction-warn` are logged through `tracing`
 //! with the oid and the duration. No log line holds pickle bytes.
+//!
+//! A store with a `quota` takes commits until the bytes that it holds
+//! reach the quota. Then a vote that stores a record or a blob fails with
+//! `QuotaExceeded`, writes nothing and holds no lock. A read, an undo and
+//! a pack pass. A pack that frees room lets the next commit pass. The
+//! number after a reopen equals the number before the close.
 
 mod support;
 
@@ -12,6 +18,7 @@ use std::time::Duration;
 
 use support::fresh_dir;
 use tracing::Level;
+use zoe_core::testing::TempDir;
 use zoe_core::testing::{Captured, capture_events, commit, events, open_with_clock};
 use zoe_core::{Oid, Options, SizeLimit, Store, Tid, ZoeError};
 
@@ -385,4 +392,201 @@ fn no_log_line_holds_pickle_bytes() {
             assert_no_pickle_bytes(value);
         }
     }
+}
+
+/// The bytes that the empty store in `dir` holds, as the quota counts
+/// them.
+fn empty_bytes(dir: &TempDir) -> u64 {
+    Store::open(dir).unwrap().count_stored_bytes().unwrap()
+}
+
+/// Open the store in `dir` with `quota`, a pack without garbage
+/// collection, and wait until the store counted its bytes.
+fn open_with_quota(dir: &TempDir, quota: u64) -> Store {
+    let options = Options {
+        quota: Some(quota),
+        pack_gc: false,
+        ..Options::default()
+    };
+    let store = Store::open_with(dir, options).unwrap();
+    assert_eq!(store.quota(), Some(quota));
+    store.count_stored_bytes().unwrap();
+    store
+}
+
+/// Commit revisions of `oid` of 4,096 bytes from `serial` on, until the
+/// store holds `quota` bytes or more. Each commit passes, and counts at
+/// least its pickle. Return the serial of the last commit and the bytes
+/// that the store holds.
+fn fill(store: &Store, oid: Oid, mut serial: Tid, quota: u64) -> (Tid, u64) {
+    let mut bytes = store.stored_bytes();
+    let mut commits = 0;
+    while bytes < quota {
+        serial = commit(store, oid, serial, &pickle(4096));
+        let after = store.stored_bytes();
+        assert!(after >= bytes + 4096, "{bytes} then {after}");
+        bytes = after;
+        commits += 1;
+    }
+    assert!(commits >= 8, "{commits} commits");
+    (serial, bytes)
+}
+
+/// Check that `error` is `QuotaExceeded` with `bytes` and `quota`, and
+/// that its text names the key.
+fn assert_quota_exceeded(error: &ZoeError, bytes: u64, quota: u64) {
+    assert!(
+        matches!(error, ZoeError::QuotaExceeded { bytes: b, quota: q } if *b == bytes && *q == quota),
+        "{error:?}"
+    );
+    assert_clear(error, "quota");
+}
+
+#[test]
+fn a_store_with_a_quota_takes_commits_up_to_it_and_refuses_the_next_vote() {
+    let dir = fresh_dir("quota");
+    let quota = empty_bytes(&dir) + 64 * 1024;
+    let store = open_with_quota(&dir, quota);
+    let oid = store.new_oid().unwrap();
+    let (serial, bytes) = fill(&store, oid, Tid::ZERO, quota);
+    let before = store.last_transaction();
+
+    // A vote that stores a record fails. It writes nothing and holds no
+    // lock after it.
+    let other = store.new_oid().unwrap();
+    let mut txn = store.tpc_begin(b"", b"over the quota", b"").unwrap();
+    txn.store(oid, serial, &pickle(100)).unwrap();
+    txn.store(other, Tid::ZERO, &pickle(100)).unwrap();
+    let error = txn.vote().unwrap_err();
+    assert_quota_exceeded(&error, bytes, quota);
+    assert!(store.lock_table_is_empty());
+    txn.abort();
+
+    // A vote that stores a blob fails too, and leaves no blob file.
+    let mut txn = store.tpc_begin(b"", b"a blob over the quota", b"").unwrap();
+    let mut file = store.new_blob_file().unwrap();
+    file.write_all(&content(1000)).unwrap();
+    txn.store_blob(other, Tid::ZERO, BLOB_PICKLE, file).unwrap();
+    let error = txn.vote().unwrap_err();
+    assert_quota_exceeded(&error, bytes, quota);
+    assert!(store.lock_table_is_empty());
+    txn.abort();
+    assert_eq!(blob_files(&dir.join("blobs")), 0);
+
+    // `vote_resolving` checks the quota too.
+    let mut txn = store.tpc_begin(b"", b"resolving", b"").unwrap();
+    txn.store(oid, serial, &pickle(100)).unwrap();
+    let error = txn.vote_resolving().unwrap_err();
+    assert_quota_exceeded(&error, bytes, quota);
+    assert!(store.lock_table_is_empty());
+    txn.abort();
+
+    // A restore transaction checks the quota, and no size limit.
+    let tid = Tid(before.0 + 1);
+    let mut txn = store.tpc_begin_restore(tid, b"", b"restore", b"").unwrap();
+    txn.restore(other, Some(&pickle(100))).unwrap();
+    let error = txn.vote().unwrap_err();
+    assert_quota_exceeded(&error, bytes, quota);
+    assert!(store.lock_table_is_empty());
+    txn.abort();
+
+    assert_eq!(store.last_transaction(), before);
+    assert_eq!(store.stored_bytes(), bytes);
+    assert_not_found(&store, other);
+    assert_eq!(store.load(oid).unwrap(), (pickle(4096), serial));
+}
+
+#[test]
+fn a_read_an_undo_and_a_pack_pass_over_the_quota_and_a_pack_that_frees_room_lets_a_commit_pass() {
+    let dir = fresh_dir("quota-pack");
+    let quota = empty_bytes(&dir) + 64 * 1024;
+    let store = open_with_quota(&dir, quota);
+    let oid = store.new_oid().unwrap();
+    let first = commit(&store, oid, Tid::ZERO, &pickle(1000));
+    let (serial, bytes) = fill(&store, oid, first, quota);
+
+    // A read passes.
+    assert_eq!(store.load(oid).unwrap(), (pickle(4096), serial));
+    assert!(store.history(oid, 100).unwrap().len() >= 9);
+
+    // An undo stores nothing new: it gives back a record of the store.
+    let mut txn = store.tpc_begin(b"", b"undo", b"").unwrap();
+    let undone = txn.undo(serial).unwrap();
+    assert_eq!(undone.conflicts, []);
+    txn.vote().unwrap();
+    let undo = txn.finish().unwrap();
+    assert_eq!(store.load(oid).unwrap(), (pickle(4096), undo));
+    let after_undo = store.stored_bytes();
+    assert!(after_undo > bytes);
+
+    // A pack passes, and lowers the number below the quota: it removes
+    // the old revisions of the object.
+    store.pack(undo).unwrap();
+    let packed = store.stored_bytes();
+    assert!(packed < quota, "{packed} after the pack, quota {quota}");
+    assert!(after_undo - packed >= 8 * 4096);
+    assert_eq!(store.history(oid, 100).unwrap().len(), 1);
+
+    // The next commit passes.
+    let tid = commit(&store, oid, undo, &pickle(4096));
+    assert_eq!(store.load(oid).unwrap(), (pickle(4096), tid));
+}
+
+#[test]
+fn the_number_after_a_reopen_equals_the_number_before_the_close() {
+    let dir = fresh_dir("quota-reopen");
+    let empty = empty_bytes(&dir);
+    let before = {
+        let store = Store::open_with(
+            &dir,
+            Options {
+                pack_gc: false,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        let oid = store.new_oid().unwrap();
+        let mut serial = Tid::ZERO;
+        for _ in 0..5 {
+            serial = commit(&store, oid, serial, &pickle(2000));
+        }
+        // The number counts the bytes of a blob file.
+        let blob = store.new_oid().unwrap();
+        let before_blob = store.count_stored_bytes().unwrap();
+        let mut txn = store.tpc_begin(b"", b"blob", b"").unwrap();
+        let mut file = store.new_blob_file().unwrap();
+        file.write_all(&content(100_000)).unwrap();
+        txn.store_blob(blob, Tid::ZERO, BLOB_PICKLE, file).unwrap();
+        txn.vote().unwrap();
+        let blob_tid = txn.finish().unwrap();
+        assert!(store.stored_bytes() >= before_blob + 100_000);
+        // A deletion and a pack.
+        let gone = store.new_oid().unwrap();
+        let created = commit(&store, gone, Tid::ZERO, &pickle(500));
+        let mut txn = store.tpc_begin(b"", b"delete", b"").unwrap();
+        txn.delete(gone, created).unwrap();
+        txn.vote().unwrap();
+        let deleted = txn.finish().unwrap();
+        store.pack(deleted).unwrap();
+        commit(&store, oid, serial, &pickle(3000));
+        store.verify_blob(blob, blob_tid).unwrap();
+        store.count_stored_bytes().unwrap()
+    };
+    assert!(before > empty + 100_000, "{before}, empty {empty}");
+    let store = Store::open(&dir).unwrap();
+    assert_eq!(store.count_stored_bytes().unwrap(), before);
+}
+
+#[test]
+fn a_store_without_a_quota_is_unchanged() {
+    let dir = fresh_dir("no-quota");
+    let store = Store::open(&dir).unwrap();
+    assert_eq!(store.quota(), None);
+    let oid = store.new_oid().unwrap();
+    let mut serial = Tid::ZERO;
+    for _ in 0..4 {
+        serial = commit(&store, oid, serial, &pickle(256 * 1024));
+    }
+    assert_eq!(store.load(oid).unwrap(), (pickle(256 * 1024), serial));
+    assert!(store.count_stored_bytes().unwrap() > 1024 * 1024);
 }

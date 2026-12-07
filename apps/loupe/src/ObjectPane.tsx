@@ -1,6 +1,6 @@
 // The object pane: the path bar, then the class, the oid, the serial,
-// the size, the decoded state, the outbound references and the history
-// of one object.
+// the size, the decoded state, the outbound and inbound references and
+// the history of one object.
 
 import { useMemo, useState } from "react";
 
@@ -8,6 +8,7 @@ import type { LoupeObject } from "./api";
 import { referenceClass } from "./api";
 import { formatState } from "./format";
 import { History } from "./History";
+import { Inbound } from "./Inbound";
 import { t } from "./i18n";
 
 /** The most characters of state that the pane shows before "Show all". */
@@ -113,6 +114,12 @@ export function ObjectPane({
               ))}
             </ul>
           )}
+          <Inbound
+            key={`inbound:${store}:${object.oid}`}
+            oid={object.oid}
+            onSelect={onSelect}
+            onError={onError}
+          />
           <History
             key={`${store}:${object.oid}`}
             oid={object.oid}

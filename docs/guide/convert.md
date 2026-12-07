@@ -94,6 +94,78 @@ FileStorage then opens `var/export/Data.fs` with the blob directory `var/export/
 
 A `Data.fs` holds no KV namespace and no sequence. The report counts the keys of the durable namespaces that it leaves out, with a warning. So the copy loses the queue of queued indexing and the locks of edit forms. Empty the queue before the conversion.
 
+## Rename classes
+
+When a class moves to another module or gets another name, the records of the store still name the old class. `zoe rename-class` writes the new name into the current records without Python, as zodbupdate does with a map of renames. See [the reference](../reference/cli.md#zoe-rename-class) for each option.
+
+1. Write the map: one line for each old class, with the old name and the new name.
+
+   ```text
+   app.content.OldDocument app.content.Document
+   ```
+
+2. Stop the instance or the server. The command opens the store for writes, so it refuses a store that a process holds.
+3. See what the rename would change. A dry run changes nothing:
+
+   ```sh
+   zoe rename-class --path var/zoe --map classes.map --dry-run
+   ```
+
+4. Rename:
+
+   ```sh
+   zoe rename-class --path var/zoe --map classes.map
+   ```
+
+5. Check the store:
+
+   ```sh
+   zoe verify --path var/zoe --blob-dir var/zoe/blobs
+   ```
+
+The output of the rename:
+
+```text
+Renamed the classes of the map classes.map in the store var/zoe:
+  records       1520
+  rewritten     312
+  transactions  1
+  unchanged     0
+  unreadable    0
+  by class:
+    records  states  references  unchanged  class
+        300       0          12          0  app.content.OldDocument -> app.content.Document
+```
+
+The command changes the current records only, in transactions with the user `zoe:rename-class`. The old revisions keep the old names: an undo of these transactions takes the rename back, and the history of an object still needs the old class to load an old revision. A second run with the same map changes nothing.
+
+A record that names an old class in a form that the command does not change stays as it is, for example a class in the arguments of a `__reduce__`. The report lists each such record by its oid, and the command exits with 1 after it renamed the other records. Rename these records with zodbupdate, or keep the old class importable.
+
+The command reads the blob files in `blobs` in the store directory.
+
+## Export a class to Parquet
+
+`zoe export --parquet` writes the current records of one class as a Parquet file, with the attributes that you name: one row for each object, one column for each attribute. DuckDB, and every other reader of Parquet, then queries the objects with SQL, with no ZODB and no Python. Only the `zoe` binary has the command, not the console script of the wheel.
+
+Stop the process that holds the store, or export from a copy, because the command takes the lock of the store. Then export:
+
+```sh
+zoe export --parquet var/items.parquet --path var/zoe --class my.module.Item --attribute title,count,modified,parent
+```
+
+Read the file with DuckDB:
+
+```sql
+SELECT oid, title, count FROM 'var/items.parquet' WHERE count > 10 ORDER BY modified;
+```
+
+- `oid` and `tid` are unsigned 64-bit integers: the oid of the object and the tid of its current record.
+- A column of bools, ints, floats, strs or bytes keeps that type. A `datetime` or a Zope `DateTime` is a timestamp: adjusted to UTC when it has a time zone, as a `DateTime` always does. A persistent reference, such as `parent` here, is the oid of its target, so a join on `oid` follows it.
+- A list, a dict, an int past 64 bits, and a column whose values have several types, are text: the JSON that Loupe shows for each value. `None` and a missing attribute are null.
+- `--as-of TID` exports the objects as they were at that tid, back to the pack watermark of the store.
+
+The command changes no byte of a store that was closed cleanly. A record that does not decode is left out of the file: the report counts it on the line `not decoded`, and the command exits with 1. [The `zoe` command](../reference/cli.md#zoe-export) gives each option.
+
 ## Switch between in-process and server
 
 Both modes use one format of the store. To change the mode, change the configuration. Convert nothing.

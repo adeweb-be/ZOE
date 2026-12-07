@@ -7,9 +7,10 @@ use std::sync::{Arc, OnceLock};
 
 use redb::ReadableTable;
 
+use super::rows::{self, Rows};
 use super::{
     BLOBS, META, META_LAST_TID, META_NEXT_OID, META_OBJECT_COUNT, META_PACK_WATERMARK, RECORDS,
-    RedbBackend, SEQUENCES, TXN_OIDS, TXNS, backend, decode_object_count, has_records,
+    RedbBackend, SEQUENCES, TXN_OIDS, TXNS, backend, blob_size, decode_object_count, has_records,
     has_records_from, kv, refused, text,
 };
 use crate::backend::{
@@ -36,6 +37,15 @@ pub(super) struct RedbWrite<'a> {
     unsynced: &'a AtomicBool,
     before_sync: &'a OnceLock<Arc<dyn BeforeSync>>,
     compression: Compression,
+    /// The bytes of the rows of the store.
+    rows: &'a Rows,
+    /// The change of the bytes of the rows of the tables that the write
+    /// makes, from the lengths of the rows that it puts and removes, and
+    /// of the old rows that redb gives back.
+    change: i64,
+    /// The bytes of the rows that the write-ahead log counted already for
+    /// the frames of a slice of the fold.
+    logged: u64,
     /// The records of the write that the write-ahead log counted already
     /// as new oids: the frames with the previous serial `Tid::ZERO` that
     /// `put_frame` stores.
@@ -70,6 +80,9 @@ impl<'a> RedbWrite<'a> {
             unsynced: &backend.unsynced,
             before_sync: &backend.before_sync,
             compression: backend.compression,
+            rows: &backend.rows,
+            change: 0,
+            logged: 0,
             counted: 0,
             written_tid: None,
             max_oid: None,
@@ -77,6 +90,13 @@ impl<'a> RedbWrite<'a> {
             touched: BTreeMap::new(),
             fresh: None,
         }
+    }
+
+    /// Set the bytes of the rows that the log counted for the commits of
+    /// a slice of the fold that this write writes.
+    pub(super) fn logged(mut self, bytes: u64) -> Self {
+        self.logged = bytes;
+        self
     }
 
     /// Note that the write touches `oid`, before it changes a record of
@@ -131,6 +151,30 @@ impl<'a> RedbWrite<'a> {
         Ok(self.fresh)
     }
 
+    /// Stage the frame `frame` of the blob record under `key`, which records
+    /// a blob file of `size` bytes.
+    fn put_blob_frame(&mut self, key: &[u8; 16], frame: &[u8], size: u64) -> Result<()> {
+        let mut blobs = self.txn.open_table(BLOBS).map_err(backend)?;
+        let old = blobs
+            .insert(key, frame)
+            .map_err(backend)?
+            .map(|old| (old.value().len(), blob_size(key, old.value())));
+        let file = size as i64 - old.map_or(0, |(_, size)| size) as i64;
+        self.change += rows::put(key.len(), frame.len(), old.map(|(len, _)| len)) + file;
+        Ok(())
+    }
+
+    /// Stage the frame `frame` of the transaction row under `key`.
+    fn put_txn_frame(&mut self, key: &[u8; 8], frame: &[u8]) -> Result<()> {
+        let mut txns = self.txn.open_table(TXNS).map_err(backend)?;
+        let old = txns
+            .insert(key, frame)
+            .map_err(backend)?
+            .map(|old| old.value().len());
+        self.change += rows::put(key.len(), frame.len(), old);
+        Ok(())
+    }
+
     /// Stage the frame `frame` of the record of `oid` at `tid` as it is,
     /// with its key in the transaction index. The previous serial comes
     /// from the frame.
@@ -139,13 +183,17 @@ impl<'a> RedbWrite<'a> {
         let prev = format::frame_prev(frame);
         let mut records = self.txn.open_table(RECORDS).map_err(backend)?;
         Self::touch_put(&mut self.touched, &records, oid, prev, fresh, false)?;
-        records
+        let old = records
             .insert(&format::record_key(oid, tid), frame)
-            .map_err(backend)?;
+            .map_err(backend)?
+            .map(|old| old.value().len());
+        self.change += rows::put(16, frame.len(), old);
         let mut index = self.txn.open_table(TXN_OIDS).map_err(backend)?;
-        index
+        let old = index
             .insert(&format::txn_oid_key(tid, oid), ())
-            .map_err(backend)?;
+            .map_err(backend)?
+            .map(|_| 0);
+        self.change += rows::put(16, 0, old);
         self.max_oid = self.max_oid.max(Some(oid));
         if prev == Tid::ZERO {
             self.counted += 1;
@@ -176,27 +224,32 @@ impl<'a> RedbWrite<'a> {
         };
         {
             let mut meta = self.txn.open_table(META).map_err(backend)?;
-            if let Some((_, count)) = counts {
-                meta.insert(META_OBJECT_COUNT, &format::encode_u64(count)[..])
-                    .map_err(backend)?;
-            }
-            if let Some(tid) = self.pack_watermark {
-                meta.insert(META_PACK_WATERMARK, &format::encode_u64(tid.0)[..])
-                    .map_err(backend)?;
-            }
-            if let Some(tid) = self.written_tid {
-                meta.insert(META_LAST_TID, &format::encode_u64(tid.0)[..])
-                    .map_err(backend)?;
-            }
-            if let Some(oid) = self.max_oid {
-                let stored = meta
-                    .get(META_NEXT_OID)
+            let next_oid = match self.max_oid {
+                Some(oid) => {
+                    let stored = meta
+                        .get(META_NEXT_OID)
+                        .map_err(backend)?
+                        .and_then(|v| format::decode_u64(v.value()))
+                        .unwrap_or(1);
+                    Some(stored.max(oid.0 + 1))
+                }
+                None => None,
+            };
+            let values = [
+                (META_OBJECT_COUNT, counts.map(|(_, count)| count)),
+                (META_PACK_WATERMARK, self.pack_watermark.map(|tid| tid.0)),
+                (META_LAST_TID, self.written_tid.map(|tid| tid.0)),
+                (META_NEXT_OID, next_oid),
+            ];
+            for (key, value) in values {
+                let Some(value) = value else {
+                    continue;
+                };
+                let old = meta
+                    .insert(key, &format::encode_u64(value)[..])
                     .map_err(backend)?
-                    .and_then(|v| format::decode_u64(v.value()))
-                    .unwrap_or(1);
-                let next = stored.max(oid.0 + 1);
-                meta.insert(META_NEXT_OID, &format::encode_u64(next)[..])
-                    .map_err(backend)?;
+                    .map(|old| old.value().len());
+                self.change += rows::put(key.len(), 8, old);
             }
         }
         if deferred {
@@ -206,7 +259,17 @@ impl<'a> RedbWrite<'a> {
         } else {
             super::before_sync(self.unsynced, self.before_sync)?;
         }
-        self.txn.commit().map_err(backend)?;
+        // The change counts from here on, also when the commit fails: the
+        // outcome of a failed commit is unknown.
+        let counts_rows = self.change != 0 || self.logged != 0;
+        if counts_rows {
+            self.rows.writes(self.change, self.logged);
+        }
+        let committed = self.txn.commit();
+        if counts_rows {
+            self.rows.wrote();
+        }
+        committed.map_err(backend)?;
         if !deferred {
             self.unsynced.store(false, Ordering::Release);
         }
@@ -283,10 +346,16 @@ impl WriteTxn for RedbWrite<'_> {
                     format::encode_frame_payload(space, &key, branch, prev, codec, &stored)
                 }
             };
-            records.insert(&key, frame.as_slice()).map_err(backend)?;
-            index
+            let old = records
+                .insert(&key, frame.as_slice())
+                .map_err(backend)?
+                .map(|old| old.value().len());
+            self.change += rows::put(key.len(), frame.len(), old);
+            let old = index
                 .insert(&format::txn_oid_key(tid, oid), ())
-                .map_err(backend)?;
+                .map_err(backend)?
+                .map(|_| 0);
+            self.change += rows::put(16, 0, old);
             self.max_oid = self.max_oid.max(Some(oid));
         }
         Ok(())
@@ -296,8 +365,7 @@ impl WriteTxn for RedbWrite<'_> {
         let key = format::record_key(oid, tid);
         let payload = format::blob::encode_blob(blob);
         let frame = main_frame(KeySpace::Blobs, &key, &payload);
-        let mut blobs = self.txn.open_table(BLOBS).map_err(backend)?;
-        blobs.insert(&key, frame.as_slice()).map_err(backend)?;
+        self.put_blob_frame(&key, &frame, blob.size)?;
         self.max_oid = self.max_oid.max(Some(oid));
         Ok(())
     }
@@ -311,19 +379,23 @@ impl WriteTxn for RedbWrite<'_> {
             Framed::Record(oid, tid, frame) => self.put_record_frame(oid, tid, frame),
             Framed::Blob(oid, tid, frame) => {
                 let key = format::record_key(oid, tid);
-                let mut blobs = self.txn.open_table(BLOBS).map_err(backend)?;
-                blobs.insert(&key, frame).map_err(backend)?;
+                self.put_blob_frame(&key, frame, blob_size(&key, frame))?;
                 self.max_oid = self.max_oid.max(Some(oid));
                 Ok(())
             }
             Framed::Txn(tid, frame) => {
-                let mut txns = self.txn.open_table(TXNS).map_err(backend)?;
-                txns.insert(&format::txn_key(tid), frame).map_err(backend)?;
+                self.put_txn_frame(&format::txn_key(tid), frame)?;
                 self.written_tid = Some(tid);
                 Ok(())
             }
-            Framed::Kv(flavour, row, frame) => kv::put_frame(&self.txn, flavour, row, frame),
-            Framed::Text(key, frame) => text::put_frame(&self.txn, key, frame),
+            Framed::Kv(flavour, row, frame) => {
+                self.change += kv::put_frame(&self.txn, flavour, row, frame)?;
+                Ok(())
+            }
+            Framed::Text(key, frame) => {
+                self.change += text::put_frame(&self.txn, key, frame)?;
+                Ok(())
+            }
         }
     }
 
@@ -332,8 +404,7 @@ impl WriteTxn for RedbWrite<'_> {
         let key = format::txn_key(meta.tid);
         let payload = format::encode_txn(meta);
         let frame = main_frame(KeySpace::Txns, &key, &payload);
-        let mut txns = self.txn.open_table(TXNS).map_err(backend)?;
-        txns.insert(&key, frame.as_slice()).map_err(backend)?;
+        self.put_txn_frame(&key, &frame)?;
         self.written_tid = Some(meta.tid);
         Ok(())
     }
@@ -341,14 +412,17 @@ impl WriteTxn for RedbWrite<'_> {
     fn remove_record(&mut self, oid: Oid, tid: Tid) -> Result<()> {
         let mut records = self.txn.open_table(RECORDS).map_err(backend)?;
         Self::touch(&mut self.touched, &records, oid, true)?;
-        records
+        let old = records
             .remove(&format::record_key(oid, tid))
-            .map_err(backend)?;
+            .map_err(backend)?
+            .map(|old| old.value().len());
+        self.change += rows::removed(16, old);
         let mut index = self.txn.open_table(TXN_OIDS).map_err(backend)?;
         let removed = index
             .remove(&format::txn_oid_key(tid, oid))
             .map_err(backend)?
             .is_some();
+        self.change += rows::removed(16, removed.then_some(0));
         // A record without its index key is a damaged store. The removal
         // fails, so the write does not erase the evidence.
         if !removed {
@@ -358,10 +432,14 @@ impl WriteTxn for RedbWrite<'_> {
     }
 
     fn remove_blob(&mut self, oid: Oid, tid: Tid) -> Result<()> {
+        let key = format::record_key(oid, tid);
         let mut blobs = self.txn.open_table(BLOBS).map_err(backend)?;
-        blobs
-            .remove(&format::record_key(oid, tid))
-            .map_err(backend)?;
+        let old = blobs
+            .remove(&key)
+            .map_err(backend)?
+            .map(|old| (old.value().len(), blob_size(&key, old.value())));
+        let file = old.map_or(0, |(_, size)| size) as i64;
+        self.change += rows::removed(key.len(), old.map(|(len, _)| len)) - file;
         Ok(())
     }
 
@@ -393,13 +471,22 @@ impl WriteTxn for RedbWrite<'_> {
         };
         let payload = format::encode_txn(meta);
         let frame = format::encode_frame(KeySpace::Txns, &key, branch, prev, &payload);
-        txns.insert(&key, frame.as_slice()).map_err(backend)?;
+        let old = txns
+            .insert(&key, frame.as_slice())
+            .map_err(backend)?
+            .map(|old| old.value().len());
+        self.change += rows::put(key.len(), frame.len(), old);
         Ok(())
     }
 
     fn remove_txn(&mut self, tid: Tid) -> Result<()> {
+        let key = format::txn_key(tid);
         let mut txns = self.txn.open_table(TXNS).map_err(backend)?;
-        txns.remove(&format::txn_key(tid)).map_err(backend)?;
+        let old = txns
+            .remove(&key)
+            .map_err(backend)?
+            .map(|old| old.value().len());
+        self.change += rows::removed(key.len(), old);
         Ok(())
     }
 
@@ -412,39 +499,54 @@ impl WriteTxn for RedbWrite<'_> {
         let payload = format::encode_sequence(end);
         let frame = main_frame(KeySpace::Sequences, name.as_bytes(), &payload);
         let mut sequences = self.txn.open_table(SEQUENCES).map_err(backend)?;
-        sequences.insert(name, frame.as_slice()).map_err(backend)?;
+        let old = sequences
+            .insert(name, frame.as_slice())
+            .map_err(backend)?
+            .map(|old| old.value().len());
+        self.change += rows::put(name.len(), frame.len(), old);
         Ok(())
     }
 
     fn put_kv(&mut self, flavour: Flavour, row: &[u8], payload: &[u8]) -> Result<()> {
-        kv::put(&self.txn, flavour, row, payload)
+        self.change += kv::put(&self.txn, flavour, row, payload)?;
+        Ok(())
     }
 
     fn remove_kv(&mut self, flavour: Flavour, row: &[u8]) -> Result<()> {
-        kv::remove(&self.txn, flavour, row)
+        self.change += kv::remove(&self.txn, flavour, row)?;
+        Ok(())
     }
 
     fn put_kv_expiry(&mut self, key: &[u8]) -> Result<()> {
-        kv::put_expiry(&self.txn, key)
+        self.change += kv::put_expiry(&self.txn, key)?;
+        Ok(())
     }
 
     fn sweep_kv(&mut self, now: u64, limit: usize) -> Result<Swept> {
-        kv::sweep(&self.txn, now, limit)
+        let (swept, change) = kv::sweep(&self.txn, now, limit)?;
+        self.change += change;
+        Ok(swept)
     }
 
     fn put_text(&mut self, key: &[u8], prev: Tid, payload: &[u8]) -> Result<()> {
-        text::put(&self.txn, key, prev, payload, self.compression)
+        self.change += text::put(&self.txn, key, prev, payload, self.compression)?;
+        Ok(())
     }
 
     fn remove_text(&mut self, key: &[u8]) -> Result<()> {
-        text::remove(&self.txn, key)
+        self.change += text::remove(&self.txn, key)?;
+        Ok(())
     }
 
     fn migrate_format(&mut self) -> Result<()> {
         text::create(&self.txn)?;
         let mut meta = self.txn.open_table(META).map_err(backend)?;
-        meta.insert(super::META_FORMAT, format::FORMAT_NAME)
-            .map_err(backend)?;
+        let old = meta
+            .insert(super::META_FORMAT, format::FORMAT_NAME)
+            .map_err(backend)?
+            .map(|old| old.value().len());
+        let key = super::META_FORMAT.len();
+        self.change += rows::put(key, format::FORMAT_NAME.len(), old);
         Ok(())
     }
 
