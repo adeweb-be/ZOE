@@ -1,6 +1,6 @@
 # zoe-loupe
 
-The Rust side of Loupe, the desktop inspector. Loupe reads a store folder. It has no write path, no server mode and no converter: it writes to a store only to repair it at the open (ADR 0032). Specification: "Loupe: desktop inspector and editor".
+The Rust side of Loupe, the desktop inspector. Loupe reads a store folder. It has no write path, no server mode and no converter: it writes to a store only to repair it at the open (ADR 0032). The window also writes the reverse-reference index in `loupe-index`, a directory of the store folder, through `ReverseIndex::open`. Specification: "Loupe: desktop inspector and editor".
 
 ## Invariants
 
@@ -27,4 +27,9 @@ The Rust side of Loupe, the desktop inspector. Loupe reads a store folder. It ha
 - What a pack would reclaim is the report of `Store::pack_dry_run`, unchanged. `Reclaim` only gives it a JSON form.
 - Each long call takes a progress function. The call runs it after each item that it reads: a record, a transaction, an object or a BTree node. When it gives `Break`, the call stops with `Stopped`. The dry run of the core has no steps, so it cannot stop.
 - A walk of a path holds the set of the oids that it reached, so its memory grows with the number of objects, as for the mark of a pack.
+- The reverse-reference index (`src/inbound.rs`) maps the oid of each target to the oids of its sources: the objects whose current record holds a strong reference to it. The references of a record are the ones that `Object` gives: `persistent_ids` after `decode_record` accepts the record, none for a record whose state or references zoe-pickle refuses. A reference to an oid without a record counts. The index holds oids and tids, no pickle bytes.
+- Only `ReverseIndex::open` writes `loupe-index`, and only the window calls it. `Folder::open`, `zoe mcp` and the tools never make or change it: the acceptance test compares every file of the folder.
+- An index is of one tid, the last tid. `ReverseIndex::open` reads the file at the last tid as it is. It catches up a file of an earlier tid: `Store::written_oids` gives the oids that changed after its tid, and the call reads the references of their current records again. It builds again on no file, a file that does not read (its length, magic, order of pairs or FNV-1a hash), a tid after the last tid, a pack watermark that differs, and an object count that is not the count of the file plus the oids that had no record at its tid. So a pack that removed sources always gives a build, also a pack that a stop ended and a later pack at the same tid finished.
+- A list of inbound references is whole or absent. A build or a catch-up calls the progress function after each record, and a stop gives `Stopped` and writes nothing: the file keeps its earlier index. The call writes the file under a temporary name, syncs it and renames it. A failed write is `Index`.
+- A catch-up gives the bytes of a build at the same tid.
 - A path starts at `root["Application"]`. Each segment goes through the key of a BTree or a mapping, the `_tree` item of a folder, or an attribute that holds a reference. A BTree lookup reads the separating keys to pick one child when they have the type of the segment. A BTree with int keys, such as an `IOBTree`, holds only a segment that is an int.
