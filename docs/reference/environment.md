@@ -49,6 +49,11 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_INVALIDATION_AGE` | `zoe serve` | the age under which `getInvalidations` covers every transaction |
 | `ZOE_CLIENT_QUEUE_SIZE` | `zoe serve` | the most messages that wait for one client |
 | `ZOE_CACHE_SIZE` | `zoe serve`, `<zoe>` | the page cache of each store, as a byte size such as `1GB`; `1GB` when not set |
+| `ZOE_MAX_RECORD_SIZE` | `zoe serve`, `<zoe>` | the longest pickle that each store takes, as a byte size; no limit when not set |
+| `ZOE_MAX_TRANSACTION_SIZE` | `zoe serve`, `<zoe>` | the largest sum of the pickles of one transaction, as a byte size; no limit when not set |
+| `ZOE_MAX_BLOB_SIZE` | `zoe serve`, `<zoe>` | the longest blob that each store takes, as a byte size; no limit when not set |
+| `ZOE_STAGING_MEMORY` | `zoe serve`, `<zoe>` | the staged pickles that one transaction keeps in memory, as a byte size; `16MB` when not set |
+| `ZOE_QUOTA` | `zoe serve`, `<zoe>` | the quota of the store, as a byte size; for `zoe serve`, the store of `--path` only; no quota when not set |
 | `ZOE_LOCK_WARN` | `zoe serve` | log each lock held longer than this |
 | `ZOE_TRANSACTION_WARN` | `zoe serve` | log each transaction open longer than this |
 | `ZOE_LOG_FORMAT` | `zoe serve` | `text` or `json` |

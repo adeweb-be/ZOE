@@ -1435,3 +1435,99 @@ fn a_sequence_row_of_a_newer_format_is_a_format_error() {
         "{error:?}"
     );
 }
+
+/// Open the store in `vfs` with the clock `clock`, and return it with its
+/// number after the walk of its tables.
+fn counted(vfs: &MemVfs, clock: &crate::testing::ManualClock) -> (Store, u64) {
+    let options = crate::store::Options {
+        pack_gc: false,
+        ..crate::store::Options::default()
+    };
+    let store = Store::open_full(vfs.clone(), clock.clone(), options).unwrap();
+    let bytes = store.count_stored_bytes().unwrap();
+    (store, bytes)
+}
+
+#[test]
+fn the_number_follows_each_kind_of_write_and_equals_a_new_walk() {
+    use crate::kv::Flavour;
+    use std::time::Duration;
+
+    let vfs = MemVfs::new();
+    let clock = crate::testing::ManualClock::new();
+    let (store, empty) = counted(&vfs, &clock);
+    let catalog = Oid(1);
+    let oid = store.new_oid().unwrap();
+    let minute = Some(Duration::from_secs(60));
+
+    // Records, keys of both flavours, text deltas and a sequence.
+    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+    txn.store(oid, Tid::ZERO, &[7; 3000]).unwrap();
+    for key in [&b"a"[..], b"b", b"c"] {
+        txn.kv_set(Flavour::Ephemeral, "sessions", key, &[1; 200], minute)
+            .unwrap();
+        txn.kv_set(Flavour::Durable, "registry", key, &[2; 300], None)
+            .unwrap();
+    }
+    let before = Tid(store.last_transaction().0 + 1);
+    for rid in 1..=3 {
+        txn.text_set(catalog, "Title", rid, "en", "the words of a title", before)
+            .unwrap();
+        txn.text_set(catalog, "Body", rid, "en", "the words of a body", before)
+            .unwrap();
+    }
+    txn.vote().unwrap();
+    let serial = txn.finish().unwrap();
+    store.sequence("intids").next().unwrap();
+    let full = store.stored_bytes();
+    assert!(full > empty + 3000 + 6 * 200, "{full}, empty {empty}");
+
+    // A fold, then changes that the log holds: a longer value over a
+    // shorter one, removals of rows, an unindex and a clear.
+    store.fold().unwrap();
+    assert_eq!(store.stored_bytes(), full);
+    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+    txn.store(oid, serial, &[8; 1000]).unwrap();
+    txn.kv_set(Flavour::Durable, "registry", b"a", &[3; 900], None)
+        .unwrap();
+    txn.kv_delete(Flavour::Durable, "registry", b"b").unwrap();
+    txn.kv_delete(Flavour::Ephemeral, "sessions", b"c").unwrap();
+    let before = Tid(store.last_transaction().0 + 1);
+    txn.text_set(
+        catalog,
+        "Title",
+        1,
+        "en",
+        "a much longer title than the first",
+        before,
+    )
+    .unwrap();
+    txn.text_unindex(catalog, "Title", 2, before).unwrap();
+    txn.text_clear(catalog, "Body").unwrap();
+    txn.vote().unwrap();
+    let last = txn.finish().unwrap();
+    // The log counts each row of a commit in full, and a removal as 0,
+    // until the fold writes the commit. So the number of a backlog is at
+    // or over the number after the fold.
+    let logged = store.stored_bytes();
+    store.fold().unwrap();
+    let bytes = store.stored_bytes();
+    assert!(logged >= bytes, "{logged}, folded {bytes}");
+    drop(store);
+    let (store, walked) = counted(&vfs, &clock);
+    assert_eq!(walked, bytes);
+
+    // A fold of the changes, a sweep of the expired keys and a pack.
+    store.fold().unwrap();
+    clock.advance(Duration::from_secs(120));
+    // The delete of "c" left its key in the index of the expiries.
+    assert_eq!(store.sweep(1000).unwrap().taken, 3);
+    store.pack(last).unwrap();
+    store.sequence("intids").next().unwrap();
+    store.fold().unwrap();
+    let bytes = store.stored_bytes();
+    assert!(bytes < walked, "{bytes}, before {walked}");
+    drop(store);
+    let (_, walked) = counted(&vfs, &clock);
+    assert_eq!(walked, bytes);
+}
