@@ -9,7 +9,7 @@ Card ZOE-325; requirement N14, the section "Record framing: checksums, compressi
 - **The scan.** After a workload of 200 objects, 5 blobs, users, descriptions, extensions, namespace values, an undo, a pack, a reopen and a copy, a scan of every file of the store folder finds 0 of 336 markers on encrypted stores. On plain stores the same scan finds every kind: the pickles, the users, the descriptions, the extensions and the namespace values in `zoe.redb` and in `wal/`, and each blob in its file.
 - **The suites.** In the process, on encrypted stores: 35 of the 36 tests of `test_zodb_suites.py` pass (ZODB's storage suites, its blob suite and its test modules on the default storage); the blob suite fails on two examples of its doctest that count savepoint directories in `blob_dir/tmp`. Through `zoe serve` on encrypted stores, ZEO's suites and the storage and blob suites of the native client pass, except 22 tests of the shared blob directory, which an encrypted store refuses, and `checkStoreAndLoadBlob`, which compares the bytes of the blob file of the server with the blob.
 - **The keys.** A wrong key, no key, and a key for a plain store each fail the open with their error and give no data.
-- **The nonces.** 489 sealed frames of two stores under one data key, and every seal of the conformance runs (a check in the prototype panics on a repeated nonce): no nonce twice.
+- **The nonces.** 489 sealed frames of two stores under one data key, and every seal of the conformance runs (a check in the prototype panics on a repeated nonce): no nonce twice. The prototype has one data key and one nonce generator for each process, so the probe tests one counter; the case across opens rests on the proof.
 - **The cost.** A seal adds about 150 ns to the encode of a frame of 100 B, 220 ns at 1,000 B, and 0.085 ns for each byte above 10 KB (12 GB/s); the opening a little less. In `zodbshootout` in the process, the loads from the store per second fall by 4 to 8 % at 1 KB and by 27 to 34 % at 100 KB. The writes vary more with their syncs than with the seal.
 
 ## Question
@@ -44,7 +44,7 @@ So the nonce does not come from the key. The prototype draws a seed of 32 random
 
 A durable counter fails after a restore of a copy of the folder or of a snapshot of the disk: the counter goes back, and the next seals repeat nonces with other inputs. 96 random bits for each frame reach the bound of NIST SP 800-38D (2^-32) at about 2^32 frames, which a busy store writes over its life.
 
-The probe found no repeat: 489 sealed frames in the tables of the two stores of the scan, which share one data key (the store and its copy by `copyTransactionsFrom`, a restore at the same tids), and every seal of the conformance runs, which the check of the prototype watched.
+The probe found no repeat: 489 sealed frames in the tables of the two stores of the scan, which share one data key (the store and its copy by `copyTransactionsFrom`, a restore at the same tids), and every seal of the conformance runs, which the check of the prototype watched. The prototype keeps one data key and one generator for the whole process, so its reopens go on with the same seed and counter: the probe shows that one counter gives no nonce twice. The case across opens, with a new seed for each, rests on the proof of ADR 0065, section 4. The data key of each overlay of a fork was not prototyped.
 
 | Key space | Frames of the probe | Sealed |
 | --- | --- | --- |
@@ -114,14 +114,14 @@ A sealed blob file is a header of 40 bytes (a magic and a random salt), chunks o
 | the dumps of `zoe backup` | the design seals the plain dump in chunks under a key for each dump, wrapped by the wrapping key, with `after` and `last` plain: `ZOESDMP` version 1, an amendment of ADR 0030 (ADR 0065, section 11); not in the prototype |
 | the text index (`text/`) | refused: the open of the index, the profile step of `ZoeTextIndex` and a text query (ADR 0065, section 10) |
 | the cache file and the blob cache of a client | outside the store, plain; the guide says so |
-| the reverse index of Loupe | the oids that each object refers to, in plain; ADR 0065 recommends that ZOE-351 keeps it in memory for an encrypted store |
+| the reverse index of Loupe | `loupe-index/references` in the store folder: pairs of oids, no pickle bytes, but the pairs give the reference graph that the sealed pickles hold; ADR 0065 (D8) recommends that Loupe writes no such file for an encrypted store and builds the index in memory |
 | the resolution log | users, descriptions and up to 20 keys of a merged dict or bucket in each line, in plain, in a file that the operator names |
 
 The feed of an encrypted store gives the same messages as the feed of a plain store (ADR 0065, section 13): the admin port of a running server is not data at rest.
 
 ### 6. What `ZOE format 5` declares
 
-Three declarations, and no new table or tag: the `meta` row `encryption` (70 bytes), the flag `0x01` of header byte 1 with the stored form of a sealed frame, and the stored form of a sealed blob file. The blob record keeps its payload. ADR 0065 gives each byte for byte, with what a build without the mechanism does: it refuses every open of a store with the row with `Unsupported`, and a flagged frame with `Format`. The sealed dump is a version of the dump, not of the format; the spill files are never durable. A plain store becomes an encrypted one by a restore of its dumps into a new store with a key.
+Three declarations, and no new table or tag: the `meta` row `encryption` (70 bytes), the flag `0x01` of header byte 1 with the stored form of a sealed frame, and the stored form of a sealed blob file. The blob record keeps its payload. ADR 0065 gives each byte for byte, with what a build without the mechanism does: it refuses every open of a store with the row, and a flagged frame, with `Format`. The sealed dump is a version of the dump, not of the format; the spill files are never durable. A plain store becomes an encrypted one by a restore of its dumps into a new store with a key.
 
 ### 7. The cost
 
@@ -187,7 +187,7 @@ ADR 0065, proposed, takes the recommendation of each row and lists the decisions
 ## What did not run
 
 - The key sources of the design: the prototype reads one key file through a variable of the spike. No command, no `ZOE_ENCRYPTION_KEY`, no `zoe rekey`, no keys of `<zoe>` or of `zoe serve`.
-- The sealed dumps, the sealed spill files, the refusal of the text index, `zoe scrub` (not built: ZOE-329), and the tools on an encrypted store.
+- The sealed dumps, the sealed spill files, the refusal of the text index, and the tools on an encrypted store. `zoe scrub` is built (ZOE-329, on `main` after the base of the prototype); it did not run on an encrypted store.
 - Forks of an encrypted base: the forks of ZOE-323 are a prototype on another branch.
 - The bit-flip harness on sealed frames, and the crash simulation of a sealed blob commit.
 - The repairing open of the tools on an encrypted store. The read-only open ran only through the read-only servers of ZEO's suites, which passed.
