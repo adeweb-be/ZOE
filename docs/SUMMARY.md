@@ -90,6 +90,7 @@
   - [0061. The security index: the inherited inputs of `allowedRolesAndUsers`](adr/0061-the-security-index.md)
   - [0062. The feed and the admin calls](adr/0062-the-feed-and-the-admin-calls.md)
   - [0063. Forks: an overlay store over a base store at a fixed tid](adr/0063-forks.md)
+  - [0064. The outbox and the derivations](adr/0064-the-outbox-and-the-derivations.md)
   - [0068. Replay: the read set of a transaction, the record of a conflict, and `zoe replay`](adr/0068-replay.md)
 
 # Reference
@@ -121,6 +122,7 @@
   - [A prefetch of the chain of a path saves 2 to 5 % of a cold Plone request](findings/path-prefetch.md)
   - [The order over several containers, the navigation and `navtree`](findings/order-over-several-containers.md)
   - [Forks: the overlay store over a base store at a fixed tid](spikes/forks.md)
+  - [The transactional outbox and the derivations, with plone.scale as the first consumer](spikes/outbox-and-derivations.md)
   - [Replay: the read set of a transaction and the record of a conflict](spikes/replay.md)
 - [Known upstream issues]()
   - [persistent loses the state of an object on CPython 3.14t](findings/persistent-inline-values.md)
