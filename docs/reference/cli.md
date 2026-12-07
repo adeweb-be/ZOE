@@ -1,6 +1,6 @@
 # The `zoe` command
 
-`zoe` is one binary with thirteen subcommands. This page gives each subcommand, each of its options, the environment twin of each option, its default and the exit codes. ADR 0028 records the decisions of the command.
+`zoe` is one binary with fourteen subcommands. This page gives each subcommand, each of its options, the environment twin of each option, its default and the exit codes. ADR 0028 records the decisions of the command.
 
 ## Entry points
 
@@ -28,7 +28,7 @@ The extension module of the wheel has no server, no MCP server, no feed, no Parq
 | Code | Meaning |
 | --- | --- |
 | 0 | success; also `--help`, `--version`, and the end of `zoe serve` on SIGTERM or SIGINT |
-| 1 | a failure: the work failed, a conversion does not verify, `zoe verify` found a problem, `zoe scrub` found a fault, `zoe export` left out a record that does not decode, or the report cannot go out |
+| 1 | a failure: the work failed, a conversion does not verify, `zoe verify` found a problem, `zoe scrub` found a fault, `zoe rename-class` cannot change a record that names an old class, `zoe export` left out a record that does not decode, or the report cannot go out |
 | 2 | a usage error: no argument, a bad option, a bad value, a missing option, or for `zoe serve` a configuration file that does not read or parse |
 
 ## Values
@@ -196,6 +196,44 @@ Walk every frame and every blob file of a store, check each checksum and each bl
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. |
 | `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store. A store with blobs whose blob directory has no layout file fails the command before the walk. |
 | `--format FORMAT` | `ZOE_FORMAT` | `text` | The format of the report: `text`, lines for a person, or `json`, one JSON document for a program: `frames`, `bytes`, `blob_files`, `log_entries` and `faults`, a list of objects with `space`, the fields of the key (`oid`, `tid`, `name`, `namespace`, `key_hash`, `catalog`, `index`, `rid`), and `problem`. Oids and tids are integers. |
+
+## `zoe rename-class`
+
+Rename classes in the current records of a store, from a map of old and new class names, with no Python and no unpickler (F25). It does what zodbupdate does with a map of renames, without the classes of the application.
+
+The map is a text file with one line for each old class: the old name and the new name, each as `module.name`, separated by spaces. Blank lines do not count. A line that does not give two such names, a class that is its own new class, and an old class that comes twice fail the command with 1 before it opens the store.
+
+```text
+app.content.OldDocument app.content.Document
+app.old.Folder app.folders.Folder
+```
+
+The command reads the current record of each object. In each record, it renames each class of the map: the class of the record, a class in its state, and the class hint of a persistent reference. Every other byte stays as it is. It stores each changed record over its serial in a new transaction, with at most 1,000 records in a transaction, the user `zoe:rename-class` and a description that names the map. So the old revisions keep the old names, the history shows the change, and an undo takes it back. A changed blob record keeps its blob file, as an undo does. The blob files must be in `blobs` in the store directory: the command has no `--blob-dir`.
+
+A record that names an old class in a form that the rename does not change stays as it is, and the report lists it: a class inside a construct that the pickle layer keeps opaque, such as the arguments of a `__reduce__`, and a class written as a pair of strings in place of a class. A record that names an old class and does not decode stays as it is too, and the report lists it. The command renames the other records, then exits with 1.
+
+A rename opens the store for writes, so a store that `zoe serve` or another process holds fails with 1 and nothing changes. A dry run opens the store read-only, and takes its lock too. A second run with the same map finds nothing to change and exits with 0.
+
+The report gives the current records that the command read, the records that it rewrote, the transactions, the records that it cannot change and those that do not decode, then a line for each class of the map. `records` counts the changed records of the class, `states` the changed records that hold the class in their state, `references` the class hints of the class that changed, and `unchanged` the records that name the class and stay as they are. A list of these records follows, by oid and tid. The report holds class names, oids and counts, never pickle bytes.
+
+```text
+Renamed the classes of the map classes.map in the store var/zoe:
+  records       1520
+  rewritten     312
+  transactions  1
+  unchanged     0
+  unreadable    0
+  by class:
+    records  states  references  unchanged  class
+        300       0          12          0  app.content.OldDocument -> app.content.Document
+```
+
+| Option | Twin | Default | Value |
+| --- | --- | --- | --- |
+| `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. It must hold a store. No process may hold it. |
+| `--map FILE` | `ZOE_MAP` | necessary | The map of the old and the new class names. |
+| `--dry-run[=BOOL]` | `ZOE_DRY_RUN` | `false` | Report what the rename would change, and change nothing. The report of a dry run gives the counts of the rename that follows it. `--dry-run=false` renames, also when the twin asks for a dry run. |
+| `--format FORMAT` | `ZOE_FORMAT` | `text` | The format of the report: `text`, lines for a person, or `json`, one JSON document for a program, with oids and tids as integers. Its keys are `dry_run`, `records`, `rewritten`, `transactions`, `classes` (each with `old`, `new`, `records`, `states`, `references` and `unchanged`), `unchanged` (each with `oid`, `tid` and `classes`) and `unreadable` (each with `oid`, `tid` and `error`). |
 
 ## `zoe export`
 
