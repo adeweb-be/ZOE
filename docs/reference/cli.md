@@ -1,17 +1,17 @@
 # The `zoe` command
 
-`zoe` is one binary with ten subcommands. This page gives each subcommand, each of its options, the environment twin of each option, its default and the exit codes. ADR 0028 records the decisions of the command.
+`zoe` is one binary with twelve subcommands. This page gives each subcommand, each of its options, the environment twin of each option, its default and the exit codes. ADR 0028 records the decisions of the command.
 
 ## Entry points
 
 | Entry point | What it runs |
 | --- | --- |
 | the `zoe` binary | every subcommand |
-| the console script `zoe` of the `zoedb` wheel | the same code as the binary, without `serve`, `mcp` and `feed` |
+| the console script `zoe` of the `zoedb` wheel | the same code as the binary, without `serve`, `mcp`, `feed` and `export` |
 | `python -m zoe` | the console script |
 | `python -m zoe.serve -C FILE` | `zoe serve`, with the `<zoe-server>` section of a ZConfig file (see [zope.conf sections](zope-conf.md#zoe-server)) |
 
-The extension module of the wheel has no server, no MCP server and no feed. So `zoe serve`, `zoe mcp` and `zoe feed` through the console script fail with exit code 1, write a message that names the `zoe` binary, and create nothing.
+The extension module of the wheel has no server, no MCP server, no feed and no Parquet writer. So `zoe serve`, `zoe mcp`, `zoe feed` and `zoe export` through the console script fail with exit code 1, write a message that names the `zoe` binary, and create nothing.
 
 `zoe --help` and `zoe <subcommand> --help` give the help on stdout. `zoe --version` gives the version. Both exit with 0. `zoe` with no argument writes the help to stderr and exits with 2.
 
@@ -28,7 +28,7 @@ The extension module of the wheel has no server, no MCP server and no feed. So `
 | Code | Meaning |
 | --- | --- |
 | 0 | success; also `--help`, `--version`, and the end of `zoe serve` on SIGTERM or SIGINT |
-| 1 | a failure: the work failed, a conversion does not verify, `zoe verify` found a problem, `zoe scrub` found a fault, or the report cannot go out |
+| 1 | a failure: the work failed, a conversion does not verify, `zoe verify` found a problem, `zoe scrub` found a fault, `zoe export` left out a record that does not decode, or the report cannot go out |
 | 2 | a usage error: no argument, a bad option, a bad value, a missing option, or for `zoe serve` a configuration file that does not read or parse |
 
 ## Values
@@ -177,6 +177,39 @@ Walk every frame and every blob file of a store, check each checksum and each bl
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. |
 | `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store. A store with blobs whose blob directory has no layout file fails the command before the walk. |
 | `--format FORMAT` | `ZOE_FORMAT` | `text` | The format of the report: `text`, lines for a person, or `json`, one JSON document for a program: `frames`, `bytes`, `blob_files`, `log_entries` and `faults`, a list of objects with `space`, the fields of the key (`oid`, `tid`, `name`, `namespace`, `key_hash`, `catalog`, `index`, `rid`), and `problem`. Oids and tids are integers. |
+
+## `zoe export`
+
+Write the current records of one class of a store as one Parquet file, with one column for each attribute that you name (F25). The command reads the records with zoe-pickle and runs no Python. Only the `zoe` binary has it.
+
+- The file has the columns `oid` and `tid`, the serial of the record, both unsigned 64-bit integers, then one column for each attribute, in the order of the command line. It holds one row for each current record of the class: no other class and no other attribute.
+- Each column has one type. A column of bools, ints that fit 64 bits, floats, strs or bytes values has that type. A column of naive `datetime` values is a timestamp; a column of aware `datetime` values or Zope `DateTime` values is a timestamp adjusted to UTC. A column of persistent references holds the oid of each target, as an unsigned 64-bit integer. Each other value, such as a list, and each value of a column whose values have several types, is text: the JSON of Loupe for that value. `None` and a missing attribute are null. The specification ("`zoe export`") gives the table of the types.
+- The command opens the store read-only, as Loupe does, and holds its lock until it ends. A damaged write-ahead log fails the command. A record that does not decode is no row: the command writes the file without it, counts it on the line `not decoded`, and fails with 1.
+- The report names the class, the store, the tid of the view, the file, the counts and the type of each column, never a value.
+
+```text
+zoe export --parquet var/items.parquet --path var/zoe --class my.module.Item --attribute title,count,modified
+```
+
+```text
+Exported the class my.module.Item of the store var/zoe as of 0x040d89943e1abf57 into var/items.parquet
+  rows             2
+  not decoded      0
+Columns:
+  oid              uint64
+  tid              uint64
+  title            text
+  count            int64
+  modified         timestamp (UTC)
+```
+
+| Option | Twin | Default | Value |
+| --- | --- | --- | --- |
+| `--parquet FILE` | `ZOE_PARQUET` | necessary | The Parquet file to write. The command replaces a file that exists, and removes the file when the export fails. |
+| `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. The command opens it read-only. |
+| `--class CLASS` | `ZOE_CLASS` | necessary | The class of the records, as `module.name`. |
+| `--attribute NAME...` | `ZOE_ATTRIBUTE` | necessary | The attributes, one column each: several names after one option, the option several times, or names separated by commas. An empty name, a name that comes twice, and the names `oid` and `tid` are usage errors. |
+| `--as-of TID` | `ZOE_AS_OF` | the last tid of the store | Read the store as of this tid, as `0x` and 1 to 16 hexadecimal digits. A later tid reads as of the last tid. A tid before the pack watermark fails the command with 1. |
 
 ## `zoe migrate`
 
