@@ -66,3 +66,4 @@ The records merge by theme. In a theme, one record holds the current decision, a
 | [0061](0061-the-security-index.md) | The security index: the inherited inputs of `allowedRolesAndUsers` | accepted | |
 | [0062](0062-the-feed-and-the-admin-calls.md) | The feed and the admin calls: a stream of JSON lines on the admin port, and the rule of the admin calls | accepted | |
 | [0063](0063-forks.md) | Forks: an overlay store over a base store at a fixed tid, and their section of ZOE format 5 | accepted | |
+| [0067](0067-zoe-format-5.md) | ZOE format 5: every row, table, tag, flag and stored form of phase 7, declared at once | proposed | |

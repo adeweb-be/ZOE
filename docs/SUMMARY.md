@@ -90,6 +90,7 @@
   - [0061. The security index: the inherited inputs of `allowedRolesAndUsers`](adr/0061-the-security-index.md)
   - [0062. The feed and the admin calls](adr/0062-the-feed-and-the-admin-calls.md)
   - [0063. Forks: an overlay store over a base store at a fixed tid](adr/0063-forks.md)
+  - [0067. ZOE format 5: every row, table, tag, flag and stored form of phase 7](adr/0067-zoe-format-5.md)
 
 # Reference
 
