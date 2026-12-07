@@ -64,6 +64,7 @@ use outbox::{Closing, Outbox};
 use pipeline::Calls;
 pub(crate) use pipeline::Pool;
 pub(crate) use resolution::ResolutionLog;
+pub(crate) use session::maintenance;
 pub(crate) use storage::{NamedStorage, Queues, Storages, stop_catalogs};
 
 /// The payload that a client sends in place of a protocol to ask for the
@@ -109,29 +110,121 @@ const DROPPED: usize = 8 * 1024;
 /// The name of the storage that `--path` gives. It is the default of ZEO.
 pub(crate) const STORAGE_NAME: &str = "1";
 
-/// The signal of a stop of the server, as the tasks that serve see it.
+/// The signal of a stop, as the tasks that serve see it: the stop of the
+/// server, or the close of one connection, as a drain of its storage
+/// closes it.
 #[derive(Clone)]
-pub(crate) struct Stopping(watch::Receiver<bool>);
+pub(crate) struct Stopping {
+    /// The stop of the server.
+    server: watch::Receiver<bool>,
+    /// The close of one connection. `None` for the signal of the server
+    /// only.
+    connection: Option<Arc<watch::Sender<Close>>>,
+}
+
+/// The close of one connection, in its order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Close {
+    /// The connection serves.
+    Open,
+    /// The connection closes as at a stop of the server.
+    Stop,
+    /// The task of the connection drops, as at the stop of the runtime.
+    Drop,
+}
 
 impl Stopping {
     /// Return the sender of the signal and the signal. Send `true` to stop.
     pub(crate) fn new() -> (watch::Sender<bool>, Self) {
         let (sender, signal) = watch::channel(false);
-        (sender, Self(signal))
+        let stopping = Self {
+            server: signal,
+            connection: None,
+        };
+        (sender, stopping)
     }
 
-    /// Tell if the server stops. It does not wait, so a thread of the
-    /// blocking pool can call it, as a pack does between two batches.
-    pub(crate) fn is_set(&self) -> bool {
-        *self.0.borrow()
-    }
-
-    /// Wait until the server stops. When the sender drops and sent no
-    /// stop, wait forever.
-    pub(crate) async fn wait(&mut self) {
-        if self.0.wait_for(|stop| *stop).await.is_err() {
-            std::future::pending::<()>().await;
+    /// Return the signal of one connection: the stop of the server, or a
+    /// close of this connection alone (`close`, `drop_task`).
+    pub(crate) fn connection(&self) -> Self {
+        let (close, _) = watch::channel(Close::Open);
+        Self {
+            server: self.server.clone(),
+            connection: Some(Arc::new(close)),
         }
+    }
+
+    /// Tell if the server stops, or the connection closes. It does not
+    /// wait, so a thread of the blocking pool can call it, as a pack does
+    /// between two batches.
+    pub(crate) fn is_set(&self) -> bool {
+        *self.server.borrow() || self.closed(Close::Stop)
+    }
+
+    /// Tell if the close of the connection reached `close`.
+    fn closed(&self, close: Close) -> bool {
+        self.connection
+            .as_ref()
+            .is_some_and(|connection| *connection.borrow() >= close)
+    }
+
+    /// Wait until the server stops, or the connection closes. When the
+    /// sender of the server drops and sent no stop, the stop of the server
+    /// never comes.
+    pub(crate) async fn wait(&mut self) {
+        let (server, connection) = (&mut self.server, self.connection.as_deref());
+        let server = async {
+            if server.wait_for(|stop| *stop).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = server => {}
+            () = until(connection, Close::Stop) => {}
+        }
+    }
+
+    /// Wait until the task of the connection must drop. Outside a
+    /// connection, wait forever.
+    pub(crate) async fn dropped(&self) {
+        until(self.connection.as_deref(), Close::Drop).await;
+    }
+
+    /// Close the connection as at a stop of the server: it reads no more
+    /// calls, the calls that it read run, and it closes with a lingering
+    /// close. Outside a connection, do nothing.
+    pub(crate) fn close(&self) {
+        self.advance(Close::Stop);
+    }
+
+    /// Drop the task of the connection, as the stop of the runtime does.
+    /// Outside a connection, do nothing.
+    pub(crate) fn drop_task(&self) {
+        self.advance(Close::Drop);
+    }
+
+    /// Move the close of the connection forward to `close`.
+    fn advance(&self, close: Close) {
+        if let Some(connection) = &self.connection {
+            connection.send_if_modified(|now| {
+                let moves = *now < close;
+                *now = (*now).max(close);
+                moves
+            });
+        }
+    }
+}
+
+/// Wait until the close of `connection` reaches `close`. Without a
+/// connection, wait forever.
+async fn until(connection: Option<&watch::Sender<Close>>, close: Close) {
+    match connection {
+        Some(connection) => {
+            // The signal holds the sender, so the channel stays open.
+            let _ = connection.subscribe().wait_for(|now| *now >= close).await;
+        }
+        None => std::future::pending().await,
     }
 }
 

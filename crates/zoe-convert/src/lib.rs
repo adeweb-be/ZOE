@@ -24,6 +24,10 @@
 //! dump the first time, then the transactions after the last dump, with
 //! their blobs and the ends of the sequences. [`restore`] rebuilds the
 //! store from the dumps, and [`verify_backup`] compares them with a store.
+//!
+//! With the feature `parquet`, `export_parquet` writes the current records
+//! of one class, with the attributes that the caller names, as a Parquet
+//! file. Only the `zoe` binary turns the feature on.
 
 use std::path::PathBuf;
 
@@ -34,6 +38,8 @@ mod blobs;
 mod classes;
 mod compare;
 mod datafs;
+#[cfg(feature = "parquet")]
+mod export;
 mod filestorage;
 mod fsutil;
 mod rename;
@@ -48,6 +54,8 @@ mod writer;
 pub use backup::{Backup, BackupCheck, Restored, backup, restore, verify_backup};
 pub use classes::{ClassRecord, records_of_classes};
 pub use datafs::from_datafs;
+#[cfg(feature = "parquet")]
+pub use export::{ColumnType, Exported, export_parquet};
 pub use rename::{
     ClassCounts, ClassMap, RENAME_BATCH, RENAME_USER, RenameReport, UnchangedRecord,
     UnreadableRecord, rename_classes,
@@ -227,6 +235,21 @@ pub enum Error {
         path: PathBuf,
         /// The last tid of the dumps.
         last: Tid,
+        /// The pack watermark of the store.
+        watermark: Tid,
+    },
+
+    /// The tid of an export is before the pack watermark of the store. A
+    /// pack removed records of the view as of that tid, so the export
+    /// writes nothing.
+    #[error(
+        "the store was packed at tid {}, after the tid {} of the export",
+        .watermark.hex(),
+        .tid.hex()
+    )]
+    PackedAfter {
+        /// The tid of the export.
+        tid: Tid,
         /// The pack watermark of the store.
         watermark: Tid,
     },

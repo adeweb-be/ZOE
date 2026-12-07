@@ -11,8 +11,10 @@ path = "/var/lib/zoe"
 # clients reach.
 listen = "127.0.0.1:8100"
 
-# The admin port: /healthz, /readyz and /metrics. Put it on a private
-# address, never on a public one.
+# The admin port: the probes /healthz, /readyz and /metrics, the feed
+# /feed, and the admin calls /admin/drain and /admin/resume. It gives the
+# user and the description of each transaction, and drains a storage
+# without a password. Put it on a private address, never on a public one.
 admin-listen = "127.0.0.1:8101"
 
 # The stop on SIGTERM ends at this timeout. TimeoutStopSec of the systemd

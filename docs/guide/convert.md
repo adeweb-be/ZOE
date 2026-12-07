@@ -143,6 +143,29 @@ A record that names an old class in a form that the command does not change stay
 
 The command reads the blob files in `blobs` in the store directory.
 
+## Export a class to Parquet
+
+`zoe export --parquet` writes the current records of one class as a Parquet file, with the attributes that you name: one row for each object, one column for each attribute. DuckDB, and every other reader of Parquet, then queries the objects with SQL, with no ZODB and no Python. Only the `zoe` binary has the command, not the console script of the wheel.
+
+Stop the process that holds the store, or export from a copy, because the command takes the lock of the store. Then export:
+
+```sh
+zoe export --parquet var/items.parquet --path var/zoe --class my.module.Item --attribute title,count,modified,parent
+```
+
+Read the file with DuckDB:
+
+```sql
+SELECT oid, title, count FROM 'var/items.parquet' WHERE count > 10 ORDER BY modified;
+```
+
+- `oid` and `tid` are unsigned 64-bit integers: the oid of the object and the tid of its current record.
+- A column of bools, ints, floats, strs or bytes keeps that type. A `datetime` or a Zope `DateTime` is a timestamp: adjusted to UTC when it has a time zone, as a `DateTime` always does. A persistent reference, such as `parent` here, is the oid of its target, so a join on `oid` follows it.
+- A list, a dict, an int past 64 bits, and a column whose values have several types, are text: the JSON that Loupe shows for each value. `None` and a missing attribute are null.
+- `--as-of TID` exports the objects as they were at that tid, back to the pack watermark of the store.
+
+The command changes no byte of a store that was closed cleanly. A record that does not decode is left out of the file: the report counts it on the line `not decoded`, and the command exits with 1. [The `zoe` command](../reference/cli.md#zoe-export) gives each option.
+
 ## Switch between in-process and server
 
 Both modes use one format of the store. To change the mode, change the configuration. Convert nothing.
