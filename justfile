@@ -1045,6 +1045,39 @@ lock +packages:
         done
     done
 
+# Show the packages that require PACKAGE, up to the project, in each lock
+# file that holds it: the uv.lock files, the Cargo.lock files and the
+# package-lock.json of Loupe. The recipe reads the lock files and changes
+# nothing.
+why package:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    pkg="{{ package }}"
+    for lock in $(git ls-files '*uv.lock'); do
+        if grep -qx "name = \"$pkg\"" "$lock"; then
+            echo "== $lock"
+            uv tree --directory "$(dirname "$lock")" --frozen --invert --package "$pkg"
+        fi
+    done
+    for lock in $(git ls-files '*Cargo.lock'); do
+        # A Cargo.lock can hold more than one version of a crate. cargo tree
+        # needs the version when it does.
+        versions="$(awk -v n="name = \"$pkg\"" '$0 == n { getline; gsub(/version = |"/, ""); print }' "$lock")"
+        for version in $versions; do
+            echo "== $lock: $pkg@$version"
+            # The tree includes all targets. The GTK crates of Loupe are for
+            # Linux only.
+            cargo tree --locked --target all --manifest-path "$(dirname "$lock")/Cargo.toml" \
+                --invert "$pkg@$version"
+        done
+    done
+    for lock in $(git ls-files '*package-lock.json'); do
+        if grep -qF "node_modules/$pkg\"" "$lock"; then
+            echo "== $lock"
+            npm ls --prefix "$(dirname "$lock")" --package-lock-only --all "$pkg"
+        fi
+    done
+
 # Run CI functions locally through Dagger. The default is check, test and docs.
 ci *functions="check test docs":
     for f in {{ functions }}; do dagger call --mod ci "$f"; done
