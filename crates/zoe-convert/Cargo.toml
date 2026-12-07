@@ -8,8 +8,17 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# `export`, the Parquet export of `zoe export`. Only the `zoe` binary turns
+# it on, so the extension module never links the Parquet writer.
+parquet = ["dep:parquet", "dep:zoe-loupe"]
+
 [dependencies]
 blake3.workspace = true
+# The writer of the Parquet export.
+parquet = { workspace = true, optional = true }
+# The JSON of Loupe for a value of the Parquet export.
+zoe-loupe = { workspace = true, optional = true }
 # The JSON of the report of `verify`.
 serde_json.workspace = true
 thiserror.workspace = true

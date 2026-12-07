@@ -72,6 +72,10 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_STORAGE_NAME` | `zoe feed`, `zoe admin` | the storage name: of the feed, `1` when not set; of an admin call, every storage when not set |
 | `ZOE_AFTER` | `zoe feed` | the tid after which the feed starts |
 | `ZOE_TIMEOUT` | `zoe admin drain` | the time that the voted transactions of a drain have to finish; the shutdown timeout of the server when not set |
+| `ZOE_PARQUET` | `zoe export` | the Parquet file to write |
+| `ZOE_CLASS` | `zoe export` | the class of the records to export, as `module.name` |
+| `ZOE_ATTRIBUTE` | `zoe export` | the attributes to export, separated by commas |
+| `ZOE_AS_OF` | `zoe export` | the tid of the view of the export; the last tid when not set |
 | `ZOE_TO` | `zoe backup` | the backup directory |
 | `ZOE_FROM` | `zoe restore` | the backup directory |
 

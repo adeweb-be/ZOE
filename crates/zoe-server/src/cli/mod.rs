@@ -19,6 +19,7 @@ mod catalog;
 #[cfg(feature = "serve")]
 mod config;
 mod convert;
+mod export;
 mod feed;
 mod mcp;
 mod migrate;
@@ -131,6 +132,10 @@ enum Command {
     Backup(backup::BackupArgs),
     /// Rebuild a store from the dumps of a backup directory.
     Restore(restore::RestoreArgs),
+    /// Write the current records of one class, with the attributes that
+    /// --attribute names, as a Parquet file. Exit with 1 when a record of
+    /// the class does not decode.
+    Export(export::ExportArgs),
     /// Move a store that no process holds to the format of this build:
     /// ZOE format 3 to ZOE format 4. A store of ZOE format 4 stays as it
     /// is.
@@ -154,6 +159,7 @@ impl Command {
             Self::Scrub(_) => "scrub",
             Self::Backup(_) => "backup",
             Self::Restore(_) => "restore",
+            Self::Export(_) => "export",
             Self::Migrate(_) => "migrate",
             Self::Catalog(_) => "catalog",
         }
@@ -291,6 +297,17 @@ fn parse(args: Vec<OsString>) -> Result<Cli, clap::Error> {
     let mut command = Cli::command();
     let matches = command.try_get_matches_from_mut(&args)?;
     let cli = Cli::from_arg_matches(&matches).map_err(|error| error.format(&mut command))?;
+    if let Command::Export(options) = &cli.command {
+        export::check(options).map_err(|message| {
+            let subcommand = command.find_subcommand_mut("export");
+            match subcommand {
+                Some(subcommand) => {
+                    subcommand.error(clap::error::ErrorKind::ValueValidation, message)
+                }
+                None => command.error(clap::error::ErrorKind::ValueValidation, message),
+            }
+        })?;
+    }
     serve::configure(cli, &matches, args)
 }
 
@@ -326,6 +343,7 @@ fn run(cli: &Cli, clock: &dyn Clock, out: &mut dyn Write) -> i32 {
         Command::Scrub(args) => scrub::run(args, out),
         Command::Backup(args) => backup::run(args, out),
         Command::Restore(args) => restore::run(args, out),
+        Command::Export(args) => export::run(args, out),
         Command::Migrate(args) => migrate::run(args, out),
         Command::Catalog(args) => catalog::run(args, out),
     };
