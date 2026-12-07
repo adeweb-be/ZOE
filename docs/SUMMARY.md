@@ -91,6 +91,7 @@
   - [0062. The feed and the admin calls](adr/0062-the-feed-and-the-admin-calls.md)
   - [0063. Forks: an overlay store over a base store at a fixed tid](adr/0063-forks.md)
   - [0064. The outbox and the derivations](adr/0064-the-outbox-and-the-derivations.md)
+  - [0065. Encryption at rest: sealed frames, sealed blob files and the keys of a store](adr/0065-encryption-at-rest.md)
   - [0067. ZOE format 5: every row, table, tag, flag and stored form of phase 7](adr/0067-zoe-format-5.md)
 
 # Reference
@@ -123,6 +124,7 @@
   - [The order over several containers, the navigation and `navtree`](findings/order-over-several-containers.md)
   - [Forks: the overlay store over a base store at a fixed tid](spikes/forks.md)
   - [The transactional outbox and the derivations, with plone.scale as the first consumer](spikes/outbox-and-derivations.md)
+  - [Encryption at rest: sealed frames and sealed blob files](spikes/encryption-at-rest.md)
 - [Known upstream issues]()
   - [persistent loses the state of an object on CPython 3.14t](findings/persistent-inline-values.md)
   - [zodbpickle turns the GIL on at `import ZODB` on CPython 3.14t](findings/zodbpickle-free-threading.md)
