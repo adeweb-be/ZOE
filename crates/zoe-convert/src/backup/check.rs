@@ -99,9 +99,10 @@ pub fn verify_backup<S: Borrow<Store>, E: From<Error>>(
 
 /// Remove each directory of a check in `scratch` whose process is gone: a
 /// copy, or the work directory of its restore. The name of such a
-/// directory holds the id of its process. A process that `/proc` lists
-/// keeps its directories.
-fn remove_stale_checks(scratch: &Path) {
+/// directory holds the id of its process. A process that runs keeps its
+/// directories. When a new process has the id of a gone check, the
+/// directories of that check stay until the new process ends.
+pub(super) fn remove_stale_checks(scratch: &Path) {
     let Ok(entries) = fs::read_dir(scratch) else {
         return;
     };
@@ -115,10 +116,26 @@ fn remove_stale_checks(scratch: &Path) {
         else {
             continue;
         };
-        if pid != std::process::id() && !Path::new("/proc").join(pid.to_string()).exists() {
+        if pid != std::process::id() && process_is_gone(pid) {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
+}
+
+/// Tell whether no process has the id `pid`. `kill` with the signal 0
+/// sends no signal and only looks for the process. Only its error `ESRCH`
+/// means that the process is gone. A process of another user gives
+/// `EPERM`, and it runs. An id of 0, or an id that a `pid_t` cannot hold,
+/// is the id of no process.
+#[allow(unsafe_code)]
+fn process_is_gone(pid: u32) -> bool {
+    let Some(pid) = libc::pid_t::try_from(pid).ok().filter(|&pid| pid > 0) else {
+        return true;
+    };
+    // SAFETY: `kill` takes two integers and no pointer. The id is above 0,
+    // so the call names one process and never a group of processes.
+    let done = unsafe { libc::kill(pid, 0) };
+    done != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
 /// Return the differences between `store` and the restored dumps `copy`,
