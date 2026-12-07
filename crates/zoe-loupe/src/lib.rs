@@ -17,10 +17,15 @@
 //! [`Folder::path_size`] and [`Folder::path_space`] give the size of a
 //! path and of its items. [`Folder::reclaimable`] gives what a pack would
 //! remove. A long call takes a progress function that can stop it.
+//!
+//! [`ReverseIndex`] gives the inbound references of each object: the
+//! objects whose current record refers to it. The window keeps it in
+//! [`INDEX_DIR`], a directory in the store folder.
 
 mod diff;
 mod folder;
 mod ids;
+mod inbound;
 mod model;
 mod path;
 mod snapshot;
@@ -33,6 +38,7 @@ use zoe_core::{Oid, Tid, ZoeError};
 pub use diff::Change;
 pub use folder::{Folder, HISTORY_LIMIT};
 pub use ids::{oid_repr, parse_oid, parse_tid, tid_repr};
+pub use inbound::{INDEX_DIR, Origin, ReverseIndex};
 pub use model::{MAX_NOTE, Object, Reference, Revision, note};
 pub use snapshot::Snapshot;
 pub use space::{
@@ -90,6 +96,15 @@ pub enum Error {
     /// The progress function of a long call stopped it.
     #[error("the walk stopped before its end")]
     Stopped,
+
+    /// The file of the reverse-reference index cannot be written.
+    #[error("{path}: the reverse-reference index cannot be written: {source}")]
+    Index {
+        /// The directory of the index.
+        path: String,
+        /// The error of the system.
+        source: std::io::Error,
+    },
 }
 
 /// The result type of Loupe.
