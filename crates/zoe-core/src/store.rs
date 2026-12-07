@@ -314,7 +314,8 @@ impl Default for Options {
 /// What `Store::migrate` did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Migrated {
-    /// The store had the format before this one, and has this format now.
+    /// The store had an earlier format that the call moves, and has this
+    /// format now.
     Moved,
     /// The store had this format already. The call changed nothing.
     Current,
@@ -525,17 +526,22 @@ impl Store {
     }
 
     /// Move the store in the directory `dir` to the format of this build:
-    /// the work of `zoe migrate` (ADR 0060, section 2). The call takes the
-    /// lock of the store, so a store that another process holds fails with
-    /// `Locked`, and a directory without a store fails and gets nothing.
+    /// the work of `zoe migrate` (ADR 0060, section 2; ADR 0067, section
+    /// 2). The call takes the lock of the store, so a store that another
+    /// process holds fails with `Locked`, and a directory without a store
+    /// fails and gets nothing.
     ///
-    /// A store of the format before this one opens with the rules of that
-    /// format. The call folds its write-ahead log, then writes the row
-    /// `format` and creates the tables of the text deltas in one backend
-    /// write with a sync. A crash before that write leaves a store of the
-    /// format before, and a crash after it a store of this format. A store
-    /// of this format gives `Migrated::Current` and changes nothing. Any
-    /// other format fails with `Format` and gets no write.
+    /// The call reads the row `format` first, from a read-only database. A
+    /// store of this format gives `Migrated::Current`, whatever it holds:
+    /// the call reads no other row and writes nothing. A store that a crash
+    /// left open is repaired first, as by a writer open. A store of format
+    /// 4 or of format 3 opens with the rules of its format. The call folds
+    /// its write-ahead log, then writes the row `format`, and for format 3
+    /// creates the tables of the text deltas, in one backend write with a
+    /// sync. A crash before that write leaves the store in its format, and
+    /// a crash after it a store of this format. Any other format, and a
+    /// store of format 4 or 3 that holds a declaration of format 5, fail
+    /// with `Format` and get no write.
     pub fn migrate(dir: impl AsRef<Path>) -> Result<Migrated> {
         let dir = dir.as_ref();
         if !Self::exists(dir) {
@@ -552,13 +558,21 @@ impl Store {
             let text = "no store in the directory";
             return Err(ZoeError::Io(io::Error::new(io::ErrorKind::NotFound, text)));
         }
+        // A read-only database reads the name and writes nothing. It fails
+        // on a store that a crash left open: the open for writes below
+        // repairs such a store, then reads the name again.
+        if let Ok(db) = redb::Builder::new().open_read_only_with_backend(vfs.open(DATABASE)?)
+            && RedbBackend::read_format(&db)? == crate::format::FORMAT_NAME
+        {
+            return Ok(Migrated::Current);
+        }
         let db = redb::Builder::new()
             .create_with_backend(vfs.open(DATABASE)?)
             .map_err(|e| ZoeError::Backend(Box::new(e)))?;
-        let (backend, previous) = RedbBackend::open_migrating(db)?;
-        if !previous {
+        if RedbBackend::read_format(&db)? == crate::format::FORMAT_NAME {
             return Ok(Migrated::Current);
         }
+        let backend = RedbBackend::open_migrating(db)?;
         let clock: Arc<dyn Clock> = Arc::new(clock);
         let dir: Arc<dyn Dir> = Arc::new(vfs);
         let logged = Logged::open(backend, dir, clock, WriteLog::default())?;
