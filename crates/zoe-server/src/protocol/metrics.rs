@@ -758,8 +758,17 @@ mod tests {
         one.metrics.long_locks(3);
         one.metrics.long_locks(2);
         one.metrics.slow_transaction();
+        one.metrics.count_derivation("plone.scale", "put");
+        one.metrics.count_derivation("plone.scale", "hit");
+        one.metrics.count_derivation("plone.scale", "hit");
         let text = render(&[one, exported("a\"b")]);
-        assert_eq!(text.matches("# TYPE ").count(), 31);
+        assert_eq!(text.matches("# TYPE ").count(), 32);
+        assert!(
+            text.contains(
+                "zoe_derivations_total{storage=\"1\",kind=\"plone.scale\",op=\"hit\"} 2\n"
+            ),
+            "{text}"
+        );
         assert!(
             text.contains("zoe_long_locks_total{storage=\"1\"} 5\n"),
             "{text}"
@@ -850,6 +859,7 @@ mod tests {
         assert!(help("zoe_conflicts_resolved_total").contains("oids"));
         assert!(help("zoe_conflicts_raised_total").contains("transactions"));
         assert!(help("zoe_writes_on_get_total").contains("by class"));
+        assert!(help("zoe_derivations_total").contains("by kind"));
         assert!(help("zoe_lock_handoffs_total").contains("locks"));
         assert!(help("zoe_intent_locks_total").contains("intent locks"));
         assert!(help("zoe_intent_lock_wait_seconds").ends_with("in seconds."));
