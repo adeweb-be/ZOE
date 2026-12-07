@@ -74,13 +74,7 @@ fn weak(oid: u64) -> Vec<u8> {
 /// A plain object that holds a strong reference to `oid`. The state shows
 /// it as an opaque node, and the reference is inside the node.
 fn opaque(oid: u64) -> Vec<u8> {
-    [
-        &b"cm\nPlain\n)\x81}"[..],
-        &text("x"),
-        &strong(oid),
-        b"sb",
-    ]
-    .concat()
+    [&b"cm\nPlain\n)\x81}"[..], &text("x"), &strong(oid), b"sb"].concat()
 }
 
 /// A record of the class `m.C` whose state is a dict of `values`, under
@@ -130,10 +124,16 @@ impl Generator {
             (0, Some(object(&[strong(1), strong(2)]))),
             (FIXED, Some(object(&[strong(FIXED + 1)]))),
             (FIXED + 1, Some(object(&[strong(FIXED), strong(FIXED + 1)]))),
-            (FIXED + 2, Some(object(&[opaque(FIXED + 3), weak(FIXED + 4)]))),
+            (
+                FIXED + 2,
+                Some(object(&[opaque(FIXED + 3), weak(FIXED + 4)])),
+            ),
             (FIXED + 3, Some(object(&[strong(MISSING), strong(MISSING)]))),
             (FIXED + 4, Some(object(&[]))),
-            (FIXED + 5, Some(object(&[strong(FIXED + 1), strong(FIXED + 4)]))),
+            (
+                FIXED + 5,
+                Some(object(&[strong(FIXED + 1), strong(FIXED + 4)])),
+            ),
         ];
         self.txn_of(records)
     }
@@ -402,7 +402,13 @@ fn a_build_that_a_stop_ended_and_that_starts_again_ends_with_the_same_index() {
     let (_, origin) = open_index(&folder, &dir);
     assert_eq!(origin, Origin::Built);
     let whole = index_files(&dir);
-    let records = folder.space(0).unwrap().by_class.values().map(|t| t.count).sum::<u64>();
+    let records = folder
+        .space(0)
+        .unwrap()
+        .by_class
+        .values()
+        .map(|t| t.count)
+        .sum::<u64>();
     std::fs::remove_dir_all(index_dir(&dir)).unwrap();
 
     for stop_at in [1, 2, records / 2, records] {
