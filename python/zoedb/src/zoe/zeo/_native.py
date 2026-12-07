@@ -609,6 +609,10 @@ class _NativeClientStorage(zodb._IntentOwners, ClientStorage):
         self._init_intents()
         if self._early_lock_classes:
             zodb.install()
+        # A sampled transaction sends its read set in its extension.
+        self.read_set_rate = zodb.read_set_rate()
+        if self.read_set_rate > 0.0:
+            zodb.install_read_sets()
         try:
             if wait:
                 # The connect and the verification of a cache file share one

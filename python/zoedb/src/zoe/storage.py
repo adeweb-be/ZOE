@@ -216,6 +216,10 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
         self._init_intents()
         if self.early_lock_classes:
             zodb.install()
+        # A sampled transaction sends its read set in its extension.
+        self.read_set_rate = 0.0 if self.isReadOnly() else zodb.read_set_rate()
+        if self.read_set_rate > 0.0:
+            zodb.install_read_sets()
 
     # The owners of the intent locks of `zodb._IntentOwners`.
 

@@ -37,6 +37,7 @@
 
 mod args;
 mod fault;
+mod replay;
 // The module holds `Session`, the type that gives this module its name.
 #[allow(clippy::module_inception)]
 mod session;

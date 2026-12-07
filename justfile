@@ -860,6 +860,34 @@ _bench-replay *args:
     set -euo pipefail
     export UV_PROJECT_ENVIRONMENT="{{ justfile_directory() }}/target/bench/replay/venv"
     replay=(uv run --locked --python 3.13 --project bench/replay)
+    if [ "${1:-}" = conflicts ]; then
+        # The spike of the records of conflicts: `conflicts b5 --read-sets
+        # RATE OPTIONS` runs one B5 run with the read sets and the records
+        # of conflicts, and `conflicts check RUN` replays the records of
+        # RUN on a DemoStorage in the interpreter of the zoeclient instance.
+        shift
+        case "${1:-}" in
+            b5)
+                shift
+                ZOE_BINARY="${ZOE_BINARY:-$(just _zoe release)}"
+                export ZOE_BINARY
+                export UV_PROJECT_ENVIRONMENT="{{ justfile_directory() }}/target/bench/plone/venv"
+                exec uv run --locked --python 3.13 --project bench/plone \
+                    python bench/replay/conflicts.py b5 "$@"
+                ;;
+            check)
+                shift
+                interpreter="target/plone/zoeclient/parts/instance/bin/interpreter"
+                [ -x "$interpreter" ] || { echo "just bench replay conflicts: run just plone zoeclient build first" >&2; exit 1; }
+                export PYTHONWARNINGS="ignore::UserWarning"
+                exec "$interpreter" bench/replay/conflicts.py check "$@"
+                ;;
+            *)
+                echo "just bench replay conflicts: give b5 or check" >&2
+                exit 2
+                ;;
+        esac
+    fi
     if [ "${1:-}" = report ]; then
         shift
         exec "${replay[@]}" python -m replay report "$@"

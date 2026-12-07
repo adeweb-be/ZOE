@@ -10,6 +10,7 @@ use zoe_core::{Oid, Store, Txn, undo_tid};
 use zoe_wire::p64;
 
 use super::args::{Args, u64_of};
+use super::replay::{Listed, Raised};
 use super::{Fault, Transaction};
 use crate::protocol::compress::{Failed, Job};
 use crate::protocol::status::Stats;
@@ -66,6 +67,10 @@ impl Transaction {
                 {
                     log.write(&txn.verification_log_lines(SystemTime::now(), Some(&storage.name)));
                 }
+                // A sampled transaction records a second vote that fails.
+                if let Some(pending) = &mut open.replay {
+                    pending.second(voted.as_ref().err().and_then(Raised::of).as_ref());
+                }
                 voted
             }
             Ok(txn) => {
@@ -85,6 +90,23 @@ impl Transaction {
                     && !txn.resolutions().is_empty()
                 {
                     log.write(&txn.resolution_log_lines(SystemTime::now(), Some(&storage.name)));
+                }
+                // A sampled transaction records a vote that fails with a
+                // conflict, and keeps what a vote that lists conflicts saw.
+                if let Some(pending) = &mut open.replay {
+                    let last = storage.store.last_transaction();
+                    match &voted {
+                        Err(fault) => {
+                            if let Some(raised) = Raised::of(fault) {
+                                pending.failed(txn, &raised, last);
+                            }
+                        }
+                        Ok(voted) if !voted.conflicts.is_empty() => {
+                            let listed = voted.conflicts.iter().filter_map(Listed::of).collect();
+                            pending.listed(txn, listed, last);
+                        }
+                        Ok(_) => {}
+                    }
                 }
                 voted
             }

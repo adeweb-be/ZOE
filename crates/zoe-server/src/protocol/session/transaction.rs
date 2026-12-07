@@ -11,7 +11,7 @@ use zoe_wire::p64;
 use super::args::{
     Args, ArgsMut, bin_of, flavour_of, serial_of, store_serial, str_of, text_bytes, ttl_of, u64_of,
 };
-use super::{Fault, Outcome, Session};
+use super::{Fault, Outcome, Session, replay};
 use crate::protocol::catalog;
 use crate::protocol::compress::{Compressor, Job};
 use crate::protocol::extension;
@@ -87,6 +87,10 @@ pub(super) struct Open {
     /// True after a vote that passed: the transaction holds its locks
     /// until it ends. The transaction timeout counts from then.
     pub(super) voted: bool,
+    /// The record of a conflict of a sampled transaction: a transaction
+    /// whose extension holds a read set, when the server records
+    /// conflicts.
+    pub(super) replay: Option<replay::Pending>,
 }
 
 impl Open {
@@ -366,6 +370,14 @@ impl Transaction {
                 of_get: args.values.get(3).is_some_and(of_get),
                 undos: Vec::new(),
                 voted: false,
+                replay: args
+                    .values
+                    .get(3)
+                    .and_then(replay::read_set_of)
+                    .and_then(|read_set| {
+                        let storage = &self.session.storage.name;
+                        replay::log().map(|log| replay::Pending::new(log, storage, read_set))
+                    }),
             });
         }
         Ok(Value::Nil)
@@ -545,6 +557,15 @@ impl Transaction {
     /// a shared lock on `oid`, and a stale serial fails the vote with
     /// `ReadConflictError`.
     fn check_current_serial(&mut self, args: Args<'_>) -> Result<Value, Fault> {
+        if let Some(Open {
+            replay: Some(pending),
+            ..
+        }) = &mut self.open
+            && let [oid, serial, _] = args.values
+            && let (Ok(oid), Ok(serial)) = (u64_of(oid), serial_of(serial))
+        {
+            pending.read_current(Oid(oid), serial);
+        }
         self.stage_serial(args, Txn::check_current_serial)
     }
 
