@@ -13,7 +13,7 @@ So a port of 0 gives a free port, and a supervisor reads the address. With a uni
 
 ## Admin port
 
-`--admin-listen HOST:PORT` (`ZOE_ADMIN_LISTEN`, the key `admin-listen`) opens the admin port, a small HTTP/1.1 server for the probes of a supervisor and for the feed. Without it, the server opens no admin port.
+`--admin-listen HOST:PORT` (`ZOE_ADMIN_LISTEN`, the key `admin-listen`) opens the admin port, a small HTTP/1.1 server for the probes of a supervisor, for the feed and for the admin calls. Without it, the server opens no admin port.
 
 - The port binds after the ZEO port and before the stores open. A port that does not bind fails the start, and the server creates no store.
 - The port never speaks ZEO and stays plain HTTP, also when the ZEO port speaks TLS.
@@ -21,15 +21,16 @@ So a port of 0 gives a free port, and a supervisor reads the address. With a uni
 - The request head must arrive within 2 seconds, with at most 8 KiB. A longer head gets 431. A slower client gets no reply.
 - It serves at most 64 connections at once. So put it on a private address, never on a public one.
 - A stream of `GET /feed` reads its head in one of these 64 places, then moves to a place of the feed, at most `--feed-connections` at once (see [Protocol](protocol.md#the-feed)). The feed gives the user and the description of each transaction: one more reason for a private address.
+- An admin call (`POST /admin/drain`, `POST /admin/resume`) holds its place until its reply. A drain replies when its storages are quiet.
 - It answers until the end of a stop.
 
 | Path | 200 | 503 | Body |
 | --- | --- | --- | --- |
 | `/healthz` | while every store is open | before every store is open | one line for each storage, `NAME: open`, or `starting` |
-| `/readyz` | when every store is open, its open loaded its last tid, and its lock table held no entry after the open | before; from the stop signal on; and when the lock table of a store held entries at the open | one line for each storage, `NAME: ready` or `NAME: not ready: the lock table held entries at the open`, or `starting`, or `stopping` |
+| `/readyz` | when every store is open, its open loaded its last tid, its lock table held no entry after the open, and every storage serves | before; from the stop signal on; when the lock table of a store held entries at the open; and while a storage drains or is drained | one line for each storage, `NAME: ready`, `NAME: draining`, `NAME: drained` or `NAME: not ready: the lock table held entries at the open`, or `starting`, or `stopping` |
 | `/metrics` | once every store is open | before every store is open | with 200, the metrics in the Prometheus text format, with the content type `text/plain; version=0.0.4; charset=utf-8`; with 503, `starting` |
 
-`/feed` is a stream of JSON lines, and its errors are JSON objects (see [Protocol](protocol.md#the-feed)). A known path with a method other than `GET` or `HEAD` gets 405, and `/feed` takes `GET` only. Another path gets 404. A request head that does not parse gets 400. A reply to `HEAD` has no body.
+`/feed` is a stream of JSON lines, and its errors are JSON objects (see [Protocol](protocol.md#the-feed)). The admin calls `/admin/drain` and `/admin/resume` take `POST` only, their parameters in the query and no body, and reply with a JSON object (see [Protocol](protocol.md#the-admin-calls)). A known path with a method other than `GET` or `HEAD` gets 405, `/feed` takes `GET` only, and an admin call `POST` only. Another path gets 404. A request head that does not parse gets 400. A reply to `HEAD` has no body.
 
 ## Metrics
 
@@ -59,6 +60,7 @@ Each metric has the label `storage`, the storage name. A duration is a histogram
 | `zoe_invalidation_queue_depth` | gauge | `storage` | The messages that wait in the deepest hub queue among the connections of the storage. |
 | `zoe_feed_clients` | gauge | `storage` | The open streams of the feed of the storage. |
 | `zoe_feed_messages_total` | counter | `storage` | The messages that the streams of the feed of the storage wrote. |
+| `zoe_maintenance` | gauge | `storage` | 1 while the storage drains or is drained (`zoe admin drain`), 0 while it serves. |
 | `zoe_backlog_bytes` | gauge | `storage` | The backlog of the write-ahead log, in bytes: the commits that the log holds and the tables do not hold yet. |
 | `zoe_long_locks_total` | counter | `storage` | The locks held longer than `--lock-warn`, counted when a release logs them. 0 without `--lock-warn`. |
 | `zoe_slow_transactions_total` | counter | `storage` | The transactions open longer than `--transaction-warn`, counted when they end. 0 without `--transaction-warn`. |
@@ -103,6 +105,10 @@ Some lines that an operator looks for:
 | INFO | `a stream of the feed starts` | `storage`, `client`, `from` |
 | INFO | `a stream of the feed ends:` and the reason | `storage`, `client`, `from`, `last_tid`, `messages` |
 | WARN | `the feed cannot read the store:` and the error | `storage` |
+| INFO | `the storage drains` | `storage`, `timeout_s` |
+| INFO | `the storage is drained` | `storage`, `connections_closed`, `transactions_finished`, `transactions_aborted`, `last_tid` |
+| WARN | `the drain cannot check the store:` and the error | `storage` |
+| INFO | `the storage serves again` | `storage` |
 | ERROR | `the scrub found a fault`, once for each fault in each walk; never a payload, a text or a key of a namespace | `storage`, `space` (the key space), `key` (as `zoe scrub` writes it), `problem` |
 | WARN | `a walk of the scrub still runs at the end of the shutdown timeout: its store does not close cleanly` | none |
 | WARN | `the shutdown timeout ends: closing the connections that remain` | none |

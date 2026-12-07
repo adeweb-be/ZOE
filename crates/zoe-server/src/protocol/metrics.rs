@@ -46,6 +46,8 @@
 //! - `zoe_clients_connected`: the connections that registered.
 //! - `zoe_invalidation_queue_depth`: the messages that wait in the deepest
 //!   hub queue among the connections of the storage.
+//! - `zoe_maintenance`: 1 while the storage drains or is drained, 0 while
+//!   it serves (F27).
 //! - `zoe_long_locks_total`, `zoe_slow_transactions_total`: the locks held
 //!   longer than `lock-warn`, and the transactions open longer than
 //!   `transaction-warn`, which the core logged (N16).
@@ -63,6 +65,7 @@ use std::time::Duration;
 use zoe_core::Store;
 
 use super::invalidation::Invalidations;
+use super::session::maintenance::Maintenance;
 use super::status::Stats;
 
 /// The content type of the Prometheus text format.
@@ -338,6 +341,8 @@ pub(crate) struct Exported {
     /// The counters of the catalog mirrors of the store, also before the
     /// mirrors start.
     pub(crate) catalog: Arc<zoe_catalog::counts::Counters>,
+    /// The maintenance mode of the storage. It holds no store.
+    pub(crate) maintenance: Arc<Maintenance>,
 }
 
 impl Exported {
@@ -571,6 +576,13 @@ pub(crate) fn render(storages: &[Exported]) -> String {
     );
     scalar(
         &mut out,
+        "zoe_maintenance",
+        "gauge",
+        "1 while the storage drains or is drained (zoe admin drain), 0 while it serves.",
+        &|s| u64::from(!s.maintenance.serves()),
+    );
+    scalar(
+        &mut out,
         "zoe_long_locks_total",
         "counter",
         "The number of locks that the store held longer than lock-warn, counted when it released them.",
@@ -632,6 +644,7 @@ mod tests {
             hub: Arc::new(Invalidations::new(Tid::ZERO)),
             store: Weak::new(),
             catalog: Arc::default(),
+            maintenance: Arc::default(),
         }
     }
 
@@ -676,7 +689,7 @@ mod tests {
         one.metrics.long_locks(2);
         one.metrics.slow_transaction();
         let text = render(&[one, exported("a\"b")]);
-        assert_eq!(text.matches("# TYPE ").count(), 28);
+        assert_eq!(text.matches("# TYPE ").count(), 29);
         assert!(
             text.contains("zoe_long_locks_total{storage=\"1\"} 5\n"),
             "{text}"

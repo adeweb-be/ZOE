@@ -1,17 +1,17 @@
 # The `zoe` command
 
-`zoe` is one binary with ten subcommands. This page gives each subcommand, each of its options, the environment twin of each option, its default and the exit codes. ADR 0028 records the decisions of the command.
+`zoe` is one binary with fourteen subcommands. This page gives each subcommand, each of its options, the environment twin of each option, its default and the exit codes. ADR 0028 records the decisions of the command.
 
 ## Entry points
 
 | Entry point | What it runs |
 | --- | --- |
 | the `zoe` binary | every subcommand |
-| the console script `zoe` of the `zoedb` wheel | the same code as the binary, without `serve`, `mcp` and `feed` |
+| the console script `zoe` of the `zoedb` wheel | the same code as the binary, without `serve`, `mcp`, `feed`, `export` and `admin` |
 | `python -m zoe` | the console script |
 | `python -m zoe.serve -C FILE` | `zoe serve`, with the `<zoe-server>` section of a ZConfig file (see [zope.conf sections](zope-conf.md#zoe-server)) |
 
-The extension module of the wheel has no server, no MCP server and no feed. So `zoe serve`, `zoe mcp` and `zoe feed` through the console script fail with exit code 1, write a message that names the `zoe` binary, and create nothing.
+The extension module of the wheel has no server, no MCP server, no feed, no Parquet writer and no admin calls. So `zoe serve`, `zoe mcp`, `zoe feed`, `zoe export` and `zoe admin` through the console script fail with exit code 1, write a message that names the `zoe` binary, and create nothing.
 
 `zoe --help` and `zoe <subcommand> --help` give the help on stdout. `zoe --version` gives the version. Both exit with 0. `zoe` with no argument writes the help to stderr and exits with 2.
 
@@ -28,7 +28,7 @@ The extension module of the wheel has no server, no MCP server and no feed. So `
 | Code | Meaning |
 | --- | --- |
 | 0 | success; also `--help`, `--version`, and the end of `zoe serve` on SIGTERM or SIGINT |
-| 1 | a failure: the work failed, a conversion does not verify, `zoe verify` found a problem, `zoe scrub` found a fault, or the report cannot go out |
+| 1 | a failure: the work failed, a conversion does not verify, `zoe verify` found a problem, `zoe scrub` found a fault, `zoe rename-class` cannot change a record that names an old class, `zoe export` left out a record that does not decode, or the report cannot go out |
 | 2 | a usage error: no argument, a bad option, a bad value, a missing option, or for `zoe serve` a configuration file that does not read or parse |
 
 ## Values
@@ -152,6 +152,25 @@ zoe feed --admin 127.0.0.1:8101 --after 0x00 | jq -c '[.tid, .objects]'
 | `--storage-name NAME` | `ZOE_STORAGE_NAME` | `1` | The storage name, as a client gives it to `register`. `1` is the name of the store of `zoe serve --path`. |
 | `--after TID` | `ZOE_AFTER` | necessary | The tid after which the feed starts: the tid of the last message that the consumer handled, as `0x` and 1 to 16 hexadecimal digits. `0x00` gives every transaction that the store holds. |
 
+## `zoe admin`
+
+Call the admin port of `zoe serve` (ADR 0062, section 12). `zoe admin drain` puts a storage, or every storage, into maintenance mode, and `zoe admin resume` ends the mode (F27). The command sends `POST /admin/drain` or `POST /admin/resume` to the admin port, and prints the JSON object of the reply on stdout, byte for byte as the server sent it. A reply other than 200 ends the command with 1, and its message names the error of the reply, such as `unknown_storage` or `conflict`.
+
+- `zoe admin drain` returns when each storage is quiet: the server refuses new clients and new transactions, lets each transaction whose vote passed finish until the timeout, closes each connection of the storage as at a stop, and checks the store. The reply gives, for each storage, `connections_closed`, `transactions_finished`, `transactions_aborted` and `last_tid`. A drained storage keeps its store open, so no other process opens it. The process and its probes stay up; `/readyz` gives 503 with the line `NAME: drained`.
+- `zoe admin resume` lets the storage serve again. It fails with 1 while a drain of the storage runs (`conflict`).
+- [Server](../guide/server.md#maintenance-mode) gives the steps of a drain.
+
+```text
+zoe admin drain --admin 127.0.0.1:8101 --storage-name 1 --timeout 60
+zoe admin resume --admin 127.0.0.1:8101 --storage-name 1
+```
+
+| Option | Twin | Default | Value |
+| --- | --- | --- | --- |
+| `--admin HOST:PORT` | `ZOE_ADMIN` | necessary | The address of the admin port of the server, the `--admin-listen` of `zoe serve`. |
+| `--storage-name NAME` | `ZOE_STORAGE_NAME` | none: every storage | The storage name, as a client gives it to `register`. Without it, the call acts on every storage of the server. |
+| `--timeout SECONDS` | `ZOE_TIMEOUT` | the `--shutdown-timeout` of the server | `zoe admin drain` only: the time that the transactions whose vote passed have to finish. Then they abort. |
+
 ## `zoe verify`
 
 Check the checksums, the blob files, the references and the classes of a store, or compare the dumps of a backup directory with it. The command changes nothing, and exits with 1 on a finding.
@@ -181,6 +200,77 @@ Walk every frame and every blob file of a store, check each checksum and each bl
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. |
 | `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store. A store with blobs whose blob directory has no layout file fails the command before the walk. |
 | `--format FORMAT` | `ZOE_FORMAT` | `text` | The format of the report: `text`, lines for a person, or `json`, one JSON document for a program: `frames`, `bytes`, `blob_files`, `log_entries` and `faults`, a list of objects with `space`, the fields of the key (`oid`, `tid`, `name`, `namespace`, `key_hash`, `catalog`, `index`, `rid`), and `problem`. Oids and tids are integers. |
+
+## `zoe rename-class`
+
+Rename classes in the current records of a store, from a map of old and new class names, with no Python and no unpickler (F25). It does what zodbupdate does with a map of renames, without the classes of the application.
+
+The map is a text file with one line for each old class: the old name and the new name, each as `module.name`, separated by spaces. Blank lines do not count. A line that does not give two such names, a class that is its own new class, and an old class that comes twice fail the command with 1 before it opens the store.
+
+```text
+app.content.OldDocument app.content.Document
+app.old.Folder app.folders.Folder
+```
+
+The command reads the current record of each object. In each record, it renames each class of the map: the class of the record, a class in its state, and the class hint of a persistent reference. Every other byte stays as it is. It stores each changed record over its serial in a new transaction, with at most 1,000 records in a transaction, the user `zoe:rename-class` and a description that names the map. So the old revisions keep the old names, the history shows the change, and an undo takes it back. A changed blob record keeps its blob file, as an undo does. The blob files must be in `blobs` in the store directory: the command has no `--blob-dir`.
+
+A record that names an old class in a form that the rename does not change stays as it is, and the report lists it: a class inside a construct that the pickle layer keeps opaque, such as the arguments of a `__reduce__`, and a class written as a pair of strings in place of a class. A record that names an old class and does not decode stays as it is too, and the report lists it. The command renames the other records, then exits with 1.
+
+A rename opens the store for writes, so a store that `zoe serve` or another process holds fails with 1 and nothing changes. A dry run opens the store read-only, and takes its lock too. A second run with the same map finds nothing to change and exits with 0.
+
+The report gives the current records that the command read, the records that it rewrote, the transactions, the records that it cannot change and those that do not decode, then a line for each class of the map. `records` counts the changed records of the class, `states` the changed records that hold the class in their state, `references` the class hints of the class that changed, and `unchanged` the records that name the class and stay as they are. A list of these records follows, by oid and tid. The report holds class names, oids and counts, never pickle bytes.
+
+```text
+Renamed the classes of the map classes.map in the store var/zoe:
+  records       1520
+  rewritten     312
+  transactions  1
+  unchanged     0
+  unreadable    0
+  by class:
+    records  states  references  unchanged  class
+        300       0          12          0  app.content.OldDocument -> app.content.Document
+```
+
+| Option | Twin | Default | Value |
+| --- | --- | --- | --- |
+| `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. It must hold a store. No process may hold it. |
+| `--map FILE` | `ZOE_MAP` | necessary | The map of the old and the new class names. |
+| `--dry-run[=BOOL]` | `ZOE_DRY_RUN` | `false` | Report what the rename would change, and change nothing. The report of a dry run gives the counts of the rename that follows it. `--dry-run=false` renames, also when the twin asks for a dry run. |
+| `--format FORMAT` | `ZOE_FORMAT` | `text` | The format of the report: `text`, lines for a person, or `json`, one JSON document for a program, with oids and tids as integers. Its keys are `dry_run`, `records`, `rewritten`, `transactions`, `classes` (each with `old`, `new`, `records`, `states`, `references` and `unchanged`), `unchanged` (each with `oid`, `tid` and `classes`) and `unreadable` (each with `oid`, `tid` and `error`). |
+
+## `zoe export`
+
+Write the current records of one class of a store as one Parquet file, with one column for each attribute that you name (F25). The command reads the records with zoe-pickle and runs no Python. Only the `zoe` binary has it.
+
+- The file has the columns `oid` and `tid`, the serial of the record, both unsigned 64-bit integers, then one column for each attribute, in the order of the command line. It holds one row for each current record of the class: no other class and no other attribute.
+- Each column has one type. A column of bools, ints that fit 64 bits, floats, strs or bytes values has that type. A column of naive `datetime` values is a timestamp; a column of aware `datetime` values or Zope `DateTime` values is a timestamp adjusted to UTC. A column of persistent references holds the oid of each target, as an unsigned 64-bit integer. Each other value, such as a list, and each value of a column whose values have several types, is text: the JSON of Loupe for that value. `None` and a missing attribute are null. The specification ("`zoe export`") gives the table of the types.
+- The command opens the store read-only, as Loupe does, and holds its lock until it ends. A damaged write-ahead log fails the command. A record that does not decode is no row: the command writes the file without it, counts it on the line `not decoded`, and fails with 1.
+- The report names the class, the store, the tid of the view, the file, the counts and the type of each column, never a value.
+
+```text
+zoe export --parquet var/items.parquet --path var/zoe --class my.module.Item --attribute title,count,modified
+```
+
+```text
+Exported the class my.module.Item of the store var/zoe as of 0x040d89943e1abf57 into var/items.parquet
+  rows             2
+  not decoded      0
+Columns:
+  oid              uint64
+  tid              uint64
+  title            text
+  count            int64
+  modified         timestamp (UTC)
+```
+
+| Option | Twin | Default | Value |
+| --- | --- | --- | --- |
+| `--parquet FILE` | `ZOE_PARQUET` | necessary | The Parquet file to write. The command replaces a file that exists, and removes the file when the export fails. |
+| `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. The command opens it read-only. |
+| `--class CLASS` | `ZOE_CLASS` | necessary | The class of the records, as `module.name`. |
+| `--attribute NAME...` | `ZOE_ATTRIBUTE` | necessary | The attributes, one column each: several names after one option, the option several times, or names separated by commas. An empty name, a name that comes twice, and the names `oid` and `tid` are usage errors. |
+| `--as-of TID` | `ZOE_AS_OF` | the last tid of the store | Read the store as of this tid, as `0x` and 1 to 16 hexadecimal digits. A later tid reads as of the last tid. A tid before the pack watermark fails the command with 1. |
 
 ## `zoe migrate`
 

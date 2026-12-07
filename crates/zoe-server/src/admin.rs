@@ -11,8 +11,14 @@
 //! - `GET /feed?storage=NAME&from=TID` streams the transactions of a
 //!   storage after `from`, one JSON object per line (`feed`, ADR 0062). It
 //!   takes only `GET`, and its refusals are JSON objects.
+//! - `POST /admin/drain?storage=NAME&timeout=SECONDS` puts a storage, or
+//!   every storage without `storage`, into maintenance mode, and replies
+//!   when each one is quiet, with its report (F27,
+//!   `protocol::maintenance`). `POST /admin/resume?storage=NAME` ends the
+//!   mode. These calls follow the rule of ADR 0062, section 12: the
+//!   parameters in the query, no body, a JSON object as the reply.
 //! - Each other path gives 404. A probe with a method other than `GET` or
-//!   `HEAD` gives 405.
+//!   `HEAD` gives 405, and a call with a method other than `POST` too.
 //!
 //! The body of the probes is plain text, one line for each storage. A reply to `HEAD`
 //! has no body, whatever its status. The server reads one request on each
@@ -25,18 +31,21 @@
 //! The port serves at most `MAX_CONNECTIONS` connections at once. A stream
 //! of the feed gives its place back when it starts, and takes a place of
 //! the feeds (`--feed-connections`). So the streams never hold a place of
-//! the probes.
+//! the probes. A call holds its place until its reply.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use serde_json::{Value as Json, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::feed::{self, Feeds};
-use crate::protocol;
+use crate::protocol::maintenance::{Phase, Report, Unsettled};
 use crate::protocol::metrics::{self, Exported};
+use crate::protocol::{self, Pool};
 use crate::runtime::{Runtime, Tokio};
 
 /// The longest request head, in bytes, with the empty line at its end. A
@@ -66,6 +75,19 @@ pub(crate) struct Health {
     stopping: watch::Receiver<bool>,
     /// The feeds of the storages. It is empty until every store is open.
     feeds: OnceLock<Arc<Feeds>>,
+    /// What the admin calls act on. It is empty until every store is open.
+    calls: OnceLock<Calls>,
+}
+
+/// What the admin calls act on.
+pub(crate) struct Calls {
+    /// The storages, in the order of the configuration. They hold no store.
+    pub(crate) storages: Vec<Exported>,
+    /// The read pool of the server, for the reads of a store.
+    pub(crate) pool: Pool,
+    /// The timeout of a drain without the parameter `timeout`: the
+    /// shutdown timeout of the server.
+    pub(crate) timeout: Duration,
 }
 
 /// What the server found when it opened one store.
@@ -86,12 +108,26 @@ impl Health {
             metrics: OnceLock::new(),
             stopping,
             feeds: OnceLock::new(),
+            calls: OnceLock::new(),
         })
     }
 
     /// Record the feeds of the storages, once every store is open.
     pub(crate) fn feeds(&self, feeds: Feeds) {
         let _ = self.feeds.set(Arc::new(feeds));
+    }
+
+    /// Record what the admin calls act on, once every store is open.
+    pub(crate) fn calls(&self, calls: Calls) {
+        let _ = self.calls.set(calls);
+    }
+
+    /// Return the phase of the maintenance mode of the storage `name`, or
+    /// `None` before the stores open.
+    fn phase(&self, name: &str) -> Option<Phase> {
+        let calls = self.calls.get()?;
+        let storage = calls.storages.iter().find(|storage| storage.name == name)?;
+        Some(storage.maintenance.phase())
     }
 
     /// Record that every store is open. The open of a store loads its last
@@ -135,14 +171,19 @@ impl Health {
         if *self.stopping.borrow() {
             return Reply::text(Status::Unavailable, "stopping\n".to_owned());
         }
-        let body = lines(stores, |store| {
-            if store.no_stale_locks {
-                "ready"
-            } else {
-                "not ready: the lock table held entries at the open"
-            }
-        });
-        if stores.iter().all(|store| store.no_stale_locks) {
+        // Read each phase once, so the body and the status agree.
+        let states: Vec<&'static str> = stores
+            .iter()
+            .map(|store| match self.phase(&store.name) {
+                Some(Phase::Draining) => "draining",
+                Some(Phase::Drained(_)) => "drained",
+                _ if store.no_stale_locks => "ready",
+                _ => "not ready: the lock table held entries at the open",
+            })
+            .collect();
+        let mut states_of = states.iter();
+        let body = lines(stores, |_| states_of.next().copied().unwrap_or_default());
+        if states.iter().all(|state| *state == "ready") {
             Reply::text(Status::Ok, body)
         } else {
             Reply::text(Status::Unavailable, body)
@@ -151,7 +192,7 @@ impl Health {
 }
 
 /// Return one line for each store: its name, then `state`.
-fn lines(stores: &[StoreHealth], state: impl Fn(&StoreHealth) -> &'static str) -> String {
+fn lines(stores: &[StoreHealth], mut state: impl FnMut(&StoreHealth) -> &'static str) -> String {
     stores
         .iter()
         .map(|store| format!("{}: {}\n", store.name, state(store)))
@@ -165,6 +206,7 @@ pub(crate) enum Status {
     BadRequest,
     NotFound,
     MethodNotAllowed,
+    Conflict,
     Gone,
     HeadTooLarge,
     Unavailable,
@@ -178,6 +220,7 @@ impl Status {
             Self::BadRequest => (400, "Bad Request"),
             Self::NotFound => (404, "Not Found"),
             Self::MethodNotAllowed => (405, "Method Not Allowed"),
+            Self::Conflict => (409, "Conflict"),
             Self::Gone => (410, "Gone"),
             Self::HeadTooLarge => (431, "Request Header Fields Too Large"),
             Self::Unavailable => (503, "Service Unavailable"),
@@ -239,6 +282,34 @@ enum Answer {
     Reply(Reply),
     /// Serve a stream of the feed.
     Feed(feed::Query),
+    /// Run an admin call, then send its reply and close.
+    Call(Call),
+}
+
+/// What the port does after it read a request head, when it does not
+/// send a reply at once.
+#[derive(Debug)]
+enum Ask {
+    /// Serve a stream of the feed.
+    Feed(feed::Query),
+    /// Run an admin call.
+    Call(Call),
+}
+
+/// An admin call of ADR 0062, section 12.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Call {
+    /// `POST /admin/drain`: put the storage, or each storage when it is
+    /// `None`, into maintenance mode. The voted transactions may finish
+    /// for `timeout`, or for the shutdown timeout of the server when it is
+    /// `None`.
+    Drain {
+        storage: Option<String>,
+        timeout: Option<Duration>,
+    },
+    /// `POST /admin/resume`: end the maintenance mode of the storage, or
+    /// of each storage when it is `None`.
+    Resume { storage: Option<String> },
 }
 
 /// Return the method and the target of the request line of `head`, or
@@ -270,8 +341,238 @@ fn route(health: &Health, head: &[u8], more: bool) -> Answer {
                 Err(reply) => Answer::Reply(reply),
             }
         }
+        Some((method, target)) if path_of(target).starts_with("/admin/") => {
+            match call(method, target, head, more) {
+                Ok(call) => Answer::Call(call),
+                Err(reply) => Answer::Reply(reply),
+            }
+        }
         _ => Answer::Reply(respond(health, head)),
     }
+}
+
+/// Return the admin call of a request for `/admin/NAME`, or the reply that
+/// refuses it. `method` and `target` come from the request line of `head`,
+/// the whole request head. `more` tells if bytes came after the head.
+fn call(method: &str, target: &str, head: &[u8], more: bool) -> Result<Call, Reply> {
+    let name = &path_of(target)["/admin/".len()..];
+    let known: &[&str] = match name {
+        "drain" => &["storage", "timeout"],
+        "resume" => &["storage"],
+        _ => return Err(Reply::text(Status::NotFound, "not found\n")),
+    };
+    if method != "POST" {
+        let message = format!("/admin/{name} takes only POST");
+        return Err(Reply {
+            headers: "Allow: POST\r\n",
+            ..feed::refusal(
+                Status::MethodNotAllowed,
+                "method_not_allowed",
+                &message,
+                Json::Null,
+            )
+        });
+    }
+    let bad =
+        |message: String| feed::refusal(Status::BadRequest, "bad_request", &message, Json::Null);
+    if more || feed::has_body(head) {
+        return Err(bad("a call of the admin port has no body".to_owned()));
+    }
+    let query = target.split_once('?').map_or("", |(_, query)| query);
+    let mut values = parameters(query, known).map_err(bad)?;
+    let storage = values.remove("storage");
+    if storage.as_deref() == Some("") {
+        return Err(bad("the parameter storage names no storage".to_owned()));
+    }
+    if name == "resume" {
+        return Ok(Call::Resume { storage });
+    }
+    let timeout = match values.remove("timeout") {
+        None => None,
+        Some(value) => Some(value.parse().map(Duration::from_secs).map_err(|_| {
+            bad(format!(
+                "timeout {value:?} is not a whole number of seconds, 0 or more"
+            ))
+        })?),
+    };
+    Ok(Call::Drain { storage, timeout })
+}
+
+/// Read the parameters of `query`, in the form encoding of HTML forms.
+/// Each name must be one of `known`, and come once.
+fn parameters(query: &str, known: &[&str]) -> Result<BTreeMap<String, String>, String> {
+    let mut values = BTreeMap::new();
+    for pair in query.split('&').filter(|_| !query.is_empty()) {
+        let (name, value) = pair
+            .split_once('=')
+            .ok_or_else(|| format!("the parameter {pair:?} has no value"))?;
+        let name = feed::decode(name)?;
+        if !known.contains(&name.as_str()) {
+            return Err(format!("unknown parameter {name:?}"));
+        }
+        if values.insert(name.clone(), feed::decode(value)?).is_some() {
+            return Err(format!("the parameter {name} comes twice"));
+        }
+    }
+    Ok(values)
+}
+
+/// The refusal of a call from the stop signal on.
+fn stopping() -> Reply {
+    feed::refusal(
+        Status::Unavailable,
+        "stopping",
+        "the server stops",
+        Json::Null,
+    )
+}
+
+/// Run the admin call `call` on `runtime`, and return its reply.
+///
+/// A drain first puts each storage that it names into maintenance mode,
+/// then waits until each one is quiet, in turn. A resume refuses a storage
+/// that drains with 409, and then changes no storage. From the stop
+/// signal on, both get 503 `stopping`.
+async fn run(health: &Health, call: Call, runtime: &dyn Runtime) -> Reply {
+    let Some(calls) = health.calls.get() else {
+        return feed::starting();
+    };
+    let mut stop = health.stopping.clone();
+    if *stop.borrow() {
+        return stopping();
+    }
+    let (Call::Drain { storage, .. } | Call::Resume { storage }) = &call;
+    let storages: Vec<&Exported> = match storage {
+        None => calls.storages.iter().collect(),
+        Some(name) => match calls.storages.iter().find(|storage| &storage.name == name) {
+            Some(storage) => vec![storage],
+            None => {
+                let message = format!("the server serves no storage {name:?}");
+                return feed::refusal(Status::NotFound, "unknown_storage", &message, Json::Null);
+            }
+        },
+    };
+    let states = match call {
+        Call::Drain { timeout, .. } => {
+            let timeout = timeout.unwrap_or(calls.timeout);
+            drain(&storages, calls, timeout, runtime, &mut stop).await
+        }
+        Call::Resume { .. } => resume(&storages),
+    };
+    match states {
+        Ok(states) => Reply {
+            content_type: "application/json",
+            ..Reply::text(Status::Ok, format!("{}\n", json!({ "storages": states })))
+        },
+        Err(reply) => reply,
+    }
+}
+
+/// Put each of `storages` into maintenance mode, with `timeout` for the
+/// voted transactions, then wait until each one is quiet. Return the
+/// state of each, or the refusal of the call.
+async fn drain(
+    storages: &[&Exported],
+    calls: &Calls,
+    timeout: Duration,
+    runtime: &dyn Runtime,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<Vec<Json>, Reply> {
+    let now = runtime.now();
+    // A storage that is drained already gives its report again, and logs
+    // nothing.
+    let draining: Vec<bool> = storages
+        .iter()
+        .map(|storage| storage.maintenance.enter(now, timeout).is_none())
+        .collect();
+    for (storage, _) in storages
+        .iter()
+        .zip(&draining)
+        .filter(|(_, draining)| **draining)
+    {
+        tracing::info!(
+            storage = storage.name.as_str(),
+            timeout_s = timeout.as_secs(),
+            "the storage drains"
+        );
+    }
+    let mut states = Vec::with_capacity(storages.len());
+    for (storage, draining) in storages.iter().zip(draining) {
+        let settled = storage
+            .maintenance
+            .settle(&storage.store, &calls.pool, runtime, stop)
+            .await;
+        match settled {
+            Ok(report) => {
+                if draining {
+                    tracing::info!(
+                        storage = storage.name.as_str(),
+                        connections_closed = report.connections_closed,
+                        transactions_finished = report.transactions_finished,
+                        transactions_aborted = report.transactions_aborted,
+                        last_tid = report.last_tid.repr().as_str(),
+                        "the storage is drained"
+                    );
+                }
+                states.push(drained(&storage.name, &report));
+            }
+            Err(Unsettled::Stopping) => return Err(stopping()),
+            Err(Unsettled::Unavailable(why)) => {
+                tracing::warn!(
+                    storage = storage.name.as_str(),
+                    "the drain cannot check the store: {why}"
+                );
+                let message = format!("the storage {}: {why}", storage.name);
+                return Err(feed::refusal(
+                    Status::Unavailable,
+                    "unavailable",
+                    &message,
+                    Json::Null,
+                ));
+            }
+        }
+    }
+    Ok(states)
+}
+
+/// End the maintenance mode of each of `storages`. Return the state of
+/// each, or 409 when one of them drains.
+fn resume(storages: &[&Exported]) -> Result<Vec<Json>, Reply> {
+    let busy = |name: &str| {
+        let message = format!("the storage {name} drains: resume it after the end of the drain");
+        feed::refusal(Status::Conflict, "conflict", &message, Json::Null)
+    };
+    if let Some(storage) = storages
+        .iter()
+        .find(|storage| storage.maintenance.phase() == Phase::Draining)
+    {
+        return Err(busy(&storage.name));
+    }
+    let mut states = Vec::with_capacity(storages.len());
+    for storage in storages {
+        let served = storage.maintenance.serves();
+        if storage.maintenance.resume().is_err() {
+            return Err(busy(&storage.name));
+        }
+        if !served {
+            tracing::info!(storage = storage.name.as_str(), "the storage serves again");
+        }
+        states.push(json!({ "storage": storage.name, "state": "serving" }));
+    }
+    Ok(states)
+}
+
+/// Return the state of the drained storage `name`, with the report of its
+/// drain.
+fn drained(name: &str, report: &Report) -> Json {
+    json!({
+        "storage": name,
+        "state": "drained",
+        "connections_closed": report.connections_closed,
+        "transactions_finished": report.transactions_finished,
+        "transactions_aborted": report.transactions_aborted,
+        "last_tid": report.last_tid.repr(),
+    })
 }
 
 /// Return the reply of a probe to the request head `head`.
@@ -284,7 +585,7 @@ fn respond(health: &Health, head: &[u8]) -> Reply {
         "/readyz" => health.ready(),
         "/metrics" => health.metrics(),
         // Each new probe of the admin port goes here. A call of ADR 0062,
-        // section 12, goes to `route`.
+        // section 12, goes to `call`.
         _ => return Reply::text(Status::NotFound, "not found\n"),
     };
     match method {
@@ -367,9 +668,10 @@ pub(crate) async fn serve(listener: TcpListener, health: Arc<Health>) {
 
 /// Serve one connection of the admin port on `stream`, from the client
 /// `peer`. Read one request head within `READ_TIMEOUT`, then send the
-/// reply and close, or serve a stream of the feed. `place` is the place
-/// of the connection among `MAX_CONNECTIONS`, which a stream gives back
-/// when it starts.
+/// reply and close, run an admin call and send its reply, or serve a
+/// stream of the feed. `place` is the place of the connection among
+/// `MAX_CONNECTIONS`, which a stream gives back when it starts, and a
+/// call after its reply.
 pub(crate) async fn connection<S>(
     mut stream: S,
     peer: String,
@@ -379,21 +681,46 @@ pub(crate) async fn connection<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let query = tokio::select! {
+    let ask = tokio::select! {
         biased;
-        query = answer(&mut stream, &health) => query,
+        ask = answer(&mut stream, &health) => ask,
         () = runtime.sleep(READ_TIMEOUT) => None,
     };
-    drop(place);
-    if let Some(query) = query {
-        let feeds = health.feeds.get().cloned();
-        feed::serve(stream, peer, query, feeds, runtime).await;
+    match ask {
+        Some(Ask::Feed(query)) => {
+            drop(place);
+            let feeds = health.feeds.get().cloned();
+            feed::serve(stream, peer, query, feeds, runtime).await;
+        }
+        Some(Ask::Call(call)) => {
+            // A drain waits without a bound of time. The write of its small
+            // reply has the bound of a read.
+            let reply = run(&health, call, &*runtime).await;
+            tokio::select! {
+                biased;
+                () = send(&mut stream, &reply, false) => {}
+                () = runtime.sleep(READ_TIMEOUT) => {}
+            }
+            drop(place);
+        }
+        None => drop(place),
+    }
+}
+
+/// Send `reply` on `stream`, without its body when `head_only` is true,
+/// and close the side of the server.
+async fn send<S>(stream: &mut S, reply: &Reply, head_only: bool)
+where
+    S: AsyncWrite + Unpin,
+{
+    if stream.write_all(&reply.bytes(head_only)).await.is_ok() {
+        let _ = stream.shutdown().await;
     }
 }
 
 /// Read one request head from `stream`. Send the reply and close, or
-/// return the query of a stream of the feed.
-async fn answer<S>(stream: &mut S, health: &Health) -> Option<feed::Query>
+/// return the query of a stream of the feed or an admin call.
+async fn answer<S>(stream: &mut S, health: &Health) -> Option<Ask>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -408,19 +735,14 @@ where
         match scan(&head, from) {
             Scan::End(end) => match route(health, &head[..end], head.len() > end) {
                 Answer::Reply(reply) => break reply,
-                Answer::Feed(query) => return Some(query),
+                Answer::Feed(query) => return Some(Ask::Feed(query)),
+                Answer::Call(call) => return Some(Ask::Call(call)),
             },
             Scan::TooLarge => break Reply::text(Status::HeadTooLarge, "request head too large\n"),
             Scan::More => {}
         }
     };
-    if stream
-        .write_all(&reply.bytes(head_only(&head)))
-        .await
-        .is_ok()
-    {
-        let _ = stream.shutdown().await;
-    }
+    send(stream, &reply, head_only(&head)).await;
     None
 }
 
@@ -556,11 +878,11 @@ mod tests {
         let head = b"GET /feed?storage=1&from=0x00 HTTP/1.1\r\nHost: zoe\r\n\r\n";
         match route(&health, head, false) {
             Answer::Feed(query) => assert_eq!(query.storage, "1"),
-            Answer::Reply(reply) => panic!("{reply:?}"),
+            other => panic!("{other:?}"),
         }
         let refused = |head: &[u8], more| match route(&health, head, more) {
             Answer::Reply(reply) => reply,
-            Answer::Feed(query) => panic!("{query:?}"),
+            other => panic!("{other:?}"),
         };
         let reply = refused(head, true);
         assert_eq!(
@@ -573,6 +895,117 @@ mod tests {
         assert_eq!(code(&reply), 400);
         // A path that only starts with /feed is another path.
         assert_eq!(code(&refused(b"GET /feeds HTTP/1.1\r\n\r\n", false)), 404);
+    }
+
+    /// Return the call of the request `head`, or the code and the body of
+    /// its refusal.
+    fn parsed(health: &Health, head: &str, more: bool) -> Result<Call, (u16, String)> {
+        match route(health, head.as_bytes(), more) {
+            Answer::Call(call) => Ok(call),
+            Answer::Reply(reply) => Err((code(&reply), reply.body)),
+            Answer::Feed(query) => panic!("{query:?}"),
+        }
+    }
+
+    #[test]
+    fn a_call_of_the_admin_port_reads_its_parameters_from_the_query() {
+        let (_stop, health) = health(&[true]);
+        let call = |head: &str| parsed(&health, head, false);
+        assert_eq!(
+            call("POST /admin/drain HTTP/1.1\r\n\r\n"),
+            Ok(Call::Drain {
+                storage: None,
+                timeout: None
+            })
+        );
+        assert_eq!(
+            call("POST /admin/drain?storage=a%20b&timeout=0 HTTP/1.1\r\nContent-Length: 0\r\n\r\n"),
+            Ok(Call::Drain {
+                storage: Some("a b".to_owned()),
+                timeout: Some(Duration::ZERO)
+            })
+        );
+        assert_eq!(
+            call("POST /admin/resume?storage=1 HTTP/1.1\r\n\r\n"),
+            Ok(Call::Resume {
+                storage: Some("1".to_owned())
+            })
+        );
+        for head in [
+            "POST /admin/drain?storage=1&storage=2 HTTP/1.1\r\n\r\n",
+            "POST /admin/drain?store=1 HTTP/1.1\r\n\r\n",
+            "POST /admin/drain?storage HTTP/1.1\r\n\r\n",
+            "POST /admin/drain?storage= HTTP/1.1\r\n\r\n",
+            "POST /admin/drain?timeout=soon HTTP/1.1\r\n\r\n",
+            "POST /admin/drain?timeout=-1 HTTP/1.1\r\n\r\n",
+            "POST /admin/drain?timeout=5s HTTP/1.1\r\n\r\n",
+            "POST /admin/resume?timeout=5 HTTP/1.1\r\n\r\n",
+            "POST /admin/drain HTTP/1.1\r\nContent-Length: 2\r\n\r\n",
+            "POST /admin/drain HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+        ] {
+            let (status, body) = call(head).unwrap_err();
+            assert_eq!(status, 400, "{head:?}");
+            assert!(
+                body.contains("\"error\":\"bad_request\""),
+                "{head:?}: {body}"
+            );
+        }
+        let (status, body) =
+            parsed(&health, "POST /admin/drain HTTP/1.1\r\n\r\n", true).unwrap_err();
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(
+            call("POST /admin/pack HTTP/1.1\r\n\r\n").unwrap_err().0,
+            404
+        );
+        assert_eq!(call("POST /admin/ HTTP/1.1\r\n\r\n").unwrap_err().0, 404);
+        let reply = match route(&health, b"GET /admin/resume HTTP/1.1\r\n\r\n", false) {
+            Answer::Reply(reply) => reply,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            (code(&reply), reply.headers, reply.content_type),
+            (405, "Allow: POST\r\n", "application/json")
+        );
+    }
+
+    #[test]
+    fn a_storage_in_maintenance_mode_is_not_ready_and_the_others_are() {
+        let dir = std::env::temp_dir().join(format!("zoe-admin-drain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (_stop, health) = health(&[true, true]);
+        let storages: Vec<_> = ["s0", "s1"]
+            .into_iter()
+            .map(|name| {
+                let store = Arc::new(zoe_core::Store::open(dir.join(name)).unwrap());
+                crate::protocol::NamedStorage::new(
+                    name,
+                    &dir.join(name),
+                    store,
+                    crate::protocol::Queues::DEFAULT,
+                )
+            })
+            .collect();
+        health.calls(Calls {
+            storages: storages.iter().map(|storage| storage.exported()).collect(),
+            pool: Pool::new(std::num::NonZeroUsize::MIN),
+            timeout: Duration::from_secs(1),
+        });
+        let maintenance = &health.calls.get().unwrap().storages[1].maintenance;
+        assert_eq!(maintenance.enter(Duration::ZERO, Duration::ZERO), None);
+        let ready = get(&health, "/readyz");
+        assert_eq!(
+            (code(&ready), ready.body.as_str()),
+            (503, "s0: ready\ns1: draining\n")
+        );
+        let resumed = resume(&[&health.calls.get().unwrap().storages[1]]);
+        let (status, body) = match resumed {
+            Err(reply) => (code(&reply), reply.body),
+            Ok(states) => panic!("{states:?}"),
+        };
+        assert_eq!(status, 409);
+        assert!(body.contains("\"error\":\"conflict\""), "{body}");
+        drop(storages);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
