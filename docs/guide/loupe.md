@@ -1,6 +1,6 @@
 # Loupe
 
-Loupe is a desktop window that inspects a ZOE store. It opens a store folder read-only. It shows each object with its class, its state and its history, the difference between two revisions, and where the space of the store goes.
+Loupe is a desktop window that inspects a ZOE store. It opens a store folder read-only, or connects to a running `zoe serve` and only reads. It shows each object with its class, its state and its history, the difference between two revisions, and where the space of the store goes. The screens are the same for a folder and for a server.
 
 No package of Loupe is published yet. You build and run it from the source, on Linux.
 
@@ -16,9 +16,25 @@ The recipe builds a release app into `target/loupe` and starts it. The recipes o
 
 ## Open a store
 
-Type the path of a store folder in the field "Store folder" and press "Open", or press "Browse". Loupe holds the lock of the store while the folder is open. So stop the Zope instance or the server first, or open a copy of the store: a restore of a backup is one (see [Back up and restore](backup-restore.md)).
+The buttons "Store folder" and "Server" pick the source.
+
+Type the path of a store folder in the field "Store folder" and press "Open", or press "Browse". Loupe holds the lock of the store while the folder is open. So stop the Zope instance or the server first, or open a copy of the store: a restore of a backup is one (see [Back up and restore](backup-restore.md)). To look at a store that a server serves, connect to the server instead.
 
 Loupe writes nothing to a store that was closed cleanly. A store that a writer left open gets a repair at the open, and the window says so: `<path>: the store was not closed cleanly: repaired the store` (see [Verify and repair](verify-repair.md#a-store-that-was-not-closed-cleanly)).
+
+## Connect to a server
+
+Press "Server", then fill in the dialog, as the `<zoeclient>` section takes these settings (see [TLS](clients.md#tls) in "Connect clients"):
+
+- "Address": `HOST:PORT`, or the path of a unix domain socket;
+- "Storage": the name of the storage, `1` by default;
+- "TLS": for a server with TLS. Then give the paths of the PEM files: the client certificate, its key when the certificate file does not hold it, and the CA certificates that the server certificate must chain to, a file or a directory. Without CA certificates, Loupe uses those of the system. "Check the server name" checks that the server certificate names the server: the "Server name", or the host of the address.
+
+Press "Connect". Loupe registers read-write first, and read-only when the server refuses: for a certificate of `--tls-read-only-client-ca`, or for a read-only store (see [TLS](server.md#tls) in "Run a server"). The badge beside the address says which: `read-only` or `read-write`. Loupe only reads in both cases: it sends no transaction.
+
+Loupe keeps the address, the storage and the paths of the files of the last connect that succeeded, and the dialog starts with them. It keeps no key and no password. A key with a password does not work yet.
+
+When the server goes away, the window shows an error line with the button "Reconnect". The field "As of" and the object of the pane stay, and the reconnect reads them again. "Disconnect" closes the connection.
 
 ## The object browser
 
@@ -37,16 +53,16 @@ The user and the description of a transaction show at most 4 KiB of the record. 
 
 ## The space screen
 
-The space screen measures the store as of its last transaction:
+The space screen measures the store as of its last transaction, at the start of the walk on a server:
 
 - the size of each path, as a treemap, from the Zope application down. A click on an item opens its path;
 - the size of each class: the current records, their bytes and their share, and the blob files;
 - the 10 largest objects;
 - the growth of the store over time;
-- what a pack would remove, by class, at a tid or at the last transaction.
+- what a pack would remove, by class, at a tid or at the last transaction. This part needs the store folder: on a server, the screen does not show it.
 
-Each measure reads the whole store, so it takes time on a large store. The screen shows the progress.
+Each measure reads the whole store, so it takes time on a large store. On a server, the walk reads every current record over the connection, and downloads every blob to count its size. The screen shows the progress. The button "Stop the walks" stops them, and "Walk again" starts them again.
 
 ## Not built yet
 
-Loupe does not connect to a server, does not follow a live store, and does not edit. It shows no inbound references.
+Loupe does not follow a live store, and does not edit. It shows no inbound references. On a server, it does not run the dry run of a pack. A classic ZEO server is not tested yet.

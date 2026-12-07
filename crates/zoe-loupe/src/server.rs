@@ -5,7 +5,8 @@
 //! connection registers read-write first. A server that refuses it with
 //! `ReadOnlyError`, as for a read-only client certificate or a read-only
 //! store, gets a second register, read-only, and [`Server::read_only`]
-//! then tells it.
+//! then tells it. With [`Settings::read_only`], the connection registers
+//! read-only at once.
 //!
 //! The client runs on a tokio runtime of its own, with two threads. Each
 //! read is a task of that runtime, and the caller waits for its result on
@@ -62,6 +63,10 @@ pub struct Settings {
     pub storage: String,
     /// The TLS of the connection, or `None` for a connection without TLS.
     pub tls: Option<TlsSettings>,
+    /// Register read-only at once, for a client that never asks to write,
+    /// such as `zoe mcp`. Without it, the connection registers read-write
+    /// first. False by default.
+    pub read_only: bool,
 }
 
 impl Settings {
@@ -81,6 +86,7 @@ impl Default for Settings {
             address: String::new(),
             storage: "1".to_owned(),
             tls: None,
+            read_only: false,
         }
     }
 }
@@ -150,7 +156,7 @@ pub struct Server {
 impl Server {
     /// Connect to the server of `settings`, and register with its storage:
     /// read-write first, then read-only when the server refuses with
-    /// `ReadOnlyError`.
+    /// `ReadOnlyError`. With `Settings::read_only`, register read-only.
     ///
     /// The call fails with `Connect` when the address does not resolve,
     /// when a TLS file does not read, when the server does not answer
@@ -179,12 +185,7 @@ impl Server {
             .enable_all()
             .build()
             .map_err(|error| failed(error.to_string()))?;
-        let options = Options {
-            read_only: false,
-            read_only_fallback: true,
-            extensions: Vec::new(),
-            client_label: Some(CLIENT_LABEL.to_owned()),
-        };
+        let options = client_options(settings);
         let storage = settings.storage.clone();
         let opened = run(&runtime, async move {
             let runtime = Arc::new(zoe_client::Tokio);
@@ -469,6 +470,17 @@ fn run<T: Send + 'static>(
     receive.recv().ok()
 }
 
+/// Return the options of the client for `settings`. The client declares
+/// no extension.
+fn client_options(settings: &Settings) -> Options {
+    Options {
+        read_only: settings.read_only,
+        read_only_fallback: true,
+        extensions: Vec::new(),
+        client_label: Some(CLIENT_LABEL.to_owned()),
+    }
+}
+
 /// Return the address of `text` and the host in it. A text with a `/` is
 /// the path of a unix domain socket, without a host. Another text is
 /// `HOST:PORT`, and the host resolves to its first address.
@@ -549,10 +561,30 @@ mod tests {
         assert!(tls.check_hostname);
         assert_eq!(tls.key, None);
         assert_eq!(tls.server_hostname.as_deref(), Some("zeo"));
+        assert!(!settings.read_only);
         assert_eq!(
             serde_json::to_value(Settings::new("/run/zeo.sock")).unwrap(),
-            serde_json::json!({"address": "/run/zeo.sock", "storage": "1", "tls": null})
+            serde_json::json!({
+                "address": "/run/zeo.sock",
+                "storage": "1",
+                "tls": null,
+                "readOnly": false,
+            })
         );
+    }
+
+    #[test]
+    fn a_read_only_settings_registers_read_only_at_once() {
+        let options = client_options(&Settings::new("127.0.0.1:8100"));
+        assert!(!options.read_only);
+        assert!(options.read_only_fallback);
+        let settings = Settings {
+            read_only: true,
+            ..Settings::new("127.0.0.1:8100")
+        };
+        assert!(client_options(&settings).read_only);
+        assert_eq!(options.client_label.as_deref(), Some("loupe"));
+        assert!(options.extensions.is_empty());
     }
 
     #[test]

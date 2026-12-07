@@ -10,8 +10,8 @@ use zoe_loupe::{Error, oid_repr, tid_repr};
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum Failure {
-    /// No folder is open.
-    NoFolder,
+    /// No folder is open and no server is connected.
+    NotOpen,
     /// The folder holds no store.
     NoStore { path: String },
     /// Another process holds the lock of the store.
@@ -29,8 +29,18 @@ pub(crate) enum Failure {
     Refused { oid: String, message: String },
     /// A text is not an oid or a tid in ZODB form.
     BadId { text: String },
-    /// A background job stopped, because its folder closed.
+    /// A background job stopped: the operator stopped it, or its source
+    /// closed.
     Stopped,
+    /// The connection to the server at `address` did not open. `message`
+    /// gives the reason, without key material.
+    Connect { address: String, message: String },
+    /// The connection to the server at `address` is lost or closed.
+    Disconnected { address: String },
+    /// The server at `address` answered with an error.
+    Server { address: String, message: String },
+    /// The command needs a store folder. A server has no call for it.
+    NotOnServer,
     /// Another error. `message` is the text of the error, for a report.
     Other { message: String },
 }
@@ -64,6 +74,9 @@ impl From<Error> for Failure {
                 tid: tid_repr(tid),
             },
             Error::Stopped => Failure::Stopped,
+            Error::Connect { address, message } => Failure::Connect { address, message },
+            Error::Disconnected { address } => Failure::Disconnected { address },
+            Error::Server { address, message } => Failure::Server { address, message },
             other => Failure::other(other),
         }
     }
@@ -104,6 +117,33 @@ mod tests {
         assert_eq!(
             serde_json::to_value(failure).unwrap(),
             serde_json::json!({"kind": "stopped"})
+        );
+    }
+
+    #[test]
+    fn a_failure_of_a_server_names_its_address() {
+        let failure = Failure::from(Error::Connect {
+            address: "127.0.0.1:8100".into(),
+            message: "connection refused".into(),
+        });
+        assert_eq!(
+            serde_json::to_value(failure).unwrap(),
+            serde_json::json!({
+                "kind": "connect",
+                "address": "127.0.0.1:8100",
+                "message": "connection refused",
+            })
+        );
+        let failure = Failure::from(Error::Disconnected {
+            address: "/run/zoe.sock".into(),
+        });
+        assert_eq!(
+            serde_json::to_value(failure).unwrap(),
+            serde_json::json!({"kind": "disconnected", "address": "/run/zoe.sock"})
+        );
+        assert_eq!(
+            serde_json::to_value(Failure::NotOnServer).unwrap(),
+            serde_json::json!({"kind": "notOnServer"})
         );
     }
 }

@@ -2,7 +2,7 @@
 
 Loupe is the desktop inspector and editor for ZOE stores and servers: a Tauri 2 application with a React and TypeScript window, built with Vite. Its Rust side is the `zoe-loupe` crate.
 
-Loupe has folder mode, the object browser, time travel and the space screen. It opens a store folder read-only and holds the lock of the store, so a running instance and Loupe never share a store. It shows the root, follows references and resolves Plone paths. For each object it shows the class, the oid, the serial, the size, the decoded state, the outbound references and the history. It writes to the folder only to repair a store that a writer left open (ADR 0032): then it writes the database file once, at the open, and the window says so with the same text as the commands, `<path>: the store was not closed cleanly: repaired the store`. It writes nothing to a store that was closed cleanly.
+Loupe has folder mode and server mode, the object browser, time travel and the space screen. The same screens read both. In folder mode, it opens a store folder read-only and holds the lock of the store, so a running instance and Loupe never share a store. In server mode, it connects to a running `zoe serve` through `zoe-client`, over the ZEO protocol, and only reads: it sends no transaction. It shows the root, follows references and resolves Plone paths. For each object it shows the class, the oid, the serial, the size, the decoded state, the outbound references and the history. It writes to the folder only to repair a store that a writer left open (ADR 0032): then it writes the database file once, at the open, and the window says so with the same text as the commands, `<path>: the store was not closed cleanly: repaired the store`. It writes nothing to a store that was closed cleanly.
 
 Time travel has three parts:
 
@@ -18,7 +18,9 @@ The space screen measures the store as of its last transaction. The "as of" fiel
 - the growth: a timeline of the bytes that the transactions wrote, added up over time.
 - what a pack would reclaim: the dry run of the core, at a tid or at the last transaction, by class.
 
-Each walk is a background job of the Rust side. The screen shows its progress while it runs.
+Each walk is a background job of the Rust side. The screen shows its progress while it runs, and a button stops the walks. On a server, the space screen walks every current record over the connection, and it does not offer the pack dry run, which needs the store folder.
+
+Server mode has a connect dialog: the address, `HOST:PORT` or the path of a unix domain socket, the storage name, and the paths of the TLS files, as the `<zoeclient>` section takes them. The connection registers read-write first, and read-only when the server refuses; a badge shows which. The Rust side keeps the settings of the last connect that succeeded with the store plugin of Tauri, in `loupe.json` of the data directory of the app: an address, a name and paths, never key material or a password. When the connection is lost, the window shows an error line and a button that connects again; the "as of" switch and the object of the pane stay.
 
 ## Recipes
 
@@ -39,7 +41,8 @@ Outside the profile, the recipe stops and prints this command. The recipes run `
 
 | Path | Holds |
 | --- | --- |
-| `src/App.tsx` | the window: the folder bar with the "as of" field and the screen buttons, the object browser and the space screen |
+| `src/App.tsx` | the window: the source bar with the folder field or the connect dialog, the badge of a connection, the "as of" field and the screen buttons, the object browser and the space screen |
+| `src/Connect.tsx` | the connect dialog of server mode |
 | `src/ObjectTree.tsx` | the virtualised tree: the root, and below each object its outbound references |
 | `src/ObjectPane.tsx` | the path bar and the facts, the state, the references and the history of one object |
 | `src/History.tsx` | the history of one object and the diff view |
@@ -62,8 +65,13 @@ Oids and tids are strings in ZODB form, as `ZODB.utils.oid_repr` writes them: `0
 
 | Command | Arguments | Returns |
 | --- | --- | --- |
-| `open_folder` | `path` | `{ path, lastTid, repaired }`. It closes the open folder first. `repaired` is true when the open repaired the store. |
+| `open_folder` | `path` | `{ path, lastTid, repaired }`. It closes the open source first. `repaired` is true when the open repaired the store. |
 | `pick_folder` | none | the folder that the native dialog gives, or null |
+| `pick_file` | none | the file that the native dialog gives, or null |
+| `connect` | `settings` | `{ address, storage, tls, readOnly, lastTid }`. It closes the open source first, connects, and keeps the settings for the next connect. `lastTid` is the last transaction at the connect. |
+| `disconnect` | none | null. It closes the open source, a connection or a folder. |
+| `connection` | none | `{ address, storage, tls, readOnly, connected }` for a connection to a server, or null |
+| `saved_connection` | none | the settings of the last connect that succeeded, or null |
 | `root` | none | the root object |
 | `object` | `oid` | the object `oid` |
 | `resolve` | `path` | the object that the Plone path leads to, from `root["Application"]` |
@@ -72,11 +80,16 @@ Oids and tids are strings in ZODB form, as `ZODB.utils.oid_repr` writes them: `0
 | `diff` | `oid`, `tidA`, `tidB` | the changes from the state as of `tidA` to the state as of `tidB` |
 | `space` | `largest` | the space of the store as of its last transaction. A background job. |
 | `path_space` | `path` | the space of the Plone path and of its items, as of the last transaction. A background job. |
-| `reclaimable` | `tid`, a tid or null | what a pack at the tid, or at the last transaction, would remove. A background job. |
+| `stop_jobs` | none | null. It stops the background jobs that run. |
+| `reclaimable` | `tid`, a tid or null | what a pack at the tid, or at the last transaction, would remove. A background job. It needs a store folder. |
 
-`root`, `object` and `resolve` read as of the tid of the switch. The switch includes its own tid, and every read of one call uses that tid. `open_folder` sets the switch to null.
+`root`, `object` and `resolve` read as of the tid of the switch. The switch includes its own tid, and every read of one call uses that tid. A switch of null reads the last transaction of the source at each call: on a server, a commit of another client shows at the next read. `open_folder` and `connect` set the switch to null.
 
-The window sends `open_folder` and `set_as_of` one at a time, in order, so the last call wins. A read of an object waits for these calls, so it reads as of the switch that the window asked for last. Once the switch moves, the window shows the new tid and a new tree, even when a newer request has started. It drops only the replies that are too late.
+The settings of `connect` are `{ address, storage, tls, readOnly }`. `storage` is `1` by default, and `readOnly` false: the connection registers read-write first, and read-only when the server refuses with `ReadOnlyError`. `tls` is null, or `{ certificate, key, authenticate, checkHostname, serverHostname }`: the paths of the PEM files of the client certificate, of its key, and of the CA certificates, a file or a directory, as the `<ssl>` section of `<zoeclient>` takes them; `checkHostname` is true by default.
+
+Each read runs in a thread of the blocking pool, so a slow server does not stop the other commands. When the connection to the server closes and no command closed it, the Rust side sends the event `connection-lost` with `{ address }`, and each read fails with `disconnected`. A `connect` with the same settings connects again.
+
+The window sends `open_folder`, `connect`, `disconnect` and `set_as_of` one at a time, in order, so the last call wins. A read of an object waits for these calls, so it reads as of the switch that the window asked for last. Once the switch moves, the window shows the new tid and a new tree, even when a newer request has started. It drops only the replies that are too late.
 
 An object is `{ oid, serial, class, size, state, references, error }`. `state` is the decoded state as JSON; the module documentation of `crates/zoe-loupe/src/state.rs` gives the form of each value and the limits on its size. Each reference is `{ oid, at }`, where `at` is a JSON pointer into `state`. `error` holds the refusal of zoe-pickle when the record does not decode.
 
@@ -88,11 +101,11 @@ A path space is `{ path, oid, class, reach, own, items, others }`. `reach` is `{
 
 A reclaim is `{ tid, records, bytes, objects, blobs, blob_bytes, by_class }`: the report of the pack dry run of the core, at `tid`, the lower of the tid of the call and the last transaction. `by_class` maps each class to `{ count, bytes }` of the records that the pack would remove.
 
-A background job runs in a thread of the blocking pool, so the window and the other commands go on. While it runs, the Rust side sends `job-progress` events, at most ten each second: `{ job, walk, done }`, where `job` is `space`, `pathSpace` or `reclaimable`, `walk` is `records`, `transactions` or `objects`, and `done` counts the items read. `open_folder` stops the jobs of the folder that is open, and waits until they end, so that the store lock goes. A stopped job fails with `stopped`. The pack dry run has no steps: it sends no event, it cannot stop, and `open_folder` waits for its end.
+A background job runs in a thread of the blocking pool, so the window and the other commands go on. While it runs, the Rust side sends `job-progress` events, at most ten each second: `{ job, walk, done }`, where `job` is `space`, `pathSpace` or `reclaimable`, `walk` is `records`, `transactions` or `objects`, and `done` counts the items read. `open_folder`, `connect` and `disconnect` stop the jobs of the source that is open; for a folder, they wait until the jobs end, so that the store lock goes. `stop_jobs` stops the jobs that run, and the jobs that start later run. A stopped job fails with `stopped`. The pack dry run has no steps: it sends no event, it cannot stop, and a close of its folder waits for its end.
 
 A change is `{ path, before, after }`. `path` is a JSON pointer into the two states, and `""` is the whole state. A side that does not have the value has no field. The diff compares the decoded trees, not the bytes: key order, memo puts and opcode width are not changes, and a reference compares by oid. The module documentation of `crates/zoe-loupe/src/diff.rs` gives the rules and the limits. A value that the state cuts can change in a part that does not show; then the two sides of the change look the same, and the view says so. The comparisons of one diff also have a work budget. Past it, each pair that the diff did not compare is a change: the diff can show a change that is not one, but it never misses a change. A deletion has no state: against a deletion, the diff is one change of the whole state without a value on the side of the deletion.
 
-A command that fails gives `{ kind, ...parameters }`, for example `{ "kind": "noObject", "path": "/site/x", "segment": "x" }`. The kinds are `noFolder`, `noStore`, `locked`, `notRepaired`, `noRecord`, `noRecordAsOf`, `noObject`, `refused`, `badId`, `stopped` and `other`. `notRepaired` has the `message` of a store that was not closed cleanly and whose repair failed, with the error of the system, for example on a read-only file system: Loupe must write the database file once to repair the store. `noRecordAsOf` has the oid and the tid of the view: a later transaction creates the object. The window shows the UI string `error.<kind>` of the catalog, with the parameters.
+A command that fails gives `{ kind, ...parameters }`, for example `{ "kind": "noObject", "path": "/site/x", "segment": "x" }`. The kinds are `notOpen`, `noStore`, `locked`, `notRepaired`, `noRecord`, `noRecordAsOf`, `noObject`, `refused`, `badId`, `stopped`, `connect`, `disconnected`, `server`, `notOnServer` and `other`. `connect` has the `address` and the `message` of a connect that failed, without key material; `disconnected` has the `address` of a lost connection; `server` has the `address` and the `message` of an error that the server answered. `notOnServer` is a command that needs a store folder, such as `reclaimable`. `notRepaired` has the `message` of a store that was not closed cleanly and whose repair failed, with the error of the system, for example on a read-only file system: Loupe must write the database file once to repair the store. `noRecordAsOf` has the oid and the tid of the view: a later transaction creates the object. The window shows the UI string `error.<kind>` of the catalog, with the parameters.
 
 The pane shows the start of a large state, and a button shows all of it.
 
@@ -102,8 +115,8 @@ The tests use WebdriverIO, `tauri-driver` and WebKitWebDriver. The `loupe` profi
 
 `wdio.conf.ts` picks two free ports for `tauri-driver` and WebKitWebDriver. `tauri-driver` leads a process group of its own, and the configuration stops the whole group after the session, so a failed run leaves no app behind.
 
-Each run writes the fixture store of the `zoe-loupe` tests into a new temporary directory: the spec runs the test `the_fixture_store_opens` with `ZOE_LOUPE_FIXTURE` set to that directory.
+Each run writes the fixture store of the `zoe-loupe` tests into a new temporary directory: the spec runs the test `the_fixture_store_opens` with `ZOE_LOUPE_FIXTURE` set to that directory. `server.spec.ts` builds the `zoe` binary and serves that store with `zoe serve` on a free port, then connects to it in the connect dialog.
 
 ## Not built yet
 
-Server mode, the live tail, the space screen in server mode, operations, editing, undo, inbound references and catalog paths.
+The live tail, operations, editing, undo, inbound references and catalog paths; the pack dry run on a server. A classic ZEO server is not tested yet.

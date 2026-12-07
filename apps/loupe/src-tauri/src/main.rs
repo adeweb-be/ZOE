@@ -4,29 +4,40 @@
 //! object of `zoe-loupe`, with oids and tids as ZODB-form strings, or a
 //! `Failure`.
 //!
+//! Loupe reads one source at a time: the store folder of `open_folder`, or
+//! the server of `connect`. The same commands read both. Each read runs in
+//! a thread of the blocking pool, and holds no lock of the state, so a slow
+//! server does not stop the other commands.
+//!
 //! The "as of" switch holds a tid or nothing. `root`, `object` and
-//! `resolve` read the open folder as of that tid, or as of the last
+//! `resolve` read the source as of that tid, or as of the last
 //! transaction when the switch holds nothing.
 //!
 //! The commands of the space screen walk the whole store or a large part
-//! of it. Each one runs as a background job in a thread of the blocking
-//! pool, and sends its progress to the window as `job-progress` events.
-//! When the folder closes, its jobs stop at their next step, and the close
-//! waits for them, so that the store lock goes.
+//! of it. Each one runs as a background job, and sends its progress to the
+//! window as `job-progress` events. `stop_jobs` stops the jobs that run.
+//! When the source closes, its jobs stop at their next step. The close of
+//! a folder waits for them, so that the store lock goes.
+//!
+//! When the connection to a server closes and nothing closed it on
+//! purpose, the window gets the event `connection-lost`. The switch keeps
+//! its tid.
 
 mod failure;
 
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_store::StoreExt;
 use zoe_core::Tid;
 use zoe_loupe::{
-    Change, Folder, Object, PathSpace, Progress, Reclaim, Revision, Snapshot, Space, Walk,
+    Change, Folder, Object, PathSpace, Progress, Reclaim, Revision, Server, Settings, Snapshot,
+    Source, Space, Walk,
 };
 
 use crate::failure::Failure;
@@ -34,26 +45,61 @@ use crate::failure::Failure;
 /// The event that carries the progress of a background job.
 const PROGRESS_EVENT: &str = "job-progress";
 
+/// The event of a connection to a server that closed.
+const LOST_EVENT: &str = "connection-lost";
+
 /// The shortest time between two progress events of one job.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 /// How often a close checks that the jobs of the folder have stopped.
 const CLOSE_POLL: Duration = Duration::from_millis(10);
 
-/// An open folder and the tid of the "as of" switch.
-struct Open {
-    /// The folder. Each background job holds a clone of it.
-    folder: Arc<Folder>,
-    /// The tid of the switch. `None` reads as of the last transaction.
-    as_of: Option<Tid>,
-    /// Set when the folder closes. The jobs of the folder then stop.
-    stop: Arc<AtomicBool>,
+/// The file of the store plugin, in the data directory of the app.
+const STORE_FILE: &str = "loupe.json";
+
+/// The key of the settings of the last connection in that file.
+const CONNECTION_KEY: &str = "connection";
+
+/// The source that the window reads.
+enum Opened {
+    /// A store folder.
+    Folder(Arc<Folder>),
+    /// A connection to a server, and its settings.
+    Server {
+        server: Arc<Server>,
+        settings: Settings,
+    },
 }
 
-/// The state of the app: the open folder, if any.
+/// An open source and the tid of the "as of" switch.
+struct Open {
+    opened: Opened,
+    /// The tid of the switch. `None` reads as of the last transaction.
+    as_of: Option<Tid>,
+    /// Set to stop the jobs that run. A close sets it. `stop_jobs` sets it
+    /// and puts a new flag in its place for the next jobs.
+    stop: Arc<AtomicBool>,
+    /// The number of the open. A `connection-lost` event goes out only
+    /// for the source that is open.
+    number: u64,
+}
+
+impl Open {
+    /// Return the source. Each read and each job holds a clone of it.
+    fn source(&self) -> Arc<dyn Source> {
+        match &self.opened {
+            Opened::Folder(folder) => Arc::clone(folder) as Arc<dyn Source>,
+            Opened::Server { server, .. } => Arc::clone(server) as Arc<dyn Source>,
+        }
+    }
+}
+
+/// The state of the app: the open source, if any.
 #[derive(Default)]
 struct Loupe {
     open: Mutex<Option<Open>>,
+    /// The number of the last open.
+    opens: AtomicU64,
 }
 
 impl Loupe {
@@ -61,39 +107,55 @@ impl Loupe {
         self.open.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Run `read` on the open folder.
-    fn with_folder<T>(
-        &self,
-        read: impl FnOnce(&Folder) -> zoe_loupe::Result<T>,
-    ) -> Result<T, Failure> {
+    /// Return the number of a new open.
+    fn next_number(&self) -> u64 {
+        self.opens.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Return the source and the tid of the switch.
+    fn source(&self) -> Result<(Arc<dyn Source>, Option<Tid>), Failure> {
         match &*self.open() {
-            Some(open) => Ok(read(&open.folder)?),
-            None => Err(Failure::NoFolder),
+            Some(open) => Ok((open.source(), open.as_of)),
+            None => Err(Failure::NotOpen),
         }
     }
 
-    /// Return the open folder and the stop flag of its jobs.
-    fn job_folder(&self) -> Result<(Arc<Folder>, Arc<AtomicBool>), Failure> {
+    /// Return the source and the stop flag of its jobs.
+    fn job_source(&self) -> Result<(Arc<dyn Source>, Arc<AtomicBool>), Failure> {
         match &*self.open() {
-            Some(open) => Ok((Arc::clone(&open.folder), Arc::clone(&open.stop))),
-            None => Err(Failure::NoFolder),
+            Some(open) => Ok((open.source(), Arc::clone(&open.stop))),
+            None => Err(Failure::NotOpen),
         }
     }
+}
 
-    /// Run `read` on the view of the open folder as of the tid of the
-    /// switch.
-    fn with_view<T>(
-        &self,
-        read: impl FnOnce(&Snapshot<'_>) -> zoe_loupe::Result<T>,
-    ) -> Result<T, Failure> {
-        match &*self.open() {
-            Some(open) => {
-                let tid = open.as_of.unwrap_or_else(|| open.folder.last_tid());
-                Ok(read(&open.folder.as_of(tid))?)
-            }
-            None => Err(Failure::NoFolder),
-        }
-    }
+/// Run `read` on the open source in a thread of the blocking pool. Give it
+/// the tid of the switch.
+async fn read<T: Send + 'static>(
+    loupe: &Loupe,
+    read: impl FnOnce(&dyn Source, Option<Tid>) -> zoe_loupe::Result<T> + Send + 'static,
+) -> Result<T, Failure> {
+    let (source, as_of) = loupe.source()?;
+    let result = tauri::async_runtime::spawn_blocking(move || read(source.as_ref(), as_of))
+        .await
+        .map_err(Failure::other)?;
+    Ok(result?)
+}
+
+/// Run `read` on the view of the open source as of the tid of the switch.
+/// Without a tid, the view is as of the last transaction at the read.
+async fn read_view<T: Send + 'static>(
+    loupe: &Loupe,
+    read_in: impl FnOnce(&Snapshot<'_>) -> zoe_loupe::Result<T> + Send + 'static,
+) -> Result<T, Failure> {
+    read(loupe, move |source, as_of| {
+        let view = match as_of {
+            Some(tid) => source.as_of(tid),
+            None => source.latest()?,
+        };
+        read_in(&view)
+    })
+    .await
 }
 
 /// What the window shows of an open folder.
@@ -109,6 +171,45 @@ struct FolderInfo {
     repaired: bool,
 }
 
+/// What the window shows of a connection to a server.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ServerInfo {
+    /// The address of the settings.
+    address: String,
+    /// The name of the storage.
+    storage: String,
+    /// True when the connection uses TLS.
+    tls: bool,
+    /// True when the server registered the connection read-only.
+    read_only: bool,
+    /// The tid of the last transaction at the connect, in ZODB form.
+    last_tid: String,
+}
+
+/// The state of the connection to a server.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Connection {
+    /// The address of the settings.
+    address: String,
+    /// The name of the storage.
+    storage: String,
+    /// True when the connection uses TLS.
+    tls: bool,
+    /// True when the server registered the connection read-only.
+    read_only: bool,
+    /// False when the connection is lost.
+    connected: bool,
+}
+
+/// The payload of a `connection-lost` event.
+#[derive(Clone, Serialize)]
+struct Lost {
+    /// The address of the settings.
+    address: String,
+}
+
 /// The progress of a background job, as a `job-progress` event gives it.
 #[derive(Clone, Serialize)]
 struct JobProgress {
@@ -120,19 +221,20 @@ struct JobProgress {
     done: u64,
 }
 
-/// Run `job` on the open folder as a background job, in a thread of the
+/// Run `job` on the open source as a background job, in a thread of the
 /// blocking pool. Send its progress as `job-progress` events with the name
 /// `name`, at most one each `PROGRESS_INTERVAL`. Stop the job at its next
-/// step when the folder closes: it then fails with `stopped`.
+/// step when the operator stops the jobs or the source closes: it then
+/// fails with `stopped`.
 async fn run_job<T: Send + 'static>(
     app: AppHandle,
     loupe: &Loupe,
     name: &'static str,
-    job: impl FnOnce(&Folder, &mut dyn FnMut(Progress) -> ControlFlow<()>) -> zoe_loupe::Result<T>
+    job: impl FnOnce(&dyn Source, &mut dyn FnMut(Progress) -> ControlFlow<()>) -> zoe_loupe::Result<T>
     + Send
     + 'static,
 ) -> Result<T, Failure> {
-    let (folder, stop) = loupe.job_folder()?;
+    let (source, stop) = loupe.job_source()?;
     let result = tauri::async_runtime::spawn_blocking(move || {
         let mut last: Option<Instant> = None;
         let mut progress = |progress: Progress| {
@@ -152,49 +254,68 @@ async fn run_job<T: Send + 'static>(
             }
             ControlFlow::Continue(())
         };
-        job(&folder, &mut progress)
+        job(source.as_ref(), &mut progress)
     })
     .await
     .map_err(Failure::other)?;
     Ok(result?)
 }
 
-/// Close the folder `open`: stop its jobs and wait until they have
-/// dropped the folder. Then the store is closed and its lock is free.
+/// Close the source `open` and stop its jobs. For a folder, wait until the
+/// jobs and the reads have dropped it. Then the store is closed and its
+/// lock is free. For a server, close the connection: the reads that wait
+/// fail at once.
 async fn close(open: Open) -> Result<(), Failure> {
     open.stop.store(true, Ordering::Relaxed);
-    let folder = Arc::downgrade(&open.folder);
-    drop(open);
-    tauri::async_runtime::spawn_blocking(move || {
-        // A pack dry run has no steps, so a close waits for its end.
-        while folder.strong_count() > 0 {
-            std::thread::sleep(CLOSE_POLL);
+    match open.opened {
+        Opened::Folder(folder) => {
+            let folder = Arc::downgrade(&folder);
+            tauri::async_runtime::spawn_blocking(move || {
+                // A pack dry run has no steps, so a close waits for its end.
+                while folder.strong_count() > 0 {
+                    std::thread::sleep(CLOSE_POLL);
+                }
+            })
+            .await
+            .map_err(Failure::other)
         }
-    })
-    .await
-    .map_err(Failure::other)
+        Opened::Server { server, .. } => {
+            server.disconnect();
+            Ok(())
+        }
+    }
 }
 
-/// Open the store folder `path` for reads only. Close the folder that is
-/// open first, so that its lock goes. The "as of" switch holds nothing
+/// Close the source that is open, if any.
+async fn close_open(loupe: &Loupe) -> Result<(), Failure> {
+    let previous = loupe.open().take();
+    match previous {
+        Some(previous) => close(previous).await,
+        None => Ok(()),
+    }
+}
+
+/// Open the store folder `path` for reads only. Close the source that is
+/// open first, so that a lock goes. The "as of" switch holds nothing
 /// after the open. The open repairs a store that a writer left open, and
 /// `FolderInfo::repaired` tells the window.
 #[tauri::command]
 async fn open_folder(loupe: State<'_, Loupe>, path: String) -> Result<FolderInfo, Failure> {
-    let previous = loupe.open().take();
-    if let Some(previous) = previous {
-        close(previous).await?;
-    }
-    let folder = Folder::open(&path)?;
+    close_open(&loupe).await?;
+    let opening = path.clone();
+    let folder = tauri::async_runtime::spawn_blocking(move || Folder::open(&opening))
+        .await
+        .map_err(Failure::other)??;
     let info = FolderInfo {
         path,
         last_tid: zoe_loupe::tid_repr(folder.last_tid()),
         repaired: folder.store().repaired(),
     };
     *loupe.open() = Some(Open {
-        folder: Arc::new(folder),
+        opened: Opened::Folder(Arc::new(folder)),
         as_of: None,
         stop: Arc::new(AtomicBool::new(false)),
+        number: loupe.next_number(),
     });
     Ok(info)
 }
@@ -210,30 +331,150 @@ async fn pick_folder(app: AppHandle) -> Result<Option<String>, Failure> {
     Ok(picked.map(|path| path.to_string()))
 }
 
+/// Ask for a file in the native dialog, such as a TLS file. Return `None`
+/// when the user cancels.
+#[tauri::command]
+async fn pick_file(app: AppHandle) -> Result<Option<String>, Failure> {
+    let picked =
+        tauri::async_runtime::spawn_blocking(move || app.dialog().file().blocking_pick_file())
+            .await
+            .map_err(Failure::other)?;
+    Ok(picked.map(|path| path.to_string()))
+}
+
+/// Connect to the server of `settings`, for reads only. Close the source
+/// that is open first. The connection registers read-write, and
+/// read-only when the server refuses read-write. The "as of" switch holds
+/// nothing after the connect.
+///
+/// Keep the settings for the next connect with the store plugin. They hold
+/// the address, the storage and the paths of the TLS files: no key
+/// material and no password.
+#[tauri::command]
+async fn connect(
+    app: AppHandle,
+    loupe: State<'_, Loupe>,
+    settings: Settings,
+) -> Result<ServerInfo, Failure> {
+    close_open(&loupe).await?;
+    let connecting = settings.clone();
+    let (server, last) = tauri::async_runtime::spawn_blocking(move || {
+        let server = Server::connect(&connecting)?;
+        let last = server.last_transaction()?;
+        Ok::<_, zoe_loupe::Error>((Arc::new(server), last))
+    })
+    .await
+    .map_err(Failure::other)??;
+    keep_settings(&app, &settings);
+    let info = ServerInfo {
+        address: settings.address.clone(),
+        storage: settings.storage.clone(),
+        tls: settings.tls.is_some(),
+        read_only: server.read_only(),
+        last_tid: zoe_loupe::tid_repr(last),
+    };
+    let number = loupe.next_number();
+    let watched = Arc::clone(&server);
+    *loupe.open() = Some(Open {
+        opened: Opened::Server { server, settings },
+        as_of: None,
+        stop: Arc::new(AtomicBool::new(false)),
+        number,
+    });
+    watch(app, &watched, number);
+    Ok(info)
+}
+
+/// Close the source that is open: the connection to a server, or a
+/// folder. The jobs stop.
+#[tauri::command]
+async fn disconnect(loupe: State<'_, Loupe>) -> Result<(), Failure> {
+    close_open(&loupe).await
+}
+
+/// Return the state of the connection to a server, or `None` when no
+/// server is connected.
+#[tauri::command]
+async fn connection(loupe: State<'_, Loupe>) -> Result<Option<Connection>, Failure> {
+    Ok(match &*loupe.open() {
+        Some(Open {
+            opened: Opened::Server { server, settings },
+            ..
+        }) => Some(Connection {
+            address: settings.address.clone(),
+            storage: settings.storage.clone(),
+            tls: settings.tls.is_some(),
+            read_only: server.read_only(),
+            connected: server.is_connected(),
+        }),
+        _ => None,
+    })
+}
+
+/// Return the settings of the last connect that succeeded, or `None`.
+#[tauri::command]
+async fn saved_connection(app: AppHandle) -> Result<Option<Settings>, Failure> {
+    let store = app.store(STORE_FILE).map_err(Failure::other)?;
+    Ok(store
+        .get(CONNECTION_KEY)
+        .and_then(|value| serde_json::from_value(value).ok()))
+}
+
+/// Keep `settings` as the settings of the last connect. A failure only
+/// loses them, so the connect still succeeds.
+fn keep_settings(app: &AppHandle, settings: &Settings) {
+    let Ok(value) = serde_json::to_value(settings) else {
+        return;
+    };
+    if let Ok(store) = app.store(STORE_FILE) {
+        store.set(CONNECTION_KEY, value);
+        let _ = store.save();
+    }
+}
+
+/// Send `connection-lost` when the connection of `server` closes, while
+/// the open `number` is still the open source.
+fn watch(app: AppHandle, server: &Server, number: u64) {
+    let closed = server.closed();
+    let address = server.address().to_owned();
+    tauri::async_runtime::spawn(async move {
+        closed.await;
+        let open = app
+            .state::<Loupe>()
+            .open()
+            .as_ref()
+            .is_some_and(|open| open.number == number);
+        if open {
+            // A window that does not listen loses nothing.
+            let _ = app.emit(LOST_EVENT, Lost { address });
+        }
+    });
+}
+
 /// Return the root object.
 #[tauri::command]
 async fn root(loupe: State<'_, Loupe>) -> Result<Object, Failure> {
-    loupe.with_view(|view| view.root())
+    read_view(&loupe, |view| view.root()).await
 }
 
 /// Return the object `oid`, an oid in ZODB form.
 #[tauri::command]
 async fn object(loupe: State<'_, Loupe>, oid: String) -> Result<Object, Failure> {
     let oid = zoe_loupe::parse_oid(&oid)?;
-    loupe.with_view(|view| view.object(oid))
+    read_view(&loupe, move |view| view.object(oid)).await
 }
 
 /// Return the object that the Plone path `path` leads to.
 #[tauri::command]
 async fn resolve(loupe: State<'_, Loupe>, path: String) -> Result<Object, Failure> {
-    loupe.with_view(|view| view.resolve(&path))
+    read_view(&loupe, move |view| view.resolve(&path)).await
 }
 
 /// Return the revisions of the object `oid`, newest first.
 #[tauri::command]
 async fn history(loupe: State<'_, Loupe>, oid: String) -> Result<Vec<Revision>, Failure> {
     let oid = zoe_loupe::parse_oid(&oid)?;
-    loupe.with_folder(|folder| folder.history(oid))
+    read(&loupe, move |source, _| source.history(oid)).await
 }
 
 /// Set the "as of" switch to the tid `tid`, or to nothing for the last
@@ -247,7 +488,7 @@ async fn set_as_of(loupe: State<'_, Loupe>, tid: Option<String>) -> Result<(), F
             open.as_of = tid;
             Ok(())
         }
-        None => Err(Failure::NoFolder),
+        None => Err(Failure::NotOpen),
     }
 }
 
@@ -262,16 +503,16 @@ async fn diff(
 ) -> Result<Vec<Change>, Failure> {
     let oid = zoe_loupe::parse_oid(&oid)?;
     let (before, after) = (zoe_loupe::parse_tid(&tid_a)?, zoe_loupe::parse_tid(&tid_b)?);
-    loupe.with_folder(|folder| folder.diff(oid, before, after))
+    read(&loupe, move |source, _| source.diff(oid, before, after)).await
 }
 
-/// Measure the space of the open folder as of its last transaction: each
-/// class, the blobs, the `largest` largest records and the growth. A
-/// background job, `space`.
+/// Measure the space of the open source as of its last transaction at
+/// the start: each class, the blobs, the `largest` largest records and the
+/// growth. A background job, `space`.
 #[tauri::command]
 async fn space(app: AppHandle, loupe: State<'_, Loupe>, largest: usize) -> Result<Space, Failure> {
-    run_job(app, &loupe, "space", move |folder, progress| {
-        folder.space_with(largest, progress)
+    run_job(app, &loupe, "space", move |source, progress| {
+        source.space_with(largest, progress)
     })
     .await
 }
@@ -284,37 +525,64 @@ async fn path_space(
     loupe: State<'_, Loupe>,
     path: String,
 ) -> Result<PathSpace, Failure> {
-    run_job(app, &loupe, "pathSpace", move |folder, progress| {
-        folder.path_space(&path, progress)
+    run_job(app, &loupe, "pathSpace", move |source, progress| {
+        source.path_space(&path, progress)
     })
     .await
+}
+
+/// Stop the background jobs that run. Each one fails with `stopped` at its
+/// next step. The jobs that start later run.
+#[tauri::command]
+async fn stop_jobs(loupe: State<'_, Loupe>) -> Result<(), Failure> {
+    match &mut *loupe.open() {
+        Some(open) => {
+            open.stop.store(true, Ordering::Relaxed);
+            open.stop = Arc::new(AtomicBool::new(false));
+            Ok(())
+        }
+        None => Err(Failure::NotOpen),
+    }
 }
 
 /// Return what a pack at `tid` would remove, by the dry run of the core. A
 /// tid of null, or after the last transaction, packs at the last
 /// transaction. A background job, `reclaimable`, without progress steps.
+/// It needs a store folder: on a server it fails with `notOnServer`.
 #[tauri::command]
-async fn reclaimable(
-    app: AppHandle,
-    loupe: State<'_, Loupe>,
-    tid: Option<String>,
-) -> Result<Reclaim, Failure> {
+async fn reclaimable(loupe: State<'_, Loupe>, tid: Option<String>) -> Result<Reclaim, Failure> {
     let at = tid.as_deref().map(zoe_loupe::parse_tid).transpose()?;
-    run_job(app, &loupe, "reclaimable", move |folder, _| {
+    let folder = match &*loupe.open() {
+        Some(Open {
+            opened: Opened::Folder(folder),
+            ..
+        }) => Arc::clone(folder),
+        Some(_) => return Err(Failure::NotOnServer),
+        None => return Err(Failure::NotOpen),
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || {
         let last = folder.last_tid();
         let at = at.map_or(last, |at| at.min(last));
-        Ok(Reclaim::new(at, &folder.reclaimable(at)?))
+        Ok::<_, zoe_loupe::Error>(Reclaim::new(at, &folder.reclaimable(at)?))
     })
     .await
+    .map_err(Failure::other)?;
+    Ok(result?)
 }
 
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_store::Builder::default().build())
         .manage(Loupe::default())
         .invoke_handler(tauri::generate_handler![
             open_folder,
             pick_folder,
+            pick_file,
+            connect,
+            disconnect,
+            connection,
+            saved_connection,
             root,
             object,
             resolve,
@@ -323,6 +591,7 @@ fn main() {
             diff,
             space,
             path_space,
+            stop_jobs,
             reclaimable
         ])
         .run(tauri::generate_context!())

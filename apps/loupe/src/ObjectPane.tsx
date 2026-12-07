@@ -15,7 +15,7 @@ const STATE_LIMIT = 200_000;
 
 interface Props {
   object: LoupeObject | null;
-  /** The count of folder opens. A new open gets a new history. */
+  /** The count of the opens of a source. A new open gets a new history. */
   store: number;
   path: string;
   onPathChange: (path: string) => void;
