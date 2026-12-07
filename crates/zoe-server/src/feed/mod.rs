@@ -134,7 +134,7 @@ pub(crate) fn request(method: &str, target: &str, head: &[u8], more: bool) -> Re
 
 /// Tell if the request head `head` announces a body: a `Content-Length`
 /// other than 0, or a `Transfer-Encoding`.
-fn has_body(head: &[u8]) -> bool {
+pub(crate) fn has_body(head: &[u8]) -> bool {
     String::from_utf8_lossy(head).lines().skip(1).any(|line| {
         let Some((name, value)) = line.split_once(':') else {
             return false;
@@ -179,7 +179,7 @@ fn parse(query: &str) -> Result<Query, String> {
 
 /// Decode one name or value of the form encoding: `+` is a space, and
 /// `%XX` a byte. The bytes must be UTF-8.
-fn decode(text: &str) -> Result<String, String> {
+pub(crate) fn decode(text: &str) -> Result<String, String> {
     let bad = || format!("{text:?} is not form encoded");
     let mut bytes = Vec::with_capacity(text.len());
     let mut rest = text.bytes();
@@ -199,7 +199,7 @@ fn decode(text: &str) -> Result<String, String> {
 
 /// Return a refusal: the status, and a JSON object with the stable code
 /// `error`, the text `message` and the keys of `more`, an object or null.
-fn refusal(status: Status, error: &str, message: &str, more: Json) -> Reply {
+pub(crate) fn refusal(status: Status, error: &str, message: &str, more: Json) -> Reply {
     let mut body = json!({ "error": error, "message": message });
     if let (Json::Object(body), Json::Object(more)) = (&mut body, more) {
         body.extend(more);
@@ -376,7 +376,8 @@ pub(crate) async fn serve<S>(
         connection.refuse(&starting()).await;
         return;
     };
-    let unavailable = |error, message| refusal(Status::Unavailable, error, message, Json::Null);
+    let unavailable =
+        |error: &str, message: &str| refusal(Status::Unavailable, error, message, Json::Null);
     if feeds.stopping.is_set() {
         connection
             .refuse(&unavailable("stopping", "the server stops"))
@@ -431,6 +432,10 @@ pub(crate) async fn serve<S>(
                 storage = storage.name.as_str(),
                 "the feed cannot read the store: {error}"
             );
+            let message = format!("a read of the store failed: {error}");
+            connection
+                .refuse(&unavailable("unavailable", &message))
+                .await;
             return;
         }
         None => return,

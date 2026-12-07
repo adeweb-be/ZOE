@@ -81,6 +81,16 @@ impl Fault {
         Self::new(STORAGE_ERROR, text)
     }
 
+    /// The error of a `register` or of a transaction that the maintenance
+    /// mode of the storage `name` refuses: `StorageError`, the class of the
+    /// error of a pack that a stop of the server stops. A stock client
+    /// tries to register again later, as while a server is down.
+    pub(super) fn maintenance(name: &str) -> Self {
+        Self::storage(format!(
+            "the storage {name} is in maintenance mode until zoe admin resume"
+        ))
+    }
+
     /// An undo that `reason` refuses, on `oid` when an object stops it. A
     /// stock client rebuilds it as a `MultipleUndoErrors` of one error,
     /// which is an `UndoError`. Each error is `(oid, reason)`, as in the

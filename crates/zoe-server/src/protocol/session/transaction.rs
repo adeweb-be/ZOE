@@ -11,6 +11,7 @@ use zoe_wire::p64;
 use super::args::{
     Args, ArgsMut, bin_of, flavour_of, serial_of, store_serial, str_of, text_bytes, ttl_of, u64_of,
 };
+use super::maintenance::Mark;
 use super::{Fault, Outcome, Session};
 use crate::protocol::catalog;
 use crate::protocol::compress::{Compressor, Job};
@@ -87,6 +88,10 @@ pub(super) struct Open {
     /// True after a vote that passed: the transaction holds its locks
     /// until it ends. The transaction timeout counts from then.
     pub(super) voted: bool,
+    /// The mark of the transaction in the maintenance state of the
+    /// storage, or `None` for a transaction that did not begin. A drain
+    /// waits for a marked transaction whose first vote passed.
+    pub(super) mark: Option<Mark>,
 }
 
 impl Open {
@@ -343,6 +348,15 @@ impl Transaction {
         };
         if self.open.is_none() {
             let mut txn = self.begin(args);
+            // A storage in maintenance mode starts no transaction.
+            let mut mark = None;
+            if txn.is_ok() {
+                let storage = &self.session.storage;
+                mark = storage.maintenance.begin();
+                if mark.is_none() {
+                    txn = Err(Fault::maintenance(&storage.name));
+                }
+            }
             // The transaction adopts the intent locks of the session.
             if let (Ok(begun), Some(intents)) = (&mut txn, self.intents.as_mut())
                 && let Err(error) = begun.adopt_intents(intents)
@@ -366,6 +380,7 @@ impl Transaction {
                 of_get: args.values.get(3).is_some_and(of_get),
                 undos: Vec::new(),
                 voted: false,
+                mark,
             });
         }
         Ok(Value::Nil)
@@ -690,13 +705,18 @@ impl Transaction {
         if !self.open.as_ref().is_some_and(|open| &open.id == id) {
             return Ok(None);
         }
-        let open = self.open.take().expect("the open transaction");
-        let Ok(txn) = open.txn else {
+        let Open {
+            txn, of_get, mark, ..
+        } = self.open.take().expect("the open transaction");
+        let Ok(txn) = txn else {
             return Err(Fault::transaction(format!("{} before vote", args.method)));
         };
-        let classes = open.of_get.then(|| classes_of(&txn));
+        let classes = of_get.then(|| classes_of(&txn));
         // The core returns only after the commit is durable.
         let finished = txn.finish_after()?;
+        if let Some(mut mark) = mark {
+            mark.commit();
+        }
         if let Some(classes) = classes {
             self.session.storage.metrics.add_writes_on_get(classes);
         }
