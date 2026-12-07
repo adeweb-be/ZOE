@@ -116,7 +116,7 @@ def missing(kind, names):
 
 
 def test_cli_lists_every_subcommand_and_option():
-    rows = sections(page("cli.md"), r"## `zoe (\w+)`")
+    rows = sections(page("cli.md"), r"## `zoe ([\w-]+)`")
     absent = []
     for subcommand in subcommands():
         if subcommand not in rows:
