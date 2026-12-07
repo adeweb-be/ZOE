@@ -280,7 +280,7 @@ fn the_last_transaction_row_raises_a_damaged_last_tid() {
         .unwrap();
     txn.commit().unwrap();
 
-    let reopened = RedbBackend::open_db(backend.db, false).unwrap().0;
+    let reopened = RedbBackend::open_db(backend.db, false).unwrap();
     assert_eq!(reopened.last_tid(), Tid(500));
 }
 
@@ -306,7 +306,7 @@ fn a_last_row_under_a_damaged_key_does_not_raise_the_last_tid() {
     }
     txn.commit().unwrap();
 
-    let reopened = RedbBackend::open_db(backend.db, false).unwrap().0;
+    let reopened = RedbBackend::open_db(backend.db, false).unwrap();
     assert_eq!(reopened.last_tid(), Tid(500));
 }
 
@@ -334,14 +334,20 @@ fn a_corrupt_transaction_row_names_its_tid() {
 }
 
 #[test]
-fn a_replaced_row_keeps_its_branch_and_its_previous_serial() {
+fn a_replaced_row_keeps_its_previous_serial() {
     let backend = empty();
     let tid = Tid(5);
     commit_txn(&backend, tid);
-    // A row of another branch, with a previous serial.
+    // A row with a previous serial.
     let key = format::txn_key(tid);
     let row = backend.iter_txns(tid, tid).next().unwrap().unwrap();
-    let frame = format::encode_frame(KeySpace::Txns, &key, 7, Tid(3), &format::encode_txn(&row));
+    let frame = format::encode_frame(
+        KeySpace::Txns,
+        &key,
+        format::MAIN_BRANCH,
+        Tid(3),
+        &format::encode_txn(&row),
+    );
     let txn = backend.database().begin_write().unwrap();
     txn.open_table(TXNS)
         .unwrap()
@@ -362,11 +368,40 @@ fn a_replaced_row_keeps_its_branch_and_its_previous_serial() {
     let txns = txn.open_table(TXNS).unwrap();
     let stored = txns.get(&key).unwrap().unwrap();
     let frame = format::decode_frame(KeySpace::Txns, &key, stored.value()).unwrap();
-    assert_eq!((frame.branch, frame.prev), (7, Tid(3)));
+    assert_eq!((frame.branch, frame.prev), (format::MAIN_BRANCH, Tid(3)));
     let replaced = format::decode_txn(tid, &frame.data).unwrap();
     assert_eq!(replaced.oid_count, 4);
     assert_eq!(replaced.user, row.user);
     assert_eq!(backend.last_tid(), tid);
+}
+
+#[test]
+fn a_row_of_another_branch_is_not_replaced() {
+    let backend = empty();
+    let tid = Tid(5);
+    commit_txn(&backend, tid);
+    // The frame of a fork: the branch id 7.
+    let key = format::txn_key(tid);
+    let row = backend.iter_txns(tid, tid).next().unwrap().unwrap();
+    let frame = format::encode_frame(KeySpace::Txns, &key, 7, Tid(3), &format::encode_txn(&row));
+    let txn = backend.database().begin_write().unwrap();
+    txn.open_table(TXNS)
+        .unwrap()
+        .insert(&key, frame.as_slice())
+        .unwrap();
+    txn.commit().unwrap();
+
+    let mut write = backend.begin_write().unwrap();
+    let err = write
+        .replace_txn(&TxnMeta {
+            oid_count: 4,
+            ..row.clone()
+        })
+        .unwrap_err();
+    assert!(
+        matches!(err, ZoeError::CorruptTxn { tid: t } if t == tid),
+        "{err:?}"
+    );
 }
 
 #[test]
@@ -1278,7 +1313,7 @@ fn a_sequence_row_round_trips_and_changes_no_meta_row() {
     assert_eq!(backend.last_tid(), Tid::ZERO);
     assert_eq!(backend.next_oid().unwrap(), Oid(1));
 
-    let reopened = RedbBackend::open_db(backend.db, false).unwrap().0;
+    let reopened = RedbBackend::open_db(backend.db, false).unwrap();
     assert_eq!(reopened.last_tid(), Tid::ZERO);
     assert_eq!(reopened.sequence_end("intids").unwrap(), Some(101));
 }

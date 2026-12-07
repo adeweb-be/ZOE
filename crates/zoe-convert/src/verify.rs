@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde_json::{Value, json};
-use zoe_core::{Oid, PackReport, Store, Tid, ZoeError};
+use zoe_core::{Held, Oid, PackReport, Store, StoredFormat, Tid, ZoeError};
 use zoe_pickle::{decode_class_key, persistent_ids};
 
 use crate::walk::OidVersions;
@@ -166,6 +166,13 @@ pub struct Verification {
     /// refused the store and the check read the tables alone. `verify`
     /// does not set it: the caller that opened the store does.
     pub log: Option<LogProblem>,
+    /// The format of the store: its name, and the declarations of `ZOE
+    /// format 5` that it holds (ADR 0067). An open refuses a store with a
+    /// declaration whose mechanism the build does not have, so the list
+    /// holds only declarations of mechanisms that the build has. A store
+    /// whose format does not read gives `None`: that is no finding,
+    /// because the open read it.
+    pub format: Option<StoredFormat>,
 }
 
 /// The form of the oids and the tids in the JSON of a report.
@@ -191,9 +198,11 @@ impl Verification {
 
     /// Return the findings as one JSON object: the lists `checksums`,
     /// `blobs`, `references` and `pickles`, each with its first `limit`
-    /// findings, then `classes`, `unknown_classes`, and `log`, the damage
-    /// of the write-ahead log or null. The oids and the tids have the form
-    /// `ids`. The caller adds its other keys.
+    /// findings, then `classes`, `unknown_classes`, `log`, the damage of
+    /// the write-ahead log or null, and `format`, the format of the store
+    /// or null: `{"name", "held": [{"name", "kind", "mechanism"}]}`, where
+    /// `kind` is `row`, `marker` or `table`. The oids and the tids have the
+    /// form `ids`. The caller adds its other keys.
     pub fn to_json(&self, ids: IdForm, limit: usize) -> Value {
         let oid = |oid: Oid| match ids {
             IdForm::Number => json!(oid.0),
@@ -230,6 +239,25 @@ impl Verification {
             .log
             .as_ref()
             .map(|p| json!({"tid": tid(p.tid), "error": p.error}));
+        let format = self.format.as_ref().map(|format| {
+            let held: Vec<Value> = format
+                .held
+                .iter()
+                .map(|declared| {
+                    let kind = match declared.held {
+                        Held::Row => "row",
+                        Held::Marker => "marker",
+                        Held::Table => "table",
+                    };
+                    json!({
+                        "name": declared.name,
+                        "kind": kind,
+                        "mechanism": declared.mechanism.name(),
+                    })
+                })
+                .collect();
+            json!({"name": format.name, "held": held})
+        });
         json!({
             "checksums": checksums,
             "blobs": blobs,
@@ -238,6 +266,7 @@ impl Verification {
             "classes": self.classes,
             "unknown_classes": self.unknown_classes,
             "log": log,
+            "format": format,
         })
     }
 }
@@ -260,7 +289,10 @@ pub fn missing_blob_dir(blobs: &Path) -> String {
 /// For an exact report, no writer changes the store during the call. A
 /// read-only open makes sure of this.
 pub fn verify(store: &Store, known: Option<&BTreeSet<String>>) -> Verification {
-    let mut report = Verification::default();
+    let mut report = Verification {
+        format: store.stored_format().ok().flatten(),
+        ..Verification::default()
+    };
     rows(store, &mut report);
     sequences(store, &mut report);
     namespaces(store, &mut report);

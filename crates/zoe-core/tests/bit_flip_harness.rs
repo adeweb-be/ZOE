@@ -43,6 +43,12 @@
 //! store with `Store::scrub` after each flip: the report lists the damaged
 //! place once, with its key space and its key, and nothing else.
 //!
+//! The cases of the declared `meta` rows of `ZOE format 5` flip a bit of
+//! the key or of the value of a row, one row at a time, with the other
+//! rows of its mechanism: every open still fails with `Format` and names
+//! the mechanism, or the store opens and each read gives the exact answer
+//! or an error.
+//!
 //! Every flip comes from a seeded generator, and the counts and a failure
 //! give the seed and the build profile. `ZOE_FLIP_SEED` sets another seed,
 //! and `ZOE_FLIPS` sets the number of flips of each run, for a longer
@@ -52,9 +58,11 @@ mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::ops::ControlFlow;
 use std::panic::{self, AssertUnwindSafe};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Once, mpsc};
 use std::thread;
@@ -63,11 +71,12 @@ use std::time::Duration;
 use redb::StorageBackend;
 use support::Rng;
 use xxhash_rust::xxh3::{Xxh3, xxh3_64};
+use zoe_core::testing::format::{declared, fork, seal};
 use zoe_core::testing::{self, Key};
 use zoe_core::vfs::MemVfs;
 use zoe_core::{
-    Codec, Compression, Oid, Options, Row, ScrubReport, Scrubbed, Space, Store, SystemClock, Tid,
-    ZoeError,
+    Codec, Compression, Migrated, Oid, Options, Row, ScrubReport, Scrubbed, Space, Store,
+    SystemClock, Tid, ZoeError,
 };
 
 /// The default seed of the flips.
@@ -1639,4 +1648,252 @@ fn the_scrub_lists_each_flip_in_a_frame_of_a_text_delta_and_nothing_else() {
         profile()
     );
     assert!(scrubbed(&store).1.is_empty());
+}
+
+/// The declared `meta` rows that one mechanism writes together, each with
+/// a value, and the name of the mechanism that a refusal gives.
+struct Group {
+    mechanism: &'static str,
+    rows: Vec<(&'static str, Vec<u8>)>,
+}
+
+/// Return the declared `meta` rows of `ZOE format 5` (ADR 0067) in the
+/// groups that their mechanisms write: the row `encryption` alone, and the
+/// rows of a fork together, as the write that creates an overlay does.
+fn declared_groups() -> Vec<Group> {
+    let mut groups: Vec<Group> = Vec::new();
+    for row in declared::ROWS {
+        let value = match row.name {
+            seal::ENCRYPTION => seal::EncryptionRow {
+                key_id: [0x11; 8],
+                nonce: [0x22; 12],
+                sealed_key: [0x33; 32],
+                tag: [0x44; 16],
+            }
+            .encode()
+            .to_vec(),
+            fork::FORK_BASE => b"../base".to_vec(),
+            fork::FORK_TID => 0x03f0_0000_0000_4200u64.to_be_bytes().to_vec(),
+            fork::FORK_BASE_TXN => 0x5a17_c0de_9e3b_0001u64.to_be_bytes().to_vec(),
+            fork::FORK_BRANCH => fork::encode_branch(7).unwrap().to_vec(),
+            fork::FORK_BASE_BLOB_DIR => b"/srv/base/blobs".to_vec(),
+            other => panic!("the declared row {other} has no value in the harness"),
+        };
+        let mechanism = row.mechanism.name();
+        match groups.iter_mut().find(|group| group.mechanism == mechanism) {
+            Some(group) => group.rows.push((row.name, value)),
+            None => groups.push(Group {
+                mechanism,
+                rows: vec![(row.name, value)],
+            }),
+        }
+    }
+    assert_eq!(groups.len(), 2, "the rows of encryption and of forks");
+    groups
+}
+
+/// The part of a declared row that a flip damages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part {
+    Key,
+    Value,
+}
+
+/// One flip of a declared row: the group, the row in the group, the part,
+/// the byte and the bit.
+#[derive(Clone, Copy, Debug)]
+struct RowFlip {
+    group: usize,
+    row: usize,
+    part: Part,
+    byte: usize,
+    bit: usize,
+}
+
+/// Return the flips of a run: one in the key and one in the value of each
+/// declared row, then flips anywhere in the rows, `count` in all.
+fn row_flips(groups: &[Group], rng: &mut Rng, count: usize) -> Vec<RowFlip> {
+    let mut places = Vec::new();
+    for (group, rows) in groups.iter().enumerate() {
+        for (row, (name, value)) in rows.rows.iter().enumerate() {
+            places.push((group, row, Part::Key, name.len()));
+            places.push((group, row, Part::Value, value.len()));
+        }
+    }
+    let bits: usize = places.iter().map(|place| place.3 * 8).sum();
+    let mut flips: Vec<RowFlip> = places
+        .iter()
+        .map(|&(group, row, part, len)| RowFlip {
+            group,
+            row,
+            part,
+            byte: rng.below(len),
+            bit: rng.below(8),
+        })
+        .collect();
+    while flips.len() < count.max(places.len()) {
+        let mut at = rng.below(bits);
+        let mut place = places.iter();
+        let &(group, row, part, len) = loop {
+            let next = place.next().unwrap();
+            if at < next.3 * 8 {
+                break next;
+            }
+            at -= next.3 * 8;
+        };
+        assert!(at < len * 8);
+        flips.push(RowFlip {
+            group,
+            row,
+            part,
+            byte: at / 8,
+            bit: at % 8,
+        });
+    }
+    flips
+}
+
+/// Return the files of the store of `fixture` with the rows of `group`,
+/// the row `damage.row` damaged by `damage`, written with the test hook.
+/// Return `None` when the damaged key is not UTF-8: the keys of `meta` are
+/// text, and redb cannot store such a key (see "Known limits").
+fn with_rows(fixture: &Fixture, group: &Group, damage: RowFlip) -> Option<MemVfs> {
+    let mut rows = Vec::new();
+    for (n, (name, value)) in group.rows.iter().enumerate() {
+        let row = match (n == damage.row, damage.part) {
+            (true, Part::Key) => {
+                let key = flip(name.as_bytes(), damage.byte, damage.bit);
+                (String::from_utf8(key).ok()?, value.clone())
+            }
+            (true, Part::Value) => ((*name).to_owned(), flip(value, damage.byte, damage.bit)),
+            (false, _) => ((*name).to_owned(), value.clone()),
+        };
+        rows.push(row);
+    }
+    let vfs = filesystem(&fixture.files, fixture.database());
+    let store = open_vfs(vfs.clone()).unwrap();
+    for (key, value) in &rows {
+        testing::write_meta(&store, key, value).unwrap();
+    }
+    drop(store);
+    Some(vfs)
+}
+
+/// Tell if `error` is a refusal of `ZOE format 5` that names `mechanism`.
+fn refuses_for(error: &ZoeError, mechanism: &str) -> bool {
+    matches!(error, ZoeError::Format(text)
+        if text.contains("a declaration of ZOE format 5") && text.contains(mechanism))
+}
+
+/// An open of a store in a directory.
+type Open = fn(&Path) -> zoe_core::Result<Store>;
+
+/// The read-only opens, which change no byte.
+const READ_ONLY: [(&str, Open); 4] = [
+    ("read-only", |dir| Store::open_read_only(dir)),
+    ("read-only with options", |dir| {
+        Store::open_read_only_with(dir, Options::default())
+    }),
+    ("tables", |dir| {
+        Store::open_read_only_tables(dir, Options::default())
+    }),
+    ("repairing", |dir| {
+        Store::open_read_only_repairing(dir, Options::default())
+    }),
+];
+
+/// Check that every kind of open of the store of `vfs` fails with a
+/// refusal that names `mechanism`, and that the read-only opens and `zoe
+/// migrate` change no byte. The read-only opens read a copy of the files
+/// in `dir`. `what` names the flip for a failure.
+fn every_open_refuses(vfs: &MemVfs, dir: &Path, mechanism: &str, what: &str) {
+    let stored = files(vfs);
+    let _ = fs::remove_dir_all(dir);
+    for (name, bytes) in &stored {
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    for (kind, open) in READ_ONLY {
+        match open(dir) {
+            Err(error) => assert!(refuses_for(&error, mechanism), "{what}, {kind}: {error}"),
+            Ok(_) => panic!("{what}: the {kind} open opened the store"),
+        }
+    }
+    assert!(
+        fs::read(dir.join("zoe.redb")).unwrap() == stored["zoe.redb"],
+        "{what}: a read-only open changed a byte"
+    );
+    assert_eq!(
+        Store::migrate_in(vfs.clone(), SystemClock).unwrap(),
+        Migrated::Current,
+        "{what}"
+    );
+    assert!(files(vfs) == stored, "{what}: zoe migrate changed a byte");
+    match open_vfs(vfs.clone()) {
+        Err(error) => assert!(refuses_for(&error, mechanism), "{what}, writer: {error}"),
+        Ok(_) => panic!("{what}: the writer open opened the store"),
+    }
+}
+
+/// A flip in a declared `meta` row of `ZOE format 5` never lets a build
+/// without the mechanism give data. A flip in the value leaves the key: a
+/// store holds a row whatever its value, so every open still fails with
+/// `Format` and names the mechanism. A flip in the key of a fork row
+/// leaves the other fork rows, so every open still fails so. A flip in the
+/// key of the row `encryption` leaves a row that no build declares: the
+/// store opens, and each read gives the exact answer or an error, never
+/// wrong, stale or hidden data. A key that the flip makes invalid UTF-8
+/// cannot be a key of `meta`, and the run counts it apart.
+#[test]
+fn flips_in_the_declared_rows_of_meta_refuse_the_store_or_hide_nothing() {
+    let fixture = Fixture::new();
+    let groups = declared_groups();
+    let seed = seed();
+    let mut rng = Rng::new(seed);
+    let flips = row_flips(&groups, &mut rng, flips());
+    let dir = support::fresh_dir("declared-rows");
+    let (mut refused, mut opened, mut not_text) = (0, 0, 0);
+    for (n, &damage) in flips.iter().enumerate() {
+        let group = &groups[damage.group];
+        let (name, _) = &group.rows[damage.row];
+        let what = format!(
+            "flip {n}: byte {} bit {} of the {:?} of `{name}`, seed {seed:#x}, {} build",
+            damage.byte,
+            damage.bit,
+            damage.part,
+            profile()
+        );
+        let Some(vfs) = with_rows(&fixture, group, damage) else {
+            assert_eq!(damage.part, Part::Key, "{what}");
+            not_text += 1;
+            continue;
+        };
+        if damage.part == Part::Value || group.rows.len() > 1 {
+            every_open_refuses(&vfs, &dir, group.mechanism, &what);
+            refused += 1;
+            continue;
+        }
+        match open_vfs(vfs) {
+            Err(error) => {
+                assert!(refuses_for(&error, group.mechanism), "{what}: {error}");
+                refused += 1;
+            }
+            Ok(store) => {
+                let mut reads = Reads::default();
+                classify(&store, &fixture.model, &mut reads);
+                for class in [Class::Hidden, Class::Stale, Class::Wrong] {
+                    assert!(!reads.has(class), "{what}: {:?}", reads.notes);
+                }
+                opened += 1;
+            }
+        }
+    }
+    eprintln!(
+        "flips in the declared rows of meta, seed {seed:#x}, {} build: {} flips, \
+         {refused} refused, {opened} opened with exact reads, {not_text} keys not UTF-8",
+        profile(),
+        flips.len()
+    );
+    assert!(refused > 0, "no flip refused the store");
 }

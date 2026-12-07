@@ -18,6 +18,7 @@ use std::sync::{Arc, Weak};
 
 use crate::backend::{Backend, BlobRecord, Record, RecordMeta, TxnMeta};
 use crate::error::{Result, ZoeError};
+use crate::format::declared::StoredFormat;
 use crate::store::{Opened, Store};
 use crate::types::{Oid, Tid};
 
@@ -588,6 +589,16 @@ impl Store {
     /// gives `None`. The call reads no row.
     pub fn object_count(&self) -> Option<u64> {
         self.backend.object_count()
+    }
+
+    /// Return the format of the store: the name in the row `format`, and
+    /// the declarations of `ZOE format 5` that the store holds (ADR 0067).
+    /// An open refuses a store that holds a declaration whose mechanism
+    /// this build does not have, so the list of an open store holds only
+    /// declarations of mechanisms that the build has. A backend without
+    /// the row gives `None`.
+    pub fn stored_format(&self) -> Result<Option<StoredFormat>> {
+        self.backend.stored_format()
     }
 
     /// Return the first oid at or after `from` whose current record is not

@@ -2,6 +2,8 @@
 
 Status: accepted. Card ZOE-324, a spike (finding: `docs/spikes/outbox-and-derivations.md`; prototype: branch `spike/ZOE-324` at `ccb73517`). This record gives the design of the transactional outbox and of the derivations of F34, with plone.scale as the first consumer, and the section of ZOE format 5 that they need. It changes the data model (three tables, one op of the log) and pack, two red zones. It adds two extensions of the wire protocol (`outbox`, `derivations`), four admin calls and a parameter of `GET /feed`, an option of the store, and a public Python API: the calls of `zoe.Storage` and of `zoe.zeo.ClientStorage`, the modules `zoe.outbox` and `zoe.derivations`, and the backend `scales` of `zoe.plone`.
 
+Amended by ADR 0067: the number of parts and the fixed part size.
+
 ## Context
 
 F34 asks for "a transactional outbox with at-least-once post-commit delivery (the change feed is one consumer); derivations keyed (oid, tid, kind), computed by workers, invalidated by the store, with their own retention; plone.scale first, embeddings in phase 8". Its acceptance: "no delivery lost through the kill loop; plone.scale writes nothing on GET once on derivations". The gate item G5 of phase 7 is the second half. The specification gives each mechanism one sentence; this record writes their design.
@@ -75,7 +77,7 @@ A derivation is a value computed from one record and kept under the key `(oid, t
 - `kind` names what the value is, UTF-8 text of 1 to 255 bytes, for example `plone.scale`. A kind starting with `zoe.` belongs to ZOE.
 - `name` tells apart the values of one kind of one record, 0 to 255 bytes: the uid of a scale, the number of a chunk of an embedding. A kind with one value per record uses the empty name.
 
-The value is bytes, at most 16 MiB. The table keeps it in parts of 32,000 bytes, the last one shorter, each part a frame under its own key. Part 0 starts with the length of the value. A value of the size of an image scale in one frame costs 1.63 times its bytes in pages of redb, and in parts of 32,000 bytes 1.14 times (finding, section 3). The script of that measure is not in the commit of the prototype (finding, "Method"). So ZOE-335 measures the ratio again before it fixes the parts at 32,000 bytes. Another size is a change of this record.
+The value is bytes, at most 16 MiB. The table keeps it in parts of 32,000 bytes, each part a frame under its own key. A value of L bytes has max(1, ⌈L / 32,000⌉) parts: every part but the last holds 32,000 bytes of the value, and the last part holds the rest. The last part is never empty, but a value of 0 bytes has one part. Part 0 starts with the length of the value. A value of the size of an image scale in one frame costs 1.63 times its bytes in pages of redb, and in parts of 32,000 bytes 1.14 times (finding, section 3). The script of that measure is not in the commit of the prototype (finding, "Method"). The part size of 32,000 bytes is fixed by ZOE format 5 (ADR 0067). ZOE-335 can measure the ratio again; another size needs another format name and a decision of the human.
 
 The values live in the table `derivations` of the database file. Not in files beside the blobs: a file needs the crash order of the blobs (an intent file, a sync of the file and of its directory), a stored form of its own for an encrypted store, and a path of the base for a fork. The table gives the atomic write of redb, the checksum of each frame, and the seal and the branch id of each frame.
 
