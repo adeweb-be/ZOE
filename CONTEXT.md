@@ -215,7 +215,7 @@ The tid of the last commit that wrote a durable namespace. A cache of the namesp
 _Avoid_: version, revision
 
 **Sweep step**:
-One backend write that removes the expired keys of the ephemeral namespaces, at most 1,000.
+One backend write that removes the expired keys of the ephemeral namespaces, at most 1,000, then the messages that every live consumer of their topic passed, at most 1,000, and drops each consumer that fell behind by more than `outbox-max-age` (ADR 0064).
 _Avoid_: garbage collection, expiry pack
 
 **Moved registry**:
@@ -225,6 +225,30 @@ _Avoid_: registry storage, KV registry
 **Write counter**:
 The number in the state of a moved registry and in its marker that each transaction that writes the registry raises by 1. A registry whose marker holds a lower counter is a copy with stale rows.
 _Avoid_: version, generation
+
+**Outbox**:
+The messages that the transactions of a store staged, kept in the table `outbox` until every live consumer of their topic passed them (ADR 0064).
+_Avoid_: queue (that is the queue of queued indexing), event log
+
+**Message**:
+A topic and a payload of at most 1 MiB that a transaction stages in the outbox; it commits or aborts with its transaction, and names work without the data of the work.
+_Avoid_: event, job, notification
+
+**Topic**:
+The name of a kind of message, 1 to 255 bytes of UTF-8; a consumer reads one topic, and the empty topic is the feed.
+_Avoid_: channel, queue
+
+**Named consumer**:
+A name on one topic, or on the feed, whose position the store keeps in a row of `outbox_consumers`; it gets each message after its position at least once, in commit order.
+_Avoid_: subscriber, listener, worker (the worker of `zoe.plone.scales` is a thread that reads as one)
+
+**Position**:
+The tid of the last transaction whose messages a named consumer passed; only an acknowledgement moves it, and only forward.
+_Avoid_: offset, cursor (that is the scan cursor of a pack)
+
+**Dropped consumer**:
+A named consumer that the sweep step took out because it fell behind by more than `outbox-max-age`: it holds no message, its reads fail, and a subscribe makes it live again at the last published tid.
+_Avoid_: dead consumer (that is a consumer that does not read), expired consumer
 
 ## Server
 
@@ -407,8 +431,16 @@ A catalog entry of `ZoeSecurityIndex` whose object or container has an input tha
 _Avoid_: opaque node, stale entry
 
 **Derivation**:
-A value computed from one record and keyed by oid, tid and kind, such as an image scale or an embedding.
+A value computed from one record and keyed by oid, tid, kind and name, such as an image scale or an embedding; the name tells apart the values of one kind of one record, such as the uid of a scale.
 _Avoid_: artefact, cache entry
+
+**Kind**:
+What a derivation is, 1 to 255 bytes of UTF-8, such as `plone.scale`; a kind that starts with `zoe.` belongs to ZOE.
+_Avoid_: type, category
+
+**Part**:
+One frame of the value of a derivation, under its own key: part 0 starts with the length of the value, and every part but the last holds 32,000 bytes of it.
+_Avoid_: chunk (a chunk is a piece of a text that one embedding covers), page (that is a page of redb)
 
 ## Way of working
 
