@@ -99,6 +99,9 @@ The Python of the command needs the `zoedb` wheel. The wheel has no server, so `
 | `--read-only[=BOOL]` | serve each store for reads only |
 | `--pack-gc=false` | pack without garbage collection, for a site with mount points (see [Pack](pack.md)) |
 | `--log-format json` | write one JSON object for each log line |
+| `--lock-warn SECONDS`, `--transaction-warn SECONDS` | log each lock held, and each transaction open, longer than this; `zoe_long_locks_total` and `zoe_slow_transactions_total` count them |
+| `--max-record-size BYTES`, `--max-transaction-size BYTES`, `--max-blob-size BYTES` | refuse a record, a transaction or a blob over this size, such as `16MB`: the vote fails with `StorageError`, which names the key. No limit by default |
+| `--staging-memory BYTES` | change how many bytes of pickles one transaction keeps in memory before a spill file, 16 MiB by default |
 | `--shutdown-timeout SECONDS` | change the longest time of a stop, 30 seconds by default |
 
 A boolean option alone means `true`. To give `false`, write it with `=`: `--pack-gc=false`. `--pack-gc false` is a usage error, and the command exits with 2.

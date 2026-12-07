@@ -23,7 +23,8 @@ The `zoedb` wheel gives the package `zoe`. The extension module `zoe._zoe` holds
 ```python
 zoe.Storage(
     path, *, read_only=False, lock_timeout=None, blob_dir=None, pack_gc=True,
-    compression=None, cache_size=None, structural_merges=None, structural_merge_classes=None,
+    compression=None, cache_size=None, max_record_size=None, max_transaction_size=None,
+    max_blob_size=None, staging_memory=None, structural_merges=None, structural_merge_classes=None,
     posting_dicts=None, resolution_log=None, early_locks=False,
     early_lock_classes=None, native_reader=True,
 )
@@ -40,6 +41,10 @@ A ZODB storage in the directory `path`, in this process. The open creates the di
 | `pack_gc` | `True` | With `False`, a pack removes old revisions only, as the `pack-gc` of FileStorage does. |
 | `compression` | `None`, the default of the store: `"none"` | `"none"`, `"zstd"` or `"zstd:LEVEL"`. Another value raises `ValueError`. |
 | `cache_size` | `None`, the default of the store: 1 GiB | The most bytes that the page cache of the store holds, an `int`, 0 or more. The page cache is a term of the resident memory of the process. |
+| `max_record_size` | `None`, no limit | The longest pickle that the store takes, an `int` of bytes, 1 or more. A longer pickle raises `StorageError` at its `store`, whose text names `max-record-size`, and stages nothing. A restore transaction checks no size limit. 0 raises `ValueError`. |
+| `max_transaction_size` | `None`, no limit | The largest sum of the pickles of one transaction, an `int` of bytes, 1 or more. Blob bytes do not count. The `store` that passes it raises `StorageError`, whose text names `max-transaction-size`. 0 raises `ValueError`. |
+| `max_blob_size` | `None`, no limit | The longest blob that the store takes, an `int` of bytes, 1 or more. A longer blob raises `StorageError` at its `storeBlob`, whose text names `max-blob-size`. 0 raises `ValueError`. |
+| `staging_memory` | `None`, the default of the store: 16 MiB | The most bytes of staged pickles that one transaction keeps in memory, an `int`, 0 or more. The other pickles go to a spill file in `staging/` of the store. |
 | `structural_merges` | `None`, `"on"` | The mode of tier 1: `"on"`, `"shadow"` or `"off"`. |
 | `structural_merge_classes` | `None` | A dict of class, as `module.name`, to its own mode of tier 1. |
 | `posting_dicts` | `None`, `"off"` | The mode of the posting-dict rule and the first-key rule of ADR 0042. |

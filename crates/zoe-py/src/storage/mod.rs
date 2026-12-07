@@ -445,7 +445,11 @@ impl Storage {
     /// core takes it as `Options::compression`. `cache_size` is the most
     /// bytes that the page cache of the store holds; `None` keeps the
     /// default of the store, 1 GiB. The core takes it as
-    /// `Options::cache_size`.
+    /// `Options::cache_size`. `max_record_size`, `max_transaction_size` and
+    /// `max_blob_size` are the size limits of the core, in bytes, 1 or
+    /// more; `None` sets no limit. `staging_memory` is the most bytes of
+    /// staged pickles that one transaction keeps in memory, 0 or more;
+    /// `None` keeps the default of the store, 16 MiB.
     ///
     /// The open installs the handlers of SIGTERM and SIGHUP that close the
     /// stores of the process, each only when its action is the default
@@ -453,7 +457,9 @@ impl Storage {
     #[new]
     #[pyo3(signature = (
         path, *, read_only = false, lock_timeout = None, blob_dir = None, pack_gc = true,
-        compression = None, cache_size = None, structural_merges = None,
+        compression = None, cache_size = None, max_record_size = None,
+        max_transaction_size = None, max_blob_size = None, staging_memory = None,
+        structural_merges = None,
         structural_merge_classes = None, posting_dicts = None, resolution_log = None,
         catalog_memory = None,
         catalog_window_tids = None, catalog_window_seconds = None, catalog_rebase_rows = None,
@@ -469,6 +475,10 @@ impl Storage {
         pack_gc: bool,
         compression: Option<&str>,
         cache_size: Option<u64>,
+        max_record_size: Option<u64>,
+        max_transaction_size: Option<u64>,
+        max_blob_size: Option<u64>,
+        staging_memory: Option<u64>,
         structural_merges: Option<&str>,
         structural_merge_classes: Option<HashMap<String, String>>,
         posting_dicts: Option<&str>,
@@ -535,6 +545,13 @@ impl Storage {
                 usize::try_from(bytes)
                     .map_err(|_| PyValueError::new_err("cache_size is too large"))?,
             );
+        }
+        options.max_record_size = size_limit("max_record_size", max_record_size)?;
+        options.max_transaction_size = size_limit("max_transaction_size", max_transaction_size)?;
+        options.max_blob_size = size_limit("max_blob_size", max_blob_size)?;
+        if let Some(bytes) = staging_memory {
+            options.staging_memory = usize::try_from(bytes)
+                .map_err(|_| PyValueError::new_err("staging_memory is too large"))?;
         }
         options.blob_dir = blob_dir;
         options.pack_gc = pack_gc;
@@ -2150,6 +2167,17 @@ fn catalog_config(
         config.wait = seconds("catalog_wait", value)?;
     }
     Ok(config)
+}
+
+/// Check the size limit `name` of the core: 1 byte or more, or `None` for
+/// no limit.
+fn size_limit(name: &str, bytes: Option<u64>) -> PyResult<Option<u64>> {
+    match bytes {
+        Some(0) => Err(PyValueError::new_err(format!(
+            "{name} is a number of bytes, 1 or more"
+        ))),
+        bytes => Ok(bytes),
+    }
 }
 
 /// Return the total size of the files in the directory `dir`, in bytes.

@@ -231,6 +231,55 @@ pub(super) struct ServeArgs {
     )]
     lock_timeout: Option<Duration>,
 
+    /// The longest pickle that a store of each storage takes, in bytes,
+    /// 1 or more, such as 16MB, with the units of --cache-size. A longer
+    /// pickle fails the vote with StorageError, which names
+    /// max-record-size. A restore transaction checks no size limit. No
+    /// limit by default.
+    #[arg(
+        long,
+        env = "ZOE_MAX_RECORD_SIZE",
+        value_name = "BYTES",
+        value_parser = size_limit
+    )]
+    max_record_size: Option<u64>,
+
+    /// The largest sum of the pickles of one transaction, in bytes, 1 or
+    /// more, with the units of --cache-size. Blob bytes do not count. A
+    /// larger sum fails the vote with StorageError, which names
+    /// max-transaction-size. No limit by default.
+    #[arg(
+        long,
+        env = "ZOE_MAX_TRANSACTION_SIZE",
+        value_name = "BYTES",
+        value_parser = size_limit
+    )]
+    max_transaction_size: Option<u64>,
+
+    /// The longest blob that a store takes, in bytes, 1 or more, with the
+    /// units of --cache-size. A longer blob fails the vote with
+    /// StorageError, which names max-blob-size. No limit by default.
+    #[arg(
+        long,
+        env = "ZOE_MAX_BLOB_SIZE",
+        value_name = "BYTES",
+        value_parser = size_limit
+    )]
+    max_blob_size: Option<u64>,
+
+    /// The most bytes of staged pickles that one transaction keeps in
+    /// memory, 0 or more, with the units of --cache-size. The other
+    /// pickles go to a spill file in staging/ of the store. The memory of
+    /// an open transaction can reach about three times this value. The
+    /// default is the default of the store, 16MB.
+    #[arg(
+        long,
+        env = "ZOE_STAGING_MEMORY",
+        value_name = "BYTES",
+        value_parser = byte_size
+    )]
+    staging_memory: Option<usize>,
+
     /// Log each lock held longer than this, in whole seconds, such as 5,
     /// 5s or 1m, when the lock is released: at the finish, the abort or the
     /// end of the connection. The log line gives the oid, the client and
@@ -635,6 +684,14 @@ fn scrub_rate(value: &str) -> Result<NonZeroU64, String> {
         .ok_or_else(|| "the scrub rate is 1 byte or more in a second".to_owned())
 }
 
+/// Read a size limit of a store: a byte size of `byte_size`, 1 or more.
+fn size_limit(value: &str) -> Result<u64, String> {
+    u64::try_from(byte_size(value)?)
+        .ok()
+        .filter(|&bytes| bytes > 0)
+        .ok_or_else(|| "a size limit is 1 byte or more".to_owned())
+}
+
 /// Read the rows past which a mirror rebases: a whole number, 1 or more. 0
 /// would rebase after each commit.
 fn rebase_rows(value: &str) -> Result<u64, String> {
@@ -861,6 +918,18 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
     }
     if let Some(wait) = args.catalog_wait {
         options = options.catalog_wait(wait);
+    }
+    if let Some(bytes) = args.max_record_size {
+        options = options.max_record_size(bytes);
+    }
+    if let Some(bytes) = args.max_transaction_size {
+        options = options.max_transaction_size(bytes);
+    }
+    if let Some(bytes) = args.max_blob_size {
+        options = options.max_blob_size(bytes);
+    }
+    if let Some(bytes) = args.staging_memory {
+        options = options.staging_memory(bytes);
     }
     if let Some(threshold) = args.lock_warn.filter(|t| !t.is_zero()) {
         options = options.lock_warn(threshold);
@@ -1133,6 +1202,51 @@ mod tests {
                 "{value}"
             );
         }
+    }
+
+    #[test]
+    fn no_size_limit_is_set_by_default_and_a_limit_is_1_byte_or_more() {
+        let args = serve(&[]).unwrap();
+        assert_eq!(
+            (
+                args.max_record_size,
+                args.max_transaction_size,
+                args.max_blob_size,
+                args.staging_memory
+            ),
+            (None, None, None, None)
+        );
+        let args = serve(&[
+            "--max-record-size",
+            "1KB",
+            "--max-transaction-size",
+            "16mb",
+            "--max-blob-size",
+            "4096",
+            "--staging-memory",
+            "0",
+        ])
+        .unwrap();
+        assert_eq!(args.max_record_size, Some(1 << 10));
+        assert_eq!(args.max_transaction_size, Some(16 << 20));
+        assert_eq!(args.max_blob_size, Some(4096));
+        assert_eq!(args.staging_memory, Some(0));
+        for option in [
+            "--max-record-size",
+            "--max-transaction-size",
+            "--max-blob-size",
+        ] {
+            for value in ["0", "0KB", "1.5MB", "large"] {
+                let error = serve(&[option, value]).unwrap_err();
+                assert_eq!(
+                    error.kind(),
+                    clap::error::ErrorKind::ValueValidation,
+                    "{option} {value}"
+                );
+            }
+        }
+        let error = serve(&["--staging-memory", "a lot"]).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
     }
 
     #[test]

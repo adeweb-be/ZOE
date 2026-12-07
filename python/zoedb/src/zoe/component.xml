@@ -92,6 +92,34 @@
         resident memory of the process.
       </description>
     </key>
+    <key name="max-record-size" datatype="string">
+      <description>
+        The longest pickle that the store takes, in bytes, 1 or more, such
+        as 16MB. A longer pickle raises StorageError at its store. A
+        restore transaction checks no size limit. No limit by default.
+      </description>
+    </key>
+    <key name="max-transaction-size" datatype="string">
+      <description>
+        The largest sum of the pickles of one transaction, in bytes, 1 or
+        more, such as 256MB. Blob bytes do not count. A larger sum raises
+        StorageError at the store that passes it. No limit by default.
+      </description>
+    </key>
+    <key name="max-blob-size" datatype="string">
+      <description>
+        The longest blob that the store takes, in bytes, 1 or more, such
+        as 1GB. A longer blob raises StorageError at its store. No limit
+        by default.
+      </description>
+    </key>
+    <key name="staging-memory" datatype="string">
+      <description>
+        The most bytes of staged pickles that one transaction keeps in
+        memory, 0 or more, such as 16MB. The other pickles go to a spill
+        file in staging/ of the store. The default is 16MB.
+      </description>
+    </key>
     <key name="structural-merges" datatype="string">
       <description>
         The mode of the structural merges (tier 1) of each class that
@@ -394,6 +422,32 @@
       <description>
         The most bytes that the page cache of each store holds, such as
         512MB or 1GB. The default is 1GB.
+      </description>
+    </key>
+    <key name="max-record-size" datatype="string">
+      <description>
+        The longest pickle that each store takes, in bytes, 1 or more,
+        such as 16MB. A longer pickle fails the vote with StorageError. No
+        limit by default.
+      </description>
+    </key>
+    <key name="max-transaction-size" datatype="string">
+      <description>
+        The largest sum of the pickles of one transaction, in bytes, 1 or
+        more. Blob bytes do not count. A larger sum fails the vote with
+        StorageError. No limit by default.
+      </description>
+    </key>
+    <key name="max-blob-size" datatype="string">
+      <description>
+        The longest blob that each store takes, in bytes, 1 or more. A
+        longer blob fails the vote with StorageError. No limit by default.
+      </description>
+    </key>
+    <key name="staging-memory" datatype="string">
+      <description>
+        The most bytes of staged pickles that one transaction keeps in
+        memory, 0 or more, such as 16MB. The default is 16MB.
       </description>
     </key>
     <key name="catalog-memory" datatype="string">

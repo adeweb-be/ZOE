@@ -464,9 +464,12 @@ impl Store {
     }
 
     /// Log each lock of `held` held past `lock-warn`, once the lock manager
-    /// released it.
+    /// released it, and tell the observer how many there were.
     pub(crate) fn log_released(&self, held: &[Held]) {
-        self.guardrails.locks_released(held, self.clock.now());
+        let long = self.guardrails.locks_released(held, self.clock.now());
+        if let Some(observer) = self.observer().filter(|_| long > 0) {
+            observer.long_locks(long);
+        }
     }
 }
 
