@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use crate::backend::{Backend, Framed, WriteTxn};
+use crate::backend::{Framed, WriteTxn};
 use crate::clock::Waiter;
 use crate::error::{Result, ZoeError};
 use crate::format::wal::OpKind;
@@ -200,7 +200,7 @@ fn fold_slice(core: &Core, waiter: &dyn Waiter) -> Result<Option<Report>> {
     let _entered = span.enter();
     let started = core.clock.monotonic();
     check(&picked)?;
-    let mut write = core.redb.begin_write()?;
+    let mut write = core.redb.begin_fold(rows(&picked))?;
     write_commits(&mut *write, &picked)?;
     // The sync of a slice does not start during the sync of a finish.
     core.mark.wait_end(waiter);
@@ -218,6 +218,13 @@ fn fold_slice(core: &Core, waiter: &dyn Waiter) -> Result<Option<Report>> {
         bytes,
         duration,
     }))
+}
+
+/// Return the bytes of the rows that the log counted for `picked`. The
+/// write of the slice subtracts them, since it counts the rows that it
+/// writes itself.
+fn rows(picked: &[Picked]) -> u64 {
+    picked.iter().map(Picked::rows).sum()
 }
 
 /// Check the checksum of each frame of `picked` under its key space and its

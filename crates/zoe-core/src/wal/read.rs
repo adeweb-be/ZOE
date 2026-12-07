@@ -15,8 +15,9 @@ use std::sync::{Arc, RwLockReadGuard};
 
 use crate::backend::{
     Backend, BatchPlan, BeforeSync, BlobRecord, Bytes, Record, RecordEncoding, RecordMeta, TxnIter,
-    TxnMeta, TxnRecords, WriteTxn,
+    TxnMeta, TxnRecords, Walk, WriteTxn,
 };
+use crate::clock::Clock;
 use crate::commit::Observer;
 use crate::error::{Result, ZoeError};
 use crate::format::wal::OpKind;
@@ -471,6 +472,10 @@ impl Backend for Logged {
 
     fn object_count(&self) -> Option<u64> {
         self.core.redb.object_count()
+    }
+
+    fn stored_bytes(&self, clock: &Arc<dyn Clock>) -> Option<(u64, Walk)> {
+        Some(self.core.redb.stored_bytes(clock))
     }
 
     fn record_keys(&self, from: Oid, limit: usize) -> Result<Vec<(Oid, Tid)>> {

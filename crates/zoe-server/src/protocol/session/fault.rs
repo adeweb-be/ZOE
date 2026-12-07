@@ -191,12 +191,14 @@ impl Fault {
         }
     }
 
-    /// Return the exception of ZODB for an error of the vote of `txn`. A
-    /// conflict carries the serials of the stale oid. A `ConflictError`
-    /// also carries the class of the object that `txn` stored, and a
-    /// `ReadConflictError` has none, as in ZEO.
-    pub(super) fn of_vote(error: &ZoeError, txn: &Txn<Arc<Store>>) -> Self {
+    /// Return the exception of ZODB for an error of the vote of `txn` on the
+    /// storage `name`. A conflict carries the serials of the stale oid. A
+    /// `ConflictError` also carries the class of the object that `txn`
+    /// stored, and a `ReadConflictError` has none, as in ZEO. The refusal
+    /// of the quota is a `StorageError` whose text names the storage.
+    pub(super) fn of_vote(error: &ZoeError, txn: &Txn<Arc<Store>>, name: &str) -> Self {
         match *error {
+            ZoeError::QuotaExceeded { .. } => Self::storage(format!("storage {name}: {error}")),
             ZoeError::Conflict { oid } => Self::conflict(
                 CONFLICT_ERROR,
                 CONFLICT,

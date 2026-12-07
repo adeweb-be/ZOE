@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use crate::backend::{Backend, BlobRecord, RecordEncoding};
+use crate::backend::{Backend, BlobRecord, RecordEncoding, Walk};
 use crate::blob::{self, BlobFile, BlobReader, BlobStore, PendingBlob};
 use crate::clock::{Clock, SystemClock};
 use crate::commit::{GroupCommit, StagingArea, Txn};
@@ -185,6 +185,12 @@ pub struct Options {
     /// fails with `TooLarge`. `None`, the default, sets no limit. This is
     /// `max-blob-size` in the configuration.
     pub max_blob_size: Option<u64>,
+    /// The most bytes that the store holds, as `Store::stored_bytes`
+    /// counts them. A vote that stores a record or a blob while the store
+    /// holds this many bytes or more fails with `QuotaExceeded`. A read, a
+    /// pack and an undo never check it. `None`, the default, sets no quota.
+    /// This is `quota` in the configuration.
+    pub quota: Option<u64>,
     /// A lock held longer than this is logged when it is released, with
     /// its oid and the time that it was held. `None`, the default, logs no
     /// lock. This is `lock-warn` in the configuration.
@@ -292,6 +298,7 @@ impl Default for Options {
             max_record_size: None,
             max_transaction_size: None,
             max_blob_size: None,
+            quota: None,
             lock_warn: None,
             transaction_warn: None,
             blob_dir: None,
@@ -486,12 +493,17 @@ impl Store {
         if let Some(bytes) = options.cache_size {
             builder.set_cache_size(bytes);
         }
+        let file = vfs.open(DATABASE)?;
+        let file_len = redb::StorageBackend::len(&file)?;
         let db = builder
-            .create_with_backend(vfs.open(DATABASE)?)
+            .create_with_backend(file)
             .map_err(|e| ZoeError::Backend(Box::new(e)))?;
         // The open checks the format of the database before it creates
-        // anything for the log.
-        let backend = RedbBackend::open(db)?.with_compression(options.compression);
+        // anything for the log. The length of the file stands in for the
+        // bytes of the tables until their walk ends.
+        let backend = RedbBackend::open(db)?
+            .with_compression(options.compression)
+            .with_file_len(file_len);
         let clock: Arc<dyn Clock> = Arc::new(clock);
         let dir: Arc<dyn Dir> = Arc::new(vfs);
         let logged = Logged::open(
@@ -682,6 +694,7 @@ impl Store {
             backend = RedbBackend::open_read_only(db)?;
         }
         let next_oid = backend.next_oid()?;
+        let backend = backend.with_file_len(std::fs::metadata(&path)?.len());
         let dir: Arc<dyn Dir> = Arc::new(vfs);
         let mut store = Self::assemble(
             Box::new(backend),
@@ -746,6 +759,10 @@ impl Store {
         // The staging area of a read-only store removes no leftover and
         // creates no spill file.
         opened.staging.open()?;
+        // A store with a quota counts its bytes from the open on.
+        if options.quota.is_some() {
+            opened.backend.stored_bytes(&clock);
+        }
         Ok(Self {
             backend: opened,
             clock,
@@ -775,6 +792,61 @@ impl Store {
     /// with a conflict calls this.
     pub(crate) fn merge_policy(&self) -> Result<Option<Arc<Policy>>> {
         crate::lock(&self.policy).get(&**self.backend, &self.structural_merges)
+    }
+
+    /// Return the quota of the store, `Options::quota`.
+    pub fn quota(&self) -> Option<u64> {
+        self.guardrails.quota()
+    }
+
+    /// Return the bytes that the store holds, as its quota counts them: the
+    /// keys and the values of the rows of every key space, the rows that
+    /// the commits of the write-ahead log become before the fold writes
+    /// them, and the blob files, from the sizes of their blob records. The
+    /// number is below the disk use by the overhead of redb: its branch
+    /// pages, the free space in its pages and its free pages.
+    ///
+    /// The store keeps the number in memory, and each write updates it, so
+    /// the call reads no row. A walk of every table counts the tables once,
+    /// on a thread: at the open of a store with a quota, else at the first
+    /// call. Until the walk ends, the length of the database file at the
+    /// open stands in for the tables.
+    pub fn stored_bytes(&self) -> u64 {
+        self.backend
+            .stored_bytes(&self.clock)
+            .map_or(0, |(bytes, _)| bytes)
+    }
+
+    /// Return the bytes that the store holds, as `stored_bytes` does, after
+    /// the walk of the tables ended. Start the walk when it did not start,
+    /// and wait for its end. A walk that failed gives a `Backend` error,
+    /// and the log holds its error.
+    pub fn count_stored_bytes(&self) -> Result<u64> {
+        let pause = self.clock.waiter();
+        loop {
+            match self.backend.stored_bytes(&self.clock) {
+                None => return Ok(0),
+                Some((bytes, Walk::Counted)) => return Ok(bytes),
+                Some((_, Walk::Failed)) => {
+                    let text = "the walk that counts the stored bytes failed";
+                    return Err(ZoeError::Backend(text.into()));
+                }
+                Some(_) => pause.wait(Duration::from_millis(5)),
+            }
+        }
+    }
+
+    /// Fail with `QuotaExceeded` when the store has a quota and holds that
+    /// many bytes or more.
+    pub(crate) fn check_quota(&self) -> Result<()> {
+        let Some(quota) = self.guardrails.quota() else {
+            return Ok(());
+        };
+        let bytes = self.stored_bytes();
+        if bytes >= quota {
+            return Err(ZoeError::QuotaExceeded { bytes, quota });
+        }
+        Ok(())
     }
 
     /// Fail with `ReadOnly` when the store is open for reads only.

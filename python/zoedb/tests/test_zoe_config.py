@@ -453,3 +453,238 @@ def test_the_uri_takes_the_keys_of_the_structural_merges(tmp_path, monkeypatch):
         "A.B": "on",
     }
     assert options["posting_dicts"] == "on"
+
+
+# The keys of the size limits and of the staging memory, and their
+# arguments of zoe.Storage.
+GUARDRAILS = {
+    "max-record-size": "max_record_size",
+    "max-transaction-size": "max_transaction_size",
+    "max-blob-size": "max_blob_size",
+    "staging-memory": "staging_memory",
+}
+
+
+def test_the_guardrails_take_their_keys_their_twins_and_the_uri(tmp_path, monkeypatch):
+    captured(monkeypatch)
+    options = open_stanza(
+        f"path {tmp_path}",
+        "max-record-size 1KB",
+        "max-transaction-size 2MB",
+        "max-blob-size 1GB",
+        "staging-memory 0",
+    )
+    assert options["max_record_size"] == 1024
+    assert options["max_transaction_size"] == 2 * 1024 * 1024
+    assert options["max_blob_size"] == 1024 * 1024 * 1024
+    assert options["staging_memory"] == 0
+    for key in GUARDRAILS:
+        monkeypatch.setenv(config.twin(key), "4096")
+    options = open_stanza(f"path {tmp_path}", "max-blob-size 8kb")
+    assert options["max_record_size"] == 4096
+    assert options["max_transaction_size"] == 4096
+    assert options["staging_memory"] == 4096
+    # A key of the section wins over its twin.
+    assert options["max_blob_size"] == 8 * 1024
+    # Without the keys and the twins, the storage sets no limit and keeps
+    # its staging memory.
+    for key in GUARDRAILS:
+        monkeypatch.delenv(config.twin(key))
+    options = open_stanza(f"path {tmp_path}")
+    for argument in GUARDRAILS.values():
+        assert options[argument] is None
+    factory, rest = config.resolve_uri(
+        f"zoe://{tmp_path}?max-record-size=100&max-transaction-size=200"
+        "&max-blob-size=300&staging-memory=16MB"
+    )
+    options = factory()
+    assert rest == {}
+    assert options["max_record_size"] == 100
+    assert options["max_transaction_size"] == 200
+    assert options["max_blob_size"] == 300
+    assert options["staging_memory"] == 16 * 1024 * 1024
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "max-record-size 0",
+        "max-transaction-size -1",
+        "max-blob-size large",
+        "staging-memory -1",
+    ],
+)
+def test_a_bad_value_of_a_guardrail_names_the_key(tmp_path, line):
+    with pytest.raises(ValueError, match=line.split()[0]):
+        open_stanza(f"path {tmp_path}", line)
+
+
+@pytest.mark.parametrize(
+    "argument", ["max_record_size", "max_transaction_size", "max_blob_size"]
+)
+def test_the_storage_refuses_a_size_limit_of_0(tmp_path, argument):
+    import zoe
+
+    with pytest.raises(ValueError, match=argument):
+        zoe.Storage(str(tmp_path / "store"), **{argument: 0})
+    assert not (tmp_path / "store").exists()
+
+
+def commit_value(db, key, value):
+    """Commit `value` under `key` of the root, or abort and raise."""
+    import transaction
+
+    manager = transaction.TransactionManager()
+    conn = db.open(manager)
+    try:
+        conn.root()[key] = value
+        manager.commit()
+    except BaseException:
+        manager.abort()
+        raise
+    finally:
+        conn.close()
+
+
+def test_a_record_over_max_record_size_raises_storage_error(tmp_path):
+    import ZODB
+    from ZODB.POSException import StorageError
+
+    db = ZODB.DB(open_stanza(f"path {tmp_path}", "max-record-size 1KB"))
+    try:
+        commit_value(db, "small", "x" * 100)
+        with pytest.raises(StorageError, match="max-record-size"):
+            commit_value(db, "large", "x" * 2000)
+        # The refusal wrote nothing, and the storage takes the next commit.
+        commit_value(db, "next", "y")
+        with db.transaction() as conn:
+            assert sorted(conn.root()) == ["next", "small"]
+    finally:
+        db.close()
+
+
+def test_a_transaction_over_max_transaction_size_raises_storage_error(tmp_path):
+    import ZODB
+    from persistent.mapping import PersistentMapping
+    from ZODB.POSException import StorageError
+
+    import zoe
+
+    db = ZODB.DB(zoe.Storage(str(tmp_path), max_transaction_size=4096))
+    try:
+        commit_value(db, "fits", PersistentMapping({"a": "x" * 2000}))
+        # Five different texts: the pickle keeps one copy of each.
+        values = PersistentMapping({str(n): str(n) * 1000 for n in range(5)})
+        with pytest.raises(StorageError, match="max-transaction-size"):
+            commit_value(db, "over", values)
+        with db.transaction() as conn:
+            assert sorted(conn.root()) == ["fits"]
+    finally:
+        db.close()
+
+
+def test_a_blob_over_max_blob_size_raises_storage_error(tmp_path):
+    import ZODB
+    from ZODB.blob import Blob
+    from ZODB.POSException import StorageError
+
+    import zoe
+
+    def blob(content):
+        value = Blob()
+        with value.open("w") as file:
+            file.write(content)
+        return value
+
+    db = ZODB.DB(zoe.Storage(str(tmp_path), max_blob_size=1000))
+    try:
+        commit_value(db, "fits", blob(b"b" * 1000))
+        with pytest.raises(StorageError, match="max-blob-size"):
+            commit_value(db, "over", blob(b"b" * 1001))
+        with db.transaction() as conn:
+            assert sorted(conn.root()) == ["fits"]
+    finally:
+        db.close()
+
+
+def test_a_pickle_over_the_staging_memory_goes_to_a_spill_file(tmp_path):
+    from ZODB.Connection import TransactionMetaData
+    from ZODB.utils import z64
+
+    import zoe
+
+    storage = zoe.Storage(str(tmp_path), staging_memory=0)
+    try:
+        txn = TransactionMetaData()
+        storage.tpc_begin(txn)
+        storage.store(storage.new_oid(), z64, b"x" * 100, "", txn)
+        spilled = [name.suffix for name in (tmp_path / "staging").iterdir()]
+        assert spilled == [".spill"]
+        storage.tpc_abort(txn)
+        assert list((tmp_path / "staging").iterdir()) == []
+    finally:
+        storage.close()
+
+
+def test_quota_takes_its_key_its_twin_and_the_uri(tmp_path, monkeypatch):
+    captured(monkeypatch)
+    assert open_stanza(f"path {tmp_path}", "quota 10GB")["quota"] == 10 * 1024**3
+    monkeypatch.setenv(config.twin("quota"), "64KB")
+    assert open_stanza(f"path {tmp_path}")["quota"] == 64 * 1024
+    # A key of the section wins over its twin.
+    assert open_stanza(f"path {tmp_path}", "quota 1mb")["quota"] == 1024 * 1024
+    # Without the key and the twin, the storage has no quota.
+    monkeypatch.delenv(config.twin("quota"))
+    assert open_stanza(f"path {tmp_path}")["quota"] is None
+    factory, rest = config.resolve_uri(f"zoe://{tmp_path}?quota=2GB")
+    assert rest == {}
+    assert factory()["quota"] == 2 * 1024**3
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "much"])
+def test_a_bad_quota_names_the_key(tmp_path, value):
+    with pytest.raises(ValueError, match="quota"):
+        open_stanza(f"path {tmp_path}", f"quota {value}")
+
+
+def test_the_storage_refuses_a_quota_of_0(tmp_path):
+    import zoe
+
+    with pytest.raises(ValueError, match="quota"):
+        zoe.Storage(str(tmp_path / "store"), quota=0)
+    assert not (tmp_path / "store").exists()
+
+
+def test_a_vote_at_the_quota_raises_storage_error_and_a_pack_frees_room(tmp_path):
+    import ZODB
+    from ZODB.POSException import StorageError
+
+    import zoe
+
+    path = str(tmp_path / "store")
+    # The length of the database file of a new store, about 1 MiB, stands
+    # in for its rows until the walk of the tables ends: the quota is above
+    # it.
+    db = ZODB.DB(zoe.Storage(path, quota=2 * 1024 * 1024))
+    try:
+        commits = 0
+        with pytest.raises(StorageError, match="quota") as raised:
+            while commits < 64:
+                # Random bytes do not compress. Each commit writes a new
+                # revision of the root.
+                commit_value(db, "value", os.urandom(128 * 1024))
+                commits += 1
+        assert commits >= 8
+        assert path in str(raised.value)
+        # The refused vote wrote nothing, and the storage reads.
+        with db.transaction() as conn:
+            assert sorted(conn.root()) == ["value"]
+            assert len(conn.root()["value"]) == 128 * 1024
+        # A pack removes the old revisions of the root: the next commit
+        # passes.
+        db.pack()
+        commit_value(db, "value", b"after the pack")
+        with db.transaction() as conn:
+            assert conn.root()["value"] == b"after the pack"
+    finally:
+        db.close()

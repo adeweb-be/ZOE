@@ -9,10 +9,12 @@ use std::collections::BTreeMap;
 use std::ops::{Bound, ControlFlow};
 use std::sync::Arc;
 
+use crate::clock::Clock;
 use crate::commit::Observer;
 use crate::error::{Result, ZoeError};
 use crate::format::{self, Codec, KeySpace};
 use crate::kv::{Flavour, Swept};
+pub(crate) use crate::redb::Walk;
 use crate::scrub::{LogItem, ScanRow, Table};
 use crate::types::{Oid, Tid};
 
@@ -292,6 +294,15 @@ pub trait Backend: Send + Sync {
     /// changed records. A store without a count gives `None`. This default
     /// gives `None`. A backend that keeps no count uses this default.
     fn object_count(&self) -> Option<u64> {
+        None
+    }
+
+    /// Return the bytes that the store holds, as its quota counts them,
+    /// and the state of the walk of the tables. Start the walk on a thread
+    /// of `clock` when it did not start. This default gives `None`. A
+    /// backend that keeps no such number uses this default.
+    fn stored_bytes(&self, clock: &Arc<dyn Clock>) -> Option<(u64, Walk)> {
+        let _ = clock;
         None
     }
 

@@ -53,7 +53,7 @@ def test_the_keys_are_the_options_of_zoe_serve():
     keys = {key for key, info in server if not info.issection()}
     assert keys == {"binary", *serve.KEYS}
     storage = {key for key, _ in schema.gettype("storage")}
-    assert storage == {"path", "blob-dir", "read-only", "pack-gc"}
+    assert storage == {"path", "blob-dir", "read-only", "pack-gc", "quota"}
 
 
 def test_the_section_becomes_the_configuration_file(tmp_path):
@@ -107,6 +107,26 @@ def test_pack_gc_false_goes_to_the_file_and_to_its_table(tmp_path):
     assert config["storages"]["kept"]["pack-gc"] is False
     # The key is true by default, so the table of main does not give it.
     assert "pack-gc" not in config["storages"]["main"]
+
+
+def test_quota_goes_to_the_file_and_to_its_table(tmp_path):
+    found = section(
+        tmp_path,
+        "path /var/zoe/one",
+        "quota 1GB",
+        "<storage full>",
+        "  path /var/zoe/full",
+        "  quota 64KB",
+        "</storage>",
+        "<storage main>",
+        "  path /var/zoe/main",
+        "</storage>",
+    )
+    config = tomllib.loads(serve.toml(found))
+    assert config["quota"] == "1GB"
+    assert config["storages"]["full"]["quota"] == "64KB"
+    # A store without the key has no quota.
+    assert "quota" not in config["storages"]["main"]
 
 
 def test_the_structural_merges_go_to_the_file_and_to_their_table(tmp_path, monkeypatch):

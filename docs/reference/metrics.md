@@ -62,6 +62,10 @@ Each metric has the label `storage`, the storage name. A duration is a histogram
 | `zoe_feed_messages_total` | counter | `storage` | The messages that the streams of the feed of the storage wrote. |
 | `zoe_maintenance` | gauge | `storage` | 1 while the storage drains or is drained (`zoe admin drain`), 0 while it serves. |
 | `zoe_backlog_bytes` | gauge | `storage` | The backlog of the write-ahead log, in bytes: the commits that the log holds and the tables do not hold yet. |
+| `zoe_store_bytes` | gauge | `storage` | The bytes that the store holds, as its quota counts them: the keys and the values of its rows, the commits of the write-ahead log as the rows that they become, and its blob files. The disk use is higher by the overhead of redb. A walk of the tables counts them once after the start, on a thread; until it ends, the length of `zoe.redb` stands in for the tables. |
+| `zoe_quota_bytes` | gauge | `storage` | The quota of the store (`--quota`, the key `quota` of a `[storages.NAME]` table). 0 without a quota. |
+| `zoe_long_locks_total` | counter | `storage` | The locks held longer than `--lock-warn`, counted when a release logs them. 0 without `--lock-warn`. |
+| `zoe_slow_transactions_total` | counter | `storage` | The transactions open longer than `--transaction-warn`, counted when they end. 0 without `--transaction-warn`. |
 | `zoe_scrub_frames_total` | counter | `storage` | The frames that the walks of the scrub of the store read (`--scrub-interval`), the walks that a stop ended included. |
 | `zoe_scrub_faults` | gauge | `storage` | The faults that the last whole walk of the scrub of the store found, 0 before the end of the first walk. |
 | `zoe_scrub_last_end_seconds` | gauge | `storage` | The end of the last whole walk of the scrub of the store, in seconds since the Unix epoch, 0 before the end of the first walk. |

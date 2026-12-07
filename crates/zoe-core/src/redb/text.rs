@@ -169,7 +169,7 @@ pub(super) fn put(
     prev: Tid,
     payload: &[u8],
     compression: Compression,
-) -> Result<()> {
+) -> Result<i64> {
     let frame = format::encode_frame_with(
         KeySpace::TextDeltas,
         key,
@@ -183,31 +183,44 @@ pub(super) fn put(
 
 /// Stage the delta `key` in `txn` with `frame`, a frame that is ready, as
 /// it is, and its key in `text_txn`, which the call derives from `key`.
-pub(super) fn put_frame(txn: &WriteTransaction, key: &[u8], frame: &[u8]) -> Result<()> {
+/// Return the change of the bytes of the rows.
+pub(super) fn put_frame(txn: &WriteTransaction, key: &[u8], frame: &[u8]) -> Result<i64> {
     let index = text::txn_key_of(key)
         .ok_or_else(|| ZoeError::Backend("a key of a delta without its tid".into()))?;
     let mut rows = txn.open_table(TEXT_DELTAS).map_err(backend)?;
-    rows.insert(key, frame).map_err(backend)?;
+    let old = rows
+        .insert(key, frame)
+        .map_err(backend)?
+        .map(|old| old.value().len());
+    let mut change = super::rows::put(key.len(), frame.len(), old);
     let mut keys = txn.open_table(TEXT_TXN).map_err(backend)?;
-    keys.insert(index.as_slice(), ()).map_err(backend)?;
-    Ok(())
+    let old = keys
+        .insert(index.as_slice(), ())
+        .map_err(backend)?
+        .map(|_| 0);
+    change += super::rows::put(index.len(), 0, old);
+    Ok(change)
 }
 
 /// Stage the removal of the delta `key` in `txn`, and of its key in
 /// `text_txn`, which the call derives from `key`. A key without a tid is a
 /// `Backend` error. A missing row or index key is `CorruptText`, so the
-/// write does not erase the evidence of a damaged store.
-pub(super) fn remove(txn: &WriteTransaction, key: &[u8]) -> Result<()> {
+/// write does not erase the evidence of a damaged store. Return the
+/// change of the bytes of the rows.
+pub(super) fn remove(txn: &WriteTransaction, key: &[u8]) -> Result<i64> {
     let index = text::txn_key_of(key)
         .ok_or_else(|| ZoeError::Backend("a key of a delta without its tid".into()))?;
     let mut rows = txn.open_table(TEXT_DELTAS).map_err(backend)?;
-    let row = rows.remove(key).map_err(backend)?.is_some();
+    let row = rows
+        .remove(key)
+        .map_err(backend)?
+        .map(|old| old.value().len());
     let mut keys = txn.open_table(TEXT_TXN).map_err(backend)?;
     let indexed = keys.remove(index.as_slice()).map_err(backend)?.is_some();
-    if !row || !indexed {
+    if row.is_none() || !indexed {
         return Err(crate::text::corrupt_key(key));
     }
-    Ok(())
+    Ok(super::rows::removed(key.len(), row) + super::rows::removed(index.len(), Some(0)))
 }
 
 /// Create the tables of the deltas in `txn`, empty when they are missing.

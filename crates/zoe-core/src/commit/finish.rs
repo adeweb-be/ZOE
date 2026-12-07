@@ -117,9 +117,12 @@ impl<S: Deref<Target = Store>> Txn<S> {
                 .locks
                 .settle(handed.iter().map(|(lock, handoff)| (lock.oid, handoff)));
             let locks: Vec<Held> = handed.iter().map(|(lock, _)| *lock).collect();
-            store.guardrails.locks_released(&locks, released);
+            let long = store.guardrails.locks_released(&locks, released);
             if let Some(observer) = store.observer() {
                 observer.locks_handed_off(locks.len());
+                if long > 0 {
+                    observer.long_locks(long);
+                }
             }
         }
         if !own.is_empty() {
@@ -207,9 +210,13 @@ impl<S: Deref<Target = Store>> Drop for Txn<S> {
             oid: self.staged.iter().next().map(|(oid, _)| oid),
             tid: self.committed,
         };
-        self.store
+        let slow = self
+            .store
             .guardrails
             .transaction_ended(self.began, now, ended);
+        if let Some(observer) = self.store.observer().filter(|_| slow) {
+            observer.slow_transaction();
+        }
     }
 }
 

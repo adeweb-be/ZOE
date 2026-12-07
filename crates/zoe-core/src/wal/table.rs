@@ -85,6 +85,18 @@ pub(super) struct Picked {
     pub(super) bytes: u64,
 }
 
+impl Picked {
+    /// Return the bytes of the rows that the ops of the commit become in
+    /// the tables, as its publication counted them.
+    pub(super) fn rows(&self) -> u64 {
+        let entry: &LogEntry = &self.entry;
+        entry.ops[self.ops.clone()]
+            .iter()
+            .map(|op| rows_of(entry, op))
+            .sum()
+    }
+}
+
 /// An entry that the table holds, with the number of its commits that are
 /// still in the table.
 struct Held {
@@ -114,6 +126,31 @@ fn index(flavour: Flavour) -> usize {
         Flavour::Ephemeral => 0,
         Flavour::Durable => 1,
     }
+}
+
+/// Return the bytes of the rows that `op` of `entry` becomes in the
+/// tables: its key and its frame, the key of its index, and the blob file
+/// of a blob record. A removal of a namespace row counts 0: the write of
+/// the fold subtracts the row that it removes.
+fn rows_of(entry: &LogEntry, op: &Op) -> u64 {
+    let frame = op.frame.len();
+    let bytes = match op.kind {
+        OpKind::Txn => 8 + frame,
+        OpKind::Record => 16 + frame + 16,
+        OpKind::Blob => {
+            let key = crate::format::record_key(op.oid, op.tid);
+            let file = crate::redb::blob_size(&key, entry.frame(op));
+            return (key.len() + frame) as u64 + file;
+        }
+        OpKind::Ephemeral | OpKind::Durable => op.key.len() + frame,
+        OpKind::RemoveEphemeral | OpKind::RemoveDurable => 0,
+        OpKind::Expiry => op.key.len(),
+        OpKind::Text => {
+            let index = crate::format::text::txn_key_of(entry.key(op));
+            op.key.len() + frame + index.map_or(0, |index| index.len())
+        }
+    };
+    bytes as u64
 }
 
 /// Return the end of the tids that a read at the published tid `p` sees,
@@ -158,21 +195,24 @@ impl Table {
     /// Insert `commits`, commits of `entry`, into the table and the
     /// backlog, at the monotonic time `now`, and count them in `counters`.
     /// The commits come in tid order, after each commit of the backlog.
+    /// Return the bytes of the rows that the commits become in the tables.
     pub(super) fn publish(
         &mut self,
         entry: Arc<LogEntry>,
         commits: &[EntryCommit],
         now: Duration,
         counters: &Counters,
-    ) {
+    ) -> u64 {
         if commits.is_empty() {
-            return;
+            return 0;
         }
+        let mut all_rows = 0;
         let number = self.base + self.entries.len() as u64;
         let (mut ops, mut blobs, mut kv) = (0u64, 0u64, [0u64; 2]);
         for commit in commits {
             let mut records = 0;
             for op in &entry.ops[commit.ops.clone()] {
+                all_rows += rows_of(&entry, op);
                 let place = Place {
                     entry: number,
                     frame: op.frame.clone(),
@@ -245,6 +285,7 @@ impl Table {
         counters
             .commits
             .fetch_add(commits.len() as u64, Ordering::AcqRel);
+        all_rows
     }
 
     /// Return the oldest commits of the backlog at or before `p`, whole
