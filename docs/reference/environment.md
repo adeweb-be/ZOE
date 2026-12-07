@@ -68,9 +68,10 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_CLASSES` | `zoe verify` | the file of the classes of the application |
 | `ZOE_BACKUP` | `zoe verify` | the backup directory to compare with the store |
 | `ZOE_SCRATCH` | `zoe verify` | the directory of the copy of `--backup` |
-| `ZOE_ADMIN` | `zoe feed` | the address of the admin port of the server |
-| `ZOE_STORAGE_NAME` | `zoe feed` | the storage name of the feed; `1` when not set |
+| `ZOE_ADMIN` | `zoe feed`, `zoe admin` | the address of the admin port of the server |
+| `ZOE_STORAGE_NAME` | `zoe feed`, `zoe admin` | the storage name: of the feed, `1` when not set; of an admin call, every storage when not set |
 | `ZOE_AFTER` | `zoe feed` | the tid after which the feed starts |
+| `ZOE_TIMEOUT` | `zoe admin drain` | the time that the voted transactions of a drain have to finish; the shutdown timeout of the server when not set |
 | `ZOE_TO` | `zoe backup` | the backup directory |
 | `ZOE_FROM` | `zoe restore` | the backup directory |
 

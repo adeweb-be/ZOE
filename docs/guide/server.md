@@ -132,6 +132,35 @@ zoe serve --path var/zoe --listen 10.0.0.5:8100 \
 
 TLS needs a `HOST:PORT` address, not a socket. [Connect clients](clients.md#tls) gives the side of the clients.
 
+## Maintenance mode
+
+A drain empties one storage of its clients while the server and its other storages keep running. Use it before a pack with a full stop, a migration or a restore of that store.
+
+```sh
+zoe admin drain --admin 127.0.0.1:8101 --storage-name 1 --timeout 60
+```
+
+During the drain, the server:
+
+1. refuses each new client and each new transaction of the storage, with `StorageError`; a stock client tries again later;
+2. lets each transaction whose vote passed finish, for `--timeout` at most, the `--shutdown-timeout` of the server by default;
+3. closes each connection of the storage as at a stop: the client gets the reply of each `tpc_finish` that the server received, then a clean close;
+4. checks that the store holds no lock and folds its log.
+
+Then the command prints the report, one JSON object, and exits with 0:
+
+```json
+{"storages":[{"storage":"1","state":"drained","connections_closed":12,"transactions_finished":3,"transactions_aborted":1,"last_tid":"0x03f1a2b3c4d5e6f7"}]}
+```
+
+The storage stays drained: it accepts no client and commits nothing. The server keeps the store open, so no other process opens it. `/readyz` gives 503 with the line `1: drained`, and the metric `zoe_maintenance` is 1. Without `--storage-name`, the drain acts on every storage. To serve again:
+
+```sh
+zoe admin resume --admin 127.0.0.1:8101 --storage-name 1
+```
+
+The mode does not survive a restart: a server that starts serves every storage. A SIGTERM during a drain stops the server as usual. [The zoe command](../reference/cli.md#zoe-admin) gives the options.
+
 ## Stop
 
 SIGTERM and SIGINT stop the server. At a stop, the server:

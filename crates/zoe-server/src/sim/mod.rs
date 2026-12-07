@@ -14,7 +14,9 @@
 //! and each client runs `zoe-client`. Both reach their tasks, their
 //! threads, the network and the time through a runtime trait, and the
 //! simulator gives its own runtime. With `Simulation::feed`, a consumer
-//! reads the feed on the admin port, which runs `admin::connection`.
+//! reads the feed on the admin port, which runs `admin::connection`. With
+//! `Simulation::drain`, an actor drains the storage through the admin port
+//! and resumes it.
 //!
 //! The driver is an executor of its own. It polls the tasks and runs the
 //! blocking threads of the server and the fold of the store one at a time.
@@ -28,6 +30,7 @@
 mod client;
 mod common;
 mod disk;
+mod drain;
 mod feed;
 mod net;
 mod pool;
@@ -46,12 +49,13 @@ use std::time::Duration;
 use zoe_core::vfs::MemVfs;
 use zoe_core::{Clock, Oid, Options, Store, Tid};
 
-use crate::admin::Health;
+use crate::admin::{Calls, Health};
 use crate::defaults;
 use crate::feed::Feeds;
 use crate::protocol::{NamedStorage, Pool, Queues, STORAGE_NAME, Stopping, Storages};
 use client::SimClient;
 use disk::{Caches, CheckClock, SimClock, SimVfs};
+use drain::SimDrain;
 use feed::SimFeed;
 use pool::SimPoolClient;
 use rng::Rng;
@@ -75,6 +79,10 @@ const DEFAULT_DELAY: Duration = Duration::from_millis(2);
 /// The longest simulated time that the consumer of the feed takes to catch
 /// up after the clients end.
 const CATCH_UP: Duration = Duration::from_secs(600);
+
+/// The time that the voted transactions have to finish in a drain: the
+/// default shutdown timeout of `zoe serve`.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The directory of the store, as the status of the server names it. It
 /// does not exist: the store is on a `MemVfs`, so `get_info` gives the
@@ -250,6 +258,12 @@ pub struct Report {
     /// With `Simulation::feed`, the streams that the consumer opened: each
     /// one got the head of a reply 200.
     pub feed_streams: usize,
+    /// With `Simulation::drain`, the drains that gave a report.
+    pub drains: usize,
+    /// With `Simulation::drain`, what the actor of the drain found wrong: a
+    /// reply that is not 200, a lock held after the report, and a commit
+    /// after the last tid of the report before the resume.
+    pub drain_faults: Vec<String>,
 }
 
 /// A run of the server and its clients.
@@ -274,6 +288,8 @@ pub struct Simulation {
     split_merges: bool,
     /// A consumer reads the feed of the storage.
     feed: bool,
+    /// An actor drains the storage once and resumes it.
+    drain: bool,
 }
 
 impl Simulation {
@@ -292,6 +308,7 @@ impl Simulation {
             slow_syncs: false,
             split_merges: false,
             feed: false,
+            drain: false,
         }
     }
 
@@ -394,6 +411,22 @@ impl Simulation {
         self
     }
 
+    /// With `true`, an actor drains the storage once through the admin
+    /// port (`POST /admin/drain`), after a number of acknowledged commits
+    /// that the seed chooses in the first half of the commits, or when the
+    /// writers end. At the report, it checks that the lock table is empty
+    /// and that the last tid of the store is the last tid of the report. It
+    /// waits 1 to 200 ms, checks the last tid again, and resumes the
+    /// storage (`POST /admin/resume`). The run ends after the resume. The
+    /// report gives the drains (`Report::drains`) and the faults
+    /// (`Report::drain_faults`). Do not combine it with `crashes`: a crash
+    /// ends the maintenance mode.
+    #[must_use]
+    pub fn drain(mut self, drain: bool) -> Self {
+        self.drain = drain;
+        self
+    }
+
     /// Inject `faults`.
     #[must_use]
     pub fn faults(mut self, faults: Faults) -> Self {
@@ -407,6 +440,10 @@ impl Simulation {
         assert!(
             self.pool.is_none() || self.crashes == 0,
             "a run with pools has no crash"
+        );
+        assert!(
+            !self.drain || self.crashes == 0,
+            "a run with a drain has no crash"
         );
         Driver::new(self).run()
     }
@@ -548,9 +585,21 @@ impl Driver {
                 Box::pin(consumer.run()),
             );
         }
+        if self.plan.drain {
+            // The actor is the client after the writers and the consumer.
+            let id = clients + usize::from(self.plan.feed);
+            let mut state = self.shared.lock();
+            let actor = SimDrain {
+                shared: Arc::clone(&self.shared),
+                id,
+                after: state.rng.below(self.plan.commits as u64 / 2 + 1) as usize,
+                rng: state.rng.fork(),
+            };
+            state.spawn(&self.shared.ready, Owner::Client(id), Box::pin(actor.run()));
+        }
         self.adopt();
         let mut steps = 0u64;
-        while self.shared.lock().clients_done < clients {
+        while self.running() {
             steps += 1;
             assert!(steps < MAX_STEPS, "the run does not end:\n{}", self.tail());
             self.fire_timers();
@@ -588,6 +637,13 @@ impl Driver {
         report.crash_phases = std::mem::take(&mut self.crash_phases);
         report.store_tids = tids.into_iter().collect();
         report
+    }
+
+    /// Tell if the run goes on: a writer runs, or the actor of the drain
+    /// did not end.
+    fn running(&self) -> bool {
+        let state = self.shared.lock();
+        state.clients_done < self.plan.clients || (self.plan.drain && !state.drain_done)
     }
 
     /// Run until the consumer of the feed got the last tid of the store
@@ -661,6 +717,11 @@ impl Driver {
                 let (_, never) = Stopping::new();
                 let (_, ready) = tokio::sync::watch::channel(false);
                 let health = Health::new(ready);
+                health.calls(Calls {
+                    storages: vec![storage.exported()],
+                    pool: pool.clone(),
+                    timeout: DRAIN_TIMEOUT,
+                });
                 health.feeds(Feeds::new(
                     vec![storage.exported()],
                     pool.clone(),

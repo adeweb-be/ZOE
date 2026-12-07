@@ -13,6 +13,7 @@
 //! changes nothing on disk. `zoe serve` also reads its configuration file
 //! before it opens a file.
 
+mod admin;
 mod backup;
 mod catalog;
 #[cfg(feature = "serve")]
@@ -114,6 +115,9 @@ enum Command {
     /// tid, one JSON line each, from its admin port, and follow the new
     /// ones.
     Feed(feed::FeedArgs),
+    /// Drain a storage of zoe serve into maintenance mode, or resume it,
+    /// through its admin port.
+    Admin(admin::AdminArgs),
     /// Check the checksums, the blob files, the references and the classes
     /// of a store, or compare the dumps of a backup directory with it, and
     /// change nothing. Exit with 1 on a finding.
@@ -145,6 +149,7 @@ impl Command {
             Self::Serve(_) => "serve",
             Self::Mcp(_) => "mcp",
             Self::Feed(_) => "feed",
+            Self::Admin(_) => "admin",
             Self::Verify(_) => "verify",
             Self::Scrub(_) => "scrub",
             Self::Backup(_) => "backup",
@@ -316,6 +321,7 @@ fn run(cli: &Cli, clock: &dyn Clock, out: &mut dyn Write) -> i32 {
         Command::Serve(args) => serve::run(args, out),
         Command::Mcp(args) => mcp::run(args),
         Command::Feed(args) => feed::run(args, out),
+        Command::Admin(args) => admin::run(args, out),
         Command::Verify(args) => verify::run(args, out),
         Command::Scrub(args) => scrub::run(args, out),
         Command::Backup(args) => backup::run(args, out),
