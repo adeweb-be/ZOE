@@ -38,7 +38,7 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_DATA_FS_BLOB_DIR` | `zoe convert` | the blob directory of the `Data.fs` |
 | `ZOE_FORCE` | `zoe convert` | a boolean: convert a store with the data of `zoe.plone` into a `Data.fs` |
 | `ZOE_DAYS` | `zoe pack` | pack as of this number of days ago |
-| `ZOE_DRY_RUN` | `zoe pack` | a boolean: report and change nothing |
+| `ZOE_DRY_RUN` | `zoe pack`, `zoe rename-class` | a boolean: report and change nothing |
 | `ZOE_CATALOG` | `zoe catalog rebuild-text` | the oid of the one catalog whose text index the command rebuilds |
 | `ZOE_STORAGE` | `zoe serve` | one store, as `NAME=PATH` |
 | `ZOE_CONFIG` | `zoe serve` | the configuration file |
@@ -62,13 +62,14 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_TLS_KEY` | `zoe serve` | the private key of the server |
 | `ZOE_TLS_CLIENT_CA` | `zoe serve` | the CA certificates of the clients |
 | `ZOE_TLS_READ_ONLY_CLIENT_CA` | `zoe serve` | the CA certificates of the read-only clients |
-| `ZOE_FORMAT` | `zoe verify` | the format of the report: `text` or `json` |
+| `ZOE_FORMAT` | `zoe verify`, `zoe rename-class` | the format of the report: `text` or `json` |
 | `ZOE_CLASSES` | `zoe verify` | the file of the classes of the application |
 | `ZOE_BACKUP` | `zoe verify` | the backup directory to compare with the store |
 | `ZOE_SCRATCH` | `zoe verify` | the directory of the copy of `--backup` |
 | `ZOE_ADMIN` | `zoe feed` | the address of the admin port of the server |
 | `ZOE_STORAGE_NAME` | `zoe feed` | the storage name of the feed; `1` when not set |
 | `ZOE_AFTER` | `zoe feed` | the tid after which the feed starts |
+| `ZOE_MAP` | `zoe rename-class` | the map of the old and the new class names |
 | `ZOE_TO` | `zoe backup` | the backup directory |
 | `ZOE_FROM` | `zoe restore` | the backup directory |
 
