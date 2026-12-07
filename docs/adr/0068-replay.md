@@ -96,7 +96,7 @@ The server records, not the client: it holds the staged pickles, the serials, th
 
 ### 4. An encrypted store
 
-An encrypted store (ADR 0065, proposed) refuses the file of the records of conflicts: `zoe serve` with `--conflict-log` on an encrypted store, and `zoe.Storage` with `conflict_log` and a key, fail at the start with a usage error that names both. A record holds the pickles of a refused save in plain bytes, outside the sealed frames.
+An encrypted store (ADR 0065) refuses the file of the records of conflicts: `zoe serve` with `--conflict-log` on an encrypted store, and `zoe.Storage` with `conflict_log` and a key, fail at the start with a usage error that names both. A record holds the pickles of a refused save in plain bytes, outside the sealed frames.
 
 The read sets stay allowed: they go in the transaction row, which an encrypted store seals as any frame. So on an encrypted store `zoe replay TID` works and `zoe replay --conflict` does not.
 
