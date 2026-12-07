@@ -1014,15 +1014,18 @@ docs:
     mdbook build docs
 
 # Move each named package to its newest release in the lock file of each uv
-# project that locks it. The other packages and projects stay as they are.
-# The lock of ci/ reads ci/sdk, which `dagger develop --mod ci` writes.
+# project that locks it. A package that the pyproject.toml of a project names
+# and that its lock does not hold yet goes into the lock at its newest
+# release. The other packages and projects stay as they are. The lock of ci/
+# reads ci/sdk, which `dagger develop --mod ci` writes.
 lock +packages:
     #!/usr/bin/env bash
     set -euo pipefail
     for lock in $(git ls-files '*uv.lock'); do
         dir="$(dirname "$lock")"
         for pkg in {{ packages }}; do
-            if grep -qx "name = \"$pkg\"" "$lock"; then
+            if grep -qx "name = \"$pkg\"" "$lock" \
+                || grep -qE "^[[:space:]]*\"$pkg[][<>=!~; \"]" "$dir/pyproject.toml"; then
                 echo "== $dir: $pkg"
                 uv lock --directory "$dir" --upgrade-package "$pkg"
             fi

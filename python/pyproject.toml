@@ -25,6 +25,9 @@ dev = [
     # The test of the posting-dict rule indexes documents with the text
     # index of Products.ZCatalog, Products.ZCTextIndex.
     "Products.ZCatalog",
+    # The test of zoe rename-class compares its records with those of
+    # zodbupdate, which renames classes with Python.
+    "zodbupdate>=3",
 ]
 
 [tool.uv]
