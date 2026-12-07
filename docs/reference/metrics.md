@@ -60,6 +60,9 @@ Each metric has the label `storage`, the storage name. A duration is a histogram
 | `zoe_feed_clients` | gauge | `storage` | The open streams of the feed of the storage. |
 | `zoe_feed_messages_total` | counter | `storage` | The messages that the streams of the feed of the storage wrote. |
 | `zoe_backlog_bytes` | gauge | `storage` | The backlog of the write-ahead log, in bytes: the commits that the log holds and the tables do not hold yet. |
+| `zoe_scrub_frames_total` | counter | `storage` | The frames that the walks of the scrub of the store read (`--scrub-interval`), the walks that a stop ended included. |
+| `zoe_scrub_faults` | gauge | `storage` | The faults that the last whole walk of the scrub of the store found, 0 before the end of the first walk. |
+| `zoe_scrub_last_end_seconds` | gauge | `storage` | The end of the last whole walk of the scrub of the store, in seconds since the Unix epoch, 0 before the end of the first walk. |
 | `zoe_catalog_queries_total` | counter | `storage`, `path` | The `catalog_query` calls that the catalog mirrors of the store read (ADR 0059). `path="native"`: the mirror answered. `path="python"`: the reply gave a reason of the server. |
 | `zoe_catalog_query_latency_seconds` | histogram | `storage` | The time of each catalog query in the server, its wait for the mirror included. |
 | `zoe_catalog_fallbacks_total` | counter | `storage`, `reason`, `side` | The catalog queries that took the Python path, by the reason that the server decided; `side` is `server`. A query before the mirrors of the store start counts too (`not_registered`). `stale` counts the queries that read a structure that a shadow rebuild builds again. A reason has no sample before its first query. |
@@ -98,6 +101,8 @@ Some lines that an operator looks for:
 | INFO | `a stream of the feed starts` | `storage`, `client`, `from` |
 | INFO | `a stream of the feed ends:` and the reason | `storage`, `client`, `from`, `last_tid`, `messages` |
 | WARN | `the feed cannot read the store:` and the error | `storage` |
+| ERROR | `the scrub found a fault`, once for each fault in each walk; never a payload, a text or a key of a namespace | `storage`, `space` (the key space), `key` (as `zoe scrub` writes it), `problem` |
+| WARN | `a walk of the scrub still runs at the end of the shutdown timeout: its store does not close cleanly` | none |
 | WARN | `the shutdown timeout ends: closing the connections that remain` | none |
 
 ## Traces

@@ -33,6 +33,7 @@ pub(crate) mod negotiation;
 mod outbox;
 mod pipeline;
 mod resolution;
+pub(crate) mod scrub;
 mod send_queue;
 mod session;
 mod status;
