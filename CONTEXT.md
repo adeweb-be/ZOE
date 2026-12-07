@@ -305,12 +305,28 @@ The removal of record versions that no reader can reach, older than a given tid.
 _Avoid_: garbage collection, compaction, vacuum
 
 **Pack watermark**:
-The tid of the last pack, which the first batch of a pack writes in the store; undo never reaches back past it, and a pack at an earlier tid does nothing.
+The tid of the last pack, which the first batch of a pack writes in the store; undo never reaches back past it, and a pack at an earlier tid does nothing. Only a revert lowers it: to the watermark before the pack that the revert gives back (ADR 0066).
 _Avoid_: pack horizon, low-water mark
 
 **Retention window**:
-The period during which records that a pack removed can still be restored.
+The rows that one pack removed, kept in `pack_window` under its pack tid until its close time; until then a revert can give them back (ADR 0066).
 _Avoid_: grace period, trash
+
+**Revert**:
+`zoe pack --revert`: the offline command that gives back the retention window at the pack watermark, whole or not at all, and sets the watermark back to the one before that pack; the commits after the pack stay.
+_Avoid_: undo (that undoes one transaction), restore (that is a restore transaction or a restore of dumps), rollback
+
+**Close of a window**:
+The removal of a retention window whose close time has passed: first its header, after which no revert can give it back, then its rows and its blob files. The close time is in the header: the time of the pack plus the `pack-retention` that the pack ran with.
+_Avoid_: expiry, purge
+
+**Mark**:
+A row of `pack_marks`: a revision `(oid, tid)` and an owner, set by a keep and cleared by a release in a transaction; a pack keeps a marked revision while a mark names it. It is not the mark phase of a pack, the walk of the references from the root that finds the objects that a reader can reach.
+_Avoid_: pin, hold
+
+**Kept revision**:
+A revision that a pack would remove and that a mark keeps: the pack moves it out of `records` into `pack_kept`, where only `loadSerial` and `loadBlob` read it.
+_Avoid_: pinned record, version (a version is the set of records that the versioning backend marks)
 
 **Fork**:
 A copy-on-write store over a base store at a fixed tid; its writes never go back to the base.
