@@ -24,8 +24,9 @@ mod txn;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use rmcp::service::ServerInitializeError;
-use rmcp::transport::IntoTransport;
+use rmcp::model::JsonRpcMessage;
+use rmcp::service::{RxJsonRpcMessage, ServerInitializeError, TxJsonRpcMessage};
+use rmcp::transport::{IntoTransport, Transport};
 use rmcp::{RoleServer, ServiceExt};
 use zoe_core::Store;
 use zoe_loupe::Folder;
@@ -43,8 +44,8 @@ pub enum Error {
         source: zoe_loupe::Error,
     },
 
-    /// The MCP session fails. For example, the client closes stdin before
-    /// the `initialize` request.
+    /// The MCP session fails. For example, the first message of the client
+    /// is a notification.
     #[error("the MCP session failed: {0}")]
     Session(String),
 }
@@ -99,12 +100,31 @@ pub fn serve_stdio(path: &Path, blob_dir: Option<&Path>) -> Result<(), Error> {
 
 /// Serve the read-only ops tools of `folder` on `transport`. Return when
 /// the client closes the transport, also before the `initialize` request.
+/// Fail when the first message of the client is a notification.
 async fn serve<T, E, A>(folder: Folder, transport: T) -> Result<(), Error>
 where
     T: IntoTransport<RoleServer, E, A>,
     E: std::error::Error + Send + Sync + 'static,
 {
     let session = |error: &dyn std::fmt::Display| Error::Session(error.to_string());
+    // rmcp drops a notification that comes before the first request, and
+    // the session waits. So read the first message here.
+    let mut transport = transport.into_transport();
+    let first = match transport.receive().await {
+        // The client closed the transport before `initialize`. Nothing
+        // failed.
+        None => return Ok(()),
+        Some(JsonRpcMessage::Notification(_)) => {
+            return Err(Error::Session(
+                "the first message is a notification, not a request".to_owned(),
+            ));
+        }
+        Some(message) => message,
+    };
+    let transport = Replay {
+        first: Some(first),
+        transport,
+    };
     let service = match ops::Ops::new(folder).serve(transport).await {
         Ok(service) => service,
         // The client closed the transport before `initialize`. Nothing
@@ -114,6 +134,37 @@ where
     };
     service.waiting().await.map_err(|e| session(&e))?;
     Ok(())
+}
+
+/// A transport that gives a message that `serve` already read, and then
+/// the messages of `transport`.
+struct Replay<T> {
+    /// The message that `serve` read, until rmcp receives it.
+    first: Option<RxJsonRpcMessage<RoleServer>>,
+    /// The transport of the client.
+    transport: T,
+}
+
+impl<T: Transport<RoleServer>> Transport<RoleServer> for Replay<T> {
+    type Error = T::Error;
+
+    fn send(
+        &mut self,
+        item: TxJsonRpcMessage<RoleServer>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        self.transport.send(item)
+    }
+
+    async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
+        match self.first.take() {
+            Some(message) => Some(message),
+            None => self.transport.receive().await,
+        }
+    }
+
+    async fn close(&mut self) -> Result<(), Self::Error> {
+        self.transport.close().await
+    }
 }
 
 #[cfg(test)]
@@ -199,5 +250,15 @@ mod tests {
         let line = b"{\"jsonrpc\": \"2.0\", \"method\": \"notifications/initialized\"}\n";
         let (result, _) = session(folder("no-initialize"), line);
         assert!(matches!(result, Err(Error::Session(_))), "{result:?}");
+    }
+
+    #[test]
+    fn a_notification_after_a_first_request_does_not_fail_the_session() {
+        let lines = b"{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"ping\"}\n\
+            {\"jsonrpc\": \"2.0\", \"method\": \"notifications/initialized\"}\n";
+        let (result, output) = session(folder("request-then-notification"), lines);
+        assert!(result.is_ok(), "{result:?}");
+        let reply: serde_json::Value = serde_json::from_str(output.trim()).unwrap();
+        assert_eq!(reply["id"], 1, "{output}");
     }
 }
