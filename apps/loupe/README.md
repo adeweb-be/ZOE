@@ -2,7 +2,7 @@
 
 Loupe is the desktop inspector and editor for ZOE stores and servers: a Tauri 2 application with a React and TypeScript window, built with Vite. Its Rust side is the `zoe-loupe` crate.
 
-Loupe has folder mode, the object browser, time travel and the space screen. It opens a store folder read-only and holds the lock of the store, so a running instance and Loupe never share a store. It shows the root, follows references and resolves Plone paths. For each object it shows the class, the oid, the serial, the size, the decoded state, the outbound references and the history. It writes to the folder only to repair a store that a writer left open (ADR 0032): then it writes the database file once, at the open, and the window says so with the same text as the commands, `<path>: the store was not closed cleanly: repaired the store`. It writes nothing to a store that was closed cleanly.
+Loupe has folder mode, the object browser, time travel and the space screen. It opens a store folder read-only and holds the lock of the store, so a running instance and Loupe never share a store. It shows the root, follows references and resolves Plone paths. For each object it shows the class, the oid, the serial, the size, the decoded state, the outbound and inbound references and the history. It writes to the store only to repair a store that a writer left open (ADR 0032): then it writes the database file once, at the open, and the window says so with the same text as the commands, `<path>: the store was not closed cleanly: repaired the store`. It changes no byte of a store that was closed cleanly. It keeps its reverse-reference index, which gives the inbound references, in the directory `loupe-index` of the store folder.
 
 Time travel has three parts:
 
@@ -43,6 +43,7 @@ Outside the profile, the recipe stops and prints this command. The recipes run `
 | `src/ObjectTree.tsx` | the virtualised tree: the root, and below each object its outbound references |
 | `src/ObjectPane.tsx` | the path bar and the facts, the state, the references and the history of one object |
 | `src/History.tsx` | the history of one object and the diff view |
+| `src/Inbound.tsx` | the inbound references of one object, from the reverse-reference index |
 | `src/Space.tsx` | the space screen: paths, classes, blobs, largest objects, growth and the pack dry run |
 | `src/Treemap.tsx` | the treemap of the items of a path, laid out with d3 |
 | `src/Timeline.tsx` | the timeline of the growth, with d3 scales and shapes |
@@ -73,6 +74,7 @@ Oids and tids are strings in ZODB form, as `ZODB.utils.oid_repr` writes them: `0
 | `space` | `largest` | the space of the store as of its last transaction. A background job. |
 | `path_space` | `path` | the space of the Plone path and of its items, as of the last transaction. A background job. |
 | `reclaimable` | `tid`, a tid or null | what a pack at the tid, or at the last transaction, would remove. A background job. |
+| `inbound` | `oid` | the inbound references of the object, from the reverse-reference index of the last transaction |
 
 `root`, `object` and `resolve` read as of the tid of the switch. The switch includes its own tid, and every read of one call uses that tid. `open_folder` sets the switch to null.
 
@@ -90,9 +92,11 @@ A reclaim is `{ tid, records, bytes, objects, blobs, blob_bytes, by_class }`: th
 
 A background job runs in a thread of the blocking pool, so the window and the other commands go on. While it runs, the Rust side sends `job-progress` events, at most ten each second: `{ job, walk, done }`, where `job` is `space`, `pathSpace` or `reclaimable`, `walk` is `records`, `transactions` or `objects`, and `done` counts the items read. `open_folder` stops the jobs of the folder that is open, and waits until they end, so that the store lock goes. A stopped job fails with `stopped`. The pack dry run has no steps: it sends no event, it cannot stop, and `open_folder` waits for its end.
 
+`open_folder` also starts the index job, a background job without a command: it opens the reverse-reference index of the folder in `loupe-index`. It reads the file, catches it up to the last transaction, or builds it, and writes it back (the module documentation of `crates/zoe-loupe/src/inbound.rs` gives the rules). It sends `job-progress` events with the job `index` and the walk `records`, and the event `index-state` when it ends. `inbound` gives `{ state: "building" }` while the job runs, `{ state: "ready", tid, sources }` with the tid of the index and the oids of the sources in ascending order, or `{ state: "failed", failure }` with the failure of the job. A list is whole or absent. The index is of the last transaction, whatever the switch holds. `open_folder` stops the index job of the folder that is open, as it stops the other jobs; a stopped job writes nothing.
+
 A change is `{ path, before, after }`. `path` is a JSON pointer into the two states, and `""` is the whole state. A side that does not have the value has no field. The diff compares the decoded trees, not the bytes: key order, memo puts and opcode width are not changes, and a reference compares by oid. The module documentation of `crates/zoe-loupe/src/diff.rs` gives the rules and the limits. A value that the state cuts can change in a part that does not show; then the two sides of the change look the same, and the view says so. The comparisons of one diff also have a work budget. Past it, each pair that the diff did not compare is a change: the diff can show a change that is not one, but it never misses a change. A deletion has no state: against a deletion, the diff is one change of the whole state without a value on the side of the deletion.
 
-A command that fails gives `{ kind, ...parameters }`, for example `{ "kind": "noObject", "path": "/site/x", "segment": "x" }`. The kinds are `noFolder`, `noStore`, `locked`, `notRepaired`, `noRecord`, `noRecordAsOf`, `noObject`, `refused`, `badId`, `stopped` and `other`. `notRepaired` has the `message` of a store that was not closed cleanly and whose repair failed, with the error of the system, for example on a read-only file system: Loupe must write the database file once to repair the store. `noRecordAsOf` has the oid and the tid of the view: a later transaction creates the object. The window shows the UI string `error.<kind>` of the catalog, with the parameters.
+A command that fails gives `{ kind, ...parameters }`, for example `{ "kind": "noObject", "path": "/site/x", "segment": "x" }`. The kinds are `noFolder`, `noStore`, `locked`, `notRepaired`, `noRecord`, `noRecordAsOf`, `noObject`, `refused`, `badId`, `stopped`, `indexNotWritten` and `other`. `indexNotWritten` has the `message` of a failed write of the index, for example in a folder that Loupe cannot write. `notRepaired` has the `message` of a store that was not closed cleanly and whose repair failed, with the error of the system, for example on a read-only file system: Loupe must write the database file once to repair the store. `noRecordAsOf` has the oid and the tid of the view: a later transaction creates the object. The window shows the UI string `error.<kind>` of the catalog, with the parameters.
 
 The pane shows the start of a large state, and a button shows all of it.
 
@@ -106,4 +110,4 @@ Each run writes the fixture store of the `zoe-loupe` tests into a new temporary 
 
 ## Not built yet
 
-Server mode, the live tail, the space screen in server mode, operations, editing, undo, inbound references and catalog paths.
+Server mode, the live tail, the space screen in server mode, operations, editing, undo and catalog paths.
