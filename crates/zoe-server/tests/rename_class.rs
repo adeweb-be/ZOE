@@ -388,8 +388,7 @@ fn a_renamed_blob_record_keeps_its_blob_file() {
     assert_eq!(store.load_serial(Oid(1), tid).unwrap(), data);
     for at in [tid, renamed] {
         let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut store.open_blob(Oid(1), at).unwrap(), &mut bytes)
-            .unwrap();
+        std::io::Read::read_to_end(&mut store.open_blob(Oid(1), at).unwrap(), &mut bytes).unwrap();
         assert_eq!(bytes, content, "the blob of tid {}", at.hex());
     }
     // As an undo does, the new revision links the blob file of the old
@@ -428,7 +427,13 @@ fn a_map_that_does_not_read_fails_before_the_store_opens() {
     }
     let missing = dir.join("missing.map");
     let output = zoe(
-        &["rename-class", "--path", s(&store_dir), "--map", s(&missing)],
+        &[
+            "rename-class",
+            "--path",
+            s(&store_dir),
+            "--map",
+            s(&missing),
+        ],
         &[],
     );
     assert_exit(&output, 1, "a missing map");

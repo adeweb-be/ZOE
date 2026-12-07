@@ -491,7 +491,10 @@ mod tests {
         // A second rename finds nothing.
         let renamed = store.last_transaction();
         let again = rename_classes(&store, &map, "the map", false).unwrap();
-        assert_eq!((again.records, again.rewritten, again.transactions), (5, 0, 0));
+        assert_eq!(
+            (again.records, again.rewritten, again.transactions),
+            (5, 0, 0)
+        );
         assert_eq!(store.last_transaction(), renamed);
     }
 
@@ -524,13 +527,19 @@ mod tests {
         let stack_global = b"\x80\x04\x8c\x08app.old\x94\x8c\x04Item\x94\x93\x94.\x80\x04}\x94.";
         let tid = commit(
             &store,
-            &[(1, Some(stack_global.to_vec())), (2, Some(b"junk".to_vec()))],
+            &[
+                (1, Some(stack_global.to_vec())),
+                (2, Some(b"junk".to_vec())),
+            ],
         );
         let map = map("app.old.Item app.new.Item\n");
         let report = rename_classes(&store, &map, "the map", false).unwrap();
         assert_eq!(report.records, 2);
         assert_eq!(report.unreadable.len(), 1);
-        assert_eq!((report.unreadable[0].oid, report.unreadable[0].tid), (Oid(1), tid));
+        assert_eq!(
+            (report.unreadable[0].oid, report.unreadable[0].tid),
+            (Oid(1), tid)
+        );
         assert!(report.unreadable[0].error.contains("not supported"));
         assert_eq!(report.problems(), 1);
         assert_eq!(store.last_transaction(), tid);

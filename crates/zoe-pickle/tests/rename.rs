@@ -49,7 +49,10 @@ fn global(module: &str, name: &str) -> Global {
 /// The new name of `old` in these tests: another module and another name,
 /// of other lengths.
 fn moved(old: &Global) -> Global {
-    global(&format!("{}.moved", old.module), &format!("{}Moved", old.name))
+    global(
+        &format!("{}.moved", old.module),
+        &format!("{}Moved", old.name),
+    )
 }
 
 /// A map with one rename.
@@ -127,9 +130,12 @@ fn named_in(bytes: &[u8]) -> BTreeSet<(String, String)> {
     names
 }
 
+/// Classes, each as its module and its name.
+type Classes = BTreeSet<(String, String)>;
+
 /// Returns the classes that the modelled GLOBAL nodes of a record name,
 /// and the classes that a GLOBAL or an INST inside an opaque node names.
-fn classes_of(record: &[u8]) -> (BTreeSet<(String, String)>, BTreeSet<(String, String)>) {
+fn classes_of(record: &[u8]) -> (Classes, Classes) {
     let tree = decode_record(record).unwrap();
     let mut modelled = BTreeSet::new();
     let mut opaque = BTreeSet::new();

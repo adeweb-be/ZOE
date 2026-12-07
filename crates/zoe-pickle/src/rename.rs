@@ -79,9 +79,7 @@ impl Renames {
 
     /// Tells if the bytes of `record` can name an old class.
     fn may_name(&self, record: &[u8]) -> bool {
-        self.needles
-            .iter()
-            .any(|needle| contains(record, needle))
+        self.needles.iter().any(|needle| contains(record, needle))
     }
 }
 
@@ -271,11 +269,7 @@ impl Found<'_> {
     /// Returns the entry of the class `module.name` when the map names it.
     fn named(&mut self, module: &str, name: &str) -> Option<&mut Named> {
         self.renames.get(module, name)?;
-        Some(
-            self.classes
-                .entry(format!("{module}.{name}"))
-                .or_default(),
-        )
+        Some(self.classes.entry(format!("{module}.{name}")).or_default())
     }
 
     /// Counts a pair of strings `(module, name)` of an old class in the
@@ -298,7 +292,7 @@ impl Found<'_> {
     /// Counts each name of an old class in the bytes of an opaque node: a
     /// GLOBAL or an INST, and a memo get whose value is a GLOBAL of an old
     /// class. Each put of the node hides the value of its index.
-    fn opaque<'n>(&mut self, bytes: &[u8], memo: &mut HashMap<u32, Option<&'n Node>>) {
+    fn opaque(&mut self, bytes: &[u8], memo: &mut HashMap<u32, Option<&Node>>) {
         let mut pos = 0;
         while let Some(&opcode) = bytes.get(pos) {
             let rest = &bytes[pos + 1..];
@@ -451,7 +445,10 @@ mod tests {
         }
     }
 
-    fn map(pairs: &[((&str, &str), (&str, &str))]) -> Renames {
+    /// A class as its module and its name.
+    type Class<'a> = (&'a str, &'a str);
+
+    fn map(pairs: &[(Class<'_>, Class<'_>)]) -> Renames {
         let mut renames = Renames::new();
         for ((module, name), (new_module, new_name)) in pairs {
             renames.insert(global(module, name), global(new_module, new_name));
@@ -546,13 +543,9 @@ mod tests {
         // A state of 100,000 nested one-item lists that end in a GLOBAL.
         const DEPTH: usize = 100_000;
         let mut state = b"\x80\x03".to_vec();
-        for _ in 0..DEPTH {
-            state.push(b']');
-        }
+        state.extend(std::iter::repeat_n(b']', DEPTH));
         state.extend(b"cold\nItem\n");
-        for _ in 0..DEPTH {
-            state.push(b'a');
-        }
+        state.extend(std::iter::repeat_n(b'a', DEPTH));
         state.push(b'.');
         let record = [&b"\x80\x03cm\nC\n."[..], &state].concat();
         let renames = map(&[(("old", "Item"), ("new", "Item"))]);
