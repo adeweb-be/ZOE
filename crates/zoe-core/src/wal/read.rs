@@ -582,6 +582,25 @@ impl Backend for Logged {
         self.core.redb.sequence_names()
     }
 
+    fn scrub_rows(
+        &self,
+        table: crate::scrub::Table,
+        after: Option<&[u8]>,
+        limit: usize,
+        bytes: usize,
+    ) -> Result<Vec<crate::scrub::ScanRow>> {
+        // The tables alone: `scrub_log` reads the entries of the backlog
+        // from the disk.
+        self.core.redb.scrub_rows(table, after, limit, bytes)
+    }
+
+    fn scrub_log(
+        &self,
+        each: &mut dyn FnMut(crate::scrub::LogItem) -> std::ops::ControlFlow<()>,
+    ) -> std::ops::ControlFlow<()> {
+        self.scrub(each)
+    }
+
     fn kv_row(&self, flavour: Flavour, row: &[u8]) -> Result<Option<Bytes>> {
         let core = &self.core;
         if let Some((p, table)) = core.view()

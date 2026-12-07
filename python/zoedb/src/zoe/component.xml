@@ -461,6 +461,19 @@
         transaction aborts. 0 closes no connection for this reason.
       </description>
     </key>
+    <key name="scrub-interval" datatype="string">
+      <description>
+        The time between two walks of the scrub of each store, in whole
+        seconds. A walk checks every checksum and logs each fault. 0, the
+        default, runs no walk.
+      </description>
+    </key>
+    <key name="scrub-rate" datatype="string">
+      <description>
+        The most bytes that a walk of the scrub reads in a second, such as
+        16MB. The default is 16MB.
+      </description>
+    </key>
     <key name="blocking-threads" datatype="string">
       <description>
         The number of threads that run the calls that read, for all the

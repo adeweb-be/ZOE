@@ -53,6 +53,30 @@ Each problem is a finding. A finding fails the command with exit code 1. The rep
 | `--format json` | get one JSON document for a program, with oids and tids as integers |
 | `--backup DIR` | compare the dumps of a backup directory with the store (see [Back up and restore](backup-restore.md#check-a-backup)) |
 
+## Scrub a store
+
+`zoe scrub` reads every frame and every blob file of the store, and checks each checksum and each blob hash. It lists every fault once, with its key space and its key, and goes on to the end. It reads no reference and no class: `zoe verify` does that. As `zoe verify`, it opens the store itself, so stop the Zope instance or the server first.
+
+```sh
+zoe scrub --path var/zoe
+```
+
+```text
+Scrubbed the store var/zoe
+  frames           152
+  bytes            48211
+  blob files       1
+  log entries      0
+Faults: 1
+  records oid 0x0000000000000002, tid 0x03f6db4f22222222: the frame fails its checksum
+```
+
+The walk reads the records, the blob records with their files, the transaction rows, the sequences, the rows of the KV namespaces, the text deltas, then the entries of the write-ahead log that the tables do not hold yet. It also checks that each record has its key in the transaction index and each key its record. A fault names a record by its oid and its tid, a row of a namespace by the namespace and a hash of its key, and a text delta by the catalog, the index, the rid and the tid. The report never holds the data of a record, a text or a key of a namespace.
+
+A fault fails the command with exit code 1. `--format json` gives one JSON document, and `--blob-dir DIR` reads the blob files of a store whose blobs are not in `blobs` in the store directory (see [The zoe command](../reference/cli.md#zoe-scrub)). A fault means damage: do as for a record or a blob that fails its check (see [A finding](#a-finding)).
+
+`zoe serve` scrubs its stores on a schedule, without a stop: `--scrub-interval 7d` walks each store once a week, on a thread of its own, at most `--scrub-rate` bytes in a second (16MB by default). Each walk logs each fault at ERROR, and `/metrics` gives `zoe_scrub_faults`, the faults of the last walk, and `zoe_scrub_last_end_seconds`, the end of the last walk (see [Admin port, metrics and logs](../reference/metrics.md)). Alert on `zoe_scrub_faults` above 0, and on a last end older than the interval.
+
 ## A store that was not closed cleanly
 
 A process that ends without a close leaves the database file open: after SIGKILL, a crash or a loss of power. Every commit that a client saw complete is in the file. But the file needs a repair before a read-only open.

@@ -14,7 +14,7 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | Variable | Read by | Value |
 | --- | --- | --- |
 | `ZOE_PATH` | every `zoe` subcommand, `<zoe>` | the directory of the store |
-| `ZOE_BLOB_DIR` | `zoe convert`, `zoe serve`, `zoe mcp`, `zoe verify`, `<zoe>` | the blob directory of the store |
+| `ZOE_BLOB_DIR` | `zoe convert`, `zoe serve`, `zoe mcp`, `zoe verify`, `zoe scrub`, `<zoe>` | the blob directory of the store |
 | `ZOE_BACKEND` | `<zoe>` | the backend of the store: `redb` |
 | `ZOE_LOCK_TIMEOUT` | `zoe serve`, `<zoe>` | the longest lock wait of a vote, in whole seconds |
 | `ZOE_EARLY_LOCKS` | `<zoe>` | a boolean: early write-intent locks of the hot classes |
@@ -56,13 +56,15 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_SHUTDOWN_TIMEOUT` | `zoe serve` | the longest time of a stop |
 | `ZOE_IDLE_TIMEOUT` | `zoe serve` | the longest idle time of a connection |
 | `ZOE_TRANSACTION_TIMEOUT` | `zoe serve` | the longest time of a transaction after its vote |
+| `ZOE_SCRUB_INTERVAL` | `zoe serve` | the time between two walks of the scrub of each store; `0`, no walk, when not set |
+| `ZOE_SCRUB_RATE` | `zoe serve` | the most bytes that a walk of the scrub reads in a second; `16MB` when not set |
 | `ZOE_BLOCKING_THREADS` | `zoe serve` | the threads of the read pool |
 | `ZOE_SHARED_BLOB_DIR` | `zoe serve` | a boolean: accept `storeBlobShared` |
 | `ZOE_TLS_CERT` | `zoe serve` | the certificate chain of the server |
 | `ZOE_TLS_KEY` | `zoe serve` | the private key of the server |
 | `ZOE_TLS_CLIENT_CA` | `zoe serve` | the CA certificates of the clients |
 | `ZOE_TLS_READ_ONLY_CLIENT_CA` | `zoe serve` | the CA certificates of the read-only clients |
-| `ZOE_FORMAT` | `zoe verify` | the format of the report: `text` or `json` |
+| `ZOE_FORMAT` | `zoe verify`, `zoe scrub` | the format of the report: `text` or `json` |
 | `ZOE_CLASSES` | `zoe verify` | the file of the classes of the application |
 | `ZOE_BACKUP` | `zoe verify` | the backup directory to compare with the store |
 | `ZOE_SCRATCH` | `zoe verify` | the directory of the copy of `--backup` |

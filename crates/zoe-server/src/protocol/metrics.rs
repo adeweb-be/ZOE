@@ -46,6 +46,10 @@
 //! - `zoe_clients_connected`: the connections that registered.
 //! - `zoe_invalidation_queue_depth`: the messages that wait in the deepest
 //!   hub queue among the connections of the storage.
+//! - `zoe_scrub_frames_total`, `zoe_scrub_faults`,
+//!   `zoe_scrub_last_end_seconds`: the frames that the walks of the scrub
+//!   read, the faults of the last whole walk, and the time of its end
+//!   (N13).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -183,6 +187,13 @@ pub(crate) struct Metrics {
     pub(crate) feed_clients: AtomicU64,
     /// The messages that the streams of the feed of the storage wrote.
     pub(crate) feed_messages: AtomicU64,
+    /// The frames that the walks of the scrub read.
+    pub(crate) scrub_frames: AtomicU64,
+    /// The faults of the last whole walk of the scrub.
+    pub(crate) scrub_faults: AtomicU64,
+    /// The end of the last whole walk of the scrub, in seconds since the
+    /// Unix epoch. 0 before the end of the first walk.
+    pub(crate) scrub_last_end: AtomicU64,
 }
 
 impl Metrics {
@@ -257,6 +268,9 @@ impl Default for Metrics {
             shadow_verifications: Default::default(),
             feed_clients: AtomicU64::new(0),
             feed_messages: AtomicU64::new(0),
+            scrub_frames: AtomicU64::new(0),
+            scrub_faults: AtomicU64::new(0),
+            scrub_last_end: AtomicU64::new(0),
         }
     }
 }
@@ -538,6 +552,27 @@ pub(crate) fn render(storages: &[Exported]) -> String {
         "The number of messages that the streams of the feed of the storage wrote, without the heartbeats.",
         &|s| get(&s.metrics.feed_messages),
     );
+    scalar(
+        &mut out,
+        "zoe_scrub_frames_total",
+        "counter",
+        "The number of frames that the walks of the scrub of the store read.",
+        &|s| get(&s.metrics.scrub_frames),
+    );
+    scalar(
+        &mut out,
+        "zoe_scrub_faults",
+        "gauge",
+        "The number of faults that the last whole walk of the scrub of the store found.",
+        &|s| get(&s.metrics.scrub_faults),
+    );
+    scalar(
+        &mut out,
+        "zoe_scrub_last_end_seconds",
+        "gauge",
+        "The end of the last whole walk of the scrub of the store, in seconds since the Unix epoch; 0 before the first one.",
+        &|s| get(&s.metrics.scrub_last_end),
+    );
     out
 }
 
@@ -607,7 +642,7 @@ mod tests {
         ]));
         one.metrics.locks_handed_off(2);
         let text = render(&[one, exported("a\"b")]);
-        assert_eq!(text.matches("# TYPE ").count(), 23);
+        assert_eq!(text.matches("# TYPE ").count(), 26);
         assert!(
             text.contains(
                 "zoe_writes_on_get_total{storage=\"1\",class=\"persistent.mapping.PersistentMapping\"} 3\n"

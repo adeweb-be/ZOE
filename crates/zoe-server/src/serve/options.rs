@@ -3,7 +3,7 @@
 
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -133,6 +133,8 @@ pub struct ServeOptions {
     pub(super) listen: Address,
     pub(super) admin_listen: Option<SocketAddr>,
     pub(super) feed_connections: NonZeroUsize,
+    pub(super) scrub_interval: Duration,
+    pub(super) scrub_rate: NonZeroU64,
     pub(super) queues: Queues,
     pub(super) lock_timeout: Option<Duration>,
     pub(super) cache_size: Option<usize>,
@@ -175,6 +177,8 @@ impl ServeOptions {
             listen: Address::Tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
             admin_listen: None,
             feed_connections: defaults::FEED_CONNECTIONS,
+            scrub_interval: Duration::ZERO,
+            scrub_rate: defaults::SCRUB_RATE,
             queues: Queues::DEFAULT,
             lock_timeout: None,
             cache_size: None,
@@ -221,6 +225,25 @@ impl ServeOptions {
     #[must_use]
     pub fn feed_connections(mut self, streams: NonZeroUsize) -> Self {
         self.feed_connections = streams;
+        self
+    }
+
+    /// Run a walk of the scrub of each store every `interval`: the first
+    /// one `interval` after the start, and each next one `interval` after
+    /// the end of the one before. A walk reads every frame and every blob
+    /// file of the store on a thread of its own, and logs each fault at
+    /// ERROR. Zero, the default, runs no walk.
+    #[must_use]
+    pub fn scrub_interval(mut self, interval: Duration) -> Self {
+        self.scrub_interval = interval;
+        self
+    }
+
+    /// Let a walk of the scrub read at most `rate` bytes in a second.
+    /// Without this call, the rate is 16 MiB in a second.
+    #[must_use]
+    pub fn scrub_rate(mut self, rate: NonZeroU64) -> Self {
+        self.scrub_rate = rate;
         self
     }
 
