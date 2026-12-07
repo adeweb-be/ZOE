@@ -2,6 +2,8 @@
 
 Status: accepted. The checkpoint of step 1 of ZOE-328; the human accepted it with the answers that "Decisions of the human at the checkpoint" lists. It adds a public wire contract on the admin port of `zoe serve`: the resource `GET /feed`, the form of its messages, its errors and its bound, and the rule that the later calls of the admin port follow (ZOE-347, ZOE-357). It adds the subcommand `zoe feed`, in the `zoe` binary only, the option `--feed-connections` of `zoe serve` with its keys, and two metrics. It changes no on-disk format, no message of the ZEO port and no public Python API. It records the decision Q3 of the plan of phase 7 (#689) and the point 2 that the human confirmed there.
 
+Amended by ADR 0068: the feed leaves out the key `zoe.read_set`.
+
 ## Context
 
 F23 asks for a change feed: a resumable stream of the committed transactions, with the tid, the oids and their classes, the user, the description and the extension, from any tid, on the admin port, for external indexers, cache purgers, Loupe and MCP. The section "Change feed" of the specification names a gRPC stream and a WebSocket. Q3 replaced both with one long-lived HTTP request that streams JSON lines. The gate item G2 is "an external indexer driven by the feed misses no commit through the kill loop".
