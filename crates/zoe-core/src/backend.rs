@@ -552,6 +552,77 @@ pub trait Backend: Send + Sync {
             format!("no test hook to create the table {name}").into(),
         ))
     }
+
+    /// Run `write` in one backend write of its own, outside the commit
+    /// sequencer, with no sync (ADR 0064, section 7). The next durable
+    /// commit of the store makes it durable. The write does not mark the
+    /// tables unsynced. Return the number of values that it removed. The
+    /// default fails: the backend keeps no derivation.
+    fn write_derivations(&self, _write: &DerivationWrite<'_>) -> Result<u64> {
+        Err(ZoeError::Backend("no derivations in this backend".into()))
+    }
+
+    /// Return the parts of the derivations from `from` to `to`, at most
+    /// `limit`, from one snapshot: each key with its frame as stored. With
+    /// `reverse`, the scan starts at `to`. The call checks no key: the
+    /// caller checks that each key is inside the scan and in its order. A
+    /// store without the table `derivations` gives none, and so does the
+    /// default.
+    fn derivation_rows(
+        &self,
+        _from: Bound<&[u8]>,
+        _to: Bound<&[u8]>,
+        _reverse: bool,
+        _limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        Ok(Vec::new())
+    }
+
+    /// Tell if the store has the table `derivations`: a put wrote it once.
+    /// The default gives false.
+    fn has_derivations(&self) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Write `bytes` as the stored frame of the part `key` of
+    /// `derivations`, or remove the part when `bytes` is `None`, in a
+    /// write transaction of its own. Only the test hook calls it. The
+    /// default fails.
+    #[cfg(feature = "testing")]
+    fn write_derivation_stored(&self, _key: &[u8], _bytes: Option<&[u8]>) -> Result<()> {
+        Err(ZoeError::Backend(
+            "no test hook for the derivations".into(),
+        ))
+    }
+}
+
+/// A write of the derivations: one backend write of its own, outside the
+/// commit sequencer (ADR 0064, section 7).
+pub enum DerivationWrite<'a> {
+    /// Put the value of one key. The write checks that the record of
+    /// `oid` at `tid` exists and is not a deletion, in the tables or in
+    /// the backlog of the log, or fails with `NoRecord`. It removes the
+    /// parts of the key, then writes `parts`. With `dead_before`, it also
+    /// removes each value of `oid` and `kind` of another tid whose next
+    /// record of `oid` is before `dead_before`.
+    Put {
+        oid: Oid,
+        tid: Tid,
+        kind: &'a str,
+        /// The key of the value without the number of the part.
+        prefix: &'a [u8],
+        /// The key and the frame of each part, from part 0.
+        parts: &'a [(Vec<u8>, Vec<u8>)],
+        dead_before: Option<Tid>,
+        /// A test hook that runs in the write, before its commit.
+        before_commit: Option<&'a (dyn Fn() + Send + Sync)>,
+    },
+    /// Remove every part of the value whose key without the number of the
+    /// part is `prefix`.
+    Delete { prefix: &'a [u8] },
+    /// Remove every part of at most `limit` values of `kind`, in key
+    /// order.
+    Drop { kind: &'a str, limit: usize },
 }
 
 /// A version that a commit writes: the oid, the serial of the previous
@@ -765,6 +836,14 @@ pub trait WriteTxn {
     /// default fails.
     fn migrate_format(&mut self) -> Result<()> {
         Err(ZoeError::Backend("no migration in this backend".into()))
+    }
+
+    /// Stage the removal of every part of every derivation of the record
+    /// of `oid` at `tid`. Return the number of values. A pack batch calls
+    /// it for each record that it removes. The default removes nothing: the
+    /// backend keeps no derivation.
+    fn remove_derivations(&mut self, _oid: Oid, _tid: Tid) -> Result<u64> {
+        Ok(0)
     }
 
     /// Commit the staged writes. The writes are durable when this returns.

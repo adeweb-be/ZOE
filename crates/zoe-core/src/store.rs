@@ -384,6 +384,9 @@ pub struct Store {
     pub(crate) text_reservations: crate::text::Reservations,
     /// The clear deltas of the indexes that the reads asked for.
     pub(crate) text_clears: crate::text::Clears,
+    /// The writes of the derivations that no sync covered yet (ADR 0064,
+    /// section 7). A sweep step then commits with a sync.
+    pub(crate) derivations: crate::derivation::Pending,
 }
 
 impl Store {
@@ -797,6 +800,7 @@ impl Store {
             write_log: options.write_log,
             text_reservations: crate::text::Reservations::default(),
             text_clears: crate::text::Clears::default(),
+            derivations: crate::derivation::Pending::default(),
         })
     }
 

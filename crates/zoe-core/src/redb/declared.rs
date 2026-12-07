@@ -2,9 +2,11 @@
 //! declarations that a store holds (ADR 0067, sections 3 and 5).
 //!
 //! The card of each mechanism writes its tables with the definitions of
-//! `tables`. Until then, only the test hook creates them. An open checks
-//! the declarations with `held`, after the row `format` and before any
-//! other read, and refuses the store at the first one.
+//! `tables`. Until then, only the test hook creates them. The derivations
+//! write `derivations` (`crate::derivation`). An open checks the
+//! declarations with `held`, after the row `format` and before any other
+//! read, and refuses the store at the first one of a mechanism that the
+//! build does not have.
 
 use std::collections::BTreeSet;
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
@@ -47,21 +49,22 @@ pub(crate) mod tables {
 /// Return the declarations of format 5 that the store of `txn` holds, in
 /// the order of the refusals: the rows of `declared::ROWS`, the ephemeral
 /// marker, then the tables of `declared::TABLES`. With `first`, stop at the
-/// first one.
+/// first one of a mechanism that the build does not have.
 pub(super) fn held(txn: &ReadTransaction, first: bool) -> Result<Vec<Declared>> {
     let mut held = Vec::new();
+    let stops = |declared: &Declared| first && !declared.mechanism.built();
     let meta = txn.open_table(META).map_err(backend)?;
     for row in declared::ROWS {
         if meta.get(row.name).map_err(backend)?.is_some() {
             held.push(row);
-            if first {
+            if stops(&row) {
                 return Ok(held);
             }
         }
     }
     if holds_marker(txn)? {
         held.push(declared::MARKER);
-        if first {
+        if stops(&declared::MARKER) {
             return Ok(held);
         }
     }
@@ -73,7 +76,7 @@ pub(super) fn held(txn: &ReadTransaction, first: bool) -> Result<Vec<Declared>> 
     for (table, _) in declared::TABLES {
         if names.contains(table.name) {
             held.push(table);
-            if first {
+            if stops(&table) {
                 return Ok(held);
             }
         }
@@ -82,9 +85,13 @@ pub(super) fn held(txn: &ReadTransaction, first: bool) -> Result<Vec<Declared>> 
 }
 
 /// Return the refusal of the first declaration that the store of `txn`
-/// holds, or `Ok` for a store that holds none.
+/// holds of a mechanism that the build does not have, or `Ok` for a store
+/// that holds none.
 pub(super) fn refuse_held(txn: &ReadTransaction) -> Result<()> {
-    match held(txn, true)?.first() {
+    match held(txn, true)?
+        .iter()
+        .find(|declared| !declared.mechanism.built())
+    {
         Some(declared) => Err(ZoeError::Format(declared.refusal())),
         None => Ok(()),
     }

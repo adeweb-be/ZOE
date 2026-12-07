@@ -11,13 +11,13 @@ use redb::ReadableTable;
 #[cfg(feature = "testing")]
 use super::KV_EXPIRY;
 use super::write::RedbWrite;
-use super::{
+use super::{derivation,
     BLOBS, Bounds, Db, META, META_PACK_WATERMARK, RECORDS, RedbBackend, SEQUENCES, TXN_OIDS, TXNS,
     backend, corrupt_index, corrupt_record, corrupt_txn, inside, kv, newest, open_optional,
     refused, text,
 };
 use crate::backend::{
-    Backend, BeforeSync, BlobRecord, Bytes, Record, RecordEncoding, RecordMeta, TxnIter, TxnMeta,
+    Backend, BeforeSync, BlobRecord, Bytes, DerivationWrite, Record, RecordEncoding, RecordMeta, TxnIter, TxnMeta,
     TxnRecords, Walk, WriteTxn,
 };
 use crate::clock::Clock;
@@ -595,6 +595,34 @@ impl Backend for RedbBackend {
 
     fn kv_row(&self, flavour: Flavour, row: &[u8]) -> Result<Option<Bytes>> {
         kv::row(&self.db, flavour, row)
+    }
+
+    fn write_derivations(&self, write: &DerivationWrite<'_>) -> Result<u64> {
+        self.write_derivations_with(write, &derivation::NoBacklog)
+    }
+
+    fn derivation_rows(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        reverse: bool,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        derivation::rows_of(&self.db, from, to, reverse, limit)
+    }
+
+    fn has_derivations(&self) -> Result<bool> {
+        derivation::has(&self.db)
+    }
+
+    #[cfg(feature = "testing")]
+    fn write_derivation_stored(&self, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
+        let Db::ReadWrite(db) = &self.db else {
+            return Err(ZoeError::ReadOnly);
+        };
+        let txn = db.begin_write().map_err(backend)?;
+        derivation::write_stored(&txn, key, bytes)?;
+        txn.commit().map_err(backend)
     }
 
     fn kv_rows(
