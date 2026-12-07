@@ -1,6 +1,6 @@
 # 0067. ZOE format 5: every row, table, tag, flag and stored form of phase 7, declared at once
 
-Status: proposed. Card ZOE-327. This record names `ZOE format 5`, the one format name of phase 7. It collects the sections "What format 5 declares" of ADR 0063 (forks), ADR 0064 (the outbox and the derivations), ADR 0065 (encryption at rest) and ADR 0066 (pack safety), and adds to them only the format name, the step of `zoe migrate` from format 4, the refusal of a build without a mechanism, and the rule of a row that this record does not list. The design of each mechanism stays in its own record. It changes the data model, a red zone. It extends `zoe migrate` (ADR 0060, section 2). It changes no wire message and no public Python API.
+Status: accepted. Card ZOE-327. This record names `ZOE format 5`, the one format name of phase 7. It collects the sections "What format 5 declares" of ADR 0063 (forks), ADR 0064 (the outbox and the derivations), ADR 0065 (encryption at rest) and ADR 0066 (pack safety), and adds to them only the format name, the step of `zoe migrate` from format 4, the refusal of a build without a mechanism, the rule of a row that this record does not list, and the points of those sections that it settles (section 7). The design of each mechanism stays in its own record. It changes the data model, a red zone. It extends `zoe migrate` (ADR 0060, section 2). It changes no wire message and no public Python API.
 
 ## Context
 
@@ -40,19 +40,20 @@ ZOE-327 writes each declaration of section 6 into the code of the format and put
 A build without a mechanism never gives data from a row, a table, a frame or an op of that mechanism. It refuses them:
 
 - **The store.** Every kind of open (writer, read-only, repairing, tables only) of a store that holds a declared `meta` row or a declared table of a mechanism that the build does not have fails with `Format`, and the message names the mechanism: forks, encryption at rest, the outbox, the derivations, the retention window, the marks, or the kept revisions. The refused open creates nothing and writes no row, as the refusal of a format name. `zoe migrate` reads the row `format` first and reports a store of format 5 as current (section 2).
-- **A frame.** In a store without the row `encryption`, a frame with the flag `0x01` is `Format`, never data (ADR 0065). A frame with any other flag bit is `Format`, as ADR 0020 says. In a build without forks, a frame whose branch id is not 0 is a damaged frame of its key space (ADR 0063).
+- **A frame.** In a store without the row `encryption`, a frame with the flag `0x01` is `Format`, never data (ADR 0065). A frame with any other flag bit is `Format`, as ADR 0020 says. In a build without forks, a frame whose branch id is not 0 is a damaged frame of its key space (ADR 0063), and an intent file whose branch id is not 0 is `Format` (section 7).
 - **An entry of the log.** An entry with the op 10, 11 or 12 fails the open that reads it (writer, repairing, migrating) with `Format`: an op that the build does not know.
 
 What "holds" means:
 
 - A store holds a table when the table exists in the database file of redb, also when the table holds no row.
 - A store holds a `meta` row when its key is in `meta`, whatever its value.
-- Each declared `meta` row and each declared table refuses the open by itself. ADR 0063 refuses the four other fork rows "at `fork_base`". A store that holds one of them without `fork_base` is refused all the same, with the message of forks.
+- A store holds the ephemeral marker when `kv_ephemeral` has a row whose key is the length of a namespace name and the name, with the empty key. The marker is the first key of its namespace, so the open finds it with one lookup for each ephemeral namespace.
+- Each declared `meta` row, the ephemeral marker and each declared table refuse the open by themselves. ADR 0063 refuses the four other fork rows "at `fork_base`". A store that holds one of them without `fork_base` is refused all the same, with the message of forks.
 
 **The order of the refusals.** An open reads the row `format` first. Then it checks the store in this order, and the first declaration that it finds gives the refusal:
 
 1. the row `encryption`;
-2. the fork rows: `fork_base`, `fork_tid`, `fork_base_txn`, `fork_branch`, `fork_base_blob_dir`;
+2. the fork rows: `fork_base`, `fork_tid`, `fork_base_txn`, `fork_branch`, `fork_base_blob_dir`, then the ephemeral marker;
 3. the tables, in the order of their tags: `outbox` (10), `outbox_consumers` (11), `derivations` (12), `pack_window` (13), `pack_marks` (14), `pack_kept` (15).
 
 So a store with the rows `encryption` and `fork_base` is refused as an encrypted store, and the message names encryption at rest. The row `encryption` comes first because ADR 0065 (section 2) has every open read it before any frame: a build that cannot open a seal reads nothing more of the store. The open reads the frames and the log only after these checks.
@@ -74,7 +75,7 @@ Each line is one declaration of section 6. The last column is what a build of ZO
 | 0063 | the branch id of an overlay | `meta` `fork_branch` | ZOE-330 | refuses the open; forks |
 | 0063 | the blob directory of the base | `meta` `fork_base_blob_dir` | ZOE-330 | refuses the open; forks |
 | 0063 | the branch id of a frame | header bytes 4 to 7 of every frame | ZOE-330 | a branch id other than 0 is a damaged frame of its key space |
-| 0063 | the ephemeral marker | a row of `kv_ephemeral` with the empty key, tag 7 | ZOE-330 | reads none; in a store that is not a fork, `zoe verify` reports the row |
+| 0063 | the ephemeral marker | a row of `kv_ephemeral` with the empty key, tag 7 | ZOE-330 | refuses the open; forks (section 7) |
 | 0063 | the generation row of a durable namespace in an overlay | the row of `kv_durable` with the empty key, tag 8; bytes unchanged | ZOE-330 | no change |
 | 0063 | `last_tid`, `next_oid` and `object_count` of an overlay | `meta`; bytes unchanged | ZOE-330 | no change |
 | 0064 | the messages | table `outbox`, tag 10 | ZOE-334 | refuses the open; the outbox |
@@ -93,7 +94,7 @@ Each line is one declaration of section 6. The last column is what a build of ZO
 | 0066 | the removal of a mark in the log | op 12 | ZOE-360 | `Format` at the read of the entry |
 | 0066 | the pack watermark | `meta` `pack_watermark`; bytes unchanged, a revert can lower it | ZOE-341 | no change |
 
-ADR 0065 also gives ZOE-327 a known-answer vector: the row `encryption`, one sealed frame, and the sealed blob files of blobs of 0 and of 65,537 bytes (section 6.3). ZOE-337 and ZOE-338 test their bytes against it.
+ADR 0065 also gives a known-answer vector: the row `encryption`, one sealed frame, and the sealed blob files of blobs of 0 and of 65,537 bytes (section 6.3). ZOE-337 commits it (section 7), and ZOE-337 and ZOE-338 test their bytes against it.
 
 The tags of format 5. A frame kind after them takes the tag 16, with another format name (section 4).
 
@@ -128,7 +129,7 @@ The ops of an entry of the log in format 5:
 
 ### 6. The sections of the four records
 
-Each subsection below is the section "What format 5 declares" of its record, byte for byte. A section number in it names a section of its own record.
+Each subsection below is the section "What format 5 declares" of its record, byte for byte. A section number in it names a section of its own record. Section 7 settles points of these sections; where a point and a section differ, the point holds.
 
 ### 6.1 Forks (ADR 0063)
 
@@ -199,6 +200,19 @@ Numbers in keys are big-endian, numbers in payloads little-endian. Each new fram
 | `meta` `pack_watermark` | unchanged | unchanged: a tid, 8 bytes big-endian, as the other rows of `meta` | not a frame | unchanged | no change. Its meaning grows: a revert sets it back to the watermark before the pack, or removes it |
 
 No row of `meta`, no flag of a frame of its own and no state of a pack. The rules of the mechanisms are not part of the format: the retention, the step and the pause, `--keep`. They need no row. The close time that the retention gives a window is in the header of the window.
+### 7. Points that this record settles
+
+The orchestrator took these at the acceptance, on the decisions that the human delegated. Each point holds over the copied sections of section 6.
+
+1. **The flag of the ephemeral marker.** In a store with the row `encryption`, the overlay of an encrypted fork too, the marker has the flag `0x01` and the sealed form; in a plain store, the flag 0. Reason: the seal of ADR 0065 applies to every frame of format 5, and no frame reads as plain in an encrypted store.
+2. **The parts of a derivation.** A value of L bytes has max(1, ⌈L / 32,000⌉) parts. Part 0 holds the 8-byte length and the first min(L, 32,000) bytes. A value of k × 32,000 bytes has k parts, never an empty last part, and a value of 0 bytes has one part. A missing or an extra part is a corruption of the value. Reason: a reader must know the number of parts to find a missing one, as for the chunks of a blob file.
+3. **The part size.** Format 5 fixes the parts at 32,000 bytes. ZOE-335 can measure the ratio again; another size needs another format name and a decision of the human. Reason: no declaration changes after ZOE-327 merges (section 4).
+4. **Each row and table by itself.** Each declared row and table refuses the open by itself: a store with `fork_tid` and no `fork_base` is refused with the message of forks. Reason: a build never gives data from a row of a mechanism that it does not have, also when another row of the mechanism is missing.
+5. **No state of the paced pack.** Format 5 declares no row of the state of a pack. Reason: ADR 0066 (section 8) declares none, and the goal of the card, which names "the state of an incremental pack", is out of date on that point.
+6. **The known-answer vector of ADR 0065 moves to ZOE-337.** ZOE-337 adds the crypto dependency and the seal, and commits the vector with the script that computed it, independent of the code under test. ZOE-327 builds no vector and adds no crypto dependency. Reason: the vector needs AES-256-GCM, which only ZOE-337 brings.
+7. **An intent file with a branch id.** An intent file (tag 4) whose branch id is not 0 is `Format`, as any frame whose header the build does not accept. Reason: an intent file that fails names nothing, so the read of its header is the only check.
+8. **The ephemeral marker is a declared row.** A build without forks finds it at the open, with one lookup for each ephemeral namespace, and refuses the store with the message of forks. What a read or a scan gives for it in a store that is not a fork is left to ZOE-330. Reason: a build never gives data from a row of a mechanism that it does not have.
+9. **The lengths of the ops 11 and 12** are little-endian. Reason: every integer of the log is little-endian (ADR 0056).
 
 ## Consequences
 
