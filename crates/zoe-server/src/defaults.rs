@@ -26,3 +26,6 @@ pub(crate) const PACK_GC: bool = true;
 /// all the storages together.
 pub(crate) const FEED_CONNECTIONS: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(32).unwrap();
+
+/// The most bytes that a walk of the scrub reads in a second: 16 MiB.
+pub(crate) const SCRUB_RATE: std::num::NonZeroU64 = std::num::NonZeroU64::new(16 << 20).unwrap();

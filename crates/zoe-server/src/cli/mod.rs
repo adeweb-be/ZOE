@@ -24,6 +24,7 @@ mod migrate;
 mod pack;
 mod rename_class;
 mod restore;
+mod scrub;
 mod serve;
 mod verify;
 
@@ -118,6 +119,10 @@ enum Command {
     /// of a store, or compare the dumps of a backup directory with it, and
     /// change nothing. Exit with 1 on a finding.
     Verify(verify::VerifyArgs),
+    /// Walk every frame and every blob file of a store, check each checksum
+    /// and each blob hash, list every fault, and change nothing. Exit with
+    /// 1 on a fault.
+    Scrub(scrub::ScrubArgs),
     /// Write a dump of a store into a backup directory: the full dump the
     /// first time, then the transactions after the last dump.
     Backup(backup::BackupArgs),
@@ -146,6 +151,7 @@ impl Command {
             Self::Mcp(_) => "mcp",
             Self::Feed(_) => "feed",
             Self::Verify(_) => "verify",
+            Self::Scrub(_) => "scrub",
             Self::Backup(_) => "backup",
             Self::Restore(_) => "restore",
             Self::Migrate(_) => "migrate",
@@ -317,6 +323,7 @@ fn run(cli: &Cli, clock: &dyn Clock, out: &mut dyn Write) -> i32 {
         Command::Mcp(args) => mcp::run(args),
         Command::Feed(args) => feed::run(args, out),
         Command::Verify(args) => verify::run(args, out),
+        Command::Scrub(args) => scrub::run(args, out),
         Command::Backup(args) => backup::run(args, out),
         Command::Restore(args) => restore::run(args, out),
         Command::Migrate(args) => migrate::run(args, out),

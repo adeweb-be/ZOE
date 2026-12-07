@@ -116,7 +116,7 @@ pub(super) fn run(args: &VerifyArgs, out: &mut dyn Write) -> Result<(), Failure>
         Format::Json => write_json(out, &report),
     }
     .and_then(|()| out.flush());
-    found(path, report.problems(), written)
+    found(path, report.problems(), "finding", written)
 }
 
 /// Open the store in `path` for the check, as `open_with_blobs` does.
@@ -126,7 +126,7 @@ pub(super) fn run(args: &VerifyArgs, out: &mut dyn Write) -> Result<(), Failure>
 /// `Store::open_read_only_tables`, and returns the damage as the finding
 /// `log`. The open of the tools repaired `zoe.redb` before it read the log,
 /// so the strict open of the tables reads the file.
-fn open_checked(
+pub(super) fn open_checked(
     path: &Path,
     blob_dir: Option<&Path>,
 ) -> Result<(Store, Option<LogProblem>), Failure> {
@@ -166,7 +166,7 @@ fn run_backup(args: &VerifyArgs, dumps: &Path, out: &mut dyn Write) -> Result<()
         Format::Json => write_backup_json(out, &check),
     }
     .and_then(|()| out.flush());
-    found(path, check.differences.len(), written)
+    found(path, check.differences.len(), "finding", written)
 }
 
 /// Return the comparison of the dumps as one JSON value.
@@ -226,16 +226,22 @@ fn write_backup_text(
     Ok(())
 }
 
-/// Return the result of a verification that found `n` findings in the
-/// store `path` and wrote its report with the result `written`.
+/// Return the result of a check that found `n` items of the kind `noun`,
+/// such as findings, in the store `path` and wrote its report with the
+/// result `written`.
 ///
-/// A store with a finding fails, also when the report does not go out. A
+/// A store with an item fails, also when the report does not go out. A
 /// reader that closes stdout, as `head` does, got the start of the report.
-fn found(path: &Path, n: usize, written: io::Result<()>) -> Result<(), Failure> {
+pub(super) fn found(
+    path: &Path,
+    n: usize,
+    noun: &str,
+    written: io::Result<()>,
+) -> Result<(), Failure> {
     let (findings, them) = match n {
         0 => return Ok(written?),
-        1 => ("1 finding".to_owned(), "it"),
-        n => (format!("{n} findings"), "them"),
+        1 => (format!("1 {noun}"), "it"),
+        n => (format!("{n} {noun}s"), "them"),
     };
     let path = path.display();
     Err(Failure::Message(match written {
@@ -465,7 +471,7 @@ mod tests {
     #[test]
     fn the_message_counts_the_findings_and_names_a_write_error() {
         let path = Path::new("store");
-        let message = |n, written| match found(path, n, written) {
+        let message = |n, written| match found(path, n, "finding", written) {
             Err(Failure::Message(message)) => message,
             other => panic!("{other:?}"),
         };
@@ -482,9 +488,12 @@ mod tests {
             "{text}"
         );
 
-        assert!(found(path, 0, Ok(())).is_ok());
+        assert!(found(path, 0, "finding", Ok(())).is_ok());
         let full = io::Error::from(io::ErrorKind::StorageFull);
-        assert!(matches!(found(path, 0, Err(full)), Err(Failure::Report(_))));
+        assert!(matches!(
+            found(path, 0, "finding", Err(full)),
+            Err(Failure::Report(_))
+        ));
     }
 
     fn backup_check() -> BackupCheck {

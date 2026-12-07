@@ -121,6 +121,8 @@ An unknown key, a bad boolean, a storage without a path and a storage name that 
 | `shutdown-timeout` | `--shutdown-timeout` | The longest time of a stop, in whole seconds. |
 | `idle-timeout` | `--idle-timeout` | The longest idle time of a connection, in whole seconds. 0 closes no idle connection. |
 | `transaction-timeout` | `--transaction-timeout` | The longest time of a transaction after its vote, in whole seconds. 0 turns it off. |
+| `scrub-interval` | `--scrub-interval` | The time between two walks of the scrub of each store, in whole seconds. 0, the default, runs no walk. |
+| `scrub-rate` | `--scrub-rate` | The most bytes that a walk of the scrub reads in a second, as a byte size such as `16MB`. The default is 16MB. |
 | `blocking-threads` | `--blocking-threads` | The threads of the read pool. The default is the number of cores. |
 | `lock-warn` | `--lock-warn` | Log each lock held longer than this, in whole seconds. |
 | `transaction-warn` | `--transaction-warn` | Log each transaction open longer than this, in whole seconds. |

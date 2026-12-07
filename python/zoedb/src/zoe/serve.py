@@ -60,6 +60,8 @@ KEYS = (
     "shutdown-timeout",
     "idle-timeout",
     "transaction-timeout",
+    "scrub-interval",
+    "scrub-rate",
     "blocking-threads",
     "lock-warn",
     "transaction-warn",

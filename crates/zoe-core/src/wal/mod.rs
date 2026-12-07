@@ -16,6 +16,7 @@
 mod fold;
 mod read;
 mod replay;
+mod scrub;
 mod segments;
 mod table;
 

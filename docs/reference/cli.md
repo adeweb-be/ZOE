@@ -1,6 +1,6 @@
 # The `zoe` command
 
-`zoe` is one binary with eleven subcommands. This page gives each subcommand, each of its options, the environment twin of each option, its default and the exit codes. ADR 0028 records the decisions of the command.
+`zoe` is one binary with twelve subcommands. This page gives each subcommand, each of its options, the environment twin of each option, its default and the exit codes. ADR 0028 records the decisions of the command.
 
 ## Entry points
 
@@ -28,7 +28,7 @@ The extension module of the wheel has no server, no MCP server and no feed. So `
 | Code | Meaning |
 | --- | --- |
 | 0 | success; also `--help`, `--version`, and the end of `zoe serve` on SIGTERM or SIGINT |
-| 1 | a failure: the work failed, a conversion does not verify, `zoe verify` found a problem, `zoe rename-class` cannot change a record that names an old class, or the report cannot go out |
+| 1 | a failure: the work failed, a conversion does not verify, `zoe verify` found a problem, `zoe scrub` found a fault, `zoe rename-class` cannot change a record that names an old class, or the report cannot go out |
 | 2 | a usage error: no argument, a bad option, a bad value, a missing option, or for `zoe serve` a configuration file that does not read or parse |
 
 ## Values
@@ -104,6 +104,8 @@ Serve stores with the ZEO 6 msgpack protocol until SIGTERM or SIGINT, each store
 | `--shutdown-timeout SECONDS` | `ZOE_SHUTDOWN_TIMEOUT` | `30` | The longest time that a stop on SIGTERM or SIGINT takes. The server commits each `tpc_finish` that it received, aborts the other transactions, closes the connections and closes the stores. A call that still runs at the end keeps the store of its session open, and that store does not close cleanly. |
 | `--idle-timeout SECONDS` | `ZOE_IDLE_TIMEOUT` | `300` | The longest time that a connection sends no frame while no call of it runs. A heartbeat is a frame, and a stock client sends one every 60 seconds. The server closes an idle connection: its transaction aborts and its locks go. 0 closes no idle connection. |
 | `--transaction-timeout SECONDS` | `ZOE_TRANSACTION_TIMEOUT` | `0`, off | The longest time that a transaction stays open after its vote, as the key `transaction-timeout` of ZEO. Past it, the server closes the connection, and the transaction aborts. |
+| `--scrub-interval SECONDS` | `ZOE_SCRUB_INTERVAL` | `0`, off | The time between two walks of the scrub of each store (see [`zoe scrub`](#zoe-scrub)). A walk runs on a thread of its own, never on the read pool. The first walk starts one interval after the start, and each next one one interval after the end of the one before. Each walk logs each fault once at ERROR, and the metrics `zoe_scrub_*` count the frames and the faults (see [Admin port, metrics and logs](metrics.md)). A stop ends a walk after its current chunk. |
+| `--scrub-rate BYTES` | `ZOE_SCRUB_RATE` | `16MB` | The most bytes that a walk of the scrub reads in a second, 1 or more, with the units of `--cache-size`. |
 | `--blocking-threads THREADS` | `ZOE_BLOCKING_THREADS` | the number of cores | The threads that run the calls that read, such as `loadBefore`, for all the connections together, 1 or more. A transaction, a download and a pack each run on a thread outside this pool. |
 | `--compression CODEC` | `ZOE_COMPRESSION` | the default of the store, `none` | The compression of the records that the stores write. A store reads every compression, whatever this option. |
 | `--read-only[=BOOL]` | `ZOE_READ_ONLY` | `false` | Serve every store for reads only. The store must exist. The server holds the lock of each store, so no writer opens it. A client that registers to write gets `ReadOnlyError`. The key `read-only` of a `[storages.NAME]` table makes one store read-only. |
@@ -160,6 +162,21 @@ The check reads every row of `text_deltas` and `text_txn` too (ADR 0060). It che
 | `--classes FILE` | `ZOE_CLASSES` | none | A file of the classes that the application provides, one `module.name` on each line. A class of the store that the file does not name is a finding. It does not go with `--backup`. |
 | `--backup DIR` | `ZOE_BACKUP` | none | Compare the dumps of this backup directory with the store, in place of the check of the store. The command restores the dumps into a copy, opens the store read-only, compares the copy with the store up to the last tid of the dumps, and removes the copy. A difference is a finding. The comparison covers the text deltas and the live text of each document at the last tid of the dumps; a delta that a pack removed at or before the pack watermark is no difference, and a difference of a delta names the catalog, the index, the rid and the tid, never the text. |
 | `--scratch SCRATCH` | `ZOE_SCRATCH` | the temporary directory, `TMPDIR` | The directory of the copy of `--backup`, on a filesystem with room for the whole store. It needs `--backup`. The command removes the copy at the end, also when the check fails. |
+
+## `zoe scrub`
+
+Walk every frame and every blob file of a store, check each checksum and each blob hash, and list every fault (N13). The command changes nothing, and exits with 1 on a fault.
+
+- The walk reads `records`, `blobs` with their blob files, `txns`, `sequences`, `kv_ephemeral`, `kv_durable` and `text_deltas` in key order, then the entries of the write-ahead log after the folded tid. It checks that each record has its key in the transaction index (`txn_oids`) and each key its record and its transaction row, and that each text delta has its key in `text_txn` and each key its delta.
+- It lists each fault once, with its key space and its key, and goes on: it stops at no fault. A key names a record by its oid and its tid, a row of a namespace by the namespace and the xxh3-64 hash of the key, and a text delta by the catalog, the index, the rid and the tid. The report never holds a payload, a text or a key of a namespace.
+- It opens the store as `zoe verify` does: read-only, so it changes no byte of a store that was closed cleanly. A damaged write-ahead log is a fault of the key space `log`, and the walk then reads the tables alone. It needs no key of an encryption: it checks the stored bytes.
+- `zoe scrub` reads at full speed. The walks of `zoe serve --scrub-interval` read at `--scrub-rate`.
+
+| Option | Twin | Default | Value |
+| --- | --- | --- | --- |
+| `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. |
+| `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store. A store with blobs whose blob directory has no layout file fails the command before the walk. |
+| `--format FORMAT` | `ZOE_FORMAT` | `text` | The format of the report: `text`, lines for a person, or `json`, one JSON document for a program: `frames`, `bytes`, `blob_files`, `log_entries` and `faults`, a list of objects with `space`, the fields of the key (`oid`, `tid`, `name`, `namespace`, `key_hash`, `catalog`, `index`, `rid`), and `problem`. Oids and tids are integers. |
 
 ## `zoe rename-class`
 

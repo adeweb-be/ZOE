@@ -46,6 +46,8 @@ pub enum Key {
     Blob(Oid, Tid),
     /// The transaction row of the tid, in `txns`.
     Txn(Tid),
+    /// The row of the sequence of the name, in `sequences`.
+    Sequence(&'static str),
 }
 
 /// Return the bytes that `store` holds under `key`, as stored. A row that
