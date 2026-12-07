@@ -13,8 +13,12 @@
 //! pool, and sends its progress to the window as `job-progress` events.
 //! When the folder closes, its jobs stop at their next step, and the close
 //! waits for them, so that the store lock goes.
+//!
+//! The open of a folder also starts the job of the reverse-reference
+//! index, which `inbound` reads. The module `inbound` gives its rules.
 
 mod failure;
+mod inbound;
 
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,6 +34,7 @@ use zoe_loupe::{
 };
 
 use crate::failure::Failure;
+use crate::inbound::Indexes;
 
 /// The event that carries the progress of a background job.
 const PROGRESS_EVENT: &str = "job-progress";
@@ -178,13 +183,20 @@ async fn close(open: Open) -> Result<(), Failure> {
 /// Open the store folder `path` for reads only. Close the folder that is
 /// open first, so that its lock goes. The "as of" switch holds nothing
 /// after the open. The open repairs a store that a writer left open, and
-/// `FolderInfo::repaired` tells the window.
+/// `FolderInfo::repaired` tells the window. Then start the job of the
+/// reverse-reference index of the folder.
 #[tauri::command]
-async fn open_folder(loupe: State<'_, Loupe>, path: String) -> Result<FolderInfo, Failure> {
+async fn open_folder(
+    app: AppHandle,
+    loupe: State<'_, Loupe>,
+    indexes: State<'_, Indexes>,
+    path: String,
+) -> Result<FolderInfo, Failure> {
     let previous = loupe.open().take();
     if let Some(previous) = previous {
         close(previous).await?;
     }
+    let open = indexes.begin();
     let folder = Folder::open(&path)?;
     let info = FolderInfo {
         path,
@@ -196,6 +208,8 @@ async fn open_folder(loupe: State<'_, Loupe>, path: String) -> Result<FolderInfo
         as_of: None,
         stop: Arc::new(AtomicBool::new(false)),
     });
+    let (folder, stop) = loupe.job_folder()?;
+    inbound::start(&app, open, folder, stop, &info.path);
     Ok(info)
 }
 
@@ -312,6 +326,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Loupe::default())
+        .manage(Indexes::default())
         .invoke_handler(tauri::generate_handler![
             open_folder,
             pick_folder,
@@ -323,7 +338,8 @@ fn main() {
             diff,
             space,
             path_space,
-            reclaimable
+            reclaimable,
+            inbound::inbound
         ])
         .run(tauri::generate_context!())
         .expect("Loupe failed to start");

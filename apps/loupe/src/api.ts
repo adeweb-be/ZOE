@@ -122,9 +122,20 @@ export interface Reclaim {
   by_class: Record<string, Totals>;
 }
 
+/**
+ * The inbound references of an object, from the reverse-reference index of
+ * the open folder. While the index job runs, the reply is `building` and
+ * has no list. A ready reply gives the tid of the index and the oids of
+ * the objects whose current record refers to the object.
+ */
+export type InboundReply =
+  | { state: "building" }
+  | { state: "ready"; tid: string; sources: string[] }
+  | { state: "failed"; failure: unknown };
+
 /** The progress of a background job of the Rust side. */
 export interface JobProgress {
-  job: "space" | "pathSpace" | "reclaimable";
+  job: "space" | "pathSpace" | "reclaimable" | "index";
   walk: "records" | "transactions" | "objects";
   done: number;
 }
@@ -185,6 +196,29 @@ export const pathSpace = (path: string) =>
 /** Return what a pack at a tid, or at the last transaction, would remove. */
 export const reclaimable = (tid: string | null) =>
   afterSwitch(() => invoke<Reclaim>("reclaimable", { tid }));
+
+/**
+ * Return the inbound references of an object, from the index of the last
+ * transaction, whatever the switch holds.
+ */
+export const inbound = (oid: string) =>
+  afterSwitch(() => invoke<InboundReply>("inbound", { oid }));
+
+/**
+ * Call `handler` once the listener is in place, and then each time the
+ * index job of the open folder ends. A read of `inbound` after the first
+ * call cannot miss the end of the job. Return a function that stops the
+ * calls.
+ */
+export function onIndexState(handler: () => void): () => void {
+  const stop = listen("index-state", () => handler()).then((unlisten) => {
+    handler();
+    return unlisten;
+  });
+  return () => {
+    void stop.then((unlisten) => unlisten());
+  };
+}
 
 /**
  * Call `handler` with each progress event of the background jobs. Return

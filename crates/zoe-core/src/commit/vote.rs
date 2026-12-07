@@ -194,8 +194,20 @@ impl<S: Deref<Target = Store>> Txn<S> {
     /// a failed vote. A lock timeout releases the locks that the call took,
     /// and logs each one held past `lock-warn`. A read-only store fails
     /// with `ReadOnly` and gives no lock.
+    ///
+    /// A transaction that stored a record or a blob fails with
+    /// `QuotaExceeded` when the store holds its quota or more, before any
+    /// lock wait. The call then releases the intent locks that the
+    /// transaction adopted, so the transaction holds no lock.
     fn lock(&mut self) -> Result<()> {
         self.store.writable()?;
+        if self.stores
+            && let Err(error) = self.store.check_quota()
+        {
+            let adopted = std::mem::take(&mut self.intents);
+            self.store.release_locks(&adopted);
+            return Err(error);
+        }
         let store: &Store = &self.store;
         let mut requests = self.lock_requests();
         let watch = Stopwatch::start(store);

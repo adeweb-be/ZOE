@@ -49,6 +49,7 @@ use zoe_core::{Options, Store, ZoeError};
 
 use crate::admin::{self, Health, StoreHealth};
 use crate::feed::Feeds;
+use crate::protocol::scrub::Scrubber;
 use crate::protocol::{self, NamedStorage, Pool, ResolutionLog, Stopping, Storages};
 use crate::tls::Tls;
 pub use crate::tls::TlsOptions;
@@ -124,6 +125,8 @@ pub struct Server {
     admin: Option<SocketAddr>,
     /// The sender of the stop to the accept loop and to each connection.
     stop_signal: watch::Sender<bool>,
+    /// The thread of the scrub, when the server has a scrub interval.
+    scrubber: Option<Scrubber>,
     /// The accept loop and the connections that run.
     tasks: Arc<Tasks>,
     shutdown_timeout: Duration,
@@ -309,6 +312,11 @@ impl Server {
         let exported: Vec<_> = storages.iter().map(|storage| storage.exported()).collect();
         health.measured(exported.clone());
         let pool = Pool::new(options.pool_threads());
+        health.calls(admin::Calls {
+            storages: exported.clone(),
+            pool: pool.clone(),
+            timeout: options.shutdown_timeout,
+        });
         health.feeds(Feeds::new(
             exported,
             pool.clone(),
@@ -322,6 +330,20 @@ impl Server {
             protocol::sweep::stores(&storages),
             stopping.clone(),
         ));
+        // The walks of the scrub run on a thread of their own. A thread
+        // that does not start fails the start, as a store that does not
+        // open does.
+        let scrubber = match Scrubber::start(
+            protocol::scrub::stores(&storages),
+            options.scrub_interval,
+            zoe_core::Pace::new(options.scrub_rate),
+        ) {
+            Ok(scrubber) => scrubber,
+            Err(error) => {
+                storages.stop_catalogs();
+                return Err(Error::Runtime(error));
+            }
+        };
         let tasks = Arc::new(Tasks::default());
         // The accept loop counts as a task from now on, so a stop waits for
         // it.
@@ -348,6 +370,7 @@ impl Server {
             socket_file,
             admin,
             stop_signal,
+            scrubber,
             tasks,
             shutdown_timeout: options.shutdown_timeout,
             signals,
@@ -427,6 +450,10 @@ impl Server {
         // more calls. The sessions run the calls that wait, then end. Each
         // connection drops the bytes that arrive until it closes.
         self.stop_signal.send_replace(true);
+        // A walk of the scrub ends after its current chunk.
+        if let Some(scrubber) = &self.scrubber {
+            scrubber.signal();
+        }
         let forced = timeout - FORCED_CLOSE.min(timeout / 2);
         if self.tasks.wait(forced) > 0 {
             tracing::warn!("the shutdown timeout ends: closing the connections that remain");
@@ -447,6 +474,16 @@ impl Server {
             start,
             waited: Instant::now(),
         });
+        // A walk of the scrub holds its store. The stop signal ends the walk
+        // after its current chunk. Wait for the thread until the deadline.
+        if let Some(scrubber) = self.scrubber.take()
+            && !scrubber.wait(deadline)
+        {
+            tracing::warn!(
+                "a walk of the scrub still runs at the end of the shutdown timeout: \
+                 its store does not close cleanly"
+            );
+        }
         // A session that runs holds the store of its storage. This drop
         // closes every other store. The catalog mirrors stop first: a build
         // holds a share of its store while it reads.

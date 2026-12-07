@@ -20,6 +20,9 @@
 //!   for the fold.
 //! - `zoe_backlog_bytes`: the bytes of the backlog, the commits that the
 //!   log holds and the tables do not, from `Store::backlog_bytes`.
+//! - `zoe_store_bytes`, `zoe_quota_bytes`: the bytes that the store holds,
+//!   as its quota counts them (`Store::stored_bytes`), and its quota, 0
+//!   without a quota (N16).
 //! - `zoe_lock_wait_seconds`: the time of each vote to take its locks.
 //! - `zoe_lock_handoffs_total`: the locks that a finish handed to the vote
 //!   at the head of their queues (ADR 0044).
@@ -46,6 +49,15 @@
 //! - `zoe_clients_connected`: the connections that registered.
 //! - `zoe_invalidation_queue_depth`: the messages that wait in the deepest
 //!   hub queue among the connections of the storage.
+//! - `zoe_maintenance`: 1 while the storage drains or is drained, 0 while
+//!   it serves (F27).
+//! - `zoe_long_locks_total`, `zoe_slow_transactions_total`: the locks held
+//!   longer than `lock-warn`, and the transactions open longer than
+//!   `transaction-warn`, which the core logged (N16).
+//! - `zoe_scrub_frames_total`, `zoe_scrub_faults`,
+//!   `zoe_scrub_last_end_seconds`: the frames that the walks of the scrub
+//!   read, the faults of the last whole walk, and the time of its end
+//!   (N13).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -56,6 +68,7 @@ use std::time::Duration;
 use zoe_core::Store;
 
 use super::invalidation::Invalidations;
+use super::session::maintenance::Maintenance;
 use super::status::Stats;
 
 /// The content type of the Prometheus text format.
@@ -183,6 +196,17 @@ pub(crate) struct Metrics {
     pub(crate) feed_clients: AtomicU64,
     /// The messages that the streams of the feed of the storage wrote.
     pub(crate) feed_messages: AtomicU64,
+    /// The locks held longer than `lock-warn`.
+    pub(crate) long_locks: AtomicU64,
+    /// The transactions open longer than `transaction-warn`.
+    pub(crate) slow_transactions: AtomicU64,
+    /// The frames that the walks of the scrub read.
+    pub(crate) scrub_frames: AtomicU64,
+    /// The faults of the last whole walk of the scrub.
+    pub(crate) scrub_faults: AtomicU64,
+    /// The end of the last whole walk of the scrub, in seconds since the
+    /// Unix epoch. 0 before the end of the first walk.
+    pub(crate) scrub_last_end: AtomicU64,
 }
 
 impl Metrics {
@@ -257,6 +281,11 @@ impl Default for Metrics {
             shadow_verifications: Default::default(),
             feed_clients: AtomicU64::new(0),
             feed_messages: AtomicU64::new(0),
+            long_locks: AtomicU64::new(0),
+            slow_transactions: AtomicU64::new(0),
+            scrub_frames: AtomicU64::new(0),
+            scrub_faults: AtomicU64::new(0),
+            scrub_last_end: AtomicU64::new(0),
         }
     }
 }
@@ -291,6 +320,14 @@ impl zoe_core::Observer for Metrics {
     fn backlog_waited(&self, wait: Duration) {
         self.backlog_wait.observe_duration(wait);
     }
+
+    fn long_locks(&self, locks: u64) {
+        self.long_locks.fetch_add(locks, Ordering::Relaxed);
+    }
+
+    fn slow_transaction(&self) {
+        self.slow_transactions.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// What the admin port reads for the metrics of one storage. It holds no
@@ -301,12 +338,14 @@ pub(crate) struct Exported {
     pub(crate) stats: Arc<Stats>,
     pub(crate) metrics: Arc<Metrics>,
     pub(crate) hub: Arc<Invalidations>,
-    /// The store, for the gauge of its backlog. A weak reference does not
-    /// keep the store open.
+    /// The store, for the gauges of its backlog, its bytes and its quota. A
+    /// weak reference does not keep the store open.
     pub(crate) store: Weak<Store>,
     /// The counters of the catalog mirrors of the store, also before the
     /// mirrors start.
     pub(crate) catalog: Arc<zoe_catalog::counts::Counters>,
+    /// The maintenance mode of the storage. It holds no store.
+    pub(crate) maintenance: Arc<Maintenance>,
 }
 
 impl Exported {
@@ -316,6 +355,21 @@ impl Exported {
         self.store
             .upgrade()
             .map_or(0, |store| store.backlog_bytes())
+    }
+
+    /// Return the bytes that the store holds, as its quota counts them, or
+    /// 0 when the store is closed. The first call on a store without a
+    /// quota starts the walk of its tables.
+    fn store_bytes(&self) -> u64 {
+        self.store.upgrade().map_or(0, |store| store.stored_bytes())
+    }
+
+    /// Return the quota of the store, or 0 when it has none or is closed.
+    fn quota_bytes(&self) -> u64 {
+        self.store
+            .upgrade()
+            .and_then(|store| store.quota())
+            .unwrap_or(0)
     }
 }
 
@@ -526,6 +580,20 @@ pub(crate) fn render(storages: &[Exported]) -> String {
     );
     scalar(
         &mut out,
+        "zoe_store_bytes",
+        "gauge",
+        "The bytes that the store holds, as its quota counts them: the keys and the values of its rows and its blob files, below the disk use by the overhead of redb.",
+        &Exported::store_bytes,
+    );
+    scalar(
+        &mut out,
+        "zoe_quota_bytes",
+        "gauge",
+        "The quota of the store, in bytes; 0 when the store has no quota.",
+        &Exported::quota_bytes,
+    );
+    scalar(
+        &mut out,
         "zoe_feed_clients",
         "gauge",
         "The number of open streams of the feed of the storage on the admin port.",
@@ -537,6 +605,48 @@ pub(crate) fn render(storages: &[Exported]) -> String {
         "counter",
         "The number of messages that the streams of the feed of the storage wrote, without the heartbeats.",
         &|s| get(&s.metrics.feed_messages),
+    );
+    scalar(
+        &mut out,
+        "zoe_maintenance",
+        "gauge",
+        "1 while the storage drains or is drained (zoe admin drain), 0 while it serves.",
+        &|s| u64::from(!s.maintenance.serves()),
+    );
+    scalar(
+        &mut out,
+        "zoe_long_locks_total",
+        "counter",
+        "The number of locks that the store held longer than lock-warn, counted when it released them.",
+        &|s| get(&s.metrics.long_locks),
+    );
+    scalar(
+        &mut out,
+        "zoe_slow_transactions_total",
+        "counter",
+        "The number of transactions that were open longer than transaction-warn, counted when they ended.",
+        &|s| get(&s.metrics.slow_transactions),
+    );
+    scalar(
+        &mut out,
+        "zoe_scrub_frames_total",
+        "counter",
+        "The number of frames that the walks of the scrub of the store read.",
+        &|s| get(&s.metrics.scrub_frames),
+    );
+    scalar(
+        &mut out,
+        "zoe_scrub_faults",
+        "gauge",
+        "The number of faults that the last whole walk of the scrub of the store found.",
+        &|s| get(&s.metrics.scrub_faults),
+    );
+    scalar(
+        &mut out,
+        "zoe_scrub_last_end_seconds",
+        "gauge",
+        "The end of the last whole walk of the scrub of the store, in seconds since the Unix epoch; 0 before the first one.",
+        &|s| get(&s.metrics.scrub_last_end),
     );
     out
 }
@@ -566,6 +676,7 @@ mod tests {
             hub: Arc::new(Invalidations::new(Tid::ZERO)),
             store: Weak::new(),
             catalog: Arc::default(),
+            maintenance: Arc::default(),
         }
     }
 
@@ -606,8 +717,23 @@ mod tests {
             ("BTrees.Length.Length", 1),
         ]));
         one.metrics.locks_handed_off(2);
+        one.metrics.long_locks(3);
+        one.metrics.long_locks(2);
+        one.metrics.slow_transaction();
         let text = render(&[one, exported("a\"b")]);
-        assert_eq!(text.matches("# TYPE ").count(), 23);
+        assert_eq!(text.matches("# TYPE ").count(), 31);
+        assert!(
+            text.contains("zoe_long_locks_total{storage=\"1\"} 5\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("zoe_slow_transactions_total{storage=\"1\"} 1\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("zoe_long_locks_total{storage=\"a\\\"b\"} 0\n"),
+            "{text}"
+        );
         assert!(
             text.contains(
                 "zoe_writes_on_get_total{storage=\"1\",class=\"persistent.mapping.PersistentMapping\"} 3\n"

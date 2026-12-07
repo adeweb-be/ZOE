@@ -25,7 +25,7 @@
 
 use std::io::Write;
 use std::net::SocketAddr;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -51,6 +51,21 @@ pub(super) struct ServeArgs {
     #[arg(long, env = "ZOE_BLOB_DIR", value_name = "DIR")]
     blob_dir: Option<PathBuf>,
 
+    /// The quota of the store of --path, in bytes, 1 or more, with the
+    /// units of --cache-size, such as 10GB. A vote that stores a record or
+    /// a blob while the store holds its quota or more fails with
+    /// StorageError, which names the storage and quota. A read, a pack and
+    /// an undo never fail because of it. The key quota of a
+    /// [storages.NAME] table sets the quota of that store. No quota by
+    /// default.
+    #[arg(
+        long,
+        env = "ZOE_QUOTA",
+        value_name = "BYTES",
+        value_parser = size_limit
+    )]
+    quota: Option<u64>,
+
     /// A store that the server serves under the storage name NAME, which a
     /// client gives to register. Repeat the option to serve more stores.
     /// The twin gives one store. The server creates a store that does not
@@ -66,7 +81,7 @@ pub(super) struct ServeArgs {
     /// A TOML file of options. Its top-level keys are the options of zoe
     /// serve without --, except config and storage, such as listen =
     /// "127.0.0.1:8100". Each [storages.NAME] table adds a store, with the
-    /// keys path, blob-dir, read-only and pack-gc. An option on the command
+    /// keys path, blob-dir, read-only, pack-gc and quota. An option on the command
     /// line or in its twin wins over the file. An unknown key is an error.
     #[arg(long, env = "ZOE_CONFIG", value_name = "FILE")]
     config: Option<PathBuf>,
@@ -231,6 +246,55 @@ pub(super) struct ServeArgs {
     )]
     lock_timeout: Option<Duration>,
 
+    /// The longest pickle that a store of each storage takes, in bytes,
+    /// 1 or more, such as 16MB, with the units of --cache-size. A longer
+    /// pickle fails the vote with StorageError, which names
+    /// max-record-size. A restore transaction checks no size limit. No
+    /// limit by default.
+    #[arg(
+        long,
+        env = "ZOE_MAX_RECORD_SIZE",
+        value_name = "BYTES",
+        value_parser = size_limit
+    )]
+    max_record_size: Option<u64>,
+
+    /// The largest sum of the pickles of one transaction, in bytes, 1 or
+    /// more, with the units of --cache-size. Blob bytes do not count. A
+    /// larger sum fails the vote with StorageError, which names
+    /// max-transaction-size. No limit by default.
+    #[arg(
+        long,
+        env = "ZOE_MAX_TRANSACTION_SIZE",
+        value_name = "BYTES",
+        value_parser = size_limit
+    )]
+    max_transaction_size: Option<u64>,
+
+    /// The longest blob that a store takes, in bytes, 1 or more, with the
+    /// units of --cache-size. A longer blob fails the vote with
+    /// StorageError, which names max-blob-size. No limit by default.
+    #[arg(
+        long,
+        env = "ZOE_MAX_BLOB_SIZE",
+        value_name = "BYTES",
+        value_parser = size_limit
+    )]
+    max_blob_size: Option<u64>,
+
+    /// The most bytes of staged pickles that one transaction keeps in
+    /// memory, 0 or more, with the units of --cache-size. The other
+    /// pickles go to a spill file in staging/ of the store. The memory of
+    /// an open transaction can reach about three times this value. The
+    /// default is the default of the store, 16MB.
+    #[arg(
+        long,
+        env = "ZOE_STAGING_MEMORY",
+        value_name = "BYTES",
+        value_parser = byte_size
+    )]
+    staging_memory: Option<usize>,
+
     /// Log each lock held longer than this, in whole seconds, such as 5,
     /// 5s or 1m, when the lock is released: at the finish, the abort or the
     /// end of the connection. The log line gives the oid, the client and
@@ -330,6 +394,34 @@ pub(super) struct ServeArgs {
         value_parser = whole_seconds
     )]
     transaction_timeout: Duration,
+
+    /// The time between two walks of the scrub of each store, in whole
+    /// seconds, such as 86400, 24h or 7d. A walk reads every frame and
+    /// every blob file of the store on a thread of its own, checks each
+    /// checksum and each blob hash, logs each fault at ERROR and counts it
+    /// in the metrics zoe_scrub_*. The first walk starts one interval
+    /// after the start, and each next one one interval after the end of
+    /// the one before. 0, the default, runs no walk.
+    #[arg(
+        long,
+        env = "ZOE_SCRUB_INTERVAL",
+        value_name = "SECONDS",
+        default_value = "0",
+        value_parser = whole_seconds
+    )]
+    scrub_interval: Duration,
+
+    /// The most bytes that a walk of the scrub reads in a second, 1 or
+    /// more, such as 16MB, with the units of --cache-size. The default is
+    /// 16MB.
+    #[arg(
+        long,
+        env = "ZOE_SCRUB_RATE",
+        value_name = "BYTES",
+        default_value_t = defaults::SCRUB_RATE,
+        value_parser = scrub_rate
+    )]
+    scrub_rate: NonZeroU64,
 
     /// The number of threads that run the calls that read, such as
     /// loadBefore, for all the connections together. The default is the
@@ -540,6 +632,8 @@ pub(super) struct Storage {
     /// False when a pack of the store keeps the objects that no reader can
     /// reach.
     pub(super) pack_gc: bool,
+    /// The quota of the store, in bytes. `None` sets no quota.
+    pub(super) quota: Option<u64>,
 }
 
 impl Storage {
@@ -552,6 +646,7 @@ impl Storage {
             blob_dir: None,
             read_only: defaults::READ_ONLY,
             pack_gc: defaults::PACK_GC,
+            quota: None,
         }
     }
 }
@@ -573,7 +668,7 @@ fn class_mode(value: &str) -> Result<(String, Mode), String> {
 /// Parse a time in whole seconds, as ZConfig's `time-interval` does: a
 /// whole number, 0 or more, with the suffix `s`, `m`, `h` or `d` in any
 /// case, or none for seconds.
-fn whole_seconds(value: &str) -> Result<Duration, String> {
+pub(super) fn whole_seconds(value: &str) -> Result<Duration, String> {
     let text = value.trim().to_ascii_lowercase();
     let (number, unit) = match text.as_bytes().last() {
         Some(b's') => (&text[..text.len() - 1], 1),
@@ -597,6 +692,23 @@ fn catalog_memory(value: &str) -> Result<usize, String> {
         0 => Err("the catalog memory is more than 0 bytes".to_owned()),
         bytes => Ok(bytes),
     }
+}
+
+/// Read the rate of the scrub: a byte size of `byte_size`, 1 or more.
+fn scrub_rate(value: &str) -> Result<NonZeroU64, String> {
+    u64::try_from(byte_size(value)?)
+        .ok()
+        .and_then(NonZeroU64::new)
+        .ok_or_else(|| "the scrub rate is 1 byte or more in a second".to_owned())
+}
+
+/// Read a size limit or a quota of a store: a byte size of `byte_size`, 1
+/// or more.
+pub(super) fn size_limit(value: &str) -> Result<u64, String> {
+    u64::try_from(byte_size(value)?)
+        .ok()
+        .filter(|&bytes| bytes > 0)
+        .ok_or_else(|| "a size limit is 1 byte or more".to_owned())
 }
 
 /// Read the rows past which a mirror rebases: a whole number, 1 or more. 0
@@ -733,8 +845,16 @@ fn storages(args: &ServeArgs, file: Vec<Storage>) -> Result<Vec<Storage>, String
                 .to_owned(),
         );
     }
+    if args.path.is_none() && args.quota.is_some() {
+        return Err(
+            "--quota is the quota of the store of --path: give --path too, \
+             or the key quota of a [storages.NAME] table"
+                .to_owned(),
+        );
+    }
     let path = args.path.iter().map(|path| Storage {
         blob_dir: args.blob_dir.clone(),
+        quota: args.quota,
         ..Storage::new(crate::protocol::STORAGE_NAME, path.clone())
     });
     let storages: Vec<Storage> = path
@@ -770,9 +890,12 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
     // installed the handlers.
     crate::serve::block_stop_signals()?;
     let storages = args.storages.iter().map(|storage| {
-        let options = StorageOptions::new(&storage.name, &storage.path)
+        let mut options = StorageOptions::new(&storage.name, &storage.path)
             .read_only(storage.read_only)
             .pack_gc(storage.pack_gc);
+        if let Some(bytes) = storage.quota {
+            options = options.quota(bytes);
+        }
         match &storage.blob_dir {
             Some(dir) => options.blob_dir(dir),
             None => options,
@@ -826,6 +949,18 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
     if let Some(wait) = args.catalog_wait {
         options = options.catalog_wait(wait);
     }
+    if let Some(bytes) = args.max_record_size {
+        options = options.max_record_size(bytes);
+    }
+    if let Some(bytes) = args.max_transaction_size {
+        options = options.max_transaction_size(bytes);
+    }
+    if let Some(bytes) = args.max_blob_size {
+        options = options.max_blob_size(bytes);
+    }
+    if let Some(bytes) = args.staging_memory {
+        options = options.staging_memory(bytes);
+    }
     if let Some(threshold) = args.lock_warn.filter(|t| !t.is_zero()) {
         options = options.lock_warn(threshold);
     }
@@ -837,7 +972,10 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
     if let Some(addr) = args.admin_listen {
         options = options.admin_listen(addr);
     }
-    options = options.feed_connections(args.feed_connections);
+    options = options
+        .feed_connections(args.feed_connections)
+        .scrub_interval(args.scrub_interval)
+        .scrub_rate(args.scrub_rate);
     if let Some(bytes) = args.max_frame_size.and_then(NonZeroU32::new) {
         options = options.max_frame_size(bytes);
     }
@@ -1079,6 +1217,69 @@ mod tests {
     }
 
     #[test]
+    fn the_scrub_is_off_by_default_and_reads_16_mb_in_a_second() {
+        let args = serve(&[]).unwrap();
+        assert_eq!(args.scrub_interval, Duration::ZERO);
+        assert_eq!(args.scrub_rate, NonZeroU64::new(16 << 20).unwrap());
+        let args = serve(&["--scrub-interval", "24h", "--scrub-rate", "1MB"]).unwrap();
+        assert_eq!(args.scrub_interval, Duration::from_secs(86_400));
+        assert_eq!(args.scrub_rate, NonZeroU64::new(1 << 20).unwrap());
+        for value in ["0", "0MB", "1.5MB", "fast"] {
+            let error = serve(&["--scrub-rate", value]).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_size_limit_is_set_by_default_and_a_limit_is_1_byte_or_more() {
+        let args = serve(&[]).unwrap();
+        assert_eq!(
+            (
+                args.max_record_size,
+                args.max_transaction_size,
+                args.max_blob_size,
+                args.staging_memory
+            ),
+            (None, None, None, None)
+        );
+        let args = serve(&[
+            "--max-record-size",
+            "1KB",
+            "--max-transaction-size",
+            "16mb",
+            "--max-blob-size",
+            "4096",
+            "--staging-memory",
+            "0",
+        ])
+        .unwrap();
+        assert_eq!(args.max_record_size, Some(1 << 10));
+        assert_eq!(args.max_transaction_size, Some(16 << 20));
+        assert_eq!(args.max_blob_size, Some(4096));
+        assert_eq!(args.staging_memory, Some(0));
+        for option in [
+            "--max-record-size",
+            "--max-transaction-size",
+            "--max-blob-size",
+        ] {
+            for value in ["0", "0KB", "1.5MB", "large"] {
+                let error = serve(&[option, value]).unwrap_err();
+                assert_eq!(
+                    error.kind(),
+                    clap::error::ErrorKind::ValueValidation,
+                    "{option} {value}"
+                );
+            }
+        }
+        let error = serve(&["--staging-memory", "a lot"]).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    #[test]
     fn the_logs_are_text_by_default_and_the_warnings_are_off() {
         let args = serve(&[]).unwrap();
         assert_eq!(args.log_format, LogFormat::Text);
@@ -1313,6 +1514,30 @@ mod tests {
         let Command::Serve(args) = Cli::try_parse_from(line).unwrap().command else {
             panic!("not serve");
         };
+        let error = storages(&args, Vec::new()).unwrap_err();
+        assert!(error.contains("--path"), "{error}");
+    }
+
+    #[cfg(feature = "serve")]
+    #[test]
+    fn quota_is_the_quota_of_the_store_of_path() {
+        let args = serve(&["--quota", "10GB"]).unwrap();
+        let stores = storages(&args, Vec::new()).unwrap();
+        assert_eq!(stores[0].quota, Some(10 << 30));
+        assert_eq!(
+            storages(&serve(&[]).unwrap(), Vec::new()).unwrap()[0].quota,
+            None
+        );
+        for value in ["0", "1.5MB", "much"] {
+            let error = serve(&["--quota", value]).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+        }
+
+        let line = ["zoe", "serve", "--storage", "a=a", "--quota", "1MB"];
+        let Command::Serve(args) = Cli::try_parse_from(line).unwrap().command else {
+            panic!("not serve");
+        };
+        assert_eq!(args.storage[0].quota, None);
         let error = storages(&args, Vec::new()).unwrap_err();
         assert!(error.contains("--path"), "{error}");
     }

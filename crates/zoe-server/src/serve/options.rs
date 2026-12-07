@@ -3,7 +3,7 @@
 
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -80,6 +80,7 @@ pub struct StorageOptions {
     pub(super) blob_dir: Option<PathBuf>,
     pub(super) read_only: bool,
     pub(super) pack_gc: bool,
+    pub(super) quota: Option<u64>,
 }
 
 impl StorageOptions {
@@ -92,7 +93,18 @@ impl StorageOptions {
             blob_dir: None,
             read_only: defaults::READ_ONLY,
             pack_gc: defaults::PACK_GC,
+            quota: None,
         }
+    }
+
+    /// Bound the store to `bytes`: a vote that stores a record or a blob
+    /// while the store holds `bytes` or more fails with `StorageError`,
+    /// which names the storage and the key `quota`. The store gets
+    /// `Options::quota`. Without this call, the store has no quota.
+    #[must_use]
+    pub fn quota(mut self, bytes: u64) -> Self {
+        self.quota = Some(bytes);
+        self
     }
 
     /// Keep the blob files of the store in `dir`. Each open of the store
@@ -133,10 +145,16 @@ pub struct ServeOptions {
     pub(super) listen: Address,
     pub(super) admin_listen: Option<SocketAddr>,
     pub(super) feed_connections: NonZeroUsize,
+    pub(super) scrub_interval: Duration,
+    pub(super) scrub_rate: NonZeroU64,
     pub(super) queues: Queues,
     pub(super) lock_timeout: Option<Duration>,
     pub(super) cache_size: Option<usize>,
     pub(super) compression: Option<Compression>,
+    pub(super) max_record_size: Option<u64>,
+    pub(super) max_transaction_size: Option<u64>,
+    pub(super) max_blob_size: Option<u64>,
+    pub(super) staging_memory: Option<usize>,
     pub(super) lock_warn: Option<Duration>,
     pub(super) transaction_warn: Option<Duration>,
     pub(super) max_frame_size: NonZeroU32,
@@ -175,10 +193,16 @@ impl ServeOptions {
             listen: Address::Tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
             admin_listen: None,
             feed_connections: defaults::FEED_CONNECTIONS,
+            scrub_interval: Duration::ZERO,
+            scrub_rate: defaults::SCRUB_RATE,
             queues: Queues::DEFAULT,
             lock_timeout: None,
             cache_size: None,
             compression: None,
+            max_record_size: None,
+            max_transaction_size: None,
+            max_blob_size: None,
+            staging_memory: None,
             lock_warn: None,
             transaction_warn: None,
             max_frame_size: DEFAULT_MAX_FRAME_SIZE,
@@ -221,6 +245,25 @@ impl ServeOptions {
     #[must_use]
     pub fn feed_connections(mut self, streams: NonZeroUsize) -> Self {
         self.feed_connections = streams;
+        self
+    }
+
+    /// Run a walk of the scrub of each store every `interval`: the first
+    /// one `interval` after the start, and each next one `interval` after
+    /// the end of the one before. A walk reads every frame and every blob
+    /// file of the store on a thread of its own, and logs each fault at
+    /// ERROR. Zero, the default, runs no walk.
+    #[must_use]
+    pub fn scrub_interval(mut self, interval: Duration) -> Self {
+        self.scrub_interval = interval;
+        self
+    }
+
+    /// Let a walk of the scrub read at most `rate` bytes in a second.
+    /// Without this call, the rate is 16 MiB in a second.
+    #[must_use]
+    pub fn scrub_rate(mut self, rate: NonZeroU64) -> Self {
+        self.scrub_rate = rate;
         self
     }
 
@@ -275,6 +318,40 @@ impl ServeOptions {
     #[must_use]
     pub fn compression(mut self, compression: Compression) -> Self {
         self.compression = Some(compression);
+        self
+    }
+
+    /// Refuse a pickle longer than `bytes` in each store, at the vote of its
+    /// transaction, with `StorageError`. Without this call, no limit.
+    #[must_use]
+    pub fn max_record_size(mut self, bytes: u64) -> Self {
+        self.max_record_size = Some(bytes);
+        self
+    }
+
+    /// Refuse a transaction whose pickles hold more than `bytes`, at its
+    /// vote, with `StorageError`. Blob bytes do not count. Without this
+    /// call, no limit.
+    #[must_use]
+    pub fn max_transaction_size(mut self, bytes: u64) -> Self {
+        self.max_transaction_size = Some(bytes);
+        self
+    }
+
+    /// Refuse a blob longer than `bytes` in each store, at the vote of its
+    /// transaction, with `StorageError`. Without this call, no limit.
+    #[must_use]
+    pub fn max_blob_size(mut self, bytes: u64) -> Self {
+        self.max_blob_size = Some(bytes);
+        self
+    }
+
+    /// Let one transaction keep at most `bytes` of staged pickles in
+    /// memory. The other pickles go to a spill file of the store. Without
+    /// this call, each store keeps the default of the store, 16 MiB.
+    #[must_use]
+    pub fn staging_memory(mut self, bytes: usize) -> Self {
+        self.staging_memory = Some(bytes);
         self
     }
 
@@ -493,10 +570,17 @@ impl ServeOptions {
         if let Some(compression) = self.compression {
             options.compression = compression;
         }
+        options.max_record_size = self.max_record_size;
+        options.max_transaction_size = self.max_transaction_size;
+        options.max_blob_size = self.max_blob_size;
+        if let Some(bytes) = self.staging_memory {
+            options.staging_memory = bytes;
+        }
         options.lock_warn = self.lock_warn;
         options.transaction_warn = self.transaction_warn;
         options.blob_dir.clone_from(&storage.blob_dir);
         options.pack_gc = self.pack_gc && storage.pack_gc;
+        options.quota = storage.quota;
         options.structural_merges = self.structural_merges.clone();
         options.structural_merges.resolution_log = self.resolution_log.is_some();
         options

@@ -6,13 +6,16 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::ops::Bound;
+use std::ops::{Bound, ControlFlow};
 use std::sync::Arc;
 
+use crate::clock::Clock;
 use crate::commit::Observer;
 use crate::error::{Result, ZoeError};
 use crate::format::{self, Codec, KeySpace};
 use crate::kv::{Flavour, Swept};
+pub(crate) use crate::redb::Walk;
+use crate::scrub::{LogItem, ScanRow, Table};
 use crate::types::{Oid, Tid};
 
 /// The bytes of a pickle or of a metadata field.
@@ -294,6 +297,15 @@ pub trait Backend: Send + Sync {
         None
     }
 
+    /// Return the bytes that the store holds, as its quota counts them,
+    /// and the state of the walk of the tables. Start the walk on a thread
+    /// of `clock` when it did not start. This default gives `None`. A
+    /// backend that keeps no such number uses this default.
+    fn stored_bytes(&self, clock: &Arc<dyn Clock>) -> Option<(u64, Walk)> {
+        let _ = clock;
+        None
+    }
+
     /// Return the keys of the records of the oids from `from` up, in key
     /// order. The list stops after the first oid that brings it to `limit`
     /// keys or more, so it holds all the keys of each oid in it. One
@@ -399,6 +411,33 @@ pub trait Backend: Send + Sync {
     #[cfg(feature = "testing")]
     fn remove_record_for_test(&self, _oid: Oid, _tid: Tid) -> Result<()> {
         Err(ZoeError::Backend("this backend has no test hooks".into()))
+    }
+
+    /// Return the rows of `table` after the key `after`, or from its first
+    /// key for `None`, in key order, as they are stored: at most `limit`
+    /// rows, and no row after the one that brings their bytes to `bytes`.
+    /// The scrub reads the tables with it. One snapshot of the tables gives
+    /// the rows and the check of their links (`scrub::Table`). A key that
+    /// does not come after the key before it fails the call. The call reads
+    /// the tables alone: `scrub_log` reads the log. This default fails.
+    fn scrub_rows(
+        &self,
+        table: Table,
+        after: Option<&[u8]>,
+        limit: usize,
+        bytes: usize,
+    ) -> Result<Vec<ScanRow>> {
+        let _ = (table, after, limit, bytes);
+        Err(ZoeError::Backend("this backend has no scrub".into()))
+    }
+
+    /// Read the entries of the write-ahead log after the folded tid from
+    /// the disk, check each, and give each entry and each fault to `each`.
+    /// A `Break` of `each` stops the call. The scrub calls it. This default
+    /// has no log: it gives nothing.
+    fn scrub_log(&self, each: &mut dyn FnMut(LogItem) -> ControlFlow<()>) -> ControlFlow<()> {
+        let _ = each;
+        ControlFlow::Continue(())
     }
 
     /// Return the end of the reserved values of the sequence `name`: the
