@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.13'",
@@ -3855,6 +3855,20 @@ version = "4.5+zoe.1"
 source = { git = "https://github.com/adeweb-be/zodbpickle?rev=84029ffb1d5e636b2fa20f44c65272832519263f#84029ffb1d5e636b2fa20f44c65272832519263f" }
 
 [[package]]
+name = "zodbupdate"
+version = "3.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "transaction" },
+    { name = "zodb" },
+    { name = "zodbpickle" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/bc/44/d5be02e5068ca584c4f45688809b4ee1adab5fdc76fff20bc5aa1cd80fd6/zodbupdate-3.0.tar.gz", hash = "sha256:a5c286d03157cd3a9ac7d921778af8e678988213961fc93b4e8ad11e15b5ee51", size = 28680, upload-time = "2025-06-27T08:36:28.062Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/6b/48/d2a4317302734318c0a72ced070b2f20effed0fd9667abffab4c76895818/zodbupdate-3.0-py3-none-any.whl", hash = "sha256:db9a377ba051e130d226d18c811d45126b628f7506a2937bb1c056835be835e3", size = 24894, upload-time = "2025-06-27T08:36:27.064Z" },
+]
+
+[[package]]
 name = "zodburi"
 version = "3.0.0"
 source = { registry = "https://pypi.org/simple" }
@@ -3887,6 +3901,7 @@ dev = [
     { name = "products-zcatalog" },
     { name = "pytest" },
     { name = "zodb", extra = ["test"] },
+    { name = "zodbupdate" },
     { name = "zodburi" },
 ]
 
@@ -3906,6 +3921,7 @@ dev = [
     { name = "products-zcatalog" },
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "zodb", extras = ["test"] },
+    { name = "zodbupdate", specifier = ">=3" },
     { name = "zodburi", specifier = ">=3" },
 ]
 
