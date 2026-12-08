@@ -306,11 +306,8 @@ impl BlobStore {
         let mut salt = [0; SALT_LEN];
         crypt::random(&mut salt)?;
         let head = sealed_head(&salt).to_vec();
-        Ok(Sink::Sealed(SealWriter::new(
-            file,
-            key.blob_file_key(&salt),
-            head,
-        )?))
+        let seal = SealWriter::new(file, key.blob_file_key(&salt), head)?;
+        Ok(Sink::Sealed(Box::new(seal)))
     }
 
     /// Return the path of `blobs/tmp/`. Create the blob store when it does

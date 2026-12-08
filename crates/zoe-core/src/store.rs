@@ -166,7 +166,7 @@ fn in_folder(folder: &Path, error: ZoeError) -> ZoeError {
 
 /// The message of the refusal of a blob file by its path on an encrypted
 /// store.
-const NO_PLAIN_BLOB_FILES: &str = "an encrypted store takes no blob file by its path:      encryption at rest seals each blob file as its bytes come";
+const NO_PLAIN_BLOB_FILES: &str = "an encrypted store takes no blob file by its path: encryption at rest seals each blob file as its bytes come";
 
 /// Return `error`, an error of the open of the base of the fork in the
 /// folder `fork`, with the folder of the fork in the text of a `Fork`.
@@ -1752,6 +1752,12 @@ impl Store {
     /// a reader that needs the blob files calls it.
     pub fn check_blob_dir(&self) -> Result<()> {
         self.blobs().check_present(&**self.backend)
+    }
+
+    /// Tell if the store holds a blob record. A fork counts the blob
+    /// records of its overlay only. This reads no blob file.
+    pub fn has_blobs(&self) -> Result<bool> {
+        self.backend.has_blobs()
     }
 
     /// Tell if the blob file that `tid` wrote for `oid` exists. This reads

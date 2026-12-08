@@ -37,7 +37,7 @@ pub(crate) enum Sink {
     Plain(Box<dyn WriteFile>),
     /// The seal keeps the plain bytes of one chunk in memory, and writes a
     /// chunk only when it is sealed.
-    Sealed(SealWriter<Box<dyn WriteFile>>),
+    Sealed(Box<SealWriter<Box<dyn WriteFile>>>),
 }
 
 impl Sink {

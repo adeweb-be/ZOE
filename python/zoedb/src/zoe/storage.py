@@ -145,7 +145,7 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
 
     `storeBlob` takes a file of `temporaryDirectory()` by rename, never by
     copy, and copies a file from elsewhere. `loadBlob` returns the path of a
-    read-only file.
+    read-only file. An encrypted store copies each file (see below).
 
     All the connections of a process share one storage. The thread that
     begins a transaction stores and votes in it; another thread gets
@@ -172,8 +172,22 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
     encrypted: no payload reaches its files in plain bytes. An encrypted
     store opens only with its key. A missing key, a wrong key, a key for a
     plain store and a source that gives no key raise `EncryptionKeyError`.
-    Until a later build seals the blob files, an encrypted store refuses a
-    blob with `Unsupported`.
+
+    An encrypted store seals its blob files. ZODB opens a blob by its path,
+    so an encrypted storage has a plain blob directory outside the store
+    folder (ADR 0065, section 8): it makes a new directory with the mode
+    `0700` in `plain_blob_dir`, else in `ZOE_PLAIN_BLOB_DIR`, else in
+    `XDG_RUNTIME_DIR`, and removes it at `close`. Put it on a file system
+    in memory: it holds plain blob bytes. Its open first removes each
+    directory there that a storage which crashed left. `loadBlob` gives a
+    read-only plain copy there, made once from the sealed file, and
+    `plain_blob_cache_size` bounds the copies, 256 MiB by default: the
+    oldest go first, but not a copy whose path `loadBlob` gave in the last
+    minute. `temporaryDirectory()` is its subdirectory `tmp`, and
+    `storeBlob` seals a file of it into the store, then removes it.
+    Without a place for the directory, the open of an encrypted store with
+    blobs raises `StorageError`, which names `plain-blob-dir`, and so does
+    `temporaryDirectory()` of one without blobs.
 
     `compression` is the compression of the records that the store writes:
     `"none"`, `"zstd"` or `"zstd:LEVEL"`, such as `"zstd:3"`. `None` keeps
