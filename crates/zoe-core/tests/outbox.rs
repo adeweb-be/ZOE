@@ -17,6 +17,9 @@
 //! - The crash simulation at each point of a commit and of an
 //!   acknowledgement: no message of an acknowledged commit is lost, and
 //!   none of an aborted commit appears.
+//! - A transaction stages at most 1,000 messages and 1 MiB of payloads,
+//!   and a read gives whole transactions only, from the tables and from
+//!   the backlog of the log (the amendment of ADR 0064).
 
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
@@ -26,8 +29,8 @@ use std::time::Duration;
 use zoe_core::testing::{ManualClock, commit, new_oid};
 use zoe_core::vfs::MemVfs;
 use zoe_core::{
-    ConsumerState, Message, Options, SWEEP_LIMIT, Scrubbed, Store, SystemClock, Tid, WriteLog,
-    ZoeError,
+    ConsumerState, Message, Options, READ_LIMIT, SWEEP_LIMIT, Scrubbed, Store, SystemClock, Tid,
+    WriteLog, ZoeError,
 };
 
 const PICKLE: &[u8] =
@@ -160,8 +163,10 @@ fn staged_messages_of_a_committed_transaction_read_in_commit_order_from_a_positi
             .outbox_read("events", "a", Some(first), 1_000)
             .unwrap();
         assert_eq!(triples(read), expected[3..], "{path}");
+        // A read gives whole transactions: the first one comes whole, also
+        // past the limit.
         let read = store.outbox_read("events", "a", None, 2).unwrap();
-        assert_eq!(triples(read), expected[..2], "{path}");
+        assert_eq!(triples(read), expected[..3], "{path}");
         // A read does not move the position.
         let read = store.outbox_read("events", "a", None, 1_000).unwrap();
         assert_eq!(read.len(), 4, "{path}");
@@ -287,21 +292,216 @@ fn a_read_stops_at_its_limits() {
     let store = Store::open_vfs(MemVfs::new()).unwrap();
     store.outbox_subscribe("big", "a").unwrap();
     let payload = vec![1u8; 600 << 10];
-    let tid = send(
-        &store,
-        &[("big", &payload), ("big", &payload), ("big", &payload)],
-    );
-    // The second message brings the payloads past 1 MiB: the read stops
-    // after it.
+    let tid = send(&store, &[("big", &payload)]);
+    send(&store, &[("big", &payload)]);
+    send(&store, &[("big", &payload)]);
+    // The second transaction would bring the payloads past 1 MiB: the
+    // read stops before it.
     let read = store.outbox_read("big", "a", None, 1_000).unwrap();
-    assert_eq!(read.len(), 2);
+    assert_eq!(read.len(), 1);
     assert!(read.iter().all(|message| message.tid == tid));
     // The most messages of one read is 1,000.
     store.outbox_subscribe("small", "a").unwrap();
-    let many: Vec<(&str, &[u8])> = (0..1_200).map(|_| ("small", &b"m"[..])).collect();
+    let many: Vec<(&str, &[u8])> = (0..600).map(|_| ("small", &b"m"[..])).collect();
+    send(&store, &many);
     send(&store, &many);
     let read = store.outbox_read("small", "a", None, 5_000).unwrap();
-    assert_eq!(read.len(), 1_000);
+    assert_eq!(read.len(), 600);
+}
+
+/// Return `count` payloads of 4 bytes each, from `first` on.
+fn numbered(first: u32, count: u32) -> Vec<Vec<u8>> {
+    (first..first + count)
+        .map(|n| n.to_be_bytes().to_vec())
+        .collect()
+}
+
+/// Commit one transaction with each payload of `payloads` on `topic`, in
+/// this order. Return its tid and its messages as triples.
+fn send_all(store: &Store, topic: &str, payloads: &[Vec<u8>]) -> (Tid, Vec<(Tid, u32, Vec<u8>)>) {
+    let messages: Vec<(&str, &[u8])> = payloads
+        .iter()
+        .map(|payload| (topic, payload.as_slice()))
+        .collect();
+    let tid = send(store, &messages);
+    let triples = payloads
+        .iter()
+        .enumerate()
+        .map(|(index, payload)| (tid, index as u32, payload.clone()))
+        .collect();
+    (tid, triples)
+}
+
+#[test]
+fn a_transaction_stages_at_most_1000_messages_and_1_mib_of_payloads() {
+    for (path, write_log) in paths() {
+        let store = open(&MemVfs::new(), write_log);
+        store.outbox_subscribe("events", "a").unwrap();
+        // A transaction with 1,000 messages commits. The 1,001st message is
+        // refused, also on another topic, and stages nothing.
+        let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+        for payload in numbered(0, 1_000) {
+            txn.outbox_put("events", &payload).unwrap();
+        }
+        for topic in ["events", "other"] {
+            assert!(
+                matches!(
+                    txn.outbox_put(topic, b"one more"),
+                    Err(ZoeError::OutboxTooLarge { .. })
+                ),
+                "{path}"
+            );
+        }
+        txn.vote().unwrap();
+        let many = txn.finish().unwrap();
+        let read = store.outbox_read("events", "a", None, READ_LIMIT).unwrap();
+        assert_eq!(read.len(), 1_000, "{path}");
+        assert!(read.iter().all(|message| message.tid == many), "{path}");
+        assert_eq!(read[999].payload, 999u32.to_be_bytes(), "{path}");
+        store.outbox_acknowledge("events", "a", many).unwrap();
+
+        // A message that brings the payloads of the transaction past 1 MiB
+        // is refused, also on another topic, and stages nothing. Payloads
+        // of 1 MiB in all commit.
+        let big = vec![7u8; (1 << 20) - 10];
+        let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+        txn.outbox_put("events", &big).unwrap();
+        for topic in ["events", "other"] {
+            assert!(
+                matches!(
+                    txn.outbox_put(topic, &[1; 11]),
+                    Err(ZoeError::OutboxTooLarge { .. })
+                ),
+                "{path}"
+            );
+        }
+        txn.outbox_put("events", &[1; 10]).unwrap();
+        // An empty payload adds no bytes.
+        txn.outbox_put("events", b"").unwrap();
+        txn.vote().unwrap();
+        let full = txn.finish().unwrap();
+        let read = store.outbox_read("events", "a", None, READ_LIMIT).unwrap();
+        assert_eq!(
+            triples(read),
+            vec![(full, 0, big), (full, 1, vec![1; 10]), (full, 2, Vec::new())],
+            "{path}"
+        );
+
+        // An aborted transaction does not count toward the next one.
+        let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+        for payload in numbered(0, 1_000) {
+            txn.outbox_put("events", &payload).unwrap();
+        }
+        txn.abort();
+        let (_, sent) = send_all(&store, "events", &numbered(0, 1_000));
+        store.outbox_acknowledge("events", "a", full).unwrap();
+        let read = store.outbox_read("events", "a", None, READ_LIMIT).unwrap();
+        assert_eq!(triples(read), sent, "{path}");
+    }
+}
+
+#[test]
+fn a_read_with_a_limit_of_10_gives_a_transaction_of_25_messages_whole() {
+    for (path, write_log) in paths() {
+        let store = open(&MemVfs::new(), write_log);
+        store.outbox_subscribe("events", "a").unwrap();
+        let (_, three) = send_all(&store, "events", &numbered(0, 3));
+        let (_, many) = send_all(&store, "events", &numbered(100, 25));
+        let (_, two) = send_all(&store, "events", &numbered(200, 2));
+
+        // From a position before the transaction of 25 messages, a read
+        // with a limit of 10 gives the 25 in one read: the first
+        // transaction of a read comes whole.
+        let after = Some(three[2].0);
+        let read = store.outbox_read("events", "a", after, 10).unwrap();
+        assert_eq!(triples(read), many, "{path}");
+        // A read with a limit of 1 too.
+        let read = store.outbox_read("events", "a", after, 1).unwrap();
+        assert_eq!(triples(read), many, "{path}");
+        // A read never ends inside a transaction: the 25 messages would
+        // take it past its limit of 10, so it gives the 3 before them.
+        let read = store.outbox_read("events", "a", None, 10).unwrap();
+        assert_eq!(triples(read), three, "{path}");
+        // A read adds the next transaction while the count stays at or
+        // below its limit.
+        let read = store.outbox_read("events", "a", None, 30).unwrap();
+        let all: Vec<_> = [three.clone(), many.clone(), two].concat();
+        assert_eq!(triples(read), all, "{path}");
+        let read = store.outbox_read("events", "a", None, 29).unwrap();
+        assert_eq!(triples(read), [three, many].concat(), "{path}");
+    }
+}
+
+#[test]
+fn a_consumer_reads_whole_transactions_of_600_messages_and_gets_every_message_once_in_commit_order()
+ {
+    for (path, write_log) in paths() {
+        let store = open(&MemVfs::new(), write_log);
+        store.outbox_subscribe("events", "a").unwrap();
+        let mut sent = Vec::new();
+        for round in 0..5 {
+            // The fold writes the first two transactions into the tables.
+            // On the log path, the others stay in the backlog.
+            if round == 2 {
+                store.fold().unwrap();
+            }
+            let (_, messages) = send_all(&store, "events", &numbered(round * 600, 600));
+            sent.extend(messages);
+        }
+        let mut got = Vec::new();
+        loop {
+            let read = store.outbox_read("events", "a", None, READ_LIMIT).unwrap();
+            let Some(last) = read.last().map(|message| message.tid) else {
+                break;
+            };
+            // Two transactions pass the limit of 1,000, so each read gives
+            // one whole transaction.
+            assert_eq!(read.len(), 600, "{path}");
+            assert!(read.iter().all(|message| message.tid == last), "{path}");
+            got.extend(triples(read));
+            store.outbox_acknowledge("events", "a", last).unwrap();
+        }
+        assert_eq!(got, sent, "{path}");
+    }
+}
+
+#[test]
+fn a_read_adds_whole_transactions_from_the_tables_and_the_backlog_up_to_its_bounds() {
+    for (path, write_log) in paths() {
+        let store = open(&MemVfs::new(), write_log);
+        store.outbox_subscribe("events", "a").unwrap();
+        let mut sent = Vec::new();
+        for round in 0..4 {
+            if round == 2 {
+                store.fold().unwrap();
+            }
+            sent.push(send_all(&store, "events", &numbered(round * 300, 300)).1);
+        }
+        // Three transactions of 300 messages stay at or below 1,000. On the
+        // log path, the first two come from the tables and the third from
+        // the backlog.
+        let read = store.outbox_read("events", "a", None, READ_LIMIT).unwrap();
+        assert_eq!(triples(read), sent[..3].concat(), "{path}");
+        // A count equal to the limit passes.
+        let read = store.outbox_read("events", "a", None, 600).unwrap();
+        assert_eq!(triples(read), sent[..2].concat(), "{path}");
+        let read = store.outbox_read("events", "a", None, 599).unwrap();
+        assert_eq!(triples(read), sent[0], "{path}");
+
+        // Payloads of 1 MiB in all pass, and a read stops before the
+        // transaction that takes them past 1 MiB.
+        store.outbox_subscribe("bytes", "a").unwrap();
+        let half = vec![vec![5u8; 1 << 19]];
+        let mut halves = Vec::new();
+        for round in 0..3 {
+            if round == 1 {
+                store.fold().unwrap();
+            }
+            halves.push(send_all(&store, "bytes", &half).1);
+        }
+        let read = store.outbox_read("bytes", "a", None, READ_LIMIT).unwrap();
+        assert_eq!(triples(read), halves[..2].concat(), "{path}");
+    }
 }
 
 #[test]
@@ -590,7 +790,8 @@ fn a_message_that_every_consumer_passed_goes_and_one_that_a_consumer_did_not_pas
 #[test]
 fn a_sweep_step_removes_at_most_1000_messages() {
     let store = Store::open_vfs(MemVfs::new()).unwrap();
-    let many: Vec<(&str, &[u8])> = (0..1_500).map(|_| ("nobody", &b"m"[..])).collect();
+    let many: Vec<(&str, &[u8])> = (0..750).map(|_| ("nobody", &b"m"[..])).collect();
+    send(&store, &many);
     send(&store, &many);
     store.fold().unwrap();
     assert_eq!(store.sweep(SWEEP_LIMIT).unwrap().messages, 1_000);
