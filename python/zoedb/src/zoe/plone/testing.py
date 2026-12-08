@@ -10,6 +10,19 @@ stack does not change, so the suites run unchanged.
 - `install(zeo="host:port")` uses a `ZEO.ClientStorage` of the `zoe serve`
   at that address.
 
+`install(forks=True)`, or `ZOE_PLONE_FORKS=1`, turns the forks on (ADR
+0063, section 9): while the layer is set up, `stackDemoStorage` stacks a
+fork of `zoe.testing.fork` in the place of each `DemoStorage` over a ZOE
+storage or a fork. So the stack of the layers of plone.app.testing over
+`ZOE_STORAGE` holds no `DemoStorage`: a fork of the store of the layer
+under `STARTUP`, a fork of that fork under the fixture of Plone, and a
+fork for each functional test. On such a stack, the backends of
+`zoe.plone` and `ZoeTextIndex` write the store of the fork, and the
+overlays of a test storage stay unused. Over another storage, such as the
+client of `ZOE_SERVE`, and with the forks off, the layers stack
+`DemoStorage`s as before. `tearDown` gives the stock `stackDemoStorage`
+back. `ZOE_PLONE_FORKS=1 just plone zoe suites` runs the suites on forks.
+
 `ZOE_PLONE_BACKENDS` names the backends of `zoe.plone` that the suites run
 on, separated by commas: `locking`, `indexing`, `registry`, `security` or
 `scales`. `install` installs them, the guard of a stock registry (ADR
@@ -31,8 +44,9 @@ place of the stock adapter of plone.namedfile after the ZCML of the fixture
 of plone.app.testing loads, and the layer registers the subscribers of the
 backend. A `DemoStorage` keeps no derivation, so on the layers of
 plone.app.testing the adapter runs the code of the stock adapter (ADR 0064,
-section 10). `zoe.plone.tests.test_scales` runs the backend on a site in a
-ZOE store.
+section 10). With the forks on, the layers stack forks, and the adapter
+keeps the scales as derivations of the fork. `zoe.plone.tests.test_scales`
+runs the backend on a site in a ZOE store.
 
 `ZOE_PLONE_TEXT=compat` (or `install(text="compat")`) replaces the
 ZCTextIndex indexes `SearchableText`, `Title` and `Description` of each
@@ -99,7 +113,15 @@ class BaseStorage(Layer):
     `setUp` opens the storage in a new directory. While the layer is set up,
     `plone.testing.zodb.stackDemoStorage` without a database stacks a
     `DemoStorage` on this storage. With a database, it does not change.
-    `tearDown` closes the storage and removes the directory.
+    `tearDown` closes the storage and removes the directory, and gives
+    `stackDemoStorage` back.
+
+    With the forks on (`install(forks=True)`), `stackDemoStorage` stacks a
+    fork in the place of each `DemoStorage` over a ZOE storage or a fork:
+    without a database, over the storage of the layer when it is a
+    `zoe.Storage`; with a database, over its storage when it is one. It
+    makes the fork with `zoe.testing.fork`, and the close of the database
+    removes the fork. Over any other storage, it does as without the forks.
 
     The layer comes after `LAYER_CLEANUP` of plone.testing, which clears
     the global registry. So `setUp` registers the handlers of the security
@@ -108,6 +130,9 @@ class BaseStorage(Layer):
     """
 
     defaultBases = (zca.LAYER_CLEANUP,)
+
+    # Stack forks in the place of `DemoStorage`s. `install` sets it.
+    _forks = False
 
     def open(self, directory):
         """Open the base storage in `directory`."""
@@ -148,8 +173,17 @@ class BaseStorage(Layer):
         Without `db`, the base is the storage of the layer. When the
         `DemoStorage` closes, the base stays open: the layers above close
         their storages many times. With `db`, the base is the storage of
-        `db`, as plone.testing does.
+        `db`, as plone.testing does. With the forks on, a base that is a
+        `zoe.Storage` gets a fork in the place of the `DemoStorage`.
         """
+        if self._forks:
+            import zoe
+
+            base = self._storage if db is None else db.storage
+            if isinstance(base, zoe.Storage):
+                import zoe.testing
+
+                return DB(zoe.testing.fork(base))
         if db is not None:
             return self._stack(db, name)
         storage = DemoStorage(name=name, base=self._storage, close_base_on_close=False)
@@ -197,18 +231,25 @@ TEXT = "ZOE_PLONE_TEXT"
 #: suites, for the replay of the text queries.
 TEXT_LOG = "ZOE_PLONE_TEXT_LOG"
 
+# The variable that stacks forks in the place of `DemoStorage`s.
+_FORKS = "ZOE_PLONE_FORKS"
 
-def install(zeo=None, text=None):
+
+def install(zeo=None, text=None, forks=False):
     """Make a ZOE storage the base storage of the Plone fixtures.
 
     Without `zeo`, the base is a `zoe.Storage` (`ZOE_STORAGE`). With `zeo`,
     as `host:port`, it is a ZEO client of the `zoe serve` at that address
     (`ZOE_SERVE`). `text`, else `ZOE_PLONE_TEXT`, names the mode of the
     `ZoeTextIndex` indexes that replace the ZCTextIndex indexes of each
-    new Plone site: `compat`. Return the layer.
+    new Plone site: `compat`. `forks`, or `ZOE_PLONE_FORKS=1`, makes the
+    layer stack a fork in the place of each `DemoStorage` over a ZOE
+    storage or a fork (see `BaseStorage`). Another value of the variable
+    than `1`, `0` or empty raises `ValueError`. Return the layer.
     """
     from zoe.plone import backends_from_environment, properties, registry, scales
 
+    forks = forks or _forks_from_environment()
     backends_from_environment()
     text = text or os.environ.get(TEXT, "").strip() or None
     if text is not None:
@@ -228,10 +269,21 @@ def install(zeo=None, text=None):
     else:
         layer = ZOE_SERVE
         layer.address = zeo
+    layer._forks = bool(forks)
     startup = zope_layers.STARTUP
     if layer not in startup.__bases__:
         startup.__bases__ = (layer, *startup.__bases__)
     return layer
+
+
+def _forks_from_environment():
+    """Tell if `ZOE_PLONE_FORKS` turns the forks on: `1` turns them on, and
+    `0` or an empty value keeps them off. Another value raises
+    `ValueError`."""
+    value = os.environ.get(_FORKS, "").strip()
+    if value not in ("", "0", "1"):
+        raise ValueError(f"{_FORKS}={value!r}: use 1 to stack forks, or 0")
+    return value == "1"
 
 
 def replace_scale_storage():
