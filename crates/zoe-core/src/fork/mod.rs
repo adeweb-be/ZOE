@@ -1377,13 +1377,13 @@ pub(crate) fn base_path(fork: &Path, info: &ForkInfo) -> Result<PathBuf> {
 /// Fail with `Fork` when the store in the folder `dir` is a fork whose base
 /// has another format than this build (ADR 0063, section 10). `zoe
 /// migrate` never writes the base of a fork: the owner of the base migrates
-/// it first. A store that is not a fork passes. So does a base that does not
-/// read: the open of the fork reports it.
+/// it first. A store that is not a fork passes. So do fork rows and a base
+/// that do not read: the open of the fork reports them.
 pub(crate) fn check_base_format(dir: &Path) -> Result<()> {
     let Ok(db) = ::redb::Builder::new().open_read_only(dir.join(DATABASE)) else {
         return Ok(());
     };
-    let Some(info) = RedbBackend::read_fork_rows(&db)? else {
+    let Ok(Some(info)) = RedbBackend::read_fork_rows(&db) else {
         return Ok(());
     };
     drop(db);
