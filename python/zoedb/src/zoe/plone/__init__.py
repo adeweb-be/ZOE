@@ -13,9 +13,11 @@ the locks of plone.locking in the ephemeral namespace of the store, and
 namespace, which one indexer applies (`indexing`), `registry.zcml`
 lets the records of a registry move to a durable namespace (`registry`),
 `catalog.zcml` answers `Catalog.search` from the catalog mirror of the
-store (`catalog`), and `security.zcml` keeps `allowedRolesAndUsers` as
+store (`catalog`), `security.zcml` keeps `allowedRolesAndUsers` as
 inherited inputs, so a share or a transition of a folder writes the entry
-of the folder alone (`security`).
+of the folder alone (`security`), and `scales.zcml` keeps the scales of
+plone.scale as derivations of the store, so a GET of a scale writes no
+record (`scales`).
 
 `text.zcml`, which `configure.zcml` includes, registers the index class
 `ZoeTextIndex` of `textindex` (`register_text_index`) and the profiles
@@ -60,7 +62,8 @@ def register_text_index():
 
 def backends_from_environment():
     """Install the backends that `ZOE_PLONE_BACKENDS` names, separated by
-    commas: `locking`, `indexing`, `registry`, `catalog` and `security`.
+    commas: `locking`, `indexing`, `registry`, `catalog`, `security` and
+    `scales`.
     `configure.zcml` calls it when the ZCML loads, after `<environment>` of
     `zope.conf` set the variable. An unknown name raises `ValueError`."""
     for name in filter(None, os.environ.get("ZOE_PLONE_BACKENDS", "").split(",")):
@@ -85,8 +88,12 @@ def backends_from_environment():
             from zoe.plone import security
 
             security.install()
+        elif name == "scales":
+            from zoe.plone import scales
+
+            scales.install()
         else:
             raise ValueError(
                 f"no backend {name!r} of zoe.plone:"
-                " use locking, indexing, registry, catalog or security"
+                " use locking, indexing, registry, catalog, security or scales"
             )
