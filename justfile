@@ -1036,8 +1036,11 @@ docs:
 # Move each named package to its newest release in the lock file of each uv
 # project that locks it. A package that the pyproject.toml of a project names
 # and that its lock does not hold yet goes into the lock at its newest
-# release. The other packages and projects stay as they are. The lock of ci/
-# reads ci/sdk, which `dagger develop --mod ci` writes.
+# release. The lock of ci/ reads ci/sdk, which `dagger develop --mod ci`
+# writes. The other packages and projects stay as they are. Then move each
+# named crate in each Cargo.lock that holds it, to the newest release that
+# the requirements allow. cargo update can also resolve other crates of that
+# lock again.
 lock +packages:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -1049,6 +1052,17 @@ lock +packages:
                 echo "== $dir: $pkg"
                 uv lock --directory "$dir" --upgrade-package "$pkg"
             fi
+        done
+    done
+    for lock in $(git ls-files '*Cargo.lock'); do
+        for pkg in {{ packages }}; do
+            # A Cargo.lock can hold more than one version of a crate. cargo
+            # update needs the version when it does.
+            versions="$(awk -v n="name = \"$pkg\"" '$0 == n { getline; gsub(/version = |"/, ""); print }' "$lock")"
+            for version in $versions; do
+                echo "== $lock: $pkg@$version"
+                cargo update --manifest-path "$(dirname "$lock")/Cargo.toml" "$pkg@$version"
+            done
         done
     done
 
