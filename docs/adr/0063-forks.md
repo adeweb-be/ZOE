@@ -116,12 +116,15 @@ The pack of a fork packs the overlay. Its mark reads the graph through the fork,
 - the text deltas of the overlay follow the rules of ADR 0060, in the overlay;
 - a pack at F or before F removes nothing. The overlay keeps its own `pack_watermark`.
 
+Amendment (ZOE-331): a text delta of the overlay hides the deltas of its key in the base, and a clear delta of the overlay hides the text deltas of its index in the base. So the newest text delta of a key in the overlay stays when the rules of ADR 0060 remove it and the base holds a delta of the key at or before F, and the newest clear delta of an index stays when the base holds a text delta of the index at or before F: without them, a delta of the base would show through the fork again.
+
 No pack of a fork removes or changes a row or a file of the base. The pack of the base stops at F while a fork that shares it in the process is open (section 2). A pack of the base after F, when no fork holds it, makes each fork refuse to open (section 2).
 
 ### 8. The text deltas, the text index and the catalog mirror
 
 - **The text deltas** read as of F through the fork (section 4). The overlay writes its own.
 - **The text index.** The fork reads the index of the base, read-only, as a read-only open of the base does (ADR 0060, section 10), when that index holds the deltas up to a tid at or before F. The deltas of the base after the tid of the index and up to F, and the texts of the fork, go to the query as staged texts (ADR 0060, section 9). When the index of the base holds deltas after F, or the base has no index, or the staged texts pass the cap of a call, the fork builds an index of its own in `text/` of its folder, from the live texts of its view, at its first text query. That build costs as a rebuild: 196 to 243 s for one million documents (ADR 0060, section 10). A fork at the last tid of a store closed cleanly is in the first case.
+  Amendment (ZOE-331): only the last case is built. A fork always builds an index of its own in `text/` of its folder, from the live texts of its view; the read of the index of the base is not built.
 - **The catalog mirror** of a fork is built from the view of the fork, as the mirror of any store at its open. It shares nothing with a mirror of the base. A catalog of one million entries costs a cold build at the first query of the fork (F17: 60 s); the 200 Documents of the rehearsal took 0.02 s, with no mismatch in the mode `compare`. A test fork (section 9) starts a mirror only when its sites registered a catalog, as any `zoe.Storage` does.
 
 ### 9. Forks in memory, on disk, and the test layers
