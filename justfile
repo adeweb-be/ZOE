@@ -288,7 +288,9 @@ crash runs="200" seed="" seeds="200" split_seeds="200":
 # the site in the mount point /content. `just plone zoe suites` runs the test suites of
 # Products.CMFPlone, plone.app.contenttypes and plone.restapi with the
 # `bin/test` of the scenario, on the layer of zoe.plone.testing; the options
-# that follow go to `bin/test`. `just plone zeoclient suites` runs them
+# that follow go to `bin/test`. `ZOE_PLONE_FORKS=1 just plone zoe suites`
+# runs them on stacked forks in the place of the DemoStorages (ADR 0063,
+# section 9). `just plone zeoclient suites` runs them
 # against a `zoe serve` on a new store, which it starts and stops, and
 # `just plone filestorage suites` runs them on the stock storages of
 # plone.testing. `just plone zoe catalog` runs the suites of `suites` on
@@ -541,6 +543,11 @@ plone scenario="zoe" command="start" *args:
             # bin/test runs the suites unchanged. In the zoe and zeoclient
             # scenarios, its initialization installs the layer of
             # zoe.plone.testing, which gives plone.testing its base storage.
+            # The layer reads ZOE_PLONE_FORKS: with 1, the layers of the zoe
+            # scenario stack forks. A client of zoe serve takes no fork.
+            if [ "${ZOE_PLONE_FORKS:-}" = 1 ]; then
+                echo "just plone: ZOE_PLONE_FORKS=1, the layers stack forks over a zoe.Storage"
+            fi
             if [ "{{ scenario }}" = zeoclient ]; then
                 # A new store for each run. The layer reads the address of
                 # the server from ZOE_PLONE_ZEO_ADDRESS.

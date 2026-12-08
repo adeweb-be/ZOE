@@ -125,7 +125,7 @@ Stock Plone writes on a GET of a page with images: the information of each new s
 - A save of an object with an image stages a message in the outbox of the store. One thread of the cluster, the worker, reads the messages and makes the scales of the allowed sizes of the site, `plone.allowed_sizes`, before the first visitor asks for them. Each Zope process runs a worker, and the one that holds the lease works.
 - A scale that the worker did not make yet is made at its first GET, and the store keeps it.
 - After an edit of the image, the page names new scales. The URL of an old scale, in a page that a cache kept, still answers for one day.
-- A fork of a store and a `DemoStorage` keep no derivation. There, and on a stock `<zeoclient>`, the scales work as in stock Plone.
+- A `DemoStorage` keeps no derivation. There, and on a stock `<zeoclient>`, the scales work as in stock Plone. A fork keeps derivations: it reads the scales of its base and keeps its own.
 
 `zoe.plone.scales.uninstall()` gives the stock scales back. They are made again on demand. `uninstall(drop=True)` also removes the scales from the store; else the pack removes them with the records of their objects.
 
@@ -173,6 +173,33 @@ print(json.dumps(repair(app.Plone.portal_catalog, dry_run=False), indent=2)); tr
 Replace `Plone` with the id of the site. Outside a request, the repair makes one with the browser layers of the site, so the indexers that look up a view work.
 
 When the mirror builds again: `mirror` is `next_open` when the repair changed `paths` or `uids`. The store refused that catalog, and a refused catalog builds again only at the next open of the store: restart the instance that opens the store with `<zoe>`, or `zoe serve` for the clients of a server. `mirror` is `commit` for the other kinds: the mirror reads the commit, and an index that it refused builds again in the background, with no restart.
+
+## Test layers on forks
+
+The test layers of plone.app.testing stack a `DemoStorage` for each layer and for each functional test. On ZOE, they can stack forks instead (see [Forks](forks.md)). A fork is a ZOE store: in the tests, the backends of `zoe.plone`, `ZoeTextIndex` and the scales then write the store, as in the site. A fork takes about the time of a `DemoStorage`, and about 2 MB of disk while it is open.
+
+To move the layers of a site to forks, put the layer of `zoe.plone.testing` under them, with the forks on, in the initialization of the test runner. With zc.recipe.testrunner:
+
+```ini
+[test]
+recipe = zc.recipe.testrunner
+eggs =
+    my.site [test]
+    zoedb [plone]
+initialization =
+    import zoe.plone.testing
+    zoe.plone.testing.install(forks=True)
+```
+
+You can also keep `install()` and set `ZOE_PLONE_FORKS=1` in the environment of the run. The layers of the site do not change: each call of `plone.testing.zodb.stackDemoStorage` over a ZOE storage or a fork gives a database on a new fork. A layer that makes a `DemoStorage` itself keeps it. Over a fork, that `DemoStorage` works as over a ZOE storage.
+
+- Each fork lives in a folder under `zoe-forks-UID` in the temporary directory, and syncs no file. The close of its database removes the folder. The layers close it in their tear-down.
+- A test process that dies leaves its forks. The first fork of the next run removes them.
+- A fork reads the layer below it as of the time that the fork was made. A commit in the layer below after that time does not show in the fork.
+- A fork supports undo, and a stacked `DemoStorage` does not. On forks, `undoLog` and `undoInfo` give the transactions of the layers below, so a test that reads them gets them. Their items do not have the key `size` of FileStorage, so a test that expects it fails on forks. This is a known difference: with `ZOE_PLONE_FORKS=1`, the test `test_get_datastructure` of the service `@transactions` of plone.restapi fails, because `undoInfo` has no key `size`. ZOE-374 adds the key.
+- On a fork, the first text search, and the first search with the backend `catalog`, build the text index and the catalog mirror of the fork. For the few documents of a test site, this takes a short time.
+- `install(zeo="host:port")` puts a client of `zoe serve` under the layers. A fork needs the store in the process, so these layers keep `DemoStorage`s.
+- To go back to `DemoStorage`s, remove the argument or the variable.
 
 ## Uninstall
 
