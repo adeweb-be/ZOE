@@ -16,6 +16,11 @@
 //! rows. A subscribe, an acknowledgement and an unsubscribe are each one
 //! backend write of their own, outside the commit sequencer, with a sync.
 //!
+//! A transaction stages at most `TXN_MESSAGES` messages and `TXN_BYTES`
+//! bytes of payloads, the bounds of one read. A read gives whole
+//! transactions only, so a consumer that acknowledges the tid of the last
+//! message that it handled passes no message (the amendment of ADR 0064).
+//!
 //! A read gives only the messages of published commits: those at or
 //! before the tid that `Store::set_published` gives, or the last tid of the
 //! store without it. The sweep step (`Store::sweep`) removes the messages
@@ -41,15 +46,24 @@ use crate::format::outbox::{
     split_consumer_key, split_message_key,
 };
 use crate::format::{Frames, KeySpace};
+use crate::guard::SizeLimit;
 use crate::store::Store;
 use crate::types::Tid;
 
-/// The most messages that one read gives.
+/// The most messages that one read gives, when its first transaction does
+/// not hold more.
 pub const READ_LIMIT: usize = 1_000;
 
-/// The bytes of payloads after which a read stops: the message that
-/// reaches them is the last one.
+/// The most bytes of payloads that one read gives, when its first
+/// transaction does not hold more.
 pub const READ_BYTES: usize = 1 << 20;
+
+/// The most messages that one transaction stages. One read holds them all.
+pub const TXN_MESSAGES: usize = READ_LIMIT;
+
+/// The most bytes of payloads that one transaction stages. One read holds
+/// them all.
+pub const TXN_BYTES: usize = READ_BYTES;
 
 /// The most messages, or transactions for a consumer of the feed, that
 /// the count of a consumer that is behind gives.
@@ -97,6 +111,64 @@ impl State {
             self.committed.fetch_add(messages as u64, Ordering::Relaxed);
         }
     }
+}
+
+/// The bound that refuses a message (`ZoeError::OutboxTooLarge`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OutboxLimit {
+    /// A size limit of the store: `max-record-size` for the topic and the
+    /// payload, or `max-transaction-size` for the payloads.
+    Size(SizeLimit),
+    /// The messages of one transaction: at most `TXN_MESSAGES`.
+    Messages,
+    /// The bytes of the payloads of one transaction: at most `TXN_BYTES`.
+    Payloads,
+}
+
+impl OutboxLimit {
+    /// Return the name of the thing that the bound measures.
+    pub(crate) fn subject(self) -> &'static str {
+        match self {
+            OutboxLimit::Size(limit) => limit.subject(),
+            OutboxLimit::Messages | OutboxLimit::Payloads => "transaction",
+        }
+    }
+
+    /// Return the unit of the size and of the bound.
+    pub(crate) fn unit(self) -> &'static str {
+        match self {
+            OutboxLimit::Size(_) => "bytes",
+            OutboxLimit::Messages => "messages",
+            OutboxLimit::Payloads => "bytes of payloads",
+        }
+    }
+
+    /// Return the name of the bound: the configuration key of a size
+    /// limit.
+    pub(crate) fn bound(self) -> &'static str {
+        match self {
+            OutboxLimit::Size(limit) => limit.key(),
+            OutboxLimit::Messages | OutboxLimit::Payloads => "the bound of the outbox",
+        }
+    }
+}
+
+/// Refuse a message that makes a transaction hold `messages` messages
+/// with `payloads` bytes of payloads, over `TXN_MESSAGES` or `TXN_BYTES`.
+/// A refusal is `OutboxTooLarge`.
+pub(crate) fn check_transaction(messages: usize, payloads: usize) -> Result<()> {
+    let refusal = |limit, size: usize, max: usize| ZoeError::OutboxTooLarge {
+        limit,
+        size: size as u64,
+        max: max as u64,
+    };
+    if messages > TXN_MESSAGES {
+        return Err(refusal(OutboxLimit::Messages, messages, TXN_MESSAGES));
+    }
+    if payloads > TXN_BYTES {
+        return Err(refusal(OutboxLimit::Payloads, payloads, TXN_BYTES));
+    }
+    Ok(())
 }
 
 /// A message that a read gives.
@@ -443,9 +515,14 @@ impl Store {
     }
 
     /// Return the messages of `topic` after `after`, or after the position
-    /// of `consumer` when `after` is `None`, in key order: at most `limit`
-    /// and at most `READ_LIMIT` messages, up to the message that brings
-    /// the payloads to `READ_BYTES` (ADR 0064, section 2).
+    /// of `consumer` when `after` is `None`, in key order (ADR 0064,
+    /// section 2, and its amendment).
+    ///
+    /// The call gives whole transactions only. It adds the messages of the
+    /// next transaction while the count stays at or below `limit` and
+    /// `READ_LIMIT`, and the payloads at or below `READ_BYTES`. The first
+    /// transaction always comes whole, also when it alone passes `limit`.
+    /// So a read never ends inside the messages of one transaction.
     ///
     /// The call gives only the messages of published commits, does not
     /// wait, and does not move the position. A limit of 0 and a bad topic
@@ -572,8 +649,14 @@ impl Store {
     }
 
     /// Return the messages of `topic` after `after` and at or before
-    /// `until`, in key order, at most `limit`, up to the message that
-    /// brings the payloads to `READ_BYTES`.
+    /// `until`, in key order, in whole transactions: the first one, then
+    /// each next one while the count stays at or below `limit` and the
+    /// payloads at or below `READ_BYTES`.
+    ///
+    /// The scan merges the tables and the backlog of the log, and each
+    /// commit comes whole from one of them. So the messages of one tid are
+    /// one run of the scan, which ends at a key of another tid or at the
+    /// end of the scan.
     fn messages_of(
         &self,
         topic: &str,
@@ -587,15 +670,17 @@ impl Store {
         }
         let last = message_key(topic, until, u32::MAX)?;
         let mut from: Bound<Vec<u8>> = Included(message_key(topic, Tid(after.0 + 1), 0)?);
-        let mut bytes = 0;
+        // The messages of the transaction that the scan reads now, and the
+        // bytes of the payloads of `found` and of `current`.
+        let mut current: Vec<Message> = Vec::new();
+        let (mut bytes, mut current_bytes) = (0, 0);
         let mut previous: Option<Vec<u8>> = None;
         let frames = self.backend.frames();
         loop {
-            let chunk = (limit - found.len()).min(SCAN_CHUNK);
-            let rows = self
-                .backend
-                .outbox_rows(borrowed(&from), Included(&last), chunk, true)?;
-            let full = rows.len() == chunk;
+            let rows =
+                self.backend
+                    .outbox_rows(borrowed(&from), Included(&last), SCAN_CHUNK, true)?;
+            let full = rows.len() == SCAN_CHUNK;
             for (key, frame) in rows {
                 // A damaged page can give a key outside the scan or out of
                 // order: it never reads as a message of the topic.
@@ -610,23 +695,44 @@ impl Store {
                         index: split_message_key(&key).map_or(0, |key| key.index),
                     });
                 };
+                if current.first().is_some_and(|first| first.tid != parsed.tid) {
+                    // The transaction before this key is whole. It fits:
+                    // the check below ends the read at a transaction that
+                    // does not fit.
+                    bytes += current_bytes;
+                    current_bytes = 0;
+                    found.append(&mut current);
+                    // No transaction fits after a full count, or after a
+                    // first transaction that alone passes `READ_BYTES`.
+                    if found.len() >= limit || bytes > READ_BYTES {
+                        return Ok(found);
+                    }
+                }
                 let payload = decode(KeySpace::Outbox, &key, &frame, frames, || {
                     corrupt_message(&key)
                 })?;
-                bytes += payload.len();
-                found.push(Message {
+                current_bytes += payload.len();
+                current.push(Message {
                     tid: parsed.tid,
                     index: parsed.index,
                     payload,
                 });
-                if found.len() == limit || bytes >= READ_BYTES {
+                // A transaction after the first one that passes a bound
+                // stays for the next read.
+                if !found.is_empty()
+                    && (found.len() + current.len() > limit || bytes + current_bytes > READ_BYTES)
+                {
                     return Ok(found);
                 }
                 previous = Some(key);
             }
             match &previous {
                 Some(key) if full => from = Excluded(key.clone()),
-                _ => return Ok(found),
+                // The scan ended, so the last transaction is whole.
+                _ => {
+                    found.append(&mut current);
+                    return Ok(found);
+                }
             }
         }
     }
@@ -994,4 +1100,50 @@ fn remove_passed(
         };
     }
     Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_transaction_passes_at_its_bounds_and_not_past_them() {
+        check_transaction(TXN_MESSAGES, TXN_BYTES).unwrap();
+        let error = check_transaction(TXN_MESSAGES + 1, 0).unwrap_err();
+        assert!(matches!(
+            error,
+            ZoeError::OutboxTooLarge {
+                limit: OutboxLimit::Messages,
+                size: 1_001,
+                max: 1_000
+            }
+        ));
+        assert_eq!(
+            error.to_string(),
+            "message refused: transaction of 1001 messages, over the bound of the outbox \
+             (1000 messages)"
+        );
+        let error = check_transaction(1, TXN_BYTES + 1).unwrap_err();
+        assert!(matches!(
+            error,
+            ZoeError::OutboxTooLarge {
+                limit: OutboxLimit::Payloads,
+                ..
+            }
+        ));
+        assert_eq!(
+            error.to_string(),
+            "message refused: transaction of 1048577 bytes of payloads, over the bound of the \
+             outbox (1048576 bytes of payloads)"
+        );
+        let size = ZoeError::OutboxTooLarge {
+            limit: OutboxLimit::Size(SizeLimit::Record),
+            size: 95,
+            max: 90,
+        };
+        assert_eq!(
+            size.to_string(),
+            "message refused: record of 95 bytes, over max-record-size (90 bytes)"
+        );
+    }
 }

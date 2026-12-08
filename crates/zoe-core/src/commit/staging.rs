@@ -307,6 +307,8 @@ pub(crate) struct Staging {
     texts: BTreeMap<Vec<u8>, StagedText>,
     /// The messages of the outbox, in the order of their calls.
     messages: Vec<StagedMessage>,
+    /// The bytes of the payloads of the messages.
+    message_bytes: usize,
     /// The bytes of the pickles in memory.
     in_memory: usize,
     /// The spill file. It exists after the first pickle that does not fit
@@ -557,8 +559,9 @@ impl Staging {
         topic: &str,
         payload: &[u8],
     ) -> Result<()> {
+        let len = payload.len();
         let others = self.in_memory + topic.len();
-        let payload = if others.saturating_add(payload.len()) <= area.memory {
+        let payload = if others.saturating_add(len) <= area.memory {
             self.in_memory = others + payload.len();
             Pickle::Memory(payload.to_vec())
         } else {
@@ -566,6 +569,7 @@ impl Staging {
             self.in_memory = others;
             pickle
         };
+        self.message_bytes += len;
         self.messages.push(StagedMessage {
             topic: topic.to_owned(),
             payload,
@@ -577,6 +581,12 @@ impl Staging {
     /// reads no payload.
     pub(crate) fn messages(&self) -> &[StagedMessage] {
         &self.messages
+    }
+
+    /// Return the bytes of the payloads of the staged messages. This reads
+    /// no payload.
+    pub(crate) fn message_bytes(&self) -> usize {
+        self.message_bytes
     }
 
     /// Return the payload of `staged`, a staged message. A spilled payload

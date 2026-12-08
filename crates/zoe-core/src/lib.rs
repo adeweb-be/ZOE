@@ -53,7 +53,7 @@ pub use lock::LockCancel;
 pub use merge::{Mode, Reason, Resolution, Resolved, StructuralMerges};
 pub use outbox::{
     BEHIND_LIMIT, Consumer, ConsumerState, DEFAULT_MAX_AGE, Message, OutboxCheck, OutboxFinding,
-    Published, READ_BYTES, READ_LIMIT, Subscribed,
+    OutboxLimit, Published, READ_BYTES, READ_LIMIT, Subscribed, TXN_BYTES, TXN_MESSAGES,
 };
 pub use pack::{ClassTotals, PackCap, PackReport};
 pub use read::{CurrentRecord, HistoryEntry, LoadedRecord, RecordInfo, Transactions, TxnInfo};

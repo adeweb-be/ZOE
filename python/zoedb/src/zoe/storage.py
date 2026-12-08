@@ -224,14 +224,15 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
     its `tpc_begin` (`bind_intent_owner`).
 
     The outbox (ADR 0064): `outbox_put(topic, payload, transaction)` stages
-    a message that commits or aborts with the transaction. A consumer
-    subscribes to a topic (`outbox_subscribe`), reads the messages after
-    its position (`outbox_read`), and moves its position after it handled
-    them (`outbox_acknowledge`), so it gets each message at least once, in
-    commit order. `outbox_max_age` is the bound of the outbox, in seconds,
-    7 days by default: the sweep drops a consumer that falls behind by
-    more, and its reads then raise `ConsumerDropped`. `zoe.outbox` gives
-    these calls to an application.
+    a message that commits or aborts with the transaction, at most 1,000
+    messages and 1 MiB of payloads in a transaction. A consumer subscribes
+    to a topic (`outbox_subscribe`), reads the messages after its position
+    in whole transactions (`outbox_read`), and moves its position after it
+    handled them (`outbox_acknowledge`), so it gets each message at least
+    once, in commit order. `outbox_max_age` is the bound of the outbox, in
+    seconds, 7 days by default: the sweep drops a consumer that falls
+    behind by more, and its reads then raise `ConsumerDropped`.
+    `zoe.outbox` gives these calls to an application.
 
     `native_reader` is the key `native-reader` of `<zoe>`: when it is true,
     the default, `zoe.reader.install` and `zoe.plone` give the reader of ZOE
