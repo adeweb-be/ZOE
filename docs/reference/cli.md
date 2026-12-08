@@ -46,7 +46,7 @@ An encrypted store opens only with its wrapping key (ADR 0065). The subcommands 
 - The command runs with no shell: the store splits it on white space into a program and its arguments. It runs with the standard input closed, and prints the key on its standard output. An exit status other than 0, a run of more than 30 seconds, or an output that is not a key text fails the command with 1.
 - A missing key, a wrong key, a key for a plain store and a source that gives no key fail the command with 1. The message gives the key id of the store and of the key given, never a key or the text of a source.
 - A store that a subcommand creates with a key is encrypted, and a store created without a key is plain. No subcommand encrypts or decrypts a store in place.
-- `zoe scrub`, `zoe migrate`, `zoe backup` and `zoe catalog rebuild-text` take no key. `zoe feed` and `zoe admin` open no store.
+- `zoe scrub`, `zoe migrate` and `zoe catalog rebuild-text` take no key. `zoe catalog rebuild-text` refuses an encrypted store, which has no text index (ADR 0065, section 10). `zoe feed` and `zoe admin` open no store.
 
 ## Values
 
@@ -401,16 +401,18 @@ Write a dump of a store into a backup directory: the full dump the first time, t
 
 A dump has the version 4: it holds the text deltas of each transaction (ADR 0060, section 6), and the report counts them on the line `deltas`, and every mark and every kept revision of the store (ADR 0066, section 10), on the lines `marks` and `kept`. The command refuses a backup directory that holds a dump of version 2 or 3: write a new full dump into a new directory.
 
-The command refuses an encrypted store, fails with 1 and writes no dump: a dump of an encrypted store must be sealed, and this build writes no sealed dump. It never writes a plain dump of an encrypted store. The command takes no key.
+An encrypted store needs its key, as in the other commands: without it, the command fails with 1 and writes nothing. Its dumps are sealed dumps (ADR 0065, section 11): the whole plain dump, in chunks sealed with AES-256-GCM under a dump key of 32 random bytes that the wrapping key wraps. The plain dump never reaches a file in plain bytes, the temporary file included. The command never writes a plain dump of an encrypted store. One backup directory holds one kind of dump and one key id: plain dumps and an encrypted store, sealed dumps and a plain store, and a last dump under another key than the key of the store fail the command with 1, also when nothing is new. It writes nothing, and the message asks for a new full dump in a new directory; for a key, it gives both key ids. So a `zoe rekey` starts a new chain.
 
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. The command opens it read-only. |
 | `--to DIR` | `ZOE_TO` | necessary | The backup directory. The command creates it when it is missing. It never changes a dump. |
+| `--encryption-key-file PATH` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds the wrapping key of an encrypted store (see [Keys of an encrypted store](#keys-of-an-encrypted-store)). The dumps of an encrypted store are sealed under a dump key that it wraps. |
+| `--encryption-key-command COMMAND` | `ZOE_ENCRYPTION_KEY_COMMAND` | none | A command that prints the wrapping key of the store. It does not go with `--encryption-key-file`. |
 
 ## `zoe restore`
 
-Rebuild a store from the dumps of a backup directory. The command checks every dump before it writes anything. A restore that fails leaves nothing at the target. It reads only the dumps of version 4, restores each text delta under its tid, and writes the marks and the kept revisions of the last dump. A kept revision whose record an earlier dump holds stays a record. A dump of version 2 or 3 fails the command with 1.
+Rebuild a store from the dumps of a backup directory. The command checks every dump before it writes anything. A restore that fails leaves nothing at the target. It reads only the dumps of version 4, restores each text delta under its tid, and writes the marks and the kept revisions of the last dump. A kept revision whose record an earlier dump holds stays a record. A dump of version 2 or 3 fails the command with 1. Sealed dumps need the key that sealed them: without a key, the command fails with 1 before it reads a dump, and with another key after the check of the hashes, with a message that gives both key ids. Neither makes a store. The check of the hashes reads the trailer of a sealed dump without the key.
 
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |

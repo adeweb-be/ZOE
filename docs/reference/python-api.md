@@ -27,7 +27,8 @@ zoe.Storage(
     max_blob_size=None, staging_memory=None, quota=None, structural_merges=None,
     structural_merge_classes=None, posting_dicts=None, resolution_log=None, early_locks=False,
     early_lock_classes=None, native_reader=True, outbox_max_age=None,
-    encryption_key_file=None, encryption_key_command=None,
+    encryption_key_file=None, encryption_key_command=None, plain_blob_dir=None,
+    plain_blob_cache_size=None,
 )
 ```
 
@@ -57,6 +58,8 @@ A ZODB storage in the directory `path`, in this process. The open creates the di
 | `native_reader` | `True` | With `True`, `zoe.reader.install` and `zoe.plone` give the reader of ZOE to the connections of a database on the storage; with `False`, they give nothing. The storage keeps it as the attribute `native_reader`. |
 | `encryption_key_file` | `None` | A file that holds the wrapping key of an encrypted store (ADR 0065): 64 hexadecimal digits or the base64 of 32 bytes. A new store with a key is encrypted, and no payload reaches its files in plain bytes. See [Encryption at rest](../guide/encryption.md). |
 | `encryption_key_command` | `None` | A command that prints the wrapping key. The storage runs it with no shell at the open. It does not go with `encryption_key_file`. Without both, the key comes from `ZOE_ENCRYPTION_KEY_FILE`, `ZOE_ENCRYPTION_KEY_COMMAND` or the key text in `ZOE_ENCRYPTION_KEY`. |
+| `plain_blob_dir` | `None` | The directory in which an encrypted store makes its plain blob directory (ADR 0065, section 8), else `ZOE_PLAIN_BLOB_DIR`, else `XDG_RUNTIME_DIR`: a new directory of mode `0700` for the read-only plain copies that `loadBlob` gives and for `temporaryDirectory()`, which `close` removes. It holds plain blob bytes: put it on a file system in memory. Without a place, the open of an encrypted store with blobs raises `StorageError`, which names `plain-blob-dir`. |
+| `plain_blob_cache_size` | `None` | The bound of the plain copies, in bytes; `None` is 256 MiB. The oldest copies go first, but not a copy that `loadBlob` gave in the last minute. |
 
 It implements `IBlobStorageRestoreable`, `IStorageCurrentRecordIteration`, `IStorageIteration`, `IStorageUndoable` and `IExternalGC`, and the interfaces that they extend: `IStorage`, `IBlobStorage` and `IStorageRestoreable`. Its methods beyond these interfaces:
 
