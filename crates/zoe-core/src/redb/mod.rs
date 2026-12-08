@@ -22,11 +22,12 @@
 //!
 //! `ZOE format 5` declares six more tables and six more rows of `meta`
 //! (ADR 0067). This backend writes the five rows of a fork when it
-//! creates an overlay (`initialise_fork`, ADR 0063), and none of the
-//! others. An open refuses a store that holds a declaration of another
-//! mechanism, after the row `format` and before any other read
-//! (`declared`). An open of an overlay reads its fork rows, and checks
-//! each frame against the branch id of `fork_branch`.
+//! creates an overlay (`initialise_fork`, ADR 0063), and the table
+//! `derivations` at the first put of a derivation (`derivation`). An open
+//! refuses a store that holds a declaration of another mechanism, after
+//! the row `format` and before any other read (`declared`). An open of an
+//! overlay reads its fork rows, and checks each frame against the branch
+//! id of `fork_branch`.
 //!
 //! `read` holds the `Backend` trait of the backend, `write` its write
 //! transaction, `kv` the tables of the KV namespaces, `text` the tables
@@ -52,6 +53,7 @@ use crate::format::{self, Compression, KeySpace};
 use crate::types::{Oid, Tid};
 
 mod declared;
+pub(crate) mod derivation;
 mod kv;
 mod read;
 mod rows;
@@ -550,6 +552,24 @@ impl RedbBackend {
         if oids > 0 {
             self.object_count.fetch_add(oids, Ordering::AcqRel);
         }
+    }
+
+    /// Run `write`, a write of the derivations, in one redb write of its
+    /// own with no sync, and read the records of `backlog` beside the
+    /// tables. Return the number of values that it removed.
+    pub(crate) fn write_derivations_with(
+        &self,
+        write: &crate::backend::DerivationWrite<'_>,
+        backlog: &dyn derivation::Backlog,
+    ) -> Result<u64> {
+        let Db::ReadWrite(db) = &self.db else {
+            return Err(ZoeError::ReadOnly);
+        };
+        let txn = db.begin_write().map_err(backend)?;
+        let mut write_txn = Box::new(write::RedbWrite::new(txn, self));
+        let removed = write_txn.stage_derivations(write, backlog)?;
+        write_txn.finish(write::Mode::Lazy)?;
+        Ok(removed)
     }
 
     /// Return the compression of the records that the backend writes.

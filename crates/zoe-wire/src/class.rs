@@ -38,3 +38,7 @@ pub const KEY_ERROR: &str = "builtins.KeyError";
 
 /// The base exception of Python.
 pub const EXCEPTION: &str = "builtins.Exception";
+
+/// The error of a damaged derivation (ADR 0064): a `StorageError` of
+/// `zoe.storage`.
+pub const CORRUPT_DERIVATION: &str = "zoe.storage.CorruptDerivation";

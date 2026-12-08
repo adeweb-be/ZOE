@@ -373,6 +373,10 @@ impl Store {
     /// removes a live key. A row that fails its checksum stays, as
     /// evidence.
     ///
+    /// A step that follows a write of the derivations commits with a sync
+    /// also when it removes nothing, so it makes that write durable (ADR
+    /// 0064, section 7). Any other empty step writes nothing.
+    ///
     /// The step runs outside the commit sequencer, as a sequence
     /// reservation does. A read-only store fails with `ReadOnly`, and a
     /// halted store with `Halted`.
@@ -381,18 +385,29 @@ impl Store {
         if self.lock_sequencer().is_none() {
             return Err(ZoeError::Halted);
         }
-        if !self.backend.has_kv(Flavour::Ephemeral)? {
+        let expiries = self.backend.has_kv(Flavour::Ephemeral)?;
+        let derived = self.derivations.take();
+        if !expiries && !derived {
             return Ok(Swept::default());
         }
-        let now = millis(self.clock.now());
-        let mut write = self.backend.begin_write()?;
-        let swept = write.sweep_kv(now, limit)?;
-        if swept.taken == 0 {
-            // An empty step writes nothing.
-            return Ok(swept);
+        let stepped = (|| {
+            let now = millis(self.clock.now());
+            let mut write = self.backend.begin_write()?;
+            let swept = if expiries {
+                write.sweep_kv(now, limit)?
+            } else {
+                Swept::default()
+            };
+            if swept.taken == 0 && !derived {
+                return Ok(swept);
+            }
+            write.commit()?;
+            Ok(swept)
+        })();
+        if stepped.is_err() && derived {
+            self.derivations.mark();
         }
-        write.commit()?;
-        Ok(swept)
+        stepped
     }
 
     /// Return the durable rows from the row key `after` (excluded), at most

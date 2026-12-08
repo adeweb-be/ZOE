@@ -439,6 +439,9 @@ pub struct Store {
     /// The blob directory of `Options::blob_dir`, as an absolute path. A
     /// fork of the store names it in its rows.
     blob_dir: Option<PathBuf>,
+    /// The writes of the derivations that no sync covered yet (ADR 0064,
+    /// section 7). A sweep step then commits with a sync.
+    pub(crate) derivations: crate::derivation::Pending,
 }
 
 impl Store {
@@ -1204,6 +1207,7 @@ impl Store {
             text_clears: crate::text::Clears::default(),
             folder,
             blob_dir: blob_path,
+            derivations: crate::derivation::Pending::default(),
         })
     }
 

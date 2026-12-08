@@ -136,6 +136,40 @@ pub enum ZoeError {
         max: u64,
     },
 
+    /// A put of a derivation names a record that the store does not hold,
+    /// or a deletion (ADR 0064, section 7). The put writes nothing.
+    #[error("no record for a derivation: oid {oid:?}, tid {tid:?}")]
+    NoRecord {
+        /// The oid of the record.
+        oid: Oid,
+        /// The tid of the record.
+        tid: Tid,
+    },
+
+    /// A part of a derivation does not pass its checksum, a part is
+    /// missing or extra, the parts do not give the length that part 0
+    /// states, or a scan gave a key outside the scan or out of order. A
+    /// read never gives an absent value for it. The error names the oid,
+    /// the tid, the kind and the name, never the value.
+    #[error("corrupt derivation: oid {oid:?}, tid {tid:?}, kind {kind:?}, name {name:?}")]
+    CorruptDerivation {
+        /// The oid of the record of the value.
+        oid: Oid,
+        /// The tid of the record of the value, when the key gives it,
+        /// else 0.
+        tid: Tid,
+        /// The kind of the value.
+        kind: String,
+        /// The name of the value.
+        name: String,
+    },
+
+    /// A call of the derivations has a bad argument: a kind of 0 bytes or
+    /// of more than 255 bytes, a name of more than 255 bytes, or a value of
+    /// more than 16 MiB. The call writes nothing.
+    #[error("invalid derivation call: {0}")]
+    InvalidDerivation(&'static str),
+
     /// Another transaction committed another text for a key of a text
     /// delta of this transaction since its snapshot, or reserves the key
     /// in its own commit, or a pack ran at or after the snapshot. This is

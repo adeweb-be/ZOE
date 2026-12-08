@@ -45,7 +45,7 @@ sandbox = base.fork("var/sandbox")
 db = DB(sandbox)
 ```
 
-While the fork is open, a pack of the base stops at the fork tid. A test that throws the fork away can give `durable=False`: the fork then syncs no file, and a crash can leave its folder in any state.
+While the fork is open, a pack of the base stops at the fork tid. A pack of the base that already runs when you make the fork can still pass the fork tid: the fork then refuses its next open. Make the fork when no pack of the base runs. A test that throws the fork away can give `durable=False`: the fork then syncs no file, and a crash can leave its folder in any state.
 
 ## Open a fork
 
@@ -80,6 +80,8 @@ Each refusal raises `StorageError` in Python and exits with 1 from `zoe`. The te
 ## What a fork cannot do yet
 
 - A pack of a fork raises `StorageError`, and `zoe pack` on a fork exits with 1. The fork keeps every record.
-- Do not pack the base after the fork tid while you need the fork: the fork then refuses to open.
+- Do not pack the base after the fork tid while you need the fork: the fork then refuses to open. This holds also for a pack that already runs when `Storage.fork` makes the fork.
+- A fork keeps no derivation: a write of a derivation on a fork raises `StorageError`, and a read finds none.
+- The first commit of a fork that writes a KV namespace copies that namespace of the base. When a row of the base namespace does not read, or the base wrote the namespace after the fork tid, the commit fails and the storage of the fork stops all commits until you open it again.
 - `zoe verify` checks a fork through its base and reports its fork tid. The other tools have no rules for a fork yet: `zoe backup`, `zoe scrub`, `zoe migrate` and Loupe.
 - `zoe serve` does not make a fork. Make it with `zoe fork`, then serve its folder.

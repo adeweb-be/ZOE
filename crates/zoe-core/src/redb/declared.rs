@@ -2,11 +2,12 @@
 //! declarations that a store holds (ADR 0067, sections 3 and 5).
 //!
 //! The card of each mechanism writes its tables with the definitions of
-//! `tables`. Until then, only the test hook creates them. An open checks
-//! the declarations with `refuse_held`, after the row `format` and before
-//! any other read, and refuses the store at the first one whose mechanism
-//! this build does not have. This build has forks (ADR 0063): their rows
-//! and the ephemeral marker open.
+//! `tables`. Until then, only the test hook creates them. The derivations
+//! write `derivations` (`crate::derivation`). The make of a fork writes the
+//! fork rows (`super::RedbBackend::initialise_fork`). An open checks the
+//! declarations with `held`, after the row `format` and before any other
+//! read, and refuses the store at the first one of a mechanism that the
+//! build does not have.
 
 use std::collections::BTreeSet;
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
@@ -15,7 +16,7 @@ use redb::{ReadTransaction, TableHandle};
 
 use super::{KV_EPHEMERAL, META, backend};
 use crate::error::{Result, ZoeError};
-use crate::format::declared::{self, Declared, Mechanism};
+use crate::format::declared::{self, Declared};
 use crate::format::fork;
 
 /// The definitions of the tables of format 5. A key of `pack_kept` is the
@@ -49,31 +50,22 @@ pub(crate) mod tables {
 /// Return the declarations of format 5 that the store of `txn` holds, in
 /// the order of the refusals: the rows of `declared::ROWS`, the ephemeral
 /// marker, then the tables of `declared::TABLES`. With `first`, stop at the
-/// first one.
+/// first one of a mechanism that the build does not have.
 pub(super) fn held(txn: &ReadTransaction, first: bool) -> Result<Vec<Declared>> {
-    held_of(txn, first, |_| true)
-}
-
-/// Return the declarations that `held` gives, of the mechanisms for which
-/// `of` gives true.
-fn held_of(
-    txn: &ReadTransaction,
-    first: bool,
-    of: impl Fn(Mechanism) -> bool,
-) -> Result<Vec<Declared>> {
     let mut held = Vec::new();
+    let stops = |declared: &Declared| first && !declared.mechanism.built();
     let meta = txn.open_table(META).map_err(backend)?;
     for row in declared::ROWS {
-        if of(row.mechanism) && meta.get(row.name).map_err(backend)?.is_some() {
+        if meta.get(row.name).map_err(backend)?.is_some() {
             held.push(row);
-            if first {
+            if stops(&row) {
                 return Ok(held);
             }
         }
     }
-    if of(declared::MARKER.mechanism) && holds_marker(txn)? {
+    if holds_marker(txn)? {
         held.push(declared::MARKER);
-        if first {
+        if stops(&declared::MARKER) {
             return Ok(held);
         }
     }
@@ -83,9 +75,9 @@ fn held_of(
         .map(|table| table.name().to_owned())
         .collect();
     for (table, _) in declared::TABLES {
-        if of(table.mechanism) && names.contains(table.name) {
+        if names.contains(table.name) {
             held.push(table);
-            if first {
+            if stops(&table) {
                 return Ok(held);
             }
         }
@@ -94,11 +86,13 @@ fn held_of(
 }
 
 /// Return the refusal of the first declaration that the store of `txn`
-/// holds and whose mechanism this build does not have, or `Ok` for a store
-/// that holds none. The rows of a fork and the ephemeral marker do not
-/// refuse the store: the open of a fork checks its rows.
+/// holds of a mechanism that the build does not have, or `Ok` for a store
+/// that holds none.
 pub(super) fn refuse_held(txn: &ReadTransaction) -> Result<()> {
-    match held_of(txn, true, |mechanism| mechanism != Mechanism::Forks)?.first() {
+    match held(txn, true)?
+        .iter()
+        .find(|declared| !declared.mechanism.built())
+    {
         Some(declared) => Err(ZoeError::Format(declared.refusal())),
         None => Ok(()),
     }

@@ -39,6 +39,17 @@ from ZODB.TimeStamp import TimeStamp
 from zoe import _zoe, zodb
 
 
+class CorruptDerivation(StorageError):
+    """A derivation does not read (ADR 0064).
+
+    A part fails its checksum, a part is missing, or the parts do not give
+    the length of the value. The text names the oid, the tid, the kind and
+    the name of the value, never its bytes. `derivation_get` and
+    `derivation_list` raise it, on `zoe.Storage` and on
+    `zoe.zeo.ClientStorage`, never an absent value.
+    """
+
+
 class Unavailable(StorageError):
     """The text index of a catalog cannot answer a text query (ADR 0060).
 

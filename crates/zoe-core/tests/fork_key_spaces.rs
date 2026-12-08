@@ -12,6 +12,8 @@
 //!   namespace and writes the ephemeral marker, which no read and no
 //!   sweep gives. An expired key of the base stays absent.
 //! - The text deltas read as of the fork tid.
+//! - A fork keeps no derivation: a read finds no value, of the overlay or
+//!   of the base, and each write of a derivation fails with `Fork`.
 //! - A write and a delete on the fork read back and leave the base
 //!   unchanged. The hash of every file of the base does not change.
 
@@ -410,4 +412,48 @@ fn the_text_deltas_read_through_the_fork_as_of_the_fork_tid() {
         .map(|change| change.tid)
         .collect();
     assert_eq!(changes, [first, first, second]);
+}
+
+#[test]
+fn a_fork_keeps_no_derivation_and_refuses_each_write_of_one() {
+    let root = testing::fresh_dir("fork-derivations");
+    let base_dir = root.join("base");
+    let (oid, tid) = {
+        let store = Store::open(&base_dir).unwrap();
+        let oid = store.new_oid().unwrap();
+        let tid = commit(&store, oid, Tid::ZERO, b"x");
+        store
+            .derivation_put(oid, tid, "preview", "small", b"a value", None)
+            .unwrap();
+        store.sync().unwrap();
+        (oid, tid)
+    };
+    let before = files(&base_dir);
+    Store::create_fork(&base_dir, root.join("fork"), None, None).unwrap();
+    let store = Store::open(root.join("fork")).unwrap();
+    // A read finds no value, of the base or of the overlay.
+    assert_eq!(
+        store.derivation_get(oid, tid, "preview", "small").unwrap(),
+        None
+    );
+    assert!(store.derivation_list(oid, "preview").unwrap().is_empty());
+    // Each write fails with `Fork`, also for a record of the overlay.
+    let mine = commit(&store, oid, tid, b"y");
+    for result in [
+        store.derivation_put(oid, mine, "preview", "small", b"another", None),
+        store.derivation_delete(oid, tid, "preview", "small"),
+        store.derivation_drop("preview", 10).map(drop),
+    ] {
+        assert!(matches!(result, Err(ZoeError::Fork(_))), "{result:?}");
+    }
+    assert!(!store.has_derivations().unwrap());
+    drop(store);
+    assert!(files(&base_dir) == before, "a byte of the base changed");
+    let base = Store::open_read_only(&base_dir).unwrap();
+    assert_eq!(
+        base.derivation_get(oid, tid, "preview", "small")
+            .unwrap()
+            .as_deref(),
+        Some(&b"a value"[..])
+    );
 }

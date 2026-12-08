@@ -7,6 +7,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use redb::{ReadTransaction, TableDefinition};
 
+use super::declared::tables::DERIVATIONS;
 use super::text::{TEXT_DELTAS, TEXT_TXN};
 use super::{
     BLOBS, Db, RECORDS, RedbBackend, SEQUENCES, TXN_OIDS, TXNS, backend, kv, open_optional,
@@ -104,6 +105,7 @@ fn chunk(
                 Ok((!indexed).then_some(Missing::TextKey))
             })
         }
+        Table::Derivations => scan(&txn, DERIVATIONS, &bounds, |_| Ok(None)),
         Table::TextTxn => {
             let deltas = open_optional(&txn, TEXT_DELTAS)?;
             scan(&txn, TEXT_TXN, &bounds, |key| {

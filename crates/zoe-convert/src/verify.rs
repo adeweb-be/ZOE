@@ -4,9 +4,10 @@
 //! each record, deletions too, and the blob record of each key, so each
 //! frame passes its checksum or gives a finding. It reads and hashes each
 //! blob file. It reads each transaction row, each sequence row, each row
-//! of the KV namespaces (`Store::verify_kv`) and each text delta
-//! (`Store::verify_text`). Of each
-//! oid, the newest record is the current record. A current record gives
+//! of the KV namespaces (`Store::verify_kv`), each text delta
+//! (`Store::verify_text`) and each part of each derivation
+//! (`Store::verify_derivations`). Of each oid, the newest record is the
+//! current record. A current record gives
 //! its class, from the class pickle alone, and its persistent references,
 //! from `zoe_pickle::persistent_ids`. No unpickler runs.
 //!
@@ -32,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde_json::{Value, json};
-use zoe_core::{ForkInfo, Held, Oid, PackReport, Store, StoredFormat, Tid, ZoeError};
+use zoe_core::{ForkInfo, Held, KindTotals, Oid, PackReport, Store, StoredFormat, Tid, ZoeError};
 use zoe_pickle::{decode_class_key, persistent_ids};
 
 use crate::walk::OidVersions;
@@ -140,6 +141,9 @@ pub struct Verification {
     pub text_deltas: u64,
     /// The clear deltas.
     pub clear_deltas: u64,
+    /// The derivations that read whole and have their record, by kind:
+    /// their number and their bytes.
+    pub derivations: BTreeMap<String, KindTotals>,
     /// The record keys, deletions too.
     pub records: u64,
     /// The oids with a current record.
@@ -318,6 +322,7 @@ pub fn verify(store: &Store, known: Option<&BTreeSet<String>>) -> Verification {
     sequences(store, &mut report);
     namespaces(store, &mut report);
     text_deltas(store, &mut report);
+    derivations(store, &mut report);
     let mut walk = Walk::default();
     records(store, &mut report, &mut walk);
     report.object_count = store.object_count();
@@ -449,6 +454,31 @@ fn text_deltas(store: &Store, report: &mut Verification) {
         }
         report.checksums.push(FrameProblem {
             oid: None,
+            tid: finding.tid,
+            error: format!("{what}: {}", finding.problem),
+        });
+    }
+}
+
+/// Read every part of every derivation. Each problem is a finding in the
+/// checksums, with the oid and the tid of the value. Its text names the
+/// kind and the name, never the bytes of the value.
+fn derivations(store: &Store, report: &mut Verification) {
+    let check = match store.verify_derivations() {
+        Ok(check) => check,
+        Err(error) => {
+            report.checksums.push(frame_problem(None, error));
+            return;
+        }
+    };
+    report.derivations = check.kinds;
+    for finding in check.findings {
+        let what = match (&finding.kind, &finding.name) {
+            (Some(kind), Some(name)) => format!("derivation of kind {kind:?} named {name:?}"),
+            _ => "derivation".to_owned(),
+        };
+        report.checksums.push(FrameProblem {
+            oid: finding.oid,
             tid: finding.tid,
             error: format!("{what}: {}", finding.problem),
         });

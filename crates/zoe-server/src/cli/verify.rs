@@ -275,6 +275,16 @@ fn to_json(report: &Verification) -> Value {
         "durable_keys": report.durable_keys,
         "expired_keys": report.expired_keys,
     });
+    value["derivations"] = json!(
+        report
+            .derivations
+            .iter()
+            .map(|(kind, totals)| (
+                kind.clone(),
+                json!({"values": totals.values, "bytes": totals.bytes})
+            ))
+            .collect::<serde_json::Map<String, Value>>()
+    );
     value["count"] = json!(
         report
             .count
@@ -315,6 +325,13 @@ fn write_text(out: &mut dyn Write, path: &Path, report: &Verification) -> io::Re
             ("blobs", &report.blobs),
         ],
     )?;
+    for (kind, totals) in &report.derivations {
+        writeln!(
+            out,
+            "  derivations of {kind:?}: {} values, {} bytes",
+            totals.values, totals.bytes
+        )?;
+    }
     match report.object_count {
         Some(count) => writeln!(out, "  object count     {count}")?,
         None => writeln!(out, "  object count     none: the store has no count yet")?,

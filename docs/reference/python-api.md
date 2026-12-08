@@ -66,6 +66,12 @@ It implements `IBlobStorageRestoreable`, `IStorageCurrentRecordIteration`, `ISto
 | `text_query(catalog, tid, clause, filter=None)` | Answer a text clause, a dict in the form of ADR 0060, section 12, without `k`, on the text index of `catalog`, as of the snapshot that ends before `tid`. `filter` is `None` or the rids of the result set. Return a dict: `tid`, `r`, every hit in the filter in rid order, and `sc`, the integer score of each. `unavailable` and `too_large` raise `zoe.storage.Unavailable`, `packed` and `cleared` raise `ReadConflictError`, `corrupt` raises `StorageSystemError`. A clause of another form raises `ValueError`. A text clause in a plan of `catalog_query` raises the same errors, and its reply gets `sc` when the plan has no sort. The call releases the GIL. |
 | `text_info(catalog, index, tid, rid=None)` | Return a dict: `tid`, `docs`, the documents of the index at the snapshot, `words`, the distinct words of the index at its tid, and `lang` and `text`, the live text of `rid` at the snapshot, or `None`. The errors raise as for `text_query`. |
 | `text_supported()` | Return `True`: a `zoe.Storage` serves the text calls. |
+| `derivation_put(oid, tid, kind, name, value, keep=None)` | Put `value` under `(oid, tid, kind, name)`, outside any transaction (ADR 0064). `oid` and `tid` are 8 bytes, `kind` a str, `name` and `value` bytes. `keep` is the retention of the kind in seconds, or `None`: the put also removes the values of `oid` and `kind` that are dead for more than `keep` seconds. The put takes no lock, sends no invalidation and makes no vote fail. A record that the store does not hold, or holds as a deletion, raises `ValueError`, and so does a name that is not UTF-8. |
+| `derivation_get(oid, tid, kind, name)` | Return the value as bytes, or `None`. A damaged value raises `zoe.storage.CorruptDerivation`. |
+| `derivation_list(oid, kind)` | Return the values of `oid` and `kind`, of all its records: a list of `(tid, name, length)`, newest tid first, at most 1,000. |
+| `derivation_delete(oid, tid, kind, name)` | Remove a value. |
+| `derivation_drop(kind, limit=1000)` | Remove at most `limit` values of `kind` in the whole store, and return the number removed. Call it again until it returns 0. |
+| `derivations_supported()` | Return `True`: a `zoe.Storage` has derivations. |
 | `kv_get(flavour, name, key)` | Return the last committed value of `key` in the namespace `name` of `flavour`, `"ephemeral"` or `"durable"`, or `None`. |
 | `kv_scan(flavour, name, start=None, stop=None, limit=1000)` | Return the pairs `(key, value)` in the byte order of the keys, from `start` (included) to `stop` (excluded), at most `limit` and at most 1,000. |
 | `kv_generation(name)` | Return the generation of the durable namespace `name`: the 8 bytes of the tid of the last commit that wrote it. |
@@ -111,6 +117,8 @@ A subclass of `StorageError`. The text index of a catalog cannot answer a text q
 | `ClientStorage.catalog_supported()` | The native mode only: return `True` when the server accepted the extension `catalog_query`. While the client has no server, it returns the answer of the last server. |
 | `ClientStorage.text_set`, `text_unindex`, `text_clear`, `text_query`, `text_info` | The native mode only: the text calls of `zoe.Storage` through the extension `text` of `zoe serve` (ADR 0060), with the same arguments, replies and errors. The server reports an error of a delta at the vote. Without the extension, they raise `ZODB.POSException.Unsupported`. The asyncio mode has none. |
 | `ClientStorage.text_supported()` | The native mode only: return `True` when the server accepted the extension `text`. |
+| `ClientStorage.derivation_put`, `derivation_get`, `derivation_list`, `derivation_delete`, `derivation_drop` | The derivations of `zoe.Storage` through the extension `derivations` of `zoe serve` (ADR 0064), with the same arguments, replies and errors. The client caches no value. Without the extension, they raise `ZODB.POSException.Unsupported`. In the asyncio mode, they always raise `Unsupported`. |
+| `ClientStorage.derivations_supported()` | Return `True` when the server accepted the extension `derivations`; `False` in the asyncio mode. While the client has no server, it returns the answer of the last server. |
 | `Sequence(storage, name)` | A named counter of the store of a `ClientStorage`. `next()` returns the next value. Without the extension `sequences`, `next()` raises `Unsupported`. |
 | `EXTENSIONS` | The extensions that each connection declares: `sequences`, `lock_intent`, `kv`, and `trace_context` when the package `opentelemetry` is installed. The native client also declares `server_writes`. |
 
@@ -129,6 +137,22 @@ The native client speaks only the msgpack protocol `M5`. A stock ZEO server need
 | `delete(key)` | Delete `key` in the current transaction. |
 
 The namespaces keep no history: a read gives the last committed value, not the value at the snapshot of the connection. The writes commit with the objects of the transaction, and an abort drops them.
+
+## `zoe.derivations`
+
+The derivations of a store (ADR 0064): values of one record, under a kind and a name, that the store writes outside any transaction. Each function takes a storage: a `zoe.Storage`, or a `zoe.zeo.ClientStorage` whose server accepted `derivations`. Another storage, a `DemoStorage` too, raises `Unsupported`. A name is bytes, or a str that the module gives as UTF-8. The calls run on any thread, also during a transaction of that thread.
+
+| Function | What it does |
+| --- | --- |
+| `put(storage, oid, tid, kind, name, value, keep=None)` | Put `value` under the key, with the retention `keep` in seconds, as `derivation_put` does. |
+| `get(storage, oid, tid, kind, name)` | Return the value, or `None`. |
+| `list(storage, oid, kind)` | Return `(tid, name, length)` of each value of `oid` and `kind`, newest tid first. |
+| `delete(storage, oid, tid, kind, name)` | Remove a value. |
+| `drop(storage, kind, limit=1000)` | Remove at most `limit` values of `kind`, and return the number removed. |
+
+## `zoe.storage.CorruptDerivation`
+
+A subclass of `StorageError`. A derivation does not read: a part fails its checksum, a part is missing, or the parts do not give the length of the value. The text names the oid, the tid, the kind and the name, never the bytes. `derivation_get` and `derivation_list` raise it, on `zoe.Storage` and on `zoe.zeo.ClientStorage`, never an absent value.
 
 ## `zoe.policy`
 
