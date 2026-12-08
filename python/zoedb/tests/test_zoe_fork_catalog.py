@@ -129,7 +129,7 @@ def answers(storage, oid, tid):
             time.sleep(0.05)
         found[kind] = sorted(reply["r"])
     for word in WORDS:
-        reply = settled(lambda: storage.text_query(oid, tid, clause([word])))
+        reply = settled(lambda word=word: storage.text_query(oid, tid, clause([word])))
         found[word] = sorted(reply["r"])
     return found
 
