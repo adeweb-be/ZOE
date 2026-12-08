@@ -114,6 +114,13 @@ fn row_to_json(row: &Row) -> Map<String, Value> {
             rid,
             tid,
         } => json!({"catalog": catalog.0, "index": index, "rid": rid, "tid": tid.0}),
+        Row::Derivation {
+            oid,
+            tid,
+            kind,
+            name,
+            part,
+        } => json!({"oid": oid.0, "tid": tid.0, "kind": kind, "name": name, "part": part}),
         Row::Key { hash } => json!({"key_hash": hash}),
         Row::Scan => json!({}),
     };

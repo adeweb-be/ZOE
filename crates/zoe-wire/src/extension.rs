@@ -28,3 +28,8 @@ pub const CATALOG_QUERY: &str = "catalog_query";
 /// `text_clear` stage into the transaction of the connection, and
 /// `text_query` and `text_info` read the text index of a catalog.
 pub const TEXT: &str = "text";
+
+/// The derivations of the records (ADR 0064): `derivation_put`,
+/// `derivation_get`, `derivation_list`, `derivation_delete` and
+/// `derivation_drop`, outside the transaction of the connection.
+pub const DERIVATIONS: &str = "derivations";

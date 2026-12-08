@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock};
 
 use redb::ReadableTable;
 
+use super::derivation::{self, Backlog};
 use super::rows::{self, Rows};
 use super::{
     BLOBS, META, META_LAST_TID, META_NEXT_OID, META_OBJECT_COUNT, META_PACK_WATERMARK, RECORDS,
@@ -14,7 +15,8 @@ use super::{
     has_records_from, kv, refused, text,
 };
 use crate::backend::{
-    BeforeSync, BlobRecord, Framed, NewPayload, NewRecord, Payload, TxnMeta, TxnStatus, WriteTxn,
+    BeforeSync, BlobRecord, DerivationWrite, Framed, NewPayload, NewRecord, Payload, TxnMeta,
+    TxnStatus, WriteTxn,
 };
 use crate::error::{Result, ZoeError};
 use crate::format::{self, Compression, KeySpace};
@@ -27,6 +29,18 @@ use crate::types::{Oid, Tid};
 /// frames.
 pub(super) fn main_frame(space: KeySpace, key: &[u8], payload: &[u8]) -> Vec<u8> {
     format::encode_frame(space, key, format::MAIN_BRANCH, Tid::ZERO, payload)
+}
+
+/// How a write commits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mode {
+    /// With a sync.
+    Durable,
+    /// Without a sync. The write marks the tables unsynced, so the next
+    /// durable commit runs the hook `BeforeSync` first.
+    Deferred,
+    /// Without a sync, and without the mark: a write of the derivations.
+    Lazy,
 }
 
 /// One redb write transaction.
@@ -201,9 +215,21 @@ impl<'a> RedbWrite<'a> {
         Ok(())
     }
 
-    /// Commit the staged writes, with a sync unless `deferred`.
-    fn finish(mut self: Box<Self>, deferred: bool) -> Result<()> {
-        if deferred {
+    /// Stage `write`, a write of the derivations. Return the number of
+    /// values that it removed.
+    pub(super) fn stage_derivations(
+        &mut self,
+        write: &DerivationWrite<'_>,
+        backlog: &dyn Backlog,
+    ) -> Result<u64> {
+        let (removed, change) = derivation::stage(&self.txn, write, backlog)?;
+        self.change += change;
+        Ok(removed)
+    }
+
+    /// Commit the staged writes as `mode` says.
+    pub(super) fn finish(mut self: Box<Self>, mode: Mode) -> Result<()> {
+        if mode != Mode::Durable {
             // redb does not sync a commit without durability. The next
             // durable commit makes it durable.
             self.txn
@@ -252,12 +278,14 @@ impl<'a> RedbWrite<'a> {
                 self.change += rows::put(key.len(), 8, old);
             }
         }
-        if deferred {
+        match mode {
             // Set before the commit: a durable commit that takes the writer
             // after it must run the hook.
-            self.unsynced.store(true, Ordering::Release);
-        } else {
-            super::before_sync(self.unsynced, self.before_sync)?;
+            Mode::Deferred => self.unsynced.store(true, Ordering::Release),
+            Mode::Durable => super::before_sync(self.unsynced, self.before_sync)?,
+            // A lost write of the derivations is a miss: it needs no hook,
+            // and the tables stay as synced as they were.
+            Mode::Lazy => {}
         }
         // The change counts from here on, also when the commit fails: the
         // outcome of a failed commit is unknown.
@@ -270,7 +298,7 @@ impl<'a> RedbWrite<'a> {
             self.rows.wrote();
         }
         committed.map_err(backend)?;
-        if !deferred {
+        if mode == Mode::Durable {
             self.unsynced.store(false, Ordering::Release);
         }
         if let Some((stored, count)) = counts {
@@ -550,11 +578,17 @@ impl WriteTxn for RedbWrite<'_> {
         Ok(())
     }
 
+    fn remove_derivations(&mut self, oid: Oid, tid: Tid) -> Result<u64> {
+        let (removed, change) = derivation::remove_record_values(&self.txn, oid, tid)?;
+        self.change += change;
+        Ok(removed)
+    }
+
     fn commit(self: Box<Self>) -> Result<()> {
-        self.finish(false)
+        self.finish(Mode::Durable)
     }
 
     fn commit_deferred(self: Box<Self>) -> Result<()> {
-        self.finish(true)
+        self.finish(Mode::Deferred)
     }
 }

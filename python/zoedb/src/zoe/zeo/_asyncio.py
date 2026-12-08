@@ -392,3 +392,30 @@ class ClientStorage(ZEOClientStorage):
         self._check_kv(flavour)
         self._check_trans(transaction, "kv_delete")
         self._async("kv_delete", flavour, name, key)
+
+    # The derivations (ADR 0064): only the native client gives them.
+
+    def derivations_supported(self):
+        """Tell if the client gives the derivations: the asyncio client
+        does not."""
+        return False
+
+    def derivation_put(self, oid, tid, kind, name, value, keep=None):
+        _no_derivations()
+
+    def derivation_get(self, oid, tid, kind, name):
+        _no_derivations()
+
+    def derivation_list(self, oid, kind):
+        _no_derivations()
+
+    def derivation_delete(self, oid, tid, kind, name):
+        _no_derivations()
+
+    def derivation_drop(self, kind, limit=1000):
+        _no_derivations()
+
+
+def _no_derivations():
+    """Raise `Unsupported`: the asyncio client has no derivations."""
+    raise Unsupported("the asyncio client of zoe.zeo has no derivations")

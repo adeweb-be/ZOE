@@ -6,8 +6,8 @@ use std::sync::Arc;
 use rmpv::Value;
 use zoe_core::{Oid, Store, Tid, Txn, ZoeError};
 use zoe_wire::class::{
-    CONFLICT_ERROR, EXCEPTION, KEY_ERROR, MULTIPLE_UNDO_ERRORS as UNDO_ERRORS, POS_KEY_ERROR,
-    READ_CONFLICT_ERROR, READ_ONLY_ERROR, STORAGE_ERROR, STORAGE_SYSTEM_ERROR,
+    CONFLICT_ERROR, CORRUPT_DERIVATION, EXCEPTION, KEY_ERROR, MULTIPLE_UNDO_ERRORS as UNDO_ERRORS,
+    POS_KEY_ERROR, READ_CONFLICT_ERROR, READ_ONLY_ERROR, STORAGE_ERROR, STORAGE_SYSTEM_ERROR,
     STORAGE_TRANSACTION_ERROR as TRANSACTION_ERROR, TYPE_ERROR, VALUE_ERROR,
 };
 use zoe_wire::p64;
@@ -234,7 +234,11 @@ impl Fault {
             ZoeError::TextConflict { catalog } => {
                 Self::conflict(CONFLICT_ERROR, CONFLICT, catalog, None, None)
             }
-            ZoeError::InvalidKv(_) | ZoeError::InvalidText(_) => Self::value_error(text),
+            ZoeError::InvalidKv(_)
+            | ZoeError::InvalidText(_)
+            | ZoeError::InvalidDerivation(_)
+            | ZoeError::NoRecord { .. } => Self::value_error(text),
+            ZoeError::CorruptDerivation { .. } => Self::new(CORRUPT_DERIVATION, text),
             ZoeError::Halted
             | ZoeError::CorruptRecord { .. }
             | ZoeError::CorruptBlob { .. }

@@ -9,7 +9,10 @@
 //! transaction index is a fault, and so is a key without its record. A
 //! progress function that stops the walk gives `Stopped`. A walk beside
 //! writers and packs reports no fault on a sound store. A damaged entry of
-//! the write-ahead log after the folded tid is a fault of the log.
+//! the write-ahead log after the folded tid is a fault of the log. Random
+//! flips in the parts of the derivations, beside a flip in another key
+//! space, give each damaged part once, with the key of its value and its
+//! number.
 
 mod support;
 
@@ -75,6 +78,8 @@ enum Target {
     Kv(Flavour, Vec<u8>),
     /// A row of `text_deltas`: its key.
     Text(Vec<u8>),
+    /// A part of a derivation: its key and the row of its fault.
+    Derivation(Vec<u8>, Row),
     /// A blob file of the filesystem: its name, the oid and the tid.
     BlobFile(String, Oid, Tid),
 }
@@ -136,6 +141,7 @@ impl Target {
                 };
                 (Space::TextDeltas, row)
             }
+            Target::Derivation(_, row) => (Space::Derivations, row.clone()),
             Target::BlobFile(_, oid, tid) => (
                 Space::BlobFiles,
                 Row::Record {
@@ -157,6 +163,7 @@ impl Target {
             Target::Kv(Flavour::Ephemeral, _) => "kv_ephemeral",
             Target::Kv(Flavour::Durable, _) => "kv_durable",
             Target::Text(_) => "text_deltas",
+            Target::Derivation(..) => "derivations",
             Target::BlobFile(..) => "blob files",
         }
     }
@@ -167,6 +174,7 @@ impl Target {
             Target::Frame(key) => testing::read_frame(store, *key).unwrap(),
             Target::Kv(flavour, row) => testing::read_kv_frame(store, *flavour, row).unwrap(),
             Target::Text(key) => testing::read_text_frame(store, key).unwrap(),
+            Target::Derivation(key, _) => testing::read_derivation_frame(store, key).unwrap(),
             Target::BlobFile(name, ..) => {
                 let file = vfs.file(name);
                 let mut bytes = vec![0; file.len().unwrap() as usize];
@@ -184,6 +192,9 @@ impl Target {
                 testing::write_kv_frame(store, *flavour, row, Some(bytes)).unwrap();
             }
             Target::Text(key) => testing::write_text_frame(store, key, Some(bytes)).unwrap(),
+            Target::Derivation(key, _) => {
+                testing::write_derivation_frame(store, key, Some(bytes)).unwrap();
+            }
             Target::BlobFile(name, ..) => {
                 let file = vfs.file(name);
                 file.set_len(bytes.len() as u64).unwrap();
@@ -285,6 +296,43 @@ fn build(store: &Store) -> Vec<Target> {
     targets
 }
 
+/// Commit a record of each of 4 new oids in `store`, and put values of
+/// each: an empty value, a short value, a value that zstd shrinks and a
+/// value of 3 parts. Return each part as a place of a flip.
+fn derive(store: &Store) -> Vec<Target> {
+    let mut targets = Vec::new();
+    let mut rng = Rng::new(0x0d0e_0a0d_0b0e_0e0f);
+    for n in 0..4u64 {
+        let oid = Oid(100 + n);
+        let tid = testing::commit(store, oid, Tid::ZERO, &pickle(oid, Tid::ZERO, 64));
+        let large: Vec<u8> = (0..70_000).map(|_| rng.below(256) as u8).collect();
+        let values: [(&str, &str, Vec<u8>); 4] = [
+            ("preview", "", Vec::new()),
+            ("preview", "short", b"a short value".to_vec()),
+            ("scale", "thumb", b"a value that zstd shrinks ".repeat(40)),
+            ("scale", "large", large),
+        ];
+        for (kind, name, value) in values {
+            store
+                .derivation_put(oid, tid, kind, name, &value, None)
+                .unwrap();
+            for part in 0..value.len().div_ceil(32_000).max(1) as u32 {
+                let key = testing::derivation_key(oid, tid, kind, name, part);
+                let row = Row::Derivation {
+                    oid,
+                    tid,
+                    kind: kind.to_owned(),
+                    name: name.to_owned(),
+                    part,
+                };
+                targets.push(Target::Derivation(key, row));
+            }
+        }
+    }
+    store.fold().unwrap();
+    targets
+}
+
 /// Scrub `store` to the end and return the report.
 fn scrub(store: &Store) -> zoe_core::ScrubReport {
     match store.scrub(&mut |_| ControlFlow::Continue(())) {
@@ -376,6 +424,49 @@ fn random_flips_in_each_key_space_and_in_blob_files_give_exactly_that_set() {
             .collect();
         chosen
             .retain(|t| !matches!(t, Target::BlobFile(..)) || !blob_records.contains(&t.fault().1));
+
+        let mut saved = Vec::new();
+        for target in &chosen {
+            let bytes = target.read(&store, &vfs);
+            let (byte, bit) = (rng.below(bytes.len()), rng.below(8));
+            target.write(&store, &vfs, &flip(&bytes, byte, bit));
+            saved.push((*target, bytes));
+        }
+        let expected: BTreeSet<(Space, Row)> = chosen.iter().map(|t| t.fault()).collect();
+        let report = scrub(&store);
+        assert_eq!(
+            faults(&report),
+            expected,
+            "round {round}, seed {SEED:#x}: {:#?}",
+            report.faults
+        );
+        for (target, bytes) in saved {
+            target.write(&store, &vfs, &bytes);
+        }
+    }
+    assert!(scrub(&store).faults.is_empty());
+}
+
+#[test]
+fn random_flips_in_the_parts_of_the_derivations_give_exactly_that_set() {
+    let vfs = MemVfs::new();
+    let store = open(&vfs);
+    let others = build(&store);
+    let parts = derive(&store);
+    let report = scrub(&store);
+    assert!(report.faults.is_empty(), "{:#?}", report.faults);
+
+    let mut rng = Rng::new(SEED ^ 0x0de7_1a7e);
+    for round in 0..ROUNDS {
+        // One to four parts, each once, and a frame of another key space.
+        let mut chosen: Vec<&Target> = Vec::new();
+        for _ in 0..1 + rng.below(4) {
+            let target = &parts[rng.below(parts.len())];
+            if !chosen.iter().any(|c| c.fault() == target.fault()) {
+                chosen.push(target);
+            }
+        }
+        chosen.push(&others[rng.below(others.len())]);
 
         let mut saved = Vec::new();
         for target in &chosen {
