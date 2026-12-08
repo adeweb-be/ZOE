@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::error::{Result, ZoeError};
 use crate::lock::Held;
+use crate::outbox::OutboxLimit;
 use crate::store::Options;
 use crate::types::{Oid, Tid};
 
@@ -134,7 +135,11 @@ impl Guardrails {
         match self.check(limit, Oid(0), size) {
             Err(ZoeError::TooLarge {
                 limit, size, max, ..
-            }) => Err(ZoeError::OutboxTooLarge { limit, size, max }),
+            }) => Err(ZoeError::OutboxTooLarge {
+                limit: OutboxLimit::Size(limit),
+                size,
+                max,
+            }),
             other => other,
         }
     }

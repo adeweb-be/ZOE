@@ -176,7 +176,9 @@ impl<S: Deref<Target = Store>> Txn<S> {
     ///
     /// A message takes no lock, and the vote checks nothing for it. The
     /// topic and the payload count toward `max-record-size`, and the
-    /// payload toward `max-transaction-size`: a refusal is
+    /// payload toward `max-transaction-size`. A transaction stages at most
+    /// `TXN_MESSAGES` (1,000) messages and `TXN_BYTES` (1 MiB) of payloads,
+    /// on all its topics, so that one read holds it whole. A refusal is
     /// `OutboxTooLarge`. A topic of 0 or of more than 255 bytes and a
     /// payload of more than 1 MiB are `InvalidOutbox`. A call from another
     /// thread is `WrongThread`. A call after the vote, or in a restore
@@ -198,6 +200,10 @@ impl<S: Deref<Target = Store>> Txn<S> {
         guardrails.check_outbox(SizeLimit::Record, (topic.len() + payload.len()) as u64)?;
         let stored_bytes = self.stored_bytes.saturating_add(payload.len() as u64);
         guardrails.check_outbox(SizeLimit::Transaction, stored_bytes)?;
+        crate::outbox::check_transaction(
+            self.staged.messages().len() + 1,
+            self.staged.message_bytes() + payload.len(),
+        )?;
         let area = &self.store.backend.staging;
         self.staged.put_message(area, topic, payload)?;
         self.stored_bytes = stored_bytes;
