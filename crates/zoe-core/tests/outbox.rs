@@ -383,7 +383,11 @@ fn a_transaction_stages_at_most_1000_messages_and_1_mib_of_payloads() {
         let read = store.outbox_read("events", "a", None, READ_LIMIT).unwrap();
         assert_eq!(
             triples(read),
-            vec![(full, 0, big), (full, 1, vec![1; 10]), (full, 2, Vec::new())],
+            vec![
+                (full, 0, big),
+                (full, 1, vec![1; 10]),
+                (full, 2, Vec::new())
+            ],
             "{path}"
         );
 
@@ -434,7 +438,7 @@ fn a_read_with_a_limit_of_10_gives_a_transaction_of_25_messages_whole() {
 
 #[test]
 fn a_consumer_reads_whole_transactions_of_600_messages_and_gets_every_message_once_in_commit_order()
- {
+{
     for (path, write_log) in paths() {
         let store = open(&MemVfs::new(), write_log);
         store.outbox_subscribe("events", "a").unwrap();

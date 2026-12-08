@@ -679,9 +679,9 @@ impl Store {
         let mut previous: Option<Vec<u8>> = None;
         let branch = self.backend.branch();
         loop {
-            let rows = self
-                .backend
-                .outbox_rows(borrowed(&from), Included(&last), SCAN_CHUNK, true)?;
+            let rows =
+                self.backend
+                    .outbox_rows(borrowed(&from), Included(&last), SCAN_CHUNK, true)?;
             let full = rows.len() == SCAN_CHUNK;
             for (key, frame) in rows {
                 // A damaged page can give a key outside the scan or out of
