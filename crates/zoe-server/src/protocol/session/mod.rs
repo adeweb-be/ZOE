@@ -43,6 +43,7 @@
 //! readers of the arguments of a call.
 
 mod args;
+mod conflicts;
 mod derivations;
 mod fault;
 pub(crate) mod maintenance;

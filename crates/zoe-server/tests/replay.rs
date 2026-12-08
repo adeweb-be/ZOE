@@ -74,10 +74,7 @@ fn read_set(pairs: &[(u64, u64)]) -> Vec<u8> {
 
 /// Return the msgpack bytes of an extension map with the read set `bytes`.
 fn extension(bytes: &[u8]) -> Vec<u8> {
-    let map = Value::Map(vec![(
-        Value::from(READ_SET),
-        Value::Binary(bytes.to_vec()),
-    )]);
+    let map = Value::Map(vec![(Value::from(READ_SET), Value::Binary(bytes.to_vec()))]);
     let mut out = Vec::new();
     rmpv::encode::write_value(&mut out, &map).unwrap();
     out
@@ -85,8 +82,7 @@ fn extension(bytes: &[u8]) -> Vec<u8> {
 
 /// Return the standard base64 of `bytes`, with its padding.
 fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in bytes.chunks(3) {
         let n = chunk
@@ -132,11 +128,8 @@ fn a_conflict_through_zoe_serve_is_recorded_and_raised_again_on_a_fork() {
     let dir = fresh_dir("recorded");
     let store = dir.join("store");
     let log = dir.join("conflicts.log");
-    let mut server = Server::start(
-        &["--path", s(&store), "--conflict-log", s(&log)],
-        &[],
-    );
-    let mut writer = server.client("writer");
+    let mut server = Server::start(&["--path", s(&store), "--conflict-log", s(&log)], &[]);
+    let mut writer = server.client("1");
     // Three objects, then a second revision of each: the clients below
     // store over the first revision, or read it as current.
     let first = commit(
@@ -182,11 +175,16 @@ fn a_conflict_through_zoe_serve_is_recorded_and_raised_again_on_a_fork() {
     });
 
     // A stock client: its vote lists the conflict on oid 2, and it aborts.
-    let mut stock = server.client("stock");
+    let mut stock = server.client("1");
     begin(&mut stock, 10);
     stock.send_async(
         "storea",
-        vec![p64(2), p64(first), Value::Binary(record(b"stock")), Value::from(10)],
+        vec![
+            p64(2),
+            p64(first),
+            Value::Binary(record(b"stock")),
+            Value::from(10),
+        ],
     );
     let listed = stock.call("vote", vec![Value::from(10)]).unwrap();
     assert_eq!(common::items(&listed).len(), 1, "the vote lists oid 2");
@@ -201,7 +199,12 @@ fn a_conflict_through_zoe_serve_is_recorded_and_raised_again_on_a_fork() {
     );
     stock.send_async(
         "storea",
-        vec![p64(2), p64(second), Value::Binary(record(b"other")), Value::from(11)],
+        vec![
+            p64(2),
+            p64(second),
+            Value::Binary(record(b"other")),
+            Value::from(11),
+        ],
     );
     let fault = stock.call("vote", vec![Value::from(11)]).unwrap_err();
     assert!(fault.class.ends_with("ReadConflictError"), "{fault:?}");
@@ -236,7 +239,10 @@ fn a_conflict_through_zoe_serve_is_recorded_and_raised_again_on_a_fork() {
     );
     assert_eq!(read["side"], "server");
     assert_eq!(read["read_set"], Json::Null);
-    assert_eq!(read["raised"]["error"], "ZODB.POSException.ReadConflictError");
+    assert_eq!(
+        read["raised"]["error"],
+        "ZODB.POSException.ReadConflictError"
+    );
     assert_eq!(read["raised"]["oid"], Json::from(hex(3)));
     assert_eq!(
         read["raised"]["serials"],
@@ -253,11 +259,7 @@ fn a_conflict_through_zoe_serve_is_recorded_and_raised_again_on_a_fork() {
     // and changes no byte of the base. Its report names the oid, the class
     // and the serials, and holds no pickle byte.
     let base = files(&store);
-    let pickles = [
-        record(b"native"),
-        record(b"stock"),
-        record(b"other"),
-    ];
+    let pickles = [record(b"native"), record(b"stock"), record(b"other")];
     let expected = [
         (hex(1), Some(MAPPING)),
         (hex(2), Some(MAPPING)),
@@ -365,7 +367,7 @@ fn a_cut_last_line_is_ended_and_the_ids_go_on() {
     )
     .unwrap();
     let mut server = Server::start(&["--path", s(&store), "--conflict-log", s(&log)], &[]);
-    let mut conn = server.client("writer");
+    let mut conn = server.client("1");
     let first = commit(&mut conn, 1, &[(1, 0, record(b"a"))]).unwrap();
     commit(&mut conn, 2, &[(1, first, record(b"b"))]).unwrap();
     let fault = commit(&mut conn, 3, &[(1, 0, record(b"c"))]).unwrap_err();

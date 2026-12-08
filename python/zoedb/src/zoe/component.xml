@@ -698,6 +698,22 @@
         A leading ~ is the home directory.
       </description>
     </key>
+    <key name="conflict-log" datatype="string">
+      <description>
+        The conflict log: a file of JSON lines, one record for each
+        conflict of a vote, with the pickles that the transaction stored,
+        which zoe replay raises again on a fork. A record holds pickles, so
+        the server creates the file with the mode 0600. An encrypted store
+        refuses it. A leading ~ is the home directory.
+      </description>
+    </key>
+    <key name="conflict-log-size" datatype="string">
+      <description>
+        The bound of the length of the conflict log, in bytes, 1 or more,
+        such as 1GB. The server writes no record past it. The default is
+        1GB.
+      </description>
+    </key>
     <key name="tls-cert" datatype="string">
       <description>
         The certificate chain of the server, as PEM. With tls-key, the ZEO
