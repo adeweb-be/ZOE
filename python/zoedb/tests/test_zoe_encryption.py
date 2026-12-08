@@ -261,9 +261,7 @@ def test_the_section_and_the_uri_give_the_key_source(tmp_path):
         storage.close()
     assert_sealed(store)
 
-    factory, _ = zodburi.resolve_uri(
-        f"zoe://{store}?encryption-key-command={command}"
-    )
+    factory, _ = zodburi.resolve_uri(f"zoe://{store}?encryption-key-command={command}")
     storage = factory()
     try:
         assert storage.load(oid)[0] == data
@@ -271,9 +269,7 @@ def test_the_section_and_the_uri_give_the_key_source(tmp_path):
         storage.close()
 
     with pytest.raises(zoe.EncryptionKeyError):
-        ZODB.config.storageFromString(
-            f"%import zoe\n<zoe>\n  path {store}\n</zoe>\n"
-        )
+        ZODB.config.storageFromString(f"%import zoe\n<zoe>\n  path {store}\n</zoe>\n")
 
 
 def arguments(pid):

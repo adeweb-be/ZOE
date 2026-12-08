@@ -346,6 +346,7 @@ impl Frames {
     }
 
     /// Return the frame key of an encrypted store opened with its key.
+    #[cfg(feature = "testing")]
     pub(crate) fn key(&self) -> Option<&Arc<FrameKey>> {
         match &self.seal {
             Seal::Key(key) => Some(key),
