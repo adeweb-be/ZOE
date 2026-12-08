@@ -354,7 +354,7 @@ pub(super) fn rows_of(
 
 /// Tell if no key can be inside the bounds `from` and `to`. redb panics on
 /// a range whose start is after its end.
-fn empty(from: Bound<&[u8]>, to: Bound<&[u8]>) -> bool {
+pub(super) fn empty(from: Bound<&[u8]>, to: Bound<&[u8]>) -> bool {
     match (from, to) {
         (Included(from), Included(to)) => from > to,
         (Included(from) | Excluded(from), Excluded(to)) | (Excluded(from), Included(to)) => {

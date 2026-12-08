@@ -253,8 +253,8 @@ pub struct StoredFrame {
 
 /// Return every frame that the tables of `store` hold, after a fold of
 /// the whole log: `records`, `blobs`, `txns`, `sequences`, the two tables
-/// of the namespaces, `text_deltas` and `derivations`, in this order, each
-/// in key order.
+/// of the namespaces, `text_deltas`, `outbox`, `outbox_consumers` and
+/// `derivations`, in this order, each in key order.
 pub fn stored_frames(store: &Store) -> Result<Vec<StoredFrame>> {
     use crate::format::KeySpace;
     use crate::scrub::Table;
@@ -267,6 +267,8 @@ pub fn stored_frames(store: &Store) -> Result<Vec<StoredFrame>> {
         (Table::Kv(Flavour::Ephemeral), KeySpace::KvEphemeral),
         (Table::Kv(Flavour::Durable), KeySpace::KvDurable),
         (Table::TextDeltas, KeySpace::TextDeltas),
+        (Table::Outbox, KeySpace::Outbox),
+        (Table::OutboxConsumers, KeySpace::OutboxConsumers),
         (Table::Derivations, KeySpace::Derivations),
     ];
     let mut frames = Vec::new();
@@ -288,6 +290,56 @@ pub fn stored_frames(store: &Store) -> Result<Vec<StoredFrame>> {
         }
     }
     Ok(frames)
+}
+
+/// Return the key of the message `index` of `topic` in the commit `tid`,
+/// in `outbox`.
+pub fn message_key(topic: &str, tid: Tid, index: u32) -> Vec<u8> {
+    crate::format::outbox::message_key(crate::format::outbox::MessageKey { topic, tid, index })
+        .expect("a topic of 1 to 255 bytes")
+}
+
+/// Return the key of the consumer `name` of `topic` in
+/// `outbox_consumers`. The empty topic is the topic of the feed.
+pub fn consumer_key(topic: &str, name: &str) -> Vec<u8> {
+    crate::format::outbox::consumer_key(topic, name)
+        .expect("a topic of at most 255 bytes and a name of 1 to 255 bytes")
+}
+
+/// Return the bytes that `store` holds for the message `key`, or for the
+/// consumer `key` when `consumers` is true, as stored. The hook first
+/// folds the whole write-ahead log. A row that does not exist is a
+/// `Backend` error.
+pub fn read_outbox_frame(store: &Store, consumers: bool, key: &[u8]) -> Result<Vec<u8>> {
+    use std::ops::Bound::Included;
+    store.fold()?;
+    let mut rows = if consumers {
+        store
+            .backend
+            .consumer_rows(Included(key), Included(key), 1)?
+    } else {
+        store
+            .backend
+            .outbox_rows(Included(key), Included(key), 1, true)?
+    };
+    match rows.pop() {
+        Some((_, bytes)) => Ok(bytes),
+        None => Err(ZoeError::Backend("no such row of the outbox".into())),
+    }
+}
+
+/// Store `bytes` for the message `key`, or for the consumer `key` when
+/// `consumers` is true, in place of the row, or remove the row for
+/// `None`. The hook first folds the whole write-ahead log. It checks
+/// nothing and changes no other row.
+pub fn write_outbox_frame(
+    store: &Store,
+    consumers: bool,
+    key: &[u8],
+    bytes: Option<&[u8]>,
+) -> Result<()> {
+    store.fold()?;
+    store.backend.write_outbox_stored(consumers, key, bytes)
 }
 
 /// Make the store a store of `ZOE format 3`: remove the tables of the

@@ -6,9 +6,11 @@
 //! with the syntax of its option. Each `[storages.NAME]` table adds a store
 //! that the server serves under the storage name NAME. Its keys are `path`,
 //! which is necessary, `blob-dir`, `read-only`, `pack-gc`, `quota`,
-//! `encryption-key-file` and `encryption-key-command`. The key `quota`
-//! takes a string or an integer with the syntax of `--quota`. A table
-//! names one source of the key of its store at most.
+//! `outbox-max-age`, `encryption-key-file` and `encryption-key-command`.
+//! The key `quota` takes a string or an integer with the syntax of
+//! `--quota`, and the key `outbox-max-age` with the syntax of
+//! `--outbox-max-age`. A table names one source of the key of its store at
+//! most.
 //! The table
 //! `[structural-merge-classes]` gives the mode of classes of tier 1, as
 //! `"BTrees.IOBTree.IOBucket" = "shadow"`.
@@ -24,7 +26,7 @@ use clap::parser::ValueSource;
 use clap::{ArgMatches, Command};
 use toml::{Table, Value};
 
-use super::serve::{Storage, size_limit};
+use super::serve::{Storage, size_limit, whole_seconds};
 
 /// The top-level key of the stores.
 const STORAGES: &str = "storages";
@@ -149,6 +151,7 @@ fn storage(name: &str, value: &Value) -> Result<Storage, String> {
     let mut quota = None;
     let mut key_file = None;
     let mut key_command = None;
+    let mut outbox_max_age = None;
     for (key, value) in table {
         let boolean = || {
             value
@@ -163,6 +166,7 @@ fn storage(name: &str, value: &Value) -> Result<Storage, String> {
             "quota" => quota = Some(bytes(name, key, value)?),
             "encryption-key-file" => key_file = Some(path_of(name, key, value)?),
             "encryption-key-command" => key_command = Some(text(name, key, value)?),
+            "outbox-max-age" => outbox_max_age = Some(seconds(name, key, value)?),
             _ => return Err(format!("{key} is not a key of {STORAGES}.{name}")),
         }
     }
@@ -180,6 +184,7 @@ fn storage(name: &str, value: &Value) -> Result<Storage, String> {
         quota,
         encryption_key_file: key_file,
         encryption_key_command: key_command,
+        outbox_max_age,
         ..defaults
     })
 }
@@ -191,6 +196,17 @@ fn text(name: &str, key: &str, value: &Value) -> Result<String, String> {
         Some(text) if !text.is_empty() => Ok(text.to_owned()),
         _ => Err(format!("{STORAGES}.{name}.{key} takes a string")),
     }
+}
+
+/// Return the time that the key `key` of `[storages.NAME]` gives: a string
+/// or an integer with the syntax of `--outbox-max-age`.
+fn seconds(name: &str, key: &str, value: &Value) -> Result<std::time::Duration, String> {
+    let text = match value {
+        Value::String(text) => text.clone(),
+        Value::Integer(number) => number.to_string(),
+        _ => return Err(format!("{STORAGES}.{name}.{key} takes a number of seconds")),
+    };
+    whole_seconds(&text).map_err(|error| format!("{STORAGES}.{name}.{key}: {error}"))
 }
 
 /// Return the bytes that the key `key` of `[storages.NAME]` gives: a
@@ -297,6 +313,7 @@ mod tests {
                     quota: None,
                     encryption_key_file: None,
                     encryption_key_command: None,
+                    outbox_max_age: None,
                 },
                 Storage {
                     name: "main".into(),
@@ -307,6 +324,7 @@ mod tests {
                     quota: None,
                     encryption_key_file: None,
                     encryption_key_command: None,
+                    outbox_max_age: None,
                 },
             ]
         );
@@ -377,6 +395,32 @@ mod tests {
             .map(|storage| (storage.name.as_str(), storage.pack_gc))
             .collect();
         assert_eq!(pack_gc, [("kept", false), ("main", true), ("other", true)]);
+    }
+
+    #[test]
+    fn outbox_max_age_sets_the_bound_of_the_outbox_of_one_store() {
+        let config = parse_with(
+            "[storages.a]\npath = \"a\"\noutbox-max-age = \"1d\"\n\n\
+             [storages.b]\npath = \"b\"\noutbox-max-age = 60\n\n\
+             [storages.c]\npath = \"c\"\n",
+            &[],
+        )
+        .unwrap();
+        let ages: Vec<(&str, Option<std::time::Duration>)> = config
+            .storages
+            .iter()
+            .map(|storage| (storage.name.as_str(), storage.outbox_max_age))
+            .collect();
+        assert_eq!(
+            ages,
+            [
+                ("a", Some(std::time::Duration::from_secs(86_400))),
+                ("b", Some(std::time::Duration::from_secs(60))),
+                ("c", None),
+            ]
+        );
+        let error = parse_with("[storages.a]\npath = \"a\"\noutbox-max-age = true\n", &[]);
+        assert!(error.unwrap_err().contains("outbox-max-age"));
     }
 
     #[test]

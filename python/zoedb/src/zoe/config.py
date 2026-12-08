@@ -149,6 +149,12 @@ def quota(value):
     return size
 
 
+def outbox_max_age(value):
+    """Return the bound of the outbox, in seconds, as ZConfig's
+    time-interval gives it, such as 7d. Refuse a negative time."""
+    return seconds(value)
+
+
 def catalog_memory(value):
     """Return the bound of the catalog mirrors of the store, in bytes, as
     ZConfig's byte-size gives it, such as 2GB. Refuse 0 and less."""
@@ -200,6 +206,7 @@ KEYS = {
     "max-blob-size": size_limit,
     "staging-memory": staging_memory,
     "quota": quota,
+    "outbox-max-age": outbox_max_age,
     "structural-merges": merge_mode,
     "structural-merge-class": class_modes,
     "posting-dicts": merge_mode,
@@ -289,6 +296,7 @@ def open_storage(settings):
         max_blob_size=settings.get("max-blob-size"),
         staging_memory=settings.get("staging-memory"),
         quota=settings.get("quota"),
+        outbox_max_age=settings.get("outbox-max-age"),
         structural_merges=settings.get("structural-merges"),
         structural_merge_classes=settings.get("structural-merge-class"),
         posting_dicts=settings.get("posting-dicts"),

@@ -55,6 +55,7 @@ KEYS = {
     "catalog-window-seconds",
     "catalog-rebase-rows",
     "catalog-wait",
+    "outbox-max-age",
 }
 # The ways to give a value to a key.
 SOURCES = ["stanza", "environment", "uri"]

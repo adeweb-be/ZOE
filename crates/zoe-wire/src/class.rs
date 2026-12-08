@@ -42,3 +42,7 @@ pub const EXCEPTION: &str = "builtins.Exception";
 /// The error of a damaged derivation (ADR 0064): a `StorageError` of
 /// `zoe.storage`.
 pub const CORRUPT_DERIVATION: &str = "zoe.storage.CorruptDerivation";
+
+/// The error of a consumer of the outbox that the bound of a dead consumer
+/// dropped (ADR 0064): a `StorageError` of `zoe.storage`.
+pub const CONSUMER_DROPPED: &str = "zoe.storage.ConsumerDropped";

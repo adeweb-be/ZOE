@@ -131,6 +131,14 @@
         quota by default.
       </description>
     </key>
+    <key name="outbox-max-age" datatype="string">
+      <description>
+        The bound of the outbox, in seconds, such as 7d. The sweep drops a
+        consumer of the outbox whose oldest message after its position is
+        older, and the messages that only it held go. The default is 7
+        days.
+      </description>
+    </key>
     <key name="structural-merges" datatype="string">
       <description>
         The mode of the structural merges (tier 1) of each class that
@@ -390,6 +398,12 @@
         with StorageError. No quota by default.
       </description>
     </key>
+    <key name="outbox-max-age" datatype="string">
+      <description>
+        The bound of the outbox of this store, in whole seconds. It wins
+        over the outbox-max-age of the section.
+      </description>
+    </key>
     <key name="encryption-key-file" datatype="string">
       <description>
         A file that holds the wrapping key of this store, an encrypted
@@ -592,6 +606,13 @@
         The longest time that a transaction stays open after its vote, in
         whole seconds. The server then closes its connection, and the
         transaction aborts. 0 closes no connection for this reason.
+      </description>
+    </key>
+    <key name="outbox-max-age" datatype="string">
+      <description>
+        The bound of the outbox of each store, in whole seconds. The sweep
+        drops a consumer of the outbox, or a named consumer of the feed,
+        that falls behind by more. The default is 604800, 7 days.
       </description>
     </key>
     <key name="scrub-interval" datatype="string">

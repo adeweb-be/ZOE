@@ -33,8 +33,8 @@
 //! bytes has k parts. A missing or an extra part is a corruption of the
 //! value. Each part has the codec of `compression` when that is smaller.
 //!
-//! This build has the derivations and not the outbox: an open refuses a
-//! store with `outbox` or `outbox_consumers` (`declared`).
+//! This build has both mechanisms: `crate::outbox` writes `outbox` and
+//! `outbox_consumers`, and `crate::derivation` writes `derivations`.
 
 use crate::types::{Oid, Tid};
 

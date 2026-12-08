@@ -22,14 +22,16 @@
 //!
 //! `ZOE format 5` declares six more tables and six more rows of `meta`
 //! (ADR 0067). This backend writes the five rows of a fork when it
-//! creates an overlay (`initialise_fork`, ADR 0063), and the table
-//! `derivations` at the first put of a derivation (`derivation`). An open
-//! refuses a store that holds a declaration of another mechanism, after
-//! the row `format` and before any other read (`declared`). An open of an
-//! overlay reads its fork rows, and checks each frame against the branch
-//! id of `fork_branch`. The row `encryption` (ADR 0065) holds the data key
-//! of an encrypted store: `initialise` writes it with the row `format`, and
-//! each open reads it before any frame (`crypt::frames`).
+//! creates an overlay (`initialise_fork`, ADR 0063), the table
+//! `derivations` at the first put of a derivation (`derivation`), `outbox`
+//! at the first message and `outbox_consumers` at the first subscribe
+//! (`outbox`). An open refuses a store that holds a declaration of another
+//! mechanism, after the row `format` and before any other read
+//! (`declared`). An open of an overlay reads its fork rows, and checks
+//! each frame against the branch id of `fork_branch`. The row `encryption`
+//! (ADR 0065) holds the data key of an encrypted store: `initialise`
+//! writes it with the row `format`, and each open reads it before any
+//! frame (`crypt::frames`).
 //!
 //! `read` holds the `Backend` trait of the backend, `write` its write
 //! transaction, `kv` the tables of the KV namespaces, `text` the tables
@@ -59,6 +61,7 @@ use crate::types::{Oid, Tid};
 mod declared;
 pub(crate) mod derivation;
 mod kv;
+mod outbox;
 mod read;
 mod rows;
 mod scrub;

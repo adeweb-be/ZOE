@@ -276,6 +276,23 @@ impl StagedText {
     }
 }
 
+/// A message of the outbox waiting for the commit.
+pub(crate) struct StagedMessage {
+    /// The topic.
+    pub(crate) topic: String,
+    payload: Pickle,
+}
+
+impl StagedMessage {
+    /// Return the length of the payload. This reads no payload.
+    pub(crate) fn payload_len(&self) -> usize {
+        match &self.payload {
+            Pickle::Memory(bytes) => bytes.len(),
+            Pickle::Spilled { len, .. } => *len,
+        }
+    }
+}
+
 /// The staged records of one transaction.
 ///
 /// The buffer does not hold its staging area: each call that needs it
@@ -288,6 +305,8 @@ pub(crate) struct Staging {
     /// The deltas, by key of `text_deltas` without the tid. The order of
     /// the keys is the order of `text_deltas`.
     texts: BTreeMap<Vec<u8>, StagedText>,
+    /// The messages of the outbox, in the order of their calls.
+    messages: Vec<StagedMessage>,
     /// The bytes of the pickles in memory.
     in_memory: usize,
     /// The spill file. It exists after the first pickle that does not fit
@@ -526,6 +545,47 @@ impl Staging {
             .as_ref()
             .map(|pickle| self.read(pickle))
             .transpose()
+    }
+
+    /// Stage the message `payload` on `topic`, after the messages that the
+    /// transaction staged before it. The topic counts in memory, and the
+    /// payload as a namespace value does. If the call fails, nothing is
+    /// staged.
+    pub(crate) fn put_message(
+        &mut self,
+        area: &StagingArea,
+        topic: &str,
+        payload: &[u8],
+    ) -> Result<()> {
+        let others = self.in_memory + topic.len();
+        let payload = if others.saturating_add(payload.len()) <= area.memory {
+            self.in_memory = others + payload.len();
+            Pickle::Memory(payload.to_vec())
+        } else {
+            let pickle = self.spill(area, payload)?;
+            self.in_memory = others;
+            pickle
+        };
+        self.messages.push(StagedMessage {
+            topic: topic.to_owned(),
+            payload,
+        });
+        Ok(())
+    }
+
+    /// Return each staged message, in the order of their calls. This
+    /// reads no payload.
+    pub(crate) fn messages(&self) -> &[StagedMessage] {
+        &self.messages
+    }
+
+    /// Return the payload of `staged`, a staged message. A spilled payload
+    /// is read from the spill file.
+    pub(crate) fn message_payload<'a>(
+        &'a self,
+        staged: &'a StagedMessage,
+    ) -> io::Result<Cow<'a, [u8]>> {
+        self.read(&staged.payload)
     }
 
     /// Return the number of staged namespace writes.

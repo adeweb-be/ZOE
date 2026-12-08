@@ -56,6 +56,7 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_MAX_BLOB_SIZE` | `zoe serve`, `<zoe>` | the longest blob that each store takes, as a byte size; no limit when not set |
 | `ZOE_STAGING_MEMORY` | `zoe serve`, `<zoe>` | the staged pickles that one transaction keeps in memory, as a byte size; `16MB` when not set |
 | `ZOE_QUOTA` | `zoe serve`, `<zoe>` | the quota of the store, as a byte size; for `zoe serve`, the store of `--path` only; no quota when not set |
+| `ZOE_OUTBOX_MAX_AGE` | `zoe serve`, `<zoe>` | the longest time that a consumer of the outbox can fall behind; 7 days when not set |
 | `ZOE_LOCK_WARN` | `zoe serve` | log each lock held longer than this |
 | `ZOE_TRANSACTION_WARN` | `zoe serve` | log each transaction open longer than this |
 | `ZOE_LOG_FORMAT` | `zoe serve` | `text` or `json` |
@@ -76,8 +77,10 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_BACKUP` | `zoe verify` | the backup directory to compare with the store |
 | `ZOE_SCRATCH` | `zoe verify` | the directory of the copy of `--backup` |
 | `ZOE_ADMIN` | `zoe feed`, `zoe admin` | the address of the admin port of the server |
-| `ZOE_STORAGE_NAME` | `zoe feed`, `zoe admin` | the storage name: of the feed, `1` when not set; of an admin call, every storage when not set |
-| `ZOE_AFTER` | `zoe feed` | the tid after which the feed starts |
+| `ZOE_STORAGE_NAME` | `zoe feed`, `zoe admin` | the storage name: of the feed and of a call of the consumers, `1` when not set; of a drain and a resume, every storage when not set |
+| `ZOE_AFTER` | `zoe feed`, `zoe admin subscribe` | the tid after which the feed starts, or the position of a new named consumer of the feed |
+| `ZOE_CONSUMER` | `zoe feed`, `zoe admin subscribe`, `acknowledge`, `unsubscribe` | the name of the named consumer of the feed |
+| `ZOE_TID` | `zoe admin acknowledge` | the tid of the last transaction that the named consumer handled |
 | `ZOE_TIMEOUT` | `zoe admin drain` | the time that the voted transactions of a drain have to finish; the shutdown timeout of the server when not set |
 | `ZOE_MAP` | `zoe rename-class` | the map of the old and the new class names |
 | `ZOE_PARQUET` | `zoe export` | the Parquet file to write |

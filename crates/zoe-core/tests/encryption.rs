@@ -3,12 +3,13 @@
 //! - Every key space reads back on an encrypted store: the records, their
 //!   history and the transaction iterator with the users and the
 //!   descriptions, the undo log, the sequences, both kinds of namespace,
-//!   the text deltas and the derivations. The reads hold from the backlog
-//!   of the write-ahead log, after the fold and after a reopen.
+//!   the text deltas, the derivations, and the messages and the consumers
+//!   of the outbox. The reads hold from the backlog of the write-ahead log,
+//!   after the fold and after a reopen.
 //! - A byte scan of every file of the store, the segments of the log and
 //!   the spill files included, finds none of the pickles, the texts, the
-//!   namespace values, the users and the descriptions. The same scan of a
-//!   plain store with the same writes finds each of them.
+//!   namespace values, the messages, the users and the descriptions. The
+//!   same scan of a plain store with the same writes finds each of them.
 //! - An open with a wrong key fails with `WrongKey`, and an open without a
 //!   key with `KeyRequired`, for each kind of open. Neither gives data, and
 //!   no message holds a key. A read-only open without the key reads no
@@ -44,6 +45,10 @@ const CATALOG: Oid = Oid(0x7a7a);
 const INDEX: &str = "SearchableText";
 /// The kind of the derivations.
 const KIND: &str = "summary";
+/// The topic of the messages of the outbox.
+const TOPIC: &str = "events";
+/// The consumer of the topic.
+const CONSUMER: &str = "audit";
 /// The length of the nonce of a sealed frame: the first bytes of its
 /// stored payload, right after the header.
 const NONCE_LEN: usize = 12;
@@ -107,6 +112,8 @@ struct Expected {
     texts: BTreeMap<i32, String>,
     /// The derivation of each record.
     derived: BTreeMap<(Oid, Tid), Vec<u8>>,
+    /// The message of the outbox of each transaction.
+    messages: BTreeMap<Tid, Vec<u8>>,
     /// The values that the sequence gave.
     sequence: Vec<u64>,
     /// Every plain payload that the workload wrote.
@@ -114,10 +121,12 @@ struct Expected {
 }
 
 /// Commit `count` transactions on `store`, each with a record, a durable
-/// and an ephemeral namespace value, a text delta, a user and a
-/// description, then a derivation of each record and a few sequence
-/// values. Each payload is a marker.
+/// and an ephemeral namespace value, a text delta, a message of the
+/// outbox, a user and a description, then a derivation of each record and
+/// a few sequence values. Each payload is a marker. The consumer of the
+/// topic subscribes first, so the messages stay.
 fn workload(store: &Store, expected: &mut Expected, count: usize) {
+    store.outbox_subscribe(TOPIC, CONSUMER).unwrap();
     let start = expected.records.len();
     for i in start..start + count {
         let oid = new_oid(store);
@@ -127,6 +136,7 @@ fn workload(store: &Store, expected: &mut Expected, count: usize) {
         let durable = marker("durable", i).into_bytes();
         let ephemeral = marker("ephemeral", i).into_bytes();
         let text = marker("text", i);
+        let message = marker("message", i).into_bytes();
         let before = Tid(store.last_transaction().0 + 1);
         let mut txn = store.tpc_begin(&user, &description, b"").unwrap();
         txn.store(oid, Tid::ZERO, &pickle).unwrap();
@@ -144,9 +154,11 @@ fn workload(store: &Store, expected: &mut Expected, count: usize) {
         let rid = i32::try_from(i).unwrap();
         txn.text_set(CATALOG, INDEX, rid, "en", &text, before)
             .unwrap();
+        txn.outbox_put(TOPIC, &message).unwrap();
         txn.vote().unwrap();
         let tid = txn.finish().unwrap();
         expected.records.insert(oid, (pickle, tid));
+        expected.messages.insert(tid, message);
         expected
             .txns
             .insert(tid, (user.clone(), description.clone()));
@@ -160,6 +172,7 @@ fn workload(store: &Store, expected: &mut Expected, count: usize) {
             "durable",
             "ephemeral",
             "text",
+            "message",
         ] {
             expected.markers.push(marker(what, i));
         }
@@ -228,6 +241,19 @@ fn check_reads(store: &Store, expected: &Expected) {
     }
     if let Some(&last) = expected.sequence.last() {
         assert!(store.sequence_end("ids").unwrap().unwrap() > last);
+    }
+    if !expected.messages.is_empty() {
+        let read = store
+            .outbox_read(TOPIC, CONSUMER, Some(Tid::ZERO), 1000)
+            .unwrap();
+        let got: BTreeMap<Tid, Vec<u8>> = read
+            .into_iter()
+            .map(|message| {
+                assert_eq!(message.index, 0);
+                (message.tid, message.payload)
+            })
+            .collect();
+        assert_eq!(got, expected.messages);
     }
 }
 
@@ -300,7 +326,7 @@ fn scanned_run(dir: &Path, key: Option<&WrappingKey>, scan: &mut dyn FnMut(&str,
 
     // A transaction with staging-memory 0 spills each pickle, value and
     // text. The scan runs before its vote.
-    let spilled: Vec<String> = ["spill-pickle", "spill-value", "spill-text"]
+    let spilled: Vec<String> = ["spill-pickle", "spill-value", "spill-text", "spill-message"]
         .iter()
         .map(|what| marker(what, 0))
         .collect();
@@ -312,9 +338,13 @@ fn scanned_run(dir: &Path, key: Option<&WrappingKey>, scan: &mut dyn FnMut(&str,
         .unwrap();
     txn.text_set(CATALOG, INDEX, 9999, "en", &spilled[2], before)
         .unwrap();
+    txn.outbox_put(TOPIC, spilled[3].as_bytes()).unwrap();
     scan("in a transaction that spills", &spilled);
     txn.vote().unwrap();
-    txn.finish().unwrap();
+    let tid = txn.finish().unwrap();
+    expected
+        .messages
+        .insert(tid, spilled[3].clone().into_bytes());
 
     scan("with the commits in the log", &expected.markers);
     check_reads(&store, &expected);
@@ -499,6 +529,10 @@ fn a_wrong_key_or_no_key_gives_no_data_and_a_plain_store_refuses_a_key() {
     ));
     assert!(matches!(
         store.derivation_get(oid, *tid, KIND, ""),
+        Err(ZoeError::KeyRequired)
+    ));
+    assert!(matches!(
+        store.outbox_read(TOPIC, CONSUMER, Some(Tid::ZERO), 10),
         Err(ZoeError::KeyRequired)
     ));
     let report = store.scrub(&mut |_| std::ops::ControlFlow::Continue(()));
@@ -754,6 +788,8 @@ fn a_fork_of_an_encrypted_store_is_encrypted_and_one_key_opens_every_level() {
         None,
     )
     .unwrap();
+    txn.outbox_put(TOPIC, marker("fork-message", 0).as_bytes())
+        .unwrap();
     txn.vote().unwrap();
     txn.finish().unwrap();
     for (row, value) in &expected.durable {
@@ -764,6 +800,7 @@ fn a_fork_of_an_encrypted_store_is_encrypted_and_one_key_opens_every_level() {
     let mut markers = expected.markers.clone();
     markers.push(marker("fork-pickle", 0));
     markers.push(marker("fork-value", 0));
+    markers.push(marker("fork-message", 0));
     let hits = found(&files(&fork_dir), &markers);
     assert!(hits.is_empty(), "{hits:?}");
     assert!(files(&base_dir) == base_files, "a byte of the base changed");

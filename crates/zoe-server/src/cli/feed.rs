@@ -10,6 +10,15 @@
 //! connect that fails or gets 503, up to `LONGEST_WAIT`. A message resets
 //! the wait.
 //!
+//! With `--consumer NAME` in the place of `--after`, the command reads the
+//! feed of a named consumer (ADR 0064, section 5): each stream starts at
+//! the position that the server stores for it. The command acknowledges
+//! the tid of the last line that it printed with
+//! `POST /admin/acknowledge`, at most once a second (`ACK_EVERY`) and at
+//! the end of each stream. An acknowledgement that the server refuses
+//! with 400, 404 or 410 ends the command with 1. One that does not
+//! connect is sent again with the next one.
+//!
 //! A reply 400, 404 or 410 ends the command with 1, and its message names
 //! the error and its keys. A reader that closes stdout ends the command
 //! with 0.
@@ -43,8 +52,22 @@ pub(super) struct FeedArgs {
     /// The tid after which the feed starts, in ZODB form, such as 0x00 or
     /// 0x03f1a2b3c4d5e6f7: the tid of the last message that the consumer
     /// handled. 0x00 gives every transaction that the store holds.
-    #[arg(long, env = "ZOE_AFTER", value_name = "TID", value_parser = tid)]
-    after: Tid,
+    #[arg(
+        long,
+        env = "ZOE_AFTER",
+        value_name = "TID",
+        value_parser = tid,
+        required_unless_present = "consumer",
+        conflicts_with = "consumer"
+    )]
+    after: Option<Tid>,
+
+    /// The named consumer of the feed whose position the feed starts
+    /// after, in the place of --after. zoe admin subscribe creates it. The
+    /// command acknowledges each line that it printed, at most once a
+    /// second and at the end of each stream.
+    #[arg(long, env = "ZOE_CONSUMER", value_name = "NAME")]
+    consumer: Option<String>,
 }
 
 /// Read the value of `--admin`: `HOST:PORT`, with a port number.
@@ -58,7 +81,7 @@ pub(super) fn admin_address(value: &str) -> Result<String, String> {
 }
 
 /// Read a tid in ZODB form.
-fn tid(value: &str) -> Result<Tid, String> {
+pub(super) fn tid(value: &str) -> Result<Tid, String> {
     Tid::parse(value)
         .ok_or_else(|| format!("{value:?} is not a tid in ZODB form: 0x and 1 to 16 hex digits"))
 }
@@ -82,13 +105,18 @@ pub(super) fn run(_args: &FeedArgs, _out: &mut dyn std::io::Write) -> Result<(),
 pub(super) mod client {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpStream, ToSocketAddrs};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use serde_json::Value as Json;
     use zoe_core::Tid;
 
     use super::super::Failure;
+    use super::super::admin::client::{Called, send};
     use super::FeedArgs;
+
+    /// The shortest time between two acknowledgements of a named consumer
+    /// while a stream runs.
+    const ACK_EVERY: Duration = Duration::from_secs(1);
 
     /// The longest time without a byte of the stream. Then the command
     /// connects again. The server sends an empty line after 15 seconds
@@ -116,16 +144,75 @@ pub(super) mod client {
         Failed,
     }
 
+    /// The acknowledgements of a named consumer of the feed.
+    struct Acks {
+        /// The path of the call without its tid.
+        path: String,
+        /// The last tid that the server took.
+        acked: Option<Tid>,
+        /// The time of the last call.
+        sent: Option<Instant>,
+    }
+
+    impl Acks {
+        /// Acknowledge `tid` when `ACK_EVERY` passed since the last call.
+        fn tick(&mut self, admin: &str, tid: Tid) -> Result<(), Failure> {
+            if self.sent.is_some_and(|sent| sent.elapsed() < ACK_EVERY) {
+                return Ok(());
+            }
+            self.send(admin, tid)
+        }
+
+        /// Acknowledge `after` when the server did not take it yet.
+        fn flush(&mut self, admin: &str, after: Option<Tid>) -> Result<(), Failure> {
+            match after {
+                Some(tid) if self.acked != Some(tid) => self.send(admin, tid),
+                _ => Ok(()),
+            }
+        }
+
+        /// Acknowledge `tid`. A refusal 400, 404 or 410 fails; any other
+        /// failure leaves the tid for the next call.
+        fn send(&mut self, admin: &str, tid: Tid) -> Result<(), Failure> {
+            self.sent = Some(Instant::now());
+            match send(admin, "POST", &format!("{}&tid={}", self.path, tid.repr())) {
+                Called::Done(_) => {
+                    self.acked = Some(tid);
+                    Ok(())
+                }
+                Called::Refused(400 | 404 | 410, message) => Err(Failure::Message(message)),
+                Called::Refused(..) | Called::Failed(_) => Ok(()),
+            }
+        }
+    }
+
     /// Print the feed of `args` to `out`, and connect again after each end
     /// of a stream.
     pub(super) fn run(args: &FeedArgs, out: &mut dyn Write) -> Result<(), Failure> {
         let mut after = args.after;
+        let mut acks = args.consumer.as_deref().map(|consumer| Acks {
+            path: format!(
+                "/admin/acknowledge?storage={}&consumer={}",
+                encode(&args.storage_name),
+                encode(consumer)
+            ),
+            acked: None,
+            sent: None,
+        });
         let mut wait = None;
         loop {
             if let Some(wait) = wait {
                 std::thread::sleep(wait);
             }
-            wait = match connect(args, &mut after, out)? {
+            let connected = connect(args, &mut after, acks.as_mut(), out);
+            // The end of each stream acknowledges the last line, also when
+            // stdout closed.
+            let acked = acks
+                .as_mut()
+                .map_or(Ok(()), |acks| acks.flush(&args.admin, after));
+            let connected = connected?;
+            acked?;
+            wait = match connected {
                 Connect::Ended(messages) if messages > 0 => Some(FIRST_WAIT),
                 Connect::Ended(_) | Connect::Failed => {
                     Some(wait.map_or(FIRST_WAIT, |wait: Duration| (wait * 2).min(LONGEST_WAIT)))
@@ -137,6 +224,12 @@ pub(super) mod client {
     /// Return the query of the feed of `storage` after `after`.
     fn query(storage: &str, after: Tid) -> String {
         format!("storage={}&from={}", encode(storage), after.repr())
+    }
+
+    /// Return the query of the feed of `storage` after the position of the
+    /// named consumer `consumer`.
+    fn consumer_query(storage: &str, consumer: &str) -> String {
+        format!("storage={}&consumer={}", encode(storage), encode(consumer))
     }
 
     /// Return `value` in the form encoding of a query: each byte other
@@ -154,14 +247,26 @@ pub(super) mod client {
     }
 
     /// Connect once, and print the lines of the stream until it ends. Move
-    /// `after` to the tid of each line that it prints.
-    fn connect(args: &FeedArgs, after: &mut Tid, out: &mut dyn Write) -> Result<Connect, Failure> {
+    /// `after` to the tid of each line that it prints, and acknowledge it
+    /// with `acks` for a named consumer. A stream of a named consumer
+    /// starts at its stored position, so the last line is acknowledged
+    /// before the next connect.
+    fn connect(
+        args: &FeedArgs,
+        after: &mut Option<Tid>,
+        mut acks: Option<&mut Acks>,
+        out: &mut dyn Write,
+    ) -> Result<Connect, Failure> {
+        let query = match (&args.consumer, *after) {
+            (Some(consumer), _) => consumer_query(&args.storage_name, consumer),
+            (None, Some(after)) => query(&args.storage_name, after),
+            (None, None) => return Err(Failure::Message("--after is necessary".to_owned())),
+        };
         let Some(mut stream) = open(&args.admin) else {
             return Ok(Connect::Failed);
         };
         let request = format!(
-            "GET /feed?{} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-            query(&args.storage_name, *after),
+            "GET /feed?{query} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
             args.admin
         );
         if stream.write_all(request.as_bytes()).is_err() {
@@ -200,8 +305,11 @@ pub(super) mod client {
             })?;
             out.write_all(&line)?;
             out.flush()?;
-            *after = tid;
+            *after = Some(tid);
             messages += 1;
+            if let Some(acks) = acks.as_deref_mut() {
+                acks.tick(&args.admin, tid)?;
+            }
         }
     }
 
@@ -282,6 +390,10 @@ pub(super) mod client {
                 query("main db/2", Tid(0x0100)),
                 "storage=main%20db%2F2&from=0x0100"
             );
+            assert_eq!(
+                consumer_query("main db/2", "a b"),
+                "storage=main%20db%2F2&consumer=a%20b"
+            );
         }
 
         #[test]
@@ -324,7 +436,7 @@ mod tests {
         assert!(feed(&["--after", "0x00"]).is_err());
         let args = feed(&["--admin", "127.0.0.1:8081", "--after", "0x00"]).unwrap();
         assert_eq!(args.storage_name, "1");
-        assert_eq!(args.after, zoe_core::Tid(0));
+        assert_eq!(args.after, Some(zoe_core::Tid(0)));
         let args = feed(&[
             "--admin",
             "localhost:8081",
@@ -338,7 +450,7 @@ mod tests {
             (args.admin.as_str(), args.storage_name.as_str()),
             ("localhost:8081", "main")
         );
-        assert_eq!(args.after, zoe_core::Tid(0x0100));
+        assert_eq!(args.after, Some(zoe_core::Tid(0x0100)));
         for bad in [
             &["--admin", "nowhere", "--after", "0x00"][..],
             &["--admin", ":8081", "--after", "0x00"],
@@ -352,5 +464,23 @@ mod tests {
         ] {
             assert!(feed(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn consumer_takes_the_place_of_after() {
+        let args = feed(&["--admin", "127.0.0.1:8081", "--consumer", "mirror"]).unwrap();
+        assert_eq!(
+            (args.after, args.consumer.as_deref()),
+            (None, Some("mirror"))
+        );
+        let both = [
+            "--admin",
+            "127.0.0.1:8081",
+            "--consumer",
+            "m",
+            "--after",
+            "0x00",
+        ];
+        assert!(feed(&both).is_err());
     }
 }

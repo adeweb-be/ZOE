@@ -142,7 +142,7 @@ struct Count {
     reading: usize,
 }
 
-/// The count of one connection. All its outboxes share it.
+/// The count of one connection. Each clone of its `Sending` shares it.
 #[derive(Debug)]
 struct Flow(watch::Sender<Count>);
 
@@ -246,7 +246,7 @@ struct Placed {
 
 /// The two queues of one connection, and the signal that closes it.
 #[derive(Clone)]
-pub(crate) struct Outbox {
+pub(crate) struct Sending {
     /// The replies of the calls. A call takes room before it runs.
     session: mpsc::Sender<Placed>,
     /// The messages of the hub. The hub never waits.
@@ -272,7 +272,7 @@ pub(crate) enum Pushed {
     Gone,
 }
 
-impl Outbox {
+impl Sending {
     /// Return the queues of a connection: a session queue of at most
     /// `session` frames and a hub queue of at most `hub` messages. Also
     /// return the receiving side for the writer task, and the signal of the
@@ -283,7 +283,7 @@ impl Outbox {
         let (session, from_session) = mpsc::channel(size(session));
         let (hub, from_hub) = mpsc::channel(size(hub));
         let (closing, signal) = watch::channel(false);
-        let outbox = Self {
+        let sending = Self {
             session,
             hub,
             next: Arc::new(AtomicU64::new(0)),
@@ -301,7 +301,7 @@ impl Outbox {
             session_open: true,
             hub_open: true,
         };
-        (outbox, inbox, Closing(signal))
+        (sending, inbox, Closing(signal))
     }
 
     /// Take the next place in the order of the connection.
@@ -314,7 +314,7 @@ impl Outbox {
     pub(crate) async fn room(&self) -> Room {
         Room {
             permit: self.session.clone().reserve_owned().await.ok(),
-            outbox: self.clone(),
+            sending: self.clone(),
         }
     }
 
@@ -420,7 +420,7 @@ impl Outbox {
 pub(crate) struct Room {
     /// `None` when the connection is closed.
     permit: Option<OwnedPermit<Placed>>,
-    outbox: Outbox,
+    sending: Sending,
 }
 
 impl std::fmt::Debug for Room {
@@ -448,8 +448,8 @@ impl Room {
     pub(crate) fn put_parts(self, parts: Option<Parts>) -> bool {
         match self.permit {
             Some(permit) => {
-                let frame = parts.map(|parts| self.outbox.flow.charged(parts));
-                self.outbox.put_slot(permit, Slot::Ready(frame))
+                let frame = parts.map(|parts| self.sending.flow.charged(parts));
+                self.sending.put_slot(permit, Slot::Ready(frame))
             }
             None => false,
         }
@@ -594,7 +594,7 @@ impl Inbox {
 pub(crate) struct Closing(watch::Receiver<bool>);
 
 impl Closing {
-    /// Wait until the connection closes. When every outbox of the
+    /// Wait until the connection closes. When every clone of the `Sending` of the
     /// connection drops and none closed it, wait forever.
     pub(crate) async fn wait(&mut self) {
         if self.0.wait_for(|closing| *closing).await.is_err() {
@@ -628,12 +628,12 @@ mod tests {
 
     #[test]
     fn the_writer_sends_the_frames_of_both_queues_in_the_order_of_their_places() {
-        let (outbox, mut inbox, _closing) = Outbox::new(10, 10);
-        assert!(outbox.send(b"load".to_vec()));
-        assert_eq!(outbox.push(frame("inv 1")), Pushed::Queued);
-        assert_eq!(outbox.push(frame("inv 2")), Pushed::Queued);
-        assert!(outbox.send(b"reply".to_vec()));
-        assert_eq!(outbox.push(frame("inv 3")), Pushed::Queued);
+        let (sending, mut inbox, _closing) = Sending::new(10, 10);
+        assert!(sending.send(b"load".to_vec()));
+        assert_eq!(sending.push(frame("inv 1")), Pushed::Queued);
+        assert_eq!(sending.push(frame("inv 2")), Pushed::Queued);
+        assert!(sending.send(b"reply".to_vec()));
+        assert_eq!(sending.push(frame("inv 3")), Pushed::Queued);
         assert_eq!(
             take(&mut inbox),
             ["load", "inv 1", "inv 2", "reply", "inv 3"]
@@ -642,41 +642,41 @@ mod tests {
 
     #[test]
     fn an_empty_place_holds_no_frame() {
-        let (outbox, mut inbox, _closing) = Outbox::new(10, 10);
-        assert!(outbox.blocking_room().put(None));
-        assert_eq!(outbox.push(frame("inv 1")), Pushed::Queued);
+        let (sending, mut inbox, _closing) = Sending::new(10, 10);
+        assert!(sending.blocking_room().put(None));
+        assert_eq!(sending.push(frame("inv 1")), Pushed::Queued);
         assert_eq!(take(&mut inbox), ["inv 1"]);
-        drop(outbox);
+        drop(sending);
         assert!(inbox.try_recv().is_none());
         assert!(matches!(inbox.step(), Step::End));
     }
 
     #[test]
     fn a_place_whose_frame_did_not_go_in_does_not_stop_the_others() {
-        let (outbox, mut inbox, _closing) = Outbox::new(10, 1);
-        assert_eq!(outbox.push(frame("inv 1")), Pushed::Queued);
+        let (sending, mut inbox, _closing) = Sending::new(10, 1);
+        assert_eq!(sending.push(frame("inv 1")), Pushed::Queued);
         // The hub queue is full: the push takes a place and closes the
         // connection, and its frame does not go in.
-        assert_eq!(outbox.push(frame("inv 2")), Pushed::Overflow);
-        assert!(outbox.send(b"reply".to_vec()));
+        assert_eq!(sending.push(frame("inv 2")), Pushed::Overflow);
+        assert!(sending.send(b"reply".to_vec()));
         // The writer waits for the frame of that place while the hub queue
         // is open.
         assert_eq!(take(&mut inbox), ["inv 1"]);
-        drop(outbox);
+        drop(sending);
         assert_eq!(take(&mut inbox), ["reply"]);
         assert!(matches!(inbox.step(), Step::End));
     }
 
     #[test]
     fn a_frame_takes_its_place_when_it_goes_into_the_queue() {
-        let (outbox, mut inbox, _closing) = Outbox::new(2, 10);
-        let first = outbox.blocking_room();
-        let second = outbox.blocking_room();
+        let (sending, mut inbox, _closing) = Sending::new(2, 10);
+        let first = sending.blocking_room();
+        let second = sending.blocking_room();
         // The queue has no more room.
-        let third = outbox.clone();
+        let third = sending.clone();
         let waiting = std::thread::spawn(move || third.send(b"third".to_vec()));
         assert!(second.put(Some(b"second".to_vec())));
-        assert_eq!(outbox.push(frame("inv")), Pushed::Queued);
+        assert_eq!(sending.push(frame("inv")), Pushed::Queued);
         assert!(first.put(Some(b"first".to_vec())));
         let mut taken = take(&mut inbox);
         assert!(waiting.join().unwrap());
@@ -686,59 +686,59 @@ mod tests {
 
     #[test]
     fn a_room_of_a_closed_connection_holds_nothing() {
-        let (outbox, inbox, _closing) = Outbox::new(1, 1);
+        let (sending, inbox, _closing) = Sending::new(1, 1);
         drop(inbox);
-        let room = outbox.blocking_room();
+        let room = sending.blocking_room();
         assert!(room.is_closed());
         assert!(!room.put(Some(b"reply".to_vec())));
-        assert!(!outbox.blocking_room().put(None));
+        assert!(!sending.blocking_room().put(None));
     }
 
     #[test]
     fn a_full_hub_queue_closes_the_connection() {
-        let (outbox, mut inbox, closing) = Outbox::new(10, 2);
-        assert_eq!(outbox.push(frame("inv 1")), Pushed::Queued);
-        assert_eq!(outbox.push(frame("inv 2")), Pushed::Queued);
+        let (sending, mut inbox, closing) = Sending::new(10, 2);
+        assert_eq!(sending.push(frame("inv 1")), Pushed::Queued);
+        assert_eq!(sending.push(frame("inv 2")), Pushed::Queued);
         assert!(!closing.is_closed());
-        assert_eq!(outbox.push(frame("inv 3")), Pushed::Overflow);
+        assert_eq!(sending.push(frame("inv 3")), Pushed::Overflow);
         assert!(closing.is_closed());
         assert_eq!(take(&mut inbox), ["inv 1", "inv 2"]);
     }
 
     #[test]
     fn the_frames_of_one_message_count_as_one_and_keep_their_order() {
-        let (outbox, mut inbox, closing) = Outbox::new(10, 1);
-        assert!(outbox.send(b"reply 1".to_vec()));
+        let (sending, mut inbox, closing) = Sending::new(10, 1);
+        assert!(sending.send(b"reply 1".to_vec()));
         let message = vec![frame("info"), frame("finish")];
-        assert_eq!(outbox.push_message(message), Pushed::Queued);
-        assert!(outbox.send(b"reply 2".to_vec()));
+        assert_eq!(sending.push_message(message), Pushed::Queued);
+        assert!(sending.send(b"reply 2".to_vec()));
         assert!(!closing.is_closed());
         assert_eq!(take(&mut inbox), ["reply 1", "info", "finish", "reply 2"]);
         // The queue holds one message again.
-        assert_eq!(outbox.push(frame("inv")), Pushed::Queued);
+        assert_eq!(sending.push(frame("inv")), Pushed::Queued);
         assert_eq!(take(&mut inbox), ["inv"]);
     }
 
     #[test]
     fn a_message_that_does_not_fit_puts_none_of_its_frames() {
-        let (outbox, mut inbox, closing) = Outbox::new(10, 1);
-        assert_eq!(outbox.push(frame("inv")), Pushed::Queued);
+        let (sending, mut inbox, closing) = Sending::new(10, 1);
+        assert_eq!(sending.push(frame("inv")), Pushed::Queued);
         let message = vec![frame("info"), frame("finish")];
-        assert_eq!(outbox.push_message(message), Pushed::Overflow);
+        assert_eq!(sending.push_message(message), Pushed::Overflow);
         assert!(closing.is_closed());
         assert_eq!(take(&mut inbox), ["inv"]);
         // An empty message is an empty place.
-        let (outbox, mut inbox, _closing) = Outbox::new(10, 10);
-        assert_eq!(outbox.push_message(Vec::new()), Pushed::Queued);
-        assert_eq!(outbox.push(frame("inv")), Pushed::Queued);
+        let (sending, mut inbox, _closing) = Sending::new(10, 10);
+        assert_eq!(sending.push_message(Vec::new()), Pushed::Queued);
+        assert_eq!(sending.push(frame("inv")), Pushed::Queued);
         assert_eq!(take(&mut inbox), ["inv"]);
     }
 
     #[test]
     fn a_full_session_queue_makes_the_session_wait() {
-        let (outbox, mut inbox, closing) = Outbox::new(1, 10);
-        assert!(outbox.send(b"reply 1".to_vec()));
-        let session = outbox.clone();
+        let (sending, mut inbox, closing) = Sending::new(1, 10);
+        assert!(sending.send(b"reply 1".to_vec()));
+        let session = sending.clone();
         let sent = std::thread::spawn(move || session.send(b"reply 2".to_vec()));
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(!sent.is_finished());
@@ -751,29 +751,29 @@ mod tests {
 
     #[test]
     fn a_queue_holds_at_least_one_frame_and_at_most_the_bound_of_tokio() {
-        let (outbox, inbox, _closing) = Outbox::new(0, usize::MAX);
-        assert_eq!(outbox.push(frame("one")), Pushed::Queued);
-        assert_eq!(outbox.push(frame("two")), Pushed::Queued);
+        let (sending, inbox, _closing) = Sending::new(0, usize::MAX);
+        assert_eq!(sending.push(frame("one")), Pushed::Queued);
+        assert_eq!(sending.push(frame("two")), Pushed::Queued);
         drop(inbox);
-        assert_eq!(outbox.push(frame("three")), Pushed::Gone);
-        assert!(!outbox.send(b"four".to_vec()));
+        assert_eq!(sending.push(frame("three")), Pushed::Gone);
+        assert!(!sending.send(b"four".to_vec()));
     }
 
     /// The bytes of the frames of the session that wait, and the window.
-    fn count(outbox: &Outbox) -> (usize, usize) {
-        let count = *outbox.flow.0.borrow();
+    fn count(sending: &Sending) -> (usize, usize) {
+        let count = *sending.flow.0.borrow();
         (count.waiting, count.window)
     }
 
     /// Tell if a turn is free now. Give it back at once.
-    fn turn_is_free(outbox: &Outbox) -> bool {
+    fn turn_is_free(sending: &Sending) -> bool {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
         runtime.block_on(async {
             tokio::select! {
                 biased;
-                _turn = outbox.turn() => true,
+                _turn = sending.turn() => true,
                 () = std::future::ready(()) => false,
             }
         })
@@ -781,92 +781,92 @@ mod tests {
 
     #[test]
     fn a_frame_of_the_session_counts_until_the_writer_drops_it() {
-        let (outbox, mut inbox, _closing) = Outbox::new(10, 10);
-        assert!(outbox.send(vec![1; 100]));
-        assert_eq!(outbox.push(frame("inv")), Pushed::Queued);
-        assert!(outbox.blocking_room().put(Some(vec![2; 50])));
+        let (sending, mut inbox, _closing) = Sending::new(10, 10);
+        assert!(sending.send(vec![1; 100]));
+        assert_eq!(sending.push(frame("inv")), Pushed::Queued);
+        assert!(sending.blocking_room().put(Some(vec![2; 50])));
         // A frame of the hub does not count.
-        assert_eq!(count(&outbox).0, 150);
+        assert_eq!(count(&sending).0, 150);
         let first = inbox.try_recv().unwrap();
         // The writer sends the frame: it still counts.
-        assert_eq!(count(&outbox).0, 150);
+        assert_eq!(count(&sending).0, 150);
         drop(first);
-        assert_eq!(count(&outbox).0, 50);
+        assert_eq!(count(&sending).0, 50);
         assert_eq!(take(&mut inbox).len(), 2);
-        assert_eq!(count(&outbox).0, 0);
+        assert_eq!(count(&sending).0, 0);
         // The frames of a closed connection drop with its queue.
-        assert!(outbox.send(vec![3; 10]));
+        assert!(sending.send(vec![3; 10]));
         drop(inbox);
-        assert_eq!(count(&outbox).0, 0);
+        assert_eq!(count(&sending).0, 0);
     }
 
     #[test]
     fn the_window_opens_when_the_writer_sends_and_closes_when_much_waits() {
-        let (outbox, mut inbox, _closing) = Outbox::new(100, 10);
+        let (sending, mut inbox, _closing) = Sending::new(100, 10);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
         // A new connection runs one call of the read pool at a time.
-        assert_eq!(count(&outbox), (0, 1));
-        let first = runtime.block_on(outbox.turn()).unwrap();
-        assert!(!turn_is_free(&outbox));
+        assert_eq!(count(&sending), (0, 1));
+        let first = runtime.block_on(sending.turn()).unwrap();
+        assert!(!turn_is_free(&sending));
         // A frame that the writer does not send opens nothing.
-        assert!(outbox.send(b"reply".to_vec()));
-        assert_eq!(count(&outbox).1, 1);
+        assert!(sending.send(b"reply".to_vec()));
+        assert_eq!(count(&sending).1, 1);
         // Each frame that the writer sends while little waits opens the
         // window by one call.
         inbox.try_recv().unwrap().sent();
-        assert_eq!(count(&outbox), (0, 2));
+        assert_eq!(count(&sending), (0, 2));
         for window in 3..=QUEUE + 1 {
-            assert!(outbox.send(b"reply".to_vec()));
+            assert!(sending.send(b"reply".to_vec()));
             inbox.try_recv().unwrap().sent();
-            assert_eq!(count(&outbox), (0, window.min(QUEUE)));
+            assert_eq!(count(&sending), (0, window.min(QUEUE)));
         }
-        let second = runtime.block_on(outbox.turn()).unwrap();
+        let second = runtime.block_on(sending.turn()).unwrap();
         // A large frame goes in whole. Then no call starts.
-        assert!(outbox.send(vec![0; 2 * WAITING]));
-        assert!(!turn_is_free(&outbox));
+        assert!(sending.send(vec![0; 2 * WAITING]));
+        assert!(!turn_is_free(&sending));
         // A frame that goes in while much waits closes the window. A reply
         // takes its room before its call, so it does not wait for the count.
-        assert!(outbox.blocking_room().put(Some(b"reply".to_vec())));
-        assert_eq!(count(&outbox).1, 1);
+        assert!(sending.blocking_room().put(Some(b"reply".to_vec())));
+        assert_eq!(count(&sending).1, 1);
         // The frames drop unsent, as at a close. The two calls still hold
         // their turns.
         take(&mut inbox);
-        assert_eq!(count(&outbox), (0, 1));
-        assert!(!turn_is_free(&outbox));
+        assert_eq!(count(&sending), (0, 1));
+        assert!(!turn_is_free(&sending));
         drop(first);
-        assert!(!turn_is_free(&outbox));
+        assert!(!turn_is_free(&sending));
         drop(second);
-        assert!(turn_is_free(&outbox));
+        assert!(turn_is_free(&sending));
     }
 
     #[test]
     fn a_large_frame_that_the_writer_sends_opens_the_window_when_little_else_waits() {
-        let (outbox, mut inbox, _closing) = Outbox::new(100, 10);
-        assert!(outbox.send(vec![0; 2 * WAITING]));
-        assert!(outbox.blocking_room().put(Some(vec![0; 2 * WAITING])));
+        let (sending, mut inbox, _closing) = Sending::new(100, 10);
+        assert!(sending.send(vec![0; 2 * WAITING]));
+        assert!(sending.blocking_room().put(Some(vec![0; 2 * WAITING])));
         // Another large frame waits: the window stays closed.
         inbox.try_recv().unwrap().sent();
-        assert_eq!(count(&outbox), (2 * WAITING, 1));
+        assert_eq!(count(&sending), (2 * WAITING, 1));
         inbox.try_recv().unwrap().sent();
-        assert_eq!(count(&outbox), (0, 2));
+        assert_eq!(count(&sending), (0, 2));
         // A frame of the hub opens nothing.
-        assert_eq!(outbox.push(frame("inv")), Pushed::Queued);
+        assert_eq!(sending.push(frame("inv")), Pushed::Queued);
         inbox.try_recv().unwrap().sent();
-        assert_eq!(count(&outbox), (0, 2));
+        assert_eq!(count(&sending), (0, 2));
     }
 
     #[test]
     fn the_waits_on_the_count_end_when_the_writer_is_gone() {
-        let (outbox, inbox, _closing) = Outbox::new(10, 10);
-        let room = outbox.blocking_room();
+        let (sending, inbox, _closing) = Sending::new(10, 10);
+        let room = sending.blocking_room();
         // The writer stops, as at a reset of the client. A call then puts
         // a large frame, and the frame stays counted.
         drop(inbox);
         let _ = room.put(Some(vec![0; 2 * WAITING]));
         // A download stops.
-        let session = outbox.clone();
+        let session = sending.clone();
         let sent = std::thread::spawn(move || session.send(b"chunk".to_vec()));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while !sent.is_finished() {
@@ -881,25 +881,25 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let limit = std::time::Duration::from_secs(30);
-            let turn = tokio::time::timeout(limit, outbox.turn()).await.unwrap();
+            let turn = tokio::time::timeout(limit, sending.turn()).await.unwrap();
             assert!(turn.is_none());
-            tokio::time::timeout(limit, outbox.below()).await.unwrap();
-            assert!(outbox.room().await.is_closed());
+            tokio::time::timeout(limit, sending.below()).await.unwrap();
+            assert!(sending.room().await.is_closed());
         });
     }
 
     #[test]
     fn a_download_stops_when_the_hub_closes_the_connection() {
-        let (outbox, inbox, closing) = Outbox::new(10, 1);
-        let room = outbox.blocking_room();
+        let (sending, inbox, closing) = Sending::new(10, 1);
+        let room = sending.blocking_room();
         // The hub queue overflows, and the writer stops.
-        assert_eq!(outbox.push(frame("inv 1")), Pushed::Queued);
-        assert_eq!(outbox.push(frame("inv 2")), Pushed::Overflow);
+        assert_eq!(sending.push(frame("inv 1")), Pushed::Queued);
+        assert_eq!(sending.push(frame("inv 2")), Pushed::Overflow);
         assert!(closing.is_closed());
         drop(inbox);
         // A load puts its large reply after that.
         let _ = room.put(Some(vec![0; 2 * WAITING]));
-        let session = outbox.clone();
+        let session = sending.clone();
         let sent = std::thread::spawn(move || session.send(b"chunk".to_vec()));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while !sent.is_finished() {
@@ -911,9 +911,9 @@ mod tests {
 
     #[test]
     fn a_download_waits_while_much_waits() {
-        let (outbox, mut inbox, _closing) = Outbox::new(10, 10);
-        assert!(outbox.send(vec![0; WAITING + 1]));
-        let session = outbox.clone();
+        let (sending, mut inbox, _closing) = Sending::new(10, 10);
+        assert!(sending.send(vec![0; WAITING + 1]));
+        let session = sending.clone();
         let sent = std::thread::spawn(move || session.send(b"chunk".to_vec()));
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(!sent.is_finished());
@@ -925,7 +925,7 @@ mod tests {
 
     #[test]
     fn recv_waits_for_the_next_frame_and_keeps_what_it_read_ahead() {
-        let (outbox, mut inbox, _closing) = Outbox::new(10, 10);
+        let (sending, mut inbox, _closing) = Sending::new(10, 10);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -936,22 +936,22 @@ mod tests {
                 frame = inbox.recv() => panic!("a frame came from nowhere: {frame:?}"),
                 () = std::future::ready(()) => {}
             }
-            let session = outbox.clone();
+            let session = sending.clone();
             let send = move || session.send(b"load".to_vec());
             let sent = tokio::task::spawn_blocking(send);
             assert_eq!(inbox.recv().await.unwrap().to_vec(), b"load");
             assert!(sent.await.unwrap());
         });
-        assert_eq!(outbox.push(frame("inv 1")), Pushed::Queued);
-        assert!(outbox.send(b"reply".to_vec()));
-        assert_eq!(outbox.push(frame("inv 2")), Pushed::Queued);
+        assert_eq!(sending.push(frame("inv 1")), Pushed::Queued);
+        assert!(sending.send(b"reply".to_vec()));
+        assert_eq!(sending.push(frame("inv 2")), Pushed::Queued);
         runtime.block_on(async {
             // The call reads the first frame of each queue ahead, and keeps
             // the one that it does not give.
             assert_eq!(inbox.recv().await.unwrap().to_vec(), b"inv 1");
             assert_eq!(inbox.recv().await.unwrap().to_vec(), b"reply");
             assert_eq!(inbox.recv().await.unwrap().to_vec(), b"inv 2");
-            drop(outbox);
+            drop(sending);
             assert!(inbox.recv().await.is_none());
         });
     }

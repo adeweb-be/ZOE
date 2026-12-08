@@ -22,7 +22,7 @@ use rmpv::Value;
 use tokio::sync::{broadcast, mpsc};
 use zoe_core::{Flavour, Oid, Tid};
 use zoe_wire::extension::{
-    CATALOG_QUERY, DERIVATIONS, KV, LOCK_INTENT, SEQUENCES, TEXT, TRACE_CONTEXT,
+    CATALOG_QUERY, DERIVATIONS, KV, LOCK_INTENT, OUTBOX, SEQUENCES, TEXT, TRACE_CONTEXT,
 };
 use zoe_wire::{PROTOCOL, p64, u64_of};
 
@@ -744,6 +744,83 @@ impl Client {
         reply.as_u64().ok_or_else(|| bad("derivation_drop", &reply))
     }
 
+    /// Subscribe the consumer `consumer` to `topic`, both the UTF-8 bytes
+    /// of their text: `outbox_subscribe` gives the position of the
+    /// consumer (ADR 0064). It needs the extension `outbox`: without it, it
+    /// fails with `Error::Unsupported` and sends nothing.
+    pub async fn outbox_subscribe(&self, topic: &[u8], consumer: &[u8]) -> Result<Tid, Error> {
+        self.check_extension(OUTBOX)?;
+        let reply = self
+            .inner
+            .call("outbox_subscribe", vec![topic.into(), consumer.into()])
+            .await?;
+        self::tid(&reply, "outbox_subscribe")
+    }
+
+    /// Return the messages of `topic` after `after`, or after the position
+    /// of `consumer` when it is `None`: `outbox_read` gives the tid, the
+    /// index and the payload of each, in commit order, at most `limit` and
+    /// at most 1,000. It needs the extension `outbox`, as
+    /// `outbox_subscribe` does. A dropped consumer fails with the error of
+    /// the server, of the class `zoe.storage.ConsumerDropped`.
+    pub async fn outbox_read(
+        &self,
+        topic: &[u8],
+        consumer: &[u8],
+        after: Option<Tid>,
+        limit: u64,
+    ) -> Result<Vec<(Tid, u32, Vec<u8>)>, Error> {
+        self.check_extension(OUTBOX)?;
+        let after = after.map_or(Value::Nil, |tid| p64(tid.0));
+        let args = vec![topic.into(), consumer.into(), after, limit.into()];
+        let reply = self.inner.call("outbox_read", args).await?;
+        let Value::Array(items) = reply else {
+            return Err(bad("outbox_read", &reply));
+        };
+        items
+            .into_iter()
+            .map(|item| {
+                let Value::Array(parts) = item else {
+                    return Err(bad("outbox_read", &item));
+                };
+                match <[Value; 3]>::try_from(parts) {
+                    Ok([tid, index, Value::Binary(payload)]) => {
+                        let index = index
+                            .as_u64()
+                            .and_then(|index| u32::try_from(index).ok())
+                            .ok_or_else(|| bad("outbox_read", &index))?;
+                        Ok((self::tid(&tid, "outbox_read")?, index, payload))
+                    }
+                    Ok(parts) => Err(bad("outbox_read", &Value::Array(parts.into()))),
+                    Err(parts) => Err(bad("outbox_read", &Value::Array(parts))),
+                }
+            })
+            .collect()
+    }
+
+    /// Move the position of `consumer` of `topic` to `tid` when `tid` is
+    /// after it: `outbox_acknowledge` gives the position. It needs the
+    /// extension `outbox`, as `outbox_subscribe` does.
+    pub async fn outbox_acknowledge(
+        &self,
+        topic: &[u8],
+        consumer: &[u8],
+        tid: Tid,
+    ) -> Result<Tid, Error> {
+        self.check_extension(OUTBOX)?;
+        let args = vec![topic.into(), consumer.into(), p64(tid.0)];
+        let reply = self.inner.call("outbox_acknowledge", args).await?;
+        self::tid(&reply, "outbox_acknowledge")
+    }
+
+    /// Remove `consumer` of `topic`: `outbox_unsubscribe`. It needs the
+    /// extension `outbox`, as `outbox_subscribe` does.
+    pub async fn outbox_unsubscribe(&self, topic: &[u8], consumer: &[u8]) -> Result<(), Error> {
+        self.check_extension(OUTBOX)?;
+        let args = vec![topic.into(), consumer.into()];
+        self.inner.call("outbox_unsubscribe", args).await.map(drop)
+    }
+
     /// Query the catalog mirror of the server (ADR 0059): the catalog whose
     /// `Catalog` object has the oid `catalog`, as of the snapshot that ends
     /// before `tid`, with `plan` in the form of section 8 and the
@@ -949,7 +1026,15 @@ impl Client {
             .await?;
         let kv = self.check_extension(KV).is_ok();
         let text = self.check_extension(TEXT).is_ok();
-        Ok(Transaction::new(self.inner.clone(), id, guard, kv, text))
+        let outbox = self.check_extension(OUTBOX).is_ok();
+        Ok(Transaction::new(
+            self.inner.clone(),
+            id,
+            guard,
+            kv,
+            text,
+            outbox,
+        ))
     }
 
     /// Return a receiver of the invalidations that the server sends from

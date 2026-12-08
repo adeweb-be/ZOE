@@ -360,15 +360,15 @@ fn run_at_put(
         args,
         context: None,
     };
-    let outbox = s.session.outbox().clone();
-    let room = outbox.blocking_room();
+    let sending = s.session.sending().clone();
+    let room = sending.blocking_room();
     let open = if s.is_registered() && method::lane(method) == Lane::Transaction {
         let outcome = s.txn.call(&mut call);
-        Reply::new(room).send(&call, outcome, &outbox)
+        Reply::new(room).send(&call, outcome, &sending)
     } else {
         let mut reply = Reply::new(room);
         let outcome = s.session.call(&call, &mut reply);
-        reply.send(&call, outcome, &outbox)
+        reply.send(&call, outcome, &sending)
     };
     assert!(open, "{method} closed the connection");
     assert!(
@@ -381,8 +381,8 @@ fn run_at_put(
 #[test]
 fn a_call_counts_before_its_reply_goes_out() {
     let storage = storage("count-before-reply", Queues::DEFAULT);
-    let (outbox, mut frames, _closing) = Outbox::new(1_000, 1_000);
-    let mut s = Client::new(Arc::clone(&storage), outbox);
+    let (sending, mut frames, _closing) = Sending::new(1_000, 1_000);
+    let mut s = Client::new(Arc::clone(&storage), sending);
     let at_put = Arc::new(AtPut {
         storage: Arc::clone(&storage),
         seen: Mutex::new(Vec::new()),
@@ -483,9 +483,9 @@ fn a_call_counts_before_its_reply_goes_out() {
 fn a_closed_session_leaves_the_status() {
     let mut s = registered("closed");
     let storage = Arc::clone(&s.storage);
-    let mut other = Client::new(Arc::clone(&storage), outbox());
+    let mut other = Client::new(Arc::clone(&storage), sending());
     // A session that does not register is not a connection.
-    let _unregistered = Client::new(Arc::clone(&storage), outbox());
+    let _unregistered = Client::new(Arc::clone(&storage), sending());
     done(call(
         &mut other,
         "register",
@@ -524,7 +524,7 @@ fn a_read_only_storage_refuses_a_writing_register_and_takes_a_read_only_one() {
     let dir = storage("register-read-only", Queues::DEFAULT).path.clone();
     let store = Arc::new(Store::open_read_only(&dir).unwrap());
     let storage = NamedStorage::new("1", &dir, store, Queues::DEFAULT).read_only(true);
-    let mut s = Client::new(Arc::new(storage), outbox());
+    let mut s = Client::new(Arc::new(storage), sending());
     let write = vec![Value::from("1"), Value::Boolean(false)];
     assert_eq!(failed(call(&mut s, "register", write)), Fault::read_only());
     // The connection stays open, and the client registers again.
@@ -539,7 +539,7 @@ fn a_read_only_storage_refuses_a_writing_register_and_takes_a_read_only_one() {
 #[test]
 fn a_read_only_client_registers_read_only_only_on_a_writable_storage() {
     let storage = storage("register-read-only-client", Queues::DEFAULT);
-    let session = Session::new(Arc::clone(&storage), outbox(), never_stops());
+    let session = Session::new(Arc::clone(&storage), sending(), never_stops());
     let mut s = Client::of(session.read_only_client(true));
     let write = vec![Value::from("1"), Value::Boolean(false)];
     assert_eq!(failed(call(&mut s, "register", write)), Fault::read_only());
@@ -549,7 +549,7 @@ fn a_read_only_client_registers_read_only_only_on_a_writable_storage() {
     assert_eq!(failed(call(&mut s, "new_oids", vec![])), Fault::read_only());
 
     // Another client of the same storage writes.
-    let mut writer = Client::new(storage, outbox());
+    let mut writer = Client::new(storage, sending());
     let write = vec![Value::from("1"), Value::Boolean(false)];
     assert_eq!(done(call(&mut writer, "register", write)), p64(0));
     assert!(matches!(

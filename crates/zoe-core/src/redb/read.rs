@@ -14,7 +14,7 @@ use super::write::RedbWrite;
 use super::{
     BLOBS, Bounds, Db, META, META_PACK_WATERMARK, RECORDS, RedbBackend, SEQUENCES, TXN_OIDS, TXNS,
     backend, corrupt_index, corrupt_record, corrupt_txn, derivation, inside, kv, newest,
-    open_optional, refused, text,
+    open_optional, outbox, refused, text,
 };
 use crate::backend::{
     Backend, BeforeSync, BlobRecord, Bytes, DerivationWrite, Record, RecordEncoding, RecordMeta,
@@ -630,6 +630,39 @@ impl Backend for RedbBackend {
         };
         let txn = db.begin_write().map_err(backend)?;
         derivation::write_stored(&txn, key, bytes)?;
+        txn.commit().map_err(backend)
+    }
+
+    fn outbox_rows(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+        frames: bool,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        outbox::messages(&self.db, from, to, limit, frames)
+    }
+
+    fn consumer_rows(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        outbox::consumer_rows(&self.db, from, to, limit)
+    }
+
+    fn has_outbox(&self) -> Result<bool> {
+        outbox::has(&self.db)
+    }
+
+    #[cfg(feature = "testing")]
+    fn write_outbox_stored(&self, consumers: bool, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
+        let Db::ReadWrite(db) = &self.db else {
+            return Err(ZoeError::ReadOnly);
+        };
+        let txn = db.begin_write().map_err(backend)?;
+        outbox::write_stored(&txn, consumers, key, bytes)?;
         txn.commit().map_err(backend)
     }
 

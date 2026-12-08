@@ -29,6 +29,7 @@ The stores add up. The server serves the store of `--path` under the storage nam
 | `read-only` | `false` | `true` or `false`. If true, the server serves this store for reads only. |
 | `pack-gc` | `true` | `true` or `false`. If false, a pack of this store removes old revisions only. A store packs with garbage collection only when this key and the option `pack-gc` are both true. |
 | `quota` | none: no quota | The quota of the store, 1 byte or more: a string with the syntax of `--quota`, such as `"50GB"`, or an integer of bytes. A vote that stores into the store while it holds its quota or more fails with `StorageError`, whose text names the storage and `quota`. |
+| `outbox-max-age` | the option `outbox-max-age` | The longest time that a consumer of the outbox of the store can fall behind: a string or an integer with the syntax of `--outbox-max-age`, such as `"7d"` or `604800`. It wins over the option for this store. |
 | `encryption-key-file` | none: the key of the variables | The file of the wrapping key of the store, a string that is not empty (see [Keys of an encrypted store](cli.md#keys-of-an-encrypted-store)). |
 | `encryption-key-command` | none: the key of the variables | The command that prints the wrapping key of the store, a string. A table gives one source at most. |
 

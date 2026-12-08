@@ -19,8 +19,8 @@ fn info_of(storage: &NamedStorage) -> Vec<u8> {
 fn pack_sends_info_through_the_hub_to_every_client_before_its_reply() {
     let storage = storage("pack-info", Queues::DEFAULT);
     let (mut other, mut other_frames) = connected(&storage);
-    let (outbox, mut unregistered_frames, _closing) = Outbox::new(10, 10);
-    let _unregistered = Client::new(Arc::clone(&storage), outbox);
+    let (sending, mut unregistered_frames, _closing) = Sending::new(10, 10);
+    let _unregistered = Client::new(Arc::clone(&storage), sending);
     let root = commit(&mut other, 1, 0, 0, MAPPING).unwrap();
     let dropped = commit(&mut other, 2, 1, 0, MAPPING).unwrap();
     // The info and the reply of each commit.
@@ -28,10 +28,10 @@ fn pack_sends_info_through_the_hub_to_every_client_before_its_reply() {
 
     // The packing client runs as a connection does.
     let (calls, received) = tokio::sync::mpsc::channel(crate::protocol::QUEUE);
-    let (outbox, mut frames, _closing) = Outbox::new(10, 10);
+    let (sending, mut frames, _closing) = Sending::new(10, 10);
     let worker = std::thread::spawn({
         let storage = Arc::clone(&storage);
-        move || run(serving(storage), received, outbox)
+        move || run(serving(storage), received, sending)
     });
     let request = |id: i64, method: &str, args: Vec<Value>| Call {
         id: Value::from(id),
@@ -136,7 +136,7 @@ fn pack_takes_a_time_and_a_read_only_store_refuses_it() {
     let store = Arc::new(Store::open_read_only(&dir).unwrap());
     let storage = Arc::new(NamedStorage::new("1", &dir, store, Queues::DEFAULT));
     for read_only in [false, true] {
-        let mut s = Client::new(Arc::clone(&storage), outbox());
+        let mut s = Client::new(Arc::clone(&storage), sending());
         done(call(
             &mut s,
             "register",
@@ -155,8 +155,8 @@ fn a_read_only_connection_packs_a_writable_store() {
     let new = commit(&mut writer, 2, 0, old, MAPPING).unwrap();
 
     // A read-only connection, as `zeopack` opens it.
-    let (outbox, mut frames, _closing) = Outbox::new(10, 10);
-    let mut reader = Client::new(Arc::clone(&storage), outbox);
+    let (sending, mut frames, _closing) = Sending::new(10, 10);
+    let mut reader = Client::new(Arc::clone(&storage), sending);
     let register = vec![Value::from("1"), Value::Boolean(true)];
     assert_eq!(done(call(&mut reader, "register", register)), p64(new));
     let pack = vec![Value::F64(4_102_444_799.0), Value::from(1)];
@@ -186,8 +186,8 @@ fn a_read_only_client_does_not_pack() {
     let new = commit(&mut writer, 2, 0, old, MAPPING).unwrap();
 
     // A client with a certificate of the read-only client CA.
-    let (outbox, mut frames, _closing) = Outbox::new(10, 10);
-    let session = Session::new(Arc::clone(&storage), outbox, never_stops());
+    let (sending, mut frames, _closing) = Sending::new(10, 10);
+    let session = Session::new(Arc::clone(&storage), sending, never_stops());
     let mut reader = Client::of(session.read_only_client(true));
     let register = vec![Value::from("1"), Value::Boolean(true)];
     assert_eq!(done(call(&mut reader, "register", register)), p64(new));
@@ -229,8 +229,8 @@ fn a_pack_whose_sizes_do_not_read_replies_nil_and_sends_no_info() {
 fn the_stop_of_the_server_stops_a_pack_between_two_batches() {
     let storage = storage("pack-stop", Queues::DEFAULT);
     let (stop, stopping) = Stopping::new();
-    let (outbox, _frames, _closing) = Outbox::new(10, 10);
-    let mut s = Client::stopping(Arc::clone(&storage), outbox, stopping);
+    let (sending, _frames, _closing) = Sending::new(10, 10);
+    let mut s = Client::stopping(Arc::clone(&storage), sending, stopping);
     let register = vec![Value::from("1"), Value::Boolean(false)];
     done(call(&mut s, "register", register));
     // The root refers to nothing. The 1,500 other objects make two

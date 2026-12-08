@@ -291,6 +291,23 @@ fn to_json(report: &Verification) -> Value {
             ))
             .collect::<serde_json::Map<String, Value>>()
     );
+    value["outbox"] = json!({
+        "messages": report.messages,
+        "pending": report.pending,
+        "consumers": report
+            .consumers
+            .iter()
+            .map(|consumer| json!({
+                "topic": consumer.topic,
+                "consumer": consumer.name,
+                "position": consumer.position.0,
+                "state": match consumer.state {
+                    zoe_core::ConsumerState::Live => "live",
+                    zoe_core::ConsumerState::Dropped => "dropped",
+                },
+            }))
+            .collect::<Vec<Value>>(),
+    });
     value["count"] = json!(
         report
             .count
@@ -336,6 +353,17 @@ fn write_text(out: &mut dyn Write, path: &Path, report: &Verification) -> io::Re
             out,
             "  derivations of {kind:?}: {} values, {} bytes",
             totals.values, totals.bytes
+        )?;
+    }
+    for (topic, messages) in &report.messages {
+        writeln!(out, "  messages of {topic:?}: {messages}")?;
+    }
+    if !report.consumers.is_empty() || report.pending > 0 {
+        writeln!(
+            out,
+            "  outbox           {} consumers, {} messages pending",
+            report.consumers.len(),
+            report.pending
         )?;
     }
     match report.object_count {

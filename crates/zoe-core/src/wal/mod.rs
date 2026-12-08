@@ -636,6 +636,15 @@ impl WriteTxn for LogWrite<'_> {
             .map_err(refused)
     }
 
+    fn put_message(&mut self, key: &[u8], payload: &[u8]) -> Result<()> {
+        let (compression, frames) = (self.compression, self.frames);
+        self.builder
+            .message(key, |out| {
+                frames.append(out, KeySpace::Outbox, key, Tid::ZERO, payload, compression);
+            })
+            .map_err(refused)
+    }
+
     /// Append the entry to the log with one write and one sync, then
     /// publish the batch (ADR 0056, section 5). An error leaves the table
     /// without any member of the batch.

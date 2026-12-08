@@ -273,6 +273,11 @@ pub struct Options {
     /// open of an encrypted store without a key fails with `KeyRequired`.
     /// False by default.
     pub without_key: bool,
+    /// The age at which a sweep step drops a consumer of the outbox: a
+    /// message after its position, or a commit for a consumer of the
+    /// feed, whose tid is older than this (ADR 0064, section 4). The
+    /// default is 7 days. This is `outbox-max-age` in the configuration.
+    pub outbox_max_age: Duration,
     /// Not an option. This field makes `..Options::default()` necessary
     /// when a caller sets every option.
     #[doc(hidden)]
@@ -356,6 +361,7 @@ impl Default for Options {
             write_log: WriteLog::default(),
             encryption_key: None,
             without_key: false,
+            outbox_max_age: crate::outbox::DEFAULT_MAX_AGE,
             _more: (),
         }
     }
@@ -486,6 +492,8 @@ pub struct Store {
     /// A fork of the store wraps the data key of its overlay with it (ADR
     /// 0065, section 5).
     wrapping: Option<WrappingKey>,
+    /// The shared state of the outbox (ADR 0064, sections 1 to 5).
+    pub(crate) outbox: crate::outbox::State,
 }
 
 impl Store {
@@ -1315,6 +1323,7 @@ impl Store {
             blob_dir: blob_path,
             derivations: crate::derivation::Pending::default(),
             wrapping: options.encryption_key,
+            outbox: crate::outbox::State::new(options.outbox_max_age),
         })
     }
 

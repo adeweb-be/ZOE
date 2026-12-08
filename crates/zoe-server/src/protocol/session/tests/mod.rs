@@ -33,7 +33,7 @@ use super::*;
 use crate::protocol::clock;
 use crate::protocol::invalidation::{Commit, Others};
 use crate::protocol::method::{self, Lane};
-use crate::protocol::outbox::{Inbox, Outbox};
+use crate::protocol::sending::{Inbox, Sending};
 use crate::protocol::testing::never_stops;
 use crate::protocol::{NamedStorage, Queues, ResolutionLog, Stopping, Storages};
 
@@ -51,13 +51,13 @@ struct Client {
 }
 
 impl Client {
-    fn new(storage: Arc<NamedStorage>, outbox: Outbox) -> Self {
-        Self::stopping(storage, outbox, never_stops())
+    fn new(storage: Arc<NamedStorage>, sending: Sending) -> Self {
+        Self::stopping(storage, sending, never_stops())
     }
 
     /// A connection whose pack stops when `stopping` tells it.
-    fn stopping(storage: Arc<NamedStorage>, outbox: Outbox, stopping: Stopping) -> Self {
-        Self::of(Session::new(storage, outbox, stopping))
+    fn stopping(storage: Arc<NamedStorage>, sending: Sending, stopping: Stopping) -> Self {
+        Self::of(Session::new(storage, sending, stopping))
     }
 
     /// The connection of `session`.
@@ -75,7 +75,7 @@ impl Client {
         if self.session.is_registered() && method::lane(&call.method) == Lane::Transaction {
             return self.txn.call(&mut call.clone());
         }
-        let mut reply = Reply::new(self.session.outbox.blocking_room());
+        let mut reply = Reply::new(self.session.sending.blocking_room());
         let outcome = self.session.call(call, &mut reply);
         self.sent = reply.sent.take();
         match outcome {
@@ -103,10 +103,10 @@ impl std::ops::Deref for Client {
 }
 
 /// Run the calls that arrive on `calls` as a connection runs them, and
-/// put their replies in `outbox`. Return when `calls` closes and each
+/// put their replies in `sending`. Return when `calls` closes and each
 /// call ended, or when a call ends the connection. The threads of the
 /// calls log to the subscriber of the thread of the test.
-fn run(storages: Arc<Storages>, mut calls: Receiver<Call>, outbox: Outbox) {
+fn run(storages: Arc<Storages>, mut calls: Receiver<Call>, sending: Sending) {
     use crate::protocol::pipeline::Calls;
     use crate::runtime::Tokio;
 
@@ -121,7 +121,7 @@ fn run(storages: Arc<Storages>, mut calls: Receiver<Call>, outbox: Outbox) {
     runtime.block_on(async move {
         let mut connection = Calls::new(
             storages,
-            outbox.clone(),
+            sending.clone(),
             Arc::new(Tokio),
             "test".into(),
             never_stops(),
@@ -139,14 +139,14 @@ fn run(storages: Arc<Storages>, mut calls: Receiver<Call>, outbox: Outbox) {
             }
             connection.start(call, ticket).await;
         }
-        drop(outbox);
+        drop(sending);
         connection.finish().await;
     });
 }
 
-/// Return an outbox whose frames go nowhere.
-fn outbox() -> Outbox {
-    Outbox::new(1_000, 1_000).0
+/// Return a sending side whose frames go nowhere.
+fn sending() -> Sending {
+    Sending::new(1_000, 1_000).0
 }
 
 /// Return a storage on a new store for the test `name`.
@@ -158,7 +158,7 @@ fn storage(name: &str, queues: Queues) -> Arc<NamedStorage> {
 }
 
 fn session(name: &str) -> Client {
-    Client::new(storage(name, Queues::DEFAULT), outbox())
+    Client::new(storage(name, Queues::DEFAULT), sending())
 }
 
 /// Return the storages of a server that serves only `storage`.
@@ -261,7 +261,7 @@ fn declaring(name: &str, read_only: bool, declaration: &[&str]) -> Client {
 
 /// Return a session on `storage`, registered with `declaration`.
 fn declaring_on(storage: &Arc<NamedStorage>, declaration: &[&str]) -> Client {
-    let mut s = Client::new(Arc::clone(storage), outbox());
+    let mut s = Client::new(Arc::clone(storage), sending());
     let names = declaration.iter().map(|name| Value::from(*name)).collect();
     let args = vec![Value::from("1"), Value::Boolean(false), Value::Array(names)];
     done(call(&mut s, "register", args));
@@ -317,8 +317,8 @@ fn commit_with(s: &mut Client, id: i64, ext: Value, oids: &[(u64, u64)], data: &
 /// A registered session of `storage`. Its frames wait in the receiver
 /// for the test.
 fn connected(storage: &Arc<NamedStorage>) -> (Client, Inbox) {
-    let (outbox, frames, _closing) = Outbox::new(1_000, 1_000);
-    let mut s = Client::new(Arc::clone(storage), outbox);
+    let (sending, frames, _closing) = Sending::new(1_000, 1_000);
+    let mut s = Client::new(Arc::clone(storage), sending);
     done(call(
         &mut s,
         "register",

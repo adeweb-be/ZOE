@@ -603,6 +603,56 @@ pub trait Backend: Send + Sync {
     fn write_derivation_stored(&self, _key: &[u8], _bytes: Option<&[u8]>) -> Result<()> {
         Err(ZoeError::Backend("no test hook for the derivations".into()))
     }
+
+    /// Return the messages of `outbox` from `from` to `to`, in key order,
+    /// at most `limit`: each key with its frame as stored, or with no bytes
+    /// when `frames` is false. The tables and the backlog of the log give
+    /// them: a message of the backlog counts when its commit is at or
+    /// before the published tid of the log. The call checks no key: the
+    /// caller checks that each key is inside the scan and in its order. A
+    /// store without the table gives none, and so does the default.
+    fn outbox_rows(
+        &self,
+        _from: Bound<&[u8]>,
+        _to: Bound<&[u8]>,
+        _limit: usize,
+        _frames: bool,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        Ok(Vec::new())
+    }
+
+    /// Return the rows of `outbox_consumers` from `from` to `to`, in key
+    /// order, at most `limit`, from one snapshot: each key with its frame
+    /// as stored. The call checks no key. A store without the table gives
+    /// none, and so does the default.
+    fn consumer_rows(
+        &self,
+        _from: Bound<&[u8]>,
+        _to: Bound<&[u8]>,
+        _limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        Ok(Vec::new())
+    }
+
+    /// Tell if the store has the table `outbox` or `outbox_consumers`, or
+    /// a message in the backlog of the log. The default gives false.
+    fn has_outbox(&self) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Write `bytes` as the stored frame of `key` in `outbox`, or in
+    /// `outbox_consumers` when `consumers` is true, or remove the row when
+    /// `bytes` is `None`, in a write transaction of its own. Only the test
+    /// hook calls it. The default fails.
+    #[cfg(feature = "testing")]
+    fn write_outbox_stored(
+        &self,
+        _consumers: bool,
+        _key: &[u8],
+        _bytes: Option<&[u8]>,
+    ) -> Result<()> {
+        Err(ZoeError::Backend("no test hook for the outbox".into()))
+    }
 }
 
 /// A write of the derivations: one backend write of its own, outside the
@@ -666,6 +716,8 @@ pub enum Framed<'a> {
     Kv(Flavour, &'a [u8], &'a [u8]),
     /// A delta, under its key in `text_deltas`.
     Text(&'a [u8], &'a [u8]),
+    /// A message, under its key in `outbox`.
+    Message(&'a [u8], &'a [u8]),
 }
 
 /// One backend write transaction. It holds the records, their keys in
@@ -769,6 +821,11 @@ pub trait WriteTxn {
                     .map_err(|_| crate::text::corrupt_key(key))?;
                 self.put_text(key, frame.prev, &frame.data)
             }
+            Framed::Message(key, bytes) => {
+                let frame = format::decode_frame(KeySpace::Outbox, key, bytes)
+                    .map_err(|_| crate::outbox::corrupt_message(key))?;
+                self.put_message(key, &frame.data)
+            }
         }
     }
 
@@ -853,6 +910,58 @@ pub trait WriteTxn {
     /// backend keeps no derivation.
     fn remove_derivations(&mut self, _oid: Oid, _tid: Tid) -> Result<u64> {
         Ok(0)
+    }
+
+    /// Stage the message `key`, a key of `outbox`, with `payload`. The
+    /// backend encodes the payload with its own compression. Create the
+    /// table when the store has none. The default fails: the backend keeps
+    /// no message.
+    fn put_message(&mut self, _key: &[u8], _payload: &[u8]) -> Result<()> {
+        Err(ZoeError::Backend("no outbox in this backend".into()))
+    }
+
+    /// Return the keys of `outbox` from `from` to `to`, in key order, at
+    /// most `limit`, as the write sees them. The tables give them, never
+    /// the backlog of the log. A store without the table has none, and so
+    /// has the default.
+    fn message_keys(
+        &self,
+        _from: Bound<&[u8]>,
+        _to: Bound<&[u8]>,
+        _limit: usize,
+    ) -> Result<Vec<Bytes>> {
+        Ok(Vec::new())
+    }
+
+    /// Stage the removal of the message `key`. A missing row stays absent.
+    /// The default fails.
+    fn remove_message(&mut self, _key: &[u8]) -> Result<()> {
+        Err(ZoeError::Backend("no outbox in this backend".into()))
+    }
+
+    /// Return the stored frame of the consumer `key` of `outbox_consumers`,
+    /// as the write sees it. The default has none.
+    fn consumer(&self, _key: &[u8]) -> Result<Option<Bytes>> {
+        Ok(None)
+    }
+
+    /// Return every row of `outbox_consumers`, as the write sees them: the
+    /// key and the stored frame of each, in key order. The default has
+    /// none.
+    fn consumers(&self) -> Result<Vec<(Bytes, Bytes)>> {
+        Ok(Vec::new())
+    }
+
+    /// Stage the consumer `key` with `payload`, in a frame of its key
+    /// space. Create the table when the store has none. The default fails.
+    fn put_consumer(&mut self, _key: &[u8], _payload: &[u8]) -> Result<()> {
+        Err(ZoeError::Backend("no outbox in this backend".into()))
+    }
+
+    /// Stage the removal of the consumer `key`. Return true when the row
+    /// existed. The default fails.
+    fn remove_consumer(&mut self, _key: &[u8]) -> Result<bool> {
+        Err(ZoeError::Backend("no outbox in this backend".into()))
     }
 
     /// Commit the staged writes. The writes are durable when this returns.

@@ -5,7 +5,7 @@ The file is a ZConfig file with one `<zoe-server>` section, which
 options of `zoe serve` without `--`, as in its TOML configuration file.
 Each `<storage NAME>` subsection is a `[storages.NAME]` table, with the
 keys `path`, `blob-dir`, `read-only`, `pack-gc`, `quota`,
-`encryption-key-file` and `encryption-key-command`. The key
+`outbox-max-age`, `encryption-key-file` and `encryption-key-command`. The key
 `structural-merge-class`, once for each class, is the table
 `[structural-merge-classes]`.
 
@@ -72,6 +72,7 @@ KEYS = (
     "shutdown-timeout",
     "idle-timeout",
     "transaction-timeout",
+    "outbox-max-age",
     "scrub-interval",
     "scrub-rate",
     "blocking-threads",
@@ -217,6 +218,8 @@ def toml(section):
             lines.append("pack-gc = false")
         if storage.quota:
             lines.append(f"quota = {toml_string(storage.quota)}")
+        if storage.outbox_max_age:
+            lines.append(f"outbox-max-age = {toml_string(storage.outbox_max_age)}")
         if storage.encryption_key_file:
             path = os.path.expanduser(storage.encryption_key_file)
             lines.append(f"encryption-key-file = {toml_string(path)}")

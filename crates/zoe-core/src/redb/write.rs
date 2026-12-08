@@ -12,7 +12,7 @@ use super::rows::{self, Rows};
 use super::{
     BLOBS, META, META_LAST_TID, META_NEXT_OID, META_OBJECT_COUNT, META_PACK_WATERMARK, RECORDS,
     RedbBackend, SEQUENCES, TXN_OIDS, TXNS, backend, blob_size, decode_object_count, has_records,
-    has_records_from, kv, refused, text,
+    has_records_from, kv, outbox, refused, text,
 };
 use crate::backend::{
     BeforeSync, BlobRecord, DerivationWrite, Framed, NewPayload, NewRecord, Payload, TxnMeta,
@@ -454,6 +454,10 @@ impl WriteTxn for RedbWrite<'_> {
                 self.change += text::put_frame(&self.txn, key, frame)?;
                 Ok(())
             }
+            Framed::Message(key, frame) => {
+                self.change += outbox::put_frame(&self.txn, key, frame)?;
+                Ok(())
+            }
         }
     }
 
@@ -617,6 +621,44 @@ impl WriteTxn for RedbWrite<'_> {
 
     fn remove_derivations(&mut self, oid: Oid, tid: Tid) -> Result<u64> {
         let (removed, change) = derivation::remove_record_values(&self.txn, oid, tid)?;
+        self.change += change;
+        Ok(removed)
+    }
+
+    fn put_message(&mut self, key: &[u8], payload: &[u8]) -> Result<()> {
+        self.change += outbox::put(&self.txn, key, payload, self.frames, self.compression)?;
+        Ok(())
+    }
+
+    fn message_keys(
+        &self,
+        from: std::ops::Bound<&[u8]>,
+        to: std::ops::Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>> {
+        outbox::keys(&self.txn, from, to, limit)
+    }
+
+    fn remove_message(&mut self, key: &[u8]) -> Result<()> {
+        self.change += outbox::remove(&self.txn, key)?;
+        Ok(())
+    }
+
+    fn consumer(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        outbox::consumer(&self.txn, key)
+    }
+
+    fn consumers(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        outbox::consumers(&self.txn)
+    }
+
+    fn put_consumer(&mut self, key: &[u8], payload: &[u8]) -> Result<()> {
+        self.change += outbox::put_consumer(&self.txn, key, payload, self.frames)?;
+        Ok(())
+    }
+
+    fn remove_consumer(&mut self, key: &[u8]) -> Result<bool> {
+        let (removed, change) = outbox::remove_consumer(&self.txn, key)?;
         self.change += change;
         Ok(removed)
     }

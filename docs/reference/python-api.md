@@ -26,8 +26,8 @@ zoe.Storage(
     compression=None, cache_size=None, max_record_size=None, max_transaction_size=None,
     max_blob_size=None, staging_memory=None, quota=None, structural_merges=None,
     structural_merge_classes=None, posting_dicts=None, resolution_log=None, early_locks=False,
-    early_lock_classes=None, native_reader=True, encryption_key_file=None,
-    encryption_key_command=None,
+    early_lock_classes=None, native_reader=True, outbox_max_age=None,
+    encryption_key_file=None, encryption_key_command=None,
 )
 ```
 
@@ -47,6 +47,7 @@ A ZODB storage in the directory `path`, in this process. The open creates the di
 | `max_blob_size` | `None`, no limit | The longest blob that the store takes, an `int` of bytes, 1 or more. A longer blob raises `StorageError` at its `storeBlob`, whose text names `max-blob-size`. 0 raises `ValueError`. |
 | `staging_memory` | `None`, the default of the store: 16 MiB | The most bytes of staged pickles that one transaction keeps in memory, an `int`, 0 or more. The other pickles go to a spill file in `staging/` of the store. |
 | `quota` | `None`, no quota | The quota of the store, an `int` of bytes, 1 or more. A `tpc_vote` that stores a record or a blob while the store holds its quota or more raises `StorageError`, whose text names the path of the store and `quota`. It writes nothing and holds no lock. A read, a pack and an undo never check it, so a pack can free room. The quota counts the keys and the values of the rows of the store, the commits of the write-ahead log as the rows that they become, and the blob files. The disk use is higher by the overhead of redb. 0 raises `ValueError`. |
+| `outbox_max_age` | `None`, 7 days | The longest time, in seconds, that a consumer of the outbox can fall behind: a sweep step drops a live consumer whose oldest message after its position is older, and logs a warning under the logger `zoe.storage`. |
 | `structural_merges` | `None`, `"on"` | The mode of tier 1: `"on"`, `"shadow"` or `"off"`. |
 | `structural_merge_classes` | `None` | A dict of class, as `module.name`, to its own mode of tier 1. |
 | `posting_dicts` | `None`, `"off"` | The mode of the posting-dict rule and the first-key rule of ADR 0042. |
@@ -75,6 +76,12 @@ It implements `IBlobStorageRestoreable`, `IStorageCurrentRecordIteration`, `ISto
 | `derivation_delete(oid, tid, kind, name)` | Remove a value. |
 | `derivation_drop(kind, limit=1000)` | Remove at most `limit` values of `kind` in the whole store, and return the number removed. Call it again until it returns 0. |
 | `derivations_supported()` | Return `True`: a `zoe.Storage` has derivations. |
+| `outbox_put(topic, payload, transaction)` | Stage the message `payload`, bytes of at most 1 MiB, on `topic` in `transaction` (ADR 0064). The message commits or aborts with the transaction. `topic` is the bytes of UTF-8 text of 1 to 255 bytes. A read-only storage raises `ReadOnlyError`. |
+| `outbox_subscribe(topic, consumer)` | Subscribe the consumer `consumer` of `topic`, and return its position, 8 bytes: the last commit for a new consumer, its position for a live one. A dropped consumer becomes live again at the last commit, with a warning under the logger `zoe.storage`. |
+| `outbox_read(topic, consumer, after=None, limit=1000)` | Return the messages after `after`, a tid, or after the position: a list of `(tid, index, payload)`, in commit order, at most `limit` and 1,000, up to the message that brings the payloads to 1 MiB. It moves no position. An unknown consumer raises `ValueError`, and a dropped one `zoe.storage.ConsumerDropped`. |
+| `outbox_acknowledge(topic, consumer, tid)` | Move the position to `tid`, never back, and return the position. The position is durable when the call returns. A `tid` after the last commit raises `ValueError`. |
+| `outbox_unsubscribe(topic, consumer)` | Remove the consumer. |
+| `outbox_supported()` | Return `True`: a `zoe.Storage` has the outbox. |
 | `kv_get(flavour, name, key)` | Return the last committed value of `key` in the namespace `name` of `flavour`, `"ephemeral"` or `"durable"`, or `None`. |
 | `kv_scan(flavour, name, start=None, stop=None, limit=1000)` | Return the pairs `(key, value)` in the byte order of the keys, from `start` (included) to `stop` (excluded), at most `limit` and at most 1,000. |
 | `kv_generation(name)` | Return the generation of the durable namespace `name`: the 8 bytes of the tid of the last commit that wrote it. |
@@ -128,6 +135,8 @@ A subclass of `StorageError`. The text index of a catalog cannot answer a text q
 | `ClientStorage.text_supported()` | The native mode only: return `True` when the server accepted the extension `text`. |
 | `ClientStorage.derivation_put`, `derivation_get`, `derivation_list`, `derivation_delete`, `derivation_drop` | The derivations of `zoe.Storage` through the extension `derivations` of `zoe serve` (ADR 0064), with the same arguments, replies and errors. The client caches no value. Without the extension, they raise `ZODB.POSException.Unsupported`. In the asyncio mode, they always raise `Unsupported`. |
 | `ClientStorage.derivations_supported()` | Return `True` when the server accepted the extension `derivations`; `False` in the asyncio mode. While the client has no server, it returns the answer of the last server. |
+| `ClientStorage.outbox_put`, `outbox_subscribe`, `outbox_read`, `outbox_acknowledge`, `outbox_unsubscribe` | The native mode only: the outbox of `zoe.Storage` through the extension `outbox` of `zoe serve` (ADR 0064), with the same arguments, replies and errors. A read gives only the commits that the server published. |
+| `ClientStorage.outbox_supported()` | Return `True` when the server accepted the extension `outbox`; `False` in the asyncio mode, whose outbox methods raise `Unsupported`. |
 | `Sequence(storage, name)` | A named counter of the store of a `ClientStorage`. `next()` returns the next value. Without the extension `sequences`, `next()` raises `Unsupported`. |
 | `EXTENSIONS` | The extensions that each connection declares: `sequences`, `lock_intent`, `kv`, and `trace_context` when the package `opentelemetry` is installed. The native client also declares `server_writes`. |
 
@@ -162,6 +171,21 @@ The derivations of a store (ADR 0064): values of one record, under a kind and a 
 ## `zoe.storage.CorruptDerivation`
 
 A subclass of `StorageError`. A derivation does not read: a part fails its checksum, a part is missing, or the parts do not give the length of the value. The text names the oid, the tid, the kind and the name, never the bytes. `derivation_get` and `derivation_list` raise it, on `zoe.Storage` and on `zoe.zeo.ClientStorage`, never an absent value.
+
+## `zoe.outbox`
+
+The transactional outbox of a store (ADR 0064). A transaction stages messages, and the consumers of their topic get each message at least once after the commit. The storage is a `zoe.Storage`, or a `zoe.zeo.ClientStorage` whose server accepted `outbox`; another storage, a `DemoStorage` included, raises `Unsupported`. A topic and the name of a consumer are a str or the bytes of UTF-8 text, of 1 to 255 bytes.
+
+| Name | What it does |
+| --- | --- |
+| `put(connection, topic, payload)` | Stage the message `payload`, bytes of at most 1 MiB, on `topic` in the current transaction of `connection`. It commits with the objects of the transaction, also in a transaction that changes no object, and an abort or the rollback of a savepoint drops it. |
+| `Consumer(storage, topic, name)` | The consumer `name` of `topic`. `subscribe()` returns its position; `read(after=None, limit=1000)` returns `(tid, index, payload)` of the messages after its position or after `after`; `acknowledge(tid)` moves its position and returns it; `unsubscribe()` removes it. |
+
+A consumer reads, does its work, then acknowledges the tid of the last message that it handled. After a crash it reads from its position again. A message goes when every live consumer of its topic passed it. A consumer that falls behind by more than `outbox-max-age` is dropped: its reads raise `ConsumerDropped` until it subscribes again.
+
+## `zoe.storage.ConsumerDropped`
+
+A subclass of `StorageError`. The sweep dropped the consumer, because the oldest message after its position is older than `outbox-max-age`. The text names the topic and the consumer. `outbox_read` and `outbox_acknowledge` raise it, of `zoe.Storage` and of the native client, until `outbox_subscribe` makes the consumer live again at the last commit.
 
 ## `zoe.policy`
 

@@ -415,7 +415,34 @@ class ClientStorage(ZEOClientStorage):
     def derivation_drop(self, kind, limit=1000):
         _no_derivations()
 
+    # The outbox (ADR 0064): only the native client gives it.
+
+    def outbox_supported(self):
+        """Tell if the client gives the outbox: the asyncio client does
+        not."""
+        return False
+
+    def outbox_put(self, topic, payload, transaction):
+        _no_outbox()
+
+    def outbox_subscribe(self, topic, consumer):
+        _no_outbox()
+
+    def outbox_read(self, topic, consumer, after=None, limit=1000):
+        _no_outbox()
+
+    def outbox_acknowledge(self, topic, consumer, tid):
+        _no_outbox()
+
+    def outbox_unsubscribe(self, topic, consumer):
+        _no_outbox()
+
 
 def _no_derivations():
     """Raise `Unsupported`: the asyncio client has no derivations."""
     raise Unsupported("the asyncio client of zoe.zeo has no derivations")
+
+
+def _no_outbox():
+    """Raise `Unsupported`: the asyncio client has no outbox."""
+    raise Unsupported("the asyncio client of zoe.zeo has no outbox")

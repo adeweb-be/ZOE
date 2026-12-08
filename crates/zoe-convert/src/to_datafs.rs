@@ -79,7 +79,9 @@ const BUSHY: &[u8] = b"bushy";
 /// rows out, and `Report.durable_keys` counts their keys. It leaves the
 /// ephemeral rows out too, and counts none. A `Data.fs` holds no text
 /// delta either: the conversion leaves the deltas out, never fails for
-/// them, and `Report.deltas` counts them, with no text.
+/// them, and `Report.deltas` counts them, with no text. It leaves the
+/// outbox out too, and `Report.messages` counts the messages that a live
+/// consumer did not pass.
 pub fn to_datafs(source: &Store, data_fs: &Path, blob_dir: &Path) -> Result<Report, Error> {
     let _lock = lock(&sibling(data_fs, LOCK_SUFFIX)?)?;
     let temp = sibling(data_fs, TEMP_SUFFIX)?;
@@ -87,6 +89,7 @@ pub fn to_datafs(source: &Store, data_fs: &Path, blob_dir: &Path) -> Result<Repo
     remove_if_exists(&temp)?;
     let result = convert(source, data_fs, &temp, blob_dir).and_then(|mut report| {
         report.durable_keys = durable_keys(source)?;
+        report.messages = source.verify_outbox()?.pending;
         Ok(report)
     });
     if result.is_err() {

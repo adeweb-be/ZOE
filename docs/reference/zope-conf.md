@@ -41,6 +41,7 @@ Each key has an environment twin: `ZOE_` and the key in upper case, with `_` for
 | `max-blob-size` | `ZOE_MAX_BLOB_SIZE` | none: no limit | The longest blob that the store takes, as a byte size, 1 or more. A longer blob raises `StorageError` at its store, and the text names `max-blob-size`. |
 | `staging-memory` | `ZOE_STAGING_MEMORY` | `16MB` | The most bytes of staged pickles that one transaction keeps in memory, as a byte size, 0 or more. The other pickles go to a spill file in `staging/` of the store. |
 | `quota` | `ZOE_QUOTA` | none: no quota | The quota of the store, as a byte size such as `50GB`, 1 or more. A vote that stores a record or a blob while the store holds its quota or more raises `StorageError`, whose text names the path of the store and `quota`. A read, a pack and an undo never check it. The quota counts the keys and the values of the rows of the store, the commits of the write-ahead log as the rows that they become, and the blob files. The disk use is higher by the overhead of redb. |
+| `outbox-max-age` | `ZOE_OUTBOX_MAX_AGE` | `7d` | The longest time that a consumer of the outbox can fall behind, in whole seconds with the syntax of `lock-timeout`, 0 or more. A sweep step drops a live consumer whose oldest message after its position is older, and logs a warning; its reads then raise `ConsumerDropped` until it subscribes again (ADR 0064). |
 | `structural-merges` | `ZOE_STRUCTURAL_MERGES` | `on` | The mode of the structural merges (tier 1) of each class that `structural-merge-class` does not name: `on`, `shadow` or `off` (ADR 0042). A shadow mode needs `resolution-log`. |
 | `structural-merge-class` | `ZOE_STRUCTURAL_MERGE_CLASSES` | none | The mode of one class of tier 1, as `CLASS MODE`, such as `BTrees.IOBTree.IOBucket shadow`. The key comes once for each class. The twin takes `CLASS=MODE` pairs separated by commas. |
 | `posting-dicts` | `ZOE_POSTING_DICTS` | `off` | The mode of the posting-dict rule and the first-key rule of ADR 0042: `on`, `shadow` or `off`. A shadow mode needs `resolution-log`. |
@@ -111,6 +112,7 @@ An unknown key, a bad boolean, a storage without a path and a storage name that 
 | `path` | `--path` | The directory of the store of the storage name `1`. |
 | `blob-dir` | `--blob-dir` | The blob directory of the store of `path`. |
 | `quota` | `--quota` | The quota of the store of `path`, as a byte size, 1 or more. No quota by default. |
+| `outbox-max-age` | `--outbox-max-age` | The longest time that a consumer of the outbox of each store can fall behind. 7 days by default. |
 | `encryption-key-file` | `--encryption-key-file` | The file of the wrapping key of the store of `path`. A leading `~` is the home directory. |
 | `encryption-key-command` | `--encryption-key-command` | The command that prints the wrapping key of the store of `path`. |
 | `listen` | `--listen` | The address of the ZEO port, `HOST:PORT` or the path of a unix domain socket. The default is `127.0.0.1:8100`. |
@@ -164,6 +166,7 @@ A store that `zoe serve` serves under the storage name `NAME`, the name of the s
 | `read-only` | `false` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If true, the server serves this store for reads only. |
 | `pack-gc` | `true` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If false, a pack of this store removes old revisions only. |
 | `quota` | none: no quota | The quota of this store, as a byte size such as `50GB`, 1 or more. |
+| `outbox-max-age` | the `outbox-max-age` of the section | The longest time that a consumer of the outbox of this store can fall behind, in whole seconds. |
 | `encryption-key-file` | none: the key of the variables | The file of the wrapping key of this store. A leading `~` is the home directory. |
 | `encryption-key-command` | none: the key of the variables | The command that prints the wrapping key of this store. It does not go with `encryption-key-file`. |
 
