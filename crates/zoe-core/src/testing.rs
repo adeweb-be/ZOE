@@ -226,6 +226,70 @@ pub fn hold_puts(store: &Store, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
     store.derivations.set_hook(hook);
 }
 
+/// Return each nonce that the frame key of `store` gave since its open, in
+/// the order of the seals: the frames of the commits, of the log, of the
+/// rows that a pack wrote again and of every other write. A plain store
+/// gives none. Each open has its own frame key, so a test that reopens the
+/// store adds the nonces of each open.
+pub fn sealed_nonces(store: &Store) -> Vec<[u8; 12]> {
+    store
+        .backend
+        .frames()
+        .key()
+        .map(|key| key.given())
+        .unwrap_or_default()
+}
+
+/// A frame that the tables of a store hold.
+#[derive(Clone, Debug)]
+pub struct StoredFrame {
+    /// The key space of its table.
+    pub space: crate::format::KeySpace,
+    /// The key of its row.
+    pub key: Vec<u8>,
+    /// The frame, as stored.
+    pub frame: Vec<u8>,
+}
+
+/// Return every frame that the tables of `store` hold, after a fold of
+/// the whole log: `records`, `blobs`, `txns`, `sequences`, the two tables
+/// of the namespaces, `text_deltas` and `derivations`, in this order, each
+/// in key order.
+pub fn stored_frames(store: &Store) -> Result<Vec<StoredFrame>> {
+    use crate::format::KeySpace;
+    use crate::scrub::Table;
+    store.fold()?;
+    let tables = [
+        (Table::Records, KeySpace::Records),
+        (Table::Blobs, KeySpace::Blobs),
+        (Table::Txns, KeySpace::Txns),
+        (Table::Sequences, KeySpace::Sequences),
+        (Table::Kv(Flavour::Ephemeral), KeySpace::KvEphemeral),
+        (Table::Kv(Flavour::Durable), KeySpace::KvDurable),
+        (Table::TextDeltas, KeySpace::TextDeltas),
+        (Table::Derivations, KeySpace::Derivations),
+    ];
+    let mut frames = Vec::new();
+    for (table, space) in tables {
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let rows = store
+                .backend
+                .scrub_rows(table, after.as_deref(), 1024, 1 << 20)?;
+            let Some(last) = rows.last() else {
+                break;
+            };
+            after = Some(last.key.to_vec());
+            frames.extend(rows.into_iter().map(|row| StoredFrame {
+                space,
+                key: row.key.to_vec(),
+                frame: row.value.to_vec(),
+            }));
+        }
+    }
+    Ok(frames)
+}
+
 /// Make the store a store of `ZOE format 3`: remove the tables of the
 /// deltas and write the name of that format in `meta`. The open store
 /// keeps the state that it read at its open, so the change counts from the

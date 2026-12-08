@@ -23,7 +23,7 @@ use crate::backend::{
 use crate::clock::Clock;
 use crate::error::{Result, ZoeError};
 use crate::format::declared::StoredFormat;
-use crate::format::{self, KeySpace};
+use crate::format::{self, Frames, KeySpace};
 use crate::kv::Flavour;
 use crate::types::{Oid, Tid};
 
@@ -87,7 +87,9 @@ impl Backend for RedbBackend {
         let Some(value) = blobs.get(&key).map_err(backend)? else {
             return Ok(None);
         };
-        let blob = format::decode_frame_in(KeySpace::Blobs, &key, value.value(), self.branch())
+        let blob = self
+            .frames()
+            .decode(KeySpace::Blobs, &key, value.value())
             .and_then(|frame| format::blob::decode_blob(&frame.data))
             .map_err(|e| {
                 let row = format!("blob record of oid {oid:?}, tid {tid:?}");
@@ -109,8 +111,8 @@ impl Backend for RedbBackend {
         Tid(self.last_tid.load(Ordering::Acquire))
     }
 
-    fn branch(&self) -> u32 {
-        RedbBackend::branch(self)
+    fn frames(&self) -> &Frames {
+        RedbBackend::frames(self)
     }
 
     fn begin_write(&self) -> Result<Box<dyn WriteTxn + '_>> {
@@ -546,19 +548,16 @@ impl Backend for RedbBackend {
         let Some(value) = sequences.get(name).map_err(backend)? else {
             return Ok(None);
         };
-        let end = format::decode_frame_in(
-            KeySpace::Sequences,
-            name.as_bytes(),
-            value.value(),
-            self.branch(),
-        )
-        .and_then(|frame| format::decode_sequence(&frame.data))
-        .map_err(|e| {
-            let corrupt = ZoeError::CorruptSequence {
-                name: name.to_owned(),
-            };
-            refused(e, &format!("sequence row {name:?}"), corrupt)
-        })?;
+        let end = self
+            .frames()
+            .decode(KeySpace::Sequences, name.as_bytes(), value.value())
+            .and_then(|frame| format::decode_sequence(&frame.data))
+            .map_err(|e| {
+                let corrupt = ZoeError::CorruptSequence {
+                    name: name.to_owned(),
+                };
+                refused(e, &format!("sequence row {name:?}"), corrupt)
+            })?;
         Ok(Some(end))
     }
 

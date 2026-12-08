@@ -24,7 +24,7 @@ use crate::backend::{Framed, WriteTxn};
 use crate::clock::Waiter;
 use crate::error::{Result, ZoeError};
 use crate::format::wal::OpKind;
-use crate::format::{self, KeySpace};
+use crate::format::{self, Frames, KeySpace};
 use crate::kv::Flavour;
 
 use super::table::{LogEntry, Picked};
@@ -199,7 +199,7 @@ fn fold_slice(core: &Core, waiter: &dyn Waiter) -> Result<Option<Report>> {
     let span = tracing::info_span!("fold", commits);
     let _entered = span.enter();
     let started = core.clock.monotonic();
-    check(&picked, core.redb.branch())?;
+    check(&picked, core.redb.frames())?;
     let mut write = core.redb.begin_fold(rows(&picked))?;
     write_commits(&mut *write, &picked)?;
     // The sync of a slice does not start during the sync of a finish.
@@ -228,21 +228,20 @@ fn rows(picked: &[Picked]) -> u64 {
 }
 
 /// Check the checksum of each frame of `picked` under its key space and its
-/// key, and its branch id against `branch`, the branch id of the store. A
-/// frame that fails gives the corruption error of its key space.
-pub(super) fn check(picked: &[Picked], branch: u32) -> Result<()> {
+/// key, and its flag and its branch id against `frames`, the frames of the
+/// store. A frame that fails gives the corruption error of its key space.
+pub(super) fn check(picked: &[Picked], frames: &Frames) -> Result<()> {
     for commit in picked {
         let entry: &LogEntry = &commit.entry;
         for op in &entry.ops[commit.ops.clone()] {
             let frame = entry.frame(op);
             let checked = match op.kind {
-                OpKind::Txn => {
-                    format::verify_frame_in(KeySpace::Txns, &format::txn_key(op.tid), frame, branch)
-                        .map_err(|_| ZoeError::CorruptTxn { tid: op.tid })
-                }
+                OpKind::Txn => frames
+                    .verify(KeySpace::Txns, &format::txn_key(op.tid), frame)
+                    .map_err(|_| ZoeError::CorruptTxn { tid: op.tid }),
                 OpKind::Record => {
                     let key = format::record_key(op.oid, op.tid);
-                    format::verify_frame_in(KeySpace::Records, &key, frame, branch).map_err(|_| {
+                    frames.verify(KeySpace::Records, &key, frame).map_err(|_| {
                         ZoeError::CorruptRecord {
                             oid: op.oid,
                             tid: op.tid,
@@ -251,23 +250,25 @@ pub(super) fn check(picked: &[Picked], branch: u32) -> Result<()> {
                 }
                 OpKind::Blob => {
                     let key = format::record_key(op.oid, op.tid);
-                    format::verify_frame_in(KeySpace::Blobs, &key, frame, branch).map_err(|_| {
-                        ZoeError::CorruptBlob {
+                    frames
+                        .verify(KeySpace::Blobs, &key, frame)
+                        .map_err(|_| ZoeError::CorruptBlob {
                             oid: op.oid,
                             tid: op.tid,
-                        }
-                    })
+                        })
                 }
                 OpKind::Ephemeral | OpKind::Durable => {
                     let flavour = op.kind.flavour().expect("a namespace op");
                     let key = entry.key(op);
-                    format::verify_frame_in(flavour.space(), key, frame, branch)
+                    frames
+                        .verify(flavour.space(), key, frame)
                         .map_err(|_| crate::kv::corrupt(flavour, key))
                 }
                 OpKind::RemoveEphemeral | OpKind::RemoveDurable | OpKind::Expiry => Ok(()),
                 OpKind::Text => {
                     let key = entry.key(op);
-                    format::verify_frame_in(KeySpace::TextDeltas, key, frame, branch)
+                    frames
+                        .verify(KeySpace::TextDeltas, key, frame)
                         .map_err(|_| crate::text::corrupt_key(key))
                 }
             };

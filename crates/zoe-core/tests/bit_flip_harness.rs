@@ -58,6 +58,14 @@
 //! the mechanism, or the store opens and each read gives the exact answer
 //! or an error.
 //!
+//! The cases of encryption at rest (ADR 0065) build the same store with a
+//! wrapping key, without its blobs: an encrypted store takes no blob. A
+//! flip in a sealed frame gives no wrong, no stale and no hidden read. A
+//! flip under a checksum that the case writes again reaches the seal: the
+//! tag of the seal refuses it, and each read of the record raises
+//! `CorruptRecord`. The scrub, which opens the store without the key, lists
+//! each flip in a sealed frame once and nothing else.
+//!
 //! Every flip comes from a seeded generator, and the counts and a failure
 //! give the seed and the build profile. `ZOE_FLIP_SEED` sets another seed,
 //! and `ZOE_FLIPS` sets the number of flips of each run, for a longer
@@ -80,7 +88,8 @@ use std::time::Duration;
 use redb::StorageBackend;
 use support::Rng;
 use xxhash_rust::xxh3::{Xxh3, xxh3_64};
-use zoe_core::testing::format::{declared, fork, seal};
+use zoe_core::crypt::WrappingKey;
+use zoe_core::testing::format::{FLAG_SEALED, declared, fork, seal};
 use zoe_core::testing::{self, Key};
 use zoe_core::vfs::MemVfs;
 use zoe_core::{
@@ -406,13 +415,53 @@ fn open_vfs(vfs: MemVfs) -> zoe_core::Result<Store> {
     Store::open_full(vfs, SystemClock, options)
 }
 
+/// The wrapping key of the encrypted store of the harness.
+fn sealed_key() -> WrappingKey {
+    WrappingKey::from_bytes(std::array::from_fn(|i| 0xa0 ^ i as u8))
+}
+
+/// Open the encrypted store in `vfs` with zstd at level 3, with the key of
+/// the harness, or without it for `without_key`: only a read-only open
+/// takes that, so the store opens for reads only.
+fn open_sealed(vfs: MemVfs, without_key: bool) -> zoe_core::Result<Store> {
+    let options = Options {
+        compression: Compression::Zstd { level: 3 },
+        encryption_key: (!without_key).then(sealed_key),
+        ..Options::default()
+    };
+    if without_key {
+        let dir = support::fresh_dir("sealed-without-key");
+        for (name, bytes) in files(&vfs) {
+            let path = dir.join(&name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        let store = Store::open_read_only_with(
+            &dir,
+            Options {
+                without_key,
+                ..options
+            },
+        );
+        // The open store keeps the files it opened.
+        std::mem::forget(dir);
+        return store;
+    }
+    Store::open_full(vfs, SystemClock, options)
+}
+
 /// Commit 100 restore transactions on 40 oids in `vfs`: records in several
 /// revisions, compressed records, deletions and blobs. The tables are large
 /// enough to have branch pages. The tids and the
 /// data depend on nothing else, so the database file is the same at each
 /// run.
 fn build(vfs: &MemVfs) -> Model {
-    let store = open_vfs(vfs.clone()).unwrap();
+    build_with(open_vfs(vfs.clone()).unwrap(), true)
+}
+
+/// Commit the transactions of `build` in `store`, with blobs when `blobs`
+/// is true. Without blobs, the place of each blob takes a record.
+fn build_with(store: Store, blobs: bool) -> Model {
     let mut model = Model::default();
     let mut current: BTreeMap<Oid, Tid> = BTreeMap::new();
     let mut rng = Rng::new(0x0123_4567_89ab_cdef);
@@ -434,7 +483,7 @@ fn build(vfs: &MemVfs) -> Model {
                     txn.restore(oid, None).unwrap();
                     None
                 }
-                1 => {
+                1 if blobs => {
                     let bytes = blob_bytes(oid, tid);
                     let mut file = store.new_blob_file().unwrap();
                     file.write_all(&bytes).unwrap();
@@ -462,7 +511,7 @@ fn build(vfs: &MemVfs) -> Model {
         model.txns.insert(tid, meta);
     }
     assert!(model.records.values().any(Option::is_none), "no deletion");
-    assert!(!model.blobs.is_empty(), "no blob");
+    assert_eq!(model.blobs.is_empty(), !blobs, "the blobs");
     let (&(oid, tid), _) = model
         .records
         .iter()
@@ -1240,6 +1289,199 @@ fn flips_in_stored_frames_and_blob_files_are_errors_and_hide_nothing() {
         "{} {run} gave wrong, stale or hidden data. ZOE_FLIP_SEED={seed:#x} runs them again.\n{}",
         tally.failures.len(),
         tally.failures.join("\n")
+    );
+}
+
+/// The encrypted store of the harness: the store of `build` with a
+/// wrapping key and without blobs.
+struct SealedFixture {
+    vfs: MemVfs,
+    model: Model,
+}
+
+impl SealedFixture {
+    fn new() -> Self {
+        let vfs = MemVfs::new();
+        let model = build_with(open_sealed(vfs.clone(), false).unwrap(), false);
+        let store = open_sealed(vfs.clone(), false).unwrap();
+        let mut reads = Reads::default();
+        classify(&store, &model, &mut reads);
+        assert_eq!(reads.counts[1..], [0; 4], "{:?}", reads.notes);
+        Self { vfs, model }
+    }
+
+    /// Return the key and the stored frame of each record and each
+    /// transaction row, from `store`. Each frame has the flag of a seal.
+    fn frames(&self, store: &Store) -> Vec<(Key, Vec<u8>)> {
+        let keys = self
+            .model
+            .records
+            .keys()
+            .map(|&(oid, tid)| Key::Record(oid, tid))
+            .chain(self.model.txns.keys().map(|&tid| Key::Txn(tid)));
+        keys.map(|key| {
+            let frame = testing::read_frame(store, key).unwrap();
+            assert_eq!(frame[1], FLAG_SEALED, "{key:?}");
+            (key, frame)
+        })
+        .collect()
+    }
+}
+
+/// A flip in a sealed frame, of a record of either codec or of a
+/// transaction row, makes the reads of it fail: the checksum of the frame
+/// covers the stored bytes. No read in the whole store gives wrong, stale
+/// or hidden data, and each flip gives at least one error.
+#[test]
+fn flips_in_sealed_frames_are_errors_and_hide_nothing() {
+    let fixture = SealedFixture::new();
+    let store = open_sealed(fixture.vfs.clone(), false).unwrap();
+    let targets = fixture.frames(&store);
+    let seed = seed();
+    let mut rng = Rng::new(seed);
+    let mut tally = Tally::default();
+    for n in 0..flips() {
+        let (key, bytes) = &targets[rng.below(targets.len())];
+        let (byte, bit) = (rng.below(bytes.len()), rng.below(8));
+        testing::write_frame(&store, *key, &flip(bytes, byte, bit)).unwrap();
+        let mut reads = Reads::default();
+        classify(&store, &fixture.model, &mut reads);
+        testing::write_frame(&store, *key, bytes).unwrap();
+        let what = format!("flip {n}: byte {byte} bit {bit} of the sealed {key:?}");
+        assert!(reads.has(Class::Error), "{what} went unseen");
+        tally.add(
+            &what,
+            &Outcome::Read(reads),
+            &[Class::Wrong, Class::Stale, Class::Hidden],
+        );
+    }
+    let run = format!(
+        "flips in sealed frames, seed {seed:#x}, {} build",
+        profile()
+    );
+    eprintln!("bit {run}: {tally}");
+    assert!(
+        tally.failures.is_empty(),
+        "{} {run} gave wrong, stale or hidden data. ZOE_FLIP_SEED={seed:#x} runs them again.\n{}",
+        tally.failures.len(),
+        tally.failures.join("\n")
+    );
+}
+
+/// A flip in the previous serial, the codec, the nonce, the cipher text or
+/// the tag of a sealed record, under a checksum that the case writes
+/// again, passes the checksum and reaches the seal. The tag of the seal
+/// refuses it: each read of the record raises `CorruptRecord` with its oid
+/// and its tid, never data. Every bit of the header bytes of the seal and
+/// of the nonce, and one seeded bit of each later byte, is flipped.
+#[test]
+fn a_flip_in_a_sealed_record_under_a_valid_checksum_fails_the_tag_of_the_seal() {
+    let fixture = SealedFixture::new();
+    let store = open_sealed(fixture.vfs.clone(), false).unwrap();
+    let seed = seed();
+    let mut rng = Rng::new(seed);
+    let current: Vec<(Oid, Tid)> = fixture
+        .model
+        .oids()
+        .into_iter()
+        .filter_map(|oid| match fixture.model.newest(oid) {
+            Some((tid, Some(_))) => Some((oid, tid)),
+            _ => None,
+        })
+        .collect();
+    let mut count = 0;
+    for &(oid, tid) in current.iter().take(4) {
+        let frame = testing::read_frame(&store, Key::Record(oid, tid)).unwrap();
+        assert_eq!(
+            frame[20..22],
+            [0, 0],
+            "a sealed frame has no typed-field slots"
+        );
+        let key = record_key(oid, tid);
+        let mut places: Vec<(usize, usize)> = Vec::new();
+        // The codec byte: its low bit turns one codec into the other.
+        places.push((2, 0));
+        // The previous serial and the nonce, every bit.
+        for byte in (8..16).chain(32..44) {
+            places.extend((0..8).map(|bit| (byte, bit)));
+        }
+        // The cipher text and the tag, one seeded bit of each byte.
+        places.extend((44..frame.len()).map(|byte| (byte, rng.below(8))));
+        for (byte, bit) in places {
+            let mut damaged = frame.clone();
+            damaged[byte] ^= 1 << bit;
+            seal(&key, &mut damaged);
+            testing::write_frame(&store, Key::Record(oid, tid), &damaged).unwrap();
+            let what = format!(
+                "byte {byte} bit {bit} of the sealed record of {oid:?} at {tid:?}, seed {seed:#x}, {} build",
+                profile()
+            );
+            for (read, result) in read_current(&store, oid, tid) {
+                match result {
+                    Err(ZoeError::CorruptRecord { oid: o, tid: t }) if (o, t) == (oid, tid) => {}
+                    other => panic!("{what}: {read} gave {other:?}"),
+                }
+            }
+            count += 1;
+        }
+        testing::write_frame(&store, Key::Record(oid, tid), &frame).unwrap();
+        assert!(store.load(oid).is_ok());
+    }
+    eprintln!(
+        "flips under a valid checksum in sealed records, seed {seed:#x}, {} build: {count} flips, each refused by the tag",
+        profile()
+    );
+}
+
+/// The scrub opens the encrypted store without its key. A flip in a
+/// sealed frame, of a record or of a transaction row, is the one fault of
+/// its report, with its key space and its key.
+#[test]
+fn the_scrub_without_the_key_lists_each_flip_in_a_sealed_frame_and_nothing_else() {
+    let fixture = SealedFixture::new();
+    let store = open_sealed(fixture.vfs.clone(), false).unwrap();
+    let targets = fixture.frames(&store);
+    drop(store);
+    let scrub = |vfs: &MemVfs| {
+        let store = open_sealed(vfs.clone(), true).unwrap();
+        assert!(matches!(
+            store.load(fixture.model.live()[0]),
+            Err(ZoeError::KeyRequired)
+        ));
+        scrubbed(&store)
+    };
+    let (report, faults) = scrub(&fixture.vfs);
+    assert!(faults.is_empty(), "the intact store: {:#?}", report.faults);
+    assert!(report.frames > 0);
+
+    let seed = seed();
+    let mut rng = Rng::new(seed);
+    let count = flips().min(60);
+    for n in 0..count {
+        let (key, bytes) = &targets[rng.below(targets.len())];
+        let (byte, bit) = (rng.below(bytes.len()), rng.below(8));
+        let vfs = fixture.vfs.durable_copy();
+        {
+            let store = open_sealed(vfs.clone(), false).unwrap();
+            testing::write_frame(&store, *key, &flip(bytes, byte, bit)).unwrap();
+        }
+        let expected = match *key {
+            Key::Record(oid, tid) => (Space::Records, Row::Record { oid, tid }),
+            Key::Txn(tid) => (Space::Txns, Row::Txn { tid }),
+            other => panic!("{other:?}"),
+        };
+        let (report, faults) = scrub(&vfs);
+        assert_eq!(
+            faults,
+            std::slice::from_ref(&expected),
+            "flip {n}: byte {byte} bit {bit} of the sealed {key:?}, seed {seed:#x}, {} build: {:#?}",
+            profile(),
+            report.faults
+        );
+    }
+    eprintln!(
+        "scrub without the key of flips in sealed frames, seed {seed:#x}, {} build: {count} flips, each listed once",
+        profile()
     );
 }
 
@@ -2089,10 +2331,14 @@ fn with_rows(fixture: &Fixture, group: &Group, damage: RowFlip) -> Option<MemVfs
 /// Tell if `error` is a refusal of `ZOE format 5` that names `mechanism`.
 /// This build has forks (ADR 0063): a store with the fork rows opens as a
 /// fork, and the open fails with `Fork` on a row that is missing or does
-/// not decode, and on a base that is missing or is not the base.
+/// not decode, and on a base that is missing or is not the base. This
+/// build has encryption at rest (ADR 0065): a store with the row
+/// `encryption` is encrypted, and an open without its key fails with
+/// `KeyRequired`.
 fn refuses_for(error: &ZoeError, mechanism: &str) -> bool {
     match error {
         ZoeError::Fork(_) => mechanism == "forks",
+        ZoeError::KeyRequired => mechanism == "encryption at rest",
         ZoeError::Format(text) => {
             text.contains("a declaration of ZOE format 5") && text.contains(mechanism)
         }
@@ -2156,7 +2402,9 @@ fn every_open_refuses(vfs: &MemVfs, dir: &Path, mechanism: &str, what: &str) {
 /// row whatever its value, so every open still fails with `Format` and
 /// names the mechanism. This build has forks, so the open of a store with
 /// the fork rows fails with `Fork` instead: the base of the rows is
-/// missing. A flip in the key of a fork row leaves the other fork rows, so
+/// missing. This build has encryption at rest, so an open without a key of
+/// a store with the row `encryption` fails with `KeyRequired`. A flip in
+/// the key of a fork row leaves the other fork rows, so
 /// every open still fails, with `Fork`: a fork row is missing. A flip in the
 /// key of the row `encryption` leaves a row that no build declares: the
 /// store opens, and each read gives the exact answer or an error, never

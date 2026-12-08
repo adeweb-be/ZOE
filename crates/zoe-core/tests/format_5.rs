@@ -4,8 +4,8 @@
 //! the log and the stored forms of the mechanisms of phase 7: forks (ADR
 //! 0063), the outbox and the derivations (ADR 0064), encryption at rest
 //! (ADR 0065), and the retention window, the marks and the kept revisions
-//! (ADR 0066). Of these mechanisms, this build has forks and the
-//! derivations.
+//! (ADR 0066). Of these mechanisms, this build has forks, the derivations
+//! and encryption at rest.
 //!
 //! - Each declared key and payload encodes, then decodes back to its
 //!   value. The byte order of the keys is the order that its record
@@ -18,11 +18,13 @@
 //!   has the mechanism: the card of each mechanism removes its refusal
 //!   (ADR 0067, section 3). A lone fork row then fails every open with
 //!   `Fork`, because the open of a fork reads its rows: `tests/forks.rs`
-//!   tests the open of a fork. The read-only
+//!   tests the open of a fork. The row `encryption` makes an encrypted
+//!   store, so an open without its key fails with `KeyRequired`:
+//!   `tests/encryption.rs` tests the opens with a key. The read-only
 //!   opens change no byte, and `zoe migrate` reports the store as current.
 //!   The order of the refusals is the order of ADR 0067, section 3.
-//! - A frame with the encrypted flag, or with a flag that the build does
-//!   not know, is `Format`. A frame whose branch id is not 0 is a damaged
+//! - In a plain store, a frame with the encrypted flag, or with a flag
+//!   that the build does not know, is `Format`. A frame whose branch id is not 0 is a damaged
 //!   frame of its key space. An intent file whose branch id is not 0 is
 //!   `Format`. An op of the log of format 5 fails the open that reads it
 //!   with `Format`.
@@ -854,26 +856,32 @@ fn every_open_refuses(dir: &Path, name: &str, mechanism: &str) {
 }
 
 /// The mechanisms that this build has: their declarations refuse no open.
-const BUILT: [&str; 2] = ["forks", "the derivations"];
+const BUILT: [&str; 3] = ["forks", "the derivations", "encryption at rest"];
 
 /// Check that the declaration `name` of a mechanism that this build has
 /// refuses no open of the store in `dir`. A fork row without the other
-/// fork rows fails every open with `Fork`, and the read-only opens change
-/// no byte. Each open of a store with another declaration succeeds.
+/// fork rows fails every open with `Fork`, the row `encryption` fails
+/// every open without a key with `KeyRequired`, and the read-only opens
+/// change no byte. Each open of a store with another declaration
+/// succeeds.
 fn every_open_takes(dir: &Path, held: Held, name: &str) {
     let lone_fork_row = matches!(held, Held::Row) && name.starts_with("fork_");
+    let encrypted = matches!(held, Held::Row) && name == "encryption";
     let check = |kind: &str, opened: zoe_core::Result<Store>| match opened {
         Err(ZoeError::Fork(text)) if lone_fork_row => {
             assert!(text.contains("the fork row"), "the {kind} open: {text}");
         }
+        Err(ZoeError::KeyRequired) if encrypted => {}
         Err(error) => panic!("the {kind} open of a store with {name}: {error}"),
-        Ok(_) if lone_fork_row => panic!("the {kind} open of a store with {name} opened"),
+        Ok(_) if lone_fork_row || encrypted => {
+            panic!("the {kind} open of a store with {name} opened")
+        }
         Ok(_) => {}
     };
     let before = tree(dir);
     for (kind, open) in READ_ONLY {
         check(kind, open(dir));
-        if lone_fork_row {
+        if lone_fork_row || encrypted {
             assert!(tree(dir) == before, "the {kind} open changed a byte");
         }
     }
@@ -898,14 +906,19 @@ type Order = (&'static [(Held, &'static str)], &'static str, &'static str);
 
 #[test]
 fn the_first_declaration_in_the_order_of_the_refusals_gives_the_message() {
+    // This build has forks, the derivations and encryption at rest: their
+    // rows, the marker and their table give no refusal. The declarations
+    // refuse before the open reads the fork rows and the key.
     let cases: [Order; 5] = [
         (
-            &[(Held::Row, "fork_base"), (Held::Row, "encryption")],
-            "encryption",
-            "encryption at rest",
+            &[
+                (Held::Row, "encryption"),
+                (Held::Row, "fork_base"),
+                (Held::Table, "pack_kept"),
+            ],
+            "pack_kept",
+            "the kept revisions",
         ),
-        // This build has forks and the derivations: their rows, the marker
-        // and their table give no refusal.
         (
             &[(Held::Table, "outbox"), (Held::Row, "fork_tid")],
             "outbox",

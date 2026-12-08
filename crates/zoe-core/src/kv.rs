@@ -23,7 +23,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::error::{Result, ZoeError};
-use crate::format::{self, FrameError, KeySpace};
+use crate::format::{self, FrameError, Frames, KeySpace};
 use crate::store::Store;
 use crate::types::Tid;
 
@@ -152,13 +152,8 @@ pub(crate) fn corrupt(flavour: Flavour, row: &[u8]) -> ZoeError {
 /// Return the error of the frame of the row `row` of `flavour` that
 /// `decode_frame` refused. A frame of a newer format is a format error.
 fn refused(flavour: Flavour, row: &[u8], error: FrameError) -> ZoeError {
-    match error {
-        FrameError::Unsupported { offset, value } => ZoeError::Format(format!(
-            "a row of the {} namespaces: header byte {offset} is {value:#04x}, which this build cannot read",
-            flavour.name()
-        )),
-        _ => corrupt(flavour, row),
-    }
+    let what = format!("a row of the {} namespaces", flavour.name());
+    error.or_damaged(what, corrupt(flavour, row))
 }
 
 /// A row of a namespace, read and checked.
@@ -172,8 +167,9 @@ struct Row {
 /// Decode and check the stored bytes of the row `row` of `flavour`. The
 /// checksum comes first, so a flipped bit in an expiry is a corruption
 /// error, never an expired key.
-fn decode_row(flavour: Flavour, row: &[u8], bytes: &[u8], branch: u32) -> Result<Row> {
-    let frame = format::decode_frame_in(flavour.space(), row, bytes, branch)
+fn decode_row(flavour: Flavour, row: &[u8], bytes: &[u8], frames: &Frames) -> Result<Row> {
+    let frame = frames
+        .decode(flavour.space(), row, bytes)
         .map_err(|e| refused(flavour, row, e))?;
     match flavour {
         Flavour::Ephemeral => {
@@ -263,7 +259,7 @@ impl Store {
         let Some(bytes) = self.backend.kv_row(flavour, &row)? else {
             return Ok(None);
         };
-        let decoded = decode_row(flavour, &row, &bytes, self.backend.branch())?;
+        let decoded = decode_row(flavour, &row, &bytes, self.backend.frames())?;
         if decoded.expired(millis(self.clock.now())) {
             return Ok(None);
         }
@@ -308,7 +304,7 @@ impl Store {
             Some(stop) => Bound::Excluded(format::kv_key(name, stop)),
             None => namespace_end(name),
         };
-        let branch = self.backend.branch();
+        let frames = self.backend.frames();
         let mut pairs = Vec::new();
         // The bytes of the keys and the values of `pairs`.
         let mut size = 0;
@@ -322,7 +318,7 @@ impl Store {
             from = Bound::Excluded(last.clone());
             let full = rows.len() == SCAN_CHUNK;
             for (row, bytes) in rows {
-                let decoded = decode_row(flavour, &row, &bytes, branch)?;
+                let decoded = decode_row(flavour, &row, &bytes, frames)?;
                 if decoded.expired(now) {
                     continue;
                 }
@@ -350,9 +346,11 @@ impl Store {
         let Some(bytes) = self.backend.kv_row(Flavour::Durable, &row)? else {
             return Ok(Tid::ZERO);
         };
-        let frame =
-            format::decode_frame_in(KeySpace::KvDurable, &row, &bytes, self.backend.branch())
-                .map_err(|e| refused(Flavour::Durable, &row, e))?;
+        let frame = self
+            .backend
+            .frames()
+            .decode(KeySpace::KvDurable, &row, &bytes)
+            .map_err(|e| refused(Flavour::Durable, &row, e))?;
         format::decode_kv_generation(&frame.data).map_err(|_| corrupt(Flavour::Durable, &row))
     }
 
@@ -426,11 +424,12 @@ impl Store {
         let rows = self
             .backend
             .kv_rows(Flavour::Durable, from, Bound::Unbounded, limit)?;
-        let branch = self.backend.branch();
+        let frames = self.backend.frames();
         let next = rows.last().map(|(row, _)| row.clone());
         let mut out = Vec::with_capacity(rows.len());
         for (row, bytes) in rows {
-            let frame = format::decode_frame_in(KeySpace::KvDurable, &row, &bytes, branch)
+            let frame = frames
+                .decode(KeySpace::KvDurable, &row, &bytes)
                 .map_err(|e| refused(Flavour::Durable, &row, e))?;
             let (name, key) =
                 format::split_kv_key(&row).ok_or_else(|| corrupt(Flavour::Durable, &row))?;
@@ -493,7 +492,7 @@ impl Store {
         let mut check = KvCheck::default();
         let now = millis(self.clock.now());
         let last = self.last_transaction();
-        let branch = self.backend.branch();
+        let frames = self.backend.frames();
         let fork = self.fork_info().is_some();
         for flavour in [Flavour::Ephemeral, Flavour::Durable] {
             if !self.backend.has_kv(flavour)? {
@@ -561,8 +560,7 @@ impl Store {
                         }
                         continue;
                     }
-                    let frame = match format::decode_frame_in(flavour.space(), &row, &bytes, branch)
-                    {
+                    let frame = match frames.decode(flavour.space(), &row, &bytes) {
                         Ok(frame) => frame,
                         Err(_) => {
                             check

@@ -13,7 +13,7 @@ use crate::clock::Clock;
 use crate::commit::Observer;
 use crate::error::{Result, ZoeError};
 use crate::format::declared::StoredFormat;
-use crate::format::{self, Codec, KeySpace};
+use crate::format::{self, Codec, Frames, KeySpace};
 use crate::kv::{Flavour, Swept};
 pub(crate) use crate::redb::Walk;
 use crate::scrub::{LogItem, ScanRow, Table};
@@ -162,12 +162,15 @@ pub trait Backend: Send + Sync {
     /// Return the tid of the last committed transaction.
     fn last_tid(&self) -> Tid;
 
-    /// Return the branch id that each frame of the store carries: the
-    /// branch id of an overlay (ADR 0063), or `MAIN_BRANCH` for a store
-    /// that is not a fork. A reader of a frame that the backend gives as it
-    /// is checks the frame with it. This default gives `MAIN_BRANCH`.
-    fn branch(&self) -> u32 {
-        crate::format::MAIN_BRANCH
+    /// Return how the store writes and reads its frames: the branch id
+    /// that each frame carries, the branch id of an overlay (ADR 0063) or
+    /// `MAIN_BRANCH` for a store that is not a fork, and the seal of an
+    /// encrypted store (ADR 0065). A reader of a frame that the backend
+    /// gives as it is checks and decodes the frame with it. This default
+    /// gives the frames of a plain store that is not a fork.
+    fn frames(&self) -> &Frames {
+        static MAIN: Frames = Frames::plain(format::MAIN_BRANCH);
+        &MAIN
     }
 
     /// Open a write transaction of the tables. A pack batch, `sync`, a

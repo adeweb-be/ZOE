@@ -50,6 +50,17 @@ class CorruptDerivation(StorageError):
     """
 
 
+class EncryptionKeyError(StorageError):
+    """The wrapping key of an encrypted store does not open it (ADR 0065).
+
+    The store is encrypted and no key was given, a key was given for a
+    plain store, the key is not the key of the store, or its source failed:
+    the file does not read, or the command fails, runs too long or prints
+    no key. The text names the key ids and the source, never a key.
+    `zoe.Storage` raises it at its open.
+    """
+
+
 class Unavailable(StorageError):
     """The text index of a catalog cannot answer a text query (ADR 0060).
 

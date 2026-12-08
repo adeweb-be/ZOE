@@ -11,6 +11,7 @@ use crate::backend::{Backend, BlobRecord, RecordEncoding, Walk};
 use crate::blob::{self, BlobFile, BlobReader, BlobStore, PendingBlob};
 use crate::clock::{Clock, SystemClock};
 use crate::commit::{GroupCommit, StagingArea, Txn};
+use crate::crypt::{self, Given, WrappingKey};
 use crate::error::{Result, ZoeError};
 use crate::fork::{ForkBackend, ForkInfo, ForkLink};
 use crate::format::Compression;
@@ -73,7 +74,7 @@ fn repair_database(path: &Path, cache_size: Option<usize>) -> Result<()> {
 /// and folds nothing.
 fn repair_store(dir: &Path, path: &Path, options: &Options) -> Result<()> {
     let db = open_for_repair(path, options.cache_size)?;
-    let backend = RedbBackend::open(db)?;
+    let backend = RedbBackend::open(db, Given::of(options))?;
     crate::wal::fold_into(dir, &backend, options.write_log.slice_bytes)
 }
 
@@ -144,6 +145,28 @@ fn relocation(
     let (parent, name) = blob_location(blob_dir)?;
     Ok(Some((open(parent)?, name)))
 }
+
+/// Return `error`, an error of the open of the store in the folder
+/// `folder`, with the folder in a `WrongKey` that names none (ADR 0065,
+/// section 5).
+fn in_folder(folder: &Path, error: ZoeError) -> ZoeError {
+    match error {
+        ZoeError::WrongKey {
+            store,
+            given,
+            folder: None,
+        } => ZoeError::WrongKey {
+            store,
+            given,
+            folder: Some(folder.to_path_buf()),
+        },
+        error => error,
+    }
+}
+
+/// The message of the refusal of a blob by an encrypted store.
+const NO_SEALED_BLOBS: &str =
+    "an encrypted store takes no blob: this build does not seal blob files";
 
 /// Return `error`, an error of the open of the base of the fork in the
 /// folder `fork`, with the folder of the fork in the text of a `Fork`.
@@ -235,6 +258,21 @@ pub struct Options {
     /// The write-ahead log of the store (ADR 0056). The skins do not
     /// expose these settings: tests and benchmarks set them.
     pub write_log: WriteLog,
+    /// The wrapping key of an encrypted store (ADR 0065). `None`, the
+    /// default, opens a plain store. The open of an encrypted store needs
+    /// it, and an open that creates a store with it makes an encrypted
+    /// store. An open of a plain store with it fails with `NotEncrypted`.
+    /// A fork of an encrypted store opens each level with it.
+    /// `crypt::resolve` reads it from its source: `encryption-key-file`,
+    /// `encryption-key-command` or `ZOE_ENCRYPTION_KEY` in the
+    /// configuration.
+    pub encryption_key: Option<crypt::WrappingKey>,
+    /// Open an encrypted store without its key, for `zoe scrub`: each frame
+    /// then checks by its checksum and its flag, and a read of a payload
+    /// fails with `KeyRequired`. Only a read-only open takes it: a writer
+    /// open of an encrypted store without a key fails with `KeyRequired`.
+    /// False by default.
+    pub without_key: bool,
     /// Not an option. This field makes `..Options::default()` necessary
     /// when a caller sets every option.
     #[doc(hidden)]
@@ -316,6 +354,8 @@ impl Default for Options {
             pack_gc: true,
             structural_merges: StructuralMerges::default(),
             write_log: WriteLog::default(),
+            encryption_key: None,
+            without_key: false,
             _more: (),
         }
     }
@@ -360,7 +400,7 @@ impl Opened {
 
     /// Return the branch id of this store and of each level below it.
     fn branches(&self) -> Vec<u32> {
-        let mut branches = vec![self.backend.branch()];
+        let mut branches = vec![self.backend.frames().branch()];
         if let Some(link) = &self.fork {
             branches.extend(link.base.branches());
         }
@@ -379,7 +419,7 @@ struct NewOverlay {
 
 /// The open base of a new fork, and the cap of its packs when this
 /// process holds the base open as a store.
-struct Given {
+struct Shared {
     base: Arc<Opened>,
     cap: Option<PackCap>,
 }
@@ -442,6 +482,10 @@ pub struct Store {
     /// The writes of the derivations that no sync covered yet (ADR 0064,
     /// section 7). A sweep step then commits with a sync.
     pub(crate) derivations: crate::derivation::Pending,
+    /// The wrapping key that opened the store, or `None` for a plain store.
+    /// A fork of the store wraps the data key of its overlay with it (ADR
+    /// 0065, section 5).
+    wrapping: Option<WrappingKey>,
 }
 
 impl Store {
@@ -550,13 +594,20 @@ impl Store {
         options: Options,
         relocated: Relocation,
         new: Option<NewOverlay>,
-        given: Option<Given>,
+        given: Option<Shared>,
     ) -> Result<Self> {
         crate::wal::check_settings(&options.write_log)?;
         if !vfs.exists(DATABASE)? {
             if vfs.exists(NEW_DATABASE)? {
                 vfs.remove(NEW_DATABASE)?;
             }
+            // A store, or an overlay, made with a key is encrypted from its
+            // creation: its row `encryption` comes in the write of the row
+            // `format`, with a data key of its own.
+            let row = match &options.encryption_key {
+                Some(key) => Some(crypt::wrap(key, &crypt::DataKey::new()?)?),
+                None => None,
+            };
             let db = redb::Builder::new()
                 .create_with_backend(vfs.open(NEW_DATABASE)?)
                 .map_err(|e| ZoeError::Backend(Box::new(e)))?;
@@ -567,8 +618,9 @@ impl Store {
                     new.next_oid,
                     new.count,
                     &new.info,
+                    row.as_ref(),
                 )?,
-                None => RedbBackend::initialise(&db)?,
+                None => RedbBackend::initialise(&db, row.as_ref())?,
             }
             drop(db);
             vfs.rename(NEW_DATABASE, DATABASE)?;
@@ -586,13 +638,19 @@ impl Store {
         let db = builder
             .create_with_backend(file)
             .map_err(|e| ZoeError::Backend(Box::new(e)))?;
-        // The open checks the format of the database before it creates
-        // anything for the log. The length of the file stands in for the
-        // bytes of the tables until their walk ends.
-        let backend = RedbBackend::open(db)?
+        // The open checks the format of the database and the key before it
+        // creates anything for the log. The length of the file stands in
+        // for the bytes of the tables until their walk ends. A writer open
+        // never opens an encrypted store without its key.
+        let folder = vfs.path("");
+        let key = options
+            .encryption_key
+            .as_ref()
+            .map_or(Given::Nothing, Given::Key);
+        let backend = RedbBackend::open(db, key)
+            .map_err(|e| in_folder(&folder, e))?
             .with_compression(options.compression)
             .with_file_len(file_len);
-        let folder = vfs.path("");
         let link = match (backend.fork_rows().cloned(), given) {
             (None, None) => None,
             (None, Some(_)) => {
@@ -601,19 +659,25 @@ impl Store {
                     folder.display()
                 )));
             }
-            (Some(info), Some(Given { base, cap })) => {
+            (Some(info), Some(Shared { base, cap })) => {
                 if let Some(cap) = &cap {
                     cap.advance(info.tid);
                 }
                 crate::fork::check_base(&**base, &info, &info.base)
                     .map_err(|e| in_fork(&folder, e))?;
+                if base.frames().is_sealed() != backend.frames().is_sealed() {
+                    return Err(ZoeError::Fork(format!(
+                        "the fork {}: the fork and its base are not both encrypted",
+                        folder.display()
+                    )));
+                }
                 Some(ForkLink {
                     info,
                     base,
                     _cap: cap,
                 })
             }
-            (Some(info), None) => Some(Self::link(&folder, info)?),
+            (Some(info), None) => Some(Self::link(&folder, info, key)?),
         };
         let clock: Arc<dyn Clock> = Arc::new(clock);
         let dir: Arc<dyn Dir> = Arc::new(vfs);
@@ -638,12 +702,12 @@ impl Store {
     }
 
     /// Open the base of the fork in the folder `folder` whose rows are
-    /// `info`, from the folder of the base, and check it (ADR 0063, section
-    /// 2). A refusal names the fork.
-    fn link(folder: &Path, info: ForkInfo) -> Result<ForkLink> {
+    /// `info`, from the folder of the base, with the key `key`, and check it
+    /// (ADR 0063, section 2). A refusal names the fork.
+    fn link(folder: &Path, info: ForkInfo, key: Given<'_>) -> Result<ForkLink> {
         let open = || {
             let path = crate::fork::base_path(folder, &info)?;
-            let (base, _) = Self::open_base(&path, info.base_blob_dir.clone())?;
+            let (base, _) = Self::open_base(&path, info.base_blob_dir.clone(), key)?;
             crate::fork::check_base(&**base, &info, &path)?;
             Ok(base)
         };
@@ -664,10 +728,22 @@ impl Store {
     /// commit that the tables do not hold, fails with `Fork`, as a missing
     /// base does. A base that is a fork opens its own base. A format that
     /// this build does not open fails with the error of the base, with its
-    /// path. The open writes nothing in the base.
-    fn open_base(dir: &Path, blob_dir: Option<PathBuf>) -> Result<(Arc<Opened>, Oid)> {
+    /// path. The key `key` opens the base: one key opens every level of a
+    /// fork, and a level whose row does not open under it fails with
+    /// `WrongKey`, which names its folder (ADR 0065, section 5). The open
+    /// writes nothing in the base.
+    fn open_base(
+        dir: &Path,
+        blob_dir: Option<PathBuf>,
+        key: Given<'_>,
+    ) -> Result<(Arc<Opened>, Oid)> {
         let options = Options {
             blob_dir,
+            encryption_key: match key {
+                Given::Key(key) => Some(key.clone()),
+                _ => None,
+            },
+            without_key: matches!(key, Given::Locked),
             ..Options::default()
         };
         let relocated = relocation(&options, |parent| {
@@ -693,11 +769,11 @@ impl Store {
             Err(redb::DatabaseError::RepairAborted) => return Err(unclean()),
             Err(e) => return Err(ZoeError::Backend(Box::new(e))),
         };
-        let backend = RedbBackend::open_read_only(db).map_err(|e| match e {
+        let backend = RedbBackend::open_read_only(db, key).map_err(|e| match e {
             ZoeError::Format(text) => {
                 ZoeError::Format(format!("the base {}: {text}", dir.display()))
             }
-            e => e,
+            e => in_folder(dir, e),
         })?;
         if crate::wal::read_only_check(dir, crate::backend::Backend::last_tid(&backend))? {
             return Err(unclean());
@@ -705,7 +781,7 @@ impl Store {
         let next_oid = backend.next_oid()?;
         let backend = backend.with_file_len(std::fs::metadata(&path)?.len());
         let link = match backend.fork_rows().cloned() {
-            Some(info) => Some(Self::link(dir, info)?),
+            Some(info) => Some(Self::link(dir, info, key)?),
             None => None,
         };
         let backend: Box<dyn Backend> = match &link {
@@ -753,6 +829,20 @@ impl Store {
         at: Option<Tid>,
         base_blob_dir: Option<&Path>,
     ) -> Result<Tid> {
+        Self::create_fork_with(base, fork, at, base_blob_dir, None)
+    }
+
+    /// Make a fork of the store in the folder `base` as `create_fork` does,
+    /// with the wrapping key `key` of an encrypted base (ADR 0065, section
+    /// 5). The key opens every level of the base, and wraps the data key
+    /// of the new overlay, which is encrypted as its base is.
+    pub fn create_fork_with(
+        base: impl AsRef<Path>,
+        fork: impl AsRef<Path>,
+        at: Option<Tid>,
+        base_blob_dir: Option<&Path>,
+        key: Option<&WrappingKey>,
+    ) -> Result<Tid> {
         let (base, fork) = (base.as_ref(), fork.as_ref());
         match std::fs::read_dir(fork) {
             Ok(mut entries) => {
@@ -766,7 +856,8 @@ impl Store {
         }
         let base = std::path::absolute(base)?;
         let base_blob_dir = base_blob_dir.map(std::path::absolute).transpose()?;
-        let (opened, next_oid) = Self::open_base(&base, base_blob_dir.clone())?;
+        let given = key.map_or(Given::Nothing, Given::Key);
+        let (opened, next_oid) = Self::open_base(&base, base_blob_dir.clone(), given)?;
         let last = opened.last_tid();
         let (tid, proof) = crate::fork::fork_point(&**opened, at.unwrap_or(last))?;
         // A pack after the fork tid can have removed the transactions at or
@@ -803,14 +894,18 @@ impl Store {
             next_oid,
             count,
         };
-        let given = Given {
+        let given = Shared {
             base: opened,
             cap: None,
+        };
+        let options = Options {
+            encryption_key: key.cloned(),
+            ..Options::default()
         };
         let store = Self::open_overlay(
             OsVfs::new(fork)?,
             SystemClock,
-            Options::default(),
+            options,
             None,
             Some(new),
             Some(given),
@@ -863,6 +958,10 @@ impl Store {
     /// passes the fork tid. The fork tid, the object count and the next oid
     /// come under the commit sequencer, so they agree. The open of the
     /// overlay moves the cap to the fork tid of its rows.
+    ///
+    /// The overlay of an encrypted store is encrypted: the wrapping key that
+    /// opened this store wraps its data key and opens it, whatever key
+    /// `options` give (ADR 0065, section 5).
     fn fork_parts<V: Vfs>(
         &self,
         vfs: V,
@@ -870,6 +969,11 @@ impl Store {
         options: Options,
         relocated: Relocation,
     ) -> Result<Self> {
+        let options = Options {
+            encryption_key: self.wrapping.clone(),
+            without_key: false,
+            ..options
+        };
         let cap = self.pack_cap(Tid::ZERO);
         let (tid, proof, count, next_oid) = {
             let sequencer = self.lock_sequencer();
@@ -892,7 +996,7 @@ impl Store {
             next_oid,
             count,
         };
-        let given = Given {
+        let given = Shared {
             base: Arc::clone(&self.backend),
             cap: Some(cap),
         };
@@ -1072,7 +1176,8 @@ impl Store {
             Err(redb::DatabaseError::RepairAborted) => return Err(ZoeError::NotClosedCleanly),
             Err(e) => return Err(ZoeError::Backend(Box::new(e))),
         };
-        let mut backend = RedbBackend::open_read_only(db)?;
+        let key = Given::of(&options);
+        let mut backend = RedbBackend::open_read_only(db, key).map_err(|e| in_folder(dir, e))?;
         if reader != Reader::Tables
             && crate::wal::read_only_check(dir, crate::backend::Backend::last_tid(&backend))?
         {
@@ -1085,12 +1190,12 @@ impl Store {
             repair_store(dir, &path, &options)?;
             repaired = true;
             let db = read_only_database(&path, options.cache_size).map_err(repair_failed)?;
-            backend = RedbBackend::open_read_only(db)?;
+            backend = RedbBackend::open_read_only(db, key)?;
         }
         let next_oid = backend.next_oid()?;
         let backend = backend.with_file_len(std::fs::metadata(&path)?.len());
         let link = match backend.fork_rows().cloned() {
-            Some(info) => Some(Self::link(dir, info)?),
+            Some(info) => Some(Self::link(dir, info, key)?),
             None => None,
         };
         let backend: Box<dyn Backend> = match &link {
@@ -1150,7 +1255,7 @@ impl Store {
         fork: Option<ForkLink>,
     ) -> Result<Self> {
         let last_tid = backend.last_tid();
-        let branch = backend.branch();
+        let frames = backend.frames().clone();
         // A store in memory gives its database file a path without a
         // folder.
         let folder = dir
@@ -1168,10 +1273,11 @@ impl Store {
             Some((parent, name)) => Arc::new(blob::Relocated::new(Arc::clone(&dir), parent, name)),
             None => Arc::clone(&dir),
         };
+        let sealed = frames.is_sealed();
         let opened = Arc::new(Opened {
             backend,
-            blobs: BlobStore::new_in(blob_dir, branch),
-            staging: StagingArea::new(dir, options.staging_memory, read_only),
+            blobs: BlobStore::new_in(blob_dir, frames),
+            staging: StagingArea::new(dir, options.staging_memory, read_only, sealed),
             fork,
         });
         // `Opened` holds the database and the directory here, so an error
@@ -1208,7 +1314,51 @@ impl Store {
             folder,
             blob_dir: blob_path,
             derivations: crate::derivation::Pending::default(),
+            wrapping: options.encryption_key,
         })
+    }
+
+    /// Wrap the data key of the encrypted store in the directory `dir`
+    /// under the wrapping key `new`: the work of `zoe rekey` (ADR 0065,
+    /// section 7). The call takes the lock of the store, so a store that
+    /// another process holds fails with `Locked`.
+    ///
+    /// `current` must open the row `encryption`: another key fails with
+    /// `WrongKey`, and a plain store with `NotEncrypted`. The call writes
+    /// the row in one backend write with a sync, with the same data key
+    /// under a new random nonce. No frame changes, and the call reads no
+    /// other folder: on a fork, run it on each level.
+    pub fn rekey(dir: impl AsRef<Path>, current: &WrappingKey, new: &WrappingKey) -> Result<()> {
+        let dir = dir.as_ref();
+        Self::rekey_in(OsVfs::existing(dir, DATABASE)?, current, new).map_err(|e| in_folder(dir, e))
+    }
+
+    /// Wrap the data key of the encrypted store in `vfs` under `new`, as
+    /// `rekey` does.
+    pub fn rekey_in<V: Vfs>(vfs: V, current: &WrappingKey, new: &WrappingKey) -> Result<()> {
+        if !vfs.exists(DATABASE)? {
+            let text = "no store in the directory";
+            return Err(ZoeError::Io(io::Error::new(io::ErrorKind::NotFound, text)));
+        }
+        // An open for writes repairs a store that a crash left open.
+        let db = redb::Builder::new()
+            .create_with_backend(vfs.open(DATABASE)?)
+            .map_err(|e| ZoeError::Backend(Box::new(e)))?;
+        RedbBackend::rekey(&db, current, new)
+    }
+
+    /// Fail with `Unsupported` when the store is encrypted: this build
+    /// writes no sealed blob file, so an encrypted store takes no blob.
+    pub(crate) fn refuse_sealed_blobs(&self) -> Result<()> {
+        if self.backend.frames().is_sealed() {
+            return Err(ZoeError::Unsupported(NO_SEALED_BLOBS));
+        }
+        Ok(())
+    }
+
+    /// Tell if the store is encrypted (ADR 0065).
+    pub fn is_encrypted(&self) -> bool {
+        self.backend.frames().is_sealed()
     }
 
     /// Return the merge policy of the store (ADR 0046): the object
@@ -1494,10 +1644,11 @@ impl Store {
 
     /// Return a new, empty blob file. Write the blob into it, then give it
     /// to `Txn::store_blob`. Dropping a file that no transaction took
-    /// removes it. A read-only store fails with `ReadOnly` and creates
-    /// nothing.
+    /// removes it. A read-only store fails with `ReadOnly`, and an
+    /// encrypted store with `Unsupported`, and they create nothing.
     pub fn new_blob_file(&self) -> Result<BlobFile> {
         self.writable()?;
+        self.refuse_sealed_blobs()?;
         self.blobs().new_file(Arc::downgrade(&self.backend))
     }
 
@@ -1506,9 +1657,11 @@ impl Store {
     /// A client can write a new blob into a file there and give its path to
     /// `Txn::store_blob_at` or `Txn::restore_blob_at`, which take the file
     /// by rename. The call creates the blob store when it does not exist. A
-    /// read-only store fails with `ReadOnly` and creates nothing.
+    /// read-only store fails with `ReadOnly`, and an encrypted store with
+    /// `Unsupported`, and they create nothing.
     pub fn blob_temp_dir(&self) -> Result<PathBuf> {
         self.writable()?;
+        self.refuse_sealed_blobs()?;
         self.blobs().temp_dir()
     }
 
@@ -1517,6 +1670,7 @@ impl Store {
     /// `ReadOnly`. `BlobStore::take` tells which files it takes.
     pub(crate) fn take_blob_file(&self, path: &Path) -> Result<PendingBlob> {
         self.writable()?;
+        self.refuse_sealed_blobs()?;
         self.blobs().take(Arc::downgrade(&self.backend), path)
     }
 
@@ -1998,7 +2152,7 @@ mod tests {
         store.backend = Arc::new(Opened {
             backend: Box::new(faulty),
             blobs: BlobStore::new(Arc::new(MemVfs::new())),
-            staging: StagingArea::new(Arc::new(MemVfs::new()), 0, false),
+            staging: StagingArea::new(Arc::new(MemVfs::new()), 0, false, false),
             fork: None,
         });
         (store, faults)

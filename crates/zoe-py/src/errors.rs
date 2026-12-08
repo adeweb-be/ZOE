@@ -1,6 +1,6 @@
 //! The exceptions that `zoe.Storage` raises: the exceptions of ZODB,
-//! `zoe.WrongThread`, `zoe.storage.Unavailable` and
-//! `zoe.storage.CorruptDerivation`. The native client also raises `ClientDisconnected`
+//! `zoe.WrongThread`, `zoe.EncryptionKeyError`, `zoe.storage.Unavailable`
+//! and `zoe.storage.CorruptDerivation`. The native client also raises `ClientDisconnected`
 //! of ZEO, and `LockError` of `zc.lockfile` for a cache file that another
 //! open holds.
 //!
@@ -48,6 +48,7 @@ exception!(unsupported, "ZODB.POSException", "Unsupported");
 exception!(wrong_thread, "zoe.storage", "WrongThread");
 exception!(unavailable, "zoe.storage", "Unavailable");
 exception!(corrupt_derivation, "zoe.storage", "CorruptDerivation");
+exception!(encryption_key_error, "zoe.storage", "EncryptionKeyError");
 exception!(
     client_disconnected_error,
     "ZEO.Exceptions",
@@ -174,6 +175,11 @@ impl Failure {
             | ZoeError::InvalidDerivation(_)
             | ZoeError::NoRecord { .. } => PyValueError::new_err(self.error.to_string()),
             ZoeError::CorruptDerivation { .. } => message(corrupt_derivation(py), &self.error),
+            ZoeError::KeyRequired
+            | ZoeError::NotEncrypted
+            | ZoeError::WrongKey { .. }
+            | ZoeError::KeySource(_) => message(encryption_key_error(py), &self.error),
+            ZoeError::Unsupported(_) => message(unsupported(py), &self.error),
             ZoeError::Locked
             | ZoeError::Closed
             | ZoeError::Format(_)

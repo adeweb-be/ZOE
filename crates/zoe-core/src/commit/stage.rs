@@ -535,6 +535,7 @@ impl<S: Deref<Target = Store>> Txn<S> {
         self.check_store(oid, data)?;
         let stored_bytes = self.check_size(oid, data)?;
         self.store.writable()?;
+        self.store.refuse_sealed_blobs()?;
         let blob =
             self.store
                 .blobs()

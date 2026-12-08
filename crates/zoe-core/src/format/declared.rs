@@ -57,7 +57,10 @@ impl Mechanism {
     /// Tell if this build has the mechanism. An open does not refuse a
     /// declaration of such a mechanism.
     pub const fn built(self) -> bool {
-        matches!(self, Mechanism::Forks | Mechanism::Derivations)
+        matches!(
+            self,
+            Mechanism::Forks | Mechanism::Derivations | Mechanism::Encryption
+        )
     }
 }
 

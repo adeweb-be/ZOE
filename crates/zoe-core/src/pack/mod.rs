@@ -1047,7 +1047,7 @@ impl<'s> Pack<'s> {
         if tid > self.tid {
             return Ok(());
         }
-        let (_, payload) = crate::text::decode(prefix, key, frame)?;
+        let (_, payload) = crate::text::decode_in(prefix, key, frame, self.store.backend.frames())?;
         let index = parts.index.as_bytes().to_vec();
         match parts.rid {
             None => {
