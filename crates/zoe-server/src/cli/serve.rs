@@ -105,9 +105,10 @@ pub(super) struct ServeArgs {
     /// A TOML file of options. Its top-level keys are the options of zoe
     /// serve without --, except config and storage, such as listen =
     /// "127.0.0.1:8100". Each [storages.NAME] table adds a store, with the
-    /// keys path, blob-dir, read-only, pack-gc, quota, encryption-key-file
-    /// and encryption-key-command. An option on the command line or in its
-    /// twin wins over the file. An unknown key is an error.
+    /// keys path, blob-dir, read-only, pack-gc, quota, outbox-max-age,
+    /// pack-retention, encryption-key-file and encryption-key-command. An
+    /// option on the command line or in its twin wins over the file. An
+    /// unknown key is an error.
     #[arg(long, env = "ZOE_CONFIG", value_name = "FILE")]
     config: Option<PathBuf>,
 
@@ -511,6 +512,20 @@ pub(super) struct ServeArgs {
     )]
     outbox_max_age: Duration,
 
+    /// The days that a pack keeps the rows that it removes in a retention
+    /// window, 0 (the default) for none (ADR 0066). During the window, zoe
+    /// pack --revert on the stopped store gives them back. When the window
+    /// closes, the sweep removes them and their blob files for good. The
+    /// key pack-retention of a [storages.NAME] table sets it for one
+    /// store. The store records nothing, so give it at each start.
+    #[arg(
+        long,
+        env = "ZOE_PACK_RETENTION",
+        value_name = "DAYS",
+        default_value_t = 0
+    )]
+    pack_retention: u64,
+
     /// The mode of the structural merges (tier 1) of each class that
     /// --structural-merge-class does not name (ADR 0042). on, the default,
     /// merges BTree buckets, sets, BTrees of one bucket and Length at the
@@ -681,6 +696,9 @@ pub(super) struct Storage {
     /// The longest time that a consumer of the outbox of the store can
     /// fall behind. `None` takes `--outbox-max-age`.
     pub(super) outbox_max_age: Option<Duration>,
+    /// The days of the retention window of a pack of the store. `None`
+    /// takes `--pack-retention`.
+    pub(super) pack_retention: Option<u64>,
 }
 
 impl Storage {
@@ -697,6 +715,7 @@ impl Storage {
             encryption_key_file: None,
             encryption_key_command: None,
             outbox_max_age: None,
+            pack_retention: None,
         }
     }
 }
@@ -973,6 +992,9 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
         if let Some(age) = storage.outbox_max_age {
             options = options.outbox_max_age(age);
         }
+        if let Some(days) = storage.pack_retention {
+            options = options.pack_retention(days);
+        }
         if let Some(key) = key {
             options = options.encryption_key(key);
         }
@@ -996,6 +1018,7 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
         .read_only(args.read_only)
         .pack_gc(args.pack_gc)
         .outbox_max_age(args.outbox_max_age)
+        .pack_retention(args.pack_retention)
         .shared_blob_dir(args.shared_blob_dir)
         .structural_merges(zoe_core::StructuralMerges {
             mode: args.structural_merges,

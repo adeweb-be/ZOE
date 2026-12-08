@@ -4,7 +4,7 @@ The file is a ZConfig file with one `<zoe-server>` section, which
 `%import zoe` declares. The keys of the section, except `binary`, are the
 options of `zoe serve` without `--`, as in its TOML configuration file.
 Each `<storage NAME>` subsection is a `[storages.NAME]` table, with the
-keys `path`, `blob-dir`, `read-only`, `pack-gc`, `quota`,
+keys `path`, `blob-dir`, `read-only`, `pack-gc`, `pack-retention`, `quota`,
 `outbox-max-age`, `encryption-key-file` and `encryption-key-command`. The key
 `structural-merge-class`, once for each class, is the table
 `[structural-merge-classes]`.
@@ -81,6 +81,7 @@ KEYS = (
     "log-format",
     "read-only",
     "pack-gc",
+    "pack-retention",
     "shared-blob-dir",
     "tls-cert",
     "tls-key",
@@ -216,6 +217,8 @@ def toml(section):
         # The key is true by default, so only false goes to the table.
         if not storage.pack_gc:
             lines.append("pack-gc = false")
+        if storage.pack_retention is not None:
+            lines.append(f"pack-retention = {storage.pack_retention}")
         if storage.quota:
             lines.append(f"quota = {toml_string(storage.quota)}")
         if storage.outbox_max_age:

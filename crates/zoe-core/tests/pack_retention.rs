@@ -45,6 +45,9 @@ const DAY_MILLIS: u64 = 86_400_000;
 /// The tag of `pack_window`.
 const WINDOW_TAG: u8 = KeySpace::PackWindow.tag();
 
+/// A test that tells if an error is the refusal of a damaged row.
+type Refusal = fn(&ZoeError) -> bool;
+
 fn global(p: &mut Vec<u8>, module: &str, name: &str) {
     p.push(b'c');
     p.extend_from_slice(module.as_bytes());
@@ -215,9 +218,11 @@ fn blob_files(vfs: &MemVfs) -> Vec<String> {
 
 /// The bytes of the file `name` of `vfs`.
 fn file_bytes(vfs: &MemVfs, name: &str) -> Vec<u8> {
-    let file = vfs.file(name);
-    let mut bytes = vec![0; file.len().unwrap() as usize];
-    file.read(0, &mut bytes).unwrap();
+    let mut bytes = Vec::new();
+    vfs.read_file(name)
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
     bytes
 }
 
@@ -366,7 +371,10 @@ fn a_store_packed_with_a_window_reads_as_the_same_store_packed_without_one() {
             windowed.load_serial(A, tids[0]),
             Err(ZoeError::NotFound { .. })
         ));
-        assert!(windowed.load_blob(B, tids[0]).is_err(), "gc {gc}");
+        assert!(
+            matches!(windowed.load_blob(B, tids[0]), Ok(None)),
+            "gc {gc}"
+        );
         // The window holds the rows: one window, open, at the pack tid.
         let windows = windowed.pack_windows().unwrap();
         assert_eq!(windows.len(), 1, "gc {gc}: {windows:?}");
@@ -409,7 +417,11 @@ fn a_revert_gives_back_every_row_that_the_pack_moved() {
         assert_eq!(store.load_serial(A, tids[0]).unwrap(), record("a1", &[]));
         assert_eq!(read_blob(&store, B, tids[0]), Ok(FIRST.to_vec()));
         assert_eq!(
-            store.text_before(CAT, TEXT, 1, tids[1]).unwrap().unwrap().text,
+            store
+                .text_before(CAT, TEXT, 1, tids[1])
+                .unwrap()
+                .unwrap()
+                .text,
             "one"
         );
         // The reopen reads the same store.
@@ -440,7 +452,10 @@ fn a_revert_keeps_the_commits_after_the_pack() {
     let t7 = commit(&store, &later);
     assert_eq!(commit(&reference, &later), t7);
     let t8 = commit(&store, &[Step::Record(A, record("a8", &[]))]);
-    assert_eq!(commit(&reference, &[Step::Record(A, record("a8", &[]))]), t8);
+    assert_eq!(
+        commit(&reference, &[Step::Record(A, record("a8", &[]))]),
+        t8
+    );
     for target in [&store, &reference] {
         let mut txn = target.tpc_begin(b"", b"undo", b"").unwrap();
         txn.undo(t8).unwrap();
@@ -566,10 +581,7 @@ fn a_revert_of_an_object_written_again_is_refused_and_changes_nothing() {
     let store = open(&MemVfs::new(), &clock, 1);
     let tids = scenario(&store);
     store.pack(tids[4]).unwrap();
-    assert!(matches!(
-        store.load(C),
-        Err(ZoeError::NotFound { .. })
-    ));
+    assert!(matches!(store.load(C), Err(ZoeError::NotFound { .. })));
     // A commit creates c again, with the serial 0.
     let mut txn = store.tpc_begin(b"", b"again", b"").unwrap();
     txn.store(C, Tid::ZERO, &record("c again", &[])).unwrap();
@@ -613,7 +625,7 @@ fn a_damaged_row_of_the_window_refuses_the_revert_with_its_own_error() {
     for key in [&record_key, &txn_key, &delta_key] {
         assert!(keys.contains(key), "{key:?} not in {keys:?}");
     }
-    let cases: [(&Vec<u8>, fn(&ZoeError) -> bool); 3] = [
+    let cases: [(&Vec<u8>, Refusal); 3] = [
         (&record_key, |e| matches!(e, ZoeError::CorruptRecord { .. })),
         (&txn_key, |e| matches!(e, ZoeError::CorruptTxn { .. })),
         (&delta_key, |e| matches!(e, ZoeError::CorruptText { .. })),
@@ -637,11 +649,22 @@ fn a_damaged_row_of_the_window_refuses_the_revert_with_its_own_error() {
 /// state byte `state`.
 fn forge_state(store: &Store, pack: Tid, state: u8) {
     let window = store.pack_windows().unwrap();
-    let header = window.iter().find(|w| w.pack == pack).unwrap().header.unwrap();
+    let header = window
+        .iter()
+        .find(|w| w.pack == pack)
+        .unwrap()
+        .header
+        .unwrap();
     let mut payload = header.encode();
     payload[16] = state;
     let key = window::header_key(pack);
-    let frame = format::encode_frame(KeySpace::PackWindow, &key, format::MAIN_BRANCH, Tid::ZERO, &payload);
+    let frame = format::encode_frame(
+        KeySpace::PackWindow,
+        &key,
+        format::MAIN_BRANCH,
+        Tid::ZERO,
+        &payload,
+    );
     testing::write_window_frame(store, &key, Some(&frame)).unwrap();
 }
 
@@ -718,7 +741,11 @@ fn after_the_close_the_rows_and_the_blob_files_are_gone_and_a_revert_is_refused(
     assert!(closed.rows > 0, "{closed:?}");
     assert!(store.pack_windows().unwrap().is_empty());
     assert!(testing::window_keys(&store).unwrap().is_empty());
-    assert_eq!(blob_files(&vfs).len(), files.len() - 1, "the file of b at 1 goes");
+    assert_eq!(
+        blob_files(&vfs).len(),
+        files.len() - 1,
+        "the file of b at 1 goes"
+    );
     assert_eq!(reads(&store, &tids), packed);
     assert!(refused(store.pack_revert(), None));
     // A second close finds nothing.
@@ -742,7 +769,7 @@ fn a_pack_closes_the_windows_that_are_due_first() {
     let windows = store.pack_windows().unwrap();
     assert_eq!(windows.len(), 1, "{windows:?}");
     assert_eq!(windows[0].pack, tids[4]);
-    assert_eq!(windows[0].watermark, tids[3]);
+    assert_eq!(windows[0].header.unwrap().watermark, tids[3]);
     // The revert gives back the second window and sets the watermark to
     // the first pack.
     store.pack_revert().unwrap();
@@ -757,13 +784,16 @@ fn a_change_of_the_retention_changes_no_open_window() {
     let store = open(&vfs, &clock, 3);
     let tids = scenario(&store);
     store.pack(tids[4]).unwrap();
-    let close = store.pack_windows().unwrap()[0].close;
+    let close = store.pack_windows().unwrap()[0].header.unwrap().close;
     assert_eq!(close, clock.millis() + 3 * DAY_MILLIS);
     drop(store);
     let store = open(&vfs, &clock, 1);
     clock.advance(DAY);
     assert!(store.close_windows().unwrap().windows.is_empty());
-    assert_eq!(store.pack_windows().unwrap()[0].close, close);
+    assert_eq!(
+        store.pack_windows().unwrap()[0].header.unwrap().close,
+        close
+    );
     // A pack at the same tid moves into the open window and keeps its
     // header.
     let key = window::header_key(tids[4]);
@@ -814,7 +844,9 @@ fn the_pack_of_a_fork_keeps_its_window_in_the_overlay() {
     commit(&base, &[Step::Record(ROOT, record("root", &[]))]);
     let base_frames = all_frames(&base);
     let fork_vfs = MemVfs::new();
-    let fork = base.fork_in(fork_vfs.clone(), clock.clone(), options(1)).unwrap();
+    let fork = base
+        .fork_in(fork_vfs.clone(), clock.clone(), options(1))
+        .unwrap();
     let tids = scenario(&fork);
     let before = walk(&fork, &fork_vfs);
     let report = fork.pack(tids[4]).unwrap();
@@ -889,7 +921,10 @@ fn every_crash_image_of_a_revert_reverts_again() {
         let store = match Store::open_full(image_vfs.clone(), clock.clone(), options(1)) {
             Ok(store) => store,
             Err(ZoeError::Format(message)) => {
-                assert!(message.contains("zoe pack --revert"), "{image:?}: {message}");
+                assert!(
+                    message.contains("zoe pack --revert"),
+                    "{image:?}: {message}"
+                );
                 reverting += 1;
                 open_reverting(&image_vfs, &clock)
             }
@@ -935,7 +970,10 @@ fn every_crash_image_of_a_close_closes_again() {
             .unwrap_or_else(|e| panic!("{image:?} does not open: {e}"));
         store.close_windows().unwrap();
         assert!(store.pack_windows().unwrap().is_empty(), "{image:?}");
-        assert!(testing::window_keys(&store).unwrap().is_empty(), "{image:?}");
+        assert!(
+            testing::window_keys(&store).unwrap().is_empty(),
+            "{image:?}"
+        );
         assert_eq!(blob_files(&image_vfs).len(), files.len() - 1, "{image:?}");
         assert_eq!(reads(&store, &tids), packed, "{image:?}");
         assert!(refused(store.pack_revert(), None), "{image:?}");

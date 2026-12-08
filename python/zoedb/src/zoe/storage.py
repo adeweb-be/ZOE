@@ -116,7 +116,7 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
     """A ZODB storage in the directory `path`, in this process.
 
     `Storage(path, *, read_only=False, lock_timeout=None, blob_dir=None,
-    pack_gc=True, compression=None, structural_merges=None,
+    pack_gc=True, pack_retention=0, compression=None, structural_merges=None,
     structural_merge_classes=None, posting_dicts=None,
     resolution_log=None)` opens the store in `path` and creates the
     directory when it is missing.
@@ -163,6 +163,14 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
     when no reader can reach the object. An object whose newest record at or
     before the pack time is a deletion goes. The store does not record
     `pack_gc`, so each open gives it.
+
+    `pack_retention` is a number of days, 0 by default (ADR 0066). Above 0,
+    a pack does not delete at once: it moves the records that it removes
+    into a retention window, and `zoe pack --revert` gives them back until
+    the window closes, `pack_retention` days after the pack. During the
+    window, no read sees them. The storage closes each window whose close
+    time passed, once a minute, whatever its own `pack_retention`. The store
+    does not record `pack_retention`, so each open gives it.
 
     `encryption_key_file` is a file that holds the wrapping key of an
     encrypted store, and `encryption_key_command` a command that prints it,

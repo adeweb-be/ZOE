@@ -7,8 +7,9 @@
 //! of the KV namespaces (`Store::verify_kv`), each text delta
 //! (`Store::verify_text`), each part of each derivation
 //! (`Store::verify_derivations`), each message and each consumer of the
-//! outbox (`Store::verify_outbox`), and each mark and each kept revision
-//! (`Store::verify_marks`). Of each oid, the newest record is the
+//! outbox (`Store::verify_outbox`), each mark and each kept revision
+//! (`Store::verify_marks`), and each row of the retention windows
+//! (`Store::verify_windows`). Of each oid, the newest record is the
 //! current record. A current record gives
 //! its class, from the class pickle alone, and its persistent references,
 //! from `zoe_pickle::persistent_ids`. No unpickler runs.
@@ -36,7 +37,8 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use zoe_core::{
-    Consumer, ForkInfo, Held, KindTotals, Oid, PackReport, Store, StoredFormat, Tid, ZoeError,
+    Consumer, ForkInfo, Held, KindTotals, Oid, PackReport, PackWindow, Store, StoredFormat, Tid,
+    ZoeError,
 };
 use zoe_pickle::{decode_class_key, persistent_ids};
 
@@ -160,6 +162,9 @@ pub struct Verification {
     pub kept: u64,
     /// The bytes of the rows of these kept revisions.
     pub kept_bytes: u64,
+    /// The retention windows of the store, in the order of their pack
+    /// tids (ADR 0066). No read of the walk sees their rows.
+    pub windows: Vec<PackWindow>,
     /// The record keys, deletions too.
     pub records: u64,
     /// The oids with a current record.
@@ -341,6 +346,7 @@ pub fn verify(store: &Store, known: Option<&BTreeSet<String>>) -> Verification {
     derivations(store, &mut report);
     outbox(store, &mut report);
     marks(store, &mut report);
+    windows(store, &mut report);
     let mut walk = Walk::default();
     records(store, &mut report, &mut walk);
     report.object_count = store.object_count();
@@ -557,6 +563,28 @@ fn marks(store: &Store, report: &mut Verification) {
             oid: finding.oid,
             tid: finding.tid,
             error: finding.problem,
+        });
+    }
+}
+
+/// Read every row of the retention windows, and each frame inside a row.
+/// Each problem is a finding in the checksums, with the pack tid of its
+/// window as its tid. A window without a header is no finding: a close
+/// that a crash stopped leaves it.
+fn windows(store: &Store, report: &mut Verification) {
+    let check = match store.verify_windows() {
+        Ok(check) => check,
+        Err(error) => {
+            report.checksums.push(frame_problem(None, error));
+            return;
+        }
+    };
+    report.windows = check.windows;
+    for finding in check.findings {
+        report.checksums.push(FrameProblem {
+            oid: None,
+            tid: finding.pack,
+            error: format!("the retention window: {}", finding.problem),
         });
     }
 }

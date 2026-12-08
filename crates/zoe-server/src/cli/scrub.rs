@@ -133,6 +133,13 @@ fn row_to_json(row: &Row) -> Map<String, Value> {
             part,
         } => json!({"oid": oid.0, "tid": tid.0, "kind": kind, "name": name, "part": part}),
         Row::Mark { oid, tid, owner } => json!({"oid": oid.0, "tid": tid.0, "owner": owner}),
+        Row::Header { pack } => json!({"pack": pack.0}),
+        Row::Window { pack, space, row } => {
+            let mut fields = row_to_json(row);
+            fields.insert("pack".to_owned(), json!(pack.0));
+            fields.insert("row_space".to_owned(), json!(space.name()));
+            Value::Object(fields)
+        }
         Row::Key { hash } => json!({"key_hash": hash}),
         Row::Scan => json!({}),
     };

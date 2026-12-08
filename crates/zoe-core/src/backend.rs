@@ -704,6 +704,28 @@ pub trait Backend: Send + Sync {
     fn write_mark_stored(&self, _kept: bool, _key: &[u8], _bytes: Option<&[u8]>) -> Result<()> {
         Err(ZoeError::Backend("no test hook for the marks".into()))
     }
+
+    /// Return the rows of `pack_window` from `from` to `to`, in key order,
+    /// at most `limit`, from one snapshot: each key with its frame as
+    /// stored (ADR 0066, section 1). The log never holds a row of the
+    /// window. The call checks no key. A store without the table gives
+    /// none, and so does the default.
+    fn window_rows(
+        &self,
+        _from: Bound<&[u8]>,
+        _to: Bound<&[u8]>,
+        _limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        Ok(Vec::new())
+    }
+
+    /// Write `bytes` as the stored frame of `key` in `pack_window`, or
+    /// remove the row when `bytes` is `None`, in a write transaction of its
+    /// own. Only the test hook calls it. The default fails.
+    #[cfg(feature = "testing")]
+    fn write_window_stored(&self, _key: &[u8], _bytes: Option<&[u8]>) -> Result<()> {
+        Err(ZoeError::Backend("no test hook for the window".into()))
+    }
 }
 
 /// A write of the derivations: one backend write of its own, outside the
@@ -771,6 +793,46 @@ pub enum Framed<'a> {
     Message(&'a [u8], &'a [u8]),
     /// A mark, under its key in `pack_marks`.
     Mark(&'a [u8], &'a [u8]),
+}
+
+/// A row that a pack moves into its retention window (ADR 0066, section
+/// 1). The write copies the stored frames of the row into `pack_window`,
+/// byte for byte, then removes the row as the pack removes it without a
+/// window.
+#[derive(Clone, Copy, Debug)]
+pub enum Windowed<'a> {
+    /// The record of an oid at a tid, with its blob record: the record and
+    /// its key in the transaction index go as `remove_record` removes them,
+    /// and the blob record as `remove_blob` removes it.
+    Record(Oid, Tid),
+    /// The transaction row of a tid, as `remove_txn` removes it.
+    Txn(Tid),
+    /// A delta, under its key in `text_deltas`, as `remove_text` removes
+    /// it.
+    Text(&'a [u8]),
+    /// A mark, under its key in `pack_marks`, as `remove_mark` removes it.
+    Mark(&'a [u8]),
+    /// The kept revision of an oid at a tid, as `remove_kept` removes it.
+    Kept(Oid, Tid),
+}
+
+/// A row that a revert puts back from a retention window (ADR 0066,
+/// section 3): the stored frames, byte for byte.
+#[derive(Clone, Copy, Debug)]
+pub enum Back<'a> {
+    /// The frame of the record of an oid at a tid, with its key in the
+    /// transaction index, and the frame of its blob record. The write
+    /// counts the oid in `object_count` as a commit does.
+    Record(Oid, Tid, &'a [u8], Option<&'a [u8]>),
+    /// The frame of a transaction row. The write then stages `meta` over
+    /// it, as `replace_txn` does, and does not change the last tid.
+    Txn(&'a [u8], &'a TxnMeta),
+    /// A delta under its key, with its key in `text_txn`.
+    Text(&'a [u8], &'a [u8]),
+    /// A mark under its key.
+    Mark(&'a [u8], &'a [u8]),
+    /// A kept revision under its key.
+    Kept(&'a [u8; 16], &'a [u8]),
 }
 
 /// One backend write transaction. It holds the records, their keys in
@@ -1070,6 +1132,52 @@ pub trait WriteTxn {
     fn remove_kept(&mut self, _oid: Oid, _tid: Tid) -> Result<()> {
         Err(ZoeError::Backend(
             "no kept revisions in this backend".into(),
+        ))
+    }
+
+    /// Stage the move of `row` into the window of the pack at `pack`: a
+    /// row of `pack_window` under the key of `format::window::row_key`,
+    /// whose payload holds the stored frames of the row. Then stage the
+    /// removal of the row. Create the table when the store has none. A
+    /// missing record or transaction row is `CorruptTxn`, and a missing
+    /// delta `CorruptText`. A missing mark or kept revision moves nothing.
+    /// The default fails: the backend keeps no window.
+    fn window_move(&mut self, _row: Windowed<'_>, _pack: Tid) -> Result<()> {
+        Err(ZoeError::Backend(
+            "no retention window in this backend".into(),
+        ))
+    }
+
+    /// Stage the header of the window of the pack at `pack` with
+    /// `payload`, in a frame of `pack_window`. Create the table when the
+    /// store has none. The default fails.
+    fn put_window_header(&mut self, _pack: Tid, _payload: &[u8]) -> Result<()> {
+        Err(ZoeError::Backend(
+            "no retention window in this backend".into(),
+        ))
+    }
+
+    /// Stage the removal of the row `key` of `pack_window`, a header or a
+    /// row. A missing row stays absent. The default fails.
+    fn remove_window_row(&mut self, _key: &[u8]) -> Result<()> {
+        Err(ZoeError::Backend(
+            "no retention window in this backend".into(),
+        ))
+    }
+
+    /// Stage `row`, a row that a revert puts back. The default fails.
+    fn window_back(&mut self, _row: Back<'_>) -> Result<()> {
+        Err(ZoeError::Backend(
+            "no retention window in this backend".into(),
+        ))
+    }
+
+    /// Stage the removal of `pack_watermark` from `meta`, so the store
+    /// reads as never packed. Only the last batch of a revert calls it.
+    /// The default fails.
+    fn remove_pack_watermark(&mut self) -> Result<()> {
+        Err(ZoeError::Backend(
+            "no retention window in this backend".into(),
         ))
     }
 

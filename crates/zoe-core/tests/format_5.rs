@@ -4,8 +4,7 @@
 //! the log and the stored forms of the mechanisms of phase 7: forks (ADR
 //! 0063), the outbox and the derivations (ADR 0064), encryption at rest
 //! (ADR 0065), and the retention window, the marks and the kept revisions
-//! (ADR 0066). Of these mechanisms, this build has each one but the
-//! retention window.
+//! (ADR 0066). This build has each of these mechanisms.
 //!
 //! - Each declared key and payload encodes, then decodes back to its
 //!   value. The byte order of the keys is the order that its record
@@ -22,7 +21,7 @@
 //!   store, so an open without its key fails with `KeyRequired`:
 //!   `tests/encryption.rs` tests the opens with a key. The read-only
 //!   opens change no byte, and `zoe migrate` reports the store as current.
-//!   The order of the refusals is the order of ADR 0067, section 3.
+//!   A store with every declared table and the marker opens.
 //! - In a plain store, a frame with the encrypted flag, or with a flag
 //!   that the build does not know, is `Format`. A frame whose branch id is not 0 is a damaged
 //!   frame of its key space. An intent file whose branch id is not 0 is
@@ -856,11 +855,12 @@ fn every_open_refuses(dir: &Path, name: &str, mechanism: &str) {
 }
 
 /// The mechanisms that this build has: their declarations refuse no open.
-const BUILT: [&str; 6] = [
+const BUILT: [&str; 7] = [
     "forks",
     "the derivations",
     "the outbox",
     "encryption at rest",
+    "the retention window",
     "the marks",
     "the kept revisions",
 ];
@@ -907,71 +907,29 @@ fn each_declaration_fails_every_kind_of_open_and_names_its_mechanism() {
     }
 }
 
-/// The declarations that a store holds, the one that gives the refusal,
-/// and its mechanism.
-type Order = (&'static [(Held, &'static str)], &'static str, &'static str);
-
 #[test]
-fn the_first_declaration_in_the_order_of_the_refusals_gives_the_message() {
-    // This build has forks, the outbox, the derivations, encryption at
-    // rest, the marks and the kept revisions: their rows, the marker and
-    // their tables give no refusal. The declarations refuse before the
-    // open reads the fork rows and the key.
-    let cases: [Order; 5] = [
-        (
-            &[
-                (Held::Row, "encryption"),
-                (Held::Row, "fork_base"),
-                (Held::Table, "pack_kept"),
-                (Held::Table, "pack_window"),
-            ],
-            "pack_window",
-            "the retention window",
-        ),
-        (
-            &[
-                (Held::Table, "outbox"),
-                (Held::Row, "fork_tid"),
-                (Held::Table, "pack_kept"),
-                (Held::Table, "pack_window"),
-            ],
-            "pack_window",
-            "the retention window",
-        ),
-        (
-            &[
-                (Held::Table, "pack_window"),
-                (Held::Table, "derivations"),
-                (Held::Marker, "marker"),
-            ],
-            "pack_window",
-            "the retention window",
-        ),
-        (
-            &[
-                (Held::Table, "outbox_consumers"),
-                (Held::Marker, "marker"),
-                (Held::Table, "pack_marks"),
-                (Held::Table, "pack_window"),
-            ],
-            "pack_window",
-            "the retention window",
-        ),
-        (
-            &[
-                (Held::Table, "pack_kept"),
-                (Held::Table, "pack_marks"),
-                (Held::Row, "encryption"),
-                (Held::Table, "pack_window"),
-            ],
-            "pack_window",
-            "the retention window",
-        ),
+fn a_store_with_every_declared_table_and_the_marker_opens() {
+    // This build has every mechanism of phase 7: the marker and the six
+    // tables refuse no open.
+    let list = [
+        (Held::Marker, "marker"),
+        (Held::Table, "outbox"),
+        (Held::Table, "outbox_consumers"),
+        (Held::Table, "derivations"),
+        (Held::Table, "pack_window"),
+        (Held::Table, "pack_marks"),
+        (Held::Table, "pack_kept"),
     ];
-    for (n, (list, name, mechanism)) in cases.into_iter().enumerate() {
-        let dir = stores_with(list, &format!("order-{n}"));
-        every_open_refuses(&dir, name, mechanism);
+    let dir = stores_with(&list, "every-table");
+    let before = tree(&dir);
+    for (kind, open) in READ_ONLY {
+        if let Err(error) = open(&dir) {
+            panic!("the {kind} open: {error}");
+        }
+        assert!(tree(&dir) == before, "the {kind} open changed a byte");
     }
+    assert_eq!(Store::migrate(&dir).unwrap(), Migrated::Current);
+    Store::open(&dir).unwrap();
 }
 
 /// The rows that the flag cases change: the target, its key space and the

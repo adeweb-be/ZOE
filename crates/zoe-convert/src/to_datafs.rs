@@ -82,7 +82,8 @@ const BUSHY: &[u8] = b"bushy";
 /// them, and `Report.deltas` counts them, with no text. It leaves the
 /// outbox out too, and `Report.messages` counts the messages that a live
 /// consumer did not pass. It leaves the marks and the kept revisions out,
-/// and `Report.marks` and `Report.kept` count them.
+/// and `Report.marks` and `Report.kept` count them. It leaves the
+/// retention windows out, and `Report.windows` counts them.
 pub fn to_datafs(source: &Store, data_fs: &Path, blob_dir: &Path) -> Result<Report, Error> {
     let _lock = lock(&sibling(data_fs, LOCK_SUFFIX)?)?;
     let temp = sibling(data_fs, TEMP_SUFFIX)?;
@@ -93,6 +94,7 @@ pub fn to_datafs(source: &Store, data_fs: &Path, blob_dir: &Path) -> Result<Repo
         report.messages = source.verify_outbox()?.pending;
         let marks = source.verify_marks()?;
         (report.marks, report.kept) = (marks.marks, marks.kept);
+        report.windows = source.pack_windows()?.len() as u64;
         Ok(report)
     });
     if result.is_err() {
