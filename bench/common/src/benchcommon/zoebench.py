@@ -1,5 +1,5 @@
-"""`just bench load` and `just bench saturate`: `zoe-bench` against
-`zoe serve` on a new store.
+"""`just bench load`, `just bench saturate` and `just bench pack`:
+`zoe-bench` against `zoe serve` on a new store, or on its own stores.
 
     python -m benchcommon.zoebench ZOE_BENCH WORK OUT COMMAND [OPTIONS]
 
@@ -8,7 +8,8 @@ starts `zoe serve` (`ZOE_BINARY`) on a new store in WORK, runs
 JSON result, to stdout and to OUT/<COMMAND>-<started>.json. A run that
 fails writes no result. The server gets no `ZOE_*` variable of the
 caller; `zoe-bench` gets `ZOE_BENCH_COMMIT`, else the commit of the
-repository.
+repository. The command `pack` opens its stores in its own process: it
+starts no server and runs `ZOE_BENCH pack --dir WORK OPTIONS`.
 """
 
 import os
@@ -28,13 +29,21 @@ def run(zoe_bench: str, work: Path, out: Path, command: str, args: list[str]) ->
     work.mkdir(parents=True)
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     env = dict(os.environ, ZOE_BENCH_COMMIT=provenance.commit() or "")
-    with servers.zoe_serve(work) as address:
+    if command == "pack":
         done = subprocess.run(
-            [zoe_bench, command, "--server", address, *args],
+            [zoe_bench, command, "--dir", str(work), *args],
             stdout=subprocess.PIPE,
             env=env,
             check=True,
         )
+    else:
+        with servers.zoe_serve(work) as address:
+            done = subprocess.run(
+                [zoe_bench, command, "--server", address, *args],
+                stdout=subprocess.PIPE,
+                env=env,
+                check=True,
+            )
     result = out / f"{command}-{stamp}.json"
     files.write_bytes(result, done.stdout)
     return result

@@ -156,7 +156,7 @@ impl Stopping {
 
     /// Tell if the server stops, or the connection closes. It does not
     /// wait, so a thread of the blocking pool can call it, as a pack does
-    /// between two batches.
+    /// between two steps.
     pub(crate) fn is_set(&self) -> bool {
         *self.server.borrow() || self.closed(Close::Stop)
     }

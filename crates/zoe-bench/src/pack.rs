@@ -10,9 +10,9 @@
 //! tid runs. The mode `full` is the pack of `zoe pack`: batches of 1,000
 //! rows and no pause. The mode `steps` is the pack of `zoe serve`, of ZEO
 //! and of `zoe.Storage`: steps of `--pack-step` rows with a pause of
-//! `--pack-pause` after each. The report gives the p50, the p99 and the
-//! most of the reads and of the commits of each phase, and the time of
-//! each pack.
+//! `--pack-pause` after each. The report gives the p50, the p99, the
+//! p99.9 and the most of the reads and of the commits of each phase, and
+//! the time of each pack.
 //!
 //! A read is one `load_before` of the current record. A commit is one
 //! transaction of one record, from its begin to the return of its finish:
@@ -155,6 +155,10 @@ pub struct Latency {
     pub p50_seconds: Option<f64>,
     /// The 99th percentile, or `None` without a call.
     pub p99_seconds: Option<f64>,
+    /// The 99.9th percentile, or `None` without a call. A full pack slows
+    /// few commits by a whole batch, so its waits can fall above the p99
+    /// and show here.
+    pub p999_seconds: Option<f64>,
     /// The longest call, or `None` without a call.
     pub max_seconds: Option<f64>,
 }
@@ -167,6 +171,7 @@ impl Latency {
             count: samples.len(),
             p50_seconds: percentile(&samples, 0.50),
             p99_seconds: percentile(&samples, 0.99),
+            p999_seconds: percentile(&samples, 0.999),
             max_seconds: samples.last().map(|&max| max as f64 / 1e9),
         }
     }

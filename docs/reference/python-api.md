@@ -23,8 +23,8 @@ The `zoedb` wheel gives the package `zoe`. The extension module `zoe._zoe` holds
 ```python
 zoe.Storage(
     path, *, read_only=False, lock_timeout=None, blob_dir=None, pack_gc=True, pack_retention=0,
-    compression=None, cache_size=None, max_record_size=None, max_transaction_size=None,
-    max_blob_size=None, staging_memory=None, quota=None, structural_merges=None,
+    pack_step=None, pack_pause=None, compression=None, cache_size=None, max_record_size=None,
+    max_transaction_size=None, max_blob_size=None, staging_memory=None, quota=None, structural_merges=None,
     structural_merge_classes=None, posting_dicts=None, resolution_log=None, early_locks=False,
     early_lock_classes=None, native_reader=True, outbox_max_age=None,
     encryption_key_file=None, encryption_key_command=None,
@@ -41,6 +41,8 @@ A ZODB storage in the directory `path`, in this process. The open creates the di
 | `blob_dir` | `None`, `blobs` in `path` | The directory of the blob files, in ZODB's BushyLayout. The store does not record it. A store with blobs refuses a `blob_dir` without the layout file of its blobs with `StorageError`. |
 | `pack_gc` | `True` | With `False`, a pack removes old revisions only, as the `pack-gc` of FileStorage does. |
 | `pack_retention` | `0`, no window | The days of the retention window of each pack that the storage runs, an `int`, 0 or more. Above 0, a pack moves the rows that it removes into a window, which `zoe pack --revert` gives back, with the storage closed, until the window closes. No read sees the window. The storage closes each window that is due once a minute. A negative value raises `ValueError`. |
+| `pack_step` | `None`, the default of the store: 100 | The most rows that one step of a pack removes in one write, an `int`, 1 or more (ADR 0066, section 8). A commit waits for at most one step. The close of the retention windows takes the same steps. 0 raises `ValueError`. |
+| `pack_pause` | `None`, the default of the store: 2 | The pause after each step of a pack, in milliseconds, an `int`, 0 or more. The commits that wait for a step run in it. A negative value raises `ValueError`. |
 | `compression` | `None`, the default of the store: `"none"` | `"none"`, `"zstd"` or `"zstd:LEVEL"`. Another value raises `ValueError`. |
 | `cache_size` | `None`, the default of the store: 1 GiB | The most bytes that the page cache of the store holds, an `int`, 0 or more. The page cache is a term of the resident memory of the process. |
 | `max_record_size` | `None`, no limit | The longest pickle that the store takes, an `int` of bytes, 1 or more. A longer pickle raises `StorageError` at its `store`, whose text names `max-record-size`, and stages nothing. A restore transaction checks no size limit. 0 raises `ValueError`. |

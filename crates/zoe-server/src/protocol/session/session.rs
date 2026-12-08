@@ -93,7 +93,7 @@ pub(crate) struct Session {
     /// lines of the calls that start after it.
     pub(super) label: Mutex<Option<String>>,
     /// The stop of the server, or the close of the connection by a drain.
-    /// A pack stops between two batches when either comes.
+    /// A pack stops between two steps when either comes.
     pub(super) stopping: Stopping,
     /// The end of the connection ends the lock wait of each transaction of
     /// the session, also a wait that starts after the end.

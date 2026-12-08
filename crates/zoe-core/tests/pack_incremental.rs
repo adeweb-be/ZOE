@@ -212,7 +212,7 @@ fn generate(store: &Store, model: &mut Model, rng: &mut Rng, cats: &Catalogs, co
             }
             // The root links a part of the live objects, the new ones and
             // the linked catalog.
-            if rng.below(3) == 0 || model.serials.get(&ROOT).is_none() {
+            if rng.below(3) == 0 || !model.serials.contains_key(&ROOT) {
                 let n = 2 + rng.below(6);
                 let mut refs = model.pick(rng, n);
                 refs.extend(records.iter().map(|(new, _)| *new));

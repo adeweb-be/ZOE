@@ -523,7 +523,7 @@ impl Calls {
     /// `sending`. The calls run on `runtime`, and the calls that read on the
     /// read pool of `storages`. `peer` names the client in the log lines.
     /// When `stopping` tells that the server stops, a pack of the session
-    /// stops between two batches.
+    /// stops between two steps.
     pub(crate) fn new(
         storages: Arc<Storages>,
         sending: Sending,

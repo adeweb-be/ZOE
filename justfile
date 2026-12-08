@@ -821,6 +821,10 @@ plone scenario="zoe" command="start" *args:
 # `zoe-bench load` or `zoe-bench saturate` with its default settings and the
 # options that follow, and write the JSON result to stdout and to
 # target/bench/zoe-bench/<command>-<started>.json.
+# `just bench pack` builds `zoe-bench` in release and runs `zoe-bench pack`
+# in target/bench/work/zoe-bench: the reads and the commits during a full
+# pack and during a pack in steps, on a store of its own (F26). It starts
+# no server, and writes target/bench/zoe-bench/pack-<started>.json.
 # `just bench plone COMMAND` runs the Plone end-to-end benchmark of
 # bench/plone: Locust against a synthetic Plone site on ZEO and on zoe
 # serve (`prepare`, `run`, `campaign`, `report`, `serve`, `fixtures`), and
@@ -879,7 +883,7 @@ plone scenario="zoe" command="start" *args:
 # Each benchmark holds the bench lock, an exclusive flock(2) on
 # ZOE_BENCH_LOCK (target/bench/bench.lock by default), from before its
 # build to its end, so one benchmark runs at a time: `run`, `native`,
-# `client`, `load`, `saturate`, `plone prepare`, `plone run`,
+# `client`, `load`, `saturate`, `pack`, `plone prepare`, `plone run`,
 # `plone campaign`, `catalog prepare`, `catalog plans`, `catalog` with its
 # scenarios, and `replay RUN`. The showcase takes it for each of its
 # runs. A child command of a holder takes it through the open file that
@@ -929,7 +933,7 @@ bench *args="run":
                 family=shootout
             fi
             ;;
-        load | saturate) family=zoe-bench ;;
+        load | saturate | pack) family=zoe-bench ;;
         *) family=shootout ;;
     esac
     case "$family ${1:-} ${2:-}" in
@@ -1039,13 +1043,16 @@ _bench-replay *args:
         --workdir "$work" --out "$out" "$@"
 
 # `zoe-bench load` and `zoe-bench saturate` against `zoe serve` on a new
-# store.
+# store, and `zoe-bench pack` on its own stores.
 [positional-arguments]
 _bench-zoe-bench command *args:
     #!/usr/bin/env bash
     set -euo pipefail
-    ZOE_BINARY="${ZOE_BINARY:-$(just _zoe release)}"
-    export ZOE_BINARY
+    # zoe-bench pack opens its stores in its own process, with no server.
+    if [ "$1" != pack ]; then
+        ZOE_BINARY="${ZOE_BINARY:-$(just _zoe release)}"
+        export ZOE_BINARY
+    fi
     cargo build --release --locked -p zoe-bench --bin zoe-bench
     zoe_bench="${CARGO_TARGET_DIR:-target}/release/zoe-bench"
     PYTHONPATH=bench/common/src exec python3.13 -m benchcommon.zoebench \
