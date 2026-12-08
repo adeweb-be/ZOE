@@ -1420,6 +1420,13 @@ impl Store {
         crate::lock(&self.policy).get(&**self.backend, &self.structural_merges)
     }
 
+    /// Return the version of the merge policy of the store, or `None`
+    /// without a policy. The record of a conflict and `zoe replay` compare
+    /// it (ADR 0068). The read is the read of a vote with a conflict.
+    pub fn merge_policy_version(&self) -> Result<Option<u64>> {
+        Ok(self.merge_policy()?.map(|policy| policy.version))
+    }
+
     /// Return the quota of the store, `Options::quota`.
     pub fn quota(&self) -> Option<u64> {
         self.guardrails.quota()

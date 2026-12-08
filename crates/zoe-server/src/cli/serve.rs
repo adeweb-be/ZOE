@@ -580,6 +580,29 @@ pub(super) struct ServeArgs {
     #[arg(long, env = "ZOE_RESOLUTION_LOG", value_name = "FILE")]
     resolution_log: Option<PathBuf>,
 
+    /// The conflict log: a file of JSON lines, one record for each conflict
+    /// of a vote, with the staged pickles, the serials, the results of the
+    /// tiers and the read set of the transaction (ADR 0068). zoe replay
+    /// raises a recorded conflict again on a fork. A record holds pickles,
+    /// so the file has the rights of the store: the server creates it with
+    /// the mode 0600, opens it in append mode at its start, and never syncs
+    /// it. An encrypted store refuses it. Without it, the server writes no
+    /// record.
+    #[arg(long, env = "ZOE_CONFLICT_LOG", value_name = "FILE")]
+    conflict_log: Option<PathBuf>,
+
+    /// The bound of the length of the conflict log, with the units of
+    /// --cache-size. The server writes no record that would pass it, and
+    /// logs one WARN line each time the file reaches it. The default is
+    /// 1GB.
+    #[arg(
+        long,
+        env = "ZOE_CONFLICT_LOG_SIZE",
+        value_name = "BYTES",
+        value_parser = size_limit
+    )]
+    conflict_log_size: Option<u64>,
+
     /// Accept storeBlobShared: the server and its clients share the blob
     /// directory of each store, as with the option shared-blob-dir of a ZEO
     /// client. A client writes the blob file in the directory of its oid
@@ -861,8 +884,32 @@ pub(super) fn configure(
             ));
         }
         serve.storages = storages(serve, config.storages).map_err(usage_error)?;
+        if serve.conflict_log.is_some() && names_a_key(&serve.storages) {
+            return Err(usage_error(
+                "--conflict-log refuses an encrypted store: a record holds pickles in plain \
+                 bytes, and a key source names the encryption key of a store"
+                    .to_owned(),
+            ));
+        }
     }
     Ok(cli)
+}
+
+/// Tells if a store of `storages` or the environment names a source of an
+/// encryption key (ADR 0068, section 4).
+#[cfg(feature = "serve")]
+fn names_a_key(storages: &[Storage]) -> bool {
+    let named = storages.iter().any(|storage| {
+        storage.encryption_key_file.is_some() || storage.encryption_key_command.is_some()
+    });
+    named
+        || [
+            "ZOE_ENCRYPTION_KEY",
+            "ZOE_ENCRYPTION_KEY_FILE",
+            "ZOE_ENCRYPTION_KEY_COMMAND",
+        ]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
 }
 
 /// Tells if tier 1, a class of tier 1 or the rules of ADR 0042 are in shadow
@@ -1028,6 +1075,12 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
         });
     if let Some(path) = &args.resolution_log {
         options = options.resolution_log(path);
+    }
+    if let Some(path) = &args.conflict_log {
+        options = options.conflict_log(path);
+    }
+    if let Some(bytes) = args.conflict_log_size {
+        options = options.conflict_log_size(bytes);
     }
     if let Some(timeout) = args.lock_timeout {
         options = options.lock_timeout(timeout);

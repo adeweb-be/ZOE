@@ -12,6 +12,7 @@ use pyo3::prelude::*;
 use zoe_client::lock;
 use zoe_core::{Store, ZoeError};
 
+use super::conflicts::Notes;
 use super::{Owned, SetOnDrop, SharedTxn, StoreRef};
 use crate::errors::Failure;
 
@@ -23,6 +24,10 @@ pub(super) struct Entry {
     /// The transaction of the core. It is `None` after `tpc_finish` or
     /// `tpc_abort` took it.
     pub(super) txn: Mutex<Option<SharedTxn>>,
+    /// The notes for the record of a conflict, when the storage has a
+    /// conflict log. A call takes this mutex alone or under the mutex of
+    /// `txn`, never the other way.
+    pub(super) notes: Option<Mutex<Notes>>,
 }
 
 impl Entry {

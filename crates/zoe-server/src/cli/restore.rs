@@ -74,7 +74,7 @@ fn write_report(
 }
 
 /// Return the time of `tid` in UTC, as `YYYY-MM-DD HH:MM:SS.mmm UTC`.
-fn utc(tid: Tid) -> String {
+pub(super) fn utc(tid: Tid) -> String {
     let (year, month, day, hour, minute) = civil_from_tid(tid);
     // Round to the millisecond, and stay below the next minute.
     let millis = ((((tid.0 & 0xffff_ffff) * 60_000) + (1 << 31)) >> 32).min(59_999);

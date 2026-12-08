@@ -91,6 +91,8 @@ KEYS = (
     "structural-merge-class",
     "posting-dicts",
     "resolution-log",
+    "conflict-log",
+    "conflict-log-size",
 )
 
 # The keys that come once for each value. They go to tables of the file.
@@ -109,6 +111,7 @@ PATHS = (
     "tls-client-ca",
     "tls-read-only-client-ca",
     "resolution-log",
+    "conflict-log",
 )
 
 SCHEMA = """

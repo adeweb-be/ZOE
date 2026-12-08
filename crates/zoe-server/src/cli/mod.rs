@@ -36,6 +36,7 @@ mod migrate;
 mod pack;
 mod rekey;
 mod rename_class;
+mod replay;
 mod restore;
 mod scrub;
 mod serve;
@@ -50,6 +51,8 @@ use std::path::{Path, PathBuf};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use zoe_core::crypt::WrappingKey;
 use zoe_core::{Clock, Options, Store, SystemClock, ZoeError};
+
+pub use replay::PythonResolver;
 
 /// A boolean option of the command line: `--NAME` is true, `--NAME=BOOL`
 /// takes `true`, `false`, `yes`, `no`, `on`, `off`, `1` or `0`, and so does
@@ -212,6 +215,10 @@ enum Command {
     /// Wrap the data key of an encrypted store under a new wrapping key.
     /// No frame changes.
     Rekey(rekey::RekeyArgs),
+    /// Raise a recorded conflict again on a fork of a store, or replay a
+    /// committed transaction there, and print what the vote does. Exit
+    /// with 1 when the replay does not raise the recorded conflict.
+    Replay(replay::ReplayArgs),
 }
 
 impl Command {
@@ -234,6 +241,7 @@ impl Command {
             Self::Catalog(_) => "catalog",
             Self::RenameClass(_) => "rename-class",
             Self::Rekey(_) => "rekey",
+            Self::Replay(_) => "replay",
         }
     }
 }
@@ -351,10 +359,17 @@ fn closed_by_reader(error: &io::Error) -> bool {
 /// The binary `zoe` and the console script of the `zoedb` wheel call this
 /// function. `zoe pack --days` reads the time of the system clock.
 pub fn main(args: Vec<OsString>) -> i32 {
+    main_with(args, None)
+}
+
+/// Run the `zoe` command with `args`, as [`main`] does, with the resolver
+/// of Python that `zoe replay --python` needs. The console script of the
+/// wheel gives it; the binary gives `None`, and `--python` then fails.
+pub fn main_with(args: Vec<OsString>, python: Option<&dyn PythonResolver>) -> i32 {
     match parse(args) {
         // Each write takes the lock of stdout. `zoe mcp` writes to stdout
         // from other threads, so the command does not hold the lock.
-        Ok(cli) => run(&cli, &SystemClock, &mut io::stdout()),
+        Ok(cli) => run_with(&cli, &SystemClock, &mut io::stdout(), python),
         Err(error) => usage(&error),
     }
 }
@@ -375,6 +390,17 @@ fn parse(args: Vec<OsString>) -> Result<Cli, clap::Error> {
             Some(subcommand) => subcommand.error(clap::error::ErrorKind::ValueValidation, message),
             None => command.error(clap::error::ErrorKind::ValueValidation, message),
         });
+    }
+    if let Command::Replay(options) = &cli.command {
+        replay::check(options).map_err(|message| {
+            let subcommand = command.find_subcommand_mut("replay");
+            match subcommand {
+                Some(subcommand) => {
+                    subcommand.error(clap::error::ErrorKind::ArgumentConflict, message)
+                }
+                None => command.error(clap::error::ErrorKind::ArgumentConflict, message),
+            }
+        })?;
     }
     serve::configure(cli, &matches, args)
 }
@@ -397,7 +423,20 @@ fn usage(error: &clap::Error) -> i32 {
 
 /// Run the subcommand of `cli` with the time of `clock`. Write the report
 /// to `out` and a failure to stderr. Return the exit code.
+#[cfg(test)]
 fn run(cli: &Cli, clock: &dyn Clock, out: &mut dyn Write) -> i32 {
+    run_with(cli, clock, out, None)
+}
+
+/// Run the subcommand of `cli` with the time of `clock` and the resolver
+/// of Python `python` of `zoe replay --python`. Write the report to `out`
+/// and a failure to stderr. Return the exit code.
+fn run_with(
+    cli: &Cli,
+    clock: &dyn Clock,
+    out: &mut dyn Write,
+    python: Option<&dyn PythonResolver>,
+) -> i32 {
     let name = cli.command.name();
     COMMAND.set(name);
     let result = match &cli.command {
@@ -417,6 +456,7 @@ fn run(cli: &Cli, clock: &dyn Clock, out: &mut dyn Write) -> i32 {
         Command::Catalog(args) => catalog::run(args, out),
         Command::RenameClass(args) => rename_class::run(args, out),
         Command::Rekey(args) => rekey::run(args, out),
+        Command::Replay(args) => replay::run(args, python, out),
     };
     // The console script runs this code in the Python process. Nothing
     // flushes stdout there when the process ends, so flush it here.

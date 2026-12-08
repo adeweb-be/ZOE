@@ -209,6 +209,8 @@ pub struct ServeOptions {
     pub(super) tls: Option<TlsOptions>,
     pub(super) structural_merges: StructuralMerges,
     pub(super) resolution_log: Option<PathBuf>,
+    pub(super) conflict_log: Option<PathBuf>,
+    pub(super) conflict_log_size: u64,
     pub(super) catalog: CatalogConfig,
 }
 
@@ -259,6 +261,8 @@ impl ServeOptions {
             tls: None,
             structural_merges: StructuralMerges::default(),
             resolution_log: None,
+            conflict_log: None,
+            conflict_log_size: crate::conflicts::DEFAULT_SIZE,
             catalog: CatalogConfig::default(),
         }
     }
@@ -548,6 +552,26 @@ impl ServeOptions {
     #[must_use]
     pub fn resolution_log(mut self, path: impl AsRef<Path>) -> Self {
         self.resolution_log = Some(path.as_ref().to_path_buf());
+        self
+    }
+
+    /// Write one record for each conflict of a vote to the file `path`, in
+    /// append mode, with the mode 0600 when the start creates it (ADR 0068,
+    /// section 3). The start fails when it cannot open the file, and when
+    /// a store is encrypted. Without this call, the server writes no
+    /// record.
+    #[must_use]
+    pub fn conflict_log(mut self, path: impl AsRef<Path>) -> Self {
+        self.conflict_log = Some(path.as_ref().to_path_buf());
+        self
+    }
+
+    /// Bound the length of the file of `conflict_log` to `bytes`: a record
+    /// that would pass it is not written. Without this call, the bound is
+    /// 1 GiB.
+    #[must_use]
+    pub fn conflict_log_size(mut self, bytes: u64) -> Self {
+        self.conflict_log_size = bytes;
         self
     }
 
