@@ -218,3 +218,21 @@ Keys are big-endian, so their byte order is the order of their numbers. Payload 
 A store of format 4 that `zoe migrate` moves to format 5 gets none of these tables, and a new store of format 5 has none: each comes at the first use of its mechanism. A build of format 5 before ZOE-334 refuses a store with `outbox` or `outbox_consumers`, and an entry with the op 10; before ZOE-335, a store with `derivations`, as the last column says. ZOE-334 and ZOE-335 remove these refusals.
 
 The rules of the mechanisms are not part of the format: the rows that pack keeps for the consumers of the feed, the retention of a kind, the bound of `outbox-max-age`. They need no row.
+
+## Amendment: whole transactions in a read
+
+Status: accepted. Card ZOE-369, from the review of ZOE-334 (#778). It changes no on-disk format: the stored forms of `outbox` and `outbox_consumers` stay as they are. It changes no wire call: each call keeps its arguments and its reply. It changes the rule of a read and adds a refusal to the put, in the core, in `zoe.Storage` and through `zoe serve`. Sections 1 and 2 change as below. The rest of the ADR does not change.
+
+1. **The bounds of a transaction** (section 1). A transaction stages at most 1,000 messages, and at most 1 MiB of payloads in all, on all its topics. `Txn::outbox_put` refuses the message past either bound with `OutboxTooLarge`, as it refuses a message past `max-record-size`. It counts at the call, before the vote, and reads no payload. The refused call stages nothing. The skins then fail the transaction: in-process the call raises `StorageError`, and the commit of ZODB aborts the transaction; through `zoe serve` the error of the call fails the vote with `StorageError`. A restore transaction takes no message, so no copy meets the bounds.
+2. **Whole transactions in a read** (section 2). A read gives whole transactions only. It gives the messages of the first transaction after `after`, or after the position, whole, also when they alone pass `limit`. Then it adds the messages of the next transaction while the count stays at or below `limit` and the payloads at or below 1 MiB. `limit` stays at most 1,000. So a read never ends inside the messages of one transaction, and a consumer that acknowledges the tid of the last message that it handled passes no message. With the bounds of point 1, a read gives at most 1,000 messages and 1 MiB of payloads. A store that a build before this amendment wrote can hold a transaction past the bounds: a read gives it whole too.
+
+### Reasons
+
+- `after` and the position of a consumer are tids. A read that ends inside the messages of one transaction cannot go on inside it: a read after the tid before it gives the same first messages again, and an acknowledgement of the tid passes the rest. So a transaction of more than 1,000 messages, or of two messages of 1 MiB, had messages that no consumer could get, and the delivery at least once failed for them.
+- The bounds of a transaction are the bounds of one read. So one read always holds a whole transaction, and a read stays near 1,000 messages and 1 MiB.
+- A message names work and carries no data (section 1), so a transaction stages few messages.
+
+### Alternatives of the amendment
+
+- **A position of `(tid, index)`.** A read could then end anywhere. But the payload of a row of `outbox_consumers` is a tid, and `ZOE format 5` is final (ADR 0067). Another stored form is another format name. Not taken.
+- **Whole transactions without bounds of a transaction.** One read of a transaction of a million messages would hold all of them in memory and in one reply. Not taken.

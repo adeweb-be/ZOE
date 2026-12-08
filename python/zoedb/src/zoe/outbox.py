@@ -4,14 +4,16 @@ A message is a topic and a payload. `put(connection, topic, payload)`
 stages a message in the current transaction of the connection: the
 message commits or aborts with the transaction. It names work for
 another process, such as a mail to send or a document to index, and
-carries no data: its payload is at most 1 MiB.
+carries no data: its payload is at most 1 MiB. A transaction holds at most
+1,000 messages and 1 MiB of payloads in all.
 
 `Consumer(storage, topic, name)` is a named consumer of one topic. It
 subscribes once, then reads the messages after its position, handles them,
 and acknowledges the tid of the last message that it handled. After a
 crash it reads from its position again. So it gets each message at least
-once, in commit order. A message goes when every live consumer of its
-topic passed it.
+once, in commit order. A read gives whole transactions only, so an
+acknowledgement passes no message that the consumer did not read. A
+message goes when every live consumer of its topic passed it.
 
 The storage is a `zoe.Storage`, or a `zoe.zeo.ClientStorage` whose server
 accepted the extension `outbox`: `outbox_supported()` of the storage
@@ -52,7 +54,7 @@ MAX_NAME = 255
 #: The longest payload of a message, in bytes.
 MAX_PAYLOAD = 1 << 20
 
-#: The most messages that one read gives.
+#: The highest `limit` of a read.
 READ_LIMIT = 1000
 
 # The data manager of the messages of the current transaction of each
@@ -89,7 +91,9 @@ def put(connection, topic, payload):
     `connection`. The message commits or aborts with the transaction, and
     the messages of a transaction keep the order of the calls. A payload
     that is not bytes raises `TypeError`, and one longer than
-    `MAX_PAYLOAD` raises `ValueError`."""
+    `MAX_PAYLOAD` raises `ValueError`. A transaction holds at most 1,000
+    messages and 1 MiB of payloads in all: the commit of a transaction
+    past either bound raises `StorageError`, and nothing of it commits."""
     storage = _storage(connection.db().storage)
     topic = _name(topic, "a topic")
     if not isinstance(payload, bytes):
@@ -127,9 +131,11 @@ class Consumer:
     def read(self, after=None, limit=READ_LIMIT):
         """Return the messages after `after`, a tid, or after the position
         of the consumer: a list of `(tid, index, payload)`, in commit order,
-        at most `limit` and at most `READ_LIMIT`, up to the message that
-        brings the payloads to 1 MiB. A read does not wait and does not move
-        the position. A consumer that does not exist raises `ValueError`,
+        in whole transactions only. It gives the messages of the first
+        transaction whole, also when they pass `limit`, then the messages of
+        each next transaction while the count stays at or below `limit` and
+        `READ_LIMIT`, and the payloads at or below 1 MiB. A read does not
+        wait and does not move the position. A consumer that does not exist raises `ValueError`,
         and a dropped one `zoe.storage.ConsumerDropped`."""
         return self._storage.outbox_read(self.topic, self.name, after, limit)
 

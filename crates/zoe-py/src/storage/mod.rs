@@ -1182,8 +1182,10 @@ impl Storage {
     /// rules of `kv_set` (ADR 0064, section 1). `topic` is the UTF-8 bytes
     /// of a text of 1 to 255 bytes, and `payload` bytes of at most 1 MiB.
     /// The message commits or aborts with the transaction, takes no lock,
-    /// and keeps the order of the calls. A bad topic or payload raises
-    /// `ValueError`. A read-only storage refuses the call. The first
+    /// and keeps the order of the calls. A transaction stages at most 1,000
+    /// messages and 1 MiB of payloads in all: the message past either bound
+    /// raises `StorageError` and stages nothing. A bad topic or payload
+    /// raises `ValueError`. A read-only storage refuses the call. The first
     /// message starts the thread of the sweep steps, which removes the
     /// messages that every live consumer passed.
     fn outbox_put(
@@ -1229,9 +1231,12 @@ impl Storage {
     /// Return the messages of `topic` after `after`, 8 bytes, or after the
     /// position of `consumer` when `after` is `None`: a list of `(tid,
     /// index, payload)`, with `tid` and `payload` as bytes, in commit order,
-    /// at most `limit` and at most 1,000, up to the message that brings the
-    /// payloads to 1 MiB. A read gives the messages of the published commits
-    /// only, does not wait and does not move the position. An unknown
+    /// in whole transactions only. It gives the messages of the first
+    /// transaction whole, also when they pass `limit`, then the messages of
+    /// each next transaction while the count stays at or below `limit` and
+    /// 1,000, and the payloads at or below 1 MiB. A read gives the messages
+    /// of the published commits only, does not wait and does not move the
+    /// position. An unknown
     /// consumer raises `ValueError`, and a dropped one
     /// `zoe.storage.ConsumerDropped`. The call releases the GIL.
     #[pyo3(signature = (topic, consumer, after = None, limit = 1000))]
