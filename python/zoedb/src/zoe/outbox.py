@@ -135,8 +135,9 @@ class Consumer:
         transaction whole, also when they pass `limit`, then the messages of
         each next transaction while the count stays at or below `limit` and
         `READ_LIMIT`, and the payloads at or below 1 MiB. A read does not
-        wait and does not move the position. A consumer that does not exist raises `ValueError`,
-        and a dropped one `zoe.storage.ConsumerDropped`."""
+        wait and does not move the position. A consumer that does not exist
+        raises `ValueError`, and a dropped one
+        `zoe.storage.ConsumerDropped`."""
         return self._storage.outbox_read(self.topic, self.name, after, limit)
 
     def acknowledge(self, tid):
