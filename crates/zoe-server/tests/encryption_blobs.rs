@@ -357,7 +357,11 @@ fn a_dump_holds_no_plain_bytes_and_restores_with_the_key_only() {
     let dumps = dir.join("dumps");
     let key_arg = ["--encryption-key-file", s(&key_file)];
     let output = zoe(
-        &[&["backup", "--path", s(&store_dir), "--to", s(&dumps)][..], &key_arg].concat(),
+        &[
+            &["backup", "--path", s(&store_dir), "--to", s(&dumps)][..],
+            &key_arg,
+        ]
+        .concat(),
         &[],
     );
     assert_exit(&output, 0, "backup of an encrypted store");
@@ -367,10 +371,7 @@ fn a_dump_holds_no_plain_bytes_and_restores_with_the_key_only() {
     // Without the key, the dumps do not restore, and the target holds no
     // store.
     let target = dir.join("target");
-    let output = zoe(
-        &["restore", "--from", s(&dumps), "--path", s(&target)],
-        &[],
-    );
+    let output = zoe(&["restore", "--from", s(&dumps), "--path", s(&target)], &[]);
     assert_exit(&output, 1, "restore of sealed dumps without the key");
     assert!(
         !target.join("zoe.redb").exists(),
@@ -385,7 +386,12 @@ fn a_dump_holds_no_plain_bytes_and_restores_with_the_key_only() {
         &[],
     );
     assert_exit(&output, 0, "restore of sealed dumps with the key");
-    assert_sealed(&target, &blob, &[MARKER, TEXT.as_bytes()], "after the restore");
+    assert_sealed(
+        &target,
+        &blob,
+        &[MARKER, TEXT.as_bytes()],
+        "after the restore",
+    );
     {
         let restored = open_encrypted(&target, &key);
         assert!(restored.is_encrypted());
@@ -489,7 +495,12 @@ fn catalog_model() -> (CatalogModel, Vec<i32>) {
 }
 
 fn map(items: Vec<(&str, Value)>) -> Value {
-    Value::Map(items.into_iter().map(|(k, v)| (Value::from(k), v)).collect())
+    Value::Map(
+        items
+            .into_iter()
+            .map(|(k, v)| (Value::from(k), v))
+            .collect(),
+    )
 }
 
 /// The plan of `clauses`, without sort and without rows.
@@ -621,7 +632,12 @@ fn an_encrypted_store_has_no_text_index() {
     // `catalog_query` without a text clause answers from the mirror.
     let deadline = Instant::now() + WAIT;
     let found = loop {
-        let args = vec![p64(catalog), p64(tid), plan(vec![of_type("Document")]), Value::Nil];
+        let args = vec![
+            p64(catalog),
+            p64(tid),
+            plan(vec![of_type("Document")]),
+            Value::Nil,
+        ];
         let found = answer(&conn.call("catalog_query", args).unwrap());
         if found.is_ok() || Instant::now() > deadline {
             break found;
@@ -661,6 +677,9 @@ fn an_encrypted_store_has_no_text_index() {
         let text = String::from_utf8_lossy(&output.stderr);
         assert!(text.contains("encrypted"), "{text}");
         assert!(!store_dir.join("text").exists(), "rebuild-text made text/");
-        assert!(files(&store_dir) == before, "rebuild-text changed the store");
+        assert!(
+            files(&store_dir) == before,
+            "rebuild-text changed the store"
+        );
     }
 }

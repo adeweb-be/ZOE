@@ -36,10 +36,12 @@ use crate::format::seal::{
 mod chunk;
 mod source;
 
-pub(crate) use chunk::{
-    Checked, ChunkKey, OpenReader, SealWriter, body_len, check_stream, chunk_count, plain_len,
-};
+pub(crate) use chunk::{ChunkKey, OpenReader, SealWriter, StreamCheck, check_stream};
 pub use source::{CURRENT, EnvNames, KeySource, NEW, resolve};
+
+/// The length of the sealed blob file of a blob of a size (ADR 0065,
+/// section 8).
+pub use crate::format::seal::sealed_blob_len;
 
 /// The length of a key: AES-256 takes 32 bytes.
 pub const KEY_LEN: usize = 32;
@@ -757,7 +759,10 @@ mod tests {
             let file = writer.finish().unwrap();
             assert_eq!(file.len() as u64, case["file_len"].as_u64().unwrap());
             assert_eq!(file.len() as u64, seal::sealed_blob_len(size as u64));
-            assert_eq!(blake3::hash(&file).as_bytes()[..], bytes(case, "file_blake3")[..]);
+            assert_eq!(
+                blake3::hash(&file).as_bytes()[..],
+                bytes(case, "file_blake3")[..]
+            );
             assert_eq!(file[file.len() - 32..], bytes(case, "trailer")[..]);
             if case.get("file").is_some() {
                 assert_eq!(file, bytes(case, "file"));

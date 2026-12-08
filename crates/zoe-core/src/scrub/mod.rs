@@ -35,7 +35,9 @@ use std::time::Duration;
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::backend::Bytes;
+use crate::crypt::StreamCheck;
 use crate::error::ZoeError;
+use crate::format::seal::{BLOB_HEAD_LEN, BLOB_MAGIC};
 use crate::format::{self, FrameError, KeySpace, outbox, text};
 use crate::kv::Flavour;
 use crate::store::Store;
@@ -574,6 +576,15 @@ impl Walk<'_, '_> {
         let (oid, tid) = format::split_record_key(key);
         self.report.frames += 1;
         let frames = self.store.backend.frames();
+        if frames.is_sealed() {
+            // The blob record is in a sealed frame: the scrub checks the
+            // frame and the stored bytes of the file, and opens no seal.
+            if let Err(error) = frames.verify(KeySpace::Blobs, key, &row.value) {
+                self.fault(Space::Blobs, Row::Record { oid, tid }, frame_problem(error));
+                return ControlFlow::Continue(());
+            }
+            return self.sealed_blob_file(oid, tid);
+        }
         let record = match frames.decode(KeySpace::Blobs, key, &row.value) {
             Ok(frame) => format::blob::decode_blob(&frame.data)
                 .map_err(|_| "the blob record is not 40 bytes"),
@@ -624,6 +635,43 @@ impl Walk<'_, '_> {
         }
     }
 
+    /// Read the sealed blob file of `oid` at `tid`, a piece at a time, and
+    /// check its stored bytes without the key (ADR 0065, section 8): the
+    /// magic, a length that a sealed blob file can have, and the trailer.
+    /// This check takes the place of the check of the size and the hash of
+    /// the blob record, which are in a sealed frame. A file whose blob
+    /// record a pack removed meanwhile is no fault.
+    fn sealed_blob_file(&mut self, oid: Oid, tid: Tid) -> ControlFlow<()> {
+        self.report.blob_files += 1;
+        let mut file = match self.store.blobs().stored(oid, tid) {
+            Ok(file) => file,
+            // The open of a missing file gives `CorruptBlob`.
+            Err(ZoeError::CorruptBlob { .. }) => {
+                return self.blob_failed(oid, tid, BlobFault::Missing);
+            }
+            Err(error) => return self.blob_failed(oid, tid, BlobFault::Unread(error.to_string())),
+        };
+        let mut check = StreamCheck::new(&BLOB_MAGIC, BLOB_HEAD_LEN);
+        let mut piece = vec![0; BLOB_PIECE];
+        loop {
+            match file.read(&mut piece) {
+                Ok(0) if check.finish().sound => return ControlFlow::Continue(()),
+                Ok(0) => return self.blob_failed(oid, tid, BlobFault::Sealed),
+                Ok(n) => {
+                    check.update(&piece[..n]);
+                    self.report.bytes += n as u64;
+                    if n == piece.len() {
+                        self.tell()?;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => {
+                    return self.blob_failed(oid, tid, BlobFault::Unread(error.to_string()));
+                }
+            }
+        }
+    }
+
     /// Add the fault `fault` of the blob file of `oid` at `tid`, unless a
     /// pack removed its blob record meanwhile.
     fn blob_failed(&mut self, oid: Oid, tid: Tid, fault: BlobFault) -> ControlFlow<()> {
@@ -636,6 +684,10 @@ impl Walk<'_, '_> {
             BlobFault::Missing => "the blob file is missing".to_owned(),
             BlobFault::Damaged => {
                 "the blob file does not match the size and the BLAKE3 hash of its blob record"
+                    .to_owned()
+            }
+            BlobFault::Sealed => {
+                "the sealed blob file does not have its magic, the length of a sealed blob                  file or its trailer"
                     .to_owned()
             }
             BlobFault::Unread(error) => format!("the blob file does not read: {error}"),
@@ -786,6 +838,8 @@ enum BlobFault {
     Missing,
     /// The size or the BLAKE3 hash of the file does not match.
     Damaged,
+    /// The stored bytes of a sealed file do not pass their check.
+    Sealed,
     /// The file does not read: the text of the error, which names no path.
     Unread(String),
 }

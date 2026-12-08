@@ -169,9 +169,7 @@ def check_scan():
 
 
 @pytest.mark.parametrize("module_name", sorted(SUITES))
-def test_a_storage_suite_of_zodb_passes_on_an_encrypted_store(
-    encrypted, module_name
-):
+def test_a_storage_suite_of_zodb_passes_on_an_encrypted_store(encrypted, module_name):
     module = __import__(f"ZODB.tests.{module_name}", fromlist=["_"])
     loader = unittest.defaultTestLoader
     suite = unittest.TestSuite()

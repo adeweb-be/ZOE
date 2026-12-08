@@ -82,14 +82,16 @@ pub(crate) fn chunk_count(body: u64) -> Option<u64> {
 
 /// Return the plain length of a stream whose chunks with their tags take
 /// `body` bytes, or `None` when no stream has that length.
-pub(crate) fn plain_len(body: u64) -> Option<u64> {
+#[cfg(test)]
+fn plain_len(body: u64) -> Option<u64> {
     let chunks = chunk_count(body)?;
     Some(body - chunks * TAG_LEN as u64)
 }
 
 /// Return the stored length of the chunks of `plain` plain bytes, with
 /// their tags.
-pub(crate) fn body_len(plain: u64) -> u64 {
+#[cfg(test)]
+fn body_len(plain: u64) -> u64 {
     let chunks = plain.div_ceil(CHUNK_LEN as u64).max(1);
     plain + chunks * TAG_LEN as u64
 }
@@ -149,11 +151,6 @@ impl<W: Write> SealWriter<W> {
         let trailer = self.hasher.finalize();
         self.inner.write_all(trailer.as_bytes())?;
         Ok(self.inner)
-    }
-
-    /// Return the writer of the stream.
-    pub(crate) fn get_mut(&mut self) -> &mut W {
-        &mut self.inner
     }
 }
 
@@ -215,8 +212,7 @@ impl<R: Read> OpenReader<R> {
         first: u64,
     ) -> io::Result<Self> {
         let chunks = chunk_count(body).ok_or_else(damaged)?;
-        let last_len = usize::try_from(body - (chunks - 1) * FULL as u64)
-            .map_err(|_| damaged())?;
+        let last_len = usize::try_from(body - (chunks - 1) * FULL as u64).map_err(|_| damaged())?;
         let index = u32::try_from(first.min(chunks)).map_err(|_| damaged())?;
         // A reader from the end of the stream reads no chunk.
         let skip = if u64::from(index) < chunks {
@@ -294,42 +290,89 @@ pub(crate) struct Checked {
     pub(crate) len: u64,
 }
 
-/// Read the stream `stored` to its end and check its stored bytes, without
-/// a key: the magic `magic` at its start, a length that a stream with a
-/// head of `head_len` bytes can have, and the trailer.
-pub(crate) fn check_stream(mut stored: impl Read, magic: &[u8], head_len: usize) -> io::Result<Checked> {
-    let mut hasher = blake3::Hasher::new();
-    let mut start = Vec::with_capacity(magic.len());
-    // The last `TRAILER_LEN` bytes read: the trailer at the end.
-    let mut tail: Vec<u8> = Vec::with_capacity(2 * TRAILER_LEN);
-    let mut len = 0u64;
-    let mut piece = vec![0; 64 * 1024];
-    loop {
-        let n = match stored.read(&mut piece) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        };
-        let bytes = &piece[..n];
-        len += n as u64;
-        if start.len() < magic.len() {
-            let take = (magic.len() - start.len()).min(n);
-            start.extend_from_slice(&bytes[..take]);
-        }
-        tail.extend_from_slice(bytes);
-        if tail.len() > TRAILER_LEN {
-            let hashed = tail.len() - TRAILER_LEN;
-            hasher.update(&tail[..hashed]);
-            tail.drain(..hashed);
+/// The check of the stored bytes of a stream without a key, as the bytes
+/// come: the magic at its start, a length that a stream of its head can
+/// have, and the trailer.
+pub(crate) struct StreamCheck {
+    magic: &'static [u8],
+    head_len: usize,
+    hasher: blake3::Hasher,
+    /// The first bytes of the stream, up to the length of the magic.
+    start: Vec<u8>,
+    /// The last bytes of the stream, at most `TRAILER_LEN`: the trailer at
+    /// the end.
+    tail: Vec<u8>,
+    len: u64,
+}
+
+impl StreamCheck {
+    /// Return the check of a stream that starts with `magic` and has a head
+    /// of `head_len` bytes.
+    pub(crate) fn new(magic: &'static [u8], head_len: usize) -> Self {
+        Self {
+            magic,
+            head_len,
+            hasher: blake3::Hasher::new(),
+            start: Vec::with_capacity(magic.len()),
+            tail: Vec::with_capacity(2 * TRAILER_LEN),
+            len: 0,
         }
     }
-    let body = len.checked_sub((head_len + TRAILER_LEN) as u64);
-    let sound = start == magic
-        && tail.len() == TRAILER_LEN
-        && body.and_then(chunk_count).is_some()
-        && hasher.finalize().as_bytes()[..] == tail[..];
-    Ok(Checked { sound, len })
+
+    /// Add the next bytes of the stream.
+    pub(crate) fn update(&mut self, mut bytes: &[u8]) {
+        self.len += bytes.len() as u64;
+        if self.start.len() < self.magic.len() {
+            let take = (self.magic.len() - self.start.len()).min(bytes.len());
+            self.start.extend_from_slice(&bytes[..take]);
+        }
+        // Only the last `TRAILER_LEN` bytes stay out of the hash.
+        if bytes.len() > TRAILER_LEN {
+            self.hasher.update(&self.tail);
+            self.tail.clear();
+            let hashed = bytes.len() - TRAILER_LEN;
+            self.hasher.update(&bytes[..hashed]);
+            bytes = &bytes[hashed..];
+        }
+        self.tail.extend_from_slice(bytes);
+        if self.tail.len() > TRAILER_LEN {
+            let hashed = self.tail.len() - TRAILER_LEN;
+            self.hasher.update(&self.tail[..hashed]);
+            self.tail.drain(..hashed);
+        }
+    }
+
+    /// Return what the check found in the bytes so far.
+    pub(crate) fn finish(&self) -> Checked {
+        let body = self.len.checked_sub((self.head_len + TRAILER_LEN) as u64);
+        let sound = self.start == self.magic
+            && self.tail.len() == TRAILER_LEN
+            && body.and_then(chunk_count).is_some()
+            && self.hasher.finalize().as_bytes()[..] == self.tail[..];
+        Checked {
+            sound,
+            len: self.len,
+        }
+    }
+}
+
+/// Read the stream `stored` to its end and check its stored bytes, as
+/// `StreamCheck` does.
+pub(crate) fn check_stream(
+    mut stored: impl Read,
+    magic: &'static [u8],
+    head_len: usize,
+) -> io::Result<Checked> {
+    let mut check = StreamCheck::new(magic, head_len);
+    let mut piece = vec![0; 64 * 1024];
+    loop {
+        match stored.read(&mut piece) {
+            Ok(0) => return Ok(check.finish()),
+            Ok(n) => check.update(&piece[..n]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -358,8 +401,7 @@ mod tests {
 
     fn opened(stream: &[u8], first: u64) -> io::Result<Vec<u8>> {
         let body = (stream.len() - head().len() - TRAILER_LEN) as u64;
-        let mut reader =
-            OpenReader::new(&stream[head().len()..], key(), head(), body, first)?;
+        let mut reader = OpenReader::new(&stream[head().len()..], key(), head(), body, first)?;
         let mut out = Vec::new();
         reader.read_to_end(&mut out)?;
         Ok(out)
@@ -372,7 +414,10 @@ mod tests {
             for pieces in [1_000, CHUNK_LEN, 3 * CHUNK_LEN] {
                 let stream = sealed(&plain, pieces);
                 let body = body_len(len as u64);
-                assert_eq!(stream.len() as u64, (head().len() + TRAILER_LEN) as u64 + body);
+                assert_eq!(
+                    stream.len() as u64,
+                    (head().len() + TRAILER_LEN) as u64 + body
+                );
                 assert_eq!(plain_len(body), Some(len as u64));
                 assert_eq!(opened(&stream, 0).unwrap(), plain, "{len}");
                 let chunks = chunk_count(body).unwrap();
@@ -391,10 +436,19 @@ mod tests {
     fn a_flipped_bit_or_a_cut_fails() {
         let plain: Vec<u8> = (0..2 * CHUNK_LEN + 5).map(|i| i as u8).collect();
         let stream = sealed(&plain, 4_096);
-        for at in [0, 9, head().len() + 3, head().len() + FULL + 1, stream.len() - 1] {
+        for at in [
+            0,
+            9,
+            head().len() + 3,
+            head().len() + FULL + 1,
+            stream.len() - 1,
+        ] {
             let mut bytes = stream.clone();
             bytes[at] ^= 1;
-            assert!(!check_stream(&bytes[..], MAGIC, head().len()).unwrap().sound, "{at}");
+            assert!(
+                !check_stream(&bytes[..], MAGIC, head().len()).unwrap().sound,
+                "{at}"
+            );
             if at >= head().len() && at < stream.len() - TRAILER_LEN {
                 assert!(opened(&bytes, 0).is_err(), "{at}");
             }
@@ -405,6 +459,10 @@ mod tests {
         cut.extend_from_slice(&trailer);
         assert!(check_stream(&cut[..], MAGIC, head().len()).unwrap().sound);
         assert!(opened(&cut, 0).is_err());
-        assert!(!check_stream(&stream[..50], MAGIC, head().len()).unwrap().sound);
+        assert!(
+            !check_stream(&stream[..50], MAGIC, head().len())
+                .unwrap()
+                .sound
+        );
     }
 }

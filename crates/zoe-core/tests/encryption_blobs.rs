@@ -24,6 +24,7 @@ use std::io::{Read, Write};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
+use redb::StorageBackend;
 use zoe_core::crypt::WrappingKey;
 use zoe_core::testing::{self, new_oid};
 use zoe_core::vfs::MemVfs;
@@ -192,9 +193,7 @@ fn read_blob(store: &Store, oid: Oid, tid: Tid) -> Vec<u8> {
 /// Tell if the read of the blob of `oid` at `tid` fails with `CorruptBlob`
 /// of that blob: at the open, or at a read.
 fn read_is_corrupt(store: &Store, oid: Oid, tid: Tid) -> bool {
-    let is_this = |error: &ZoeError| {
-        matches!(error, ZoeError::CorruptBlob { oid: o, tid: t } if *o == oid && *t == tid)
-    };
+    let is_this = |error: &ZoeError| matches!(error, ZoeError::CorruptBlob { oid: o, tid: t } if *o == oid && *t == tid);
     match store.open_blob(oid, tid) {
         Err(error) => is_this(&error),
         Ok(mut reader) => {
@@ -234,7 +233,13 @@ fn a_blob_of_several_chunks_reads_back_whole_and_by_ranges_and_holds_no_plain_pi
     let key = key(1);
     let first = content(1, 3 * CHUNK + 1_234);
     let second = content(2, CHUNK);
-    let store = Store::open_with(&dir, options(&key)).unwrap();
+    // No root refers to the oid: a pack without garbage collection keeps
+    // its newest record.
+    let options = Options {
+        pack_gc: false,
+        ..options(&key)
+    };
+    let store = Store::open_with(&dir, options.clone()).unwrap();
     let oid = new_oid(&store);
 
     // While the blob is written, its temporary file holds no plain piece.
@@ -296,7 +301,7 @@ fn a_blob_of_several_chunks_reads_back_whole_and_by_ranges_and_holds_no_plain_pi
     assert!(store.open_blob(oid, tid2).is_err());
     drop(store);
 
-    let store = Store::open_with(&dir, options(&key)).unwrap();
+    let store = Store::open_with(&dir, options).unwrap();
     assert_eq!(read_blob(&store, oid, tid3), first);
     assert_eq!(read_from(&store, oid, tid3, chunk + 7), first[CHUNK + 7..]);
     drop(store);
@@ -353,13 +358,19 @@ fn a_flipped_bit_a_cut_file_or_the_file_of_another_blob_gives_corrupt_blob() {
     let trailer = *blake3::hash(&cut).as_bytes();
     cut.extend_from_slice(&trailer);
     std::fs::write(&path, &cut).unwrap();
-    assert!(read_is_corrupt(&store, oid, tid), "a cut file with a trailer");
+    assert!(
+        read_is_corrupt(&store, oid, tid),
+        "a cut file with a trailer"
+    );
 
     // The sealed file of another blob of the store opens under its own
     // salt, and fails the size and the hash of the blob record.
     let other_bytes = std::fs::read(store.blob_path(other_oid, other_tid).unwrap()).unwrap();
     std::fs::write(&path, &other_bytes).unwrap();
-    assert!(read_is_corrupt(&store, oid, tid), "the file of another blob");
+    assert!(
+        read_is_corrupt(&store, oid, tid),
+        "the file of another blob"
+    );
 
     std::fs::write(&path, &sound).unwrap();
     assert_eq!(read_blob(&store, oid, tid), blob);
@@ -395,11 +406,16 @@ fn no_state_that_a_crash_of_a_blob_commit_leaves_holds_a_plain_piece() {
             }
             Err(e) => panic!("{image:?}: {e}"),
         }
-        // The open removes each temporary file of an upload.
+        // The open removes each temporary file of an upload: `<digits>.tmp`.
+        // `layout.tmp` holds no content, and stays until the first blob.
         let temps: Vec<String> = image_vfs
             .names()
             .into_iter()
-            .filter(|name| name.starts_with("blobs/tmp/") && name.ends_with(".tmp"))
+            .filter(|name| {
+                name.strip_prefix("blobs/tmp/")
+                    .and_then(|file| file.strip_suffix(".tmp"))
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            })
             .collect();
         assert!(temps.is_empty(), "{image:?}: {temps:?}");
     }

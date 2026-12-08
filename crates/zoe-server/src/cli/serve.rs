@@ -842,8 +842,35 @@ pub(super) fn configure(
             ));
         }
         serve.storages = storages(serve, config.storages).map_err(usage_error)?;
+        if serve.shared_blob_dir {
+            check_unshared(&serve.storages).map_err(usage_error)?;
+        }
     }
     Ok(cli)
+}
+
+/// Fail when a storage of `storages` names a source of an encryption key,
+/// or when the environment gives one: an encrypted store has no shared
+/// blob directory (ADR 0065, section 8). The check reads no key. An error
+/// of the sources is left to the start, which reports it.
+#[cfg(feature = "serve")]
+fn check_unshared(storages: &[Storage]) -> Result<(), String> {
+    use zoe_core::crypt::{CURRENT, KeySource};
+
+    for storage in storages {
+        let source = KeySource::choose(
+            storage.encryption_key_file.as_deref(),
+            storage.encryption_key_command.as_deref(),
+            CURRENT,
+        );
+        if let Ok(Some(_)) = source {
+            return Err(format!(
+                "--shared-blob-dir with the storage {}, which has an encryption key: an                  encrypted store has no shared blob directory, because its clients would read                  the sealed blob files",
+                storage.name
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Tells if tier 1, a class of tier 1 or the rules of ADR 0042 are in shadow

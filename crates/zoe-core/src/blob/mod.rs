@@ -53,15 +53,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::backend::{BeforeSync, BlobRecord};
+use crate::crypt::{self, OpenReader, SealWriter};
 use crate::error::{Result, ZoeError};
 use crate::format::blob::{
     BLOB_DIR, LAYOUT, LAYOUT_FILE, NEW_LAYOUT_FILE, TMP_DIR, blob_name, decode_intent_in,
-    encode_intent_in, intent_name, intent_tid, oid_dir,
+    encode_intent_in, intent_name, intent_tid, oid_dir, sealed_head, sealed_salt,
+};
+use crate::format::seal::{
+    BLOB_HEAD_LEN, BLOB_MAGIC, CHUNK_LEN, SALT_LEN, TRAILER_LEN, sealed_blob_len,
 };
 use crate::format::{FrameError, Frames};
 use crate::store::Opened;
 use crate::types::{Oid, Tid};
-use crate::vfs::{Dir, DirLock, parent};
+use crate::vfs::{Dir, DirLock, WriteFile, parent};
 
 mod dir;
 mod file;
@@ -70,8 +74,8 @@ mod recover;
 mod tests;
 
 pub(crate) use dir::{ReadOnlyDir, Relocated};
-pub(crate) use file::PendingBlob;
 pub use file::{BlobFile, BlobReader};
+pub(crate) use file::{PendingBlob, Sink};
 
 /// The blob files of a store.
 pub(crate) struct BlobStore {
@@ -272,18 +276,41 @@ impl BlobStore {
         self.waiting.new_temp_name()
     }
 
-    /// Return a new temporary file for a blob of the store `store`.
+    /// Return a new temporary file for a blob of the store `store`. On an
+    /// encrypted store, the file seals the bytes as they come.
     pub(crate) fn new_file(&self, store: Weak<Opened>) -> Result<BlobFile> {
         self.make_ready()?;
         let name = self.new_temp_name();
         let file = self.dir.create_file(&name)?;
-        Ok(BlobFile {
+        // The blob file owns the new file from here, so an error removes
+        // it.
+        let mut blob = BlobFile {
             store,
             name,
-            file: Some(file),
+            file: None,
             hasher: blake3::Hasher::new(),
             size: 0,
-        })
+        };
+        blob.file = Some(self.sink(file)?);
+        Ok(blob)
+    }
+
+    /// Return the sink of the new blob file `file`: the file itself on a
+    /// plain store, or a seal under the key of a new random salt on an
+    /// encrypted store. The seal writes the head of the file.
+    fn sink(&self, file: Box<dyn WriteFile>) -> Result<Sink> {
+        if !self.frames.is_sealed() {
+            return Ok(Sink::Plain(file));
+        }
+        let key = self.frames.key().ok_or(ZoeError::KeyRequired)?;
+        let mut salt = [0; SALT_LEN];
+        crypt::random(&mut salt)?;
+        let head = sealed_head(&salt).to_vec();
+        Ok(Sink::Sealed(SealWriter::new(
+            file,
+            key.blob_file_key(&salt),
+            head,
+        )?))
     }
 
     /// Return the path of `blobs/tmp/`. Create the blob store when it does
@@ -439,9 +466,13 @@ impl BlobStore {
     /// Stage a copy of the committed blob file of `oid` at `tid` of the
     /// blob store `source`, another store, with its blob record `record`.
     /// The undo of a fork stages a blob of its base with it. The call
-    /// copies the bytes into a new temporary file and syncs it. It never
-    /// makes a hard link: the base can be on another filesystem, and a link
-    /// changes the inode of the base. A missing file is a corrupt blob.
+    /// reads the blob of `source` as `reader` does, writes its bytes into a
+    /// new temporary file of this store and syncs it. So a sealed blob of
+    /// the base opens under the key of the base, and the copy is sealed
+    /// under the key of this store with a new salt. It never makes a hard
+    /// link: the base can be on another filesystem, and a link changes the
+    /// inode of the base. A missing file, and a file that does not match
+    /// its blob record, are a corrupt blob.
     pub(crate) fn copy_from(
         &self,
         store: Weak<Opened>,
@@ -451,14 +482,9 @@ impl BlobStore {
         record: BlobRecord,
     ) -> Result<PendingBlob> {
         self.make_ready()?;
-        source.waiting.place_for(oid, tid)?;
-        let committed = blob_name(oid, tid);
-        let mut from = source
-            .dir
-            .read_file(&committed)
-            .map_err(|e| missing_is_corrupt(e, oid, tid))?;
+        let mut from = source.reader(oid, tid, record)?;
         let temp = self.new_temp_name();
-        let mut file = self.dir.create_file(&temp)?;
+        let file = self.dir.create_file(&temp)?;
         // The blob owns the new file from here, so an error removes it.
         let blob = PendingBlob {
             store,
@@ -466,8 +492,9 @@ impl BlobStore {
             record,
             linked: false,
         };
-        io::copy(&mut from, &mut file)?;
-        file.sync()?;
+        let mut sink = self.sink(file)?;
+        io::copy(&mut from, &mut sink).map_err(|e| read_error(e, oid, tid))?;
+        sink.finish()?.sync()?;
         Ok(blob)
     }
 
@@ -645,21 +672,104 @@ impl BlobStore {
     }
 
     /// Open the blob file of `oid` at `tid`, whose blob record is
-    /// `record`. A missing file is a corrupt blob.
+    /// `record`. A missing file is a corrupt blob. On an encrypted store,
+    /// the call checks the stored bytes of the file first, as `open_sealed`
+    /// does.
     pub(crate) fn reader(&self, oid: Oid, tid: Tid, record: BlobRecord) -> Result<BlobReader> {
-        self.waiting.place_for(oid, tid)?;
-        let file = self
-            .dir
-            .read_file(&blob_name(oid, tid))
-            .map_err(|e| missing_is_corrupt(e, oid, tid))?;
+        let file: Box<dyn Read + Send> = if self.frames.is_sealed() {
+            Box::new(self.open_sealed(oid, tid, record.size, 0)?)
+        } else {
+            self.stored(oid, tid)?
+        };
         Ok(BlobReader {
             file,
-            hasher: blake3::Hasher::new(),
+            hasher: Some(blake3::Hasher::new()),
             record,
             read: 0,
             oid,
             tid,
         })
+    }
+
+    /// Open the blob file of `oid` at `tid`, whose blob record is
+    /// `record`, from the byte `offset` of the blob. A read from the size
+    /// of the blob on gives no byte. The reader checks the size at the end
+    /// of the file, not the hash. On an encrypted store, the call checks
+    /// the stored bytes of the file first, as `open_sealed` does, and opens
+    /// no chunk before the chunk that holds `offset`.
+    pub(crate) fn reader_from(
+        &self,
+        oid: Oid,
+        tid: Tid,
+        record: BlobRecord,
+        offset: u64,
+    ) -> Result<BlobReader> {
+        let offset = offset.min(record.size);
+        let mut file: Box<dyn Read + Send> = if self.frames.is_sealed() {
+            let first = offset / CHUNK_LEN as u64;
+            let mut file = self.open_sealed(oid, tid, record.size, first)?;
+            let skip = offset - first * CHUNK_LEN as u64;
+            io::copy(&mut (&mut file).take(skip), &mut io::sink())
+                .map_err(|e| read_error(e, oid, tid))?;
+            Box::new(file)
+        } else {
+            self.stored(oid, tid)?
+        };
+        let read = if self.frames.is_sealed() {
+            offset
+        } else {
+            io::copy(&mut (&mut file).take(offset), &mut io::sink())?
+        };
+        Ok(BlobReader {
+            file,
+            hasher: None,
+            record,
+            read,
+            oid,
+            tid,
+        })
+    }
+
+    /// Return the stored bytes of the blob file of `oid` at `tid`. The
+    /// waiting blobs go into their place first. A missing file is a
+    /// corrupt blob.
+    pub(crate) fn stored(&self, oid: Oid, tid: Tid) -> Result<Box<dyn Read + Send>> {
+        self.waiting.place_for(oid, tid)?;
+        self.dir
+            .read_file(&blob_name(oid, tid))
+            .map_err(|e| missing_is_corrupt(e, oid, tid))
+    }
+
+    /// Open the sealed blob file of `oid` at `tid`, of a blob of `size`
+    /// plain bytes, from the chunk `first` on.
+    ///
+    /// The call reads the whole file once and checks its stored bytes
+    /// before it opens a seal: the magic, the length of a sealed blob of
+    /// `size` bytes and the trailer. A file that fails is a corrupt blob.
+    /// Then it reads the file again and gives the reader of its chunks,
+    /// which opens each chunk under the key of the salt of the file before
+    /// it gives its bytes.
+    fn open_sealed(
+        &self,
+        oid: Oid,
+        tid: Tid,
+        size: u64,
+        first: u64,
+    ) -> Result<OpenReader<Box<dyn Read + Send>>> {
+        let corrupt = || ZoeError::CorruptBlob { oid, tid };
+        let key = self.frames.key().ok_or(ZoeError::KeyRequired)?;
+        let checked = crypt::check_stream(self.stored(oid, tid)?, &BLOB_MAGIC, BLOB_HEAD_LEN)?;
+        if !checked.sound || checked.len != sealed_blob_len(size) {
+            return Err(corrupt());
+        }
+        let mut file = self.stored(oid, tid)?;
+        let mut head = [0; BLOB_HEAD_LEN];
+        file.read_exact(&mut head)
+            .map_err(|e| read_error(e, oid, tid))?;
+        let salt = sealed_salt(&head).ok_or_else(corrupt)?;
+        let body = checked.len - (BLOB_HEAD_LEN + TRAILER_LEN) as u64;
+        OpenReader::new(file, key.blob_file_key(&salt), head.to_vec(), body, first)
+            .map_err(|e| read_error(e, oid, tid))
     }
 
     /// Return the path of the blob file of `oid` at `tid`. The waiting
@@ -947,6 +1057,18 @@ fn oid_levels(oid: Oid) -> Vec<String> {
     ends.chain([dir.len()])
         .map(|end| dir[..end].to_owned())
         .collect()
+}
+
+/// Return the error of `error`, of a read of the bytes of the blob of `oid`
+/// at `tid`. Bytes that do not match the blob, and a file that ends too
+/// soon, are a corrupt blob.
+fn read_error(error: io::Error, oid: Oid, tid: Tid) -> ZoeError {
+    match error.kind() {
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
+            ZoeError::CorruptBlob { oid, tid }
+        }
+        _ => error.into(),
+    }
 }
 
 /// Return the error of `error`, of a read or a link of the blob file of

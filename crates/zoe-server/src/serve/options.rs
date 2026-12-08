@@ -627,11 +627,21 @@ impl ServeOptions {
         options
     }
 
-    /// Check that one storage at least is given, and that no name comes
-    /// twice.
+    /// Check that one storage at least is given, that no name comes twice,
+    /// and that no storage with an encryption key has a shared blob
+    /// directory: its clients would read the sealed blob files in place
+    /// (ADR 0065, section 8).
     pub(super) fn check_storages(&self) -> Result<(), Error> {
         if self.storages.is_empty() {
             return Err(Error::Storages("no storage to serve".to_owned()));
+        }
+        if self.shared_blob_dir
+            && let Some(storage) = self.storages.iter().find(|s| s.encryption_key.is_some())
+        {
+            return Err(Error::Storages(format!(
+                "the storage {} is encrypted: an encrypted store has no shared blob directory                  (--shared-blob-dir)",
+                storage.name
+            )));
         }
         for (n, storage) in self.storages.iter().enumerate() {
             if self.storages[..n].iter().any(|s| s.name == storage.name) {
