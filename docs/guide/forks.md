@@ -78,6 +78,52 @@ A pack of a fork packs only what the fork wrote: `db.pack()` on a fork, and `zoe
 - `zoe migrate FORK` changes nothing in a fork. When the base has an older format, it stops and names the base. Migrate the base first: `zoe migrate` never writes the base of a fork.
 - Loupe opens the folder of a fork as it opens a store. The window names the base and the fork tid.
 
+## Rehearse an upgrade
+
+`just plone zoe rehearsal BASE` rehearses the upgrade of the Plone sites of the store BASE on a fork of it, and reports numbers only. It runs in a checkout of the repository, in `devenv shell`, with the instance of the Plone scenario `zoe` (`plone/README.md`). BASE is a ZOE store folder that no process holds. The recipe never writes it:
+
+1. It records the SHA-256 hash of every file of BASE.
+2. It makes a fork of BASE in `target/plone/zoe/var/rehearsal/fork`.
+3. In each Plone site of the fork, it runs `portal_migration.upgrade()` as the admin user of the instance, and commits.
+4. It starts the instance on the fork and reads each site over HTTP.
+5. It runs `zoe verify` on the fork.
+6. It records the hashes of BASE again and deletes the fork.
+
+The last line of stdout is a JSON report:
+
+```json
+{"stand_in": false, "sites": 1, "sites_read": 1, "sites_current": 1, "sites_failed": 0, "upgrade_steps": 82, "transactions": 1, "records": 477, "verify": {"ran": true, "checksums": 0, "blobs": 0, "references": 0, "pickles": 0, "unknown_classes": 0, "log": 0, "count": 0, "findings": 0}, "fork_removed": true, "base_unchanged": true}
+```
+
+| Key | Gives |
+| --- | --- |
+| `sites` | the Plone sites of the store |
+| `sites_read` | the sites whose page and management page answered over HTTP |
+| `sites_current` | the sites at the profile version of the installed Plone after the upgrade |
+| `sites_failed` | the sites whose upgrade raised an error; their changes are not kept |
+| `upgrade_steps` | the upgrade steps that ran and committed |
+| `transactions`, `records` | what the upgrades wrote on the fork |
+| `verify` | the findings of `zoe verify` on the fork, by kind, and their sum `findings` |
+| `base_unchanged` | true when every file of BASE has the hash that it had before the fork |
+
+The command exits with 1 when the store holds no Plone site, when a site failed, did not reach the version or did not answer, when `zoe verify` found something, or when a file of BASE changed. Then `target/plone/zoe/var/rehearsal/upgrade.log` holds the output of each upgrade.
+
+When the blobs of BASE are not in `blobs` in its folder, give their directory in `ZOE_BASE_BLOB_DIR`: the fork records it, and the recipe hashes its files too. For an encrypted BASE, give its key as for any `zoe` command, through `ZOE_ENCRYPTION_KEY_FILE` or `ZOE_ENCRYPTION_KEY_COMMAND`. A site that runs on `FileStorage` converts its copy first, with `zoe convert --from-data-fs`.
+
+Without BASE, `just plone zoe rehearsal` runs on the synthetic stand-in: a copy of the store of the fixture `small` of the Plone benchmark, with the recorded version of the profile of Plone lowered, so that the upgrade steps of the installed plone.app.upgrade run again. The repository gates the rehearsal on this run.
+
+### The rehearsal of an adopting site
+
+A production store never leaves its site, and neither does a report that names its content. An adopting site runs the rehearsal on its private runner:
+
+1. Make a copy of the production store while no writer holds it, or restore a backup with `zoe restore`. The rehearsal never writes the copy, so one copy serves many rehearsals.
+2. Run `just plone zoe rehearsal COPY` in a checkout of the repository on the runner.
+3. Post the last line of stdout, the report, and nothing else.
+
+The other lines of the run, `target/plone/zoe/var/rehearsal/sites` and `target/plone/zoe/var/rehearsal/upgrade.log` can name the content of the sites. They stay on the runner. Only the user of the run can read the two files, and the next run removes them.
+
+The instance has the eggs of the scenario `zoe` only: the Plone release that `plone/versions.cfg` pins, and `zoedb`. An object of a class that comes from an add-on of the site loads as a broken object. The upgrade can then fail where the production upgrade, with the add-on, passes.
+
 ## When a fork does not open
 
 Each refusal raises `StorageError` in Python and exits with 1 from `zoe`. The text of a refusal of the base names the fork and the base.
