@@ -6,11 +6,14 @@
 //! with the syntax of its option. Each `[storages.NAME]` table adds a store
 //! that the server serves under the storage name NAME. Its keys are `path`,
 //! which is necessary, `blob-dir`, `read-only`, `pack-gc`, `quota`,
-//! `outbox-max-age`, `pack-retention`, `encryption-key-file` and
-//! `encryption-key-command`. The key `quota` takes a string or an integer
-//! with the syntax of `--quota`, the key `outbox-max-age` with the syntax
-//! of `--outbox-max-age`, and the key `pack-retention` an integer of days
-//! of 0 or more. A table names one source of the key of its store at most.
+//! `outbox-max-age`, `pack-retention`, `pack-step`, `pack-pause`,
+//! `encryption-key-file` and `encryption-key-command`. The key `quota`
+//! takes a string or an integer with the syntax of `--quota`, the key
+//! `outbox-max-age` with the syntax of `--outbox-max-age`, the key
+//! `pack-retention` an integer of days of 0 or more, the key `pack-step` an
+//! integer of rows of 1 or more, and the key `pack-pause` an integer of
+//! milliseconds of 0 or more. A table names one source of the key of its
+//! store at most.
 //! The table
 //! `[structural-merge-classes]` gives the mode of classes of tier 1, as
 //! `"BTrees.IOBTree.IOBucket" = "shadow"`.
@@ -153,6 +156,8 @@ fn storage(name: &str, value: &Value) -> Result<Storage, String> {
     let mut key_command = None;
     let mut outbox_max_age = None;
     let mut pack_retention = None;
+    let mut pack_step = None;
+    let mut pack_pause = None;
     for (key, value) in table {
         let boolean = || {
             value
@@ -177,6 +182,27 @@ fn storage(name: &str, value: &Value) -> Result<Storage, String> {
                     })?;
                 pack_retention = Some(days);
             }
+            "pack-step" => {
+                let rows = value
+                    .as_integer()
+                    .and_then(|rows| u64::try_from(rows).ok())
+                    .filter(|&rows| rows > 0)
+                    .ok_or_else(|| {
+                        format!("{STORAGES}.{name}.{key} takes an integer of rows, 1 or more")
+                    })?;
+                pack_step = Some(rows);
+            }
+            "pack-pause" => {
+                let pause = value
+                    .as_integer()
+                    .and_then(|pause| u64::try_from(pause).ok())
+                    .ok_or_else(|| {
+                        format!(
+                            "{STORAGES}.{name}.{key} takes an integer of milliseconds, 0 or more"
+                        )
+                    })?;
+                pack_pause = Some(pause);
+            }
             _ => return Err(format!("{key} is not a key of {STORAGES}.{name}")),
         }
     }
@@ -196,6 +222,8 @@ fn storage(name: &str, value: &Value) -> Result<Storage, String> {
         encryption_key_command: key_command,
         outbox_max_age,
         pack_retention,
+        pack_step,
+        pack_pause,
         ..defaults
     })
 }
@@ -326,6 +354,8 @@ mod tests {
                     encryption_key_command: None,
                     outbox_max_age: None,
                     pack_retention: None,
+                    pack_step: None,
+                    pack_pause: None,
                 },
                 Storage {
                     name: "main".into(),
@@ -338,6 +368,8 @@ mod tests {
                     encryption_key_command: None,
                     outbox_max_age: None,
                     pack_retention: None,
+                    pack_step: None,
+                    pack_pause: None,
                 },
             ]
         );
@@ -429,6 +461,36 @@ mod tests {
             let error = parse_with(&text, &[]).unwrap_err();
             assert!(
                 error.contains("storages.a.pack-retention"),
+                "{bad}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn pack_step_and_pack_pause_set_the_steps_of_one_store() {
+        let config = parse_with(
+            "[storages.a]\npath = \"a\"\npack-step = 500\npack-pause = 0\n\n\
+             [storages.b]\npath = \"b\"\n",
+            &[],
+        )
+        .unwrap();
+        let steps: Vec<(&str, Option<u64>, Option<u64>)> = config
+            .storages
+            .iter()
+            .map(|storage| (storage.name.as_str(), storage.pack_step, storage.pack_pause))
+            .collect();
+        assert_eq!(steps, [("a", Some(500), Some(0)), ("b", None, None)]);
+        for (key, bad) in [
+            ("pack-step", "0"),
+            ("pack-step", "-1"),
+            ("pack-step", "\"100\""),
+            ("pack-pause", "-1"),
+            ("pack-pause", "1.5"),
+        ] {
+            let text = format!("[storages.a]\npath = \"a\"\n{key} = {bad}\n");
+            let error = parse_with(&text, &[]).unwrap_err();
+            assert!(
+                error.contains(&format!("storages.a.{key}")),
                 "{bad}: {error}"
             );
         }

@@ -9,6 +9,9 @@
 //! - `zoe-bench catalog` starts `zoe serve` on a catalog fixture, runs the
 //!   plans of its plans file through `catalog_query` and `text_query`, and
 //!   prints the result as JSON.
+//! - `zoe-bench pack` builds a store in the process, runs readers and
+//!   writers while a full pack and a pack in steps run, and prints the
+//!   latencies of the reads and the commits as JSON.
 //!
 //! The exit code is 0 on success, 1 on a failure and 2 on a usage error.
 
@@ -27,6 +30,7 @@ use zoe_bench::catalog::{self, Scenario};
 use zoe_bench::conflicts::Ranking;
 use zoe_bench::hot::{self, HotSettings, Object};
 use zoe_bench::load::{self, LoadSettings, SaturateSettings, Workload};
+use zoe_bench::pack::PackSettings;
 
 /// A load generator that speaks the ZEO protocol.
 #[derive(Debug, Parser)]
@@ -59,6 +63,47 @@ enum Command {
     /// file: the five-index intersections, the cold start, the text
     /// queries and the query mix.
     Catalog(CatalogArgs),
+    /// Build a store in the process, then run readers and writers while a
+    /// full pack and a pack in steps run on copies of it, and report the
+    /// latencies of the reads and the commits (F26).
+    Pack(PackArgs),
+}
+
+#[derive(Debug, Args)]
+struct PackArgs {
+    /// A new or empty directory for the stores of the run. The run removes
+    /// what it writes there.
+    #[arg(long, value_name = "DIR")]
+    dir: PathBuf,
+    /// The live objects.
+    #[arg(long, default_value = "20000", value_name = "N", value_parser = positive)]
+    live: usize,
+    /// The revisions of each live object before the pack, the current one
+    /// included.
+    #[arg(long, default_value = "3", value_name = "N", value_parser = positive)]
+    revisions: usize,
+    /// The objects that no object refers to.
+    #[arg(long, default_value = "200000", value_name = "N")]
+    garbage: usize,
+    /// The threads that read.
+    #[arg(long, default_value = "4", value_name = "N", value_parser = positive)]
+    readers: usize,
+    /// The threads that commit.
+    #[arg(long, default_value = "2", value_name = "N", value_parser = positive)]
+    writers: usize,
+    /// The time of the baseline of each mode, without a pack, in seconds.
+    #[arg(long, default_value = "5", value_name = "SECONDS", value_parser = seconds_or_zero)]
+    baseline_seconds: f64,
+    /// The rows of a step of the mode steps: the default of a store.
+    #[arg(long, default_value = "100", value_name = "ROWS", value_parser = positive)]
+    pack_step: usize,
+    /// The pause after each step of the mode steps, in milliseconds: the
+    /// default of a store.
+    #[arg(long, default_value = "2", value_name = "MILLISECONDS")]
+    pack_pause: u64,
+    /// The seed of the readers.
+    #[arg(long, default_value = "0")]
+    seed: u64,
 }
 
 #[derive(Debug, Args)]
@@ -365,6 +410,27 @@ fn main() -> ExitCode {
             run("saturate", load::saturate(addr, settings))
         }
         Command::Catalog(args) => catalog_command(args),
+        Command::Pack(args) => {
+            let settings = PackSettings {
+                dir: args.dir,
+                live: args.live,
+                revisions: args.revisions,
+                garbage: args.garbage,
+                readers: args.readers,
+                writers: args.writers,
+                baseline_seconds: args.baseline_seconds,
+                step: args.pack_step,
+                pause_ms: args.pack_pause,
+                seed: args.seed,
+            };
+            match zoe_bench::pack::pack(&settings) {
+                Ok(report) => print("pack", &report),
+                Err(e) => {
+                    eprintln!("zoe-bench pack: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
     }
 }
 

@@ -67,6 +67,16 @@
 //! So each batch stays one backend write, whole or absent, and a later
 //! pack at the same tid removes what the stopped pack left.
 //!
+//! The steps (ADR 0066, section 8). A step is one batch. `Store::pack` and
+//! `Store::pack_until` run in steps of at most `Options::pack_step` rows,
+//! and pause `Options::pack_pause` after each step, with no lock and no
+//! backend transaction held, so the commits that waited run. A commit
+//! waits for at most one step. The mark is not cut into steps: it holds
+//! no lock. `Store::pack_full` runs the full pack of `zoe pack`: batches of
+//! 1,000 and no pause. The steps and the batches remove the same rows, so
+//! a pack in steps and a full pack at one tid leave the same store. A pack
+//! keeps its state in memory only: the next pack marks again.
+//!
 //! Each batch runs in a `tracing` span `pack_batch`, with the field
 //! `records`, the number of records that it removes. The span changes
 //! nothing of what the batch removes.
@@ -141,10 +151,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use zoe_pickle::{PersistentId, decode_class_name, persistent_ids};
 
 use crate::backend::{Backend, TxnMeta, Windowed, WriteTxn};
+use crate::clock::Waiter;
 use crate::error::{Result, ZoeError};
 use crate::format::text as keys;
 use crate::format::window::WindowHeader;
@@ -161,9 +173,15 @@ pub use window::{PackRevert, PackWindow, WindowCheck, WindowFinding, WindowsClos
 /// The oid of the root object.
 const ROOT: Oid = Oid(0);
 
-/// The number of records, or of text deltas, that `Store::pack` removes
+/// The number of records, or of text deltas, that the full pack removes
 /// in one batch.
 const BATCH: usize = 1000;
+
+/// The most rows of one step of a pack by default (ADR 0066, section 8).
+pub(crate) const DEFAULT_STEP: usize = 100;
+
+/// The pause after each step of a pack by default.
+pub(crate) const DEFAULT_PAUSE: Duration = Duration::from_millis(2);
 
 /// The number of record keys that one read of the key scan asks for.
 const KEY_CHUNK: usize = 4096;
@@ -245,6 +263,116 @@ pub(crate) struct PackState {
     written: Mutex<Option<Noted>>,
     /// The tid of each `PackCap` that a holder holds.
     caps: Arc<Mutex<Caps>>,
+    /// The test hook of the steps.
+    #[cfg(feature = "testing")]
+    hook: Mutex<StepHook>,
+}
+
+/// The kind of the rows of one step of a pack or of a close, as the test
+/// hook of the steps gets it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepKind {
+    /// Records that the step removes or moves, kept revisions included.
+    Records,
+    /// Text deltas.
+    Deltas,
+    /// The clear deltas: the last step of the deltas holds each one.
+    Clears,
+    /// Marks that a pack with `Options::pack_keep` false removes.
+    Marks,
+    /// Kept revisions that no mark names.
+    Kept,
+    /// Transaction rows that keep no record.
+    EmptyRows,
+    /// The headers of the windows that the close finds due.
+    Headers,
+    /// Rows of windows without a header that the close removes.
+    Window,
+}
+
+/// The test hook of the steps: it runs in each step under the commit
+/// sequencer, before the backend commit, with the kind and the number of
+/// the rows of the step.
+#[cfg(feature = "testing")]
+#[derive(Default)]
+struct StepHook(Option<Arc<dyn Fn(StepKind, usize) + Send + Sync>>);
+
+#[cfg(feature = "testing")]
+impl std::fmt::Debug for StepHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "StepHook(set)"
+        } else {
+            "StepHook(none)"
+        })
+    }
+}
+
+impl PackState {
+    /// Set the test hook of the steps.
+    #[cfg(feature = "testing")]
+    pub(crate) fn set_hook(&self, hook: Option<Arc<dyn Fn(StepKind, usize) + Send + Sync>>) {
+        lock(&self.hook).0 = hook;
+    }
+
+    /// Run the test hook of the steps for a step of `rows` rows of `kind`.
+    /// The caller holds the commit sequencer.
+    #[cfg(feature = "testing")]
+    fn step(&self, kind: StepKind, rows: usize) {
+        let hook = lock(&self.hook).0.clone();
+        if let Some(hook) = hook {
+            hook(kind, rows);
+        }
+    }
+
+    /// Do nothing: a build without the test hook.
+    #[cfg(not(feature = "testing"))]
+    fn step(&self, _kind: StepKind, _rows: usize) {}
+}
+
+/// The steps of a pack or of a close (ADR 0066, section 8): the most rows
+/// of a step, and what runs after each step: the stop, then the pause.
+pub(super) struct Steps<'s, F> {
+    store: &'s Store,
+    /// The most rows of a step, 1 or more.
+    pub(super) size: usize,
+    /// The pause after each step.
+    pause: Duration,
+    /// The waiter of the pauses, from the store clock, so a simulator
+    /// runs them on its own time.
+    waiter: Option<Arc<dyn Waiter>>,
+    /// The stop: true ends the pack or the close with `Closed`.
+    stop: F,
+}
+
+impl<'s, F: FnMut() -> bool> Steps<'s, F> {
+    /// Return the steps of at most `size` rows, a size of 0 is 1, with a
+    /// pause of `pause` and the stop `stop`.
+    pub(super) fn new(store: &'s Store, size: usize, pause: Duration, stop: F) -> Self {
+        Steps {
+            store,
+            size: size.max(1),
+            pause,
+            waiter: None,
+            stop,
+        }
+    }
+
+    /// End a step: fail with `Closed` when the stop returns true, else
+    /// pause with no lock and no backend transaction held. The pause can
+    /// end early: a waiter can return before its timeout.
+    pub(super) fn ended(&mut self) -> Result<()> {
+        if (self.stop)() {
+            return Err(ZoeError::Closed);
+        }
+        if !self.pause.is_zero() {
+            let store = self.store;
+            self.waiter
+                .get_or_insert_with(|| store.clock.waiter())
+                .wait(self.pause);
+        }
+        Ok(())
+    }
 }
 
 /// The tids of the caps of the packs of one store, by id of the cap. The
@@ -381,19 +509,33 @@ impl Store {
     /// reader can reach. It removes only the old revisions, and the
     /// objects whose newest record at or before `at` is a deletion.
     ///
-    /// This is `pack_in_batches` with batches of 1,000 records or text
-    /// deltas and nothing between them.
+    /// The pack runs in steps (ADR 0066, section 8): each step removes at
+    /// most `Options::pack_step` records, text deltas, kept revisions or
+    /// empty transaction rows in one backend write under the commit
+    /// sequencer, then the pack pauses `Options::pack_pause` with no lock
+    /// held. So a commit waits for at most one step. The close of the due
+    /// windows at the start of the pack runs in the same steps. The result
+    /// is the result of `pack_full` at the same tid.
     pub fn pack(&self, at: Tid) -> Result<PackReport> {
-        self.pack_in_batches(at, BATCH, || {})
+        self.pack_until(at, || false)
     }
 
-    /// Pack the store at `at`, as `pack` does, in batches of at most
+    /// Pack the store at `at` as the full pack of `zoe pack`: batches of
+    /// 1,000 records or text deltas, and no pause between them. Its close
+    /// of the due windows takes batches of 1,000 rows too. The other packs
+    /// run in steps (`pack`). With no commit between them, a full pack and
+    /// a pack in steps at one tid leave the same rows.
+    pub fn pack_full(&self, at: Tid) -> Result<PackReport> {
+        self.pack_or_stop(at, Steps::new(self, BATCH, Duration::ZERO, || false), || {})
+    }
+
+    /// Pack the store at `at`, as `pack_full` does, in batches of at most
     /// `batch` records or text deltas, and one last batch of the deltas
     /// with every clear delta that it removes. `between` runs after each
-    /// batch. It runs without
-    /// the commit sequencer and without a backend transaction, so reads
-    /// and commits can run then. Only a second pack or a dry run waits.
-    /// Readers and commits continue during the whole pack.
+    /// batch, with no pause. It runs without the commit sequencer and
+    /// without a backend transaction, so reads and commits can run then.
+    /// Only a second pack or a dry run waits. Readers and commits continue
+    /// during the whole pack.
     ///
     /// The pack packs at the lower of `at` and the last tid. A pack at a
     /// tid before the last pack does nothing. A batch of 0 is a batch of
@@ -411,39 +553,39 @@ impl Store {
         batch: usize,
         mut between: impl FnMut(),
     ) -> Result<PackReport> {
-        self.pack_or_stop(
-            at,
-            batch,
-            || {},
-            || {
-                between();
-                false
-            },
-        )
+        let steps = Steps::new(self, batch, Duration::ZERO, || {
+            between();
+            false
+        });
+        self.pack_or_stop(at, steps, || {})
     }
 
-    /// Pack the store at `at`, as `pack` does, and stop between two
-    /// batches when `stop` returns true. `stop` runs after each batch,
-    /// as `between` of `pack_in_batches` runs. It does not run during the
-    /// mark, so a stop during the mark waits for the mark and the first
-    /// batch. At most one batch runs after the stop.
+    /// Pack the store at `at` in steps, as `pack` does, and stop between
+    /// two steps when `stop` returns true. `stop` runs after each step,
+    /// before the pause, the steps of the close of the due windows
+    /// included. It does not run during the mark, so a stop during the
+    /// mark waits for the mark and the first step. At most one step runs
+    /// after the stop.
     ///
     /// A stopped pack ends with `Closed` and removes no more records. Each
-    /// batch is one backend write, so the store keeps the records of the
-    /// batches that did not run, and it opens without repair. A later
-    /// pack at the same tid removes what the stopped pack left.
+    /// step is one backend write, so the store keeps the records of the
+    /// steps that did not run, and it opens without repair. The pack keeps
+    /// nothing across its end: a later pack at the same tid marks again
+    /// and removes what the stopped pack left.
     pub fn pack_until(&self, at: Tid, stop: impl FnMut() -> bool) -> Result<PackReport> {
-        self.pack_or_stop(at, BATCH, || {}, stop)
+        let steps = Steps::new(self, self.pack_step, self.pack_pause, stop);
+        self.pack_or_stop(at, steps, || {})
     }
 
-    /// Pack the store at `at`, as `pack` does, and call `after_caps` once
-    /// the pack read the caps of the store and released the commit
+    /// Pack the store at `at`, as `pack_full` does, and call `after_caps`
+    /// once the pack read the caps of the store and released the commit
     /// sequencer, before its mark and its first removal. This is a hook
     /// of the tests: a cap taken while `after_caps` runs does not hold the
     /// pack.
     #[cfg(feature = "testing")]
     pub fn pack_after_caps(&self, at: Tid, after_caps: impl FnOnce()) -> Result<PackReport> {
-        self.pack_or_stop(at, BATCH, after_caps, || false)
+        let steps = Steps::new(self, BATCH, Duration::ZERO, || false);
+        self.pack_or_stop(at, steps, after_caps)
     }
 
     /// Tell if a pack at `tid` removes nothing because the store is a fork
@@ -453,23 +595,23 @@ impl Store {
         self.fork_info().is_some_and(|info| tid <= info.tid)
     }
 
-    /// Pack the store at `at` in batches of at most `batch` records or text
-    /// deltas, as `pack_in_batches` does. `after_caps` runs once after the
-    /// pack read the caps. After each batch, stop with `Closed` when `stop`
-    /// returns true.
+    /// Pack the store at `at` in `steps`: at most `steps.size` records or
+    /// text deltas in each, as `pack_in_batches` says. `after_caps` runs
+    /// once after the pack read the caps. After each step, stop with
+    /// `Closed` when the stop of `steps` returns true, else pause.
     fn pack_or_stop(
         &self,
         at: Tid,
-        batch: usize,
+        mut steps: Steps<'_, impl FnMut() -> bool>,
         after_caps: impl FnOnce(),
-        mut stop: impl FnMut() -> bool,
     ) -> Result<PackReport> {
         self.writable()?;
         let _running = lock(&self.packing.running);
         // The time of the pack is the time of its start. The windows that
         // are due close before the mark (ADR 0066, section 6).
         let now = millis(self.clock.now());
-        self.close_due(batch.max(1), now)?;
+        self.close_due(now, &mut steps)?;
+        let batch = steps.size;
         let (tid, last, watermark) = {
             let sequencer = self.lock_sequencer();
             let last = (*sequencer).ok_or(ZoeError::Halted)?;
@@ -495,41 +637,35 @@ impl Store {
         // The deltas first, the text deltas in key order, then the clear
         // deltas in the last batch of the deltas.
         loop {
-            let removals = pack.plan_deltas(batch.max(1))?;
+            let removals = pack.plan_deltas(batch)?;
             if removals.is_empty() {
                 break;
             }
-            batch_span(0, removals.len()).in_scope(|| pack.remove_deltas(removals))?;
-            if stop() {
-                return Err(ZoeError::Closed);
-            }
+            batch_span(0, removals.len()).in_scope(|| pack.remove_deltas(removals, false))?;
+            steps.ended()?;
         }
         // The clear deltas need no bound: a clear empties a whole index,
         // so a store has few of them, and the store keeps them in memory.
         // One batch removes every clear only after every dead text.
         let clears = pack.take_clears()?;
         if !clears.is_empty() {
-            batch_span(0, clears.len()).in_scope(|| pack.remove_deltas(clears))?;
-            if stop() {
-                return Err(ZoeError::Closed);
-            }
+            batch_span(0, clears.len()).in_scope(|| pack.remove_deltas(clears, true))?;
+            steps.ended()?;
         }
         // A pack that obeys no mark of the table removes them first, so a
         // stop or a crash leaves no mark of a record that it removed.
         if !pack.keeping.table {
             loop {
-                let keys = pack.plan_marks(batch.max(1))?;
+                let keys = pack.plan_marks(batch)?;
                 if keys.is_empty() {
                     break;
                 }
                 batch_span(0, 0).in_scope(|| pack.remove_marks(keys))?;
-                if stop() {
-                    return Err(ZoeError::Closed);
-                }
+                steps.ended()?;
             }
         }
         loop {
-            let removals = pack.plan(batch.max(1))?;
+            let removals = pack.plan(batch)?;
             if removals.is_empty() {
                 if pack.watermark.is_some() {
                     batch_span(0, 0).in_scope(|| pack.remove(Vec::new()))?;
@@ -537,27 +673,21 @@ impl Store {
                 break;
             }
             batch_span(removals.len(), 0).in_scope(|| pack.remove(removals))?;
-            if stop() {
-                return Err(ZoeError::Closed);
-            }
+            steps.ended()?;
         }
         // The kept revisions that no mark names go after the batches of
         // the records, so a revision that this pack moved stays.
         loop {
-            let removals = pack.plan_kept(batch.max(1))?;
+            let removals = pack.plan_kept(batch)?;
             if removals.is_empty() {
                 break;
             }
             batch_span(removals.len(), 0).in_scope(|| pack.remove_kept(removals))?;
-            if stop() {
-                return Err(ZoeError::Closed);
-            }
+            steps.ended()?;
         }
         let mut from = Tid::ZERO;
-        while let Some(next) = pack.remove_empty_rows(from, batch.max(1))? {
-            if stop() {
-                return Err(ZoeError::Closed);
-            }
+        while let Some(next) = pack.remove_empty_rows(from, batch)? {
+            steps.ended()?;
             from = next;
         }
         Ok(pack.report)
@@ -1097,6 +1227,7 @@ impl<'s> Pack<'s> {
             // No finish runs from here to the commit below.
             self.mark_written()?;
             let removed = self.confirm(removals);
+            store.packing.step(StepKind::Records, removed.len());
             let values = self.commit(&removed, &mut sequencer)?;
             self.report.derivations += values;
             removed
@@ -1248,6 +1379,7 @@ impl<'s> Pack<'s> {
         if sequencer.is_none() {
             return Err(ZoeError::Halted);
         }
+        self.store.packing.step(StepKind::EmptyRows, empty.len());
         let written = (|| {
             let mut write = backend.begin_write()?;
             let floor = crate::outbox::feed_floor(&*write, backend.frames())?;
@@ -1470,8 +1602,9 @@ impl<'s> Pack<'s> {
     }
 
     /// Remove `removals` in one backend write transaction under the commit
-    /// sequencer, as `remove` removes records.
-    fn remove_deltas(&mut self, removals: Vec<DeltaRemoval>) -> Result<()> {
+    /// sequencer, as `remove` removes records. `clears` is true for the
+    /// last step of the deltas, which holds the clear deltas.
+    fn remove_deltas(&mut self, removals: Vec<DeltaRemoval>, clears: bool) -> Result<()> {
         let store = self.store;
         // Most of the marking happens here, outside the commit sequencer.
         self.mark_written()?;
@@ -1483,6 +1616,12 @@ impl<'s> Pack<'s> {
             // No finish runs from here to the commit below.
             self.mark_written()?;
             let removed = self.confirm_deltas(removals);
+            let kind = if clears {
+                StepKind::Clears
+            } else {
+                StepKind::Deltas
+            };
+            store.packing.step(kind, removed.len());
             let written = (|| {
                 let mut write = store.backend.begin_write()?;
                 for removal in &removed {
@@ -2044,15 +2183,11 @@ mod tests {
         let vfs = built.durable_copy();
         let store = Store::open_vfs(vfs.clone()).unwrap();
         let mut batches = 0;
-        let stopped = store.pack_or_stop(
-            last,
-            2,
-            || {},
-            || {
-                batches += 1;
-                batches == 2
-            },
-        );
+        let steps = Steps::new(&store, 2, Duration::ZERO, || {
+            batches += 1;
+            batches == 2
+        });
+        let stopped = store.pack_or_stop(last, steps, || {});
         assert!(matches!(stopped, Err(ZoeError::Closed)), "{stopped:?}");
         assert_eq!(batches, 2);
         assert_eq!(store.backend.pack_watermark().unwrap(), last);

@@ -6,6 +6,10 @@
 //! computes it. The command reads the time through the `Clock` trait, so a
 //! test can give its own time.
 //!
+//! The pack is the full pack (`Store::pack_full`): batches of 1,000 rows
+//! and no pause between them, because no other process holds the store.
+//! The packs of `zoe serve` run in steps (ADR 0066, section 8).
+//!
 //! `--pack-retention N` moves the rows that the pack removes into a
 //! retention window that closes N days after the pack. `--revert` gives
 //! back the window of the pack at the pack watermark (ADR 0066, section
@@ -148,7 +152,9 @@ pub(super) fn run(args: &PackArgs, clock: &dyn Clock, out: &mut dyn Write) -> Re
         (report, title)
     } else {
         let store = open_existing(path, options)?;
-        let report = store.pack(at).map_err(|e| store_failure(path, e))?;
+        // `zoe pack` runs offline, so it runs the full pack: batches of 1,000
+        // and no pause (ADR 0066, section 8).
+        let report = store.pack_full(at).map_err(|e| store_failure(path, e))?;
         let title = format!(
             "Packed the store {} as of tid {}. It removed:",
             path.display(),

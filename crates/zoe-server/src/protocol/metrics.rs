@@ -71,6 +71,10 @@
 //! - `zoe_pack_window_bytes`: the bytes of the rows of the retention
 //!   windows of the store, as the last walk of the sweep read them (ADR
 //!   0066).
+//! - `zoe_pack_steps_total`: the steps of the packs of the clients (ADR
+//!   0066, section 8). Each step is one backend write under the commit
+//!   sequencer, the steps of the close of the due windows at the start of
+//!   a pack included.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -229,6 +233,8 @@ pub(crate) struct Metrics {
     /// The end of the last whole walk of the scrub, in seconds since the
     /// Unix epoch. 0 before the end of the first walk.
     pub(crate) scrub_last_end: AtomicU64,
+    /// The steps of the packs of the clients.
+    pub(crate) pack_steps: AtomicU64,
 }
 
 impl Metrics {
@@ -374,6 +380,7 @@ impl Default for Metrics {
             scrub_frames: AtomicU64::new(0),
             scrub_faults: AtomicU64::new(0),
             scrub_last_end: AtomicU64::new(0),
+            pack_steps: AtomicU64::new(0),
         }
     }
 }
@@ -786,6 +793,13 @@ pub(crate) fn render(storages: &[Exported]) -> String {
         "gauge",
         "The end of the last whole walk of the scrub of the store, in seconds since the Unix epoch; 0 before the first one.",
         &|s| get(&s.metrics.scrub_last_end),
+    );
+    scalar(
+        &mut out,
+        "zoe_pack_steps_total",
+        "counter",
+        "The number of steps of the packs of the store that the clients asked for: each is one backend write under the commit sequencer.",
+        &|s| get(&s.metrics.pack_steps),
     );
     out
 }

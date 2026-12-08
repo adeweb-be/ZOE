@@ -59,6 +59,8 @@ def test_the_keys_are_the_options_of_zoe_serve():
         "read-only",
         "pack-gc",
         "pack-retention",
+        "pack-step",
+        "pack-pause",
         "quota",
         "outbox-max-age",
         "encryption-key-file",
@@ -136,6 +138,29 @@ def test_pack_retention_goes_to_the_file_and_to_its_table(tmp_path):
     assert config["storages"]["kept"]["pack-retention"] == 30
     # A store without the key takes the key of the section.
     assert "pack-retention" not in config["storages"]["main"]
+
+
+def test_pack_step_and_pack_pause_go_to_the_file_and_to_their_table(tmp_path):
+    found = section(
+        tmp_path,
+        "pack-step 500",
+        "pack-pause 5",
+        "<storage paced>",
+        "  path /var/zoe/paced",
+        "  pack-step 50",
+        "  pack-pause 0",
+        "</storage>",
+        "<storage main>",
+        "  path /var/zoe/main",
+        "</storage>",
+    )
+    config = tomllib.loads(serve.toml(found))
+    assert (config["pack-step"], config["pack-pause"]) == ("500", "5")
+    paced = config["storages"]["paced"]
+    assert (paced["pack-step"], paced["pack-pause"]) == (50, 0)
+    # A store without the keys takes the keys of the section.
+    assert "pack-step" not in config["storages"]["main"]
+    assert "pack-pause" not in config["storages"]["main"]
 
 
 def test_quota_goes_to_the_file_and_to_its_table(tmp_path):

@@ -2,6 +2,7 @@
 //! calls that are not calls of the transaction. These calls run on many
 //! threads at once.
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -1081,10 +1082,17 @@ impl Session {
     /// read-only. A store that the server opened read-only refuses the pack
     /// with `ReadOnlyError`.
     ///
+    /// The pack runs in steps (ADR 0066, section 8): each step is one
+    /// backend write of at most `pack-step` rows under the commit
+    /// sequencer, then a pause of `pack-pause`. So a commit of another
+    /// connection waits for at most one step. `zoe_pack_steps_total`
+    /// counts the steps.
+    ///
     /// When the server stops, or a drain of the storage closes the
-    /// connection, the pack stops between two batches and fails with
+    /// connection, the pack stops between two steps and fails with
     /// `StorageError`. It does not stop during the mark. The store
-    /// keeps what the pack did not remove, and the next pack removes it.
+    /// keeps what the pack did not remove, and the next pack marks again
+    /// and removes it.
     fn pack(&self, args: Args<'_>) -> Result<Value, Fault> {
         // A pack deletes data. A read-only client may not pack. A
         // connection that registered read-only by its own choice packs, as
@@ -1110,8 +1118,13 @@ impl Session {
         let invalidations = &self.storage.invalidations;
         let tid = tid.min(invalidations.published());
         let stopping = &self.stopping;
+        let steps = &self.storage.metrics.pack_steps;
+        // The stop runs after each step of the pack: it counts the step.
         self.store
-            .pack_until(tid, || stopping.is_set())
+            .pack_until(tid, || {
+                steps.fetch_add(1, Ordering::Relaxed);
+                stopping.is_set()
+            })
             .map_err(|error| match error {
                 // A drain closed the connection, and the server goes on.
                 ZoeError::Closed if !self.storage.maintenance.serves() => {

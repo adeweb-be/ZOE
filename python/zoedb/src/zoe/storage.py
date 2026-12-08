@@ -116,7 +116,8 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
     """A ZODB storage in the directory `path`, in this process.
 
     `Storage(path, *, read_only=False, lock_timeout=None, blob_dir=None,
-    pack_gc=True, pack_retention=0, compression=None, structural_merges=None,
+    pack_gc=True, pack_retention=0, pack_step=None, pack_pause=None,
+    compression=None, structural_merges=None,
     structural_merge_classes=None, posting_dicts=None,
     resolution_log=None)` opens the store in `path` and creates the
     directory when it is missing.
@@ -171,6 +172,14 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
     window, no read sees them. The storage closes each window whose close
     time passed, once a minute, whatever its own `pack_retention`. The store
     does not record `pack_retention`, so each open gives it.
+
+    A pack runs in steps (ADR 0066, section 8): each step removes at most
+    `pack_step` rows in one write, then the pack pauses `pack_pause`
+    milliseconds, so the commits that wait for the step run. `None` keeps
+    the default of the store: 100 rows and 2 milliseconds. `pack_step` is 1
+    or more, and `pack_pause` 0 or more; another value raises `ValueError`.
+    The close of the retention windows runs in the same steps. The store
+    does not record them, so each open gives them.
 
     `encryption_key_file` is a file that holds the wrapping key of an
     encrypted store, and `encryption_key_command` a command that prints it,

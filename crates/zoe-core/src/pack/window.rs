@@ -19,12 +19,15 @@
 //!
 //! The close removes each window whose close time is due. It removes the
 //! header of each such window in a write of its own, then the rows of
-//! each window without a header, in batches, with their blob files behind
-//! an intent file. A pack runs the close before its mark, and the sweep of
-//! the skins runs it once a minute, when no pack runs.
+//! each window without a header, in steps, with their blob files behind
+//! an intent file. A pack runs the close before its mark, in the steps of
+//! the pack, and the sweep of the skins runs it once a minute, when no
+//! pack runs, in steps of `Options::pack_step` rows with a pause of
+//! `Options::pack_pause` after each. A stop between two steps ends it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Included, Unbounded};
+use std::time::Duration;
 
 use crate::backend::{Back, Backend, Bytes, TxnMeta, WriteTxn};
 use crate::error::{Result, ZoeError};
@@ -34,7 +37,7 @@ use crate::kv::millis;
 use crate::store::Store;
 use crate::types::{Oid, Tid};
 
-use super::{BATCH, lock};
+use super::{BATCH, StepKind, Steps, lock};
 
 /// The tags of the rows of a window, in the order in which a revert puts
 /// them back: the transaction rows, the records, the text deltas, the
@@ -414,34 +417,60 @@ impl Store {
         })
     }
 
-    /// Close the windows that are due, as `close_windows_in_batches` does,
-    /// in batches of 1,000 rows.
+    /// Close the windows that are due, in steps, as `close_windows_until`
+    /// does, with no stop.
     pub fn close_windows(&self) -> Result<WindowsClosed> {
-        self.close_windows_in_batches(BATCH)
+        self.close_windows_until(|| false)
     }
 
     /// Close each window that is due (ADR 0066, section 6): an open window
     /// whose close time is at or before the time of the store clock. First
     /// remove the header of each due window in a backend write of its own,
-    /// then the rows of each window without a header, at most `batch` rows
-    /// in each backend write under the commit sequencer. Before each write,
-    /// an intent file names the blob files of its rows. After the write,
-    /// remove the files and the intent. A batch of 0 is a batch of 1.
+    /// then the rows of each window without a header, at most
+    /// `Options::pack_step` rows in each backend write under the commit
+    /// sequencer, with a pause of `Options::pack_pause` after each write.
+    /// Before each write, an intent file names the blob files of its rows.
+    /// After the write, remove the files and the intent.
+    ///
+    /// `stop` runs after each write, before the pause. When it returns
+    /// true, the close ends with `Closed`. A stopped close leaves the store
+    /// of a crash between two writes: the windows without a header stay,
+    /// and the next close goes on.
     ///
     /// The close holds the lock of a pack. While a pack runs, it does
     /// nothing: the pack runs its own close. A read-only store refuses it
     /// with `ReadOnly`, and a halted store with `Halted`.
+    pub fn close_windows_until(&self, stop: impl FnMut() -> bool) -> Result<WindowsClosed> {
+        self.writable()?;
+        let Ok(_running) = self.packing.running.try_lock() else {
+            return Ok(WindowsClosed::default());
+        };
+        let mut steps = Steps::new(self, self.pack_step, self.pack_pause, stop);
+        self.close_due(millis(self.clock.now()), &mut steps)
+    }
+
+    /// Close the windows that are due, as `close_windows_until` does, in
+    /// batches of at most `batch` rows, with no pause and no stop. A batch
+    /// of 0 is a batch of 1.
     pub fn close_windows_in_batches(&self, batch: usize) -> Result<WindowsClosed> {
         self.writable()?;
         let Ok(_running) = self.packing.running.try_lock() else {
             return Ok(WindowsClosed::default());
         };
-        self.close_due(batch.max(1), millis(self.clock.now()))
+        let mut steps = Steps::new(self, batch, Duration::ZERO, || false);
+        self.close_due(millis(self.clock.now()), &mut steps)
     }
 
-    /// Close the windows that are due at `now`, in milliseconds, in batches
-    /// of at most `batch` rows. The caller holds the lock of a pack.
-    pub(super) fn close_due(&self, batch: usize, now: u64) -> Result<WindowsClosed> {
+    /// Close the windows that are due at `now`, in milliseconds, in
+    /// `steps`: at most `steps.size` rows in each write, and the stop and
+    /// the pause of `steps` after each write. The caller holds the lock of
+    /// a pack.
+    pub(super) fn close_due(
+        &self,
+        now: u64,
+        steps: &mut Steps<'_, impl FnMut() -> bool>,
+    ) -> Result<WindowsClosed> {
+        let batch = steps.size;
         let rows = self.own_rows();
         let frames = rows.frames();
         let mut closed = WindowsClosed::default();
@@ -471,11 +500,13 @@ impl Store {
         }
         if !closed.windows.is_empty() {
             self.write_window(|write| {
+                self.packing.step(StepKind::Headers, closed.windows.len());
                 for &pack in &closed.windows {
                     write.remove_window_row(&window::header_key(pack))?;
                 }
                 Ok(())
             })?;
+            steps.ended()?;
         }
         // The rows of each window without a header, in key order. The scan
         // jumps over the rows of a window that keeps its header.
@@ -521,6 +552,7 @@ impl Store {
             }
             closed.rows += doomed.len() as u64;
             self.remove_window_rows(&doomed)?;
+            steps.ended()?;
         }
     }
 
@@ -570,6 +602,7 @@ impl Store {
             intents.push(blobs.intend_removal(*tid, oids)?);
         }
         self.write_window(|write| {
+            self.packing.step(StepKind::Window, doomed.len());
             for (key, _) in doomed {
                 write.remove_window_row(key)?;
             }

@@ -172,6 +172,14 @@ def count(value):
     return number
 
 
+def pack_step(value):
+    """Return the most rows of one step of a pack: an int, 1 or more."""
+    number = count(value)
+    if number < 1:
+        raise ValueError("a step of a pack holds 1 row or more")
+    return number
+
+
 def window_tids(value):
     """Return the change sets of the mirror window: an int, 1 or more."""
     number = count(value)
@@ -200,6 +208,8 @@ KEYS = {
     "read-only": stock_datatypes["boolean"],
     "pack-gc": stock_datatypes["boolean"],
     "pack-retention": count,
+    "pack-step": pack_step,
+    "pack-pause": count,
     "compression": compression,
     "cache-size": cache_size,
     "max-record-size": size_limit,
@@ -291,6 +301,8 @@ def open_storage(settings):
         blob_dir=os.path.expanduser(blob_dir) if blob_dir else None,
         pack_gc=settings.get("pack-gc", True),
         pack_retention=settings.get("pack-retention", 0),
+        pack_step=settings.get("pack-step"),
+        pack_pause=settings.get("pack-pause"),
         compression=settings.get("compression"),
         cache_size=settings.get("cache-size"),
         max_record_size=settings.get("max-record-size"),

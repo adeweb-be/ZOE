@@ -22,6 +22,12 @@ pub(crate) const READ_ONLY: bool = false;
 /// A pack collects garbage.
 pub(crate) const PACK_GC: bool = true;
 
+/// The most rows of one step of a pack (ADR 0066, section 8).
+pub(crate) const PACK_STEP: u64 = 100;
+
+/// The pause after each step of a pack, in milliseconds.
+pub(crate) const PACK_PAUSE: u64 = 2;
+
 /// The longest time that a consumer of the outbox can fall behind before
 /// the sweep drops it, in whole seconds: 7 days.
 pub(crate) const OUTBOX_MAX_AGE: &str = "604800";

@@ -88,6 +88,8 @@ pub struct StorageOptions {
     pub(super) encryption_key: Option<WrappingKey>,
     pub(super) outbox_max_age: Option<Duration>,
     pub(super) pack_retention: Option<u64>,
+    pub(super) pack_step: Option<u64>,
+    pub(super) pack_pause: Option<Duration>,
 }
 
 impl StorageOptions {
@@ -104,6 +106,8 @@ impl StorageOptions {
             encryption_key: None,
             outbox_max_age: None,
             pack_retention: None,
+            pack_step: None,
+            pack_pause: None,
         }
     }
 
@@ -175,6 +179,24 @@ impl StorageOptions {
         self.pack_retention = Some(days);
         self
     }
+
+    /// Run the packs of the store in steps of at most `rows` rows (ADR
+    /// 0066, section 8): the store gets `Options::pack_step`. Without this
+    /// call, the store takes [`ServeOptions::pack_step`].
+    #[must_use]
+    pub fn pack_step(mut self, rows: u64) -> Self {
+        self.pack_step = Some(rows);
+        self
+    }
+
+    /// Pause `pause` after each step of a pack of the store: the store gets
+    /// `Options::pack_pause`. Without this call, the store takes
+    /// [`ServeOptions::pack_pause`].
+    #[must_use]
+    pub fn pack_pause(mut self, pause: Duration) -> Self {
+        self.pack_pause = Some(pause);
+        self
+    }
 }
 
 /// The settings of a server.
@@ -205,6 +227,8 @@ pub struct ServeOptions {
     pub(super) pack_gc: bool,
     pub(super) outbox_max_age: Duration,
     pub(super) pack_retention: u64,
+    pub(super) pack_step: u64,
+    pub(super) pack_pause: Duration,
     pub(super) shared_blob_dir: bool,
     pub(super) tls: Option<TlsOptions>,
     pub(super) structural_merges: StructuralMerges,
@@ -255,6 +279,8 @@ impl ServeOptions {
             pack_gc: defaults::PACK_GC,
             outbox_max_age: DEFAULT_OUTBOX_MAX_AGE,
             pack_retention: 0,
+            pack_step: defaults::PACK_STEP,
+            pack_pause: Duration::from_millis(defaults::PACK_PAUSE),
             shared_blob_dir: false,
             tls: None,
             structural_merges: StructuralMerges::default(),
@@ -520,6 +546,24 @@ impl ServeOptions {
         self
     }
 
+    /// Run the packs of each store in steps of at most `rows` rows (ADR
+    /// 0066, section 8), in each store whose [`StorageOptions::pack_step`]
+    /// gives no other number. Without this call, a step holds 100 rows.
+    #[must_use]
+    pub fn pack_step(mut self, rows: u64) -> Self {
+        self.pack_step = rows;
+        self
+    }
+
+    /// Pause `pause` after each step of a pack of each store whose
+    /// [`StorageOptions::pack_pause`] gives no other time. Without this
+    /// call, the pause is 2 ms.
+    #[must_use]
+    pub fn pack_pause(mut self, pause: Duration) -> Self {
+        self.pack_pause = pause;
+        self
+    }
+
     /// Accept `storeBlobShared` when `shared` is true: the clients share
     /// the blob directory of each store, and give the name of a blob file
     /// in the directory of its oid. `Server::start` then makes the blob
@@ -645,6 +689,9 @@ impl ServeOptions {
         options.pack_gc = self.pack_gc && storage.pack_gc;
         options.outbox_max_age = storage.outbox_max_age.unwrap_or(self.outbox_max_age);
         options.pack_retention = storage.pack_retention.unwrap_or(self.pack_retention);
+        let step = storage.pack_step.unwrap_or(self.pack_step);
+        options.pack_step = usize::try_from(step).unwrap_or(usize::MAX);
+        options.pack_pause = storage.pack_pause.unwrap_or(self.pack_pause);
         options.quota = storage.quota;
         options.encryption_key.clone_from(&storage.encryption_key);
         options.structural_merges = self.structural_merges.clone();
