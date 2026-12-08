@@ -877,10 +877,15 @@ mod tests {
         one.metrics.count_derivation("plone.scale", "hit");
         one.metrics.count_derivation("plone.scale", "hit");
         one.metrics.set_pack_window_bytes(zoe_core::Tid(7), 1_234);
+        one.metrics.pack_steps.fetch_add(3, Ordering::Relaxed);
         let text = render(&[one, exported("a\"b")]);
-        assert_eq!(text.matches("# TYPE ").count(), 35);
+        assert_eq!(text.matches("# TYPE ").count(), 36);
         assert!(
             text.contains("zoe_pack_window_bytes{storage=\"1\"} 1234\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("zoe_pack_steps_total{storage=\"1\"} 3\n"),
             "{text}"
         );
         assert!(

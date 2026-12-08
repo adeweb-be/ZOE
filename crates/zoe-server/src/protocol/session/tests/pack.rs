@@ -226,30 +226,30 @@ fn a_pack_whose_sizes_do_not_read_replies_nil_and_sends_no_info() {
 }
 
 #[test]
-fn the_stop_of_the_server_stops_a_pack_between_two_batches() {
+fn the_stop_of_the_server_stops_a_pack_between_two_steps() {
     let storage = storage("pack-stop", Queues::DEFAULT);
     let (stop, stopping) = Stopping::new();
     let (sending, _frames, _closing) = Sending::new(10, 10);
     let mut s = Client::stopping(Arc::clone(&storage), sending, stopping);
     let register = vec![Value::from("1"), Value::Boolean(false)];
     done(call(&mut s, "register", register));
-    // The root refers to nothing. The 1,500 other objects make two
-    // batches of the pack.
+    // The root refers to nothing. The 1,500 other objects make 15 steps
+    // of the pack, of 100 records by default.
     let oids: Vec<(u64, u64)> = (0..=1_500).map(|oid| (oid, 0)).collect();
     let tid = commit_with(&mut s, 1, Value::Map(vec![]), &oids, MAPPING);
 
     // The stop comes before the pack. The pack still runs its first
-    // batch, which removes the oldest 1,000 keys, then stops.
+    // step, which removes the oldest 100 keys, then stops.
     stop.send_replace(true);
     let pack = vec![Value::F64(4_102_444_799.0), Value::from(1)];
     let fault = failed(call(&mut s, "pack", pack.clone()));
     assert_eq!(fault, Fault::storage("pack stopped: the server stops"));
     let load = |s: &mut Client, oid: u64| call(s, "loadSerial", vec![p64(oid), p64(tid)]);
     assert_eq!(
-        failed(load(&mut s, 1_000)),
-        Fault::from(ZoeError::NotFound { oid: Oid(1_000) })
+        failed(load(&mut s, 100)),
+        Fault::from(ZoeError::NotFound { oid: Oid(100) })
     );
-    assert_eq!(done(load(&mut s, 1_001)), Value::Binary(MAPPING.to_vec()));
+    assert_eq!(done(load(&mut s, 101)), Value::Binary(MAPPING.to_vec()));
     drop(s);
 
     // A session that no stop reaches removes what the pack left.
