@@ -61,6 +61,11 @@
 //! keeps each consumer that it drops, and the next outbox call or `close`
 //! logs it.
 //!
+//! The retention window (ADR 0066): with `pack_retention` above 0, a pack
+//! moves the rows that it removes into a window. The thread of the sweep
+//! steps closes each window whose close time passed. It starts at the open
+//! of a store with a window, or at a pack that opens one.
+//!
 //! `table` holds the table of the open transactions and the part of the
 //! storage that the watcher shares. `resolution_log` holds the resolution
 //! log, and `blob` the take of a blob file.
@@ -269,7 +274,8 @@ impl Drop for Sweeper {
 /// store closes. When a step takes `SWEEP_LIMIT` keys or removes
 /// `SWEEP_LIMIT` messages, the next step runs at once. A step that fails
 /// waits for the next minute: a read-only or a halted store runs no step.
-/// Keep each consumer of the outbox that a step drops in `dropped`.
+/// Keep each consumer of the outbox that a step drops in `dropped`. After
+/// the steps of each minute, close the retention windows that are due.
 fn sweep(
     store: &Weak<Owned>,
     stop: &(Mutex<bool>, Condvar),
@@ -305,6 +311,12 @@ fn sweep(
                 break;
             }
         }
+        let Some(owned) = store.upgrade() else {
+            return;
+        };
+        // A failed close goes on at the next minute.
+        let _ = owned.store.close_windows();
+        drop(owned);
     }
 }
 
@@ -532,26 +544,27 @@ impl Storage {
 #[pymethods]
 impl Storage {
     /// Open the store in the directory `path`, and create it if necessary.
-    /// `lock_timeout` is the longest wait of a vote for its locks, in
-    /// seconds. `blob_dir` is the directory of the blob files, `None` for
-    /// `<path>/blobs`. The core takes it as `Options::blob_dir`. With
-    /// `pack_gc` false, a pack keeps the objects that no reader can reach:
-    /// the core takes it as `Options::pack_gc`. `compression` is the
-    /// compression of the records that the store writes, as text: `none`,
-    /// `zstd` or `zstd:LEVEL`; `None` keeps the default of the store. The
-    /// core takes it as `Options::compression`. `cache_size` is the most
-    /// bytes that the page cache of the store holds; `None` keeps the
-    /// default of the store, 1 GiB. The core takes it as
-    /// `Options::cache_size`. `max_record_size`, `max_transaction_size` and
-    /// `max_blob_size` are the size limits of the core, in bytes, 1 or
-    /// more; `None` sets no limit. `staging_memory` is the most bytes of
-    /// staged pickles that one transaction keeps in memory, 0 or more;
-    /// `None` keeps the default of the store, 16 MiB. `quota` is the quota
-    /// of the store, in bytes, 1 or more; `None` sets no quota. The core
+    /// `lock_timeout` is the longest wait of a vote for its locks, in seconds.
+    /// `blob_dir` is the directory of the blob files, `None` for
+    /// `<path>/blobs`. The core takes it as `Options::blob_dir`. With `pack_gc`
+    /// false, a pack keeps the objects that no reader can reach: the core takes
+    /// it as `Options::pack_gc`. `pack_retention` is the days of the retention
+    /// window of a pack, 0 or more: 0 opens no window. The core takes it as
+    /// `Options::pack_retention`. `compression` is the compression of the
+    /// records that the store writes, as text: `none`, `zstd` or `zstd:LEVEL`;
+    /// `None` keeps the default of the store. The core takes it as
+    /// `Options::compression`. `cache_size` is the most bytes that the page
+    /// cache of the store holds; `None` keeps the default of the store, 1 GiB.
+    /// The core takes it as `Options::cache_size`. `max_record_size`,
+    /// `max_transaction_size` and `max_blob_size` are the size limits of the
+    /// core, in bytes, 1 or more; `None` sets no limit. `staging_memory` is the
+    /// most bytes of staged pickles that one transaction keeps in memory, 0 or
+    /// more; `None` keeps the default of the store, 16 MiB. `quota` is the
+    /// quota of the store, in bytes, 1 or more; `None` sets no quota. The core
     /// takes it as `Options::quota`. `outbox_max_age` is the bound of the
     /// outbox in seconds, 0 or more: the sweep drops a consumer that falls
-    /// behind by more. `None` keeps the default of the store, 7 days. The
-    /// core takes it as `Options::outbox_max_age`.
+    /// behind by more. `None` keeps the default of the store, 7 days. The core
+    /// takes it as `Options::outbox_max_age`.
     ///
     /// `encryption_key_file` and `encryption_key_command` name the source
     /// of the wrapping key of an encrypted store (ADR 0065, section 6):
@@ -586,7 +599,7 @@ impl Storage {
     #[new]
     #[pyo3(signature = (
         path, *, read_only = false, lock_timeout = None, blob_dir = None, pack_gc = true,
-        compression = None, cache_size = None, max_record_size = None,
+        pack_retention = 0, compression = None, cache_size = None, max_record_size = None,
         max_transaction_size = None, max_blob_size = None, staging_memory = None,
         quota = None, outbox_max_age = None, structural_merges = None,
         structural_merge_classes = None, posting_dicts = None, resolution_log = None,
@@ -603,6 +616,7 @@ impl Storage {
         lock_timeout: Option<f64>,
         blob_dir: Option<PathBuf>,
         pack_gc: bool,
+        pack_retention: i64,
         compression: Option<&str>,
         cache_size: Option<u64>,
         max_record_size: Option<u64>,
@@ -699,6 +713,8 @@ impl Storage {
         }
         options.blob_dir = blob_dir;
         options.pack_gc = pack_gc;
+        options.pack_retention = u64::try_from(pack_retention)
+            .map_err(|_| PyValueError::new_err("pack_retention is a number of days, 0 or more"))?;
         let base = match &_fork_of {
             Some(base) => Some(base.get().opened(py)?),
             None => None,
@@ -795,7 +811,8 @@ impl Storage {
         let store = storage.opened(py)?;
         let (ephemeral, registered) = py.detach(move || {
             let ephemeral = store.has_ephemeral_namespaces().unwrap_or(false)
-                || store.has_outbox().unwrap_or(false);
+                || store.has_outbox().unwrap_or(false)
+                || store.has_pack_windows().unwrap_or(false);
             let registered = store
                 .kv_scan(Flavour::Durable, zoe_catalog::NAMESPACE, None, None, 1)
                 .is_ok_and(|keys| !keys.is_empty());
@@ -1019,9 +1036,14 @@ impl Storage {
         self.writable(py)?;
         let tid = Tid(u64_of(tid)?);
         let store = self.opened(py)?;
-        py.detach(move || store.pack(tid))
-            .map(|_report| ())
-            .map_err(|error| errors::pack_failure(py, error))
+        let report = py
+            .detach(move || store.pack(tid))
+            .map_err(|error| errors::pack_failure(py, error))?;
+        // The sweep steps close the window that the pack opened.
+        if report.window.is_some() {
+            self.start_sweeper(py);
+        }
+        Ok(())
     }
 
     /// Return the sequence `name` of the store. Its `next()` gives values

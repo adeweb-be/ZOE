@@ -251,11 +251,30 @@ pub struct StoredFrame {
     pub frame: Vec<u8>,
 }
 
+/// Return every row of `table` of `store`, in key order.
+fn table_rows(store: &Store, table: crate::scrub::Table) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let mut all = Vec::new();
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        let rows = store
+            .backend
+            .scrub_rows(table, after.as_deref(), 1024, 1 << 20)?;
+        let Some(last) = rows.last() else {
+            return Ok(all);
+        };
+        after = Some(last.key.to_vec());
+        all.extend(
+            rows.into_iter()
+                .map(|row| (row.key.to_vec(), row.value.to_vec())),
+        );
+    }
+}
+
 /// Return every frame that the tables of `store` hold, after a fold of
 /// the whole log: `records`, `blobs`, `txns`, `sequences`, the two tables
 /// of the namespaces, `text_deltas`, `outbox`, `outbox_consumers`,
-/// `derivations`, `pack_marks` and `pack_kept`, in this order, each in key
-/// order.
+/// `derivations`, `pack_window`, `pack_marks` and `pack_kept`, in this
+/// order, each in key order.
 pub fn stored_frames(store: &Store) -> Result<Vec<StoredFrame>> {
     use crate::format::KeySpace;
     use crate::scrub::Table;
@@ -271,28 +290,68 @@ pub fn stored_frames(store: &Store) -> Result<Vec<StoredFrame>> {
         (Table::Outbox, KeySpace::Outbox),
         (Table::OutboxConsumers, KeySpace::OutboxConsumers),
         (Table::Derivations, KeySpace::Derivations),
+        (Table::PackWindow, KeySpace::PackWindow),
         (Table::PackMarks, KeySpace::PackMarks),
         (Table::PackKept, KeySpace::PackKept),
     ];
     let mut frames = Vec::new();
     for (table, space) in tables {
-        let mut after: Option<Vec<u8>> = None;
-        loop {
-            let rows = store
-                .backend
-                .scrub_rows(table, after.as_deref(), 1024, 1 << 20)?;
-            let Some(last) = rows.last() else {
-                break;
-            };
-            after = Some(last.key.to_vec());
-            frames.extend(rows.into_iter().map(|row| StoredFrame {
-                space,
-                key: row.key.to_vec(),
-                frame: row.value.to_vec(),
-            }));
-        }
+        frames.extend(
+            table_rows(store, table)?
+                .into_iter()
+                .map(|(key, frame)| StoredFrame { space, key, frame }),
+        );
     }
     Ok(frames)
+}
+
+/// Return every key of the two indexes of `store`, after a fold of the
+/// whole log: the keys of `txn_oids`, then the keys of `text_txn`, each in
+/// key order.
+pub fn index_keys(store: &Store) -> Result<Vec<Vec<u8>>> {
+    use crate::scrub::Table;
+    store.fold()?;
+    let mut keys = Vec::new();
+    for table in [Table::TxnOids, Table::TextTxn] {
+        keys.extend(table_rows(store, table)?.into_iter().map(|(key, _)| key));
+    }
+    Ok(keys)
+}
+
+/// Return every key of `pack_window` of `store`, in key order: the keys of
+/// the headers, then the keys of the rows. On a fork, the hook reads the
+/// table of the overlay.
+pub fn window_keys(store: &Store) -> Result<Vec<Vec<u8>>> {
+    use std::ops::Bound::Unbounded;
+    store.fold()?;
+    let rows = store
+        .own_rows()
+        .window_rows(Unbounded, Unbounded, usize::MAX)?;
+    Ok(rows.into_iter().map(|(key, _)| key.to_vec()).collect())
+}
+
+/// Return the bytes that `store` holds for the row `key` of
+/// `pack_window`, as stored. The hook first folds the whole write-ahead
+/// log. A row that does not exist is a `Backend` error.
+pub fn read_window_frame(store: &Store, key: &[u8]) -> Result<Vec<u8>> {
+    use std::ops::Bound::Included;
+    store.fold()?;
+    match store
+        .own_rows()
+        .window_rows(Included(key), Included(key), 1)?
+        .pop()
+    {
+        Some((_, bytes)) => Ok(bytes.to_vec()),
+        None => Err(ZoeError::Backend("no such row of the window".into())),
+    }
+}
+
+/// Store `bytes` for the row `key` of `pack_window` in place of the row,
+/// or remove the row for `None`. The hook first folds the whole
+/// write-ahead log. It checks nothing and changes no other row.
+pub fn write_window_frame(store: &Store, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
+    store.fold()?;
+    store.own_rows().write_window_stored(key, bytes)
 }
 
 /// Return the key of the message `index` of `topic` in the commit `tid`,

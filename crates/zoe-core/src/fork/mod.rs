@@ -36,8 +36,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::backend::{
-    Backend, BatchPlan, BeforeSync, BlobRecord, Bytes, DerivationWrite, Framed, NewPayload,
-    NewRecord, Record, RecordEncoding, RecordMeta, TxnIter, TxnMeta, TxnRecords, Walk, WriteTxn,
+    Back, Backend, BatchPlan, BeforeSync, BlobRecord, Bytes, DerivationWrite, Framed, NewPayload,
+    NewRecord, Record, RecordEncoding, RecordMeta, TxnIter, TxnMeta, TxnRecords, Walk, Windowed,
+    WriteTxn,
 };
 use crate::clock::Clock;
 use crate::commit::Observer;
@@ -567,6 +568,26 @@ impl WriteTxn for ForkWrite<'_> {
 
     fn remove_consumer(&mut self, key: &[u8]) -> Result<bool> {
         self.inner.remove_consumer(key)
+    }
+
+    fn window_move(&mut self, row: Windowed<'_>, pack: Tid) -> Result<()> {
+        self.inner.window_move(row, pack)
+    }
+
+    fn put_window_header(&mut self, pack: Tid, payload: &[u8]) -> Result<()> {
+        self.inner.put_window_header(pack, payload)
+    }
+
+    fn remove_window_row(&mut self, key: &[u8]) -> Result<()> {
+        self.inner.remove_window_row(key)
+    }
+
+    fn window_back(&mut self, row: Back<'_>) -> Result<()> {
+        self.inner.window_back(row)
+    }
+
+    fn remove_pack_watermark(&mut self) -> Result<()> {
+        self.inner.remove_pack_watermark()
     }
 
     fn commit(self: Box<Self>) -> Result<()> {

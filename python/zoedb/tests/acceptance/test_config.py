@@ -38,6 +38,7 @@ KEYS = {
     "early-lock-classes",
     "read-only",
     "pack-gc",
+    "pack-retention",
     "compression",
     "cache-size",
     "max-record-size",

@@ -58,6 +58,7 @@ def test_the_keys_are_the_options_of_zoe_serve():
         "blob-dir",
         "read-only",
         "pack-gc",
+        "pack-retention",
         "quota",
         "outbox-max-age",
         "encryption-key-file",
@@ -116,6 +117,25 @@ def test_pack_gc_false_goes_to_the_file_and_to_its_table(tmp_path):
     assert config["storages"]["kept"]["pack-gc"] is False
     # The key is true by default, so the table of main does not give it.
     assert "pack-gc" not in config["storages"]["main"]
+
+
+def test_pack_retention_goes_to_the_file_and_to_its_table(tmp_path):
+    found = section(
+        tmp_path,
+        "pack-retention 7",
+        "<storage kept>",
+        "  path /var/zoe/kept",
+        "  pack-retention 30",
+        "</storage>",
+        "<storage main>",
+        "  path /var/zoe/main",
+        "</storage>",
+    )
+    config = tomllib.loads(serve.toml(found))
+    assert config["pack-retention"] == "7"
+    assert config["storages"]["kept"]["pack-retention"] == 30
+    # A store without the key takes the key of the section.
+    assert "pack-retention" not in config["storages"]["main"]
 
 
 def test_quota_goes_to_the_file_and_to_its_table(tmp_path):

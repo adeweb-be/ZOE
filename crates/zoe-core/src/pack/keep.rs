@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Unbounded};
 
 use super::{Pack, Removal, class_name};
+use crate::backend::Windowed;
 use crate::error::{Result, ZoeError};
 use crate::format;
 use crate::mark;
@@ -83,10 +84,18 @@ impl Pack<'_> {
             .into_iter()
             .filter(|key| !self.keeping.noted_keep(key))
             .collect();
+        // With a window, the marks move into it, so this batch writes the
+        // header of a new window and the watermark when they are due.
         let written = (|| {
             let mut write = store.backend.begin_write()?;
             for key in &removed {
-                write.remove_mark(key)?;
+                match self.window {
+                    Some(pack) => write.window_move(Windowed::Mark(key), pack)?,
+                    None => write.remove_mark(key)?,
+                }
+            }
+            if self.window.is_some() {
+                self.stage_due(&mut *write)?;
             }
             write.commit()
         })();
@@ -95,6 +104,9 @@ impl Pack<'_> {
             // records.
             *sequencer = None;
             return Err(error);
+        }
+        if self.window.is_some() {
+            self.staged_due();
         }
         self.report.marks += removed.len() as u64;
         Ok(())
@@ -181,8 +193,11 @@ impl Pack<'_> {
     pub(super) fn remove_kept(&mut self, removals: Vec<Removal>) -> Result<()> {
         let store = self.store;
         let blobs = store.blobs();
+        // With a window, the kept revisions move into it, and their blob
+        // files stay.
+        let windowed = self.window.is_some();
         let mut by_tid: BTreeMap<Tid, Vec<Oid>> = BTreeMap::new();
-        for removal in removals.iter().filter(|r| r.blob.is_some()) {
+        for removal in removals.iter().filter(|r| r.blob.is_some() && !windowed) {
             by_tid.entry(removal.tid).or_default().push(removal.oid);
         }
         let mut intents = Vec::new();
@@ -201,11 +216,14 @@ impl Pack<'_> {
             let written = (|| {
                 let mut write = store.backend.begin_write()?;
                 for removal in &removed {
-                    write.remove_kept(removal.oid, removal.tid)?;
+                    match self.window {
+                        Some(pack) => {
+                            write.window_move(Windowed::Kept(removal.oid, removal.tid), pack)?
+                        }
+                        None => write.remove_kept(removal.oid, removal.tid)?,
+                    }
                 }
-                if let Some(watermark) = self.watermark {
-                    write.put_pack_watermark(watermark)?;
-                }
+                self.stage_due(&mut *write)?;
                 write.commit()
             })();
             if let Err(error) = written {
@@ -214,13 +232,13 @@ impl Pack<'_> {
                 *sequencer = None;
                 return Err(error);
             }
-            self.watermark = None;
+            self.staged_due();
             removed
         };
         self.account(&removed);
         let files: Vec<(Oid, Tid)> = removed
             .iter()
-            .filter(|r| r.blob.is_some())
+            .filter(|r| r.blob.is_some() && !windowed)
             .map(|r| (r.oid, r.tid))
             .collect();
         blobs.remove_files(&files)?;

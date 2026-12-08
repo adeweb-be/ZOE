@@ -14,7 +14,7 @@ use super::write::RedbWrite;
 use super::{
     BLOBS, Bounds, Db, META, META_PACK_WATERMARK, RECORDS, RedbBackend, SEQUENCES, TXN_OIDS, TXNS,
     backend, corrupt_index, corrupt_record, corrupt_txn, derivation, inside, kv, marks, newest,
-    open_optional, outbox, refused, text,
+    open_optional, outbox, refused, text, window,
 };
 use crate::backend::{
     Backend, BeforeSync, BlobRecord, Bytes, DerivationWrite, Record, RecordEncoding, RecordMeta,
@@ -707,6 +707,25 @@ impl Backend for RedbBackend {
         };
         let txn = db.begin_write().map_err(backend)?;
         marks::write_stored(&txn, kept, key, bytes)?;
+        txn.commit().map_err(backend)
+    }
+
+    fn window_rows(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        window::rows(&self.db, from, to, limit)
+    }
+
+    #[cfg(feature = "testing")]
+    fn write_window_stored(&self, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
+        let Db::ReadWrite(db) = &self.db else {
+            return Err(ZoeError::ReadOnly);
+        };
+        let txn = db.begin_write().map_err(backend)?;
+        window::write_stored(&txn, key, bytes)?;
         txn.commit().map_err(backend)
     }
 

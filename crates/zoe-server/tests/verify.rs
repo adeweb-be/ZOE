@@ -24,7 +24,10 @@
 //! error. It changes no byte of the store. References come from
 //! zoe-pickle, never from an unpickler. A store that holds a declaration
 //! of a mechanism that the build does not have fails the open, and the
-//! command exits with 1 and names the mechanism.
+//! command exits with 1 and names the mechanism. This build has every
+//! mechanism of format 5, so a store whose revert of a pack did not end
+//! stands for such a store: it fails the open, and the command exits with
+//! 1 and names `zoe pack --revert`.
 
 use std::path::Path;
 
@@ -253,15 +256,18 @@ fn a_sound_store_passes_and_a_missing_store_is_an_error() {
 }
 
 #[test]
-fn the_report_names_the_format_and_a_declaration_fails_the_check() {
+fn the_report_names_the_format_and_a_stopped_revert_fails_the_check() {
+    use zoe_core::testing::format::{self, KeySpace, window};
+    use zoe_core::{WindowHeader, WindowState};
+
     let dir = fresh_dir("format");
-    {
+    let tid = {
         let store = open_store(&dir);
         let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
         txn.store(Oid(0), Tid(0), &mapping(&[])).unwrap();
         txn.vote().unwrap();
-        txn.finish().unwrap();
-    }
+        txn.finish().unwrap()
+    };
     let (code, json) = report(&dir, &[]);
     assert_eq!(code, 0, "{json}");
     assert_eq!(
@@ -270,19 +276,47 @@ fn the_report_names_the_format_and_a_declaration_fails_the_check() {
         "{json}"
     );
 
-    // A declared table of a mechanism that this build does not have.
+    // A declared table of a mechanism that this build has opens, and the
+    // report names it with its mechanism.
     {
         let store = open_store(&dir);
         zoe_core::testing::create_table(&store, "pack_window").unwrap();
+    }
+    let (code, json) = report(&dir, &[]);
+    assert_eq!(code, 0, "{json}");
+    assert_eq!(
+        json["format"],
+        serde_json::json!({"name": "ZOE format 5", "held": [
+            {"name": "pack_window", "kind": "table", "mechanism": "the retention window"}
+        ]}),
+        "{json}"
+    );
+
+    // The header of a window whose revert did not end refuses every open
+    // but the open of the revert.
+    {
+        let store = open_store(&dir);
+        let key = window::header_key(tid);
+        let header = WindowHeader {
+            time: 0,
+            watermark: Tid::ZERO,
+            state: WindowState::Reverting,
+            close: 0,
+        };
+        let frame = format::encode_frame(
+            KeySpace::PackWindow,
+            &key,
+            format::MAIN_BRANCH,
+            Tid::ZERO,
+            &header.encode(),
+        );
+        zoe_core::testing::write_window_frame(&store, &key, Some(&frame)).unwrap();
     }
     let before = digest(&dir);
     let output = zoe(&["verify", "--path", s(&dir), "--format", "json"], &[]);
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("the table `pack_window`") && stderr.contains("the retention window"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("zoe pack --revert"), "{stderr}");
     assert!(output.stdout.is_empty());
     assert_eq!(digest(&dir), before);
 }

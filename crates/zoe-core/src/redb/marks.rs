@@ -22,7 +22,7 @@ use crate::format::{Frames, KeySpace, window};
 use crate::types::{Oid, Tid};
 
 /// Tell if `txn` has the table `name`.
-fn has_table(txn: &WriteTransaction, name: &str) -> Result<bool> {
+pub(super) fn has_table(txn: &WriteTransaction, name: &str) -> Result<bool> {
     Ok(txn
         .list_tables()
         .map_err(backend)?

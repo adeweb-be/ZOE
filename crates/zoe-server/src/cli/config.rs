@@ -6,11 +6,11 @@
 //! with the syntax of its option. Each `[storages.NAME]` table adds a store
 //! that the server serves under the storage name NAME. Its keys are `path`,
 //! which is necessary, `blob-dir`, `read-only`, `pack-gc`, `quota`,
-//! `outbox-max-age`, `encryption-key-file` and `encryption-key-command`.
-//! The key `quota` takes a string or an integer with the syntax of
-//! `--quota`, and the key `outbox-max-age` with the syntax of
-//! `--outbox-max-age`. A table names one source of the key of its store at
-//! most.
+//! `outbox-max-age`, `pack-retention`, `encryption-key-file` and
+//! `encryption-key-command`. The key `quota` takes a string or an integer
+//! with the syntax of `--quota`, the key `outbox-max-age` with the syntax
+//! of `--outbox-max-age`, and the key `pack-retention` an integer of days
+//! of 0 or more. A table names one source of the key of its store at most.
 //! The table
 //! `[structural-merge-classes]` gives the mode of classes of tier 1, as
 //! `"BTrees.IOBTree.IOBucket" = "shadow"`.
@@ -152,6 +152,7 @@ fn storage(name: &str, value: &Value) -> Result<Storage, String> {
     let mut key_file = None;
     let mut key_command = None;
     let mut outbox_max_age = None;
+    let mut pack_retention = None;
     for (key, value) in table {
         let boolean = || {
             value
@@ -167,6 +168,15 @@ fn storage(name: &str, value: &Value) -> Result<Storage, String> {
             "encryption-key-file" => key_file = Some(path_of(name, key, value)?),
             "encryption-key-command" => key_command = Some(text(name, key, value)?),
             "outbox-max-age" => outbox_max_age = Some(seconds(name, key, value)?),
+            "pack-retention" => {
+                let days = value
+                    .as_integer()
+                    .and_then(|days| u64::try_from(days).ok())
+                    .ok_or_else(|| {
+                        format!("{STORAGES}.{name}.{key} takes an integer of days, 0 or more")
+                    })?;
+                pack_retention = Some(days);
+            }
             _ => return Err(format!("{key} is not a key of {STORAGES}.{name}")),
         }
     }
@@ -185,6 +195,7 @@ fn storage(name: &str, value: &Value) -> Result<Storage, String> {
         encryption_key_file: key_file,
         encryption_key_command: key_command,
         outbox_max_age,
+        pack_retention,
         ..defaults
     })
 }
@@ -314,6 +325,7 @@ mod tests {
                     encryption_key_file: None,
                     encryption_key_command: None,
                     outbox_max_age: None,
+                    pack_retention: None,
                 },
                 Storage {
                     name: "main".into(),
@@ -325,6 +337,7 @@ mod tests {
                     encryption_key_file: None,
                     encryption_key_command: None,
                     outbox_max_age: None,
+                    pack_retention: None,
                 },
             ]
         );
@@ -395,6 +408,30 @@ mod tests {
             .map(|storage| (storage.name.as_str(), storage.pack_gc))
             .collect();
         assert_eq!(pack_gc, [("kept", false), ("main", true), ("other", true)]);
+    }
+
+    #[test]
+    fn pack_retention_sets_the_window_of_one_store() {
+        let config = parse_with(
+            "[storages.a]\npath = \"a\"\npack-retention = 7\n\n\
+             [storages.b]\npath = \"b\"\n",
+            &[],
+        )
+        .unwrap();
+        let days: Vec<(&str, Option<u64>)> = config
+            .storages
+            .iter()
+            .map(|storage| (storage.name.as_str(), storage.pack_retention))
+            .collect();
+        assert_eq!(days, [("a", Some(7)), ("b", None)]);
+        for bad in ["-1", "\"7\"", "1.5"] {
+            let text = format!("[storages.a]\npath = \"a\"\npack-retention = {bad}\n");
+            let error = parse_with(&text, &[]).unwrap_err();
+            assert!(
+                error.contains("storages.a.pack-retention"),
+                "{bad}: {error}"
+            );
+        }
     }
 
     #[test]

@@ -87,6 +87,7 @@ pub struct StorageOptions {
     pub(super) quota: Option<u64>,
     pub(super) encryption_key: Option<WrappingKey>,
     pub(super) outbox_max_age: Option<Duration>,
+    pub(super) pack_retention: Option<u64>,
 }
 
 impl StorageOptions {
@@ -102,6 +103,7 @@ impl StorageOptions {
             quota: None,
             encryption_key: None,
             outbox_max_age: None,
+            pack_retention: None,
         }
     }
 
@@ -163,6 +165,16 @@ impl StorageOptions {
         self.outbox_max_age = Some(age);
         self
     }
+
+    /// Keep the rows that a pack of the store removes in a retention
+    /// window of `days` days (ADR 0066): the store gets
+    /// `Options::pack_retention`. 0 opens no window. Without this call,
+    /// the store takes [`ServeOptions::pack_retention`].
+    #[must_use]
+    pub fn pack_retention(mut self, days: u64) -> Self {
+        self.pack_retention = Some(days);
+        self
+    }
 }
 
 /// The settings of a server.
@@ -192,6 +204,7 @@ pub struct ServeOptions {
     pub(super) read_only: bool,
     pub(super) pack_gc: bool,
     pub(super) outbox_max_age: Duration,
+    pub(super) pack_retention: u64,
     pub(super) shared_blob_dir: bool,
     pub(super) tls: Option<TlsOptions>,
     pub(super) structural_merges: StructuralMerges,
@@ -241,6 +254,7 @@ impl ServeOptions {
             read_only: defaults::READ_ONLY,
             pack_gc: defaults::PACK_GC,
             outbox_max_age: DEFAULT_OUTBOX_MAX_AGE,
+            pack_retention: 0,
             shared_blob_dir: false,
             tls: None,
             structural_merges: StructuralMerges::default(),
@@ -496,6 +510,16 @@ impl ServeOptions {
         self
     }
 
+    /// Keep the rows that a pack removes in a retention window of `days`
+    /// days, in each store whose [`StorageOptions::pack_retention`] gives
+    /// no other number. Without this call, or with 0, a pack opens no
+    /// window.
+    #[must_use]
+    pub fn pack_retention(mut self, days: u64) -> Self {
+        self.pack_retention = days;
+        self
+    }
+
     /// Accept `storeBlobShared` when `shared` is true: the clients share
     /// the blob directory of each store, and give the name of a blob file
     /// in the directory of its oid. `Server::start` then makes the blob
@@ -620,6 +644,7 @@ impl ServeOptions {
         options.blob_dir.clone_from(&storage.blob_dir);
         options.pack_gc = self.pack_gc && storage.pack_gc;
         options.outbox_max_age = storage.outbox_max_age.unwrap_or(self.outbox_max_age);
+        options.pack_retention = storage.pack_retention.unwrap_or(self.pack_retention);
         options.quota = storage.quota;
         options.encryption_key.clone_from(&storage.encryption_key);
         options.structural_merges = self.structural_merges.clone();

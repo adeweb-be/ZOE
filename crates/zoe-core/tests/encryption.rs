@@ -7,10 +7,12 @@
 //!   the outbox, the marks and the kept revisions. The reads hold from the
 //!   backlog of the write-ahead log, after the fold and after a reopen. A
 //!   put of a derivation checks a record that the fold wrote to the
-//!   tables.
+//!   tables. The rows of a retention window are sealed, and a revert with
+//!   the key gives back the records that the pack moved.
 //! - A byte scan of every file of the store, the segments of the log and
 //!   the spill files included, finds none of the pickles, the texts, the
-//!   namespace values, the messages, the users and the descriptions. The
+//!   namespace values, the messages, the users and the descriptions, also
+//!   in the rows of a retention window. The
 //!   same scan of a plain store with the same writes finds each of them.
 //! - An open with a wrong key fails with `WrongKey`, and an open without a
 //!   key with `KeyRequired`, for each kind of open. Neither gives data, and
@@ -103,6 +105,7 @@ fn options(key: Option<&WrappingKey>) -> Options {
         compression: Compression::None,
         write_log: held(),
         pack_gc: false,
+        pack_retention: 7,
         ..Options::default()
     }
 }
@@ -129,6 +132,8 @@ struct Expected {
     marks: BTreeSet<(Oid, Tid)>,
     /// The pickle of each kept revision.
     kept: BTreeMap<(Oid, Tid), Vec<u8>>,
+    /// The pickle of each revision that a pack moved into its window.
+    windowed: BTreeMap<(Oid, Tid), Vec<u8>>,
     /// Every plain payload that the workload wrote.
     markers: Vec<String>,
 }
@@ -227,6 +232,29 @@ fn keep_revisions(store: &Store, expected: &mut Expected, count: usize) {
     }
     let report = store.pack(store.last_transaction()).unwrap();
     assert!(report.kept >= count as u64, "{report:?}");
+}
+
+/// Commit two revisions of each of `count` new oids on `store`, then pack
+/// at the last tid: the pack moves each first revision into its window.
+/// Each pickle is a marker.
+fn window_revisions(store: &Store, expected: &mut Expected, count: usize) {
+    let start = expected.windowed.len();
+    for i in start..start + count {
+        let oid = new_oid(store);
+        let old = marker("window", i);
+        let tid = commit(store, oid, Tid::ZERO, old.as_bytes());
+        let current = marker("window-current", i);
+        commit(store, oid, tid, current.as_bytes());
+        expected
+            .windowed
+            .insert((oid, tid), old.clone().into_bytes());
+        expected.markers.push(old);
+        expected.markers.push(current);
+    }
+    let last = store.last_transaction();
+    let report = store.pack(last).unwrap();
+    assert_eq!(report.window, Some(last), "{report:?}");
+    assert!(report.records >= count as u64, "{report:?}");
 }
 
 /// Check that every read of `store` gives what `expected` holds.
@@ -377,6 +405,7 @@ fn scanned_run(dir: &Path, key: Option<&WrappingKey>, scan: &mut dyn FnMut(&str,
     let mut expected = Expected::default();
     let store = Store::open_with(dir, spilling).unwrap();
     keep_revisions(&store, &mut expected, 2);
+    window_revisions(&store, &mut expected, 2);
     workload(&store, &mut expected, 4);
 
     // A transaction with staging-memory 0 spills each pickle, value and
@@ -461,6 +490,7 @@ fn every_key_space_reads_back_from_the_log_after_the_fold_and_after_a_reopen() {
     let store = Store::open_with(&dir, options(Some(&key))).unwrap();
     assert!(store.is_encrypted());
     keep_revisions(&store, &mut expected, 2);
+    window_revisions(&store, &mut expected, 2);
     workload(&store, &mut expected, 6);
     check_reads(&store, &expected);
     store.fold().unwrap();
@@ -480,16 +510,34 @@ fn every_key_space_reads_back_from_the_log_after_the_fold_and_after_a_reopen() {
     // Each stored frame has the flag and no typed-field slot.
     let frames = testing::stored_frames(&store).unwrap();
     assert!(frames.len() > 9 * 6, "{}", frames.len());
-    for space in [KeySpace::PackMarks, KeySpace::PackKept] {
+    for space in [
+        KeySpace::PackWindow,
+        KeySpace::PackMarks,
+        KeySpace::PackKept,
+    ] {
         assert!(frames.iter().any(|frame| frame.space == space), "{space:?}");
     }
     for frame in &frames {
         assert_eq!(frame.frame[1], FLAG_SEALED, "{:?}", frame.space);
         assert_eq!(&frame.frame[20..22], &[0, 0], "{:?}", frame.space);
     }
+    for &(oid, tid) in expected.windowed.keys() {
+        assert!(store.load_serial(oid, tid).is_err(), "{oid:?}");
+    }
     drop(store);
     let store = Store::open_read_only_with(&dir, options(Some(&key))).unwrap();
     check_reads(&store, &expected);
+    drop(store);
+    // The revert opens each row of the window with the key.
+    let store = Store::open_with(&dir, options(Some(&key))).unwrap();
+    let reverted = store.pack_revert().unwrap();
+    assert!(
+        reverted.records >= expected.windowed.len() as u64,
+        "{reverted:?}"
+    );
+    for (&(oid, tid), pickle) in &expected.windowed {
+        assert_eq!(&store.load_serial(oid, tid).unwrap(), pickle, "{oid:?}");
+    }
 }
 
 /// The opens that take options: the writer, the read-only opens and the

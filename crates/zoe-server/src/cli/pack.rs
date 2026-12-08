@@ -1,17 +1,22 @@
-//! `zoe pack`: pack a store as of a number of days ago, or report what
-//! that pack would remove.
+//! `zoe pack`: pack a store as of a number of days ago, report what that
+//! pack would remove, or give back the retention window of the last pack.
 //!
 //! `--days N` gives the pack tid: the ZODB `TimeStamp` of the time of the
 //! clock minus N days of 86,400 seconds, as ZODB's `DB.pack(days=N)`
 //! computes it. The command reads the time through the `Clock` trait, so a
 //! test can give its own time.
+//!
+//! `--pack-retention N` moves the rows that the pack removes into a
+//! retention window that closes N days after the pack. `--revert` gives
+//! back the window of the pack at the pack watermark (ADR 0066, section
+//! 3).
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::Args;
-use zoe_core::{Clock, Options, PackReport, Store, Tid, timestamp};
+use zoe_core::{Clock, Options, PackReport, PackRevert, Store, Tid, timestamp};
 
 use super::{Boolish, Failure, KeyArgs, open_read_only, store_failure};
 
@@ -32,9 +37,35 @@ pub(super) struct PackArgs {
     ///
     /// The pack keeps every revision after that time. Of the older
     /// revisions, it keeps the newest one of each object that a reader at
-    /// that time can reach, and removes the others.
+    /// that time can reach, and removes the others. Necessary, except with
+    /// --revert.
     #[arg(long, env = "ZOE_DAYS", value_name = "N")]
-    days: u64,
+    days: Option<u64>,
+
+    /// The days of the retention window of the pack, 0 by default.
+    ///
+    /// Above 0, the pack moves each row that it removes into a window that
+    /// closes DAYS days after the pack, and zoe pack --revert gives the
+    /// rows back until then. 0 removes them for good. A pack or a server
+    /// with the store closes each window whose close time passed, whatever
+    /// this option.
+    #[arg(
+        long,
+        env = "ZOE_PACK_RETENTION",
+        value_name = "DAYS",
+        default_value_t = 0
+    )]
+    pack_retention: u64,
+
+    /// Give back the retention window of the last pack, and pack nothing.
+    ///
+    /// The revert first checks every row of the window and writes nothing
+    /// when a row is damaged or when an object of the window was written
+    /// again. It keeps the commits after the pack. A revert that stops
+    /// goes on at the next zoe pack --revert; until then, the store does
+    /// not open.
+    #[arg(long, env = "ZOE_REVERT", boolish = false)]
+    revert: bool,
 
     /// Collect garbage, the default.
     ///
@@ -64,13 +95,44 @@ pub(super) struct PackArgs {
     dry_run: bool,
 }
 
+/// Check the options of `args` that clap cannot check. A boolean option
+/// that the command line or its twin sets to false is present for clap, so
+/// clap cannot tell `--revert=false` from `--revert`. The checks read the
+/// values: `--days` is necessary without `--revert`, and `--revert` takes
+/// neither `--days` nor `--dry-run`.
+pub(super) fn check(args: &PackArgs) -> Result<(), String> {
+    match (args.revert, args.days, args.dry_run) {
+        (false, None, _) => Err("--days is necessary without --revert".to_owned()),
+        (true, Some(_), _) => Err("--revert takes no --days".to_owned()),
+        (true, None, true) => Err("--revert takes no --dry-run".to_owned()),
+        _ => Ok(()),
+    }
+}
+
 /// Run `zoe pack` and write its report to `out`.
 pub(super) fn run(args: &PackArgs, clock: &dyn Clock, out: &mut dyn Write) -> Result<(), Failure> {
     let path = &args.path;
-    let at = days_ago(clock.now(), args.days);
+    if args.revert {
+        let options = Options {
+            pack_revert: true,
+            ..args.key.options()?
+        };
+        let store = open_existing(path, options)?;
+        let revert = store.pack_revert().map_err(|e| store_failure(path, e))?;
+        write_revert(out, path, &revert)?;
+        return Ok(());
+    }
+    // `check` refuses a pack without --days before this runs.
+    let Some(days) = args.days else {
+        return Err(Failure::Message(
+            "--days is necessary without --revert".to_owned(),
+        ));
+    };
+    let at = days_ago(clock.now(), days);
     let options = Options {
         pack_gc: args.pack_gc,
         pack_keep: args.keep,
+        pack_retention: args.pack_retention,
         ..args.key.options()?
     };
     let (report, title) = if args.dry_run {
@@ -131,6 +193,13 @@ fn write_report(out: &mut dyn Write, title: &str, report: &PackReport) -> io::Re
         "  kept     {kept} marked revisions ({kept_bytes} bytes), into the kept revisions"
     )?;
     writeln!(out, "  marks    {}", report.marks)?;
+    if let Some(pack) = report.window {
+        writeln!(
+            out,
+            "  window   the rows go into the retention window of the pack at tid {}",
+            pack.hex()
+        )?;
+    }
     if report.by_class.is_empty() {
         return Ok(());
     }
@@ -151,6 +220,22 @@ fn write_report(out: &mut dyn Write, title: &str, report: &PackReport) -> io::Re
         let (n, size) = (totals.records, totals.bytes);
         writeln!(out, "    {n:>records$}  {size:>bytes$}  {class}")?;
     }
+    Ok(())
+}
+
+/// Write the report of a revert: the rows that came back, by key space.
+fn write_revert(out: &mut dyn Write, path: &Path, revert: &PackRevert) -> io::Result<()> {
+    writeln!(
+        out,
+        "Reverted the pack of the store {} at tid {}. It gave back:",
+        path.display(),
+        revert.pack.hex()
+    )?;
+    writeln!(out, "  records  {}", revert.records)?;
+    writeln!(out, "  txns     {}", revert.txns)?;
+    writeln!(out, "  deltas   {}", revert.text_deltas)?;
+    writeln!(out, "  kept     {}", revert.kept)?;
+    writeln!(out, "  marks    {}", revert.marks)?;
     Ok(())
 }
 
@@ -209,5 +294,19 @@ mod tests {
         let document = "\n          2   1400  app.content.Document\n";
         assert!(text.contains(document), "{text}");
         assert!(text.contains("\n          1    100  <unknown>\n"), "{text}");
+        assert!(!text.contains("window"), "{text}");
+    }
+
+    #[test]
+    fn a_report_names_the_window_of_the_pack() {
+        let report = PackReport {
+            window: Some(Tid(0x03f6_db4f_2222_2222)),
+            ..PackReport::default()
+        };
+        let mut out = Vec::new();
+        write_report(&mut out, "Title", &report).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let line = "\n  window   the rows go into the retention window of the pack at tid 0x03f6db4f22222222\n";
+        assert!(text.contains(line), "{text}");
     }
 }

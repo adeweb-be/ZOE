@@ -258,6 +258,19 @@ pub struct Options {
     /// still keeps its revision. The store does not record this option.
     /// This is `zoe pack --keep`; the other packs keep.
     pub pack_keep: bool,
+    /// The days of the retention window of a pack (ADR 0066, sections 1
+    /// and 6). 0, the default, opens no window: a pack removes for good.
+    /// Above 0, a pack at a tid after the pack watermark moves each row
+    /// that it removes into its window, and `Store::pack_revert` gives the
+    /// rows back until the close time: the time of the pack plus these
+    /// days. A close removes each window that is due, whatever this
+    /// option. The store does not record it. This is `pack-retention` in
+    /// the configuration.
+    pub pack_retention: u64,
+    /// Open a store whose revert stopped, for `zoe pack --revert` (ADR
+    /// 0066, section 3). Every other open of such a store fails with
+    /// `Format`. False by default.
+    pub pack_revert: bool,
     /// The structural merges (tier 1) of the conflict resolution: the
     /// mode of their classes, and the rules of ADR 0042. The default is
     /// tier 1 on for every class, and the rules off.
@@ -365,6 +378,8 @@ impl Default for Options {
             cache_size: None,
             pack_gc: true,
             pack_keep: true,
+            pack_retention: 0,
+            pack_revert: false,
             structural_merges: StructuralMerges::default(),
             write_log: WriteLog::default(),
             encryption_key: None,
@@ -472,6 +487,9 @@ pub struct Store {
     /// True when a pack keeps the marked revisions. This is
     /// `Options::pack_keep`.
     pub(crate) pack_keep: bool,
+    /// The days of the retention window of the packs of this open. This
+    /// is `Options::pack_retention`.
+    pub(crate) pack_retention: u64,
     /// True when the open repaired the store.
     repaired: bool,
     /// The state that a pack shares with the finishes. A finish takes its
@@ -666,7 +684,11 @@ impl Store {
             .encryption_key
             .as_ref()
             .map_or(Given::Nothing, Given::Key);
-        let backend = RedbBackend::open(db, key)
+        let opened = match options.pack_revert {
+            true => RedbBackend::open_reverting(db, key),
+            false => RedbBackend::open(db, key),
+        };
+        let backend = opened
             .map_err(|e| in_folder(&folder, e))?
             .with_compression(options.compression)
             .with_file_len(file_len);
@@ -1330,6 +1352,7 @@ impl Store {
             read_only,
             pack_gc: options.pack_gc,
             pack_keep: options.pack_keep,
+            pack_retention: options.pack_retention,
             repaired: false,
             packing: PackState::default(),
             sequences: Sequences::default(),
