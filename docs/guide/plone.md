@@ -196,6 +196,7 @@ You can also keep `install()` and set `ZOE_PLONE_FORKS=1` in the environment of 
 - Each fork lives in a folder under `zoe-forks-UID` in the temporary directory, and syncs no file. The close of its database removes the folder. The layers close it in their tear-down.
 - A test process that dies leaves its forks. The first fork of the next run removes them.
 - A fork reads the layer below it as of the time that the fork was made. A commit in the layer below after that time does not show in the fork.
+- A fork supports undo, and a stacked `DemoStorage` does not. On forks, `undoLog` and `undoInfo` give the transactions of the layers below, so a test that reads them gets them. Their items do not have the key `size` of FileStorage: a test that expects it fails on forks, as one test of the service `@transactions` of plone.restapi does.
 - On a fork, the first text search, and the first search with the backend `catalog`, build the text index and the catalog mirror of the fork. For the few documents of a test site, this takes a short time.
 - `install(zeo="host:port")` puts a client of `zoe serve` under the layers. A fork needs the store in the process, so these layers keep `DemoStorage`s.
 - To go back to `DemoStorage`s, remove the argument or the variable.
