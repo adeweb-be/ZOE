@@ -78,7 +78,6 @@ from ZODB.tests import StorageTestBase
 
 import zoe
 
-
 # The variables that give a key and a plain blob directory to the stores
 # that the process opens (ADR 0065).
 _KEY = "ZOE_ENCRYPTION_KEY"

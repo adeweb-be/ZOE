@@ -639,7 +639,8 @@ impl ServeOptions {
             && let Some(storage) = self.storages.iter().find(|s| s.encryption_key.is_some())
         {
             return Err(Error::Storages(format!(
-                "the storage {} is encrypted: an encrypted store has no shared blob directory                  (--shared-blob-dir)",
+                "the storage {} is encrypted: an encrypted store has no shared blob directory \
+                (--shared-blob-dir)",
                 storage.name
             )));
         }

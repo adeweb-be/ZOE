@@ -271,7 +271,8 @@ pub(crate) fn check_blob(
                     )
                 } else {
                     format!(
-                        "the sizes differ: {} bytes in the store, {stored} for the {size} bytes                          of the blob file",
+                        "the sizes differ: {} bytes in the store, {stored} for the {size} bytes \
+                        of the blob file",
                         meta.len()
                     )
                 },

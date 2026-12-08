@@ -687,7 +687,8 @@ impl Walk<'_, '_> {
                     .to_owned()
             }
             BlobFault::Sealed => {
-                "the sealed blob file does not have its magic, the length of a sealed blob                  file or its trailer"
+                "the sealed blob file does not have its magic, the length of a sealed blob \
+                file or its trailer"
                     .to_owned()
             }
             BlobFault::Unread(error) => format!("the blob file does not read: {error}"),

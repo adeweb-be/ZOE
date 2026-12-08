@@ -1,10 +1,10 @@
 # Encryption at rest
 
-An encrypted store keeps the content of its files secret from a reader who does not have its key: a stolen disk, a copy of the store folder, a backup of the file system. Each frame of each table is sealed with AES-256-GCM: the pickles, the users and the descriptions, the namespaces, the sequences, the text deltas, the derivations, the messages and the consumers of the outbox. The write-ahead log and the spill files of a transaction are sealed too. ADR 0065 gives the design.
+An encrypted store keeps the content of its files secret from a reader who does not have its key: a stolen disk, a copy of the store folder, a backup of the file system. Each frame of each table is sealed with AES-256-GCM: the pickles, the users and the descriptions, the namespaces, the sequences, the text deltas, the derivations, the messages and the consumers of the outbox. The write-ahead log, the spill files of a transaction, the blob files and the dumps of `zoe backup` are sealed too. ADR 0065 gives the design.
 
 Encryption at rest does not protect a running process. The ZEO port gives the pickles to each client (TLS guards the port), and the admin port gives the users and the descriptions in the feed. Keep both on a private address.
 
-This build does not seal blob files or dumps yet. So an encrypted store refuses a blob, and `zoe backup` refuses an encrypted store (see [What this build does not do](#what-this-build-does-not-do)).
+An encrypted `zoe.Storage` with blobs needs a plain blob directory (see [Blobs in the process](#blobs-in-the-process)), and an encrypted store has no text index (see [The text index](#the-text-index)).
 
 ## Make a key
 
@@ -100,11 +100,12 @@ On Kubernetes, mount the key from a secret as a file, and give its path. A secre
 | --- | --- |
 | `zoe verify`, `zoe pack`, `zoe rename-class`, `zoe export`, `zoe mcp`, `zoe fork` | needed: they read the pickles |
 | `zoe convert` | with `--from-data-fs`, a key makes the new store encrypted; with `--to-data-fs`, the store needs its key and the `Data.fs` is plain |
-| `zoe restore` | with a key, the new store is encrypted |
+| `zoe backup`, `zoe verify --backup` | needed: the dumps of an encrypted store are sealed (see [Backup and restore](backup-restore.md#an-encrypted-store)) |
+| `zoe restore` | with a key, the new store is encrypted; sealed dumps need the key that made them |
 | `zoe rekey` | the current key and the new key |
-| `zoe scrub` | none: it checks the stored bytes and opens no seal |
+| `zoe scrub` | none: it checks the stored bytes of the frames and of the blob files, and opens no seal |
 | `zoe migrate` | none: it reads the format of the store first |
-| `zoe backup` | none: it refuses an encrypted store in this build |
+| `zoe catalog rebuild-text` | refused: an encrypted store has no text index |
 
 A fork of an encrypted base is encrypted, with a data key of its own that the key of the base wraps. One key opens the fork and its base.
 
@@ -131,7 +132,7 @@ zoe rekey --path var/zoe --encryption-key-file /etc/zoe/zoe.key --new-key-file /
 
 After it, the store opens with the new key only. A fork has one row in each folder: run `zoe rekey` on the fork and on each base.
 
-`zoe rekey` does not revoke a key that leaked. The data key stays the same, and the old row stays in the free pages of the database file and in each copy of the folder. A holder of the old key and of such a copy gets the data key. After a leak, make a new data key: restore the dumps of the store into a new store with a new key, as in [Encrypt an existing store](#encrypt-an-existing-store), and remove the old store and its copies.
+`zoe rekey` does not revoke a key that leaked. The data key stays the same, and the old row stays in the free pages of the database file and in each copy of the folder. A holder of the old key and of such a copy gets the data key. After a leak, make a new data key: restore the dumps of the store into a new store, with the key that made them, then give the new store a new key with `zoe rekey`. Remove the old store, its dumps and their copies.
 
 ## What stays plain
 
@@ -140,10 +141,12 @@ Readable in the store folder without the key:
 - the keys of every table: the oids, the tids and so the time of each commit, the names of the sequences, the names and the keys of the namespaces. Never put a secret or a personal identifier in the key of a namespace;
 - the transaction index (the oids of each transaction), the expiry of each ephemeral key;
 - the frame headers: the size of each record, and with `compression zstd` a size that depends on the content;
+- the blob tree: the oid and the tid of each blob file, and its size, which gives the size of the blob;
 - the headers of the entries of the write-ahead log.
 
 Plain outside the store folder:
 
+- the plain blob directory of an encrypted `zoe.Storage` (see [Blobs in the process](#blobs-in-the-process));
 - the caches of a ZEO client, the cache file and the blob cache;
 - the resolution log of `resolution-log`: users, descriptions and keys of merged buckets;
 - a `Data.fs` that `zoe convert --to-data-fs` writes, and the Parquet file of `zoe export`;
@@ -153,8 +156,29 @@ A memory snapshot of a running writer, such as a snapshot of a virtual machine, 
 
 Encryption at rest does not replace the disk encryption of the system. Use both.
 
-## What this build does not do
+## Blobs in the process
 
-- An encrypted store refuses a blob: `storeBlob`, `restoreBlob` and `temporaryDirectory()` raise `ZODB.POSException.Unsupported`, and a blob upload through `zoe serve` fails. Sealed blob files come with a later build.
-- `zoe backup` of an encrypted store fails with 1 and writes no dump. It never writes a plain dump of an encrypted store. Sealed dumps come with a later build. Until then, copy the folder of the closed store: its files are sealed.
-- The text index of a catalog is not refused yet. Do not register a text index in the enhanced mode on an encrypted store: its `text/` folder holds the plain words of the documents.
+Each blob file of an encrypted store is sealed, in chunks of 64 KiB, from its first byte: no plain byte of a blob reaches the store folder, the temporary file of an upload included. A read checks the stored bytes of the file before it opens a chunk, and a damaged file gives `CorruptBlob`.
+
+ZODB in the process needs plain files: it opens the path that `loadBlob` gives, and writes a new blob into `temporaryDirectory()`. So an encrypted `zoe.Storage` makes a plain blob directory outside the store folder:
+
+- It makes the directory in `plain-blob-dir` (`ZOE_PLAIN_BLOB_DIR`, `zoe.Storage(plain_blob_dir=)`), else in `$XDG_RUNTIME_DIR`. Its name starts with `zoe-plain-`, and its mode is `0700`.
+- `loadBlob` puts a plain copy of the blob there, readable only, and gives its path. `plain-blob-cache-size` (`ZOE_PLAIN_BLOB_CACHE_SIZE`, 256 MiB by default) bounds the copies: the oldest go first. A copy whose path `loadBlob` gave in the last minute stays, so the copies can pass the bound for that time.
+- `temporaryDirectory()` is its subdirectory `tmp`. `storeBlob` seals the file that ZODB wrote there into the store, then removes it.
+- The close removes the directory. A process that crashes leaves its directory, and the next open of an encrypted store in the same place removes it.
+
+Put `plain-blob-dir` on a file system in memory, as `$XDG_RUNTIME_DIR` is on most Linux systems: a directory on a disk puts plain blob bytes on that disk. macOS and most containers have no `$XDG_RUNTIME_DIR`. There, the open of an encrypted store that holds blobs raises `StorageError`, which names `plain-blob-dir`, and a store without blobs raises it at its first blob.
+
+```
+<zoe>
+  path var/zoe
+  encryption-key-file /etc/zoe/zoe.key
+  plain-blob-dir /dev/shm
+</zoe>
+```
+
+`zoe serve` needs no plain blob directory: it streams each blob from its sealed file, and the client keeps its own blob cache. A shared blob directory gives the clients the blob files themselves, so an encrypted store refuses it: `zoe serve --shared-blob-dir` on an encrypted store is a usage error.
+
+## The text index
+
+An encrypted store has no text index: its `text/` folder would hold the plain words of the documents. The mirrors of an encrypted store start no text index and make no `text/`. `text_query`, `text_info` and a catalog query with a text clause raise `Unsupported`, and the profile step `zoe.plone:text` raises `Unsupported` before it changes anything, so the site keeps ZCTextIndex. `zoe catalog rebuild-text` fails with 1 on an encrypted store. The catalog mirror lives in memory, and stays.

@@ -865,7 +865,9 @@ fn check_unshared(storages: &[Storage]) -> Result<(), String> {
         );
         if let Ok(Some(_)) = source {
             return Err(format!(
-                "--shared-blob-dir with the storage {}, which has an encryption key: an                  encrypted store has no shared blob directory, because its clients would read                  the sealed blob files",
+                "--shared-blob-dir with the storage {}, which has an encryption key: an \
+                encrypted store has no shared blob directory, because its clients would read \
+                the sealed blob files",
                 storage.name
             ));
         }
