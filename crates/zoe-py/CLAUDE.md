@@ -4,7 +4,7 @@ The Python extension module `zoe._zoe`, built by maturin into the `zoedb` wheel.
 
 ## Layout
 
-- `src/storage/`: `zoe._zoe.Storage`, a frozen pyclass that Python can subclass. It implements the `IStorage` methods that ZODB's `MVCCAdapter` calls. `mod.rs` holds the class; `table.rs` the table of the open transactions and the part that the watcher of the signals shares; `resolution_log.rs` the resolution log (ADR 0042); `blob.rs` the take of a blob file.
+- `src/storage/`: `zoe._zoe.Storage`, a frozen pyclass that Python can subclass. It implements the `IStorage` methods that ZODB's `MVCCAdapter` calls. `mod.rs` holds the class; `table.rs` the table of the open transactions and the part that the watcher of the signals shares; `resolution_log.rs` the resolution log (ADR 0042); `conflicts.rs` the notes of a transaction for the conflict log (ADR 0068); `blob.rs` the take of a blob file.
 - `src/errors.rs`: the mapping of core errors to the exceptions of ZODB, to `zoe.WrongThread` and to `zoe.EncryptionKeyError`, and of the errors that stop a pack.
 - `src/publish.rs`: the publication of commits, in commit order.
 - `src/sequence.rs`: `zoe._zoe.Sequence`, which `Storage.sequence(name)` returns.
@@ -17,7 +17,9 @@ The Python extension module `zoe._zoe`, built by maturin into the `zoedb` wheel.
 - `python/zoedb/src/zoe/component.xml` and `python/zoedb/src/zoe/config.py`: the `<zoe>`, `<zoeclient>` and `<zoe-server>` sections of ZConfig and the `zoe://` URI of zodburi.
 - `python/zoedb/src/zoe/zeo/`: the package `zoe.zeo`. `_asyncio.py` holds `zoe.zeo.ClientStorage`, the client of a ZOE server, in Python, with the patches of the asyncio client of ZEO; `_native.py` holds `_NativeClientStorage`, the same class with the native client inside. `__init__.py` gives their names.
 - `python/zoedb/src/zoe/serve.py`: `python -m zoe.serve`, which runs the `zoe` binary with the `<zoe-server>` section.
-- `src/cli.rs`: `zoe._zoe.main`, the `zoe` command of the console script.
+- `src/cli.rs`: `zoe._zoe.main`, the `zoe` command of the console script, and `Replay`, the resolver of Python of `zoe replay --python`, which calls `zoe.replay.vote`.
+- `python/zoedb/src/zoe/zodb.py`: `zoe.zodb`, the patches of ZODB's `Connection`: the early write-intent locks (`LockingConnection`, `install`) and the read sets (`ReadSetConnection`, `install_read_sets`, `READ_SET`).
+- `python/zoedb/src/zoe/replay.py`: `zoe.replay.vote`, the vote of `zoe replay --python` on a fork.
 - `python/zoedb/src/zoe/__main__.py`: `zoe.__main__.main`, the entry point of the console script `zoe` and of `python -m zoe`.
 - `python/zoedb/src/zoe/storage.py`: `zoe.storage.Storage` subclasses `zoe._zoe.Storage` and ZODB's `ConflictResolvingStorage`, declares `IStorage`, `IBlobStorage`, `IStorageIteration`, `IStorageCurrentRecordIteration`, `IStorageRestoreable`, `IBlobStorageRestoreable`, `IStorageUndoable` and `IExternalGC`, and adds `tpc_vote` with the conflict resolution, `openCommittedBlobFile`, `history`, `iterator`, `copyTransactionsFrom`, `pack`, `registerDB`, `supportsUndo`, `getTid`, `undo`, `undoLog` and `undoInfo`. It defines `WrongThread`.
 
@@ -83,6 +85,16 @@ The Python extension module `zoe._zoe`, built by maturin into the `zoedb` wheel.
 - The command writes its report and its messages to the file descriptors 1 and 2 of the process, not to `sys.stdout` and `sys.stderr`.
 - A change to a public Python API is a stop-and-ask.
 - `_lock_table_is_empty()` tells if no transaction of the core holds or waits for a lock. It is a private hook for the tests, not a public API.
+
+## Read sets and the conflict log (ADR 0068)
+
+- With the flag off, a transaction records nothing and sends nothing more. `read_sets` is 0 by default. `install_read_sets()` patches `Connection` (`newTransaction`, `tpc_begin`, `close`) once per process, and only a storage or a client whose `read_sets` is above 0 calls it. A Connection whose storage has `read_sets` 0, a read-only storage or client, and a historical Connection sample nothing, also after the patch.
+- A read set holds oids and serials only: 8 bytes of an oid and 8 bytes of its serial for each pair, in oid order, under the key `zoe.read_set` of the extension. `zoe.zodb` finds it with a mark, a persistent object with the oid `0xffffffffffffffff`, at the newest end of the ring of the pickle cache. The cache moves each object that the transaction reads to that end. The mark leaves the cache at `tpc_begin` and at `close`. A ghost mark, a read set past `read_sets_limit` (4,000 at most) and a pickled extension past 65,535 bytes send no read set. `tpc_begin` gives the storage a copy of the extension with the read set, and gives the transaction its own extension back, also after an error.
+- `zoe.Storage` with `conflict_log` keeps the notes of each transaction that is not a restore transaction (`Entry::notes`, `conflicts::Notes`): its read set, its read-current oids and the snapshot of a first vote that listed conflicts. Lock order: the mutex of the transaction, then the mutex of the notes. A call takes the mutex of the notes alone or under the mutex of the transaction, never the other way.
+- The record of a vote: a first vote that raises a conflict writes the side `server`. A first vote that lists conflicts keeps a snapshot. `_conflict_unresolved`, which `tpc_vote` calls when `tryToResolveConflict` raises `ConflictError`, writes the side `client` with that error. A second vote that raises a conflict writes the side `server`, and a second vote that passes drops the snapshot. `tpc_abort` and `tpc_finish` with a snapshot write the side `client`, with `raised` null and the listed oids whose staged serial is not their committed serial. `close` writes no record.
+- A record holds pickles. It never goes into a log line, a metric or a trace. A failed write, a full file and a snapshot past the staging memory log one warning under the logger `zoe.storage`, with the path, the oid and the bytes only.
+- `conflict_log` with a key source, or on an encrypted store, raises `ValueError` before the open writes the file. A read-only storage opens no file and writes no record.
+- `zoe.replay.vote` opens the fork with the modes of the record, as a `zoe.Storage` under a `ZODB.DB`, so the resolution uses the record transforms. It runs the script with `runpy.run_path`, aborts, closes the database and flushes stdout. The report of `zoe replay` comes first: `cli.rs` flushes it before the call.
 
 ## The catalog mirror (ADR 0059)
 
@@ -239,6 +251,7 @@ A pack maps two errors in its own way. Each stops the pack and raises `StorageSy
 - `python/zoedb/tests/client/test_native_transports.py` is the acceptance test of TLS, of unix sockets and of several addresses of the native client. `python/zoedb/tests/conformance/test_native_transport_suites.py` runs `ZEO.tests.testssl` and the doctest `unix_domain_sockets` on it, without the two tests that give an `ssl` context.
 - `python/zoedb/tests/acceptance/test_config.py` is the acceptance test of the stanza, the twins and the URI. `python/zoedb/tests/test_zoe_config.py` holds their unit tests.
 - `python/zoedb/tests/test_zoe_storage.py` runs the storage suites of ZODB and the unit tests of this crate.
+- `python/zoedb/tests/test_zoe_replay.py` is the acceptance test of the read sets, of the conflict log of `zoe.Storage` and of `zoe replay` on its record. `python/zoedb/tests/test_zoe_read_sets.py` holds their unit tests: the limit, the bound of the file, the side `server`, `--python` with a script, and the read sets of `zoe.zeo.ClientStorage` and `<zoeclient>`.
 - `python/zoedb/tests/test_zoe_encryption.py` is the acceptance test of encryption at rest in-process: `zoe.Storage` with a key file, the key text of the environment and a key command, a byte scan of the store folder, `<zoe>` and `zoe://`, the errors as Python exceptions, and the arguments of the process that `python -m zoe.serve` starts.
 - `python/zoedb/tests/test_zoe_fork.py` is the acceptance test of forks in-process: a `ZODB.DB` on a fork with loads, commits, `history`, `undo`, blobs and the pack of the overlay, `zoe.fork`, every open path of a fork folder, and `Storage.fork`. `python/zoedb/tests/test_zoe_fork_pack.py` tests the pack of a fork, and `python/zoedb/tests/test_zoe_fork_catalog.py` the catalog mirror and the text index of a fork in the process.
 - `python/zoedb/tests/test_zoe_derivations.py` is the acceptance test of the derivations in Python: the calls on `zoe.Storage` and on the native client, a put during a transaction, the read-only refusals, `zoe.derivations` with each kind of storage, the asyncio mode, a stock client and a stock server, and the calls from many threads of a child interpreter, with `-X gil=0` on a free-threaded build.

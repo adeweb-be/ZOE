@@ -12,6 +12,7 @@ use super::args::{
     Args, ArgsMut, bin_of, flavour_of, optional_tid, serial_of, store_serial, str_of, text_bytes,
     ttl_of, u64_of,
 };
+use super::conflicts::Notes;
 use super::maintenance::Mark;
 use super::{Fault, Outcome, Session};
 use crate::protocol::catalog;
@@ -93,6 +94,9 @@ pub(super) struct Open {
     /// storage, or `None` for a transaction that did not begin. A drain
     /// waits for a marked transaction whose first vote passed.
     pub(super) mark: Option<Mark>,
+    /// What the transaction keeps for the record of a conflict, when the
+    /// storage has a conflict log (ADR 0068).
+    pub(super) notes: Option<Box<Notes>>,
 }
 
 impl Open {
@@ -374,6 +378,13 @@ impl Transaction {
             {
                 intents.release();
             }
+            let storage = &self.session.storage;
+            let notes = match (&storage.conflict_log, &txn) {
+                (Some(log), Ok(_)) => {
+                    Some(Box::new(Notes::new(log, &storage.name, args.values.get(3))))
+                }
+                _ => None,
+            };
             self.open = Some(Open {
                 id: id.clone(),
                 txn,
@@ -385,6 +396,7 @@ impl Transaction {
                 undos: Vec::new(),
                 voted: false,
                 mark,
+                notes,
             });
         }
         Ok(Value::Nil)
@@ -493,7 +505,8 @@ impl Transaction {
     fn storea(&mut self, args: ArgsMut<'_>) -> Result<Value, Fault> {
         let [oid, serial, data, id] = args.exactly::<4>()?;
         let mut staged = None;
-        self.current(id)?.stage(|txn| {
+        let open = self.current(id)?;
+        open.stage(|txn| {
             let (oid, serial) = (Oid(u64_of(oid)?), store_serial(serial)?);
             let Value::Binary(data) = data else {
                 return Err(Fault::type_error("data is not bytes"));
@@ -502,6 +515,12 @@ impl Transaction {
             staged = Some((oid, std::mem::take(data)));
             Ok(())
         });
+        // A store between the two votes resolves a listed conflict.
+        if let (Some((oid, _)), Some(notes)) = (&staged, open.notes.as_deref_mut())
+            && open.listed > 0
+        {
+            notes.stored(*oid);
+        }
         if let Some((oid, data)) = staged {
             self.queue(oid, data);
         }
@@ -564,7 +583,19 @@ impl Transaction {
     /// a shared lock on `oid`, and a stale serial fails the vote with
     /// `ReadConflictError`.
     fn check_current_serial(&mut self, args: Args<'_>) -> Result<Value, Fault> {
-        self.stage_serial(args, Txn::check_current_serial)
+        let [oid, serial, id] = args.exactly::<3>()?;
+        let open = self.current(id)?;
+        let mut noted = None;
+        open.stage(|txn| {
+            let (oid, serial) = (Oid(u64_of(oid)?), serial_of(serial)?);
+            txn.check_current_serial(oid, serial)?;
+            noted = Some((oid, serial));
+            Ok(())
+        });
+        if let (Some((oid, serial)), Some(notes)) = (noted, open.notes.as_deref_mut()) {
+            notes.read_current(oid, serial);
+        }
+        Ok(Value::Nil)
     }
 
     /// Stage a deletion of `oid`. The vote checks `serial` as it does for

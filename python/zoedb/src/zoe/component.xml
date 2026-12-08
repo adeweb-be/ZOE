@@ -200,6 +200,37 @@
         it. Without it, the storage writes no such line.
       </description>
     </key>
+    <key name="read-sets" datatype="string">
+      <description>
+        The share of the transactions, a number from 0 to 1, that send
+        their read set (ADR 0068): the oids that the transaction read, each
+        with its serial, in its extension under the key zoe.read_set. The
+        default, 0, sends none, and a transaction does nothing more. A
+        read-only storage samples nothing.
+      </description>
+    </key>
+    <key name="read-sets-limit" datatype="string">
+      <description>
+        The most pairs of an oid and its serial in one read set, from 1 to
+        4000, the default. A larger read set is not sent.
+      </description>
+    </key>
+    <key name="conflict-log" datatype="string">
+      <description>
+        A file that gets one record of each conflict of a vote, one JSON
+        line with the pickles that the transaction stored, for zoe replay
+        (ADR 0068). The storage creates it with the mode 0600, opens it in
+        append mode and never syncs it. An encrypted store refuses it. A
+        leading ~ is the home directory. Without it, the storage records no
+        conflict.
+      </description>
+    </key>
+    <key name="conflict-log-size" datatype="string">
+      <description>
+        The most bytes of the conflict log, as a byte size such as 1GB. A
+        record that would pass it is not written. The default is 1GB.
+      </description>
+    </key>
     <key name="native-reader" datatype="string">
       <description>
         If true, the connections of a database of Zope on this storage
@@ -325,8 +356,8 @@
       A client of a ZOE server: zoe.zeo.ClientStorage, a subclass of
       ZEO.ClientStorage. It takes every key of the zeoclient section, with
       the same values, wait-timeout, native, early-locks,
-      early-lock-classes, prefetch-references and native-reader, and an
-      ssl section. It
+      early-lock-classes, prefetch-references, read-sets, read-sets-limit
+      and native-reader, and an ssl section. It
       declares the ZOE extensions to the server, and works as a zeoclient
       against a stock ZEO server.
     </description>
@@ -372,6 +403,21 @@
         the native client. The asyncio client of ZEO ignores it. Without
         the key, the variable ZOE_PREFETCH_REFERENCES gives the value, and
         without the variable it is true.
+      </description>
+    </key>
+    <key name="read-sets" datatype="float">
+      <description>
+        The share of the transactions, a number from 0 to 1, that send
+        their read set (ADR 0068), as in the zoe section. Without the key,
+        the variable ZOE_READ_SETS gives the value, and without the
+        variable it is 0. A read-only client samples nothing.
+      </description>
+    </key>
+    <key name="read-sets-limit" datatype="integer">
+      <description>
+        The most pairs of one read set, from 1 to 4000, as in the zoe
+        section. Without the key, the variable ZOE_READ_SETS_LIMIT gives
+        the value, and without the variable it is 4000.
       </description>
     </key>
     <key name="native-reader" datatype="boolean" default="on">
@@ -758,6 +804,22 @@
       <description>
         A file of JSON lines, one for each result of the structural merges.
         A leading ~ is the home directory.
+      </description>
+    </key>
+    <key name="conflict-log" datatype="string">
+      <description>
+        The conflict log: a file of JSON lines, one record for each
+        conflict of a vote, with the pickles that the transaction stored,
+        which zoe replay raises again on a fork. A record holds pickles, so
+        the server creates the file with the mode 0600. An encrypted store
+        refuses it. A leading ~ is the home directory.
+      </description>
+    </key>
+    <key name="conflict-log-size" datatype="string">
+      <description>
+        The bound of the length of the conflict log, in bytes, 1 or more,
+        such as 1GB. The server writes no record past it. The default is
+        1GB.
       </description>
     </key>
     <key name="tls-cert" datatype="string">

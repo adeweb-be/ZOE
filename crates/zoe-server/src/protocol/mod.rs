@@ -22,7 +22,7 @@ mod blob;
 pub(crate) mod catalog;
 mod clock;
 mod compress;
-pub(crate) mod extension;
+pub(crate) use crate::extension;
 pub(crate) mod frame;
 mod invalidation;
 mod iteration;

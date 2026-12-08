@@ -20,10 +20,8 @@ serve = [
     "dep:libc",
     "dep:tokio-rustls",
     "dep:rustls",
-    "dep:rmpv",
     "dep:toml",
     "dep:zoe-mcp",
-    "dep:zoe-pickle",
     "dep:tracing",
     "dep:tracing-subscriber",
     "dep:opentelemetry",
@@ -55,12 +53,16 @@ zoe-core.workspace = true
 # catalog (ADR 0060): `zoe serve` and `zoe catalog rebuild-text`, in the
 # binary and in the console script.
 zoe-catalog = { workspace = true, features = ["text"] }
+# The transaction extension, a pickle in the store and a msgpack map on the
+# wire: `zoe serve`, and the read set that `zoe replay` reads in every
+# build (ADR 0068).
+rmpv.workspace = true
+zoe-pickle.workspace = true
 libc = { workspace = true, optional = true }
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-otlp = { workspace = true, optional = true }
 opentelemetry_sdk = { workspace = true, optional = true }
 redb = { workspace = true, optional = true }
-rmpv = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["rt-multi-thread", "net", "io-util", "sync", "signal", "macros"] }
 tokio-rustls = { workspace = true, optional = true }
@@ -72,7 +74,6 @@ zoe-client = { workspace = true, optional = true }
 # The folder that `zoe export` reads.
 zoe-loupe = { workspace = true, optional = true }
 zoe-mcp = { workspace = true, optional = true }
-zoe-pickle = { workspace = true, optional = true }
 zoe-wire = { workspace = true, optional = true }
 
 [dev-dependencies]

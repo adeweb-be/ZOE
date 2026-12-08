@@ -71,6 +71,7 @@
 //! log, and `blob` the take of a blob file.
 
 mod blob;
+mod conflicts;
 mod resolution_log;
 mod table;
 
@@ -95,6 +96,9 @@ use zoe_core::{
     Compression, Flavour, IntentLocks, Mode, Oid, Options, SWEEP_INTERVAL, SWEEP_LIMIT, Store, Tid,
     Txn, ZoeError,
 };
+use zoe_server::conflicts::{
+    ConflictLog, DEFAULT_SIZE as CONFLICT_LOG_SIZE, Listed, READ_SET, Raised,
+};
 
 use crate::catalog;
 use crate::derivation;
@@ -105,6 +109,7 @@ use crate::publish::{Publication, Published};
 use crate::sequence::Sequence;
 use crate::signals;
 use blob::take_blob;
+use conflicts::Notes;
 use resolution_log::{ResolutionLog, warn_log_failure};
 pub(crate) use table::Shared;
 use table::{Entry, Table, abort_all};
@@ -327,6 +332,9 @@ pub(crate) struct Storage {
     dropped: Dropped,
     /// The resolution log (ADR 0042), if `resolution_log` names one.
     resolution_log: Option<Arc<ResolutionLog>>,
+    /// The file of the records of conflicts (ADR 0068), if `conflict_log`
+    /// names one and the storage is writable.
+    conflict_log: Option<Arc<ConflictLog>>,
     /// True when the database of the storage gives each Connection the
     /// oids of a commit that the vote wrote without a store (ADR 0049).
     server_writes: AtomicBool,
@@ -540,6 +548,14 @@ impl Storage {
     /// behind by more. `None` keeps the default of the store, 7 days. The core
     /// takes it as `Options::outbox_max_age`.
     ///
+    /// `conflict_log` is a file that gets one record of each conflict of a
+    /// vote (ADR 0068, section 3): one JSON line with the staged pickles,
+    /// for `zoe replay`. The storage creates it with the mode 0600 and
+    /// never syncs it. `conflict_log_size` bounds its length in bytes, 1
+    /// or more; `None` gives 1 GiB. An encrypted store refuses it with
+    /// `ValueError`, before the open when a key source is named. A
+    /// read-only storage opens no file.
+    ///
     /// `encryption_key_file` and `encryption_key_command` name the source
     /// of the wrapping key of an encrypted store (ADR 0065, section 6):
     /// a file that holds the key, or a command that prints it, run with no
@@ -568,7 +584,7 @@ impl Storage {
         max_transaction_size = None, max_blob_size = None, staging_memory = None,
         quota = None, outbox_max_age = None, structural_merges = None,
         structural_merge_classes = None, posting_dicts = None, resolution_log = None,
-        catalog_memory = None,
+        conflict_log = None, conflict_log_size = None, catalog_memory = None,
         catalog_window_tids = None, catalog_window_seconds = None, catalog_rebase_rows = None,
         catalog_wait = None, encryption_key_file = None, encryption_key_command = None,
         _fork_of = None, _durable = true
@@ -596,6 +612,8 @@ impl Storage {
         structural_merge_classes: Option<HashMap<String, String>>,
         posting_dicts: Option<&str>,
         resolution_log: Option<PathBuf>,
+        conflict_log: Option<PathBuf>,
+        conflict_log_size: Option<u64>,
         catalog_memory: Option<u64>,
         catalog_window_tids: Option<u64>,
         catalog_window_seconds: Option<f64>,
@@ -692,6 +710,23 @@ impl Storage {
             })?;
             options.pack_pause = Duration::from_millis(milliseconds);
         }
+        // A record holds pickles in plain bytes, so an encrypted store
+        // refuses the conflict log (ADR 0068, section 4). A key source
+        // refuses it before anything is on disk. A fork reads no key
+        // source: the check after the open covers it.
+        let conflict_log_size =
+            size_limit("conflict_log_size", conflict_log_size)?.unwrap_or(CONFLICT_LOG_SIZE);
+        if conflict_log.is_some()
+            && _fork_of.is_none()
+            && names_a_key(
+                encryption_key_file.as_deref(),
+                encryption_key_command.as_deref(),
+            )
+        {
+            return Err(PyValueError::new_err(SEALED_CONFLICT_LOG));
+        }
+        let conflict_modes = options.structural_merges.clone();
+        let conflict_staging = options.staging_memory;
         let base = match &_fork_of {
             Some(base) => Some(base.get().opened(py)?),
             None => None,
@@ -736,6 +771,27 @@ impl Storage {
                 Ok::<_, ZoeError>((store, last, path))
             })
             .map_err(|error| core(py, error))?;
+        // A read-only storage votes nothing, so it records nothing and
+        // opens no file.
+        let conflict_log = match conflict_log {
+            Some(_) if store.is_encrypted() => {
+                py.detach(move || drop(store));
+                return Err(PyValueError::new_err(SEALED_CONFLICT_LOG));
+            }
+            Some(file) if !read_only => {
+                let opened = py.detach(|| {
+                    ConflictLog::open(&file, conflict_log_size, conflict_modes, conflict_staging)
+                });
+                match opened {
+                    Ok(log) => Some(Arc::new(log)),
+                    Err(error) => {
+                        py.detach(move || drop(store));
+                        return Err(core(py, error.into()));
+                    }
+                }
+            }
+            _ => None,
+        };
         // A read of the outbox gives the messages of the commits whose
         // callback ran.
         let published = Arc::new(Published::new(last));
@@ -763,6 +819,7 @@ impl Storage {
             sweeper: Mutex::new(None),
             dropped: Arc::default(),
             resolution_log,
+            conflict_log,
             server_writes: AtomicBool::new(false),
             catalog: Mutex::new(None),
             catalog_config,
@@ -1716,6 +1773,16 @@ impl Storage {
         let user = text(&transaction.getattr("user")?)?;
         let description = text(&transaction.getattr("description")?)?;
         let extension = text(&transaction.getattr("extension_bytes")?)?;
+        // A restore transaction copies a commit: it raises no conflict to
+        // record.
+        let notes = match &self.conflict_log {
+            Some(log) if tid.is_none() => Some(Mutex::new(Notes::new(
+                log,
+                &self.path,
+                read_set_of(transaction),
+            ))),
+            _ => None,
+        };
         let store = self.opened(py)?;
         let server_writes = self.server_writes.load(Ordering::Acquire);
         let txn = py
@@ -1739,6 +1806,7 @@ impl Storage {
         let entry = Arc::new(Entry {
             _transaction: transaction.clone().unbind(),
             txn: Mutex::new(Some(txn)),
+            notes,
         });
         // `close` can run since the store was read. The table refuses the
         // transaction then, so that no transaction keeps the store open
@@ -1810,8 +1878,16 @@ impl Storage {
     ) -> PyResult<()> {
         let entry = self.entry(py, transaction)?;
         let (oid, serial) = (Oid(u64_of(oid)?), Tid(u64_of(serial)?));
-        py.detach(|| entry.with(|txn| Ok(txn.check_current_serial(oid, serial)?)))
-            .map_err(|failure| failure.into_py(py))
+        py.detach(|| {
+            entry.with(|txn| {
+                txn.check_current_serial(oid, serial)?;
+                if let Some(notes) = &entry.notes {
+                    lock(notes).read_current(oid, serial);
+                }
+                Ok(())
+            })
+        })
+        .map_err(|failure| failure.into_py(py))
     }
 
     /// Stage a deletion of `oid` in `transaction`: a record with an empty
@@ -2091,6 +2167,7 @@ impl Storage {
         let entry = self.entry(py, transaction)?;
         let log = self.resolution_log.clone();
         let mut log_failure = None;
+        let mut warning = None;
         let voted = py
             .detach(|| {
                 entry.with(|txn| {
@@ -2101,6 +2178,10 @@ impl Storage {
                     if let Some(log) = &log {
                         log_failure = log.write_verifications(txn);
                     }
+                    if let Some(notes) = &entry.notes {
+                        let raised = voted.as_ref().err().and_then(|e| Raised::of(e, txn));
+                        warning = lock(notes).second_vote(raised.as_ref());
+                    }
                     voted.map_err(|error| vote_failure(txn, error))
                 })
             })
@@ -2108,6 +2189,7 @@ impl Storage {
         if let Some(error) = log_failure {
             warn_log_failure(py, &error);
         }
+        conflicts::warn(py, warning);
         voted
     }
 
@@ -2164,6 +2246,59 @@ impl Storage {
         oids.into_iter().map(|oid| p64(py, oid.0)).collect()
     }
 
+    /// Write the record of the conflict that the resolver of Python refused
+    /// in `transaction`, the side `client` (ADR 0068, section 3). `error` is
+    /// the class of the exception as `module.name`; `oid`, `class_name` and
+    /// `serials` are its fields; `unresolved` are the listed oids that did
+    /// not resolve. Without `oid`, the first unresolved oid is the oid of
+    /// the record. Do nothing without a conflict log, or when no first vote
+    /// of `transaction` listed conflicts.
+    #[pyo3(name = "_conflict_unresolved")]
+    #[allow(clippy::too_many_arguments)]
+    fn conflict_unresolved(
+        &self,
+        py: Python<'_>,
+        transaction: &Bound<'_, PyAny>,
+        error: String,
+        oid: Option<&Bound<'_, PyAny>>,
+        class_name: Option<String>,
+        serials: Option<(Bound<'_, PyAny>, Bound<'_, PyAny>)>,
+        unresolved: Vec<Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let key = transaction.as_ptr() as usize;
+        // The guard drops at the end of this statement.
+        let entry = self.table().entries.get(&key).cloned();
+        let Some(entry) = entry.filter(|entry| entry.notes.is_some()) else {
+            return Ok(());
+        };
+        let unresolved = unresolved
+            .iter()
+            .map(|oid| Ok(Oid(u64_of(oid)?)))
+            .collect::<PyResult<Vec<_>>>()?;
+        let oid = match oid {
+            Some(oid) => Oid(u64_of(oid)?),
+            None => unresolved.first().copied().unwrap_or(Oid(0)),
+        };
+        let serials = match serials {
+            Some((current, read)) => Some((Tid(u64_of(&current)?), Tid(u64_of(&read)?))),
+            None => None,
+        };
+        let raised = Raised {
+            error,
+            oid,
+            class: class_name,
+            serials,
+        };
+        let warning = py.detach(|| {
+            entry
+                .notes
+                .as_ref()
+                .and_then(|notes| lock(notes).unresolved(&raised, &unresolved))
+        });
+        conflicts::warn(py, warning);
+        Ok(())
+    }
+
     /// Vote on `transaction` as `tpc_vote` does, but keep the locks when
     /// the vote finds conflicts that Python can resolve. An empty list
     /// means that the vote succeeded.
@@ -2186,8 +2321,15 @@ impl Storage {
         let entry = self.entry(py, transaction)?;
         let log = self.resolution_log.clone();
         let mut log_failure = None;
+        let mut warning = None;
+        // The snapshot of a conflict reads the store.
+        let store = match &entry.notes {
+            Some(_) => Some(self.opened(py)?),
+            None => None,
+        };
         let conflicts = py
             .detach(|| {
+                let store = store;
                 let read = entry.with(|txn| {
                     let voted = txn.vote_resolving();
                     // The vote that takes the locks runs tier 1: log its
@@ -2195,10 +2337,18 @@ impl Storage {
                     if let Some(log) = &log {
                         log_failure = log.write(txn);
                     }
-                    let conflicts = voted.map_err(|error| vote_failure(txn, error))?;
+                    let notes = entry.notes.as_ref().zip(store.as_deref());
+                    let conflicts = voted.map_err(|error| {
+                        if let Some((notes, store)) = notes {
+                            let raised = Raised::of(&error, txn);
+                            warning =
+                                lock(notes).first_vote(store, txn, raised.as_ref(), Vec::new());
+                        }
+                        vote_failure(txn, error)
+                    })?;
                     // A staged pickle in the spill file of the transaction
                     // is read from the file, and that read can fail.
-                    Ok(conflicts
+                    let read = conflicts
                         .into_iter()
                         .map(|(oid, committed)| {
                             let (read, data) = txn
@@ -2208,7 +2358,19 @@ impl Storage {
                                 });
                             Ok((oid, committed, read, data))
                         })
-                        .collect::<Result<Vec<_>, ZoeError>>())
+                        .collect::<Result<Vec<_>, ZoeError>>();
+                    if let (Some((notes, store)), Ok(conflicts)) = (notes, &read) {
+                        let listed = conflicts
+                            .iter()
+                            .map(|(oid, committed, read, _)| Listed {
+                                oid: *oid,
+                                committed: committed.tid,
+                                read: *read,
+                            })
+                            .collect();
+                        warning = lock(notes).first_vote(store, txn, None, listed);
+                    }
+                    Ok(read)
                 })?;
                 if read.is_err() {
                     // The vote keeps its locks for the resolution. The abort
@@ -2228,6 +2390,7 @@ impl Storage {
         if let Some(error) = log_failure {
             warn_log_failure(py, &error);
         }
+        conflicts::warn(py, warning);
         let conflicts = conflicts?.map_err(|error| unreadable_pickle(py, error))?;
         Ok(conflicts
             .into_iter()
@@ -2260,11 +2423,17 @@ impl Storage {
         let entry = self
             .remove(transaction)
             .ok_or_else(|| errors::unknown_transaction(py))?;
+        let mut warning = None;
         let publication = py
             .detach(|| {
                 let txn = entry
                     .take()
                     .ok_or(ZoeError::Protocol("the transaction is finished or aborted"))?;
+                // A finish before a second vote passed ends the conflicts
+                // that the first vote listed.
+                if let Some(notes) = &entry.notes {
+                    warning = lock(notes).end(Some(&txn));
+                }
                 let finished = txn.finish_after()?;
                 Ok::<_, ZoeError>(Publication::after(
                     &self.published,
@@ -2272,7 +2441,9 @@ impl Storage {
                     finished.tid,
                 ))
             })
-            .map_err(|e| core(py, e))?;
+            .map_err(|e| core(py, e));
+        conflicts::warn(py, warning);
+        let publication = publication?;
         let committed = publication.tid();
         let tid = p64(py, committed.0);
         let called = match func {
@@ -2294,7 +2465,16 @@ impl Storage {
     fn tpc_abort(&self, py: Python<'_>, transaction: &Bound<'_, PyAny>) {
         if let Some(entry) = self.remove(transaction) {
             // Dropping the transaction of the core aborts it.
-            py.detach(|| drop(entry.take()));
+            let warning = py.detach(|| {
+                let txn = entry.take();
+                let warning = entry
+                    .notes
+                    .as_ref()
+                    .and_then(|notes| lock(notes).end(txn.as_ref()));
+                drop(txn);
+                warning
+            });
+            conflicts::warn(py, warning);
         }
     }
 
@@ -2640,6 +2820,34 @@ fn size_limit(name: &str, bytes: Option<u64>) -> PyResult<Option<u64>> {
         ))),
         bytes => Ok(bytes),
     }
+}
+
+/// Return the read set in the extension of `transaction`, the bytes under
+/// the key `zoe.read_set`, or `None`.
+fn read_set_of(transaction: &Bound<'_, PyAny>) -> Option<Vec<u8>> {
+    let extension = transaction.getattr("extension").ok()?;
+    let value = extension.get_item(READ_SET).ok()?;
+    let bytes = value.cast::<PyBytes>().ok()?;
+    Some(bytes.as_bytes().to_vec())
+}
+
+/// The refusal of a conflict log with an encrypted store.
+const SEALED_CONFLICT_LOG: &str = "conflict_log refuses an encrypted store: a record holds \
+    pickles in plain bytes, and an encryption key (encryption_key_file, encryption_key_command \
+    or a ZOE_ENCRYPTION_KEY variable) names the key of the store";
+
+/// Tell if the arguments or the environment name the key source of an
+/// encrypted store.
+fn names_a_key(file: Option<&Path>, command: Option<&str>) -> bool {
+    file.is_some()
+        || command.is_some()
+        || [
+            "ZOE_ENCRYPTION_KEY",
+            "ZOE_ENCRYPTION_KEY_FILE",
+            "ZOE_ENCRYPTION_KEY_COMMAND",
+        ]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
 }
 
 /// Return the total size of the files in the directory `dir`, in bytes.

@@ -52,6 +52,8 @@ def test_the_zoeclient_section_takes_every_key_of_zeoclient():
         "early-locks",
         "early-lock-classes",
         "prefetch-references",
+        "read-sets",
+        "read-sets-limit",
         "native-reader",
     }
 

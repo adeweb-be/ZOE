@@ -11,6 +11,7 @@ use zoe_wire::p64;
 
 use super::args::{Args, u64_of};
 use super::{Fault, Transaction};
+use crate::conflicts::{Listed, Raised};
 use crate::protocol::compress::{Failed, Job};
 use crate::protocol::status::Stats;
 
@@ -66,10 +67,14 @@ impl Transaction {
         let undos = std::mem::take(&mut open.undos);
         let voted = match &mut open.txn {
             Ok(txn) if listed > 0 => {
-                let voted = txn
-                    .vote()
-                    .map(|()| Voted::default())
-                    .map_err(|error| Fault::of_vote(&error, txn, &storage.name));
+                let mut raised = None;
+                let voted = txn.vote().map(|()| Voted::default()).map_err(|error| {
+                    raised = Raised::of(&error, txn);
+                    Fault::of_vote(&error, txn, &storage.name)
+                });
+                if let Some(notes) = open.notes.as_deref_mut() {
+                    notes.second_vote(raised.as_ref());
+                }
                 // The second vote compares the merges of shadow mode with
                 // the records of the client: log and count what it found.
                 storage.metrics.count_verifications(txn.verifications());
@@ -81,9 +86,10 @@ impl Transaction {
                 voted
             }
             Ok(txn) => {
+                let mut raised = None;
                 let voted = undo(txn, &undos).and_then(|(undone, seen)| {
                     attach(txn, jobs)?;
-                    let mut voted = vote_resolving(txn, &storage.name)?;
+                    let mut voted = vote_resolving(txn, &storage.name, &mut raised)?;
                     voted
                         .native
                         .retain(|oid| u64_of(oid).map_or(true, |oid| !seen.contains(&Oid(oid))));
@@ -98,6 +104,10 @@ impl Transaction {
                 {
                     log.write(&txn.resolution_log_lines(SystemTime::now(), Some(&storage.name)));
                 }
+                if let Some(notes) = open.notes.as_deref_mut() {
+                    let listed = voted.as_ref().map_or(&[][..], |voted| &voted.listed);
+                    notes.first_vote(&storage.store, txn, raised.as_ref(), listed);
+                }
                 voted
             }
             Err(fault) => Err(fault.clone()),
@@ -107,6 +117,7 @@ impl Transaction {
                 undone,
                 native: merged,
                 conflicts,
+                ..
             }) => {
                 open.voted = true;
                 open.listed = conflicts.len() as u64;
@@ -159,6 +170,8 @@ struct Voted {
     native: Vec<Value>,
     /// The conflicts that the client resolves.
     conflicts: Vec<Value>,
+    /// The same conflicts, for the record of a conflict.
+    listed: Vec<Listed>,
 }
 
 /// Stage in `txn` the undo of each undo id of `ids`, in order. Return the
@@ -197,16 +210,22 @@ fn undo(txn: &mut Txn<Arc<Store>>, ids: &[Value]) -> Result<(Vec<Oid>, HashSet<O
 /// lists a conflict in the reply of `vote`: `{oid, serials: [committed,
 /// read], data}`. `data` is the pickle that the transaction stored. The
 /// client loads the two other states with `loadSerial`. `name` is the
-/// name of the storage.
-fn vote_resolving(txn: &mut Txn<Arc<Store>>, name: &str) -> Result<Voted, Fault> {
-    let conflicts = txn
-        .vote_resolving()
-        .map_err(|error| Fault::of_vote(&error, txn, name))?;
+/// name of the storage. A conflict that fails the vote goes to `raised`.
+fn vote_resolving(
+    txn: &mut Txn<Arc<Store>>,
+    name: &str,
+    raised: &mut Option<Raised>,
+) -> Result<Voted, Fault> {
+    let conflicts = txn.vote_resolving().map_err(|error| {
+        *raised = Raised::of(&error, txn);
+        Fault::of_vote(&error, txn, name)
+    })?;
     let native = txn
         .natively_resolved()
         .into_iter()
         .map(|oid| p64(oid.0))
         .collect();
+    let mut listed = Vec::with_capacity(conflicts.len());
     let conflicts = conflicts
         .into_iter()
         .map(|(oid, committed)| {
@@ -215,6 +234,11 @@ fn vote_resolving(txn: &mut Txn<Arc<Store>>, name: &str) -> Result<Voted, Fault>
             let (read, data) = txn
                 .staged(oid)?
                 .ok_or_else(|| Fault::storage("a conflict has no staged pickle"))?;
+            listed.push(Listed {
+                oid,
+                committed: committed.tid,
+                read,
+            });
             Ok(Value::Map(vec![
                 (Value::from("oid"), p64(oid.0)),
                 (
@@ -229,5 +253,6 @@ fn vote_resolving(txn: &mut Txn<Arc<Store>>, name: &str) -> Result<Voted, Fault>
         undone: Vec::new(),
         native,
         conflicts,
+        listed,
     })
 }

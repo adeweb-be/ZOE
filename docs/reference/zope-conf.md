@@ -49,6 +49,10 @@ Each key has an environment twin: `ZOE_` and the key in upper case, with `_` for
 | `structural-merge-class` | `ZOE_STRUCTURAL_MERGE_CLASSES` | none | The mode of one class of tier 1, as `CLASS MODE`, such as `BTrees.IOBTree.IOBucket shadow`. The key comes once for each class. The twin takes `CLASS=MODE` pairs separated by commas. |
 | `posting-dicts` | `ZOE_POSTING_DICTS` | `off` | The mode of the posting-dict rule and the first-key rule of ADR 0042: `on`, `shadow` or `off`. A shadow mode needs `resolution-log`. |
 | `resolution-log` | `ZOE_RESOLUTION_LOG` | none: no line | A file of JSON lines, one for each result of tier 1. The storage opens it in append mode and never syncs it. A leading `~` is the home directory. |
+| `read-sets` | `ZOE_READ_SETS` | `0`: no read set | The share of the transactions of a Connection that send their read set in the transaction extension, a number from 0 to 1 (ADR 0068): each oid that the transaction read, with the serial that it read. With 0, a transaction does and sends nothing more. A read-only storage sends none. |
+| `read-sets-limit` | `ZOE_READ_SETS_LIMIT` | `4000` | The most pairs of an oid and a serial of one read set, from 1 to 4,000. A longer read set is not sent, and the transaction commits without it. |
+| `conflict-log` | `ZOE_CONFLICT_LOG` | none: no record | The conflict log: a file of JSON lines, one record for each conflict of a vote of the storage, with the pickles that the transaction stored, for `zoe replay` (see [The `zoe` command](cli.md#zoe-replay)). The storage creates it with the mode 0600, opens it in append mode and never syncs it. A leading `~` is the home directory. An encrypted store, or a key source, raises `ValueError`. A read-only storage opens no file. |
+| `conflict-log-size` | `ZOE_CONFLICT_LOG_SIZE` | `1GB` | The bound of the length of the conflict log, as ZConfig's `byte-size`, 1 or more. A record that would pass it is not written, and the logger `zoe.storage` gets one warning. |
 | `native-reader` | `ZOE_NATIVE_READER` | `true` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If true, the connections of a database on the storage decode their records with the reader of ZOE, in Rust, in place of ZODB's `ObjectReader` (ADR 0057): `zoe.plone` gives the reader at the start of Zope, and `zoe.reader.install` outside Zope. If false, they keep ZODB's `ObjectReader`. |
 | `catalog-memory` | `ZOE_CATALOG_MEMORY` | `2GB` | The bound of the memory of the catalog mirrors of the store, as a byte size such as `2GB` or `512MB`, more than 0 (ADR 0059, section 6). A build, a rebase or a growth that would pass it drops the mirror that answered a query least recently. |
 | `catalog-window-tids` | `ZOE_CATALOG_WINDOW_TIDS` | `10000` | The newer change sets past which a change set leaves the mirror window, 1 or more. |
@@ -62,7 +66,7 @@ The store reads the twins of the two key sources itself, and the key text in `ZO
 
 ## `<zoeclient>`
 
-A client of a ZOE server: `zoe.zeo.ClientStorage`, a subclass of `ZEO.ClientStorage` (see [Python API](python-api.md)). It extends `<zeoclient>` of ZODB, so it takes every key of `<zeoclient>` with the same values. It declares the ZOE extensions to the server (see [Protocol](protocol.md)), and works as a `<zeoclient>` against a stock ZEO server. Only `prefetch-references` has an environment twin, `ZOE_PREFETCH_REFERENCES`; the other keys have none, as `<zeoclient>` has none, `native-reader` included.
+A client of a ZOE server: `zoe.zeo.ClientStorage`, a subclass of `ZEO.ClientStorage` (see [Python API](python-api.md)). It extends `<zeoclient>` of ZODB, so it takes every key of `<zeoclient>` with the same values. It declares the ZOE extensions to the server (see [Protocol](protocol.md)), and works as a `<zeoclient>` against a stock ZEO server. `prefetch-references`, `read-sets` and `read-sets-limit` have an environment twin, `ZOE_PREFETCH_REFERENCES`, `ZOE_READ_SETS` and `ZOE_READ_SETS_LIMIT`; the other keys have none, as `<zeoclient>` has none, `native-reader` included.
 
 The keys of `<zeoclient>`: `server` (one for each address), `storage`, `cache-size`, `name`, `client`, `var`, `min-disconnect-poll`, `max-disconnect-poll`, `wait`, `read-only`, `read-only-fallback`, `drop-cache-rather-verify`, `username`, `password`, `realm`, `blob-dir`, `shared-blob-dir`, `blob-cache-size`, `blob-cache-size-check` and `client-label`. The keys that `<zoeclient>` adds:
 
@@ -73,6 +77,8 @@ The keys of `<zeoclient>`: `server` (one for each address), `storage`, `cache-si
 | `early-locks` | `false` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If true, an object of a class of `early-lock-classes` takes its early write-intent lock on the server when its state loads (ADR 0044, part B). It needs the native client: with `native false`, the open raises an error. A server that does not accept the extension `lock_intent` gives no early lock and one warning. |
 | `early-lock-classes` | none | The hot classes of `early-locks`, each as `module.name`, separated by spaces or commas, as in `<zoe>`. |
 | `prefetch-references` | `ZOE_PREFETCH_REFERENCES`, else `true` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If true, a load that the server serves also prefetches into the client cache the objects of the same database that its record refers to, one level deep: at most 256 objects, for a record of at most 16 KiB. The record goes to the application first. Only the native client reads it. The twin gives the value when the key is not set; an empty twin counts as not set. |
+| `read-sets` | `ZOE_READ_SETS`, else `0` | The share of the transactions of a Connection that send their read set to the server, a number from 0 to 1, as in `<zoe>`. The conflict log of `zoe serve` keeps it with the record of a conflict. Both the native client and the asyncio client of ZEO inside take it. A read-only client sends none. |
+| `read-sets-limit` | `ZOE_READ_SETS_LIMIT`, else `4000` | The most pairs of one read set, from 1 to 4,000, as in `<zoe>`. |
 | `native-reader` | `true` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If true, the connections of a database on the client decode their records with the reader of ZOE, as with `native-reader` of `<zoe>`; the native client and the asyncio client of ZEO inside both take it. If false, they keep ZODB's `ObjectReader`. It has no twin. |
 
 ### `<ssl>`
@@ -156,6 +162,8 @@ An unknown key, a bad boolean, a storage without a path and a storage name that 
 | `structural-merge-class` | `--structural-merge-class` | The mode of one class, as `CLASS MODE`. The key comes once for each class. It becomes the table `[structural-merge-classes]`. |
 | `posting-dicts` | `--posting-dicts` | `on`, `shadow` or `off`, the default. |
 | `resolution-log` | `--resolution-log` | A file of JSON lines, one for each result of tier 1. |
+| `conflict-log` | `--conflict-log` | The conflict log: one record for each conflict of a vote, for `zoe replay`. |
+| `conflict-log-size` | `--conflict-log-size` | The bound of the length of the conflict log, as a byte size such as `1GB`. |
 | `tls-cert` | `--tls-cert` | The certificate chain of the server, as PEM. |
 | `tls-key` | `--tls-key` | The private key of `tls-cert`, as PEM. |
 | `tls-client-ca` | `--tls-client-ca` | The CA certificates of the clients, as PEM. |
