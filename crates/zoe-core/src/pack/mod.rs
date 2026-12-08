@@ -148,6 +148,9 @@ pub struct PackReport {
     pub text_deltas: u64,
     /// The number of clear deltas that the pack removed.
     pub clear_deltas: u64,
+    /// The number of values of derivations that the pack removed with
+    /// their records (ADR 0064, section 8).
+    pub derivations: u64,
 }
 
 impl PackReport {
@@ -502,6 +505,9 @@ impl Store {
             // so the mark does not change, and each planned record stays.
             let removed = pack.confirm(planned);
             pack.account(&removed);
+            for removal in &removed {
+                pack.report.derivations += self.derivation_values_of(removal.oid, removal.tid)?;
+            }
         }
     }
 }
@@ -816,7 +822,8 @@ impl<'s> Pack<'s> {
             // No finish runs from here to the commit below.
             self.mark_written()?;
             let removed = self.confirm(removals);
-            self.commit(&removed, &mut sequencer)?;
+            let values = self.commit(&removed, &mut sequencer)?;
+            self.report.derivations += values;
             removed
         };
         self.account(&removed);
@@ -833,15 +840,17 @@ impl<'s> Pack<'s> {
         Ok(())
     }
 
-    /// Commit the removal of `removed`: the records, the blob records and
-    /// the changes to the transaction rows, with the watermark if it is
-    /// due. `sequencer` is the commit sequencer, which the caller holds.
+    /// Commit the removal of `removed`: the records, their blob records
+    /// and the values of their derivations, and the changes to the
+    /// transaction rows, with the watermark if it is due. `sequencer` is
+    /// the commit sequencer, which the caller holds. Return the number of
+    /// values of derivations that the write removed.
     ///
     /// An error of the backend write leaves the outcome unknown, as an
     /// error in `finish` does. So it empties `sequencer`, and the store
     /// refuses every later finish and pack with `Halted` until it is
     /// reopened.
-    fn commit(&mut self, removed: &[Removal], sequencer: &mut Option<Tid>) -> Result<()> {
+    fn commit(&mut self, removed: &[Removal], sequencer: &mut Option<Tid>) -> Result<u64> {
         let backend = &self.store.backend;
         let mut counts: BTreeMap<Tid, u64> = BTreeMap::new();
         for removal in removed {
@@ -864,11 +873,15 @@ impl<'s> Pack<'s> {
 
         let written = (|| {
             let mut write = backend.begin_write()?;
+            let mut values = 0;
             for removal in removed {
                 write.remove_record(removal.oid, removal.tid)?;
                 if removal.blob.is_some() {
                     write.remove_blob(removal.oid, removal.tid)?;
                 }
+                // A put checks its record in a backend write of its own, so
+                // no value of a removed record stays after this write.
+                values += write.remove_derivations(removal.oid, removal.tid)?;
             }
             for (row, left) in rows {
                 // The row at T stays: a later backup and the clients name
@@ -886,14 +899,18 @@ impl<'s> Pack<'s> {
             if let Some(watermark) = self.watermark {
                 write.put_pack_watermark(watermark)?;
             }
-            write.commit()
+            write.commit()?;
+            Ok(values)
         })();
-        if let Err(error) = written {
-            *sequencer = None;
-            return Err(error);
-        }
+        let values = match written {
+            Ok(values) => values,
+            Err(error) => {
+                *sequencer = None;
+                return Err(error);
+            }
+        };
         self.watermark = None;
-        Ok(())
+        Ok(values)
     }
 
     /// Remove the transaction rows from `from` to the tid before T whose

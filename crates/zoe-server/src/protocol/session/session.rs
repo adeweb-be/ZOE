@@ -301,6 +301,11 @@ impl Session {
             Op::CatalogQuery => self.catalog_query(args),
             Op::TextQuery => self.text_query(args),
             Op::TextInfo => self.text_info(args),
+            Op::DerivationGet => self.derivation_get(args),
+            Op::DerivationList => self.derivation_list(args),
+            Op::DerivationPut => self.derivation_put(args),
+            Op::DerivationDelete => self.derivation_delete(args),
+            Op::DerivationDrop => self.derivation_drop(args),
             // The calls of the transaction run in `Transaction::dispatch`.
             _ => return Outcome::Close(format!("unknown method {}", call.method)),
         };

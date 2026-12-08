@@ -31,6 +31,7 @@
 mod catalog;
 mod cli;
 mod client;
+mod derivation;
 mod errors;
 mod kv;
 mod publish;

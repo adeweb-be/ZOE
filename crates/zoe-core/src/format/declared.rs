@@ -2,9 +2,10 @@
 //! (ADR 0067, section 3). This module is a red zone.
 //!
 //! A build without a mechanism never gives data from a row, a table, a
-//! frame or an op of that mechanism. This build has none of the mechanisms
-//! of phase 7. So every open refuses a store that holds a declared `meta`
-//! row, the ephemeral marker or a declared table, with `Format`, and the
+//! frame or an op of that mechanism. Of the mechanisms of phase 7, this
+//! build has the derivations only (`Mechanism::built`). So every open
+//! refuses a store that holds a declared `meta` row, the ephemeral marker
+//! or a declared table of another mechanism, with `Format`, and the
 //! message names the mechanism. A store holds a `meta` row when its key is
 //! in `meta`, whatever its value. It holds a table when the table exists,
 //! also when the table holds no row. It holds the ephemeral marker when
@@ -13,7 +14,8 @@
 //!
 //! The open reads the row `format` first. Then it checks `ROWS` in their
 //! order, then `MARKER`, then `TABLES` in the order of their tags. The
-//! first declaration that it finds gives the refusal.
+//! first declaration of a mechanism that the build does not have gives
+//! the refusal.
 
 use super::{FORMAT_NAME, KeySpace, fork, outbox, seal, window};
 
@@ -49,6 +51,12 @@ impl Mechanism {
             Mechanism::Marks => "the marks",
             Mechanism::KeptRevisions => "the kept revisions",
         }
+    }
+
+    /// Tell if this build has the mechanism. An open does not refuse a
+    /// declaration of such a mechanism.
+    pub const fn built(self) -> bool {
+        matches!(self, Mechanism::Derivations)
     }
 }
 

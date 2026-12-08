@@ -10,6 +10,7 @@ mod backend;
 mod blob;
 mod clock;
 mod commit;
+mod derivation;
 mod error;
 mod format;
 mod guard;
@@ -35,6 +36,7 @@ pub use backend::{BlobRecord, Bytes, Record, RecordEncoding, TxnMeta, TxnStatus}
 pub use blob::{BlobFile, BlobReader};
 pub use clock::{Clock, SystemClock, Waiter, civil_from_days, civil_from_tid, timestamp};
 pub use commit::{Encoded, Finished, IntentLocks, Observer, Txn};
+pub use derivation::{DerivationCheck, DerivationFinding, Derived, KindTotals, LIST_LIMIT};
 pub use error::{Result, ZoeError};
 pub use format::declared::{Declared, Held, Mechanism, StoredFormat};
 pub use format::{Codec, Compression};

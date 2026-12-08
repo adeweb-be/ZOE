@@ -185,6 +185,47 @@ pub fn write_text_txn_key(store: &Store, key: &[u8], present: bool) -> Result<()
         .write_text_stored(true, key, present.then_some(&[][..]))
 }
 
+/// Return the key of the part `part` of the derivation `(oid, tid, kind,
+/// name)` in `derivations`.
+pub fn derivation_key(oid: Oid, tid: Tid, kind: &str, name: &str, part: u32) -> Vec<u8> {
+    crate::format::outbox::derivation_key(crate::format::outbox::DerivationKey {
+        oid,
+        tid,
+        kind,
+        name,
+        part,
+    })
+    .expect("a kind of 1 to 255 bytes and a name of at most 255 bytes")
+}
+
+/// Return the bytes that `store` holds for the part `key` of
+/// `derivations`, as stored. A part that does not exist is a `Backend`
+/// error.
+pub fn read_derivation_frame(store: &Store, key: &[u8]) -> Result<Vec<u8>> {
+    use std::ops::Bound::Included;
+    let mut rows = store
+        .backend
+        .derivation_rows(Included(key), Included(key), false, 1)?;
+    match rows.pop() {
+        Some((_, bytes)) => Ok(bytes),
+        None => Err(ZoeError::Backend("no such part of a derivation".into())),
+    }
+}
+
+/// Store `bytes` for the part `key` in `derivations` of `store`, in place
+/// of the part, or remove the part for `None`. The hook checks nothing and
+/// changes no other row.
+pub fn write_derivation_frame(store: &Store, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
+    store.backend.write_derivation_stored(key, bytes)
+}
+
+/// Run `hook` in the backend write of each later put of a derivation of
+/// `store`, before its commit, or run nothing for `None`. A test holds a
+/// put in its write with it.
+pub fn hold_puts(store: &Store, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+    store.derivations.set_hook(hook);
+}
+
 /// Make the store a store of `ZOE format 3`: remove the tables of the
 /// deltas and write the name of that format in `meta`. The open store
 /// keeps the state that it read at its open, so the change counts from the

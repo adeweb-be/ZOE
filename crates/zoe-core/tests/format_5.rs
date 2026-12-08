@@ -4,7 +4,7 @@
 //! the log and the stored forms of the mechanisms of phase 7: forks (ADR
 //! 0063), the outbox and the derivations (ADR 0064), encryption at rest
 //! (ADR 0065), and the retention window, the marks and the kept revisions
-//! (ADR 0066). This build has none of these mechanisms.
+//! (ADR 0066). Of these mechanisms, this build has the derivations only.
 //!
 //! - Each declared key and payload encodes, then decodes back to its
 //!   value. The byte order of the keys is the order that its record
@@ -13,7 +13,9 @@
 //!   two key spaces share a tag, and tag 6 stays free for `vectors`.
 //! - A store that holds a declared `meta` row, the ephemeral marker or a
 //!   declared table, written by the test hook, fails every kind of open
-//!   with `Format`, and the message names the mechanism. The read-only
+//!   with `Format`, and the message names the mechanism, unless the build
+//!   has the mechanism: the card of each mechanism removes its refusal
+//!   (ADR 0067, section 3). The read-only
 //!   opens change no byte, and `zoe migrate` reports the store as current.
 //!   The order of the refusals is the order of ADR 0067, section 3.
 //! - A frame with the encrypted flag, or with a flag that the build does
@@ -848,10 +850,23 @@ fn every_open_refuses(dir: &Path, name: &str, mechanism: &str) {
     }
 }
 
+/// The mechanisms that this build has: their declarations refuse no open.
+const BUILT: [&str; 1] = ["the derivations"];
+
 #[test]
 fn each_declaration_fails_every_kind_of_open_and_names_its_mechanism() {
     for (held, name, mechanism) in DECLARATIONS {
         let dir = store_with(held, name);
+        if BUILT.contains(&mechanism) {
+            for (kind, open) in READ_ONLY {
+                assert!(open(&dir).is_ok(), "the {kind} open of a store with {name}");
+            }
+            assert!(
+                Store::open(&dir).is_ok(),
+                "the writer open of a store with {name}"
+            );
+            continue;
+        }
         every_open_refuses(&dir, name, mechanism);
     }
 }

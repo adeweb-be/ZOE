@@ -14,8 +14,8 @@ use std::ops::Bound::{self, Excluded, Included};
 use std::sync::{Arc, RwLockReadGuard};
 
 use crate::backend::{
-    Backend, BatchPlan, BeforeSync, BlobRecord, Bytes, Record, RecordEncoding, RecordMeta, TxnIter,
-    TxnMeta, TxnRecords, Walk, WriteTxn,
+    Backend, BatchPlan, BeforeSync, BlobRecord, Bytes, DerivationWrite, Record, RecordEncoding,
+    RecordMeta, TxnIter, TxnMeta, TxnRecords, Walk, WriteTxn,
 };
 use crate::clock::Clock;
 use crate::commit::Observer;
@@ -24,6 +24,7 @@ use crate::format::declared::StoredFormat;
 use crate::format::wal::OpKind;
 use crate::format::{self, KeySpace};
 use crate::kv::Flavour;
+use crate::redb::derivation::Backlog;
 use crate::types::{Oid, Tid};
 
 use super::table::{LogEntry, Picked, Table};
@@ -134,6 +135,28 @@ impl Iterator for Merged<'_> {
                 Some(Err(error)) => return Some(Err(error)),
             }
         }
+    }
+}
+
+/// The backlog of the log, as a put of a derivation reads it beside the
+/// tables.
+struct LogBacklog<'a>(&'a Core);
+
+impl Backlog for LogBacklog<'_> {
+    fn record(&self, oid: Oid, tid: Tid) -> Result<Option<bool>> {
+        let Some((p, table)) = self.0.view() else {
+            return Ok(None);
+        };
+        match table.record(oid, tid, p) {
+            Some(frame) => record(oid, tid, frame).map(|record| Some(record.data.is_empty())),
+            None => Ok(None),
+        }
+    }
+
+    fn next_after(&self, oid: Oid, tid: Tid) -> Option<Tid> {
+        let (p, table) = self.0.view()?;
+        let after = Tid(tid.0.checked_add(1)?);
+        table.first_from(oid, after, p)
     }
 }
 
@@ -258,6 +281,31 @@ impl Backend for Logged {
 
     fn begin_write(&self) -> Result<Box<dyn WriteTxn + '_>> {
         self.core.redb.begin_write()
+    }
+
+    fn write_derivations(&self, write: &DerivationWrite<'_>) -> Result<u64> {
+        self.core
+            .redb
+            .write_derivations_with(write, &LogBacklog(&self.core))
+    }
+
+    fn derivation_rows(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        reverse: bool,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        self.core.redb.derivation_rows(from, to, reverse, limit)
+    }
+
+    fn has_derivations(&self) -> Result<bool> {
+        self.core.redb.has_derivations()
+    }
+
+    #[cfg(feature = "testing")]
+    fn write_derivation_stored(&self, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
+        self.core.redb.write_derivation_stored(key, bytes)
     }
 
     fn begin_batch(&self, plan: &BatchPlan) -> Result<Box<dyn WriteTxn + '_>> {

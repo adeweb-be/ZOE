@@ -35,7 +35,7 @@ The methods that the `ZEOStorage` of ZEO 6 exposes, and the ZOE extensions:
 | copy and backup | `restorea`, `iterator_start`, `iterator_next`, `iterator_record_start`, `iterator_record_next`, `iterator_gc` | as ZEO | For `zodbconvert`, backups and `zodbverify`. A connection keeps at most 1,000 open iterators. |
 | maintenance | `pack` | as ZEO | Online: the other calls go on while it runs. A read-only connection packs, as in ZEO, and a read-only store refuses. |
 | undo | `undo`, `undoa`, `undoInfo`, `undoLog` | as ZEO | An undo that no tier merges fails the vote with `MultipleUndoErrors`. |
-| extensions | `sequence_next`, `kv_get`, `kv_scan`, `kv_generation`, `kv_set`, `kv_delete`, `lock_intent`, `unlock_intent`, `catalog_query`, `text_set`, `text_unindex`, `text_clear`, `text_query`, `text_info` | ZOE only | Only after the client declared the extension in `register`. Another connection gets `ValueError`, and stays open. |
+| extensions | `sequence_next`, `kv_get`, `kv_scan`, `kv_generation`, `kv_set`, `kv_delete`, `lock_intent`, `unlock_intent`, `catalog_query`, `text_set`, `text_unindex`, `text_clear`, `text_query`, `text_info`, `derivation_put`, `derivation_get`, `derivation_list`, `derivation_delete`, `derivation_drop` | ZOE only | Only after the client declared the extension in `register`. Another connection gets `ValueError`, and stays open. |
 
 After each commit, every other client of the storage gets one `invalidateTransaction(tid, oids)`, also with an empty list, as ZEO 6.2 does. The client that committed gets `info {length, size}`, then the reply of its `tpc_finish`, and no invalidation.
 
@@ -52,8 +52,9 @@ A client declares the extensions that it wants as a third argument of `register`
 | `server_writes` | none | The client promises to give every Connection of its process the oids of its commit, also an oid that the vote wrote without a store. Only then can the split merge write in the vote the new bucket of the other side (ADR 0048). The native client of `zoe.zeo.ClientStorage` declares it. |
 | `catalog_query` | `catalog_query(catalog, tid, plan, overlay)` | A query of the catalog mirror of the store (ADR 0059), below. The native client of `zoe.zeo.ClientStorage` declares it. |
 | `text` | `text_set(catalog, index, rid, language, text, before)`, `text_unindex(catalog, index, rid, before)`, `text_clear(catalog, index)`, `text_query(catalog, tid, clause, filter)`, `text_info(catalog, index, tid, rid)` | The native text index of each catalog (ADR 0060), below. The native client of `zoe.zeo.ClientStorage` declares it. |
+| `derivations` | `derivation_put(oid, tid, kind, name, value, keep)`, `derivation_get(oid, tid, kind, name)`, `derivation_list(oid, kind)`, `derivation_delete(oid, tid, kind, name)`, `derivation_drop(kind, limit)` | The derivations of the store (ADR 0064), below. The native client of `zoe.zeo.ClientStorage` declares it. |
 
-`zoe.zeo.ClientStorage` declares `sequences`, `lock_intent` and `kv`, `trace_context` when the package `opentelemetry` is installed, and `server_writes`, `catalog_query` and `text` with the native client.
+`zoe.zeo.ClientStorage` declares `sequences`, `lock_intent` and `kv`, `trace_context` when the package `opentelemetry` is installed, and `server_writes`, `catalog_query`, `text` and `derivations` with the native client.
 
 ### `catalog_query`
 
@@ -88,6 +89,16 @@ The extension `text` stages the text deltas of a catalog in the transaction of t
 - `text_query(catalog, tid, clause, filter)` runs on the read pool. `clause` is the text clause without `k`, `filter` nil or the rids as signed 32-bit big-endian ints in one bin. The reply is `{"tid", "r", "sc"}`: every hit in the filter in rid order, and its integer score, each as a bin of signed 32-bit big-endian ints.
 - `text_info(catalog, index, tid, rid)` runs on the read pool. `rid` is an int or nil. The reply is `{"tid", "docs", "words", "lang", "text"}`: the documents of the index at the snapshot, the distinct words of the index at its tid, and the language and the live text of `rid` at the snapshot, or nil.
 - Each reply can be the error form `{"tid", "e", "why"}`. A clause or an argument of another form fails the call with `ValueError`, and the connection stays open. A reply holds at most 16 MiB; a larger one is `too_large`.
+
+### `derivations`
+
+The extension `derivations` reads and writes the derivations of the store: values of one record, under a kind and a name (ADR 0064). Each call runs outside the transaction of the connection, also while a transaction is open. Oids and tids are 8 bytes, `kind` is a str, `name` and `value` are bin; a name is UTF-8 text, and other bytes fail the call with `ValueError`.
+
+- `derivation_put(oid, tid, kind, name, value, keep)` puts `value`, at most 16 MiB, in place of the value of the key. `keep` is an int of seconds or nil: the put also removes the values of the oid and the kind whose record has a next record more than `keep` seconds old. A record that the store does not hold, or holds as a deletion, fails the call with `ValueError`. The put sends no invalidation and makes no vote fail.
+- `derivation_get(oid, tid, kind, name)` gives the value as bin, or nil. A damaged value fails with the class `zoe.storage.CorruptDerivation`, whose text names the oid, the tid, the kind and the name.
+- `derivation_list(oid, kind)` gives `[[tid, name, length], ...]`, the values of the oid and the kind of all its records, newest tid first, at most 1,000.
+- `derivation_delete(oid, tid, kind, name)` removes a value. `derivation_drop(kind, limit)` removes at most `limit` values of the kind in the whole store and gives their number, an int: call it again until it gives 0.
+- The reads run on the read pool, and the writes on a thread of their own. A read-only connection or store fails the writes with `ReadOnlyError`. A bad argument fails with `TypeError` or `ValueError`, and the connection stays open.
 
 ## The feed
 

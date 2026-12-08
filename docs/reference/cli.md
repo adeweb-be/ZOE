@@ -178,6 +178,8 @@ Check the checksums, the blob files, the references and the classes of a store, 
 
 The check reads every row of `text_deltas` and `text_txn` too (ADR 0060). It checks the frame and the key of each delta, its previous serial, the transaction row at its tid, and that each delta has its key in `text_txn` and each key of `text_txn` its delta. A missing previous delta at or before the pack watermark passes. Each problem is a finding of `checksums`, with the tid of the delta, and its text names the catalog, the index and the rid, never the text.
 
+The check reads every part of every derivation too (ADR 0064): a part that fails its checksum, a missing or an extra part, a length that the parts do not give, and a value whose record the store does not hold or holds as a deletion. Each problem is a finding of `checksums`, with the oid and the tid of the value, and its text names the kind and the name, never the bytes. The report gives the values that read whole and their bytes for each kind: a line `derivations of "KIND": N values, B bytes` in the text format, and the key `derivations`, `{kind: {values, bytes}}`, in JSON.
+
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. |
@@ -191,8 +193,8 @@ The check reads every row of `text_deltas` and `text_txn` too (ADR 0060). It che
 
 Walk every frame and every blob file of a store, check each checksum and each blob hash, and list every fault (N13). The command changes nothing, and exits with 1 on a fault.
 
-- The walk reads `records`, `blobs` with their blob files, `txns`, `sequences`, `kv_ephemeral`, `kv_durable` and `text_deltas` in key order, then the entries of the write-ahead log after the folded tid. It checks that each record has its key in the transaction index (`txn_oids`) and each key its record and its transaction row, and that each text delta has its key in `text_txn` and each key its delta.
-- It lists each fault once, with its key space and its key, and goes on: it stops at no fault. A key names a record by its oid and its tid, a row of a namespace by the namespace and the xxh3-64 hash of the key, and a text delta by the catalog, the index, the rid and the tid. The report never holds a payload, a text or a key of a namespace.
+- The walk reads `records`, `blobs` with their blob files, `txns`, `sequences`, `kv_ephemeral`, `kv_durable`, `text_deltas` and `derivations` in key order, then the entries of the write-ahead log after the folded tid. It checks that each record has its key in the transaction index (`txn_oids`) and each key its record and its transaction row, and that each text delta has its key in `text_txn` and each key its delta.
+- It lists each fault once, with its key space and its key, and goes on: it stops at no fault. A key names a record by its oid and its tid, a row of a namespace by the namespace and the xxh3-64 hash of the key, a text delta by the catalog, the index, the rid and the tid, and a part of a derivation by the oid, the tid, the kind, the name and the number of the part. The report never holds a payload, a text or a key of a namespace.
 - It opens the store as `zoe verify` does: read-only, so it changes no byte of a store that was closed cleanly. A damaged write-ahead log is a fault of the key space `log`, and the walk then reads the tables alone. It needs no key of an encryption: it checks the stored bytes.
 - `zoe scrub` reads at full speed. The walks of `zoe serve --scrub-interval` read at `--scrub-rate`.
 
@@ -200,7 +202,7 @@ Walk every frame and every blob file of a store, check each checksum and each bl
 | --- | --- | --- | --- |
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. |
 | `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store. A store with blobs whose blob directory has no layout file fails the command before the walk. |
-| `--format FORMAT` | `ZOE_FORMAT` | `text` | The format of the report: `text`, lines for a person, or `json`, one JSON document for a program: `frames`, `bytes`, `blob_files`, `log_entries` and `faults`, a list of objects with `space`, the fields of the key (`oid`, `tid`, `name`, `namespace`, `key_hash`, `catalog`, `index`, `rid`), and `problem`. Oids and tids are integers. |
+| `--format FORMAT` | `ZOE_FORMAT` | `text` | The format of the report: `text`, lines for a person, or `json`, one JSON document for a program: `frames`, `bytes`, `blob_files`, `log_entries` and `faults`, a list of objects with `space`, the fields of the key (`oid`, `tid`, `name`, `namespace`, `key_hash`, `catalog`, `index`, `rid`, `kind`, `part`), and `problem`. Oids and tids are integers. |
 
 ## `zoe rename-class`
 

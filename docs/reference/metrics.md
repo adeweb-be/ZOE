@@ -56,6 +56,7 @@ Each metric has the label `storage`, the storage name. A duration is a histogram
 | `zoe_shadow_verifications_total` | counter | `storage`, `tier`, `same` | The merges of shadow mode that a second vote compared with the record of the client. `same` is `true` when the two records are the same. |
 | `zoe_conflicts_raised_total` | counter | `storage` | The transactions that raised a conflict: a vote that failed with a conflict, or a transaction that ended between the two votes, so that the client raised `ConflictError`. |
 | `zoe_writes_on_get_total` | counter | `storage`, `class` | The records that the transactions of GET and HEAD requests committed, by class. `zoe.plone` marks such a transaction with the key `zoe.request_method` of its extension. A deletion and a pickle whose class does not decode count nothing. The metric has no sample before the first such record. |
+| `zoe_derivations_total` | counter | `storage`, `kind`, `op` | The puts of the derivations of each kind (`op="put"`), and the gets that found a value (`hit`) or none (`miss`) (ADR 0064). The metric has no sample before the first such call. |
 | `zoe_clients_connected` | gauge | `storage` | The connections that registered. |
 | `zoe_invalidation_queue_depth` | gauge | `storage` | The messages that wait in the deepest hub queue among the connections of the storage. |
 | `zoe_feed_clients` | gauge | `storage` | The open streams of the feed of the storage. |
