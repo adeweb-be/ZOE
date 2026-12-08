@@ -56,6 +56,8 @@ KEYS = {
     "catalog-rebase-rows",
     "catalog-wait",
     "outbox-max-age",
+    "encryption-key-file",
+    "encryption-key-command",
 }
 # The ways to give a value to a key.
 SOURCES = ["stanza", "environment", "uri"]

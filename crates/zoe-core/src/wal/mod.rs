@@ -31,7 +31,7 @@ use crate::clock::{Clock, Waiter};
 use crate::commit::Observer;
 use crate::error::{Result, ZoeError};
 use crate::format::wal::{self, EntryBuilder, FileName, OpKind, SegmentHeader, SegmentState};
-use crate::format::{self, Codec, Compression, KeySpace};
+use crate::format::{self, Codec, Compression, Frames, KeySpace};
 use crate::kv::{Flavour, Swept};
 use crate::redb::RedbBackend;
 use crate::store::WriteLog;
@@ -493,7 +493,7 @@ pub(crate) fn fold_into(dir: &Path, redb: &RedbBackend, slice_bytes: u64) -> Res
         if picked.is_empty() {
             return Ok(());
         }
-        fold::check(&picked, redb.branch())?;
+        fold::check(&picked, redb.frames())?;
         let mut write = redb.begin_write()?;
         fold::write_commits(&mut *write, &picked)?;
         write.commit()?;
@@ -510,8 +510,8 @@ struct LogWrite<'a> {
     /// The last tid of the store before the batch.
     previous: Tid,
     compression: Compression,
-    /// The branch id of the frames of the store.
-    branch: u32,
+    /// How the store writes its frames: its branch id and its seal.
+    frames: &'a Frames,
     /// The records with the previous serial `Tid::ZERO`: new oids.
     new_oids: u64,
     /// A batch of large records that found a backlog asks for a fold.
@@ -539,30 +539,18 @@ impl WriteTxn for LogWrite<'_> {
         tid: Tid,
         records: &mut dyn Iterator<Item = Result<NewPayload<'_>>>,
     ) -> Result<()> {
-        let (compression, branch) = (self.compression, self.branch);
+        let (compression, frames) = (self.compression, self.frames);
         for record in records {
             let (oid, prev, payload) = record?;
             let key = format::record_key(oid, tid);
             self.builder
                 .record(OpKind::Record, oid, tid, |out| match &payload {
-                    Payload::Pickle(data) => format::append_frame_with(
-                        out,
-                        KeySpace::Records,
-                        &key,
-                        branch,
-                        prev,
-                        data,
-                        compression,
-                    ),
-                    Payload::Encoded(codec, stored) => format::append_frame_payload(
-                        out,
-                        KeySpace::Records,
-                        &key,
-                        branch,
-                        prev,
-                        *codec,
-                        stored,
-                    ),
+                    Payload::Pickle(data) => {
+                        frames.append(out, KeySpace::Records, &key, prev, data, compression)
+                    }
+                    Payload::Encoded(codec, stored) => {
+                        frames.append_payload(out, KeySpace::Records, &key, prev, *codec, stored)
+                    }
                 })
                 .map_err(refused)?;
             if prev == Tid::ZERO {
@@ -575,18 +563,10 @@ impl WriteTxn for LogWrite<'_> {
     fn put_blob(&mut self, oid: Oid, tid: Tid, blob: &BlobRecord) -> Result<()> {
         let key = format::record_key(oid, tid);
         let payload = format::blob::encode_blob(blob);
-        let branch = self.branch;
+        let frames = self.frames;
         self.builder
             .record(OpKind::Blob, oid, tid, |out| {
-                format::append_frame_payload(
-                    out,
-                    KeySpace::Blobs,
-                    &key,
-                    branch,
-                    Tid::ZERO,
-                    Codec::None,
-                    &payload,
-                );
+                frames.append_payload(out, KeySpace::Blobs, &key, Tid::ZERO, Codec::None, &payload);
             })
             .map_err(refused)
     }
@@ -594,18 +574,10 @@ impl WriteTxn for LogWrite<'_> {
     fn put_txn(&mut self, meta: &TxnMeta) -> Result<()> {
         let key = format::txn_key(meta.tid);
         let payload = format::encode_txn(meta);
-        let branch = self.branch;
+        let frames = self.frames;
         self.builder
             .txn(meta.tid, |out| {
-                format::append_frame_payload(
-                    out,
-                    KeySpace::Txns,
-                    &key,
-                    branch,
-                    Tid::ZERO,
-                    Codec::None,
-                    &payload,
-                );
+                frames.append_payload(out, KeySpace::Txns, &key, Tid::ZERO, Codec::None, &payload);
             })
             .map_err(refused)
     }
@@ -635,18 +607,10 @@ impl WriteTxn for LogWrite<'_> {
     }
 
     fn put_kv(&mut self, flavour: Flavour, row: &[u8], payload: &[u8]) -> Result<()> {
-        let branch = self.branch;
+        let frames = self.frames;
         self.builder
             .kv(flavour, row, |out| {
-                format::append_frame_payload(
-                    out,
-                    flavour.space(),
-                    row,
-                    branch,
-                    Tid::ZERO,
-                    Codec::None,
-                    payload,
-                );
+                frames.append_payload(out, flavour.space(), row, Tid::ZERO, Codec::None, payload);
             })
             .map_err(refused)
     }
@@ -664,35 +628,19 @@ impl WriteTxn for LogWrite<'_> {
     }
 
     fn put_text(&mut self, key: &[u8], prev: Tid, payload: &[u8]) -> Result<()> {
-        let (compression, branch) = (self.compression, self.branch);
+        let (compression, frames) = (self.compression, self.frames);
         self.builder
             .text(key, |out| {
-                format::append_frame_with(
-                    out,
-                    KeySpace::TextDeltas,
-                    key,
-                    branch,
-                    prev,
-                    payload,
-                    compression,
-                );
+                frames.append(out, KeySpace::TextDeltas, key, prev, payload, compression);
             })
             .map_err(refused)
     }
 
     fn put_message(&mut self, key: &[u8], payload: &[u8]) -> Result<()> {
-        let (compression, branch) = (self.compression, self.branch);
+        let (compression, frames) = (self.compression, self.frames);
         self.builder
             .message(key, |out| {
-                format::append_frame_with(
-                    out,
-                    KeySpace::Outbox,
-                    key,
-                    branch,
-                    Tid::ZERO,
-                    payload,
-                    compression,
-                );
+                frames.append(out, KeySpace::Outbox, key, Tid::ZERO, payload, compression);
             })
             .map_err(refused)
     }
@@ -766,7 +714,7 @@ impl Logged {
             builder: EntryBuilder::new(capacity),
             previous: plan.previous,
             compression: core.redb.compression(),
-            branch: core.redb.branch(),
+            frames: core.redb.frames(),
             new_oids: 0,
             fold_after: large,
         }))

@@ -23,7 +23,7 @@
 //! `CODEC_NONE` under the 8-byte transaction key of the tid. Its payload
 //! is the oids of the blobs of the finish, 8 big-endian bytes each.
 
-use super::{FrameError, KeySpace, decode_frame_in, encode_frame, txn_key};
+use super::{Compression, FrameError, Frames, KeySpace, txn_key};
 use crate::backend::BlobRecord;
 use crate::types::{Oid, Tid};
 
@@ -114,19 +114,20 @@ pub fn intent_tid(file: &str) -> Option<Tid> {
 /// fork, which places the blobs of `oids`.
 #[cfg(test)]
 pub fn encode_intent(tid: Tid, oids: &[Oid]) -> Vec<u8> {
-    encode_intent_in(tid, oids, super::MAIN_BRANCH)
+    encode_intent_in(tid, oids, &Frames::plain(super::MAIN_BRANCH))
 }
 
-/// Encode the intent file of the finish `tid` of the store whose branch id
-/// is `branch`, which places the blobs of `oids`.
-pub fn encode_intent_in(tid: Tid, oids: &[Oid], branch: u32) -> Vec<u8> {
+/// Encode the intent file of the finish `tid` of the store whose frames
+/// are `frames`, which places the blobs of `oids`. The intent file of an
+/// encrypted store is sealed.
+pub fn encode_intent_in(tid: Tid, oids: &[Oid], frames: &Frames) -> Vec<u8> {
     let payload: Vec<u8> = oids.iter().flat_map(|oid| oid.0.to_be_bytes()).collect();
-    encode_frame(
+    frames.encode(
         KeySpace::Intents,
         &txn_key(tid),
-        branch,
         Tid::ZERO,
         &payload,
+        Compression::None,
     )
 }
 
@@ -134,13 +135,13 @@ pub fn encode_intent_in(tid: Tid, oids: &[Oid], branch: u32) -> Vec<u8> {
 /// fork, and return its oids.
 #[cfg(test)]
 pub fn decode_intent(tid: Tid, bytes: &[u8]) -> Result<Vec<Oid>, FrameError> {
-    decode_intent_in(tid, bytes, super::MAIN_BRANCH)
+    decode_intent_in(tid, bytes, &Frames::plain(super::MAIN_BRANCH))
 }
 
-/// Decode the intent file of the finish `tid` of the store whose branch id
-/// is `branch`, and return its oids.
-pub fn decode_intent_in(tid: Tid, bytes: &[u8], branch: u32) -> Result<Vec<Oid>, FrameError> {
-    let frame = decode_frame_in(KeySpace::Intents, &txn_key(tid), bytes, branch)?;
+/// Decode the intent file of the finish `tid` of the store whose frames
+/// are `frames`, and return its oids.
+pub fn decode_intent_in(tid: Tid, bytes: &[u8], frames: &Frames) -> Result<Vec<Oid>, FrameError> {
+    let frame = frames.decode(KeySpace::Intents, &txn_key(tid), bytes)?;
     let (oids, rest) = frame.data.as_chunks::<8>();
     if !rest.is_empty() {
         return Err(FrameError::Truncated);
@@ -154,7 +155,7 @@ pub fn decode_intent_in(tid: Tid, bytes: &[u8], branch: u32) -> Result<Vec<Oid>,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::{MAIN_BRANCH, decode_frame};
+    use crate::format::{MAIN_BRANCH, decode_frame, encode_frame};
 
     #[test]
     fn tids_are_written_as_zodb_writes_them() {

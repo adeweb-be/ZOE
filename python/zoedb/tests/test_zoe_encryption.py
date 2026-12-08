@@ -1,0 +1,345 @@
+"""Acceptance test of encryption at rest in `zoe.Storage` (ADR 0065).
+
+- `zoe.Storage` opens an encrypted store with a key file, with the key
+  text in `ZOE_ENCRYPTION_KEY`, and with a key command: a script that
+  prints a key made at run time. No file of the store holds a pickle, a
+  user or a description in plain bytes. The same scan of a plain store
+  finds them.
+- The `<zoe>` section and the `zoe://` URI give the key source.
+- The errors are Python exceptions. A missing key, a wrong key, a key
+  for a plain store, two sources and a key command that fails raise
+  `zoe.EncryptionKeyError`, whose text holds no key. A blob raises
+  `ZODB.POSException.Unsupported`.
+- `python -m zoe.serve` passes the key source to `zoe serve` by a path or
+  by the environment: the arguments of the server process hold no key.
+"""
+
+import base64
+import os
+import signal
+import stat
+import subprocess
+import sys
+
+import pytest
+import ZODB.config
+import ZODB.POSException
+import zodburi
+from support import TIMEOUT, ZERO, commit, record
+
+import zoe
+import zoe.testing
+from zoe.testing import ZoeServer
+
+pytestmark = pytest.mark.usefixtures("no_zoe_environment")
+
+# The value of each commit, the needle of the byte scans.
+MARKER = "encryption-marker-of-the-test"
+USER = "encryption-user-of-the-test"
+DESCRIPTION = "encryption-description-of-the-test"
+
+
+def new_key():
+    """Return a new key text: 64 hexadecimal digits, made at run time."""
+    return os.urandom(32).hex()
+
+
+def forms(key):
+    """Return each form of the key text `key` that a leak can take, as
+    bytes: the hex text in both cases, the base64 text, the first half of
+    the hex text, and the raw bytes."""
+    raw = bytes.fromhex(key)
+    return [
+        key.encode(),
+        key.upper().encode(),
+        base64.b64encode(raw),
+        key[:32].encode(),
+        raw,
+    ]
+
+
+def assert_no_key(data, *keys, what):
+    """Check that `data`, text or bytes, holds no form of a key of `keys`."""
+    if isinstance(data, str):
+        data = data.encode()
+    for key in keys:
+        for form in forms(key):
+            assert form not in data, f"{what} holds a key: {data!r}"
+
+
+def write_key(path, key):
+    """Write the key text `key` with a line feed in the file `path`."""
+    path.write_text(key + "\n")
+    return path
+
+
+def script(path, body):
+    """Write the shell script `body` as an executable file `path`."""
+    path.write_text("#!/bin/sh\n" + body)
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return path
+
+
+def holders(directory, needle):
+    """Return the files under `directory` whose bytes hold `needle`."""
+    found = []
+    for root, _, names in os.walk(directory):
+        for name in names:
+            path = os.path.join(root, name)
+            with open(path, "rb") as f:
+                if needle.encode() in f.read():
+                    found.append(path)
+    return found
+
+
+def assert_sealed(directory):
+    """Check that no file under `directory` holds the marker, the user or
+    the description of a commit."""
+    for needle in (MARKER, USER, DESCRIPTION):
+        assert holders(directory, needle) == [], f"{needle} is in plain bytes"
+
+
+def commit_marker(storage):
+    """Commit one record of the marker through `storage`. Return its oid
+    and its data."""
+    oid = storage.new_oid()
+    data = record(MARKER)
+    commit(storage, [(oid, ZERO, data)], user=USER, description=DESCRIPTION)
+    return oid, data
+
+
+def test_a_key_file_opens_an_encrypted_store(tmp_path):
+    key = new_key()
+    key_file = write_key(tmp_path / "key", key)
+    store = tmp_path / "store"
+    storage = zoe.Storage(str(store), encryption_key_file=str(key_file))
+    try:
+        oid, data = commit_marker(storage)
+        assert storage.load(oid)[0] == data
+        assert_sealed(store)
+    finally:
+        storage.close()
+    assert_sealed(store)
+
+    storage = zoe.Storage(str(store), encryption_key_file=str(key_file))
+    try:
+        assert storage.load(oid)[0] == data
+        txn = next(iter(storage.iterator()))
+        assert (txn.user, txn.description) == (USER.encode(), DESCRIPTION.encode())
+    finally:
+        storage.close()
+
+    # The same scan of a plain store finds each needle.
+    plain = tmp_path / "plain"
+    storage = zoe.Storage(str(plain))
+    try:
+        commit_marker(storage)
+    finally:
+        storage.close()
+    for needle in (MARKER, USER, DESCRIPTION):
+        assert holders(plain, needle), f"the scan misses {needle}"
+
+
+def test_the_key_text_of_the_environment_opens_the_store(tmp_path, monkeypatch):
+    key = new_key()
+    store = tmp_path / "store"
+    monkeypatch.setenv("ZOE_ENCRYPTION_KEY", key)
+    storage = zoe.Storage(str(store))
+    try:
+        oid, data = commit_marker(storage)
+    finally:
+        storage.close()
+    assert_sealed(store)
+
+    monkeypatch.delenv("ZOE_ENCRYPTION_KEY")
+    with pytest.raises(zoe.EncryptionKeyError) as raised:
+        zoe.Storage(str(store))
+    assert "the store is encrypted" in str(raised.value)
+    assert_no_key(str(raised.value), key, what="the error")
+
+    monkeypatch.setenv("ZOE_ENCRYPTION_KEY_FILE", str(write_key(tmp_path / "k", key)))
+    storage = zoe.Storage(str(store))
+    try:
+        assert storage.load(oid)[0] == data
+    finally:
+        storage.close()
+
+
+def test_a_key_command_opens_the_store(tmp_path):
+    key = new_key()
+    command = script(tmp_path / "prints-the-key", f"echo {key}\n")
+    store = tmp_path / "store"
+    storage = zoe.Storage(str(store), encryption_key_command=str(command))
+    try:
+        oid, data = commit_marker(storage)
+    finally:
+        storage.close()
+    assert_sealed(store)
+
+    key_file = write_key(tmp_path / "key", key)
+    storage = zoe.Storage(str(store), encryption_key_file=str(key_file))
+    try:
+        assert storage.load(oid)[0] == data
+    finally:
+        storage.close()
+
+
+def test_the_errors_are_python_exceptions(tmp_path, monkeypatch):
+    key = new_key()
+    wrong = new_key()
+    key_file = write_key(tmp_path / "key", key)
+    wrong_file = write_key(tmp_path / "wrong", wrong)
+    store = tmp_path / "store"
+    zoe.Storage(str(store), encryption_key_file=str(key_file)).close()
+
+    def refused(path, needle, **options):
+        with pytest.raises(zoe.EncryptionKeyError) as raised:
+            zoe.Storage(str(path), **options)
+        text = str(raised.value)
+        assert needle in text, text
+        assert_no_key(text, key, wrong, what="the error")
+        assert isinstance(raised.value, ZODB.POSException.StorageError)
+
+    refused(store, "the store is encrypted")
+    refused(store, "wrong key", encryption_key_file=str(wrong_file))
+    refused(store, "wrong key", read_only=True, encryption_key_file=str(wrong_file))
+    bad = tmp_path / "bad"
+    bad.write_text("zz" + wrong[2:] + "\n")
+    refused(store, "does not hold a key text", encryption_key_file=str(bad))
+    fails = script(tmp_path / "fails", f"echo {key}\nexit 3\n")
+    refused(store, "failed", encryption_key_command=str(fails))
+    refused(
+        store,
+        "name one source",
+        encryption_key_file=str(key_file),
+        encryption_key_command=str(fails),
+    )
+    monkeypatch.setenv("ZOE_ENCRYPTION_KEY", key)
+    monkeypatch.setenv("ZOE_ENCRYPTION_KEY_FILE", str(key_file))
+    refused(store, "two sources", read_only=True)
+    monkeypatch.delenv("ZOE_ENCRYPTION_KEY")
+    monkeypatch.delenv("ZOE_ENCRYPTION_KEY_FILE")
+
+    plain = tmp_path / "plain"
+    zoe.Storage(str(plain)).close()
+    refused(plain, "not encrypted", encryption_key_file=str(key_file))
+
+    # An encrypted store takes no blob.
+    storage = zoe.Storage(str(store), encryption_key_file=str(key_file))
+    try:
+        with pytest.raises(ZODB.POSException.Unsupported):
+            storage.temporaryDirectory()
+        blob = tmp_path / "blob"
+        blob.write_bytes(b"blob bytes")
+        from ZODB.Connection import TransactionMetaData
+
+        txn = TransactionMetaData()
+        storage.tpc_begin(txn)
+        try:
+            with pytest.raises(ZODB.POSException.Unsupported):
+                storage.storeBlob(
+                    storage.new_oid(), ZERO, record(MARKER), str(blob), "", txn
+                )
+        finally:
+            storage.tpc_abort(txn)
+    finally:
+        storage.close()
+
+
+def test_the_section_and_the_uri_give_the_key_source(tmp_path):
+    key = new_key()
+    key_file = write_key(tmp_path / "key", key)
+    command = script(tmp_path / "prints-the-key", f"echo {key}\n")
+    store = tmp_path / "store"
+    storage = ZODB.config.storageFromString(
+        f"%import zoe\n<zoe>\n  path {store}\n"
+        f"  encryption-key-file {key_file}\n</zoe>\n"
+    )
+    try:
+        oid, data = commit_marker(storage)
+    finally:
+        storage.close()
+    assert_sealed(store)
+
+    factory, _ = zodburi.resolve_uri(f"zoe://{store}?encryption-key-command={command}")
+    storage = factory()
+    try:
+        assert storage.load(oid)[0] == data
+    finally:
+        storage.close()
+
+    with pytest.raises(zoe.EncryptionKeyError):
+        ZODB.config.storageFromString(f"%import zoe\n<zoe>\n  path {store}\n</zoe>\n")
+
+
+def arguments(pid):
+    """Return the arguments of the process `pid`, as the system shows them."""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return f.read()
+    except FileNotFoundError:
+        shown = subprocess.run(
+            ["ps", "-ww", "-o", "args=", "-p", str(pid)],
+            capture_output=True,
+            check=True,
+        ).stdout
+        assert shown
+        return shown
+
+
+def test_zoe_serve_gets_the_key_source_by_a_path_or_the_environment(tmp_path):
+    from ZEO.ClientStorage import ClientStorage
+
+    key = new_key()
+    key_file = write_key(tmp_path / "key", key)
+    command = script(tmp_path / "prints-the-key", f"echo {key}\n")
+    conf = tmp_path / "zoe-server.conf"
+    conf.write_text(
+        f"""
+        %import zoe
+        <zoe-server>
+          binary {ZoeServer.binary()}
+          listen 127.0.0.1:0
+          path {tmp_path / "file"}
+          encryption-key-file {key_file}
+          <storage command>
+            path {tmp_path / "command"}
+            encryption-key-command {command}
+          </storage>
+          <storage environment>
+            path {tmp_path / "environment"}
+          </storage>
+        </zoe-server>
+        """
+    )
+    process = zoe.testing._spawn(
+        [sys.executable, "-m", "zoe.serve", "-C", str(conf)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=dict(os.environ, ZOE_ENCRYPTION_KEY=key),
+    )
+    try:
+        for line in process.stdout:
+            if line.startswith(b"listening "):
+                host, port = line.split()[1].decode().rsplit(":", 1)
+                break
+        else:
+            raise AssertionError(f"zoe.serve stopped with {process.wait()}")
+        assert_no_key(arguments(process.pid), key, what="the arguments")
+        for name in ("1", "command", "environment"):
+            client = ClientStorage(
+                (host, int(port)), storage=name, wait_timeout=TIMEOUT
+            )
+            try:
+                oid, data = commit_marker(client)
+                assert client.load(oid)[0] == data
+            finally:
+                client.close()
+    finally:
+        process.send_signal(signal.SIGTERM)
+        assert process.wait(TIMEOUT) == 0
+    assert_no_key(process.stderr.read(), key, what="the log")
+    for name in ("file", "command", "environment"):
+        assert_sealed(tmp_path / name)
+        with pytest.raises(zoe.EncryptionKeyError):
+            zoe.Storage(str(tmp_path / name), read_only=True)

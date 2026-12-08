@@ -52,6 +52,10 @@ Each key has an environment twin: `ZOE_` and the key in upper case, with `_` for
 | `catalog-window-seconds` | `ZOE_CATALOG_WINDOW_SECONDS` | `10m` | The age past which a change set leaves the mirror window, as a time such as `10m`. |
 | `catalog-rebase-rows` | `ZOE_CATALOG_REBASE_ROWS` | `20000` | The rows of the overrides of the last tid past which a mirror rebases in the background, 0 or more. |
 | `catalog-wait` | `ZOE_CATALOG_WAIT` | `1s` | The longest wait of a catalog query for the mirror to apply the commits of its snapshot, as a time such as `1s`; past it, the query takes the Python path. |
+| `encryption-key-file` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds the wrapping key of an encrypted store (ADR 0065): 64 hexadecimal digits or the base64 of 32 bytes. A leading `~` is the home directory. A new store with a key is encrypted. An encrypted store opens only with its key, and a plain store refuses a key: both raise `zoe.EncryptionKeyError`. See [Encryption at rest](../guide/encryption.md). |
+| `encryption-key-command` | `ZOE_ENCRYPTION_KEY_COMMAND` | none | A command that prints the wrapping key, run with no shell at each open. It does not go with `encryption-key-file`. |
+
+The store reads the twins of the two key sources itself, and the key text in `ZOE_ENCRYPTION_KEY`, when the section names no source. So they apply to the URI too. Two sources raise `zoe.EncryptionKeyError`.
 
 ## `<zoeclient>`
 
@@ -98,7 +102,7 @@ The settings of `zoe serve`. `python -m zoe.serve -C FILE` reads the one `<zoe-s
 </zoe-server>
 ```
 
-The keys other than `binary` are the options of `zoe serve` without `--`, with the syntax of the option (see [The zoe command](cli.md#zoe-serve)). Each option has its environment twin. The section wins over the twins: `zoe.serve` removes from the environment of the server the twin of each key that the section sets. An empty value counts as not set. A leading `~` in a key that names a file or a directory is the home directory.
+The keys other than `binary` are the options of `zoe serve` without `--`, with the syntax of the option (see [The zoe command](cli.md#zoe-serve)). Each option has its environment twin. The section wins over the twins: `zoe.serve` removes from the environment of the server the twin of each key that the section sets. The twins of the key sources stay, because they give the key of each store that names none, and a source that the section names wins over them. So the key reaches `zoe serve` as a path, a command or a variable, never as an argument. An empty value counts as not set. A leading `~` in a key that names a file or a directory is the home directory.
 
 An unknown key, a bad boolean, a storage without a path and a storage name that comes twice exit with 2 before the server starts. A missing binary exits with 1.
 
@@ -109,6 +113,8 @@ An unknown key, a bad boolean, a storage without a path and a storage name that 
 | `blob-dir` | `--blob-dir` | The blob directory of the store of `path`. |
 | `quota` | `--quota` | The quota of the store of `path`, as a byte size, 1 or more. No quota by default. |
 | `outbox-max-age` | `--outbox-max-age` | The longest time that a consumer of the outbox of each store can fall behind. 7 days by default. |
+| `encryption-key-file` | `--encryption-key-file` | The file of the wrapping key of the store of `path`. A leading `~` is the home directory. |
+| `encryption-key-command` | `--encryption-key-command` | The command that prints the wrapping key of the store of `path`. |
 | `listen` | `--listen` | The address of the ZEO port, `HOST:PORT` or the path of a unix domain socket. The default is `127.0.0.1:8100`. |
 | `admin-listen` | `--admin-listen` | The address of the admin port. Without it, the server opens no admin port. |
 | `feed-connections` | `--feed-connections` | The most streams of the feed at once, 1 or more. The default is 32. |
@@ -161,6 +167,8 @@ A store that `zoe serve` serves under the storage name `NAME`, the name of the s
 | `pack-gc` | `true` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If false, a pack of this store removes old revisions only. |
 | `quota` | none: no quota | The quota of this store, as a byte size such as `50GB`, 1 or more. |
 | `outbox-max-age` | the `outbox-max-age` of the section | The longest time that a consumer of the outbox of this store can fall behind, in whole seconds. |
+| `encryption-key-file` | none: the key of the variables | The file of the wrapping key of this store. A leading `~` is the home directory. |
+| `encryption-key-command` | none: the key of the variables | The command that prints the wrapping key of this store. It does not go with `encryption-key-file`. |
 
 ## The `zoe://` URI
 
@@ -172,5 +180,5 @@ zoe:///var/zoe?lock-timeout=10s&compression=zstd
 
 - The path of the URI is the key `path`, and it must be absolute. A URI with a host or a fragment raises `ValueError`.
 - The query takes the other keys of `<zoe>`, with the same values. Each key comes at most once, except `structural-merge-class`, which comes once for each class, as `structural-merge-class=CLASS=MODE`.
-- The URI does not read the environment twins.
+- The URI does not read the environment twins. The store reads the variables of the key sources itself when the URI names no source, as for `<zoe>`.
 - The other keys of the query go to zodburi, which takes the keys of the database, such as `database_name`, and refuses the rest.

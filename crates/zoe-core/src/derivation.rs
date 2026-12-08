@@ -36,7 +36,7 @@ use crate::backend::{Bytes, DerivationWrite};
 use crate::clock::timestamp;
 use crate::error::{Result, ZoeError};
 use crate::format::outbox::{self, DerivationKey, MAX_NAME_LEN, PART_LEN};
-use crate::format::{self, FrameError, KeySpace};
+use crate::format::{self, Frames, KeySpace};
 use crate::store::Store;
 use crate::types::{Oid, Tid};
 
@@ -190,21 +190,18 @@ fn corrupt(oid: Oid, tid: Tid, kind: &str, name: &str) -> ZoeError {
     }
 }
 
-/// Decode the frame of the part `key` of the store whose branch id is
-/// `branch`. A frame of a newer format is `Format`. Any other refusal is
-/// the error that `corrupt` gives.
+/// Decode the frame of the part `key` with `frames`. A frame of a newer
+/// format is `Format`, and a sealed frame of a store opened without its
+/// key `KeyRequired`. Any other refusal is the error that `corrupt` gives.
 fn decode_part(
+    frames: &Frames,
     key: &[u8],
     bytes: &[u8],
-    branch: u32,
     corrupt: impl FnOnce() -> ZoeError,
 ) -> Result<Vec<u8>> {
-    match format::decode_frame_in(KeySpace::Derivations, key, bytes, branch) {
+    match frames.decode(KeySpace::Derivations, key, bytes) {
         Ok(frame) => Ok(frame.data.into_owned()),
-        Err(FrameError::Unsupported { offset, value }) => Err(ZoeError::Format(format!(
-            "a part of a derivation: header byte {offset} is {value:#04x}, which this build cannot read"
-        ))),
-        Err(_) => Err(corrupt()),
+        Err(e) => Err(e.or_damaged("a part of a derivation", corrupt())),
     }
 }
 
@@ -253,20 +250,14 @@ impl Store {
         let payloads = outbox::derivation_parts(value)
             .ok_or(ZoeError::InvalidDerivation("a value is longer than 16 MiB"))?;
         let compression = self.compression();
-        let branch = self.backend.branch();
+        let frames = self.backend.frames();
         let parts: Vec<(Vec<u8>, Vec<u8>)> = payloads
             .iter()
             .zip(0u32..)
             .map(|(payload, part)| {
                 let key = with_part(&prefix, part);
-                let frame = format::encode_frame_with(
-                    KeySpace::Derivations,
-                    &key,
-                    branch,
-                    Tid::ZERO,
-                    payload,
-                    compression,
-                );
+                let frame =
+                    frames.encode(KeySpace::Derivations, &key, Tid::ZERO, payload, compression);
                 (key, frame)
             })
             .collect();
@@ -321,7 +312,7 @@ impl Store {
             if *key != with_part(&prefix, part) {
                 return Err(damaged());
             }
-            payloads.push(decode_part(key, bytes, self.backend.branch(), damaged)?);
+            payloads.push(decode_part(self.backend.frames(), key, bytes, damaged)?);
         }
         outbox::join_derivation_parts(payloads.iter().map(Vec::as_slice))
             .map(Some)
@@ -353,7 +344,7 @@ impl Store {
                     return Err(damaged(Tid::ZERO, ""));
                 };
                 if parsed.kind == kind && parsed.part == 0 {
-                    let payload = decode_part(&key, &bytes, self.backend.branch(), || {
+                    let payload = decode_part(self.backend.frames(), &key, &bytes, || {
                         damaged(parsed.tid, parsed.name)
                     })?;
                     let length = payload
@@ -470,7 +461,6 @@ impl Store {
         if !table.has_derivations()? {
             return Ok(check);
         }
-        let branch = self.backend.branch();
         let mut value: Option<Checked> = None;
         let mut from: Bound<Vec<u8>> = Unbounded;
         let to: Bound<Vec<u8>> = Unbounded;
@@ -510,7 +500,7 @@ impl Store {
                     value = Some(Checked::new(prefix, &parsed));
                 }
                 let current = value.as_mut().expect("a value is open");
-                current.part(&key, &bytes, branch, parsed.part);
+                current.part(self.backend.frames(), &key, &bytes, parsed.part);
                 last = Some(key);
             }
             match &last {
@@ -595,8 +585,8 @@ impl Checked {
     }
 
     /// Check the part `part` under `key`, with the frame `bytes` of the
-    /// store whose branch id is `branch`.
-    fn part(&mut self, key: &[u8], bytes: &[u8], branch: u32, part: u32) {
+    /// store whose frames are `frames`.
+    fn part(&mut self, frames: &Frames, key: &[u8], bytes: &[u8], part: u32) {
         if self.problem.is_some() {
             return;
         }
@@ -605,7 +595,7 @@ impl Checked {
             return;
         }
         self.next += 1;
-        let data = match format::decode_frame_in(KeySpace::Derivations, key, bytes, branch) {
+        let data = match frames.decode(KeySpace::Derivations, key, bytes) {
             Ok(frame) => frame.data,
             Err(error) => {
                 self.problem = Some(format!("part {part} does not read: {error:?}"));

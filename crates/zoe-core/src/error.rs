@@ -421,6 +421,42 @@ pub enum ZoeError {
     #[error("unknown store format: {0}")]
     Format(String),
 
+    /// The store is encrypted, and the open gave no key (ADR 0065). The
+    /// open read no frame.
+    #[error(
+        "the store is encrypted: give its key with encryption-key-file, encryption-key-command or ZOE_ENCRYPTION_KEY"
+    )]
+    KeyRequired,
+
+    /// The open gave a key, and the store is not encrypted (ADR 0065). A
+    /// store is encrypted from its creation, so the open refuses it.
+    #[error("the store is not encrypted: open it without a key")]
+    NotEncrypted,
+
+    /// The key that the open gave is not the key of the store (ADR 0065).
+    /// The message gives both key ids, never a key.
+    #[error("{}", wrong_key(*store, *given, folder.as_deref()))]
+    WrongKey {
+        /// The key id that the row `encryption` of the store names.
+        store: crate::crypt::KeyId,
+        /// The key id of the key given.
+        given: crate::crypt::KeyId,
+        /// The folder of the store whose row does not open: a level of a
+        /// fork, or `None` when the error does not name it.
+        folder: Option<PathBuf>,
+    },
+
+    /// The source of a wrapping key failed: a key file that does not read,
+    /// a key command that fails, a text that is not a key, or two sources
+    /// (ADR 0065, section 6). The text names the source, never a key.
+    #[error("encryption key: {0}")]
+    KeySource(String),
+
+    /// The store cannot do what the call asks: an encrypted store refuses
+    /// a blob (ADR 0065).
+    #[error("unsupported: {0}")]
+    Unsupported(&'static str),
+
     /// A fork cannot open or cannot do what the call asks (ADR 0063). The
     /// text names the fork or the base, and the cause: the base is missing,
     /// was packed after the fork tid, is not the base, or was not closed
@@ -437,6 +473,19 @@ pub enum ZoeError {
     /// An I/O operation failed.
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+/// Return the message of `WrongKey`.
+fn wrong_key(
+    store: crate::crypt::KeyId,
+    given: crate::crypt::KeyId,
+    folder: Option<&std::path::Path>,
+) -> String {
+    let store_text = match folder {
+        Some(folder) => format!("the store {}", folder.display()),
+        None => "the store".to_owned(),
+    };
+    format!("wrong key: {store_text} needs the key {store}, and the key given is {given}")
 }
 
 /// Return the words of a rid in the message of `CorruptText`.

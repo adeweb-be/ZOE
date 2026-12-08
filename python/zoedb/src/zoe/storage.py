@@ -50,6 +50,17 @@ class CorruptDerivation(StorageError):
     """
 
 
+class EncryptionKeyError(StorageError):
+    """The wrapping key of an encrypted store does not open it (ADR 0065).
+
+    The store is encrypted and no key was given, a key was given for a
+    plain store, the key is not the key of the store, or its source failed:
+    the file does not read, or the command fails, runs too long or prints
+    no key. The text names the key ids and the source, never a key.
+    `zoe.Storage` raises it at its open.
+    """
+
+
 class ConsumerDropped(StorageError):
     """A consumer of the outbox is dropped (ADR 0064, section 4).
 
@@ -152,6 +163,17 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
     when no reader can reach the object. An object whose newest record at or
     before the pack time is a deletion goes. The store does not record
     `pack_gc`, so each open gives it.
+
+    `encryption_key_file` is a file that holds the wrapping key of an
+    encrypted store, and `encryption_key_command` a command that prints it,
+    which runs with no shell (ADR 0065). Without either, the key comes from
+    the environment: `ZOE_ENCRYPTION_KEY_FILE`, `ZOE_ENCRYPTION_KEY_COMMAND`
+    or the key text in `ZOE_ENCRYPTION_KEY`. A new store with a key is
+    encrypted: no payload reaches its files in plain bytes. An encrypted
+    store opens only with its key. A missing key, a wrong key, a key for a
+    plain store and a source that gives no key raise `EncryptionKeyError`.
+    Until a later build seals the blob files, an encrypted store refuses a
+    blob with `Unsupported`.
 
     `compression` is the compression of the records that the store writes:
     `"none"`, `"zstd"` or `"zstd:LEVEL"`, such as `"zstd:3"`. `None` keeps
