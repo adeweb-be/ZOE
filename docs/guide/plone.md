@@ -11,8 +11,9 @@ A Plone 6.1 site runs on ZOE with no change: on `<zoe>` in-process, or as a clie
 | the locks of edit forms in the store | the backend `locking` | `<zoe>` or `<zoeclient>` |
 | queued indexing | the backend `indexing` | `<zoe>` or `<zoeclient>` |
 | the registry in the store | the backend `registry`, then a move | `<zoe>` or `<zoeclient>` |
+| the scales of images in the store | the backend `scales` | `<zoe>` or `<zoeclient>` with `native on` |
 
-A feature that needs `<zoe>` or `<zoeclient>` uses the sequences or the KV namespaces of the store. A stock `<zeoclient>` has neither, and there the feature keeps the stock behaviour of Plone.
+A feature that needs `<zoe>` or `<zoeclient>` uses the sequences, the KV namespaces, the outbox or the derivations of the store. A stock `<zeoclient>` has neither, and there the feature keeps the stock behaviour of Plone.
 
 After the import of the profile, every instance of the site needs the wheel. An instance without `zoedb` loads the classes of `zoe.plone` as broken objects (see [Uninstall](#uninstall)).
 
@@ -78,13 +79,14 @@ Turn a backend on in each instance, with the variable `ZOE_PLONE_BACKENDS` in `z
 </environment>
 ```
 
-With plone.recipe.zope2instance, set `environment-vars = ZOE_PLONE_BACKENDS locking,indexing`. You can also include the ZCML file of a backend in your add-on: `zoe.plone:locking.zcml`, `zoe.plone:indexing.zcml` or `zoe.plone:registry.zcml`. An unknown name stops the start with `ValueError`.
+With plone.recipe.zope2instance, set `environment-vars = ZOE_PLONE_BACKENDS locking,indexing`. You can also include the ZCML file of a backend in your add-on: `zoe.plone:locking.zcml`, `zoe.plone:indexing.zcml`, `zoe.plone:registry.zcml` or `zoe.plone:scales.zcml`. An unknown name stops the start with `ValueError`.
 
 | Backend | What it does |
 | --- | --- |
 | `locking` | The lock of an edit form goes to an ephemeral namespace of the store, with its time to live. Opening an edit form then writes no object. |
 | `indexing` | A save writes its catalog operations to a queue in the store, and writes no object of the catalog. One indexer for each site applies the queue. |
 | `registry` | `zoe.plone.registry.move(site.portal_registry)` moves the records of the registry to a namespace of the store. A write of the registry then writes only the records that change. |
+| `scales` | The scales of images are derivations of the store, beside the records of their objects. A page with images and a GET of a scale then write no object. |
 
 ### Queued indexing
 
@@ -115,6 +117,17 @@ transaction.commit()
 ```
 
 `registry.move_back(site.portal_registry)` and a commit give the records back to the registry, with nothing lost. Move the registry back before you leave ZOE, before you copy the site, and before you delete it.
+
+### The scales backend
+
+Stock Plone writes on a GET of a page with images: the information of each new scale goes into an annotation of the object, and the first request of a scale writes the scale as a blob. With `scales`, the store keeps each scale as a derivation of the record of its object (see [Derivations](../spec/technical-specification.md#derivations-f34-adr-0064)). The URLs of the scales stay the URLs of stock Plone.
+
+- A save of an object with an image stages a message in the outbox of the store. One thread of the cluster, the worker, reads the messages and makes the scales of the allowed sizes of the site, `plone.allowed_sizes`, before the first visitor asks for them. Each Zope process runs a worker, and the one that holds the lease works.
+- A scale that the worker did not make yet is made at its first GET, and the store keeps it.
+- After an edit of the image, the page names new scales. The URL of an old scale, in a page that a cache kept, still answers for one day.
+- A fork of a store and a `DemoStorage` keep no derivation. There, and on a stock `<zeoclient>`, the scales work as in stock Plone.
+
+`zoe.plone.scales.uninstall()` gives the stock scales back. They are made again on demand. `uninstall(drop=True)` also removes the scales from the store; else the pack removes them with the records of their objects.
 
 ### The text index
 
