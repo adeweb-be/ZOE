@@ -182,7 +182,10 @@ pub(super) fn write_dump(
         .map_err(io)?;
     let out = match key {
         None => Out::Plain(BufWriter::new(file)),
-        Some(key) => Out::Sealed(SealedDumpWriter::new(file, key, after, last).map_err(io)?),
+        Some(key) => {
+            let sealed = SealedDumpWriter::new(file, key, after, last).map_err(io)?;
+            Out::Sealed(Box::new(sealed))
+        }
     };
     let mut out = DumpWriter {
         path,
@@ -264,8 +267,9 @@ pub(super) fn write_dump(
 enum Out {
     Plain(BufWriter<File>),
     /// The writer seals each chunk of the plain dump, and keeps at most
-    /// one chunk of plain bytes in memory.
-    Sealed(SealedDumpWriter<File>),
+    /// one chunk of plain bytes in memory. Its key and its hasher make it
+    /// large, so it lives on the heap.
+    Sealed(Box<SealedDumpWriter<File>>),
 }
 
 impl Out {
