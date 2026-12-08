@@ -7,9 +7,10 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use zoe_core::{BlobFile, Store, ZoeError};
+use zoe_core::{BlobFile, Oid, Store, Tid, ZoeError};
 
 use super::SharedTxn;
+use super::plain::PlainBlobs;
 use super::table::Entry;
 use crate::errors::Failure;
 
@@ -25,29 +26,75 @@ use crate::errors::Failure;
 /// blob directory of the store.
 ///
 /// An encrypted store has no blob temporary directory for a client, so it
-/// copies each file that is not a file of the store.
+/// copies each file that is not a file of the store. With `kept`, the
+/// plain blob directory of the store and the oid of the blob, the call
+/// does not remove the copied file: the file waits in the plain blob
+/// directory, and the commit keeps it as the plain copy of the blob.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn take_blob(
     store: &Store,
     store_dir: &Path,
     blob_dir: &Path,
     entry: &Entry,
     path: &Path,
+    kept: Option<(&PlainBlobs, Oid)>,
     at: impl FnOnce(&mut SharedTxn, &Path) -> zoe_core::Result<()>,
     copied: impl FnOnce(&mut SharedTxn, BlobFile) -> zoe_core::Result<()>,
 ) -> Result<(), Failure> {
     match blob_source(store, store_dir, blob_dir, path)? {
         Source::Temporary(temporary) => entry.with(|txn| Ok(at(txn, &temporary)?)),
-        Source::Store => {
-            Err(ZoeError::Protocol("the blob file is a file of the store, not a new blob").into())
-        }
+        Source::Store => Err(refused()),
         Source::Elsewhere => {
             let mut file = store.new_blob_file()?;
             io::copy(&mut File::open(path)?, &mut file)?;
             entry.with(|txn| Ok(copied(txn, file)?))?;
-            fs::remove_file(path)?;
+            match kept {
+                Some((plain, oid)) => {
+                    if let Some(held) = plain.hold(path) {
+                        entry.hold(oid, held);
+                    }
+                }
+                None => fs::remove_file(path)?,
+            }
             Ok(())
         }
     }
+}
+
+/// Fail with `Protocol` when the file `path` is a file of the store
+/// directory `store_dir`, or of the blob directory `blob_dir` outside the
+/// blob temporary directory: `take_blob` refuses such a file. The call
+/// changes nothing.
+pub(super) fn refuse_store_file(
+    store: &Store,
+    store_dir: &Path,
+    blob_dir: &Path,
+    path: &Path,
+) -> Result<(), Failure> {
+    match blob_source(store, store_dir, blob_dir, path)? {
+        Source::Store => Err(refused()),
+        Source::Temporary(_) | Source::Elsewhere => Ok(()),
+    }
+}
+
+/// The refusal of a file of the store.
+fn refused() -> Failure {
+    ZoeError::Protocol("the blob file is a file of the store, not a new blob").into()
+}
+
+/// Return the path of the blob file of `oid` at `tid` in the blob
+/// directory `blob_dir`. The core writes the BushyLayout of ZODB: one
+/// directory for each byte of the oid, then the tid as ZODB's `tid_repr`
+/// writes it, with the suffix `.blob`. The call reads no file.
+pub(super) fn committed_path(blob_dir: &Path, oid: Oid, tid: Tid) -> PathBuf {
+    let mut path = blob_dir.to_path_buf();
+    for byte in oid.0.to_be_bytes() {
+        path.push(format!("0x{byte:02x}"));
+    }
+    let hex = format!("{:x}", tid.0);
+    let pad = if hex.len() % 2 == 1 { "0" } else { "" };
+    path.push(format!("0x{pad}{hex}.blob"));
+    path
 }
 
 /// Where a blob file that a client gives is.

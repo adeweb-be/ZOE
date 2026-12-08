@@ -12,9 +12,10 @@
   directory, a blob raises `StorageError`, which names `plain-blob-dir`.
 - An encrypted store gives ZODB its blobs in a plain blob directory
   outside the store folder (ADR 0065, section 8): a new directory of mode
-  0700 that the close removes, a read-only copy for `loadBlob` and
-  `temporaryDirectory()`. Its open removes a directory that a crashed
-  storage left, and keeps one that another storage holds.
+  0700 that stays after the close and that the drop of the storage
+  removes, a read-only copy for `loadBlob` and `temporaryDirectory()`. Its
+  open removes a directory that a crashed storage left, and keeps one that
+  another storage holds.
 - A pack moves a marked revision with its blob into the kept revisions
   (ADR 0066): `loadBlob` of it gives a plain copy of its sealed file, and
   no file of the store holds a plain piece of the blob.
@@ -24,6 +25,7 @@
 
 import base64
 import fcntl
+import gc
 import os
 import pickle
 import signal
@@ -296,7 +298,7 @@ def test_an_encrypted_store_gives_zodb_its_blobs_in_a_plain_blob_directory(
             blob._p_activate()
             oid, serial = blob._p_oid, blob._p_serial
         # ZODB wrote the plain bytes into temporaryDirectory(), and
-        # storeBlob sealed them and removed the file.
+        # storeBlob sealed them and kept the file as the plain copy.
         assert os.listdir(temporary) == []
         assert zoe.testing.plain_bytes(str(store), [BLOB[:64]]) == []
 
@@ -314,10 +316,14 @@ def test_an_encrypted_store_gives_zodb_its_blobs_in_a_plain_blob_directory(
             assert file.read() == BLOB
         assert os.path.exists(again)
         db.close()
-        assert not plain.exists()
+        # The directory stays after close, and goes at the drop.
+        assert storage.loadBlob(oid, serial) == again
     finally:
         storage.close()
     held.close()
+    del db, conn, blob, storage
+    gc.collect()
+    assert not plain.exists()
 
     # A store with blobs needs a plain blob directory at its open. The
     # variable gives one too.
@@ -360,6 +366,11 @@ def test_load_blob_of_a_kept_revision_copies_its_sealed_file(tmp_path):
         oid = storage.new_oid()
         old = store_blob(oid, ZERO, BLOB)
         store_blob(oid, old, b"a later blob")
+        # storeBlob kept the plain copy of the blob at `old`. Remove it, so
+        # that loadBlob reads the sealed file of the kept revision.
+        copy = storage.loadBlob(oid, old)
+        os.chmod(copy, 0o600)
+        os.remove(copy)
         txn = TransactionMetaData()
         storage.tpc_begin(txn)
         storage.keep_revision(oid, old, "versions", txn)

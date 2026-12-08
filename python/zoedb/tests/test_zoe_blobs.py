@@ -2,14 +2,18 @@
 
 The acceptance test covers the commit of a blob, the rename from the
 temporary directory, the read-only files and the layout. These tests cover
-the rest: the refused calls, the copy of a file from elsewhere, a blob of a
-savepoint, `blob_dir`, `restoreBlob` and the calls on a read-only or a
-closed storage.
+the rest: the refused calls, the move of a file from elsewhere, the copy
+when a rename fails, a blob of a savepoint, `blob_dir`, `restoreBlob`, the
+calls on a read-only or a closed storage, and the plain copies of a closed
+encrypted storage.
 """
 
+import gc
+import logging
 import os
 import pickle
 import shutil
+import stat
 import tempfile
 import threading
 
@@ -105,17 +109,60 @@ def test_a_refused_store_blob_leaves_the_file(storage):
     assert read(storage.loadBlob(oid, tid)) == DATA
 
 
-def test_a_file_from_elsewhere_is_copied_then_removed(storage, tmp_path):
+def test_a_file_from_elsewhere_moves_into_the_store(storage, tmp_path):
     oid = storage.new_oid()
     outside = tmp_path / "outside.blob"
     outside.write_bytes(DATA)
     inode = os.stat(outside).st_ino
     tid = store_blob(storage, oid, ZERO, str(outside))
 
+    # The file moves into temporaryDirectory() by rename, as ZODB's blob
+    # storages take it, and the store takes it from there by rename.
+    committed = storage.loadBlob(oid, tid)
+    assert read(committed) == DATA
+    assert os.stat(committed).st_ino == inode
+    assert not outside.exists()
+    assert os.listdir(storage.temporaryDirectory()) == []
+
+
+def test_a_file_that_does_not_rename_is_copied_and_the_copy_is_logged(
+    storage, tmp_path, monkeypatch, caplog
+):
+    def fail(*args):
+        raise OSError("another device")
+
+    oid = storage.new_oid()
+    outside = tmp_path / "outside.blob"
+    outside.write_bytes(DATA)
+    inode = os.stat(outside).st_ino
+    monkeypatch.setattr(os, "rename", fail)
+    with caplog.at_level(logging.DEBUG, logger="ZODB.blob.copied"):
+        tid = store_blob(storage, oid, ZERO, str(outside))
+    monkeypatch.undo()
+
+    # ZODB's rename_or_copy_blob copies the file into temporaryDirectory()
+    # and logs the copy. The store takes the copy by rename.
+    (copied,) = [r for r in caplog.records if r.name == "ZODB.blob.copied"]
+    assert copied.getMessage().startswith("Copied blob file ")
     committed = storage.loadBlob(oid, tid)
     assert read(committed) == DATA
     assert os.stat(committed).st_ino != inode
     assert not outside.exists()
+    assert os.listdir(storage.temporaryDirectory()) == []
+
+
+def test_a_refused_store_blob_puts_the_file_back(storage, tmp_path):
+    oid = storage.new_oid()
+    outside = tmp_path / "outside.blob"
+    outside.write_bytes(DATA)
+    inode = os.stat(outside).st_ino
+    # The transaction did not begin: the extension refuses the call after
+    # the file moved into temporaryDirectory(), so the file goes back.
+    with pytest.raises(StorageTransactionError):
+        storage.storeBlob(oid, ZERO, blob_record(), str(outside), "", object())
+    assert read(outside) == DATA
+    assert os.stat(outside).st_ino == inode
+    assert os.listdir(storage.temporaryDirectory()) == []
 
 
 @pytest.mark.parametrize("blob_dir", [None, "elsewhere"], ids=["default", "blob_dir"])
@@ -346,23 +393,115 @@ def test_a_read_only_storage_refuses_the_blob_writes(tmp_path):
     assert not (tmp_path / "a").exists()
 
 
-def test_the_blob_calls_of_a_closed_storage_raise_storage_error(tmp_path):
-    storage = zoe.Storage(str(tmp_path / "store"))
+@pytest.mark.parametrize("blob_dir", [None, "elsewhere"], ids=["default", "blob_dir"])
+def test_the_blob_writes_of_a_closed_storage_raise_storage_error(tmp_path, blob_dir):
+    options = {} if blob_dir is None else {"blob_dir": str(tmp_path / blob_dir)}
+    storage = zoe.Storage(str(tmp_path / "store"), **options)
     oid = storage.new_oid()
     tid = store_blob(storage, oid, ZERO, write_temporary(storage, DATA))
     path = write_temporary(storage, DATA)
+    temporary = storage.temporaryDirectory()
+    committed = storage.loadBlob(oid, tid)
     storage.close()
     txn = TransactionMetaData()
     for call in (
-        storage.temporaryDirectory,
-        lambda: storage.loadBlob(oid, tid),
-        lambda: storage.openCommittedBlobFile(oid, tid),
         lambda: storage.storeBlob(oid, tid, blob_record(), path, "", txn),
         lambda: storage.restoreBlob(oid, tid, blob_record(), path, None, txn),
+        storage.lastTransaction,
     ):
         with pytest.raises(StorageError):
             call()
     assert read(path) == DATA
+
+    # The blob reads work after close, as on ZODB's blob storages: they
+    # read the blob directory only.
+    assert storage.temporaryDirectory() == temporary
+    assert storage.loadBlob(oid, tid) == committed
+    with storage.openCommittedBlobFile(oid, tid) as file:
+        assert file.read() == DATA
+    os.remove(committed)
+    with pytest.raises(POSKeyError):
+        storage.loadBlob(oid, tid)
+    with pytest.raises(POSKeyError):
+        storage.openCommittedBlobFile(oid, tid)
+    with pytest.raises(POSKeyError):
+        storage.loadBlob(oid, p64(u64(tid) + 1))
+
+
+def test_a_closed_encrypted_storage_gives_the_plain_copies_that_it_holds(tmp_path):
+    key_file = tmp_path / "key"
+    key_file.write_text(os.urandom(32).hex() + "\n")
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    storage = zoe.Storage(
+        str(tmp_path / "store"),
+        encryption_key_file=str(key_file),
+        plain_blob_dir=str(plain),
+    )
+    (made,) = os.listdir(plain)
+    oid, other = storage.new_oid(), storage.new_oid()
+    path = write_temporary(storage, DATA)
+    inode = os.stat(path).st_ino
+    tid = store_blob(storage, oid, ZERO, path)
+    other_tid = store_blob(storage, other, ZERO, write_temporary(storage, b"other"))
+
+    # storeBlob keeps the plain file that it sealed as the plain copy of
+    # the blob at the tid of the commit.
+    kept = storage.loadBlob(oid, tid)
+    assert os.path.dirname(kept) == str(plain / made)
+    assert os.stat(kept).st_ino == inode
+    assert stat.S_IMODE(os.stat(kept).st_mode) == 0o400
+    gone = storage.loadBlob(other, other_tid)
+    os.chmod(gone, 0o600)
+    os.remove(gone)
+    temporary = storage.temporaryDirectory()
+    storage.close()
+
+    # After close, loadBlob gives a copy that the plain blob directory
+    # holds. Without one, it raises StorageError: no key is open.
+    assert storage.loadBlob(oid, tid) == kept
+    with storage.openCommittedBlobFile(oid, tid) as file:
+        assert file.read() == DATA
+    assert storage.temporaryDirectory() == temporary
+    with pytest.raises(StorageError):
+        storage.loadBlob(other, other_tid)
+    with pytest.raises(StorageError):
+        storage.lastTransaction()
+
+    # The drop of the storage removes the plain blob directory.
+    del storage
+    gc.collect()
+    assert os.listdir(plain) == []
+
+
+def test_an_aborted_blob_of_an_encrypted_store_leaves_no_plain_file(tmp_path):
+    key_file = tmp_path / "key"
+    key_file.write_text(os.urandom(32).hex() + "\n")
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    storage = zoe.Storage(
+        str(tmp_path / "store"),
+        encryption_key_file=str(key_file),
+        plain_blob_dir=str(plain),
+    )
+    try:
+        (made,) = os.listdir(plain)
+        oid = storage.new_oid()
+        txn = TransactionMetaData()
+        storage.tpc_begin(txn)
+        storage.storeBlob(
+            oid, ZERO, blob_record(), write_temporary(storage, DATA), "", txn
+        )
+        # A second store of the oid replaces the first one.
+        storage.storeBlob(
+            oid, ZERO, blob_record(), write_temporary(storage, DATA), "", txn
+        )
+        assert len(os.listdir(plain / made)) == 3
+        storage.tpc_abort(txn)
+        assert sorted(os.listdir(plain / made)) == ["lock", "tmp"]
+        assert os.listdir(storage.temporaryDirectory()) == []
+    finally:
+        storage.close()
 
 
 def test_restore_blob_commits_under_the_tid_of_the_transaction(storage, tmp_path):

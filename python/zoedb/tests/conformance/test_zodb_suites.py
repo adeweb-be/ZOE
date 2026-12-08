@@ -137,13 +137,6 @@ OUT = {
     "ZODB.tests.testDB.connectionDebugInfo": (
         "it replaces time.time, and the store takes its tids from its own clock"
     ),
-    "ZODB.tests.testblob.loadblob_tmpstore": (
-        "it calls loadBlob after close, and a closed storage refuses each call"
-    ),
-    "ZODB.tests.testblob.commit_from_wrong_partition": (
-        "it replaces os.rename to test the copy helper of the blob storages "
-        "of ZODB, and the store moves its blob files itself"
-    ),
 }
 
 

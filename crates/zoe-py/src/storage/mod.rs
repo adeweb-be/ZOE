@@ -205,7 +205,7 @@ type Dropped = Arc<Mutex<Vec<(String, String)>>>;
 /// The plain blob directory of a storage.
 enum Plain {
     /// A plain store: ZODB reads and writes the blob directory of the
-    /// store. A closed storage has none too.
+    /// store. A dropped storage has none too.
     None,
     /// An encrypted store without a directory for it: `loadBlob` and
     /// `temporaryDirectory()` raise `StorageError`.
@@ -330,7 +330,9 @@ pub(crate) struct Storage {
     /// The absolute path of the blob directory.
     blob_dir: PathBuf,
     /// The plain blob directory of an encrypted store (ADR 0065, section
-    /// 8). `close` takes it, and its drop removes the directory.
+    /// 8). It stays after `close`, so that `loadBlob` of a closed storage
+    /// gives the copies that it holds. The drop of the storage takes it,
+    /// and its drop removes the directory.
     plain: Mutex<Plain>,
     read_only: bool,
     /// The last published tid. The store reads it for the outbox too.
@@ -366,15 +368,18 @@ impl Storage {
 
     /// Return the store, or fail when the storage is closed.
     fn opened(&self, py: Python<'_>) -> PyResult<StoreRef> {
-        // The guard drops at the end of this statement. Building the
-        // exception runs Python code, so it must come after.
-        let store = self
-            .shared
+        // The guard drops in `open_store`. Building the exception runs
+        // Python code, so it must come after.
+        self.open_store().ok_or_else(|| errors::closed(py))
+    }
+
+    /// Return the store, or `None` when the storage is closed.
+    fn open_store(&self) -> Option<StoreRef> {
+        self.shared
             .store
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        store.ok_or_else(|| errors::closed(py))
+            .clone()
     }
 
     /// Fail when the storage is closed. Take no reference to the store, so
@@ -403,14 +408,70 @@ impl Storage {
     /// for a plain store. Raise `StorageError` for an encrypted store
     /// without one.
     fn plain_blobs(&self, py: Python<'_>) -> PyResult<Option<Arc<PlainBlobs>>> {
-        // The guard drops at the end of this statement. Building the
-        // exception runs Python code, so it must come after.
-        let plain = match &*lock(&self.plain) {
+        // The guard drops in `plain_state`. Building the exception runs
+        // Python code, so it must come after.
+        self.plain_state()
+            .map_err(|()| errors::storage_failure(py, plain::MISSING.to_owned()))
+    }
+
+    /// Return the plain blob directory of an encrypted store, `None` for a
+    /// plain store, and `Err` for an encrypted store without one.
+    fn plain_state(&self) -> Result<Option<Arc<PlainBlobs>>, ()> {
+        match &*lock(&self.plain) {
             Plain::None => Ok(None),
             Plain::Missing => Err(()),
             Plain::Dir(plain) => Ok(Some(Arc::clone(plain))),
+        }
+    }
+
+    /// Return the plain blob directory of an encrypted store, or `None`
+    /// when the storage has none.
+    fn plain_dir(&self) -> Option<Arc<PlainBlobs>> {
+        self.plain_state().ok().flatten()
+    }
+
+    /// Return the path of the blob that `serial` wrote for `oid`, after
+    /// `close`. ZODB's blob storages read only the blob directory there,
+    /// and so does a closed storage. A plain store gives the path of the
+    /// blob file in its blob directory, and raises `POSKeyError` when the
+    /// file is missing. An encrypted store gives a plain copy that its
+    /// plain blob directory holds, and raises `StorageError` without one: a
+    /// closed storage holds no key and no table.
+    fn closed_blob(&self, py: Python<'_>, oid: Oid, serial: Tid) -> PyResult<OsString> {
+        let Ok(plain) = self.plain_state() else {
+            return Err(errors::closed(py));
         };
-        plain.map_err(|()| errors::storage_failure(py, plain::MISSING.to_owned()))
+        match plain {
+            None => {
+                let path = blob::committed_path(&self.blob_dir, oid, serial);
+                match py.detach(|| fs::exists(&path)) {
+                    Ok(true) => Ok(path.into_os_string()),
+                    Ok(false) => Err(core(py, ZoeError::NotFound { oid })),
+                    Err(error) => Err(core(py, error.into())),
+                }
+            }
+            Some(plain) => match py.detach(|| plain.given(oid, serial)) {
+                Some(path) => Ok(path.into_os_string()),
+                None => Err(errors::closed(py)),
+            },
+        }
+    }
+
+    /// Return `temporaryDirectory()` after `close`: `tmp` in the blob
+    /// directory of a plain store, or in the plain blob directory of an
+    /// encrypted store. Raise `StorageError` for an encrypted store
+    /// without a plain blob directory.
+    fn closed_temporary_directory(&self, py: Python<'_>) -> PyResult<OsString> {
+        let Ok(plain) = self.plain_state() else {
+            return Err(errors::closed(py));
+        };
+        match plain {
+            None => Ok(self.blob_dir.join("tmp").into_os_string()),
+            Some(plain) => py
+                .detach(|| plain.temporary_directory())
+                .map(PathBuf::into_os_string)
+                .map_err(|error| core(py, error.into())),
+        }
     }
 
     /// Return the entry of `transaction`. Fail when the storage did not
@@ -579,11 +640,12 @@ impl Storage {
     /// An encrypted store has a plain blob directory for the blobs of ZODB
     /// (ADR 0065, section 8): the storage makes a new directory with the
     /// mode `0700` in `plain_blob_dir`, else in `ZOE_PLAIN_BLOB_DIR`, else
-    /// in `XDG_RUNTIME_DIR`, and removes it at the close. First it removes
-    /// each directory there that a storage which crashed left. Without a
-    /// place for it, the open of a store with blob records raises
-    /// `StorageError`, which names `plain-blob-dir`. `loadBlob` gives a
-    /// plain copy there, and `plain_blob_cache_size` bounds the copies, in
+    /// in `XDG_RUNTIME_DIR`, and removes it at the drop of the storage, not
+    /// at the close. First it removes each directory there that a storage
+    /// which crashed left. Without a place for it, the open of a store with
+    /// blob records raises `StorageError`, which names `plain-blob-dir`.
+    /// `loadBlob` gives a plain copy there, and so does `storeBlob` for the
+    /// tid of its commit. `plain_blob_cache_size` bounds the copies, in
     /// bytes; `None` is 256 MiB.
     ///
     /// A folder that holds a fork (ADR 0063) opens as a fork: the store
@@ -1775,10 +1837,7 @@ impl Storage {
                 Ok(txn)
             })
             .map_err(|e| core(py, e))?;
-        let entry = Arc::new(Entry {
-            _transaction: transaction.clone().unbind(),
-            txn: Mutex::new(Some(txn)),
-        });
+        let entry = Arc::new(Entry::new(transaction.clone().unbind(), txn));
         // `close` can run since the store was read. The table refuses the
         // transaction then, so that no transaction keeps the store open
         // after `close`.
@@ -1973,6 +2032,13 @@ impl Storage {
     /// is refused with `StorageTransactionError`. A file from elsewhere is
     /// copied, then removed. A refused call leaves the file in its place.
     /// An abort removes a file that the transaction took.
+    ///
+    /// On an encrypted store, the call copies each file into the seal, and
+    /// keeps the plain file in the plain blob directory: the commit makes
+    /// it the plain copy of the blob at its tid, and an abort removes it.
+    ///
+    /// `zoe.Storage.storeBlob` moves the file into `temporaryDirectory()`
+    /// first, with ZODB's `rename_or_copy_blob`, then calls this method.
     #[pyo3(name = "storeBlob")]
     #[allow(clippy::too_many_arguments)]
     fn store_blob(
@@ -1993,6 +2059,7 @@ impl Storage {
         }
         let oid = Oid(u64_of(oid)?);
         let serial = serial_of(serial)?;
+        let plain = self.plain_dir();
         // The entry holds a Python reference, so it drops while the thread
         // is attached. The store drops while it is detached.
         py.detach(|| {
@@ -2003,11 +2070,34 @@ impl Storage {
                 &self.blob_dir,
                 &entry,
                 &blobfilename,
+                plain.as_deref().map(|plain| (plain, oid)),
                 |txn, path| txn.store_blob_at(oid, serial, data, path),
                 |txn, file| txn.store_blob(oid, serial, data, file),
             )
         })
         .map_err(|failure| failure.into_py(py))
+    }
+
+    /// Return the directory into which `zoe.Storage.storeBlob` moves the
+    /// file `blobfilename` before the take: `temporaryDirectory()`. Raise
+    /// `StorageTransactionError` when the file is a file of the store
+    /// directory, or of the blob directory outside that directory: the
+    /// store owns it, so it never moves. Raise as `temporaryDirectory()`
+    /// raises on a read-only or a closed storage.
+    #[pyo3(name = "_blob_directory")]
+    fn blob_directory(&self, py: Python<'_>, blobfilename: PathBuf) -> PyResult<OsString> {
+        self.writable(py)?;
+        let store = self.opened(py)?;
+        let plain = self.plain_blobs(py)?;
+        py.detach(move || {
+            blob::refuse_store_file(&store, Path::new(&self.path), &self.blob_dir, &blobfilename)?;
+            let directory = match plain {
+                Some(plain) => plain.temporary_directory()?,
+                None => store.blob_temp_dir()?,
+            };
+            Ok(directory.into_os_string())
+        })
+        .map_err(|failure: Failure| failure.into_py(py))
     }
 
     /// Stage a copy of a version of `oid` in a restore transaction: a
@@ -2078,6 +2168,7 @@ impl Storage {
                 &self.blob_dir,
                 &entry,
                 &blobfilename,
+                None,
                 |txn, path| txn.restore_blob_at(oid, data, path),
                 |txn, file| txn.restore_blob(oid, data, file),
             )
@@ -2093,6 +2184,10 @@ impl Storage {
     /// On an encrypted store, the path is a plain copy of the blob in the
     /// plain blob directory, which the call makes once (ADR 0065, section
     /// 8). The copy checks the size and the hash of the blob.
+    ///
+    /// The call works after `close`, as on ZODB's blob storages: a plain
+    /// store gives the path in its blob directory, and an encrypted store
+    /// a plain copy that its plain blob directory holds.
     #[pyo3(name = "loadBlob")]
     fn load_blob(
         &self,
@@ -2101,7 +2196,9 @@ impl Storage {
         serial: &Bound<'_, PyAny>,
     ) -> PyResult<OsString> {
         let (oid, serial) = (Oid(u64_of(oid)?), Tid(u64_of(serial)?));
-        let store = self.opened(py)?;
+        let Some(store) = self.open_store() else {
+            return self.closed_blob(py, oid, serial);
+        };
         let plain = self.plain_blobs(py)?;
         py.detach(move || match plain {
             Some(plain) => plain.load(&store, oid, serial),
@@ -2120,11 +2217,15 @@ impl Storage {
     /// the blob directory. `storeBlob` takes a file of this directory by
     /// rename. A read-only storage raises `ReadOnlyError`. On an encrypted
     /// store, it is `tmp` in the plain blob directory, and `storeBlob`
-    /// copies a file of it into the store.
+    /// copies a file of it into the store. The call works after `close`,
+    /// as on ZODB's blob storages: it gives the same directory, and
+    /// creates none in the blob directory.
     #[pyo3(name = "temporaryDirectory")]
     fn temporary_directory(&self, py: Python<'_>) -> PyResult<OsString> {
         self.writable(py)?;
-        let store = self.opened(py)?;
+        let Some(store) = self.open_store() else {
+            return self.closed_temporary_directory(py);
+        };
         let plain = self.plain_blobs(py)?;
         let path = py
             .detach(move || match plain {
@@ -2313,12 +2414,20 @@ impl Storage {
         let entry = self
             .remove(transaction)
             .ok_or_else(|| errors::unknown_transaction(py))?;
+        let plain = self.plain_dir();
         let publication = py
             .detach(|| {
                 let txn = entry
                     .take()
                     .ok_or(ZoeError::Protocol("the transaction is finished or aborted"))?;
                 let finished = txn.finish_after()?;
+                // The plain file that `storeBlob` sealed becomes the plain
+                // copy of the blob at the tid of the commit.
+                if let Some(plain) = &plain {
+                    for (oid, held) in entry.take_held() {
+                        plain.keep_committed(oid, finished.tid, &held);
+                    }
+                }
                 Ok::<_, ZoeError>(Publication::after(
                     &self.published,
                     finished.previous,
@@ -2347,7 +2456,10 @@ impl Storage {
     fn tpc_abort(&self, py: Python<'_>, transaction: &Bound<'_, PyAny>) {
         if let Some(entry) = self.remove(transaction) {
             // Dropping the transaction of the core aborts it.
-            py.detach(|| drop(entry.take()));
+            py.detach(|| {
+                drop(entry.take());
+                entry.remove_held();
+            });
         }
     }
 
@@ -2376,8 +2488,10 @@ impl Storage {
     }
 
     /// Close the storage: abort its open transactions and close the store.
-    /// The storage refuses every later call. A call that runs when `close`
-    /// starts keeps the store open until it returns.
+    /// The storage refuses every later call but `loadBlob` and
+    /// `temporaryDirectory`, which read only the blob directory or the
+    /// plain blob directory. A call that runs when `close` starts keeps the
+    /// store open until it returns.
     fn close(&self, py: Python<'_>) {
         let mirrors = lock(&self.catalog).take();
         let sweeper = self.take_sweeper();
@@ -2387,7 +2501,8 @@ impl Storage {
             table.drain()
         };
         let store = self.shared.take_store();
-        let plain = std::mem::replace(&mut *lock(&self.plain), Plain::None);
+        // The plain blob directory stays until the drop of the storage, so
+        // `loadBlob` of the closed storage gives its copies.
         let entries = py.detach(move || {
             // The thread of the mirrors and a sweep step that runs hold the
             // store: they end first, so the store closes before `close`
@@ -2399,9 +2514,10 @@ impl Storage {
                 sweeper.stop();
             }
             abort_all(&entries);
+            for entry in &entries {
+                entry.remove_held();
+            }
             drop(store);
-            // The plain blob directory goes when no call uses it.
-            drop(plain);
             entries
         });
         // The entries hold Python references, so they drop while the thread
@@ -2414,7 +2530,8 @@ impl Storage {
 impl Drop for Storage {
     /// Close the store without the GIL when Python frees a storage that
     /// was not closed. This also holds during the shutdown of the
-    /// interpreter, on the thread that finalizes it.
+    /// interpreter, on the thread that finalizes it. Remove the plain blob
+    /// directory of an encrypted store there too, also after `close`.
     fn drop(&mut self) {
         let mirrors = lock(&self.catalog).take();
         let sweeper = self.take_sweeper();

@@ -4,7 +4,11 @@
 //! writes each new blob into a file of `temporaryDirectory()`. An encrypted
 //! store seals its blob files. So an encrypted `zoe.Storage` makes a
 //! directory of its own, outside the store folder: `loadBlob` gives a plain
-//! copy there, and its subdirectory `tmp` is `temporaryDirectory()`.
+//! copy there, and its subdirectory `tmp` is `temporaryDirectory()`. The
+//! plain file that `storeBlob` seals becomes the copy of the blob at the
+//! tid of its commit. The directory stays after `close`, so `loadBlob` of a
+//! closed storage gives a copy that the directory holds. The drop of the
+//! storage removes it.
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
@@ -147,9 +151,49 @@ impl PlainBlobs {
         Ok(self.keep(oid, tid, path, size).into_os_string())
     }
 
+    /// Move the plain file `path`, which `storeBlob` sealed into the store,
+    /// into the directory under a new name, and return that name. The
+    /// file waits there for the tid of its commit. When the file does not
+    /// move, remove it and return `None`.
+    pub(super) fn hold(&self, path: &Path) -> Option<PathBuf> {
+        let number = NAMES.fetch_add(1, Ordering::Relaxed);
+        let held = self.dir.join(format!("held-{number}"));
+        match fs::rename(path, &held) {
+            Ok(()) => Some(held),
+            Err(_) => {
+                let _ = fs::remove_file(path);
+                None
+            }
+        }
+    }
+
+    /// Keep the held file `held` as the plain copy of the blob that `tid`
+    /// wrote for `oid`, as `loadBlob` keeps a copy: the file becomes
+    /// read-only and gets the name of a copy. When that fails, remove the
+    /// file.
+    pub(super) fn keep_committed(&self, oid: Oid, tid: Tid, held: &Path) {
+        let number = NAMES.fetch_add(1, Ordering::Relaxed);
+        let path = self
+            .dir
+            .join(format!("{:016x}-{:016x}-{number}.blob", oid.0, tid.0));
+        let kept = fs::set_permissions(held, fs::Permissions::from_mode(0o400))
+            .and_then(|()| fs::rename(held, &path))
+            .and_then(|()| fs::metadata(&path));
+        match kept {
+            Ok(metadata) => {
+                self.keep(oid, tid, path, metadata.len());
+            }
+            Err(_) => {
+                let _ = fs::remove_file(held);
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+
     /// Return the path of the copy of a blob, and note the time, when the
-    /// directory holds it. Forget a copy whose file is gone.
-    fn given(&self, oid: Oid, tid: Tid) -> Option<PathBuf> {
+    /// directory holds it. Forget a copy whose file is gone. A closed
+    /// storage reads the copies so: it holds no key.
+    pub(super) fn given(&self, oid: Oid, tid: Tid) -> Option<PathBuf> {
         let mut copies = self.lock();
         let copy = copies.by_blob.get_mut(&(oid, tid))?;
         if fs::symlink_metadata(&copy.path).is_ok() {
