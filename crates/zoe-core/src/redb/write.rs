@@ -12,7 +12,7 @@ use super::rows::{self, Rows};
 use super::{
     BLOBS, META, META_LAST_TID, META_NEXT_OID, META_OBJECT_COUNT, META_PACK_WATERMARK, RECORDS,
     RedbBackend, SEQUENCES, TXN_OIDS, TXNS, backend, blob_size, decode_object_count, has_records,
-    has_records_from, kv, outbox, refused, text,
+    has_records_from, kv, marks, outbox, refused, text,
 };
 use crate::backend::{
     BeforeSync, BlobRecord, DerivationWrite, Framed, NewPayload, NewRecord, Payload, TxnMeta,
@@ -462,6 +462,10 @@ impl WriteTxn for RedbWrite<'_> {
                 self.change += outbox::put_frame(&self.txn, key, frame)?;
                 Ok(())
             }
+            Framed::Mark(key, frame) => {
+                self.change += marks::put_frame(&self.txn, key, frame)?;
+                Ok(())
+            }
         }
     }
 
@@ -665,6 +669,48 @@ impl WriteTxn for RedbWrite<'_> {
         let (removed, change) = outbox::remove_consumer(&self.txn, key)?;
         self.change += change;
         Ok(removed)
+    }
+
+    fn put_mark(&mut self, key: &[u8], payload: &[u8]) -> Result<()> {
+        self.change += marks::put(&self.txn, key, payload, self.frames)?;
+        Ok(())
+    }
+
+    fn remove_mark(&mut self, key: &[u8]) -> Result<()> {
+        self.change += marks::remove(&self.txn, key)?;
+        Ok(())
+    }
+
+    fn keep_record(&mut self, oid: Oid, tid: Tid, pack: Tid) -> Result<()> {
+        self.change += marks::keep(&self.txn, oid, tid, pack, self.frames)?;
+        self.remove_record(oid, tid)?;
+        self.remove_blob(oid, tid)
+    }
+
+    fn put_kept(
+        &mut self,
+        oid: Oid,
+        tid: Tid,
+        pack: Tid,
+        data: &[u8],
+        blob: Option<&BlobRecord>,
+    ) -> Result<()> {
+        let key = format::record_key(oid, tid);
+        let (space, frames) = (KeySpace::Records, self.frames);
+        let record = frames.encode(space, &key, Tid::ZERO, data, self.compression);
+        let blob = blob.map(|blob| {
+            let payload = format::blob::encode_blob(blob);
+            new_frame(KeySpace::Blobs, &key, frames, &payload)
+        });
+        let payload = format::window::encode_kept(pack, &record, blob.as_deref());
+        let frame = new_frame(KeySpace::PackKept, &key, frames, &payload);
+        self.change += marks::put_kept(&self.txn, &key, &frame)?;
+        Ok(())
+    }
+
+    fn remove_kept(&mut self, oid: Oid, tid: Tid) -> Result<()> {
+        self.change += marks::remove_kept(&self.txn, &format::record_key(oid, tid))?;
+        Ok(())
     }
 
     fn commit(self: Box<Self>) -> Result<()> {

@@ -661,6 +661,49 @@ pub trait Backend: Send + Sync {
     ) -> Result<()> {
         Err(ZoeError::Backend("no test hook for the outbox".into()))
     }
+
+    /// Return the marks of `pack_marks` from `from` to `to`, in key order,
+    /// at most `limit`: each key with its frame as stored (ADR 0066,
+    /// section 7). The tables and the backlog of the log give them: an op
+    /// of the backlog counts when its commit is at or before the published
+    /// tid of the log, and the last op on a key wins. The call checks no
+    /// key. A store without the table gives none, and so does the default.
+    fn mark_rows(
+        &self,
+        _from: Bound<&[u8]>,
+        _to: Bound<&[u8]>,
+        _limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        Ok(Vec::new())
+    }
+
+    /// Tell if the store has the table `pack_marks`, or an op of the marks
+    /// in the backlog of the log. The default gives false.
+    fn has_marks(&self) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Return the kept revisions of `pack_kept` from `from` to `to`, in key
+    /// order, at most `limit`, from one snapshot: each key with its frame as
+    /// stored. The call checks no key. A store without the table gives
+    /// none, and so does the default.
+    fn kept_rows(
+        &self,
+        _from: Bound<&[u8; 16]>,
+        _to: Bound<&[u8; 16]>,
+        _limit: usize,
+    ) -> Result<Vec<([u8; 16], Bytes)>> {
+        Ok(Vec::new())
+    }
+
+    /// Write `bytes` as the stored frame of `key` in `pack_marks`, or in
+    /// `pack_kept` when `kept` is true, or remove the row when `bytes` is
+    /// `None`, in a write transaction of its own. Only the test hook calls
+    /// it. The default fails.
+    #[cfg(feature = "testing")]
+    fn write_mark_stored(&self, _kept: bool, _key: &[u8], _bytes: Option<&[u8]>) -> Result<()> {
+        Err(ZoeError::Backend("no test hook for the marks".into()))
+    }
 }
 
 /// A write of the derivations: one backend write of its own, outside the
@@ -726,6 +769,8 @@ pub enum Framed<'a> {
     Text(&'a [u8], &'a [u8]),
     /// A message, under its key in `outbox`.
     Message(&'a [u8], &'a [u8]),
+    /// A mark, under its key in `pack_marks`.
+    Mark(&'a [u8], &'a [u8]),
 }
 
 /// One backend write transaction. It holds the records, their keys in
@@ -833,6 +878,11 @@ pub trait WriteTxn {
                 let frame = format::decode_frame(KeySpace::Outbox, key, bytes)
                     .map_err(|_| crate::outbox::corrupt_message(key))?;
                 self.put_message(key, &frame.data)
+            }
+            Framed::Mark(key, bytes) => {
+                let frame = format::decode_frame(KeySpace::PackMarks, key, bytes)
+                    .map_err(|_| crate::mark::corrupt_mark(key))?;
+                self.put_mark(key, &frame.data)
             }
         }
     }
@@ -970,6 +1020,57 @@ pub trait WriteTxn {
     /// existed. The default fails.
     fn remove_consumer(&mut self, _key: &[u8]) -> Result<bool> {
         Err(ZoeError::Backend("no outbox in this backend".into()))
+    }
+
+    /// Stage the mark `key`, a key of `pack_marks`, with `payload`, in a
+    /// frame of its key space. Create the table when the store has none.
+    /// The default fails: the backend keeps no mark.
+    fn put_mark(&mut self, _key: &[u8], _payload: &[u8]) -> Result<()> {
+        Err(ZoeError::Backend("no marks in this backend".into()))
+    }
+
+    /// Stage the removal of the mark `key`. A missing row stays absent. The
+    /// default fails.
+    fn remove_mark(&mut self, _key: &[u8]) -> Result<()> {
+        Err(ZoeError::Backend("no marks in this backend".into()))
+    }
+
+    /// Stage the move of the record of `oid` at `tid`, and of its blob
+    /// record, into `pack_kept` with the pack tid `pack`: the stored frames
+    /// byte for byte, in a frame of `pack_kept`. The record and its key in
+    /// the transaction index leave `records` as `remove_record` removes
+    /// them, and the blob record leaves `blobs`. Create the table when the
+    /// store has none. A missing record or index key is `CorruptTxn`, as
+    /// for `remove_record`. A pack batch calls it. The default fails.
+    fn keep_record(&mut self, _oid: Oid, _tid: Tid, _pack: Tid) -> Result<()> {
+        Err(ZoeError::Backend(
+            "no kept revisions in this backend".into(),
+        ))
+    }
+
+    /// Stage the kept revision of `oid` at `tid` with the pack tid `pack`:
+    /// a record frame of `data` with the previous serial `Tid::ZERO`, and
+    /// the frame of the blob record `blob`, if any. Create the table when
+    /// the store has none. A restore of dumps calls it. The default fails.
+    fn put_kept(
+        &mut self,
+        _oid: Oid,
+        _tid: Tid,
+        _pack: Tid,
+        _data: &[u8],
+        _blob: Option<&BlobRecord>,
+    ) -> Result<()> {
+        Err(ZoeError::Backend(
+            "no kept revisions in this backend".into(),
+        ))
+    }
+
+    /// Stage the removal of the kept revision of `oid` at `tid`. A missing
+    /// row stays absent. The default fails.
+    fn remove_kept(&mut self, _oid: Oid, _tid: Tid) -> Result<()> {
+        Err(ZoeError::Backend(
+            "no kept revisions in this backend".into(),
+        ))
     }
 
     /// Commit the staged writes. The writes are durable when this returns.

@@ -71,6 +71,25 @@ The store does not record this choice. Give it to the process that packs:
 
 Write the boolean option of `zoe` with `=`: `--pack-gc false` is a usage error.
 
+## Marked revisions
+
+An application can mark a revision of an object, so that no pack removes it. The mark has an owner, a name of 1 to 255 bytes, and a commit sets it or clears it, with the methods `keep_revision` and `release_revision` of the storage (see [Python API](../reference/python-api.md)). Through `zoe serve`, only the native client of `zoe.zeo.ClientStorage` has them.
+
+A pack that would remove a marked revision moves it aside, into the kept revisions, with its blob. `loadSerial` and `loadBlob` of that revision still give it. The current state, the history, the undo log and the iterator do not show it, as after a pack without marks. A mark keeps only its own revision and its blob, not the objects that it refers to.
+
+After the mark is cleared, the next pack removes the kept revision and its blob file.
+
+The pack report has two more lines:
+
+```text
+  kept     2 marked revisions (300 bytes), into the kept revisions
+  marks    0
+```
+
+`kept` counts the revisions that the pack moved, or that the dry run would move. `marks` counts the marks that the pack removed: only `--keep=false` removes marks. A pack with `--keep=false` (`ZOE_KEEP=false`) obeys no mark: it removes every mark, every kept revision and every revision that only a mark kept.
+
+`zoe verify` counts the marks and the kept revisions. A backup holds them, and a restore gives them back. A conversion to a `Data.fs` leaves them out and says so: a `Data.fs` has no marks, so a pack of the copy removes the revisions that they keep.
+
 ## A stopped pack
 
 A stop of the server stops a pack between two batches. A later pack at the same time removes what the first one left. A record that fails its checksum stops the pack, which then removes nothing more. Check the store, and restore it from a backup when the check finds damage (see [Verify and repair](verify-repair.md)).

@@ -49,8 +49,10 @@ pub struct BackupCheck {
 /// the size and the BLAKE3 hash of its blob. A pack removes records at or
 /// before its tid, and the dumps keep them. So at or before the pack
 /// watermark of the store, a record or a transaction that the store lacks
-/// is no difference. A pack after the last tid of the dumps is a
-/// difference: it changed history that the next dump must hold. A pack at
+/// is no difference. A kept revision (ADR 0066) is such a record: the
+/// comparison reads `records` only. A pack after the last tid of the
+/// dumps is a difference: it changed history that the next dump must
+/// hold. A pack at
 /// that tid is no difference. The current record of each oid at the last
 /// tid of the dumps must be the same too, so a store whose history
 /// diverged differs, unless a pack removed that record. In the store, the

@@ -9,7 +9,8 @@ use zoe_core::{BlobFile, Compression, Finished, IntentLocks, Oid, Store, Tid, Tx
 use zoe_wire::p64;
 
 use super::args::{
-    Args, ArgsMut, bin_of, flavour_of, serial_of, store_serial, str_of, text_bytes, ttl_of, u64_of,
+    Args, ArgsMut, bin_of, flavour_of, optional_tid, serial_of, store_serial, str_of, text_bytes,
+    ttl_of, u64_of,
 };
 use super::maintenance::Mark;
 use super::{Fault, Outcome, Session};
@@ -320,6 +321,8 @@ impl Transaction {
             Some(Op::TextUnindex) => self.text_unindex(args),
             Some(Op::TextClear) => self.text_clear(args),
             Some(Op::OutboxPut) => self.outbox_put(args),
+            Some(Op::KeepRevision) => self.keep_revision(args),
+            Some(Op::ReleaseRevision) => self.release_revision(args),
             Some(Op::Undoa) => self.undoa(args),
             Some(Op::Vote) => self.vote(args),
             Some(Op::TpcFinish) => return self.tpc_finish(&*call),
@@ -684,6 +687,34 @@ impl Transaction {
             let topic = super::outbox::topic_of(topic)?;
             let payload = bin_of(payload, "payload of a message")?;
             Ok(txn.outbox_put(topic, payload)?)
+        });
+        Ok(Value::Nil)
+    }
+
+    /// Stage a mark of the revision of `oid` at `tid` in the open
+    /// transaction `id` (ADR 0066, section 7): `keepRevision(oid, tid,
+    /// owner, id)`, with `owner` a str. A nil tid names the record that the
+    /// commit writes for `oid`. The call has no reply: an error fails the
+    /// vote, as an error of `storea` does.
+    fn keep_revision(&mut self, args: Args<'_>) -> Result<Value, Fault> {
+        let [oid, tid, owner, id] = args.exactly::<4>()?;
+        self.current(id)?.stage(|txn| {
+            let (oid, tid) = (Oid(u64_of(oid)?), optional_tid(tid)?);
+            let owner = str_of(owner, "owner of a mark")?;
+            Ok(txn.keep(oid, tid, owner)?)
+        });
+        Ok(Value::Nil)
+    }
+
+    /// Stage the removal of a mark in the open transaction `id`:
+    /// `releaseRevision(oid, tid, owner, id)`, with the rules of
+    /// `keepRevision`. The tid is 8 bytes.
+    fn release_revision(&mut self, args: Args<'_>) -> Result<Value, Fault> {
+        let [oid, tid, owner, id] = args.exactly::<4>()?;
+        self.current(id)?.stage(|txn| {
+            let (oid, tid) = (Oid(u64_of(oid)?), Tid(u64_of(tid)?));
+            let owner = str_of(owner, "owner of a mark")?;
+            Ok(txn.release(oid, tid, owner)?)
         });
         Ok(Value::Nil)
     }

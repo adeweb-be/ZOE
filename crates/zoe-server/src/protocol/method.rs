@@ -6,7 +6,9 @@
 //! is one row here and one arm in `Session::dispatch` or
 //! `Transaction::dispatch`. The server keeps no other list of method names.
 
-use zoe_wire::extension::{CATALOG_QUERY, DERIVATIONS, KV, LOCK_INTENT, OUTBOX, SEQUENCES, TEXT};
+use zoe_wire::extension::{
+    CATALOG_QUERY, DERIVATIONS, KV, LOCK_INTENT, MARKS, OUTBOX, SEQUENCES, TEXT,
+};
 
 /// Where the call of a method runs, once the connection is registered.
 /// Before `register`, each call runs alone on the read pool.
@@ -96,6 +98,8 @@ pub(crate) enum Op {
     TextUnindex,
     TextClear,
     OutboxPut,
+    KeepRevision,
+    ReleaseRevision,
     Undoa,
     Vote,
     TpcFinish,
@@ -166,7 +170,8 @@ use Lane::{BeforeNext, Own, Read, ReadBeforeNext, Transaction};
 /// because a write waits for the writer of the store (ADR 0064). `outbox`
 /// adds one write in the transaction, one read on the read pool, and three
 /// writes of a consumer outside the transaction, each on a thread of its
-/// own, for the same reason (ADR 0064).
+/// own, for the same reason (ADR 0064). `marks` adds two writes in the
+/// transaction, sent as `storea` is sent (ADR 0066, section 7).
 pub(crate) const METHODS: &[Method] = &[
     Method::new("loadBefore", Op::LoadBefore, Read),
     Method::new("register", Op::Register, Read),
@@ -237,6 +242,12 @@ pub(crate) const METHODS: &[Method] = &[
     Method::new("outbox_put", Op::OutboxPut, Transaction)
         .no_reply()
         .of(OUTBOX),
+    Method::new("keepRevision", Op::KeepRevision, Transaction)
+        .no_reply()
+        .of(MARKS),
+    Method::new("releaseRevision", Op::ReleaseRevision, Transaction)
+        .no_reply()
+        .of(MARKS),
     Method::new("undoa", Op::Undoa, Transaction).no_reply(),
     Method::new("vote", Op::Vote, Transaction),
     Method::new("tpc_finish", Op::TpcFinish, Transaction),
@@ -326,6 +337,8 @@ mod tests {
                 "text_unindex",
                 "text_clear",
                 "outbox_put",
+                "keepRevision",
+                "releaseRevision",
                 "undoa",
                 "storeBlobStart",
                 "storeBlobChunk",

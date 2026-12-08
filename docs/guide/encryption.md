@@ -1,6 +1,6 @@
 # Encryption at rest
 
-An encrypted store keeps the content of its files secret from a reader who does not have its key: a stolen disk, a copy of the store folder, a backup of the file system. Each frame of each table is sealed with AES-256-GCM: the pickles, the users and the descriptions, the namespaces, the sequences, the text deltas, the derivations, the messages and the consumers of the outbox. The write-ahead log, the spill files of a transaction, the blob files and the dumps of `zoe backup` are sealed too. ADR 0065 gives the design.
+An encrypted store keeps the content of its files secret from a reader who does not have its key: a stolen disk, a copy of the store folder, a backup of the file system. Each frame of each table is sealed with AES-256-GCM: the pickles, the users and the descriptions, the namespaces, the sequences, the text deltas, the derivations, the messages and the consumers of the outbox, the marks and the kept revisions. The write-ahead log, the spill files of a transaction, the blob files and the dumps of `zoe backup` are sealed too. ADR 0065 gives the design.
 
 Encryption at rest does not protect a running process. The ZEO port gives the pickles to each client (TLS guards the port), and the admin port gives the users and the descriptions in the feed. Keep both on a private address.
 
@@ -139,6 +139,7 @@ After it, the store opens with the new key only. A fork has one row in each fold
 Readable in the store folder without the key:
 
 - the keys of every table: the oids, the tids and so the time of each commit, the names of the sequences, the names and the keys of the namespaces. Never put a secret or a personal identifier in the key of a namespace;
+- the owner of each mark of a revision (see [Pack](pack.md)), which is in the key of the mark;
 - the transaction index (the oids of each transaction), the expiry of each ephemeral key;
 - the frame headers: the size of each record, and with `compression zstd` a size that depends on the content;
 - the blob tree: the oid and the tid of each blob file, and its size, which gives the size of the blob;

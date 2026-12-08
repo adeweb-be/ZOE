@@ -183,7 +183,7 @@ An encrypted store has no text index: its `text/` would hold the plain words of 
 
 ### 11. The dumps (an amendment of ADR 0030)
 
-`zoe backup` of an encrypted store writes sealed dumps, and only sealed dumps. The plain dump of ADR 0030, with its version (`0x03` today), is the content of a sealed dump; it never reaches a file in plain bytes.
+`zoe backup` of an encrypted store writes sealed dumps, and only sealed dumps. The plain dump of ADR 0030, with its version (`0x04` today, with the marks and the kept revisions of ADR 0066), is the content of a sealed dump; it never reaches a file in plain bytes.
 
 | Part | Bytes |
 | --- | --- |

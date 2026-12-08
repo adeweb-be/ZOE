@@ -1287,6 +1287,44 @@ impl Storage {
         Ok(())
     }
 
+    /// Mark the revision of `oid` at `tid` for `owner` in `transaction`,
+    /// so that a pack keeps it (ADR 0066, section 7). `tid` is 8 bytes, or
+    /// `None` for the record that the transaction writes for `oid`. The
+    /// vote raises `POSKeyError` when the revision is not there. An owner
+    /// of 0 or of more than 255 bytes raises `ValueError`, and a read-only
+    /// storage `ReadOnlyError`.
+    fn keep_revision(
+        &self,
+        py: Python<'_>,
+        oid: &Bound<'_, PyAny>,
+        tid: &Bound<'_, PyAny>,
+        owner: &str,
+        transaction: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let oid = Oid(u64_of(oid)?);
+        let tid = if tid.is_none() {
+            None
+        } else {
+            Some(Tid(u64_of(tid)?))
+        };
+        self.stage_kv(py, transaction, |txn| Ok(txn.keep(oid, tid, owner)?))
+    }
+
+    /// Remove the mark of `owner` on the revision of `oid` at `tid` in
+    /// `transaction`, with the rules of `keep_revision`. `tid` is 8 bytes.
+    /// A mark that is not there is no error.
+    fn release_revision(
+        &self,
+        py: Python<'_>,
+        oid: &Bound<'_, PyAny>,
+        tid: &Bound<'_, PyAny>,
+        owner: &str,
+        transaction: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let (oid, tid) = (Oid(u64_of(oid)?), Tid(u64_of(tid)?));
+        self.stage_kv(py, transaction, |txn| Ok(txn.release(oid, tid, owner)?))
+    }
+
     /// Subscribe the consumer `consumer` to `topic`, both the UTF-8 bytes
     /// of their text, and return its position as 8 bytes (ADR 0064,
     /// section 2). A new consumer starts at the last published tid. A live

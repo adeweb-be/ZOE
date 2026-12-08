@@ -14,7 +14,7 @@
 
 use rmpv::Value;
 use zoe_wire::extension::{
-    CATALOG_QUERY, DERIVATIONS, KV, LOCK_INTENT, OUTBOX, SEQUENCES, SERVER_WRITES, TEXT,
+    CATALOG_QUERY, DERIVATIONS, KV, LOCK_INTENT, MARKS, OUTBOX, SEQUENCES, SERVER_WRITES, TEXT,
     TRACE_CONTEXT,
 };
 
@@ -46,7 +46,9 @@ use super::method::Method;
 /// `outbox` adds the calls of the transactional outbox (ADR 0064):
 /// `outbox_put` in the transaction, `outbox_read` on the read pool, and
 /// `outbox_subscribe`, `outbox_acknowledge` and `outbox_unsubscribe` each on
-/// a thread of its own, outside the transaction.
+/// a thread of its own, outside the transaction. `marks` adds the marks of
+/// the revisions that a pack keeps (ADR 0066, section 7): `keepRevision`
+/// and `releaseRevision` in the transaction.
 pub(crate) const SERVED: &[&str] = &[
     SEQUENCES,
     LOCK_INTENT,
@@ -57,6 +59,7 @@ pub(crate) const SERVED: &[&str] = &[
     TEXT,
     DERIVATIONS,
     OUTBOX,
+    MARKS,
 ];
 
 /// Return the names of the declaration `value`, the third argument of

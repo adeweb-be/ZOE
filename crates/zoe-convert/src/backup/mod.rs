@@ -5,11 +5,12 @@
 //! one is an incremental dump: the transactions after the last tid of the
 //! dump before it. A dump also holds the blob of each blob record, the end
 //! of each sequence, every row of the durable KV namespaces with their
-//! generation rows (ADR 0043), and the text deltas of each transaction
-//! (ADR 0060, section 6). ADR 0030 gives the layout, and ADR 0060 its
-//! version 3. A restore reads only version 3, and writes the durable rows
-//! of the last dump of the chain. A backup and a restore refuse a dump of
-//! version 2.
+//! generation rows (ADR 0043), the text deltas of each transaction (ADR
+//! 0060, section 6), and every mark and kept revision (ADR 0066, section
+//! 10). ADR 0030 gives the layout, and its amendments the versions 3 and
+//! 4. A restore reads only version 4, and writes the durable rows, the
+//! marks and the kept revisions of the last dump of the chain. A backup
+//! and a restore refuse a dump of version 2 or 3.
 //!
 //! The dump of an encrypted store is a sealed dump (ADR 0065, section 11):
 //! the plain dump in chunks sealed under a dump key, which the wrapping key

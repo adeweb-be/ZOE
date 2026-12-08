@@ -6,8 +6,9 @@
 //! blob file. It reads each transaction row, each sequence row, each row
 //! of the KV namespaces (`Store::verify_kv`), each text delta
 //! (`Store::verify_text`), each part of each derivation
-//! (`Store::verify_derivations`), and each message and each consumer of the
-//! outbox (`Store::verify_outbox`). Of each oid, the newest record is the
+//! (`Store::verify_derivations`), each message and each consumer of the
+//! outbox (`Store::verify_outbox`), and each mark and each kept revision
+//! (`Store::verify_marks`). Of each oid, the newest record is the
 //! current record. A current record gives
 //! its class, from the class pickle alone, and its persistent references,
 //! from `zoe_pickle::persistent_ids`. No unpickler runs.
@@ -153,6 +154,12 @@ pub struct Verification {
     pub consumers: Vec<Consumer>,
     /// The messages that a live consumer of their topic did not pass.
     pub pending: u64,
+    /// The marks that read whole.
+    pub marks: u64,
+    /// The kept revisions that read whole.
+    pub kept: u64,
+    /// The bytes of the rows of these kept revisions.
+    pub kept_bytes: u64,
     /// The record keys, deletions too.
     pub records: u64,
     /// The oids with a current record.
@@ -333,6 +340,7 @@ pub fn verify(store: &Store, known: Option<&BTreeSet<String>>) -> Verification {
     text_deltas(store, &mut report);
     derivations(store, &mut report);
     outbox(store, &mut report);
+    marks(store, &mut report);
     let mut walk = Walk::default();
     records(store, &mut report, &mut walk);
     report.object_count = store.object_count();
@@ -526,6 +534,29 @@ fn outbox(store: &Store, report: &mut Verification) {
             oid: None,
             tid: finding.tid,
             error: format!("{what}: {}", finding.problem),
+        });
+    }
+}
+
+/// Read every mark and every kept revision, and each frame inside a kept
+/// revision. Each problem is a finding in the checksums, with the oid and
+/// the tid of the revision. Its text never names an owner.
+fn marks(store: &Store, report: &mut Verification) {
+    let check = match store.verify_marks() {
+        Ok(check) => check,
+        Err(error) => {
+            report.checksums.push(frame_problem(None, error));
+            return;
+        }
+    };
+    report.marks = check.marks;
+    report.kept = check.kept;
+    report.kept_bytes = check.kept_bytes;
+    for finding in check.findings {
+        report.checksums.push(FrameProblem {
+            oid: finding.oid,
+            tid: finding.tid,
+            error: finding.problem,
         });
     }
 }

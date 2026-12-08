@@ -81,7 +81,8 @@ const BUSHY: &[u8] = b"bushy";
 /// delta either: the conversion leaves the deltas out, never fails for
 /// them, and `Report.deltas` counts them, with no text. It leaves the
 /// outbox out too, and `Report.messages` counts the messages that a live
-/// consumer did not pass.
+/// consumer did not pass. It leaves the marks and the kept revisions out,
+/// and `Report.marks` and `Report.kept` count them.
 pub fn to_datafs(source: &Store, data_fs: &Path, blob_dir: &Path) -> Result<Report, Error> {
     let _lock = lock(&sibling(data_fs, LOCK_SUFFIX)?)?;
     let temp = sibling(data_fs, TEMP_SUFFIX)?;
@@ -90,6 +91,8 @@ pub fn to_datafs(source: &Store, data_fs: &Path, blob_dir: &Path) -> Result<Repo
     let result = convert(source, data_fs, &temp, blob_dir).and_then(|mut report| {
         report.durable_keys = durable_keys(source)?;
         report.messages = source.verify_outbox()?.pending;
+        let marks = source.verify_marks()?;
+        (report.marks, report.kept) = (marks.marks, marks.kept);
         Ok(report)
     });
     if result.is_err() {

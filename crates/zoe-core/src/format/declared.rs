@@ -3,12 +3,11 @@
 //!
 //! A build without a mechanism never gives data from a row, a table, a
 //! frame or an op of that mechanism. Of the mechanisms of phase 7, this
-//! build has the forks, the outbox and the derivations
-//! (`Mechanism::built`). The open of a fork reads the fork rows
-//! (`crate::fork::ForkInfo`). So every open refuses a store that holds a
-//! declared `meta` row, the ephemeral marker or a declared table of
-//! another mechanism, with `Format`, and the message names the mechanism.
-//! A store holds a `meta` row when its key is
+//! build has each one but the retention window (`Mechanism::built`). The
+//! open of a fork reads the fork rows (`crate::fork::ForkInfo`). So every
+//! open refuses a store that holds a declared `meta` row, the ephemeral
+//! marker or a declared table of another mechanism, with `Format`, and the
+//! message names the mechanism. A store holds a `meta` row when its key is
 //! in `meta`, whatever its value. It holds a table when the table exists,
 //! also when the table holds no row. It holds the ephemeral marker when
 //! `kv_ephemeral` has a row with the empty key (`fork::is_marker_key`).
@@ -60,7 +59,12 @@ impl Mechanism {
     pub const fn built(self) -> bool {
         matches!(
             self,
-            Mechanism::Forks | Mechanism::Outbox | Mechanism::Derivations | Mechanism::Encryption
+            Mechanism::Forks
+                | Mechanism::Outbox
+                | Mechanism::Derivations
+                | Mechanism::Encryption
+                | Mechanism::Marks
+                | Mechanism::KeptRevisions
         )
     }
 }
@@ -171,9 +175,9 @@ pub const TABLES: [(Declared, KeySpace); 6] = [
 
 /// Return the mechanism of the op `kind` of an entry of the log that
 /// format 5 declares: 10 a message, 11 a mark, 12 the removal of a mark.
-/// Any other kind gives `None`. This build reads the op 10
-/// (`wal::OpKind::Message`), and an entry with the op 11 or 12 fails the
-/// open that reads it.
+/// Any other kind gives `None`. This build reads the three of them
+/// (`wal::OpKind`). An op that breaks a rule of the format fails the open
+/// that reads it, and the message names its mechanism.
 pub const fn op(kind: u8) -> Option<Mechanism> {
     match kind {
         10 => Some(Mechanism::Outbox),

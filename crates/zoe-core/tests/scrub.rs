@@ -14,7 +14,11 @@
 //! space, give each damaged part once, with the key of its value and its
 //! number. Random flips in the messages and the consumers of the outbox,
 //! beside a flip in another key space, give each damaged row once, with
-//! its topic and its tid and index, or its topic and its name.
+//! its topic and its tid and index, or its topic and its name. Random
+//! flips in the marks, in the kept revisions and in their blob files,
+//! beside a flip in another key space, give each damaged row or file once:
+//! a mark with its revision and its owner, a kept revision with its oid and
+//! its tid.
 
 mod support;
 
@@ -85,6 +89,10 @@ enum Target {
     /// A row of the outbox: true for a consumer, its key and the row of
     /// its fault.
     Outbox(bool, Vec<u8>, Row),
+    /// A mark: its key and the row of its fault.
+    Mark(Vec<u8>, Row),
+    /// A kept revision: its oid and its tid.
+    Kept(Oid, Tid),
     /// A blob file of the filesystem: its name, the oid and the tid.
     BlobFile(String, Oid, Tid),
 }
@@ -149,6 +157,14 @@ impl Target {
             Target::Derivation(_, row) => (Space::Derivations, row.clone()),
             Target::Outbox(false, _, row) => (Space::Outbox, row.clone()),
             Target::Outbox(true, _, row) => (Space::OutboxConsumers, row.clone()),
+            Target::Mark(_, row) => (Space::PackMarks, row.clone()),
+            Target::Kept(oid, tid) => (
+                Space::PackKept,
+                Row::Record {
+                    oid: *oid,
+                    tid: *tid,
+                },
+            ),
             Target::BlobFile(_, oid, tid) => (
                 Space::BlobFiles,
                 Row::Record {
@@ -173,6 +189,8 @@ impl Target {
             Target::Derivation(..) => "derivations",
             Target::Outbox(false, ..) => "outbox",
             Target::Outbox(true, ..) => "outbox_consumers",
+            Target::Mark(..) => "pack_marks",
+            Target::Kept(..) => "pack_kept",
             Target::BlobFile(..) => "blob files",
         }
     }
@@ -186,6 +204,11 @@ impl Target {
             Target::Derivation(key, _) => testing::read_derivation_frame(store, key).unwrap(),
             Target::Outbox(consumers, key, _) => {
                 testing::read_outbox_frame(store, *consumers, key).unwrap()
+            }
+            Target::Mark(key, _) => testing::read_mark_frame(store, false, key).unwrap(),
+            Target::Kept(oid, tid) => {
+                let key = kept_key(*oid, *tid);
+                testing::read_mark_frame(store, true, &key).unwrap()
             }
             Target::BlobFile(name, ..) => {
                 let file = vfs.file(name);
@@ -209,6 +232,13 @@ impl Target {
             }
             Target::Outbox(consumers, key, _) => {
                 testing::write_outbox_frame(store, *consumers, key, Some(bytes)).unwrap();
+            }
+            Target::Mark(key, _) => {
+                testing::write_mark_frame(store, false, key, Some(bytes)).unwrap()
+            }
+            Target::Kept(oid, tid) => {
+                let key = kept_key(*oid, *tid);
+                testing::write_mark_frame(store, true, &key, Some(bytes)).unwrap();
             }
             Target::BlobFile(name, ..) => {
                 let file = vfs.file(name);
@@ -400,6 +430,80 @@ fn send(store: &Store) -> Vec<Target> {
     targets
 }
 
+/// Return the key of the kept revision of `oid` at `tid`: the key of its
+/// record.
+fn kept_key(oid: Oid, tid: Tid) -> Vec<u8> {
+    let mut key = oid.0.to_be_bytes().to_vec();
+    key.extend_from_slice(&tid.0.to_be_bytes());
+    key
+}
+
+/// Commit 3 revisions of each of 6 new oids in `store`, with a blob for the
+/// first 2 oids. Mark the first revision of each oid, the second revision
+/// of every other oid under a second owner, and the last revision of the
+/// last oid. Then pack at the last tid: no reader reaches these oids, so
+/// each marked revision moves into `pack_kept`. Return each mark, each
+/// kept revision and the blob file of each kept blob as a place of a flip.
+fn keep(store: &Store) -> Vec<Target> {
+    let mut targets = Vec::new();
+    let mut tids: BTreeMap<Oid, Vec<Tid>> = BTreeMap::new();
+    for _ in 0..3 {
+        for n in 0..6u64 {
+            let oid = Oid(200 + n);
+            let serial = tids
+                .get(&oid)
+                .and_then(|revisions| revisions.last())
+                .copied()
+                .unwrap_or(Tid::ZERO);
+            let before = Tid(store.last_transaction().0 + 1);
+            let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+            if n < 2 {
+                let mut file = store.new_blob_file().unwrap();
+                file.write_all(&blob_bytes(oid, before)).unwrap();
+                txn.store_blob(oid, serial, BLOB_PICKLE, file).unwrap();
+            } else {
+                txn.store(oid, serial, &pickle(oid, before, 80)).unwrap();
+            }
+            txn.vote().unwrap();
+            let tid = txn.finish().unwrap();
+            tids.entry(oid).or_default().push(tid);
+        }
+    }
+    let mut marks = Vec::new();
+    for (&oid, revisions) in &tids {
+        marks.push((oid, revisions[0], "reader"));
+        if oid.0.is_multiple_of(2) {
+            marks.push((oid, revisions[1], "backup"));
+        }
+    }
+    marks.push((Oid(205), tids[&Oid(205)][2], "reader"));
+    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+    for &(oid, tid, owner) in &marks {
+        txn.keep(oid, Some(tid), owner).unwrap();
+        let row = Row::Mark {
+            oid,
+            tid,
+            owner: owner.to_owned(),
+        };
+        targets.push(Target::Mark(testing::mark_key(oid, tid, owner), row));
+    }
+    txn.vote().unwrap();
+    txn.finish().unwrap();
+    store.pack(store.last_transaction()).unwrap();
+    let kept = store.kept_revisions(None, 100).unwrap();
+    assert_eq!(kept.len(), marks.len(), "{kept:?}");
+    for revision in kept {
+        targets.push(Target::Kept(revision.oid, revision.tid));
+        if revision.blob.is_some() {
+            let path = store.blob_path(revision.oid, revision.tid).unwrap();
+            let name = path.to_str().unwrap().to_owned();
+            targets.push(Target::BlobFile(name, revision.oid, revision.tid));
+        }
+    }
+    store.fold().unwrap();
+    targets
+}
+
 /// Scrub `store` to the end and return the report.
 fn scrub(store: &Store) -> zoe_core::ScrubReport {
     match store.scrub(&mut |_| ControlFlow::Continue(())) {
@@ -577,6 +681,65 @@ fn random_flips_in_the_rows_of_the_outbox_give_exactly_that_set() {
             }
         }
         chosen.push(&others[rng.below(others.len())]);
+
+        let mut saved = Vec::new();
+        for target in &chosen {
+            let bytes = target.read(&store, &vfs);
+            let (byte, bit) = (rng.below(bytes.len()), rng.below(8));
+            target.write(&store, &vfs, &flip(&bytes, byte, bit));
+            saved.push((*target, bytes));
+        }
+        let expected: BTreeSet<(Space, Row)> = chosen.iter().map(|t| t.fault()).collect();
+        let report = scrub(&store);
+        assert_eq!(
+            faults(&report),
+            expected,
+            "round {round}, seed {SEED:#x}: {:#?}",
+            report.faults
+        );
+        for (target, bytes) in saved {
+            target.write(&store, &vfs, &bytes);
+        }
+    }
+    assert!(scrub(&store).faults.is_empty());
+}
+
+#[test]
+fn random_flips_in_the_marks_and_the_kept_revisions_give_exactly_that_set() {
+    let vfs = MemVfs::new();
+    let store = open(&vfs);
+    // The pack of `keep` removes every record before it, so the other
+    // places come after it.
+    let rows = keep(&store);
+    let others = build(&store);
+    let report = scrub(&store);
+    assert!(report.faults.is_empty(), "{:#?}", report.faults);
+    let files = rows
+        .iter()
+        .filter(|t| matches!(t, Target::BlobFile(..)))
+        .count();
+    assert!(files > 0, "the fixture keeps no blob");
+
+    let mut rng = Rng::new(SEED ^ 0x0a1e_4ee9);
+    for round in 0..ROUNDS {
+        // One to four places of the marks, each once, and a frame of
+        // another key space. A blob file whose kept revision is in the set
+        // is left out: the walk cannot check a file against a blob record
+        // that fails.
+        let mut chosen: Vec<&Target> = Vec::new();
+        for _ in 0..1 + rng.below(4) {
+            let target = &rows[rng.below(rows.len())];
+            if !chosen.iter().any(|c| c.fault() == target.fault()) {
+                chosen.push(target);
+            }
+        }
+        chosen.push(&others[rng.below(others.len())]);
+        let kept: BTreeSet<Row> = chosen
+            .iter()
+            .filter(|t| matches!(t, Target::Kept(..)))
+            .map(|t| t.fault().1)
+            .collect();
+        chosen.retain(|t| !matches!(t, Target::BlobFile(..)) || !kept.contains(&t.fault().1));
 
         let mut saved = Vec::new();
         for target in &chosen {

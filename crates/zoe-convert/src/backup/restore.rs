@@ -7,7 +7,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use zoe_core::crypt::WrappingKey;
-use zoe_core::{Options, Store, TextDelta, Tid, Txn, ZoeError};
+use zoe_core::{Mark, Options, RestoredKept, Store, TextDelta, Tid, Txn, ZoeError};
 
 use super::chain::{DumpFile, Kind, chain};
 use super::dump::{DumpReader, Entry, Head, check_hash};
@@ -16,6 +16,18 @@ use crate::fsutil::{create_dirs, exists, io_error, parent, sibling, sync_dir};
 
 /// The suffix of the work directory of a restore, beside the target.
 pub(super) const WORK_SUFFIX: &str = ".restore";
+
+/// The most marks and kept revisions that one backend write of a restore
+/// takes.
+const MARK_BATCH: usize = 1024;
+
+/// The most kept revisions with a blob that one backend write of a restore
+/// takes. Each holds an open blob file until the write.
+const BLOB_BATCH: usize = 64;
+
+/// The most bytes of pickles of kept revisions that one backend write of a
+/// restore takes.
+const MARK_BYTES: usize = 64 << 20;
 
 /// The database file in the directory of a store. A restore refuses a
 /// target with any entry of this name, also a directory or a link.
@@ -39,6 +51,11 @@ pub struct Restored {
     pub durable_rows: u64,
     /// The text deltas, the unindexes and the clear deltas.
     pub deltas: u64,
+    /// The marks of the last dump.
+    pub marks: u64,
+    /// The kept revisions of the last dump that the restore wrote. A kept
+    /// revision whose record an earlier dump holds is that record.
+    pub kept: u64,
     /// The last tid of the last dump.
     pub last_tid: Tid,
 }
@@ -49,7 +66,8 @@ pub struct Restored {
 /// The restore reads the dumps in order and commits each transaction
 /// under its own tid, with its records and its blobs. It checks the BLAKE3
 /// hash of each blob. Each sequence restarts at or above its end in the
-/// dumps.
+/// dumps. It writes the durable rows, the marks and the kept revisions of
+/// the last dump, which holds each of them as the store held it.
 ///
 /// `target` must not exist, or be an empty directory on the filesystem of
 /// its parent: a directory that holds a store or other files, or a mount
@@ -149,14 +167,22 @@ fn build(dumps: &[DumpFile], work: &Path, key: Option<&WrappingKey>) -> Result<R
         sequences: 0,
         durable_rows: 0,
         deltas: 0,
+        marks: 0,
+        kept: 0,
         last_tid: Tid::ZERO,
     };
     let mut names = BTreeSet::new();
     // The durable rows of the last dump: each dump holds every row.
     let mut rows = Vec::new();
-    for dump in dumps {
+    for (at, dump) in dumps.iter().enumerate() {
+        let last = at + 1 == dumps.len();
         let mut reader = DumpReader::open(dump, key)?;
         rows.clear();
+        // The marks and the kept revisions of the last dump that wait for
+        // their write. The kept revisions are at or before the last tid of
+        // the dump before, so the store holds each record that the dumps
+        // before give when they go.
+        let mut marks = Marks::default();
         // The restore transaction whose deltas the reader can still give.
         let mut open: Option<Txn<&Store>> = None;
         loop {
@@ -166,7 +192,37 @@ fn build(dumps: &[DumpFile], work: &Path, key: Option<&WrappingKey>) -> Result<R
                     names.insert(name);
                 }
                 Entry::Durable(row) => rows.push(row),
+                Entry::Mark(mark) if last => marks.mark(&store, mark, &mut report)?,
+                Entry::Kept {
+                    oid,
+                    tid,
+                    pack,
+                    data,
+                    blob,
+                } if last => {
+                    let blob = match blob {
+                        Some(_) => {
+                            let mut file = store.new_blob_file()?;
+                            reader.blob(&mut file)?;
+                            Some(file)
+                        }
+                        None => None,
+                    };
+                    let kept = RestoredKept {
+                        oid,
+                        tid,
+                        pack,
+                        data,
+                        blob,
+                    };
+                    marks.kept(&store, kept, &mut report)?;
+                }
+                // The marks and the kept revisions of a dump before the
+                // last one do not count. The reader checks a blob that the
+                // restore does not read.
+                Entry::Mark(_) | Entry::Kept { .. } => {}
                 Entry::Transaction(head) => {
+                    marks.write(&store, &mut report)?;
                     commit(open.take(), &mut report)?;
                     open = Some(restore_txn(&store, &mut reader, &head, &mut report)?);
                 }
@@ -183,6 +239,7 @@ fn build(dumps: &[DumpFile], work: &Path, key: Option<&WrappingKey>) -> Result<R
                     return Err(reader.damaged("a record outside a transaction".to_owned()));
                 }
                 Entry::End => {
+                    marks.write(&store, &mut report)?;
                     commit(open.take(), &mut report)?;
                     break;
                 }
@@ -196,6 +253,61 @@ fn build(dumps: &[DumpFile], work: &Path, key: Option<&WrappingKey>) -> Result<R
     store.kv_restore_durable(&rows)?;
     report.durable_rows = rows.len() as u64;
     Ok(report)
+}
+
+/// The marks and the kept revisions that wait for their write.
+#[derive(Default)]
+struct Marks {
+    marks: Vec<Mark>,
+    kept: Vec<RestoredKept>,
+    /// The kept revisions with a blob in `kept`.
+    files: usize,
+    /// The bytes of the pickles of `kept`.
+    bytes: usize,
+}
+
+impl Marks {
+    /// Add `mark`, and write the batch when it is full.
+    fn mark(&mut self, store: &Store, mark: Mark, report: &mut Restored) -> Result<(), Error> {
+        self.marks.push(mark);
+        self.write_full(store, report)
+    }
+
+    /// Add `kept`, and write the batch when it is full.
+    fn kept(
+        &mut self,
+        store: &Store,
+        kept: RestoredKept,
+        report: &mut Restored,
+    ) -> Result<(), Error> {
+        if kept.blob.is_some() {
+            report.blobs += 1;
+            self.files += 1;
+        }
+        self.bytes += kept.data.len();
+        self.kept.push(kept);
+        self.write_full(store, report)
+    }
+
+    fn write_full(&mut self, store: &Store, report: &mut Restored) -> Result<(), Error> {
+        if self.marks.len() + self.kept.len() >= MARK_BATCH
+            || self.files >= BLOB_BATCH
+            || self.bytes >= MARK_BYTES
+        {
+            self.write(store, report)?;
+        }
+        Ok(())
+    }
+
+    /// Write the marks and the kept revisions that wait, in one backend
+    /// write.
+    fn write(&mut self, store: &Store, report: &mut Restored) -> Result<(), Error> {
+        report.kept += store.restore_marks(&self.marks, std::mem::take(&mut self.kept))?;
+        report.marks += self.marks.len() as u64;
+        self.marks.clear();
+        (self.files, self.bytes) = (0, 0);
+        Ok(())
+    }
 }
 
 /// Begin the restore of the transaction `head`, and restore its records

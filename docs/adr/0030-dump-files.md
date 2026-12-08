@@ -1,6 +1,6 @@
 # 0030. Dump files: a format of ZOE's own, one file per tid range
 
-Status: accepted. Amended by ADR 0060, section 6: the version `0x03` adds the entries `X`, `Y` and `C` of the text deltas after the records of each transaction, and a build that writes it refuses a dump of version `0x02`. Amended by ADR 0065, section 11: the sealed dump of an encrypted store (see "Amendment (ZOE-338): sealed dumps").
+Status: accepted. Amended by ADR 0060, section 6: the version `0x03` adds the entries `X`, `Y` and `C` of the text deltas after the records of each transaction, and a build that writes it refuses a dump of version `0x02`. Amended by ADR 0066, section 10: the version `0x04` adds, after the durable rows and before the transactions, every mark and every kept revision at `last`, each kind in key order: `M` (`0x4D`, a mark: the oid and the tid, 8 bytes each; the owner, as a byte string of 1 to 255 bytes of UTF-8; the tid of the commit that set it, 8 bytes), `P` (`0x50`, a kept revision: the oid, the tid and the pack tid, 8 bytes each; the pickle, as a byte string, never empty) and `Q` (`0x51`, a kept revision with its blob: the fields of `P`, then the blob size, 8 bytes, the BLAKE3 hash of the blob, 32 bytes, and the blob bytes). A mark is set at or after its revision and at or before `last`; a kept revision is packed at or after its tid and at or before `last`. A restore writes the marks and the kept revisions of the last dump of the chain, and leaves out a kept revision whose record an earlier dump holds: that record is the same revision. `zoe verify --backup` reads `records` only, so a kept revision is a record that a pack removed. A build that writes the version `0x04` refuses a dump of version `0x02` or `0x03` with a message that asks for a new full dump in a new directory. Amended by ADR 0065, section 11: the sealed dump of an encrypted store (see "Amendment (ZOE-338): sealed dumps").
 
 ## Context
 
@@ -83,7 +83,7 @@ A reader refuses a file that breaks a rule, a blob that does not match its hash,
 
 Status: accepted. ADR 0065, section 11, decides it. The dump of an encrypted store is a sealed dump. A plain dump keeps the layout above.
 
-**The file.** The content of a sealed dump is a whole plain dump: its magic, its header, its entries, its end tag and its hash. That plain dump never reaches a file in plain bytes, the `.tmp` file included. The name of a sealed dump is the name of a plain dump.
+**The file.** The content of a sealed dump is a whole plain dump of the version that the build writes: its magic, its header, its entries, its end tag and its hash. With the version `0x04`, the entries `M`, `P` and `Q` of the marks and the kept revisions are inside it, and so is the blob of each kept revision. That plain dump never reaches a file in plain bytes, the `.tmp` file included. The name of a sealed dump is the name of a plain dump.
 
 | Part | Bytes |
 | --- | --- |
@@ -101,4 +101,4 @@ Status: accepted. ADR 0065, section 11, decides it. The dump of an encrypted sto
 
 **The restore.** `zoe restore` checks the trailer of each sealed dump without the key, in its pass of the hashes. Sealed dumps without a key fail with `KeyRequired` before the restore reads a dump. With another key, the restore fails with `WrongKey` after the pass of the hashes, so a damaged key id is a damaged dump. Neither creates the work directory. With the key, the restore opens each chunk and reads the plain dump in it with the rules above, the check of its hash included, and makes a store encrypted under that key. A chunk that does not open fails the restore as a damaged dump. Plain dumps with a key give an encrypted store, and without a key a plain store. `zoe verify --backup` of sealed dumps needs the key, and its copy in the scratch directory is encrypted under it.
 
-**Versions.** A change of the sealed form takes the next version of `ZOESDMP`, and a change of the plain dump the next version of `ZOEDUMP`. A build reads only the versions that it writes: a sealed dump of another version breaks the chain.
+**Versions.** A change of the sealed form takes the next version of `ZOESDMP`, and a change of the plain dump the next version of `ZOEDUMP`. A build reads only the versions that it writes: a sealed dump of another version breaks the chain, and a sealed dump whose plain dump has another version fails the restore as a plain dump of that version does. The version `0x04` of the plain dump (ADR 0066, section 10) does not change the sealed form, so a sealed dump stays `ZOESDMP` `0x01`.

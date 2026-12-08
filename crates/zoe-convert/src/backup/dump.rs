@@ -13,26 +13,24 @@ use zoe_core::crypt::{
     SEALED_DUMP_HEAD_LEN, SEALED_DUMP_MAGIC, SealedDumpHead, SealedDumpReader, SealedDumpWriter,
     WrappingKey, check_sealed_dump,
 };
-use zoe_core::{BlobRecord, DurableRow, LiveText, Oid, Store, TextDelta, Tid, ZoeError};
+use zoe_core::{
+    BlobRecord, DurableRow, LiveText, MAX_OWNER_LEN, Mark, Oid, Store, TextDelta, Tid, ZoeError,
+};
 
 use super::Backup;
 use super::chain::{DumpFile, Kind};
 use super::damaged;
 use crate::Error;
 use crate::fsutil::{CHUNK, io_error};
-use crate::walk::each_durable_row;
+use crate::walk::{each_durable_row, each_kept, each_mark};
 
 /// The first 8 bytes of a dump file: the name of the format, then its
-/// version, 3. A restore refuses a file with other bytes there.
-pub(super) const MAGIC: &[u8; 8] = b"ZOEDUMP\x03";
+/// version, 4. A restore refuses a file with other bytes there.
+pub(super) const MAGIC: &[u8; 8] = b"ZOEDUMP\x04";
 
-/// The first 8 bytes of a dump file of version 2, which this build does
-/// not read.
-const MAGIC_2: &[u8; 8] = b"ZOEDUMP\x02";
-
-/// The reason of the refusal of a dump of version 2.
-pub(super) const VERSION_2: &str = "a dump of version 2, which this build does not read: \
-     write a new full dump into a new directory";
+/// The versions before 4 that a reader names when it refuses them: 2 and
+/// 3. A dump of version 1 is a file that is not a dump.
+const OLD_VERSIONS: [u8; 2] = [2, 3];
 
 /// The length of the header: the magic, then two tids.
 pub(super) const HEADER: usize = 24;
@@ -44,6 +42,12 @@ pub(super) const HASH: usize = 32;
 const SEQUENCE: u8 = b'S';
 /// The tag of a durable row of a KV namespace.
 const DURABLE: u8 = b'K';
+/// The tag of a mark.
+const MARK: u8 = b'M';
+/// The tag of a kept revision.
+const KEPT: u8 = b'P';
+/// The tag of a kept revision with its blob.
+const KEPT_BLOB: u8 = b'Q';
 /// The tag of a transaction.
 const TRANSACTION: u8 = b'T';
 /// The tag of a record that holds a pickle.
@@ -149,8 +153,13 @@ fn sealed_error(path: &Path, error: ZoeError) -> Error {
 
 /// Check the magic of `header` and return its two tids.
 fn parse_header(path: &Path, header: &[u8; HEADER]) -> Result<(Tid, Tid), Error> {
-    if header[..8] == MAGIC_2[..] {
-        return Err(damaged(path, VERSION_2.to_owned()));
+    if header[..7] == MAGIC[..7] && OLD_VERSIONS.contains(&header[7]) {
+        let reason = format!(
+            "a dump of version {}, which this build does not read: \
+             write a new full dump into a new directory",
+            header[7]
+        );
+        return Err(damaged(path, reason));
     }
     if header[..8] != MAGIC[..] {
         return Err(damaged(path, "not a dump file of ZOE".to_owned()));
@@ -214,6 +223,37 @@ pub(super) fn write_dump(
         out.bytes(&row.key)?;
         out.bytes(&row.payload)?;
         report.durable_rows += 1;
+        Ok(())
+    })?;
+
+    // Every mark and every kept revision, as the store holds them after its
+    // last tid (ADR 0066, section 10).
+    each_mark(store, |mark| {
+        out.put(&[MARK])?;
+        out.put(&mark.oid.0.to_be_bytes())?;
+        out.put(&mark.tid.0.to_be_bytes())?;
+        out.bytes(mark.owner.as_bytes())?;
+        out.put(&mark.set.0.to_be_bytes())?;
+        report.marks += 1;
+        Ok(())
+    })?;
+    each_kept(store, |kept| {
+        let (oid, tid) = (kept.oid, kept.tid);
+        let data = store.load_serial(oid, tid)?;
+        let blob = store.load_blob(oid, tid)?;
+        out.put(&[if blob.is_some() { KEPT_BLOB } else { KEPT }])?;
+        out.put(&oid.0.to_be_bytes())?;
+        out.put(&tid.0.to_be_bytes())?;
+        out.put(&kept.pack.0.to_be_bytes())?;
+        out.bytes(&data)?;
+        if let Some(blob) = blob {
+            out.put(&blob.size.to_be_bytes())?;
+            out.put(&blob.hash)?;
+            out.blob(store.open_blob(oid, tid)?, blob.size, oid, tid)?;
+            report.blobs += 1;
+            report.blob_bytes += blob.size;
+        }
+        report.kept += 1;
         Ok(())
     })?;
 
@@ -402,6 +442,20 @@ pub(super) enum Entry {
     Sequence { name: String, end: u64 },
     /// A durable row of a KV namespace.
     Durable(DurableRow),
+    /// A mark.
+    Mark(Mark),
+    /// A kept revision. When it has a blob, `DumpReader::blob` reads the
+    /// bytes.
+    Kept {
+        oid: Oid,
+        tid: Tid,
+        /// The tid of the pack that moved it.
+        pack: Tid,
+        /// The pickle. It is never empty.
+        data: Vec<u8>,
+        /// The size and the hash of the blob.
+        blob: Option<BlobRecord>,
+    },
     /// The header of a transaction. Its records follow.
     Transaction(Head),
     /// A record. When it has a blob, `DumpReader::blob` reads the bytes.
@@ -430,7 +484,8 @@ pub(super) struct Head {
 /// Where a reader is in a dump file.
 #[derive(Clone, Copy)]
 enum State {
-    /// Before the first transaction: sequences come here.
+    /// Before the first transaction: sequences, durable rows, marks and
+    /// kept revisions come here.
     Sequences,
     /// Inside a transaction: `left` records follow, after the oid `oid`.
     Records { left: u64, oid: Option<Oid> },
@@ -469,8 +524,13 @@ pub(super) struct DumpReader {
     /// The tid of the last transaction read, or the last tid of the dump
     /// before.
     tid: Tid,
-    /// The blob of the last record, which the caller did not read yet.
-    blob: Option<(Oid, BlobRecord)>,
+    /// The blob of the last record or kept revision, with its oid and its
+    /// tid, which the caller did not read yet.
+    blob: Option<(Oid, Tid, BlobRecord)>,
+    /// The key of the last mark: the oid, the tid and the owner.
+    mark: Option<(Oid, Tid, String)>,
+    /// The oid and the tid of the last kept revision.
+    kept: Option<(Oid, Tid)>,
     /// The key without its tid of the last delta of the transaction, in
     /// `text_deltas`.
     delta_key: Option<Vec<u8>>,
@@ -510,6 +570,8 @@ impl DumpReader {
             state: State::Sequences,
             tid: dump.after,
             blob: None,
+            mark: None,
+            kept: None,
             delta_key: None,
         };
         let mut header = [0; HEADER];
@@ -554,6 +616,8 @@ impl DumpReader {
                 };
                 Ok(Entry::Durable(DurableRow { name, key, payload }))
             }
+            (MARK, State::Sequences) => self.mark(at),
+            (KEPT | KEPT_BLOB, State::Sequences) => self.kept(tag, at),
             (TRANSACTION, State::Sequences | State::Transactions) => self.transaction(at),
             (TEXT | UNINDEX | CLEAR, State::Transactions) => self.delta(tag, at),
             (END, State::Sequences | State::Transactions) => self.end(),
@@ -640,11 +704,95 @@ impl DumpReader {
         let mut hash = [0; HASH];
         self.exact(&mut hash, "a blob")?;
         let blob = BlobRecord { hash, size };
-        self.blob = Some((oid, blob));
+        self.blob = Some((oid, self.tid, blob));
         Ok(Entry::Record {
             oid,
             data: Some(data),
             blob: Some(blob),
+        })
+    }
+
+    /// Read a mark, after its tag at offset `at`. The marks come in key
+    /// order: by oid, then tid, then the bytes of the owner, each mark
+    /// after the mark before it.
+    fn mark(&mut self, at: u64) -> Result<Entry, Error> {
+        let oid = Oid(self.u64("a mark")?);
+        let tid = Tid(self.u64("a mark")?);
+        let owner = self.text_field("the owner of a mark", at)?;
+        let set = Tid(self.u64("a mark")?);
+        if owner.is_empty() || owner.len() > MAX_OWNER_LEN {
+            let reason = format!("the mark at offset {at} has an owner of a bad length");
+            return Err(self.damaged(reason));
+        }
+        if tid > set || set > self.last {
+            let reason = format!(
+                "the mark at offset {at} is not set at or after its revision and at or before tid {}",
+                self.last.hex()
+            );
+            return Err(self.damaged(reason));
+        }
+        // The key of the mark in `pack_marks` orders the owners by their
+        // length, then by their bytes.
+        let key = |(oid, tid, owner): &(Oid, Tid, String)| (*oid, *tid, owner.len(), owner.clone());
+        let this = (oid, tid, owner);
+        if self
+            .mark
+            .as_ref()
+            .is_some_and(|last| key(&this) <= key(last))
+        {
+            let reason = format!("the marks are not in key order at offset {at}");
+            return Err(self.damaged(reason));
+        }
+        let owner = this.2.clone();
+        self.mark = Some(this);
+        Ok(Entry::Mark(Mark {
+            oid,
+            tid,
+            owner,
+            set,
+        }))
+    }
+
+    /// Read a kept revision, after its tag `tag` at offset `at`. The kept
+    /// revisions come in the order of their oids, then of their tids.
+    fn kept(&mut self, tag: u8, at: u64) -> Result<Entry, Error> {
+        let oid = Oid(self.u64("a kept revision")?);
+        let tid = Tid(self.u64("a kept revision")?);
+        let pack = Tid(self.u64("a kept revision")?);
+        let data = self.field("the pickle of a kept revision")?;
+        if data.is_empty() {
+            let reason = format!("the kept revision at offset {at} has an empty pickle");
+            return Err(self.damaged(reason));
+        }
+        if tid > pack || pack > self.last {
+            let reason = format!(
+                "the kept revision at offset {at} is not packed at or after its tid and at or before tid {}",
+                self.last.hex()
+            );
+            return Err(self.damaged(reason));
+        }
+        if self.kept.is_some_and(|last| (oid, tid) <= last) {
+            let reason = format!("the kept revisions are not in key order at offset {at}");
+            return Err(self.damaged(reason));
+        }
+        self.kept = Some((oid, tid));
+        let blob = match tag {
+            KEPT_BLOB => {
+                let size = self.u64("a blob")?;
+                let mut hash = [0; HASH];
+                self.exact(&mut hash, "a blob")?;
+                let blob = BlobRecord { hash, size };
+                self.blob = Some((oid, tid, blob));
+                Some(blob)
+            }
+            _ => None,
+        };
+        Ok(Entry::Kept {
+            oid,
+            tid,
+            pack,
+            data,
+            blob,
         })
     }
 
@@ -707,9 +855,10 @@ impl DumpReader {
         })
     }
 
-    /// Copy the blob of the last record into `out`, and check its hash.
+    /// Copy the blob of the last record or kept revision into `out`, and
+    /// check its hash.
     pub(super) fn blob(&mut self, out: &mut dyn Write) -> Result<(), Error> {
-        let Some((oid, blob)) = self.blob.take() else {
+        let Some((oid, tid, blob)) = self.blob.take() else {
             return Err(self.damaged("no blob to read".to_owned()));
         };
         let mut hasher = blake3::Hasher::new();
@@ -726,7 +875,7 @@ impl DumpReader {
             let reason = format!(
                 "the blob of oid {} at tid {} does not match its hash",
                 oid.hex(),
-                self.tid.hex()
+                tid.hex()
             );
             return Err(self.damaged(reason));
         }

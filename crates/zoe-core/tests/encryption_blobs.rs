@@ -18,6 +18,9 @@
 //!   rest. `max-blob-size` counts the plain size of a blob.
 //! - A fork of an encrypted store reads the blobs of its base, and the
 //!   undo of a blob of the base seals a new file in the overlay.
+//! - A pack that moves a marked revision with a blob into `pack_kept`
+//!   leaves its sealed file as it is, and the blob of the kept revision
+//!   reads from it.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -567,4 +570,69 @@ fn a_fork_reads_the_blobs_of_its_base_and_seals_the_undo_of_one_in_the_overlay()
     let found = holders(&files(&fork_dir), &first);
     assert!(found.is_empty(), "plain bytes in the overlay: {found:?}");
     assert!(files(&base_dir) == base_files, "the fork changed its base");
+}
+
+#[test]
+fn a_pack_keeps_the_sealed_file_of_a_marked_revision_and_its_blob_reads() {
+    let root = testing::fresh_dir("encryption-blobs-kept");
+    let dir = root.join("store");
+    let key = key(7);
+    let first = content(11, 2 * CHUNK + 33);
+    let second = content(12, 900);
+    // No root refers to the oid: a pack without garbage collection keeps
+    // its newest record.
+    let options = Options {
+        pack_gc: false,
+        ..options(&key)
+    };
+    let store = Store::open_with(&dir, options.clone()).unwrap();
+    let oid = new_oid(&store);
+    let tid1 = commit_blob(&store, oid, Tid::ZERO, &first);
+    let sealed = std::fs::read(store.blob_path(oid, tid1).unwrap()).unwrap();
+    assert_eq!(&sealed[..8], b"ZOEBLOB\x01");
+    assert_eq!(sealed.len(), sealed_len(first.len()));
+    let mut file = store.new_blob_file().unwrap();
+    file.write_all(&second).unwrap();
+    let mut txn = store.tpc_begin(b"", b"keep", b"").unwrap();
+    txn.store_blob(oid, tid1, PICKLE, file).unwrap();
+    txn.keep(oid, Some(tid1), "versions").unwrap();
+    txn.vote().unwrap();
+    let tid2 = txn.finish().unwrap();
+
+    let report = store.pack(tid2).unwrap();
+    assert_eq!(report.kept, 1, "{report:?}");
+    let kept = store.kept_revisions(None, 10).unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        (kept[0].oid, kept[0].tid, kept[0].blob),
+        (oid, tid1, Some(first.len() as u64))
+    );
+    // The pack moves the blob record, not the file: the file keeps its
+    // sealed bytes, and the blob of the kept revision reads from it.
+    let path = store.blob_path(oid, tid1).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), sealed);
+    assert_eq!(read_blob(&store, oid, tid1), first);
+    assert_eq!(
+        read_from(&store, oid, tid1, CHUNK as u64 + 3),
+        first[CHUNK + 3..]
+    );
+    store.verify_blob(oid, tid1).unwrap();
+    // A flipped bit in the file gives `CorruptBlob`, as for a blob of
+    // `blobs`.
+    writable(&path);
+    let mut bytes = sealed.clone();
+    bytes[HEAD + 10] ^= 0x10;
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(read_is_corrupt(&store, oid, tid1));
+    std::fs::write(&path, &sealed).unwrap();
+    drop(store);
+
+    let store = Store::open_with(&dir, options).unwrap();
+    assert_eq!(read_blob(&store, oid, tid1), first);
+    assert_eq!(read_blob(&store, oid, tid2), second);
+    drop(store);
+    for blob in [&first, &second] {
+        let found = holders(&files(&dir), blob);
+        assert!(found.is_empty(), "plain bytes after the pack: {found:?}");
+    }
 }

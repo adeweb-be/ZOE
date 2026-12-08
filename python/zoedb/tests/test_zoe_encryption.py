@@ -15,6 +15,9 @@
   0700 that the close removes, a read-only copy for `loadBlob` and
   `temporaryDirectory()`. Its open removes a directory that a crashed
   storage left, and keeps one that another storage holds.
+- A pack moves a marked revision with its blob into the kept revisions
+  (ADR 0066): `loadBlob` of it gives a plain copy of its sealed file, and
+  no file of the store holds a plain piece of the blob.
 - `python -m zoe.serve` passes the key source to `zoe serve` by a path or
   by the environment: the arguments of the server process hold no key.
 """
@@ -22,10 +25,12 @@
 import base64
 import fcntl
 import os
+import pickle
 import signal
 import stat
 import subprocess
 import sys
+import tempfile
 
 import pytest
 import ZODB.config
@@ -243,6 +248,8 @@ def test_the_errors_are_python_exceptions(tmp_path, monkeypatch):
 
 # The bytes of the blob of the test.
 BLOB = b"plain bytes of the blob of the test " * 1000
+# The record that ZODB writes for a blob.
+BLOB_RECORD = pickle.dumps((("ZODB.blob", "Blob"), None), 3) + pickle.dumps(None, 3)
 
 
 def test_an_encrypted_store_gives_zodb_its_blobs_in_a_plain_blob_directory(
@@ -324,6 +331,49 @@ def test_an_encrypted_store_gives_zodb_its_blobs_in_a_plain_blob_directory(
     finally:
         storage.close()
     transaction.abort()
+
+
+def test_load_blob_of_a_kept_revision_copies_its_sealed_file(tmp_path):
+    import time
+
+    from ZODB.Connection import TransactionMetaData
+
+    key_file = write_key(tmp_path / "key", new_key())
+    store = tmp_path / "store"
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    storage = zoe.Storage(
+        str(store), encryption_key_file=str(key_file), plain_blob_dir=str(plain)
+    )
+
+    def store_blob(oid, serial, data):
+        fd, path = tempfile.mkstemp(dir=storage.temporaryDirectory(), suffix=".tmp")
+        with os.fdopen(fd, "wb") as file:
+            file.write(data)
+        txn = TransactionMetaData()
+        storage.tpc_begin(txn)
+        storage.storeBlob(oid, serial, BLOB_RECORD, path, "", txn)
+        storage.tpc_vote(txn)
+        return storage.tpc_finish(txn)
+
+    try:
+        oid = storage.new_oid()
+        old = store_blob(oid, ZERO, BLOB)
+        store_blob(oid, old, b"a later blob")
+        txn = TransactionMetaData()
+        storage.tpc_begin(txn)
+        storage.keep_revision(oid, old, "versions", txn)
+        storage.tpc_vote(txn)
+        storage.tpc_finish(txn)
+        # No reader reaches the oid: the pack moves the marked revision
+        # into the kept revisions, with its blob record.
+        storage.pack(time.time() + 3600, None)
+        assert storage.loadSerial(oid, old) == BLOB_RECORD
+        with open(storage.loadBlob(oid, old), "rb") as file:
+            assert file.read() == BLOB
+        assert zoe.testing.plain_bytes(str(store), [BLOB[:64]]) == []
+    finally:
+        storage.close()
 
 
 def test_the_section_and_the_uri_give_the_key_source(tmp_path):
