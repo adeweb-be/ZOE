@@ -32,6 +32,14 @@ export interface FolderInfo {
    * Loupe wrote its database file once.
    */
   repaired: boolean;
+  /** The base of a fork: its folder and the fork tid. Null for a store that is not a fork. */
+  base: Base | null;
+}
+
+/** The base of a fork: the folder of the base and the fork tid. */
+export interface Base {
+  path: string;
+  tid: string;
 }
 
 /** One revision of an object: the transaction that wrote a record. */

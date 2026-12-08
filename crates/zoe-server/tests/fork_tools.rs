@@ -168,7 +168,10 @@ fn scrub_walks_the_overlay_and_backup_refuses_a_fork() {
     let corpus = corpus(&dir);
     let before = files(&corpus.base);
 
-    let output = zoe(&["scrub", "--path", s(&corpus.fork), "--format", "json"], &[]);
+    let output = zoe(
+        &["scrub", "--path", s(&corpus.fork), "--format", "json"],
+        &[],
+    );
     assert_exit(&output, 0, "zoe scrub of a sound fork");
     let json: Json = serde_json::from_str(&texts(&output).0).unwrap();
     assert_eq!(json["faults"].as_array().unwrap().len(), 0, "{json}");
@@ -182,7 +185,10 @@ fn scrub_walks_the_overlay_and_backup_refuses_a_fork() {
     *bytes.last_mut().unwrap() ^= 1;
     testing::write_frame(&store, key, &bytes).unwrap();
     drop(store);
-    let output = zoe(&["scrub", "--path", s(&corpus.fork), "--format", "json"], &[]);
+    let output = zoe(
+        &["scrub", "--path", s(&corpus.fork), "--format", "json"],
+        &[],
+    );
     assert_exit(&output, 1, "zoe scrub of a damaged fork");
     let json: Json = serde_json::from_str(&texts(&output).0).unwrap();
     let expected = serde_json::json!([
@@ -278,7 +284,10 @@ fn pack_reports_and_packs_the_overlay_and_migrate_leaves_a_fork_as_it_is() {
     assert_exit(&output, 0, "zoe pack --dry-run of a fork");
     let dry = texts(&output).0;
     assert!(dry.contains("records"), "{dry}");
-    assert!(files(&corpus.fork) == fork_before, "a dry run changed the fork");
+    assert!(
+        files(&corpus.fork) == fork_before,
+        "a dry run changed the fork"
+    );
 
     let output = zoe(&["pack", "--path", fork, "--days", "0"], &[]);
     assert_exit(&output, 0, "zoe pack of a fork");
@@ -297,7 +306,10 @@ fn pack_reports_and_packs_the_overlay_and_migrate_leaves_a_fork_as_it_is() {
     let output = zoe(&["migrate", fork], &[]);
     assert_exit(&output, 0, "zoe migrate of a fork");
     assert!(texts(&output).0.contains("nothing changed"));
-    assert!(files(&corpus.fork) == fork_before, "migrate changed the fork");
+    assert!(
+        files(&corpus.fork) == fork_before,
+        "migrate changed the fork"
+    );
 
     // A base of another format: `zoe migrate` of the fork refuses it and
     // names the base, which its owner migrates first.
@@ -306,7 +318,11 @@ fn pack_reports_and_packs_the_overlay_and_migrate_leaves_a_fork_as_it_is() {
     drop(store);
     let before = files(&corpus.base);
     let output = zoe(&["migrate", fork], &[]);
-    assert_exit(&output, 1, "zoe migrate of a fork whose base has another format");
+    assert_exit(
+        &output,
+        1,
+        "zoe migrate of a fork whose base has another format",
+    );
     let stderr = texts(&output).1;
     assert!(stderr.contains(s(&corpus.base)), "{stderr}");
     assert!(files(&corpus.base) == before, "migrate changed the base");

@@ -53,6 +53,18 @@ pub struct Reference {
     pub at: String,
 }
 
+/// The base of a fork (ADR 0063): the folder of the base and the fork tid.
+///
+/// In JSON, `tid` is a ZODB-form string.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Base {
+    /// The folder of the base, as the fork rows give it.
+    pub path: String,
+    /// The fork tid. The fork reads the base as of this tid.
+    #[serde(serialize_with = "serialize_tid")]
+    pub tid: Tid,
+}
+
 /// One revision of an object: a record and the transaction that wrote
 /// it.
 ///
@@ -104,6 +116,18 @@ mod tests {
         assert_eq!(
             note(text.as_bytes()),
             format!("{}\u{2026}", "a".repeat(MAX_NOTE - 1))
+        );
+    }
+
+    #[test]
+    fn a_base_serializes_with_a_zodb_tid() {
+        let base = Base {
+            path: "/stores/base".to_owned(),
+            tid: Tid(0x0100),
+        };
+        assert_eq!(
+            serde_json::to_value(&base).unwrap(),
+            serde_json::json!({"path": "/stores/base", "tid": "0x0100"})
         );
     }
 

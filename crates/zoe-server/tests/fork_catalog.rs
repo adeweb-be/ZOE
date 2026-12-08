@@ -191,10 +191,7 @@ fn word(word: &str) -> Value {
         ("i", s("Title")),
         (
             "q",
-            map(vec![
-                ("n", s("atom")),
-                ("w", Value::Array(vec![s(word)])),
-            ]),
+            map(vec![("n", s("atom")), ("w", Value::Array(vec![s(word)]))]),
         ),
         ("lg", Value::Nil),
         ("cl", Value::Array(vec![])),
@@ -373,9 +370,7 @@ fn a_fork_answers_as_its_base_at_the_fork_tid_then_as_a_mirror_of_the_fork() {
     for i in ENTRIES..ENTRIES + 3 {
         later.add(i);
     }
-    later
-        .texts
-        .insert(Catalog::rid(1), "kalo mite".to_owned());
+    later.texts.insert(Catalog::rid(1), "kalo mite".to_owned());
     {
         let store = open_store(&base);
         testing::commit(&store, &later.model.records(), &[], &[]).unwrap();
