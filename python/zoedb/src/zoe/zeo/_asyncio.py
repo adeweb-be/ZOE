@@ -328,12 +328,12 @@ class ClientStorage(ZEOClientStorage):
             kw["ssl"], server_hostname = client_ssl(_ssl_section)
             if kw.get("ssl_server_hostname") is None:
                 kw["ssl_server_hostname"] = server_hostname
-        super().__init__(*args, _client_factory=_client_factory, **kw)
         # The read sets (ADR 0068). A read-only client samples nothing.
-        self.read_sets = 0.0 if self._is_read_only else rate
+        self.read_sets = 0.0 if kw.get("read_only") else rate
         self.read_sets_limit = limit
         if self.read_sets > 0:
             zodb.install_read_sets()
+        super().__init__(*args, _client_factory=_client_factory, **kw)
 
     def notify_connected(self, conn, info):
         # The calls of the connection carry the trace context only when the
