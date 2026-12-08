@@ -261,6 +261,27 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
     def _release_intents(self, owner):
         self._unlock_intent(owner)
 
+    def fork(self, path, *, durable=True):
+        """Make a fork of the store of this storage at its last transaction,
+        in the new folder `path`, and return the storage of the fork, of the
+        class of this storage (ADR 0063).
+
+        The fork reads this store as of that transaction, the fork tid, and
+        writes into `path` only. It shares the open store, so it takes no
+        lock of it, and this storage goes on: its later commits stay out of
+        the fork, and each pack of it stops at the fork tid while the fork
+        is open. A durable namespace that this storage writes after the
+        fork tid fails its reads in the fork until the fork writes it. The
+        fork opens with the defaults of `zoe.Storage` and the
+        `native_reader` of this storage. With `durable` false, the fork
+        syncs no file and no directory: a crash can leave it in any state,
+        so only a fork that a test throws away takes it. After this storage
+        closes, `zoe.Storage(path)` opens the fork from its folder.
+        """
+        return type(self)(
+            path, _fork_of=self, _durable=durable, native_reader=self.native_reader
+        )
+
     def close(self):
         """Release the intent locks of the default owner, which hold a share
         of the store, then close the storage."""

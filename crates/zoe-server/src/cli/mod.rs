@@ -21,6 +21,7 @@ mod config;
 mod convert;
 mod export;
 mod feed;
+mod fork;
 mod mcp;
 mod migrate;
 mod pack;
@@ -137,6 +138,9 @@ enum Command {
     /// --attribute names, as a Parquet file. Exit with 1 when a record of
     /// the class does not decode.
     Export(export::ExportArgs),
+    /// Make a fork of a store: a new store that reads the base as of a tid
+    /// and writes only in its own folder. Print the fork tid.
+    Fork(fork::ForkArgs),
     /// Move a store that no process holds to the format of this build:
     /// ZOE format 4 or ZOE format 3 to ZOE format 5. A store of ZOE format
     /// 5 stays as it is.
@@ -165,6 +169,7 @@ impl Command {
             Self::Backup(_) => "backup",
             Self::Restore(_) => "restore",
             Self::Export(_) => "export",
+            Self::Fork(_) => "fork",
             Self::Migrate(_) => "migrate",
             Self::Catalog(_) => "catalog",
             Self::RenameClass(_) => "rename-class",
@@ -350,6 +355,7 @@ fn run(cli: &Cli, clock: &dyn Clock, out: &mut dyn Write) -> i32 {
         Command::Backup(args) => backup::run(args, out),
         Command::Restore(args) => restore::run(args, out),
         Command::Export(args) => export::run(args, out),
+        Command::Fork(args) => fork::run(args, out),
         Command::Migrate(args) => migrate::run(args, out),
         Command::Catalog(args) => catalog::run(args, out),
         Command::RenameClass(args) => rename_class::run(args, out),

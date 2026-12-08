@@ -238,15 +238,17 @@ fn dropped(topic: &str, name: &str) -> ZoeError {
     }
 }
 
-/// Decode the frame of `space` under `key`. A frame of a newer format is
-/// `Format`. Any other refusal is the error that `corrupt` gives.
+/// Decode the frame of `space` under `key`, with the branch id `branch` of
+/// the store. A frame of a newer format is `Format`. Any other refusal is
+/// the error that `corrupt` gives.
 fn decode(
     space: KeySpace,
     key: &[u8],
     bytes: &[u8],
+    branch: u32,
     corrupt: impl FnOnce() -> ZoeError,
 ) -> Result<Vec<u8>> {
-    match format::decode_frame(space, key, bytes) {
+    match format::decode_frame_in(space, key, bytes, branch) {
         Ok(frame) => Ok(frame.data.into_owned()),
         Err(FrameError::Unsupported { offset, value }) => Err(ZoeError::Format(format!(
             "a row of the outbox: header byte {offset} is {value:#04x}, which this build cannot read"
@@ -255,10 +257,10 @@ fn decode(
     }
 }
 
-/// Decode the consumer row `key` with its frame `bytes`: its position and
-/// its state.
-fn decode_row(key: &[u8], bytes: &[u8]) -> Result<(Tid, ConsumerState)> {
-    let payload = decode(KeySpace::OutboxConsumers, key, bytes, || {
+/// Decode the consumer row `key` with its frame `bytes` of a store whose
+/// branch id is `branch`: its position and its state.
+fn decode_row(key: &[u8], bytes: &[u8], branch: u32) -> Result<(Tid, ConsumerState)> {
+    let payload = decode(KeySpace::OutboxConsumers, key, bytes, branch, || {
         corrupt_consumer(key)
     })?;
     decode_consumer(&payload).ok_or_else(|| corrupt_consumer(key))
@@ -274,7 +276,7 @@ fn borrowed(bound: &Bound<Vec<u8>>) -> Bound<&[u8]> {
 /// keeps every transaction row at or after it (ADR 0064, section 5). A
 /// consumer row of the feed that does not read stops the pack: the pack
 /// never removes a row that such a consumer can hold.
-pub(crate) fn feed_floor(write: &dyn WriteTxn) -> Result<Option<Tid>> {
+pub(crate) fn feed_floor(write: &dyn WriteTxn, branch: u32) -> Result<Option<Tid>> {
     let mut floor: Option<Tid> = None;
     for (key, bytes) in write.consumers()? {
         match split_consumer_key(&key) {
@@ -284,7 +286,7 @@ pub(crate) fn feed_floor(write: &dyn WriteTxn) -> Result<Option<Tid>> {
             None if key.first() == Some(&0) => return Err(corrupt_consumer(&key)),
             None => continue,
         }
-        if let (position, ConsumerState::Live) = decode_row(&key, &bytes)? {
+        if let (position, ConsumerState::Live) = decode_row(&key, &bytes, branch)? {
             floor = Some(floor.map_or(position, |floor| floor.min(position)));
         }
     }
@@ -397,7 +399,7 @@ impl Store {
         }
         let mut write = self.backend.begin_write()?;
         let before = match write.consumer(&key)? {
-            Some(bytes) => Some(decode_row(&key, &bytes)?),
+            Some(bytes) => Some(decode_row(&key, &bytes, self.backend.branch())?),
             None => None,
         };
         if let Some((position, ConsumerState::Live)) = before {
@@ -500,7 +502,7 @@ impl Store {
         let mut write = self.backend.begin_write()?;
         let position = match write.consumer(&key)? {
             None => return Err(unknown(topic, consumer)),
-            Some(bytes) => match decode_row(&key, &bytes)? {
+            Some(bytes) => match decode_row(&key, &bytes, self.backend.branch())? {
                 (_, ConsumerState::Dropped) => return Err(dropped(topic, consumer)),
                 (position, ConsumerState::Live) => position,
             },
@@ -565,7 +567,7 @@ impl Store {
         if found != key {
             return Err(corrupt_consumer(&key));
         }
-        match decode_row(&key, &bytes)? {
+        match decode_row(&key, &bytes, self.backend.branch())? {
             (position, ConsumerState::Live) => Ok(position),
             (_, ConsumerState::Dropped) => Err(dropped(topic, consumer)),
         }
@@ -589,6 +591,7 @@ impl Store {
         let mut from: Bound<Vec<u8>> = Included(message_key(topic, Tid(after.0 + 1), 0)?);
         let mut bytes = 0;
         let mut previous: Option<Vec<u8>> = None;
+        let branch = self.backend.branch();
         loop {
             let chunk = (limit - found.len()).min(SCAN_CHUNK);
             let rows = self
@@ -609,7 +612,9 @@ impl Store {
                         index: split_message_key(&key).map_or(0, |key| key.index),
                     });
                 };
-                let payload = decode(KeySpace::Outbox, &key, &frame, || corrupt_message(&key))?;
+                let payload = decode(KeySpace::Outbox, &key, &frame, branch, || {
+                    corrupt_message(&key)
+                })?;
                 bytes += payload.len();
                 found.push(Message {
                     tid: parsed.tid,
@@ -696,7 +701,7 @@ impl Store {
         let mut consumers = Vec::new();
         for (key, bytes) in self.consumer_rows()? {
             let (topic, name) = split_consumer_key(&key).ok_or_else(|| corrupt_consumer(&key))?;
-            let (position, state) = decode_row(&key, &bytes)?;
+            let (position, state) = decode_row(&key, &bytes, self.backend.branch())?;
             let (behind, oldest) = match state {
                 ConsumerState::Live => self.behind(topic, position, until)?,
                 ConsumerState::Dropped => (0, None),
@@ -726,7 +731,9 @@ impl Store {
             let Some((topic, _)) = split_consumer_key(&key) else {
                 continue;
             };
-            let Ok((position, ConsumerState::Live)) = decode_row(&key, &bytes) else {
+            let Ok((position, ConsumerState::Live)) =
+                decode_row(&key, &bytes, self.backend.branch())
+            else {
                 continue;
             };
             if position >= until {
@@ -770,8 +777,9 @@ impl Store {
     /// messages that only a dropped consumer held go at the next step. It
     /// reads the tables only, so a message of a commit that the log did
     /// not fold yet goes at a later step. A topic without a live consumer
-    /// keeps no message at or before `until`. A key that does not parse stays, and so does each message
-    /// of a topic with a consumer row that does not read. Return the number
+    /// keeps no message at or before `until`. A key that does not parse
+    /// stays, and so does each message of a topic with a consumer row that
+    /// does not read. Return the number
     /// of messages that it removed and the topic and the name of each
     /// consumer that it dropped.
     pub(crate) fn sweep_outbox(
@@ -783,7 +791,7 @@ impl Store {
     ) -> Result<(usize, Vec<(String, String)>)> {
         let mut rows: Rows = HashMap::new();
         for (key, bytes) in write.consumers()? {
-            let row = decode_row(&key, &bytes).ok();
+            let row = decode_row(&key, &bytes, self.backend.branch()).ok();
             rows.insert(key, row);
         }
         let floors = floors(&rows);
@@ -818,6 +826,7 @@ impl Store {
             return Ok(check);
         }
         let until = self.published();
+        let branch = self.backend.branch();
         let mut live: BTreeMap<String, Tid> = BTreeMap::new();
         match self.consumer_rows() {
             Ok(rows) => {
@@ -838,7 +847,7 @@ impl Store {
                         )));
                         continue;
                     };
-                    let (position, state) = match decode_row(key, bytes) {
+                    let (position, state) = match decode_row(key, bytes, branch) {
                         Ok(row) => row,
                         Err(error) => {
                             check.findings.push(OutboxFinding {
@@ -903,24 +912,26 @@ impl Store {
                         "a message key that does not parse, of hash {:#018x}",
                         xxh3_64(&key)
                     ))),
-                    Some(parsed) => match format::verify_frame(KeySpace::Outbox, &key, &bytes) {
-                        Ok(()) => {
-                            *check.topics.entry(parsed.topic.to_owned()).or_default() += 1;
-                            if live
-                                .get(parsed.topic)
-                                .is_some_and(|floor| *floor < parsed.tid)
-                            {
-                                check.pending += 1;
+                    Some(parsed) => {
+                        match format::verify_frame_in(KeySpace::Outbox, &key, &bytes, branch) {
+                            Ok(()) => {
+                                *check.topics.entry(parsed.topic.to_owned()).or_default() += 1;
+                                if live
+                                    .get(parsed.topic)
+                                    .is_some_and(|floor| *floor < parsed.tid)
+                                {
+                                    check.pending += 1;
+                                }
                             }
+                            Err(error) => check.findings.push(OutboxFinding {
+                                topic: Some(parsed.topic.to_owned()),
+                                tid: Some(parsed.tid),
+                                index: Some(parsed.index),
+                                consumer: None,
+                                problem: format!("the message does not read: {error:?}"),
+                            }),
                         }
-                        Err(error) => check.findings.push(OutboxFinding {
-                            topic: Some(parsed.topic.to_owned()),
-                            tid: Some(parsed.tid),
-                            index: Some(parsed.index),
-                            consumer: None,
-                            problem: format!("the message does not read: {error:?}"),
-                        }),
-                    },
+                    }
                 }
                 previous = Some(key);
             }

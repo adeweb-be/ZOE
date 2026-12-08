@@ -1,0 +1,1174 @@
+//! Forks (ADR 0063): an overlay store over a base store at the fork tid F.
+//!
+//! A fork is a store folder of its own, the overlay. Its `meta` holds the
+//! fork rows (`format::fork`), which name the base and F. A read through
+//! the fork reads the overlay first, then the base as of F (`ForkBackend`).
+//! A write goes to the overlay. A fork never writes a byte of its base.
+//!
+//! The key spaces with history (`records`, `blobs`, `txns`, `txn_oids`,
+//! `text_deltas` and `text_txn`) give the base up to F, then the overlay. A
+//! sequence gives the larger end of the overlay and of the base. A
+//! namespace is the namespace of the base until the first commit of the
+//! fork that writes it. That commit copies the rows of the base into the
+//! overlay (`ForkWrite`), and the overlay holds the whole namespace from
+//! then on. A durable namespace that the base wrote after F, and that the
+//! overlay does not hold, fails its reads with `Fork`.
+//!
+//! The outbox of a fork is the outbox of the overlay (ADR 0064, section
+//! 11). The overlay starts with no message and no consumer, and a read
+//! never falls through to the base. So a fork delivers no message of the
+//! base, and the base none of the fork.
+//!
+//! The base gives its frames with its own branch id. A read of the fork
+//! that gives a frame of the base as it is stored gives it with the branch
+//! id of the overlay. So each reader checks every frame of a fork with one
+//! branch id.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::hash::{BuildHasher, Hasher};
+use std::ops::Bound::{self, Excluded, Included, Unbounded};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::backend::{
+    Backend, BatchPlan, BeforeSync, BlobRecord, Bytes, Framed, NewPayload, NewRecord, Record,
+    RecordEncoding, RecordMeta, TxnIter, TxnMeta, TxnRecords, Walk, WriteTxn,
+};
+use crate::clock::Clock;
+use crate::commit::Observer;
+use crate::error::{Result, ZoeError};
+use crate::format::declared::StoredFormat;
+use crate::format::{self, KeySpace, fork};
+use crate::kv::{self, Flavour, Swept};
+use crate::pack::PackCap;
+use crate::scrub::{LogItem, ScanRow, Table};
+use crate::store::Opened;
+use crate::types::{Oid, Tid};
+
+/// The rows of a namespace that one read of the base gives to a copy.
+const COPY_CHUNK: usize = 256;
+
+/// The fork rows of an overlay (ADR 0063, section 1): what makes a store
+/// folder a fork.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForkInfo {
+    /// The folder of the base, as the row `fork_base` gives it: absolute,
+    /// or relative to the folder of the fork.
+    pub base: PathBuf,
+    /// The fork tid F. The fork reads the base as of F.
+    pub tid: Tid,
+    /// The proof of the base, the row `fork_base_txn`
+    /// (`format::fork::base_txn`).
+    pub base_txn: u64,
+    /// The branch id of the overlay. Each frame of the overlay carries it.
+    pub branch: u32,
+    /// The blob directory of the base, an absolute path, when it is not
+    /// `blobs` in the folder of the base.
+    pub base_blob_dir: Option<PathBuf>,
+}
+
+impl ForkInfo {
+    /// Read the fork rows with `read`, a reader of the rows of `meta`.
+    /// Return `None` for a store that is not a fork: it has none of the
+    /// rows. A row that is missing while another one is there, or a row
+    /// that does not decode, fails with `Fork`.
+    pub(crate) fn read(read: impl Fn(&str) -> Result<Option<Vec<u8>>>) -> Result<Option<Self>> {
+        let base = read(fork::FORK_BASE)?;
+        let tid = read(fork::FORK_TID)?;
+        let base_txn = read(fork::FORK_BASE_TXN)?;
+        let branch = read(fork::FORK_BRANCH)?;
+        let base_blob_dir = read(fork::FORK_BASE_BLOB_DIR)?;
+        let none = [&base, &tid, &base_txn, &branch, &base_blob_dir]
+            .iter()
+            .all(|row| row.is_none());
+        if none {
+            return Ok(None);
+        }
+        let number = |row: &str, value: Option<Vec<u8>>| -> Result<u64> {
+            let value = value.ok_or_else(|| missing(row))?;
+            format::decode_u64(&value).ok_or_else(|| bad(row))
+        };
+        let path = |row: &str, value: Vec<u8>| -> Result<PathBuf> {
+            String::from_utf8(value)
+                .map(PathBuf::from)
+                .map_err(|_| bad(row))
+        };
+        let branch = branch.ok_or_else(|| missing(fork::FORK_BRANCH))?;
+        let base_blob_dir = match base_blob_dir {
+            Some(value) => {
+                let dir = path(fork::FORK_BASE_BLOB_DIR, value)?;
+                if !dir.is_absolute() {
+                    return Err(bad(fork::FORK_BASE_BLOB_DIR));
+                }
+                Some(dir)
+            }
+            None => None,
+        };
+        Ok(Some(Self {
+            base: path(
+                fork::FORK_BASE,
+                base.ok_or_else(|| missing(fork::FORK_BASE))?,
+            )?,
+            tid: Tid(number(fork::FORK_TID, tid)?),
+            base_txn: number(fork::FORK_BASE_TXN, base_txn)?,
+            branch: fork::decode_branch(&branch).ok_or_else(|| bad(fork::FORK_BRANCH))?,
+            base_blob_dir,
+        }))
+    }
+
+    /// Return the rows to write into `meta`, as `read` reads them. A path
+    /// that is not UTF-8 fails with `Fork`.
+    pub(crate) fn encode(&self) -> Result<Vec<(&'static str, Vec<u8>)>> {
+        let text = |row: &str, path: &Path| -> Result<Vec<u8>> {
+            path.to_str()
+                .map(|text| text.as_bytes().to_vec())
+                .ok_or_else(|| {
+                    ZoeError::Fork(format!(
+                        "the path of the row `{row}` is not UTF-8: {}",
+                        path.display()
+                    ))
+                })
+        };
+        let branch = fork::encode_branch(self.branch).ok_or_else(|| bad(fork::FORK_BRANCH))?;
+        let mut rows = vec![
+            (fork::FORK_BASE, text(fork::FORK_BASE, &self.base)?),
+            (fork::FORK_TID, format::encode_u64(self.tid.0).to_vec()),
+            (
+                fork::FORK_BASE_TXN,
+                format::encode_u64(self.base_txn).to_vec(),
+            ),
+            (fork::FORK_BRANCH, branch.to_vec()),
+        ];
+        if let Some(dir) = &self.base_blob_dir {
+            rows.push((
+                fork::FORK_BASE_BLOB_DIR,
+                text(fork::FORK_BASE_BLOB_DIR, dir)?,
+            ));
+        }
+        Ok(rows)
+    }
+}
+
+/// Return the error of the fork row `row` that is missing.
+fn missing(row: &str) -> ZoeError {
+    ZoeError::Fork(format!("the fork row `{row}` is missing"))
+}
+
+/// Return the error of the fork row `row` that does not decode.
+fn bad(row: &str) -> ZoeError {
+    ZoeError::Fork(format!("the fork row `{row}` does not decode"))
+}
+
+/// The base of an open fork. The open store of the fork holds it.
+pub(crate) struct ForkLink {
+    /// The fork rows of the overlay.
+    pub(crate) info: ForkInfo,
+    /// The open base.
+    pub(crate) base: Arc<Opened>,
+    /// The cap of the packs of a base that this process holds open as a
+    /// store, at F. A base that the fork opened from its folder has none:
+    /// the shared lock keeps every writer out.
+    pub(crate) _cap: Option<PackCap>,
+}
+
+/// The backend of a fork: the overlay, and the base as of the fork tid.
+pub(crate) struct ForkBackend {
+    overlay: Box<dyn Backend>,
+    base: Arc<Opened>,
+    /// The fork tid F.
+    tid: Tid,
+}
+
+impl ForkBackend {
+    /// Return the backend of the fork whose overlay is `overlay`, whose base
+    /// is `base` and whose fork tid is `tid`.
+    pub(crate) fn new(overlay: Box<dyn Backend>, base: Arc<Opened>, tid: Tid) -> Self {
+        Self { overlay, base, tid }
+    }
+
+    fn base(&self) -> &dyn Backend {
+        &**self.base
+    }
+
+    /// Return the bound of a read of the base: the tid after F. A read
+    /// before it gives only records at or before F.
+    fn bound(&self) -> Tid {
+        Tid(self.tid.0.saturating_add(1))
+    }
+
+    /// Return `frame`, a frame of the base under `key` in `space`, with the
+    /// branch id of the overlay. A frame that fails its check stays as it
+    /// is, so the reader reports the damage.
+    fn relabel(&self, space: KeySpace, key: &[u8], frame: Bytes) -> Bytes {
+        let (from, to) = (self.base.branch(), self.overlay.branch());
+        format::rebranch(space, key, &frame, from, to).unwrap_or(frame)
+    }
+
+    /// Tell if the overlay holds the namespace `name` of `flavour`: it has
+    /// the generation row of a durable namespace, or the ephemeral marker
+    /// of an ephemeral one. Both are the row with the empty key.
+    fn owns(&self, flavour: Flavour, name: &[u8]) -> Result<bool> {
+        let row = format::kv_key(name, b"");
+        Ok(self.overlay.kv_row(flavour, &row)?.is_some())
+    }
+
+    /// Fail with `Fork` when the base wrote the durable namespace `name`
+    /// after F: its rows in the base are then not its rows at F. A
+    /// generation row that does not decode is `CorruptKv`.
+    fn check_generation(&self, name: &[u8]) -> Result<()> {
+        let row = format::kv_key(name, b"");
+        let Some(bytes) = self.base().kv_row(Flavour::Durable, &row)? else {
+            return Ok(());
+        };
+        let generation =
+            format::decode_frame_in(KeySpace::KvDurable, &row, &bytes, self.base.branch())
+                .ok()
+                .and_then(|frame| format::decode_kv_generation(&frame.data).ok())
+                .ok_or_else(|| kv::corrupt(Flavour::Durable, &row))?;
+        if generation > self.tid {
+            return Err(ZoeError::Fork(format!(
+                "the base wrote the durable namespace {} at {}, after the fork tid {}, \
+                 and the fork has no copy of it",
+                String::from_utf8_lossy(name),
+                generation.hex(),
+                self.tid.hex()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Return the first oid at or after `from` that has a record at or
+    /// before F in the base, with its newest record at or before F.
+    fn base_current_from(&self, mut from: Oid) -> Result<Option<(Oid, Record)>> {
+        loop {
+            let Some((oid, _)) = self.base().current_from(from)? else {
+                return Ok(None);
+            };
+            if let Some(record) = self.base().load_before(oid, self.bound())? {
+                return Ok(Some((oid, record)));
+            }
+            match oid.0.checked_add(1) {
+                Some(next) => from = Oid(next),
+                None => return Ok(None),
+            }
+        }
+    }
+
+    /// Stage in `write` a copy of the rows of the namespace `name` of
+    /// `flavour` of the base, as the first write of the namespace in the
+    /// fork (ADR 0063, section 5). The copy leaves out the row with the
+    /// empty key: the commit writes the generation row of a durable
+    /// namespace. An ephemeral row keeps its expiry and gets its key in the
+    /// index of the expiries. Then the copy of an ephemeral namespace
+    /// writes the marker.
+    fn copy_namespace(
+        &self,
+        write: &mut dyn WriteTxn,
+        flavour: Flavour,
+        name: &[u8],
+    ) -> Result<()> {
+        let start = format::kv_key(name, b"");
+        if flavour == Flavour::Durable {
+            self.check_generation(name)?;
+        }
+        let end = kv::namespace_end(name);
+        let branch = self.base.branch();
+        let mut from = Excluded(start);
+        loop {
+            let rows = self
+                .base()
+                .kv_rows(flavour, as_slice(&from), as_slice(&end), COPY_CHUNK)?;
+            let full = rows.len() == COPY_CHUNK;
+            let Some((last, _)) = rows.last() else {
+                break;
+            };
+            from = Excluded(last.clone());
+            for (row, bytes) in rows {
+                let frame = format::decode_frame_in(flavour.space(), &row, &bytes, branch)
+                    .map_err(|_| kv::corrupt(flavour, &row))?;
+                if flavour == Flavour::Ephemeral {
+                    let (expiry, _) = format::decode_kv_ephemeral(&frame.data)
+                        .map_err(|_| kv::corrupt(flavour, &row))?;
+                    write.put_kv_expiry(&format::kv_expiry_key(expiry, &row))?;
+                }
+                write.put_kv(flavour, &row, &frame.data)?;
+            }
+            if !full {
+                break;
+            }
+        }
+        if flavour == Flavour::Ephemeral {
+            write.put_kv(flavour, &fork::marker_key(name), &fork::marker_payload())?;
+        }
+        Ok(())
+    }
+}
+
+fn as_slice(bound: &Bound<Vec<u8>>) -> Bound<&[u8]> {
+    match bound {
+        Included(v) => Included(v.as_slice()),
+        Excluded(v) => Excluded(v.as_slice()),
+        Unbounded => Unbounded,
+    }
+}
+
+fn to_owned(bound: Bound<&[u8]>) -> Bound<Vec<u8>> {
+    match bound {
+        Included(v) => Included(v.to_vec()),
+        Excluded(v) => Excluded(v.to_vec()),
+        Unbounded => Unbounded,
+    }
+}
+
+/// The write of a fork. The first write of a namespace copies the
+/// namespace of the base first.
+struct ForkWrite<'a> {
+    inner: Box<dyn WriteTxn + 'a>,
+    fork: &'a ForkBackend,
+    /// The namespaces that this write copied or found in the overlay, by
+    /// the tag of their key space and their name.
+    owned: BTreeSet<(u8, Vec<u8>)>,
+}
+
+impl ForkWrite<'_> {
+    /// Make the overlay hold the namespace of `row` of `flavour` before a
+    /// write of `row`: copy it from the base at its first write.
+    fn own(&mut self, flavour: Flavour, row: &[u8]) -> Result<()> {
+        let Some((name, _)) = format::split_kv_key(row) else {
+            return Ok(());
+        };
+        let key = (flavour.space().tag(), name.to_vec());
+        if self.owned.contains(&key) {
+            return Ok(());
+        }
+        if !self.fork.owns(flavour, name)? {
+            self.fork.copy_namespace(&mut *self.inner, flavour, name)?;
+        }
+        self.owned.insert(key);
+        Ok(())
+    }
+}
+
+impl WriteTxn for ForkWrite<'_> {
+    fn put_record(&mut self, oid: Oid, tid: Tid, prev: Tid, data: &[u8]) -> Result<()> {
+        self.inner.put_record(oid, tid, prev, data)
+    }
+
+    fn put_records(
+        &mut self,
+        tid: Tid,
+        records: &mut dyn Iterator<Item = Result<NewRecord<'_>>>,
+    ) -> Result<()> {
+        self.inner.put_records(tid, records)
+    }
+
+    fn put_payloads(
+        &mut self,
+        tid: Tid,
+        records: &mut dyn Iterator<Item = Result<NewPayload<'_>>>,
+    ) -> Result<()> {
+        self.inner.put_payloads(tid, records)
+    }
+
+    fn put_blob(&mut self, oid: Oid, tid: Tid, blob: &BlobRecord) -> Result<()> {
+        self.inner.put_blob(oid, tid, blob)
+    }
+
+    fn put_frame(&mut self, row: Framed<'_>) -> Result<()> {
+        self.inner.put_frame(row)
+    }
+
+    fn put_txn(&mut self, meta: &TxnMeta) -> Result<()> {
+        self.inner.put_txn(meta)
+    }
+
+    fn remove_record(&mut self, oid: Oid, tid: Tid) -> Result<()> {
+        self.inner.remove_record(oid, tid)
+    }
+
+    fn remove_blob(&mut self, oid: Oid, tid: Tid) -> Result<()> {
+        self.inner.remove_blob(oid, tid)
+    }
+
+    fn replace_txn(&mut self, meta: &TxnMeta) -> Result<()> {
+        self.inner.replace_txn(meta)
+    }
+
+    fn remove_txn(&mut self, tid: Tid) -> Result<()> {
+        self.inner.remove_txn(tid)
+    }
+
+    fn put_pack_watermark(&mut self, tid: Tid) -> Result<()> {
+        self.inner.put_pack_watermark(tid)
+    }
+
+    fn put_sequence_end(&mut self, name: &str, end: u64) -> Result<()> {
+        self.inner.put_sequence_end(name, end)
+    }
+
+    fn put_kv(&mut self, flavour: Flavour, row: &[u8], payload: &[u8]) -> Result<()> {
+        self.own(flavour, row)?;
+        self.inner.put_kv(flavour, row, payload)
+    }
+
+    fn remove_kv(&mut self, flavour: Flavour, row: &[u8]) -> Result<()> {
+        self.own(flavour, row)?;
+        self.inner.remove_kv(flavour, row)
+    }
+
+    fn put_kv_expiry(&mut self, key: &[u8]) -> Result<()> {
+        self.inner.put_kv_expiry(key)
+    }
+
+    fn sweep_kv(&mut self, now: u64, limit: usize) -> Result<Swept> {
+        self.inner.sweep_kv(now, limit)
+    }
+
+    fn put_text(&mut self, key: &[u8], prev: Tid, payload: &[u8]) -> Result<()> {
+        self.inner.put_text(key, prev, payload)
+    }
+
+    fn remove_text(&mut self, key: &[u8]) -> Result<()> {
+        self.inner.remove_text(key)
+    }
+
+    fn migrate_format(&mut self) -> Result<()> {
+        self.inner.migrate_format()
+    }
+
+    fn put_message(&mut self, key: &[u8], payload: &[u8]) -> Result<()> {
+        self.inner.put_message(key, payload)
+    }
+
+    fn message_keys(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<Bytes>> {
+        self.inner.message_keys(from, to, limit)
+    }
+
+    fn remove_message(&mut self, key: &[u8]) -> Result<()> {
+        self.inner.remove_message(key)
+    }
+
+    fn consumer(&self, key: &[u8]) -> Result<Option<Bytes>> {
+        self.inner.consumer(key)
+    }
+
+    fn consumers(&self) -> Result<Vec<(Bytes, Bytes)>> {
+        self.inner.consumers()
+    }
+
+    fn put_consumer(&mut self, key: &[u8], payload: &[u8]) -> Result<()> {
+        self.inner.put_consumer(key, payload)
+    }
+
+    fn remove_consumer(&mut self, key: &[u8]) -> Result<bool> {
+        self.inner.remove_consumer(key)
+    }
+
+    fn commit(self: Box<Self>) -> Result<()> {
+        self.inner.commit()
+    }
+
+    fn commit_deferred(self: Box<Self>) -> Result<()> {
+        self.inner.commit_deferred()
+    }
+}
+
+impl Backend for ForkBackend {
+    fn load_before(&self, oid: Oid, tid: Tid) -> Result<Option<Record>> {
+        if tid > self.bound()
+            && let Some(record) = self.overlay.load_before(oid, tid)?
+        {
+            return Ok(Some(record));
+        }
+        self.base().load_before(oid, tid.min(self.bound()))
+    }
+
+    fn current_serials(&self, oids: &mut dyn Iterator<Item = Oid>) -> Result<Vec<Option<Tid>>> {
+        let oids: Vec<Oid> = oids.collect();
+        let mut serials = self.overlay.current_serials(&mut oids.iter().copied())?;
+        for (&oid, serial) in oids.iter().zip(serials.iter_mut()) {
+            if serial.is_none() {
+                *serial = self
+                    .base()
+                    .load_before(oid, self.bound())?
+                    .map(|record| record.tid);
+            }
+        }
+        Ok(serials)
+    }
+
+    fn load_serial(&self, oid: Oid, tid: Tid) -> Result<Option<Bytes>> {
+        if tid <= self.tid {
+            self.base().load_serial(oid, tid)
+        } else {
+            self.overlay.load_serial(oid, tid)
+        }
+    }
+
+    fn record_info(&self, oid: Oid, tid: Tid) -> Result<Option<RecordEncoding>> {
+        if tid <= self.tid {
+            self.base().record_info(oid, tid)
+        } else {
+            self.overlay.record_info(oid, tid)
+        }
+    }
+
+    fn load_blob(&self, oid: Oid, tid: Tid) -> Result<Option<BlobRecord>> {
+        if tid <= self.tid {
+            self.base().load_blob(oid, tid)
+        } else {
+            self.overlay.load_blob(oid, tid)
+        }
+    }
+
+    /// The blob records of the overlay alone: the blob directory of the
+    /// overlay holds only their files.
+    fn has_blobs(&self) -> Result<bool> {
+        self.overlay.has_blobs()
+    }
+
+    fn last_tid(&self) -> Tid {
+        self.overlay.last_tid().max(self.tid)
+    }
+
+    fn branch(&self) -> u32 {
+        self.overlay.branch()
+    }
+
+    fn begin_write(&self) -> Result<Box<dyn WriteTxn + '_>> {
+        Ok(Box::new(ForkWrite {
+            inner: self.overlay.begin_write()?,
+            fork: self,
+            owned: BTreeSet::new(),
+        }))
+    }
+
+    fn begin_batch(&self, plan: &BatchPlan) -> Result<Box<dyn WriteTxn + '_>> {
+        Ok(Box::new(ForkWrite {
+            inner: self.overlay.begin_batch(plan)?,
+            fork: self,
+            owned: BTreeSet::new(),
+        }))
+    }
+
+    fn fold(&self, tid: Tid) -> Result<()> {
+        self.overlay.fold(tid)
+    }
+
+    fn backlog_bytes(&self) -> u64 {
+        self.overlay.backlog_bytes()
+    }
+
+    fn cut_at_open(&self) -> Option<(Tid, Tid)> {
+        self.overlay.cut_at_open()
+    }
+
+    fn fold_failed(&self) -> bool {
+        self.overlay.fold_failed()
+    }
+
+    fn set_observer(&self, observer: Arc<dyn Observer>) {
+        self.overlay.set_observer(observer);
+    }
+
+    fn close(&self, fold: bool) {
+        self.overlay.close(fold);
+    }
+
+    fn iter_txns(&self, from: Tid, to: Tid) -> TxnIter<'_> {
+        let base = (from <= self.tid).then(|| self.base().iter_txns(from, to.min(self.tid)));
+        let overlay = (to > self.tid).then(|| self.overlay.iter_txns(from.max(self.bound()), to));
+        Box::new(
+            base.into_iter()
+                .flatten()
+                .chain(overlay.into_iter().flatten()),
+        )
+    }
+
+    fn history(&self, oid: Oid, limit: usize) -> Result<Vec<RecordMeta>> {
+        let mut out = self.overlay.history(oid, limit)?;
+        if out.len() >= limit {
+            return Ok(out);
+        }
+        // The history of the base gives its records after F first. Ask for
+        // more until the records at or before F fill the rest.
+        let want = limit - out.len();
+        let mut ask = want.saturating_add(16);
+        loop {
+            let entries = self.base().history(oid, ask)?;
+            let exhausted = entries.len() < ask;
+            let kept: Vec<RecordMeta> = entries
+                .into_iter()
+                .filter(|entry| entry.tid <= self.tid)
+                .take(want)
+                .collect();
+            if kept.len() == want || exhausted {
+                out.extend(kept);
+                return Ok(out);
+            }
+            ask = ask.saturating_mul(4);
+        }
+    }
+
+    fn txns_before(&self, before: Tid, limit: usize) -> Result<Vec<TxnMeta>> {
+        // The overlay holds no row at or before F.
+        let mut out = if before > self.bound() {
+            self.overlay.txns_before(before, limit)?
+        } else {
+            Vec::new()
+        };
+        if out.len() < limit {
+            let rows = self
+                .base()
+                .txns_before(before.min(self.bound()), limit - out.len())?;
+            out.extend(rows);
+        }
+        Ok(out)
+    }
+
+    fn load_before_next(&self, oid: Oid, tid: Tid) -> Result<(Option<Record>, Option<Tid>)> {
+        if tid > self.bound() {
+            let (record, next) = self.overlay.load_before_next(oid, tid)?;
+            let record = match record {
+                Some(record) => Some(record),
+                None => self.base().load_before(oid, self.bound())?,
+            };
+            return Ok((record, next));
+        }
+        let (record, next) = self.base().load_before_next(oid, tid)?;
+        let next = match next {
+            Some(next) if next <= self.tid => Some(next),
+            _ => self.overlay.load_before_next(oid, self.bound())?.1,
+        };
+        Ok((record, next))
+    }
+
+    fn txn_oids(&self, from: Tid, to: Tid) -> Result<BTreeMap<Tid, Vec<Oid>>> {
+        let mut map = if from <= self.tid {
+            self.base().txn_oids(from, to.min(self.tid))?
+        } else {
+            BTreeMap::new()
+        };
+        if to > self.tid {
+            map.extend(self.overlay.txn_oids(from.max(self.bound()), to)?);
+        }
+        Ok(map)
+    }
+
+    fn indexed_tids(&self, from: Tid, to: Tid, limit: usize) -> Result<Vec<Tid>> {
+        let mut tids = if from <= self.tid {
+            self.base().indexed_tids(from, to.min(self.tid), limit)?
+        } else {
+            Vec::new()
+        };
+        if to > self.tid && tids.len() < limit {
+            let left = limit - tids.len();
+            tids.extend(
+                self.overlay
+                    .indexed_tids(from.max(self.bound()), to, left)?,
+            );
+        }
+        Ok(tids)
+    }
+
+    fn current_from(&self, from: Oid) -> Result<Option<(Oid, Record)>> {
+        let overlay = self.overlay.current_from(from)?;
+        let base = self.base_current_from(from)?;
+        Ok(match (overlay, base) {
+            (Some(o), Some(b)) if b.0 < o.0 => Some(b),
+            (Some(o), _) => Some(o),
+            (None, b) => b,
+        })
+    }
+
+    /// The overlay is never packed (ADR 0063, section 13), and a pack of
+    /// the base stops at F while the fork is open. So this is the
+    /// watermark of the base, at or before F.
+    fn pack_watermark(&self) -> Result<Tid> {
+        Ok(self
+            .overlay
+            .pack_watermark()?
+            .max(self.base().pack_watermark()?))
+    }
+
+    fn object_count(&self) -> Option<u64> {
+        self.overlay.object_count()
+    }
+
+    fn stored_bytes(&self, clock: &Arc<dyn Clock>) -> Option<(u64, Walk)> {
+        self.overlay.stored_bytes(clock)
+    }
+
+    fn record_keys(&self, from: Oid, limit: usize) -> Result<Vec<(Oid, Tid)>> {
+        let mut out: Vec<(Oid, Tid)> = Vec::new();
+        let mut from = from;
+        loop {
+            let base = self.base().record_keys(from, limit)?;
+            let overlay = self.overlay.record_keys(from, limit)?;
+            // Each list holds every key of each oid in it, and a full list
+            // stops at its last oid. So the merge is whole up to the lower
+            // last oid of the full lists.
+            let stop = |keys: &[(Oid, Tid)]| {
+                (keys.len() >= limit)
+                    .then(|| keys.last().map(|&(oid, _)| oid))
+                    .flatten()
+            };
+            let stop = match (stop(&base), stop(&overlay)) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let mut keys: Vec<(Oid, Tid)> = base
+                .into_iter()
+                .filter(|&(_, tid)| tid <= self.tid)
+                .chain(overlay)
+                .filter(|&(oid, _)| stop.is_none_or(|stop| oid <= stop))
+                .collect();
+            keys.sort_unstable();
+            let mut keys = keys.into_iter().peekable();
+            while let Some((oid, tid)) = keys.next() {
+                out.push((oid, tid));
+                let last_of_oid = keys.peek().is_none_or(|&(next, _)| next != oid);
+                if last_of_oid && out.len() >= limit {
+                    return Ok(out);
+                }
+            }
+            match stop.and_then(|stop| stop.0.checked_add(1)) {
+                Some(next) => from = Oid(next),
+                None => return Ok(out),
+            }
+        }
+    }
+
+    fn txn_records(&self, tid: Tid) -> Result<Option<TxnRecords>> {
+        if tid <= self.tid {
+            self.base().txn_records(tid)
+        } else {
+            self.overlay.txn_records(tid)
+        }
+    }
+
+    fn sync(&self) -> Result<()> {
+        self.overlay.sync()
+    }
+
+    fn set_before_sync(&self, hook: Arc<dyn BeforeSync>) {
+        self.overlay.set_before_sync(hook);
+    }
+
+    fn abandon(&self) {
+        self.overlay.abandon();
+    }
+
+    #[cfg(feature = "testing")]
+    fn read_stored(&self, key: crate::testing::Key) -> Result<Option<Bytes>> {
+        self.overlay.read_stored(key)
+    }
+
+    #[cfg(feature = "testing")]
+    fn write_stored(&self, key: crate::testing::Key, bytes: &[u8]) -> Result<()> {
+        self.overlay.write_stored(key, bytes)
+    }
+
+    #[cfg(feature = "testing")]
+    fn write_meta_stored(&self, key: &str, value: Option<&[u8]>) -> Result<()> {
+        self.overlay.write_meta_stored(key, value)
+    }
+
+    #[cfg(feature = "testing")]
+    fn write_kv_stored(
+        &self,
+        flavour: Option<Flavour>,
+        row: &[u8],
+        bytes: Option<&[u8]>,
+    ) -> Result<()> {
+        self.overlay.write_kv_stored(flavour, row, bytes)
+    }
+
+    #[cfg(feature = "testing")]
+    fn remove_index_key_for_test(&self, tid: Tid, oid: Oid) -> Result<()> {
+        self.overlay.remove_index_key_for_test(tid, oid)
+    }
+
+    #[cfg(feature = "testing")]
+    fn remove_record_for_test(&self, oid: Oid, tid: Tid) -> Result<()> {
+        self.overlay.remove_record_for_test(oid, tid)
+    }
+
+    /// The rows of the overlay alone: a scrub of a fork checks the overlay,
+    /// and a scrub of the base checks the base.
+    fn scrub_rows(
+        &self,
+        table: Table,
+        after: Option<&[u8]>,
+        limit: usize,
+        bytes: usize,
+    ) -> Result<Vec<ScanRow>> {
+        self.overlay.scrub_rows(table, after, limit, bytes)
+    }
+
+    fn scrub_log(
+        &self,
+        each: &mut dyn FnMut(LogItem) -> std::ops::ControlFlow<()>,
+    ) -> std::ops::ControlFlow<()> {
+        self.overlay.scrub_log(each)
+    }
+
+    fn sequence_end(&self, name: &str) -> Result<Option<u64>> {
+        let overlay = self.overlay.sequence_end(name)?;
+        let base = self.base().sequence_end(name)?;
+        Ok(overlay.max(base))
+    }
+
+    fn sequence_names(&self) -> Result<Vec<String>> {
+        let mut names: BTreeSet<String> = self.overlay.sequence_names()?.into_iter().collect();
+        names.extend(self.base().sequence_names()?);
+        Ok(names.into_iter().collect())
+    }
+
+    fn kv_row(&self, flavour: Flavour, row: &[u8]) -> Result<Option<Bytes>> {
+        let Some((name, _)) = format::split_kv_key(row) else {
+            return self.overlay.kv_row(flavour, row);
+        };
+        if self.owns(flavour, name)? {
+            return self.overlay.kv_row(flavour, row);
+        }
+        if flavour == Flavour::Durable {
+            self.check_generation(name)?;
+        }
+        Ok(self
+            .base()
+            .kv_row(flavour, row)?
+            .map(|frame| self.relabel(flavour.space(), row, frame)))
+    }
+
+    fn kv_rows(
+        &self,
+        flavour: Flavour,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        // The overlay holds only the namespaces that it owns, whole. The
+        // base gives the rows of the other namespaces.
+        let mut out = Vec::new();
+        let mut overlay: VecDeque<(Bytes, Bytes)> = VecDeque::new();
+        let mut base: VecDeque<(Bytes, Bytes)> = VecDeque::new();
+        let (mut overlay_from, mut base_from) = (to_owned(from), to_owned(from));
+        let (mut overlay_done, mut base_done) = (false, false);
+        // Whether the overlay owns each namespace that the base gave.
+        let mut owned: BTreeMap<Vec<u8>, bool> = BTreeMap::new();
+        while out.len() < limit {
+            if overlay.is_empty() && !overlay_done {
+                let rows = self
+                    .overlay
+                    .kv_rows(flavour, as_slice(&overlay_from), to, limit)?;
+                overlay_done = rows.len() < limit;
+                if let Some((last, _)) = rows.last() {
+                    overlay_from = Excluded(last.clone());
+                }
+                overlay.extend(rows);
+            }
+            if base.is_empty() && !base_done {
+                let rows = self
+                    .base()
+                    .kv_rows(flavour, as_slice(&base_from), to, limit)?;
+                base_done = rows.len() < limit;
+                if let Some((last, _)) = rows.last() {
+                    base_from = Excluded(last.clone());
+                }
+                for (row, bytes) in rows {
+                    let name = format::split_kv_key(&row).map(|(name, _)| name.to_vec());
+                    let own = match &name {
+                        None => false,
+                        Some(name) => match owned.get(name) {
+                            Some(&own) => own,
+                            None => {
+                                let own = self.owns(flavour, name)?;
+                                if !own && flavour == Flavour::Durable {
+                                    self.check_generation(name)?;
+                                }
+                                owned.insert(name.clone(), own);
+                                own
+                            }
+                        },
+                    };
+                    if !own {
+                        let bytes = self.relabel(flavour.space(), &row, bytes);
+                        base.push_back((row, bytes));
+                    }
+                }
+                if base.is_empty() && !base_done {
+                    continue;
+                }
+            }
+            let take_overlay = match (overlay.front(), base.front()) {
+                (Some(o), Some(b)) => o.0 <= b.0,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            let next = if take_overlay {
+                overlay.pop_front()
+            } else {
+                base.pop_front()
+            };
+            out.extend(next);
+        }
+        Ok(out)
+    }
+
+    fn kv_expiry_has(&self, key: &[u8]) -> Result<bool> {
+        Ok(self.overlay.kv_expiry_has(key)? || self.base().kv_expiry_has(key)?)
+    }
+
+    fn has_kv(&self, flavour: Flavour) -> Result<bool> {
+        Ok(self.overlay.has_kv(flavour)? || self.base().has_kv(flavour)?)
+    }
+
+    fn text_newest(&self, prefix: &[u8], before: Tid) -> Result<Option<(Bytes, Bytes)>> {
+        if before > self.bound()
+            && let Some(found) = self.overlay.text_newest(prefix, before)?
+        {
+            return Ok(Some(found));
+        }
+        Ok(self
+            .base()
+            .text_newest(prefix, before.min(self.bound()))?
+            .map(|(key, frame)| {
+                let frame = self.relabel(KeySpace::TextDeltas, &key, frame);
+                (key, frame)
+            }))
+    }
+
+    fn text_newest_key(&self, prefix: &[u8], before: Tid) -> Result<Option<Bytes>> {
+        if before > self.bound()
+            && let Some(key) = self.overlay.text_newest_key(prefix, before)?
+        {
+            return Ok(Some(key));
+        }
+        self.base()
+            .text_newest_key(prefix, before.min(self.bound()))
+    }
+
+    fn text_rows(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        // The rows of the base at or before F, until `limit` of them or the
+        // end of the range. A key that gives no tid stays, so the reader
+        // reports it.
+        let mut rows: Vec<(Bytes, Bytes)> = Vec::new();
+        let mut at = to_owned(from);
+        while rows.len() < limit {
+            let page = self.base().text_rows(as_slice(&at), to, limit)?;
+            let full = page.len() == limit;
+            let Some((last, _)) = page.last() else {
+                break;
+            };
+            at = Excluded(last.clone());
+            for (key, frame) in page {
+                if format::text::key_tid(&key).is_none_or(|tid| tid <= self.tid) {
+                    let frame = self.relabel(KeySpace::TextDeltas, &key, frame);
+                    rows.push((key, frame));
+                }
+            }
+            if !full {
+                break;
+            }
+        }
+        rows.extend(self.overlay.text_rows(from, to, limit)?);
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows.truncate(limit);
+        Ok(rows)
+    }
+
+    fn text_txn_keys(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<Bytes>> {
+        // A key of `text_txn` starts with its tid, big-endian. So the keys
+        // of the base before `split` come before the keys of the overlay.
+        let split = self.bound().0.to_be_bytes();
+        let split = &split[..];
+        let base_to = match to {
+            Included(t) | Excluded(t) if t < split => to,
+            _ => Excluded(split),
+        };
+        let base_empty = match from {
+            Included(f) | Excluded(f) => f >= split,
+            Unbounded => false,
+        };
+        let mut keys = if base_empty {
+            Vec::new()
+        } else {
+            self.base().text_txn_keys(from, base_to, limit)?
+        };
+        let overlay_empty = match to {
+            Included(t) | Excluded(t) => t < split,
+            Unbounded => false,
+        };
+        if keys.len() < limit && !overlay_empty {
+            let overlay_from = match from {
+                Included(f) | Excluded(f) if f >= split => from,
+                _ => Included(split),
+            };
+            keys.extend(
+                self.overlay
+                    .text_txn_keys(overlay_from, to, limit - keys.len())?,
+            );
+        }
+        Ok(keys)
+    }
+
+    #[cfg(feature = "testing")]
+    fn write_text_stored(&self, index: bool, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
+        self.overlay.write_text_stored(index, key, bytes)
+    }
+
+    #[cfg(feature = "testing")]
+    fn write_previous_format_for_test(&self) -> Result<()> {
+        self.overlay.write_previous_format_for_test()
+    }
+
+    fn stored_format(&self) -> Result<Option<StoredFormat>> {
+        self.overlay.stored_format()
+    }
+
+    /// The messages of the overlay alone: a read of the outbox never falls
+    /// through to the base.
+    fn outbox_rows(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+        frames: bool,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        self.overlay.outbox_rows(from, to, limit, frames)
+    }
+
+    /// The consumers of the overlay alone.
+    fn consumer_rows(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        self.overlay.consumer_rows(from, to, limit)
+    }
+
+    fn has_outbox(&self) -> Result<bool> {
+        self.overlay.has_outbox()
+    }
+
+    #[cfg(feature = "testing")]
+    fn write_outbox_stored(&self, consumers: bool, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
+        self.overlay.write_outbox_stored(consumers, key, bytes)
+    }
+
+    #[cfg(feature = "testing")]
+    fn create_table_for_test(&self, name: &str) -> Result<()> {
+        self.overlay.create_table_for_test(name)
+    }
+}
+
+/// Return the tid of the newest transaction of `base` at or before `at`,
+/// and the proof of its row (`format::fork::base_txn`). A base without
+/// such a transaction gives `Tid::ZERO` and the proof 0.
+pub(crate) fn fork_point(base: &dyn Backend, at: Tid) -> Result<(Tid, u64)> {
+    match base.txns_before(Tid(at.0.saturating_add(1)), 1)?.pop() {
+        Some(row) => {
+            let proof = fork::base_txn(row.tid, &row.user, &row.description, &row.extension);
+            Ok((row.tid, proof))
+        }
+        None => Ok((Tid::ZERO, 0)),
+    }
+}
+
+/// Return the object count of `base` at `tid`: `count`, its count at its
+/// last tid `last`, less the oids whose first record is after `tid`. The
+/// cost grows with the commits after `tid`, not with the base.
+pub(crate) fn count_at(base: &dyn Backend, tid: Tid, last: Tid, count: u64) -> Result<u64> {
+    if tid >= last {
+        return Ok(count);
+    }
+    let bound = Tid(tid.0.saturating_add(1));
+    let mut later = BTreeSet::new();
+    for oids in base.txn_oids(bound, last)?.into_values() {
+        later.extend(oids);
+    }
+    let mut created = 0u64;
+    for oid in later {
+        if base.load_before(oid, bound)?.is_none() {
+            created += 1;
+        }
+    }
+    Ok(count.saturating_sub(created))
+}
+
+/// Fail with `Fork` when `base`, the store at `path`, is not the base that
+/// `info` names: a pack of the base passed the fork tid, or the
+/// transaction row of the base at the fork tid is missing or has another
+/// proof (ADR 0063, section 2).
+pub(crate) fn check_base(base: &dyn Backend, info: &ForkInfo, path: &Path) -> Result<()> {
+    let watermark = base.pack_watermark()?;
+    if watermark > info.tid {
+        return Err(ZoeError::Fork(format!(
+            "the base {} was packed at {}, after the fork tid {}",
+            path.display(),
+            watermark.hex(),
+            info.tid.hex()
+        )));
+    }
+    let (tid, proof) = fork_point(base, info.tid)?;
+    if tid != info.tid || proof != info.base_txn {
+        return Err(ZoeError::Fork(format!(
+            "the store at {} is not the base of the fork: its transaction at the fork tid {} \
+             is missing or differs",
+            path.display(),
+            info.tid.hex()
+        )));
+    }
+    Ok(())
+}
+
+/// Return the folder of the base that `info` names, for the fork in the
+/// folder `fork`: a relative path is taken from the folder of the fork. A
+/// fork of a store in memory names no folder: it fails with `Fork`.
+pub(crate) fn base_path(fork: &Path, info: &ForkInfo) -> Result<PathBuf> {
+    if info.base.as_os_str().is_empty() {
+        return Err(ZoeError::Fork(
+            "the base of the fork is a store in memory: open the fork through the open store \
+             of its base"
+                .to_owned(),
+        ));
+    }
+    Ok(if info.base.is_absolute() {
+        info.base.clone()
+    } else {
+        fork.join(&info.base)
+    })
+}
+
+/// Return a new random branch id: not 0, and not one of `taken`, the branch
+/// ids of the levels below the new fork. The keys of `RandomState` come
+/// from the system, and each call takes new keys.
+pub(crate) fn new_branch(taken: &[u32]) -> u32 {
+    loop {
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u64(u64::from(taken.len() as u32));
+        let value = hasher.finish();
+        let branch = (value ^ (value >> 32)) as u32;
+        if branch != format::MAIN_BRANCH && !taken.contains(&branch) {
+            return branch;
+        }
+    }
+}

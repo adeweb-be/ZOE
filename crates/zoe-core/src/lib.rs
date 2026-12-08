@@ -12,6 +12,7 @@ mod clock;
 mod commit;
 mod derivation;
 mod error;
+mod fork;
 mod format;
 mod guard;
 mod kv;
@@ -39,6 +40,7 @@ pub use clock::{Clock, SystemClock, Waiter, civil_from_days, civil_from_tid, tim
 pub use commit::{Encoded, Finished, IntentLocks, Observer, Txn};
 pub use derivation::{DerivationCheck, DerivationFinding, Derived, KindTotals, LIST_LIMIT};
 pub use error::{Result, ZoeError};
+pub use fork::ForkInfo;
 pub use format::declared::{Declared, Held, Mechanism, StoredFormat};
 pub use format::{Codec, Compression};
 pub use guard::SizeLimit;

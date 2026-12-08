@@ -3,10 +3,12 @@
 //!
 //! A build without a mechanism never gives data from a row, a table, a
 //! frame or an op of that mechanism. Of the mechanisms of phase 7, this
-//! build has the outbox and the derivations (`Mechanism::built`). So every
-//! open refuses a store that holds a declared `meta` row, the ephemeral
-//! marker or a declared table of another mechanism, with `Format`, and the
-//! message names the mechanism. A store holds a `meta` row when its key is
+//! build has the forks, the outbox and the derivations
+//! (`Mechanism::built`). The open of a fork reads the fork rows
+//! (`crate::fork::ForkInfo`). So every open refuses a store that holds a
+//! declared `meta` row, the ephemeral marker or a declared table of
+//! another mechanism, with `Format`, and the message names the mechanism.
+//! A store holds a `meta` row when its key is
 //! in `meta`, whatever its value. It holds a table when the table exists,
 //! also when the table holds no row. It holds the ephemeral marker when
 //! `kv_ephemeral` has a row with the empty key (`fork::is_marker_key`).
@@ -56,7 +58,10 @@ impl Mechanism {
     /// Tell if this build has the mechanism. An open does not refuse a
     /// declaration of such a mechanism.
     pub const fn built(self) -> bool {
-        matches!(self, Mechanism::Outbox | Mechanism::Derivations)
+        matches!(
+            self,
+            Mechanism::Forks | Mechanism::Outbox | Mechanism::Derivations
+        )
     }
 }
 

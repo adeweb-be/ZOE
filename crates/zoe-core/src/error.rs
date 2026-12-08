@@ -415,6 +415,14 @@ pub enum ZoeError {
     #[error("unknown store format: {0}")]
     Format(String),
 
+    /// A fork cannot open or cannot do what the call asks (ADR 0063). The
+    /// text names the fork or the base, and the cause: the base is missing,
+    /// was packed after the fork tid, is not the base, or was not closed
+    /// cleanly; a durable namespace of the base changed after the fork tid;
+    /// a fork row is missing or does not decode; or the call is a pack.
+    #[error("fork: {0}")]
+    Fork(String),
+
     /// The backend failed.
     #[error("backend error: {0}")]
     Backend(#[source] Box<dyn std::error::Error + Send + Sync>),

@@ -11,18 +11,23 @@
 //! - The bound of a dead consumer acts as the ADR says.
 //! - A named consumer of the feed holds the transaction rows at and after
 //!   its position through a pack.
+//! - A fork starts with no message and no consumer, never reads the
+//!   outbox of its base, and keeps its own messages and consumers in
+//!   frames that its fold, its check and its scrub take.
 //! - The crash simulation at each point of a commit and of an
 //!   acknowledgement: no message of an acknowledged commit is lost, and
 //!   none of an aborted commit appears.
 
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
 
 use zoe_core::testing::{ManualClock, commit, new_oid};
 use zoe_core::vfs::MemVfs;
 use zoe_core::{
-    ConsumerState, Message, Options, SWEEP_LIMIT, Store, SystemClock, Tid, WriteLog, ZoeError,
+    ConsumerState, Message, Options, SWEEP_LIMIT, Scrubbed, Store, SystemClock, Tid, WriteLog,
+    ZoeError,
 };
 
 const PICKLE: &[u8] =
@@ -171,6 +176,81 @@ fn staged_messages_of_a_committed_transaction_read_in_commit_order_from_a_positi
             store.outbox_read("events", "a", None, 0),
             Err(ZoeError::InvalidOutbox(_))
         ));
+    }
+}
+
+#[test]
+fn a_fork_starts_with_no_message_and_no_consumer_and_never_reads_the_base() {
+    for (path, write_log) in paths() {
+        let base = open(&MemVfs::new(), write_log.clone());
+        base.outbox_subscribe("jobs", "mailer").unwrap();
+        base.feed_subscribe("indexer", None).unwrap();
+        let of_base = send(&base, &[("jobs", b"of the base")]);
+        let vfs = MemVfs::new();
+        let fork = base
+            .fork_in(vfs.clone(), SystemClock, options(write_log.clone()))
+            .unwrap();
+        // The overlay holds no message and no consumer of the base.
+        assert!(!fork.has_outbox().unwrap(), "{path}");
+        assert!(fork.outbox_consumers().unwrap().is_empty(), "{path}");
+        assert!(
+            matches!(
+                fork.outbox_read("jobs", "mailer", None, 1_000),
+                Err(ZoeError::UnknownConsumer { .. })
+            ),
+            "{path}"
+        );
+        assert!(
+            matches!(
+                fork.feed_position("indexer"),
+                Err(ZoeError::UnknownConsumer { .. })
+            ),
+            "{path}"
+        );
+        // A consumer of the fork subscribes on the fork. It reads no
+        // message of the base, also from the start.
+        fork.outbox_subscribe("jobs", "mailer").unwrap();
+        assert!(all(&fork, "jobs", "mailer").is_empty(), "{path}");
+        let of_fork = send(&fork, &[("jobs", b"of the fork")]);
+        let later = send(&base, &[("jobs", b"after the fork")]);
+        assert_eq!(
+            all(&fork, "jobs", "mailer"),
+            vec![(of_fork, 0, b"of the fork".to_vec())],
+            "{path}"
+        );
+        assert_eq!(
+            all(&base, "jobs", "mailer"),
+            vec![
+                (of_base, 0, b"of the base".to_vec()),
+                (later, 0, b"after the fork".to_vec()),
+            ],
+            "{path}"
+        );
+        fork.outbox_acknowledge("jobs", "mailer", of_fork).unwrap();
+        // The frames of the fork carry the branch id of the overlay: the
+        // fold, the check and the scrub of the fork take them.
+        fork.fold().unwrap();
+        let check = fork.verify_outbox().unwrap();
+        assert!(check.findings.is_empty(), "{path}: {:?}", check.findings);
+        assert_eq!(check.topics.get("jobs"), Some(&1), "{path}");
+        match fork.scrub(&mut |_| ControlFlow::Continue(())) {
+            Scrubbed::Done(report) => {
+                assert!(report.faults.is_empty(), "{path}: {:?}", report.faults);
+            }
+            Scrubbed::Stopped(_) => panic!("nothing stopped the walk"),
+        }
+        drop(fork);
+        let fork = base.fork_in(vfs, SystemClock, options(write_log)).unwrap();
+        assert_eq!(
+            fork.outbox_position("jobs", "mailer").unwrap(),
+            of_fork,
+            "{path}"
+        );
+        // The consumer of the fork passed its message, so the sweep step of
+        // the fork removes it. The messages of the base stay.
+        assert_eq!(fork.sweep(SWEEP_LIMIT).unwrap().messages, 1, "{path}");
+        assert!(all(&fork, "jobs", "mailer").is_empty(), "{path}");
+        assert_eq!(all(&base, "jobs", "mailer").len(), 2, "{path}");
     }
 }
 

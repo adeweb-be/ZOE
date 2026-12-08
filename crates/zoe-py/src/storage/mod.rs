@@ -520,6 +520,13 @@ impl Storage {
     /// behind by more. `None` keeps the default of the store, 7 days. The
     /// core takes it as `Options::outbox_max_age`.
     ///
+    /// A folder that holds a fork (ADR 0063) opens as a fork: the store
+    /// reads its base as of the fork tid and writes into the folder only.
+    /// `_fork_of` is the private argument of `zoe.Storage.fork`: an open
+    /// storage whose store the call forks at its last tid into the new
+    /// folder `path` (`Store::fork_to`). With `_durable` false, that fork
+    /// syncs no file.
+    ///
     /// The open installs the handlers of SIGTERM and SIGHUP that close the
     /// stores of the process, each only when its action is the default
     /// (see `signals`).
@@ -532,7 +539,7 @@ impl Storage {
         structural_merge_classes = None, posting_dicts = None, resolution_log = None,
         catalog_memory = None,
         catalog_window_tids = None, catalog_window_seconds = None, catalog_rebase_rows = None,
-        catalog_wait = None
+        catalog_wait = None, _fork_of = None, _durable = true
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -559,6 +566,8 @@ impl Storage {
         catalog_window_seconds: Option<f64>,
         catalog_rebase_rows: Option<u64>,
         catalog_wait: Option<f64>,
+        _fork_of: Option<Py<Storage>>,
+        _durable: bool,
     ) -> PyResult<Self> {
         let mut catalog_config = catalog_config(
             catalog_memory,
@@ -632,6 +641,10 @@ impl Storage {
         }
         options.blob_dir = blob_dir;
         options.pack_gc = pack_gc;
+        let base = match &_fork_of {
+            Some(base) => Some(base.get().opened(py)?),
+            None => None,
+        };
         let (store, last, path) = py
             .detach(|| {
                 // A read-only storage creates no directory. It does not use
@@ -654,7 +667,10 @@ impl Storage {
                 // The blob paths that the storage gives do not depend on the
                 // current directory.
                 let path = std::path::absolute(&path)?;
-                let store = Store::open_with(&path, options)?;
+                let store = match base {
+                    Some(base) => base.fork_to(&path, options, _durable)?,
+                    None => Store::open_with(&path, options)?,
+                };
                 let last = store.last_transaction();
                 let path = fs::canonicalize(&path)?;
                 Ok::<_, ZoeError>((store, last, path))
@@ -2525,4 +2541,32 @@ fn directory_size(dir: &Path) -> io::Result<u64> {
         }
     }
     Ok(size)
+}
+
+/// Make a fork of the store in the folder `base` in the new folder `path`
+/// (ADR 0063), and return its fork tid as 8 bytes. This is `zoe.fork`.
+///
+/// The call opens `base` read-only with a shared lock, so it writes nothing
+/// there, and a writer that holds `base` fails it. The fork tid is the
+/// newest tid of `base` at or before `at`, 8 bytes, or the last tid of
+/// `base`. `path` must be missing or empty. `base_blob_dir` is the blob
+/// directory of `base` when it is not in `base`: the fork records it. The
+/// call copies no record. `zoe.Storage(path)` then opens the fork.
+#[pyfunction]
+#[pyo3(name = "fork", signature = (base, path, *, at = None, base_blob_dir = None))]
+pub(crate) fn create_fork<'py>(
+    py: Python<'py>,
+    base: PathBuf,
+    path: PathBuf,
+    at: Option<Bound<'py, PyAny>>,
+    base_blob_dir: Option<PathBuf>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let at = match at {
+        Some(value) => Some(Tid(u64_of(&value)?)),
+        None => None,
+    };
+    let tid = py
+        .detach(|| Store::create_fork(&base, &path, at, base_blob_dir.as_deref()))
+        .map_err(|error| core(py, error))?;
+    Ok(p64(py, tid.0))
 }

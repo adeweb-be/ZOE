@@ -172,9 +172,9 @@ struct Row {
 /// Decode and check the stored bytes of the row `row` of `flavour`. The
 /// checksum comes first, so a flipped bit in an expiry is a corruption
 /// error, never an expired key.
-fn decode_row(flavour: Flavour, row: &[u8], bytes: &[u8]) -> Result<Row> {
-    let frame =
-        format::decode_frame(flavour.space(), row, bytes).map_err(|e| refused(flavour, row, e))?;
+fn decode_row(flavour: Flavour, row: &[u8], bytes: &[u8], branch: u32) -> Result<Row> {
+    let frame = format::decode_frame_in(flavour.space(), row, bytes, branch)
+        .map_err(|e| refused(flavour, row, e))?;
     match flavour {
         Flavour::Ephemeral => {
             let (expiry, value) =
@@ -278,7 +278,7 @@ impl Store {
         let Some(bytes) = self.backend.kv_row(flavour, &row)? else {
             return Ok(None);
         };
-        let decoded = decode_row(flavour, &row, &bytes)?;
+        let decoded = decode_row(flavour, &row, &bytes, self.backend.branch())?;
         if decoded.expired(millis(self.clock.now())) {
             return Ok(None);
         }
@@ -323,6 +323,7 @@ impl Store {
             Some(stop) => Bound::Excluded(format::kv_key(name, stop)),
             None => namespace_end(name),
         };
+        let branch = self.backend.branch();
         let mut pairs = Vec::new();
         // The bytes of the keys and the values of `pairs`.
         let mut size = 0;
@@ -336,7 +337,7 @@ impl Store {
             from = Bound::Excluded(last.clone());
             let full = rows.len() == SCAN_CHUNK;
             for (row, bytes) in rows {
-                let decoded = decode_row(flavour, &row, &bytes)?;
+                let decoded = decode_row(flavour, &row, &bytes, branch)?;
                 if decoded.expired(now) {
                     continue;
                 }
@@ -364,8 +365,9 @@ impl Store {
         let Some(bytes) = self.backend.kv_row(Flavour::Durable, &row)? else {
             return Ok(Tid::ZERO);
         };
-        let frame = format::decode_frame(KeySpace::KvDurable, &row, &bytes)
-            .map_err(|e| refused(Flavour::Durable, &row, e))?;
+        let frame =
+            format::decode_frame_in(KeySpace::KvDurable, &row, &bytes, self.backend.branch())
+                .map_err(|e| refused(Flavour::Durable, &row, e))?;
         format::decode_kv_generation(&frame.data).map_err(|_| corrupt(Flavour::Durable, &row))
     }
 
@@ -459,10 +461,11 @@ impl Store {
         let rows = self
             .backend
             .kv_rows(Flavour::Durable, from, Bound::Unbounded, limit)?;
+        let branch = self.backend.branch();
         let next = rows.last().map(|(row, _)| row.clone());
         let mut out = Vec::with_capacity(rows.len());
         for (row, bytes) in rows {
-            let frame = format::decode_frame(KeySpace::KvDurable, &row, &bytes)
+            let frame = format::decode_frame_in(KeySpace::KvDurable, &row, &bytes, branch)
                 .map_err(|e| refused(Flavour::Durable, &row, e))?;
             let (name, key) =
                 format::split_kv_key(&row).ok_or_else(|| corrupt(Flavour::Durable, &row))?;
@@ -518,11 +521,15 @@ impl Store {
     /// durable namespace with rows and no generation row, and a generation
     /// after the last tid. An index key without its row, or with another
     /// expiry, is no finding: writes leave such keys. A scan that fails
-    /// gives one finding and ends the check of its flavour.
+    /// gives one finding and ends the check of its flavour. An ephemeral
+    /// marker is a finding in a store that is not a fork, and is skipped in
+    /// a fork.
     pub fn verify_kv(&self) -> Result<KvCheck> {
         let mut check = KvCheck::default();
         let now = millis(self.clock.now());
         let last = self.last_transaction();
+        let branch = self.backend.branch();
+        let fork = self.fork_info().is_some();
         for flavour in [Flavour::Ephemeral, Flavour::Durable] {
             if !self.backend.has_kv(flavour)? {
                 continue;
@@ -578,7 +585,19 @@ impl Store {
                             .push(finding(None, "the name of the namespace is not UTF-8"));
                         continue;
                     };
-                    let frame = match format::decode_frame(flavour.space(), &row, &bytes) {
+                    if flavour == Flavour::Ephemeral && key.is_empty() {
+                        // The ephemeral marker of an overlay has no key in
+                        // the index of the expiries (ADR 0063, section 5).
+                        if !fork {
+                            check.findings.push(finding(
+                                Some(name),
+                                "an ephemeral marker in a store that is not a fork",
+                            ));
+                        }
+                        continue;
+                    }
+                    let frame = match format::decode_frame_in(flavour.space(), &row, &bytes, branch)
+                    {
                         Ok(frame) => frame,
                         Err(_) => {
                             check
@@ -655,7 +674,7 @@ fn slice(bound: &Bound<Vec<u8>>) -> Bound<&[u8]> {
 /// after every key of `name`. The keys of a namespace start with its
 /// length and its name, so the end is the same prefix with its last byte
 /// raised by one. A name whose bytes are all 0xff ends at the next length.
-fn namespace_end(name: &[u8]) -> Bound<Vec<u8>> {
+pub(crate) fn namespace_end(name: &[u8]) -> Bound<Vec<u8>> {
     let mut prefix = format::kv_key(name, b"");
     while let Some(last) = prefix.pop() {
         if last < u8::MAX {

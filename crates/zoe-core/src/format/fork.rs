@@ -20,9 +20,10 @@
 //! `encryption`, the marker is sealed, as every frame (ADR 0067, section
 //! 7).
 //!
-//! This build has no forks. An open refuses a store with one of the rows
-//! or with the marker (`declared`), and a read refuses a frame whose
-//! branch id is not 0 (`FrameError::Branch`).
+//! The module `fork` of the core opens a store with the rows as a fork.
+//! Each read of a frame checks its branch id against the branch id of the
+//! store that holds it: another branch id is a damaged frame
+//! (`FrameError::Branch`).
 
 use xxhash_rust::xxh3::Xxh3;
 

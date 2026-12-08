@@ -213,8 +213,8 @@ pub enum FrameError {
     /// not one standard zstd frame, does not state the data length, states
     /// 0 bytes or a length over the bound, or decodes to another length.
     Payload,
-    /// The branch id is not `MAIN_BRANCH`. This build has no forks (ADR
-    /// 0063), so the frame is a damaged frame of its key space.
+    /// The branch id is not the branch id of the store that reads the
+    /// frame (ADR 0063). The frame is a damaged frame of its key space.
     Branch(u32),
 }
 
@@ -308,12 +308,13 @@ pub(crate) fn append_frame_payload(
     out.extend_from_slice(payload);
 }
 
-/// Append to `out` the frame that `encode_frame_with` gives for `data` and
-/// `compression`.
+/// Append to `out` the frame that `encode_frame_with` gives for `data`,
+/// `branch` and `compression`.
 pub(crate) fn append_frame_with(
     out: &mut Vec<u8>,
     space: KeySpace,
     key: &[u8],
+    branch: u32,
     prev: Tid,
     data: &[u8],
     compression: Compression,
@@ -323,7 +324,33 @@ pub(crate) fn append_frame_with(
         "the data of a frame fits in 4 GiB"
     );
     let (codec, payload) = codec::encode(data, compression);
-    append_frame_payload(out, space, key, MAIN_BRANCH, prev, codec, &payload);
+    append_frame_payload(out, space, key, branch, prev, codec, &payload);
+}
+
+/// Return `frame`, a frame of the row `key` of `space` with the branch id
+/// `from`, with the branch id `to` and its checksum computed again. The
+/// call checks the frame with `from` first, so a damaged frame gives its
+/// error and no new frame. The other bytes do not change.
+pub(crate) fn rebranch(
+    space: KeySpace,
+    key: &[u8],
+    frame: &[u8],
+    from: u32,
+    to: u32,
+) -> Result<Vec<u8>, FrameError> {
+    let (_, payload) = check_frame(space, key, frame, from)?;
+    let slots_end = frame.len() - payload.len();
+    let mut out = frame.to_vec();
+    out[4..8].copy_from_slice(&to.to_le_bytes());
+    let sum = checksum(
+        space,
+        key,
+        &out[..24],
+        &frame[HEADER_LEN..slots_end],
+        payload,
+    );
+    out[24..HEADER_LEN].copy_from_slice(&sum.to_le_bytes());
+    Ok(out)
 }
 
 /// Return the previous serial in the header of `frame`, a frame that a
@@ -363,40 +390,58 @@ pub(crate) fn seal(space: KeySpace, key: &[u8], frame: &mut [u8]) {
     frame[24..HEADER_LEN].copy_from_slice(&sum.to_le_bytes());
 }
 
-/// Read the frame of the row `key` of `space`, verify its checksum and
-/// decode its payload. A frame that another key space wrote fails the
-/// checksum.
-///
-/// A frame with a flag, a codec that this code does not know or a non-zero
-/// reserved byte is refused with `Unsupported`. A frame whose branch id is
-/// not `MAIN_BRANCH` is refused with `Branch`. The typed-field slots are
-/// opaque, so slots of any length are accepted.
+/// Read the frame of the row `key` of `space` of a store that is not a
+/// fork, as `decode_frame_in` does with the branch id `MAIN_BRANCH`.
 pub fn decode_frame<'a>(
     space: KeySpace,
     key: &[u8],
     bytes: &'a [u8],
 ) -> Result<Frame<'a>, FrameError> {
-    let (frame, payload) = check_frame(space, key, bytes)?;
+    decode_frame_in(space, key, bytes, MAIN_BRANCH)
+}
+
+/// Read the frame of the row `key` of `space` of the store whose branch id
+/// is `branch`, verify its checksum and decode its payload. A frame that
+/// another key space wrote fails the checksum.
+///
+/// A frame with a flag, a codec that this code does not know or a non-zero
+/// reserved byte is refused with `Unsupported`. A frame whose branch id is
+/// not `branch` is refused with `Branch`. The typed-field slots are
+/// opaque, so slots of any length are accepted.
+pub fn decode_frame_in<'a>(
+    space: KeySpace,
+    key: &[u8],
+    bytes: &'a [u8],
+    branch: u32,
+) -> Result<Frame<'a>, FrameError> {
+    let (frame, payload) = check_frame(space, key, bytes, branch)?;
     Ok(Frame {
         data: codec::decode(frame.codec, payload)?,
         ..frame
     })
 }
 
-/// Verify the frame of the row `key` of `space` as `decode_frame` does,
+/// Verify the frame of the row `key` of `space` as `decode_frame_in` does,
 /// and leave its payload as it is stored. A reader that needs only the
 /// key of a row verifies its frame with this call, which decodes
 /// nothing.
-pub fn verify_frame(space: KeySpace, key: &[u8], bytes: &[u8]) -> Result<(), FrameError> {
-    check_frame(space, key, bytes).map(drop)
+pub fn verify_frame_in(
+    space: KeySpace,
+    key: &[u8],
+    bytes: &[u8],
+    branch: u32,
+) -> Result<(), FrameError> {
+    check_frame(space, key, bytes, branch).map(drop)
 }
 
-/// Check the header and the checksum of a frame. Return the frame with
-/// the stored payload in `data`, and the stored payload.
+/// Check the header and the checksum of a frame, and its branch id against
+/// `expected`. Return the frame with the stored payload in `data`, and the
+/// stored payload.
 fn check_frame<'a>(
     space: KeySpace,
     key: &[u8],
     bytes: &'a [u8],
+    expected: u32,
 ) -> Result<(Frame<'a>, &'a [u8]), FrameError> {
     let header = bytes.get(..HEADER_LEN).ok_or(FrameError::Truncated)?;
     // This check comes before the checksum. A newer version and a damaged
@@ -428,7 +473,7 @@ fn check_frame<'a>(
         value: header[2],
     })?;
     let branch = u32::from_le_bytes(header[4..8].try_into().unwrap());
-    if branch != MAIN_BRANCH {
+    if branch != expected {
         return Err(FrameError::Branch(branch));
     }
     let frame = Frame {
