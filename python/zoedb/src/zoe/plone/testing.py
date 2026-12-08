@@ -11,10 +11,10 @@ stack does not change, so the suites run unchanged.
   at that address.
 
 `ZOE_PLONE_BACKENDS` names the backends of `zoe.plone` that the suites run
-on, separated by commas: `locking`, `indexing`, `registry` or `security`. `install`
-installs them, the guard of a stock registry (ADR 0050) and the patch of
-the mutable property sheet of PlonePAS (ADR 0046, section 9), which an
-instance installs through `configure.zcml`.
+on, separated by commas: `locking`, `indexing`, `registry`, `security` or
+`scales`. `install` installs them, the guard of a stock registry (ADR
+0050) and the patch of the mutable property sheet of PlonePAS (ADR 0046,
+section 9), which an instance installs through `configure.zcml`.
 The suites of Plone run without `indexing`: they search the catalog right
 after a change, in the same transaction. The tests of queued indexing
 install it themselves.
@@ -26,6 +26,13 @@ it, the suites keep the stock index and run the stock methods of CMFCore.
 the index: they install the backend and put the index into their own
 sites. `ZOE_PLONE_BACKENDS=security just plone zoe suites -s zoe.plone -t
 TestTheFixtureOfTheSuites` checks that the site of the fixture holds it.
+With `scales`, the adapter `ScaleStorage` of `zoe.plone.scales` takes the
+place of the stock adapter of plone.namedfile after the ZCML of the fixture
+of plone.app.testing loads, and the layer registers the subscribers of the
+backend. A `DemoStorage` keeps no derivation, so on the layers of
+plone.app.testing the adapter runs the code of the stock adapter (ADR 0064,
+section 10). `zoe.plone.tests.test_scales` runs the backend on a site in a
+ZOE store.
 
 `ZOE_PLONE_TEXT=compat` (or `install(text="compat")`) replaces the
 ZCTextIndex indexes `SearchableText`, `Title` and `Description` of each
@@ -96,7 +103,8 @@ class BaseStorage(Layer):
 
     The layer comes after `LAYER_CLEANUP` of plone.testing, which clears
     the global registry. So `setUp` registers the handlers of the security
-    backend again when `install` installed it, and `tearDown` removes them.
+    and scales backends again when `install` installed them, and `tearDown`
+    removes them.
     """
 
     defaultBases = (zca.LAYER_CLEANUP,)
@@ -108,9 +116,12 @@ class BaseStorage(Layer):
     def setUp(self):
         from zope.component import getGlobalSiteManager
 
-        from zoe.plone import security
+        from zoe.plone import scales, security
 
-        self._handlers = security._handlers() if security.installed() else []
+        self._handlers = []
+        for backend in (security, scales):
+            if backend.installed():
+                self._handlers.extend(backend._handlers())
         registry = getGlobalSiteManager()
         for handler, required in self._handlers:
             registry.registerHandler(handler, required)
@@ -196,7 +207,7 @@ def install(zeo=None, text=None):
     `ZoeTextIndex` indexes that replace the ZCTextIndex indexes of each
     new Plone site: `compat`. Return the layer.
     """
-    from zoe.plone import backends_from_environment, properties, registry
+    from zoe.plone import backends_from_environment, properties, registry, scales
 
     backends_from_environment()
     text = text or os.environ.get(TEXT, "").strip() or None
@@ -210,6 +221,8 @@ def install(zeo=None, text=None):
     # sheet, as configure.zcml does in an instance.
     registry.install_guard()
     properties.install()
+    if scales.installed():
+        replace_scale_storage()
     if zeo is None:
         layer = ZOE_STORAGE
     else:
@@ -219,6 +232,28 @@ def install(zeo=None, text=None):
     if layer not in startup.__bases__:
         startup.__bases__ = (layer, *startup.__bases__)
     return layer
+
+
+def replace_scale_storage():
+    """Register the adapter of the backend `scales` in the registry that
+    the fixture of plone.app.testing pushes, after its ZCML: the ZCML of
+    plone.namedfile registers the stock adapter there. A second call does
+    nothing."""
+    from plone.app.testing.layers import PloneFixture
+    from zope.component import getGlobalSiteManager
+
+    from zoe.plone import scales
+
+    original = PloneFixture.setUpZCML
+    if getattr(original, "_zoe_original", None) is not None:
+        return
+
+    def setUpZCML(self):
+        original(self)
+        scales._register(getGlobalSiteManager())
+
+    setUpZCML._zoe_original = original
+    PloneFixture.setUpZCML = setUpZCML
 
 
 def replace_text_indexes(mode):
@@ -441,7 +476,8 @@ class ZoeTextSite(ZoeSite):
 class ZoeServeSite(ZoeSite):
     """The Plone site of `ZoeSite` in a database whose storage is a
     `zoe.zeo.ClientStorage` with the native client inside, of a `zoe serve`
-    on a new store, with no `DemoStorage` on it.
+    on a new store, with no `DemoStorage` on it. The server has an admin
+    port, whose address is `admin` of the server, for `GET /metrics`.
 
     `setUp` starts the server, then makes the site. `tearDown` closes the
     database, then stops the server.
@@ -451,7 +487,9 @@ class ZoeServeSite(ZoeSite):
         import zoe.zeo
         from zoe.testing import ZoeServer
 
-        server = ZoeServer(f"{directory}/zoe").start(60)
+        server = ZoeServer(
+            f"{directory}/zoe", args=["--admin-listen", "127.0.0.1:0"]
+        ).start(60)
         self["zoeServer"] = server
         return zoe.zeo.ClientStorage(
             server.address,
