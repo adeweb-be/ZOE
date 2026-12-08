@@ -362,7 +362,8 @@ pub(super) fn removed(key: usize, old: Option<usize>) -> i64 {
 /// record under `key` records. A frame that does not decode records 0
 /// bytes, in the walk and in each write alike. The size counts only for
 /// the quota, so the call takes the branch id of the frame as it is: the
-/// walk and the writes of an overlay give the same size.
+/// walk and the writes of an overlay give the same size. A sealed frame
+/// does not decode here: an encrypted store has no blob.
 pub(crate) fn blob_size(key: &[u8], frame: &[u8]) -> u64 {
     let branch = frame.get(4..8).map_or(format::MAIN_BRANCH, |bytes| {
         u32::from_le_bytes(bytes.try_into().unwrap())

@@ -18,7 +18,7 @@ use super::write::new_frame;
 use super::{BLOBS, Db, RECORDS, backend, open_optional, rows};
 use crate::backend::Bytes;
 use crate::error::{Result, ZoeError};
-use crate::format::{self, KeySpace, window};
+use crate::format::{Frames, KeySpace, window};
 use crate::types::{Oid, Tid};
 
 /// Tell if `txn` has the table `name`.
@@ -29,10 +29,15 @@ fn has_table(txn: &WriteTransaction, name: &str) -> Result<bool> {
         .any(|table| redb::TableHandle::name(&table) == name))
 }
 
-/// Stage the mark `key` with `payload` in `txn`, in a frame with the
-/// branch id `branch`. Return the change of the bytes of the rows.
-pub(super) fn put(txn: &WriteTransaction, key: &[u8], payload: &[u8], branch: u32) -> Result<i64> {
-    let frame = new_frame(KeySpace::PackMarks, key, branch, payload);
+/// Stage the mark `key` with `payload` in `txn`, in a frame as `frames`
+/// write it. Return the change of the bytes of the rows.
+pub(super) fn put(
+    txn: &WriteTransaction,
+    key: &[u8],
+    payload: &[u8],
+    frames: &Frames,
+) -> Result<i64> {
+    let frame = new_frame(KeySpace::PackMarks, key, frames, payload);
     put_frame(txn, key, &frame)
 }
 
@@ -62,8 +67,9 @@ pub(super) fn remove(txn: &WriteTransaction, key: &[u8]) -> Result<i64> {
 }
 
 /// Move the record of `oid` at `tid` and its blob record into
-/// `pack_kept` in `txn`, in one frame with the pack tid `pack` and the
-/// branch id `branch`. The record and the blob record stay in their tables:
+/// `pack_kept` in `txn`, in one frame with the pack tid `pack`, as
+/// `frames` write it. The frames inside are the stored frames, byte for
+/// byte. The record and the blob record stay in their tables:
 /// the caller removes them. Return the change of the bytes of the rows. A
 /// missing record is `CorruptTxn`, as a missing index key is for
 /// `remove_record`.
@@ -72,7 +78,7 @@ pub(super) fn keep(
     oid: Oid,
     tid: Tid,
     pack: Tid,
-    branch: u32,
+    frames: &Frames,
 ) -> Result<i64> {
     let key = window::kept_key(oid, tid);
     let record = {
@@ -89,7 +95,7 @@ pub(super) fn keep(
         value.map(|value| value.value().to_vec())
     };
     let payload = window::encode_kept(pack, &record, blob.as_deref());
-    let frame = new_frame(KeySpace::PackKept, &key, branch, &payload);
+    let frame = new_frame(KeySpace::PackKept, &key, frames, &payload);
     put_kept(txn, &key, &frame)
 }
 
@@ -225,18 +231,18 @@ pub(super) fn write_stored(
 
 /// Return the pack tid, the record frame and the blob frame of the kept
 /// revision `frame`, a stored frame of `pack_kept` under the key of `oid`
-/// at `tid`, checked with the branch id `branch`. A frame that fails gives
+/// at `tid`, read as `frames` read it. A frame that fails gives
 /// `corrupt`.
 pub(crate) fn split_kept(
     oid: Oid,
     tid: Tid,
     frame: &[u8],
-    branch: u32,
+    frames: &Frames,
     corrupt: ZoeError,
 ) -> Result<(Tid, Bytes, Option<Bytes>)> {
     let key = window::kept_key(oid, tid);
     let row = format!("kept revision of oid {oid:?}, tid {tid:?}");
-    let outer = match format::decode_frame_in(KeySpace::PackKept, &key, frame, branch) {
+    let outer = match frames.decode(KeySpace::PackKept, &key, frame) {
         Ok(outer) => outer,
         Err(e) => return Err(super::refused(e, &row, corrupt)),
     };

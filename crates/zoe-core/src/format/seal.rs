@@ -30,9 +30,9 @@
 //! is bytes 0 to 39 of the file. Its blob record is a sealed frame of the
 //! tag 2 whose payload keeps the hash and the size of the plain blob.
 //!
-//! This build has no encryption at rest. An open refuses a store with the
-//! row (`declared`), and a read refuses a frame with the flag
-//! (`FLAG_SEALED`), as it refuses every flag.
+//! `crate::crypt` wraps the data key in the row, and `super::Frames` seals
+//! and opens the frames. This build writes no sealed blob file: an
+//! encrypted store refuses a blob.
 
 use super::KeySpace;
 

@@ -11,6 +11,7 @@
 - [Plone and zoe.plone](guide/plone.md)
 - [Convert](guide/convert.md)
 - [Back up and restore](guide/backup-restore.md)
+- [Encryption at rest](guide/encryption.md)
 - [Pack](guide/pack.md)
 - [Forks](guide/forks.md)
 - [Verify and repair](guide/verify-repair.md)

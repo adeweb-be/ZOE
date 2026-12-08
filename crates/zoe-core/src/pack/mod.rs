@@ -1103,7 +1103,7 @@ impl<'s> Pack<'s> {
 
         let written = (|| {
             let mut write = backend.begin_write()?;
-            let floor = crate::outbox::feed_floor(&*write, backend.branch())?;
+            let floor = crate::outbox::feed_floor(&*write, backend.frames())?;
             let mut values = 0;
             for removal in removed {
                 if removal.kept {
@@ -1199,7 +1199,7 @@ impl<'s> Pack<'s> {
         }
         let written = (|| {
             let mut write = backend.begin_write()?;
-            let floor = crate::outbox::feed_floor(&*write, backend.branch())?;
+            let floor = crate::outbox::feed_floor(&*write, backend.frames())?;
             for &tid in &empty {
                 if floor.is_none_or(|floor| tid < floor) {
                     write.remove_txn(tid)?;
@@ -1284,8 +1284,7 @@ impl<'s> Pack<'s> {
         if tid > self.tid {
             return Ok(());
         }
-        let branch = self.store.backend.branch();
-        let (_, payload) = crate::text::decode_in(prefix, key, frame, branch)?;
+        let (_, payload) = crate::text::decode_in(prefix, key, frame, self.store.backend.frames())?;
         let index = parts.index.as_bytes().to_vec();
         match parts.rid {
             None => {

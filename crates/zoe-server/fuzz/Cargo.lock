@@ -3148,9 +3148,11 @@ dependencies = [
  "blake3",
  "libc",
  "redb",
+ "ring",
  "thiserror",
  "tracing",
  "xxhash-rust",
+ "zeroize",
  "zoe-pickle",
  "zstd",
 ]

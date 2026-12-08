@@ -19,16 +19,16 @@ use crate::backend::{
     TxnStatus, WriteTxn,
 };
 use crate::error::{Result, ZoeError};
-use crate::format::{self, Compression, KeySpace};
+use crate::format::{self, Compression, Frames, KeySpace};
 use crate::kv::{Flavour, Swept};
 use crate::types::{Oid, Tid};
 
 /// Return the frame of `payload` under `key` in the key space `space`,
-/// with the branch id `branch` and no previous serial. The blob records,
+/// as `frames` write it, with no previous serial. The blob records,
 /// the transaction rows, the sequence rows and the namespace rows have
 /// such frames.
-pub(super) fn new_frame(space: KeySpace, key: &[u8], branch: u32, payload: &[u8]) -> Vec<u8> {
-    format::encode_frame(space, key, branch, Tid::ZERO, payload)
+pub(super) fn new_frame(space: KeySpace, key: &[u8], frames: &Frames, payload: &[u8]) -> Vec<u8> {
+    frames.encode(space, key, Tid::ZERO, payload, Compression::None)
 }
 
 /// How a write commits.
@@ -72,8 +72,9 @@ pub(super) struct RedbWrite<'a> {
     /// The next oid that `meta` held when the write began, read at the
     /// first put. No record has this oid or a greater one.
     fresh: Option<Oid>,
-    /// The branch id of the frames that the write makes.
-    branch: u32,
+    /// How the write makes its frames: the branch id of the store and the
+    /// seal of an encrypted store.
+    frames: &'a Frames,
     /// The fork tid of an overlay. A put whose previous serial is at or
     /// before it changes an object of the base.
     fork_tid: Option<Tid>,
@@ -108,7 +109,7 @@ impl<'a> RedbWrite<'a> {
             pack_watermark: None,
             touched: BTreeMap::new(),
             fresh: None,
-            branch: backend.branch(),
+            frames: backend.frames(),
             fork_tid: backend.fork_tid(),
         }
     }
@@ -245,7 +246,7 @@ impl<'a> RedbWrite<'a> {
         backlog: &dyn Backlog,
     ) -> Result<u64> {
         let writer = derivation::Writer {
-            branch: self.branch,
+            frames: self.frames,
             fork_tid: self.fork_tid,
         };
         let (removed, change) = derivation::stage(&self.txn, write, backlog, writer)?;
@@ -400,13 +401,11 @@ impl WriteTxn for RedbWrite<'_> {
                 false,
             )?;
             let key = format::record_key(oid, tid);
-            let (space, branch) = (KeySpace::Records, self.branch);
+            let (space, frames) = (KeySpace::Records, self.frames);
             let frame = match payload {
-                Payload::Pickle(data) => {
-                    format::encode_frame_with(space, &key, branch, prev, &data, self.compression)
-                }
+                Payload::Pickle(data) => frames.encode(space, &key, prev, &data, self.compression),
                 Payload::Encoded(codec, stored) => {
-                    format::encode_frame_payload(space, &key, branch, prev, codec, &stored)
+                    frames.encode_payload(space, &key, prev, codec, &stored)
                 }
             };
             let old = records
@@ -427,7 +426,7 @@ impl WriteTxn for RedbWrite<'_> {
     fn put_blob(&mut self, oid: Oid, tid: Tid, blob: &BlobRecord) -> Result<()> {
         let key = format::record_key(oid, tid);
         let payload = format::blob::encode_blob(blob);
-        let frame = new_frame(KeySpace::Blobs, &key, self.branch, &payload);
+        let frame = new_frame(KeySpace::Blobs, &key, self.frames, &payload);
         self.put_blob_frame(&key, &frame, blob.size)?;
         self.max_oid = self.max_oid.max(Some(oid));
         Ok(())
@@ -474,7 +473,7 @@ impl WriteTxn for RedbWrite<'_> {
         debug_assert_eq!(meta.status, TxnStatus::Committed);
         let key = format::txn_key(meta.tid);
         let payload = format::encode_txn(meta);
-        let frame = new_frame(KeySpace::Txns, &key, self.branch, &payload);
+        let frame = new_frame(KeySpace::Txns, &key, self.frames, &payload);
         self.put_txn_frame(&key, &frame)?;
         self.written_tid = Some(meta.tid);
         Ok(())
@@ -518,16 +517,18 @@ impl WriteTxn for RedbWrite<'_> {
         let key = format::txn_key(meta.tid);
         let mut txns = self.txn.open_table(TXNS).map_err(backend)?;
         // The new frame keeps the branch id and the previous serial of the
-        // row. This code writes no typed-field slots, so it refuses to
-        // rewrite a row that has some.
-        let (branch, prev) = {
+        // row, and takes a new seal in an encrypted store. This code writes
+        // no typed-field slots, so it refuses to rewrite a row that has
+        // some.
+        let prev = {
             let tid = meta.tid;
             let old = txns
                 .get(&key)
                 .map_err(backend)?
                 .ok_or(ZoeError::CorruptTxn { tid })?;
-            let branch = self.branch;
-            let frame = format::decode_frame_in(KeySpace::Txns, &key, old.value(), branch)
+            let frame = self
+                .frames
+                .decode(KeySpace::Txns, &key, old.value())
                 .map_err(|e| {
                     refused(
                         e,
@@ -540,10 +541,12 @@ impl WriteTxn for RedbWrite<'_> {
                     "transaction row {tid:?} has typed-field slots, which this build cannot rewrite"
                 )));
             }
-            (frame.branch, frame.prev)
+            frame.prev
         };
         let payload = format::encode_txn(meta);
-        let frame = format::encode_frame(KeySpace::Txns, &key, branch, prev, &payload);
+        let frame = self
+            .frames
+            .encode(KeySpace::Txns, &key, prev, &payload, Compression::None);
         let old = txns
             .insert(&key, frame.as_slice())
             .map_err(backend)?
@@ -570,7 +573,7 @@ impl WriteTxn for RedbWrite<'_> {
 
     fn put_sequence_end(&mut self, name: &str, end: u64) -> Result<()> {
         let payload = format::encode_sequence(end);
-        let frame = new_frame(KeySpace::Sequences, name.as_bytes(), self.branch, &payload);
+        let frame = new_frame(KeySpace::Sequences, name.as_bytes(), self.frames, &payload);
         let mut sequences = self.txn.open_table(SEQUENCES).map_err(backend)?;
         let old = sequences
             .insert(name, frame.as_slice())
@@ -581,7 +584,7 @@ impl WriteTxn for RedbWrite<'_> {
     }
 
     fn put_kv(&mut self, flavour: Flavour, row: &[u8], payload: &[u8]) -> Result<()> {
-        self.change += kv::put(&self.txn, flavour, row, payload, self.branch)?;
+        self.change += kv::put(&self.txn, flavour, row, payload, self.frames)?;
         Ok(())
     }
 
@@ -596,14 +599,14 @@ impl WriteTxn for RedbWrite<'_> {
     }
 
     fn sweep_kv(&mut self, now: u64, limit: usize) -> Result<Swept> {
-        let (swept, change) = kv::sweep(&self.txn, now, limit, self.branch)?;
+        let (swept, change) = kv::sweep(&self.txn, now, limit, self.frames)?;
         self.change += change;
         Ok(swept)
     }
 
     fn put_text(&mut self, key: &[u8], prev: Tid, payload: &[u8]) -> Result<()> {
-        let (compression, branch) = (self.compression, self.branch);
-        self.change += text::put(&self.txn, key, prev, payload, compression, branch)?;
+        let (compression, frames) = (self.compression, self.frames);
+        self.change += text::put(&self.txn, key, prev, payload, compression, frames)?;
         Ok(())
     }
 
@@ -631,7 +634,7 @@ impl WriteTxn for RedbWrite<'_> {
     }
 
     fn put_message(&mut self, key: &[u8], payload: &[u8]) -> Result<()> {
-        self.change += outbox::put(&self.txn, key, payload, self.branch, self.compression)?;
+        self.change += outbox::put(&self.txn, key, payload, self.frames, self.compression)?;
         Ok(())
     }
 
@@ -658,7 +661,7 @@ impl WriteTxn for RedbWrite<'_> {
     }
 
     fn put_consumer(&mut self, key: &[u8], payload: &[u8]) -> Result<()> {
-        self.change += outbox::put_consumer(&self.txn, key, payload, self.branch)?;
+        self.change += outbox::put_consumer(&self.txn, key, payload, self.frames)?;
         Ok(())
     }
 
@@ -669,7 +672,7 @@ impl WriteTxn for RedbWrite<'_> {
     }
 
     fn put_mark(&mut self, key: &[u8], payload: &[u8]) -> Result<()> {
-        self.change += marks::put(&self.txn, key, payload, self.branch)?;
+        self.change += marks::put(&self.txn, key, payload, self.frames)?;
         Ok(())
     }
 
@@ -679,7 +682,7 @@ impl WriteTxn for RedbWrite<'_> {
     }
 
     fn keep_record(&mut self, oid: Oid, tid: Tid, pack: Tid) -> Result<()> {
-        self.change += marks::keep(&self.txn, oid, tid, pack, self.branch)?;
+        self.change += marks::keep(&self.txn, oid, tid, pack, self.frames)?;
         self.remove_record(oid, tid)?;
         self.remove_blob(oid, tid)
     }
@@ -693,15 +696,14 @@ impl WriteTxn for RedbWrite<'_> {
         blob: Option<&BlobRecord>,
     ) -> Result<()> {
         let key = format::record_key(oid, tid);
-        let (space, branch) = (KeySpace::Records, self.branch);
-        let record =
-            format::encode_frame_with(space, &key, branch, Tid::ZERO, data, self.compression);
+        let (space, frames) = (KeySpace::Records, self.frames);
+        let record = frames.encode(space, &key, Tid::ZERO, data, self.compression);
         let blob = blob.map(|blob| {
             let payload = format::blob::encode_blob(blob);
-            new_frame(KeySpace::Blobs, &key, branch, &payload)
+            new_frame(KeySpace::Blobs, &key, frames, &payload)
         });
         let payload = format::window::encode_kept(pack, &record, blob.as_deref());
-        let frame = new_frame(KeySpace::PackKept, &key, branch, &payload);
+        let frame = new_frame(KeySpace::PackKept, &key, frames, &payload);
         self.change += marks::put_kept(&self.txn, &key, &frame)?;
         Ok(())
     }

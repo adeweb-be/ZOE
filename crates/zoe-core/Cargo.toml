@@ -12,9 +12,11 @@ publish.workspace = true
 blake3.workspace = true
 libc.workspace = true
 redb.workspace = true
+ring.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 xxhash-rust.workspace = true
+zeroize.workspace = true
 zoe-pickle = { path = "../zoe-pickle" }
 zstd.workspace = true
 
@@ -32,6 +34,9 @@ zoe-core = { workspace = true, features = ["testing"] }
 # zoe-pickle with `Heap::new_reference`, which the tests use to build
 # records.
 zoe-pickle = { path = "../zoe-pickle", features = ["testing"] }
+# The reader of the known-answer vector of encryption at rest,
+# `tests/data/encryption.json`.
+serde_json.workspace = true
 
 [lints]
 workspace = true

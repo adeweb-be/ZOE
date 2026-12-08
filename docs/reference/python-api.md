@@ -4,8 +4,8 @@ The `zoedb` wheel gives the package `zoe`. The extension module `zoe._zoe` holds
 
 | Module | What it gives |
 | --- | --- |
-| `zoe` | `Storage`, `WrongThread`, `fork`, `__version__` |
-| `zoe.storage` | the module of `zoe.Storage` and `zoe.WrongThread` |
+| `zoe` | `Storage`, `WrongThread`, `EncryptionKeyError`, `fork`, `__version__` |
+| `zoe.storage` | the module of `zoe.Storage`, `zoe.WrongThread` and `zoe.EncryptionKeyError` |
 | `zoe.zeo` | `ClientStorage`, `Sequence`, `EXTENSIONS` |
 | `zoe.kv` | `Namespace`, `scan_all`, `SCAN_LIMIT`, `MAX_KEY`, `MAX_TTL` |
 | `zoe.policy` | `MergePolicy`, `validate`, `install`, `read`, and the constants of a merge policy |
@@ -16,7 +16,7 @@ The `zoedb` wheel gives the package `zoe`. The extension module `zoe._zoe` holds
 | `zoe.testing` | the test layers and `ZoeServer` |
 | `zoe.plone` | the Plone integration, with the extra `zoedb[plone]` |
 
-`import zoe` does not import ZODB. `zoe.Storage` and `zoe.WrongThread` import `zoe.storage`, and so ZODB, at their first use.
+`import zoe` does not import ZODB. `zoe.Storage`, `zoe.WrongThread` and `zoe.EncryptionKeyError` import `zoe.storage`, and so ZODB, at their first use.
 
 ## `zoe.Storage`
 
@@ -27,6 +27,7 @@ zoe.Storage(
     max_blob_size=None, staging_memory=None, quota=None, structural_merges=None,
     structural_merge_classes=None, posting_dicts=None, resolution_log=None, early_locks=False,
     early_lock_classes=None, native_reader=True, outbox_max_age=None,
+    encryption_key_file=None, encryption_key_command=None,
 )
 ```
 
@@ -54,6 +55,8 @@ A ZODB storage in the directory `path`, in this process. The open creates the di
 | `early_locks` | `False` | Turn on the early write-intent locks of ADR 0044, part B, for the classes of `early_lock_classes`. |
 | `early_lock_classes` | `None` | The hot classes, each as `module.name`. Each must be a leaf record. A class of tier 1 raises `ValueError`. |
 | `native_reader` | `True` | With `True`, `zoe.reader.install` and `zoe.plone` give the reader of ZOE to the connections of a database on the storage; with `False`, they give nothing. The storage keeps it as the attribute `native_reader`. |
+| `encryption_key_file` | `None` | A file that holds the wrapping key of an encrypted store (ADR 0065): 64 hexadecimal digits or the base64 of 32 bytes. A new store with a key is encrypted, and no payload reaches its files in plain bytes. See [Encryption at rest](../guide/encryption.md). |
+| `encryption_key_command` | `None` | A command that prints the wrapping key. The storage runs it with no shell at the open. It does not go with `encryption_key_file`. Without both, the key comes from `ZOE_ENCRYPTION_KEY_FILE`, `ZOE_ENCRYPTION_KEY_COMMAND` or the key text in `ZOE_ENCRYPTION_KEY`. |
 
 It implements `IBlobStorageRestoreable`, `IStorageCurrentRecordIteration`, `IStorageIteration`, `IStorageUndoable` and `IExternalGC`, and the interfaces that they extend: `IStorage`, `IBlobStorage` and `IStorageRestoreable`. Its methods beyond these interfaces:
 
@@ -99,17 +102,23 @@ The open installs handlers of SIGTERM and SIGHUP that close the stores of the pr
 
 A fork folder opens as any store folder, read-only too. A `pack` of a fork raises `StorageError`.
 
+An encrypted store opens only with its key. A missing key, a wrong key, a key for a plain store and a source that gives no key raise `zoe.EncryptionKeyError`. Until a later build seals the blob files, an encrypted store refuses a blob: `temporaryDirectory`, `storeBlob` and `restoreBlob` raise `ZODB.POSException.Unsupported`.
+
 ## `zoe.fork`
 
 ```python
 zoe.fork(base, path, *, at=None, base_blob_dir=None)
 ```
 
-Make a fork of the closed store in the folder `base`, in the new folder `path`, and return the fork tid as 8 bytes (ADR 0063). The fork tid is the newest tid of the base at or before `at`, 8 bytes, or the last tid of the base. `base_blob_dir` is the blob directory of the base when it is not `blobs` in `base`. A folder `path` that holds a file raises `OSError`. A missing base, a base that a writer holds, a base packed after the fork tid and an `at` before the first transaction of the base raise `StorageError`, and the call writes nothing. It is `zoe fork` of the command line (see [Forks](../guide/forks.md)).
+Make a fork of the closed store in the folder `base`, in the new folder `path`, and return the fork tid as 8 bytes (ADR 0063). The fork tid is the newest tid of the base at or before `at`, 8 bytes, or the last tid of the base. `base_blob_dir` is the blob directory of the base when it is not `blobs` in `base`. A folder `path` that holds a file raises `OSError`. A missing base, a base that a writer holds, a base packed after the fork tid and an `at` before the first transaction of the base raise `StorageError`, and the call writes nothing. It is `zoe fork` of the command line (see [Forks](../guide/forks.md)). The key of an encrypted base comes from `ZOE_ENCRYPTION_KEY_FILE`, `ZOE_ENCRYPTION_KEY_COMMAND` or `ZOE_ENCRYPTION_KEY`, and the fork is encrypted with a data key of its own.
 
 ## `zoe.WrongThread`
 
 A subclass of `StorageTransactionError`. Only the thread that calls `tpc_begin` can call `store`, `checkCurrentSerialInTransaction` and `tpc_vote` in the transaction. Another thread gets `WrongThread`, and the call changes nothing. Any thread can call `tpc_finish` and `tpc_abort`.
+
+## `zoe.EncryptionKeyError`
+
+A subclass of `StorageError`, in `zoe.storage` (ADR 0065). The open of `zoe.Storage` raises it when the store is encrypted and no key was given, when a key was given for a plain store, when the key is not the key of the store, and when the source of the key fails: a file that does not read, a command that fails, runs more than 30 seconds or prints no key, two sources. The text gives the key ids and names the source, never a key.
 
 ## `zoe.storage.Unavailable`
 

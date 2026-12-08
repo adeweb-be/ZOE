@@ -14,7 +14,8 @@
       section does not set the key. An empty value counts as not set. The
       twin takes the same values as the key. ZConfig gives each value as
       text, and zoe.config converts it, so that an empty value of any key
-      reaches the twin.
+      reaches the twin. zoe.Storage reads the twins of encryption-key-file
+      and encryption-key-command itself, with ZOE_ENCRYPTION_KEY.
     </description>
     <key name="path" datatype="string">
       <description>
@@ -220,6 +221,26 @@
         takes the Python path. The default is 1 second.
       </description>
     </key>
+    <key name="encryption-key-file" datatype="string">
+      <description>
+        A file that holds the wrapping key of an encrypted store: 64
+        hexadecimal digits or the base64 of 32 bytes. A new store with a
+        key is encrypted, and an encrypted store opens only with its key.
+        A leading ~ is the home directory. zoe.Storage reads the twin
+        ZOE_ENCRYPTION_KEY_FILE itself, with ZOE_ENCRYPTION_KEY_COMMAND and
+        ZOE_ENCRYPTION_KEY, the key text: a key that the section names wins
+        over them, and two of them raise EncryptionKeyError.
+      </description>
+    </key>
+    <key name="encryption-key-command" datatype="string">
+      <description>
+        A command that prints the wrapping key of an encrypted store, such
+        as the command line of a KMS. It splits on white space into a
+        program and its arguments, and runs with no shell at each open. A
+        failure, a run of more than 30 seconds or an output that is not a
+        key raises EncryptionKeyError. Give a file or a command, not both.
+      </description>
+    </key>
   </sectiontype>
 
   <sectiontype name="ssl">
@@ -383,6 +404,21 @@
         over the outbox-max-age of the section.
       </description>
     </key>
+    <key name="encryption-key-file" datatype="string">
+      <description>
+        A file that holds the wrapping key of this store, an encrypted
+        store. A leading ~ is the home directory. A store that names no key
+        takes it from ZOE_ENCRYPTION_KEY_FILE, ZOE_ENCRYPTION_KEY_COMMAND or
+        ZOE_ENCRYPTION_KEY, the key text.
+      </description>
+    </key>
+    <key name="encryption-key-command" datatype="string">
+      <description>
+        A command that prints the wrapping key of this store. The server
+        runs it once at its start, with no shell. Give a file or a command,
+        not both.
+      </description>
+    </key>
   </sectiontype>
 
   <sectiontype name="zoe-server">
@@ -419,6 +455,24 @@
         A vote that stores into the store while it holds its quota or more
         fails with StorageError. The quota key of a storage subsection sets
         the quota of that store. No quota by default.
+      </description>
+    </key>
+    <key name="encryption-key-file" datatype="string">
+      <description>
+        A file that holds the wrapping key of the store of path, an
+        encrypted store. A leading ~ is the home directory. The key of a
+        storage subsection names the key of that store. A store that names
+        no key takes it from ZOE_ENCRYPTION_KEY_FILE,
+        ZOE_ENCRYPTION_KEY_COMMAND or ZOE_ENCRYPTION_KEY, the key text,
+        which reach the server through its environment. The key itself is
+        never a key of the section.
+      </description>
+    </key>
+    <key name="encryption-key-command" datatype="string">
+      <description>
+        A command that prints the wrapping key of the store of path. The
+        server runs it once at its start, with no shell. Give a file or a
+        command, not both.
       </description>
     </key>
     <key name="listen" datatype="string">

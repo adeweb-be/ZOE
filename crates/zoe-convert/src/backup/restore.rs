@@ -6,7 +6,8 @@ use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use zoe_core::{Mark, RestoredKept, Store, TextDelta, Tid, Txn};
+use zoe_core::crypt::WrappingKey;
+use zoe_core::{Mark, Options, RestoredKept, Store, TextDelta, Tid, Txn};
 
 use super::chain::{DumpFile, chain};
 use super::dump::{DumpReader, Entry, Head, check_hash};
@@ -83,6 +84,18 @@ pub struct Restored {
 /// work directory. A work directory that exists fails the call, because
 /// another restore can be writing into it.
 pub fn restore(dir: &Path, target: &Path) -> Result<Restored, Error> {
+    restore_with(dir, target, None)
+}
+
+/// Restore the store in the backup directory `dir` into `target`, as
+/// [`restore`] does. With the wrapping key `key`, the new store is
+/// encrypted (ADR 0065, section 11): plain dumps and a key give an
+/// encrypted store.
+pub fn restore_with(
+    dir: &Path,
+    target: &Path,
+    key: Option<&WrappingKey>,
+) -> Result<Restored, Error> {
     check_target(target)?;
     let dumps = chain(dir)?;
     if dumps.is_empty() {
@@ -108,7 +121,7 @@ pub fn restore(dir: &Path, target: &Path) -> Result<Restored, Error> {
         }
         Err(error) => return Err(io_error(&work, error)),
     }
-    let restored = build(&dumps, &work)
+    let restored = build(&dumps, &work, key)
         .and_then(|report| {
             fs::rename(&work, target).map_err(|source| io_error(target, source))?;
             Ok(report)
@@ -120,9 +133,14 @@ pub fn restore(dir: &Path, target: &Path) -> Result<Restored, Error> {
     restored
 }
 
-/// Build the store in `work` from `dumps`, which the caller checked.
-fn build(dumps: &[DumpFile], work: &Path) -> Result<Restored, Error> {
-    let store = Store::open(work)?;
+/// Build the store in `work` from `dumps`, which the caller checked, with
+/// the wrapping key `key` of an encrypted store.
+fn build(dumps: &[DumpFile], work: &Path, key: Option<&WrappingKey>) -> Result<Restored, Error> {
+    let options = Options {
+        encryption_key: key.cloned(),
+        ..Options::default()
+    };
+    let store = Store::open_with(work, options)?;
     let mut report = Restored {
         dumps: 0,
         transactions: 0,

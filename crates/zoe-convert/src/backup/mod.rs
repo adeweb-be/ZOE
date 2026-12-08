@@ -37,7 +37,7 @@ mod tests;
 
 pub use backup::{Backup, backup};
 pub use check::{BackupCheck, verify_backup};
-pub use restore::{Restored, restore};
+pub use restore::{Restored, restore, restore_with};
 
 /// Return the `Dump` error of the dump file `path`.
 fn damaged(path: &Path, reason: String) -> Error {

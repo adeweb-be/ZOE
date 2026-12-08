@@ -17,7 +17,7 @@ use xxhash_rust::xxh3::xxh3_64;
 use crate::backend::Backend;
 use crate::blob::{BlobFile, PendingBlob};
 use crate::error::{Result, ZoeError};
-use crate::format::{self, FrameError, KeySpace, window};
+use crate::format::{self, Frames, KeySpace, window};
 use crate::store::Store;
 use crate::types::{Oid, Tid};
 
@@ -125,23 +125,12 @@ pub(crate) fn corrupt_mark(key: &[u8]) -> ZoeError {
     ZoeError::CorruptMark { oid, tid }
 }
 
-/// Return the error of a frame that `decode_frame_in` refused: `Format`
-/// for a frame of a newer format, else `corrupt`.
-fn refused(error: FrameError, row: &str, corrupt: ZoeError) -> ZoeError {
-    match error {
-        FrameError::Unsupported { offset, value } => ZoeError::Format(format!(
-            "{row}: header byte {offset} is {value:#04x}, which this build cannot read"
-        )),
-        _ => corrupt,
-    }
-}
-
-/// Decode the mark `key` with its frame `bytes`, in a store whose branch
-/// id is `branch`.
-fn decode_mark(key: &[u8], bytes: &[u8], branch: u32) -> Result<Mark> {
+/// Decode the mark `key` with its frame `bytes`, as `frames` read it.
+fn decode_mark(key: &[u8], bytes: &[u8], frames: &Frames) -> Result<Mark> {
     let (oid, tid, owner) = window::split_mark_key(key).ok_or_else(|| corrupt_mark(key))?;
-    let frame = format::decode_frame_in(KeySpace::PackMarks, key, bytes, branch)
-        .map_err(|e| refused(e, "a mark", corrupt_mark(key)))?;
+    let frame = frames
+        .decode(KeySpace::PackMarks, key, bytes)
+        .map_err(|e| e.or_damaged("a mark", corrupt_mark(key)))?;
     let set = window::decode_mark(&frame.data).ok_or_else(|| corrupt_mark(key))?;
     Ok(Mark {
         oid,
@@ -151,25 +140,29 @@ fn decode_mark(key: &[u8], bytes: &[u8], branch: u32) -> Result<Mark> {
     })
 }
 
-/// Decode the kept revision of `oid` at `tid` with its frame `bytes`, in a
-/// store whose branch id is `branch`. A record frame that fails is
-/// `CorruptRecord`, and a blob record that fails `CorruptBlob`.
-pub(crate) fn decode_kept(oid: Oid, tid: Tid, bytes: &[u8], branch: u32) -> Result<Kept> {
+/// Decode the kept revision of `oid` at `tid` with its frame `bytes`, as
+/// `frames` read it. Each frame inside opens under its own key space and
+/// key. A record frame that fails is `CorruptRecord`, and a blob record
+/// that fails `CorruptBlob`.
+pub(crate) fn decode_kept(oid: Oid, tid: Tid, bytes: &[u8], frames: &Frames) -> Result<Kept> {
     let key = format::record_key(oid, tid);
     let row = format!("kept revision of oid {oid:?}, tid {tid:?}");
     let corrupt = || ZoeError::CorruptRecord { oid, tid };
-    let outer = format::decode_frame_in(KeySpace::PackKept, &key, bytes, branch)
-        .map_err(|e| refused(e, &row, corrupt()))?;
+    let outer = frames
+        .decode(KeySpace::PackKept, &key, bytes)
+        .map_err(|e| e.or_damaged(&row, corrupt()))?;
     let (pack, record, blob) = window::decode_kept(&outer.data).ok_or_else(corrupt)?;
-    let data = format::decode_frame_in(KeySpace::Records, &key, record, branch)
-        .map_err(|e| refused(e, &row, corrupt()))?
+    let data = frames
+        .decode(KeySpace::Records, &key, record)
+        .map_err(|e| e.or_damaged(&row, corrupt()))?
         .data
         .into_owned();
     let blob = blob
         .map(|blob| {
-            format::decode_frame_in(KeySpace::Blobs, &key, blob, branch)
+            frames
+                .decode(KeySpace::Blobs, &key, blob)
                 .and_then(|frame| format::blob::decode_blob(&frame.data))
-                .map_err(|e| refused(e, &row, ZoeError::CorruptBlob { oid, tid }))
+                .map_err(|e| e.or_damaged(&row, ZoeError::CorruptBlob { oid, tid }))
         })
         .transpose()?;
     Ok(Kept { pack, data, blob })
@@ -192,7 +185,7 @@ pub(crate) fn mark_keys(
     from: (Oid, Tid),
     to: (Oid, Tid),
 ) -> Result<BTreeSet<Vec<u8>>> {
-    let branch = backend.branch();
+    let frames = backend.frames();
     let start = format::record_key(from.0, from.1);
     let end = next_key(format::record_key(to.0, to.1));
     let mut keys = BTreeSet::new();
@@ -213,7 +206,7 @@ pub(crate) fn mark_keys(
             if !inside {
                 return Err(corrupt_mark(key));
             }
-            decode_mark(key, bytes, branch)?;
+            decode_mark(key, bytes, frames)?;
             keys.insert(key.clone());
             cursor = Excluded(key.clone());
         }
@@ -231,7 +224,7 @@ pub(crate) fn keys_after(
     after: Option<&[u8]>,
     limit: usize,
 ) -> Result<Vec<Vec<u8>>> {
-    let branch = backend.branch();
+    let frames = backend.frames();
     let from = after.map_or(Unbounded, Excluded);
     let rows = backend.mark_rows(from, Unbounded, limit)?;
     let mut keys: Vec<Vec<u8>> = Vec::with_capacity(rows.len());
@@ -240,7 +233,7 @@ pub(crate) fn keys_after(
         if last.is_some_and(|last| key.as_slice() <= last) {
             return Err(corrupt_mark(&key));
         }
-        decode_mark(&key, &bytes, branch)?;
+        decode_mark(&key, &bytes, frames)?;
         keys.push(key);
     }
     Ok(keys)
@@ -313,7 +306,7 @@ impl Store {
     /// read is `CorruptMark`, and a frame of a newer format `Format`. A
     /// fork holds no mark.
     pub fn marks(&self, after: Option<(Oid, Tid, &str)>, limit: usize) -> Result<Vec<Mark>> {
-        let branch = self.backend.branch();
+        let frames = self.backend.frames();
         let mut cursor = match after {
             Some((oid, tid, owner)) => Some(window::mark_key(oid, tid, owner).ok_or(
                 ZoeError::InvalidMark("an owner is empty or longer than 255 bytes"),
@@ -328,7 +321,7 @@ impl Store {
             if cursor.as_ref().is_some_and(|last| key <= last) {
                 return Err(corrupt_mark(key));
             }
-            marks.push(decode_mark(key, bytes, branch)?);
+            marks.push(decode_mark(key, bytes, frames)?);
             cursor = Some(key.clone());
         }
         Ok(marks)
@@ -343,7 +336,7 @@ impl Store {
         after: Option<(Oid, Tid)>,
         limit: usize,
     ) -> Result<Vec<KeptRevision>> {
-        let branch = self.backend.branch();
+        let frames = self.backend.frames();
         let from = after.map(|(oid, tid)| format::record_key(oid, tid));
         let rows =
             self.backend
@@ -356,7 +349,7 @@ impl Store {
                 return Err(ZoeError::CorruptRecord { oid, tid });
             }
             last = Some(*key);
-            let revision = decode_kept(oid, tid, bytes, branch)?;
+            let revision = decode_kept(oid, tid, bytes, frames)?;
             kept.push(KeptRevision {
                 oid,
                 tid,
@@ -375,7 +368,7 @@ impl Store {
         let rows = self.backend.kept_rows(Included(&key), Included(&key), 1)?;
         match rows.first() {
             Some((found, bytes)) if *found == key => Ok(Some(
-                decode_kept(oid, tid, bytes, self.backend.branch())?.pack,
+                decode_kept(oid, tid, bytes, self.backend.frames())?.pack,
             )),
             _ => Ok(None),
         }
@@ -471,7 +464,7 @@ impl Store {
     /// finding names the revision, never the owner.
     pub fn verify_marks(&self) -> Result<MarkCheck> {
         let mut check = MarkCheck::default();
-        let branch = self.backend.branch();
+        let frames = self.backend.frames();
         let mut cursor: Option<Vec<u8>> = None;
         loop {
             let from = cursor.as_deref().map_or(Unbounded, Excluded);
@@ -487,7 +480,7 @@ impl Store {
                 }
                 cursor = Some(key.clone());
                 let parsed = window::split_mark_key(key);
-                match decode_mark(key, bytes, branch) {
+                match decode_mark(key, bytes, frames) {
                     Ok(_) => check.marks += 1,
                     Err(error) => check.findings.push(MarkFinding {
                         oid: parsed.map(|(oid, _, _)| oid),
@@ -510,7 +503,7 @@ impl Store {
 
     /// Add the check of every kept revision to `check`.
     fn verify_kept(&self, mut check: MarkCheck) -> Result<MarkCheck> {
-        let branch = self.backend.branch();
+        let frames = self.backend.frames();
         let mut cursor: Option<[u8; 16]> = None;
         loop {
             let from = cursor.as_ref().map_or(Unbounded, Excluded);
@@ -529,7 +522,7 @@ impl Store {
                     return Ok(check);
                 }
                 cursor = Some(*key);
-                if let Err(error) = decode_kept(oid, tid, bytes, branch) {
+                if let Err(error) = decode_kept(oid, tid, bytes, frames) {
                     check
                         .findings
                         .push(finding(format!("a kept revision does not read: {error}")));

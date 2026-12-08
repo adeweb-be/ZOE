@@ -45,11 +45,18 @@ impl Folder {
     /// directory is `blobs` in the folder. The call writes nothing in the
     /// blob directory and in its parent, also when it repairs the store.
     pub fn open_with_blob_dir(path: impl AsRef<Path>, blob_dir: Option<&Path>) -> Result<Self> {
-        let path = path.as_ref();
         let options = Options {
             blob_dir: blob_dir.map(Path::to_path_buf),
             ..Options::default()
         };
+        Self::open_with(path, options)
+    }
+
+    /// Open the store in the folder `path` for reads only, as
+    /// [`Folder::open`] does, with `options`: the blob directory and the
+    /// wrapping key of an encrypted store (ADR 0065).
+    pub fn open_with(path: impl AsRef<Path>, options: Options) -> Result<Self> {
+        let path = path.as_ref();
         let store = Store::open_read_only_repairing(path, options).map_err(|e| match e {
             ZoeError::Io(e) if e.kind() == std::io::ErrorKind::NotFound => Error::NoStore {
                 path: path.display().to_string(),

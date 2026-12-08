@@ -149,8 +149,8 @@ impl<S: Deref<Target = Store>> Txn<S> {
         let Some((_, frame)) = store.backend.text_rows(at, at, 1)?.pop() else {
             return Err(ZoeError::CorruptTxn { tid });
         };
-        let branch = store.backend.branch();
-        let (_, undone) = crate::text::decode_in(&prefix, &key, &frame, branch)?;
+        let frames = store.backend.frames();
+        let (_, undone) = crate::text::decode_in(&prefix, &key, &frame, frames)?;
         if keys::decode_payload(&undone).is_err() {
             return Err(crate::text::corrupt(&prefix, &key));
         }

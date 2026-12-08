@@ -107,7 +107,7 @@ impl Pack<'_> {
     /// a mark names it.
     pub(super) fn plan_kept(&mut self, batch: usize) -> Result<Vec<Removal>> {
         let rows = self.rows();
-        let branch = rows.branch();
+        let frames = rows.frames();
         let mut removals = Vec::new();
         loop {
             let after = match self.sweep.kept {
@@ -141,7 +141,7 @@ impl Pack<'_> {
                 self.sweep.kept = Cursor::After(*key);
                 // A kept revision that does not read stops the pack, also
                 // when a mark keeps it.
-                let kept = mark::decode_kept(oid, tid, bytes, branch)?;
+                let kept = mark::decode_kept(oid, tid, bytes, frames)?;
                 let named = mark::keys_of(&marks, oid, tid);
                 if !self.keeping.marked(oid, tid, &named) {
                     removals.push(Removal {

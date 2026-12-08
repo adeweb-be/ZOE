@@ -25,6 +25,12 @@
 //! key of the delta and its payload count in `staging-memory`, and a
 //! payload that does not fit goes to the spill file.
 //!
+//! In an encrypted store, each spill file has a key of its own, made at
+//! random when the file is created. The key lives in the memory of the
+//! transaction only. Each spilled pickle is sealed under it, so the file
+//! holds no pickle in plain bytes. The hash in the index is the hash of
+//! the plain pickle.
+//!
 //! A spill file is never part of the durable store. Nothing syncs it or
 //! `staging/`: the transaction reads the file in the same process, and a
 //! crash ends the transaction. A transaction removes its spill file when it
@@ -42,6 +48,7 @@ use xxhash_rust::xxh3::xxh3_64;
 
 use super::Encoded;
 use crate::backend::{NewPayload, Payload};
+use crate::crypt::SpillKey;
 use crate::error::{Result, ZoeError};
 use crate::format::{self, Codec};
 use crate::kv::Flavour;
@@ -62,6 +69,9 @@ pub(crate) struct StagingArea {
     /// True when the store is open for reads only. Then the area writes
     /// nothing.
     read_only: bool,
+    /// True when the store is encrypted. Then each spill file seals its
+    /// pickles.
+    sealed: bool,
     /// Tells if `staging/` exists.
     ready: Mutex<bool>,
     /// The number of the next spill file.
@@ -71,13 +81,15 @@ pub(crate) struct StagingArea {
 impl StagingArea {
     /// Return the staging area of the store directory `dir`. Each
     /// transaction keeps at most `memory` bytes of pickles in memory. The
-    /// area of a read-only store writes nothing. This reads nothing:
-    /// `open` checks the directory.
-    pub(crate) fn new(dir: Arc<dyn Dir>, memory: usize, read_only: bool) -> Self {
+    /// area of a read-only store writes nothing. The spill files of an
+    /// area with `sealed` seal their pickles. This reads nothing: `open`
+    /// checks the directory.
+    pub(crate) fn new(dir: Arc<dyn Dir>, memory: usize, read_only: bool, sealed: bool) -> Self {
         Self {
             dir,
             memory,
             read_only,
+            sealed,
             ready: Mutex::new(false),
             next: AtomicU64::new(0),
         }
@@ -125,10 +137,20 @@ impl StagingArea {
         // The creation fails when the name exists, as a file or as a
         // symbolic link. So a spill file is always new and empty, and a
         // write never goes through a link.
+        let key = if self.sealed {
+            Some(SpillKey::new()?)
+        } else {
+            None
+        };
         let n = self.next.fetch_add(1, Ordering::Relaxed);
         let name = format!("{STAGING_DIR}/{n}.spill");
         let file = self.dir.create_new(&name)?;
-        Ok(Spill { name, file, len: 0 })
+        Ok(Spill {
+            name,
+            file,
+            len: 0,
+            key,
+        })
     }
 }
 
@@ -138,18 +160,38 @@ struct Spill {
     file: Box<dyn StorageBackend>,
     /// The number of bytes in the file.
     len: u64,
+    /// The key of the file in an encrypted store.
+    key: Option<SpillKey>,
 }
 
 impl Spill {
-    /// Write `data` at the end of the file and return its offset.
+    /// Write `data` at the end of the file and return its offset. In an
+    /// encrypted store, write `data` sealed.
     ///
     /// Nothing syncs the file, because it is never durable data. The same
     /// process reads it back, and a crash ends the transaction.
     fn append(&mut self, data: &[u8]) -> io::Result<u64> {
         let offset = self.len;
-        self.file.write(offset, data)?;
-        self.len += data.len() as u64;
+        let sealed;
+        let bytes = match &mut self.key {
+            Some(key) => {
+                sealed = key.seal(data);
+                &sealed[..]
+            }
+            None => data,
+        };
+        self.file.write(offset, bytes)?;
+        self.len += bytes.len() as u64;
         Ok(offset)
+    }
+
+    /// Return the number of bytes that the file holds for a pickle of
+    /// `len` bytes.
+    fn stored_len(&self, len: usize) -> usize {
+        match self.key {
+            Some(_) => len + SpillKey::overhead(),
+            None => len,
+        }
     }
 }
 
@@ -158,7 +200,8 @@ enum Pickle {
     /// In memory.
     Memory(Vec<u8>),
     /// In the spill file, at `offset`, with `len` bytes whose xxh3-64 hash
-    /// is `hash`.
+    /// is `hash`. In an encrypted store, `len` and `hash` are those of the
+    /// pickle before the seal.
     Spilled { offset: u64, len: usize, hash: u64 },
 }
 
@@ -741,8 +784,16 @@ impl Staging {
             .spill
             .as_ref()
             .expect("a spilled pickle has a spill file");
-        let mut bytes = vec![0; len];
+        let mut bytes = vec![0; spill.stored_len(len)];
         spill.file.read(offset, &mut bytes)?;
+        if let Some(key) = &spill.key {
+            bytes = key.open(&bytes).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("a spilled pickle in {} does not open", spill.name),
+                )
+            })?;
+        }
         if xxh3_64(&bytes) != hash {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -774,7 +825,7 @@ mod tests {
     /// `memory` bytes of pickles in memory.
     fn area(memory: usize) -> (MemVfs, StagingArea) {
         let vfs = MemVfs::new();
-        let area = StagingArea::new(Arc::new(vfs.clone()), memory, false);
+        let area = StagingArea::new(Arc::new(vfs.clone()), memory, false, false);
         (vfs, area)
     }
 

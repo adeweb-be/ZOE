@@ -3,12 +3,11 @@
 //!
 //! A build without a mechanism never gives data from a row, a table, a
 //! frame or an op of that mechanism. Of the mechanisms of phase 7, this
-//! build has the forks, the outbox, the derivations, the marks and the
-//! kept revisions (`Mechanism::built`). The open of a fork reads the fork rows
-//! (`crate::fork::ForkInfo`). So every open refuses a store that holds a
-//! declared `meta` row, the ephemeral marker or a declared table of
-//! another mechanism, with `Format`, and the message names the mechanism.
-//! A store holds a `meta` row when its key is
+//! build has each one but the retention window (`Mechanism::built`). The
+//! open of a fork reads the fork rows (`crate::fork::ForkInfo`). So every
+//! open refuses a store that holds a declared `meta` row, the ephemeral
+//! marker or a declared table of another mechanism, with `Format`, and the
+//! message names the mechanism. A store holds a `meta` row when its key is
 //! in `meta`, whatever its value. It holds a table when the table exists,
 //! also when the table holds no row. It holds the ephemeral marker when
 //! `kv_ephemeral` has a row with the empty key (`fork::is_marker_key`).
@@ -63,6 +62,7 @@ impl Mechanism {
             Mechanism::Forks
                 | Mechanism::Outbox
                 | Mechanism::Derivations
+                | Mechanism::Encryption
                 | Mechanism::Marks
                 | Mechanism::KeptRevisions
         )
