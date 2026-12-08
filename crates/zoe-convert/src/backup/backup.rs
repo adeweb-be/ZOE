@@ -3,7 +3,7 @@
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
-use zoe_core::{Store, Tid};
+use zoe_core::{Store, Tid, ZoeError};
 
 use super::chain::{chain, dump_name, parse_name};
 use super::dump::write_dump;
@@ -64,7 +64,19 @@ pub struct Backup {
 ///
 /// For an exact dump, no writer changes the store during the call. A
 /// read-only open makes sure of this.
+///
+/// A fork fails with `Fork` before the call creates or reads anything in
+/// `dir` (ADR 0063, section 10): a dump of the overlay alone does not
+/// restore.
 pub fn backup(store: &Store, dir: &Path) -> Result<Backup, Error> {
+    if let Some(info) = store.fork_info() {
+        return Err(Error::Store(ZoeError::Fork(format!(
+            "the store is a fork of {} at the tid {}, and a backup of a fork does not restore: \
+             zoe convert --to-data-fs keeps the whole fork in one Data.fs",
+            info.base.display(),
+            info.tid.repr()
+        ))));
+    }
     create_dirs(dir).map_err(|source| io_error(dir, source))?;
     let _lock = lock_dir(dir)?;
     remove_temp_files(dir)?;

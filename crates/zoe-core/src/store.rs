@@ -1034,13 +1034,20 @@ impl Store {
     /// a crash after it a store of this format. Any other format, and a
     /// store of format 4 or 3 that holds a declaration of format 5, fail
     /// with `Format` and get no write.
+    ///
+    /// A fork is of this format, so the call writes nothing in it. Then it
+    /// reads the format of the base, and fails with `Fork` that names the
+    /// base when the base has another format: the call never writes the
+    /// base (ADR 0063, section 10).
     pub fn migrate(dir: impl AsRef<Path>) -> Result<Migrated> {
         let dir = dir.as_ref();
         if !Self::exists(dir) {
             let text = format!("no store in {}", dir.display());
             return Err(ZoeError::Io(io::Error::new(io::ErrorKind::NotFound, text)));
         }
-        Self::migrate_in(OsVfs::new(dir)?, SystemClock)
+        let migrated = Self::migrate_in(OsVfs::new(dir)?, SystemClock)?;
+        crate::fork::check_base_format(dir)?;
+        Ok(migrated)
     }
 
     /// Move the store in `vfs` to the format of this build, as `migrate`

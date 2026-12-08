@@ -5,7 +5,8 @@
 //!   descriptions, the undo log, the sequences, both kinds of namespace,
 //!   the text deltas, the derivations, and the messages and the consumers
 //!   of the outbox. The reads hold from the backlog of the write-ahead log,
-//!   after the fold and after a reopen.
+//!   after the fold and after a reopen. A put of a derivation checks a
+//!   record that the fold wrote to the tables.
 //! - A byte scan of every file of the store, the segments of the log and
 //!   the spill files included, finds none of the pickles, the texts, the
 //!   namespace values, the messages, the users and the descriptions. The
@@ -23,7 +24,10 @@
 //!   and each stored frame is sealed under one of them.
 //! - A fork of an encrypted store is encrypted under its own data key, and
 //!   one key opens every level; a level whose row does not open names its
-//!   folder.
+//!   folder. The derivations of the base read through the fork, and a put
+//!   of the fork on a record of the base goes to the overlay, sealed. The
+//!   pack of the overlay keeps every read, and the rows that it writes
+//!   again are sealed.
 //! - An encrypted store takes no blob: `Unsupported`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -409,6 +413,14 @@ fn every_key_space_reads_back_from_the_log_after_the_fold_and_after_a_reopen() {
     check_reads(&store, &expected);
     store.fold().unwrap();
     check_reads(&store, &expected);
+    // The put reads its record in the tables: the fold took the backlog.
+    let (&oid, &(_, tid)) = expected.records.iter().next().unwrap();
+    let folded = marker("folded-derivation", 0).into_bytes();
+    store
+        .derivation_put(oid, tid, KIND, "folded", &folded, None)
+        .unwrap();
+    let got = store.derivation_get(oid, tid, KIND, "folded").unwrap();
+    assert_eq!(got, Some(folded));
     workload(&store, &mut expected, 3);
     drop(store);
     let store = Store::open_with(&dir, options(Some(&key))).unwrap();
@@ -776,6 +788,19 @@ fn a_fork_of_an_encrypted_store_is_encrypted_and_one_key_opens_every_level() {
     for (&oid, (pickle, tid)) in &expected.records {
         assert_eq!(store.load(oid).unwrap(), (pickle.clone(), *tid));
     }
+    // The derivations of the base read through the fork, and a put on a
+    // record of the base goes to the overlay.
+    for (&(oid, tid), value) in &expected.derived {
+        let got = store.derivation_get(oid, tid, KIND, "").unwrap();
+        assert_eq!(got.as_ref(), Some(value));
+    }
+    let (&base_oid, &(_, base_tid)) = expected.records.iter().next().unwrap();
+    let derived = marker("fork-derivation", 0).into_bytes();
+    store
+        .derivation_put(base_oid, base_tid, KIND, "fork", &derived, None)
+        .unwrap();
+    let got = store.derivation_get(base_oid, base_tid, KIND, "fork");
+    assert_eq!(got.unwrap(), Some(derived));
     let oid = new_oid(&store);
     let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
     txn.store(oid, Tid::ZERO, marker("fork-pickle", 0).as_bytes())
@@ -796,11 +821,56 @@ fn a_fork_of_an_encrypted_store_is_encrypted_and_one_key_opens_every_level() {
         let got = store.kv_get(Flavour::Durable, "registry", row).unwrap();
         assert_eq!(got.as_ref(), Some(value));
     }
+    // The fork writes a record of the base twice. The pack of the overlay
+    // removes the older revision and writes the row of its transaction
+    // again, with the other record that stays.
+    let mut base_records = expected.records.iter().skip(1);
+    let (&twice, &(_, twice_serial)) = base_records.next().unwrap();
+    let (&once, &(_, once_serial)) = base_records.next().unwrap();
+    let pack_user = marker("fork-pack-user", 0);
+    let mut txn = store.tpc_begin(pack_user.as_bytes(), b"", b"").unwrap();
+    txn.store(twice, twice_serial, marker("fork-pack-old", 0).as_bytes())
+        .unwrap();
+    txn.store(once, once_serial, marker("fork-pack-kept", 0).as_bytes())
+        .unwrap();
+    txn.vote().unwrap();
+    let first = txn.finish().unwrap();
+    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+    txn.store(twice, first, marker("fork-pack-new", 0).as_bytes())
+        .unwrap();
+    txn.vote().unwrap();
+    let second = txn.finish().unwrap();
+    let report = store.pack(second).unwrap();
+    assert_eq!(report.records, 1);
+    let new = (marker("fork-pack-new", 0).into_bytes(), second);
+    assert_eq!(store.load(twice).unwrap(), new);
+    let kept = (marker("fork-pack-kept", 0).into_bytes(), first);
+    assert_eq!(store.load(once).unwrap(), kept);
+    let row = store
+        .iterator(Some(first), Some(first))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.user, pack_user.as_bytes());
+    assert_eq!(row.records.len(), 1);
+    for frame in testing::stored_frames(&store).unwrap() {
+        assert_eq!(frame.frame[1], FLAG_SEALED, "{:?}", frame.space);
+    }
     drop(store);
     let mut markers = expected.markers.clone();
     markers.push(marker("fork-pickle", 0));
     markers.push(marker("fork-value", 0));
     markers.push(marker("fork-message", 0));
+    markers.push(marker("fork-derivation", 0));
+    for what in [
+        "fork-pack-user",
+        "fork-pack-old",
+        "fork-pack-kept",
+        "fork-pack-new",
+    ] {
+        markers.push(marker(what, 0));
+    }
     let hits = found(&files(&fork_dir), &markers);
     assert!(hits.is_empty(), "{hits:?}");
     assert!(files(&base_dir) == base_files, "a byte of the base changed");

@@ -245,7 +245,11 @@ impl<'a> RedbWrite<'a> {
         write: &DerivationWrite<'_>,
         backlog: &dyn Backlog,
     ) -> Result<u64> {
-        let (removed, change) = derivation::stage(&self.txn, write, backlog)?;
+        let writer = derivation::Writer {
+            frames: self.frames,
+            fork_tid: self.fork_tid,
+        };
+        let (removed, change) = derivation::stage(&self.txn, write, backlog, writer)?;
         self.change += change;
         Ok(removed)
     }

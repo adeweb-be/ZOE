@@ -6,7 +6,7 @@ use std::path::Path;
 use zoe_core::{Oid, Options, PackReport, Store, Tid, ZoeError};
 
 use crate::diff::{self, Change};
-use crate::model::{Object, Revision, note};
+use crate::model::{Base, Object, Revision, note};
 use crate::snapshot::Snapshot;
 use crate::space::{self, PathSpace, Progress, Space};
 use crate::{Error, Result, state};
@@ -70,6 +70,16 @@ impl Folder {
     /// write call fails with `ReadOnly`.
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    /// Return the base of the folder when the folder is a fork (ADR 0063):
+    /// the folder of the base and the fork tid. A store that is not a fork
+    /// gives `None`.
+    pub fn base(&self) -> Option<Base> {
+        self.store.fork_info().map(|info| Base {
+            path: info.base.display().to_string(),
+            tid: info.tid,
+        })
     }
 
     /// Return the tid of the last transaction of the store.

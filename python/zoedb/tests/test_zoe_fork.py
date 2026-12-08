@@ -10,7 +10,9 @@ reads the base as of the fork tid and writes into its own folder only:
 - `undo` of a transaction of the fork gives the object of the base back;
 - a blob of the base reads through the fork, and a new blob lands in the
   fork;
-- `pack` of a fork raises `StorageError`, and removes no revision.
+- `pack` of a fork removes an older revision of the fork, and keeps the
+  revisions of the base (`test_zoe_fork_pack.py` tests the pack of a fork
+  in full).
 
 `zoe.fork` makes a fork from the folder of a closed base, at a tid, and
 `zoe.Storage.fork` makes one from an open storage at its last tid. A fork
@@ -20,7 +22,6 @@ through `<zoe>`.
 
 import hashlib
 import os
-import time
 
 import pytest
 import transaction
@@ -166,24 +167,23 @@ def test_a_blob_of_the_base_reads_and_a_new_blob_lands_in_the_fork(fork):
     assert files(base) == before
 
 
-def test_pack_of_a_fork_raises_storage_error(fork):
-    path, base, _ = fork
+def test_pack_of_a_fork_packs_the_overlay_only(fork):
+    path, base, tids = fork
+    before = files(base)
     storage = zoe.Storage(path)
     db = DB(storage)
     with db.transaction() as conn:
         conn.root()["second"]["title"] = "changed in the fork"
         oid = conn.root()["second"]._p_oid
+    with db.transaction() as conn:
+        conn.root()["second"]["title"] = "changed again in the fork"
+    tid = storage.lastTransaction()
+    assert len(storage.history(oid, size=10)) == 3
+    db.pack()
     history = storage.history(oid, size=10)
-    assert len(history) == 2
-    with pytest.raises(StorageError, match="fork"):
-        storage.pack(time.time(), None)
-    with pytest.raises(StorageError):
-        db.pack()
+    assert [entry["tid"] for entry in history] == [tid, tids[1]]
     db.close()
-    # The refused pack removed no revision.
-    storage = zoe.Storage(path)
-    assert storage.history(oid, size=10) == history
-    storage.close()
+    assert files(base) == before
 
 
 def test_zoe_fork_takes_a_tid_and_refuses_a_folder_that_holds_a_file(base, tmp_path):
