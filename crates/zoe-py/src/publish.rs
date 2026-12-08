@@ -53,6 +53,11 @@ impl Published {
         CALLBACKS.with_borrow(|running| running.contains(&self.key()))
     }
 
+    /// Return the last published tid, without a wait.
+    pub(crate) fn last(&self) -> Tid {
+        *self.lock()
+    }
+
     /// Wait until `tid` is published, and return the last published tid.
     ///
     /// A callback that asks for the last tid does not wait, because the

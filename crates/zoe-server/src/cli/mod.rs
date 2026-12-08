@@ -117,8 +117,8 @@ enum Command {
     /// tid, one JSON line each, from its admin port, and follow the new
     /// ones.
     Feed(feed::FeedArgs),
-    /// Drain a storage of zoe serve into maintenance mode, or resume it,
-    /// through its admin port.
+    /// Call the admin port of zoe serve: drain a storage into maintenance
+    /// mode or resume it, and manage the named consumers of its feed.
     Admin(admin::AdminArgs),
     /// Check the checksums, the blob files, the references and the classes
     /// of a store, or compare the dumps of a backup directory with it, and

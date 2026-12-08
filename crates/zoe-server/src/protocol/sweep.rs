@@ -93,6 +93,19 @@ fn sweep(name: &str, store: &Store, stopping: &Stopping) {
     }
 }
 
+/// Log the WARN line of a subscribe that made the dropped consumer
+/// `consumer` of `topic` of the storage `storage` live again (ADR 0064,
+/// section 4). The empty topic is the topic of the feed. A subscribe of
+/// the extension `outbox` and of the admin port log it.
+pub(crate) fn revived(storage: &str, topic: &str, consumer: &str) {
+    tracing::warn!(
+        storage,
+        topic,
+        consumer,
+        "a subscribe made a dropped consumer of the outbox live again"
+    );
+}
+
 /// Give `metrics` the messages after the position of each live consumer
 /// of the outbox of `store`. A store without an outbox reads nothing.
 fn measure(name: &str, store: &Store, metrics: &Metrics) {

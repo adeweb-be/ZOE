@@ -200,6 +200,11 @@ impl PoolTransaction {
         self.txn().kv_set(flavour, name, key, value, ttl).await
     }
 
+    /// Stage a message of the outbox, as `Transaction::outbox_put` does.
+    pub async fn outbox_put(&mut self, topic: &[u8], payload: &[u8]) -> Result<(), Error> {
+        self.txn().outbox_put(topic, payload).await
+    }
+
     /// Stage a delete of a key of a namespace, as `Transaction::kv_delete`
     /// does.
     pub async fn kv_delete(

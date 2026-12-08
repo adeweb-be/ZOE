@@ -51,6 +51,16 @@
 //! starts the thread of the sweep steps, whose step after a put makes the
 //! put durable.
 //!
+//! The outbox (ADR 0064): `outbox_put` stages a message in a transaction,
+//! as `kv_set` stages a write. `outbox_subscribe`, `outbox_read`,
+//! `outbox_acknowledge` and `outbox_unsubscribe` run outside any
+//! transaction, each one call of the core. A read gives the messages of the
+//! published commits only. The thread of the sweep steps starts at the
+//! open of a store with an outbox, or at the first message, and removes
+//! the messages that every live consumer passed. It runs no Python, so it
+//! keeps each consumer that it drops, and the next outbox call or `close`
+//! logs it.
+//!
 //! `table` holds the table of the open transactions and the part of the
 //! storage that the watcher shares. `resolution_log` holds the resolution
 //! log, and `blob` the take of a blob file.
@@ -85,6 +95,7 @@ use crate::catalog;
 use crate::derivation;
 use crate::errors::{self, Failure, p64, u64_of};
 use crate::kv;
+use crate::outbox;
 use crate::publish::{Publication, Published};
 use crate::sequence::Sequence;
 use crate::signals;
@@ -180,9 +191,14 @@ impl Intents {
     }
 }
 
-/// The thread that runs the sweep steps of the ephemeral namespaces of a
-/// store, once a minute. It holds a weak reference to the store, so it
-/// never keeps the store open between two steps, and it runs no Python.
+/// The consumers of the outbox that the sweep steps dropped and that no
+/// call logged yet: the topic and the name of each.
+type Dropped = Arc<Mutex<Vec<(String, String)>>>;
+
+/// The thread that runs the sweep steps of the ephemeral namespaces and of
+/// the outbox of a store, once a minute. It holds a weak reference to the
+/// store, so it never keeps the store open between two steps, and it runs
+/// no Python: it keeps the consumers that a step drops in `Dropped`.
 /// `stop` stops it and waits for its end, so a step that runs ends before
 /// the store closes. The drop only tells it to stop.
 struct Sweeper {
@@ -193,15 +209,18 @@ struct Sweeper {
 }
 
 impl Sweeper {
-    /// Start the thread of `store`. Return `None` when the system gives no
-    /// thread: the expired keys then stay until a later open.
-    fn start(store: &StoreRef) -> Option<Self> {
+    /// Start the thread of `store`, which keeps the consumers that it
+    /// drops in `dropped`. Return `None` when the system gives no thread:
+    /// the expired keys and the passed messages then stay until a later
+    /// open.
+    fn start(store: &StoreRef, dropped: &Dropped) -> Option<Self> {
         let weak = Arc::downgrade(&store.0);
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let signal = Arc::clone(&stop);
+        let dropped = Arc::clone(dropped);
         let thread = thread::Builder::new()
             .name("zoe-sweep".to_owned())
-            .spawn(move || sweep(&weak, &signal))
+            .spawn(move || sweep(&weak, &signal, &dropped))
             .ok()?;
         Some(Self {
             stop,
@@ -233,10 +252,15 @@ impl Drop for Sweeper {
 }
 
 /// Run a sweep step of `store` once a minute, until `stop` or until the
-/// store closes. When a step takes `SWEEP_LIMIT` keys, the next step runs
-/// at once. A step that fails waits for the next minute: a read-only or a
-/// halted store runs no step.
-fn sweep(store: &Weak<Owned>, stop: &(Mutex<bool>, Condvar)) {
+/// store closes. When a step takes `SWEEP_LIMIT` keys or removes
+/// `SWEEP_LIMIT` messages, the next step runs at once. A step that fails
+/// waits for the next minute: a read-only or a halted store runs no step.
+/// Keep each consumer of the outbox that a step drops in `dropped`.
+fn sweep(
+    store: &Weak<Owned>,
+    stop: &(Mutex<bool>, Condvar),
+    dropped: &Mutex<Vec<(String, String)>>,
+) {
     let (stopped, changed) = stop;
     let is_stopped = || *lock(stopped);
     loop {
@@ -253,8 +277,13 @@ fn sweep(store: &Weak<Owned>, stop: &(Mutex<bool>, Condvar)) {
             let Some(owned) = store.upgrade() else {
                 return;
             };
-            let full =
-                matches!(owned.store.sweep(SWEEP_LIMIT), Ok(swept) if swept.taken == SWEEP_LIMIT);
+            let full = match owned.store.sweep(SWEEP_LIMIT) {
+                Ok(swept) => {
+                    lock(dropped).extend(swept.dropped.iter().cloned());
+                    swept.full(SWEEP_LIMIT)
+                }
+                Err(_) => false,
+            };
             // A close during the step leaves the last share here, so the
             // database closes on this thread.
             drop(owned);
@@ -273,10 +302,15 @@ pub(crate) struct Storage {
     /// The absolute path of the store directory.
     path: String,
     read_only: bool,
-    published: Published,
+    /// The last published tid. The store reads it for the outbox too.
+    published: Arc<Published>,
     /// The thread of the sweep steps, from the open of a store with
-    /// ephemeral namespaces or from the first ephemeral write.
+    /// ephemeral namespaces or an outbox, from the first ephemeral write,
+    /// from the first message or from the first put of a derivation.
     sweeper: Mutex<Option<Sweeper>>,
+    /// The consumers of the outbox that the sweep steps dropped and that
+    /// no call logged yet.
+    dropped: Dropped,
     /// The resolution log (ADR 0042), if `resolution_log` names one.
     resolution_log: Option<Arc<ResolutionLog>>,
     /// True when the database of the storage gives each Connection the
@@ -367,7 +401,7 @@ impl Storage {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         if let Some(store) = &store {
-            *sweeper = Sweeper::start(store);
+            *sweeper = Sweeper::start(store, &self.dropped);
         }
         drop(sweeper);
         // The share drops without the GIL, as each share of a call does.
@@ -378,6 +412,17 @@ impl Storage {
     /// stops it without the GIL.
     fn take_sweeper(&self) -> Option<Sweeper> {
         lock(&self.sweeper).take()
+    }
+
+    /// Log the consumers of the outbox that the sweep steps dropped since
+    /// the last call, under the logger `zoe.storage`.
+    fn log_dropped(&self, py: Python<'_>) {
+        // The guard drops at the end of this statement, before the log runs
+        // Python code.
+        let dropped = std::mem::take(&mut *lock(&self.dropped));
+        for (topic, consumer) in dropped {
+            outbox::log_dropped(py, &self.path, &topic, &consumer);
+        }
     }
 
     /// Stage a namespace write in `transaction` with `stage`, as `store`
@@ -470,7 +515,10 @@ impl Storage {
     /// staged pickles that one transaction keeps in memory, 0 or more;
     /// `None` keeps the default of the store, 16 MiB. `quota` is the quota
     /// of the store, in bytes, 1 or more; `None` sets no quota. The core
-    /// takes it as `Options::quota`.
+    /// takes it as `Options::quota`. `outbox_max_age` is the bound of the
+    /// outbox in seconds, 0 or more: the sweep drops a consumer that falls
+    /// behind by more. `None` keeps the default of the store, 7 days. The
+    /// core takes it as `Options::outbox_max_age`.
     ///
     /// The open installs the handlers of SIGTERM and SIGHUP that close the
     /// stores of the process, each only when its action is the default
@@ -480,7 +528,7 @@ impl Storage {
         path, *, read_only = false, lock_timeout = None, blob_dir = None, pack_gc = true,
         compression = None, cache_size = None, max_record_size = None,
         max_transaction_size = None, max_blob_size = None, staging_memory = None,
-        quota = None, structural_merges = None,
+        quota = None, outbox_max_age = None, structural_merges = None,
         structural_merge_classes = None, posting_dicts = None, resolution_log = None,
         catalog_memory = None,
         catalog_window_tids = None, catalog_window_seconds = None, catalog_rebase_rows = None,
@@ -501,6 +549,7 @@ impl Storage {
         max_blob_size: Option<u64>,
         staging_memory: Option<u64>,
         quota: Option<u64>,
+        outbox_max_age: Option<f64>,
         structural_merges: Option<&str>,
         structural_merge_classes: Option<HashMap<String, String>>,
         posting_dicts: Option<&str>,
@@ -572,6 +621,11 @@ impl Storage {
         options.max_transaction_size = size_limit("max_transaction_size", max_transaction_size)?;
         options.max_blob_size = size_limit("max_blob_size", max_blob_size)?;
         options.quota = size_limit("quota", quota)?;
+        if let Some(seconds) = outbox_max_age {
+            options.outbox_max_age = Duration::try_from_secs_f64(seconds).map_err(|_| {
+                PyValueError::new_err("outbox_max_age is a number of seconds, 0 or more")
+            })?;
+        }
         if let Some(bytes) = staging_memory {
             options.staging_memory = usize::try_from(bytes)
                 .map_err(|_| PyValueError::new_err("staging_memory is too large"))?;
@@ -606,6 +660,11 @@ impl Storage {
                 Ok::<_, ZoeError>((store, last, path))
             })
             .map_err(|error| core(py, error))?;
+        // A read of the outbox gives the messages of the commits whose
+        // callback ran.
+        let published = Arc::new(Published::new(last));
+        let last_published = Arc::clone(&published);
+        store.set_published(Arc::new(move || last_published.last()));
         let shared = Arc::new(Shared::new(store));
         signals::register(&shared);
         if let Err(error) = signals::install(py) {
@@ -624,8 +683,9 @@ impl Storage {
             shared,
             path: path.to_string_lossy().into_owned(),
             read_only,
-            published: Published::new(last),
+            published,
             sweeper: Mutex::new(None),
+            dropped: Arc::default(),
             resolution_log,
             server_writes: AtomicBool::new(false),
             catalog: Mutex::new(None),
@@ -633,7 +693,8 @@ impl Storage {
         };
         let store = storage.opened(py)?;
         let (ephemeral, registered) = py.detach(move || {
-            let ephemeral = store.has_ephemeral_namespaces().unwrap_or(false);
+            let ephemeral = store.has_ephemeral_namespaces().unwrap_or(false)
+                || store.has_outbox().unwrap_or(false);
             let registered = store
                 .kv_scan(Flavour::Durable, zoe_catalog::NAMESPACE, None, None, 1)
                 .is_ok_and(|keys| !keys.is_empty());
@@ -1098,6 +1159,127 @@ impl Storage {
 
     /// Tell if the storage has derivations: a `zoe.Storage` always has.
     fn derivations_supported(&self) -> bool {
+        true
+    }
+
+    /// Stage the message `payload` on `topic` in `transaction`, with the
+    /// rules of `kv_set` (ADR 0064, section 1). `topic` is the UTF-8 bytes
+    /// of a text of 1 to 255 bytes, and `payload` bytes of at most 1 MiB.
+    /// The message commits or aborts with the transaction, takes no lock,
+    /// and keeps the order of the calls. A bad topic or payload raises
+    /// `ValueError`. A read-only storage refuses the call. The first
+    /// message starts the thread of the sweep steps, which removes the
+    /// messages that every live consumer passed.
+    fn outbox_put(
+        &self,
+        py: Python<'_>,
+        topic: &[u8],
+        payload: &[u8],
+        transaction: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        self.log_dropped(py);
+        let topic = outbox::topic(topic)?;
+        self.stage_kv(py, transaction, |txn| Ok(txn.outbox_put(topic, payload)?))?;
+        self.start_sweeper(py);
+        Ok(())
+    }
+
+    /// Subscribe the consumer `consumer` to `topic`, both the UTF-8 bytes
+    /// of their text, and return its position as 8 bytes (ADR 0064,
+    /// section 2). A new consumer starts at the last published tid. A live
+    /// consumer keeps its position. A dropped consumer becomes live again at
+    /// the last published tid, and the call logs one warning under the
+    /// logger `zoe.storage`. A read-only storage raises `ReadOnlyError`.
+    /// The call releases the GIL.
+    fn outbox_subscribe<'py>(
+        &self,
+        py: Python<'py>,
+        topic: &[u8],
+        consumer: &[u8],
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        self.log_dropped(py);
+        self.writable(py)?;
+        let (topic, consumer) = (outbox::topic(topic)?, outbox::consumer(consumer)?);
+        let store = self.opened(py)?;
+        let subscribed = py
+            .detach(move || store.outbox_subscribe(topic, consumer))
+            .map_err(|e| core(py, e))?;
+        if subscribed.revived {
+            outbox::log_revived(py, &self.path, topic, consumer);
+        }
+        Ok(p64(py, subscribed.position.0))
+    }
+
+    /// Return the messages of `topic` after `after`, 8 bytes, or after the
+    /// position of `consumer` when `after` is `None`: a list of `(tid,
+    /// index, payload)`, with `tid` and `payload` as bytes, in commit order,
+    /// at most `limit` and at most 1,000, up to the message that brings the
+    /// payloads to 1 MiB. A read gives the messages of the published commits
+    /// only, does not wait and does not move the position. An unknown
+    /// consumer raises `ValueError`, and a dropped one
+    /// `zoe.storage.ConsumerDropped`. The call releases the GIL.
+    #[pyo3(signature = (topic, consumer, after = None, limit = 1000))]
+    fn outbox_read<'py>(
+        &self,
+        py: Python<'py>,
+        topic: &[u8],
+        consumer: &[u8],
+        after: Option<&Bound<'_, PyAny>>,
+        limit: i64,
+    ) -> PyResult<outbox::Read<'py>> {
+        self.log_dropped(py);
+        let (topic, consumer) = (outbox::topic(topic)?, outbox::consumer(consumer)?);
+        let after = outbox::after(after)?;
+        let limit = usize::try_from(outbox::limit(limit)?).unwrap_or(usize::MAX);
+        let store = self.opened(py)?;
+        let messages = py
+            .detach(move || store.outbox_read(topic, consumer, after, limit))
+            .map_err(|e| core(py, e))?;
+        let messages = messages
+            .into_iter()
+            .map(|message| (message.tid, message.index, message.payload))
+            .collect();
+        Ok(outbox::read(py, messages))
+    }
+
+    /// Move the position of `consumer` of `topic` to `tid`, 8 bytes, when
+    /// `tid` is after it, and return the position. The position never goes
+    /// back. A `tid` after the last published tid raises `ValueError`. The
+    /// write is durable when the call returns. A read-only storage raises
+    /// `ReadOnlyError`. The call releases the GIL.
+    fn outbox_acknowledge<'py>(
+        &self,
+        py: Python<'py>,
+        topic: &[u8],
+        consumer: &[u8],
+        tid: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        self.log_dropped(py);
+        self.writable(py)?;
+        let (topic, consumer) = (outbox::topic(topic)?, outbox::consumer(consumer)?);
+        let tid = Tid(u64_of(tid)?);
+        let store = self.opened(py)?;
+        let position = py
+            .detach(move || store.outbox_acknowledge(topic, consumer, tid))
+            .map_err(|e| core(py, e))?;
+        Ok(p64(py, position.0))
+    }
+
+    /// Remove the consumer `consumer` of `topic`. A consumer that does not
+    /// exist changes nothing. A read-only storage raises `ReadOnlyError`.
+    /// The call releases the GIL.
+    fn outbox_unsubscribe(&self, py: Python<'_>, topic: &[u8], consumer: &[u8]) -> PyResult<()> {
+        self.log_dropped(py);
+        self.writable(py)?;
+        let (topic, consumer) = (outbox::topic(topic)?, outbox::consumer(consumer)?);
+        let store = self.opened(py)?;
+        py.detach(move || store.outbox_unsubscribe(topic, consumer))
+            .map(drop)
+            .map_err(|e| core(py, e))
+    }
+
+    /// Tell if the storage has the outbox: a `zoe.Storage` always has.
+    fn outbox_supported(&self) -> bool {
         true
     }
 
@@ -1997,6 +2179,22 @@ impl Storage {
         Ok(py.detach(|| store.lock_table_is_empty()))
     }
 
+    /// Run one sweep step of the store, and return the messages of the
+    /// outbox that it removed. Log each consumer that it dropped. This is
+    /// a private hook for the tests: the thread of the sweep steps runs a
+    /// step once a minute.
+    #[pyo3(name = "_sweep_step")]
+    fn sweep_step(&self, py: Python<'_>) -> PyResult<usize> {
+        self.writable(py)?;
+        let store = self.opened(py)?;
+        let swept = py
+            .detach(move || store.sweep(SWEEP_LIMIT))
+            .map_err(|e| core(py, e))?;
+        lock(&self.dropped).extend(swept.dropped);
+        self.log_dropped(py);
+        Ok(swept.messages)
+    }
+
     /// Close the storage: abort its open transactions and close the store.
     /// The storage refuses every later call. A call that runs when `close`
     /// starts keeps the store open until it returns.
@@ -2026,6 +2224,7 @@ impl Storage {
         // The entries hold Python references, so they drop while the thread
         // is attached.
         drop(entries);
+        self.log_dropped(py);
     }
 }
 

@@ -33,7 +33,7 @@ impl Session {
         }
         let subscribed = self.store.outbox_subscribe(topic, consumer)?;
         if subscribed.revived {
-            revived(&self.storage.name, topic, consumer);
+            crate::protocol::sweep::revived(&self.storage.name, topic, consumer);
         }
         Ok(p64(subscribed.position.0))
     }
@@ -83,18 +83,6 @@ impl Session {
         self.store.outbox_unsubscribe(topic, consumer)?;
         Ok(Value::Nil)
     }
-}
-
-/// Log the WARN line of a subscribe that made the dropped consumer
-/// `consumer` of `topic` of the storage `storage` live again (ADR 0064,
-/// section 4). The empty topic is the topic of the feed.
-pub(crate) fn revived(storage: &str, topic: &str, consumer: &str) {
-    tracing::warn!(
-        storage,
-        topic,
-        consumer,
-        "a subscribe made a dropped consumer of the outbox live again"
-    );
 }
 
 /// A topic: bin, the UTF-8 bytes of the text.

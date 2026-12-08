@@ -5,8 +5,9 @@
 //! frame passes its checksum or gives a finding. It reads and hashes each
 //! blob file. It reads each transaction row, each sequence row, each row
 //! of the KV namespaces (`Store::verify_kv`), each text delta
-//! (`Store::verify_text`) and each part of each derivation
-//! (`Store::verify_derivations`). Of each oid, the newest record is the
+//! (`Store::verify_text`), each part of each derivation
+//! (`Store::verify_derivations`), and each message and each consumer of the
+//! outbox (`Store::verify_outbox`). Of each oid, the newest record is the
 //! current record. A current record gives
 //! its class, from the class pickle alone, and its persistent references,
 //! from `zoe_pickle::persistent_ids`. No unpickler runs.
@@ -27,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde_json::{Value, json};
-use zoe_core::{Held, KindTotals, Oid, PackReport, Store, StoredFormat, Tid, ZoeError};
+use zoe_core::{Consumer, Held, KindTotals, Oid, PackReport, Store, StoredFormat, Tid, ZoeError};
 use zoe_pickle::{decode_class_key, persistent_ids};
 
 use crate::walk::OidVersions;
@@ -138,6 +139,12 @@ pub struct Verification {
     /// The derivations that read whole and have their record, by kind:
     /// their number and their bytes.
     pub derivations: BTreeMap<String, KindTotals>,
+    /// The messages of the outbox that read whole, by topic.
+    pub messages: BTreeMap<String, u64>,
+    /// The consumers of the outbox whose rows read whole, in key order.
+    pub consumers: Vec<Consumer>,
+    /// The messages that a live consumer of their topic did not pass.
+    pub pending: u64,
     /// The record keys, deletions too.
     pub records: u64,
     /// The oids with a current record.
@@ -302,6 +309,7 @@ pub fn verify(store: &Store, known: Option<&BTreeSet<String>>) -> Verification {
     namespaces(store, &mut report);
     text_deltas(store, &mut report);
     derivations(store, &mut report);
+    outbox(store, &mut report);
     let mut walk = Walk::default();
     records(store, &mut report, &mut walk);
     report.object_count = store.object_count();
@@ -458,6 +466,41 @@ fn derivations(store: &Store, report: &mut Verification) {
         };
         report.checksums.push(FrameProblem {
             oid: finding.oid,
+            tid: finding.tid,
+            error: format!("{what}: {}", finding.problem),
+        });
+    }
+}
+
+/// Read every message and every consumer row of the outbox. Each problem
+/// is a finding in the checksums, with the tid of a message. Its text
+/// names the topic, and the index of a message or the name of a consumer,
+/// never a payload.
+fn outbox(store: &Store, report: &mut Verification) {
+    let check = match store.verify_outbox() {
+        Ok(check) => check,
+        Err(error) => {
+            report.checksums.push(frame_problem(None, error));
+            return;
+        }
+    };
+    report.messages = check.topics;
+    report.consumers = check.consumers;
+    report.pending = check.pending;
+    for finding in check.findings {
+        let mut what = match (&finding.consumer, finding.index) {
+            (Some(consumer), _) => format!("consumer {consumer:?}"),
+            (None, Some(index)) => format!("message {index}"),
+            (None, None) => "row of the outbox".to_owned(),
+        };
+        if let Some(topic) = &finding.topic {
+            what = format!("{what} of topic {topic:?}");
+        }
+        if let Some(tid) = finding.tid {
+            what = format!("{what} at tid {}", tid.repr());
+        }
+        report.checksums.push(FrameProblem {
+            oid: None,
             tid: finding.tid,
             error: format!("{what}: {}", finding.problem),
         });

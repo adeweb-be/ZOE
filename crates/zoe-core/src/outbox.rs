@@ -767,9 +767,10 @@ impl Store {
     /// position did not move since the read of the bound. Then it removes,
     /// in key order, at most `limit` messages that every live consumer of
     /// their topic passed, with the consumers of before the drops: the
-    /// messages that only a dropped consumer held go at the next step. A
-    /// topic without a live consumer keeps no message at or before
-    /// `until`. A key that does not parse stays, and so does each message
+    /// messages that only a dropped consumer held go at the next step. It
+    /// reads the tables only, so a message of a commit that the log did
+    /// not fold yet goes at a later step. A topic without a live consumer
+    /// keeps no message at or before `until`. A key that does not parse stays, and so does each message
     /// of a topic with a consumer row that does not read. Return the number
     /// of messages that it removed and the topic and the name of each
     /// consumer that it dropped.
