@@ -8,13 +8,19 @@
 - The `<zoe>` section and the `zoe://` URI give the key source.
 - The errors are Python exceptions. A missing key, a wrong key, a key
   for a plain store, two sources and a key command that fails raise
-  `zoe.EncryptionKeyError`, whose text holds no key. A blob raises
-  `ZODB.POSException.Unsupported`.
+  `zoe.EncryptionKeyError`, whose text holds no key. Without a plain blob
+  directory, a blob raises `StorageError`, which names `plain-blob-dir`.
+- An encrypted store gives ZODB its blobs in a plain blob directory
+  outside the store folder (ADR 0065, section 8): a new directory of mode
+  0700 that the close removes, a read-only copy for `loadBlob` and
+  `temporaryDirectory()`. Its open removes a directory that a crashed
+  storage left, and keeps one that another storage holds.
 - `python -m zoe.serve` passes the key source to `zoe serve` by a path or
   by the environment: the arguments of the server process hold no key.
 """
 
 import base64
+import fcntl
 import os
 import signal
 import stat
@@ -224,26 +230,100 @@ def test_the_errors_are_python_exceptions(tmp_path, monkeypatch):
     zoe.Storage(str(plain)).close()
     refused(plain, "not encrypted", encryption_key_file=str(key_file))
 
-    # An encrypted store takes no blob.
+    # Without a plain blob directory, an encrypted store has no
+    # temporaryDirectory() for ZODB.
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
     storage = zoe.Storage(str(store), encryption_key_file=str(key_file))
     try:
-        with pytest.raises(ZODB.POSException.Unsupported):
+        with pytest.raises(ZODB.POSException.StorageError, match="plain-blob-dir"):
             storage.temporaryDirectory()
-        blob = tmp_path / "blob"
-        blob.write_bytes(b"blob bytes")
-        from ZODB.Connection import TransactionMetaData
-
-        txn = TransactionMetaData()
-        storage.tpc_begin(txn)
-        try:
-            with pytest.raises(ZODB.POSException.Unsupported):
-                storage.storeBlob(
-                    storage.new_oid(), ZERO, record(MARKER), str(blob), "", txn
-                )
-        finally:
-            storage.tpc_abort(txn)
     finally:
         storage.close()
+
+
+# The bytes of the blob of the test.
+BLOB = b"plain bytes of the blob of the test " * 1000
+
+
+def test_an_encrypted_store_gives_zodb_its_blobs_in_a_plain_blob_directory(
+    tmp_path, monkeypatch
+):
+    import transaction
+    import ZODB
+    import ZODB.blob
+
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    key_file = write_key(tmp_path / "key", new_key())
+    store = tmp_path / "store"
+    parent = tmp_path / "plain"
+    parent.mkdir()
+    # A directory that a crashed storage left, one that another storage
+    # holds, and one of another program.
+    for name in ("zoe-plain-left", "zoe-plain-held", "other"):
+        (parent / name).mkdir()
+        (parent / name / "lock").write_bytes(b"")
+        (parent / name / "copy.blob").write_bytes(BLOB)
+    held = open(parent / "zoe-plain-held" / "lock", "rb")
+    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def open_storage(**options):
+        return zoe.Storage(str(store), encryption_key_file=str(key_file), **options)
+
+    storage = open_storage(plain_blob_dir=str(parent))
+    try:
+        names = set(os.listdir(parent))
+        assert {"zoe-plain-held", "other"} < names
+        assert "zoe-plain-left" not in names
+        (made,) = names - {"zoe-plain-held", "other"}
+        assert made.startswith("zoe-plain-")
+        plain = parent / made
+        assert stat.S_IMODE(plain.stat().st_mode) == 0o700
+
+        temporary = storage.temporaryDirectory()
+        assert os.path.dirname(temporary) == str(plain)
+        db = ZODB.DB(storage)
+        with db.transaction() as conn:
+            conn.root()["blob"] = ZODB.blob.Blob(BLOB)
+        with db.transaction() as conn:
+            blob = conn.root()["blob"]
+            blob._p_activate()
+            oid, serial = blob._p_oid, blob._p_serial
+        # ZODB wrote the plain bytes into temporaryDirectory(), and
+        # storeBlob sealed them and removed the file.
+        assert os.listdir(temporary) == []
+        assert zoe.testing.plain_bytes(str(store), [BLOB[:64]]) == []
+
+        path = storage.loadBlob(oid, serial)
+        assert os.path.dirname(path) == str(plain)
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o400
+        with open(path, "rb") as file:
+            assert file.read() == BLOB
+        # The copy stays for the next call. A copy that goes is made again.
+        assert storage.loadBlob(oid, serial) == path
+        os.chmod(path, 0o600)
+        os.remove(path)
+        again = storage.loadBlob(oid, serial)
+        with storage.openCommittedBlobFile(oid, serial) as file:
+            assert file.read() == BLOB
+        assert os.path.exists(again)
+        db.close()
+        assert not plain.exists()
+    finally:
+        storage.close()
+    held.close()
+
+    # A store with blobs needs a plain blob directory at its open. The
+    # variable gives one too.
+    with pytest.raises(ZODB.POSException.StorageError, match="plain-blob-dir"):
+        open_storage()
+    monkeypatch.setenv("ZOE_PLAIN_BLOB_DIR", str(parent))
+    storage = open_storage(read_only=True)
+    try:
+        with storage.openCommittedBlobFile(oid, serial) as file:
+            assert file.read() == BLOB
+    finally:
+        storage.close()
+    transaction.abort()
 
 
 def test_the_section_and_the_uri_give_the_key_source(tmp_path):

@@ -477,9 +477,14 @@ def test_a_filestorage_file_with_a_blob_directory_fails_the_start(layer, tmp_pat
         layer.start_zeo_server(storage_conf, zeo_config())
 
 
-def test_a_client_shares_the_blob_directory_of_the_section(layer, tmp_path):
+def test_a_client_shares_the_blob_directory_of_the_section(
+    layer, tmp_path, monkeypatch
+):
     import ZODB.blob
     from ZEO.ClientStorage import ClientStorage
+
+    # A shared blob directory runs on plain stores only (ADR 0065, D10).
+    monkeypatch.delenv("ZOE_TEST_ENCRYPTION", raising=False)
 
     storage_conf = (
         "<blobstorage>\nblob-dir blobs\n"

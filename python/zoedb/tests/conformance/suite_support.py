@@ -2,10 +2,18 @@
 
 pytest puts the directory of each test module on `sys.path`, so a module of
 this directory imports this module as `suite_support`.
+
+With `ZOE_TEST_ENCRYPTION=1`, the stores of the layers of `zoe.testing`
+are encrypted (ADR 0065, D10). `cases_and_layers` then gives each test of
+`plain_only` the layer `PLAIN_LAYER` too, so the test runs on plain stores.
+`EXPECTED` lists the examples of a doctest that fail on an encrypted
+store, and `expected_failure` tells a failure of them.
 """
 
 import contextlib
 import doctest
+import os
+import re
 import unittest
 
 import zoe.testing
@@ -46,15 +54,99 @@ def class_of(test):
 
 def cases_and_layers(suite, layers=()):
     """Yield each test of suite with the layers of the suites around it,
-    the outer layer first."""
+    the outer layer first. In an encrypted run, a test of `plain_only` gets
+    `PLAIN_LAYER` last."""
     layer = getattr(suite, "layer", None)
     if layer is not None and layer not in layers:
         layers = layers + (layer,)
     if isinstance(suite, unittest.TestSuite):
         for item in suite:
             yield from cases_and_layers(item, layers)
+    elif zoe.testing.encrypted() and plain_only(suite, layers):
+        yield suite, layers + (PLAIN_LAYER,)
     else:
         yield suite, layers
+
+
+# The tests that run on plain stores only in an encrypted run (ADR 0065,
+# D10). An encrypted store refuses `--shared-blob-dir`, so these tests use
+# a blob directory that a client and the server share: ZEO's
+# `BlobWritableCacheTests`, and the blob suite of ZODB for ZEO's
+# `create_storage_shared`, whose tests run in the layer
+# `ClientStorageSharedBlobsBlobTests`. ZEO's `checkStoreAndLoadBlob`
+# compares the bytes of the blob file of the server with the blob.
+PLAIN_CLASSES = {"BlobWritableCacheTests"}
+PLAIN_LAYERS = {"ClientStorageSharedBlobsBlobTests"}
+PLAIN_TESTS = {"BlobAdaptedFileStorageTests.checkStoreAndLoadBlob"}
+
+
+def plain_only(test, layers=()):
+    """Tell if `test`, in `layers`, runs on plain stores only."""
+    if any(getattr(layer, "__name__", None) in PLAIN_LAYERS for layer in layers):
+        return True
+    if isinstance(test, doctest.DocTestCase):
+        return False
+    if class_of(test) in PLAIN_CLASSES:
+        return True
+    return name_of(test) in PLAIN_TESTS
+
+
+class PlainStores:
+    """The layer of a test that runs on plain stores in an encrypted run.
+
+    `testSetUp` turns `ZOE_TEST_ENCRYPTION` off for the test, and
+    `testTearDown` gives it its value back. zope.testrunner names a layer
+    by `__name__` and `__bases__`.
+    """
+
+    __name__ = "PLAIN_LAYER"
+    __bases__ = ()
+
+    def __init__(self):
+        self._value = None
+
+    def setUp(self):
+        pass
+
+    def tearDown(self):
+        pass
+
+    def testSetUp(self):
+        self._value = os.environ.pop("ZOE_TEST_ENCRYPTION", None)
+
+    def testTearDown(self):
+        if self._value is not None:
+            os.environ["ZOE_TEST_ENCRYPTION"] = self._value
+        self._value = None
+
+
+PLAIN_LAYER = PlainStores()
+
+# The examples of a doctest that fail on an encrypted store, by the name of
+# the doctest and the line of the example (ADR 0065, D10).
+EXPECTED = {
+    "blob_transaction_txt": {
+        239: "it counts the savepoint directories in blob_dir/tmp and finds 0, "
+        "because temporaryDirectory() is in the plain blob directory",
+        262: "it counts the savepoint directories in blob_dir/tmp and finds 0, "
+        "because temporaryDirectory() is in the plain blob directory",
+    },
+}
+
+
+def failed_lines(trace):
+    """Return the lines of the examples that failed in the trace of a
+    doctest."""
+    return {int(line) for line in re.findall(r'\.txt", line (\d+), in ', trace)}
+
+
+def expected_failure(test, trace):
+    """Tell if the failure of `test` with `trace` is the failure of the
+    examples of `EXPECTED`, and of no other example, in an encrypted run."""
+    if not zoe.testing.encrypted() or not isinstance(test, doctest.DocTestCase):
+        return False
+    expected = EXPECTED.get(name_of(test))
+    return expected is not None and failed_lines(trace) == set(expected)
 
 
 def select(suite, ids):

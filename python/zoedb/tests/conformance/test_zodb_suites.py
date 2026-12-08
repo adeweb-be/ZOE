@@ -25,7 +25,9 @@ The run collects the suites of ZODB unchanged and runs each test under
 - the test modules of ZODB in `FULL`, on the default storage.
 
 The run skips only the tests in `SKIPS`, each with its reason. ZODB itself
-skips the tests in `OWN_SKIPS`.
+skips the tests in `OWN_SKIPS`. With `ZOE_TEST_ENCRYPTION=1`, the stores are
+encrypted, and two examples of `blob_transaction.txt` fail as
+`suite_support.EXPECTED` says (ADR 0065, D10).
 
 These parts of ZODB do not apply to the storage, so the run does not
 collect them:
@@ -53,7 +55,7 @@ import importlib
 import unittest
 
 import pytest
-from suite_support import cases_and_layers
+from suite_support import cases_and_layers, expected_failure
 from ZODB.tests.TransactionalUndoStorage import TransactionalUndoStorage
 
 import zoe
@@ -208,9 +210,13 @@ def run(suite):
 
 
 def check(result, collected):
-    """Assert that each collected test ran and passed, or has a skip."""
+    """Assert that each collected test ran and passed, or has a skip. In an
+    encrypted run, a doctest can fail in the examples of
+    `suite_support.EXPECTED` alone."""
     problems = [
-        f"{test.id()}\n{trace}" for test, trace in result.failures + result.errors
+        f"{test.id()}\n{trace}"
+        for test, trace in result.failures + result.errors
+        if not expected_failure(test, trace)
     ]
     problems += [
         f"{test.id()}: unexpected success" for test in result.unexpectedSuccesses
