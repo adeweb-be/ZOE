@@ -336,6 +336,8 @@ fn conflict(
     let replayed = match python {
         Some(python) if args.python => {
             drop(store);
+            // The report comes before what the script prints.
+            out.flush()?;
             match python.vote(dir, &line, args.python_script.as_deref()) {
                 Ok(Some(raised)) => Replayed::Raised(raised),
                 Ok(None) => Replayed::Passed,

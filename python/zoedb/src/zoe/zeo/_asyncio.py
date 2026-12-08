@@ -15,6 +15,8 @@ from ZEO.asyncio.futures import run_coroutine_threadsafe
 from ZEO.ClientStorage import ClientStorage as ZEOClientStorage
 from ZODB.POSException import ReadOnlyError, Unsupported
 
+from zoe import zodb
+from zoe.config import client_read_sets
 from zoe.kv import _check_flavour
 
 try:
@@ -266,6 +268,10 @@ class ClientStorage(ZEOClientStorage):
     at the open with `wait` gives the asyncio client of ZEO inside: the
     instance becomes a `ClientStorage` with `native=False`. With
     `native=True`, such a server is a failed connection.
+
+    `read_sets` and `read_sets_limit` are those of `zoe.Storage` (ADR
+    0068), with the twins `ZOE_READ_SETS` and `ZOE_READ_SETS_LIMIT`. A
+    read-only client samples nothing.
     """
 
     def __new__(cls, *args, native=None, **kw):
@@ -293,6 +299,8 @@ class ClientStorage(ZEOClientStorage):
         native=None,
         early_locks=False,
         early_lock_classes=None,
+        read_sets=None,
+        read_sets_limit=None,
         _client_factory=_ClientThread,
         _ssl_section=None,
         _prefetch_references=None,
@@ -304,6 +312,8 @@ class ClientStorage(ZEOClientStorage):
         if early_locks:
             raise ValueError("early-locks on needs the native client: native true")
         self.early_lock_classes = None
+        # A bad setting of the read sets raises before the client connects.
+        rate, limit = client_read_sets(read_sets, read_sets_limit)
         # The asyncio client of ZEO prefetches no references, so it ignores
         # `_prefetch_references`, the key `prefetch-references` of
         # `<zoeclient>`.
@@ -319,6 +329,11 @@ class ClientStorage(ZEOClientStorage):
             if kw.get("ssl_server_hostname") is None:
                 kw["ssl_server_hostname"] = server_hostname
         super().__init__(*args, _client_factory=_client_factory, **kw)
+        # The read sets (ADR 0068). A read-only client samples nothing.
+        self.read_sets = 0.0 if self._is_read_only else rate
+        self.read_sets_limit = limit
+        if self.read_sets > 0:
+            zodb.install_read_sets()
 
     def notify_connected(self, conn, info):
         # The calls of the connection carry the trace context only when the

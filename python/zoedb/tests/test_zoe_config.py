@@ -688,3 +688,67 @@ def test_a_vote_at_the_quota_raises_storage_error_and_a_pack_frees_room(tmp_path
             assert conn.root()["value"] == b"after the pack"
     finally:
         db.close()
+
+
+def test_the_read_sets_and_the_conflict_log_take_their_keys_their_twins_and_the_uri(
+    tmp_path, monkeypatch
+):
+    captured(monkeypatch)
+    options = open_stanza(
+        f"path {tmp_path}",
+        "read-sets 0.25",
+        "read-sets-limit 100",
+        f"conflict-log {tmp_path / 'conflicts.log'}",
+        "conflict-log-size 64MB",
+    )
+    assert options["read_sets"] == 0.25
+    assert options["read_sets_limit"] == 100
+    assert options["conflict_log"] == str(tmp_path / "conflicts.log")
+    assert options["conflict_log_size"] == 64 * 1024**2
+    monkeypatch.setenv(config.twin("read-sets"), "1")
+    monkeypatch.setenv(config.twin("read-sets-limit"), "4000")
+    monkeypatch.setenv(config.twin("conflict-log"), "~/conflicts.log")
+    monkeypatch.setenv(config.twin("conflict-log-size"), "1GB")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    options = open_stanza(f"path {tmp_path}")
+    assert options["read_sets"] == 1.0
+    assert options["read_sets_limit"] == 4000
+    assert options["conflict_log"] == str(tmp_path / "conflicts.log")
+    assert options["conflict_log_size"] == 1024**3
+    factory, _ = config.resolve_uri(
+        f"zoe://{tmp_path}?read-sets=0.5&read-sets-limit=10&conflict-log=/c.log"
+    )
+    options = factory()
+    assert options["read_sets"] == 0.5
+    assert options["read_sets_limit"] == 10
+    assert options["conflict_log"] == "/c.log"
+    assert options["conflict_log_size"] is None
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "read-sets 1.5",
+        "read-sets -0.1",
+        "read-sets many",
+        "read-sets-limit 0",
+        "read-sets-limit 4001",
+        "conflict-log-size 0",
+    ],
+)
+def test_a_bad_value_of_the_read_sets_or_the_conflict_log_names_the_key(tmp_path, line):
+    key = line.split()[0]
+    with pytest.raises(ValueError, match=key):
+        open_stanza(f"path {tmp_path}", line)
+
+
+def test_a_client_takes_the_twins_of_the_read_sets(monkeypatch):
+    assert config.client_read_sets(None, None) == (0.0, 4000)
+    monkeypatch.setenv("ZOE_READ_SETS", "0.5")
+    monkeypatch.setenv("ZOE_READ_SETS_LIMIT", "20")
+    assert config.client_read_sets(None, None) == (0.5, 20)
+    # The value of the section or of the caller wins over its twin.
+    assert config.client_read_sets(1, 30) == (1.0, 30)
+    monkeypatch.setenv("ZOE_READ_SETS", "2")
+    with pytest.raises(ValueError, match="ZOE_READ_SETS"):
+        config.client_read_sets(None, None)
