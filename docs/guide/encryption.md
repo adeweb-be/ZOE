@@ -103,7 +103,7 @@ On Kubernetes, mount the key from a secret as a file, and give its path. A secre
 | `zoe backup`, `zoe verify --backup` | needed: the dumps of an encrypted store are sealed (see [Backup and restore](backup-restore.md#an-encrypted-store)) |
 | `zoe restore` | with a key, the new store is encrypted; sealed dumps need the key that made them |
 | `zoe rekey` | the current key and the new key |
-| `zoe scrub` | none: it checks the stored bytes of the frames and of the blob files, and opens no seal |
+| `zoe scrub` | none: it checks the stored bytes of the frames and of the blob files, and opens no seal. Without the key, it checks the outer frame of a kept revision and of a row of a retention window, and does not read the sealed blob file of a kept revision |
 | `zoe migrate` | none: it reads the format of the store first |
 | `zoe catalog rebuild-text` | refused: an encrypted store has no text index |
 
@@ -132,7 +132,7 @@ zoe rekey --path var/zoe --encryption-key-file /etc/zoe/zoe.key --new-key-file /
 
 After it, the store opens with the new key only. A fork has one row in each folder: run `zoe rekey` on the fork and on each base.
 
-`zoe rekey` does not revoke a key that leaked. The data key stays the same, and the old row stays in the free pages of the database file and in each copy of the folder. A holder of the old key and of such a copy gets the data key. After a leak, make a new data key: restore the dumps of the store into a new store, with the key that made them, then give the new store a new key with `zoe rekey`. Remove the old store, its dumps and their copies.
+`zoe rekey` does not revoke a key that leaked. The data key stays the same, and the old row stays in the free pages of the database file and in each copy of the folder. A holder of the old key and of such a copy gets the data key. After a leak, make a new data key: restore the dumps of the store into a new store, with the key that made them, then give the new store a new key with `zoe rekey`. Remove the old store, its dumps and their copies. The restore wraps the new data key under the leaked key first, and `zoe rekey` leaves that row in the free pages of the new database file, until redb writes over them. So keep the new folder and its copies away from a holder of the leaked key until then.
 
 ## What stays plain
 
@@ -165,8 +165,8 @@ ZODB in the process needs plain files: it opens the path that `loadBlob` gives, 
 
 - It makes the directory in `plain-blob-dir` (`ZOE_PLAIN_BLOB_DIR`, `zoe.Storage(plain_blob_dir=)`), else in `$XDG_RUNTIME_DIR`. Its name starts with `zoe-plain-`, and its mode is `0700`.
 - `loadBlob` puts a plain copy of the blob there, readable only, and gives its path. `plain-blob-cache-size` (`ZOE_PLAIN_BLOB_CACHE_SIZE`, 256 MiB by default) bounds the copies: the oldest go first. A copy whose path `loadBlob` gave in the last minute stays, so the copies can pass the bound for that time.
-- `temporaryDirectory()` is its subdirectory `tmp`. `storeBlob` seals the file that ZODB wrote there into the store, then removes it.
-- The close removes the directory. A process that crashes leaves its directory, and the next open of an encrypted store in the same place removes it.
+- `temporaryDirectory()` is its subdirectory `tmp`. `storeBlob` seals the file that ZODB wrote there into the store, and keeps the file as the plain copy of the blob, under the same bound.
+- The directory stays after the close of the storage: `loadBlob` of a closed storage gives a copy that the directory holds. The directory goes when Python frees the storage. A process that crashes leaves its directory, and the next open of an encrypted store in the same place removes it.
 
 Put `plain-blob-dir` on a file system in memory, as `$XDG_RUNTIME_DIR` is on most Linux systems: a directory on a disk puts plain blob bytes on that disk. macOS and most containers have no `$XDG_RUNTIME_DIR`. There, the open of an encrypted store that holds blobs raises `StorageError`, which names `plain-blob-dir`, and a store without blobs raises it at its first blob.
 
