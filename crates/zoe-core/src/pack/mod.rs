@@ -122,6 +122,21 @@
 //! key at or before F; and the newest clear delta of an index, when the
 //! base holds a text delta of the index at or before F. The overlay keeps
 //! its own `pack_watermark`.
+//!
+//! The marks (ADR 0066, section 7, `keep.rs`). A record that a batch would
+//! remove and that a mark names moves into `pack_kept`, in the same write:
+//! the frame of its record and of its blob record, byte for byte, with the
+//! pack tid. Its blob file stays, and the values of its derivations go. The
+//! rule is the same with and without garbage collection. After the batches
+//! of the records, the pack removes each kept revision that no mark names,
+//! with its blob file behind an intent file. A finish during the pack notes
+//! its keeps and its releases with its oids, and each batch and each step
+//! of that sweep reads them under the commit sequencer, after the marks of
+//! the table, in the order of their commits. With `Options::pack_keep`
+//! false, the pack obeys only the noted keeps: it first removes every mark
+//! of the table that no noted keep sets again, then moves and sweeps as if
+//! only the noted marks existed. A store without a mark packs row for row
+//! as without this rule, and creates no table.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Bound::{Excluded, Included, Unbounded};
@@ -132,8 +147,11 @@ use zoe_pickle::{PersistentId, decode_class_name, persistent_ids};
 use crate::backend::{Backend, TxnMeta};
 use crate::error::{Result, ZoeError};
 use crate::format::text as keys;
+use crate::mark::Keeping;
 use crate::store::Store;
 use crate::types::{Oid, Tid};
+
+mod keep;
 
 /// The oid of the root object.
 const ROOT: Oid = Oid(0);
@@ -176,6 +194,14 @@ pub struct PackReport {
     /// The number of values of derivations that the pack removed with
     /// their records (ADR 0064, section 8).
     pub derivations: u64,
+    /// The number of marked records that the pack moved into `pack_kept`
+    /// (ADR 0066, section 7). `records` does not count them.
+    pub kept: u64,
+    /// The size of the pickles of these records, in bytes.
+    pub kept_bytes: u64,
+    /// The number of marks that the pack removed: only a pack with
+    /// `Options::pack_keep` false removes marks.
+    pub marks: u64,
 }
 
 impl PackReport {
@@ -195,8 +221,9 @@ pub struct ClassTotals {
     pub bytes: u64,
 }
 
-/// The tid and the oids of each finish that a pack must read.
-type Noted = Vec<(Tid, Vec<Oid>)>;
+/// The tid, the oids and the ops of the marks of each finish that a pack
+/// must read: the key of each mark, and true for a keep.
+type Noted = Vec<(Tid, Vec<Oid>, Vec<(Vec<u8>, bool)>)>;
 
 /// The state that a pack shares with the finishes of its store.
 #[derive(Debug, Default)]
@@ -204,8 +231,8 @@ pub(crate) struct PackState {
     /// A pack holds this lock from start to end, so one pack runs at a
     /// time.
     running: Mutex<()>,
-    /// The tid and the oids of each finish since the pack started. It is
-    /// `None` when no pack runs.
+    /// The tid, the oids and the marks of each finish since the pack
+    /// started. It is `None` when no pack runs.
     written: Mutex<Option<Noted>>,
     /// The tid of each `PackCap` that a holder holds.
     caps: Arc<Mutex<Caps>>,
@@ -276,12 +303,17 @@ impl PackState {
 }
 
 impl PackState {
-    /// Note the oids that the finish `tid` wrote, when a pack runs. A
-    /// finish calls this under the commit sequencer, after its backend
-    /// commit.
-    pub(crate) fn note(&self, tid: Tid, oids: impl Iterator<Item = Oid>) {
+    /// Note the oids that the finish `tid` wrote and the ops of its marks,
+    /// when a pack runs. A finish calls this under the commit sequencer,
+    /// after its backend commit.
+    pub(crate) fn note(
+        &self,
+        tid: Tid,
+        oids: impl Iterator<Item = Oid>,
+        marks: Vec<(Vec<u8>, bool)>,
+    ) {
         if let Some(written) = lock(&self.written).as_mut() {
-            written.push((tid, oids.collect()));
+            written.push((tid, oids.collect(), marks));
         }
     }
 
@@ -466,6 +498,20 @@ impl Store {
                 return Err(ZoeError::Closed);
             }
         }
+        // A pack that obeys no mark of the table removes them first, so a
+        // stop or a crash leaves no mark of a record that it removed.
+        if !pack.keeping.table {
+            loop {
+                let keys = pack.plan_marks(batch.max(1))?;
+                if keys.is_empty() {
+                    break;
+                }
+                batch_span(0, 0).in_scope(|| pack.remove_marks(keys))?;
+                if stop() {
+                    return Err(ZoeError::Closed);
+                }
+            }
+        }
         loop {
             let removals = pack.plan(batch.max(1))?;
             if removals.is_empty() {
@@ -475,6 +521,18 @@ impl Store {
                 break;
             }
             batch_span(removals.len(), 0).in_scope(|| pack.remove(removals))?;
+            if stop() {
+                return Err(ZoeError::Closed);
+            }
+        }
+        // The kept revisions that no mark names go after the batches of
+        // the records, so a revision that this pack moved stays.
+        loop {
+            let removals = pack.plan_kept(batch.max(1))?;
+            if removals.is_empty() {
+                break;
+            }
+            batch_span(removals.len(), 0).in_scope(|| pack.remove_kept(removals))?;
             if stop() {
                 return Err(ZoeError::Closed);
             }
@@ -530,10 +588,19 @@ impl Store {
         }
         let clears = pack.take_clears()?;
         pack.account_deltas(&clears);
+        if !pack.keeping.table {
+            loop {
+                let keys = pack.plan_marks(BATCH)?;
+                if keys.is_empty() {
+                    break;
+                }
+                pack.report.marks += keys.len() as u64;
+            }
+        }
         loop {
             let planned = pack.plan(BATCH)?;
             if planned.is_empty() {
-                return Ok(pack.report);
+                break;
             }
             // The selection of a pack. No finish is noted for a dry run,
             // so the mark does not change, and each planned record stays.
@@ -542,6 +609,14 @@ impl Store {
             for removal in &removed {
                 pack.report.derivations += self.derivation_values_of(removal.oid, removal.tid)?;
             }
+        }
+        loop {
+            let planned = pack.plan_kept(BATCH)?;
+            if planned.is_empty() {
+                return Ok(pack.report);
+            }
+            let removed = pack.confirm_kept(planned);
+            pack.account(&removed);
         }
     }
 }
@@ -562,6 +637,12 @@ struct Removal {
     class: String,
     /// The size of the blob file, if the record has a blob.
     blob: Option<u64>,
+    /// The keys of the marks of the table that name the record, as the
+    /// plan read them.
+    marks: Vec<Vec<u8>>,
+    /// True when a mark names the record: the batch moves it into
+    /// `pack_kept`. `confirm` sets it.
+    kept: bool,
 }
 
 /// The parts of a fork that its pack reads (ADR 0063, section 7).
@@ -652,6 +733,10 @@ struct Pack<'s> {
     /// The tids of the deltas at or before T that the pack keeps. A row of
     /// these tids stays, also when it keeps no record.
     kept_tids: HashSet<Tid>,
+    /// The marks that the pack obeys.
+    keeping: Keeping,
+    /// The scans of `pack_marks` and `pack_kept`.
+    sweep: keep::Sweep,
     report: PackReport,
 }
 
@@ -720,6 +805,8 @@ impl<'s> Pack<'s> {
             watermark,
             deltas: DeltaScan::default(),
             kept_tids: HashSet::new(),
+            keeping: Keeping::new(store.pack_keep),
+            sweep: keep::Sweep::default(),
             report: PackReport::default(),
         }
     }
@@ -781,7 +868,8 @@ impl<'s> Pack<'s> {
     /// A pack without garbage collection only keeps their oids.
     fn mark_written(&mut self) -> Result<()> {
         let mut todo = Vec::new();
-        for (tid, oids) in self.store.packing.take() {
+        for (tid, oids, marks) in self.store.packing.take() {
+            self.keeping.note(marks);
             for oid in oids {
                 self.written.insert(oid);
                 if self.gc
@@ -836,6 +924,13 @@ impl<'s> Pack<'s> {
     /// A fork selects records of its overlay alone. Of an oid that its base
     /// holds, the newest record of the overlay at or before T stays.
     fn plan(&mut self, batch: usize) -> Result<Vec<Removal>> {
+        let mut removals = self.select(batch)?;
+        self.read_marks(&mut removals)?;
+        Ok(removals)
+    }
+
+    /// Select the next records to remove, as `plan` says.
+    fn select(&mut self, batch: usize) -> Result<Vec<Removal>> {
         let mut removals = Vec::new();
         while let Some((from, first)) = self.cursor {
             let keys = self.rows().record_keys(from, KEY_CHUNK)?;
@@ -893,13 +988,19 @@ impl<'s> Pack<'s> {
         Ok(data.is_empty())
     }
 
-    /// Return the records of `planned` that the pack removes. A finish
-    /// can link an oid again after the plan. The mark then reaches it, and
-    /// its newest record at or before T stays.
+    /// Return the records of `planned` that the pack removes or moves. A
+    /// finish can link an oid again after the plan. The mark then reaches
+    /// it, and its newest record at or before T stays. A record that a mark
+    /// names, of the table or of a finish noted so far, moves into
+    /// `pack_kept`.
     fn confirm(&self, planned: Vec<Removal>) -> Vec<Removal> {
         planned
             .into_iter()
             .filter(|r| !(r.newest && self.reachable.contains(&r.oid)))
+            .map(|r| Removal {
+                kept: self.keeping.marked(r.oid, r.tid, &r.marks),
+                ..r
+            })
             .collect()
     }
 
@@ -920,6 +1021,8 @@ impl<'s> Pack<'s> {
             size: data.len() as u64,
             class: class_name(&data),
             blob,
+            marks: Vec::new(),
+            kept: false,
         })
     }
 
@@ -953,9 +1056,10 @@ impl<'s> Pack<'s> {
         };
         self.account(&removed);
 
+        // The blob file of a record that moved into `pack_kept` stays.
         let files: Vec<(Oid, Tid)> = removed
             .iter()
-            .filter(|r| r.blob.is_some())
+            .filter(|r| r.blob.is_some() && !r.kept)
             .map(|r| (r.oid, r.tid))
             .collect();
         blobs.remove_files(&files)?;
@@ -967,7 +1071,8 @@ impl<'s> Pack<'s> {
 
     /// Commit the removal of `removed`: the records, their blob records
     /// and the values of their derivations, and the changes to the
-    /// transaction rows, with the watermark if it is due. `sequencer` is
+    /// transaction rows, with the watermark if it is due. A record that a
+    /// mark names moves into `pack_kept` with its blob record. `sequencer` is
     /// the commit sequencer, which the caller holds. Return the number of
     /// values of derivations that the write removed.
     ///
@@ -1001,9 +1106,13 @@ impl<'s> Pack<'s> {
             let floor = crate::outbox::feed_floor(&*write, backend.branch())?;
             let mut values = 0;
             for removal in removed {
-                write.remove_record(removal.oid, removal.tid)?;
-                if removal.blob.is_some() {
-                    write.remove_blob(removal.oid, removal.tid)?;
+                if removal.kept {
+                    write.keep_record(removal.oid, removal.tid, self.tid)?;
+                } else {
+                    write.remove_record(removal.oid, removal.tid)?;
+                    if removal.blob.is_some() {
+                        write.remove_blob(removal.oid, removal.tid)?;
+                    }
                 }
                 // A put checks its record in a backend write of its own, so
                 // no value of a removed record stays after this write.
@@ -1359,11 +1468,16 @@ impl<'s> Pack<'s> {
     fn account(&mut self, removed: &[Removal]) {
         let report = &mut self.report;
         for removal in removed {
-            report.records += 1;
-            report.bytes += removal.size;
             if removal.newest && removal.no_later && !self.written.contains(&removal.oid) {
                 report.objects += 1;
             }
+            if removal.kept {
+                report.kept += 1;
+                report.kept_bytes += removal.size;
+                continue;
+            }
+            report.records += 1;
+            report.bytes += removal.size;
             if let Some(size) = removal.blob {
                 report.blobs += 1;
                 report.blob_bytes += size;

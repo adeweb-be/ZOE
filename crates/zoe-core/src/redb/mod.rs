@@ -56,6 +56,7 @@ use crate::types::{Oid, Tid};
 mod declared;
 pub(crate) mod derivation;
 mod kv;
+pub(crate) mod marks;
 mod outbox;
 mod read;
 mod rows;

@@ -43,7 +43,7 @@ use xxhash_rust::xxh3::xxh3_64;
 use super::Encoded;
 use crate::backend::{NewPayload, Payload};
 use crate::error::{Result, ZoeError};
-use crate::format::Codec;
+use crate::format::{self, Codec};
 use crate::kv::Flavour;
 use crate::types::{Oid, Tid};
 use crate::vfs::Dir;
@@ -266,6 +266,10 @@ pub(crate) struct Staging {
     messages: Vec<StagedMessage>,
     /// The bytes of the payloads of the messages.
     message_bytes: usize,
+    /// The keeps and the releases of revisions, by oid, tid and owner: true
+    /// for a keep. A keep without a tid names the record that the commit
+    /// writes. The last call on a key wins.
+    marks: BTreeMap<(Oid, Option<Tid>, String), bool>,
     /// The bytes of the pickles in memory.
     in_memory: usize,
     /// The spill file. It exists after the first pickle that does not fit
@@ -553,6 +557,38 @@ impl Staging {
         staged: &'a StagedMessage,
     ) -> io::Result<Cow<'a, [u8]>> {
         self.read(&staged.payload)
+    }
+
+    /// Stage a keep, when `keep` is true, or a release of the revision of
+    /// `oid` at `tid` for `owner`, in place of an earlier call on the same
+    /// revision and owner.
+    pub(crate) fn put_mark(&mut self, oid: Oid, tid: Option<Tid>, owner: &str, keep: bool) {
+        self.marks.insert((oid, tid, owner.to_owned()), keep);
+    }
+
+    /// Return each staged keep: the oid and the tid of its revision.
+    pub(crate) fn keeps(&self) -> impl Iterator<Item = (Oid, Option<Tid>)> + '_ {
+        self.marks
+            .iter()
+            .filter(|&(_, &keep)| keep)
+            .map(|((oid, tid, _), _)| (*oid, *tid))
+    }
+
+    /// Return the ops of the marks of the commit with the tid `tid`: the
+    /// key of each mark in `pack_marks`, and true for a keep. A keep
+    /// without a tid names `tid`. The keeps come first, then the releases,
+    /// each in key order.
+    pub(crate) fn mark_ops(&self, tid: Tid) -> Vec<(Vec<u8>, bool)> {
+        let mut ops: Vec<(Vec<u8>, bool)> = self
+            .marks
+            .iter()
+            .filter_map(|((oid, revision, owner), &keep)| {
+                let key = format::window::mark_key(*oid, revision.unwrap_or(tid), owner)?;
+                Some((key, keep))
+            })
+            .collect();
+        ops.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ops
     }
 
     /// Return the number of staged namespace writes.

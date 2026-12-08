@@ -1,6 +1,6 @@
 # Back up and restore
 
-`zoe backup` writes the store into dump files in a backup directory. `zoe restore` builds a new store from them. A dump holds the transactions with their records, blobs and text deltas, the sequences, and the durable KV namespaces. So a restore gives the same tids, oids, pickles and blob files, the deltas of the text indexes, and the data of `zoe.plone`. A dump has the version 3. A backup directory that holds a dump of version 2 needs a new full dump in a new directory.
+`zoe backup` writes the store into dump files in a backup directory. `zoe restore` builds a new store from them. A dump holds the transactions with their records, blobs and text deltas, the sequences, the durable KV namespaces, and the marks and the kept revisions of a pack (see [Pack](pack.md)). So a restore gives the same tids, oids, pickles and blob files, the deltas of the text indexes, the data of `zoe.plone`, and the revisions that the marks keep. A dump has the version 4. A backup directory that holds a dump of version 2 or 3 needs a new full dump in a new directory.
 
 ## When to back up
 

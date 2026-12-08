@@ -138,7 +138,7 @@ fn read_entry(
         .filter(|op| {
             !matches!(
                 op.kind,
-                OpKind::RemoveEphemeral | OpKind::RemoveDurable | OpKind::Expiry
+                OpKind::RemoveEphemeral | OpKind::RemoveDurable | OpKind::Expiry | OpKind::Unmark
             )
         })
         .count() as u64;

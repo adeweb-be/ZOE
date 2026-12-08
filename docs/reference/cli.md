@@ -49,6 +49,8 @@ A `Data.fs` has no place for the text deltas of the text indexes of ZOE (ADR 006
 
 A `Data.fs` has no place for the messages of the outbox either (ADR 0064, section 11). With `--to-data-fs`, the command leaves them out and never fails for them: its report counts the messages that a live consumer of their topic did not pass on the line `left out`, and a warning goes to stderr.
 
+A `Data.fs` has no place for the marks and the kept revisions either (ADR 0066, section 10). With `--to-data-fs`, the command leaves them out and never fails for them: its report counts them on the line `left out`, and a warning goes to stderr, because a pack of the copy removes the revisions that the marks keep.
+
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. With `--from-data-fs`, the command creates the store when it does not exist. With `--to-data-fs`, the store must exist. |
@@ -67,9 +69,12 @@ Pack a store as of a number of days ago, or report what that pack would remove.
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. It must hold a store. |
 | `--days N` | `ZOE_DAYS` | necessary | Pack as of N days ago: the time of the clock minus N times 86,400 seconds, as ZODB's `DB.pack(days=N)` computes it. The pack keeps every revision after that time. Of the older revisions, it keeps the newest one of each object that a reader at that time can reach, and removes the others. |
 | `--pack-gc[=BOOL]` | `ZOE_PACK_GC` | `true` | Collect garbage. With `false`, the pack removes old revisions only, as the `pack-gc` of FileStorage does: of the revisions at or before the pack time, it keeps the newest one of each object, also when no reader can reach the object. An object whose newest revision there is a deletion goes. |
+| `--keep[=BOOL]` | `ZOE_KEEP` | `true` | Keep the marked revisions (ADR 0066, section 7): the pack moves each marked revision that it would remove into the kept revisions, where `loadSerial` and `loadBlob` still read it, and removes each kept revision that no mark names. With `false`, the pack obeys no mark: it removes every mark, every kept revision and every revision that only a mark kept. |
 | `--dry-run[=BOOL]` | `ZOE_DRY_RUN` | `false` | Report what the pack would remove, by class, and change nothing. A dry run opens the store read-only. `--dry-run=false` packs, also when the twin asks for a dry run. |
 
 The pack applies the rules of the text deltas too (ADR 0060, section 4): it keeps every delta after the pack time and the newest text of each document at or before it, and removes the texts that a newer text, an unindex or a clear of the index replaced. The report gives the text deltas and the clear deltas that it removes, on the line `deltas`.
+
+The report gives the marked revisions that the pack moves into the kept revisions, with their bytes, on the line `kept`, and the marks that it removes, on the line `marks`: only `--keep=false` removes marks. A dry run counts them too.
 
 ## `zoe serve`
 
@@ -197,6 +202,8 @@ The check reads every part of every derivation too (ADR 0064): a part that fails
 
 The check reads every message and every consumer row of the outbox too (ADR 0064): a message or a consumer row that fails its checksum, and a key that does not parse. Each problem is a finding of `checksums`, which names the topic and the index of a message or the name of a consumer, never a payload. The report gives the messages of each topic, the messages that a live consumer of their topic did not pass, and each consumer with its position and its state (the key `outbox` of the JSON report).
 
+The check reads every mark and every kept revision too (ADR 0066, section 10), with the frames of the record and of the blob record inside each kept revision: a frame that fails its checksum, a key that does not parse, and a kept revision whose record `records` also holds. Each problem is a finding of `checksums`, which names the oid and the tid of the revision, never the owner of a mark. The report gives the marks and the kept revisions with their bytes (the key `marks` of the JSON report).
+
 On a fork (ADR 0063), the check reads the overlay and the base as of the fork tid, through the fork: it checks the frames of both, and a reference of the overlay to an object of the base does not dangle. The open of the fork checks its link to the base first, so a base that is missing, packed after the fork tid or not the base fails the command with 1. The text report gives the line `fork of BASE at TID, branch N`, and the JSON report the key `fork`, `{base, tid, branch, base_blob_dir}`, or null for a store that is not a fork.
 
 | Option | Twin | Default | Value |
@@ -212,7 +219,7 @@ On a fork (ADR 0063), the check reads the overlay and the base as of the fork ti
 
 Walk every frame and every blob file of a store, check each checksum and each blob hash, and list every fault (N13). The command changes nothing, and exits with 1 on a fault.
 
-- The walk reads `records`, `blobs` with their blob files, `txns`, `sequences`, `kv_ephemeral`, `kv_durable`, `text_deltas`, `derivations`, `outbox` and `outbox_consumers` in key order, then the entries of the write-ahead log after the folded tid. It checks that each record has its key in the transaction index (`txn_oids`) and each key its record and its transaction row, and that each text delta has its key in `text_txn` and each key its delta.
+- The walk reads `records`, `blobs` with their blob files, `txns`, `sequences`, `kv_ephemeral`, `kv_durable`, `text_deltas`, `derivations`, `outbox`, `outbox_consumers`, `pack_marks` and `pack_kept`, with the frames inside each kept revision and its blob file, in key order, then the entries of the write-ahead log after the folded tid. It checks that each record has its key in the transaction index (`txn_oids`) and each key its record and its transaction row, and that each text delta has its key in `text_txn` and each key its delta.
 - It lists each fault once, with its key space and its key, and goes on: it stops at no fault. A key names a record by its oid and its tid, a row of a namespace by the namespace and the xxh3-64 hash of the key, a text delta by the catalog, the index, the rid and the tid, a part of a derivation by the oid, the tid, the kind, the name and the number of the part, a message by its topic, its tid and its index, and a consumer row by its topic and its name. The report never holds a payload, a text or a key of a namespace.
 - It opens the store as `zoe verify` does: read-only, so it changes no byte of a store that was closed cleanly. A damaged write-ahead log is a fault of the key space `log`, and the walk then reads the tables alone. It needs no key of an encryption: it checks the stored bytes.
 - `zoe scrub` reads at full speed. The walks of `zoe serve --scrub-interval` read at `--scrub-rate`.
@@ -303,7 +310,7 @@ Move a store to the format of this build: `ZOE format 4` or `ZOE format 3` to `Z
 - An entry of the log with an op of format 5, or a row or a table that format 5 declares, in a store of format 4 or 3 fails with 1 before any write.
 - Any other format fails with 1 and gets no write. A directory without a store fails with 1 and gets nothing.
 
-An open of a store of `ZOE format 4` or `ZOE format 3` by this build fails, and the message names `zoe migrate`. A store of format 5 that holds a row or a table of a mechanism that this build does not have (the outbox, the derivations, encryption at rest, the retention window, the marks, the kept revisions) fails every open, and the message names the mechanism. The rows of a fork open the store as a fork (see `zoe fork`).
+An open of a store of `ZOE format 4` or `ZOE format 3` by this build fails, and the message names `zoe migrate`. A store of format 5 that holds a row or a table of a mechanism that this build does not have (encryption at rest, the retention window) fails every open, and the message names the mechanism. The rows of a fork open the store as a fork (see `zoe fork`).
 
 | Argument | Twin | Default | Value |
 | --- | --- | --- | --- |
@@ -357,7 +364,7 @@ The text indexes of the store var/zoe at tid 0x03f6db4f22222222:
 
 Write a dump of a store into a backup directory: the full dump the first time, then the transactions after the last dump. With nothing new, the command writes nothing. A running `zoe serve` holds the lock of its stores, so back up a store while no server serves it.
 
-A dump has the version 3: it holds the text deltas of each transaction (ADR 0060, section 6), and the report counts them on the line `deltas`. The command refuses a backup directory that holds a dump of version 2: write a new full dump into a new directory.
+A dump has the version 4: it holds the text deltas of each transaction (ADR 0060, section 6), and the report counts them on the line `deltas`, and every mark and every kept revision of the store (ADR 0066, section 10), on the lines `marks` and `kept`. The command refuses a backup directory that holds a dump of version 2 or 3: write a new full dump into a new directory.
 
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |
@@ -366,7 +373,7 @@ A dump has the version 3: it holds the text deltas of each transaction (ADR 0060
 
 ## `zoe restore`
 
-Rebuild a store from the dumps of a backup directory. The command checks every dump before it writes anything. A restore that fails leaves nothing at the target. It reads only the dumps of version 3, and restores each text delta under its tid. A dump of version 2 fails the command with 1.
+Rebuild a store from the dumps of a backup directory. The command checks every dump before it writes anything. A restore that fails leaves nothing at the target. It reads only the dumps of version 4, restores each text delta under its tid, and writes the marks and the kept revisions of the last dump. A kept revision whose record an earlier dump holds stays a record. A dump of version 2 or 3 fails the command with 1.
 
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |

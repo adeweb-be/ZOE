@@ -173,7 +173,11 @@ fn reads(store: &Store, oids: &[Oid], tids: &[Tid]) -> String {
     }
     for txn in store.iterator(None, None).unwrap() {
         let txn = txn.unwrap();
-        let records: Vec<_> = txn.records.iter().map(|r| (r.oid, r.data.clone())).collect();
+        let records: Vec<_> = txn
+            .records
+            .iter()
+            .map(|r| (r.oid, r.data.clone()))
+            .collect();
         out += &format!("txn {:?}: {records:?}\n", txn.tid);
     }
     out += &format!("objects {:?}\n", store.object_count());
@@ -272,7 +276,10 @@ fn a_marked_revision_loads_after_a_pack_and_an_unmarked_one_beside_it_goes() {
             bytes += record("c1", &[]).len();
         }
         assert_eq!(report.kept_bytes, bytes as u64, "gc {gc}: {report:?}");
-        assert_eq!(report.records, 3, "the root at 1, a at 2 and at 4: {report:?}");
+        assert_eq!(
+            report.records, 3,
+            "the root at 1, a at 2 and at 4: {report:?}"
+        );
         assert_eq!(store.load_serial(s.c, t1).unwrap(), record("c1", &[]));
         if gc {
             // c is gone from `records`: no reader reaches it.
@@ -362,7 +369,11 @@ fn a_cleared_revision_goes_at_the_next_pack_with_its_blob_file() {
     assert!(is_gone(&store, s.a, t1));
     assert!(is_gone(&store, s.b, t1));
     assert!(read_blob(&store, s.b, t1).is_err());
-    assert_eq!(blob_files(&vfs).len(), files.len() - 1, "the blob file of b at 1 goes");
+    assert_eq!(
+        blob_files(&vfs).len(),
+        files.len() - 1,
+        "the blob file of b at 1 goes"
+    );
     // The second owner still holds a at 3.
     assert_eq!(store.load_serial(s.a, t3).unwrap(), record("a3", &[]));
     assert_eq!(report.records, 2, "{report:?}");
@@ -371,7 +382,10 @@ fn a_cleared_revision_goes_at_the_next_pack_with_its_blob_file() {
     serials.commit(&store, &[Step::Release(s.a, t3, OTHER)]);
     store.pack(store.last_transaction()).unwrap();
     assert!(is_gone(&store, s.a, t3));
-    assert!(store.kept_revisions(None, 100).unwrap().len() == 1, "c at 1");
+    assert!(
+        store.kept_revisions(None, 100).unwrap().len() == 1,
+        "c at 1"
+    );
 }
 
 #[test]
@@ -401,10 +415,22 @@ fn the_vote_and_the_finish_refuse_a_keep_of_a_revision_that_is_not_there() {
     // A revision that the store never held, a deletion, and a keep with no
     // tid of an oid that the transaction does not store.
     for (what, outcome) in [
-        ("a tid with no record", refused(&|t| t.keep(a, Some(Tid(t1.0 + 1)), OWNER).unwrap())),
-        ("an oid with no record", refused(&|t| t.keep(Oid(99), Some(t1), OWNER).unwrap())),
-        ("a deletion", refused(&|t| t.keep(a, Some(t3), OWNER).unwrap())),
-        ("no record of the commit", refused(&|t| t.keep(a, None, OWNER).unwrap())),
+        (
+            "a tid with no record",
+            refused(&|t| t.keep(a, Some(Tid(t1.0 + 1)), OWNER).unwrap()),
+        ),
+        (
+            "an oid with no record",
+            refused(&|t| t.keep(Oid(99), Some(t1), OWNER).unwrap()),
+        ),
+        (
+            "a deletion",
+            refused(&|t| t.keep(a, Some(t3), OWNER).unwrap()),
+        ),
+        (
+            "no record of the commit",
+            refused(&|t| t.keep(a, None, OWNER).unwrap()),
+        ),
     ] {
         assert!(
             matches!(outcome, Err(ZoeError::NotFound { oid }) if oid == a || oid == Oid(99)),
@@ -437,7 +463,13 @@ fn the_vote_and_the_finish_refuse_a_keep_of_a_revision_that_is_not_there() {
     store.pack(store.last_transaction()).unwrap();
     assert!(is_gone(&store, a, t1));
     assert!(matches!(txn.finish(), Err(ZoeError::NotFound { .. })));
-    assert!(store.kept_revisions(None, 10).unwrap().iter().all(|k| k.tid != t1));
+    assert!(
+        store
+            .kept_revisions(None, 10)
+            .unwrap()
+            .iter()
+            .all(|k| k.tid != t1)
+    );
     serials.0.insert(a, t4);
     serials.commit(&store, &[Step::Record(a, record("a5", &[]))]);
 
@@ -494,7 +526,10 @@ fn the_calls_refuse_bad_arguments_and_transactions_that_take_no_mark() {
     };
     let store = Store::open_read_only(dir.path()).unwrap();
     let mut txn = Txn::begin(&store, b"", b"", b"");
-    assert!(matches!(txn.keep(a, Some(t1), OWNER), Err(ZoeError::ReadOnly)));
+    assert!(matches!(
+        txn.keep(a, Some(t1), OWNER),
+        Err(ZoeError::ReadOnly)
+    ));
     assert!(matches!(txn.release(a, t1, OWNER), Err(ZoeError::ReadOnly)));
 }
 
@@ -507,7 +542,10 @@ fn a_fork_refuses_the_marks() {
         .fork_in(MemVfs::new(), SystemClock, Options::default())
         .unwrap();
     let mut txn = fork.tpc_begin(b"", b"", b"").unwrap();
-    assert!(matches!(txn.keep(a, Some(t1), OWNER), Err(ZoeError::Fork(_))));
+    assert!(matches!(
+        txn.keep(a, Some(t1), OWNER),
+        Err(ZoeError::Fork(_))
+    ));
     assert!(matches!(txn.release(a, t1, OWNER), Err(ZoeError::Fork(_))));
 }
 
@@ -589,7 +627,11 @@ fn a_pack_with_keep_false_removes_every_mark_and_every_kept_revision() {
     for (oid, tid) in [(s.a, t1), (s.a, t3), (s.b, t1), (s.c, t1)] {
         assert!(is_gone(&store, oid, tid), "{oid:?} at {tid:?}");
     }
-    assert_eq!(blob_files(&vfs).len(), files.len() - 1, "the blob file of b at 1 goes");
+    assert_eq!(
+        blob_files(&vfs).len(),
+        files.len() - 1,
+        "the blob file of b at 1 goes"
+    );
     assert!(store.kept_revisions(None, 100).unwrap().is_empty());
     assert!(store.marks(None, 100).unwrap().is_empty());
 }
@@ -732,7 +774,9 @@ fn every_crash_image_of_a_pack_keeps_each_marked_revision() {
         txn.vote().unwrap();
         txn.finish().unwrap();
         vfs.mark("released");
-        store.pack_in_batches(store.last_transaction(), 1, || {}).unwrap();
+        store
+            .pack_in_batches(store.last_transaction(), 1, || {})
+            .unwrap();
         vfs.mark("swept");
     }
     let images = vfs.crash_images();
@@ -743,7 +787,11 @@ fn every_crash_image_of_a_pack_keeps_each_marked_revision() {
         let held = [(s.a, t3, "a3"), (s.c, t1, "c1")];
         for (oid, tid, title) in held {
             let loaded = store.load_serial(oid, tid);
-            assert_eq!(loaded.ok(), Some(record(title, &[])), "{image:?} lost {oid:?}");
+            assert_eq!(
+                loaded.ok(),
+                Some(record(title, &[])),
+                "{image:?} lost {oid:?}"
+            );
         }
         if !image.is_after("released") {
             assert_eq!(store.load_serial(s.a, t1).ok(), Some(record("a1", &[])));
@@ -767,4 +815,3 @@ fn every_crash_image_of_a_pack_keeps_each_marked_revision() {
         assert_eq!(store.load(s.a).unwrap(), (record("a5", &[]), t5));
     }
 }
-

@@ -106,7 +106,7 @@ First usable release: the server gate; the in-process storage is usable from the
 | Commit forensics | Should | phase 7a | `zoe replay`; read sets behind a sampling flag |
 | Transactional outbox | Should | phase 7a | at-least-once post-commit delivery; the feed becomes a consumer |
 | Derivations | Should | phase 7a | keyed (oid, tid, kind); `plone.scale` first, embeddings in phase 8 |
-| Retention rules | Should | phase 7b | a pack keeps marked revisions (`pack --keep`); versioning's prerequisite |
+| Retention rules | Should | phase 7b | a pack keeps marked revisions in `pack_kept`, where `loadSerial` and `loadBlob` still read them, until the mark is cleared (ADR 0066, section 7); `zoe pack --keep=false` drops every mark; versioning's prerequisite |
 | Versioning from history | Should | phase 7b | `zoe.plone` behaviour replacing CMFEditions storage; CMFEditions stays available |
 | RAG answer cache | Should | phase 8 | tid-stamped, cited oids, invalidated by the feed |
 | In-process embeddings | Should | phase 8 | the ONNX provider behind a build flag; default build calls an endpoint |

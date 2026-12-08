@@ -212,6 +212,16 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
     behind by more, and its reads then raise `ConsumerDropped`.
     `zoe.outbox` gives these calls to an application.
 
+    The marks (ADR 0066, section 7): `keep_revision(oid, tid, owner,
+    transaction)` marks the revision of `oid` at `tid` for `owner`, a name
+    of 1 to 255 bytes of UTF-8, so that a pack keeps its record and its
+    blob. `tid=None` names the record that the transaction writes for
+    `oid`. The vote raises `POSKeyError` when the revision is not there.
+    `release_revision(oid, tid, owner, transaction)` removes the mark; a
+    mark that is not there is no error. A pack moves a marked revision that
+    it would remove into the kept revisions, where `loadSerial` and
+    `loadBlob` still read it, and no other read sees it.
+
     `native_reader` is the key `native-reader` of `<zoe>`: when it is true,
     the default, `zoe.reader.install` and `zoe.plone` give the reader of ZOE
     to the connections of a database on the storage (ADR 0057). The storage

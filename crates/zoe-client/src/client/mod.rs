@@ -22,7 +22,7 @@ use rmpv::Value;
 use tokio::sync::{broadcast, mpsc};
 use zoe_core::{Flavour, Oid, Tid};
 use zoe_wire::extension::{
-    CATALOG_QUERY, DERIVATIONS, KV, LOCK_INTENT, OUTBOX, SEQUENCES, TEXT, TRACE_CONTEXT,
+    CATALOG_QUERY, DERIVATIONS, KV, LOCK_INTENT, MARKS, OUTBOX, SEQUENCES, TEXT, TRACE_CONTEXT,
 };
 use zoe_wire::{PROTOCOL, p64, u64_of};
 
@@ -1024,17 +1024,13 @@ impl Client {
                 ],
             )
             .await?;
-        let kv = self.check_extension(KV).is_ok();
-        let text = self.check_extension(TEXT).is_ok();
-        let outbox = self.check_extension(OUTBOX).is_ok();
-        Ok(Transaction::new(
-            self.inner.clone(),
-            id,
-            guard,
-            kv,
-            text,
-            outbox,
-        ))
+        let accepted = transaction::Accepted {
+            kv: self.check_extension(KV).is_ok(),
+            text: self.check_extension(TEXT).is_ok(),
+            outbox: self.check_extension(OUTBOX).is_ok(),
+            marks: self.check_extension(MARKS).is_ok(),
+        };
+        Ok(Transaction::new(self.inner.clone(), id, guard, accepted))
     }
 
     /// Return a receiver of the invalidations that the server sends from

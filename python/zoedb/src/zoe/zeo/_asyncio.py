@@ -437,6 +437,14 @@ class ClientStorage(ZEOClientStorage):
     def outbox_unsubscribe(self, topic, consumer):
         _no_outbox()
 
+    # The marks (ADR 0066, section 7): only the native client gives them.
+
+    def keep_revision(self, oid, tid, owner, transaction):
+        _no_marks()
+
+    def release_revision(self, oid, tid, owner, transaction):
+        _no_marks()
+
 
 def _no_derivations():
     """Raise `Unsupported`: the asyncio client has no derivations."""
@@ -446,3 +454,8 @@ def _no_derivations():
 def _no_outbox():
     """Raise `Unsupported`: the asyncio client has no outbox."""
     raise Unsupported("the asyncio client of zoe.zeo has no outbox")
+
+
+def _no_marks():
+    """Raise `Unsupported`: the asyncio client has no marks."""
+    raise Unsupported("the asyncio client of zoe.zeo has no marks")

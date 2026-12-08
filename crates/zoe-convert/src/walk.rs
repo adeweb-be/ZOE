@@ -1,7 +1,8 @@
 //! The walks that read the keys of a store a chunk at a time: the record
-//! keys, one oid at a time, and the durable rows of the KV namespaces.
+//! keys, one oid at a time, the durable rows of the KV namespaces, the
+//! marks and the kept revisions.
 
-use zoe_core::{DurableRow, Oid, Store, Tid};
+use zoe_core::{DurableRow, KeptRevision, Mark, Oid, Store, Tid};
 
 use crate::Error;
 
@@ -84,5 +85,46 @@ pub(crate) fn each_durable_row(
             return Ok(());
         }
         after = next;
+    }
+}
+
+/// Give each mark of `store` to `each`, in key order. The walk reads
+/// `ROW_CHUNK` marks at a time. The first error stops it.
+pub(crate) fn each_mark(
+    store: &Store,
+    mut each: impl FnMut(Mark) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut after: Option<Mark> = None;
+    loop {
+        let from = after.as_ref().map(|m| (m.oid, m.tid, m.owner.as_str()));
+        let marks = store.marks(from, ROW_CHUNK)?;
+        let last = marks.len() < ROW_CHUNK;
+        after = marks.last().cloned();
+        for mark in marks {
+            each(mark)?;
+        }
+        if last {
+            return Ok(());
+        }
+    }
+}
+
+/// Give each kept revision of `store` to `each`, in key order. The walk
+/// reads `ROW_CHUNK` kept revisions at a time. The first error stops it.
+pub(crate) fn each_kept(
+    store: &Store,
+    mut each: impl FnMut(KeptRevision) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut after: Option<(Oid, Tid)> = None;
+    loop {
+        let kept = store.kept_revisions(after, ROW_CHUNK)?;
+        let last = kept.len() < ROW_CHUNK;
+        after = kept.last().map(|k| (k.oid, k.tid));
+        for revision in kept {
+            each(revision)?;
+        }
+        if last {
+            return Ok(());
+        }
     }
 }

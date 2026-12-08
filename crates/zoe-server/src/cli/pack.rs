@@ -43,6 +43,16 @@ pub(super) struct PackArgs {
     #[arg(long, env = "ZOE_PACK_GC", boolish = true)]
     pack_gc: bool,
 
+    /// Keep the marked revisions, the default.
+    ///
+    /// A pack moves each marked revision that it would remove into the
+    /// kept revisions, where `loadSerial` and `loadBlob` still read it. With
+    /// --keep=false the pack obeys no mark: it removes every mark, every
+    /// kept revision and every revision that only a mark kept. A dry run
+    /// counts the kept revisions and their bytes.
+    #[arg(long, env = "ZOE_KEEP", boolish = true)]
+    keep: bool,
+
     /// Report what the pack would remove, by class, and change nothing.
     ///
     /// With --dry-run=false the command packs, also when the twin asks for a
@@ -57,6 +67,7 @@ pub(super) fn run(args: &PackArgs, clock: &dyn Clock, out: &mut dyn Write) -> Re
     let at = days_ago(clock.now(), args.days);
     let options = Options {
         pack_gc: args.pack_gc,
+        pack_keep: args.keep,
         ..Options::default()
     };
     let (report, title) = if args.dry_run {
@@ -111,6 +122,12 @@ fn write_report(out: &mut dyn Write, title: &str, report: &PackReport) -> io::Re
     writeln!(out, "  blobs    {blobs} ({blob_bytes} bytes)")?;
     let (texts, clears) = (report.text_deltas, report.clear_deltas);
     writeln!(out, "  deltas   {texts} text deltas, {clears} clear deltas")?;
+    let (kept, kept_bytes) = (report.kept, report.kept_bytes);
+    writeln!(
+        out,
+        "  kept     {kept} marked revisions ({kept_bytes} bytes), into the kept revisions"
+    )?;
+    writeln!(out, "  marks    {}", report.marks)?;
     if report.by_class.is_empty() {
         return Ok(());
     }
@@ -165,6 +182,8 @@ mod tests {
             records: 3,
             bytes: 1_500,
             objects: 1,
+            kept: 2,
+            kept_bytes: 300,
             ..PackReport::default()
         };
         let classes = [
@@ -180,6 +199,9 @@ mod tests {
         write_report(&mut out, "Title", &report).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("records  3 (1500 bytes)"), "{text}");
+        let kept = "\n  kept     2 marked revisions (300 bytes), into the kept revisions\n";
+        assert!(text.contains(kept), "{text}");
+        assert!(text.contains("\n  marks    0\n"), "{text}");
         assert!(text.contains("\n  by class:\n"), "{text}");
         let document = "\n          2   1400  app.content.Document\n";
         assert!(text.contains(document), "{text}");

@@ -179,6 +179,24 @@ pub enum ZoeError {
     #[error("invalid outbox call: {0}")]
     InvalidOutbox(&'static str),
 
+    /// A keep or a release of a revision has a bad argument: an owner of 0
+    /// or of more than 255 bytes (ADR 0066, section 7). The call stages
+    /// nothing.
+    #[error("invalid mark: {0}")]
+    InvalidMark(&'static str),
+
+    /// The frame of a mark does not pass its checksum, its key does not
+    /// parse, or a scan of the marks gave a key outside the scan or out of
+    /// order. The error names the revision of the mark, when the key gives
+    /// it, else 0 for both.
+    #[error("corrupt mark: oid {oid:?}, tid {tid:?}")]
+    CorruptMark {
+        /// The oid of the revision.
+        oid: Oid,
+        /// The tid of the revision.
+        tid: Tid,
+    },
+
     /// A message is over `max-record-size` with its topic, or its payload
     /// takes the transaction past `max-transaction-size`, or the message
     /// takes the transaction past the bound of the outbox: 1,000 messages

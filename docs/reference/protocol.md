@@ -35,7 +35,7 @@ The methods that the `ZEOStorage` of ZEO 6 exposes, and the ZOE extensions:
 | copy and backup | `restorea`, `iterator_start`, `iterator_next`, `iterator_record_start`, `iterator_record_next`, `iterator_gc` | as ZEO | For `zodbconvert`, backups and `zodbverify`. A connection keeps at most 1,000 open iterators. |
 | maintenance | `pack` | as ZEO | Online: the other calls go on while it runs. A read-only connection packs, as in ZEO, and a read-only store refuses. |
 | undo | `undo`, `undoa`, `undoInfo`, `undoLog` | as ZEO | An undo that no tier merges fails the vote with `MultipleUndoErrors`. |
-| extensions | `sequence_next`, `kv_get`, `kv_scan`, `kv_generation`, `kv_set`, `kv_delete`, `lock_intent`, `unlock_intent`, `catalog_query`, `text_set`, `text_unindex`, `text_clear`, `text_query`, `text_info`, `derivation_put`, `derivation_get`, `derivation_list`, `derivation_delete`, `derivation_drop`, `outbox_put`, `outbox_subscribe`, `outbox_read`, `outbox_acknowledge`, `outbox_unsubscribe` | ZOE only | Only after the client declared the extension in `register`. Another connection gets `ValueError`, and stays open. |
+| extensions | `sequence_next`, `kv_get`, `kv_scan`, `kv_generation`, `kv_set`, `kv_delete`, `lock_intent`, `unlock_intent`, `catalog_query`, `text_set`, `text_unindex`, `text_clear`, `text_query`, `text_info`, `derivation_put`, `derivation_get`, `derivation_list`, `derivation_delete`, `derivation_drop`, `outbox_put`, `outbox_subscribe`, `outbox_read`, `outbox_acknowledge`, `outbox_unsubscribe`, `keepRevision`, `releaseRevision` | ZOE only | Only after the client declared the extension in `register`. Another connection gets `ValueError`, and stays open. |
 
 After each commit, every other client of the storage gets one `invalidateTransaction(tid, oids)`, also with an empty list, as ZEO 6.2 does. The client that committed gets `info {length, size}`, then the reply of its `tpc_finish`, and no invalidation.
 
@@ -54,8 +54,9 @@ A client declares the extensions that it wants as a third argument of `register`
 | `text` | `text_set(catalog, index, rid, language, text, before)`, `text_unindex(catalog, index, rid, before)`, `text_clear(catalog, index)`, `text_query(catalog, tid, clause, filter)`, `text_info(catalog, index, tid, rid)` | The native text index of each catalog (ADR 0060), below. The native client of `zoe.zeo.ClientStorage` declares it. |
 | `derivations` | `derivation_put(oid, tid, kind, name, value, keep)`, `derivation_get(oid, tid, kind, name)`, `derivation_list(oid, kind)`, `derivation_delete(oid, tid, kind, name)`, `derivation_drop(kind, limit)` | The derivations of the store (ADR 0064), below. The native client of `zoe.zeo.ClientStorage` declares it. |
 | `outbox` | `outbox_put(topic, payload)`, `outbox_subscribe(topic, consumer)`, `outbox_read(topic, consumer, after, limit)`, `outbox_acknowledge(topic, consumer, tid)`, `outbox_unsubscribe(topic, consumer)` | The transactional outbox of the store (ADR 0064), below. The native client of `zoe.zeo.ClientStorage` declares it. |
+| `marks` | `keepRevision(oid, tid, owner, id)`, `releaseRevision(oid, tid, owner, id)` | The marks of revisions that a pack keeps (ADR 0066, section 7), below. The native client of `zoe.zeo.ClientStorage` declares it. |
 
-`zoe.zeo.ClientStorage` declares `sequences`, `lock_intent` and `kv`, `trace_context` when the package `opentelemetry` is installed, and `server_writes`, `catalog_query`, `text`, `derivations` and `outbox` with the native client.
+`zoe.zeo.ClientStorage` declares `sequences`, `lock_intent` and `kv`, `trace_context` when the package `opentelemetry` is installed, and `server_writes`, `catalog_query`, `text`, `derivations`, `outbox` and `marks` with the native client.
 
 ### `catalog_query`
 
@@ -113,6 +114,14 @@ The extension `outbox` stages messages in a transaction and delivers them at lea
 - The four calls of the consumers run outside the transaction of the connection: the read on the read pool, the writes on a thread of their own. An unknown consumer and a limit below 1 fail with `ValueError`. A consumer that fell behind by more than `outbox-max-age` is dropped: its read and its acknowledgement fail with the class `zoe.storage.ConsumerDropped`, which names the topic and the consumer, until it subscribes again. A read-only connection or store fails the writes with `ReadOnlyError`. The connection stays open.
 
 A consumer reads, does its work, then acknowledges the tid of the last message that it handled. After a crash, it reads from its position again, so it gets each message at least once. A read never ends inside the messages of one transaction, so an acknowledgement of the tid of the last message read passes no message.
+
+### `marks`
+
+The extension `marks` marks a revision `(oid, tid)` for an owner, so that no pack removes it (ADR 0066, section 7). A pack that would remove a marked revision moves it into the kept revisions, where `loadSerial` and `sendBlob` still give it. No other call sees a kept revision. An owner is a str of 1 to 255 bytes of UTF-8.
+
+- `keepRevision(oid, tid, owner, id)` has no reply. It stages a mark of `owner` on the revision of `oid` at `tid` into the open transaction `id`, in the lane of the transaction, as `storea` does. `tid` is 8 bytes, or nil for the record that the transaction stores for `oid`. The mark commits or aborts with the transaction. It takes no lock and never conflicts.
+- `releaseRevision(oid, tid, owner, id)` has no reply. It stages the removal of the mark. A removal of a mark that is not there does nothing, and the next pack removes a kept revision that no mark names.
+- The errors fail the vote: a revision that the store does not hold, or holds as a deletion, with `POSKeyError`; an owner of a bad length with `ValueError`; an argument of another type with `TypeError`. When a pack removed the revision after the vote, `tpc_finish` fails with `POSKeyError`. A release never fails. A call for a transaction that is not the open one closes the connection, as for `storea`. A read-only connection fails the vote with `ReadOnlyError`, because its `tpc_begin` failed. A fork refuses a mark: the vote fails with `StorageError`.
 
 ## The feed
 

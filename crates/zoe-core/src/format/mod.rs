@@ -70,7 +70,9 @@
 //! `ZOE format 5` (ADR 0067) declares the rows, the tables, the tags, the
 //! flag, the ops of the log and the stored forms of the mechanisms of
 //! phase 7: `fork` (ADR 0063), `outbox` (ADR 0064), `seal` (ADR 0065) and
-//! `window` (ADR 0066). This build has none of these mechanisms.
+//! `window` (ADR 0066). This build has the forks, the outbox, the
+//! derivations, the marks and the kept revisions, and not encryption at
+//! rest or the retention window.
 //! `declared` lists the declarations that make an open refuse a store, and
 //! names the mechanism of each. A frame with a flag is `Unsupported`, and a
 //! frame whose branch id is not 0 is `Branch`, a damaged frame of its key

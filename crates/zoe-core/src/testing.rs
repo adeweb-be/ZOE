@@ -276,6 +276,47 @@ pub fn write_outbox_frame(
     store.backend.write_outbox_stored(consumers, key, bytes)
 }
 
+/// Return the key of the mark of `owner` on the revision of `oid` at `tid`,
+/// in `pack_marks`.
+pub fn mark_key(oid: Oid, tid: Tid, owner: &str) -> Vec<u8> {
+    crate::format::window::mark_key(oid, tid, owner).expect("an owner of 1 to 255 bytes")
+}
+
+/// Return the bytes that `store` holds for the mark `key`, or for the kept
+/// revision `key` (the key of its record) when `kept` is true, as stored.
+/// The hook first folds the whole write-ahead log. A row that does not
+/// exist is a `Backend` error.
+pub fn read_mark_frame(store: &Store, kept: bool, key: &[u8]) -> Result<Vec<u8>> {
+    use std::ops::Bound::Included;
+    store.fold()?;
+    let mut rows = if kept {
+        let key: [u8; 16] = key
+            .try_into()
+            .map_err(|_| ZoeError::Backend("a key of pack_kept is 16 bytes".into()))?;
+        store
+            .backend
+            .kept_rows(Included(&key), Included(&key), 1)?
+            .into_iter()
+            .map(|(key, bytes)| (key.to_vec(), bytes))
+            .collect()
+    } else {
+        store.backend.mark_rows(Included(key), Included(key), 1)?
+    };
+    match rows.pop() {
+        Some((_, bytes)) => Ok(bytes),
+        None => Err(ZoeError::Backend("no such row of the marks".into())),
+    }
+}
+
+/// Store `bytes` for the mark `key`, or for the kept revision `key` when
+/// `kept` is true, in place of the row, or remove the row for `None`. The
+/// hook first folds the whole write-ahead log. It checks nothing and
+/// changes no other row.
+pub fn write_mark_frame(store: &Store, kept: bool, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
+    store.fold()?;
+    store.backend.write_mark_stored(kept, key, bytes)
+}
+
 /// Make the store a store of `ZOE format 3`: remove the tables of the
 /// deltas and write the name of that format in `meta`. The open store
 /// keeps the state that it read at its open, so the change counts from the

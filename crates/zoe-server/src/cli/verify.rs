@@ -181,6 +181,8 @@ fn backup_to_json(check: &BackupCheck) -> Value {
         "sequences": restored.sequences,
         "durable_rows": restored.durable_rows,
         "deltas": restored.deltas,
+        "marks": restored.marks,
+        "kept": restored.kept,
         "differences": check.differences,
     })
 }
@@ -217,6 +219,8 @@ fn write_backup_text(
             ("sequences", &restored.sequences),
             ("durable rows", &restored.durable_rows),
             ("deltas", &restored.deltas),
+            ("marks", &restored.marks),
+            ("kept", &restored.kept),
         ],
     )?;
     writeln!(out, "Differences: {}", check.differences.len())?;
@@ -285,6 +289,11 @@ fn to_json(report: &Verification) -> Value {
             ))
             .collect::<serde_json::Map<String, Value>>()
     );
+    value["marks"] = json!({
+        "marks": report.marks,
+        "kept": report.kept,
+        "kept_bytes": report.kept_bytes,
+    });
     value["outbox"] = json!({
         "messages": report.messages,
         "pending": report.pending,
@@ -351,6 +360,13 @@ fn write_text(out: &mut dyn Write, path: &Path, report: &Verification) -> io::Re
     }
     for (topic, messages) in &report.messages {
         writeln!(out, "  messages of {topic:?}: {messages}")?;
+    }
+    if report.marks > 0 || report.kept > 0 {
+        writeln!(
+            out,
+            "  marks            {}, {} kept revisions ({} bytes)",
+            report.marks, report.kept, report.kept_bytes
+        )?;
     }
     if !report.consumers.is_empty() || report.pending > 0 {
         writeln!(
@@ -560,6 +576,8 @@ mod tests {
                 sequences: 1,
                 durable_rows: 0,
                 deltas: 0,
+                marks: 0,
+                kept: 0,
                 last_tid: Tid(0x10),
             },
             differences: vec!["the store lacks transaction 0x0000000000000010".to_owned()],
