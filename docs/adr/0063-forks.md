@@ -140,6 +140,8 @@ The cost of a fork does not grow with its base: 10,000 and 100,000 objects give 
 
 A fork in memory gives ZODB no path for `loadBlob`, so the test layers use unsynced forks on disk: `durable=False` opens the overlay without a sync of any file or directory. A crash can leave it in any state, and a test throws it away. `zoe.plone.testing` with `install(forks=True)` or `ZOE_PLONE_FORKS=1` makes `stackDemoStorage` stack such a fork of the storage below, when that storage is a `zoe.Storage`, in a new folder of the layer that the close of the fork removes. The other storages keep the `DemoStorage`. On 120 tests of plone.restapi, five levels deep, stacked forks took 12.48 and 12.88 s, and stacked `DemoStorage`s 12.34 and 12.86 s (finding, section 7). The overlays of `zoe.kv` and of the text deltas of a test storage stay (plan, point 4).
 
+Amendment (ZOE-332): a test fork lives in a new folder of the folder of the forks of its process, under `zoe-forks-UID` in the temporary directory, and not in the folder of the layer, so that a test process that dies leaves no fork that the next run does not remove. The process holds a `flock` on the file `lock` of its folder while it lives. Its first fork removes, under the `flock` of the file `.lock` of `zoe-forks-UID`, each folder whose lock no process holds, and the process removes its own folder when it exits. `zoe.testing.fork(storage)` makes such a fork of an open `zoe.Storage` at its last tid, with `Storage.fork(path, durable=False)`, and its close removes the folder. `zoe.plone.testing` stacks these forks, and `zoe.testing.FORK_LAYER` runs each test on one. 200 of them, made and closed one after the other, leave no folder, and the resident memory of the process grows by less than the 2.2 MB of one fork.
+
 ### 10. The tools on a fork
 
 - `zoe verify` on a fork checks the overlay, every frame with its branch id, and the link: the base opens, its proof holds, and it was not packed after F. It does not verify the base: `zoe verify` on the base does.
@@ -164,6 +166,7 @@ A fork in memory gives ZODB no path for `loadBlob`, so the test layers use unsyn
 - `zoe.Storage.fork(path, *, durable=True)` makes a fork of the open storage at its last tid, and returns the storage of the fork, of the class of the storage.
 - `zoe.Storage(path)` and `<zoe>` with `path` open a fork folder as any store folder. No key of `<zoe>` is new: the rows name the base. A `blob-dir` applies to the blobs of the overlay.
 - `zoe.plone.testing.install(forks=True)` and `ZOE_PLONE_FORKS=1` (ZOE-332).
+- Amendment (ZOE-332): `zoe.testing.fork(storage)` makes a test fork of an open `zoe.Storage` at its last tid (section 9), and returns its storage, of the class of the storage. `zoe.testing.FORK_LAYER` is a layer of zope.testrunner: its `storage` is the store of the layer and its `db` a database on it, and its tests each run on test forks of `storage`. The signature is `install(zeo=None, text=None, forks=False)`. `ZOE_PLONE_FORKS` takes `1`, `0` or an empty value; another value raises `ValueError`.
 - The error `Fork` of the core, a `StorageError` in Python, names the fork, the base and the cause: the base is missing, packed after F, not the base, not closed cleanly, or a namespace of the base changed after F; and `zoe backup` of a fork.
 
 ### 13. The cards
