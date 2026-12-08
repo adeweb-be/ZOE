@@ -98,6 +98,8 @@ fn write_report(out: &mut dyn Write, path: &Path, to: &Path, report: &Backup) ->
             ("sequences", &report.sequences),
             ("durable rows", &report.durable_rows),
             ("deltas", &report.deltas),
+            ("marks", &report.marks),
+            ("kept", &report.kept),
         ],
     )
 }
@@ -120,6 +122,8 @@ mod tests {
             sequences: 1,
             durable_rows: 0,
             deltas: 2,
+            marks: 0,
+            kept: 0,
         }
     }
 

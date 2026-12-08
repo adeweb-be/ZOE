@@ -13,7 +13,7 @@ use super::KV_EXPIRY;
 use super::write::RedbWrite;
 use super::{
     BLOBS, Bounds, Db, META, META_PACK_WATERMARK, RECORDS, RedbBackend, SEQUENCES, TXN_OIDS, TXNS,
-    backend, corrupt_index, corrupt_record, corrupt_txn, derivation, inside, kv, newest,
+    backend, corrupt_index, corrupt_record, corrupt_txn, derivation, inside, kv, marks, newest,
     open_optional, outbox, refused, text,
 };
 use crate::backend::{
@@ -57,10 +57,16 @@ impl Backend for RedbBackend {
         let txn = self.db.begin_read().map_err(backend)?;
         let records = txn.open_table(RECORDS).map_err(backend)?;
         let key = format::record_key(oid, tid);
-        match records.get(&key).map_err(backend)? {
-            Some(value) => Ok(Some(self.record(oid, &key, value.value())?.data)),
-            None => Ok(None),
+        if let Some(value) = records.get(&key).map_err(backend)? {
+            return Ok(Some(self.record(oid, &key, value.value())?.data));
         }
+        // A pack moves a marked revision into `pack_kept`.
+        let Some(kept) = marks::kept_of(&txn, oid, tid)? else {
+            return Ok(None);
+        };
+        let corrupt = ZoeError::CorruptRecord { oid, tid };
+        let (_, record, _) = marks::split_kept(oid, tid, &kept, self.frames(), corrupt)?;
+        Ok(Some(self.record(oid, &key, &record)?.data))
     }
 
     fn record_info(&self, oid: Oid, tid: Tid) -> Result<Option<RecordEncoding>> {
@@ -80,16 +86,32 @@ impl Backend for RedbBackend {
 
     fn load_blob(&self, oid: Oid, tid: Tid) -> Result<Option<BlobRecord>> {
         let txn = self.db.begin_read().map_err(backend)?;
-        let Some(blobs) = open_optional(&txn, BLOBS)? else {
-            return Ok(None);
-        };
         let key = format::record_key(oid, tid);
-        let Some(value) = blobs.get(&key).map_err(backend)? else {
-            return Ok(None);
+        let stored = match open_optional(&txn, BLOBS)? {
+            Some(blobs) => blobs
+                .get(&key)
+                .map_err(backend)?
+                .map(|value| value.value().to_vec()),
+            None => None,
+        };
+        let value = match stored {
+            Some(value) => value,
+            // A pack moves the blob record of a marked revision into
+            // `pack_kept`.
+            None => {
+                let Some(kept) = marks::kept_of(&txn, oid, tid)? else {
+                    return Ok(None);
+                };
+                let corrupt = ZoeError::CorruptBlob { oid, tid };
+                match marks::split_kept(oid, tid, &kept, self.frames(), corrupt)? {
+                    (_, _, Some(blob)) => blob,
+                    (_, _, None) => return Ok(None),
+                }
+            }
         };
         let blob = self
             .frames()
-            .decode(KeySpace::Blobs, &key, value.value())
+            .decode(KeySpace::Blobs, &key, &value)
             .and_then(|frame| format::blob::decode_blob(&frame.data))
             .map_err(|e| {
                 let row = format!("blob record of oid {oid:?}, tid {tid:?}");
@@ -654,6 +676,38 @@ impl Backend for RedbBackend {
 
     fn has_outbox(&self) -> Result<bool> {
         outbox::has(&self.db)
+    }
+
+    fn mark_rows(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        marks::marks(&self.db, from, to, limit)
+    }
+
+    fn has_marks(&self) -> Result<bool> {
+        marks::has_marks(&self.db)
+    }
+
+    fn kept_rows(
+        &self,
+        from: Bound<&[u8; 16]>,
+        to: Bound<&[u8; 16]>,
+        limit: usize,
+    ) -> Result<Vec<([u8; 16], Bytes)>> {
+        marks::kept(&self.db, from, to, limit)
+    }
+
+    #[cfg(feature = "testing")]
+    fn write_mark_stored(&self, kept: bool, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
+        let Db::ReadWrite(db) = &self.db else {
+            return Err(ZoeError::ReadOnly);
+        };
+        let txn = db.begin_write().map_err(backend)?;
+        marks::write_stored(&txn, kept, key, bytes)?;
+        txn.commit().map_err(backend)
     }
 
     #[cfg(feature = "testing")]

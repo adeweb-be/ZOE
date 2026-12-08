@@ -277,6 +277,13 @@ pub(super) fn check(picked: &[Picked], frames: &Frames) -> Result<()> {
                         .verify(KeySpace::Outbox, key, frame)
                         .map_err(|_| crate::outbox::corrupt_message(key))
                 }
+                OpKind::Mark => {
+                    let key = entry.key(op);
+                    frames
+                        .verify(KeySpace::PackMarks, key, frame)
+                        .map_err(|_| crate::mark::corrupt_mark(key))
+                }
+                OpKind::Unmark => Ok(()),
             };
             checked?;
         }
@@ -305,6 +312,8 @@ pub(super) fn write_commits(write: &mut dyn WriteTxn, picked: &[Picked]) -> Resu
                 OpKind::Expiry => write.put_kv_expiry(entry.key(op))?,
                 OpKind::Text => write.put_frame(Framed::Text(entry.key(op), frame))?,
                 OpKind::Message => write.put_frame(Framed::Message(entry.key(op), frame))?,
+                OpKind::Mark => write.put_frame(Framed::Mark(entry.key(op), frame))?,
+                OpKind::Unmark => write.remove_mark(entry.key(op))?,
             }
         }
     }

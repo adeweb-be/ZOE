@@ -67,6 +67,8 @@ fn write_report(
             ("sequences", &report.sequences),
             ("durable rows", &report.durable_rows),
             ("deltas", &report.deltas),
+            ("marks", &report.marks),
+            ("kept", &report.kept),
         ],
     )
 }
@@ -109,6 +111,8 @@ mod tests {
             sequences: 1,
             durable_rows: 0,
             deltas: 1,
+            marks: 0,
+            kept: 0,
             last_tid: Tid(0x10),
         };
         let mut out = Vec::new();

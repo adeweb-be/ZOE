@@ -28,8 +28,9 @@
 //! key of the record: the oid, then the tid. Its payload is the pack tid
 //! that moved it, then the payload of a record of the window.
 //!
-//! This build has none of these mechanisms: an open refuses a store with
-//! one of these tables (`declared`).
+//! This build has the marks and the kept revisions, and not the retention
+//! window: an open refuses a store with the table `pack_window`
+//! (`declared`).
 
 use super::{KeySpace, record_key, split_record_key};
 use crate::types::{Oid, Tid};

@@ -3,10 +3,11 @@
 //! - Every key space reads back on an encrypted store: the records, their
 //!   history and the transaction iterator with the users and the
 //!   descriptions, the undo log, the sequences, both kinds of namespace,
-//!   the text deltas, the derivations, and the messages and the consumers
-//!   of the outbox. The reads hold from the backlog of the write-ahead log,
-//!   after the fold and after a reopen. A put of a derivation checks a
-//!   record that the fold wrote to the tables.
+//!   the text deltas, the derivations, the messages and the consumers of
+//!   the outbox, the marks and the kept revisions. The reads hold from the
+//!   backlog of the write-ahead log, after the fold and after a reopen. A
+//!   put of a derivation checks a record that the fold wrote to the
+//!   tables.
 //! - A byte scan of every file of the store, the segments of the log and
 //!   the spill files included, finds none of the pickles, the texts, the
 //!   namespace values, the messages, the users and the descriptions. The
@@ -36,7 +37,7 @@ use std::time::Duration;
 
 use redb::StorageBackend;
 use zoe_core::crypt::WrappingKey;
-use zoe_core::testing::format::{FLAG_SEALED, HEADER_LEN};
+use zoe_core::testing::format::{FLAG_SEALED, HEADER_LEN, KeySpace};
 use zoe_core::testing::{self, commit, new_oid};
 use zoe_core::vfs::{CrashImage, MemVfs};
 use zoe_core::{
@@ -53,6 +54,8 @@ const KIND: &str = "summary";
 const TOPIC: &str = "events";
 /// The consumer of the topic.
 const CONSUMER: &str = "audit";
+/// The owner of the marks.
+const OWNER: &str = "backup";
 /// The length of the nonce of a sealed frame: the first bytes of its
 /// stored payload, right after the header.
 const NONCE_LEN: usize = 12;
@@ -120,15 +123,20 @@ struct Expected {
     messages: BTreeMap<Tid, Vec<u8>>,
     /// The values that the sequence gave.
     sequence: Vec<u64>,
+    /// The revision of each mark.
+    marks: BTreeSet<(Oid, Tid)>,
+    /// The pickle of each kept revision.
+    kept: BTreeMap<(Oid, Tid), Vec<u8>>,
     /// Every plain payload that the workload wrote.
     markers: Vec<String>,
 }
 
 /// Commit `count` transactions on `store`, each with a record, a durable
 /// and an ephemeral namespace value, a text delta, a message of the
-/// outbox, a user and a description, then a derivation of each record and
-/// a few sequence values. Each payload is a marker. The consumer of the
-/// topic subscribes first, so the messages stay.
+/// outbox, a user and a description, and a mark of its record, then a
+/// derivation of each record and a few sequence values. Each payload is a
+/// marker. The consumer of the topic subscribes first, so the messages
+/// stay.
 fn workload(store: &Store, expected: &mut Expected, count: usize) {
     store.outbox_subscribe(TOPIC, CONSUMER).unwrap();
     let start = expected.records.len();
@@ -159,8 +167,10 @@ fn workload(store: &Store, expected: &mut Expected, count: usize) {
         txn.text_set(CATALOG, INDEX, rid, "en", &text, before)
             .unwrap();
         txn.outbox_put(TOPIC, &message).unwrap();
+        txn.keep(oid, None, OWNER).unwrap();
         txn.vote().unwrap();
         let tid = txn.finish().unwrap();
+        expected.marks.insert((oid, tid));
         expected.records.insert(oid, (pickle, tid));
         expected.messages.insert(tid, message);
         expected
@@ -192,6 +202,29 @@ fn workload(store: &Store, expected: &mut Expected, count: usize) {
             .sequence
             .push(store.sequence("ids").next().unwrap());
     }
+}
+
+/// Commit two revisions of each of `count` new oids on `store`, and mark
+/// the first revision, then pack at the last tid: each marked revision
+/// moves into `pack_kept`. Each pickle is a marker.
+fn keep_revisions(store: &Store, expected: &mut Expected, count: usize) {
+    let start = expected.kept.len();
+    for i in start..start + count {
+        let oid = new_oid(store);
+        let old = marker("kept", i).into_bytes();
+        let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+        txn.store(oid, Tid::ZERO, &old).unwrap();
+        txn.keep(oid, None, OWNER).unwrap();
+        txn.vote().unwrap();
+        let tid = txn.finish().unwrap();
+        commit(store, oid, tid, marker("kept-current", i).as_bytes());
+        expected.marks.insert((oid, tid));
+        expected.kept.insert((oid, tid), old);
+        expected.markers.push(marker("kept", i));
+        expected.markers.push(marker("kept-current", i));
+    }
+    let report = store.pack(store.last_transaction()).unwrap();
+    assert!(report.kept >= count as u64, "{report:?}");
 }
 
 /// Check that every read of `store` gives what `expected` holds.
@@ -259,6 +292,21 @@ fn check_reads(store: &Store, expected: &Expected) {
             .collect();
         assert_eq!(got, expected.messages);
     }
+    let marks: BTreeSet<(Oid, Tid)> = store
+        .marks(None, 1000)
+        .unwrap()
+        .into_iter()
+        .map(|mark| {
+            assert_eq!(mark.owner, OWNER);
+            (mark.oid, mark.tid)
+        })
+        .collect();
+    assert_eq!(marks, expected.marks);
+    for (&(oid, tid), pickle) in &expected.kept {
+        assert_eq!(&store.load_serial(oid, tid).unwrap(), pickle, "{oid:?}");
+    }
+    let kept = store.kept_revisions(None, 1000).unwrap();
+    assert_eq!(kept.len(), expected.kept.len());
 }
 
 /// Return the bytes of every file under `dir`, by path.
@@ -326,6 +374,7 @@ fn scanned_run(dir: &Path, key: Option<&WrappingKey>, scan: &mut dyn FnMut(&str,
     };
     let mut expected = Expected::default();
     let store = Store::open_with(dir, spilling).unwrap();
+    keep_revisions(&store, &mut expected, 2);
     workload(&store, &mut expected, 4);
 
     // A transaction with staging-memory 0 spills each pickle, value and
@@ -409,6 +458,7 @@ fn every_key_space_reads_back_from_the_log_after_the_fold_and_after_a_reopen() {
     let mut expected = Expected::default();
     let store = Store::open_with(&dir, options(Some(&key))).unwrap();
     assert!(store.is_encrypted());
+    keep_revisions(&store, &mut expected, 2);
     workload(&store, &mut expected, 6);
     check_reads(&store, &expected);
     store.fold().unwrap();
@@ -428,6 +478,9 @@ fn every_key_space_reads_back_from_the_log_after_the_fold_and_after_a_reopen() {
     // Each stored frame has the flag and no typed-field slot.
     let frames = testing::stored_frames(&store).unwrap();
     assert!(frames.len() > 9 * 6, "{}", frames.len());
+    for space in [KeySpace::PackMarks, KeySpace::PackKept] {
+        assert!(frames.iter().any(|frame| frame.space == space), "{space:?}");
+    }
     for frame in &frames {
         assert_eq!(frame.frame[1], FLAG_SEALED, "{:?}", frame.space);
         assert_eq!(&frame.frame[20..22], &[0, 0], "{:?}", frame.space);
@@ -469,6 +522,7 @@ fn a_wrong_key_or_no_key_gives_no_data_and_a_plain_store_refuses_a_key() {
     {
         let store = Store::open_with(&dir, options(Some(&right))).unwrap();
         workload(&store, &mut expected, 2);
+        keep_revisions(&store, &mut expected, 1);
     }
     let texts = [hex(&key_bytes(3)), hex(&key_bytes(4))];
     for (kind, open) in OPENS {
@@ -545,6 +599,12 @@ fn a_wrong_key_or_no_key_gives_no_data_and_a_plain_store_refuses_a_key() {
     ));
     assert!(matches!(
         store.outbox_read(TOPIC, CONSUMER, Some(Tid::ZERO), 10),
+        Err(ZoeError::KeyRequired)
+    ));
+    assert!(matches!(store.marks(None, 10), Err(ZoeError::KeyRequired)));
+    let (&(kept_oid, kept_tid), _) = expected.kept.iter().next().unwrap();
+    assert!(matches!(
+        store.load_serial(kept_oid, kept_tid),
         Err(ZoeError::KeyRequired)
     ));
     let report = store.scrub(&mut |_| std::ops::ControlFlow::Continue(()));

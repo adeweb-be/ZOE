@@ -240,6 +240,7 @@ impl Fault {
             | ZoeError::InvalidDerivation(_)
             | ZoeError::NoRecord { .. }
             | ZoeError::InvalidOutbox(_)
+            | ZoeError::InvalidMark(_)
             | ZoeError::UnknownConsumer { .. } => Self::value_error(text),
             ZoeError::CorruptDerivation { .. } => Self::new(CORRUPT_DERIVATION, text),
             ZoeError::ConsumerDropped { .. } => Self::new(CONSUMER_DROPPED, text),
@@ -251,6 +252,7 @@ impl Fault {
             | ZoeError::CorruptKv { .. }
             | ZoeError::CorruptText { .. }
             | ZoeError::CorruptMessage { .. }
+            | ZoeError::CorruptMark { .. }
             | ZoeError::CorruptConsumer { .. }
             | ZoeError::Backend(_) => Self::new(STORAGE_SYSTEM_ERROR, text),
             _ => Self::new(STORAGE_ERROR, text),

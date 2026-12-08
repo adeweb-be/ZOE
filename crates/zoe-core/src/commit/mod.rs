@@ -84,6 +84,7 @@ mod encoded;
 mod finish;
 mod group;
 mod intent;
+mod keep;
 mod log;
 mod observer;
 mod order;

@@ -18,6 +18,7 @@ mod format;
 mod guard;
 mod kv;
 mod lock;
+mod mark;
 pub mod merge;
 mod outbox;
 mod pack;
@@ -50,6 +51,7 @@ pub use kv::{
     SWEEP_INTERVAL, SWEEP_LIMIT, Swept,
 };
 pub use lock::LockCancel;
+pub use mark::{KeptRevision, MAX_OWNER_LEN, Mark, MarkCheck, MarkFinding, RestoredKept};
 pub use merge::{Mode, Reason, Resolution, Resolved, StructuralMerges};
 pub use outbox::{
     BEHIND_LIMIT, Consumer, ConsumerState, DEFAULT_MAX_AGE, Message, OutboxCheck, OutboxFinding,

@@ -309,11 +309,11 @@ fn a_restore_refuses_a_dump_of_version_1() {
     let store = sample(&source);
     let full = backup(&store, &dumps).unwrap();
     drop(store);
-    // A dump of version 1 gets the refusal of an unknown version, 4.
+    // A dump of version 1 gets the refusal of an unknown version, 5.
     let path = full.dump.unwrap();
     let good = fs::read(&path).unwrap();
     let mut refusals = Vec::new();
-    for version in [1, 4] {
+    for version in [1, 5] {
         let mut bytes = good.clone();
         bytes[7] = version;
         let end = bytes.len() - HASH;
@@ -916,5 +916,151 @@ fn an_open_that_fails_fails_the_check_and_removes_the_copy() {
     assert!(matches!(error, Error::Store(_)), "{error}");
     assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
     drop(store);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Commit the marks of `keeps` and the releases of `releases` in a normal
+/// transaction, with a store of the root when `root` holds a value. Return
+/// the tid.
+fn commit_marks(
+    store: &Store,
+    root: Option<&[u8]>,
+    keeps: &[(u64, Option<u64>, &str)],
+    releases: &[(u64, u64, &str)],
+) -> Tid {
+    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+    if let Some(value) = root {
+        let (_, serial) = store.load(Oid(0)).unwrap();
+        txn.store(Oid(0), serial, &pickle(value)).unwrap();
+    }
+    for &(oid, tid, owner) in keeps {
+        txn.keep(Oid(oid), tid.map(Tid), owner).unwrap();
+    }
+    for &(oid, tid, owner) in releases {
+        txn.release(Oid(oid), Tid(tid), owner).unwrap();
+    }
+    txn.vote().unwrap();
+    txn.finish().unwrap()
+}
+
+#[test]
+fn a_dump_holds_the_marks_and_the_kept_revisions_and_the_restore_writes_those_of_the_last_dump() {
+    let dir = test_dir("backup-marks");
+    let (source, dumps, target) = (dir.join("store"), dir.join("dumps"), dir.join("target"));
+    let store = Store::open(&source).unwrap();
+    let (root, a1, a2) = (pickle(b"root"), pickle(b"a1"), pickle(b"a2"));
+    commit(
+        &store,
+        100,
+        &[W::Data(0, &root), W::Data(1, &a1), W::Blob(3, &[1; 1000])],
+    );
+    commit(&store, 200, &[W::Data(1, &a2), W::Blob(3, &[2; 1000])]);
+    let marked = commit_marks(
+        &store,
+        None,
+        &[(1, Some(100), "versions"), (3, Some(100), "versions")],
+        &[],
+    );
+    // No reader reaches oids 1 and 3: the pack moves their marked
+    // revisions into `pack_kept` and removes the others.
+    store.pack(marked).unwrap();
+    assert_eq!(store.kept_revisions(None, 10).unwrap().len(), 2);
+    let full = backup(&store, &dumps).unwrap();
+    assert_eq!((full.marks, full.kept), (2, 2));
+
+    let later = commit_marks(
+        &store,
+        Some(b"root2"),
+        &[(0, None, "other")],
+        &[(3, 100, "versions")],
+    );
+    let incremental = backup(&store, &dumps).unwrap();
+    assert_eq!((incremental.marks, incremental.kept), (2, 2));
+    assert!(
+        check_dumps(&store, &dumps, &dir)
+            .unwrap()
+            .differences
+            .is_empty()
+    );
+    let marks = store.marks(None, 10).unwrap();
+    let kept = store.kept_revisions(None, 10).unwrap();
+    assert_eq!(marks.len(), 2);
+    assert_eq!(marks[0].tid, later);
+    drop(store);
+
+    let restored = restore(&dumps, &target).unwrap();
+    assert_eq!((restored.marks, restored.kept), (2, 2));
+    let copy = Store::open(&target).unwrap();
+    assert_eq!(copy.marks(None, 10).unwrap(), marks);
+    assert_eq!(copy.kept_revisions(None, 10).unwrap(), kept);
+    assert_eq!(copy.load_serial(Oid(1), Tid(100)).unwrap(), a1);
+    assert_eq!(blob(&copy, 3, 100), [1; 1000]);
+    let check = copy.verify_marks().unwrap();
+    assert!(check.findings.is_empty(), "{check:?}");
+    assert_eq!((check.marks, check.kept), (2, 2));
+    // A load and the iterator do not see a kept revision.
+    assert!(copy.load_before(Oid(1), Tid(201)).is_err());
+    assert_eq!(transactions(&copy).last().unwrap().tid, later);
+    drop(copy);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_kept_revision_that_an_earlier_dump_holds_is_its_record() {
+    let dir = test_dir("backup-kept-record");
+    let (source, dumps, target) = (dir.join("store"), dir.join("dumps"), dir.join("target"));
+    let store = Store::open(&source).unwrap();
+    let (root, a1, a2) = (pickle(b"root"), pickle(b"a1"), pickle(b"a2"));
+    commit(&store, 100, &[W::Data(0, &root), W::Data(1, &a1)]);
+    commit(&store, 200, &[W::Data(1, &a2)]);
+    let marked = commit_marks(&store, None, &[(1, Some(100), "versions")], &[]);
+    backup(&store, &dumps).unwrap();
+    // A pack at the last tid of the dumps: the dumps hold what it moves.
+    store.pack(marked).unwrap();
+    assert_eq!(store.kept_revisions(None, 10).unwrap().len(), 1);
+    commit_marks(&store, Some(b"root2"), &[], &[]);
+    let incremental = backup(&store, &dumps).unwrap();
+    assert_eq!((incremental.marks, incremental.kept), (1, 1));
+    assert!(
+        check_dumps(&store, &dumps, &dir)
+            .unwrap()
+            .differences
+            .is_empty()
+    );
+    drop(store);
+
+    let restored = restore(&dumps, &target).unwrap();
+    assert_eq!((restored.marks, restored.kept), (1, 0));
+    let copy = Store::open(&target).unwrap();
+    assert!(copy.kept_revisions(None, 10).unwrap().is_empty());
+    assert_eq!(copy.load_serial(Oid(1), Tid(100)).unwrap(), a1);
+    let check = copy.verify_marks().unwrap();
+    assert!(check.findings.is_empty(), "{check:?}");
+    assert_eq!(check.marks, 1);
+    drop(copy);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_restore_refuses_a_dump_of_version_3() {
+    let dir = test_dir("backup-version-3");
+    let (source, dumps, target) = (dir.join("store"), dir.join("dumps"), dir.join("target"));
+    let store = sample(&source);
+    let full = backup(&store, &dumps).unwrap();
+    drop(store);
+    let path = full.dump.unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[7] = 3;
+    let end = bytes.len() - HASH;
+    let hash = blake3::hash(&bytes[..end]);
+    bytes[end..].copy_from_slice(hash.as_bytes());
+    fs::write(&path, bytes).unwrap();
+    let error = restore(&dumps, &target).unwrap_err();
+    assert!(
+        matches!(&error, Error::Dump { reason, .. }
+            if reason.contains("version 3") && reason.contains("new full dump")),
+        "{error}"
+    );
+    assert!(!target.exists());
     let _ = fs::remove_dir_all(&dir);
 }

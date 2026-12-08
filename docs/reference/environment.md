@@ -24,6 +24,7 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_PREFETCH_REFERENCES` | `<zoeclient>`, `zoe.zeo.ClientStorage` | a boolean: the native client prefetches the objects that a record from the server refers to; `true` when not set |
 | `ZOE_READ_ONLY` | `zoe serve`, `<zoe>` | a boolean: serve or open read-only |
 | `ZOE_PACK_GC` | `zoe pack`, `zoe serve`, `<zoe>` | a boolean: pack with garbage collection |
+| `ZOE_KEEP` | `zoe pack` | a boolean: the pack keeps the marked revisions; `true` when not set |
 | `ZOE_COMPRESSION` | `zoe serve`, `<zoe>` | `none`, `zstd` or `zstd:LEVEL` |
 | `ZOE_STRUCTURAL_MERGES` | `zoe serve`, `<zoe>` | the mode of tier 1: `on`, `shadow` or `off` |
 | `ZOE_STRUCTURAL_MERGE_CLASSES` | `zoe serve`, `<zoe>` | `CLASS=MODE` pairs separated by commas |

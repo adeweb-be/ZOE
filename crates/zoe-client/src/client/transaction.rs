@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use rmpv::Value;
 use tokio::sync::OwnedMutexGuard;
 use zoe_core::{Flavour, Oid, Tid};
-use zoe_wire::extension::{KV, OUTBOX, TEXT};
+use zoe_wire::extension::{KV, MARKS, OUTBOX, TEXT};
 use zoe_wire::{p64, u64_of};
 
 use super::connection::Inner;
@@ -63,20 +63,35 @@ pub struct Transaction {
     text: bool,
     /// True when the server accepted the extension `outbox`.
     outbox: bool,
+    /// True when the server accepted the extension `marks`.
+    marks: bool,
+}
+
+/// The extensions that the server accepted and that the calls of a
+/// transaction need.
+pub(super) struct Accepted {
+    pub(super) kv: bool,
+    pub(super) text: bool,
+    pub(super) outbox: bool,
+    pub(super) marks: bool,
 }
 
 impl Transaction {
     /// Hold the transaction `id` of the connection `inner`, which began
-    /// under the commit lock `guard`. `kv`, `text` and `outbox` tell if
-    /// the server accepted the extensions `kv`, `text` and `outbox`.
+    /// under the commit lock `guard`. `accepted` tells if the server
+    /// accepted the extensions `kv`, `text`, `outbox` and `marks`.
     pub(super) fn new(
         inner: Arc<Inner>,
         id: u64,
         guard: OwnedMutexGuard<()>,
-        kv: bool,
-        text: bool,
-        outbox: bool,
+        accepted: Accepted,
     ) -> Transaction {
+        let Accepted {
+            kv,
+            text,
+            outbox,
+            marks,
+        } = accepted;
         Transaction {
             inner,
             id,
@@ -86,6 +101,7 @@ impl Transaction {
             kv,
             text,
             outbox,
+            marks,
         }
     }
 
@@ -259,6 +275,45 @@ impl Transaction {
         }
         let args = vec![topic.into(), payload.into()];
         self.inner.notify("outbox_put", args).await
+    }
+
+    /// Mark the revision of `oid` at `tid` for `owner`, so that a pack
+    /// keeps it: `keepRevision`, without a reply (ADR 0066, section 7).
+    /// `None` as `tid` names the record that the transaction writes for
+    /// `oid`. The server reports an error of the mark at the vote: a
+    /// revision that is not there fails it with `Error::NotFound`. It needs
+    /// the extension `marks`: without it, it fails with
+    /// `Error::Unsupported` and sends nothing. After a failed vote, it fails
+    /// with `Error::Invalid` and sends nothing.
+    pub async fn keep_revision(
+        &mut self,
+        oid: Oid,
+        tid: Option<Tid>,
+        owner: &str,
+    ) -> Result<(), Error> {
+        self.check_marks()?;
+        let tid = tid.map_or(Value::Nil, |tid| p64(tid.0));
+        let args = vec![p64(oid.0), tid, owner.into(), self.id.into()];
+        self.inner.notify("keepRevision", args).await
+    }
+
+    /// Remove the mark of `owner` on the revision of `oid` at `tid`:
+    /// `releaseRevision`, without a reply, with the rules of
+    /// `keep_revision`. A mark that is not there is no error.
+    pub async fn release_revision(&mut self, oid: Oid, tid: Tid, owner: &str) -> Result<(), Error> {
+        self.check_marks()?;
+        let args = vec![p64(oid.0), p64(tid.0), owner.into(), self.id.into()];
+        self.inner.notify("releaseRevision", args).await
+    }
+
+    /// Fail as `check` does, and with `Error::Unsupported` when the server
+    /// did not accept the extension `marks`.
+    fn check_marks(&self) -> Result<(), Error> {
+        self.check()?;
+        if self.marks {
+            return Ok(());
+        }
+        Err(unsupported(MARKS))
     }
 
     /// Copy a record of another storage into a transaction that began with

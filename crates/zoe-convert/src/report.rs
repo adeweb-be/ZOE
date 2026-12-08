@@ -39,6 +39,14 @@ pub struct Report {
     /// a `Data.fs` holds no message (ADR 0064, section 11). A conversion
     /// from a `Data.fs` has none.
     pub messages: u64,
+    /// The marks of a store, which the conversion into a `Data.fs` left
+    /// out: a `Data.fs` holds no mark (ADR 0066, section 10). A conversion
+    /// from a `Data.fs` has none.
+    pub marks: u64,
+    /// The kept revisions of a store, which the conversion into a
+    /// `Data.fs` left out with their blobs. A conversion from a `Data.fs`
+    /// has none.
+    pub kept: u64,
     /// What the verification found, one problem per line. The lines about
     /// the whole source or the whole file come first: where a read of a
     /// `Data.fs` stopped before the end of the file, and the blob records
@@ -63,6 +71,8 @@ impl Report {
             durable_keys: 0,
             deltas: 0,
             messages: 0,
+            marks: 0,
+            kept: 0,
             problems: Vec::new(),
             counts: BTreeMap::new(),
         }

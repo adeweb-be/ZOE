@@ -4,9 +4,11 @@
 //! The walk reads each table in key order, a chunk at a time: `records`,
 //! `blobs` with the file of each blob record, `txns`, `txn_oids`,
 //! `sequences`, `kv_ephemeral`, `kv_durable`, `text_deltas`, `text_txn`,
-//! `outbox`, `outbox_consumers` and `derivations`. Then it reads the
-//! entries of the write-ahead log after the folded tid, from the disk. It checks the checksum of each frame and the
-//! size and the BLAKE3 hash of each blob file. It checks that each record
+//! `outbox`, `outbox_consumers`, `derivations`, `pack_marks` and
+//! `pack_kept`, with the frames inside each kept revision and its blob
+//! file. Then it reads the entries of the write-ahead log after the folded
+//! tid, from the disk. It checks the checksum of each frame and the size
+//! and the BLAKE3 hash of each blob file. It checks that each record
 //! has its key in the transaction index, that each key of the index has
 //! its record and its transaction row, and that each delta has its key in
 //! `text_txn` and each key of `text_txn` its delta. One snapshot of the
@@ -36,7 +38,7 @@ use xxhash_rust::xxh3::xxh3_64;
 
 use crate::backend::Bytes;
 use crate::error::ZoeError;
-use crate::format::{self, FrameError, KeySpace, outbox, text};
+use crate::format::{self, FrameError, KeySpace, outbox, text, window};
 use crate::kv::Flavour;
 use crate::store::Store;
 use crate::types::{Oid, Tid};
@@ -85,6 +87,10 @@ pub enum Space {
     OutboxConsumers,
     /// The parts of the derivations, `derivations`.
     Derivations,
+    /// The marks, `pack_marks`.
+    PackMarks,
+    /// The kept revisions, `pack_kept`, with the frames inside them.
+    PackKept,
     /// The entries of the write-ahead log after the folded tid.
     Log,
 }
@@ -106,6 +112,8 @@ impl Space {
             Space::Outbox => "outbox",
             Space::OutboxConsumers => "outbox_consumers",
             Space::Derivations => "derivations",
+            Space::PackMarks => "pack_marks",
+            Space::PackKept => "pack_kept",
             Space::Log => "log",
         }
     }
@@ -202,6 +210,15 @@ pub enum Row {
         /// The number of the part.
         part: u32,
     },
+    /// A mark.
+    Mark {
+        /// The oid of the revision.
+        oid: Oid,
+        /// The tid of the revision.
+        tid: Tid,
+        /// The owner of the mark.
+        owner: String,
+    },
     /// A key that does not decode.
     Key {
         /// The xxh3-64 hash of the key.
@@ -261,6 +278,9 @@ impl fmt::Display for Row {
                 oid.hex(),
                 tid.hex()
             ),
+            Row::Mark { oid, tid, owner } => {
+                write!(f, "oid {}, tid {}, owner {owner:?}", oid.hex(), tid.hex())
+            }
             Row::Key { hash } => write!(f, "a key of xxh3-64 {hash:#018x}"),
             Row::Scan => f.write_str("the scan"),
         }
@@ -393,6 +413,10 @@ pub(crate) enum Table {
     OutboxConsumers,
     /// `derivations`.
     Derivations,
+    /// `pack_marks`.
+    PackMarks,
+    /// `pack_kept`.
+    PackKept,
 }
 
 /// A row that the scan of a link does not find.
@@ -469,6 +493,8 @@ impl Walk<'_, '_> {
         self.table(Table::Outbox, Self::message)?;
         self.table(Table::OutboxConsumers, Self::consumer)?;
         self.table(Table::Derivations, Self::derivation)?;
+        self.table(Table::PackMarks, Self::mark)?;
+        self.table(Table::PackKept, Self::kept)?;
         self.log()
     }
 
@@ -761,6 +787,78 @@ impl Walk<'_, '_> {
         ControlFlow::Continue(())
     }
 
+    /// Check a mark in `pack_marks`.
+    fn mark(&mut self, _: Table, row: ScanRow) -> ControlFlow<()> {
+        if let Some(problem) = self.frame(KeySpace::PackMarks, &row.key, &row.value) {
+            self.fault(Space::PackMarks, mark_row(&row.key), problem);
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Check a kept revision in `pack_kept`: its frame, the frame of its
+    /// record and of its blob record inside it, then its blob file. The
+    /// scrub opens no seal, so on an encrypted store it checks the frame
+    /// of the kept revision alone (ADR 0065, section 15).
+    fn kept(&mut self, _: Table, row: ScanRow) -> ControlFlow<()> {
+        let Ok(key) = <&[u8; 16]>::try_from(row.key.as_slice()) else {
+            self.fault(
+                Space::PackKept,
+                key_row(&row.key),
+                "the key is not 16 bytes",
+            );
+            return ControlFlow::Continue(());
+        };
+        let (oid, tid) = format::split_record_key(key);
+        let at = Row::Record { oid, tid };
+        let frames = self.store.backend.frames();
+        if frames.is_sealed() {
+            if let Some(problem) = self.frame(KeySpace::PackKept, key, &row.value) {
+                self.fault(Space::PackKept, at, problem);
+            }
+            return ControlFlow::Continue(());
+        }
+        self.report.frames += 1;
+        let outer = match frames.decode(KeySpace::PackKept, key, &row.value) {
+            Ok(outer) => outer,
+            Err(error) => {
+                self.fault(Space::PackKept, at, frame_problem(error));
+                return ControlFlow::Continue(());
+            }
+        };
+        let Some((_, record, blob)) = window::decode_kept(&outer.data) else {
+            self.fault(
+                Space::PackKept,
+                at,
+                "the payload of the kept revision does not decode",
+            );
+            return ControlFlow::Continue(());
+        };
+        if let Some(problem) = self.frame(KeySpace::Records, key, record) {
+            self.fault(Space::PackKept, at.clone(), problem);
+        }
+        let Some(blob) = blob else {
+            return ControlFlow::Continue(());
+        };
+        self.report.frames += 1;
+        let blob = match self
+            .store
+            .backend
+            .frames()
+            .decode(KeySpace::Blobs, key, blob)
+        {
+            Ok(frame) => format::blob::decode_blob(&frame.data)
+                .map_err(|_| "the blob record is not 40 bytes"),
+            Err(error) => Err(frame_problem(error)),
+        };
+        match blob {
+            Ok(blob) => self.blob_file(oid, tid, blob),
+            Err(problem) => {
+                self.fault(Space::PackKept, at, problem);
+                ControlFlow::Continue(())
+            }
+        }
+    }
+
     /// Check the entries of the write-ahead log after the folded tid.
     fn log(&mut self) -> ControlFlow<()> {
         let store = self.store;
@@ -804,6 +902,8 @@ fn space_of(table: Table) -> Space {
         Table::Outbox => Space::Outbox,
         Table::OutboxConsumers => Space::OutboxConsumers,
         Table::Derivations => Space::Derivations,
+        Table::PackMarks => Space::PackMarks,
+        Table::PackKept => Space::PackKept,
     }
 }
 
@@ -870,6 +970,18 @@ fn consumer_row(key: &[u8]) -> Row {
         Some((topic, consumer)) => Row::Consumer {
             topic: topic.to_owned(),
             consumer: consumer.to_owned(),
+        },
+        None => key_row(key),
+    }
+}
+
+/// Return the row of the mark under `key`, a key of `pack_marks`.
+fn mark_row(key: &[u8]) -> Row {
+    match window::split_mark_key(key) {
+        Some((oid, tid, owner)) => Row::Mark {
+            oid,
+            tid,
+            owner: owner.to_owned(),
         },
         None => key_row(key),
     }

@@ -200,6 +200,22 @@ impl PoolTransaction {
         self.txn().kv_set(flavour, name, key, value, ttl).await
     }
 
+    /// Mark a revision for a pack to keep, as `Transaction::keep_revision`
+    /// does.
+    pub async fn keep_revision(
+        &mut self,
+        oid: Oid,
+        tid: Option<Tid>,
+        owner: &str,
+    ) -> Result<(), Error> {
+        self.txn().keep_revision(oid, tid, owner).await
+    }
+
+    /// Remove a mark, as `Transaction::release_revision` does.
+    pub async fn release_revision(&mut self, oid: Oid, tid: Tid, owner: &str) -> Result<(), Error> {
+        self.txn().release_revision(oid, tid, owner).await
+    }
+
     /// Stage a message of the outbox, as `Transaction::outbox_put` does.
     pub async fn outbox_put(&mut self, topic: &[u8], payload: &[u8]) -> Result<(), Error> {
         self.txn().outbox_put(topic, payload).await

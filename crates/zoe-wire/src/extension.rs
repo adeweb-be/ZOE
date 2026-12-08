@@ -39,3 +39,8 @@ pub const DERIVATIONS: &str = "derivations";
 /// `outbox_read`, `outbox_acknowledge` and `outbox_unsubscribe` act on a
 /// consumer outside it.
 pub const OUTBOX: &str = "outbox";
+
+/// The marks of the revisions that a pack keeps (ADR 0066, section 7):
+/// `keepRevision` and `releaseRevision` stage a mark and its removal into
+/// the transaction of the connection.
+pub const MARKS: &str = "marks";

@@ -59,13 +59,14 @@ _MB = 1024**2
 # transaction did not store, and the finish gives every Connection of the
 # process every oid of the commit. The asyncio client does not keep that
 # promise, so it does not declare it. Only the native client gives
-# `catalog_query`, the text calls, the derivations and the outbox, so the
-# asyncio client does not declare them either.
+# `catalog_query`, the text calls, the derivations, the outbox and the
+# marks, so the asyncio client does not declare them either.
 _SERVER_WRITES = "server_writes"
 _CATALOG_QUERY = "catalog_query"
 _TEXT = "text"
 _DERIVATIONS = "derivations"
 _OUTBOX = "outbox"
+_MARKS = "marks"
 _NATIVE_EXTENSIONS = (
     *EXTENSIONS,
     _SERVER_WRITES,
@@ -73,6 +74,7 @@ _NATIVE_EXTENSIONS = (
     _TEXT,
     _DERIVATIONS,
     _OUTBOX,
+    _MARKS,
 )
 
 # The protocols of a server for which a `ClientStorage` without `native`
@@ -1478,6 +1480,24 @@ class _NativeClientStorage(zodb._IntentOwners, ClientStorage):
         """Remove the consumer `consumer` of `topic` on the server."""
         self._with_server(
             lambda: self._native.outbox_unsubscribe(topic, consumer), again=True
+        )
+
+    # The marks (ADR 0066, section 7). `keep_revision` and
+    # `release_revision` stage a mark and its removal in the transaction of
+    # their connection. A server that did not accept the extension `marks`
+    # gives `Unsupported`.
+
+    def keep_revision(self, oid, tid, owner, transaction):
+        """Mark the revision of `oid` at `tid` for `owner` in
+        `transaction`, as `zoe.Storage.keep_revision` does. The server
+        reports an error of the mark at the vote."""
+        self._check_trans(transaction, "keep_revision").keep_revision(oid, tid, owner)
+
+    def release_revision(self, oid, tid, owner, transaction):
+        """Remove the mark of `owner` on the revision of `oid` at `tid` in
+        `transaction`, as `zoe.Storage.release_revision` does."""
+        self._check_trans(transaction, "release_revision").release_revision(
+            oid, tid, owner
         )
 
     # The owners of the early write-intent locks of `zodb._IntentOwners`

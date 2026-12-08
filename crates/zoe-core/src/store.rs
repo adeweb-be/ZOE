@@ -251,6 +251,13 @@ pub struct Options {
     /// Such a pack reads no reference. The store does not record this
     /// option. This is `pack-gc` in the configuration.
     pub pack_gc: bool,
+    /// Keep the marked revisions when true, the default (ADR 0066,
+    /// section 7). When false, a pack obeys no mark of the table: it
+    /// removes every mark, every kept revision and every revision that
+    /// only such a mark kept. A keep that a finish commits during the pack
+    /// still keeps its revision. The store does not record this option.
+    /// This is `zoe pack --keep`; the other packs keep.
+    pub pack_keep: bool,
     /// The structural merges (tier 1) of the conflict resolution: the
     /// mode of their classes, and the rules of ADR 0042. The default is
     /// tier 1 on for every class, and the rules off.
@@ -357,6 +364,7 @@ impl Default for Options {
             blob_dir: None,
             cache_size: None,
             pack_gc: true,
+            pack_keep: true,
             structural_merges: StructuralMerges::default(),
             write_log: WriteLog::default(),
             encryption_key: None,
@@ -461,6 +469,9 @@ pub struct Store {
     read_only: bool,
     /// True when a pack collects garbage. This is `Options::pack_gc`.
     pub(crate) pack_gc: bool,
+    /// True when a pack keeps the marked revisions. This is
+    /// `Options::pack_keep`.
+    pub(crate) pack_keep: bool,
     /// True when the open repaired the store.
     repaired: bool,
     /// The state that a pack shares with the finishes. A finish takes its
@@ -1318,6 +1329,7 @@ impl Store {
             next_oid: AtomicU64::new(next_oid.0),
             read_only,
             pack_gc: options.pack_gc,
+            pack_keep: options.pack_keep,
             repaired: false,
             packing: PackState::default(),
             sequences: Sequences::default(),

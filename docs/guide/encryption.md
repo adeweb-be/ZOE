@@ -1,6 +1,6 @@
 # Encryption at rest
 
-An encrypted store keeps the content of its files secret from a reader who does not have its key: a stolen disk, a copy of the store folder, a backup of the file system. Each frame of each table is sealed with AES-256-GCM: the pickles, the users and the descriptions, the namespaces, the sequences, the text deltas, the derivations, the messages and the consumers of the outbox. The write-ahead log and the spill files of a transaction are sealed too. ADR 0065 gives the design.
+An encrypted store keeps the content of its files secret from a reader who does not have its key: a stolen disk, a copy of the store folder, a backup of the file system. Each frame of each table is sealed with AES-256-GCM: the pickles, the users and the descriptions, the namespaces, the sequences, the text deltas, the derivations, the messages and the consumers of the outbox, the marks and the kept revisions. The write-ahead log and the spill files of a transaction are sealed too. ADR 0065 gives the design.
 
 Encryption at rest does not protect a running process. The ZEO port gives the pickles to each client (TLS guards the port), and the admin port gives the users and the descriptions in the feed. Keep both on a private address.
 

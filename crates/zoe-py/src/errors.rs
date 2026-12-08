@@ -183,6 +183,7 @@ impl Failure {
             | ZoeError::InvalidDerivation(_)
             | ZoeError::NoRecord { .. }
             | ZoeError::InvalidOutbox(_)
+            | ZoeError::InvalidMark(_)
             | ZoeError::UnknownConsumer { .. } => PyValueError::new_err(self.error.to_string()),
             ZoeError::CorruptDerivation { .. } => message(corrupt_derivation(py), &self.error),
             ZoeError::KeyRequired
@@ -214,6 +215,7 @@ impl Failure {
             | ZoeError::CorruptKv { .. }
             | ZoeError::CorruptText { .. }
             | ZoeError::CorruptMessage { .. }
+            | ZoeError::CorruptMark { .. }
             | ZoeError::CorruptConsumer { .. }
             | ZoeError::Backend(_) => message(storage_system_error(py), &self.error),
         }

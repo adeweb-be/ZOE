@@ -202,6 +202,40 @@ impl NativeTransaction {
         self.run(py, async |txn| txn.delete_object(oid, serial).await)
     }
 
+    /// Mark the revision of `oid` at `tid` for `owner` (ADR 0066, section
+    /// 7): the arguments of `zoe.Storage.keep_revision` without the
+    /// transaction. `tid` is 8 bytes or `None`. The server reports an error
+    /// of the mark at the vote. Raise `Unsupported` when the server did not
+    /// accept `marks`.
+    fn keep_revision(
+        &self,
+        py: Python<'_>,
+        oid: &Bound<'_, PyAny>,
+        tid: &Bound<'_, PyAny>,
+        owner: &str,
+    ) -> PyResult<()> {
+        let oid = Oid(u64_of(oid)?);
+        let tid = if tid.is_none() {
+            None
+        } else {
+            Some(Tid(u64_of(tid)?))
+        };
+        self.run(py, async |txn| txn.keep_revision(oid, tid, owner).await)
+    }
+
+    /// Remove the mark of `owner` on the revision of `oid` at `tid`, with
+    /// the rules of `keep_revision`.
+    fn release_revision(
+        &self,
+        py: Python<'_>,
+        oid: &Bound<'_, PyAny>,
+        tid: &Bound<'_, PyAny>,
+        owner: &str,
+    ) -> PyResult<()> {
+        let (oid, tid) = (Oid(u64_of(oid)?), Tid(u64_of(tid)?));
+        self.run(py, async |txn| txn.release_revision(oid, tid, owner).await)
+    }
+
     /// Copy a record of another storage into this transaction, which began
     /// with a tid. `None` as `data` copies a deletion. `prev_txn` is a tid
     /// or `None`.

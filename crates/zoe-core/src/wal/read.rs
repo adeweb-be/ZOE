@@ -903,6 +903,68 @@ impl Backend for Logged {
         self.core.redb.write_outbox_stored(consumers, key, bytes)
     }
 
+    fn mark_rows(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        let core = &self.core;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        // The table first: a commit leaves it only after the tables hold
+        // it, so the read of the tables after it misses no commit.
+        let backlog = match core.view() {
+            Some((p, table)) => table.marks(from, to, p),
+            None => Vec::new(),
+        };
+        if backlog.is_empty() {
+            return core.redb.mark_rows(from, to, limit);
+        }
+        // Each removal of the backlog hides at most one row of the tables,
+        // so the first `limit` rows after the merge are in this read.
+        let removals = backlog.iter().filter(|(_, frame)| frame.is_none()).count();
+        let tables = core
+            .redb
+            .mark_rows(from, to, limit.saturating_add(removals))?;
+        let mut merged: BTreeMap<Bytes, Bytes> = tables.into_iter().collect();
+        for (key, frame) in backlog {
+            match frame {
+                Some(frame) => merged.insert(key, frame),
+                None => merged.remove(&key),
+            };
+        }
+        Ok(merged.into_iter().take(limit).collect())
+    }
+
+    fn has_marks(&self) -> Result<bool> {
+        let core = &self.core;
+        if core
+            .counters
+            .marks
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+        {
+            return Ok(true);
+        }
+        core.redb.has_marks()
+    }
+
+    fn kept_rows(
+        &self,
+        from: Bound<&[u8; 16]>,
+        to: Bound<&[u8; 16]>,
+        limit: usize,
+    ) -> Result<Vec<([u8; 16], Bytes)>> {
+        self.core.redb.kept_rows(from, to, limit)
+    }
+
+    #[cfg(feature = "testing")]
+    fn write_mark_stored(&self, kept: bool, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
+        self.core.redb.write_mark_stored(kept, key, bytes)
+    }
+
     fn has_kv(&self, flavour: Flavour) -> Result<bool> {
         let core = &self.core;
         let index = match flavour {

@@ -4,8 +4,8 @@
 //! the log and the stored forms of the mechanisms of phase 7: forks (ADR
 //! 0063), the outbox and the derivations (ADR 0064), encryption at rest
 //! (ADR 0065), and the retention window, the marks and the kept revisions
-//! (ADR 0066). Of these mechanisms, this build has forks, the outbox, the
-//! derivations and encryption at rest.
+//! (ADR 0066). Of these mechanisms, this build has each one but the
+//! retention window.
 //!
 //! - Each declared key and payload encodes, then decodes back to its
 //!   value. The byte order of the keys is the order that its record
@@ -26,9 +26,8 @@
 //! - In a plain store, a frame with the encrypted flag, or with a flag
 //!   that the build does not know, is `Format`. A frame whose branch id is not 0 is a damaged
 //!   frame of its key space. An intent file whose branch id is not 0 is
-//!   `Format`. An op of the log of format 5 of a mechanism that the build
-//!   does not have, or an op 10 that breaks a rule of ADR 0067, fails the
-//!   open that reads it with `Format`.
+//!   `Format`. An op 10, 11 or 12 of the log that breaks a rule of ADR
+//!   0067 fails the open that reads it with `Format`.
 //! - A new store of format 5 holds none of the declared tables and none of
 //!   the declared rows.
 
@@ -857,11 +856,13 @@ fn every_open_refuses(dir: &Path, name: &str, mechanism: &str) {
 }
 
 /// The mechanisms that this build has: their declarations refuse no open.
-const BUILT: [&str; 4] = [
+const BUILT: [&str; 6] = [
     "forks",
     "the derivations",
     "the outbox",
     "encryption at rest",
+    "the marks",
+    "the kept revisions",
 ];
 
 /// Check that the declaration `name` of a mechanism that this build has
@@ -912,27 +913,30 @@ type Order = (&'static [(Held, &'static str)], &'static str, &'static str);
 
 #[test]
 fn the_first_declaration_in_the_order_of_the_refusals_gives_the_message() {
-    // This build has forks, the outbox, the derivations and encryption at
-    // rest: their rows, the marker and their tables give no refusal. The
-    // declarations refuse before the open reads the fork rows and the key.
+    // This build has forks, the outbox, the derivations, encryption at
+    // rest, the marks and the kept revisions: their rows, the marker and
+    // their tables give no refusal. The declarations refuse before the
+    // open reads the fork rows and the key.
     let cases: [Order; 5] = [
         (
             &[
                 (Held::Row, "encryption"),
                 (Held::Row, "fork_base"),
                 (Held::Table, "pack_kept"),
+                (Held::Table, "pack_window"),
             ],
-            "pack_kept",
-            "the kept revisions",
+            "pack_window",
+            "the retention window",
         ),
         (
             &[
                 (Held::Table, "outbox"),
                 (Held::Row, "fork_tid"),
                 (Held::Table, "pack_kept"),
+                (Held::Table, "pack_window"),
             ],
-            "pack_kept",
-            "the kept revisions",
+            "pack_window",
+            "the retention window",
         ),
         (
             &[
@@ -948,14 +952,20 @@ fn the_first_declaration_in_the_order_of_the_refusals_gives_the_message() {
                 (Held::Table, "outbox_consumers"),
                 (Held::Marker, "marker"),
                 (Held::Table, "pack_marks"),
+                (Held::Table, "pack_window"),
             ],
-            "pack_marks",
-            "the marks",
+            "pack_window",
+            "the retention window",
         ),
         (
-            &[(Held::Table, "pack_kept"), (Held::Table, "pack_marks")],
-            "pack_marks",
-            "the marks",
+            &[
+                (Held::Table, "pack_kept"),
+                (Held::Table, "pack_marks"),
+                (Held::Row, "encryption"),
+                (Held::Table, "pack_window"),
+            ],
+            "pack_window",
+            "the retention window",
         ),
     ];
     for (n, (list, name, mechanism)) in cases.into_iter().enumerate() {
@@ -1219,7 +1229,9 @@ fn an_op_of_format_5_in_the_log_fails_every_open_that_reads_it() {
     })
     .unwrap();
     let frame = encode_frame(KeySpace::Outbox, &key, MAIN_BRANCH, Tid::ZERO, b"message");
-    let mark = window::mark_key(Oid(1), Tid(1), "a reader").unwrap();
+    // This build reads the ops of the marks: an op whose key does not parse
+    // breaks a rule of the format.
+    let mark = b"\x08a reader".to_vec();
     let mark_frame = encode_frame(
         KeySpace::PackMarks,
         &mark,
