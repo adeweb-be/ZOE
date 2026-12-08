@@ -11,6 +11,9 @@ mode of `zoe.zeo.ClientStorage` give `outbox_put`, `outbox_subscribe`,
 the outbox: the asyncio mode, a stock client, a server without the
 extension, a `DemoStorage`. A message staged in a transaction that aborts
 is never delivered.
+
+A transaction stages at most 1,000 messages and 1 MiB of payloads, and a
+read gives whole transactions only (the amendment of ADR 0064).
 """
 
 import contextlib
@@ -25,7 +28,7 @@ from ZODB import DB
 from ZODB.Connection import TransactionMetaData
 from ZODB.DemoStorage import DemoStorage
 from ZODB.MappingStorage import MappingStorage
-from ZODB.POSException import ReadOnlyError, Unsupported
+from ZODB.POSException import ReadOnlyError, StorageError, Unsupported
 
 import zoe
 import zoe.kv
@@ -78,7 +81,12 @@ def check_the_calls(storage):
         (first, 0, b"a"),
         (first, 2, "é".encode()),
     ]
-    assert storage.outbox_read(b"jobs", b"mailer", None, 1) == [(first, 0, b"a")]
+    # A read gives whole transactions: the first one comes whole, also past
+    # the limit.
+    assert storage.outbox_read(b"jobs", b"mailer", None, 1) == [
+        (first, 0, b"a"),
+        (first, 2, "é".encode()),
+    ]
     assert storage.outbox_read(b"jobs", b"mailer", after=first) == []
 
     # A message of an aborted transaction is never delivered.
@@ -512,3 +520,93 @@ def test_a_message_commits_with_the_record_of_its_transaction(storage):
     newer = storage.tpc_finish(meta)
     assert storage.outbox_read(b"jobs", b"mailer") == [(newer, 0, oid)]
     assert storage.load(oid)[1] == newer
+
+
+@contextlib.contextmanager
+def opened(tmp_path, kind):
+    """Give a `zoe.Storage`, or a native client of a `zoe serve`."""
+    with contextlib.ExitStack() as stack:
+        if kind == "native":
+            server = stack.enter_context(ZoeServer(str(tmp_path / "served")))
+            storage = native(server)
+        else:
+            storage = zoe.Storage(str(tmp_path / "store"))
+        try:
+            yield storage
+        finally:
+            storage.close()
+
+
+@pytest.mark.parametrize("kind", ["in-process", "native"])
+def test_a_transaction_past_the_bounds_of_the_outbox_is_refused(tmp_path, kind):
+    with opened(tmp_path, kind) as storage:
+        storage.outbox_subscribe(b"jobs", b"mailer")
+        # The 1,001st message of a transaction is refused: in-process at the
+        # call, through the server at the vote. Nothing commits.
+        with pytest.raises(StorageError):
+            commit_messages(storage, *[(b"jobs", b"m")] * 1001)
+        # A message that brings the payloads of a transaction past 1 MiB is
+        # refused too.
+        with pytest.raises(StorageError):
+            commit_messages(
+                storage, (b"jobs", b"x" * (600 << 10)), (b"other", b"y" * (600 << 10))
+            )
+        assert storage.outbox_read(b"jobs", b"mailer") == []
+
+        # 1,000 messages commit, and so do payloads of 1 MiB in all.
+        many = commit_messages(storage, *[(b"jobs", b"m")] * 1000)
+        full = commit_messages(
+            storage, (b"jobs", b"x" * ((1 << 20) - 1)), (b"jobs", b"y")
+        )
+        read = storage.outbox_read(b"jobs", b"mailer")
+        assert len(read) == 1000
+        assert {tid for tid, _, _ in read} == {many}
+        read = storage.outbox_read(b"jobs", b"mailer", after=many)
+        assert [(tid, index) for tid, index, _ in read] == [(full, 0), (full, 1)]
+
+
+@pytest.mark.parametrize("kind", ["in-process", "native"])
+def test_zoe_outbox_refuses_a_transaction_past_the_bounds(tmp_path, kind):
+    with opened(tmp_path, kind) as storage:
+        db = DB(storage)
+        try:
+            consumer = zoe.outbox.Consumer(storage, "jobs", "mailer")
+            consumer.subscribe()
+            tm = transaction.TransactionManager()
+            connection = db.open(tm)
+            try:
+                tm.begin()
+                connection.root()["value"] = 1
+                for _ in range(1001):
+                    zoe.outbox.put(connection, "jobs", b"m")
+                with pytest.raises(StorageError):
+                    tm.commit()
+                tm.abort()
+            finally:
+                connection.close()
+            # Neither the messages nor the object committed.
+            assert consumer.read() == []
+            connection = db.open()
+            assert "value" not in connection.root()
+            connection.close()
+        finally:
+            db.close()
+
+
+@pytest.mark.parametrize("kind", ["in-process", "native"])
+def test_a_consumer_gets_a_transaction_of_more_messages_than_its_limit_whole(
+    tmp_path, kind
+):
+    with opened(tmp_path, kind) as storage:
+        consumer = zoe.outbox.Consumer(storage, "jobs", "worker")
+        consumer.subscribe()
+        first = commit_messages(storage, *[(b"jobs", bytes([n])) for n in range(3)])
+        big = commit_messages(storage, *[(b"jobs", bytes([n])) for n in range(25)])
+        # A read never ends inside a transaction: the 25 messages would take
+        # it past its limit, so it gives the 3 before them.
+        assert consumer.read(limit=10) == [(first, n, bytes([n])) for n in range(3)]
+        assert consumer.acknowledge(first) == first
+        # The first transaction of a read comes whole, also past the limit.
+        assert consumer.read(limit=10) == [(big, n, bytes([n])) for n in range(25)]
+        assert consumer.acknowledge(big) == big
+        assert consumer.read(limit=10) == []

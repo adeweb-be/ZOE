@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use crate::guard::SizeLimit;
 use crate::kv::Flavour;
+use crate::outbox::OutboxLimit;
 use crate::types::{Oid, Tid};
 
 /// The result type of the core.
@@ -179,15 +180,20 @@ pub enum ZoeError {
     InvalidOutbox(&'static str),
 
     /// A message is over `max-record-size` with its topic, or its payload
-    /// takes the transaction past `max-transaction-size`. The transaction
-    /// refuses the call and stages nothing. The message holds no payload.
-    #[error("message refused: {} of {size} bytes, over {} ({max} bytes)", .limit.subject(), .limit.key())]
+    /// takes the transaction past `max-transaction-size`, or the message
+    /// takes the transaction past the bound of the outbox: 1,000 messages
+    /// or 1 MiB of payloads. The transaction refuses the call and stages
+    /// nothing. The message holds no payload.
+    #[error(
+        "message refused: {} of {size} {}, over {} ({max} {})",
+        .limit.subject(), .limit.unit(), .limit.bound(), .limit.unit()
+    )]
     OutboxTooLarge {
-        /// The limit that refused the call.
-        limit: SizeLimit,
-        /// The size that the call gives, in bytes.
+        /// The bound that refused the call.
+        limit: OutboxLimit,
+        /// The size that the call gives, in the unit of the bound.
         size: u64,
-        /// The limit, in bytes.
+        /// The bound, in its unit.
         max: u64,
     },
 
