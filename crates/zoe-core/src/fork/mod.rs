@@ -43,7 +43,7 @@ use crate::clock::Clock;
 use crate::commit::Observer;
 use crate::error::{Result, ZoeError};
 use crate::format::declared::StoredFormat;
-use crate::format::{self, KeySpace, fork, outbox};
+use crate::format::{self, Frames, KeySpace, fork, outbox};
 use crate::kv::{self, Flavour, Swept};
 use crate::pack::PackCap;
 use crate::redb::RedbBackend;
@@ -205,11 +205,14 @@ impl ForkBackend {
         Tid(self.tid.0.saturating_add(1))
     }
 
-    /// Return `frame`, a frame of the base under `key` in `space`, with the
-    /// branch id of the overlay. A frame that fails its check stays as it
-    /// is, so the reader reports the damage.
+    /// Return `frame`, a frame of the base under `key` in `space`, as the
+    /// overlay writes it: with the branch id of the overlay, and in an
+    /// encrypted fork opened under the data key of the base and sealed
+    /// again under the data key of the overlay (ADR 0065, section 5). A
+    /// frame that fails its check stays as it is, so the reader reports
+    /// the damage.
     fn relabel(&self, space: KeySpace, key: &[u8], frame: Bytes) -> Bytes {
-        let (from, to) = (self.base.branch(), self.overlay.branch());
+        let (from, to) = (self.base.frames(), self.overlay.frames());
         format::rebranch(space, key, &frame, from, to).unwrap_or(frame)
     }
 
@@ -229,11 +232,13 @@ impl ForkBackend {
         let Some(bytes) = self.base().kv_row(Flavour::Durable, &row)? else {
             return Ok(());
         };
-        let generation =
-            format::decode_frame_in(KeySpace::KvDurable, &row, &bytes, self.base.branch())
-                .ok()
-                .and_then(|frame| format::decode_kv_generation(&frame.data).ok())
-                .ok_or_else(|| kv::corrupt(Flavour::Durable, &row))?;
+        let generation = self
+            .base
+            .frames()
+            .decode(KeySpace::KvDurable, &row, &bytes)
+            .ok()
+            .and_then(|frame| format::decode_kv_generation(&frame.data).ok())
+            .ok_or_else(|| kv::corrupt(Flavour::Durable, &row))?;
         if generation > self.tid {
             return Err(ZoeError::Fork(format!(
                 "the base wrote the durable namespace {} at {}, after the fork tid {}, \
@@ -281,7 +286,7 @@ impl ForkBackend {
             self.check_generation(name)?;
         }
         let end = kv::namespace_end(name);
-        let branch = self.base.branch();
+        let frames = self.base.frames();
         let mut from = Excluded(start);
         loop {
             let rows = self
@@ -293,7 +298,8 @@ impl ForkBackend {
             };
             from = Excluded(last.clone());
             for (row, bytes) in rows {
-                let frame = format::decode_frame_in(flavour.space(), &row, &bytes, branch)
+                let frame = frames
+                    .decode(flavour.space(), &row, &bytes)
                     .map_err(|_| kv::corrupt(flavour, &row))?;
                 if flavour == Flavour::Ephemeral {
                     let (expiry, _) = format::decode_kv_ephemeral(&frame.data)
@@ -630,8 +636,8 @@ impl Backend for ForkBackend {
         self.overlay.last_tid().max(self.tid)
     }
 
-    fn branch(&self) -> u32 {
-        self.overlay.branch()
+    fn frames(&self) -> &Frames {
+        self.overlay.frames()
     }
 
     fn overlay(&self) -> Option<&dyn Backend> {

@@ -18,7 +18,7 @@ use super::declared::tables::DERIVATIONS;
 use super::{Db, RECORDS, backend, open_optional, refused, rows};
 use crate::backend::{Bytes, DerivationWrite};
 use crate::error::{Result, ZoeError};
-use crate::format::{self, KeySpace, outbox};
+use crate::format::{self, Frames, KeySpace, outbox};
 use crate::types::{Oid, Tid};
 
 /// The records of the backlog of the write-ahead log, which a put reads
@@ -118,11 +118,11 @@ fn values(keys: &[Vec<u8>]) -> u64 {
     count
 }
 
-/// The store of a write of the derivations: the branch id of its frames,
-/// and the fork tid of an overlay.
+/// The store of a write of the derivations: how it reads its frames (the
+/// branch id and the seal), and the fork tid of an overlay.
 #[derive(Clone, Copy)]
-pub(super) struct Writer {
-    pub(super) branch: u32,
+pub(super) struct Writer<'a> {
+    pub(super) frames: &'a Frames,
     pub(super) fork_tid: Option<Tid>,
 }
 
@@ -137,7 +137,7 @@ pub(super) struct Writer {
 fn check_record(
     txn: &WriteTransaction,
     backlog: &dyn Backlog,
-    writer: Writer,
+    writer: Writer<'_>,
     oid: Oid,
     tid: Tid,
 ) -> Result<()> {
@@ -152,7 +152,9 @@ fn check_record(
     };
     let deletion = match stored {
         Some(bytes) => {
-            let frame = format::decode_frame_in(KeySpace::Records, &key, &bytes, writer.branch)
+            let frame = writer
+                .frames
+                .decode(KeySpace::Records, &key, &bytes)
                 .map_err(|e| {
                     refused(
                         e,
@@ -211,7 +213,7 @@ pub(super) fn stage(
     txn: &WriteTransaction,
     write: &DerivationWrite<'_>,
     backlog: &dyn Backlog,
-    writer: Writer,
+    writer: Writer<'_>,
 ) -> Result<(u64, i64)> {
     match *write {
         DerivationWrite::Put {

@@ -27,8 +27,8 @@ fn empty() -> RedbBackend {
     let db = redb::Builder::new()
         .create_with_backend(InMemoryBackend::new())
         .unwrap();
-    RedbBackend::initialise(&db).unwrap();
-    RedbBackend::open(db).unwrap()
+    RedbBackend::initialise(&db, None).unwrap();
+    RedbBackend::open(db, Given::Nothing).unwrap()
 }
 
 /// Return the record frame of the row `key` with the codec byte `codec` and a
@@ -280,7 +280,7 @@ fn the_last_transaction_row_raises_a_damaged_last_tid() {
         .unwrap();
     txn.commit().unwrap();
 
-    let reopened = RedbBackend::open_db(backend.db, false).unwrap();
+    let reopened = RedbBackend::open_db(backend.db, false, Given::Nothing).unwrap();
     assert_eq!(reopened.last_tid(), Tid(500));
 }
 
@@ -306,7 +306,7 @@ fn a_last_row_under_a_damaged_key_does_not_raise_the_last_tid() {
     }
     txn.commit().unwrap();
 
-    let reopened = RedbBackend::open_db(backend.db, false).unwrap();
+    let reopened = RedbBackend::open_db(backend.db, false, Given::Nothing).unwrap();
     assert_eq!(reopened.last_tid(), Tid(500));
 }
 
@@ -525,7 +525,7 @@ fn a_store_without_the_blobs_table_has_no_blob_record() {
     }
     txn.commit().unwrap();
 
-    let backend = RedbBackend::open(db).unwrap();
+    let backend = RedbBackend::open(db, Given::Nothing).unwrap();
     assert_eq!(backend.load_blob(Oid(1), Tid(5)).unwrap(), None);
     let mut write = backend.begin_write().unwrap();
     write.put_blob(Oid(1), Tid(5), &blob()).unwrap();
@@ -581,8 +581,8 @@ fn backend_in(vfs: &MemVfs) -> RedbBackend {
     let db = redb::Builder::new()
         .create_with_backend(vfs.file("db"))
         .unwrap();
-    RedbBackend::initialise(&db).unwrap();
-    RedbBackend::open(db)
+    RedbBackend::initialise(&db, None).unwrap();
+    RedbBackend::open(db, Given::Nothing)
         .unwrap()
         .with_compression(Compression::None)
 }
@@ -624,7 +624,7 @@ fn with_damage(
     target.write(0, &damaged).unwrap();
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let db = redb::Builder::new().create_with_backend(target).ok()?;
-        check(&RedbBackend::open(db).ok()?);
+        check(&RedbBackend::open(db, Given::Nothing).ok()?);
         Some(())
     }));
 }
@@ -1190,7 +1190,7 @@ fn a_store_without_the_transaction_index_does_not_open() {
     }
     txn.commit().unwrap();
 
-    let error = RedbBackend::open(db).err();
+    let error = RedbBackend::open(db, Given::Nothing).err();
     assert!(
         matches!(&error, Some(ZoeError::Format(message)) if message.contains("transaction index")),
         "{error:?}"
@@ -1279,7 +1279,7 @@ fn every_crash_image_keeps_the_index_and_the_records_together() {
         let db = redb::Builder::new()
             .create_with_backend(image.vfs().file("zoe.redb"))
             .unwrap_or_else(|e| panic!("{image:?} does not open: {e}"));
-        let backend = RedbBackend::open(db).unwrap();
+        let backend = RedbBackend::open(db, Given::Nothing).unwrap();
         let tids = assert_consistent(&backend, image);
         // A commit is whole or absent, and no acknowledged commit is
         // lost.
@@ -1313,7 +1313,7 @@ fn a_sequence_row_round_trips_and_changes_no_meta_row() {
     assert_eq!(backend.last_tid(), Tid::ZERO);
     assert_eq!(backend.next_oid().unwrap(), Oid(1));
 
-    let reopened = RedbBackend::open_db(backend.db, false).unwrap();
+    let reopened = RedbBackend::open_db(backend.db, false, Given::Nothing).unwrap();
     assert_eq!(reopened.last_tid(), Tid::ZERO);
     assert_eq!(reopened.sequence_end("intids").unwrap(), Some(101));
 }
@@ -1339,7 +1339,7 @@ fn a_store_without_the_sequences_table_has_no_sequence_row() {
     }
     txn.commit().unwrap();
 
-    let backend = RedbBackend::open(db).unwrap();
+    let backend = RedbBackend::open(db, Given::Nothing).unwrap();
     assert_eq!(backend.sequence_end("intids").unwrap(), None);
     assert!(backend.sequence_names().unwrap().is_empty());
     commit_sequence(&backend, "intids", 101);
@@ -1399,7 +1399,7 @@ fn a_sequence_name_that_is_not_utf8_fails_the_list_without_a_panic() {
     target.set_len(file.len() as u64).unwrap();
     target.write(0, &file).unwrap();
     let db = redb::Builder::new().create_with_backend(target).unwrap();
-    let backend = RedbBackend::open(db).unwrap();
+    let backend = RedbBackend::open(db, Given::Nothing).unwrap();
 
     let error = backend.sequence_names().unwrap_err();
     assert!(matches!(error, ZoeError::Backend(_)), "{error}");

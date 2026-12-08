@@ -537,7 +537,10 @@ impl Walk<'_, '_> {
     /// the frame error, if any, as a fault text.
     fn frame(&mut self, space: KeySpace, key: &[u8], value: &[u8]) -> Option<&'static str> {
         self.report.frames += 1;
-        format::verify_frame_in(space, key, value, self.store.backend.branch())
+        self.store
+            .backend
+            .frames()
+            .verify(space, key, value)
             .err()
             .map(frame_problem)
     }
@@ -570,8 +573,8 @@ impl Walk<'_, '_> {
         };
         let (oid, tid) = format::split_record_key(key);
         self.report.frames += 1;
-        let branch = self.store.backend.branch();
-        let record = match format::decode_frame_in(KeySpace::Blobs, key, &row.value, branch) {
+        let frames = self.store.backend.frames();
+        let record = match frames.decode(KeySpace::Blobs, key, &row.value) {
             Ok(frame) => format::blob::decode_blob(&frame.data)
                 .map_err(|_| "the blob record is not 40 bytes"),
             Err(error) => Err(frame_problem(error)),
@@ -732,12 +735,14 @@ impl Walk<'_, '_> {
         ControlFlow::Continue(())
     }
 
-    /// Check a consumer in `outbox_consumers`: its frame and its payload.
+    /// Check a consumer in `outbox_consumers`: its frame, and its payload
+    /// when the store opened with its key. A scrub without the key checks
+    /// the stored bytes only.
     fn consumer(&mut self, _: Table, row: ScanRow) -> ControlFlow<()> {
         let space = KeySpace::OutboxConsumers;
         let problem = self.frame(space, &row.key, &row.value).or_else(|| {
-            let branch = self.store.backend.branch();
-            let frame = format::decode_frame_in(space, &row.key, &row.value, branch).ok()?;
+            let frames = self.store.backend.frames();
+            let frame = frames.decode(space, &row.key, &row.value).ok()?;
             outbox::decode_consumer(&frame.data)
                 .is_none()
                 .then_some("the payload of the consumer does not decode")
@@ -808,6 +813,7 @@ fn frame_problem(error: FrameError) -> &'static str {
         FrameError::Unsupported { .. } => "the frame has a header byte that this build cannot read",
         FrameError::Version(_) => "the frame has a version byte that this build does not read",
         FrameError::Branch(_) => "the frame has a branch id other than the branch id of the store",
+        FrameError::Unsealed => "the frame of an encrypted store has no seal",
         _ => "the frame fails its checksum",
     }
 }

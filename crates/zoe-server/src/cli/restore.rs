@@ -2,7 +2,8 @@
 //!
 //! `zoe_convert::restore` does the work. It checks every dump before it
 //! writes anything, and never writes into a directory that holds a store.
-//! A restore that fails leaves nothing at the target.
+//! A restore that fails leaves nothing at the target. With a wrapping key
+//! (`KeyArgs`), the new store is encrypted (ADR 0065, section 11).
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -11,7 +12,7 @@ use clap::Args;
 use zoe_convert::Restored;
 use zoe_core::{Tid, civil_from_tid};
 
-use super::{Failure, write_counts};
+use super::{Failure, KeyArgs, write_counts};
 
 /// The options of `zoe restore`.
 #[derive(Debug, Args)]
@@ -26,11 +27,15 @@ pub(super) struct RestoreArgs {
     /// directory that holds a store.
     #[arg(long, env = "ZOE_PATH", value_name = "STORE")]
     path: PathBuf,
+
+    #[command(flatten)]
+    key: KeyArgs,
 }
 
 /// Run `zoe restore` and write its report to `out`.
 pub(super) fn run(args: &RestoreArgs, out: &mut dyn Write) -> Result<(), Failure> {
-    let report = zoe_convert::restore(&args.from, &args.path)
+    let key = args.key.key()?;
+    let report = zoe_convert::restore_with(&args.from, &args.path, key.as_ref())
         .map_err(|error| Failure::Message(error.to_string()))?;
     write_report(out, &args.from, &args.path, &report)?;
     Ok(())

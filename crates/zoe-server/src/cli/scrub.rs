@@ -3,7 +3,9 @@
 //!
 //! `Store::scrub` does the work. The command opens the store as `zoe
 //! verify` does: read-only, so it changes no byte of a store that was
-//! closed cleanly. It writes `zoe.redb` only when it repairs a store that a
+//! closed cleanly. It takes no key: it opens an encrypted store with
+//! `Options::without_key`, and checks the stored bytes of each frame.
+//! It opens no seal (ADR 0065, section 12). It writes `zoe.redb` only when it repairs a store that a
 //! writer left open, and then says so on stderr. A damaged write-ahead log
 //! is the fault of the key space `log`, and the walk then reads the tables
 //! alone. The report names each fault by its key space and its key, never
@@ -16,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Args;
 use serde_json::{Map, Value, json};
-use zoe_core::{Fault, Row, ScrubReport, Space};
+use zoe_core::{Fault, Options, Row, ScrubReport, Space};
 
 use super::verify::{Format, found, open_checked};
 use super::{Failure, write_counts};
@@ -54,7 +56,12 @@ pub(super) struct ScrubArgs {
 /// Run `zoe scrub` and write its report to `out`.
 pub(super) fn run(args: &ScrubArgs, out: &mut dyn Write) -> Result<(), Failure> {
     let path = &args.path;
-    let (store, log) = open_checked(path, args.blob_dir.as_deref())?;
+    let options = Options {
+        blob_dir: args.blob_dir.clone(),
+        without_key: true,
+        ..Options::default()
+    };
+    let (store, log) = open_checked(path, options)?;
     // Nothing stops the walk of the command.
     let mut report = store
         .scrub(&mut |_| ControlFlow::Continue(()))

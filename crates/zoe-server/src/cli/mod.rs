@@ -7,6 +7,15 @@
 //! Every option has a `ZOE_*` environment twin, and the help of the option
 //! names it. An option on the command line wins over its twin.
 //!
+//! The options of the wrapping key of an encrypted store are the
+//! exception (ADR 0065, section 6): `--encryption-key-file` and
+//! `--encryption-key-command` (`KeyArgs`) name the source of the store,
+//! and the environment gives the key of a store that names none:
+//! `ZOE_ENCRYPTION_KEY_FILE`, `ZOE_ENCRYPTION_KEY_COMMAND` or the key text
+//! in `ZOE_ENCRYPTION_KEY`. A source that the store names wins over the
+//! environment, and two sources of the environment fail. The core reads
+//! these variables (`zoe_core::crypt::resolve`), so clap does not.
+//!
 //! The report of a subcommand goes to stdout. A message goes to stderr.
 //! The exit code is [`SUCCESS`], [`FAILURE`] or [`USAGE`]. The command
 //! parses all its arguments before it opens a file, so a usage error
@@ -25,6 +34,7 @@ mod fork;
 mod mcp;
 mod migrate;
 mod pack;
+mod rekey;
 mod rename_class;
 mod restore;
 mod scrub;
@@ -35,9 +45,10 @@ use std::cell::Cell;
 use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+use zoe_core::crypt::WrappingKey;
 use zoe_core::{Clock, Options, Store, SystemClock, ZoeError};
 
 /// A boolean option of the command line: `--NAME` is true, `--NAME=BOOL`
@@ -58,6 +69,52 @@ impl Boolish for clap::Arg {
             .default_value(if default { "true" } else { "false" })
             .value_parser(clap::builder::BoolishValueParser::new())
             .action(clap::ArgAction::Set)
+    }
+}
+
+/// The source of the wrapping key of an encrypted store (ADR 0065,
+/// section 6). Without an option, the key comes from the environment.
+#[derive(Debug, Args)]
+struct KeyArgs {
+    /// A file that holds the wrapping key of an encrypted store: 64
+    /// hexadecimal digits or the base64 of 32 bytes. Twin:
+    /// ZOE_ENCRYPTION_KEY_FILE.
+    ///
+    /// Without this option and --encryption-key-command, the key comes
+    /// from ZOE_ENCRYPTION_KEY_FILE, ZOE_ENCRYPTION_KEY_COMMAND or
+    /// ZOE_ENCRYPTION_KEY, the key text. Two of them fail the command. A
+    /// plain store takes no key.
+    #[arg(long, value_name = "PATH", conflicts_with = "encryption_key_command")]
+    encryption_key_file: Option<PathBuf>,
+
+    /// A command that prints the wrapping key of an encrypted store. Twin:
+    /// ZOE_ENCRYPTION_KEY_COMMAND.
+    ///
+    /// The command splits on white space into a program and its
+    /// arguments, and runs with no shell, with the standard input closed.
+    /// It prints the key on its standard output. A failure, a run of more
+    /// than 30 seconds or an output that is not a key fails the command.
+    #[arg(long, value_name = "COMMAND")]
+    encryption_key_command: Option<String>,
+}
+
+impl KeyArgs {
+    /// Return the wrapping key that the options or the environment give,
+    /// or `None`. A source that does not give a key fails.
+    fn key(&self) -> Result<Option<WrappingKey>, Failure> {
+        zoe_core::crypt::resolve(
+            self.encryption_key_file.as_deref(),
+            self.encryption_key_command.as_deref(),
+        )
+        .map_err(|error| Failure::Message(error.to_string()))
+    }
+
+    /// Return the default options of a store, with the wrapping key.
+    fn options(&self) -> Result<Options, Failure> {
+        Ok(Options {
+            encryption_key: self.key()?,
+            ..Options::default()
+        })
     }
 }
 
@@ -152,6 +209,9 @@ enum Command {
     /// and new class names, without Python. Exit with 1 when the rename
     /// cannot change a record that names an old class.
     RenameClass(rename_class::RenameClassArgs),
+    /// Wrap the data key of an encrypted store under a new wrapping key.
+    /// No frame changes.
+    Rekey(rekey::RekeyArgs),
 }
 
 impl Command {
@@ -173,6 +233,7 @@ impl Command {
             Self::Migrate(_) => "migrate",
             Self::Catalog(_) => "catalog",
             Self::RenameClass(_) => "rename-class",
+            Self::Rekey(_) => "rekey",
         }
     }
 }
@@ -249,18 +310,14 @@ fn repair_line(path: &Path) -> String {
     format!("zoe {}: {}", COMMAND.get(), Store::repair_message(path))
 }
 
-/// Open the store in `path` read-only, with its blob files in `blob_dir`
-/// (`blobs` in `path` when `None`), for a command that reads the blob
-/// files, as `open_read_only` does.
+/// Open the store in `path` read-only, with `options`, for a command that
+/// reads the blob files, as `open_read_only` does. The blob files are in
+/// `Options::blob_dir`, or in `blobs` in `path` when it is `None`.
 ///
 /// A store with blob records whose blob directory has no layout file
 /// fails: that directory is not the one of the store (ADR 0027). The
 /// message names the blob directory and `--blob-dir`.
-fn open_with_blobs(path: &Path, blob_dir: Option<&Path>) -> Result<Store, Failure> {
-    let options = Options {
-        blob_dir: blob_dir.map(Path::to_path_buf),
-        ..Options::default()
-    };
+fn open_with_blobs(path: &Path, options: Options) -> Result<Store, Failure> {
     let store = open_read_only(path, options)?;
     store
         .check_blob_dir()
@@ -359,6 +416,7 @@ fn run(cli: &Cli, clock: &dyn Clock, out: &mut dyn Write) -> i32 {
         Command::Migrate(args) => migrate::run(args, out),
         Command::Catalog(args) => catalog::run(args, out),
         Command::RenameClass(args) => rename_class::run(args, out),
+        Command::Rekey(args) => rekey::run(args, out),
     };
     // The console script runs this code in the Python process. Nothing
     // flushes stdout there when the process ends, so flush it here.

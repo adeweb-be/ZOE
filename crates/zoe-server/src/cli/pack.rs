@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use clap::Args;
 use zoe_core::{Clock, Options, PackReport, Store, Tid, timestamp};
 
-use super::{Boolish, Failure, open_read_only, store_failure};
+use super::{Boolish, Failure, KeyArgs, open_read_only, store_failure};
 
 /// The seconds in a day.
 const DAY: u64 = 86_400;
@@ -24,6 +24,9 @@ pub(super) struct PackArgs {
     /// The directory of the store.
     #[arg(long, env = "ZOE_PATH", value_name = "STORE")]
     path: PathBuf,
+
+    #[command(flatten)]
+    key: KeyArgs,
 
     /// Pack as of N days ago.
     ///
@@ -57,7 +60,7 @@ pub(super) fn run(args: &PackArgs, clock: &dyn Clock, out: &mut dyn Write) -> Re
     let at = days_ago(clock.now(), args.days);
     let options = Options {
         pack_gc: args.pack_gc,
-        ..Options::default()
+        ..args.key.options()?
     };
     let (report, title) = if args.dry_run {
         // A dry run only reads. A read-only open changes no byte of a

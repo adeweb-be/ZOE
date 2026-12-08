@@ -6,6 +6,11 @@
 //! dump of a directory is the full dump. A later dump holds the
 //! transactions after the last dump. With nothing new, the command writes
 //! nothing.
+//!
+//! This build writes no sealed dump (ADR 0065, section 11), and a dump of
+//! an encrypted store is never plain. So the command opens the store
+//! without a key, and refuses an encrypted store before it writes
+//! anything.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -36,8 +41,20 @@ pub(super) struct BackupArgs {
 pub(super) fn run(args: &BackupArgs, out: &mut dyn Write) -> Result<(), Failure> {
     let path = &args.path;
     // A read-only open changes no byte of a clean store, and fails on a
-    // directory without a store.
-    let store = open_read_only(path, Options::default())?;
+    // directory without a store. An encrypted store opens without its
+    // key, so the command can refuse it.
+    let options = Options {
+        without_key: true,
+        ..Options::default()
+    };
+    let store = open_read_only(path, options)?;
+    if store.is_encrypted() {
+        return Err(Failure::Message(format!(
+            "{}: the store is encrypted, and this build writes no sealed dump: zoe backup \
+             never writes a plain dump of an encrypted store",
+            path.display()
+        )));
+    }
     let report = zoe_convert::backup(&store, &args.to)
         .map_err(|error| Failure::Message(error.to_string()))?;
     drop(store);

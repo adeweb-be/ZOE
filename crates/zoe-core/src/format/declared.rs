@@ -60,7 +60,7 @@ impl Mechanism {
     pub const fn built(self) -> bool {
         matches!(
             self,
-            Mechanism::Forks | Mechanism::Outbox | Mechanism::Derivations
+            Mechanism::Forks | Mechanism::Outbox | Mechanism::Derivations | Mechanism::Encryption
         )
     }
 }

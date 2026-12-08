@@ -51,7 +51,7 @@ mod verify;
 mod walk;
 mod writer;
 
-pub use backup::{Backup, BackupCheck, Restored, backup, restore, verify_backup};
+pub use backup::{Backup, BackupCheck, Restored, backup, restore, restore_with, verify_backup};
 pub use classes::{ClassRecord, records_of_classes};
 pub use datafs::from_datafs;
 #[cfg(feature = "parquet")]

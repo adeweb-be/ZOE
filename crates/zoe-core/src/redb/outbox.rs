@@ -18,7 +18,7 @@ use super::write::new_frame;
 use super::{Db, backend, open_optional, rows};
 use crate::backend::Bytes;
 use crate::error::Result;
-use crate::format::{self, Compression, KeySpace, outbox};
+use crate::format::{Compression, Frames, KeySpace, outbox};
 use crate::types::Tid;
 
 /// A table of the outbox: its keys and its frames are bytes.
@@ -32,24 +32,17 @@ fn has_table(txn: &WriteTransaction, name: &str) -> Result<bool> {
         .any(|table| redb::TableHandle::name(&table) == name))
 }
 
-/// Stage the message `key` with `payload` in `txn`, in a frame with the
-/// branch id `branch`, encoded with `compression`. Return the change of
-/// the bytes of the rows.
+/// Stage the message `key` with `payload` in `txn`, in a frame as
+/// `frames` write it, encoded with `compression`. Return the change of the
+/// bytes of the rows.
 pub(super) fn put(
     txn: &WriteTransaction,
     key: &[u8],
     payload: &[u8],
-    branch: u32,
+    frames: &Frames,
     compression: Compression,
 ) -> Result<i64> {
-    let frame = format::encode_frame_with(
-        KeySpace::Outbox,
-        key,
-        branch,
-        Tid::ZERO,
-        payload,
-        compression,
-    );
+    let frame = frames.encode(KeySpace::Outbox, key, Tid::ZERO, payload, compression);
     put_frame(txn, key, &frame)
 }
 
@@ -117,15 +110,15 @@ pub(super) fn consumers(txn: &WriteTransaction) -> Result<Vec<(Bytes, Bytes)>> {
     Ok(rows)
 }
 
-/// Stage the consumer `key` with `payload` in `txn`, in a frame with the
-/// branch id `branch`. Return the change of the bytes of the rows.
+/// Stage the consumer `key` with `payload` in `txn`, in a frame as
+/// `frames` write it. Return the change of the bytes of the rows.
 pub(super) fn put_consumer(
     txn: &WriteTransaction,
     key: &[u8],
     payload: &[u8],
-    branch: u32,
+    frames: &Frames,
 ) -> Result<i64> {
-    let frame = new_frame(KeySpace::OutboxConsumers, key, branch, payload);
+    let frame = new_frame(KeySpace::OutboxConsumers, key, frames, payload);
     let mut table = txn.open_table(OUTBOX_CONSUMERS).map_err(backend)?;
     let old = table
         .insert(key, frame.as_slice())
