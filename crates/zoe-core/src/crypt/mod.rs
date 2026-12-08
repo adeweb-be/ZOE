@@ -34,9 +34,16 @@ use crate::format::seal::{
 };
 
 mod chunk;
+mod dump;
 mod source;
 
-pub(crate) use chunk::{ChunkKey, OpenReader, SealWriter, StreamCheck, check_stream};
+pub(crate) use chunk::{ChunkKey, OpenReader, SealWriter, StreamCheck, check_stream, chunk_count};
+#[cfg(test)]
+pub(crate) use chunk::body_len;
+pub use dump::{
+    SEALED_DUMP_HEAD_LEN, SEALED_DUMP_MAGIC, SealedDumpHead, SealedDumpReader, SealedDumpWriter,
+    check_sealed_dump,
+};
 pub use source::{CURRENT, EnvNames, KeySource, NEW, resolve};
 
 /// The length of the sealed blob file of a blob of a size (ADR 0065,

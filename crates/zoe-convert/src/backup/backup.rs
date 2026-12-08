@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use zoe_core::{Store, Tid, ZoeError};
 
-use super::chain::{chain, dump_name, parse_name};
+use super::chain::{DumpFile, Kind, chain, dump_name, parse_name};
 use super::dump::write_dump;
 use crate::Error;
 use crate::fsutil::{create_dirs, io_error, sibling, sync_dir, try_lock};
@@ -68,6 +68,16 @@ pub struct Backup {
 /// A fork fails with `Fork` before the call creates or reads anything in
 /// `dir` (ADR 0063, section 10): a dump of the overlay alone does not
 /// restore.
+///
+/// The dump of an encrypted store is a sealed dump under the wrapping key
+/// that opened the store (ADR 0065, section 11). An encrypted store that
+/// opened without its key fails with `KeyRequired` before the call
+/// creates or reads anything in `dir`. A chain holds one kind of dump and
+/// one key id: sealed dumps and a plain store, or plain dumps and an
+/// encrypted store, fail the call with `BackupKind`, and a last dump under
+/// another key id than the key of the store fails it with `BackupKey`.
+/// Both write nothing, also when the store has no transaction after the
+/// dumps.
 pub fn backup(store: &Store, dir: &Path) -> Result<Backup, Error> {
     if let Some(info) = store.fork_info() {
         return Err(Error::Store(ZoeError::Fork(format!(
@@ -76,6 +86,9 @@ pub fn backup(store: &Store, dir: &Path) -> Result<Backup, Error> {
             info.base.display(),
             info.tid.repr()
         ))));
+    }
+    if store.is_encrypted() && store.wrapping_key().is_none() {
+        return Err(Error::Store(ZoeError::KeyRequired));
     }
     create_dirs(dir).map_err(|source| io_error(dir, source))?;
     let _lock = lock_dir(dir)?;
@@ -95,7 +108,8 @@ pub fn backup(store: &Store, dir: &Path) -> Result<Backup, Error> {
         durable_rows: 0,
         deltas: 0,
     };
-    if !dumps.is_empty() {
+    if let Some(dump) = dumps.last() {
+        same_kind(store, dir, dump)?;
         if last == after {
             return Ok(report);
         }
@@ -149,6 +163,28 @@ fn continues(store: &Store, dir: &Path, after: Tid, last: Tid) -> Result<(), Err
         });
     }
     Ok(())
+}
+
+/// Check that the next dump of `store` has the kind of the last dump
+/// `dump` of `dir`: plain for a plain store, sealed under the wrapping key
+/// of the store for an encrypted store. The chain holds one kind and one
+/// key id, so the last dump gives them.
+fn same_kind(store: &Store, dir: &Path, dump: &DumpFile) -> Result<(), Error> {
+    let kind = |sealed| Error::BackupKind {
+        path: dir.to_owned(),
+        sealed,
+    };
+    match (dump.kind, store.wrapping_key()) {
+        (Kind::Plain, None) => Ok(()),
+        (Kind::Plain, Some(_)) => Err(kind(false)),
+        (Kind::Sealed(_), None) => Err(kind(true)),
+        (Kind::Sealed(dumps), Some(key)) if dumps != key.key_id() => Err(Error::BackupKey {
+            path: dir.to_owned(),
+            dumps,
+            store: key.key_id(),
+        }),
+        (Kind::Sealed(_), Some(_)) => Ok(()),
+    }
 }
 
 /// Take the lock of the backup directory `dir`: an exclusive `flock` on a

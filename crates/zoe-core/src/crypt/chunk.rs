@@ -91,7 +91,7 @@ fn plain_len(body: u64) -> Option<u64> {
 /// Return the stored length of the chunks of `plain` plain bytes, with
 /// their tags.
 #[cfg(test)]
-fn body_len(plain: u64) -> u64 {
+pub(crate) fn body_len(plain: u64) -> u64 {
     let chunks = plain.div_ceil(CHUNK_LEN as u64).max(1);
     plain + chunks * TAG_LEN as u64
 }

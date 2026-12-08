@@ -1378,6 +1378,13 @@ impl Store {
         self.backend.frames().is_sealed()
     }
 
+    /// Return the wrapping key that opened the store, or `None`: a plain
+    /// store, and an encrypted store that opened without its key. A sealed
+    /// dump wraps its dump key under it (ADR 0065, section 11).
+    pub fn wrapping_key(&self) -> Option<&WrappingKey> {
+        self.wrapping.as_ref()
+    }
+
     /// Return the merge policy of the store (ADR 0046): the object
     /// `root['zoe.merge_policy']`. The store reads it again when the serial
     /// of the root or of the policy changed since its last read. Only a vote

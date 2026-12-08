@@ -1,6 +1,6 @@
 # Back up and restore
 
-`zoe backup` writes the store into dump files in a backup directory. `zoe restore` builds a new store from them. A dump holds the transactions with their records, blobs and text deltas, the sequences, and the durable KV namespaces. So a restore gives the same tids, oids, pickles and blob files, the deltas of the text indexes, and the data of `zoe.plone`. A dump has the version 3. A backup directory that holds a dump of version 2 needs a new full dump in a new directory.
+`zoe backup` writes the store into dump files in a backup directory. `zoe restore` builds a new store from them. A dump holds the transactions with their records, blobs and text deltas, the sequences, and the durable KV namespaces. So a restore gives the same tids, oids, pickles and blob files, the deltas of the text indexes, and the data of `zoe.plone`. A dump has the version 3. A backup directory that holds a dump of version 2 needs a new full dump in a new directory. The dumps of an encrypted store are sealed (see [An encrypted store](#an-encrypted-store)).
 
 ## When to back up
 
@@ -102,6 +102,34 @@ Restored the store var/zoe-restored from backups/zoe
 - The blobs of the new store go to `blobs` in the store directory. Point `blob-dir` or `--blob-dir` there, or move the directory.
 
 Then check the new store with `zoe verify` (see [Verify and repair](verify-repair.md)), and start the instance or the server on it.
+
+## An encrypted store
+
+The dumps of an encrypted store are sealed dumps (see [Encryption at rest](encryption.md)). `zoe backup`, `zoe restore` and `zoe verify --backup` take the key as the other tools do: `--encryption-key-file`, `--encryption-key-command`, or the variables `ZOE_ENCRYPTION_KEY_FILE`, `ZOE_ENCRYPTION_KEY_COMMAND` and `ZOE_ENCRYPTION_KEY`.
+
+```sh
+zoe backup --path var/zoe --to backups/zoe --encryption-key-file /run/keys/zoe.key
+```
+
+- A sealed dump holds the dump in chunks that are sealed with AES-256-GCM. No file of the backup directory holds a pickle, a user, a description, a text or a blob in plain bytes, and the backup writes no plain temporary file. Each dump has a key of its own, which the key of the store wraps. The name of the file, its tids and the key id of the key of the store stay plain.
+- Without the key, `zoe backup` of an encrypted store fails with 1 and writes nothing. It never writes a plain dump of an encrypted store.
+- `zoe restore` of sealed dumps needs the key that made them, and makes a store that is encrypted under that key. Without a key, it fails with 1 and makes no store. With another key, it fails with 1, and the message gives the key id that the dumps need and the key id of the key given.
+- `zoe verify --backup` of sealed dumps needs the key. Its scratch copy is encrypted under the key too.
+- Plain dumps and a key give an encrypted store. This is the way from a plain store to an encrypted one:
+
+```sh
+zoe restore --from backups/zoe --path var/zoe-encrypted --encryption-key-file /run/keys/zoe.key
+```
+
+### One kind of dump and one key in a chain
+
+A backup directory holds one kind of dump, plain or sealed, and dumps under one key. A backup of an encrypted store into a directory of plain dumps fails, and so does a backup of a plain store into a directory of sealed dumps. After `zoe rekey`, the next backup into the directory of the old key fails, also when nothing is new. It writes nothing, and the message gives both key ids:
+
+```text
+zoe backup: backups/zoe: the dumps are sealed under the key 3b9c4e0d5a7f2e61, and the store has the key c04f1a92e6d83b75: a chain holds one key; write a new full dump into a new directory
+```
+
+Then start a new chain: write a new full dump into a new backup directory. Keep the old key as long as you keep a dump under it: a restore of that dump needs it.
 
 ## A `Data.fs` from a backup
 

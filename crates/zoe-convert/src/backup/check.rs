@@ -8,9 +8,10 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use zoe_core::{DurableRow, Oid, Store, TextChange, TextDelta, Tid, TxnInfo, ZoeError};
+use zoe_core::crypt::WrappingKey;
+use zoe_core::{DurableRow, Oid, Options, Store, TextChange, TextDelta, Tid, TxnInfo, ZoeError};
 
-use super::restore::{Restored, restore};
+use super::restore::{Restored, restore_with};
 use crate::Error;
 use crate::compare::{RecordDiff, diff_records, txn_records};
 use crate::fsutil::io_error;
@@ -38,7 +39,7 @@ pub struct BackupCheck {
 /// The call builds the copy before it calls `open`. So the store stays
 /// free while the copy is built, and a dump that does not restore fails
 /// the call before the open. The copy is a throwaway store: the call
-/// builds it with [`restore`] and removes it at the end, also when the
+/// builds it with [`restore_with`] and removes it at the end, also when the
 /// call fails. The call writes nothing outside `scratch`. It drops the
 /// store of `open` before it returns.
 ///
@@ -70,24 +71,49 @@ pub struct BackupCheck {
 /// open that fails fails the call with the error of `open`. The call
 /// first removes the directories in `scratch` that a check in a process
 /// that is gone left.
+///
+/// Sealed dumps need their key: [`verify_backup_with`] takes it.
 pub fn verify_backup<S: Borrow<Store>, E: From<Error>>(
     dir: &Path,
     scratch: &Path,
+    open: impl FnOnce() -> Result<S, E>,
+) -> Result<BackupCheck, E> {
+    verify_backup_with(dir, scratch, None, open)
+}
+
+/// Compare the dumps of the backup directory `dir` with the store of
+/// `open`, as [`verify_backup`] does, with the wrapping key `key`. With a
+/// key, the copy is an encrypted store under that key (ADR 0065, section
+/// 11), so no plain byte of the dumps reaches `scratch`. Sealed dumps
+/// without their key fail the call with `KeyRequired`, and with another
+/// key with `WrongKey`, before the call writes anything in `scratch`.
+pub fn verify_backup_with<S: Borrow<Store>, E: From<Error>>(
+    dir: &Path,
+    scratch: &Path,
+    key: Option<&WrappingKey>,
     open: impl FnOnce() -> Result<S, E>,
 ) -> Result<BackupCheck, E> {
     static CHECKS: AtomicU64 = AtomicU64::new(0);
     remove_stale_checks(scratch);
     let n = CHECKS.fetch_add(1, Ordering::Relaxed);
     let copy = scratch.join(format!("{CHECK_PREFIX}{}-{n}", std::process::id()));
-    let checked = restore(dir, &copy).map_err(E::from).and_then(|restored| {
-        let opened = Store::open_read_only(&copy).map_err(|e| E::from(Error::from(e)))?;
-        let store = open()?;
-        let differences = compare(store.borrow(), &opened, restored.last_tid).map_err(E::from)?;
-        Ok(BackupCheck {
-            restored,
-            differences,
-        })
-    });
+    let checked = restore_with(dir, &copy, key)
+        .map_err(E::from)
+        .and_then(|restored| {
+            let options = Options {
+                encryption_key: key.cloned(),
+                ..Options::default()
+            };
+            let opened =
+                Store::open_read_only_with(&copy, options).map_err(|e| E::from(Error::from(e)))?;
+            let store = open()?;
+            let differences =
+                compare(store.borrow(), &opened, restored.last_tid).map_err(E::from)?;
+            Ok(BackupCheck {
+                restored,
+                differences,
+            })
+        });
     match fs::remove_dir_all(&copy) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => {}
