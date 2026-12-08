@@ -493,7 +493,7 @@ pub(crate) fn fold_into(dir: &Path, redb: &RedbBackend, slice_bytes: u64) -> Res
         if picked.is_empty() {
             return Ok(());
         }
-        fold::check(&picked)?;
+        fold::check(&picked, redb.branch())?;
         let mut write = redb.begin_write()?;
         fold::write_commits(&mut *write, &picked)?;
         write.commit()?;
@@ -510,6 +510,8 @@ struct LogWrite<'a> {
     /// The last tid of the store before the batch.
     previous: Tid,
     compression: Compression,
+    /// The branch id of the frames of the store.
+    branch: u32,
     /// The records with the previous serial `Tid::ZERO`: new oids.
     new_oids: u64,
     /// A batch of large records that found a backlog asks for a fold.
@@ -537,7 +539,7 @@ impl WriteTxn for LogWrite<'_> {
         tid: Tid,
         records: &mut dyn Iterator<Item = Result<NewPayload<'_>>>,
     ) -> Result<()> {
-        let compression = self.compression;
+        let (compression, branch) = (self.compression, self.branch);
         for record in records {
             let (oid, prev, payload) = record?;
             let key = format::record_key(oid, tid);
@@ -547,6 +549,7 @@ impl WriteTxn for LogWrite<'_> {
                         out,
                         KeySpace::Records,
                         &key,
+                        branch,
                         prev,
                         data,
                         compression,
@@ -555,7 +558,7 @@ impl WriteTxn for LogWrite<'_> {
                         out,
                         KeySpace::Records,
                         &key,
-                        format::MAIN_BRANCH,
+                        branch,
                         prev,
                         *codec,
                         stored,
@@ -572,13 +575,14 @@ impl WriteTxn for LogWrite<'_> {
     fn put_blob(&mut self, oid: Oid, tid: Tid, blob: &BlobRecord) -> Result<()> {
         let key = format::record_key(oid, tid);
         let payload = format::blob::encode_blob(blob);
+        let branch = self.branch;
         self.builder
             .record(OpKind::Blob, oid, tid, |out| {
                 format::append_frame_payload(
                     out,
                     KeySpace::Blobs,
                     &key,
-                    format::MAIN_BRANCH,
+                    branch,
                     Tid::ZERO,
                     Codec::None,
                     &payload,
@@ -590,13 +594,14 @@ impl WriteTxn for LogWrite<'_> {
     fn put_txn(&mut self, meta: &TxnMeta) -> Result<()> {
         let key = format::txn_key(meta.tid);
         let payload = format::encode_txn(meta);
+        let branch = self.branch;
         self.builder
             .txn(meta.tid, |out| {
                 format::append_frame_payload(
                     out,
                     KeySpace::Txns,
                     &key,
-                    format::MAIN_BRANCH,
+                    branch,
                     Tid::ZERO,
                     Codec::None,
                     &payload,
@@ -630,13 +635,14 @@ impl WriteTxn for LogWrite<'_> {
     }
 
     fn put_kv(&mut self, flavour: Flavour, row: &[u8], payload: &[u8]) -> Result<()> {
+        let branch = self.branch;
         self.builder
             .kv(flavour, row, |out| {
                 format::append_frame_payload(
                     out,
                     flavour.space(),
                     row,
-                    format::MAIN_BRANCH,
+                    branch,
                     Tid::ZERO,
                     Codec::None,
                     payload,
@@ -658,13 +664,14 @@ impl WriteTxn for LogWrite<'_> {
     }
 
     fn put_text(&mut self, key: &[u8], prev: Tid, payload: &[u8]) -> Result<()> {
-        let compression = self.compression;
+        let (compression, branch) = (self.compression, self.branch);
         self.builder
             .text(key, |out| {
                 format::append_frame_with(
                     out,
                     KeySpace::TextDeltas,
                     key,
+                    branch,
                     prev,
                     payload,
                     compression,
@@ -742,6 +749,7 @@ impl Logged {
             builder: EntryBuilder::new(capacity),
             previous: plan.previous,
             compression: core.redb.compression(),
+            branch: core.redb.branch(),
             new_oids: 0,
             fold_after: large,
         }))

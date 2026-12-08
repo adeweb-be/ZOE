@@ -152,6 +152,7 @@ impl<S: Deref<Target = Store>> Txn<S> {
     ) -> Result<()> {
         self.check_kv(name, key)?;
         let ttl_ms = kv::ttl_millis(flavour, ttl)?;
+        self.check_fork_namespace(flavour, name)?;
         let row = format::kv_key(name.as_bytes(), key);
         let stored_bytes = self.check_kv_size(flavour, &row, value.len())?;
         self.stage_kv(flavour, row, Some(value), ttl_ms, stored_bytes)
@@ -162,6 +163,7 @@ impl<S: Deref<Target = Store>> Txn<S> {
     /// that has no row does nothing.
     pub fn kv_delete(&mut self, flavour: Flavour, name: &str, key: &[u8]) -> Result<()> {
         self.check_kv(name, key)?;
+        self.check_fork_namespace(flavour, name)?;
         let row = format::kv_key(name.as_bytes(), key);
         let stored_bytes = self.check_kv_size(flavour, &row, 0)?;
         self.stage_kv(flavour, row, None, 0, stored_bytes)
@@ -365,6 +367,20 @@ impl<S: Deref<Target = Store>> Txn<S> {
         }
         kv::check_name(name)?;
         kv::check_key(key)
+    }
+
+    /// Fail with `Fork` when the store is a fork, the overlay does not hold
+    /// the durable namespace `name`, and the base wrote it after the fork
+    /// tid (ADR 0063, section 5): the first commit of the fork that writes
+    /// the namespace cannot copy its rows as of the fork tid. The read of
+    /// the generation row through the fork makes the check. A store that is
+    /// not a fork reads nothing here.
+    fn check_fork_namespace(&self, flavour: Flavour, name: &str) -> Result<()> {
+        if flavour == Flavour::Durable && self.store.fork_info().is_some() {
+            let row = format::kv_key(name.as_bytes(), b"");
+            self.store.backend.kv_row(Flavour::Durable, &row)?;
+        }
+        Ok(())
     }
 
     /// Check a value of `size` bytes for the row `row` of `flavour` against

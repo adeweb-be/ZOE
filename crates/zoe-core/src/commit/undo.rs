@@ -2,7 +2,6 @@
 //! `crate::undo` describes it.
 
 use std::ops::Deref;
-use std::sync::Arc;
 
 use std::ops::Bound::{Excluded, Included};
 
@@ -150,7 +149,8 @@ impl<S: Deref<Target = Store>> Txn<S> {
         let Some((_, frame)) = store.backend.text_rows(at, at, 1)?.pop() else {
             return Err(ZoeError::CorruptTxn { tid });
         };
-        let (_, undone) = crate::text::decode(&prefix, &key, &frame)?;
+        let branch = store.backend.branch();
+        let (_, undone) = crate::text::decode_in(&prefix, &key, &frame, branch)?;
         if keys::decode_payload(&undone).is_err() {
             return Err(crate::text::corrupt(&prefix, &key));
         }
@@ -276,12 +276,7 @@ impl<S: Deref<Target = Store>> Txn<S> {
         let (data, blob) = match before {
             Some(record) if !record.data.is_empty() => {
                 let blob = match self.store.backend.load_blob(oid, record.tid)? {
-                    Some(blob) => Some(self.store.blobs().link(
-                        Arc::downgrade(&self.store.backend),
-                        oid,
-                        record.tid,
-                        blob,
-                    )?),
+                    Some(blob) => Some(self.store.stage_committed_blob(oid, record.tid, blob)?),
                     None => None,
                 };
                 (&record.data[..], blob)

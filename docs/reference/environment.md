@@ -84,6 +84,9 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_AS_OF` | `zoe export` | the tid of the view of the export; the last tid when not set |
 | `ZOE_TO` | `zoe backup` | the backup directory |
 | `ZOE_FROM` | `zoe restore` | the backup directory |
+| `ZOE_BASE` | `zoe fork` | the directory of the base store |
+| `ZOE_AT` | `zoe fork` | the tid of the fork: the newest tid of the base at or before it; the last tid when not set |
+| `ZOE_BASE_BLOB_DIR` | `zoe fork` | the blob directory of the base, when it is not `blobs` in the base |
 
 ## Other variables
 

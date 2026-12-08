@@ -2087,9 +2087,17 @@ fn with_rows(fixture: &Fixture, group: &Group, damage: RowFlip) -> Option<MemVfs
 }
 
 /// Tell if `error` is a refusal of `ZOE format 5` that names `mechanism`.
+/// This build has forks (ADR 0063): a store with the fork rows opens as a
+/// fork, and the open fails with `Fork` on a row that is missing or does
+/// not decode, and on a base that is missing or is not the base.
 fn refuses_for(error: &ZoeError, mechanism: &str) -> bool {
-    matches!(error, ZoeError::Format(text)
-        if text.contains("a declaration of ZOE format 5") && text.contains(mechanism))
+    match error {
+        ZoeError::Fork(_) => mechanism == "forks",
+        ZoeError::Format(text) => {
+            text.contains("a declaration of ZOE format 5") && text.contains(mechanism)
+        }
+        _ => false,
+    }
 }
 
 /// An open of a store in a directory.
@@ -2144,10 +2152,12 @@ fn every_open_refuses(vfs: &MemVfs, dir: &Path, mechanism: &str, what: &str) {
 }
 
 /// A flip in a declared `meta` row of `ZOE format 5` never lets a build
-/// without the mechanism give data. A flip in the value leaves the key: a
-/// store holds a row whatever its value, so every open still fails with
-/// `Format` and names the mechanism. A flip in the key of a fork row
-/// leaves the other fork rows, so every open still fails so. A flip in the
+/// give wrong data. A flip in the value leaves the key: a store holds a
+/// row whatever its value, so every open still fails with `Format` and
+/// names the mechanism. This build has forks, so the open of a store with
+/// the fork rows fails with `Fork` instead: the base of the rows is
+/// missing. A flip in the key of a fork row leaves the other fork rows, so
+/// every open still fails, with `Fork`: a fork row is missing. A flip in the
 /// key of the row `encryption` leaves a row that no build declares: the
 /// store opens, and each read gives the exact answer or an error, never
 /// wrong, stale or hidden data. A key that the flip makes invalid UTF-8

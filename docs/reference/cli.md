@@ -1,6 +1,6 @@
 # The `zoe` command
 
-`zoe` is one binary with fourteen subcommands. This page gives each subcommand, each of its options, the environment twin of each option, its default and the exit codes. ADR 0028 records the decisions of the command.
+`zoe` is one binary with fifteen subcommands. This page gives each subcommand, each of its options, the environment twin of each option, its default and the exit codes. ADR 0028 records the decisions of the command.
 
 ## Entry points
 
@@ -180,6 +180,8 @@ The check reads every row of `text_deltas` and `text_txn` too (ADR 0060). It che
 
 The check reads every part of every derivation too (ADR 0064): a part that fails its checksum, a missing or an extra part, a length that the parts do not give, and a value whose record the store does not hold or holds as a deletion. Each problem is a finding of `checksums`, with the oid and the tid of the value, and its text names the kind and the name, never the bytes. The report gives the values that read whole and their bytes for each kind: a line `derivations of "KIND": N values, B bytes` in the text format, and the key `derivations`, `{kind: {values, bytes}}`, in JSON.
 
+On a fork (ADR 0063), the check reads the overlay and the base as of the fork tid, through the fork: it checks the frames of both, and a reference of the overlay to an object of the base does not dangle. The open of the fork checks its link to the base first, so a base that is missing, packed after the fork tid or not the base fails the command with 1. The text report gives the line `fork of BASE at TID, branch N`, and the JSON report the key `fork`, `{base, tid, branch, base_blob_dir}`, or null for a store that is not a fork.
+
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. |
@@ -284,11 +286,31 @@ Move a store to the format of this build: `ZOE format 4` or `ZOE format 3` to `Z
 - An entry of the log with an op of format 5, or a row or a table that format 5 declares, in a store of format 4 or 3 fails with 1 before any write.
 - Any other format fails with 1 and gets no write. A directory without a store fails with 1 and gets nothing.
 
-An open of a store of `ZOE format 4` or `ZOE format 3` by this build fails, and the message names `zoe migrate`. A store of format 5 that holds a row or a table of a mechanism that this build does not have (forks, the outbox, the derivations, encryption at rest, the retention window, the marks, the kept revisions) fails every open, and the message names the mechanism.
+An open of a store of `ZOE format 4` or `ZOE format 3` by this build fails, and the message names `zoe migrate`. A store of format 5 that holds a row or a table of a mechanism that this build does not have (the outbox, the derivations, encryption at rest, the retention window, the marks, the kept revisions) fails every open, and the message names the mechanism. The rows of a fork open the store as a fork (see `zoe fork`).
 
 | Argument | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `STORE` | `ZOE_PATH` | necessary | The directory of the store. |
+
+## `zoe fork`
+
+Make a fork of a store: a new store in the folder `FORK` that reads the base `BASE` as of a tid, the fork tid, and writes only into `FORK` (ADR 0063). The command prints the fork tid in ZODB form. It copies no record, so its time does not grow with the base. Deleting the folder `FORK` discards the fork. The [guide](../guide/forks.md) tells how to use a fork.
+
+The command opens the base read-only, with a shared lock: it writes no byte of the base, and a base that a writer holds (`zoe serve`, a `zoe.Storage`, another tool that writes) fails with 1. Other forks and other readers that take the shared lock can hold the base at the same time. The fork tid is the newest tid of the base at or before `--at`, or the last tid of the base. Each later open of the fork takes the same shared lock of the base and checks that the base still holds the fork tid.
+
+The command fails with 1 and writes nothing in `FORK` when `FORK` holds a file, the base is missing, a writer holds the base or left it open, `--at` is before the first transaction of a base that has one, or the pack watermark of the base is after the fork tid. A tid that is not in ZODB form is a usage error, with 2.
+
+```text
+$ zoe fork var/zoe var/fork --at 0x03f6db4f22222222
+0x03f6db4f22222222
+```
+
+| Argument or option | Twin | Default | Value |
+| --- | --- | --- | --- |
+| `BASE` | `ZOE_BASE` | necessary | The directory of the base store. |
+| `FORK` | `ZOE_PATH` | necessary | The directory of the new fork. It must be missing or empty. |
+| `--at TID` | `ZOE_AT` | the last tid of the base | The fork tid is the newest tid of the base at or before this tid, in ZODB form. |
+| `--base-blob-dir DIR` | `ZOE_BASE_BLOB_DIR` | `blobs` in `BASE` | The blob directory of the base, when it is not in the base. The fork records it as an absolute path. |
 
 ## `zoe catalog`
 

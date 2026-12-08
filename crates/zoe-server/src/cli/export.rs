@@ -62,7 +62,7 @@ pub(super) struct ExportArgs {
 }
 
 /// Read a tid in ZODB form.
-fn tid(value: &str) -> Result<Tid, String> {
+pub(super) fn tid(value: &str) -> Result<Tid, String> {
     Tid::parse(value)
         .ok_or_else(|| format!("{value:?} is not a tid in ZODB form: 0x and 1 to 16 hex digits"))
 }
