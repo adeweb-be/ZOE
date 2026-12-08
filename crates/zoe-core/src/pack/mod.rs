@@ -469,7 +469,7 @@ impl Store {
         // The time of the pack is the time of its start. The windows that
         // are due close before the mark (ADR 0066, section 6).
         let now = millis(self.clock.now());
-        self.close_due(batch.max(1))?;
+        self.close_due(batch.max(1), now)?;
         let (tid, last, watermark) = {
             let sequencer = self.lock_sequencer();
             let last = (*sequencer).ok_or(ZoeError::Halted)?;

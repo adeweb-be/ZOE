@@ -39,13 +39,7 @@ pub(super) struct PackArgs {
     /// revisions, it keeps the newest one of each object that a reader at
     /// that time can reach, and removes the others. Necessary, except with
     /// --revert.
-    #[arg(
-        long,
-        env = "ZOE_DAYS",
-        value_name = "N",
-        required_unless_present = "revert",
-        conflicts_with = "revert"
-    )]
+    #[arg(long, env = "ZOE_DAYS", value_name = "N")]
     days: Option<u64>,
 
     /// The days of the retention window of the pack, 0 by default.
@@ -70,7 +64,7 @@ pub(super) struct PackArgs {
     /// again. It keeps the commits after the pack. A revert that stops
     /// goes on at the next zoe pack --revert; until then, the store does
     /// not open.
-    #[arg(long, env = "ZOE_REVERT", boolish = false, conflicts_with = "dry_run")]
+    #[arg(long, env = "ZOE_REVERT", boolish = false)]
     revert: bool,
 
     /// Collect garbage, the default.
@@ -101,6 +95,20 @@ pub(super) struct PackArgs {
     dry_run: bool,
 }
 
+/// Check the options of `args` that clap cannot check. A boolean option
+/// that the command line or its twin sets to false is present for clap, so
+/// clap cannot tell `--revert=false` from `--revert`. The checks read the
+/// values: `--days` is necessary without `--revert`, and `--revert` takes
+/// neither `--days` nor `--dry-run`.
+pub(super) fn check(args: &PackArgs) -> Result<(), String> {
+    match (args.revert, args.days, args.dry_run) {
+        (false, None, _) => Err("--days is necessary without --revert".to_owned()),
+        (true, Some(_), _) => Err("--revert takes no --days".to_owned()),
+        (true, None, true) => Err("--revert takes no --dry-run".to_owned()),
+        _ => Ok(()),
+    }
+}
+
 /// Run `zoe pack` and write its report to `out`.
 pub(super) fn run(args: &PackArgs, clock: &dyn Clock, out: &mut dyn Write) -> Result<(), Failure> {
     let path = &args.path;
@@ -114,8 +122,13 @@ pub(super) fn run(args: &PackArgs, clock: &dyn Clock, out: &mut dyn Write) -> Re
         write_revert(out, path, &revert)?;
         return Ok(());
     }
-    // Clap needs --days without --revert.
-    let at = days_ago(clock.now(), args.days.unwrap_or_default());
+    // `check` refuses a pack without --days before this runs.
+    let Some(days) = args.days else {
+        return Err(Failure::Message(
+            "--days is necessary without --revert".to_owned(),
+        ));
+    };
+    let at = days_ago(clock.now(), days);
     let options = Options {
         pack_gc: args.pack_gc,
         pack_keep: args.keep,

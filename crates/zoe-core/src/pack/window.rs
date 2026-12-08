@@ -436,15 +436,14 @@ impl Store {
         let Ok(_running) = self.packing.running.try_lock() else {
             return Ok(WindowsClosed::default());
         };
-        self.close_due(batch.max(1))
+        self.close_due(batch.max(1), millis(self.clock.now()))
     }
 
-    /// Close the windows that are due, in batches of at most `batch` rows.
-    /// The caller holds the lock of a pack.
-    pub(super) fn close_due(&self, batch: usize) -> Result<WindowsClosed> {
+    /// Close the windows that are due at `now`, in milliseconds, in batches
+    /// of at most `batch` rows. The caller holds the lock of a pack.
+    pub(super) fn close_due(&self, batch: usize, now: u64) -> Result<WindowsClosed> {
         let rows = self.own_rows();
         let frames = rows.frames();
-        let now = millis(self.clock.now());
         let mut closed = WindowsClosed::default();
         // The headers: the keys of the range from the byte 0 to the byte 1.
         let mut headers = BTreeSet::new();

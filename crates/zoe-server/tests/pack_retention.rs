@@ -58,6 +58,51 @@ fn files(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
     files
 }
 
+/// A boolean option that the command line or its twin sets to false is not
+/// the option. So `--revert=false` and `ZOE_REVERT=false` without `--days`
+/// are usage errors that change nothing, and never a pack at 0 days.
+/// `--revert=false` with `--days` packs, and `--revert` with
+/// `--dry-run=false` reverts.
+#[test]
+fn a_revert_option_of_false_is_a_pack_that_needs_its_days() {
+    let dir = fresh_dir("pack-retention-false");
+    let path = dir.join("store");
+    let (oid, first) = {
+        let store = common::open_store(&path);
+        let oid = store.new_oid().unwrap();
+        let first = commit_in(&store, oid, Tid(0), b"1");
+        commit_in(&store, oid, first, b"2");
+        (oid, first)
+    };
+    let pack = |args: &[&str], env: &[(&str, &str)]| {
+        let mut all = vec!["pack", "--path", s(&path)];
+        all.extend_from_slice(args);
+        zoe(&all, env)
+    };
+
+    let before = files(&path);
+    for (args, env) in [
+        (&["--revert=false"][..], &[][..]),
+        (&[][..], &[("ZOE_REVERT", "false")][..]),
+        (&["--revert=false", "--dry-run"][..], &[][..]),
+    ] {
+        let refused = pack(args, env);
+        assert_exit(&refused, 2, &format!("{args:?} {env:?}"));
+        let message = String::from_utf8(refused.stderr).unwrap();
+        assert!(message.contains("--days"), "{message}");
+    }
+    assert_eq!(files(&path), before);
+    assert!(common::open_store(&path).load_serial(oid, first).is_ok());
+
+    // --revert with --dry-run=false is a revert: without a window it fails
+    // with 1, not with a usage error.
+    assert_exit(&pack(&["--revert", "--dry-run=false"], &[]), 1, "a revert");
+
+    // --revert=false with --days is a pack.
+    assert_exit(&pack(&["--days", "0", "--revert=false"], &[]), 0, "a pack");
+    assert!(common::open_store(&path).load_serial(oid, first).is_err());
+}
+
 #[test]
 fn zoe_pack_reverts_its_window_with_its_exit_codes() {
     let dir = fresh_dir("pack-retention-cli");
