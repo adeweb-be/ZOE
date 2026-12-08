@@ -146,7 +146,8 @@ def test_the_calls_on_zoe_storage(tmp_path):
 
 def test_the_calls_on_the_native_client(tmp_path):
     with ZoeServer(str(tmp_path / "store")) as server:
-        remote = native(server)
+        # The blob calls of the native client need a blob cache.
+        remote = native(server, blob_dir=str(tmp_path / "blobs"))
         try:
             assert "marks" in remote._info["extensions"]
             check_the_calls(remote)
