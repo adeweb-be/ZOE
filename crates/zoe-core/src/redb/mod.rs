@@ -413,6 +413,14 @@ impl RedbBackend {
         Ok(name.map(|v| v.value().to_vec()).unwrap_or_default())
     }
 
+    /// Return the fork rows of the store in `db`, or `None` for a store
+    /// that is not a fork. The call reads no other row.
+    pub(crate) fn read_fork_rows(db: &impl ReadableDatabase) -> Result<Option<ForkInfo>> {
+        let txn = db.begin_read().map_err(backend)?;
+        let meta = txn.open_table(META).map_err(backend)?;
+        ForkInfo::read(|key| Ok(meta.get(key).map_err(backend)?.map(|v| v.value().to_vec())))
+    }
+
     /// Open a store for `zoe migrate`: a store of `FORMAT_4_NAME` or of
     /// `FORMAT_3_NAME` opens too, with the rules of its format.
     pub(crate) fn open_migrating(db: Database) -> Result<Self> {

@@ -46,9 +46,13 @@ use crate::format::declared::StoredFormat;
 use crate::format::{self, KeySpace, fork, outbox};
 use crate::kv::{self, Flavour, Swept};
 use crate::pack::PackCap;
+use crate::redb::RedbBackend;
 use crate::scrub::{LogItem, ScanRow, Table};
 use crate::store::Opened;
 use crate::types::{Oid, Tid};
+
+/// The database file in the folder of a store.
+const DATABASE: &str = "zoe.redb";
 
 /// The rows of a namespace that one read of the base gives to a copy.
 const COPY_CHUNK: usize = 256;
@@ -1368,6 +1372,37 @@ pub(crate) fn base_path(fork: &Path, info: &ForkInfo) -> Result<PathBuf> {
     } else {
         fork.join(&info.base)
     })
+}
+
+/// Fail with `Fork` when the store in the folder `dir` is a fork whose base
+/// has another format than this build (ADR 0063, section 10). `zoe
+/// migrate` never writes the base of a fork: the owner of the base migrates
+/// it first. A store that is not a fork passes. So does a base that does not
+/// read: the open of the fork reports it.
+pub(crate) fn check_base_format(dir: &Path) -> Result<()> {
+    let Ok(db) = ::redb::Builder::new().open_read_only(dir.join(DATABASE)) else {
+        return Ok(());
+    };
+    let Some(info) = RedbBackend::read_fork_rows(&db)? else {
+        return Ok(());
+    };
+    drop(db);
+    let Ok(base) = base_path(dir, &info) else {
+        return Ok(());
+    };
+    let Ok(db) = ::redb::Builder::new().open_read_only(base.join(DATABASE)) else {
+        return Ok(());
+    };
+    let name = RedbBackend::read_format(&db)?;
+    if name == format::FORMAT_NAME {
+        return Ok(());
+    }
+    Err(ZoeError::Fork(format!(
+        "the base {} has the format {}, and zoe migrate never writes the base of a fork: \
+         migrate the base first",
+        base.display(),
+        String::from_utf8_lossy(&name)
+    )))
 }
 
 /// Return a new random branch id: not 0, and not one of `taken`, the branch
