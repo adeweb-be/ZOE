@@ -177,7 +177,7 @@ fn utc_tid(value: &str) -> Option<Tid> {
         return None;
     }
     let minutes = ((((year - 1900) * 12 + month - 1) * 31 + day - 1) * 24 + hour) * 60 + minute;
-    Some(Tid(minutes << 32 | (second << 32) / 60))
+    Some(Tid((minutes << 32) | ((second << 32) / 60)))
 }
 
 /// Check the options of `args` that clap does not check. A refusal is a
@@ -571,7 +571,7 @@ fn write_read_set(out: &mut dyn Write, bytes: Option<&[u8]>) -> std::io::Result<
         return writeln!(out, "read set: none");
     };
     writeln!(out, "read set: {} pairs", bytes.len() / 16)?;
-    for pair in bytes.chunks_exact(16) {
+    for pair in bytes.as_chunks::<16>().0 {
         let (oid, serial) = pair.split_at(8);
         let oid = u64::from_be_bytes(oid.try_into().unwrap_or_default());
         let serial = u64::from_be_bytes(serial.try_into().unwrap_or_default());

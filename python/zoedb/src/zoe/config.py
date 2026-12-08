@@ -419,9 +419,9 @@ class ZoeClient(BaseConfig):
     `early_lock_classes`, `prefetch-references` as `_prefetch_references`,
     None when the section does not set it, `read-sets` and
     `read-sets-limit` as `read_sets` and `read_sets_limit`, None when the
-    section does not set them, and `native-reader` as `_native_reader`. It gives the `<ssl>` section as it is: the native
-    client reads its files, and ZEO's client gets the context that ZEO's
-    `<ssl>` section gives.
+    section does not set them, and `native-reader` as `_native_reader`. It
+    gives the `<ssl>` section as it is: the native client reads its files,
+    and ZEO's client gets the context that ZEO's `<ssl>` section gives.
     """
 
     def open(self):

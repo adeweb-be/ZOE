@@ -705,7 +705,7 @@ impl Recorded {
         if let Some(Json::Object(classes)) = modes.get("structural-merge-class") {
             for (class, value) in classes {
                 let value = value.as_str().ok_or("a mode is not a string")?;
-                let parsed = value.parse::<Mode>().map_err(|error| format!("{error}"))?;
+                let parsed = value.parse::<Mode>().map_err(|error| error.to_string())?;
                 merges.classes.insert(class.clone(), parsed);
             }
         }
@@ -820,10 +820,10 @@ pub fn each_record(path: &Path, mut each: impl FnMut(Recorded) -> bool) -> io::R
         let Ok(text) = std::str::from_utf8(&line) else {
             continue;
         };
-        if let Ok(record) = Recorded::parse(text.trim_end()) {
-            if !each(record) {
-                return Ok(());
-            }
+        if let Ok(record) = Recorded::parse(text.trim_end())
+            && !each(record)
+        {
+            return Ok(());
         }
     }
 }

@@ -1,6 +1,6 @@
 # The `zoe` command
 
-`zoe` is one binary with sixteen subcommands. This page gives each subcommand, each of its options, the environment twin of each option, its default and the exit codes. ADR 0028 records the decisions of the command.
+`zoe` is one binary with seventeen subcommands. This page gives each subcommand, each of its options, the environment twin of each option, its default and the exit codes. ADR 0028 records the decisions of the command.
 
 ## Entry points
 
@@ -150,6 +150,8 @@ Serve stores with the ZEO 6 msgpack protocol until SIGTERM or SIGINT, each store
 | `--structural-merge-class CLASS=MODE` | `ZOE_STRUCTURAL_MERGE_CLASSES` | none | The mode of one class of tier 1, such as `BTrees.IOBTree.IOBucket=shadow`. Repeat the option for more classes. The twin takes pairs separated by commas. The configuration file takes a table `[structural-merge-classes]`. |
 | `--posting-dicts MODE` | `ZOE_POSTING_DICTS` | `off` | The mode of the posting-dict rule and the first-key rule of ADR 0042. A shadow mode needs `--resolution-log`. |
 | `--resolution-log FILE` | `ZOE_RESOLUTION_LOG` | none: no line | A file of JSON lines, one for each result of tier 1. The server opens it in append mode at its start, and never syncs it. |
+| `--conflict-log FILE` | `ZOE_CONFLICT_LOG` | none: no record | The conflict log: a file of JSON lines, one record for each conflict of a vote of every storage, with the staged pickles, the serials, the results of the tiers and the read set of the transaction (ADR 0068). [`zoe replay`](#zoe-replay) raises a recorded conflict again on a fork. A record holds pickles, so the file has the rights of the store: the server creates it with the mode 0600, opens it in append mode at its start, and never syncs it. An encrypted store refuses it with a usage error. |
+| `--conflict-log-size BYTES` | `ZOE_CONFLICT_LOG_SIZE` | `1GB` | The bound of the length of the conflict log, with the units of `--cache-size`, 1 or more. The server writes no record that would pass it, and logs one WARN line the first time that a record does not fit. |
 | `--shared-blob-dir[=BOOL]` | `ZOE_SHARED_BLOB_DIR` | `false` | Accept `storeBlobShared`: the server and its clients share the blob directory of each store, as with the option `shared-blob-dir` of a ZEO client. Run the clients as the user of the server. Without it, `storeBlobShared` fails the vote. |
 | `--tls-cert FILE` | `ZOE_TLS_CERT` | none: no TLS | The certificate chain of the server, as PEM, leaf first. It needs `--tls-key`. With both, the ZEO port speaks TLS. The admin port stays plain HTTP. The server reads the file at its start only. |
 | `--tls-key FILE` | `ZOE_TLS_KEY` | none | The private key of `--tls-cert`, as PEM. It needs `--tls-cert`. |
@@ -369,6 +371,39 @@ $ zoe fork var/zoe var/fork --at 0x03f6db4f22222222
 | `--at TID` | `ZOE_AT` | the last tid of the base | The fork tid is the newest tid of the base at or before this tid, in ZODB form. |
 | `--base-blob-dir DIR` | `ZOE_BASE_BLOB_DIR` | `blobs` in `BASE` | The blob directory of the base, when it is not in the base. The fork records it as an absolute path. |
 | `--encryption-key-file PATH` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds the wrapping key of an encrypted base (see [Keys of an encrypted store](#keys-of-an-encrypted-store)). The fork of an encrypted base is encrypted, with a data key of its own, wrapped by this key. One key then opens the fork and its base. The fork of a plain base is plain. |
+| `--encryption-key-command COMMAND` | `ZOE_ENCRYPTION_KEY_COMMAND` | none | A command that prints the wrapping key of the store. It does not go with `--encryption-key-file`. |
+
+## `zoe replay`
+
+Raise a recorded conflict again on a fork of a store, or replay a committed transaction there, and print what the vote does (ADR 0068). The command takes one of `--conflict ID`, `TID` and `--list`. It makes the fork as [`zoe fork`](#zoe-fork) does: no process may hold the store, the command writes no byte of it, and the fork stays in `--fork` for the operator, who deletes it. The [troubleshooting guide](../guide/troubleshooting.md#a-conflict-that-happened-once) tells how to record a conflict and replay it.
+
+- **A conflict.** `--conflict ID --conflict-log FILE` reads the record `ID`, makes a fork at its fork tid and opens it with the modes of tier 1 of the record. It prints the read set, the read-current oids, the write set with the serial and the class of each record, and the recorded conflict. Then it stores each pickle of the record on the fork, checks each read-current oid, votes as `zoe serve` does, prints what the vote raised or listed, and aborts. It exits with 0 when the vote raises the recorded conflict again: for a record of the side `server`, the same exception class on the same oid with the same class; for a record of the side `client`, the first unresolved oid listed with its recorded serials. Otherwise it exits with 1.
+- **The resolver of Python.** `--python` votes with the resolver of ZODB, so that the `_p_resolveConflict` of each class of the site runs. Only the console script `zoe` of the wheel `zoedb` has it: run it in the environment of the site, where the classes import. The static binary refuses it with 1. A record of the side `client` then replays when the vote raises `ConflictError` on the first unresolved oid with its class.
+- **A committed transaction.** `TID` makes a fork at the transaction before `TID`, prints the read set of the transaction from its extension and its write set, stores its records again and votes: the vote passes unless the store is damaged.
+- **The list.** `--list --conflict-log FILE` prints one line for each record: its id, its side, the oid, the class and the exception class of its conflict, its fork tid and its time.
+
+The report holds oids, tids and class names, never pickle bytes. An id that the log does not hold, a merge policy of the fork that is not the policy of the record, and a store that a pack passed after the fork tid fail with 1. A replay does not raise again a `TextConflict`, a conflict on a blob, or a read of a namespace that the base wrote after the fork tid.
+
+```text
+$ zoe replay --list --conflict-log var/conflicts.log
+0x03f6db4f3a1b2c00 server 0x0000000000000007 BTrees.OOBTree.OOBucket ZODB.POSException.ConflictError fork 0x03f6db4f22222222 2026-01-02 10:00:00.000 UTC
+$ zoe replay --path var/zoe --fork var/replay --conflict 0x03f6db4f3a1b2c00 --conflict-log var/conflicts.log
+```
+
+| Argument or option | Twin | Default | Value |
+| --- | --- | --- | --- |
+| `TID` | `ZOE_TID` | none | Replay the committed transaction TID, in ZODB form, on a fork at the transaction before it. |
+| `--path STORE` | `ZOE_PATH` | necessary for a replay | The directory of the store. No process may hold it. |
+| `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store | The blob directory of the store, the key `blob-dir` of the `<zoe>` section. |
+| `--fork DIR` | `ZOE_FORK` | necessary for a replay | The directory of the new fork. It must be missing or empty. |
+| `--conflict ID` | `ZOE_CONFLICT` | none | The id of the record to replay, in ZODB form, as the conflict log and `--list` give it. It needs `--conflict-log`. |
+| `--conflict-log FILE` | `ZOE_CONFLICT_LOG` | none | The conflict log of `zoe serve` or of `zoe.Storage`. |
+| `--list[=BOOL]` | `ZOE_LIST` | `false` | Print one line for each record of `--conflict-log`. |
+| `--oid OID` | `ZOE_OID` | none | With `--list`, print only the records of the conflicts on this oid, in ZODB form. |
+| `--since TIME` | `ZOE_SINCE` | none | With `--list`, print only the records from this time on: a tid in ZODB form, or a UTC time `YYYY-MM-DDTHH:MM:SS`. |
+| `--python[=BOOL]` | `ZOE_PYTHON` | `false` | With `--conflict`, vote with the resolver of ZODB in Python. The console script only. |
+| `--python-script SCRIPT` | `ZOE_PYTHON_SCRIPT` | none | With `--python`, run this Python file on a ZODB database over the fork before the abort. It finds the database as `db`, the record as `record` and the raised conflict, or `None`, as `raised`. Its output comes after the report of the record. |
+| `--encryption-key-file PATH` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds the wrapping key of an encrypted store (see [Keys of an encrypted store](#keys-of-an-encrypted-store)). |
 | `--encryption-key-command COMMAND` | `ZOE_ENCRYPTION_KEY_COMMAND` | none | A command that prints the wrapping key of the store. It does not go with `--encryption-key-file`. |
 
 ## `zoe catalog`

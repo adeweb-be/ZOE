@@ -51,18 +51,22 @@ impl PythonResolver for Replay {
     }
 }
 
+/// The result of `zoe.replay.vote` when the vote raised: the class of the
+/// exception, the oid, the class name and the serials.
+type Voted<'py> = (
+    String,
+    Option<Bound<'py, PyAny>>,
+    Option<String>,
+    Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)>,
+);
+
 /// Return the conflict of the result of `zoe.replay.vote`: `None`, or the
 /// class of the exception, the oid, the class name and the serials.
 fn raised_of(result: &Bound<'_, PyAny>) -> PyResult<Option<Raised>> {
     if result.is_none() {
         return Ok(None);
     }
-    let (error, oid, class, serials): (
-        String,
-        Option<Bound<'_, PyAny>>,
-        Option<String>,
-        Option<(Bound<'_, PyAny>, Bound<'_, PyAny>)>,
-    ) = result.extract()?;
+    let (error, oid, class, serials): Voted<'_> = result.extract()?;
     let oid = match oid {
         Some(oid) => Oid(u64_of(&oid)?),
         None => Oid(0),

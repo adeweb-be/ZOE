@@ -741,6 +741,13 @@ plone scenario="zoe" command="start" *args:
 # client runs, and builds `zoe` in release first.
 # `just bench replay report FILE` prints the report of a result, and
 # `just bench replay test` runs the tests of the replay.
+# `just bench replay conflicts` runs the stand-in of G6 (ADR 0068): a B5
+# run of the scenario `edit` on zoe-native with the conflict log of zoe
+# serve and the read sets on, then `zoe replay` for each recorded conflict.
+# It prints the count of the conflicts and the count that raised again, and
+# writes target/bench/replay/conflicts/<started>/conflicts.json. It needs
+# `just plone zoeclient build` and a fixture of B5, and builds `zoe` in
+# release first.
 # `just bench showcase` runs the publishable set on this machine: the
 # builds, the fixtures, the B5 runs of `small` and `medium` on `zeo` and
 # `zoe-native-qi-kv`, one B5 summary for each fixture, and the native gate
@@ -883,6 +890,20 @@ _bench-replay *args:
     if [ "${1:-}" = report ]; then
         shift
         exec "${replay[@]}" python -m replay report "$@"
+    fi
+    if [ "${1:-}" = conflicts ]; then
+        shift
+        ZOE_BINARY="${ZOE_BINARY:-$(just _zoe release)}"
+        export ZOE_BINARY
+        # B5 runs in the environment of bench/plone, which finds the
+        # stand-in on PYTHONPATH. Locust loads greenlet, which links
+        # libstdc++.so.6: on Linux the shell gives its directory.
+        export UV_PROJECT_ENVIRONMENT="{{ justfile_directory() }}/target/bench/plone/venv"
+        if [ -n "${ZOE_CXX_LIBS:-}" ]; then
+            export LD_LIBRARY_PATH="$ZOE_CXX_LIBS${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        fi
+        export PYTHONPATH="{{ justfile_directory() }}/bench/replay/src"
+        exec uv run --locked --python 3.13 --project bench/plone python -m replay.conflicts "$@"
     fi
     if [ "${1:-}" != test ]; then
         run="${1:?just bench replay: give the directory of a B5 run that kept its store}"
