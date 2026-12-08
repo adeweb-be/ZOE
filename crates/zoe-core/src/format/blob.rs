@@ -22,7 +22,15 @@
 //! holds a frame of the key space `KeySpace::Intents` with the codec
 //! `CODEC_NONE` under the 8-byte transaction key of the tid. Its payload
 //! is the oids of the blobs of the finish, 8 big-endian bytes each.
+//!
+//! In an encrypted store, the blob file holds the sealed form of the blob
+//! (ADR 0065, section 8; `super::seal`): the head of 40 bytes, the magic
+//! `ZOEBLOB` and `0x01` then a salt of 32 random bytes, the sealed chunks,
+//! and the trailer. The blob record keeps the hash and the size of the
+//! plain blob, in a sealed frame. The temporary file of a blob holds the
+//! sealed form from its first byte.
 
+use super::seal::{BLOB_HEAD_LEN, BLOB_MAGIC, SALT_LEN};
 use super::{Compression, FrameError, Frames, KeySpace, txn_key};
 use crate::backend::BlobRecord;
 use crate::types::{Oid, Tid};
@@ -93,6 +101,21 @@ pub fn decode_blob(payload: &[u8]) -> Result<BlobRecord, FrameError> {
         hash: payload[..32].try_into().unwrap(),
         size: u64::from_le_bytes(payload[32..].try_into().unwrap()),
     })
+}
+
+/// Return the head of a sealed blob file with the salt `salt`: the magic,
+/// then the salt. It is the associated data of each chunk.
+pub fn sealed_head(salt: &[u8; SALT_LEN]) -> [u8; BLOB_HEAD_LEN] {
+    let mut head = [0; BLOB_HEAD_LEN];
+    head[..BLOB_MAGIC.len()].copy_from_slice(&BLOB_MAGIC);
+    head[BLOB_MAGIC.len()..].copy_from_slice(salt);
+    head
+}
+
+/// Return the salt of the head `head` of a sealed blob file, or `None`
+/// when it does not start with the magic.
+pub fn sealed_salt(head: &[u8; BLOB_HEAD_LEN]) -> Option<[u8; SALT_LEN]> {
+    (head[..BLOB_MAGIC.len()] == BLOB_MAGIC).then(|| head[BLOB_MAGIC.len()..].try_into().unwrap())
 }
 
 /// Return the name of the intent file of the finish `tid`.
