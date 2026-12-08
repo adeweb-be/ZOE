@@ -442,7 +442,10 @@ fn open_sealed(vfs: MemVfs, without_key: bool) -> zoe_core::Result<Store> {
         ..Options::default()
     };
     if without_key {
-        let dir = support::fresh_dir("sealed-without-key");
+        // Tests run in parallel: each thread takes a folder of its own.
+        let thread = format!("{:?}", std::thread::current().id());
+        let thread: String = thread.chars().filter(char::is_ascii_digit).collect();
+        let dir = support::fresh_dir(&format!("sealed-without-key-{thread}"));
         for (name, bytes) in files(&vfs) {
             let path = dir.join(&name);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
