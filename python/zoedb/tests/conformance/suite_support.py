@@ -69,26 +69,56 @@ def cases_and_layers(suite, layers=()):
 
 
 # The tests that run on plain stores only in an encrypted run (ADR 0065,
-# D10). An encrypted store refuses `--shared-blob-dir`, so these tests use
-# a blob directory that a client and the server share: ZEO's
-# `BlobWritableCacheTests`, and the blob suite of ZODB for ZEO's
-# `create_storage_shared`, whose tests run in the layer
-# `ClientStorageSharedBlobsBlobTests`. ZEO's `checkStoreAndLoadBlob`
-# compares the bytes of the blob file of the server with the blob.
-PLAIN_CLASSES = {"BlobWritableCacheTests"}
-PLAIN_LAYERS = {"ClientStorageSharedBlobsBlobTests"}
-PLAIN_TESTS = {"BlobAdaptedFileStorageTests.checkStoreAndLoadBlob"}
+# D10). An encrypted store refuses `--shared-blob-dir`. So a test that
+# stores or loads a blob through a blob directory that a client and the
+# server share fails on it: tests of ZEO's `BlobWritableCacheTests`, and
+# tests of the blob suite of ZODB for ZEO's `create_storage_shared`, which
+# run in the layer `ClientStorageSharedBlobsBlobTests`. ZEO's
+# `checkStoreAndLoadBlob` compares the bytes of the blob file of the server
+# with the blob. The other tests of these classes and of this layer run on
+# encrypted stores. A name in `PLAIN_TESTS` is the class of the test and
+# its method. `PLAIN_DOCTESTS` gives the doctests of a layer by their
+# names, since the layer of a blob directory that is not shared holds
+# doctests of the same names.
+PLAIN_TESTS = {
+    "BlobAdaptedFileStorageTests.checkStoreAndLoadBlob",
+    "BlobWritableCacheTests.checkLoadBlob",
+    "BlobWritableCacheTests.checkStoreBlob",
+    "BlobWritableCacheTests.checkStoreBlob_wrong_partition",
+    "ClientStorageSharedBlobsBlobUndoTests.testRedo",
+    "ClientStorageSharedBlobsBlobUndoTests.testRedoOfCreation",
+    "ClientStorageSharedBlobsBlobUndoTests.testUndo",
+    "ClientStorageSharedBlobsBlobUndoTests.testUndoAfterConsumption",
+    "ClientStorageSharedBlobsBlobUndoTests.testUndoWithoutPreviousVersion",
+}
+PLAIN_DOCTESTS = {
+    "ClientStorageSharedBlobsBlobTests": {
+        "blob_connection_txt",
+        "blob_importexport_txt",
+        "blob_transaction_txt",
+        "commit_from_wrong_partition",
+        "do_not_depend_on_cwd",
+        "is_blob_record",
+        "loadblob_tmpstore",
+        "packing_with_uncommitted_data_non_undoing",
+        "packing_with_uncommitted_data_undoing",
+        "savepoint_cleanup",
+        "savepoint_commits_without_invalidations_out_of_order",
+        "savepoint_isolation",
+        "test_blob_file_permissions",
+    },
+}
 
 
 def plain_only(test, layers=()):
     """Tell if `test`, in `layers`, runs on plain stores only."""
-    if any(getattr(layer, "__name__", None) in PLAIN_LAYERS for layer in layers):
-        return True
     if isinstance(test, doctest.DocTestCase):
-        return False
-    if class_of(test) in PLAIN_CLASSES:
-        return True
-    return name_of(test) in PLAIN_TESTS
+        return any(
+            name_of(test) in PLAIN_DOCTESTS.get(getattr(layer, "__name__", None), ())
+            for layer in layers
+        )
+    method = getattr(test, "_testMethodName", None)
+    return f"{class_of(test)}.{method}" in PLAIN_TESTS
 
 
 class PlainStores:

@@ -202,9 +202,15 @@ def test_the_password_function_decrypts_the_key_for_the_start_only(layer, tmp_pa
     stop()
 
 
-def test_the_store_has_the_name_and_the_blob_directory_of_the_section(layer, tmp_path):
+def test_the_store_has_the_name_and_the_blob_directory_of_the_section(
+    layer, tmp_path, monkeypatch
+):
     import ZODB.blob
     from ZEO.ClientStorage import ClientStorage
+
+    # The test reads the bytes of a blob file of the store, so it runs on
+    # a plain store only. An encrypted store seals its blob files.
+    monkeypatch.delenv("ZOE_TEST_ENCRYPTION", raising=False)
 
     storage_conf = (
         "<blobstorage 2>\nblob-dir blobs\n"
