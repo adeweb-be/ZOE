@@ -53,7 +53,15 @@ def test_the_keys_are_the_options_of_zoe_serve():
     keys = {key for key, info in server if not info.issection()}
     assert keys == {"binary", *serve.KEYS}
     storage = {key for key, _ in schema.gettype("storage")}
-    assert storage == {"path", "blob-dir", "read-only", "pack-gc", "quota"}
+    assert storage == {
+        "path",
+        "blob-dir",
+        "read-only",
+        "pack-gc",
+        "quota",
+        "encryption-key-file",
+        "encryption-key-command",
+    }
 
 
 def test_the_section_becomes_the_configuration_file(tmp_path):
@@ -194,6 +202,38 @@ def test_a_key_of_the_section_removes_its_twin(tmp_path):
         "ZOE_LOCK_TIMEOUT": "2",
         "ZOE_BINARY": "zoe",
         "HOME": "/home",
+    }
+
+
+def test_the_key_sources_go_to_the_file_and_keep_their_twins(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    found = section(
+        tmp_path,
+        "path /var/zoe/one",
+        "encryption-key-file ~/one.key",
+        "<storage two>",
+        "  path /var/zoe/two",
+        "  encryption-key-command /usr/bin/print-key two",
+        "</storage>",
+        "<storage three>",
+        "  path /var/zoe/three",
+        "</storage>",
+    )
+    config = tomllib.loads(serve.toml(found))
+    assert config["encryption-key-file"] == str(tmp_path / "one.key")
+    two = config["storages"]["two"]
+    assert two["encryption-key-command"] == "/usr/bin/print-key two"
+    assert "encryption-key-file" not in config["storages"]["three"]
+    # The twins of the key sources give the key of each store that names
+    # none, so they stay in the environment of the server.
+    environ = {
+        "ZOE_ENCRYPTION_KEY_FILE": "/etc/zoe/key",
+        "ZOE_ENCRYPTION_KEY_COMMAND": "/usr/bin/print-key",
+        "ZOE_PATH": "/var/zoe/other",
+    }
+    assert serve.environment(found, environ) == {
+        "ZOE_ENCRYPTION_KEY_FILE": "/etc/zoe/key",
+        "ZOE_ENCRYPTION_KEY_COMMAND": "/usr/bin/print-key",
     }
 
 

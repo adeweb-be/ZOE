@@ -5,8 +5,10 @@
 //! `config` and `storage`. A key takes a string, an integer or a boolean,
 //! with the syntax of its option. Each `[storages.NAME]` table adds a store
 //! that the server serves under the storage name NAME. Its keys are `path`,
-//! which is necessary, `blob-dir`, `read-only`, `pack-gc` and `quota`. The
-//! key `quota` takes a string or an integer with the syntax of `--quota`.
+//! which is necessary, `blob-dir`, `read-only`, `pack-gc`, `quota`,
+//! `encryption-key-file` and `encryption-key-command`. The key `quota`
+//! takes a string or an integer with the syntax of `--quota`. A table
+//! names one source of the key of its store at most.
 //! The table
 //! `[structural-merge-classes]` gives the mode of classes of tier 1, as
 //! `"BTrees.IOBTree.IOBucket" = "shadow"`.
@@ -145,6 +147,8 @@ fn storage(name: &str, value: &Value) -> Result<Storage, String> {
     let mut read_only = None;
     let mut pack_gc = None;
     let mut quota = None;
+    let mut key_file = None;
+    let mut key_command = None;
     for (key, value) in table {
         let boolean = || {
             value
@@ -152,23 +156,41 @@ fn storage(name: &str, value: &Value) -> Result<Storage, String> {
                 .ok_or_else(|| format!("{STORAGES}.{name}.{key} takes true or false"))
         };
         match key.as_str() {
-            "path" => path = Some(directory(name, key, value)?),
-            "blob-dir" => blob_dir = Some(directory(name, key, value)?),
+            "path" => path = Some(path_of(name, key, value)?),
+            "blob-dir" => blob_dir = Some(path_of(name, key, value)?),
             "read-only" => read_only = Some(boolean()?),
             "pack-gc" => pack_gc = Some(boolean()?),
             "quota" => quota = Some(bytes(name, key, value)?),
+            "encryption-key-file" => key_file = Some(path_of(name, key, value)?),
+            "encryption-key-command" => key_command = Some(text(name, key, value)?),
             _ => return Err(format!("{key} is not a key of {STORAGES}.{name}")),
         }
     }
     let path = path.ok_or_else(|| format!("{STORAGES}.{name} has no path"))?;
+    if key_file.is_some() && key_command.is_some() {
+        return Err(format!(
+            "{STORAGES}.{name} gives encryption-key-file and encryption-key-command: give one"
+        ));
+    }
     let defaults = Storage::new(name, path);
     Ok(Storage {
         blob_dir,
         read_only: read_only.unwrap_or(defaults.read_only),
         pack_gc: pack_gc.unwrap_or(defaults.pack_gc),
         quota,
+        encryption_key_file: key_file,
+        encryption_key_command: key_command,
         ..defaults
     })
+}
+
+/// Return the text that the key `key` of `[storages.NAME]` gives. It is a
+/// string that is not empty.
+fn text(name: &str, key: &str, value: &Value) -> Result<String, String> {
+    match value.as_str() {
+        Some(text) if !text.is_empty() => Ok(text.to_owned()),
+        _ => Err(format!("{STORAGES}.{name}.{key} takes a string")),
+    }
 }
 
 /// Return the bytes that the key `key` of `[storages.NAME]` gives: a
@@ -182,12 +204,12 @@ fn bytes(name: &str, key: &str, value: &Value) -> Result<u64, String> {
     size_limit(&text).map_err(|error| format!("{STORAGES}.{name}.{key}: {error}"))
 }
 
-/// Return the directory that the key `key` of `[storages.NAME]` gives. It
-/// is a string that is not empty.
-fn directory(name: &str, key: &str, value: &Value) -> Result<PathBuf, String> {
+/// Return the path that the key `key` of `[storages.NAME]` gives. It is a
+/// string that is not empty.
+fn path_of(name: &str, key: &str, value: &Value) -> Result<PathBuf, String> {
     match value.as_str() {
         Some(text) if !text.is_empty() => Ok(PathBuf::from(text)),
-        _ => Err(format!("{STORAGES}.{name}.{key} takes a directory")),
+        _ => Err(format!("{STORAGES}.{name}.{key} takes a path")),
     }
 }
 
@@ -273,6 +295,8 @@ mod tests {
                     read_only: false,
                     pack_gc: true,
                     quota: None,
+                    encryption_key_file: None,
+                    encryption_key_command: None,
                 },
                 Storage {
                     name: "main".into(),
@@ -281,10 +305,45 @@ mod tests {
                     read_only: false,
                     pack_gc: true,
                     quota: None,
+                    encryption_key_file: None,
+                    encryption_key_command: None,
                 },
             ]
         );
         assert_eq!(parse_with("[storages]\n", &[]).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn a_table_names_one_source_of_the_key_of_its_store() {
+        let config = parse_with(
+            "[storages.a]\npath = \"a\"\nencryption-key-file = \"a.key\"\n\n\
+             [storages.b]\npath = \"b\"\nencryption-key-command = \"print-key b\"\n",
+            &[],
+        )
+        .unwrap();
+        let sources: Vec<_> = config
+            .storages
+            .iter()
+            .map(|storage| {
+                (
+                    storage.encryption_key_file.clone(),
+                    storage.encryption_key_command.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sources,
+            [
+                (Some(PathBuf::from("a.key")), None),
+                (None, Some("print-key b".to_owned())),
+            ]
+        );
+        let both = "[storages.a]\npath = \"a\"\nencryption-key-file = \"a.key\"\n\
+                    encryption-key-command = \"print-key\"\n";
+        let error = parse_with(both, &[]).unwrap_err();
+        assert!(error.contains("give one"), "{error}");
+        let empty = "[storages.a]\npath = \"a\"\nencryption-key-command = \"\"\n";
+        assert!(parse_with(empty, &[]).is_err());
     }
 
     #[test]

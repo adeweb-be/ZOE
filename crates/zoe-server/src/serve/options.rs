@@ -7,6 +7,7 @@ use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use zoe_core::crypt::WrappingKey;
 use zoe_core::{Compression, Options, StructuralMerges};
 
 use super::Error;
@@ -81,6 +82,7 @@ pub struct StorageOptions {
     pub(super) read_only: bool,
     pub(super) pack_gc: bool,
     pub(super) quota: Option<u64>,
+    pub(super) encryption_key: Option<WrappingKey>,
 }
 
 impl StorageOptions {
@@ -94,7 +96,18 @@ impl StorageOptions {
             read_only: defaults::READ_ONLY,
             pack_gc: defaults::PACK_GC,
             quota: None,
+            encryption_key: None,
         }
+    }
+
+    /// Open the store with the wrapping key `key` (ADR 0065): the store
+    /// gets `Options::encryption_key`. A new store is then encrypted, and
+    /// an existing store must be encrypted under this key. Without this
+    /// call, the store must be plain.
+    #[must_use]
+    pub fn encryption_key(mut self, key: WrappingKey) -> Self {
+        self.encryption_key = Some(key);
+        self
     }
 
     /// Bound the store to `bytes`: a vote that stores a record or a blob
@@ -581,6 +594,7 @@ impl ServeOptions {
         options.blob_dir.clone_from(&storage.blob_dir);
         options.pack_gc = self.pack_gc && storage.pack_gc;
         options.quota = storage.quota;
+        options.encryption_key.clone_from(&storage.encryption_key);
         options.structural_merges = self.structural_merges.clone();
         options.structural_merges.resolution_log = self.resolution_log.is_some();
         options

@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 use clap::Args;
 
-use super::Failure;
+use super::{Failure, KeyArgs};
 
 /// The options of `zoe mcp`.
 #[derive(Debug, Args)]
@@ -32,13 +32,19 @@ pub(super) struct McpArgs {
     /// whose blob directory has no layout file, `verify` is a tool error.
     #[arg(long, env = "ZOE_BLOB_DIR", value_name = "DIR")]
     blob_dir: Option<PathBuf>,
+
+    #[command(flatten)]
+    key: KeyArgs,
 }
 
 /// Run `zoe mcp` until the client closes stdin.
 #[cfg(feature = "serve")]
 pub(super) fn run(args: &McpArgs) -> Result<(), Failure> {
-    zoe_mcp::serve_stdio(&args.path, args.blob_dir.as_deref())
-        .map_err(|error| Failure::Message(error.to_string()))
+    let options = zoe_core::Options {
+        blob_dir: args.blob_dir.clone(),
+        ..args.key.options()?
+    };
+    zoe_mcp::serve_stdio(&args.path, options).map_err(|error| Failure::Message(error.to_string()))
 }
 
 /// Fail: this build has no MCP server.

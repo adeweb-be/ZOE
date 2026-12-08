@@ -17,7 +17,15 @@ The keys are in kebab-case. The query of the URI takes the same keys with
 the same values. Each key has an environment variable, its twin: `ZOE_` and
 the key in upper case, with `_` for `-`. The twin gives the value of a key
 only when the section does not set it. The URI does not read the twins. An
-empty value counts as not set. ZConfig gives each value of the section as
+empty value counts as not set.
+
+`encryption-key-file` and `encryption-key-command` name the source of the
+wrapping key of an encrypted store (ADR 0065, section 6). The section does
+not read their twins: `zoe.Storage` reads the environment itself when no
+source is named, so that `ZOE_ENCRYPTION_KEY`, the key text, takes part in
+the same rule. A source that the section or the URI names wins over the
+environment, and two sources of the environment raise
+`EncryptionKeyError`. ZConfig gives each value of the section as
 text, and this module converts the section, the twins and the URI with the
 same converters.
 """
@@ -202,7 +210,13 @@ KEYS = {
     "catalog-window-seconds": seconds,
     "catalog-rebase-rows": count,
     "catalog-wait": seconds,
+    "encryption-key-file": stock_datatypes["string"],
+    "encryption-key-command": stock_datatypes["string"],
 }
+
+# The keys of the source of the wrapping key. `zoe.Storage` and `zoe
+# serve` read their twins, and `ZOE_ENCRYPTION_KEY`, themselves.
+KEY_SOURCES = ("encryption-key-file", "encryption-key-command")
 
 # The keys that a section and a URI can give more than once. Their values
 # add up.
@@ -259,6 +273,7 @@ def open_storage(settings):
         raise ValueError(f"<zoe> needs path, or the {twin('path')} variable")
     blob_dir = settings.get("blob-dir")
     resolution_log = settings.get("resolution-log")
+    key_file = settings.get("encryption-key-file")
     return zoe.Storage(
         os.path.expanduser(path),
         read_only=settings.get("read-only", False),
@@ -284,6 +299,8 @@ def open_storage(settings):
         catalog_window_seconds=settings.get("catalog-window-seconds"),
         catalog_rebase_rows=settings.get("catalog-rebase-rows"),
         catalog_wait=settings.get("catalog-wait"),
+        encryption_key_file=os.path.expanduser(key_file) if key_file else None,
+        encryption_key_command=settings.get("encryption-key-command"),
     )
 
 
@@ -306,7 +323,7 @@ class ZoeStorage(BaseConfig):
                 given = None
             text = given
             source = f"<zoe> {key} {text!r}"
-            if not text:
+            if not text and key not in KEY_SOURCES:
                 text = os.environ.get(twin(key), "")
                 source = f"{twin(key)}={text!r}"
             if text:

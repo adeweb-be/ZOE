@@ -7,7 +7,9 @@
 //! command writes the fork rows into the new folder FORK, which must be
 //! missing or empty, and prints the fork tid in ZODB form. It copies no
 //! record, so its time does not grow with the base. Deleting the folder
-//! discards the fork.
+//! discards the fork. A fork of an encrypted base is encrypted: the key of
+//! the base (`KeyArgs`) opens each level of the base, and wraps the data
+//! key of the new fork (ADR 0065, section 5).
 //!
 //! A failure exits with 1. A FORK that holds a file, a missing base, a base
 //! that a writer holds or that a writer left open, a tid before the first
@@ -20,7 +22,7 @@ use std::path::PathBuf;
 use clap::Args;
 use zoe_core::{Store, Tid, ZoeError};
 
-use super::{Failure, export};
+use super::{Failure, KeyArgs, export};
 
 /// The options of `zoe fork`.
 #[derive(Debug, Args)]
@@ -44,15 +46,20 @@ pub(super) struct ForkArgs {
     /// fork records it as an absolute path.
     #[arg(long, env = "ZOE_BASE_BLOB_DIR", value_name = "DIR")]
     base_blob_dir: Option<PathBuf>,
+
+    #[command(flatten)]
+    key: KeyArgs,
 }
 
 /// Run `zoe fork` and write the fork tid to `out`.
 pub(super) fn run(args: &ForkArgs, out: &mut dyn Write) -> Result<(), Failure> {
-    let tid = Store::create_fork(
+    let key = args.key.key()?;
+    let tid = Store::create_fork_with(
         &args.base,
         &args.fork,
         args.at,
         args.base_blob_dir.as_deref(),
+        key.as_ref(),
     )
     .map_err(|error| match error {
         ZoeError::Fork(text) => Failure::Message(text),

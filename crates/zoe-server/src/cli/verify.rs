@@ -21,8 +21,8 @@ use zoe_convert::{BackupCheck, IdForm, LogProblem, Verification};
 use zoe_core::{Options, Store};
 
 use super::{
-    Failure, blob_dir_failure, closed_by_reader, open_repairing, open_with_blobs, store_failure,
-    write_counts,
+    Failure, KeyArgs, blob_dir_failure, closed_by_reader, open_repairing, open_with_blobs,
+    store_failure, write_counts,
 };
 
 /// The width of the names of the counts of the report.
@@ -52,6 +52,9 @@ pub(super) struct VerifyArgs {
     /// the check.
     #[arg(long, env = "ZOE_BLOB_DIR", value_name = "DIR")]
     blob_dir: Option<PathBuf>,
+
+    #[command(flatten)]
+    key: KeyArgs,
 
     /// The format of the report.
     #[arg(
@@ -103,11 +106,15 @@ pub(super) fn run(args: &VerifyArgs, out: &mut dyn Write) -> Result<(), Failure>
     }
     let known = args.classes.as_deref().map(read_classes).transpose()?;
     let path = &args.path;
+    let options = Options {
+        blob_dir: args.blob_dir.clone(),
+        ..args.key.options()?
+    };
     // A read-only open changes no byte of a clean store. It writes
     // `zoe.redb` only when it repairs a store that a writer left open. It
     // fails on a directory without a store. A wrong blob directory fails
     // here, so the report does not list each blob.
-    let (store, log) = open_checked(path, args.blob_dir.as_deref())?;
+    let (store, log) = open_checked(path, options)?;
     let mut report = zoe_convert::verify(&store, known.as_ref());
     report.log = log;
     drop(store);
@@ -119,7 +126,8 @@ pub(super) fn run(args: &VerifyArgs, out: &mut dyn Write) -> Result<(), Failure>
     found(path, report.problems(), "finding", written)
 }
 
-/// Open the store in `path` for the check, as `open_with_blobs` does.
+/// Open the store in `path` for the check, with `options`, as
+/// `open_with_blobs` does.
 ///
 /// A damaged write-ahead log fails the open of the tools with `CorruptTxn`
 /// (ADR 0056). Then the call opens the tables alone with
@@ -128,12 +136,8 @@ pub(super) fn run(args: &VerifyArgs, out: &mut dyn Write) -> Result<(), Failure>
 /// so the strict open of the tables reads the file.
 pub(super) fn open_checked(
     path: &Path,
-    blob_dir: Option<&Path>,
+    options: Options,
 ) -> Result<(Store, Option<LogProblem>), Failure> {
-    let options = Options {
-        blob_dir: blob_dir.map(Path::to_path_buf),
-        ..Options::default()
-    };
     let (store, log) = match open_repairing(path, options.clone()) {
         Ok(store) => (store, None),
         Err(error) => match LogProblem::of(&error) {
@@ -156,11 +160,13 @@ pub(super) fn open_checked(
 fn run_backup(args: &VerifyArgs, dumps: &Path, out: &mut dyn Write) -> Result<(), Failure> {
     let path = &args.path;
     let scratch = args.scratch.clone().unwrap_or_else(std::env::temp_dir);
+    let options = Options {
+        blob_dir: args.blob_dir.clone(),
+        ..args.key.options()?
+    };
     // The check builds its copy before it opens the store, and drops the
     // store before it returns.
-    let check = zoe_convert::verify_backup(dumps, &scratch, || {
-        open_with_blobs(path, args.blob_dir.as_deref())
-    })?;
+    let check = zoe_convert::verify_backup(dumps, &scratch, || open_with_blobs(path, options))?;
     let written = match args.format {
         Format::Text => write_backup_text(out, path, dumps, &check),
         Format::Json => write_backup_json(out, &check),

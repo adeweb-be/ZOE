@@ -66,6 +66,30 @@ pub(super) struct ServeArgs {
     )]
     quota: Option<u64>,
 
+    /// A file that holds the wrapping key of the store of --path, an
+    /// encrypted store: 64 hexadecimal digits or the base64 of 32 bytes.
+    /// Twin: ZOE_ENCRYPTION_KEY_FILE.
+    ///
+    /// The key encryption-key-file of a [storages.NAME] table names the key
+    /// of that store. A store that names no source of its key takes it from
+    /// ZOE_ENCRYPTION_KEY_FILE, ZOE_ENCRYPTION_KEY_COMMAND or
+    /// ZOE_ENCRYPTION_KEY, the key text. Two of them fail the start. The
+    /// server reads each key once, at its start. A new store with a key is
+    /// encrypted.
+    #[arg(long, value_name = "PATH", conflicts_with = "encryption_key_command")]
+    encryption_key_file: Option<PathBuf>,
+
+    /// A command that prints the wrapping key of the store of --path. Twin:
+    /// ZOE_ENCRYPTION_KEY_COMMAND.
+    ///
+    /// The command splits on white space into a program and its arguments,
+    /// and runs once at the start, with no shell and with the standard
+    /// input closed. A failure, a run of more than 30 seconds or an output
+    /// that is not a key fails the start. The key encryption-key-command of
+    /// a [storages.NAME] table names the command of that store.
+    #[arg(long, value_name = "COMMAND")]
+    encryption_key_command: Option<String>,
+
     /// A store that the server serves under the storage name NAME, which a
     /// client gives to register. Repeat the option to serve more stores.
     /// The twin gives one store. The server creates a store that does not
@@ -81,8 +105,9 @@ pub(super) struct ServeArgs {
     /// A TOML file of options. Its top-level keys are the options of zoe
     /// serve without --, except config and storage, such as listen =
     /// "127.0.0.1:8100". Each [storages.NAME] table adds a store, with the
-    /// keys path, blob-dir, read-only, pack-gc and quota. An option on the command
-    /// line or in its twin wins over the file. An unknown key is an error.
+    /// keys path, blob-dir, read-only, pack-gc, quota, encryption-key-file
+    /// and encryption-key-command. An option on the command line or in its
+    /// twin wins over the file. An unknown key is an error.
     #[arg(long, env = "ZOE_CONFIG", value_name = "FILE")]
     config: Option<PathBuf>,
 
@@ -634,6 +659,10 @@ pub(super) struct Storage {
     pub(super) pack_gc: bool,
     /// The quota of the store, in bytes. `None` sets no quota.
     pub(super) quota: Option<u64>,
+    /// The file of the wrapping key of the store, or `None`.
+    pub(super) encryption_key_file: Option<PathBuf>,
+    /// The command that prints the wrapping key of the store, or `None`.
+    pub(super) encryption_key_command: Option<String>,
 }
 
 impl Storage {
@@ -647,6 +676,8 @@ impl Storage {
             read_only: defaults::READ_ONLY,
             pack_gc: defaults::PACK_GC,
             quota: None,
+            encryption_key_file: None,
+            encryption_key_command: None,
         }
     }
 }
@@ -845,6 +876,15 @@ fn storages(args: &ServeArgs, file: Vec<Storage>) -> Result<Vec<Storage>, String
                 .to_owned(),
         );
     }
+    if args.path.is_none()
+        && (args.encryption_key_file.is_some() || args.encryption_key_command.is_some())
+    {
+        return Err(
+            "--encryption-key-file and --encryption-key-command name the key of the store of \
+             --path: give --path too, or the key of a [storages.NAME] table"
+                .to_owned(),
+        );
+    }
     if args.path.is_none() && args.quota.is_some() {
         return Err(
             "--quota is the quota of the store of --path: give --path too, \
@@ -855,6 +895,8 @@ fn storages(args: &ServeArgs, file: Vec<Storage>) -> Result<Vec<Storage>, String
     let path = args.path.iter().map(|path| Storage {
         blob_dir: args.blob_dir.clone(),
         quota: args.quota,
+        encryption_key_file: args.encryption_key_file.clone(),
+        encryption_key_command: args.encryption_key_command.clone(),
         ..Storage::new(crate::protocol::STORAGE_NAME, path.clone())
     });
     let storages: Vec<Storage> = path
@@ -885,16 +927,32 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
 
     use crate::serve::{Address, ServeOptions, Server, StorageOptions, TlsOptions};
 
+    // The key of each store comes before anything on disk. An error names
+    // the storage and the source, never the key.
+    let keys = args
+        .storages
+        .iter()
+        .map(|storage| {
+            zoe_core::crypt::resolve(
+                storage.encryption_key_file.as_deref(),
+                storage.encryption_key_command.as_deref(),
+            )
+            .map_err(|error| Failure::Message(format!("the storage {}: {error}", storage.name)))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     // Each thread that the command starts from here on blocks SIGTERM and
     // SIGINT, the thread of the OTLP exporter too, until the start
     // installed the handlers.
     crate::serve::block_stop_signals()?;
-    let storages = args.storages.iter().map(|storage| {
+    let storages = args.storages.iter().zip(keys).map(|(storage, key)| {
         let mut options = StorageOptions::new(&storage.name, &storage.path)
             .read_only(storage.read_only)
             .pack_gc(storage.pack_gc);
         if let Some(bytes) = storage.quota {
             options = options.quota(bytes);
+        }
+        if let Some(key) = key {
+            options = options.encryption_key(key);
         }
         match &storage.blob_dir {
             Some(dir) => options.blob_dir(dir),

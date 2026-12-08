@@ -28,7 +28,7 @@ use rmcp::model::JsonRpcMessage;
 use rmcp::service::{RxJsonRpcMessage, ServerInitializeError, TxJsonRpcMessage};
 use rmcp::transport::{IntoTransport, Transport};
 use rmcp::{RoleServer, ServiceExt};
-use zoe_core::Store;
+use zoe_core::{Options, Store};
 use zoe_loupe::Folder;
 
 /// An error of the server.
@@ -63,8 +63,9 @@ fn open_failure(path: &Path, error: &zoe_loupe::Error) -> String {
 /// read-only ops tools over MCP on stdin and stdout. Return when the
 /// client closes stdin, also before the `initialize` request.
 ///
-/// `blob_dir` is the blob directory of the store. The store does not
-/// record it. With `None`, it is `blobs` in the folder. On a store that
+/// `options` give the blob directory of the store and the wrapping key of
+/// an encrypted store. The store does not record its blob directory. With
+/// `Options::blob_dir` `None`, it is `blobs` in the folder. On a store that
 /// was closed cleanly, the open creates nothing and changes no byte. It
 /// repairs a store that a writer left open (ADR 0032): then it writes only
 /// the database file, and the call writes one line to stderr that holds
@@ -73,8 +74,8 @@ fn open_failure(path: &Path, error: &zoe_loupe::Error) -> String {
 /// The server holds the lock of the store while it runs. So a running
 /// instance and the server never share a store. The server writes only
 /// MCP messages to stdout.
-pub fn serve_stdio(path: &Path, blob_dir: Option<&Path>) -> Result<(), Error> {
-    let folder = Folder::open_with_blob_dir(path, blob_dir).map_err(|source| Error::Open {
+pub fn serve_stdio(path: &Path, options: Options) -> Result<(), Error> {
+    let folder = Folder::open_with(path, options).map_err(|source| Error::Open {
         path: path.to_owned(),
         source,
     })?;
@@ -174,7 +175,7 @@ mod tests {
     #[test]
     fn a_folder_without_a_store_does_not_open() {
         let missing = std::env::temp_dir().join(format!("zoe-mcp-none-{}", std::process::id()));
-        let error = serve_stdio(&missing, None).err();
+        let error = serve_stdio(&missing, Options::default()).err();
         assert!(
             matches!(
                 error,

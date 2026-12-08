@@ -152,6 +152,17 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
     before the pack time is a deletion goes. The store does not record
     `pack_gc`, so each open gives it.
 
+    `encryption_key_file` is a file that holds the wrapping key of an
+    encrypted store, and `encryption_key_command` a command that prints it,
+    which runs with no shell (ADR 0065). Without either, the key comes from
+    the environment: `ZOE_ENCRYPTION_KEY_FILE`, `ZOE_ENCRYPTION_KEY_COMMAND`
+    or the key text in `ZOE_ENCRYPTION_KEY`. A new store with a key is
+    encrypted: no payload reaches its files in plain bytes. An encrypted
+    store opens only with its key. A missing key, a wrong key, a key for a
+    plain store and a source that gives no key raise `EncryptionKeyError`.
+    Until a later build seals the blob files, an encrypted store refuses a
+    blob with `Unsupported`.
+
     `compression` is the compression of the records that the store writes:
     `"none"`, `"zstd"` or `"zstd:LEVEL"`, such as `"zstd:3"`. `None` keeps
     the default of the store, none: the records are raw. `"zstd"`

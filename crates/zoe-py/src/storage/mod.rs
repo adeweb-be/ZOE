@@ -472,6 +472,16 @@ impl Storage {
     /// of the store, in bytes, 1 or more; `None` sets no quota. The core
     /// takes it as `Options::quota`.
     ///
+    /// `encryption_key_file` and `encryption_key_command` name the source
+    /// of the wrapping key of an encrypted store (ADR 0065, section 6):
+    /// a file that holds the key, or a command that prints it, run with no
+    /// shell. Without either, `zoe_core::crypt::resolve` reads the
+    /// environment: `ZOE_ENCRYPTION_KEY_FILE`, `ZOE_ENCRYPTION_KEY_COMMAND`
+    /// or `ZOE_ENCRYPTION_KEY`. The core takes the key as
+    /// `Options::encryption_key`: a new store with a key is encrypted, and
+    /// a key error raises `zoe.EncryptionKeyError`. A fork takes the key of
+    /// its base and reads no source.
+    ///
     /// A folder that holds a fork (ADR 0063) opens as a fork: the store
     /// reads its base as of the fork tid and writes into the folder only.
     /// `_fork_of` is the private argument of `zoe.Storage.fork`: an open
@@ -491,7 +501,8 @@ impl Storage {
         structural_merge_classes = None, posting_dicts = None, resolution_log = None,
         catalog_memory = None,
         catalog_window_tids = None, catalog_window_seconds = None, catalog_rebase_rows = None,
-        catalog_wait = None, _fork_of = None, _durable = true
+        catalog_wait = None, encryption_key_file = None, encryption_key_command = None,
+        _fork_of = None, _durable = true
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -517,6 +528,8 @@ impl Storage {
         catalog_window_seconds: Option<f64>,
         catalog_rebase_rows: Option<u64>,
         catalog_wait: Option<f64>,
+        encryption_key_file: Option<PathBuf>,
+        encryption_key_command: Option<String>,
         _fork_of: Option<Py<Storage>>,
         _durable: bool,
     ) -> PyResult<Self> {
@@ -593,6 +606,15 @@ impl Storage {
         };
         let (store, last, path) = py
             .detach(|| {
+                // The key comes before anything on disk: from the file or
+                // the command of the arguments, else from the environment
+                // (ADR 0065, section 6). A fork takes the key of its base.
+                if base.is_none() {
+                    options.encryption_key = zoe_core::crypt::resolve(
+                        encryption_key_file.as_deref(),
+                        encryption_key_command.as_deref(),
+                    )?;
+                }
                 // A read-only storage creates no directory. It does not use
                 // the read-only open of the core: it opens the store for
                 // writes and takes the exclusive lock.
@@ -2352,7 +2374,10 @@ fn directory_size(dir: &Path) -> io::Result<u64> {
 /// newest tid of `base` at or before `at`, 8 bytes, or the last tid of
 /// `base`. `path` must be missing or empty. `base_blob_dir` is the blob
 /// directory of `base` when it is not in `base`: the fork records it. The
-/// call copies no record. `zoe.Storage(path)` then opens the fork.
+/// call copies no record. `zoe.Storage(path)` then opens the fork. The
+/// wrapping key of an encrypted base comes from the environment, as for
+/// `zoe.Storage` without a key source (ADR 0065): the fork is then
+/// encrypted too.
 #[pyfunction]
 #[pyo3(name = "fork", signature = (base, path, *, at = None, base_blob_dir = None))]
 pub(crate) fn create_fork<'py>(
@@ -2367,7 +2392,10 @@ pub(crate) fn create_fork<'py>(
         None => None,
     };
     let tid = py
-        .detach(|| Store::create_fork(&base, &path, at, base_blob_dir.as_deref()))
+        .detach(|| {
+            let key = zoe_core::crypt::resolve(None, None)?;
+            Store::create_fork_with(&base, &path, at, base_blob_dir.as_deref(), key.as_ref())
+        })
         .map_err(|error| core(py, error))?;
     Ok(p64(py, tid.0))
 }
