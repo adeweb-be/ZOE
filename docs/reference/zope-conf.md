@@ -34,6 +34,7 @@ Each key has an environment twin: `ZOE_` and the key in upper case, with `_` for
 | `early-lock-classes` | `ZOE_EARLY_LOCK_CLASSES` | none: no lock | The hot classes of `early-locks`, each as `module.name`, separated by spaces or commas. A hot class must be a leaf record, whose state refers to no other persistent object. A class of tier 1 raises an error. |
 | `read-only` | `ZOE_READ_ONLY` | `false` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If true, the storage refuses writes and does not create a missing directory. |
 | `pack-gc` | `ZOE_PACK_GC` | `true` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If false, a pack removes old revisions only, as the `pack-gc` of FileStorage does. The store does not record it. |
+| `pack-retention` | `ZOE_PACK_RETENTION` | `0` | The days of the retention window of each pack that the storage runs, 0 or more. Above 0, a pack moves the rows that it removes into a window, and `zoe pack --revert` gives them back, with the storage closed, until the window closes, this number of days after the pack. The storage closes each window that is due once a minute. The store does not record it. |
 | `compression` | `ZOE_COMPRESSION` | `none` | The compression of the records that the store writes: `none`, `zstd` or `zstd:LEVEL`. `zstd` is zstd at level 3. A store reads every compression, so the key can change between opens. Another value raises `ValueError`. |
 | `cache-size` | `ZOE_CACHE_SIZE` | `1GB` | The most bytes that the page cache of the store holds, as a byte size such as `256MB` or `1GB`, 0 or more, as `--cache-size` of `zoe serve`. The page cache is a term of the resident memory of the process. |
 | `max-record-size` | `ZOE_MAX_RECORD_SIZE` | none: no limit | The longest pickle that the store takes, as a byte size such as `16MB`, 1 or more. A longer pickle raises `StorageError` at its store, and the text names `max-record-size`. A restore transaction checks no size limit. |
@@ -151,6 +152,7 @@ An unknown key, a bad boolean, a storage without a path and a storage name that 
 | `log-format` | `--log-format` | `text` or `json`. |
 | `read-only` | `--read-only` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If true, every store serves reads only. The default is false. |
 | `pack-gc` | `--pack-gc` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If false, a pack of each store removes old revisions only. The default is true. |
+| `pack-retention` | `--pack-retention` | The days of the retention window of each pack of each store, 0 or more. The default is 0: a pack removes the rows for good. |
 | `shared-blob-dir` | `--shared-blob-dir` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If true, the server accepts `storeBlobShared`. The default is false. |
 | `structural-merges` | `--structural-merges` | `on`, the default, `shadow` or `off`. |
 | `structural-merge-class` | `--structural-merge-class` | The mode of one class, as `CLASS MODE`. The key comes once for each class. It becomes the table `[structural-merge-classes]`. |
@@ -173,6 +175,7 @@ A store that `zoe serve` serves under the storage name `NAME`, the name of the s
 | `blob-dir` | `blobs` in `path` | The directory of the blob files. A leading `~` is the home directory. |
 | `read-only` | `false` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If true, the server serves this store for reads only. |
 | `pack-gc` | `true` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If false, a pack of this store removes old revisions only. |
+| `pack-retention` | the `pack-retention` of the section | The days of the retention window of each pack of this store, an integer, 0 or more. |
 | `quota` | none: no quota | The quota of this store, as a byte size such as `50GB`, 1 or more. |
 | `outbox-max-age` | the `outbox-max-age` of the section | The longest time that a consumer of the outbox of this store can fall behind, in whole seconds. |
 | `encryption-key-file` | none: the key of the variables | The file of the wrapping key of this store. A leading `~` is the home directory. |

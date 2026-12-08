@@ -333,6 +333,9 @@ fn to_data_fs(
     if report.marks > 0 || report.kept > 0 {
         eprintln!("{}", marks_warning(report.marks, report.kept));
     }
+    if report.windows > 0 {
+        eprintln!("{}", windows_warning(report.windows));
+    }
     if !moved.is_empty() {
         eprintln!("{}", forced_warning(&moved));
     }
@@ -477,6 +480,15 @@ fn marks_warning(marks: u64, kept: u64) -> String {
 }
 
 /// Return the warning of a conversion into a `Data.fs` that leaves out
+/// `windows` retention windows.
+fn windows_warning(windows: u64) -> String {
+    format!(
+        "warning: the Data.fs leaves out {windows} retention windows: a Data.fs holds no \
+         window, so zoe pack --revert cannot give back a pack of the copy."
+    )
+}
+
+/// Return the warning of a conversion into a `Data.fs` that leaves out
 /// `messages` messages of the outbox that a live consumer did not pass.
 fn messages_warning(messages: u64) -> String {
     format!(
@@ -555,6 +567,14 @@ fn write_report(
             report.marks, report.kept
         )?;
         writeln!(out, "  {}", marks_warning(report.marks, report.kept))?;
+    }
+    if report.windows > 0 {
+        writeln!(
+            out,
+            "  left out      {} retention windows: a Data.fs holds no window",
+            report.windows
+        )?;
+        writeln!(out, "  {}", windows_warning(report.windows))?;
     }
     if !moved.is_empty() {
         writeln!(

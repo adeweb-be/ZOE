@@ -2,15 +2,17 @@
 //! (ADR 0067, section 3). This module is a red zone.
 //!
 //! A build without a mechanism never gives data from a row, a table, a
-//! frame or an op of that mechanism. Of the mechanisms of phase 7, this
-//! build has each one but the retention window (`Mechanism::built`). The
-//! open of a fork reads the fork rows (`crate::fork::ForkInfo`). So every
-//! open refuses a store that holds a declared `meta` row, the ephemeral
-//! marker or a declared table of another mechanism, with `Format`, and the
-//! message names the mechanism. A store holds a `meta` row when its key is
-//! in `meta`, whatever its value. It holds a table when the table exists,
-//! also when the table holds no row. It holds the ephemeral marker when
-//! `kv_ephemeral` has a row with the empty key (`fork::is_marker_key`).
+//! frame or an op of that mechanism. This build has every mechanism of
+//! phase 7 (`Mechanism::built`). The open of a fork reads the fork rows
+//! (`crate::fork::ForkInfo`), and every open reads the headers of the
+//! retention windows (`crate::redb`). A build that lacks a mechanism
+//! refuses every open of a store that holds a declared `meta` row, the
+//! ephemeral marker or a declared table of that mechanism, with `Format`,
+//! and the message names the mechanism. A store holds a `meta` row when
+//! its key is in `meta`, whatever its value. It holds a table when the
+//! table exists, also when the table holds no row. It holds the ephemeral
+//! marker when `kv_ephemeral` has a row with the empty key
+//! (`fork::is_marker_key`).
 //! Each declaration refuses the open by itself.
 //!
 //! The open reads the row `format` first. Then it checks `ROWS` in their
@@ -63,6 +65,7 @@ impl Mechanism {
                 | Mechanism::Outbox
                 | Mechanism::Derivations
                 | Mechanism::Encryption
+                | Mechanism::RetentionWindow
                 | Mechanism::Marks
                 | Mechanism::KeptRevisions
         )

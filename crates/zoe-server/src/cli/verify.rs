@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
 use zoe_convert::{BackupCheck, IdForm, LogProblem, Verification};
-use zoe_core::{Options, Store};
+use zoe_core::{Options, Store, WindowState, civil_from_days};
 
 use super::{
     Failure, KeyArgs, blob_dir_failure, closed_by_reader, open_repairing, open_with_blobs,
@@ -300,6 +300,28 @@ fn to_json(report: &Verification) -> Value {
         "kept": report.kept,
         "kept_bytes": report.kept_bytes,
     });
+    value["windows"] = json!(
+        report
+            .windows
+            .iter()
+            .map(|window| {
+                let header = window.header.map(|header| {
+                    json!({
+                        "time": header.time,
+                        "watermark": header.watermark.0,
+                        "state": state(header.state),
+                        "close": header.close,
+                    })
+                });
+                json!({
+                    "pack": window.pack.0,
+                    "header": header,
+                    "rows": window.rows,
+                    "bytes": window.bytes,
+                })
+            })
+            .collect::<Vec<Value>>()
+    );
     value["outbox"] = json!({
         "messages": report.messages,
         "pending": report.pending,
@@ -373,6 +395,23 @@ fn write_text(out: &mut dyn Write, path: &Path, report: &Verification) -> io::Re
             "  marks            {}, {} kept revisions ({} bytes)",
             report.marks, report.kept, report.kept_bytes
         )?;
+    }
+    for window in &report.windows {
+        let pack = window.pack.hex();
+        let (rows, bytes) = (window.rows, window.bytes);
+        match window.header {
+            Some(header) => writeln!(
+                out,
+                "  window of {pack}: packed {}, closes {}, {}, {rows} rows ({bytes} bytes)",
+                utc_millis(header.time),
+                utc_millis(header.close),
+                state(header.state)
+            )?,
+            None => writeln!(
+                out,
+                "  window of {pack}: closing, {rows} rows ({bytes} bytes)"
+            )?,
+        }
     }
     if !report.consumers.is_empty() || report.pending > 0 {
         writeln!(
@@ -454,6 +493,25 @@ fn write_text(out: &mut dyn Write, path: &Path, report: &Verification) -> io::Re
     Ok(())
 }
 
+/// Return the name of the state of a retention window.
+fn state(state: WindowState) -> &'static str {
+    match state {
+        WindowState::Open => "open",
+        WindowState::Reverting => "reverting",
+    }
+}
+
+/// Return `millis`, milliseconds since the Unix epoch, as
+/// `YYYY-MM-DD HH:MM:SS UTC`.
+fn utc_millis(millis: u64) -> String {
+    let secs = millis / 1000;
+    // The days of a u64 of milliseconds fit an i64.
+    let (year, month, day) = civil_from_days((secs / 86_400) as i64);
+    let in_day = secs % 86_400;
+    let (hour, minute, second) = (in_day / 3_600, in_day % 3_600 / 60, in_day % 60);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
+}
+
 #[cfg(test)]
 mod tests {
     use zoe_convert::{Dangling, FrameProblem};
@@ -502,6 +560,47 @@ mod tests {
         let dangling = "oid 0x0000000000000063 has no current record";
         assert!(text.contains(dangling), "{text}");
         assert!(text.contains("\n  2  app.Thing\n"), "{text}");
+    }
+
+    #[test]
+    fn the_report_gives_each_retention_window() {
+        let header = zoe_core::WindowHeader {
+            time: 1_709_186_828_000,
+            watermark: Tid(0),
+            state: WindowState::Open,
+            close: 1_709_186_828_000 + 7 * 86_400_000,
+        };
+        let report = Verification {
+            windows: vec![
+                zoe_core::PackWindow {
+                    pack: Tid(0x10),
+                    header: Some(header),
+                    rows: 3,
+                    bytes: 300,
+                },
+                zoe_core::PackWindow {
+                    pack: Tid(0x20),
+                    header: None,
+                    rows: 1,
+                    bytes: 40,
+                },
+            ],
+            ..Verification::default()
+        };
+        let mut out = Vec::new();
+        write_text(&mut out, Path::new("store"), &report).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let open = "\n  window of 0x0000000000000010: packed 2024-02-29 06:07:08 UTC, \
+                    closes 2024-03-07 06:07:08 UTC, open, 3 rows (300 bytes)\n";
+        assert!(text.contains(open), "{text}");
+        let closing = "\n  window of 0x0000000000000020: closing, 1 rows (40 bytes)\n";
+        assert!(text.contains(closing), "{text}");
+        let json = to_json(&report);
+        assert_eq!(json["windows"][0]["pack"], 0x10);
+        assert_eq!(json["windows"][0]["header"]["state"], "open");
+        assert_eq!(json["windows"][0]["header"]["close"], header.close);
+        assert_eq!(json["windows"][1]["header"], Value::Null);
+        assert_eq!(json["windows"][1]["rows"], 1);
     }
 
     #[test]

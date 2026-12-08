@@ -69,6 +69,7 @@ mod scrub;
 #[cfg(test)]
 mod tests;
 pub(crate) mod text;
+mod window;
 mod write;
 
 pub(crate) use rows::{Walk, blob_size};
@@ -266,6 +267,17 @@ fn decode_object_count(value: Option<&[u8]>) -> Result<u64> {
         .ok_or_else(|| ZoeError::Format("the object count is missing or is not 8 bytes".to_owned()))
 }
 
+/// Why an open opens a store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Purpose {
+    /// The reads and the writes of a store of this format.
+    Use,
+    /// `zoe migrate`: a store of format 4 or 3 opens too.
+    Migrate,
+    /// `zoe pack --revert`: a window whose revert started opens too.
+    Revert,
+}
+
 /// The redb database of a store. The walk of the tables holds a share of
 /// it until its end.
 #[derive(Clone)]
@@ -430,7 +442,13 @@ impl RedbBackend {
     /// Open a store that `initialise` wrote, with the key `given`, and
     /// check its format.
     pub(crate) fn open(db: Database, given: Given<'_>) -> Result<Self> {
-        Self::open_db(Db::ReadWrite(Arc::new(db)), false, given)
+        Self::open_db(Db::ReadWrite(Arc::new(db)), Purpose::Use, given)
+    }
+
+    /// Open a store as `open` does, for `zoe pack --revert`: a window whose
+    /// revert started does not refuse the open (ADR 0066, section 3).
+    pub(crate) fn open_reverting(db: Database, given: Given<'_>) -> Result<Self> {
+        Self::open_db(Db::ReadWrite(Arc::new(db)), Purpose::Revert, given)
     }
 
     /// Let `len`, the length of the database file at the open, stand in
@@ -461,13 +479,17 @@ impl RedbBackend {
     /// Open a store for `zoe migrate`: a store of `FORMAT_4_NAME` or of
     /// `FORMAT_3_NAME` opens too, with the rules of its format.
     pub(crate) fn open_migrating(db: Database) -> Result<Self> {
-        Self::open_db(Db::ReadWrite(Arc::new(db)), true, Given::Nothing)
+        Self::open_db(
+            Db::ReadWrite(Arc::new(db)),
+            Purpose::Migrate,
+            Given::Nothing,
+        )
     }
 
     /// Open a store that `initialise` wrote, for reads only, with the key
     /// `given`, and check its format. `begin_write` fails with `ReadOnly`.
     pub(crate) fn open_read_only(db: ReadOnlyDatabase, given: Given<'_>) -> Result<Self> {
-        Self::open_db(Db::ReadOnly(Arc::new(db)), false, given)
+        Self::open_db(Db::ReadOnly(Arc::new(db)), Purpose::Use, given)
     }
 
     /// Open the store in `db` and check its format.
@@ -479,6 +501,10 @@ impl RedbBackend {
     /// holds a declaration of format 5 whose mechanism this build does not
     /// have (`declared`), with `Format` that names the mechanism, before it
     /// reads any other row.
+    ///
+    /// The open reads the header of each retention window (ADR 0066,
+    /// section 3). A header that does not read fails it with `Format`. So
+    /// does a window whose revert started, unless `purpose` is the revert.
     ///
     /// A store without the transaction index is not in this format. Its
     /// records have no index keys, so the open fails with `Format`.
@@ -498,7 +524,8 @@ impl RedbBackend {
     /// The open reads the row `encryption` with the key `given` before any
     /// frame (ADR 0065, section 2): `crypt::frames` gives the frames of the
     /// store, or `KeyRequired`, `NotEncrypted`, `WrongKey` or `Format`.
-    fn open_db(db: Db, migrating: bool, given: Given<'_>) -> Result<Self> {
+    fn open_db(db: Db, purpose: Purpose, given: Given<'_>) -> Result<Self> {
+        let migrating = purpose == Purpose::Migrate;
         let (last_tid, object_count, fork, frames) = {
             let txn = db.begin_read().map_err(backend)?;
             let meta = txn.open_table(META).map_err(backend)?;
@@ -525,6 +552,8 @@ impl RedbBackend {
                 .as_ref()
                 .map_or(format::MAIN_BRANCH, |rows| rows.branch);
             let frames = crypt::frames(read(ENCRYPTION)?.as_deref(), given, branch)?;
+            window::check_headers(&txn, &frames, purpose == Purpose::Revert)?;
+
             let object_count = decode_object_count(read(META_OBJECT_COUNT)?.as_deref())?;
             match txn.open_table(TXN_OIDS) {
                 Ok(_) => {}

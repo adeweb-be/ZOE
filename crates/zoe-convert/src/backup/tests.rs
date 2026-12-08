@@ -695,8 +695,13 @@ fn the_check_of_a_backup_finds_each_difference() {
         text.contains("oid 0x0000000000000001 at 0x0000000000000064: the record differs"),
         "{text}"
     );
+    // The transaction at 150 and the object of oid 5 are at or before the
+    // last tid of the first dump, where a revert of a pack gives back
+    // what a chain lacks: no difference (ADR 0066, section 10). The test
+    // `a_revert_of_a_pack_that_a_chain_started_after_is_no_difference`
+    // checks such a difference after the first dump.
     assert!(
-        text.contains("transaction 0x0000000000000096, which the dumps do not have"),
+        !text.contains("transaction 0x0000000000000096, which the dumps do not have"),
         "{text}"
     );
     assert!(
@@ -707,17 +712,16 @@ fn the_check_of_a_backup_finds_each_difference() {
         text.contains("sequence \"intids\": the store has no row"),
         "{text}"
     );
-    // At the last tid of the dumps, the current records of oids 1, 2,
-    // 3 and 5 differ: another pickle, a deletion, a blob and an object
-    // that the dumps do not have.
-    for oid in [1, 2, 3, 5] {
+    // At the last tid of the dumps, the current records of oids 1, 2
+    // and 3 differ: another pickle, a deletion and a blob.
+    for oid in [1, 2, 3] {
         let line = format!(
             "oid {} at 0x00000000000000c8: the current record differs",
             Oid(oid).hex()
         );
         assert!(text.contains(&line), "{text}");
     }
-    assert_eq!(check.differences.len(), 8, "{text}");
+    assert_eq!(check.differences.len(), 6, "{text}");
     drop(other);
 
     // A damaged dump fails the check.
@@ -798,6 +802,77 @@ fn records_that_a_pack_removed_are_no_difference() {
         "the store was packed at tid 0x00000000000002bc, after the last tid 0x0000000000000258"
     ));
     drop(store);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_revert_of_a_pack_that_a_chain_started_after_is_no_difference() {
+    let dir = test_dir("backup-revert");
+    let (source, dumps, scratch) = (dir.join("source"), dir.join("dumps"), dir.join("scratch"));
+    let options = zoe_core::Options {
+        pack_retention: 7,
+        ..zoe_core::Options::default()
+    };
+    let store = Store::open_with(&source, options).unwrap();
+    // The root refers to no object, so the pack removes each record of
+    // oids 1 and 2, and the whole transaction at 150.
+    commit(
+        &store,
+        100,
+        &[
+            W::Data(0, &pickle(b"root")),
+            W::Data(1, &pickle(b"4")),
+            W::Data(2, &pickle(b"two")),
+        ],
+    );
+    commit(&store, 150, &[W::Data(1, &pickle(b"5"))]);
+    commit(&store, 200, &[W::Data(1, &pickle(b"6")), W::Delete(2)]);
+    let report = store.pack(Tid(200)).unwrap();
+    assert_eq!(report.window, Some(Tid(200)));
+
+    // A chain that starts in the window holds the packed store.
+    backup(&store, &dumps).unwrap();
+    let check = check_dumps(&store, &dumps, &scratch).unwrap();
+    assert_eq!(check.differences, Vec::<String>::new());
+
+    // The revert gives back records, a transaction and current records
+    // that the chain lacks, all at or before the last tid of its first
+    // dump.
+    store.pack_revert().unwrap();
+    assert_eq!(store.pack_watermark().unwrap(), Tid::ZERO);
+    assert_eq!(store.load_serial(Oid(1), Tid(150)).unwrap(), pickle(b"5"));
+    let check = check_dumps(&store, &dumps, &scratch).unwrap();
+    assert_eq!(check.differences, Vec::<String>::new());
+
+    // The chain goes on after the revert.
+    commit(&store, 300, &[W::Data(1, &pickle(b"7"))]);
+    backup(&store, &dumps).unwrap();
+    let check = check_dumps(&store, &dumps, &scratch).unwrap();
+    assert_eq!(check.differences, Vec::<String>::new());
+    assert_eq!(check.restored.last_tid, Tid(300));
+    drop(store);
+
+    // After the first dump, a transaction that the chain lacks still
+    // differs. A copy of the first dump goes on with another commit at
+    // 250 and the commit at 300.
+    let part = dir.join("part");
+    fs::create_dir(&part).unwrap();
+    let full = dump_files(&dumps).remove(0);
+    fs::copy(&full, part.join(full.file_name().unwrap())).unwrap();
+    let other = dir.join("other");
+    restore(&part, &other).unwrap();
+    let other = Store::open(&other).unwrap();
+    commit(&other, 250, &[W::Data(5, &pickle(b"five"))]);
+    commit(&other, 300, &[W::Data(1, &pickle(b"7"))]);
+    let check = check_dumps(&other, &dumps, &scratch).unwrap();
+    let text = check.differences.join("\n");
+    assert!(
+        text.contains("transaction 0x00000000000000fa, which the dumps do not have"),
+        "{text}"
+    );
+    let five = "oid 0x0000000000000005 at 0x000000000000012c: the current record differs";
+    assert!(text.contains(five), "{text}");
+    drop(other);
     let _ = fs::remove_dir_all(&dir);
 }
 

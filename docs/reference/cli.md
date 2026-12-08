@@ -68,6 +68,8 @@ A `Data.fs` has no place for the messages of the outbox either (ADR 0064, sectio
 
 A `Data.fs` has no place for the marks and the kept revisions either (ADR 0066, section 10). With `--to-data-fs`, the command leaves them out and never fails for them: its report counts them on the line `left out`, and a warning goes to stderr, because a pack of the copy removes the revisions that the marks keep.
 
+A `Data.fs` has no place for the retention windows either. With `--to-data-fs`, the command leaves them out and never fails for them: its report counts them on the line `left out`, and a warning goes to stderr, because `zoe pack --revert` cannot give back a pack of the copy.
+
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. With `--from-data-fs`, the command creates the store when it does not exist. With `--to-data-fs`, the store must exist. |
@@ -81,14 +83,16 @@ A `Data.fs` has no place for the marks and the kept revisions either (ADR 0066, 
 
 ## `zoe pack`
 
-Pack a store as of a number of days ago, or report what that pack would remove.
+Pack a store as of a number of days ago, report what that pack would remove, or give back the retention window of the last pack.
 
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. It must hold a store. |
-| `--days N` | `ZOE_DAYS` | necessary | Pack as of N days ago: the time of the clock minus N times 86,400 seconds, as ZODB's `DB.pack(days=N)` computes it. The pack keeps every revision after that time. Of the older revisions, it keeps the newest one of each object that a reader at that time can reach, and removes the others. |
+| `--days N` | `ZOE_DAYS` | necessary, except with `--revert` | Pack as of N days ago: the time of the clock minus N times 86,400 seconds, as ZODB's `DB.pack(days=N)` computes it. The pack keeps every revision after that time. Of the older revisions, it keeps the newest one of each object that a reader at that time can reach, and removes the others. |
 | `--pack-gc[=BOOL]` | `ZOE_PACK_GC` | `true` | Collect garbage. With `false`, the pack removes old revisions only, as the `pack-gc` of FileStorage does: of the revisions at or before the pack time, it keeps the newest one of each object, also when no reader can reach the object. An object whose newest revision there is a deletion goes. |
 | `--keep[=BOOL]` | `ZOE_KEEP` | `true` | Keep the marked revisions (ADR 0066, section 7): the pack moves each marked revision that it would remove into the kept revisions, where `loadSerial` and `loadBlob` still read it, and removes each kept revision that no mark names. With `false`, the pack obeys no mark: it removes every mark, every kept revision and every revision that only a mark kept. |
+| `--pack-retention DAYS` | `ZOE_PACK_RETENTION` | `0` | The days of the retention window of the pack (ADR 0066). Above 0, the pack moves each row that it removes into a window that closes DAYS days after the pack, and `--revert` gives the rows back until then. 0 removes them for good. A pack closes each window whose close time passed, whatever this option. |
+| `--revert[=BOOL]` | `ZOE_REVERT` | `false` | Give back the retention window of the last pack, and pack nothing. The revert first checks every row of the window and changes nothing when a row is damaged, when an object of the window was written again, when a blob file of the window is missing, or when the last pack has no open window: the command then exits with 1. It keeps the commits after the pack. A revert that stops goes on at the next `zoe pack --revert`; until then, no other command and no server opens the store. It does not go with `--days` or `--dry-run`. |
 | `--dry-run[=BOOL]` | `ZOE_DRY_RUN` | `false` | Report what the pack would remove, by class, and change nothing. A dry run opens the store read-only. `--dry-run=false` packs, also when the twin asks for a dry run. |
 | `--encryption-key-file PATH` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds the wrapping key of an encrypted store (see [Keys of an encrypted store](#keys-of-an-encrypted-store)). A pack reads the pickles, so it needs the key. |
 | `--encryption-key-command COMMAND` | `ZOE_ENCRYPTION_KEY_COMMAND` | none | A command that prints the wrapping key of the store. It does not go with `--encryption-key-file`. |
@@ -96,6 +100,8 @@ Pack a store as of a number of days ago, or report what that pack would remove.
 The pack applies the rules of the text deltas too (ADR 0060, section 4): it keeps every delta after the pack time and the newest text of each document at or before it, and removes the texts that a newer text, an unindex or a clear of the index replaced. The report gives the text deltas and the clear deltas that it removes, on the line `deltas`.
 
 The report gives the marked revisions that the pack moves into the kept revisions, with their bytes, on the line `kept`, and the marks that it removes, on the line `marks`: only `--keep=false` removes marks. A dry run counts them too.
+
+With `--pack-retention`, the report gives the line `window` with the pack tid of the window that takes the rows. A pack at the tid of an open window, such as a pack after a stopped pack, moves its rows into that window whatever `--pack-retention` says. The report of `--revert` gives the pack tid of the window, then the rows that came back: `records`, `txns` (the transaction rows), `deltas` (the text deltas), `kept` (the kept revisions) and `marks`. With two windows, a revert gives back the newer one, and a second revert the older one.
 
 ## `zoe serve`
 
@@ -146,6 +152,7 @@ Serve stores with the ZEO 6 msgpack protocol until SIGTERM or SIGINT, each store
 | `--compression CODEC` | `ZOE_COMPRESSION` | the default of the store, `none` | The compression of the records that the stores write. A store reads every compression, whatever this option. |
 | `--read-only[=BOOL]` | `ZOE_READ_ONLY` | `false` | Serve every store for reads only. The store must exist. The server holds the lock of each store, so no writer opens it. A client that registers to write gets `ReadOnlyError`. The key `read-only` of a `[storages.NAME]` table makes one store read-only. |
 | `--pack-gc[=BOOL]` | `ZOE_PACK_GC` | `true` | Pack each store with garbage collection. With `false`, a pack removes old revisions only. The key `pack-gc = false` of a `[storages.NAME]` table sets it for one store. The store records nothing, so give it at each start. |
+| `--pack-retention DAYS` | `ZOE_PACK_RETENTION` | `0` | The days of the retention window of each pack of each store. Above 0, a pack moves the rows that it removes into a window, which `zoe pack --revert` gives back, with the server stopped, until the window closes. The key `pack-retention` of a `[storages.NAME]` table sets it for one store. The server closes the windows that are due once a minute, whatever this option. |
 | `--structural-merges MODE` | `ZOE_STRUCTURAL_MERGES` | `on` | The mode of the structural merges (tier 1) of each class that `--structural-merge-class` does not name (ADR 0042). A shadow mode needs `--resolution-log`. |
 | `--structural-merge-class CLASS=MODE` | `ZOE_STRUCTURAL_MERGE_CLASSES` | none | The mode of one class of tier 1, such as `BTrees.IOBTree.IOBucket=shadow`. Repeat the option for more classes. The twin takes pairs separated by commas. The configuration file takes a table `[structural-merge-classes]`. |
 | `--posting-dicts MODE` | `ZOE_POSTING_DICTS` | `off` | The mode of the posting-dict rule and the first-key rule of ADR 0042. A shadow mode needs `--resolution-log`. |
@@ -343,7 +350,7 @@ Move a store to the format of this build: `ZOE format 4` or `ZOE format 3` to `Z
 - An entry of the log with an op of format 5, or a row or a table that format 5 declares, in a store of format 4 or 3 fails with 1 before any write.
 - Any other format fails with 1 and gets no write. A directory without a store fails with 1 and gets nothing.
 
-An open of a store of `ZOE format 4` or `ZOE format 3` by this build fails, and the message names `zoe migrate`. A store of format 5 that holds a row or a table of a mechanism that this build does not have (the retention window) fails every open, and the message names the mechanism. The rows of a fork open the store as a fork (see `zoe fork`).
+An open of a store of `ZOE format 4` or `ZOE format 3` by this build fails, and the message names `zoe migrate`. This build has every mechanism of format 5. A store whose revert of a pack stopped fails every open but the one of `zoe pack --revert`, and the message names `zoe pack --revert`. The rows of a fork open the store as a fork (see `zoe fork`).
 
 | Argument | Twin | Default | Value |
 | --- | --- | --- | --- |
