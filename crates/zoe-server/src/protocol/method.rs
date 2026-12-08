@@ -6,7 +6,7 @@
 //! is one row here and one arm in `Session::dispatch` or
 //! `Transaction::dispatch`. The server keeps no other list of method names.
 
-use zoe_wire::extension::{CATALOG_QUERY, DERIVATIONS, KV, LOCK_INTENT, SEQUENCES, TEXT};
+use zoe_wire::extension::{CATALOG_QUERY, DERIVATIONS, KV, LOCK_INTENT, OUTBOX, SEQUENCES, TEXT};
 
 /// Where the call of a method runs, once the connection is registered.
 /// Before `register`, each call runs alone on the read pool.
@@ -79,6 +79,10 @@ pub(crate) enum Op {
     DerivationPut,
     DerivationDelete,
     DerivationDrop,
+    OutboxRead,
+    OutboxSubscribe,
+    OutboxAcknowledge,
+    OutboxUnsubscribe,
     LockIntent,
     UnlockIntent,
     TpcBegin,
@@ -91,6 +95,7 @@ pub(crate) enum Op {
     TextSet,
     TextUnindex,
     TextClear,
+    OutboxPut,
     Undoa,
     Vote,
     TpcFinish,
@@ -158,7 +163,10 @@ use Lane::{BeforeNext, Own, Read, ReadBeforeNext, Transaction};
 /// `text` adds three writes in the transaction and two reads of the text
 /// index (ADR 0060). `derivations` adds two reads on the read pool, and
 /// three writes outside the transaction, each on a thread of its own,
-/// because a write waits for the writer of the store (ADR 0064).
+/// because a write waits for the writer of the store (ADR 0064). `outbox`
+/// adds one write in the transaction, one read on the read pool, and three
+/// writes of a consumer outside the transaction, each on a thread of its
+/// own, for the same reason (ADR 0064).
 pub(crate) const METHODS: &[Method] = &[
     Method::new("loadBefore", Op::LoadBefore, Read),
     Method::new("register", Op::Register, Read),
@@ -195,6 +203,10 @@ pub(crate) const METHODS: &[Method] = &[
     Method::new("derivation_put", Op::DerivationPut, Own).of(DERIVATIONS),
     Method::new("derivation_delete", Op::DerivationDelete, Own).of(DERIVATIONS),
     Method::new("derivation_drop", Op::DerivationDrop, Own).of(DERIVATIONS),
+    Method::new("outbox_read", Op::OutboxRead, Read).of(OUTBOX),
+    Method::new("outbox_subscribe", Op::OutboxSubscribe, Own).of(OUTBOX),
+    Method::new("outbox_acknowledge", Op::OutboxAcknowledge, Own).of(OUTBOX),
+    Method::new("outbox_unsubscribe", Op::OutboxUnsubscribe, Own).of(OUTBOX),
     Method::new("lock_intent", Op::LockIntent, Transaction).of(LOCK_INTENT),
     Method::new("unlock_intent", Op::UnlockIntent, Transaction).of(LOCK_INTENT),
     Method::new("tpc_begin", Op::TpcBegin, Transaction).no_reply(),
@@ -222,6 +234,9 @@ pub(crate) const METHODS: &[Method] = &[
     Method::new("text_clear", Op::TextClear, Transaction)
         .no_reply()
         .of(TEXT),
+    Method::new("outbox_put", Op::OutboxPut, Transaction)
+        .no_reply()
+        .of(OUTBOX),
     Method::new("undoa", Op::Undoa, Transaction).no_reply(),
     Method::new("vote", Op::Vote, Transaction),
     Method::new("tpc_finish", Op::TpcFinish, Transaction),
@@ -277,10 +292,13 @@ mod tests {
             "derivation_put",
             "derivation_delete",
             "derivation_drop",
+            "outbox_subscribe",
+            "outbox_acknowledge",
+            "outbox_unsubscribe",
         ] {
             assert!(!on_read_pool(method), "{method}");
         }
-        for method in ["derivation_get", "derivation_list"] {
+        for method in ["derivation_get", "derivation_list", "outbox_read"] {
             assert!(on_read_pool(method), "{method}");
         }
     }
@@ -307,6 +325,7 @@ mod tests {
                 "text_set",
                 "text_unindex",
                 "text_clear",
+                "outbox_put",
                 "undoa",
                 "storeBlobStart",
                 "storeBlobChunk",

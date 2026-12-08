@@ -48,15 +48,18 @@
 //! | 12 | removal of a mark | key length `u16`, the key of `pack_marks` |
 //!
 //! `ZOE format 5` declares the ops 10, 11 and 12 (ADR 0064, ADR 0066, ADR
-//! 0067). This build has neither the outbox nor the marks, so an entry
-//! with one of them breaks a rule: the open that reads it fails with
-//! `Format`, and the message names the mechanism.
+//! 0067). This build has the outbox and not the marks, so an entry with
+//! the op 11 or 12 breaks a rule: the open that reads it fails with
+//! `Format`, and the message names the marks.
 //!
 //! Each commit of the batch starts with its transaction row. Each op after
 //! it belongs to that commit: a record and a blob record have the tid of
-//! the row, and the key of a delta ends in that tid. The deltas of a
-//! commit come after its namespace ops. The fold derives the key of
-//! `text_txn` of each delta from its key. The transaction rows come in
+//! the row, and the key of a delta or of a message holds that tid. The
+//! deltas of a commit come after its namespace ops, and its messages after
+//! its deltas. An op 10 whose key does not parse, whose tid is not the tid
+//! of its commit, or that comes before an op 9 of its commit breaks a
+//! rule. The fold derives the key of `text_txn` of each delta from its
+//! key. The transaction rows come in
 //! tid order: the first tid is after the previous tid, and the last one is
 //! the last tid of the header. A frame is the value that the tables store
 //! under its key, byte for byte.
@@ -285,6 +288,8 @@ pub(crate) enum OpKind {
     Expiry,
     /// A text delta or a clear delta.
     Text,
+    /// A message of the outbox.
+    Message,
 }
 
 impl OpKind {
@@ -299,6 +304,7 @@ impl OpKind {
             OpKind::RemoveDurable => 7,
             OpKind::Expiry => 8,
             OpKind::Text => 9,
+            OpKind::Message => 10,
         }
     }
 
@@ -313,6 +319,7 @@ impl OpKind {
             7 => OpKind::RemoveDurable,
             8 => OpKind::Expiry,
             9 => OpKind::Text,
+            10 => OpKind::Message,
             _ => return None,
         })
     }
@@ -336,7 +343,8 @@ pub(crate) struct Op {
     pub(crate) tid: Tid,
     /// The oid of a record or of a blob record. 0 for the other ops.
     pub(crate) oid: Oid,
-    /// The key of a namespace op or of a delta. Empty for the other ops.
+    /// The key of a namespace op, of a delta or of a message. Empty for
+    /// the other ops.
     pub(crate) key: Range<usize>,
     /// The frame. Empty for a removal and an expiry key.
     pub(crate) frame: Range<usize>,
@@ -545,6 +553,30 @@ impl EntryBuilder {
         Ok(())
     }
 
+    /// Add the message `key`, a key of `outbox`, whose frame `frame`
+    /// appends to the bytes, to the current commit. The key must hold the
+    /// tid of the commit.
+    pub(crate) fn message(
+        &mut self,
+        key: &[u8],
+        frame: impl FnOnce(&mut Vec<u8>),
+    ) -> Result<(), Refused> {
+        let tid = self.tid()?;
+        if super::outbox::split_message_key(key).map(|key| key.tid) != Some(tid) {
+            return Err(Refused("a message of another tid than its commit"));
+        }
+        let key = self.keyed(OpKind::Message, key)?;
+        let frame = self.framed(frame);
+        self.push(Op {
+            kind: OpKind::Message,
+            tid,
+            oid: Oid(0),
+            key,
+            frame,
+        });
+        Ok(())
+    }
+
     fn key_only(&mut self, kind: OpKind, key: &[u8]) -> Result<(), Refused> {
         let tid = self.tid()?;
         let key = self.keyed(kind, key)?;
@@ -582,16 +614,21 @@ impl EntryBuilder {
         start..self.bytes.len()
     }
 
-    /// Add `op` to the current commit. A namespace op after a delta of the
-    /// commit breaks the order of the format.
+    /// Add `op` to the current commit. A namespace op after a delta or a
+    /// message of the commit, and a delta after a message, break the order
+    /// of the format.
     fn push(&mut self, op: Op) {
         let commit = self.commits.last().expect("an op follows a commit");
+        let rank = |kind: OpKind| match kind {
+            OpKind::Text => 1,
+            OpKind::Message => 2,
+            _ => 0,
+        };
         debug_assert!(
-            op.kind == OpKind::Text
-                || self.ops[commit.ops.clone()]
-                    .last()
-                    .is_none_or(|last| last.kind != OpKind::Text),
-            "the deltas of a commit come after its other ops"
+            self.ops[commit.ops.clone()]
+                .last()
+                .is_none_or(|last| rank(last.kind) <= rank(op.kind)),
+            "the deltas of a commit come after its other ops, and its messages last"
         );
         self.ops.push(op);
         let commit = self.commits.last_mut().expect("an op follows a commit");
@@ -622,6 +659,8 @@ pub(crate) fn parse(bytes: &[u8], header: &EntryHeader) -> Result<(Vec<Op>, Vec<
     let mut at = ENTRY_HEADER_LEN;
     let mut ops = Vec::with_capacity(header.ops.min(1 << 16) as usize);
     let mut commits: Vec<Commit> = Vec::new();
+    // The tid of the last commit that holds a message.
+    let mut with_message = None;
     let take = |at: &mut usize, n: usize| -> Result<Range<usize>, String> {
         let start = *at;
         let stop = start
@@ -663,7 +702,10 @@ pub(crate) fn parse(bytes: &[u8], header: &EntryHeader) -> Result<(Vec<Op>, Vec<
             _ => {
                 let len = u16_at(bytes, take(&mut at, 2)?.start) as usize;
                 op.key = take(&mut at, len)?;
-                if matches!(kind, OpKind::Ephemeral | OpKind::Durable | OpKind::Text) {
+                if matches!(
+                    kind,
+                    OpKind::Ephemeral | OpKind::Durable | OpKind::Text | OpKind::Message
+                ) {
                     let len = u32_at(bytes, take(&mut at, 4)?.start) as usize;
                     op.frame = take(&mut at, len)?;
                 }
@@ -686,6 +728,21 @@ pub(crate) fn parse(bytes: &[u8], header: &EntryHeader) -> Result<(Vec<Op>, Vec<
         if kind == OpKind::Text && super::text::key_tid(&bytes[op.key.clone()]) != Some(commit.tid)
         {
             return Err("a delta whose key has another tid than its commit".to_owned());
+        }
+        if kind == OpKind::Message {
+            match super::outbox::split_message_key(&bytes[op.key.clone()]) {
+                None => return Err("a message of the outbox whose key does not parse".to_owned()),
+                Some(key) if key.tid != commit.tid => {
+                    return Err(
+                        "a message of the outbox whose key has another tid than its commit"
+                            .to_owned(),
+                    );
+                }
+                Some(_) => with_message = Some(commit.tid),
+            }
+        }
+        if kind == OpKind::Text && with_message == Some(commit.tid) {
+            return Err("a message of the outbox before a delta of its commit".to_owned());
         }
         op.tid = commit.tid;
         ops.push(op);
@@ -955,7 +1012,6 @@ mod tests {
         let header = EntryHeader::decode(&entry.bytes).unwrap();
         assert!(parse(&entry.bytes, &header).is_ok());
         for (op, mechanism) in [
-            (keyed_op(10, b"\x05topic", Some(b"frame")), "the outbox"),
             (keyed_op(11, b"mark", Some(b"frame")), "the marks"),
             (keyed_op(12, b"mark", None), "the marks"),
         ] {
@@ -1014,6 +1070,69 @@ mod tests {
         let prefix = crate::format::text::clear_prefix(Oid(3), "Title");
         let key = crate::format::text::delta_key(&prefix, Tid(6));
         assert!(builder.text(&key, |_| {}).is_err());
+    }
+
+    /// Return the key of the message `index` of `tid` on the topic
+    /// `events`.
+    fn a_message_key(tid: Tid, index: u32) -> Vec<u8> {
+        crate::format::outbox::message_key(crate::format::outbox::MessageKey {
+            topic: "events",
+            tid,
+            index,
+        })
+        .unwrap()
+    }
+
+    /// Parse `entry` with `op` after its last op.
+    fn parse_with(entry: &Entry, op: &[u8]) -> Result<(Vec<Op>, Vec<Commit>), String> {
+        let bytes = with_op(&entry.bytes, op).unwrap();
+        let header = EntryHeader::decode(&bytes).unwrap();
+        parse(&bytes, &header)
+    }
+
+    #[test]
+    fn a_message_reads_back_and_one_that_breaks_a_rule_is_refused() {
+        let mut builder = EntryBuilder::new(0);
+        builder.txn(Tid(5), |_| {}).unwrap();
+        builder
+            .message(&a_message_key(Tid(5), 0), |b| b.extend_from_slice(b"one"))
+            .unwrap();
+        assert!(builder.message(&a_message_key(Tid(6), 1), |_| {}).is_err());
+        assert!(builder.message(b"\x05topic", |_| {}).is_err());
+        let mut entry = builder.finish();
+        entry.seal(1, Tid(4));
+        let header = EntryHeader::decode(&entry.bytes).unwrap();
+        let (ops, commits) = parse(&entry.bytes, &header).unwrap();
+        assert_eq!(ops, entry.ops);
+        assert_eq!(commits, entry.commits);
+        assert_eq!(ops[1].kind, OpKind::Message);
+        assert_eq!(&entry.bytes[ops[1].frame.clone()], b"one");
+        assert_eq!(entry.bytes[ops[1].key.start - 3], 10);
+
+        let frame = Some(&b"frame"[..]);
+        let other = keyed_op(10, &a_message_key(Tid(5), 1), frame);
+        assert!(parse_with(&entry, &other).is_ok());
+        for (op, rule) in [
+            (keyed_op(10, b"\x05topic", frame), "does not parse"),
+            (
+                keyed_op(10, &a_message_key(Tid(6), 1), frame),
+                "another tid",
+            ),
+        ] {
+            let rule_of = parse_with(&entry, &op).unwrap_err();
+            assert!(
+                rule_of.contains("the outbox") && rule_of.contains(rule),
+                "{rule_of}"
+            );
+        }
+        let prefix = crate::format::text::text_prefix(Oid(3), "Title", 7);
+        let delta = keyed_op(
+            9,
+            &crate::format::text::delta_key(&prefix, Tid(5)),
+            Some(b"delta"),
+        );
+        let rule = parse_with(&entry, &delta).unwrap_err();
+        assert!(rule.contains("before a delta"), "{rule}");
     }
 
     #[test]

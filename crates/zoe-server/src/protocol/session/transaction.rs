@@ -319,6 +319,7 @@ impl Transaction {
             Some(Op::TextSet) => self.text_set(args),
             Some(Op::TextUnindex) => self.text_unindex(args),
             Some(Op::TextClear) => self.text_clear(args),
+            Some(Op::OutboxPut) => self.outbox_put(args),
             Some(Op::Undoa) => self.undoa(args),
             Some(Op::Vote) => self.vote(args),
             Some(Op::TpcFinish) => return self.tpc_finish(&*call),
@@ -670,6 +671,19 @@ impl Transaction {
             let catalog = Oid(u64_of(catalog)?);
             let index = str_of(index, "index id")?;
             Ok(txn.text_clear(catalog, index)?)
+        });
+        Ok(Value::Nil)
+    }
+
+    /// Stage a message of the outbox in the open transaction (ADR 0064,
+    /// section 9): `outbox_put(topic, payload)`, both bin. The call has no
+    /// reply: an error fails the vote, as an error of `kv_set` does.
+    fn outbox_put(&mut self, args: Args<'_>) -> Result<Value, Fault> {
+        let [topic, payload] = args.exactly::<2>()?;
+        self.opened(args.method)?.stage(|txn| {
+            let topic = super::outbox::topic_of(topic)?;
+            let payload = bin_of(payload, "payload of a message")?;
+            Ok(txn.outbox_put(topic, payload)?)
         });
         Ok(Value::Nil)
     }

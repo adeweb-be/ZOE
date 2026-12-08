@@ -4,7 +4,8 @@
 //! the log and the stored forms of the mechanisms of phase 7: forks (ADR
 //! 0063), the outbox and the derivations (ADR 0064), encryption at rest
 //! (ADR 0065), and the retention window, the marks and the kept revisions
-//! (ADR 0066). Of these mechanisms, this build has the derivations only.
+//! (ADR 0066). Of these mechanisms, this build has the outbox and the
+//! derivations.
 //!
 //! - Each declared key and payload encodes, then decodes back to its
 //!   value. The byte order of the keys is the order that its record
@@ -21,8 +22,9 @@
 //! - A frame with the encrypted flag, or with a flag that the build does
 //!   not know, is `Format`. A frame whose branch id is not 0 is a damaged
 //!   frame of its key space. An intent file whose branch id is not 0 is
-//!   `Format`. An op of the log of format 5 fails the open that reads it
-//!   with `Format`.
+//!   `Format`. An op of the log of format 5 of a mechanism that the build
+//!   does not have, or an op 10 that breaks a rule of ADR 0067, fails the
+//!   open that reads it with `Format`.
 //! - A new store of format 5 holds none of the declared tables and none of
 //!   the declared rows.
 
@@ -851,7 +853,7 @@ fn every_open_refuses(dir: &Path, name: &str, mechanism: &str) {
 }
 
 /// The mechanisms that this build has: their declarations refuse no open.
-const BUILT: [&str; 1] = ["the derivations"];
+const BUILT: [&str; 2] = ["the derivations", "the outbox"];
 
 #[test]
 fn each_declaration_fails_every_kind_of_open_and_names_its_mechanism() {
@@ -897,9 +899,10 @@ fn the_first_declaration_in_the_order_of_the_refusals_gives_the_message() {
             &[
                 (Held::Table, "pack_kept"),
                 (Held::Table, "outbox_consumers"),
+                (Held::Table, "pack_window"),
             ],
-            "outbox_consumers",
-            "the outbox",
+            "pack_window",
+            "the retention window",
         ),
         (
             &[(Held::Table, "pack_kept"), (Held::Table, "pack_marks")],

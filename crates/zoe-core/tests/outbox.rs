@@ -1,0 +1,758 @@
+//! Acceptance test of the transactional outbox (ADR 0064, sections 1 to 5
+//! and 11).
+//!
+//! - The staged messages of a committed transaction read in commit order
+//!   from a position, through the log and through direct batches.
+//! - An abort, a failed vote and a drop write no message.
+//! - An acknowledgement moves the position, never back, and survives a
+//!   reopen.
+//! - A message that every consumer passed goes, and one that a consumer
+//!   did not pass stays through a pack.
+//! - The bound of a dead consumer acts as the ADR says.
+//! - A named consumer of the feed holds the transaction rows at and after
+//!   its position through a pack.
+//! - The crash simulation at each point of a commit and of an
+//!   acknowledgement: no message of an acknowledged commit is lost, and
+//!   none of an aborted commit appears.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use zoe_core::testing::{ManualClock, commit, new_oid};
+use zoe_core::vfs::MemVfs;
+use zoe_core::{
+    ConsumerState, Message, Options, SWEEP_LIMIT, Store, SystemClock, Tid, WriteLog, ZoeError,
+};
+
+const PICKLE: &[u8] =
+    b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.\x80\x03}q\x01X\x04\x00\x00\x00dataq\x02}q\x03s.";
+
+/// A write-ahead log that keeps its commits until the close.
+fn held() -> WriteLog {
+    WriteLog {
+        fold_bytes: 1 << 40,
+        fold_age: Duration::from_secs(3600),
+        backlog_bytes: 1 << 41,
+        ..WriteLog::default()
+    }
+}
+
+/// No write-ahead log: each commit batch is a direct batch.
+fn direct() -> WriteLog {
+    WriteLog {
+        enabled: false,
+        ..WriteLog::default()
+    }
+}
+
+/// The two paths of a commit batch: the log, which keeps the commits in
+/// its backlog, and the direct batches.
+fn paths() -> [(&'static str, WriteLog); 2] {
+    [("the log", held()), ("direct batches", direct())]
+}
+
+fn options(write_log: WriteLog) -> Options {
+    Options {
+        write_log,
+        ..Options::default()
+    }
+}
+
+fn open(vfs: &MemVfs, write_log: WriteLog) -> Store {
+    Store::open_full(vfs.clone(), SystemClock, options(write_log)).unwrap()
+}
+
+/// Commit one transaction that stages `messages`, in this order, and
+/// return its tid.
+fn send(store: &Store, messages: &[(&str, &[u8])]) -> Tid {
+    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+    for (topic, payload) in messages {
+        txn.outbox_put(topic, payload).unwrap();
+    }
+    txn.vote().unwrap();
+    txn.finish().unwrap()
+}
+
+/// Return each message as `(tid, index, payload)`.
+fn triples(messages: Vec<Message>) -> Vec<(Tid, u32, Vec<u8>)> {
+    messages
+        .into_iter()
+        .map(|message| (message.tid, message.index, message.payload))
+        .collect()
+}
+
+/// Return every message of `topic` that the store holds, from the start.
+fn all(store: &Store, topic: &str, consumer: &str) -> Vec<(Tid, u32, Vec<u8>)> {
+    let mut found = Vec::new();
+    let mut after = Tid::ZERO;
+    loop {
+        let read = store
+            .outbox_read(topic, consumer, Some(after), 1_000)
+            .unwrap();
+        let Some(last) = read.last() else {
+            return found;
+        };
+        // Each transaction of these tests fits in one read, so the next
+        // read starts after the tid of the last message.
+        after = last.tid;
+        found.extend(triples(read));
+    }
+}
+
+#[test]
+fn staged_messages_of_a_committed_transaction_read_in_commit_order_from_a_position() {
+    for (path, write_log) in paths() {
+        let store = Store::open_full(
+            MemVfs::new(),
+            SystemClock,
+            Options {
+                // The second payload of each transaction spills.
+                staging_memory: 64,
+                write_log,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        assert!(!store.has_outbox().unwrap(), "{path}");
+        let start = store.outbox_subscribe("events", "a").unwrap();
+        assert!(!start.revived);
+        assert_eq!(start.position, store.last_transaction(), "{path}");
+        let big = vec![7u8; 100];
+        let first = send(
+            &store,
+            &[
+                ("events", b"one"),
+                ("other", b"x"),
+                ("events", &big),
+                ("events", b""),
+            ],
+        );
+        // A transaction of messages only commits with a row of no record.
+        let txn = store.iterator(Some(first), Some(first)).unwrap().next();
+        let txn = txn.unwrap().unwrap();
+        assert_eq!(txn.tid, first);
+        assert!(txn.records.is_empty(), "{path}");
+        // A transaction with records and messages.
+        let oid = new_oid(&store);
+        let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+        txn.store(oid, Tid::ZERO, PICKLE).unwrap();
+        txn.outbox_put("events", b"three").unwrap();
+        txn.vote().unwrap();
+        let second = txn.finish().unwrap();
+        assert!(store.has_outbox().unwrap(), "{path}");
+
+        let expected = vec![
+            (first, 0, b"one".to_vec()),
+            (first, 2, big.clone()),
+            (first, 3, Vec::new()),
+            (second, 0, b"three".to_vec()),
+        ];
+        let read = store.outbox_read("events", "a", None, 1_000).unwrap();
+        assert_eq!(triples(read), expected, "{path}");
+        // From another position, with a limit.
+        let read = store
+            .outbox_read("events", "a", Some(first), 1_000)
+            .unwrap();
+        assert_eq!(triples(read), expected[3..], "{path}");
+        let read = store.outbox_read("events", "a", None, 2).unwrap();
+        assert_eq!(triples(read), expected[..2], "{path}");
+        // A read does not move the position.
+        let read = store.outbox_read("events", "a", None, 1_000).unwrap();
+        assert_eq!(read.len(), 4, "{path}");
+        // Another topic reads its own messages only.
+        store.outbox_subscribe("other", "b").unwrap();
+        let read = store
+            .outbox_read("other", "b", Some(Tid::ZERO), 1_000)
+            .unwrap();
+        assert_eq!(triples(read), vec![(first, 1, b"x".to_vec())], "{path}");
+        // A read with a limit of 0 is a bad argument.
+        assert!(matches!(
+            store.outbox_read("events", "a", None, 0),
+            Err(ZoeError::InvalidOutbox(_))
+        ));
+    }
+}
+
+#[test]
+fn messages_read_back_after_a_reopen_and_after_the_fold() {
+    for (path, write_log) in paths() {
+        let vfs = MemVfs::new();
+        let (first, second) = {
+            let store = open(&vfs, write_log.clone());
+            store.outbox_subscribe("events", "a").unwrap();
+            let first = send(&store, &[("events", b"one"), ("events", b"two")]);
+            let second = send(&store, &[("events", b"three")]);
+            (first, second)
+        };
+        let store = open(&vfs, write_log);
+        let read = store.outbox_read("events", "a", None, 1_000).unwrap();
+        assert_eq!(
+            triples(read),
+            vec![
+                (first, 0, b"one".to_vec()),
+                (first, 1, b"two".to_vec()),
+                (second, 0, b"three".to_vec()),
+            ],
+            "{path}"
+        );
+        let check = store.verify_outbox().unwrap();
+        assert!(check.findings.is_empty(), "{path}: {:?}", check.findings);
+        assert_eq!(check.topics.get("events"), Some(&3), "{path}");
+    }
+}
+
+#[test]
+fn a_read_stops_at_its_limits() {
+    let store = Store::open_vfs(MemVfs::new()).unwrap();
+    store.outbox_subscribe("big", "a").unwrap();
+    let payload = vec![1u8; 600 << 10];
+    let tid = send(
+        &store,
+        &[("big", &payload), ("big", &payload), ("big", &payload)],
+    );
+    // The second message brings the payloads past 1 MiB: the read stops
+    // after it.
+    let read = store.outbox_read("big", "a", None, 1_000).unwrap();
+    assert_eq!(read.len(), 2);
+    assert!(read.iter().all(|message| message.tid == tid));
+    // The most messages of one read is 1,000.
+    store.outbox_subscribe("small", "a").unwrap();
+    let many: Vec<(&str, &[u8])> = (0..1_200).map(|_| ("small", &b"m"[..])).collect();
+    send(&store, &many);
+    let read = store.outbox_read("small", "a", None, 5_000).unwrap();
+    assert_eq!(read.len(), 1_000);
+}
+
+#[test]
+fn a_read_gives_only_the_messages_of_published_commits() {
+    let store = Store::open_vfs(MemVfs::new()).unwrap();
+    let start = store.outbox_subscribe("events", "a").unwrap().position;
+    let first = send(&store, &[("events", b"one")]);
+    // A skin that publishes the commits later gives the store its last
+    // published tid.
+    store.set_published(Arc::new(move || start));
+    assert!(
+        store
+            .outbox_read("events", "a", None, 1_000)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        store.outbox_acknowledge("events", "a", first),
+        Err(ZoeError::InvalidOutbox(_))
+    ));
+    assert_eq!(store.outbox_position("events", "a").unwrap(), start);
+    // A new consumer starts at the last published tid.
+    assert_eq!(
+        store.outbox_subscribe("events", "b").unwrap().position,
+        start
+    );
+    store.set_published(Arc::new(move || first));
+    assert_eq!(
+        triples(store.outbox_read("events", "b", None, 1_000).unwrap()),
+        vec![(first, 0, b"one".to_vec())]
+    );
+}
+
+#[test]
+fn an_abort_a_failed_vote_and_a_drop_write_no_message() {
+    for (path, write_log) in paths() {
+        let vfs = MemVfs::new();
+        let store = open(&vfs, write_log.clone());
+        store.outbox_subscribe("events", "a").unwrap();
+        // An abort.
+        let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+        txn.outbox_put("events", b"aborted").unwrap();
+        txn.abort();
+        // A drop.
+        let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+        txn.outbox_put("events", b"dropped").unwrap();
+        drop(txn);
+        // A vote that fails on a conflict.
+        let oid = new_oid(&store);
+        commit(&store, oid, Tid::ZERO, PICKLE);
+        let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+        txn.store(oid, Tid::ZERO, PICKLE).unwrap();
+        txn.outbox_put("events", b"conflict").unwrap();
+        assert!(matches!(txn.vote(), Err(ZoeError::Conflict { .. })));
+        txn.abort();
+        let kept = send(&store, &[("events", b"kept")]);
+        let expected = vec![(kept, 0, b"kept".to_vec())];
+        assert_eq!(all(&store, "events", "a"), expected, "{path}");
+        drop(store);
+        let store = open(&vfs, write_log);
+        assert_eq!(all(&store, "events", "a"), expected, "{path}");
+    }
+}
+
+#[test]
+fn a_bad_message_is_refused_and_stages_nothing() {
+    let store = Store::open_full(
+        MemVfs::new(),
+        SystemClock,
+        Options {
+            max_record_size: Some(100),
+            max_transaction_size: Some(150),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    store.outbox_subscribe("events", "a").unwrap();
+    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+    let long = "t".repeat(256);
+    for topic in ["", long.as_str()] {
+        assert!(matches!(
+            txn.outbox_put(topic, b"m"),
+            Err(ZoeError::InvalidOutbox(_))
+        ));
+    }
+    // The topic and the payload count toward `max-record-size`.
+    assert!(matches!(
+        txn.outbox_put("events", &[0; 95]),
+        Err(ZoeError::OutboxTooLarge { .. })
+    ));
+    txn.outbox_put("events", &[0; 90]).unwrap();
+    // The payloads count toward `max-transaction-size`.
+    assert!(matches!(
+        txn.outbox_put("events", &[0; 70]),
+        Err(ZoeError::OutboxTooLarge { .. })
+    ));
+    txn.outbox_put("events", &[0; 50]).unwrap();
+    txn.vote().unwrap();
+    // After the vote, a message is out of order.
+    assert!(matches!(
+        txn.outbox_put("events", b"m"),
+        Err(ZoeError::Protocol(_))
+    ));
+    let tid = txn.finish().unwrap();
+    let read = store.outbox_read("events", "a", None, 1_000).unwrap();
+    assert_eq!(
+        read.iter().map(|m| (m.tid, m.index)).collect::<Vec<_>>(),
+        vec![(tid, 0), (tid, 1)]
+    );
+
+    // A payload of more than 1 MiB.
+    let store = Store::open_vfs(MemVfs::new()).unwrap();
+    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+    assert!(matches!(
+        txn.outbox_put("events", &vec![0; (1 << 20) + 1]),
+        Err(ZoeError::InvalidOutbox(_))
+    ));
+    txn.outbox_put("events", &vec![0; 1 << 20]).unwrap();
+    txn.abort();
+    // A restore transaction refuses a message.
+    let tid = Tid(store.last_transaction().0 + 1_000);
+    let mut txn = store.tpc_begin_restore(tid, b"", b"", b"").unwrap();
+    assert!(matches!(
+        txn.outbox_put("events", b"m"),
+        Err(ZoeError::Protocol(_))
+    ));
+    txn.abort();
+    // A bad name of a consumer.
+    for name in ["", long.as_str()] {
+        assert!(matches!(
+            store.outbox_subscribe("events", name),
+            Err(ZoeError::InvalidOutbox(_))
+        ));
+    }
+    assert!(matches!(
+        store.outbox_subscribe("", "a"),
+        Err(ZoeError::InvalidOutbox(_))
+    ));
+}
+
+#[test]
+fn an_acknowledgement_moves_the_position_and_survives_a_reopen() {
+    for (path, write_log) in paths() {
+        let vfs = MemVfs::new();
+        let (start, first, second) = {
+            let store = open(&vfs, write_log.clone());
+            let start = store.outbox_subscribe("events", "a").unwrap().position;
+            // A subscribe of a live consumer changes nothing.
+            let again = store.outbox_subscribe("events", "a").unwrap();
+            assert_eq!((again.position, again.revived), (start, false));
+            let first = send(&store, &[("events", b"one")]);
+            let second = send(&store, &[("events", b"two")]);
+            assert_eq!(
+                store.outbox_acknowledge("events", "a", first).unwrap(),
+                first
+            );
+            assert_eq!(store.outbox_position("events", "a").unwrap(), first);
+            let read = store.outbox_read("events", "a", None, 1_000).unwrap();
+            assert_eq!(triples(read), vec![(second, 0, b"two".to_vec())]);
+            // The position never goes back.
+            assert_eq!(
+                store.outbox_acknowledge("events", "a", start).unwrap(),
+                first
+            );
+            // A tid after the last published tid moves nothing.
+            assert!(matches!(
+                store.outbox_acknowledge("events", "a", Tid(second.0 + 1)),
+                Err(ZoeError::InvalidOutbox(_))
+            ));
+            (start, first, second)
+        };
+        let store = open(&vfs, write_log.clone());
+        assert_eq!(
+            store.outbox_position("events", "a").unwrap(),
+            first,
+            "{path}"
+        );
+        assert!(start < first);
+        let read = store.outbox_read("events", "a", None, 1_000).unwrap();
+        assert_eq!(triples(read), vec![(second, 0, b"two".to_vec())], "{path}");
+        let consumers = store.outbox_consumers().unwrap();
+        assert_eq!(consumers.len(), 1);
+        let consumer = &consumers[0];
+        assert_eq!(
+            (consumer.topic.as_str(), consumer.name.as_str()),
+            ("events", "a")
+        );
+        assert_eq!(consumer.position, first);
+        assert_eq!(consumer.state, ConsumerState::Live);
+        assert_eq!((consumer.behind, consumer.oldest), (1, Some(second)));
+        // An unsubscribe removes the consumer.
+        store.outbox_unsubscribe("events", "a").unwrap();
+        assert!(matches!(
+            store.outbox_read("events", "a", None, 1_000),
+            Err(ZoeError::UnknownConsumer { .. })
+        ));
+        assert!(matches!(
+            store.outbox_acknowledge("events", "a", second),
+            Err(ZoeError::UnknownConsumer { .. })
+        ));
+        drop(store);
+        let store = open(&vfs, write_log);
+        assert!(store.outbox_consumers().unwrap().is_empty(), "{path}");
+    }
+}
+
+#[test]
+fn a_read_only_store_reads_the_messages_and_refuses_the_writes() {
+    let dir = zoe_core::testing::fresh_dir("outbox-read-only");
+    let first = {
+        let store = Store::open(dir.path()).unwrap();
+        store.outbox_subscribe("events", "a").unwrap();
+        send(&store, &[("events", b"one")])
+    };
+    let store = Store::open_read_only(dir.path()).unwrap();
+    let read = store.outbox_read("events", "a", None, 1_000).unwrap();
+    assert_eq!(triples(read), vec![(first, 0, b"one".to_vec())]);
+    assert!(matches!(
+        store.outbox_subscribe("events", "b"),
+        Err(ZoeError::ReadOnly)
+    ));
+    assert!(matches!(
+        store.outbox_acknowledge("events", "a", first),
+        Err(ZoeError::ReadOnly)
+    ));
+    assert!(matches!(
+        store.outbox_unsubscribe("events", "a"),
+        Err(ZoeError::ReadOnly)
+    ));
+    // `tpc_begin` refuses a read-only store, and a transaction that
+    // `Txn::begin` began fails at the vote.
+    assert!(matches!(
+        store.tpc_begin(b"", b"", b""),
+        Err(ZoeError::ReadOnly)
+    ));
+    let mut txn = zoe_core::Txn::begin(&store, b"", b"", b"");
+    txn.outbox_put("events", b"m").unwrap();
+    assert!(matches!(txn.vote(), Err(ZoeError::ReadOnly)));
+}
+
+#[test]
+fn a_message_that_every_consumer_passed_goes_and_one_that_a_consumer_did_not_pass_stays_through_a_pack()
+ {
+    for (path, write_log) in paths() {
+        let vfs = MemVfs::new();
+        let store = open(&vfs, write_log.clone());
+        store.outbox_subscribe("events", "a").unwrap();
+        store.outbox_subscribe("events", "b").unwrap();
+        let oid = new_oid(&store);
+        let mut serial = commit(&store, oid, Tid::ZERO, PICKLE);
+        let first = send(&store, &[("events", b"one"), ("nobody", b"lost")]);
+        let second = send(&store, &[("events", b"two")]);
+        serial = commit(&store, oid, serial, PICKLE);
+        // A topic without a live consumer keeps no message.
+        store.fold().unwrap();
+        store.sweep(SWEEP_LIMIT).unwrap();
+        assert_eq!(
+            store.verify_outbox().unwrap().topics.get("nobody"),
+            None,
+            "{path}"
+        );
+        store.outbox_acknowledge("events", "a", second).unwrap();
+        store.outbox_acknowledge("events", "b", first).unwrap();
+        let swept = store.sweep(SWEEP_LIMIT).unwrap();
+        assert_eq!(swept.messages, 1, "{path}");
+        assert_eq!(
+            all(&store, "events", "a"),
+            vec![(second, 0, b"two".to_vec())],
+            "{path}"
+        );
+        // A pack never reads the outbox: the message that b did not pass
+        // stays.
+        store.pack(serial).unwrap();
+        store.sweep(SWEEP_LIMIT).unwrap();
+        let read = store.outbox_read("events", "b", None, 1_000).unwrap();
+        assert_eq!(triples(read), vec![(second, 0, b"two".to_vec())], "{path}");
+        store.outbox_acknowledge("events", "b", second).unwrap();
+        store.sweep(SWEEP_LIMIT).unwrap();
+        assert!(all(&store, "events", "a").is_empty(), "{path}");
+        let check = store.verify_outbox().unwrap();
+        assert!(check.findings.is_empty(), "{path}: {:?}", check.findings);
+        assert!(check.topics.is_empty(), "{path}: {:?}", check.topics);
+    }
+}
+
+#[test]
+fn a_sweep_step_removes_at_most_1000_messages() {
+    let store = Store::open_vfs(MemVfs::new()).unwrap();
+    let many: Vec<(&str, &[u8])> = (0..1_500).map(|_| ("nobody", &b"m"[..])).collect();
+    send(&store, &many);
+    store.fold().unwrap();
+    assert_eq!(store.sweep(SWEEP_LIMIT).unwrap().messages, 1_000);
+    assert_eq!(store.sweep(SWEEP_LIMIT).unwrap().messages, 500);
+    assert_eq!(store.sweep(SWEEP_LIMIT).unwrap().messages, 0);
+    assert!(store.verify_outbox().unwrap().topics.is_empty());
+}
+
+#[test]
+fn the_bound_of_a_dead_consumer_acts_as_the_adr_says() {
+    let hour = Duration::from_secs(3_600);
+    let clock = ManualClock::new();
+    let store = Store::open_full(
+        MemVfs::new(),
+        clock.clone(),
+        Options {
+            outbox_max_age: hour,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    store.outbox_subscribe("events", "dead").unwrap();
+    store.outbox_subscribe("events", "alive").unwrap();
+    store.outbox_subscribe("quiet", "idle").unwrap();
+    store.feed_subscribe("feed", None).unwrap();
+    let old = send(&store, &[("events", b"old")]);
+    store.outbox_acknowledge("events", "alive", old).unwrap();
+    store.feed_acknowledge("feed", old).unwrap();
+    // Within the bound, no consumer goes.
+    clock.advance(hour / 2);
+    assert!(store.sweep(SWEEP_LIMIT).unwrap().dropped.is_empty());
+    clock.advance(hour);
+    let new = send(&store, &[("events", b"new")]);
+    let swept = store.sweep(SWEEP_LIMIT).unwrap();
+    // The oldest message after the position of `dead` is older than the
+    // bound. `alive` passed it, `idle` has no message, and the oldest
+    // transaction after the position of the feed consumer is new.
+    assert_eq!(
+        swept.dropped,
+        vec![("events".to_owned(), "dead".to_owned())]
+    );
+    assert!(matches!(
+        store.outbox_read("events", "dead", None, 1_000),
+        Err(ZoeError::ConsumerDropped { ref topic, ref consumer })
+            if topic == "events" && consumer == "dead"
+    ));
+    assert!(matches!(
+        store.outbox_acknowledge("events", "dead", new),
+        Err(ZoeError::ConsumerDropped { .. })
+    ));
+    let states: BTreeMap<String, ConsumerState> = store
+        .outbox_consumers()
+        .unwrap()
+        .into_iter()
+        .map(|consumer| (consumer.name, consumer.state))
+        .collect();
+    assert_eq!(states["dead"], ConsumerState::Dropped);
+    assert_eq!(states["alive"], ConsumerState::Live);
+    assert_eq!(states["idle"], ConsumerState::Live);
+    assert_eq!(states["feed"], ConsumerState::Live);
+    // The message that only the dropped consumer held goes.
+    store.fold().unwrap();
+    store.sweep(SWEEP_LIMIT).unwrap();
+    assert_eq!(
+        all(&store, "events", "alive"),
+        vec![(new, 0, b"new".to_vec())]
+    );
+    // A subscribe makes it live again at the last published tid.
+    let revived = store.outbox_subscribe("events", "dead").unwrap();
+    assert!(revived.revived);
+    assert_eq!(revived.position, store.last_transaction());
+    assert!(
+        store
+            .outbox_read("events", "dead", None, 1_000)
+            .unwrap()
+            .is_empty()
+    );
+
+    // A consumer of the feed goes when the oldest transaction after its
+    // position is older than the bound.
+    clock.advance(hour * 2);
+    send(&store, &[("events", b"later")]);
+    let swept = store.sweep(SWEEP_LIMIT).unwrap();
+    assert!(
+        swept.dropped.contains(&(String::new(), "feed".to_owned())),
+        "{:?}",
+        swept.dropped
+    );
+    assert!(matches!(
+        store.feed_position("feed"),
+        Err(ZoeError::ConsumerDropped { .. })
+    ));
+}
+
+#[test]
+fn a_named_consumer_of_the_feed_holds_the_transaction_rows_through_a_pack() {
+    for (path, write_log) in paths() {
+        let vfs = MemVfs::new();
+        let store = open(&vfs, write_log.clone());
+        let oid = new_oid(&store);
+        let first = commit(&store, oid, Tid::ZERO, PICKLE);
+        let start = store.feed_subscribe("indexer", Some(first)).unwrap();
+        assert_eq!(start.position, first);
+        let second = commit(&store, oid, first, PICKLE);
+        // A transaction with no record.
+        let empty = send(&store, &[("events", b"m")]);
+        let last = commit(&store, oid, second, PICKLE);
+        let tids = |store: &Store| -> Vec<Tid> {
+            store
+                .iterator(None, None)
+                .unwrap()
+                .map(|txn| txn.unwrap().tid)
+                .collect()
+        };
+        store.pack(last).unwrap();
+        // The rows at and after the position stay, also those that keep no
+        // record.
+        assert_eq!(tids(&store), vec![first, second, empty, last], "{path}");
+        assert_eq!(store.feed_position("indexer").unwrap(), first);
+        store.feed_acknowledge("indexer", empty).unwrap();
+        store.pack(last).unwrap();
+        assert_eq!(tids(&store), vec![empty, last], "{path}");
+        // Without a live consumer of the feed, the pack removes them.
+        store.feed_unsubscribe("indexer").unwrap();
+        store.pack(last).unwrap();
+        assert_eq!(tids(&store), vec![last], "{path}");
+        assert!(matches!(
+            store.feed_position("indexer"),
+            Err(ZoeError::UnknownConsumer { .. })
+        ));
+    }
+}
+
+#[test]
+fn an_undo_stages_no_message_of_the_undone_transaction() {
+    let store = Store::open_vfs(MemVfs::new()).unwrap();
+    store.outbox_subscribe("events", "a").unwrap();
+    let oid = new_oid(&store);
+    let first = commit(&store, oid, Tid::ZERO, PICKLE);
+    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+    txn.store(oid, first, b"\x80\x03K\x01.").unwrap();
+    txn.outbox_put("events", b"edit").unwrap();
+    txn.vote().unwrap();
+    let edit = txn.finish().unwrap();
+    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+    txn.undo(edit).unwrap();
+    txn.outbox_put("events", b"undo").unwrap();
+    txn.vote().unwrap();
+    let undo = txn.finish().unwrap();
+    assert_eq!(
+        all(&store, "events", "a"),
+        vec![(edit, 0, b"edit".to_vec()), (undo, 0, b"undo".to_vec())]
+    );
+}
+
+/// The messages of `store` by tid, each with its indexes.
+fn by_tid(store: &Store) -> BTreeMap<Tid, Vec<(u32, Vec<u8>)>> {
+    let mut found: BTreeMap<Tid, Vec<(u32, Vec<u8>)>> = BTreeMap::new();
+    for (tid, index, payload) in all(store, "events", "a") {
+        found.entry(tid).or_default().push((index, payload));
+    }
+    found
+}
+
+#[test]
+fn the_crash_simulation_at_each_point_of_a_commit_and_of_an_acknowledgement() {
+    for (path, write_log) in paths() {
+        let vfs = MemVfs::new();
+        {
+            let store = open(&vfs, write_log.clone());
+            store.outbox_subscribe("events", "a").unwrap();
+        }
+        let vfs = vfs.durable_copy();
+        let (first, second, third) = {
+            let store = open(&vfs, write_log.clone());
+            vfs.mark("opened");
+            let first = send(&store, &[("events", b"1a"), ("events", b"1b")]);
+            vfs.mark("first");
+            let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+            txn.outbox_put("events", b"aborted").unwrap();
+            txn.abort();
+            let oid = new_oid(&store);
+            let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+            txn.store(oid, Tid::ZERO, PICKLE).unwrap();
+            txn.outbox_put("events", b"2").unwrap();
+            txn.vote().unwrap();
+            let second = txn.finish().unwrap();
+            vfs.mark("second");
+            store.outbox_acknowledge("events", "a", first).unwrap();
+            vfs.mark("acknowledged");
+            let third = send(&store, &[("events", b"3")]);
+            vfs.mark("third");
+            store.fold().unwrap();
+            store.sweep(SWEEP_LIMIT).unwrap();
+            vfs.mark("swept");
+            (first, second, third)
+        };
+        let whole: BTreeMap<Tid, Vec<(u32, Vec<u8>)>> = [
+            (first, vec![(0, b"1a".to_vec()), (1, b"1b".to_vec())]),
+            (second, vec![(0, b"2".to_vec())]),
+            (third, vec![(0, b"3".to_vec())]),
+        ]
+        .into_iter()
+        .collect();
+        let images = vfs.crash_images();
+        assert!(images.len() > 1);
+        for image in &images {
+            if !image.is_after("opened") {
+                continue;
+            }
+            let store = Store::open_full(image.vfs(), SystemClock, options(write_log.clone()))
+                .unwrap_or_else(|e| panic!("{path}, {image:?} does not open: {e}"));
+            let found = by_tid(&store);
+            // Each commit is whole or absent, and the aborted one never
+            // shows.
+            for (tid, messages) in &found {
+                assert_eq!(
+                    whole.get(tid),
+                    Some(messages),
+                    "{path}, {image:?}: {found:?}"
+                );
+            }
+            let position = store.outbox_position("events", "a").unwrap();
+            if image.is_after("acknowledged") {
+                assert_eq!(position, first, "{path}, {image:?}");
+            }
+            // No message of an acknowledged commit is lost: the commits
+            // after the position stay until a sweep.
+            for (mark, tid) in [("first", first), ("second", second), ("third", third)] {
+                if image.is_after(mark) && tid > position {
+                    assert!(found.contains_key(&tid), "{path}, {image:?}: {mark}");
+                }
+            }
+            if image.is_after("first") && !image.is_after("acknowledged") {
+                assert!(found.contains_key(&first), "{path}, {image:?}");
+            }
+            let check = store.verify_outbox().unwrap();
+            assert!(
+                check.findings.is_empty(),
+                "{path}, {image:?}: {:?}",
+                check.findings
+            );
+        }
+    }
+}

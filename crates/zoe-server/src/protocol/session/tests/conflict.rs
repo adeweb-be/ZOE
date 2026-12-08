@@ -98,7 +98,7 @@ fn replay(s: &mut Client, raw: &str) -> Option<Vec<u8>> {
         Outcome::Done(value) => Some(message::reply(call.id, value)),
         Outcome::Failed(fault) => Some(message::error(call.id, fault.class, fault.args)),
         Outcome::Close(why) => panic!("the session closed: {why}"),
-        Outcome::Published | Outcome::Sent => panic!("the reply went to the outbox"),
+        Outcome::Published | Outcome::Sent => panic!("the reply went to the sending"),
         Outcome::Gone => panic!("the client is gone"),
     }
 }
@@ -271,7 +271,7 @@ fn a_client_that_disconnects_between_the_votes_releases_the_locks() {
     };
     let store = Arc::new(Store::open_with(&dir, options).unwrap());
     let storage = Arc::new(NamedStorage::new("1", &dir, store, Queues::DEFAULT));
-    let mut other = Client::new(Arc::clone(&storage), outbox());
+    let mut other = Client::new(Arc::clone(&storage), sending());
     let register = vec![Value::from("1"), Value::Boolean(false)];
     done(call(&mut other, "register", register));
     let first = commit(&mut other, 1, 1, 0, MAPPING).unwrap();
@@ -280,7 +280,7 @@ fn a_client_that_disconnects_between_the_votes_releases_the_locks() {
     // A client votes on a stale serial on its own connection, gets the
     // conflict and closes the connection.
     let (calls, received) = tokio::sync::mpsc::channel(crate::protocol::QUEUE);
-    let (replies, mut sent, _closing) = Outbox::new(1_000, 1_000);
+    let (replies, mut sent, _closing) = Sending::new(1_000, 1_000);
     let session = {
         let storage = Arc::clone(&storage);
         std::thread::spawn(move || run(serving(storage), received, replies))
@@ -398,7 +398,7 @@ fn the_vote_gives_an_oid_that_tier_1_merged_as_a_bare_oid() {
     let log_path = dir.join("resolutions.log");
     let log = Arc::new(ResolutionLog::open(&log_path).unwrap());
     let storage = NamedStorage::new("1", &dir, store, Queues::DEFAULT);
-    let mut s = Client::new(Arc::new(storage.resolution_log(Some(log))), outbox());
+    let mut s = Client::new(Arc::new(storage.resolution_log(Some(log))), sending());
     done(call(
         &mut s,
         "register",
@@ -499,7 +499,7 @@ fn a_lock_that_the_end_of_a_connection_releases_is_logged_with_its_client() {
     let store = Arc::new(Store::open_with(&dir, options).unwrap());
     let storage = Arc::new(NamedStorage::new("main", &dir, store, Queues::DEFAULT));
     let (calls, received) = tokio::sync::mpsc::channel(16);
-    let (replies, _inbox, _closing) = Outbox::new(16, 16);
+    let (replies, _inbox, _closing) = Sending::new(16, 16);
     let send = |oneway: bool, method: &str, args: Vec<Value>| {
         let call = Call {
             id: Value::from(1),
@@ -540,7 +540,7 @@ fn a_lock_that_the_end_of_a_connection_releases_is_logged_with_its_client() {
         // store its interest after the rebuild. A span that is enabled
         // proves that the callsite is registered for good, so rebuild
         // until the span of a session is enabled.
-        let probe = Session::new(Arc::clone(&storage), outbox(), never_stops());
+        let probe = Session::new(Arc::clone(&storage), sending(), never_stops());
         let mut enabled = false;
         for _ in 0..10_000 {
             tracing::callsite::rebuild_interest_cache();

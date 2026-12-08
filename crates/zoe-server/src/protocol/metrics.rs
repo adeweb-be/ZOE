@@ -45,6 +45,13 @@
 //! - `zoe_derivations_total{kind, op}`: the puts of the derivations of
 //!   each kind, and the gets that found a value (`hit`) or none (`miss`)
 //!   (ADR 0064).
+//! - `zoe_outbox_messages_total`: the messages of the outbox that the
+//!   commits of the store wrote, from `Store::messages_committed` (ADR
+//!   0064).
+//! - `zoe_outbox_behind{topic, consumer}`: the messages after the position
+//!   of each live consumer of the outbox, and the transactions for a
+//!   consumer of the feed (`topic=""`), up to 10,000, that the last sweep
+//!   step read (ADR 0064).
 //! - `zoe_writes_on_get_total{class}`: the records that the transactions
 //!   of GET and HEAD requests committed, by class (F32). `zoe.plone`
 //!   marks such a transaction with the key `zoe.request_method` of its
@@ -189,6 +196,9 @@ pub(crate) struct Metrics {
     /// The puts, the hits and the misses of the derivations, by kind and
     /// by op.
     derivations: Mutex<BTreeMap<(String, &'static str), u64>>,
+    /// The messages after the position of each live consumer of the
+    /// outbox, by topic and by consumer, as the last sweep step read them.
+    outbox_behind: Mutex<Vec<(String, String, u64)>>,
     /// The oids in conflict that tier 1 or tier 2 merged in a vote that
     /// passed.
     pub(crate) conflicts_native: AtomicU64,
@@ -254,6 +264,24 @@ impl Metrics {
             .clone()
     }
 
+    /// Keep `behind`, the messages after the position of each live
+    /// consumer of the outbox, by topic and by consumer, in place of the
+    /// counts that a sweep step kept before.
+    pub(crate) fn set_outbox_behind(&self, behind: Vec<(String, String, u64)>) {
+        *self
+            .outbox_behind
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = behind;
+    }
+
+    /// Return the messages after the position of each live consumer.
+    fn outbox_behind(&self) -> Vec<(String, String, u64)> {
+        self.outbox_behind
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Count the results of tiers 1 and 2 of one vote.
     pub(crate) fn count_resolutions(&self, resolutions: &[zoe_core::Resolution]) {
         use zoe_core::{Mode, Resolved};
@@ -301,6 +329,7 @@ impl Default for Metrics {
             conflicts_raised: AtomicU64::new(0),
             writes_on_get: Mutex::new(BTreeMap::new()),
             derivations: Mutex::new(BTreeMap::new()),
+            outbox_behind: Mutex::new(Vec::new()),
             conflicts_native: AtomicU64::new(0),
             structural_merges: Default::default(),
             shadow_verifications: Default::default(),
@@ -387,6 +416,14 @@ impl Exported {
     /// quota starts the walk of its tables.
     fn store_bytes(&self) -> u64 {
         self.store.upgrade().map_or(0, |store| store.stored_bytes())
+    }
+
+    /// Return the messages of the outbox that the commits of the store
+    /// wrote, or 0 when the store is closed.
+    fn outbox_messages(&self) -> u64 {
+        self.store
+            .upgrade()
+            .map_or(0, |store| store.messages_committed())
     }
 
     /// Return the quota of the store, or 0 when it has none or is closed.
@@ -597,6 +634,29 @@ pub(crate) fn render(storages: &[Exported]) -> String {
     }
     scalar(
         &mut out,
+        "zoe_outbox_messages_total",
+        "counter",
+        "The number of messages of the outbox that the commits of the store wrote.",
+        &Exported::outbox_messages,
+    );
+    let name = "zoe_outbox_behind";
+    head(
+        &mut out,
+        name,
+        "gauge",
+        "The messages after the position of each live consumer of the outbox, and the transactions for a consumer of the feed (topic \"\"), up to 10000, by topic and consumer, as the last sweep step read them.",
+    );
+    for (storage, labels) in &storages {
+        for (topic, consumer, n) in storage.metrics.outbox_behind() {
+            let (topic, consumer) = (escape(&topic), escape(&consumer));
+            let _ = writeln!(
+                out,
+                "{name}{{{labels},topic=\"{topic}\",consumer=\"{consumer}\"}} {n}"
+            );
+        }
+    }
+    scalar(
+        &mut out,
         "zoe_clients_connected",
         "gauge",
         "The number of connections that registered.",
@@ -762,7 +822,7 @@ mod tests {
         one.metrics.count_derivation("plone.scale", "hit");
         one.metrics.count_derivation("plone.scale", "hit");
         let text = render(&[one, exported("a\"b")]);
-        assert_eq!(text.matches("# TYPE ").count(), 32);
+        assert_eq!(text.matches("# TYPE ").count(), 34);
         assert!(
             text.contains(
                 "zoe_derivations_total{storage=\"1\",kind=\"plone.scale\",op=\"hit\"} 2\n"

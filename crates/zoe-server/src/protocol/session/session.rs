@@ -23,7 +23,7 @@ use crate::protocol::iteration::{Iterators, Refused};
 use crate::protocol::message::{self, Call};
 use crate::protocol::method::{self, Op};
 use crate::protocol::negotiation;
-use crate::protocol::outbox::{Outbox, Parts};
+use crate::protocol::sending::{Parts, Sending};
 use crate::protocol::status::Stats;
 use crate::protocol::{NamedStorage, Stopping};
 
@@ -83,7 +83,7 @@ pub(crate) struct Session {
     /// The store of `storage`.
     pub(super) store: Arc<Store>,
     /// The frames that wait for the client.
-    pub(super) outbox: Outbox,
+    pub(super) sending: Sending,
     /// The registration of the connection, from `register` on.
     registration: OnceLock<Registration>,
     /// The iterators of the connection. One call at a time uses them.
@@ -104,13 +104,13 @@ pub(crate) struct Session {
 
 impl Session {
     /// Return the session of a connection to `storage`, whose frames go to
-    /// `outbox`. `stopping` is the stop of the server, or the close of the
+    /// `sending`. `stopping` is the stop of the server, or the close of the
     /// connection.
-    pub(crate) fn new(storage: Arc<NamedStorage>, outbox: Outbox, stopping: Stopping) -> Self {
+    pub(crate) fn new(storage: Arc<NamedStorage>, sending: Sending, stopping: Stopping) -> Self {
         Self {
             store: Arc::clone(&storage.store),
             storage,
-            outbox,
+            sending,
             registration: OnceLock::new(),
             iterators: Mutex::new(Iterators::default()),
             label: Mutex::new(None),
@@ -210,8 +210,8 @@ impl Session {
     }
 
     /// The frames that wait for the client.
-    pub(crate) fn outbox(&self) -> &Outbox {
-        &self.outbox
+    pub(crate) fn sending(&self) -> &Sending {
+        &self.sending
     }
 
     /// Run one call that is not a call of the transaction, and count it in
@@ -306,6 +306,10 @@ impl Session {
             Op::DerivationPut => self.derivation_put(args),
             Op::DerivationDelete => self.derivation_delete(args),
             Op::DerivationDrop => self.derivation_drop(args),
+            Op::OutboxRead => self.outbox_read(args),
+            Op::OutboxSubscribe => self.outbox_subscribe(args),
+            Op::OutboxAcknowledge => self.outbox_acknowledge(args),
+            Op::OutboxUnsubscribe => self.outbox_unsubscribe(args),
             // The calls of the transaction run in `Transaction::dispatch`.
             _ => return Outcome::Close(format!("unknown method {}", call.method)),
         };
@@ -472,7 +476,7 @@ impl Session {
             .join(&self.stopping)
             .ok_or_else(|| Fault::maintenance(&self.storage.name))?;
         // The client gets the invalidation of each commit after this tid.
-        let (client, published) = self.storage.invalidations.subscribe(self.outbox.clone());
+        let (client, published) = self.storage.invalidations.subscribe(self.sending.clone());
         let registration = Registration {
             client,
             read_only,
@@ -558,7 +562,7 @@ impl Session {
         let mut room = reply
             .room
             .take()
-            .unwrap_or_else(|| self.outbox.blocking_room());
+            .unwrap_or_else(|| self.sending.blocking_room());
         for _ in 0..LOAD_TRIES {
             let seen = invalidations.published();
             // An error goes into the queue too, so it goes out in the room
@@ -604,7 +608,7 @@ impl Session {
     /// reply, never as a chunk.
     ///
     /// The first frame takes the room of the call. Each later frame waits
-    /// while more than `outbox::WAITING` bytes of frames of the session
+    /// while more than `sending::WAITING` bytes of frames of the session
     /// wait, then for room in the session queue, without holding room. So
     /// many downloads of one connection never wait for each other in a
     /// circle.
@@ -621,7 +625,7 @@ impl Session {
         };
         let send = |frame| match reply.room.take() {
             Some(room) => room.put(Some(frame)),
-            None => self.outbox.send(frame),
+            None => self.sending.send(frame),
         };
         match download.send(send) {
             Ok(true) => Outcome::Done(Value::Nil),
@@ -861,7 +865,7 @@ impl Session {
             previous: finished.previous,
             tid: finished.tid,
             origin: self.client(),
-            outbox: self.outbox.clone(),
+            sending: self.sending.clone(),
             own: reply.into_iter().collect(),
             others: Others::Close,
         });

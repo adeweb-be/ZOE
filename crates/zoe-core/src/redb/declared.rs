@@ -3,7 +3,8 @@
 //!
 //! The card of each mechanism writes its tables with the definitions of
 //! `tables`. Until then, only the test hook creates them. The derivations
-//! write `derivations` (`crate::derivation`). An open checks the
+//! write `derivations` (`crate::derivation`), and the outbox writes
+//! `outbox` and `outbox_consumers` (`crate::outbox`). An open checks the
 //! declarations with `held`, after the row `format` and before any other
 //! read, and refuses the store at the first one of a mechanism that the
 //! build does not have.

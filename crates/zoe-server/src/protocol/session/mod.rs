@@ -37,6 +37,7 @@
 //!
 //! `fault` holds the exceptions for the client, `session` the calls that
 //! run on many threads, `derivations` the calls of the derivations,
+//! `outbox` the calls of the consumers of the outbox (ADR 0064),
 //! `transaction` the calls of the transaction, `vote` the vote,
 //! `maintenance` the maintenance mode of a storage, and `args` the
 //! readers of the arguments of a call.
@@ -45,6 +46,7 @@ mod args;
 mod derivations;
 mod fault;
 pub(crate) mod maintenance;
+pub(crate) mod outbox;
 // The module holds `Session`, the type that gives this module its name.
 #[allow(clippy::module_inception)]
 mod session;
@@ -59,7 +61,7 @@ use rmpv::Value;
 
 use super::message::{self, Call};
 use super::method::{self, Op};
-use super::outbox::{Outbox, Room};
+use super::sending::{Room, Sending};
 use super::{NamedStorage, Storages};
 use args::Args;
 
@@ -125,18 +127,18 @@ impl Reply {
     /// Keep a copy of the bytes of the frame `parts` that the call puts
     /// itself, and give `parts` back.
     #[cfg(test)]
-    fn keep(&mut self, parts: Option<super::outbox::Parts>) -> Option<super::outbox::Parts> {
+    fn keep(&mut self, parts: Option<super::sending::Parts>) -> Option<super::sending::Parts> {
         self.frame = parts.as_ref().map(|parts| parts.concat());
         parts
     }
 
     /// Put the reply of `call`, whose outcome is `outcome`, in the queue of
-    /// `outbox`. Return false when the connection ends: the client is gone,
+    /// `sending`. Return false when the connection ends: the client is gone,
     /// the call closes the connection, or a call without a reply failed.
     ///
     /// A call without a reply has no way to report its error, so the server
     /// closes the connection, as ZEO does.
-    pub(crate) fn send(self, call: &Call, outcome: Outcome, outbox: &Outbox) -> bool {
+    pub(crate) fn send(self, call: &Call, outcome: Outcome, sending: &Sending) -> bool {
         let frame = match outcome {
             Outcome::Published | Outcome::Sent => None,
             Outcome::Gone => return false,
@@ -170,7 +172,7 @@ impl Reply {
             (None, Some(frame)) => match self.room {
                 Some(room) => room.put(Some(frame)),
                 // A download used the room of its call for its first frame.
-                None => outbox.send(frame),
+                None => sending.send(frame),
             },
             (None, None) => true,
         }

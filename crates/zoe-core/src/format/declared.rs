@@ -3,9 +3,9 @@
 //!
 //! A build without a mechanism never gives data from a row, a table, a
 //! frame or an op of that mechanism. Of the mechanisms of phase 7, this
-//! build has the derivations only (`Mechanism::built`). So every open
-//! refuses a store that holds a declared `meta` row, the ephemeral marker
-//! or a declared table of another mechanism, with `Format`, and the
+//! build has the outbox and the derivations (`Mechanism::built`). So every
+//! open refuses a store that holds a declared `meta` row, the ephemeral
+//! marker or a declared table of another mechanism, with `Format`, and the
 //! message names the mechanism. A store holds a `meta` row when its key is
 //! in `meta`, whatever its value. It holds a table when the table exists,
 //! also when the table holds no row. It holds the ephemeral marker when
@@ -56,7 +56,7 @@ impl Mechanism {
     /// Tell if this build has the mechanism. An open does not refuse a
     /// declaration of such a mechanism.
     pub const fn built(self) -> bool {
-        matches!(self, Mechanism::Derivations)
+        matches!(self, Mechanism::Outbox | Mechanism::Derivations)
     }
 }
 
@@ -165,8 +165,10 @@ pub const TABLES: [(Declared, KeySpace); 6] = [
 ];
 
 /// Return the mechanism of the op `kind` of an entry of the log that
-/// format 5 declares and this build does not read: 10 a message, 11 a
-/// mark, 12 the removal of a mark. Any other kind gives `None`.
+/// format 5 declares: 10 a message, 11 a mark, 12 the removal of a mark.
+/// Any other kind gives `None`. This build reads the op 10
+/// (`wal::OpKind::Message`), and an entry with the op 11 or 12 fails the
+/// open that reads it.
 pub const fn op(kind: u8) -> Option<Mechanism> {
     match kind {
         10 => Some(Mechanism::Outbox),

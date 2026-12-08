@@ -225,6 +225,11 @@ pub struct Options {
     /// The write-ahead log of the store (ADR 0056). The skins do not
     /// expose these settings: tests and benchmarks set them.
     pub write_log: WriteLog,
+    /// The age at which a sweep step drops a consumer of the outbox: a
+    /// message after its position, or a commit for a consumer of the
+    /// feed, whose tid is older than this (ADR 0064, section 4). The
+    /// default is 7 days. This is `outbox-max-age` in the configuration.
+    pub outbox_max_age: Duration,
     /// Not an option. This field makes `..Options::default()` necessary
     /// when a caller sets every option.
     #[doc(hidden)]
@@ -306,6 +311,7 @@ impl Default for Options {
             pack_gc: true,
             structural_merges: StructuralMerges::default(),
             write_log: WriteLog::default(),
+            outbox_max_age: crate::outbox::DEFAULT_MAX_AGE,
             _more: (),
         }
     }
@@ -387,6 +393,8 @@ pub struct Store {
     /// The writes of the derivations that no sync covered yet (ADR 0064,
     /// section 7). A sweep step then commits with a sync.
     pub(crate) derivations: crate::derivation::Pending,
+    /// The shared state of the outbox (ADR 0064, sections 1 to 5).
+    pub(crate) outbox: crate::outbox::State,
 }
 
 impl Store {
@@ -801,6 +809,7 @@ impl Store {
             text_reservations: crate::text::Reservations::default(),
             text_clears: crate::text::Clears::default(),
             derivations: crate::derivation::Pending::default(),
+            outbox: crate::outbox::State::new(options.outbox_max_age),
         })
     }
 

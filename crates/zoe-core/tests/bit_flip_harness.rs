@@ -46,11 +46,21 @@
 //! reads back exactly, and `verify_derivations` reports the damaged value
 //! alone. A part moved under the key of another part fails too.
 //!
+//! The cases of the outbox flip bits in the frames of the messages and of
+//! the consumers: every bit of a small frame and of the header of a large
+//! one, and seeded bits in the rest. Each read that meets a damaged message
+//! gives `CorruptMessage` with its topic, its tid and its index, and each
+//! read of a damaged consumer gives `CorruptConsumer` with its topic and
+//! its name, never an absent message, other bytes or another position.
+//! Each other read gives the exact messages, and `verify_outbox` reports
+//! the damaged row alone. A row moved under the key of another row fails
+//! too.
+//!
 //! The cases of the scrub flip bits in the stored frames, in the blob files,
-//! in the frames of the text deltas and in the parts of the derivations,
-//! one place at a time, and walk the store with `Store::scrub` after each
-//! flip: the report lists the damaged place once, with its key space and
-//! its key, and nothing else.
+//! in the frames of the text deltas, in the parts of the derivations and in
+//! the rows of the outbox, one place at a time, and walk the store with
+//! `Store::scrub` after each flip: the report lists the damaged place once,
+//! with its key space and its key, and nothing else.
 //!
 //! The cases of the declared `meta` rows of `ZOE format 5` flip a bit of
 //! the key or of the value of a row, one row at a time, with the other
@@ -1951,6 +1961,356 @@ fn the_scrub_lists_each_flip_in_a_part_of_a_derivation_and_nothing_else() {
     }
     eprintln!(
         "scrub of flips in the parts of derivations, seed {seed:#x}, {} build: {} flips, each listed once",
+        profile(),
+        flips.len()
+    );
+    assert!(scrubbed(&store).1.is_empty());
+}
+
+/// The topics of the cases of the outbox, each with the name of its
+/// consumer.
+const TOPICS: [(&str, &str); 2] = [("events", "indexer"), ("mail", "sender")];
+
+/// The named consumer of the feed in the cases of the outbox.
+const MIRROR: &str = "mirror";
+
+/// One row of the outbox in the cases of the outbox, with its stored
+/// bytes and what it names.
+struct OutboxRow {
+    /// True for a consumer, false for a message.
+    consumer: bool,
+    key: Vec<u8>,
+    bytes: Vec<u8>,
+    /// The topic. The consumer of the feed has the empty topic.
+    topic: &'static str,
+    /// The name of a consumer. A message has none.
+    name: &'static str,
+    /// The tid of the commit of a message, or 0 for a consumer.
+    tid: Tid,
+    /// The index of a message in its commit, or 0 for a consumer.
+    index: u32,
+}
+
+/// The messages of each topic, in key order: the tid, the index and the
+/// payload of each.
+type Sent = BTreeMap<&'static str, Vec<(Tid, u32, Vec<u8>)>>;
+
+/// Subscribe a consumer of each topic and a consumer of the feed in a new
+/// store in `vfs`, then commit 3 transactions with messages: a short
+/// payload, an empty payload, a payload that zstd shrinks and a payload of
+/// random bytes, of more than `SMALL_FRAME` bytes. Return each row with its
+/// stored bytes, and the messages of each topic.
+fn outbox_rows(vfs: &MemVfs) -> (Vec<OutboxRow>, Sent) {
+    let store = open_vfs(vfs.clone()).unwrap();
+    for (topic, name) in TOPICS {
+        store.outbox_subscribe(topic, name).unwrap();
+    }
+    store.feed_subscribe(MIRROR, None).unwrap();
+    let mut sent: Sent = BTreeMap::new();
+    let mut rng = Rng::new(0x00a7_b0c5_5eed);
+    for n in 0..3 {
+        let random: Vec<u8> = (0..2_000).map(|_| rng.below(256) as u8).collect();
+        let messages: [(&'static str, Vec<u8>); 4] = [
+            ("events", format!("a short message {n}").into_bytes()),
+            ("mail", Vec::new()),
+            ("events", b"a message that zstd shrinks ".repeat(40)),
+            ("mail", random),
+        ];
+        let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+        for (topic, payload) in &messages {
+            txn.outbox_put(topic, payload).unwrap();
+        }
+        txn.vote().unwrap();
+        let tid = txn.finish().unwrap();
+        for (index, (topic, payload)) in messages.into_iter().enumerate() {
+            let index = index as u32;
+            sent.entry(topic).or_default().push((tid, index, payload));
+        }
+    }
+    let mut rows = Vec::new();
+    for (topic, name) in TOPICS.into_iter().chain([("", MIRROR)]) {
+        let key = testing::consumer_key(topic, name);
+        let bytes = testing::read_outbox_frame(&store, true, &key).unwrap();
+        rows.push(OutboxRow {
+            consumer: true,
+            key,
+            bytes,
+            topic,
+            name,
+            tid: Tid::ZERO,
+            index: 0,
+        });
+    }
+    for (topic, messages) in &sent {
+        for (tid, index, _) in messages {
+            let key = testing::message_key(topic, *tid, *index);
+            let bytes = testing::read_outbox_frame(&store, false, &key).unwrap();
+            rows.push(OutboxRow {
+                consumer: false,
+                key,
+                bytes,
+                topic,
+                name: "",
+                tid: *tid,
+                index: *index,
+            });
+        }
+    }
+    // The frame of the message that zstd shrinks has codec 1.
+    assert!(rows.iter().any(|row| !row.consumer && row.bytes[2] == 1));
+    (rows, sent)
+}
+
+/// One flip of a row of the outbox: the row, the byte and the bit.
+#[derive(Clone, Copy, Debug)]
+struct OutboxFlip {
+    row: usize,
+    byte: usize,
+    bit: usize,
+}
+
+/// Return the flips of the cases: each bit of each frame of at most
+/// `SMALL_FRAME` bytes, each bit of the header of each longer frame, and
+/// `count` seeded flips in the longer frames.
+fn outbox_flips(rows: &[OutboxRow], rng: &mut Rng, count: usize) -> Vec<OutboxFlip> {
+    let mut flips = Vec::new();
+    let mut large = Vec::new();
+    for (row, stored) in rows.iter().enumerate() {
+        let every = if stored.bytes.len() <= SMALL_FRAME {
+            stored.bytes.len()
+        } else {
+            large.push((row, stored.bytes.len()));
+            testing::FRAME_HEADER_LEN
+        };
+        for byte in 0..every {
+            for bit in 0..8 {
+                flips.push(OutboxFlip { row, byte, bit });
+            }
+        }
+    }
+    for _ in 0..count {
+        let (row, len) = large[rng.below(large.len())];
+        flips.push(OutboxFlip {
+            row,
+            byte: rng.below(len),
+            bit: rng.below(8),
+        });
+    }
+    flips
+}
+
+/// Tell if `error` is the error of the damaged `row`: `CorruptMessage`
+/// with its topic, tid and index, or `CorruptConsumer` with its topic and
+/// name.
+fn names_row(error: &ZoeError, row: &OutboxRow) -> bool {
+    if row.consumer {
+        matches!(
+            error,
+            ZoeError::CorruptConsumer { topic, consumer }
+                if topic == row.topic && consumer == row.name
+        )
+    } else {
+        matches!(
+            error,
+            ZoeError::CorruptMessage { topic, tid, index }
+                if topic == row.topic && *tid == row.tid && *index == row.index
+        )
+    }
+}
+
+/// Return the messages of `read` as triples.
+fn triples(read: Vec<zoe_core::Message>) -> Vec<(Tid, u32, Vec<u8>)> {
+    read.into_iter()
+        .map(|message| (message.tid, message.index, message.payload))
+        .collect()
+}
+
+/// Check every read of the outbox of `store`: each read that meets the
+/// row `damaged` gives its error, and every other read gives the exact
+/// messages and positions. `what` names the damage for a failure.
+fn check_outbox(store: &Store, rows: &[OutboxRow], sent: &Sent, damaged: usize, what: &str) {
+    let bad = &rows[damaged];
+    for (topic, name) in TOPICS {
+        let read = store.outbox_read(topic, name, None, 1_000);
+        let position = store.outbox_position(topic, name);
+        if bad.topic != topic {
+            assert_eq!(triples(read.unwrap()), sent[topic], "{what}");
+            assert_eq!(position.unwrap(), Tid::ZERO, "{what}");
+            continue;
+        }
+        match read {
+            Err(error) => assert!(names_row(&error, bad), "{what}: {error}"),
+            Ok(read) => panic!("{what} went unseen: {} messages", read.len()),
+        }
+        if bad.consumer {
+            match position {
+                Err(error) => assert!(names_row(&error, bad), "{what}: {error}"),
+                Ok(position) => panic!("{what} went unseen: the position {position:?}"),
+            }
+            continue;
+        }
+        // The messages after the commit of the damaged one read whole.
+        let after: Vec<(Tid, u32, Vec<u8>)> = sent[topic]
+            .iter()
+            .filter(|(tid, ..)| *tid > bad.tid)
+            .cloned()
+            .collect();
+        let read = store.outbox_read(topic, name, Some(bad.tid), 1_000);
+        assert_eq!(triples(read.unwrap()), after, "{what}");
+    }
+    match store.feed_position(MIRROR) {
+        Err(error) => assert!(
+            bad.topic.is_empty() && names_row(&error, bad),
+            "{what}: {error}"
+        ),
+        Ok(position) => assert!(
+            !bad.topic.is_empty() && position == Tid::ZERO,
+            "{what} went unseen: the position {position:?}"
+        ),
+    }
+    let checked = store.verify_outbox().unwrap();
+    assert_eq!(checked.findings.len(), 1, "{what}: {:?}", checked.findings);
+    let finding = &checked.findings[0];
+    let named = if bad.consumer {
+        (Some(bad.topic), None, None, Some(bad.name))
+    } else {
+        (Some(bad.topic), Some(bad.tid), Some(bad.index), None)
+    };
+    assert_eq!(
+        (
+            finding.topic.as_deref(),
+            finding.tid,
+            finding.index,
+            finding.consumer.as_deref()
+        ),
+        named,
+        "{what}"
+    );
+    for (topic, messages) in sent {
+        let whole = messages.len() as u64 - u64::from(!bad.consumer && bad.topic == *topic);
+        assert_eq!(checked.topics.get(*topic).copied(), Some(whole), "{what}");
+    }
+}
+
+/// A flip in a message gives `CorruptMessage` with its topic, its tid and
+/// its index in every read that meets it, and a flip in a consumer gives
+/// `CorruptConsumer` with its topic and its name, never an absent message,
+/// other bytes or another position. Each other read gives the exact
+/// answer, and `verify_outbox` reports the damaged row alone.
+#[test]
+fn flips_in_the_rows_of_the_outbox_give_their_errors_and_hide_nothing() {
+    let vfs = MemVfs::new();
+    let (rows, sent) = outbox_rows(&vfs);
+    let store = open_vfs(vfs).unwrap();
+    let seed = seed();
+    let flips = outbox_flips(&rows, &mut Rng::new(seed), flips());
+    for at in &flips {
+        let row = &rows[at.row];
+        let what = format!(
+            "byte {} bit {} of the row {:?} {:?} {:?} {}, seed {seed:#x}",
+            at.byte, at.bit, row.topic, row.name, row.tid, row.index
+        );
+        let damaged = flip(&row.bytes, at.byte, at.bit);
+        testing::write_outbox_frame(&store, row.consumer, &row.key, Some(&damaged)).unwrap();
+        check_outbox(&store, &rows, &sent, at.row, &what);
+        testing::write_outbox_frame(&store, row.consumer, &row.key, Some(&row.bytes)).unwrap();
+    }
+    eprintln!(
+        "bit flips in the rows of the outbox, seed {seed:#x}, {} build: {} flips, every one an error",
+        profile(),
+        flips.len()
+    );
+    let checked = store.verify_outbox().unwrap();
+    assert!(checked.findings.is_empty(), "{checked:?}");
+}
+
+/// A row of the outbox under the key of another row fails its checksum: a
+/// message moved to another message, of its topic or of another topic,
+/// gives `CorruptMessage`, and a consumer moved to another consumer gives
+/// `CorruptConsumer`, never the bytes or the position of the moved row.
+#[test]
+fn a_row_of_the_outbox_moved_under_the_key_of_another_row_gives_its_error() {
+    let vfs = MemVfs::new();
+    let (rows, sent) = outbox_rows(&vfs);
+    let store = open_vfs(vfs).unwrap();
+    let find = |topic: &str, name: &str, index: Option<u32>| {
+        rows.iter()
+            .position(|row| {
+                row.topic == topic
+                    && row.name == name
+                    && index.is_none_or(|index| !row.consumer && row.index == index)
+            })
+            .unwrap()
+    };
+    let moves = [
+        // The message 2 of a commit in the place of the message 0 of the
+        // first commit of its topic.
+        (find("events", "", Some(0)), find("events", "", Some(2))),
+        // A message of `events` in the place of a message of `mail`.
+        (find("mail", "", Some(1)), find("events", "", Some(0))),
+        // The consumer of `mail` in the place of the consumer of `events`.
+        (
+            find("events", "indexer", None),
+            find("mail", "sender", None),
+        ),
+        // The consumer of `events` in the place of the consumer of the feed.
+        (find("", MIRROR, None), find("events", "indexer", None)),
+    ];
+    for (target, source) in moves {
+        let row = &rows[target];
+        let what = format!("the row {source} moved to the row {target}");
+        let moved = &rows[source].bytes;
+        testing::write_outbox_frame(&store, row.consumer, &row.key, Some(moved)).unwrap();
+        check_outbox(&store, &rows, &sent, target, &what);
+        testing::write_outbox_frame(&store, row.consumer, &row.key, Some(&row.bytes)).unwrap();
+    }
+    assert!(store.verify_outbox().unwrap().findings.is_empty());
+}
+
+/// A flip in a row of the outbox is the one fault of the report of the
+/// scrub: it names the topic, the tid and the index of a message, or the
+/// topic and the name of a consumer.
+#[test]
+fn the_scrub_lists_each_flip_in_a_row_of_the_outbox_and_nothing_else() {
+    let vfs = MemVfs::new();
+    let (rows, _) = outbox_rows(&vfs);
+    let store = open_vfs(vfs).unwrap();
+    assert!(scrubbed(&store).1.is_empty());
+    let seed = seed();
+    let flips = outbox_flips(&rows, &mut Rng::new(seed), flips());
+    for at in &flips {
+        let row = &rows[at.row];
+        let expected = if row.consumer {
+            (
+                Space::OutboxConsumers,
+                Row::Consumer {
+                    topic: row.topic.to_owned(),
+                    consumer: row.name.to_owned(),
+                },
+            )
+        } else {
+            (
+                Space::Outbox,
+                Row::Message {
+                    topic: row.topic.to_owned(),
+                    tid: row.tid,
+                    index: row.index,
+                },
+            )
+        };
+        let damaged = flip(&row.bytes, at.byte, at.bit);
+        testing::write_outbox_frame(&store, row.consumer, &row.key, Some(&damaged)).unwrap();
+        let (report, faults) = scrubbed(&store);
+        testing::write_outbox_frame(&store, row.consumer, &row.key, Some(&row.bytes)).unwrap();
+        assert_eq!(
+            faults,
+            std::slice::from_ref(&expected),
+            "{at:?}, seed {seed:#x}: {:#?}",
+            report.faults
+        );
+    }
+    eprintln!(
+        "scrub of flips in the rows of the outbox, seed {seed:#x}, {} build: {} flips, each listed once",
         profile(),
         flips.len()
     );

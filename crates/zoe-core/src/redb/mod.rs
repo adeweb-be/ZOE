@@ -21,10 +21,11 @@
 //! updates it.
 //!
 //! `ZOE format 5` declares six more tables and six more rows of `meta`
-//! (ADR 0067). This backend writes one of them, `derivations`, at the
-//! first put of a derivation (`derivation`). An open refuses a store that
-//! holds another one, after the row `format` and before any other read
-//! (`declared`).
+//! (ADR 0067). This backend writes three of them: `derivations` at the
+//! first put of a derivation (`derivation`), `outbox` at the first
+//! message and `outbox_consumers` at the first subscribe (`outbox`). An
+//! open refuses a store that holds another one, after the row `format` and
+//! before any other read (`declared`).
 //!
 //! `read` holds the `Backend` trait of the backend, `write` its write
 //! transaction, `kv` the tables of the KV namespaces, `text` the tables
@@ -51,6 +52,7 @@ use crate::types::{Oid, Tid};
 mod declared;
 pub(crate) mod derivation;
 mod kv;
+mod outbox;
 mod read;
 mod rows;
 mod scrub;
