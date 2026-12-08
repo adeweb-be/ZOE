@@ -12,11 +12,11 @@ use super::rows::{self, Rows};
 use super::{
     BLOBS, META, META_LAST_TID, META_NEXT_OID, META_OBJECT_COUNT, META_PACK_WATERMARK, RECORDS,
     RedbBackend, SEQUENCES, TXN_OIDS, TXNS, backend, blob_size, decode_object_count, has_records,
-    has_records_from, kv, marks, outbox, refused, text,
+    has_records_from, kv, marks, outbox, refused, text, window,
 };
 use crate::backend::{
-    BeforeSync, BlobRecord, DerivationWrite, Framed, NewPayload, NewRecord, Payload, TxnMeta,
-    TxnStatus, WriteTxn,
+    Back, BeforeSync, BlobRecord, DerivationWrite, Framed, NewPayload, NewRecord, Payload, TxnMeta,
+    TxnStatus, Windowed, WriteTxn,
 };
 use crate::error::{Result, ZoeError};
 use crate::format::{self, Compression, Frames, KeySpace};
@@ -67,6 +67,9 @@ pub(super) struct RedbWrite<'a> {
     written_tid: Option<Tid>,
     max_oid: Option<Oid>,
     pack_watermark: Option<Tid>,
+    /// True when the write removes `pack_watermark` from `meta`: the last
+    /// batch of a revert after a pack of a store never packed before.
+    no_watermark: bool,
     /// Each oid that the write puts or removes a record of.
     touched: BTreeMap<Oid, Touched>,
     /// The next oid that `meta` held when the write began, read at the
@@ -107,6 +110,7 @@ impl<'a> RedbWrite<'a> {
             written_tid: None,
             max_oid: None,
             pack_watermark: None,
+            no_watermark: false,
             touched: BTreeMap::new(),
             fresh: None,
             frames: backend.frames(),
@@ -205,8 +209,9 @@ impl<'a> RedbWrite<'a> {
 
     /// Stage the frame `frame` of the record of `oid` at `tid` as it is,
     /// with its key in the transaction index. The previous serial comes
-    /// from the frame.
-    fn put_record_frame(&mut self, oid: Oid, tid: Tid, frame: &[u8]) -> Result<()> {
+    /// from the frame. With `logged`, a frame with the previous serial
+    /// `Tid::ZERO` is a new oid that the log counted already.
+    fn put_record_frame(&mut self, oid: Oid, tid: Tid, frame: &[u8], logged: bool) -> Result<()> {
         let fresh = self.fresh()?;
         let prev = format::frame_prev(frame);
         let mut records = self.txn.open_table(RECORDS).map_err(backend)?;
@@ -232,7 +237,7 @@ impl<'a> RedbWrite<'a> {
             .map(|_| 0);
         self.change += rows::put(16, 0, old);
         self.max_oid = self.max_oid.max(Some(oid));
-        if prev == Tid::ZERO {
+        if logged && prev == Tid::ZERO {
             self.counted += 1;
         }
         Ok(())
@@ -303,6 +308,13 @@ impl<'a> RedbWrite<'a> {
                     .map_err(backend)?
                     .map(|old| old.value().len());
                 self.change += rows::put(key.len(), 8, old);
+            }
+            if self.no_watermark {
+                let old = meta
+                    .remove(META_PACK_WATERMARK)
+                    .map_err(backend)?
+                    .map(|old| old.value().len());
+                self.change += rows::removed(META_PACK_WATERMARK.len(), old);
             }
         }
         match mode {
@@ -438,7 +450,7 @@ impl WriteTxn for RedbWrite<'_> {
     /// change of the count in memory.
     fn put_frame(&mut self, row: Framed<'_>) -> Result<()> {
         match row {
-            Framed::Record(oid, tid, frame) => self.put_record_frame(oid, tid, frame),
+            Framed::Record(oid, tid, frame) => self.put_record_frame(oid, tid, frame, true),
             Framed::Blob(oid, tid, frame) => {
                 let key = format::record_key(oid, tid);
                 self.put_blob_frame(&key, frame, blob_size(&key, frame))?;
@@ -568,6 +580,13 @@ impl WriteTxn for RedbWrite<'_> {
 
     fn put_pack_watermark(&mut self, tid: Tid) -> Result<()> {
         self.pack_watermark = Some(tid);
+        self.no_watermark = false;
+        Ok(())
+    }
+
+    fn remove_pack_watermark(&mut self) -> Result<()> {
+        self.pack_watermark = None;
+        self.no_watermark = true;
         Ok(())
     }
 
@@ -710,6 +729,54 @@ impl WriteTxn for RedbWrite<'_> {
 
     fn remove_kept(&mut self, oid: Oid, tid: Tid) -> Result<()> {
         self.change += marks::remove_kept(&self.txn, &format::record_key(oid, tid))?;
+        Ok(())
+    }
+
+    fn window_move(&mut self, row: Windowed<'_>, pack: Tid) -> Result<()> {
+        let Some((key, payload)) = window::moved(&self.txn, row, pack)? else {
+            return Ok(());
+        };
+        self.change += window::put(&self.txn, &key, &payload, self.frames)?;
+        match row {
+            Windowed::Record(oid, tid) => {
+                self.remove_record(oid, tid)?;
+                self.remove_blob(oid, tid)
+            }
+            Windowed::Txn(tid) => self.remove_txn(tid),
+            Windowed::Text(key) => self.remove_text(key),
+            Windowed::Mark(key) => self.remove_mark(key),
+            Windowed::Kept(oid, tid) => self.remove_kept(oid, tid),
+        }
+    }
+
+    fn put_window_header(&mut self, pack: Tid, payload: &[u8]) -> Result<()> {
+        let key = format::window::header_key(pack);
+        self.change += window::put(&self.txn, &key, payload, self.frames)?;
+        Ok(())
+    }
+
+    fn remove_window_row(&mut self, key: &[u8]) -> Result<()> {
+        self.change += window::remove(&self.txn, key)?;
+        Ok(())
+    }
+
+    fn window_back(&mut self, row: Back<'_>) -> Result<()> {
+        match row {
+            Back::Record(oid, tid, record, blob) => {
+                self.put_record_frame(oid, tid, record, false)?;
+                if let Some(blob) = blob {
+                    let key = format::record_key(oid, tid);
+                    self.put_blob_frame(&key, blob, blob_size(&key, blob))?;
+                }
+            }
+            Back::Txn(frame, meta) => {
+                self.put_txn_frame(&format::txn_key(meta.tid), frame)?;
+                self.replace_txn(meta)?;
+            }
+            Back::Text(key, frame) => self.change += text::put_frame(&self.txn, key, frame)?,
+            Back::Mark(key, frame) => self.change += marks::put_frame(&self.txn, key, frame)?,
+            Back::Kept(key, frame) => self.change += marks::put_kept(&self.txn, key, frame)?,
+        }
         Ok(())
     }
 

@@ -365,16 +365,16 @@ fn parse(args: Vec<OsString>) -> Result<Cli, clap::Error> {
     let mut command = Cli::command();
     let matches = command.try_get_matches_from_mut(&args)?;
     let cli = Cli::from_arg_matches(&matches).map_err(|error| error.format(&mut command))?;
-    if let Command::Export(options) = &cli.command {
-        export::check(options).map_err(|message| {
-            let subcommand = command.find_subcommand_mut("export");
-            match subcommand {
-                Some(subcommand) => {
-                    subcommand.error(clap::error::ErrorKind::ValueValidation, message)
-                }
-                None => command.error(clap::error::ErrorKind::ValueValidation, message),
-            }
-        })?;
+    let checked = match &cli.command {
+        Command::Export(options) => export::check(options).map_err(|message| ("export", message)),
+        Command::Pack(options) => pack::check(options).map_err(|message| ("pack", message)),
+        _ => Ok(()),
+    };
+    if let Err((name, message)) = checked {
+        return Err(match command.find_subcommand_mut(name) {
+            Some(subcommand) => subcommand.error(clap::error::ErrorKind::ValueValidation, message),
+            None => command.error(clap::error::ErrorKind::ValueValidation, message),
+        });
     }
     serve::configure(cli, &matches, args)
 }

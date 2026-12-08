@@ -144,14 +144,19 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use zoe_pickle::{PersistentId, decode_class_name, persistent_ids};
 
-use crate::backend::{Backend, TxnMeta};
+use crate::backend::{Backend, TxnMeta, Windowed, WriteTxn};
 use crate::error::{Result, ZoeError};
 use crate::format::text as keys;
+use crate::format::window::WindowHeader;
+use crate::kv::millis;
 use crate::mark::Keeping;
 use crate::store::Store;
 use crate::types::{Oid, Tid};
 
 mod keep;
+mod window;
+
+pub use window::{PackRevert, PackWindow, WindowCheck, WindowFinding, WindowsClosed};
 
 /// The oid of the root object.
 const ROOT: Oid = Oid(0);
@@ -202,6 +207,10 @@ pub struct PackReport {
     /// The number of marks that the pack removed: only a pack with
     /// `Options::pack_keep` false removes marks.
     pub marks: u64,
+    /// The pack tid of the retention window that the pack moved its rows
+    /// into, or `None` when it removed them for good (ADR 0066, section
+    /// 1). The other fields count the rows that it moved as removed.
+    pub window: Option<Tid>,
 }
 
 impl PackReport {
@@ -457,6 +466,10 @@ impl Store {
     ) -> Result<PackReport> {
         self.writable()?;
         let _running = lock(&self.packing.running);
+        // The time of the pack is the time of its start. The windows that
+        // are due close before the mark (ADR 0066, section 6).
+        let now = millis(self.clock.now());
+        self.close_due(batch.max(1), now)?;
         let (tid, last, watermark) = {
             let sequencer = self.lock_sequencer();
             let last = (*sequencer).ok_or(ZoeError::Halted)?;
@@ -475,6 +488,9 @@ impl Store {
         // removes rows of the tables only (ADR 0056, section 15).
         self.backend.fold(last)?;
         let mut pack = Pack::new(self, tid, (tid > watermark).then_some(tid));
+        let own = pack.rows().pack_watermark()?;
+        (pack.window, pack.header) = self.window_of_pack(tid, own, now)?;
+        pack.report.window = pack.window;
         pack.mark_roots(last)?;
         // The deltas first, the text deltas in key order, then the clear
         // deltas in the last batch of the deltas.
@@ -571,12 +587,15 @@ impl Store {
     /// its pack packs the overlay.
     pub fn pack_dry_run(&self, at: Tid) -> Result<PackReport> {
         let _running = lock(&self.packing.running);
+        let now = millis(self.clock.now());
         let last = (*self.lock_sequencer()).ok_or(ZoeError::Halted)?;
         let at = self.packing.capped(at);
         if at < self.backend.pack_watermark()? || self.before_fork(at.min(last)) {
             return Ok(PackReport::default());
         }
         let mut pack = Pack::new(self, at.min(last), None);
+        let own = pack.rows().pack_watermark()?;
+        pack.report.window = self.window_of_pack(at.min(last), own, now)?.0;
         pack.mark_roots(last)?;
         loop {
             let planned = pack.plan_deltas(BATCH)?;
@@ -728,6 +747,12 @@ struct Pack<'s> {
     cursor: Option<(Oid, Tid)>,
     /// The watermark that the next batch writes, if it must write one.
     watermark: Option<Tid>,
+    /// The pack tid of the retention window that the batches move their
+    /// rows into, or `None` when they remove the rows for good.
+    window: Option<Tid>,
+    /// The header of a new window, which the batch that writes the
+    /// watermark writes too.
+    header: Option<WindowHeader>,
     /// The scan of the deltas.
     deltas: DeltaScan,
     /// The tids of the deltas at or before T that the pack keeps. A row of
@@ -803,6 +828,8 @@ impl<'s> Pack<'s> {
             written: HashSet::new(),
             cursor: Some((Oid(0), Tid::ZERO)),
             watermark,
+            window: None,
+            header: None,
             deltas: DeltaScan::default(),
             kept_tids: HashSet::new(),
             keeping: Keeping::new(store.pack_keep),
@@ -1026,13 +1053,33 @@ impl<'s> Pack<'s> {
         })
     }
 
+    /// Stage the watermark and the header of a new window in `write`, when
+    /// they are due: the first batch of a pack writes them.
+    fn stage_due(&self, write: &mut dyn WriteTxn) -> Result<()> {
+        if let Some(watermark) = self.watermark {
+            write.put_pack_watermark(watermark)?;
+        }
+        if let Some(header) = &self.header {
+            write.put_window_header(self.tid, &header.encode())?;
+        }
+        Ok(())
+    }
+
+    /// Note that the write of `stage_due` committed.
+    fn staged_due(&mut self) {
+        self.watermark = None;
+        self.header = None;
+    }
+
     /// Remove `removals` in one backend write transaction, then their blob
-    /// files. With no removal, write only the watermark.
+    /// files. With no removal, write only the watermark. With a window,
+    /// the records move into it, and their blob files stay.
     fn remove(&mut self, removals: Vec<Removal>) -> Result<()> {
         let store = self.store;
         let blobs = store.blobs();
+        let windowed = self.window.is_some();
         let mut by_tid: BTreeMap<Tid, Vec<Oid>> = BTreeMap::new();
-        for removal in removals.iter().filter(|r| r.blob.is_some()) {
+        for removal in removals.iter().filter(|r| r.blob.is_some() && !windowed) {
             by_tid.entry(removal.tid).or_default().push(removal.oid);
         }
         let mut intents = Vec::new();
@@ -1056,10 +1103,11 @@ impl<'s> Pack<'s> {
         };
         self.account(&removed);
 
-        // The blob file of a record that moved into `pack_kept` stays.
+        // The blob file of a record that moved into `pack_kept` or into
+        // the window stays.
         let files: Vec<(Oid, Tid)> = removed
             .iter()
-            .filter(|r| r.blob.is_some() && !r.kept)
+            .filter(|r| r.blob.is_some() && !r.kept && !windowed)
             .map(|r| (r.oid, r.tid))
             .collect();
         blobs.remove_files(&files)?;
@@ -1108,6 +1156,8 @@ impl<'s> Pack<'s> {
             for removal in removed {
                 if removal.kept {
                     write.keep_record(removal.oid, removal.tid, self.tid)?;
+                } else if let Some(pack) = self.window {
+                    write.window_move(Windowed::Record(removal.oid, removal.tid), pack)?;
                 } else {
                     write.remove_record(removal.oid, removal.tid)?;
                     if removal.blob.is_some() {
@@ -1128,7 +1178,10 @@ impl<'s> Pack<'s> {
                     && !self.kept_tids.contains(&row.tid)
                     && floor.is_none_or(|floor| row.tid < floor)
                 {
-                    write.remove_txn(row.tid)?;
+                    match self.window {
+                        Some(pack) => write.window_move(Windowed::Txn(row.tid), pack)?,
+                        None => write.remove_txn(row.tid)?,
+                    }
                 } else {
                     write.replace_txn(&TxnMeta {
                         oid_count: left,
@@ -1136,9 +1189,7 @@ impl<'s> Pack<'s> {
                     })?;
                 }
             }
-            if let Some(watermark) = self.watermark {
-                write.put_pack_watermark(watermark)?;
-            }
+            self.stage_due(&mut *write)?;
             write.commit()?;
             Ok(values)
         })();
@@ -1149,7 +1200,7 @@ impl<'s> Pack<'s> {
                 return Err(error);
             }
         };
-        self.watermark = None;
+        self.staged_due();
         Ok(values)
     }
 
@@ -1202,7 +1253,10 @@ impl<'s> Pack<'s> {
             let floor = crate::outbox::feed_floor(&*write, backend.frames())?;
             for &tid in &empty {
                 if floor.is_none_or(|floor| tid < floor) {
-                    write.remove_txn(tid)?;
+                    match self.window {
+                        Some(pack) => write.window_move(Windowed::Txn(tid), pack)?,
+                        None => write.remove_txn(tid)?,
+                    }
                 }
             }
             write.commit()
@@ -1432,11 +1486,12 @@ impl<'s> Pack<'s> {
             let written = (|| {
                 let mut write = store.backend.begin_write()?;
                 for removal in &removed {
-                    write.remove_text(&removal.key)?;
+                    match self.window {
+                        Some(pack) => write.window_move(Windowed::Text(&removal.key), pack)?,
+                        None => write.remove_text(&removal.key)?,
+                    }
                 }
-                if let Some(watermark) = self.watermark {
-                    write.put_pack_watermark(watermark)?;
-                }
+                self.stage_due(&mut *write)?;
                 write.commit()
             })();
             if let Err(error) = written {
@@ -1445,7 +1500,7 @@ impl<'s> Pack<'s> {
                 *sequencer = None;
                 return Err(error);
             }
-            self.watermark = None;
+            self.staged_due();
             removed
         };
         self.account_deltas(&removed);

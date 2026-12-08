@@ -68,6 +68,9 @@
 //!   `zoe_scrub_last_end_seconds`: the frames that the walks of the scrub
 //!   read, the faults of the last whole walk, and the time of its end
 //!   (N13).
+//! - `zoe_pack_window_bytes`: the bytes of the rows of the retention
+//!   windows of the store, as the last walk of the sweep read them (ADR
+//!   0066).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -75,7 +78,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
-use zoe_core::Store;
+use zoe_core::{Store, Tid};
 
 use super::invalidation::Invalidations;
 use super::session::maintenance::Maintenance;
@@ -199,6 +202,9 @@ pub(crate) struct Metrics {
     /// The messages after the position of each live consumer of the
     /// outbox, by topic and by consumer, as the last sweep step read them.
     outbox_behind: Mutex<Vec<(String, String, u64)>>,
+    /// The pack watermark at the last walk of the retention windows, and
+    /// the bytes of their rows that it read.
+    pack_window: Mutex<(Option<Tid>, u64)>,
     /// The oids in conflict that tier 1 or tier 2 merged in a vote that
     /// passed.
     pub(crate) conflicts_native: AtomicU64,
@@ -282,6 +288,33 @@ impl Metrics {
             .clone()
     }
 
+    /// Return the pack watermark at the last walk of the retention
+    /// windows, or `None` before the first walk.
+    pub(crate) fn pack_window_seen(&self) -> Option<Tid> {
+        self.pack_window
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+    }
+
+    /// Keep `bytes`, the bytes of the rows of the retention windows that a
+    /// walk read at the pack watermark `watermark`.
+    pub(crate) fn set_pack_window_bytes(&self, watermark: Tid, bytes: u64) {
+        *self
+            .pack_window
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = (Some(watermark), bytes);
+    }
+
+    /// Return the bytes of the rows of the retention windows that the last
+    /// walk read, or 0 before the first walk.
+    pub(crate) fn pack_window_bytes(&self) -> u64 {
+        self.pack_window
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .1
+    }
+
     /// Count the results of tiers 1 and 2 of one vote.
     pub(crate) fn count_resolutions(&self, resolutions: &[zoe_core::Resolution]) {
         use zoe_core::{Mode, Resolved};
@@ -330,6 +363,7 @@ impl Default for Metrics {
             writes_on_get: Mutex::new(BTreeMap::new()),
             derivations: Mutex::new(BTreeMap::new()),
             outbox_behind: Mutex::new(Vec::new()),
+            pack_window: Mutex::new((None, 0)),
             conflicts_native: AtomicU64::new(0),
             structural_merges: Default::default(),
             shadow_verifications: Default::default(),
@@ -685,6 +719,13 @@ pub(crate) fn render(storages: &[Exported]) -> String {
     );
     scalar(
         &mut out,
+        "zoe_pack_window_bytes",
+        "gauge",
+        "The bytes of the rows of the retention windows of the store, as the last walk of the sweep read them.",
+        &|s| s.metrics.pack_window_bytes(),
+    );
+    scalar(
+        &mut out,
         "zoe_quota_bytes",
         "gauge",
         "The quota of the store, in bytes; 0 when the store has no quota.",
@@ -821,8 +862,13 @@ mod tests {
         one.metrics.count_derivation("plone.scale", "put");
         one.metrics.count_derivation("plone.scale", "hit");
         one.metrics.count_derivation("plone.scale", "hit");
+        one.metrics.set_pack_window_bytes(zoe_core::Tid(7), 1_234);
         let text = render(&[one, exported("a\"b")]);
-        assert_eq!(text.matches("# TYPE ").count(), 34);
+        assert_eq!(text.matches("# TYPE ").count(), 35);
+        assert!(
+            text.contains("zoe_pack_window_bytes{storage=\"1\"} 1234\n"),
+            "{text}"
+        );
         assert!(
             text.contains(
                 "zoe_derivations_total{storage=\"1\",kind=\"plone.scale\",op=\"hit\"} 2\n"

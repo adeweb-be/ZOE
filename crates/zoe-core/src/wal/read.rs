@@ -965,6 +965,20 @@ impl Backend for Logged {
         self.core.redb.write_mark_stored(kept, key, bytes)
     }
 
+    fn window_rows(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        self.core.redb.window_rows(from, to, limit)
+    }
+
+    #[cfg(feature = "testing")]
+    fn write_window_stored(&self, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
+        self.core.redb.write_window_stored(key, bytes)
+    }
+
     fn has_kv(&self, flavour: Flavour) -> Result<bool> {
         let core = &self.core;
         let index = match flavour {

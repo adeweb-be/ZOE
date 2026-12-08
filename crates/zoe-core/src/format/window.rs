@@ -28,9 +28,10 @@
 //! key of the record: the oid, then the tid. Its payload is the pack tid
 //! that moved it, then the payload of a record of the window.
 //!
-//! This build has the marks and the kept revisions, and not the retention
-//! window: an open refuses a store with the table `pack_window`
-//! (`declared`).
+//! This build has the retention window, the marks and the kept
+//! revisions. Every open reads the header of each window: a header that
+//! does not decode fails it with `Format`, and so does a window whose
+//! revert started, except for the open of `zoe pack --revert`.
 
 use super::{KeySpace, record_key, split_record_key};
 use crate::types::{Oid, Tid};

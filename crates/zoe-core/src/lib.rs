@@ -44,6 +44,7 @@ pub use derivation::{DerivationCheck, DerivationFinding, Derived, KindTotals, LI
 pub use error::{Result, ZoeError};
 pub use fork::ForkInfo;
 pub use format::declared::{Declared, Held, Mechanism, StoredFormat};
+pub use format::window::{WindowHeader, WindowState};
 pub use format::{Codec, Compression};
 pub use guard::SizeLimit;
 pub use kv::{
@@ -57,7 +58,10 @@ pub use outbox::{
     BEHIND_LIMIT, Consumer, ConsumerState, DEFAULT_MAX_AGE, Message, OutboxCheck, OutboxFinding,
     OutboxLimit, Published, READ_BYTES, READ_LIMIT, Subscribed, TXN_BYTES, TXN_MESSAGES,
 };
-pub use pack::{ClassTotals, PackCap, PackReport};
+pub use pack::{
+    ClassTotals, PackCap, PackReport, PackRevert, PackWindow, WindowCheck, WindowFinding,
+    WindowsClosed,
+};
 pub use read::{CurrentRecord, HistoryEntry, LoadedRecord, RecordInfo, Transactions, TxnInfo};
 pub use scrub::{Fault, Pace, Progress, Row, ScrubReport, Scrubbed, Space};
 pub use sequence::Sequence;

@@ -78,6 +78,16 @@
         record it. The default is true: a pack collects garbage.
       </description>
     </key>
+    <key name="pack-retention" datatype="string">
+      <description>
+        The days of the retention window of a pack, 0 or more. Above 0, a
+        pack moves the revisions that it removes into a window, and zoe pack
+        --revert gives them back until the window closes, this number of
+        days after the pack. The storage closes each window whose close time
+        passed. The store does not record it. The default is 0: a pack
+        removes the revisions for good.
+      </description>
+    </key>
     <key name="compression" datatype="string">
       <description>
         The compression of the records that the store writes: none, zstd
@@ -391,6 +401,12 @@
         reach, and removes old revisions only.
       </description>
     </key>
+    <key name="pack-retention" datatype="integer">
+      <description>
+        The days of the retention window of a pack of this store, 0 or
+        more. It wins over the pack-retention of the section.
+      </description>
+    </key>
     <key name="quota" datatype="string">
       <description>
         The quota of this store, in bytes, 1 or more, such as 10GB. A vote
@@ -662,6 +678,14 @@
       <description>
         If false, a pack of each store keeps the objects that no reader can
         reach, and removes old revisions only. The default is true.
+      </description>
+    </key>
+    <key name="pack-retention" datatype="string">
+      <description>
+        The days of the retention window of a pack of each store, 0 or
+        more. Above 0, a pack moves the revisions that it removes into a
+        window, and zoe pack --revert gives them back until the window
+        closes. The default is 0: a pack removes them for good.
       </description>
     </key>
     <key name="shared-blob-dir" datatype="string">

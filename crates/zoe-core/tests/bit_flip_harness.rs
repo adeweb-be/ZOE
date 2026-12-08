@@ -66,12 +66,20 @@
 //! kept revision reads back exactly, and `verify_marks` reports the damaged
 //! row alone. A row moved under the key of another row fails too.
 //!
+//! The cases of the retention window flip bits in the rows of
+//! `pack_window`: every bit of each header and of the frame header of each
+//! row, and seeded bits in the rest. A revert gives the error of the
+//! damaged row: `CorruptRecord` for a record, `CorruptTxn` for a
+//! transaction row, `CorruptText` for a text delta, `Format` for a header.
+//! No read gives a row of the window, and `verify_windows` reports the
+//! damaged row alone.
+//!
 //! The cases of the scrub flip bits in the stored frames, in the blob files,
 //! in the frames of the text deltas, in the parts of the derivations, in
-//! the rows of the outbox and in the marks and the kept revisions, one
-//! place at a time, and walk the store with `Store::scrub` after each flip:
-//! the report lists the damaged place once, with its key space and its key,
-//! and nothing else.
+//! the rows of the outbox, in the marks and the kept revisions and in the
+//! rows of a retention window, one place at a time, and walk the store with
+//! `Store::scrub` after each flip: the report lists the damaged place once,
+//! with its key space and its key, and nothing else.
 //!
 //! The cases of the declared `meta` rows of `ZOE format 5` flip a bit of
 //! the key or of the value of a row, one row at a time, with the other
@@ -112,7 +120,7 @@ use redb::StorageBackend;
 use support::Rng;
 use xxhash_rust::xxh3::{Xxh3, xxh3_64};
 use zoe_core::crypt::WrappingKey;
-use zoe_core::testing::format::{FLAG_SEALED, declared, fork, seal};
+use zoe_core::testing::format::{FLAG_SEALED, KeySpace, declared, fork, seal, window};
 use zoe_core::testing::{self, Key};
 use zoe_core::vfs::MemVfs;
 use zoe_core::{
@@ -2947,6 +2955,276 @@ fn mark_fault(row: &MarkRow) -> (Space, Row) {
             },
         )
     }
+}
+
+/// The oids of the cases of the retention window.
+const WINDOWED: [Oid; 3] = [Oid(31), Oid(32), Oid(33)];
+
+/// The catalog and the index of the text deltas of the cases of the
+/// retention window.
+const WINDOW_CATALOG: Oid = Oid(34);
+const WINDOW_INDEX: &str = "SearchableText";
+
+/// One row of `pack_window` in the cases of the window, with its stored
+/// bytes.
+struct WindowRow {
+    key: Vec<u8>,
+    bytes: Vec<u8>,
+}
+
+/// A revision that a pack moved into its window: its pickle and the bytes
+/// of its blob.
+struct WindowValue {
+    oid: Oid,
+    tid: Tid,
+    data: Vec<u8>,
+    blob: Option<Vec<u8>>,
+}
+
+/// Commit 2 revisions of each oid of `WINDOWED` in a new store in `vfs`
+/// with a retention, the first oid with a blob, each with a text delta.
+/// Then pack at the last tid: no reader reaches these oids or the catalog,
+/// so the pack moves each record, blob record, transaction row and text
+/// delta into its window. Return each row of the window with its stored
+/// bytes, and each moved revision.
+fn window_rows(vfs: &MemVfs) -> (Vec<WindowRow>, Vec<WindowValue>) {
+    let options = Options {
+        compression: Compression::Zstd { level: 3 },
+        pack_retention: 7,
+        ..Options::default()
+    };
+    let store = Store::open_full(vfs.clone(), SystemClock, options).unwrap();
+    let mut values = Vec::new();
+    for (n, oid) in WINDOWED.into_iter().enumerate() {
+        let mut serial = Tid::ZERO;
+        for revision in 0..2 {
+            let before = Tid(store.last_transaction().0 + 1);
+            let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+            let (data, blob) = match n {
+                0 => {
+                    let bytes = blob_bytes(oid, before);
+                    let mut file = store.new_blob_file().unwrap();
+                    file.write_all(&bytes).unwrap();
+                    txn.store_blob(oid, serial, BLOB_PICKLE, file).unwrap();
+                    (BLOB_PICKLE.to_vec(), Some(bytes))
+                }
+                1 => (compressible_record(oid, before), None),
+                _ => (pickle(oid, before, 120), None),
+            };
+            if blob.is_none() {
+                txn.store(oid, serial, &data).unwrap();
+            }
+            let text = format!("text {n} {revision}");
+            txn.text_set(WINDOW_CATALOG, WINDOW_INDEX, n as i32, "en", &text, before)
+                .unwrap();
+            txn.vote().unwrap();
+            serial = txn.finish().unwrap();
+            values.push(WindowValue {
+                oid,
+                tid: serial,
+                data,
+                blob,
+            });
+        }
+    }
+    let last = store.last_transaction();
+    assert_eq!(store.pack(last).unwrap().window, Some(last));
+    let rows = testing::window_keys(&store)
+        .unwrap()
+        .into_iter()
+        .map(|key| {
+            let bytes = testing::read_window_frame(&store, &key).unwrap();
+            WindowRow { key, bytes }
+        })
+        .collect();
+    (rows, values)
+}
+
+/// Return the flips of the cases of the window: each bit of each header,
+/// each bit of the frame header of each row, and `count` seeded flips in
+/// the rows.
+fn window_flips(rows: &[WindowRow], rng: &mut Rng, count: usize) -> Vec<MarkFlip> {
+    let mut flips = Vec::new();
+    for (row, stored) in rows.iter().enumerate() {
+        let every = if stored.key[0] == 0 {
+            stored.bytes.len()
+        } else {
+            testing::FRAME_HEADER_LEN
+        };
+        for byte in 0..every {
+            for bit in 0..8 {
+                flips.push(MarkFlip { row, byte, bit });
+            }
+        }
+    }
+    for _ in 0..count {
+        let row = rng.below(rows.len());
+        flips.push(MarkFlip {
+            row,
+            byte: rng.below(rows[row].bytes.len()),
+            bit: rng.below(8),
+        });
+    }
+    flips
+}
+
+/// Return the fault of the scrub for a damaged row of the window under
+/// `key`: a header with its pack tid, a row with its pack tid, its key
+/// space and its key there.
+fn window_fault(key: &[u8]) -> (Space, Row) {
+    if key[0] == 0 {
+        let pack = Tid(u64::from_be_bytes(key[1..9].try_into().unwrap()));
+        return (Space::PackWindow, Row::Header { pack });
+    }
+    let (space, pack, inner) = window::split_row_key(key).unwrap();
+    let tid_at = |at: usize| Tid(u64::from_be_bytes(inner[at..at + 8].try_into().unwrap()));
+    let (space, row) = match space {
+        KeySpace::Records => {
+            let oid = Oid(u64::from_be_bytes(inner[..8].try_into().unwrap()));
+            (
+                Space::Records,
+                Row::Record {
+                    oid,
+                    tid: tid_at(8),
+                },
+            )
+        }
+        KeySpace::Txns => (Space::Txns, Row::Txn { tid: tid_at(0) }),
+        KeySpace::TextDeltas => {
+            let at = inner.len() - 12;
+            let rid = u32::from_be_bytes(inner[at..at + 4].try_into().unwrap()) ^ 0x8000_0000;
+            let row = Row::Text {
+                catalog: WINDOW_CATALOG,
+                index: WINDOW_INDEX.to_owned(),
+                rid: Some(rid as i32),
+                tid: tid_at(inner.len() - 8),
+            };
+            (Space::TextDeltas, row)
+        }
+        other => panic!("the fixture moves no row of {other:?}"),
+    };
+    let row = Row::Window {
+        pack,
+        space,
+        row: Box::new(row),
+    };
+    (Space::PackWindow, row)
+}
+
+/// Tell if `error` is the error of a revert for the damaged row of the
+/// window under `key`.
+fn names_window_row(error: &ZoeError, key: &[u8]) -> bool {
+    match (window_fault(key).1, error) {
+        (Row::Header { .. }, ZoeError::Format(text)) => text.contains("header"),
+        (Row::Window { row, .. }, error) => match (*row, error) {
+            (Row::Record { oid, tid }, ZoeError::CorruptRecord { oid: o, tid: t }) => {
+                oid == *o && tid == *t
+            }
+            (Row::Txn { tid }, ZoeError::CorruptTxn { tid: t }) => tid == *t,
+            (Row::Text { tid, .. }, ZoeError::CorruptText { tid: t, .. }) => tid == *t,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// A flip in a row of a retention window refuses the revert with the
+/// error of the row, and the revert writes nothing. No read gives a row of
+/// the window, and `verify_windows` reports the damaged row alone. After
+/// the flips, the revert gives back each revision exactly.
+#[test]
+fn flips_in_the_rows_of_a_retention_window_refuse_the_revert_and_hide_nothing() {
+    let vfs = MemVfs::new();
+    let (rows, values) = window_rows(&vfs);
+    let options = Options {
+        pack_retention: 7,
+        ..Options::default()
+    };
+    let store = Store::open_full(vfs, SystemClock, options).unwrap();
+    let seed = seed();
+    let flips = window_flips(&rows, &mut Rng::new(seed), flips());
+    for at in &flips {
+        let row = &rows[at.row];
+        let what = format!(
+            "byte {} bit {} of the row {:02x?}, seed {seed:#x}",
+            at.byte, at.bit, row.key
+        );
+        let damaged = flip(&row.bytes, at.byte, at.bit);
+        testing::write_window_frame(&store, &row.key, Some(&damaged)).unwrap();
+        match store.pack_revert() {
+            Ok(report) => panic!("{what} went unseen in a revert: {report:?}"),
+            Err(error) => assert!(names_window_row(&error, &row.key), "{what}: {error}"),
+        }
+        assert_eq!(
+            testing::read_window_frame(&store, &row.key).unwrap(),
+            damaged,
+            "{what}"
+        );
+        for value in &values {
+            match store.load_serial(value.oid, value.tid) {
+                Err(ZoeError::NotFound { .. }) => {}
+                other => panic!("{what}: a read gave a row of the window: {other:?}"),
+            }
+        }
+        match store.verify_windows() {
+            Ok(checked) => {
+                assert_eq!(checked.findings.len(), 1, "{what}: {checked:?}");
+                assert!(checked.findings[0].pack.is_some(), "{what}");
+            }
+            Err(error) => assert!(
+                row.key[0] == 0 && matches!(error, ZoeError::Format(_)),
+                "{what}: {error}"
+            ),
+        }
+        testing::write_window_frame(&store, &row.key, Some(&row.bytes)).unwrap();
+    }
+    eprintln!(
+        "bit flips in the rows of a retention window, seed {seed:#x}, {} build: {} flips, every one an error",
+        profile(),
+        flips.len()
+    );
+    assert!(store.verify_windows().unwrap().findings.is_empty());
+    store.pack_revert().unwrap();
+    for value in &values {
+        let data = store.load_serial(value.oid, value.tid).unwrap();
+        assert_eq!(data, value.data, "{:?} {:?}", value.oid, value.tid);
+        if let Some(blob) = &value.blob {
+            assert_eq!(&read_kept_blob(&store, value.oid, value.tid).unwrap(), blob);
+        }
+    }
+}
+
+/// A flip in a header or a row of a retention window is the one fault of
+/// the report of the scrub: a header with its pack tid, a row with its
+/// pack tid, its key space and its key there.
+#[test]
+fn the_scrub_lists_each_flip_in_a_row_of_a_retention_window_and_nothing_else() {
+    let vfs = MemVfs::new();
+    let (rows, _) = window_rows(&vfs);
+    let store = open_vfs(vfs).unwrap();
+    assert!(scrubbed(&store).1.is_empty());
+    let seed = seed();
+    let flips = window_flips(&rows, &mut Rng::new(seed), flips());
+    for at in &flips {
+        let row = &rows[at.row];
+        let expected = window_fault(&row.key);
+        let damaged = flip(&row.bytes, at.byte, at.bit);
+        testing::write_window_frame(&store, &row.key, Some(&damaged)).unwrap();
+        let (report, faults) = scrubbed(&store);
+        testing::write_window_frame(&store, &row.key, Some(&row.bytes)).unwrap();
+        assert_eq!(
+            faults,
+            std::slice::from_ref(&expected),
+            "{at:?}, seed {seed:#x}: {:#?}",
+            report.faults
+        );
+    }
+    eprintln!(
+        "scrub of flips in the rows of a retention window, seed {seed:#x}, {} build: {} flips, each listed once",
+        profile(),
+        flips.len()
+    );
+    assert!(scrubbed(&store).1.is_empty());
 }
 
 /// Return the rows of the marks of a new encrypted store in `vfs`, as
