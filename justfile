@@ -320,6 +320,16 @@ crash runs="200" seed="" seeds="200" split_seeds="200":
 # last line of stdout is a JSON report. It runs on zoe and zoeclient; for
 # zoeclient, it starts `zoe serve` on a new store,
 # target/plone/zoeclient/var/history, and stops it at the end.
+# `just plone zoe rehearsal [BASE]` rehearses the upgrade of the Plone
+# sites of the store BASE on a fork of it, in
+# target/plone/zoe/var/rehearsal, and never writes BASE: it hashes every
+# file of BASE, makes the fork, runs portal_migration.upgrade() in each
+# site and reads each site over HTTP, runs `zoe verify` on the fork,
+# hashes BASE again and deletes the fork. Without BASE, the base is the
+# stand-in: a copy of the store of the B5 fixture small, whose recorded
+# version of the Plone profile plone/rehearsal.py lowers; the recipe
+# builds the fixture when it is missing. Its last line of stdout is a JSON
+# report of counts and booleans; it fails when the rehearsal fails.
 # The build goes to target/plone. ZOE_PLONE_ADMIN gives the
 # admin user as user:password. Without it, the recipe makes a random
 # password once, in target/plone/admin. The instance listens on 127.0.0.1,
@@ -431,6 +441,10 @@ plone scenario="zoe" command="start" *args:
             exit 2
         fi
         parts=("buildout:parts+=test")
+    fi
+    if [ "{{ command }}" = rehearsal ] && [ "{{ scenario }}" != zoe ]; then
+        echo "just plone: the rehearsal runs on zoe." >&2
+        exit 2
     fi
     # -N installs only what is missing. The user has an empty password, so
     # zope2instance writes no inituser file; set_admin.py gives the password
@@ -640,8 +654,119 @@ plone scenario="zoe" command="start" *args:
             # The last line of stdout is the JSON report of the script.
             "$instance" run "plone/{{ command }}.py" "$@"
             ;;
+        rehearsal)
+            # The rehearsal of an upgrade on a fork of BASE, or of the
+            # stand-in without BASE. The recipe never writes BASE.
+            set -- "${args[@]}"
+            if [ "$#" -gt 1 ]; then
+                echo "just plone: use just plone zoe rehearsal [BASE]." >&2
+                exit 2
+            fi
+            work="$target/zoe/var/rehearsal"
+            if [ "$#" -eq 1 ]; then
+                # A relative BASE is relative to the directory of the call.
+                base="$(cd "{{ invocation_directory() }}" && cd "$1" && pwd)"
+                # The recipe deletes its work folder. A base there goes too.
+                mkdir -p "$work"
+                case "$base/" in
+                    "$(cd "$work" && pwd)"/*)
+                        echo "just plone: the base is in $work, which the rehearsal deletes." >&2
+                        exit 2
+                        ;;
+                esac
+            fi
+            rm -rf "$work"
+            mkdir -p "$work"
+            chmod 700 "$work"
+            fork="$work/fork"
+            # The `zoe` command of the zoedb of this build.
+            interpreter="$target/zoe/parts/instance/bin/interpreter"
+            # Write the configuration of an instance of the zoe scenario on
+            # the store STORE: $work/instance-NAME.conf, its zope.conf, with
+            # the blobs in STORE/blobs; $work/instance-NAME.ini, its
+            # wsgi.ini; and $work/instance-NAME, its bin/instance. The
+            # bin/instance of the scenario gives its own zope.conf to -C,
+            # and a second -C is an error.
+            launcher() {
+                local name="$work/instance-$1" store="$2"
+                local etc="$target/zoe/parts/instance/etc"
+                sed -e "s|^\( *\)path .*|\1path $store|" \
+                    -e "s|^\( *\)blob-dir .*|\1blob-dir $store/blobs|" \
+                    "$etc/zope.conf" >"$name.conf"
+                sed -e "s|^zope_conf = .*|zope_conf = $name.conf|" \
+                    "$etc/wsgi.ini" >"$name.ini"
+                sed -e "s|'-C', '[^']*'|'-C', '$name.conf'|" \
+                    -e "s|'-w', '[^']*'|'-w', '$name.ini'|" \
+                    "$instance" >"$name"
+                chmod 700 "$name"
+                if ! grep -q "^ *path $store\$" "$name.conf" ||
+                    ! grep -q "^zope_conf = $name.conf\$" "$name.ini" ||
+                    ! grep -qF "'-w', '$name.ini'" "$name"; then
+                    echo "just plone: the configuration of the instance has another form." >&2
+                    exit 1
+                fi
+            }
+            if [ "$#" -eq 1 ]; then
+                stand_in=0
+            else
+                # The stand-in: a copy of the ZOE store of the B5 fixture
+                # small, whose recorded version of the profile of Plone
+                # rehearsal.py lowers. The recipe builds the fixture once.
+                fixture="$(python3.13 plone/rehearsal.py fixture)"
+                if [ ! -f "$fixture/equivalence.json" ]; then
+                    echo "just plone: the stand-in needs the B5 fixture small; the recipe builds it"
+                    just plone zeo build
+                    just plone zoeclient build
+                    just bench plone prepare --preset small
+                fi
+                base="$work/stand-in"
+                cp -R "$fixture/store/zoe" "$base"
+                # The fixture can have the format of an older build.
+                "$interpreter" -m zoe migrate "$base"
+                launcher stand-in "$base"
+                "$work/instance-stand-in" run plone/rehearsal.py lower
+                stand_in=1
+            fi
+            # The base, and the blob directory of the base when it is not
+            # in the base. A fork records that directory.
+            folders=("$base")
+            if [ -n "${ZOE_BASE_BLOB_DIR:-}" ]; then
+                folders+=("$ZOE_BASE_BLOB_DIR")
+            fi
+            python3.13 plone/rehearsal.py hash "$work/before.json" "${folders[@]}"
+            # From here on, a failed step leaves its counts out of the
+            # report, and the report fails the recipe. The fork goes at the
+            # exit, also when a step fails.
+            trap 'stop; rm -rf "$fork"' EXIT
+            "$interpreter" -m zoe fork "$base" "$fork"
+            launcher fork "$fork"
+            "$work/instance-fork" run plone/set_admin.py || true
+            "$work/instance-fork" run plone/rehearsal.py upgrade "$work" || true
+            # Read each site over HTTP. When the instance stopped before the
+            # end of the read, another process answered on the port. A page
+            # can write, as the listing of content without `creators` does:
+            # plone.protect would then give its confirm page in place of the
+            # page. Without the check of plone.protect, the write goes to
+            # the fork, which the recipe deletes.
+            PLONE_CSRF_DISABLED=true "$work/instance-fork" console &
+            pid=$!
+            python3.13 plone/rehearsal.py read "$work" "http://127.0.0.1:$port" || true
+            if ! kill -0 "$pid" 2>/dev/null; then
+                echo "just plone: the instance of the fork stopped; is the port $port free?" >&2
+                rm -f "$work/read.json"
+            fi
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" || true
+            pid=""
+            "$interpreter" -m zoe verify --path "$fork" --blob-dir "$fork/blobs" \
+                --format json >"$work/verify.json" || true
+            python3.13 plone/rehearsal.py hash "$work/after.json" "${folders[@]}"
+            rm -rf "$fork"
+            # The last line of stdout is the JSON report.
+            python3.13 plone/rehearsal.py report "$work" "$stand_in"
+            ;;
         *)
-            echo "just plone: unknown command {{ command }}. Use start, build, check, suites, catalog, backends, creators or history." >&2
+            echo "just plone: unknown command {{ command }}. Use start, build, check, suites, catalog, backends, creators, history or rehearsal." >&2
             exit 2
             ;;
     esac
