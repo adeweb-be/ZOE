@@ -162,11 +162,22 @@ pub(crate) fn corrupt(prefix: &[u8], key: &[u8]) -> ZoeError {
     }
 }
 
-/// Decode the stored frame `frame` of the delta `key`, a key of the delta
-/// `prefix`. Return its previous serial and its payload. A frame that
-/// fails is `CorruptText`.
+/// Decode the stored frame `frame` of the delta `key` of a store that is
+/// not a fork, as `decode_in` does with the branch id `MAIN_BRANCH`.
 pub(crate) fn decode(prefix: &[u8], key: &[u8], frame: &[u8]) -> Result<(Tid, Vec<u8>)> {
-    match format::decode_frame(KeySpace::TextDeltas, key, frame) {
+    decode_in(prefix, key, frame, format::MAIN_BRANCH)
+}
+
+/// Decode the stored frame `frame` of the delta `key`, a key of the delta
+/// `prefix`, of the store whose branch id is `branch`. Return its previous
+/// serial and its payload. A frame that fails is `CorruptText`.
+pub(crate) fn decode_in(
+    prefix: &[u8],
+    key: &[u8],
+    frame: &[u8],
+    branch: u32,
+) -> Result<(Tid, Vec<u8>)> {
+    match format::decode_frame_in(KeySpace::TextDeltas, key, frame, branch) {
         Ok(frame) => Ok((frame.prev, frame.data.into_owned())),
         Err(_) => Err(corrupt(prefix, key)),
     }
@@ -447,7 +458,7 @@ impl Store {
             let Some((_, frame)) = self.backend.text_rows(at, at, 1)?.pop() else {
                 return Err(corrupt(&prefix, &key));
             };
-            let (_, payload) = decode(&prefix, &key, &frame)?;
+            let (_, payload) = decode_in(&prefix, &key, &frame, self.backend.branch())?;
             let text = match (change.rid, text::decode_payload(&payload)) {
                 (None, _) if !payload.is_empty() => return Err(corrupt(&prefix, &key)),
                 (_, Err(())) => return Err(corrupt(&prefix, &key)),
@@ -526,7 +537,7 @@ impl Store {
             return Ok(None);
         };
         let tid = text::key_tid(&key).ok_or_else(|| corrupt(&prefix, &key))?;
-        let (_, payload) = decode(&prefix, &key, &frame)?;
+        let (_, payload) = decode_in(&prefix, &key, &frame, self.backend.branch())?;
         if text::decode_payload(&payload).is_err() {
             return Err(corrupt(&prefix, &key));
         }
@@ -592,7 +603,7 @@ impl Store {
                 let tid = text::key_tid(key)
                     .filter(|_| key.len() == prefix.len() + 8 && key.starts_with(prefix))
                     .ok_or_else(|| corrupt(prefix, key))?;
-                let (_, payload) = decode(prefix, key, frame)?;
+                let (_, payload) = decode_in(prefix, key, frame, self.backend.branch())?;
                 if !payload.is_empty() {
                     return Err(corrupt(prefix, key));
                 }
@@ -721,7 +732,7 @@ impl Store {
             _ => Tid::ZERO,
         };
         *previous = Some((prefix.to_vec(), tid));
-        match format::decode_frame(KeySpace::TextDeltas, key, frame) {
+        match format::decode_frame_in(KeySpace::TextDeltas, key, frame, self.backend.branch()) {
             Err(_) => check
                 .findings
                 .push(named("the frame fails its checksum or does not decode")),

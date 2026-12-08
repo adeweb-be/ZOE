@@ -1,8 +1,8 @@
 """ZOE, the Zope Object Engine: a ZODB storage written in Rust."""
 
-from zoe._zoe import __version__
+from zoe._zoe import __version__, fork
 
-__all__ = ["Storage", "WrongThread", "__version__"]
+__all__ = ["Storage", "WrongThread", "__version__", "fork"]
 
 
 def __getattr__(name):

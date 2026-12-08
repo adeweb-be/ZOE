@@ -1,0 +1,87 @@
+# Forks
+
+A fork is a new store that reads another store, its base, as of one transaction, the fork tid. The fork writes only in its own folder: a commit on the fork lands there, and the base does not change. A fork copies no record of its base, so it takes the same short time on a small store and on a large one. To discard a fork, delete its folder.
+
+Use a fork to try a change on real data: an upgrade, a migration script or a large edit. It does the work of ZODB's `DemoStorage`, but its folder stays on disk, so you can close it and open it again. A fork never merges back into its base. To keep a change, make it again on the base.
+
+## Make a fork of a closed store
+
+`zoe fork` opens the base for reads only, writes the new folder of the fork and prints the fork tid. No writer may hold the base: stop the Zope instance or the server of the base first.
+
+```sh
+zoe fork var/zoe var/sandbox
+```
+
+```text
+0x040c7f8a35ed8685
+```
+
+By default, the fork reads the base as of its last transaction. `--at TID` reads it as of an older transaction: the fork tid is the newest tid of the base at or before TID. Give the tid in ZODB form, as `zoe fork` prints it.
+
+```sh
+zoe fork var/zoe var/before-the-upgrade --at 0x040c7f8a35ed8685
+```
+
+The folder of the fork must be missing or empty. When the blobs of the base are not in `blobs` in the folder of the base, give their directory with `--base-blob-dir`. The fork records it.
+
+The same call in Python returns the fork tid as 8 bytes:
+
+```python
+import zoe
+
+tid = zoe.fork("var/zoe", "var/sandbox")
+```
+
+## Make a fork of an open storage
+
+`Storage.fork` makes a fork of an open `zoe.Storage` at its last transaction and returns the storage of the fork. The base stays open and can go on with its commits: the fork does not see them.
+
+```python
+import zoe
+from ZODB import DB
+
+base = zoe.Storage("var/zoe")
+sandbox = base.fork("var/sandbox")
+db = DB(sandbox)
+```
+
+While the fork is open, a pack of the base stops at the fork tid. A pack of the base that already runs when you make the fork can still pass the fork tid: the fork then refuses its next open. Make the fork when no pack of the base runs. A test that throws the fork away can give `durable=False`: the fork then syncs no file, and a crash can leave its folder in any state.
+
+## Open a fork
+
+A fork folder opens as any store folder: `zoe.Storage(path)`, read-only too, the `path` of a `<zoe>` section, a `zoe://` URI, and `zoe serve --path`. No setting is new: the fork finds its base from its own folder.
+
+Each open of the fork opens the base for reads only, with a shared lock. So many forks read one base at the same time, and no writer can open the base while a fork is open. A Zope instance or a server of the base must stop while you use a fork of it, or the fork must read a copy of the base.
+
+The fork names its base by the path that you gave. A relative path stays relative to the folder of the fork, so you can move both folders together.
+
+## What a fork reads and writes
+
+- A load, the history of an object, the undo log, the iterator and the blobs read the fork first, then the base as of the fork tid. A commit of the base after the fork tid never shows through the fork.
+- A commit on the fork writes into the folder of the fork. Its tid comes after the fork tid.
+- A deletion on the fork hides the object of the base.
+- An undo on the fork can undo a transaction of the base. It writes into the fork. A blob of the base becomes a copy in the fork.
+- A sequence of the fork never gives a value that the base gave before the fork opened.
+- A KV namespace reads from the base until the first commit of the fork that writes it. That commit copies the namespace into the fork.
+
+## When a fork does not open
+
+Each refusal raises `StorageError` in Python and exits with 1 from `zoe`. The text of a refusal of the base names the fork and the base.
+
+| The text says | Cause | What to do |
+| --- | --- | --- |
+| `the base ... is missing` | No store is at the path of the base. | Put the base back at its path, or move both folders together. |
+| `the base ... was not closed cleanly` | A writer of the base stopped without a clean close. | Open the base once with a writer, then close it. |
+| `the base ... was packed at ..., after the fork tid` | A pack of the base removed revisions that the fork reads. | The fork is lost. Make a new fork. |
+| `... is not the base of the fork` | The store at the path of the base does not hold the transaction of the fork tid. | Put the right base at the path. |
+| `the base wrote the durable namespace ...` | The base wrote a namespace after the fork tid, and the fork has no copy of it. | Make a new fork. |
+| `the store or its blob directory is locked by another open store` | A writer holds the base. | Stop the writer. |
+
+## What a fork cannot do yet
+
+- A pack of a fork raises `StorageError`, and `zoe pack` on a fork exits with 1. The fork keeps every record.
+- Do not pack the base after the fork tid while you need the fork: the fork then refuses to open. This holds also for a pack that already runs when `Storage.fork` makes the fork.
+- A fork keeps no derivation: a write of a derivation on a fork raises `StorageError`, and a read finds none.
+- The first commit of a fork that writes a KV namespace copies that namespace of the base. When a row of the base namespace does not read, or the base wrote the namespace after the fork tid, the commit fails and the storage of the fork stops all commits until you open it again.
+- `zoe verify` checks a fork through its base and reports its fork tid. The other tools have no rules for a fork yet: `zoe backup`, `zoe scrub`, `zoe migrate` and Loupe.
+- `zoe serve` does not make a fork. Make it with `zoe fork`, then serve its folder.

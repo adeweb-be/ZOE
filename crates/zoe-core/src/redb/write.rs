@@ -23,12 +23,12 @@ use crate::format::{self, Compression, KeySpace};
 use crate::kv::{Flavour, Swept};
 use crate::types::{Oid, Tid};
 
-/// Return the frame of `payload` under `key` in the key space `space`, on
-/// the main branch, with no previous serial. The blob records, the
-/// transaction rows, the sequence rows and the namespace rows have such
-/// frames.
-pub(super) fn main_frame(space: KeySpace, key: &[u8], payload: &[u8]) -> Vec<u8> {
-    format::encode_frame(space, key, format::MAIN_BRANCH, Tid::ZERO, payload)
+/// Return the frame of `payload` under `key` in the key space `space`,
+/// with the branch id `branch` and no previous serial. The blob records,
+/// the transaction rows, the sequence rows and the namespace rows have
+/// such frames.
+pub(super) fn new_frame(space: KeySpace, key: &[u8], branch: u32, payload: &[u8]) -> Vec<u8> {
+    format::encode_frame(space, key, branch, Tid::ZERO, payload)
 }
 
 /// How a write commits.
@@ -72,6 +72,11 @@ pub(super) struct RedbWrite<'a> {
     /// The next oid that `meta` held when the write began, read at the
     /// first put. No record has this oid or a greater one.
     fresh: Option<Oid>,
+    /// The branch id of the frames that the write makes.
+    branch: u32,
+    /// The fork tid of an overlay. A put whose previous serial is at or
+    /// before it changes an object of the base.
+    fork_tid: Option<Tid>,
 }
 
 /// What a write did to the records of one oid.
@@ -103,6 +108,8 @@ impl<'a> RedbWrite<'a> {
             pack_watermark: None,
             touched: BTreeMap::new(),
             fresh: None,
+            branch: backend.branch(),
+            fork_tid: backend.fork_tid(),
         }
     }
 
@@ -121,28 +128,34 @@ impl<'a> RedbWrite<'a> {
         oid: Oid,
         removed: bool,
     ) -> Result<()> {
-        Self::touch_put(touched, records, oid, Tid::ZERO, None, removed)
+        Self::touch_put(touched, records, oid, Tid::ZERO, None, None, removed)
     }
 
     /// Note that the write touches `oid`, as `touch` does. `prev` is the
     /// serial of the previous record of the put, or `Tid::ZERO`. An oid at
     /// or after `fresh`, the next oid of `meta`, has no record, so the
-    /// note reads nothing for it.
+    /// note reads nothing for it. In an overlay whose fork tid is
+    /// `fork_tid`, a previous serial at or before the fork tid is a record
+    /// of the base: the oid has a record in the view of the fork.
+    #[allow(clippy::too_many_arguments)]
     fn touch_put(
         touched: &mut BTreeMap<Oid, Touched>,
         records: &impl ReadableTable<&'static [u8; 16], &'static [u8]>,
         oid: Oid,
         prev: Tid,
         fresh: Option<Oid>,
+        fork_tid: Option<Tid>,
         removed: bool,
     ) -> Result<()> {
         let entry = match touched.entry(oid) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
-                let before = match fresh {
-                    Some(fresh) if oid >= fresh => false,
-                    _ => has_records_from(records, oid, prev)?,
-                };
+                let in_base = prev != Tid::ZERO && fork_tid.is_some_and(|tid| prev <= tid);
+                let before = in_base
+                    || match fresh {
+                        Some(fresh) if oid >= fresh => false,
+                        _ => has_records_from(records, oid, prev)?,
+                    };
                 entry.insert(Touched {
                     before,
                     removed: false,
@@ -196,7 +209,16 @@ impl<'a> RedbWrite<'a> {
         let fresh = self.fresh()?;
         let prev = format::frame_prev(frame);
         let mut records = self.txn.open_table(RECORDS).map_err(backend)?;
-        Self::touch_put(&mut self.touched, &records, oid, prev, fresh, false)?;
+        let fork_tid = self.fork_tid;
+        Self::touch_put(
+            &mut self.touched,
+            &records,
+            oid,
+            prev,
+            fresh,
+            fork_tid,
+            false,
+        )?;
         let old = records
             .insert(&format::record_key(oid, tid), frame)
             .map_err(backend)?
@@ -358,14 +380,23 @@ impl WriteTxn for RedbWrite<'_> {
         new: &mut dyn Iterator<Item = Result<NewPayload<'_>>>,
     ) -> Result<()> {
         let fresh = self.fresh()?;
+        let fork_tid = self.fork_tid;
         // The two tables stay open for all the records of the call.
         let mut records = self.txn.open_table(RECORDS).map_err(backend)?;
         let mut index = self.txn.open_table(TXN_OIDS).map_err(backend)?;
         for record in new {
             let (oid, prev, payload) = record?;
-            Self::touch_put(&mut self.touched, &records, oid, prev, fresh, false)?;
+            Self::touch_put(
+                &mut self.touched,
+                &records,
+                oid,
+                prev,
+                fresh,
+                fork_tid,
+                false,
+            )?;
             let key = format::record_key(oid, tid);
-            let (space, branch) = (KeySpace::Records, format::MAIN_BRANCH);
+            let (space, branch) = (KeySpace::Records, self.branch);
             let frame = match payload {
                 Payload::Pickle(data) => {
                     format::encode_frame_with(space, &key, branch, prev, &data, self.compression)
@@ -392,7 +423,7 @@ impl WriteTxn for RedbWrite<'_> {
     fn put_blob(&mut self, oid: Oid, tid: Tid, blob: &BlobRecord) -> Result<()> {
         let key = format::record_key(oid, tid);
         let payload = format::blob::encode_blob(blob);
-        let frame = main_frame(KeySpace::Blobs, &key, &payload);
+        let frame = new_frame(KeySpace::Blobs, &key, self.branch, &payload);
         self.put_blob_frame(&key, &frame, blob.size)?;
         self.max_oid = self.max_oid.max(Some(oid));
         Ok(())
@@ -431,7 +462,7 @@ impl WriteTxn for RedbWrite<'_> {
         debug_assert_eq!(meta.status, TxnStatus::Committed);
         let key = format::txn_key(meta.tid);
         let payload = format::encode_txn(meta);
-        let frame = main_frame(KeySpace::Txns, &key, &payload);
+        let frame = new_frame(KeySpace::Txns, &key, self.branch, &payload);
         self.put_txn_frame(&key, &frame)?;
         self.written_tid = Some(meta.tid);
         Ok(())
@@ -483,13 +514,15 @@ impl WriteTxn for RedbWrite<'_> {
                 .get(&key)
                 .map_err(backend)?
                 .ok_or(ZoeError::CorruptTxn { tid })?;
-            let frame = format::decode_frame(KeySpace::Txns, &key, old.value()).map_err(|e| {
-                refused(
-                    e,
-                    &format!("transaction row {tid:?}"),
-                    ZoeError::CorruptTxn { tid },
-                )
-            })?;
+            let branch = self.branch;
+            let frame = format::decode_frame_in(KeySpace::Txns, &key, old.value(), branch)
+                .map_err(|e| {
+                    refused(
+                        e,
+                        &format!("transaction row {tid:?}"),
+                        ZoeError::CorruptTxn { tid },
+                    )
+                })?;
             if !frame.slots.is_empty() {
                 return Err(ZoeError::Format(format!(
                     "transaction row {tid:?} has typed-field slots, which this build cannot rewrite"
@@ -525,7 +558,7 @@ impl WriteTxn for RedbWrite<'_> {
 
     fn put_sequence_end(&mut self, name: &str, end: u64) -> Result<()> {
         let payload = format::encode_sequence(end);
-        let frame = main_frame(KeySpace::Sequences, name.as_bytes(), &payload);
+        let frame = new_frame(KeySpace::Sequences, name.as_bytes(), self.branch, &payload);
         let mut sequences = self.txn.open_table(SEQUENCES).map_err(backend)?;
         let old = sequences
             .insert(name, frame.as_slice())
@@ -536,7 +569,7 @@ impl WriteTxn for RedbWrite<'_> {
     }
 
     fn put_kv(&mut self, flavour: Flavour, row: &[u8], payload: &[u8]) -> Result<()> {
-        self.change += kv::put(&self.txn, flavour, row, payload)?;
+        self.change += kv::put(&self.txn, flavour, row, payload, self.branch)?;
         Ok(())
     }
 
@@ -551,13 +584,14 @@ impl WriteTxn for RedbWrite<'_> {
     }
 
     fn sweep_kv(&mut self, now: u64, limit: usize) -> Result<Swept> {
-        let (swept, change) = kv::sweep(&self.txn, now, limit)?;
+        let (swept, change) = kv::sweep(&self.txn, now, limit, self.branch)?;
         self.change += change;
         Ok(swept)
     }
 
     fn put_text(&mut self, key: &[u8], prev: Tid, payload: &[u8]) -> Result<()> {
-        self.change += text::put(&self.txn, key, prev, payload, self.compression)?;
+        let (compression, branch) = (self.compression, self.branch);
+        self.change += text::put(&self.txn, key, prev, payload, compression, branch)?;
         Ok(())
     }
 

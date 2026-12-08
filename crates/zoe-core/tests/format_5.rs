@@ -4,7 +4,8 @@
 //! the log and the stored forms of the mechanisms of phase 7: forks (ADR
 //! 0063), the outbox and the derivations (ADR 0064), encryption at rest
 //! (ADR 0065), and the retention window, the marks and the kept revisions
-//! (ADR 0066). Of these mechanisms, this build has the derivations only.
+//! (ADR 0066). Of these mechanisms, this build has forks and the
+//! derivations.
 //!
 //! - Each declared key and payload encodes, then decodes back to its
 //!   value. The byte order of the keys is the order that its record
@@ -15,7 +16,9 @@
 //!   declared table, written by the test hook, fails every kind of open
 //!   with `Format`, and the message names the mechanism, unless the build
 //!   has the mechanism: the card of each mechanism removes its refusal
-//!   (ADR 0067, section 3). The read-only
+//!   (ADR 0067, section 3). A lone fork row then fails every open with
+//!   `Fork`, because the open of a fork reads its rows: `tests/forks.rs`
+//!   tests the open of a fork. The read-only
 //!   opens change no byte, and `zoe migrate` reports the store as current.
 //!   The order of the refusals is the order of ADR 0067, section 3.
 //! - A frame with the encrypted flag, or with a flag that the build does
@@ -851,20 +854,38 @@ fn every_open_refuses(dir: &Path, name: &str, mechanism: &str) {
 }
 
 /// The mechanisms that this build has: their declarations refuse no open.
-const BUILT: [&str; 1] = ["the derivations"];
+const BUILT: [&str; 2] = ["forks", "the derivations"];
+
+/// Check that the declaration `name` of a mechanism that this build has
+/// refuses no open of the store in `dir`. A fork row without the other
+/// fork rows fails every open with `Fork`, and the read-only opens change
+/// no byte. Each open of a store with another declaration succeeds.
+fn every_open_takes(dir: &Path, held: Held, name: &str) {
+    let lone_fork_row = matches!(held, Held::Row) && name.starts_with("fork_");
+    let check = |kind: &str, opened: zoe_core::Result<Store>| match opened {
+        Err(ZoeError::Fork(text)) if lone_fork_row => {
+            assert!(text.contains("the fork row"), "the {kind} open: {text}");
+        }
+        Err(error) => panic!("the {kind} open of a store with {name}: {error}"),
+        Ok(_) if lone_fork_row => panic!("the {kind} open of a store with {name} opened"),
+        Ok(_) => {}
+    };
+    let before = tree(dir);
+    for (kind, open) in READ_ONLY {
+        check(kind, open(dir));
+        if lone_fork_row {
+            assert!(tree(dir) == before, "the {kind} open changed a byte");
+        }
+    }
+    check("writer", Store::open(dir));
+}
 
 #[test]
 fn each_declaration_fails_every_kind_of_open_and_names_its_mechanism() {
     for (held, name, mechanism) in DECLARATIONS {
         let dir = store_with(held, name);
         if BUILT.contains(&mechanism) {
-            for (kind, open) in READ_ONLY {
-                assert!(open(&dir).is_ok(), "the {kind} open of a store with {name}");
-            }
-            assert!(
-                Store::open(&dir).is_ok(),
-                "the writer open of a store with {name}"
-            );
+            every_open_takes(&dir, held, name);
             continue;
         }
         every_open_refuses(&dir, name, mechanism);
@@ -883,15 +904,21 @@ fn the_first_declaration_in_the_order_of_the_refusals_gives_the_message() {
             "encryption",
             "encryption at rest",
         ),
+        // This build has forks and the derivations: their rows, the marker
+        // and their table give no refusal.
         (
             &[(Held::Table, "outbox"), (Held::Row, "fork_tid")],
-            "fork_tid",
-            "forks",
+            "outbox",
+            "the outbox",
         ),
         (
-            &[(Held::Table, "derivations"), (Held::Marker, "marker")],
-            "marker",
-            "forks",
+            &[
+                (Held::Table, "pack_window"),
+                (Held::Table, "derivations"),
+                (Held::Marker, "marker"),
+            ],
+            "pack_window",
+            "the retention window",
         ),
         (
             &[

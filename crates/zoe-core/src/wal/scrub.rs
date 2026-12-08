@@ -31,11 +31,12 @@ impl Logged {
     ) -> ControlFlow<()> {
         let core = &self.core;
         let folded = core.redb.last_tid();
+        let branch = core.redb.branch();
         let mut before = Tid::ZERO;
         for used in core.segments.uses() {
             if used.last > folded {
                 let mut faults = Vec::new();
-                read_use(&used, folded, before, each, &mut faults)?;
+                read_use(&used, folded, before, branch, each, &mut faults)?;
                 if core.segments.holds(used.seg.number, used.epoch) {
                     for (tid, problem) in faults {
                         each(LogItem::Fault { tid, problem })?;
@@ -53,11 +54,12 @@ impl Logged {
 /// that it names: the last tid of an entry whose body fails, or the tid
 /// before an entry whose header fails. `before` is the last tid of the use
 /// before. A header that fails ends the read of the use: it gives the
-/// length of its entry.
+/// length of its entry. `branch` is the branch id of the store.
 fn read_use(
     used: &Use,
     folded: Tid,
     mut before: Tid,
+    branch: u32,
     each: &mut dyn FnMut(LogItem) -> ControlFlow<()>,
     faults: &mut Vec<(Tid, String)>,
 ) -> ControlFlow<()> {
@@ -98,7 +100,7 @@ fn read_use(
         };
         let next = offset.saturating_add(len);
         if header.last > folded {
-            match read_entry(seg, offset, len, &header) {
+            match read_entry(seg, offset, len, &header, branch) {
                 Ok(frames) => each(LogItem::Entry { bytes: len, frames })?,
                 Err(problem) => faults.push((header.last, problem)),
             }
@@ -109,13 +111,14 @@ fn read_use(
 }
 
 /// Read the entry of `len` bytes at `offset` of `seg`, whose header is
-/// `header`, and check its body and each of its frames. Return the number
-/// of its frames, or the text of a fault.
+/// `header`, and check its body and each of its frames with the branch id
+/// `branch`. Return the number of its frames, or the text of a fault.
 fn read_entry(
     seg: &super::Seg,
     offset: u64,
     len: u64,
     header: &EntryHeader,
+    branch: u32,
 ) -> Result<u64, String> {
     let len = usize::try_from(len).map_err(|_| "the entry is longer than the memory".to_owned())?;
     let mut bytes = vec![0; len];
@@ -146,7 +149,7 @@ fn read_entry(
         ops: 0..count,
         bytes: 0,
     };
-    fold::check(std::slice::from_ref(&picked))
+    fold::check(std::slice::from_ref(&picked), branch)
         .map_err(|error| format!("a frame of the entry fails its checksum: {error}"))?;
     Ok(frames)
 }

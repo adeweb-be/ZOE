@@ -56,8 +56,8 @@ use crate::backend::{BeforeSync, BlobRecord};
 use crate::error::{Result, ZoeError};
 use crate::format::FrameError;
 use crate::format::blob::{
-    BLOB_DIR, LAYOUT, LAYOUT_FILE, NEW_LAYOUT_FILE, TMP_DIR, blob_name, decode_intent,
-    encode_intent, intent_name, intent_tid, oid_dir,
+    BLOB_DIR, LAYOUT, LAYOUT_FILE, NEW_LAYOUT_FILE, TMP_DIR, blob_name, decode_intent_in,
+    encode_intent_in, intent_name, intent_tid, oid_dir,
 };
 use crate::store::Opened;
 use crate::types::{Oid, Tid};
@@ -87,6 +87,8 @@ pub(crate) struct BlobStore {
     /// The waiting blobs and the kept intent files. The backend shares it,
     /// to place the blobs before a durable commit.
     waiting: Arc<Waiting>,
+    /// The branch id of the store: the intent files carry it.
+    branch: u32,
 }
 
 /// The blobs of the deferred commits that defer their blobs, and the intent
@@ -106,6 +108,8 @@ pub(crate) struct Waiting {
     /// The intent files of the deferred commits that no durable commit
     /// covers yet. The holder of this mutex takes no other lock.
     kept: Mutex<Vec<String>>,
+    /// The branch id of the store: the intent files carry it.
+    branch: u32,
 }
 
 /// The waiting blobs, and the outcome of the placements.
@@ -130,21 +134,31 @@ struct WaitingBlob {
 }
 
 impl BlobStore {
-    /// Return the blob store of the store directory `dir`. This reads
-    /// nothing: `open` checks the store directory.
+    /// Return the blob store of the store directory `dir` of a store that
+    /// is not a fork. This reads nothing: `open` checks the store
+    /// directory.
+    #[cfg(test)]
     pub(crate) fn new(dir: Arc<dyn Dir>) -> Self {
+        Self::new_in(dir, crate::format::MAIN_BRANCH)
+    }
+
+    /// Return the blob store of the store directory `dir` of the store
+    /// whose branch id is `branch`, as `new` does.
+    pub(crate) fn new_in(dir: Arc<dyn Dir>, branch: u32) -> Self {
         let waiting = Arc::new(Waiting {
             dir: Arc::clone(&dir),
             next_temp: AtomicU64::new(0),
             state: Mutex::new(WaitingState::default()),
             fresh: Mutex::new(BTreeSet::new()),
             kept: Mutex::new(Vec::new()),
+            branch,
         });
         Self {
             dir,
             ready: Mutex::new(false),
             dir_lock: Mutex::new(None),
             waiting,
+            branch,
         }
     }
 
@@ -420,6 +434,41 @@ impl BlobStore {
         Ok(blob)
     }
 
+    /// Stage a copy of the committed blob file of `oid` at `tid` of the
+    /// blob store `source`, another store, with its blob record `record`.
+    /// The undo of a fork stages a blob of its base with it. The call
+    /// copies the bytes into a new temporary file and syncs it. It never
+    /// makes a hard link: the base can be on another filesystem, and a link
+    /// changes the inode of the base. A missing file is a corrupt blob.
+    pub(crate) fn copy_from(
+        &self,
+        store: Weak<Opened>,
+        source: &BlobStore,
+        oid: Oid,
+        tid: Tid,
+        record: BlobRecord,
+    ) -> Result<PendingBlob> {
+        self.make_ready()?;
+        source.waiting.place_for(oid, tid)?;
+        let committed = blob_name(oid, tid);
+        let mut from = source
+            .dir
+            .read_file(&committed)
+            .map_err(|e| missing_is_corrupt(e, oid, tid))?;
+        let temp = self.new_temp_name();
+        let mut file = self.dir.create_file(&temp)?;
+        // The blob owns the new file from here, so an error removes it.
+        let blob = PendingBlob {
+            store,
+            temp: Some(temp),
+            record,
+            linked: false,
+        };
+        io::copy(&mut from, &mut file)?;
+        file.sync()?;
+        Ok(blob)
+    }
+
     /// Return the name of the file at `path` in `blobs/tmp/`. Return `None`
     /// when `path` is not in `blobs/tmp/`, or when it names a file that the
     /// core makes there: a temporary file, an intent file or the new
@@ -470,7 +519,7 @@ impl BlobStore {
         }
         let intent = intent_name(tid);
         let oids: Vec<Oid> = blobs.keys().copied().collect();
-        self.write_synced(&intent, &encode_intent(tid, &oids))?;
+        self.write_synced(&intent, &encode_intent_in(tid, &oids, self.branch))?;
         self.dir.sync_dir_at(TMP_DIR)?;
 
         for (&oid, blob) in blobs.iter_mut() {
@@ -558,7 +607,7 @@ impl BlobStore {
         }
         let named: Vec<Oid> = named.into_iter().collect();
         let temp = self.new_temp_name();
-        self.write_synced(&temp, &encode_intent(tid, &named))?;
+        self.write_synced(&temp, &encode_intent_in(tid, &named, self.branch))?;
         self.dir.rename(&temp, &intent)?;
         self.dir.sync_dir_at(TMP_DIR)?;
         Ok(intent)
@@ -630,7 +679,7 @@ impl BlobStore {
     /// Read the intent file `name` of `tid`, and return the oids that it
     /// names. Return `None` when the intent does not decode.
     fn read_intent(&self, name: &str, tid: Tid) -> Result<Option<Vec<Oid>>> {
-        read_intent(&*self.dir, name, tid)
+        read_intent(&*self.dir, name, tid, self.branch)
     }
 }
 
@@ -783,17 +832,17 @@ impl Waiting {
         if !self.dir.exists(name)? {
             let named: Vec<Oid> = named.into_iter().collect();
             let mut file = self.dir.create_file(name)?;
-            file.write_all(&encode_intent(tid, &named))?;
+            file.write_all(&encode_intent_in(tid, &named, self.branch))?;
             file.flush()?;
             return Ok(());
         }
-        if let Some(old) = read_intent(&*self.dir, name, tid)? {
+        if let Some(old) = read_intent(&*self.dir, name, tid, self.branch)? {
             named.extend(old);
         }
         let named: Vec<Oid> = named.into_iter().collect();
         let temp = self.new_temp_name();
         let mut file = self.dir.create_file(&temp)?;
-        file.write_all(&encode_intent(tid, &named))?;
+        file.write_all(&encode_intent_in(tid, &named, self.branch))?;
         file.sync()?;
         drop(file);
         self.dir.rename(&temp, name)?;
@@ -816,21 +865,23 @@ impl BeforeSync for Waiting {
     }
 }
 
-/// Read the intent file `name` of `tid` in `dir`, and return the oids that
-/// it names. Return `None` when the intent does not decode. An intent that
-/// passes its checksum with a header that this build does not read, a
-/// flag, a codec or a branch id other than 0, fails with `Format`: a build
-/// with a mechanism of format 5 wrote it (ADR 0067).
-fn read_intent(dir: &dyn Dir, name: &str, tid: Tid) -> Result<Option<Vec<Oid>>> {
+/// Read the intent file `name` of `tid` in `dir`, the blob directory of
+/// the store whose branch id is `own`, and return the oids that it names.
+/// Return `None` when the intent does not decode. An intent that passes
+/// its checksum with a header that this build does not read, a flag or a
+/// codec, fails with `Format`: a build with a mechanism of format 5 wrote
+/// it (ADR 0067). So does an intent with another branch id: another store
+/// wrote it.
+fn read_intent(dir: &dyn Dir, name: &str, tid: Tid, own: u32) -> Result<Option<Vec<Oid>>> {
     let mut bytes = Vec::new();
     dir.read_file(name)?.read_to_end(&mut bytes)?;
-    match decode_intent(tid, &bytes) {
+    match decode_intent_in(tid, &bytes, own) {
         Ok(oids) => Ok(Some(oids)),
         Err(FrameError::Unsupported { offset, value }) => Err(ZoeError::Format(format!(
             "the intent file {name}: header byte {offset} is {value:#04x}, which this build cannot read"
         ))),
         Err(FrameError::Branch(branch)) => Err(ZoeError::Format(format!(
-            "the intent file {name}: the branch id is {branch}, and this build does not have forks"
+            "the intent file {name}: the branch id is {branch}, and the store has the branch id {own}"
         ))),
         Err(_) => Ok(None),
     }
