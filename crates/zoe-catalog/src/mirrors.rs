@@ -376,7 +376,8 @@ type TextPart = ();
 pub struct Mirrors {
     shared: Arc<Shared>,
     thread: Mutex<Option<JoinHandle<()>>>,
-    /// The text indexes, when the store has a directory (ADR 0060).
+    /// The text indexes, when the store has a directory and is not
+    /// encrypted (ADR 0060, ADR 0065).
     #[cfg(feature = "text")]
     texts: Option<crate::text::Texts>,
 }
@@ -398,7 +399,7 @@ impl Mirrors {
         counters: Arc<Counters>,
     ) -> Mirrors {
         #[cfg(feature = "text")]
-        let texts = config.text.dir.is_some().then(|| {
+        let texts = (config.text.dir.is_some() && !encrypted(&open)).then(|| {
             crate::text::Texts::start(
                 Arc::clone(&open),
                 published,
@@ -454,7 +455,8 @@ impl Mirrors {
         }
     }
 
-    /// The text indexes of the store, when it has a directory.
+    /// The text indexes of the store, when it has a directory and is not
+    /// encrypted.
     #[cfg(feature = "text")]
     pub fn texts(&self) -> Option<&crate::text::Texts> {
         self.texts.as_ref()
@@ -1065,6 +1067,15 @@ impl Weakly<'_> {
             None => Err("the store is closed".into()),
         }
     }
+}
+
+/// Tells if the store that `open` gives is encrypted. An encrypted store
+/// gets no text index: its `text/` would hold the words of the texts in
+/// plain bytes (ADR 0065, section 10). The catalog mirror stays: it lives
+/// in memory.
+#[cfg(feature = "text")]
+fn encrypted(open: &Opener) -> bool {
+    open().is_some_and(|reads| reads.store().is_some_and(zoe_core::Store::is_encrypted))
 }
 
 impl Reads for Weakly<'_> {

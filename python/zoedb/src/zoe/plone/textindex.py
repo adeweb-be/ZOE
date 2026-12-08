@@ -87,7 +87,8 @@ query reads them: the step indexes the catalog into them in batches of
 old indexes serve. The last batch puts them in place, in the commit of the
 caller. An import after a failure halfway finishes the work. It refuses
 with `Unsupported`, and changes nothing, an instance without the backend
-`catalog` and a storage without the extension `text`.
+`catalog`, a storage without the extension `text` and an encrypted store
+(ADR 0065, section 10): the site keeps ZCTextIndex.
 `zoe.plone:text-uninstall` fills pending ZCTextIndex indexes with the same
 attributes and lexicons in the same way, then stages a clear delta for
 each `ZoeTextIndex` and puts the ZCTextIndex indexes in place.
@@ -1240,6 +1241,30 @@ def _check_site(tool):
     _check(jar.db().storage)
 
 
+def _check_plain(tool):
+    """Raise `Unsupported` when the store of the catalog of `tool`, or the
+    base of a test storage, is encrypted. An encrypted store has no text
+    index: its `text/` would hold the words in plain bytes (ADR 0065,
+    section 10). `text_info` on an encrypted store raises `Unsupported`
+    before it reads anything, and on a store that is not encrypted it
+    raises no `Unsupported`, so its answer tells them apart."""
+    catalog = aq_base(tool)._catalog
+    jar = catalog._p_jar or aq_base(tool)._p_jar
+    found = _chain(jar.db().storage)
+    base = found[1] if found is not None else jar.db().storage
+    tid = _next(base.lastTransaction())
+    try:
+        base.text_info(catalog._p_oid or p64(0), TEXT_INDEXES[0], tid)
+    except Unsupported as error:
+        raise Unsupported(
+            f"ZoeTextIndex refuses an encrypted store, and the site keeps"
+            f" ZCTextIndex: {error}"
+        ) from None
+    except Exception:
+        # Any other answer: the store is not encrypted.
+        pass
+
+
 def _reindex(tool, keys, step):
     """Index each catalogued object of `tool` in the indexes of the keys
     `keys`, with a commit after each `BATCH_SIZE` objects. The objects of
@@ -1342,6 +1367,7 @@ def install_text(setup, mode="enhanced"):
     tool = site.portal_catalog
     mode = _mode(mode)
     _check_site(tool)
+    _check_plain(tool)
     from zoe.plone import register_text_index
 
     register_text_index()
