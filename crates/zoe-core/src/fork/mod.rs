@@ -14,6 +14,11 @@
 //! then on. A durable namespace that the base wrote after F, and that the
 //! overlay does not hold, fails its reads with `Fork`.
 //!
+//! A value of a derivation of a record at or before F reads from the base
+//! when the overlay has no value under its key (ADR 0064, section 11). A
+//! put goes to the overlay, also for a record of the base. A delete, a
+//! drop and the retention of a put act on the overlay only.
+//!
 //! The outbox of a fork is the outbox of the overlay (ADR 0064, section
 //! 11). The overlay starts with no message and no consumer, and a read
 //! never falls through to the base. So a fork delivers no message of the
@@ -24,21 +29,21 @@
 //! id of the overlay. So each reader checks every frame of a fork with one
 //! branch id.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::backend::{
-    Backend, BatchPlan, BeforeSync, BlobRecord, Bytes, Framed, NewPayload, NewRecord, Record,
-    RecordEncoding, RecordMeta, TxnIter, TxnMeta, TxnRecords, Walk, WriteTxn,
+    Backend, BatchPlan, BeforeSync, BlobRecord, Bytes, DerivationWrite, Framed, NewPayload,
+    NewRecord, Record, RecordEncoding, RecordMeta, TxnIter, TxnMeta, TxnRecords, Walk, WriteTxn,
 };
 use crate::clock::Clock;
 use crate::commit::Observer;
 use crate::error::{Result, ZoeError};
 use crate::format::declared::StoredFormat;
-use crate::format::{self, KeySpace, fork};
+use crate::format::{self, KeySpace, fork, outbox};
 use crate::kv::{self, Flavour, Swept};
 use crate::pack::PackCap;
 use crate::scrub::{LogItem, ScanRow, Table};
@@ -302,6 +307,87 @@ impl ForkBackend {
         }
         Ok(())
     }
+
+    /// Tell if a part of a value of the base, under `key`, reads through
+    /// the fork: its record is at or before F, and the overlay holds no
+    /// value under the key of the value. `held` keeps the answer of the
+    /// overlay for each value. A key that does not parse reads, so the
+    /// reader reports it.
+    fn falls_through(&self, key: &[u8], held: &mut HashMap<Bytes, bool>) -> Result<bool> {
+        let Some(parsed) = outbox::split_derivation_key(key) else {
+            return Ok(true);
+        };
+        if parsed.tid > self.tid {
+            return Ok(false);
+        }
+        let value = &key[..key.len() - 4];
+        if let Some(&found) = held.get(value) {
+            return Ok(!found);
+        }
+        let (start, end) = (part_key(value, 0), part_key(value, u32::MAX));
+        let found = !self
+            .overlay
+            .derivation_rows(Included(&start), Included(&end), false, 1)?
+            .is_empty();
+        held.insert(value.to_vec(), found);
+        Ok(!found)
+    }
+
+    /// Return the key without the number of the part of each value of
+    /// `oid` and `kind` in the overlay, of a record of the base other than
+    /// `tid`, whose next record in the base at or before F is before
+    /// `dead_before`: the retention of a put (ADR 0064, section 8). The
+    /// overlay finds the deaths that its own records give.
+    fn dead_in_base(&self, oid: Oid, tid: Tid, kind: &str, dead_before: Tid) -> Result<Vec<Bytes>> {
+        let end = format::record_key(oid, self.bound()).to_vec();
+        let mut from: Bound<Vec<u8>> = Included(oid.0.to_be_bytes().to_vec());
+        let mut deaths: BTreeMap<Tid, Option<Tid>> = BTreeMap::new();
+        let mut dead = Vec::new();
+        loop {
+            let rows = self.overlay.derivation_rows(
+                as_slice(&from),
+                Excluded(end.as_slice()),
+                false,
+                COPY_CHUNK,
+            )?;
+            let full = rows.len() == COPY_CHUNK;
+            for (key, _) in &rows {
+                let Some(parsed) = outbox::split_derivation_key(key) else {
+                    continue;
+                };
+                if parsed.oid != oid || parsed.kind != kind || parsed.tid == tid || parsed.part != 0
+                {
+                    continue;
+                }
+                let death = match deaths.get(&parsed.tid) {
+                    Some(&death) => death,
+                    None => {
+                        let after = Tid(parsed.tid.0.saturating_add(1));
+                        let (_, death) = self.base().load_before_next(oid, after)?;
+                        let death = death.filter(|&death| death <= self.tid);
+                        deaths.insert(parsed.tid, death);
+                        death
+                    }
+                };
+                if death.is_some_and(|death| death < dead_before) {
+                    dead.push(key[..key.len() - 4].to_vec());
+                }
+            }
+            match rows.last() {
+                Some((last, _)) if full => from = Excluded(last.clone()),
+                _ => return Ok(dead),
+            }
+        }
+    }
+}
+
+/// Return the key of the part `part` of the value whose key without the
+/// number of the part is `value`.
+fn part_key(value: &[u8], part: u32) -> Vec<u8> {
+    let mut key = Vec::with_capacity(value.len() + 4);
+    key.extend_from_slice(value);
+    key.extend_from_slice(&part.to_be_bytes());
+    key
 }
 
 fn as_slice(bound: &Bound<Vec<u8>>) -> Bound<&[u8]> {
@@ -436,6 +522,10 @@ impl WriteTxn for ForkWrite<'_> {
         self.inner.migrate_format()
     }
 
+    fn remove_derivations(&mut self, oid: Oid, tid: Tid) -> Result<u64> {
+        self.inner.remove_derivations(oid, tid)
+    }
+
     fn put_message(&mut self, key: &[u8], payload: &[u8]) -> Result<()> {
         self.inner.put_message(key, payload)
     }
@@ -538,6 +628,10 @@ impl Backend for ForkBackend {
 
     fn branch(&self) -> u32 {
         self.overlay.branch()
+    }
+
+    fn overlay(&self) -> Option<&dyn Backend> {
+        Some(&*self.overlay)
     }
 
     fn begin_write(&self) -> Result<Box<dyn WriteTxn + '_>> {
@@ -686,9 +780,9 @@ impl Backend for ForkBackend {
         })
     }
 
-    /// The overlay is never packed (ADR 0063, section 13), and a pack of
-    /// the base stops at F while the fork is open. So this is the
-    /// watermark of the base, at or before F.
+    /// The larger of the watermarks of the overlay and of the base. A pack
+    /// of the base stops at F while the fork is open, and a pack of the
+    /// overlay packs at a tid after F (ADR 0063, section 7).
     fn pack_watermark(&self) -> Result<Tid> {
         Ok(self
             .overlay
@@ -1041,6 +1135,124 @@ impl Backend for ForkBackend {
 
     fn stored_format(&self) -> Result<Option<StoredFormat>> {
         self.overlay.stored_format()
+    }
+
+    /// A put goes to the overlay, also for a record of the base: the call
+    /// checks a record at or before F in the base, and the overlay checks
+    /// a record after F. A delete and a drop act on the overlay only. The
+    /// retention of a put removes the values of the overlay that are dead:
+    /// the overlay finds the deaths that its records give, then the call
+    /// removes the values whose next record is a record of the base.
+    fn write_derivations(&self, write: &DerivationWrite<'_>) -> Result<u64> {
+        let DerivationWrite::Put {
+            oid,
+            tid,
+            kind,
+            dead_before,
+            ..
+        } = *write
+        else {
+            return self.overlay.write_derivations(write);
+        };
+        if tid <= self.tid {
+            match self.base().load_serial(oid, tid)? {
+                Some(data) if !data.is_empty() => {}
+                _ => return Err(ZoeError::NoRecord { oid, tid }),
+            }
+        }
+        let mut removed = self.overlay.write_derivations(write)?;
+        if let Some(dead_before) = dead_before {
+            for value in self.dead_in_base(oid, tid, kind, dead_before)? {
+                removed += self
+                    .overlay
+                    .write_derivations(&DerivationWrite::Delete { prefix: &value })?;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// The values of the overlay, and the values of the base of the records
+    /// at or before F whose key the overlay does not hold, with the branch
+    /// id of the overlay.
+    fn derivation_rows(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        reverse: bool,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        let mut out = Vec::new();
+        let mut overlay: VecDeque<(Bytes, Bytes)> = VecDeque::new();
+        let mut base: VecDeque<(Bytes, Bytes)> = VecDeque::new();
+        let mut overlay_range = (to_owned(from), to_owned(to));
+        let mut base_range = (to_owned(from), to_owned(to));
+        let (mut overlay_done, mut base_done) = (limit == 0, limit == 0);
+        let mut held: HashMap<Bytes, bool> = HashMap::new();
+        // Each read moves its range past the last key that it gave: the
+        // start of a forward scan, the end of a reverse scan.
+        let next = |range: &mut (Bound<Vec<u8>>, Bound<Vec<u8>>), last: &[u8]| {
+            if reverse {
+                range.1 = Excluded(last.to_vec());
+            } else {
+                range.0 = Excluded(last.to_vec());
+            }
+        };
+        while out.len() < limit {
+            if overlay.is_empty() && !overlay_done {
+                let (start, end) = &overlay_range;
+                let rows =
+                    self.overlay
+                        .derivation_rows(as_slice(start), as_slice(end), reverse, limit)?;
+                overlay_done = rows.len() < limit;
+                if let Some((last, _)) = rows.last() {
+                    next(&mut overlay_range, last);
+                }
+                overlay.extend(rows);
+            }
+            if base.is_empty() && !base_done {
+                let (start, end) = &base_range;
+                let rows =
+                    self.base()
+                        .derivation_rows(as_slice(start), as_slice(end), reverse, limit)?;
+                base_done = rows.len() < limit;
+                if let Some((last, _)) = rows.last() {
+                    next(&mut base_range, last);
+                }
+                for (key, frame) in rows {
+                    if self.falls_through(&key, &mut held)? {
+                        let frame = self.relabel(KeySpace::Derivations, &key, frame);
+                        base.push_back((key, frame));
+                    }
+                }
+                if base.is_empty() && !base_done {
+                    continue;
+                }
+            }
+            let take_overlay = match (overlay.front(), base.front()) {
+                (Some(o), Some(b)) => (o.0 <= b.0) != reverse,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            let row = if take_overlay {
+                overlay.pop_front()
+            } else {
+                base.pop_front()
+            };
+            out.extend(row);
+        }
+        Ok(out)
+    }
+
+    /// The table of the overlay: a fork that took no put has none, also
+    /// when its base has values.
+    fn has_derivations(&self) -> Result<bool> {
+        self.overlay.has_derivations()
+    }
+
+    #[cfg(feature = "testing")]
+    fn write_derivation_stored(&self, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
+        self.overlay.write_derivation_stored(key, bytes)
     }
 
     /// The messages of the overlay alone: a read of the outbox never falls

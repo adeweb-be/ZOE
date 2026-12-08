@@ -118,13 +118,32 @@ fn values(keys: &[Vec<u8>]) -> u64 {
     count
 }
 
+/// The store of a write of the derivations: the branch id of its frames,
+/// and the fork tid of an overlay.
+#[derive(Clone, Copy)]
+pub(super) struct Writer {
+    pub(super) branch: u32,
+    pub(super) fork_tid: Option<Tid>,
+}
+
 /// Check, in `txn`, that the record of `oid` at `tid` exists and is not a
 /// deletion, in `records` or else in `backlog`. Else fail with `NoRecord`.
+/// An overlay holds no record at or before its fork tid: the fork checks
+/// such a record in its base before this write (ADR 0063).
 ///
 /// The write holds the single writer of redb, so no slice of the fold and
 /// no pack batch commits during it. A record of the backlog is not in the
 /// tables yet, so no pack can remove it before this write commits.
-fn check_record(txn: &WriteTransaction, backlog: &dyn Backlog, oid: Oid, tid: Tid) -> Result<()> {
+fn check_record(
+    txn: &WriteTransaction,
+    backlog: &dyn Backlog,
+    writer: Writer,
+    oid: Oid,
+    tid: Tid,
+) -> Result<()> {
+    if writer.fork_tid.is_some_and(|fork_tid| tid <= fork_tid) {
+        return Ok(());
+    }
     let key = format::record_key(oid, tid);
     let stored = {
         let records = txn.open_table(RECORDS).map_err(backend)?;
@@ -133,13 +152,14 @@ fn check_record(txn: &WriteTransaction, backlog: &dyn Backlog, oid: Oid, tid: Ti
     };
     let deletion = match stored {
         Some(bytes) => {
-            let frame = format::decode_frame(KeySpace::Records, &key, &bytes).map_err(|e| {
-                refused(
-                    e,
-                    &format!("record of oid {oid:?}, tid {tid:?}"),
-                    ZoeError::CorruptRecord { oid, tid },
-                )
-            })?;
+            let frame = format::decode_frame_in(KeySpace::Records, &key, &bytes, writer.branch)
+                .map_err(|e| {
+                    refused(
+                        e,
+                        &format!("record of oid {oid:?}, tid {tid:?}"),
+                        ZoeError::CorruptRecord { oid, tid },
+                    )
+                })?;
             frame.data.is_empty()
         }
         None => match backlog.record(oid, tid)? {
@@ -185,12 +205,13 @@ fn next_record(
     })
 }
 
-/// Stage `write` in `txn`. Return the number of values that it removed
-/// and the change of the bytes of the rows.
+/// Stage `write` in `txn` of the store `writer`. Return the number of
+/// values that it removed and the change of the bytes of the rows.
 pub(super) fn stage(
     txn: &WriteTransaction,
     write: &DerivationWrite<'_>,
     backlog: &dyn Backlog,
+    writer: Writer,
 ) -> Result<(u64, i64)> {
     match *write {
         DerivationWrite::Put {
@@ -202,7 +223,7 @@ pub(super) fn stage(
             dead_before,
             before_commit,
         } => {
-            check_record(txn, backlog, oid, tid)?;
+            check_record(txn, backlog, writer, oid, tid)?;
             let mut change = remove(txn, &keys(txn, prefixed(prefix), |_| true)?)?;
             {
                 let mut table = txn.open_table(DERIVATIONS).map_err(backend)?;

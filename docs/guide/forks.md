@@ -63,6 +63,11 @@ The fork names its base by the path that you gave. A relative path stays relativ
 - An undo on the fork can undo a transaction of the base. It writes into the fork. A blob of the base becomes a copy in the fork.
 - A sequence of the fork never gives a value that the base gave before the fork opened.
 - A KV namespace reads from the base until the first commit of the fork that writes it. That commit copies the namespace into the fork.
+- A derivation, such as a scale of `zoe.plone`, reads from the base when the fork has no value under its key. A put, a delete and a drop write into the fork, so a delete or a drop on the fork does not hide a value of the base.
+
+## Pack a fork
+
+A pack of a fork packs only what the fork wrote: `db.pack()` on a fork, and `zoe pack --path` on the folder of a fork. It never removes a record of the base. An object of the base keeps the newest revision that the fork wrote, also when nothing reaches it any more. A pack at a time before the fork tid removes nothing. `zoe pack --dry-run` reports what the pack of the fork removes.
 
 ## When a fork does not open
 
@@ -79,9 +84,7 @@ Each refusal raises `StorageError` in Python and exits with 1 from `zoe`. The te
 
 ## What a fork cannot do yet
 
-- A pack of a fork raises `StorageError`, and `zoe pack` on a fork exits with 1. The fork keeps every record.
 - Do not pack the base after the fork tid while you need the fork: the fork then refuses to open. This holds also for a pack that already runs when `Storage.fork` makes the fork.
-- A fork keeps no derivation: a write of a derivation on a fork raises `StorageError`, and a read finds none.
 - The first commit of a fork that writes a KV namespace copies that namespace of the base. When a row of the base namespace does not read, or the base wrote the namespace after the fork tid, the commit fails and the storage of the fork stops all commits until you open it again.
 - `zoe verify` checks a fork through its base and reports its fork tid. The other tools have no rules for a fork yet: `zoe backup`, `zoe scrub`, `zoe migrate` and Loupe.
 - `zoe serve` does not make a fork. Make it with `zoe fork`, then serve its folder.

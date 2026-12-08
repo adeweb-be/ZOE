@@ -162,12 +162,6 @@ pub(crate) fn corrupt(prefix: &[u8], key: &[u8]) -> ZoeError {
     }
 }
 
-/// Decode the stored frame `frame` of the delta `key` of a store that is
-/// not a fork, as `decode_in` does with the branch id `MAIN_BRANCH`.
-pub(crate) fn decode(prefix: &[u8], key: &[u8], frame: &[u8]) -> Result<(Tid, Vec<u8>)> {
-    decode_in(prefix, key, frame, format::MAIN_BRANCH)
-}
-
 /// Decode the stored frame `frame` of the delta `key`, a key of the delta
 /// `prefix`, of the store whose branch id is `branch`. Return its previous
 /// serial and its payload. A frame that fails is `CorruptText`.

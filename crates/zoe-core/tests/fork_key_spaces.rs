@@ -12,8 +12,12 @@
 //!   namespace and writes the ephemeral marker, which no read and no
 //!   sweep gives. An expired key of the base stays absent.
 //! - The text deltas read as of the fork tid.
-//! - A fork keeps no derivation: a read finds no value, of the overlay or
-//!   of the base, and each write of a derivation fails with `Fork`.
+//! - A read of a value of a derivation of a record at or before the fork
+//!   tid falls through to the base when the overlay has no value under the
+//!   key. A put goes to the overlay, also for a record of the base, with
+//!   the branch id of the overlay. A delete, a drop and the retention of a
+//!   put act on the overlay only. No value of a record of the base after
+//!   the fork tid reads through the fork.
 //! - A write and a delete on the fork read back and leave the base
 //!   unchanged. The hash of every file of the base does not change.
 
@@ -415,45 +419,164 @@ fn the_text_deltas_read_through_the_fork_as_of_the_fork_tid() {
 }
 
 #[test]
-fn a_fork_keeps_no_derivation_and_refuses_each_write_of_one() {
+fn a_fork_reads_the_derivations_of_its_base_and_writes_its_own() {
     let root = testing::fresh_dir("fork-derivations");
     let base_dir = root.join("base");
-    let (oid, tid) = {
+    let (oid, first, second, later) = {
         let store = Store::open(&base_dir).unwrap();
         let oid = store.new_oid().unwrap();
-        let tid = commit(&store, oid, Tid::ZERO, b"x");
-        store
-            .derivation_put(oid, tid, "preview", "small", b"a value", None)
-            .unwrap();
+        let first = commit(&store, oid, Tid::ZERO, b"x");
+        let second = commit(&store, oid, first, b"y");
+        let later = commit(&store, oid, second, b"z");
+        for (tid, name, value) in [
+            (first, "small", &b"an old value"[..]),
+            (second, "small", b"a value"),
+            (second, "large", b"a large value"),
+            (later, "small", b"a value after the fork"),
+        ] {
+            store
+                .derivation_put(oid, tid, "preview", name, value, None)
+                .unwrap();
+        }
         store.sync().unwrap();
-        (oid, tid)
+        (oid, first, second, later)
     };
     let before = files(&base_dir);
-    Store::create_fork(&base_dir, root.join("fork"), None, None).unwrap();
+    Store::create_fork(&base_dir, root.join("fork"), Some(second), None).unwrap();
     let store = Store::open(root.join("fork")).unwrap();
-    // A read finds no value, of the base or of the overlay.
+    let get = |tid, name| {
+        store
+            .derivation_get(oid, tid, "preview", name)
+            .unwrap()
+            .map(|value| String::from_utf8(value).unwrap())
+    };
+    let list = || {
+        store
+            .derivation_list(oid, "preview")
+            .unwrap()
+            .into_iter()
+            .map(|d| (d.tid, d.name, d.length))
+            .collect::<Vec<_>>()
+    };
+    // A read falls through to the base as of the fork tid.
+    assert_eq!(get(second, "small").as_deref(), Some("a value"));
+    assert_eq!(get(second, "large").as_deref(), Some("a large value"));
+    assert_eq!(get(first, "small").as_deref(), Some("an old value"));
+    assert_eq!(get(later, "small"), None);
     assert_eq!(
-        store.derivation_get(oid, tid, "preview", "small").unwrap(),
-        None
+        list(),
+        [
+            (second, "large".to_owned(), 13),
+            (second, "small".to_owned(), 7),
+            (first, "small".to_owned(), 12),
+        ]
     );
-    assert!(store.derivation_list(oid, "preview").unwrap().is_empty());
-    // Each write fails with `Fork`, also for a record of the overlay.
-    let mine = commit(&store, oid, tid, b"y");
-    for result in [
-        store.derivation_put(oid, mine, "preview", "small", b"another", None),
-        store.derivation_delete(oid, tid, "preview", "small"),
-        store.derivation_drop("preview", 10).map(drop),
-    ] {
-        assert!(matches!(result, Err(ZoeError::Fork(_))), "{result:?}");
-    }
     assert!(!store.has_derivations().unwrap());
+    // A put for a record of the base goes to the overlay, with the branch
+    // id of the overlay.
+    store
+        .derivation_put(
+            oid,
+            second,
+            "preview",
+            "small",
+            b"a value of the fork",
+            None,
+        )
+        .unwrap();
+    assert_eq!(get(second, "small").as_deref(), Some("a value of the fork"));
+    assert!(store.has_derivations().unwrap());
+    let key = testing::derivation_key(oid, second, "preview", "small", 0);
+    let frame = testing::read_derivation_frame(&store, &key).unwrap();
+    let branch = store.fork_info().unwrap().branch;
+    assert_eq!(frame[4..8], branch.to_le_bytes());
+    // A record that the fork does not hold, and a record of the base after
+    // the fork tid, take no value.
+    for tid in [later, Tid(second.0 + 1)] {
+        assert!(matches!(
+            store.derivation_put(oid, tid, "preview", "small", b"v", None),
+            Err(ZoeError::NoRecord { .. })
+        ));
+    }
+    // A delete acts on the overlay only: the value of the base stays.
+    store
+        .derivation_delete(oid, second, "preview", "large")
+        .unwrap();
+    assert_eq!(get(second, "large").as_deref(), Some("a large value"));
+    store
+        .derivation_delete(oid, second, "preview", "small")
+        .unwrap();
+    assert_eq!(get(second, "small").as_deref(), Some("a value"));
+    // A retention acts on the values of the overlay. The value of the
+    // overlay of the record at `first` is dead since `second`, a record of
+    // the base: a put at `second` with a retention of 0 removes it, and the
+    // value of the base reads again.
+    store
+        .derivation_put(oid, first, "preview", "small", b"old in the fork", None)
+        .unwrap();
+    assert_eq!(get(first, "small").as_deref(), Some("old in the fork"));
+    store
+        .derivation_put(
+            oid,
+            second,
+            "preview",
+            "small",
+            b"new in the fork",
+            Some(Duration::ZERO),
+        )
+        .unwrap();
+    assert_eq!(get(first, "small").as_deref(), Some("an old value"));
+    assert_eq!(get(second, "small").as_deref(), Some("new in the fork"));
+    // The value of the overlay at `second` is dead since the record of the
+    // fork: a put for that record with a retention of 0 removes it.
+    let mine = commit(&store, oid, second, b"w");
+    std::thread::sleep(Duration::from_millis(20));
+    store
+        .derivation_put(
+            oid,
+            mine,
+            "preview",
+            "small",
+            b"a value of a record of the fork",
+            Some(Duration::ZERO),
+        )
+        .unwrap();
+    assert_eq!(get(second, "small").as_deref(), Some("a value"));
+    assert_eq!(
+        get(mine, "small").as_deref(),
+        Some("a value of a record of the fork")
+    );
+    assert_eq!(
+        list(),
+        [
+            (mine, "small".to_owned(), 31),
+            (second, "large".to_owned(), 13),
+            (second, "small".to_owned(), 7),
+            (first, "small".to_owned(), 12),
+        ]
+    );
+    // `zoe verify` checks the values of the overlay.
+    let check = store.verify_derivations().unwrap();
+    assert!(check.findings.is_empty(), "{:?}", check.findings);
+    assert_eq!(check.kinds["preview"].values, 1);
+    // A drop acts on the overlay only.
+    assert_eq!(store.derivation_drop("preview", 10).unwrap(), 1);
+    assert_eq!(get(mine, "small"), None);
+    assert_eq!(get(second, "small").as_deref(), Some("a value"));
     drop(store);
     assert!(files(&base_dir) == before, "a byte of the base changed");
     let base = Store::open_read_only(&base_dir).unwrap();
-    assert_eq!(
-        base.derivation_get(oid, tid, "preview", "small")
-            .unwrap()
-            .as_deref(),
-        Some(&b"a value"[..])
-    );
+    for (tid, name, value) in [
+        (first, "small", "an old value"),
+        (second, "small", "a value"),
+        (second, "large", "a large value"),
+        (later, "small", "a value after the fork"),
+    ] {
+        assert_eq!(
+            base.derivation_get(oid, tid, "preview", name)
+                .unwrap()
+                .as_deref(),
+            Some(value.as_bytes())
+        );
+    }
 }

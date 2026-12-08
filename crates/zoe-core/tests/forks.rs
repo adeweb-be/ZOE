@@ -11,8 +11,8 @@
 //!   commit on the base after F does not show through the fork. A
 //!   deletion on the fork hides an object of the base.
 //! - The hash of every file of the base is the same before and after a run
-//!   of commits, a refused pack and a close of the fork. A pack of a fork
-//!   fails with `Fork`.
+//!   of commits, a pack and a close of the fork. A pack of a fork packs the
+//!   overlay only.
 //! - A base packed after F fails the open of the fork with `Fork`.
 //! - A fork of a fork reads through both levels.
 //! - The crash simulation at each point of a commit of the fork loses no
@@ -501,7 +501,7 @@ fn an_undo_through_the_fork_reaches_a_transaction_of_the_base_and_writes_the_ove
 }
 
 #[test]
-fn the_base_keeps_every_byte_across_commits_a_refused_pack_and_a_close() {
+fn the_base_keeps_every_byte_across_commits_a_pack_and_a_close() {
     let root = testing::fresh_dir("fork-bytes");
     let base_dir = root.join("base");
     let base = write_base(&base_dir);
@@ -515,14 +515,9 @@ fn the_base_keeps_every_byte_across_commits_a_refused_pack_and_a_close() {
         commit(&store, oid, Tid::ZERO, &pickle(n));
     }
     store.sync().unwrap();
-    match store.pack(Tid::MAX) {
-        Err(ZoeError::Fork(text)) => assert!(text.contains("pack"), "{text}"),
-        other => panic!("{other:?}"),
-    }
-    assert!(matches!(
-        store.pack_dry_run(Tid::MAX),
-        Err(ZoeError::Fork(_))
-    ));
+    let dry = store.pack_dry_run(Tid::MAX).unwrap();
+    assert_eq!(store.pack(Tid::MAX).unwrap(), dry);
+    assert_eq!(store.load(base.oids[0]).unwrap().1, serial);
     assert!(files(&base_dir) == before, "a byte of the base changed");
     drop(store);
     assert!(files(&base_dir) == before, "a byte of the base changed");

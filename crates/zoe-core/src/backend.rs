@@ -170,6 +170,14 @@ pub trait Backend: Send + Sync {
         crate::format::MAIN_BRANCH
     }
 
+    /// Return the backend of the overlay of a fork (ADR 0063), or `None`
+    /// for a store that is not a fork. The pack of a fork and `zoe verify`
+    /// read the rows of the overlay alone with it. This default gives
+    /// `None`.
+    fn overlay(&self) -> Option<&dyn Backend> {
+        None
+    }
+
     /// Open a write transaction of the tables. A pack batch, `sync`, a
     /// sequence reservation, a sweep step and a restore of durable rows
     /// open one.

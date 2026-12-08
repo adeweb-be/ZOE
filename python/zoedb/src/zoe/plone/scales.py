@@ -23,9 +23,9 @@ GET or a HEAD that makes a scale commits no record.
 - an object that the transaction changed has no committed record, so its
   scales are made in memory and put nowhere;
 - a context that is not persistent, or whose database has a storage
-  without derivations (a stock client, the asyncio mode, a `DemoStorage`,
-  a fork of ZOE, which keeps no derivation), takes the code of
-  `AnnotationStorage`, unchanged.
+  without derivations (a stock client, the asyncio mode, a `DemoStorage`),
+  takes the code of `AnnotationStorage`, unchanged. A fork of ZOE keeps
+  derivations: it reads the scales of its base and puts its own.
 
 The save of a Dexterity object with an image (`saved`) stages a message on
 the topic `zoe.plone.scales` (`TOPIC`) of the outbox: the 8 bytes of the
@@ -269,7 +269,7 @@ def _probe(storage):
     if isinstance(storage, DemoStorage) or supported is None or not supported():
         return False
     try:
-        # A drop of no value writes nothing. A fork refuses it.
+        # A drop of no value writes nothing.
         storage.derivation_drop(KIND, 0)
     except ReadOnlyError:
         return True
