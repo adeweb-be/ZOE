@@ -401,7 +401,8 @@ impl Drop for Texts {
 pub enum Failure {
     /// An error of the reply (`e`).
     Text(TextError),
-    /// The mode of the index is not served: `Unsupported`.
+    /// The mode of the index is not served, or the store is encrypted:
+    /// `Unsupported`.
     Unsupported(String),
 }
 

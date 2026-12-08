@@ -14,7 +14,9 @@
 //!   In the compatibility mode, they are those of the index less the
 //!   replaced documents, plus the documents of the overlay: those of the
 //!   snapshot with the staged texts (`compat`).
-//! - The refusals: a snapshot at or before the pack watermark is `packed`;
+//! - The refusals: an encrypted store has no text index, so each query
+//!   on it is `Unsupported` (ADR 0065, section 10); a snapshot at or before
+//!   the pack watermark is `packed`;
 //!   a snapshot before a clear delta that the index holds is `cleared`. A
 //!   clear delta before the snapshot that the index does not hold yet means
 //!   a rebuild: the query waits for it.
@@ -143,6 +145,7 @@ pub fn run_in(
     q: &Query<'_>,
     filter: Option<Filter<'_>>,
 ) -> Result<Answer, Failure> {
+    refuse_encrypted(store)?;
     let watermark = check_packed(store, q.tid)?;
     let deadline = texts.map(|t| Instant::now() + t.wait());
     let mut at = floor(store, q.tid, watermark)?;
@@ -159,6 +162,20 @@ pub fn run_in(
     Err(Failure::unavailable(
         "the text index did not reach the tid that the snapshot needs",
     ))
+}
+
+/// The text of the refusal of a query on an encrypted store.
+pub const ENCRYPTED: &str =
+    "an encrypted store has no text index: its text/ would hold the words in plain bytes";
+
+/// Refuse a query on an encrypted store with `Unsupported`. The store
+/// starts no text index (ADR 0065, section 10), and the staged texts alone
+/// do not answer a query either.
+fn refuse_encrypted(store: &Store) -> Result<(), Failure> {
+    if store.is_encrypted() {
+        return Err(Failure::Unsupported(ENCRYPTED.to_owned()));
+    }
+    Ok(())
 }
 
 /// The pack watermark, `None` before the first pack.
@@ -472,6 +489,7 @@ pub fn info(
     tid: u64,
     rid: Option<i32>,
 ) -> Result<TextInfo, Failure> {
+    refuse_encrypted(store)?;
     let watermark = check_packed(store, tid)?;
     let Some(texts) = texts else {
         return Err(Failure::unavailable("the catalog has no text index"));
@@ -594,8 +612,8 @@ pub fn info(
 /// Answer the call `text_query(catalog, tid, clause, filter)` (ADR 0060,
 /// section 12): every hit in the filter, in rid order, with its integer
 /// score. A clause or a filter of another form is `Malformed`; the
-/// compatibility mode is `Unsupported`. A call past the cap of a call gives
-/// `too_large`.
+/// compatibility mode and an encrypted store are `Unsupported`. A call past
+/// the cap of a call gives `too_large`.
 pub fn text_query(
     texts: Option<&Texts>,
     store: &Store,
@@ -639,7 +657,8 @@ pub fn text_query(
 }
 
 /// Answer the call `text_info(catalog, index, tid, rid)`. A bad index id or
-/// a rid outside the signed 32-bit range is `Malformed`.
+/// a rid outside the signed 32-bit range is `Malformed`; an encrypted store
+/// is `Unsupported`.
 pub fn text_info(
     texts: Option<&Texts>,
     store: &Store,
