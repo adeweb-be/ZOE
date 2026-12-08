@@ -50,6 +50,18 @@ class CorruptDerivation(StorageError):
     """
 
 
+class ConsumerDropped(StorageError):
+    """A consumer of the outbox is dropped (ADR 0064, section 4).
+
+    The sweep dropped the consumer: the oldest message of its topic after
+    its position was older than `outbox-max-age`. The messages that only it
+    held are gone. The text names the topic and the consumer. `outbox_read`
+    and `outbox_acknowledge` raise it, on `zoe.Storage` and on
+    `zoe.zeo.ClientStorage`, until `outbox_subscribe` makes the consumer
+    live again or `outbox_unsubscribe` removes it.
+    """
+
+
 class Unavailable(StorageError):
     """The text index of a catalog cannot answer a text query (ADR 0060).
 
@@ -188,6 +200,16 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
     the storage, and the next `tpc_begin` adopts them. A connection names an
     owner of its own (`new_intent_owner`), and binds it to its thread for
     its `tpc_begin` (`bind_intent_owner`).
+
+    The outbox (ADR 0064): `outbox_put(topic, payload, transaction)` stages
+    a message that commits or aborts with the transaction. A consumer
+    subscribes to a topic (`outbox_subscribe`), reads the messages after
+    its position (`outbox_read`), and moves its position after it handled
+    them (`outbox_acknowledge`), so it gets each message at least once, in
+    commit order. `outbox_max_age` is the bound of the outbox, in seconds,
+    7 days by default: the sweep drops a consumer that falls behind by
+    more, and its reads then raise `ConsumerDropped`. `zoe.outbox` gives
+    these calls to an application.
 
     `native_reader` is the key `native-reader` of `<zoe>`: when it is true,
     the default, `zoe.reader.install` and `zoe.plone` give the reader of ZOE

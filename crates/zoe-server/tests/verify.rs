@@ -273,14 +273,14 @@ fn the_report_names_the_format_and_a_declaration_fails_the_check() {
     // A declared table of a mechanism that this build does not have.
     {
         let store = open_store(&dir);
-        zoe_core::testing::create_table(&store, "outbox").unwrap();
+        zoe_core::testing::create_table(&store, "pack_window").unwrap();
     }
     let before = digest(&dir);
     let output = zoe(&["verify", "--path", s(&dir), "--format", "json"], &[]);
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("the table `outbox`") && stderr.contains("the outbox"),
+        stderr.contains("the table `pack_window`") && stderr.contains("the retention window"),
         "{stderr}"
     );
     assert!(output.stdout.is_empty());

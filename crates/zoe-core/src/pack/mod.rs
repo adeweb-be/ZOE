@@ -35,6 +35,13 @@
 //!    an oid count of 0 and keys in the transaction index is `CorruptTxn`,
 //!    and the pack stops before it removes it.
 //!
+//! A pack keeps every transaction row at or after the lowest position of
+//! the live consumers of the feed (ADR 0064, section 5), also a row that
+//! keeps no record. Each write that can remove a row reads that position
+//! in the write, so a consumer that subscribes before the write keeps its
+//! rows, and one that subscribes after it finds its row gone. Pack never
+//! reads the table `outbox`.
+//!
 //! A pack holds in memory the reachable oids of the mark, one batch of
 //! selected records or text deltas, the clear deltas that it removes, and
 //! `kept_tids`: one tid for each transaction at or before T that keeps a
@@ -890,6 +897,7 @@ impl<'s> Pack<'s> {
 
         let written = (|| {
             let mut write = backend.begin_write()?;
+            let floor = crate::outbox::feed_floor(&*write, backend.branch())?;
             let mut values = 0;
             for removal in removed {
                 write.remove_record(removal.oid, removal.tid)?;
@@ -903,8 +911,13 @@ impl<'s> Pack<'s> {
             for (row, left) in rows {
                 // The row at T stays: a later backup and the clients name
                 // the last tid of a pack at the last tid. A row that keeps
-                // a delta stays too.
-                if left == 0 && row.tid != self.tid && !self.kept_tids.contains(&row.tid) {
+                // a delta stays too, and so does a row that a consumer of
+                // the feed can still read.
+                if left == 0
+                    && row.tid != self.tid
+                    && !self.kept_tids.contains(&row.tid)
+                    && floor.is_none_or(|floor| row.tid < floor)
+                {
                     write.remove_txn(row.tid)?;
                 } else {
                     write.replace_txn(&TxnMeta {
@@ -932,9 +945,10 @@ impl<'s> Pack<'s> {
 
     /// Remove the transaction rows from `from` to the tid before T whose
     /// oid count is 0 and that keep no delta, at most `batch` of them, in
-    /// one backend write under the commit sequencer. The row at T stays.
-    /// Return the tid from which the next call goes on, or `None` when no
-    /// such row is left.
+    /// one backend write under the commit sequencer. The row at T stays,
+    /// and so does each row at or after the lowest position of the live
+    /// consumers of the feed. Return the tid from which the next call goes
+    /// on, or `None` when no such row is left.
     ///
     /// Only this pack changes the rows at or before T, so a read outside
     /// the write gives the current rows. A row that does not read stops
@@ -970,8 +984,11 @@ impl<'s> Pack<'s> {
         }
         let written = (|| {
             let mut write = backend.begin_write()?;
+            let floor = crate::outbox::feed_floor(&*write, backend.branch())?;
             for &tid in &empty {
-                write.remove_txn(tid)?;
+                if floor.is_none_or(|floor| tid < floor) {
+                    write.remove_txn(tid)?;
+                }
             }
             write.commit()
         })();

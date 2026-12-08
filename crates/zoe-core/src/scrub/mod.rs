@@ -3,9 +3,9 @@
 //!
 //! The walk reads each table in key order, a chunk at a time: `records`,
 //! `blobs` with the file of each blob record, `txns`, `txn_oids`,
-//! `sequences`, `kv_ephemeral`, `kv_durable`, `text_deltas`, `text_txn`
-//! and `derivations`. Then it reads the entries of the write-ahead log after the
-//! folded tid, from the disk. It checks the checksum of each frame and the
+//! `sequences`, `kv_ephemeral`, `kv_durable`, `text_deltas`, `text_txn`,
+//! `outbox`, `outbox_consumers` and `derivations`. Then it reads the
+//! entries of the write-ahead log after the folded tid, from the disk. It checks the checksum of each frame and the
 //! size and the BLAKE3 hash of each blob file. It checks that each record
 //! has its key in the transaction index, that each key of the index has
 //! its record and its transaction row, and that each delta has its key in
@@ -79,6 +79,10 @@ pub enum Space {
     /// The index of the deltas by tid, `text_txn`: a key without its
     /// delta, or a delta without its key.
     TextIndex,
+    /// The messages of the outbox, `outbox`.
+    Outbox,
+    /// The consumers of the outbox, `outbox_consumers`.
+    OutboxConsumers,
     /// The parts of the derivations, `derivations`.
     Derivations,
     /// The entries of the write-ahead log after the folded tid.
@@ -99,6 +103,8 @@ impl Space {
             Space::KvDurable => "kv_durable",
             Space::TextDeltas => "text_deltas",
             Space::TextIndex => "text_txn",
+            Space::Outbox => "outbox",
+            Space::OutboxConsumers => "outbox_consumers",
             Space::Derivations => "derivations",
             Space::Log => "log",
         }
@@ -167,6 +173,22 @@ pub enum Row {
         /// The tid of the delta.
         tid: Tid,
     },
+    /// A message of the outbox.
+    Message {
+        /// The topic of the message.
+        topic: String,
+        /// The tid of its commit.
+        tid: Tid,
+        /// The index of the message in its commit.
+        index: u32,
+    },
+    /// A consumer of the outbox.
+    Consumer {
+        /// The topic. The empty topic is the topic of the feed.
+        topic: String,
+        /// The name of the consumer.
+        consumer: String,
+    },
     /// A part of a derivation.
     Derivation {
         /// The oid of the record.
@@ -220,6 +242,12 @@ impl fmt::Display for Row {
                     catalog.hex(),
                     tid.hex()
                 )
+            }
+            Row::Message { topic, tid, index } => {
+                write!(f, "topic {topic:?}, tid {}, index {index}", tid.hex())
+            }
+            Row::Consumer { topic, consumer } => {
+                write!(f, "topic {topic:?}, consumer {consumer:?}")
             }
             Row::Derivation {
                 oid,
@@ -359,6 +387,10 @@ pub(crate) enum Table {
     TextDeltas,
     /// `text_txn`. The link is the delta of the key.
     TextTxn,
+    /// `outbox`.
+    Outbox,
+    /// `outbox_consumers`.
+    OutboxConsumers,
     /// `derivations`.
     Derivations,
 }
@@ -434,6 +466,8 @@ impl Walk<'_, '_> {
         self.table(Table::Kv(Flavour::Durable), Self::kv_row)?;
         self.table(Table::TextDeltas, Self::delta)?;
         self.table(Table::TextTxn, Self::text_key)?;
+        self.table(Table::Outbox, Self::message)?;
+        self.table(Table::OutboxConsumers, Self::consumer)?;
         self.table(Table::Derivations, Self::derivation)?;
         self.log()
     }
@@ -690,6 +724,30 @@ impl Walk<'_, '_> {
         ControlFlow::Continue(())
     }
 
+    /// Check a message in `outbox`.
+    fn message(&mut self, _: Table, row: ScanRow) -> ControlFlow<()> {
+        if let Some(problem) = self.frame(KeySpace::Outbox, &row.key, &row.value) {
+            self.fault(Space::Outbox, message_row(&row.key), problem);
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Check a consumer in `outbox_consumers`: its frame and its payload.
+    fn consumer(&mut self, _: Table, row: ScanRow) -> ControlFlow<()> {
+        let space = KeySpace::OutboxConsumers;
+        let problem = self.frame(space, &row.key, &row.value).or_else(|| {
+            let branch = self.store.backend.branch();
+            let frame = format::decode_frame_in(space, &row.key, &row.value, branch).ok()?;
+            outbox::decode_consumer(&frame.data)
+                .is_none()
+                .then_some("the payload of the consumer does not decode")
+        });
+        if let Some(problem) = problem {
+            self.fault(Space::OutboxConsumers, consumer_row(&row.key), problem);
+        }
+        ControlFlow::Continue(())
+    }
+
     /// Check a part of a derivation in `derivations`.
     fn derivation(&mut self, _: Table, row: ScanRow) -> ControlFlow<()> {
         if let Some(problem) = self.frame(KeySpace::Derivations, &row.key, &row.value) {
@@ -738,6 +796,8 @@ fn space_of(table: Table) -> Space {
         Table::Kv(flavour) => Space::kv(flavour),
         Table::TextDeltas => Space::TextDeltas,
         Table::TextTxn => Space::TextIndex,
+        Table::Outbox => Space::Outbox,
+        Table::OutboxConsumers => Space::OutboxConsumers,
         Table::Derivations => Space::Derivations,
     }
 }
@@ -780,6 +840,30 @@ fn delta_row(key: &[u8]) -> Row {
             index: parts.index.to_owned(),
             rid: parts.rid,
             tid,
+        },
+        None => key_row(key),
+    }
+}
+
+/// Return the row of the message under `key`, a key of `outbox`.
+fn message_row(key: &[u8]) -> Row {
+    match outbox::split_message_key(key) {
+        Some(parts) => Row::Message {
+            topic: parts.topic.to_owned(),
+            tid: parts.tid,
+            index: parts.index,
+        },
+        None => key_row(key),
+    }
+}
+
+/// Return the row of the consumer under `key`, a key of
+/// `outbox_consumers`.
+fn consumer_row(key: &[u8]) -> Row {
+    match outbox::split_consumer_key(key) {
+        Some((topic, consumer)) => Row::Consumer {
+            topic: topic.to_owned(),
+            consumer: consumer.to_owned(),
         },
         None => key_row(key),
     }

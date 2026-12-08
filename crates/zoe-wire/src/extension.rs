@@ -33,3 +33,9 @@ pub const TEXT: &str = "text";
 /// `derivation_get`, `derivation_list`, `derivation_delete` and
 /// `derivation_drop`, outside the transaction of the connection.
 pub const DERIVATIONS: &str = "derivations";
+
+/// The transactional outbox (ADR 0064): `outbox_put` stages a message into
+/// the transaction of the connection, and `outbox_subscribe`,
+/// `outbox_read`, `outbox_acknowledge` and `outbox_unsubscribe` act on a
+/// consumer outside it.
+pub const OUTBOX: &str = "outbox";

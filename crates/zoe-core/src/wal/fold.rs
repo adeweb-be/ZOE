@@ -270,6 +270,11 @@ pub(super) fn check(picked: &[Picked], branch: u32) -> Result<()> {
                     format::verify_frame_in(KeySpace::TextDeltas, key, frame, branch)
                         .map_err(|_| crate::text::corrupt_key(key))
                 }
+                OpKind::Message => {
+                    let key = entry.key(op);
+                    format::verify_frame_in(KeySpace::Outbox, key, frame, branch)
+                        .map_err(|_| crate::outbox::corrupt_message(key))
+                }
             };
             checked?;
         }
@@ -297,6 +302,7 @@ pub(super) fn write_commits(write: &mut dyn WriteTxn, picked: &[Picked]) -> Resu
                 OpKind::RemoveDurable => write.remove_kv(Flavour::Durable, entry.key(op))?,
                 OpKind::Expiry => write.put_kv_expiry(entry.key(op))?,
                 OpKind::Text => write.put_frame(Framed::Text(entry.key(op), frame))?,
+                OpKind::Message => write.put_frame(Framed::Message(entry.key(op), frame))?,
             }
         }
     }

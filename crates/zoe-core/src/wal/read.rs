@@ -852,6 +852,59 @@ impl Backend for Logged {
         core.redb.kv_expiry_has(key)
     }
 
+    fn outbox_rows(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+        frames: bool,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        let core = &self.core;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        // The table first: a commit leaves it only after the tables hold
+        // it, so the read of the tables after it misses no commit.
+        let backlog = match core.view() {
+            Some((p, table)) => table.messages(from, to, p, limit, frames),
+            None => Vec::new(),
+        };
+        let tables = core.redb.outbox_rows(from, to, limit, frames)?;
+        if backlog.is_empty() {
+            return Ok(tables);
+        }
+        let mut merged: BTreeMap<Bytes, Bytes> = tables.into_iter().collect();
+        merged.extend(backlog);
+        Ok(merged.into_iter().take(limit).collect())
+    }
+
+    fn consumer_rows(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        self.core.redb.consumer_rows(from, to, limit)
+    }
+
+    fn has_outbox(&self) -> Result<bool> {
+        let core = &self.core;
+        if core
+            .counters
+            .messages
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+        {
+            return Ok(true);
+        }
+        core.redb.has_outbox()
+    }
+
+    #[cfg(feature = "testing")]
+    fn write_outbox_stored(&self, consumers: bool, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
+        self.core.redb.write_outbox_stored(consumers, key, bytes)
+    }
+
     fn has_kv(&self, flavour: Flavour) -> Result<bool> {
         let core = &self.core;
         let index = match flavour {

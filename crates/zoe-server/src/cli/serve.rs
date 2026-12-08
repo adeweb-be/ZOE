@@ -471,6 +471,21 @@ pub(super) struct ServeArgs {
     #[arg(long, env = "ZOE_PACK_GC", boolish = defaults::PACK_GC)]
     pack_gc: bool,
 
+    /// The longest time that a consumer of the outbox can fall behind, in
+    /// whole seconds, such as 604800, 168h or 7d (the default). A sweep
+    /// step drops a consumer when the oldest message after its position
+    /// is older, and logs a WARN line. Its reads then fail until it
+    /// subscribes again. The key outbox-max-age of a [storages.NAME] table
+    /// sets it for one store.
+    #[arg(
+        long,
+        env = "ZOE_OUTBOX_MAX_AGE",
+        value_name = "SECONDS",
+        default_value = defaults::OUTBOX_MAX_AGE,
+        value_parser = whole_seconds
+    )]
+    outbox_max_age: Duration,
+
     /// The mode of the structural merges (tier 1) of each class that
     /// --structural-merge-class does not name (ADR 0042). on, the default,
     /// merges BTree buckets, sets, BTrees of one bucket and Length at the
@@ -634,6 +649,9 @@ pub(super) struct Storage {
     pub(super) pack_gc: bool,
     /// The quota of the store, in bytes. `None` sets no quota.
     pub(super) quota: Option<u64>,
+    /// The longest time that a consumer of the outbox of the store can
+    /// fall behind. `None` takes `--outbox-max-age`.
+    pub(super) outbox_max_age: Option<Duration>,
 }
 
 impl Storage {
@@ -647,6 +665,7 @@ impl Storage {
             read_only: defaults::READ_ONLY,
             pack_gc: defaults::PACK_GC,
             quota: None,
+            outbox_max_age: None,
         }
     }
 }
@@ -896,6 +915,9 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
         if let Some(bytes) = storage.quota {
             options = options.quota(bytes);
         }
+        if let Some(age) = storage.outbox_max_age {
+            options = options.outbox_max_age(age);
+        }
         match &storage.blob_dir {
             Some(dir) => options.blob_dir(dir),
             None => options,
@@ -915,6 +937,7 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
         .transaction_timeout(args.transaction_timeout)
         .read_only(args.read_only)
         .pack_gc(args.pack_gc)
+        .outbox_max_age(args.outbox_max_age)
         .shared_blob_dir(args.shared_blob_dir)
         .structural_merges(zoe_core::StructuralMerges {
             mode: args.structural_merges,
@@ -1348,6 +1371,15 @@ mod tests {
         ] {
             assert!(serve(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_outbox_max_age_is_7_days_by_default_and_takes_whole_seconds() {
+        let age = serve(&[]).unwrap().outbox_max_age;
+        assert_eq!(age, zoe_core::DEFAULT_MAX_AGE);
+        let args = serve(&["--outbox-max-age", "1h"]).unwrap();
+        assert_eq!(args.outbox_max_age, Duration::from_secs(3_600));
+        assert!(serve(&["--outbox-max-age", "-1"]).is_err());
     }
 
     #[test]

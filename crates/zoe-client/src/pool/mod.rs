@@ -994,6 +994,49 @@ impl Pool {
         self.shared.listener()?.derivation_drop(kind, limit).await
     }
 
+    /// Subscribe a consumer of the outbox, as `Client::outbox_subscribe`
+    /// does, on the listener.
+    pub async fn outbox_subscribe(&self, topic: &[u8], consumer: &[u8]) -> Result<Tid, Error> {
+        self.shared
+            .listener()?
+            .outbox_subscribe(topic, consumer)
+            .await
+    }
+
+    /// Read messages of the outbox, as `Client::outbox_read` does, on the
+    /// listener. The pool keeps no message in its cache.
+    pub async fn outbox_read(
+        &self,
+        topic: &[u8],
+        consumer: &[u8],
+        after: Option<Tid>,
+        limit: u64,
+    ) -> Result<Vec<(Tid, u32, Vec<u8>)>, Error> {
+        let listener = self.shared.listener()?;
+        listener.outbox_read(topic, consumer, after, limit).await
+    }
+
+    /// Move the position of a consumer of the outbox, as
+    /// `Client::outbox_acknowledge` does, on the listener.
+    pub async fn outbox_acknowledge(
+        &self,
+        topic: &[u8],
+        consumer: &[u8],
+        tid: Tid,
+    ) -> Result<Tid, Error> {
+        let listener = self.shared.listener()?;
+        listener.outbox_acknowledge(topic, consumer, tid).await
+    }
+
+    /// Remove a consumer of the outbox, as `Client::outbox_unsubscribe`
+    /// does, on the listener.
+    pub async fn outbox_unsubscribe(&self, topic: &[u8], consumer: &[u8]) -> Result<(), Error> {
+        self.shared
+            .listener()?
+            .outbox_unsubscribe(topic, consumer)
+            .await
+    }
+
     /// Query the catalog mirror of the server, as `Client::catalog_query`
     /// does, on any connection of the pool.
     pub async fn catalog_query(

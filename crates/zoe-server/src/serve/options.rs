@@ -28,6 +28,9 @@ pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = whole_seconds(defaults::SHUTDOWN_
 /// heartbeat every 60 seconds, so it keeps its connection.
 pub const DEFAULT_IDLE_TIMEOUT: Duration = whole_seconds(defaults::IDLE_TIMEOUT);
 
+/// The default of `--outbox-max-age`: 604,800 seconds, 7 days.
+pub const DEFAULT_OUTBOX_MAX_AGE: Duration = whole_seconds(defaults::OUTBOX_MAX_AGE);
+
 /// Return the time of `text`, a whole number of seconds without a unit.
 /// It reads the defaults that the command line shares.
 const fn whole_seconds(text: &str) -> Duration {
@@ -81,6 +84,7 @@ pub struct StorageOptions {
     pub(super) read_only: bool,
     pub(super) pack_gc: bool,
     pub(super) quota: Option<u64>,
+    pub(super) outbox_max_age: Option<Duration>,
 }
 
 impl StorageOptions {
@@ -94,6 +98,7 @@ impl StorageOptions {
             read_only: defaults::READ_ONLY,
             pack_gc: defaults::PACK_GC,
             quota: None,
+            outbox_max_age: None,
         }
     }
 
@@ -136,6 +141,15 @@ impl StorageOptions {
         self.pack_gc = pack_gc;
         self
     }
+
+    /// Drop a consumer of the outbox of the store that falls behind by
+    /// more than `age`. The store gets `Options::outbox_max_age`. Without
+    /// this call, the store takes [`ServeOptions::outbox_max_age`].
+    #[must_use]
+    pub fn outbox_max_age(mut self, age: Duration) -> Self {
+        self.outbox_max_age = Some(age);
+        self
+    }
 }
 
 /// The settings of a server.
@@ -164,6 +178,7 @@ pub struct ServeOptions {
     pub(super) blocking_threads: Option<NonZeroUsize>,
     pub(super) read_only: bool,
     pub(super) pack_gc: bool,
+    pub(super) outbox_max_age: Duration,
     pub(super) shared_blob_dir: bool,
     pub(super) tls: Option<TlsOptions>,
     pub(super) structural_merges: StructuralMerges,
@@ -212,6 +227,7 @@ impl ServeOptions {
             blocking_threads: None,
             read_only: defaults::READ_ONLY,
             pack_gc: defaults::PACK_GC,
+            outbox_max_age: DEFAULT_OUTBOX_MAX_AGE,
             shared_blob_dir: false,
             tls: None,
             structural_merges: StructuralMerges::default(),
@@ -457,6 +473,16 @@ impl ServeOptions {
         self
     }
 
+    /// Drop a consumer of the outbox that falls behind by more than `age`,
+    /// in each store whose [`StorageOptions::outbox_max_age`] gives no
+    /// other time. Without this call, the time is
+    /// [`DEFAULT_OUTBOX_MAX_AGE`].
+    #[must_use]
+    pub fn outbox_max_age(mut self, age: Duration) -> Self {
+        self.outbox_max_age = age;
+        self
+    }
+
     /// Accept `storeBlobShared` when `shared` is true: the clients share
     /// the blob directory of each store, and give the name of a blob file
     /// in the directory of its oid. `Server::start` then makes the blob
@@ -580,6 +606,7 @@ impl ServeOptions {
         options.transaction_warn = self.transaction_warn;
         options.blob_dir.clone_from(&storage.blob_dir);
         options.pack_gc = self.pack_gc && storage.pack_gc;
+        options.outbox_max_age = storage.outbox_max_age.unwrap_or(self.outbox_max_age);
         options.quota = storage.quota;
         options.structural_merges = self.structural_merges.clone();
         options.structural_merges.resolution_log = self.resolution_log.is_some();

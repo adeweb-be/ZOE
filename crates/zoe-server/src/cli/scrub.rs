@@ -114,6 +114,10 @@ fn row_to_json(row: &Row) -> Map<String, Value> {
             rid,
             tid,
         } => json!({"catalog": catalog.0, "index": index, "rid": rid, "tid": tid.0}),
+        Row::Message { topic, tid, index } => {
+            json!({"topic": topic, "tid": tid.0, "index": index})
+        }
+        Row::Consumer { topic, consumer } => json!({"topic": topic, "consumer": consumer}),
         Row::Derivation {
             oid,
             tid,

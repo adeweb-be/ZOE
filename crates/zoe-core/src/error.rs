@@ -170,6 +170,82 @@ pub enum ZoeError {
     #[error("invalid derivation call: {0}")]
     InvalidDerivation(&'static str),
 
+    /// A call of the outbox has a bad argument: a topic of 0 or of more
+    /// than 255 bytes, a consumer name of 0 or of more than 255 bytes, a
+    /// payload of more than 1 MiB, a read limit of 0, or the tid of an
+    /// acknowledgement after the last published tid. The call changes
+    /// nothing.
+    #[error("invalid outbox call: {0}")]
+    InvalidOutbox(&'static str),
+
+    /// A message is over `max-record-size` with its topic, or its payload
+    /// takes the transaction past `max-transaction-size`. The transaction
+    /// refuses the call and stages nothing. The message holds no payload.
+    #[error("message refused: {} of {size} bytes, over {} ({max} bytes)", .limit.subject(), .limit.key())]
+    OutboxTooLarge {
+        /// The limit that refused the call.
+        limit: SizeLimit,
+        /// The size that the call gives, in bytes.
+        size: u64,
+        /// The limit, in bytes.
+        max: u64,
+    },
+
+    /// The topic has no consumer of this name. The empty topic is the
+    /// topic of the named consumers of the feed.
+    #[error("unknown consumer {consumer:?} of the topic {topic:?}")]
+    UnknownConsumer {
+        /// The topic.
+        topic: String,
+        /// The name of the consumer.
+        consumer: String,
+    },
+
+    /// The sweep step dropped the consumer: a message after its position
+    /// was older than `outbox-max-age` (ADR 0064, section 4). Its reads and
+    /// its acknowledgements fail until a subscribe makes it live again.
+    #[error("the consumer {consumer:?} of the topic {topic:?} is dropped")]
+    ConsumerDropped {
+        /// The topic.
+        topic: String,
+        /// The name of the consumer.
+        consumer: String,
+    },
+
+    /// The frame of a message does not pass its checksum, or a scan of the
+    /// messages gave a key outside the scan or out of order. The error
+    /// names the topic, the tid and the index, never the payload.
+    #[error("corrupt message: topic {topic:?}, tid {tid:?}, index {index}")]
+    CorruptMessage {
+        /// The topic, when the key gives it.
+        topic: String,
+        /// The tid of the message, when the key gives it, else 0.
+        tid: Tid,
+        /// The index of the message, when the key gives it, else 0.
+        index: u32,
+    },
+
+    /// The row of a consumer does not pass its checksum, or its payload
+    /// does not decode.
+    #[error("corrupt consumer: topic {topic:?}, consumer {consumer:?}")]
+    CorruptConsumer {
+        /// The topic.
+        topic: String,
+        /// The name of the consumer.
+        consumer: String,
+    },
+
+    /// A named consumer of the feed asked for a position before the pack
+    /// watermark whose transaction row a pack removed (ADR 0062, section
+    /// 6; ADR 0064, section 5). The call leaves the consumer as it was.
+    #[error("the feed from {from:?} is packed: the pack watermark is {watermark:?}")]
+    FeedPacked {
+        /// The position that the call asked for.
+        from: Tid,
+        /// The pack watermark.
+        watermark: Tid,
+    },
+
     /// Another transaction committed another text for a key of a text
     /// delta of this transaction since its snapshot, or reserves the key
     /// in its own commit, or a pack ran at or after the snapshot. This is
