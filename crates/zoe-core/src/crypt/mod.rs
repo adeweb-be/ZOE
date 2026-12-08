@@ -34,10 +34,15 @@ use crate::format::seal::{
 };
 
 mod chunk;
+mod dump;
 mod source;
 
 pub(crate) use chunk::{
     Checked, ChunkKey, OpenReader, SealWriter, body_len, check_stream, chunk_count, plain_len,
+};
+pub use dump::{
+    SEALED_DUMP_HEAD_LEN, SEALED_DUMP_MAGIC, SealedDumpHead, SealedDumpReader, SealedDumpWriter,
+    check_sealed_dump,
 };
 pub use source::{CURRENT, EnvNames, KeySource, NEW, resolve};
 

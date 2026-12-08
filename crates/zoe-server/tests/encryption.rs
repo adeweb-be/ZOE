@@ -13,8 +13,9 @@
 //!   with the error of the key. With the key, it passes.
 //! - A table of the config file names the key source of its store.
 //! - `zoe rekey` wraps the data key under a new key.
-//! - `zoe backup` refuses an encrypted store. `zoe restore` with a key
-//!   makes an encrypted store from plain dumps.
+//! - `zoe backup` of an encrypted store needs the key and writes sealed
+//!   dumps. `zoe restore` with a key makes an encrypted store from plain
+//!   dumps.
 //!
 //! The python test `test_zoe_encryption.py` checks the arguments of the
 //! process that `python -m zoe.serve` starts.
@@ -668,7 +669,7 @@ fn rekey_wraps_the_data_key_under_a_new_key() {
 }
 
 #[test]
-fn backup_refuses_an_encrypted_store_and_restore_seals_plain_dumps() {
+fn backup_seals_the_dumps_of_an_encrypted_store_and_restore_seals_plain_dumps() {
     let dir = fresh_dir("backup");
     let hex = key_text(8);
     let key_file = dir.join("key");
@@ -676,31 +677,41 @@ fn backup_refuses_an_encrypted_store_and_restore_seals_plain_dumps() {
     let store = dir.join("store");
     encrypted_store(&store, &key_file);
 
+    // Without the key, the backup fails and writes no dump.
     let dumps = dir.join("dumps");
-    let output = zoe(
-        &["backup", "--path", s(&store), "--to", s(&dumps)],
-        &[("ZOE_ENCRYPTION_KEY_FILE", s(&key_file))],
-    );
-    assert_exit(&output, 1, "backup of an encrypted store");
+    let output = zoe(&["backup", "--path", s(&store), "--to", s(&dumps)], &[]);
+    assert_exit(&output, 1, "backup of an encrypted store without the key");
     assert!(stderr(&output).contains("encrypted"), "{}", stderr(&output));
     assert!(
         !dumps.exists() || files_of(&dumps).is_empty(),
         "backup wrote a dump"
     );
+    // With the key, the dumps are sealed.
+    let output = zoe(
+        &["backup", "--path", s(&store), "--to", s(&dumps)],
+        &[("ZOE_ENCRYPTION_KEY_FILE", s(&key_file))],
+    );
+    assert_exit(&output, 0, "backup of an encrypted store");
+    assert!(!files_of(&dumps).is_empty(), "the backup wrote no dump");
+    assert_sealed(&dumps, "in the dumps");
 
     // A plain store, its dumps, and a restore with a key.
     let plain = dir.join("plain");
     let server = Server::path(&plain);
     let oid = commit_marker(&mut server.client("1"), 1);
     drop(server);
-    let output = zoe(&["backup", "--path", s(&plain), "--to", s(&dumps)], &[]);
+    let plain_dumps = dir.join("plain-dumps");
+    let output = zoe(
+        &["backup", "--path", s(&plain), "--to", s(&plain_dumps)],
+        &[],
+    );
     assert_exit(&output, 0, "backup of a plain store");
     let target = dir.join("target");
     let output = zoe(
         &[
             "restore",
             "--from",
-            s(&dumps),
+            s(&plain_dumps),
             "--path",
             s(&target),
             "--encryption-key-file",
