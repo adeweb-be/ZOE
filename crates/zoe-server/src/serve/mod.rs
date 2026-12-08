@@ -777,6 +777,21 @@ mod tests {
     }
 
     #[test]
+    fn the_table_of_a_store_wins_over_the_outbox_max_age_of_the_server() {
+        let (hour, day) = (Duration::from_secs(3_600), Duration::from_secs(86_400));
+        let default = StorageOptions::new("1", "store");
+        let options = ServeOptions::new("store");
+        assert_eq!(
+            options.store_options(&default).outbox_max_age,
+            zoe_core::DEFAULT_MAX_AGE
+        );
+        let options = options.outbox_max_age(hour);
+        assert_eq!(options.store_options(&default).outbox_max_age, hour);
+        let table = default.outbox_max_age(day);
+        assert_eq!(options.store_options(&table).outbox_max_age, day);
+    }
+
+    #[test]
     fn ruok_gives_the_status_of_each_storage_in_their_order() {
         use std::io::{Read, Write};
         use std::net::TcpStream;

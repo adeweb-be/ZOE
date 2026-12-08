@@ -169,6 +169,41 @@ impl<S: Deref<Target = Store>> Txn<S> {
         self.stage_kv(flavour, row, None, 0, stored_bytes)
     }
 
+    /// Stage the message `payload` on `topic` (ADR 0064, section 1). The
+    /// leader writes it with the records of the transaction, so it commits
+    /// or aborts with them. The messages of a transaction keep the order of
+    /// their calls: the index of a message is its place among them.
+    ///
+    /// A message takes no lock, and the vote checks nothing for it. The
+    /// topic and the payload count toward `max-record-size`, and the
+    /// payload toward `max-transaction-size`: a refusal is
+    /// `OutboxTooLarge`. A topic of 0 or of more than 255 bytes and a
+    /// payload of more than 1 MiB are `InvalidOutbox`. A call from another
+    /// thread is `WrongThread`. A call after the vote, or in a restore
+    /// transaction, is `Protocol`. A read-only store fails at the vote with
+    /// `ReadOnly`. A refused call stages nothing.
+    pub fn outbox_put(&mut self, topic: &str, payload: &[u8]) -> Result<()> {
+        self.check_thread()?;
+        if self.is_restore() {
+            return Err(ZoeError::Protocol("a message in a restore transaction"));
+        }
+        if self.locked() {
+            return Err(ZoeError::Protocol("a message after vote"));
+        }
+        crate::outbox::check_topic(topic)?;
+        if payload.len() > format::outbox::MAX_MESSAGE_LEN {
+            return Err(ZoeError::InvalidOutbox("a payload is longer than 1 MiB"));
+        }
+        let guardrails = &self.store.guardrails;
+        guardrails.check_outbox(SizeLimit::Record, (topic.len() + payload.len()) as u64)?;
+        let stored_bytes = self.stored_bytes.saturating_add(payload.len() as u64);
+        guardrails.check_outbox(SizeLimit::Transaction, stored_bytes)?;
+        let area = &self.store.backend.staging;
+        self.staged.put_message(area, topic, payload)?;
+        self.stored_bytes = stored_bytes;
+        Ok(())
+    }
+
     /// Stage a text delta: the text `text` in the language `language` of
     /// the document `rid` in the text index `index` of the catalog
     /// `catalog`. `before` is the snapshot of the transaction: the tid

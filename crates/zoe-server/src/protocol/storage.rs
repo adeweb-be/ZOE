@@ -98,10 +98,15 @@ impl NamedStorage {
     pub(crate) fn new(name: &str, path: &Path, store: Arc<Store>, queues: Queues) -> Self {
         let metrics = Arc::new(Metrics::default());
         store.set_observer(metrics.clone());
+        let invalidations = Arc::new(Invalidations::new(store.last_transaction()));
+        // A read of the outbox gives only the messages of the commits that
+        // the hub published (ADR 0064, section 2).
+        let hub = Arc::clone(&invalidations);
+        store.set_published(Arc::new(move || hub.published()));
         Self {
             name: name.to_owned(),
             path: path.to_path_buf(),
-            invalidations: Arc::new(Invalidations::new(store.last_transaction())),
+            invalidations,
             catalog: Catalog::new(&store, zoe_catalog::Config::default()),
             store,
             stats: Arc::new(Stats::new(SystemTime::now())),

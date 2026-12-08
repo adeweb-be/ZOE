@@ -4,8 +4,8 @@
 //! the log and the stored forms of the mechanisms of phase 7: forks (ADR
 //! 0063), the outbox and the derivations (ADR 0064), encryption at rest
 //! (ADR 0065), and the retention window, the marks and the kept revisions
-//! (ADR 0066). Of these mechanisms, this build has forks and the
-//! derivations.
+//! (ADR 0066). Of these mechanisms, this build has forks, the outbox and
+//! the derivations.
 //!
 //! - Each declared key and payload encodes, then decodes back to its
 //!   value. The byte order of the keys is the order that its record
@@ -24,8 +24,9 @@
 //! - A frame with the encrypted flag, or with a flag that the build does
 //!   not know, is `Format`. A frame whose branch id is not 0 is a damaged
 //!   frame of its key space. An intent file whose branch id is not 0 is
-//!   `Format`. An op of the log of format 5 fails the open that reads it
-//!   with `Format`.
+//!   `Format`. An op of the log of format 5 of a mechanism that the build
+//!   does not have, or an op 10 that breaks a rule of ADR 0067, fails the
+//!   open that reads it with `Format`.
 //! - A new store of format 5 holds none of the declared tables and none of
 //!   the declared rows.
 
@@ -854,7 +855,7 @@ fn every_open_refuses(dir: &Path, name: &str, mechanism: &str) {
 }
 
 /// The mechanisms that this build has: their declarations refuse no open.
-const BUILT: [&str; 2] = ["forks", "the derivations"];
+const BUILT: [&str; 3] = ["forks", "the derivations", "the outbox"];
 
 /// Check that the declaration `name` of a mechanism that this build has
 /// refuses no open of the store in `dir`. A fork row without the other
@@ -904,12 +905,16 @@ fn the_first_declaration_in_the_order_of_the_refusals_gives_the_message() {
             "encryption",
             "encryption at rest",
         ),
-        // This build has forks and the derivations: their rows, the marker
-        // and their table give no refusal.
+        // This build has forks, the outbox and the derivations: their rows,
+        // the marker and their tables give no refusal.
         (
-            &[(Held::Table, "outbox"), (Held::Row, "fork_tid")],
-            "outbox",
-            "the outbox",
+            &[
+                (Held::Table, "outbox"),
+                (Held::Row, "fork_tid"),
+                (Held::Table, "pack_kept"),
+            ],
+            "pack_kept",
+            "the kept revisions",
         ),
         (
             &[
@@ -922,11 +927,12 @@ fn the_first_declaration_in_the_order_of_the_refusals_gives_the_message() {
         ),
         (
             &[
-                (Held::Table, "pack_kept"),
                 (Held::Table, "outbox_consumers"),
+                (Held::Marker, "marker"),
+                (Held::Table, "pack_marks"),
             ],
-            "outbox_consumers",
-            "the outbox",
+            "pack_marks",
+            "the marks",
         ),
         (
             &[(Held::Table, "pack_kept"), (Held::Table, "pack_marks")],

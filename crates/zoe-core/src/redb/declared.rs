@@ -3,11 +3,12 @@
 //!
 //! The card of each mechanism writes its tables with the definitions of
 //! `tables`. Until then, only the test hook creates them. The derivations
-//! write `derivations` (`crate::derivation`). The make of a fork writes the
-//! fork rows (`super::RedbBackend::initialise_fork`). An open checks the
-//! declarations with `held`, after the row `format` and before any other
-//! read, and refuses the store at the first one of a mechanism that the
-//! build does not have.
+//! write `derivations` (`crate::derivation`), and the outbox writes
+//! `outbox` and `outbox_consumers` (`crate::outbox`). The make of a fork
+//! writes the fork rows (`super::RedbBackend::initialise_fork`). An open
+//! checks the declarations with `held`, after the row `format` and before
+//! any other read, and refuses the store at the first one of a mechanism
+//! that the build does not have.
 
 use std::collections::BTreeSet;
 use std::ops::Bound::{self, Excluded, Included, Unbounded};

@@ -12,7 +12,9 @@
 //! the write-ahead log after the folded tid is a fault of the log. Random
 //! flips in the parts of the derivations, beside a flip in another key
 //! space, give each damaged part once, with the key of its value and its
-//! number.
+//! number. Random flips in the messages and the consumers of the outbox,
+//! beside a flip in another key space, give each damaged row once, with
+//! its topic and its tid and index, or its topic and its name.
 
 mod support;
 
@@ -80,6 +82,9 @@ enum Target {
     Text(Vec<u8>),
     /// A part of a derivation: its key and the row of its fault.
     Derivation(Vec<u8>, Row),
+    /// A row of the outbox: true for a consumer, its key and the row of
+    /// its fault.
+    Outbox(bool, Vec<u8>, Row),
     /// A blob file of the filesystem: its name, the oid and the tid.
     BlobFile(String, Oid, Tid),
 }
@@ -142,6 +147,8 @@ impl Target {
                 (Space::TextDeltas, row)
             }
             Target::Derivation(_, row) => (Space::Derivations, row.clone()),
+            Target::Outbox(false, _, row) => (Space::Outbox, row.clone()),
+            Target::Outbox(true, _, row) => (Space::OutboxConsumers, row.clone()),
             Target::BlobFile(_, oid, tid) => (
                 Space::BlobFiles,
                 Row::Record {
@@ -164,6 +171,8 @@ impl Target {
             Target::Kv(Flavour::Durable, _) => "kv_durable",
             Target::Text(_) => "text_deltas",
             Target::Derivation(..) => "derivations",
+            Target::Outbox(false, ..) => "outbox",
+            Target::Outbox(true, ..) => "outbox_consumers",
             Target::BlobFile(..) => "blob files",
         }
     }
@@ -175,6 +184,9 @@ impl Target {
             Target::Kv(flavour, row) => testing::read_kv_frame(store, *flavour, row).unwrap(),
             Target::Text(key) => testing::read_text_frame(store, key).unwrap(),
             Target::Derivation(key, _) => testing::read_derivation_frame(store, key).unwrap(),
+            Target::Outbox(consumers, key, _) => {
+                testing::read_outbox_frame(store, *consumers, key).unwrap()
+            }
             Target::BlobFile(name, ..) => {
                 let file = vfs.file(name);
                 let mut bytes = vec![0; file.len().unwrap() as usize];
@@ -194,6 +206,9 @@ impl Target {
             Target::Text(key) => testing::write_text_frame(store, key, Some(bytes)).unwrap(),
             Target::Derivation(key, _) => {
                 testing::write_derivation_frame(store, key, Some(bytes)).unwrap();
+            }
+            Target::Outbox(consumers, key, _) => {
+                testing::write_outbox_frame(store, *consumers, key, Some(bytes)).unwrap();
             }
             Target::BlobFile(name, ..) => {
                 let file = vfs.file(name);
@@ -333,6 +348,58 @@ fn derive(store: &Store) -> Vec<Target> {
     targets
 }
 
+/// Subscribe two consumers of two topics and one consumer of the feed in
+/// `store`, and commit 8 transactions with messages: short payloads,
+/// empty payloads and payloads that zstd shrinks. Return each message and
+/// each consumer row as a place of a flip.
+fn send(store: &Store) -> Vec<Target> {
+    let mut targets = Vec::new();
+    for (topic, name) in [("events", "indexer"), ("mail", "sender"), ("", "mirror")] {
+        if topic.is_empty() {
+            store.feed_subscribe(name, None).unwrap();
+        } else {
+            store.outbox_subscribe(topic, name).unwrap();
+        }
+        let row = Row::Consumer {
+            topic: topic.to_owned(),
+            consumer: name.to_owned(),
+        };
+        targets.push(Target::Outbox(
+            true,
+            testing::consumer_key(topic, name),
+            row,
+        ));
+    }
+    for n in 0..8u64 {
+        let messages: [(&str, Vec<u8>); 3] = [
+            ("events", format!("a message {n}").into_bytes()),
+            ("mail", Vec::new()),
+            ("events", b"a message that zstd shrinks ".repeat(40)),
+        ];
+        let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+        for (topic, payload) in &messages {
+            txn.outbox_put(topic, payload).unwrap();
+        }
+        txn.vote().unwrap();
+        let tid = txn.finish().unwrap();
+        for (index, (topic, _)) in messages.iter().enumerate() {
+            let index = index as u32;
+            let row = Row::Message {
+                topic: (*topic).to_owned(),
+                tid,
+                index,
+            };
+            targets.push(Target::Outbox(
+                false,
+                testing::message_key(topic, tid, index),
+                row,
+            ));
+        }
+    }
+    store.fold().unwrap();
+    targets
+}
+
 /// Scrub `store` to the end and return the report.
 fn scrub(store: &Store) -> zoe_core::ScrubReport {
     match store.scrub(&mut |_| ControlFlow::Continue(())) {
@@ -462,6 +529,49 @@ fn random_flips_in_the_parts_of_the_derivations_give_exactly_that_set() {
         let mut chosen: Vec<&Target> = Vec::new();
         for _ in 0..1 + rng.below(4) {
             let target = &parts[rng.below(parts.len())];
+            if !chosen.iter().any(|c| c.fault() == target.fault()) {
+                chosen.push(target);
+            }
+        }
+        chosen.push(&others[rng.below(others.len())]);
+
+        let mut saved = Vec::new();
+        for target in &chosen {
+            let bytes = target.read(&store, &vfs);
+            let (byte, bit) = (rng.below(bytes.len()), rng.below(8));
+            target.write(&store, &vfs, &flip(&bytes, byte, bit));
+            saved.push((*target, bytes));
+        }
+        let expected: BTreeSet<(Space, Row)> = chosen.iter().map(|t| t.fault()).collect();
+        let report = scrub(&store);
+        assert_eq!(
+            faults(&report),
+            expected,
+            "round {round}, seed {SEED:#x}: {:#?}",
+            report.faults
+        );
+        for (target, bytes) in saved {
+            target.write(&store, &vfs, &bytes);
+        }
+    }
+    assert!(scrub(&store).faults.is_empty());
+}
+
+#[test]
+fn random_flips_in_the_rows_of_the_outbox_give_exactly_that_set() {
+    let vfs = MemVfs::new();
+    let store = open(&vfs);
+    let others = build(&store);
+    let rows = send(&store);
+    let report = scrub(&store);
+    assert!(report.faults.is_empty(), "{:#?}", report.faults);
+
+    let mut rng = Rng::new(SEED ^ 0x00a7_b0c5);
+    for round in 0..ROUNDS {
+        // One to four rows, each once, and a frame of another key space.
+        let mut chosen: Vec<&Target> = Vec::new();
+        for _ in 0..1 + rng.below(4) {
+            let target = &rows[rng.below(rows.len())];
             if !chosen.iter().any(|c| c.fault() == target.fault()) {
                 chosen.push(target);
             }

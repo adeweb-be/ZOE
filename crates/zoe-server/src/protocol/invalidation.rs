@@ -63,7 +63,7 @@ use tokio::sync::watch;
 use zoe_catalog::Mirrors;
 use zoe_core::Tid;
 
-use super::outbox::{Frame, Outbox, Parts, Pushed, Room};
+use super::sending::{Frame, Parts, Pushed, Room, Sending};
 
 /// The id of a connection in the hub.
 pub(crate) type ClientId = u64;
@@ -87,8 +87,8 @@ pub(crate) struct Commit {
     pub(crate) tid: Tid,
     /// The connection that committed, when it is in the hub.
     pub(crate) origin: Option<ClientId>,
-    /// The outbox of the connection that committed.
-    pub(crate) outbox: Outbox,
+    /// The send queues of the connection that committed.
+    pub(crate) sending: Sending,
     /// The frames for the connection that committed: `info`, then the
     /// reply of `tpc_finish`. They are one message of its hub queue.
     pub(crate) own: Vec<Vec<u8>>,
@@ -132,7 +132,7 @@ pub(crate) struct Invalidations {
 }
 
 /// The state of the hub. Under its mutex, only a `loadBefore` reply takes
-/// another lock: the lock of the outbox of its connection, which no holder
+/// another lock: the lock of the send queues of its connection, which no holder
 /// keeps while it waits for the hub.
 struct State {
     /// The tid of the last published commit.
@@ -140,8 +140,8 @@ struct State {
     /// The commits that wait for the commit before them, by the tid of
     /// that commit.
     waiting: HashMap<Tid, Commit>,
-    /// The outbox of each connection that registered.
-    clients: BTreeMap<ClientId, Outbox>,
+    /// The send queues of each connection that registered.
+    clients: BTreeMap<ClientId, Sending>,
     /// The id of the next connection.
     next: ClientId,
 }
@@ -188,14 +188,14 @@ impl Invalidations {
         self.lock().published
     }
 
-    /// Add a connection with its outbox. Return its id and the tid of the
+    /// Add a connection with its send queues. Return its id and the tid of the
     /// last published commit. The connection gets the frames of each later
     /// commit, and of no earlier one.
-    pub(crate) fn subscribe(&self, outbox: Outbox) -> (ClientId, Tid) {
+    pub(crate) fn subscribe(&self, sending: Sending) -> (ClientId, Tid) {
         let mut state = self.lock();
         let id = state.next;
         state.next += 1;
-        state.clients.insert(id, outbox);
+        state.clients.insert(id, sending);
         (id, state.published)
     }
 
@@ -206,7 +206,7 @@ impl Invalidations {
         state
             .clients
             .values()
-            .map(Outbox::hub_len)
+            .map(Sending::hub_len)
             .max()
             .unwrap_or(0)
     }
@@ -342,14 +342,14 @@ fn log_overflows(overflows: usize) {
 }
 
 impl State {
-    /// Put the frames of `commit` in the outboxes, and mark the commit
-    /// published. Return the number of connections that a full outbox
+    /// Put the frames of `commit` in the send queues, and mark the commit
+    /// published. Return the number of connections that a full hub queue
     /// closed.
     fn deliver(&mut self, commit: Commit) -> usize {
         let Commit {
             tid,
             origin,
-            outbox,
+            sending,
             own,
             others,
             ..
@@ -372,7 +372,7 @@ impl State {
             overflows += self.push_all(&frame, origin, &mut gone);
         }
         if !own.is_empty() {
-            let pushed = outbox.push_message(own.into_iter().map(Arc::new).collect());
+            let pushed = sending.push_message(own.into_iter().map(Arc::new).collect());
             if pushed == Pushed::Overflow {
                 overflows += 1;
             }
@@ -413,14 +413,14 @@ impl State {
 mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
-    use super::super::outbox::{Closing, Inbox};
+    use super::super::sending::{Closing, Inbox};
     use super::*;
 
-    /// A connection of the tests: its id in the hub, its outbox, the
+    /// A connection of the tests: its id in the hub, its send queues, the
     /// frames that wait in it and its close.
     struct Client {
         id: ClientId,
-        outbox: Outbox,
+        sending: Sending,
         frames: Inbox,
         closing: Closing,
     }
@@ -428,11 +428,11 @@ mod tests {
     impl Client {
         /// Add a connection whose hub queue holds `size` frames to `hub`.
         fn new(hub: &Invalidations, size: usize) -> Self {
-            let (outbox, frames, closing) = Outbox::new(10, size);
-            let (id, _) = hub.subscribe(outbox.clone());
+            let (sending, frames, closing) = Sending::new(10, size);
+            let (id, _) = hub.subscribe(sending.clone());
             Self {
                 id,
-                outbox,
+                sending,
                 frames,
                 closing,
             }
@@ -454,7 +454,7 @@ mod tests {
                 previous: Tid(previous),
                 tid: Tid(tid),
                 origin: Some(self.id),
-                outbox: self.outbox.clone(),
+                sending: self.sending.clone(),
                 own: vec![format!("info {tid}").into(), format!("reply {tid}").into()],
                 others: Others::Send(format!("inv {tid}").into()),
             }
@@ -491,8 +491,8 @@ mod tests {
         let hub = Invalidations::new(Tid(5));
         let mut writer = Client::new(&hub, 10);
         hub.publish(writer.commit(5, 6));
-        let (outbox, mut frames, _closing) = Outbox::new(10, 10);
-        assert_eq!(hub.subscribe(outbox).1, Tid(6));
+        let (sending, mut frames, _closing) = Sending::new(10, 10);
+        assert_eq!(hub.subscribe(sending).1, Tid(6));
         hub.publish(writer.commit(6, 7));
         assert_eq!(
             String::from_utf8(frames.try_recv().unwrap().to_vec()).unwrap(),
@@ -542,7 +542,7 @@ mod tests {
     }
 
     #[test]
-    fn a_full_outbox_closes_its_connection_and_stops_no_one() {
+    fn a_full_hub_queue_closes_its_connection_and_stops_no_one() {
         let hub = Invalidations::new(Tid(0));
         let mut writer = Client::new(&hub, 100);
         let mut slow = Client::new(&hub, 2);
@@ -578,7 +578,7 @@ mod tests {
     }
 
     #[test]
-    fn the_own_frames_of_a_full_outbox_close_it() {
+    fn the_own_frames_of_a_full_hub_queue_close_it() {
         let hub = Invalidations::new(Tid(0));
         let mut writer = Client::new(&hub, 1);
         let mut other = Client::new(&hub, 10);
@@ -608,7 +608,7 @@ mod tests {
         let before = || puts.set(puts.get() + 1);
         // A reply in two parts goes out as one frame.
         let load = Some(vec![b"lo".to_vec(), b"ad".to_vec()]);
-        let put = hub.put_since(seen, reader.outbox.blocking_room(), load.clone(), before);
+        let put = hub.put_since(seen, reader.sending.blocking_room(), load.clone(), before);
         assert!(put.unwrap());
         assert_eq!(puts.get(), 1);
         // A commit after the reply goes out after it.
@@ -617,7 +617,7 @@ mod tests {
         // A commit between the read and the reply: the reader reads again.
         hub.publish(writer.commit(1, 2));
         let room = hub
-            .put_since(Tid(1), reader.outbox.blocking_room(), load, before)
+            .put_since(Tid(1), reader.sending.blocking_room(), load, before)
             .unwrap_err();
         assert_eq!(puts.get(), 1);
         assert_eq!(reader.take(), text(&["inv 2"]));
@@ -632,7 +632,7 @@ mod tests {
         let hub = Invalidations::new(Tid(4));
         let mut writer = Client::new(&hub, 10);
         let mut reader = Client::new(&hub, 10);
-        let (seen, put) = hub.read_put(reader.outbox.blocking_room(), |published| {
+        let (seen, put) = hub.read_put(reader.sending.blocking_room(), |published| {
             (published, Some(vec![b"load".to_vec()]))
         });
         assert_eq!(seen, Tid(4));

@@ -54,23 +54,25 @@ _MB = 1024**2
 
 # The extensions that the native client declares: those of the client of
 # ZEO, `server_writes` (ADR 0049), `catalog_query` (ADR 0059), `text`
-# (ADR 0060) and `derivations` (ADR 0064). With
+# (ADR 0060), `derivations` and `outbox` (ADR 0064). With
 # `server_writes`, the vote of the server can write a record that the
 # transaction did not store, and the finish gives every Connection of the
 # process every oid of the commit. The asyncio client does not keep that
 # promise, so it does not declare it. Only the native client gives
-# `catalog_query`, the text calls and the derivations, so the asyncio
-# client does not declare them either.
+# `catalog_query`, the text calls, the derivations and the outbox, so the
+# asyncio client does not declare them either.
 _SERVER_WRITES = "server_writes"
 _CATALOG_QUERY = "catalog_query"
 _TEXT = "text"
 _DERIVATIONS = "derivations"
+_OUTBOX = "outbox"
 _NATIVE_EXTENSIONS = (
     *EXTENSIONS,
     _SERVER_WRITES,
     _CATALOG_QUERY,
     _TEXT,
     _DERIVATIONS,
+    _OUTBOX,
 )
 
 # The protocols of a server for which a `ClientStorage` without `native`
@@ -582,6 +584,7 @@ class _NativeClientStorage(zodb._IntentOwners, ClientStorage):
         self._catalog_accepted = False
         self._text_accepted = False
         self._derivations_accepted = False
+        self._outbox_accepted = False
 
         from zoe import _zoe
 
@@ -1427,6 +1430,55 @@ class _NativeClientStorage(zodb._IntentOwners, ClientStorage):
         """Remove at most `limit` values of `kind` on the server, and return
         the number that the server removed."""
         return self._with_server(lambda: self._native.derivation_drop(kind, limit))
+
+    # The outbox (ADR 0064). `outbox_put` stages a message in the
+    # transaction of its connection. The other calls run outside any
+    # transaction, on the listener. The client caches no message.
+
+    def outbox_supported(self):
+        """Tell if the server accepted `outbox` on the connection. While
+        the client has no server, give the answer of the last server, as
+        `kv_supported` does."""
+        connected = self._native.is_connected()
+        extensions = self._native.extensions()
+        if extensions or (connected and self._native.is_connected()):
+            self._outbox_accepted = _OUTBOX in extensions
+        return self._outbox_accepted
+
+    def outbox_put(self, topic, payload, transaction):
+        """Stage the message `payload` on `topic` in `transaction`, as
+        `zoe.Storage.outbox_put` does. The server reports an error of the
+        message at the vote."""
+        self._check_trans(transaction, "outbox_put").outbox_put(topic, payload)
+
+    def outbox_subscribe(self, topic, consumer):
+        """Subscribe the consumer `consumer` to `topic` on the server, and
+        return its position, as `zoe.Storage.outbox_subscribe` does."""
+        return self._with_server(
+            lambda: self._native.outbox_subscribe(topic, consumer), again=True
+        )
+
+    def outbox_read(self, topic, consumer, after=None, limit=1000):
+        """Return the messages of `topic` on the server, as
+        `zoe.Storage.outbox_read` does."""
+        return self._with_server(
+            lambda: self._native.outbox_read(topic, consumer, after, limit),
+            again=True,
+        )
+
+    def outbox_acknowledge(self, topic, consumer, tid):
+        """Move the position of `consumer` of `topic` on the server, and
+        return the position, as `zoe.Storage.outbox_acknowledge` does."""
+        return self._with_server(
+            lambda: self._native.outbox_acknowledge(topic, consumer, tid),
+            again=True,
+        )
+
+    def outbox_unsubscribe(self, topic, consumer):
+        """Remove the consumer `consumer` of `topic` on the server."""
+        self._with_server(
+            lambda: self._native.outbox_unsubscribe(topic, consumer), again=True
+        )
 
     # The owners of the early write-intent locks of `zodb._IntentOwners`
     # (ADR 0045). The first lock of an owner leases a connection of the

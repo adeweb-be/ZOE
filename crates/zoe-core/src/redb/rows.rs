@@ -251,6 +251,8 @@ fn count(rows: &Rows, db: &Db, clock: &dyn Clock) -> Result<i64> {
     bytes += walk.table(&txn, text::TEXT_DELTAS)?;
     bytes += walk.table(&txn, text::TEXT_TXN)?;
     bytes += walk.table(&txn, super::declared::tables::DERIVATIONS)?;
+    bytes += walk.table(&txn, super::declared::tables::OUTBOX)?;
+    bytes += walk.table(&txn, super::declared::tables::OUTBOX_CONSUMERS)?;
     Ok(to_i64(bytes).saturating_sub(tables))
 }
 

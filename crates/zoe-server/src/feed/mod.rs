@@ -1,6 +1,9 @@
 //! The feed (ADR 0062): `GET /feed?storage=NAME&from=TID` on the admin
 //! port streams the transactions of a storage after the tid `from`, one
 //! JSON object per line (`message`), in tid order, each once.
+//! `GET /feed?storage=NAME&consumer=NAME` starts after the position of a
+//! named consumer of the feed (ADR 0064, section 5), which the admin calls
+//! create and move.
 //!
 //! A stream reads the transaction rows of the store after its position,
 //! up to the last tid that the hub published, never past it. When it
@@ -105,8 +108,17 @@ impl Feeds {
 pub(crate) struct Query {
     /// The storage name.
     pub(crate) storage: String,
-    /// The stream starts after this tid.
-    pub(crate) from: Tid,
+    /// Where the stream starts.
+    pub(crate) start: Start,
+}
+
+/// Where a stream starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Start {
+    /// After this tid.
+    From(Tid),
+    /// After the position of this named consumer of the feed.
+    Consumer(String),
 }
 
 /// Return the query of a request for `/feed`, or the reply that refuses
@@ -146,11 +158,10 @@ pub(crate) fn has_body(head: &[u8]) -> bool {
 }
 
 /// Read the query of a request for `/feed`, in the form encoding of HTML
-/// forms. `storage` and `from` are necessary. An unknown or a repeated
-/// parameter is an error. So is `consumer`, which is kept for the named
-/// consumers.
+/// forms. `storage` is necessary, with `from` or `consumer`, not both. An
+/// unknown or a repeated parameter is an error.
 fn parse(query: &str) -> Result<Query, String> {
-    let (mut storage, mut from) = (None, None);
+    let (mut storage, mut from, mut consumer) = (None, None, None);
     for pair in query.split('&').filter(|_| !query.is_empty()) {
         let (name, value) = pair
             .split_once('=')
@@ -160,7 +171,7 @@ fn parse(query: &str) -> Result<Query, String> {
         let slot = match name.as_str() {
             "storage" => &mut storage,
             "from" => &mut from,
-            "consumer" => return Err("this server has no named consumers".to_owned()),
+            "consumer" => &mut consumer,
             _ => return Err(format!("unknown parameter {name:?}")),
         };
         if slot.replace(value).is_some() {
@@ -170,11 +181,18 @@ fn parse(query: &str) -> Result<Query, String> {
     let storage = storage
         .filter(|name| !name.is_empty())
         .ok_or("the parameter storage is necessary")?;
-    let from = from.ok_or("the parameter from is necessary")?;
-    let from = Tid::parse(&from).ok_or_else(|| {
-        format!("from {from:?} is not a tid in ZODB form: 0x and 1 to 16 hex digits")
-    })?;
-    Ok(Query { storage, from })
+    let start = match (from, consumer) {
+        (Some(_), Some(_)) => return Err("from and consumer exclude each other".to_owned()),
+        (None, None) => return Err("the parameter from or consumer is necessary".to_owned()),
+        (None, Some(consumer)) if consumer.is_empty() => {
+            return Err("the parameter consumer names no consumer".to_owned());
+        }
+        (None, Some(consumer)) => Start::Consumer(consumer),
+        (Some(from), None) => Start::From(Tid::parse(&from).ok_or_else(|| {
+            format!("from {from:?} is not a tid in ZODB form: 0x and 1 to 16 hex digits")
+        })?),
+    };
+    Ok(Query { storage, start })
 }
 
 /// Decode one name or value of the form encoding: `+` is a space, and
@@ -227,6 +245,41 @@ enum Failure {
     Closed,
     /// The read failed.
     Store(ZoeError),
+}
+
+/// Where a stream begins, or why it does not.
+#[derive(Debug, PartialEq, Eq)]
+enum Begin {
+    /// After this tid.
+    At(Tid),
+    /// A pack removed the row of the start tid.
+    Packed(Packed),
+    /// The storage has no named consumer of the feed of this name.
+    Unknown,
+    /// The sweep dropped the named consumer.
+    Dropped,
+}
+
+/// Return where a stream of `store` that starts at `start` begins: at the
+/// tid `from`, or at the position of a named consumer, which is unknown or
+/// dropped. Then check the start tid with `check_start`.
+fn begin(store: &Weak<Store>, start: &Start) -> Result<Begin, Failure> {
+    let from = match start {
+        Start::From(from) => *from,
+        Start::Consumer(name) => {
+            let opened = store.upgrade().ok_or(Failure::Closed)?;
+            match opened.feed_position(name) {
+                Ok(position) => position,
+                Err(ZoeError::UnknownConsumer { .. }) => return Ok(Begin::Unknown),
+                Err(ZoeError::ConsumerDropped { .. }) => return Ok(Begin::Dropped),
+                Err(error) => return Err(Failure::Store(error)),
+            }
+        }
+    };
+    Ok(match check_start(store, from)? {
+        None => Begin::At(from),
+        Some(packed) => Begin::Packed(packed),
+    })
 }
 
 /// What a start tid before the pack watermark gives.
@@ -402,15 +455,36 @@ pub(crate) async fn serve<S>(
         connection.refuse(&reply).await;
         return;
     };
-    let from = query.from;
+    let start = query.start;
     let store = storage.store.clone();
     let checked = feeds
         .pool
-        .run(&*connection.runtime, move || check_start(&store, from))
+        .run(&*connection.runtime, move || begin(&store, &start))
         .await;
-    match checked {
-        Some(Ok(None)) => {}
-        Some(Ok(Some(packed))) => {
+    let from = match checked {
+        Some(Ok(Begin::At(from))) => from,
+        Some(Ok(Begin::Unknown)) => {
+            let reply = refusal(
+                Status::NotFound,
+                "unknown_consumer",
+                "the storage has no named consumer of the feed of this name",
+                Json::Null,
+            );
+            connection.refuse(&reply).await;
+            return;
+        }
+        Some(Ok(Begin::Dropped)) => {
+            let reply = refusal(
+                Status::Gone,
+                "consumer_dropped",
+                "the sweep dropped the consumer: it fell behind by more than outbox-max-age; \
+                 subscribe it again",
+                Json::Null,
+            );
+            connection.refuse(&reply).await;
+            return;
+        }
+        Some(Ok(Begin::Packed(packed))) => {
             let first = packed.first.map(Tid::repr);
             let reply = refusal(
                 Status::Gone,
@@ -439,7 +513,7 @@ pub(crate) async fn serve<S>(
             return;
         }
         None => return,
-    }
+    };
     let mut published = storage.hub.watch();
     let last = *published.borrow_and_update();
     let open = Open::new(&storage.metrics, place);
@@ -648,14 +722,21 @@ mod tests {
             query("storage=1&from=0x00"),
             Ok(Query {
                 storage: "1".to_owned(),
-                from: Tid(0),
+                start: Start::From(Tid(0)),
             })
         );
         assert_eq!(
             query("from=0x03f1a2b3c4d5e6f7&storage=main+db%2F1"),
             Ok(Query {
                 storage: "main db/1".to_owned(),
-                from: Tid(0x03f1_a2b3_c4d5_e6f7),
+                start: Start::From(Tid(0x03f1_a2b3_c4d5_e6f7)),
+            })
+        );
+        assert_eq!(
+            query("storage=1&consumer=mirror"),
+            Ok(Query {
+                storage: "1".to_owned(),
+                start: Start::Consumer("mirror".to_owned()),
             })
         );
         for bad in [
@@ -669,6 +750,8 @@ mod tests {
             "storage=1&from=0x00&storage=1",
             "storage=1&from=0x00&other=1",
             "storage=1&from=0x00&consumer=indexer",
+            "storage=1&consumer=",
+            "storage=1&consumer=a&consumer=b",
             "storage=1&from",
             "storage=1&&from=0x00",
             "storage=%zz&from=0x00",

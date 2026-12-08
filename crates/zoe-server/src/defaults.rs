@@ -22,6 +22,10 @@ pub(crate) const READ_ONLY: bool = false;
 /// A pack collects garbage.
 pub(crate) const PACK_GC: bool = true;
 
+/// The longest time that a consumer of the outbox can fall behind before
+/// the sweep drops it, in whole seconds: 7 days.
+pub(crate) const OUTBOX_MAX_AGE: &str = "604800";
+
 /// The most streams of the feed that the admin port serves at once, for
 /// all the storages together.
 pub(crate) const FEED_CONNECTIONS: std::num::NonZeroUsize =

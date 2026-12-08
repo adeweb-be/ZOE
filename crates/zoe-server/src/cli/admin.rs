@@ -1,11 +1,14 @@
 //! `zoe admin`: the calls of the admin port of `zoe serve` (ADR 0062,
 //! section 12). `zoe admin drain` puts a storage, or every storage, into
 //! maintenance mode and waits until each one is quiet (F27). `zoe admin
-//! resume` ends the mode.
+//! resume` ends the mode. `zoe admin subscribe`, `acknowledge` and
+//! `unsubscribe` act on a named consumer of the feed, and `zoe admin
+//! consumers` lists every consumer of the outbox of a storage (ADR 0064,
+//! section 5).
 //!
-//! The command sends `POST /admin/NAME` to the admin port, and prints the
-//! JSON object of the reply on stdout, byte for byte as the server sent
-//! it. A drain waits for its reply without a bound of time: the server
+//! The command sends `POST /admin/NAME`, or `GET /admin/consumers`, to the
+//! admin port, and prints the JSON object of the reply on stdout, byte for
+//! byte as the server sent it. A drain waits for its reply without a bound of time: the server
 //! bounds the drain. A reply other than 200 ends the command with 1, and
 //! its message names the error of the reply.
 //!
@@ -17,8 +20,10 @@ use std::time::Duration;
 
 use clap::{Args, Subcommand};
 
+use zoe_core::Tid;
+
 use super::Failure;
-use super::feed::admin_address;
+use super::feed::{admin_address, tid};
 use super::serve::whole_seconds;
 
 /// The options of `zoe admin`.
@@ -38,6 +43,18 @@ enum AdminCommand {
     Drain(DrainArgs),
     /// End the maintenance mode of a storage, or of every storage.
     Resume(Target),
+    /// Create a named consumer of the feed at the last published tid, or
+    /// after --after, and print its position. A live consumer keeps its
+    /// position; a dropped one becomes live again.
+    Subscribe(SubscribeArgs),
+    /// Move the position of a named consumer of the feed to --tid, and
+    /// never back.
+    Acknowledge(AcknowledgeArgs),
+    /// Remove a named consumer of the feed.
+    Unsubscribe(ConsumerTarget),
+    /// List every consumer of the outbox of a storage: the named consumers
+    /// of the feed and the consumers of each topic, with their positions.
+    Consumers(StorageTarget),
 }
 
 /// The server and the storage of a call.
@@ -51,6 +68,60 @@ struct Target {
     /// server.
     #[arg(long, env = "ZOE_STORAGE_NAME", value_name = "NAME")]
     storage_name: Option<String>,
+}
+
+/// The server and the storage of a call on the consumers.
+#[derive(Debug, Args)]
+struct StorageTarget {
+    /// The address of the admin port of the server, as HOST:PORT.
+    #[arg(long, env = "ZOE_ADMIN", value_name = "HOST:PORT", value_parser = admin_address)]
+    admin: String,
+
+    /// The storage name. The default is 1, the name of the store of zoe
+    /// serve --path.
+    #[arg(
+        long,
+        env = "ZOE_STORAGE_NAME",
+        value_name = "NAME",
+        default_value = "1"
+    )]
+    storage_name: String,
+}
+
+/// The server, the storage and the named consumer of the feed of a call.
+#[derive(Debug, Args)]
+struct ConsumerTarget {
+    #[command(flatten)]
+    storage: StorageTarget,
+
+    /// The name of the consumer of the feed.
+    #[arg(long, env = "ZOE_CONSUMER", value_name = "NAME")]
+    consumer: String,
+}
+
+/// The options of `zoe admin subscribe`.
+#[derive(Debug, Args)]
+struct SubscribeArgs {
+    #[command(flatten)]
+    target: ConsumerTarget,
+
+    /// The position of a new consumer, in ZODB form: the feed of the
+    /// consumer starts after this tid. 0x00 gives every transaction that
+    /// the store holds. The default is the last published tid.
+    #[arg(long, env = "ZOE_AFTER", value_name = "TID", value_parser = tid)]
+    after: Option<Tid>,
+}
+
+/// The options of `zoe admin acknowledge`.
+#[derive(Debug, Args)]
+struct AcknowledgeArgs {
+    #[command(flatten)]
+    target: ConsumerTarget,
+
+    /// The tid of the last message that the consumer handled, in ZODB
+    /// form.
+    #[arg(long, env = "ZOE_TID", value_name = "TID", value_parser = tid)]
+    tid: Tid,
 }
 
 /// The options of `zoe admin drain`.
@@ -73,6 +144,19 @@ fn target(command: &AdminCommand) -> (String, &str) {
     let (name, target, timeout) = match command {
         AdminCommand::Drain(args) => ("drain", &args.target, args.timeout),
         AdminCommand::Resume(target) => ("resume", target, None),
+        AdminCommand::Subscribe(args) => {
+            let after = args.after.map(|tid| ("from", tid.repr()));
+            return consumer_call("subscribe", &args.target, after);
+        }
+        AdminCommand::Acknowledge(args) => {
+            let tid = Some(("tid", args.tid.repr()));
+            return consumer_call("acknowledge", &args.target, tid);
+        }
+        AdminCommand::Unsubscribe(target) => return consumer_call("unsubscribe", target, None),
+        AdminCommand::Consumers(target) => {
+            let storage = super::feed::client::encode(&target.storage_name);
+            return (format!("/admin/consumers?storage={storage}"), &target.admin);
+        }
     };
     let mut parameters = Vec::new();
     if let Some(storage) = &target.storage_name {
@@ -89,11 +173,41 @@ fn target(command: &AdminCommand) -> (String, &str) {
     (path, &target.admin)
 }
 
+/// Return the path and the query of the call `name` on the consumer of
+/// `target`, with the parameter `more`, and the address of the admin port.
+#[cfg(feature = "serve")]
+fn consumer_call<'a>(
+    name: &str,
+    target: &'a ConsumerTarget,
+    more: Option<(&str, String)>,
+) -> (String, &'a str) {
+    use super::feed::client::encode;
+
+    let mut path = format!(
+        "/admin/{name}?storage={}&consumer={}",
+        encode(&target.storage.storage_name),
+        encode(&target.consumer)
+    );
+    if let Some((parameter, value)) = more {
+        path.push_str(&format!("&{parameter}={value}"));
+    }
+    (path, &target.storage.admin)
+}
+
+/// Return the method of the call of `command`.
+#[cfg(feature = "serve")]
+fn method(command: &AdminCommand) -> &'static str {
+    match command {
+        AdminCommand::Consumers(_) => "GET",
+        _ => "POST",
+    }
+}
+
 /// Run the call and print its reply.
 #[cfg(feature = "serve")]
 pub(super) fn run(args: &AdminArgs, out: &mut dyn std::io::Write) -> Result<(), Failure> {
     let (path, admin) = target(&args.command);
-    let body = client::post(admin, &path)?;
+    let body = client::call(admin, method(&args.command), &path)?;
     out.write_all(&body)?;
     Ok(())
 }
@@ -107,7 +221,7 @@ pub(super) fn run(_args: &AdminArgs, _out: &mut dyn std::io::Write) -> Result<()
 }
 
 #[cfg(feature = "serve")]
-mod client {
+pub(super) mod client {
     use std::io::{Read, Write};
 
     use serde_json::Value as Json;
@@ -115,30 +229,53 @@ mod client {
     use super::super::Failure;
     use super::super::feed::client::open;
 
-    /// Send `POST path` to the admin port `admin`. Return the body of a
+    /// What a call of the admin port gives.
+    pub(in crate::cli) enum Called {
+        /// The body of a reply 200.
+        Done(Vec<u8>),
+        /// The status of another reply, and the message of its refusal.
+        Refused(u16, String),
+        /// The connect, the request or the reply failed.
+        Failed(String),
+    }
+
+    /// Send `METHOD path` to the admin port `admin`. Return the body of a
     /// reply 200, or fail with the error of another reply.
-    pub(super) fn post(admin: &str, path: &str) -> Result<Vec<u8>, Failure> {
-        let fail = |why: &str| Failure::Message(format!("the admin port {admin}: {why}"));
-        let mut stream = open(admin).ok_or_else(|| fail("the connect failed"))?;
-        // A drain replies when the storage is quiet.
-        stream
-            .set_read_timeout(None)
-            .map_err(|error| fail(&error.to_string()))?;
-        let request = format!(
-            "POST {path} HTTP/1.1\r\nHost: {admin}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        );
-        stream
-            .write_all(request.as_bytes())
-            .map_err(|error| fail(&error.to_string()))?;
-        let mut reply = Vec::new();
-        stream
-            .read_to_end(&mut reply)
-            .map_err(|error| fail(&error.to_string()))?;
-        let (status, body) = parse(&reply).ok_or_else(|| fail("the reply is not HTTP"))?;
-        if status == 200 {
-            return Ok(body.to_vec());
+    pub(super) fn call(admin: &str, method: &str, path: &str) -> Result<Vec<u8>, Failure> {
+        match send(admin, method, path) {
+            Called::Done(body) => Ok(body),
+            Called::Refused(_, message) | Called::Failed(message) => Err(Failure::Message(message)),
         }
-        Err(Failure::Message(refusal(status, body)))
+    }
+
+    /// Send `METHOD path` to the admin port `admin`, and return what the
+    /// call gives.
+    pub(in crate::cli) fn send(admin: &str, method: &str, path: &str) -> Called {
+        let fail = |why: &str| Called::Failed(format!("the admin port {admin}: {why}"));
+        let Some(mut stream) = open(admin) else {
+            return fail("the connect failed");
+        };
+        // A drain replies when the storage is quiet.
+        if let Err(error) = stream.set_read_timeout(None) {
+            return fail(&error.to_string());
+        }
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {admin}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        if let Err(error) = stream.write_all(request.as_bytes()) {
+            return fail(&error.to_string());
+        }
+        let mut reply = Vec::new();
+        if let Err(error) = stream.read_to_end(&mut reply) {
+            return fail(&error.to_string());
+        }
+        let Some((status, body)) = parse(&reply) else {
+            return fail("the reply is not HTTP");
+        };
+        if status == 200 {
+            return Called::Done(body.to_vec());
+        }
+        Called::Refused(status, refusal(status, body))
     }
 
     /// Return the status and the body of the HTTP reply `reply`.
@@ -241,5 +378,65 @@ mod tests {
         assert!(parsed(&["resume", "--admin", "host:1", "--timeout", "5"]).is_err());
         assert!(parsed(&["drain", "--admin", "host"]).is_err());
         assert!(parsed(&["drain", "--admin", "host:1", "--timeout", "soon"]).is_err());
+    }
+
+    #[test]
+    fn a_call_on_a_consumer_names_its_storage_and_its_consumer() {
+        let path = |args: &[&str]| parsed(args).map(|(path, _)| path);
+        assert_eq!(
+            path(&["subscribe", "--admin", "host:1", "--consumer", "a b"]).unwrap(),
+            "/admin/subscribe?storage=1&consumer=a%20b"
+        );
+        assert_eq!(
+            path(&[
+                "subscribe",
+                "--admin",
+                "host:1",
+                "--storage-name",
+                "main",
+                "--consumer",
+                "mirror",
+                "--after",
+                "0x0f"
+            ])
+            .unwrap(),
+            "/admin/subscribe?storage=main&consumer=mirror&from=0x0f"
+        );
+        assert_eq!(
+            path(&[
+                "acknowledge",
+                "--admin",
+                "host:1",
+                "--consumer",
+                "m",
+                "--tid",
+                "0x10"
+            ])
+            .unwrap(),
+            "/admin/acknowledge?storage=1&consumer=m&tid=0x10"
+        );
+        assert_eq!(
+            path(&["unsubscribe", "--admin", "host:1", "--consumer", "m"]).unwrap(),
+            "/admin/unsubscribe?storage=1&consumer=m"
+        );
+        assert_eq!(
+            path(&["consumers", "--admin", "host:1", "--storage-name", "2"]).unwrap(),
+            "/admin/consumers?storage=2"
+        );
+        assert!(path(&["subscribe", "--admin", "host:1"]).is_err());
+        assert!(path(&["acknowledge", "--admin", "host:1", "--consumer", "m"]).is_err());
+        assert!(
+            path(&[
+                "subscribe",
+                "--admin",
+                "host:1",
+                "--consumer",
+                "m",
+                "--after",
+                "1"
+            ])
+            .is_err()
+        );
+        assert!(path(&["consumers", "--admin", "host:1", "--consumer", "m"]).is_err());
     }
 }

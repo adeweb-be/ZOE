@@ -14,6 +14,11 @@
 //! then on. A durable namespace that the base wrote after F, and that the
 //! overlay does not hold, fails its reads with `Fork`.
 //!
+//! The outbox of a fork is the outbox of the overlay (ADR 0064, section
+//! 11). The overlay starts with no message and no consumer, and a read
+//! never falls through to the base. So a fork delivers no message of the
+//! base, and the base none of the fork.
+//!
 //! The base gives its frames with its own branch id. A read of the fork
 //! that gives a frame of the base as it is stored gives it with the branch
 //! id of the overlay. So each reader checks every frame of a fork with one
@@ -429,6 +434,39 @@ impl WriteTxn for ForkWrite<'_> {
 
     fn migrate_format(&mut self) -> Result<()> {
         self.inner.migrate_format()
+    }
+
+    fn put_message(&mut self, key: &[u8], payload: &[u8]) -> Result<()> {
+        self.inner.put_message(key, payload)
+    }
+
+    fn message_keys(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<Bytes>> {
+        self.inner.message_keys(from, to, limit)
+    }
+
+    fn remove_message(&mut self, key: &[u8]) -> Result<()> {
+        self.inner.remove_message(key)
+    }
+
+    fn consumer(&self, key: &[u8]) -> Result<Option<Bytes>> {
+        self.inner.consumer(key)
+    }
+
+    fn consumers(&self) -> Result<Vec<(Bytes, Bytes)>> {
+        self.inner.consumers()
+    }
+
+    fn put_consumer(&mut self, key: &[u8], payload: &[u8]) -> Result<()> {
+        self.inner.put_consumer(key, payload)
+    }
+
+    fn remove_consumer(&mut self, key: &[u8]) -> Result<bool> {
+        self.inner.remove_consumer(key)
     }
 
     fn commit(self: Box<Self>) -> Result<()> {
@@ -1003,6 +1041,37 @@ impl Backend for ForkBackend {
 
     fn stored_format(&self) -> Result<Option<StoredFormat>> {
         self.overlay.stored_format()
+    }
+
+    /// The messages of the overlay alone: a read of the outbox never falls
+    /// through to the base.
+    fn outbox_rows(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+        frames: bool,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        self.overlay.outbox_rows(from, to, limit, frames)
+    }
+
+    /// The consumers of the overlay alone.
+    fn consumer_rows(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        self.overlay.consumer_rows(from, to, limit)
+    }
+
+    fn has_outbox(&self) -> Result<bool> {
+        self.overlay.has_outbox()
+    }
+
+    #[cfg(feature = "testing")]
+    fn write_outbox_stored(&self, consumers: bool, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
+        self.overlay.write_outbox_stored(consumers, key, bytes)
     }
 
     #[cfg(feature = "testing")]

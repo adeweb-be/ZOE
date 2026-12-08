@@ -26,7 +26,9 @@
 //! `_catalog_dates` and `_catalog_date_slots` show how the rows make their
 //! `DateTime` cells, for the tests. The text
 //! methods of the storages (`text`, ADR 0060) stage the text deltas and
-//! read the text index of each catalog, which the mirrors host.
+//! read the text index of each catalog, which the mirrors host. The
+//! outbox methods of the storages (`outbox`, ADR 0064) stage the messages
+//! of a transaction and give them to the consumers of their topics.
 
 mod catalog;
 mod cli;
@@ -34,6 +36,7 @@ mod client;
 mod derivation;
 mod errors;
 mod kv;
+mod outbox;
 mod publish;
 mod reader;
 mod sequence;

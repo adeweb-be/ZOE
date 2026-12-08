@@ -18,6 +18,7 @@ mod guard;
 mod kv;
 mod lock;
 pub mod merge;
+mod outbox;
 mod pack;
 mod read;
 mod redb;
@@ -49,6 +50,10 @@ pub use kv::{
 };
 pub use lock::LockCancel;
 pub use merge::{Mode, Reason, Resolution, Resolved, StructuralMerges};
+pub use outbox::{
+    BEHIND_LIMIT, Consumer, ConsumerState, DEFAULT_MAX_AGE, Message, OutboxCheck, OutboxFinding,
+    Published, READ_BYTES, READ_LIMIT, Subscribed,
+};
 pub use pack::{ClassTotals, PackCap, PackReport};
 pub use read::{CurrentRecord, HistoryEntry, LoadedRecord, RecordInfo, Transactions, TxnInfo};
 pub use scrub::{Fault, Pace, Progress, Row, ScrubReport, Scrubbed, Space};

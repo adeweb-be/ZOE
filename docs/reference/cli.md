@@ -47,6 +47,8 @@ Convert a `Data.fs` into a store, or a store into a `Data.fs`. Give `--from-data
 
 A `Data.fs` has no place for the text deltas of the text indexes of ZOE (ADR 0060, section 6). With `--to-data-fs`, the command leaves them out and never fails for them: its report counts them on the line `left out`, with no text, and a warning goes to stderr. With `--from-data-fs`, it writes no delta.
 
+A `Data.fs` has no place for the messages of the outbox either (ADR 0064, section 11). With `--to-data-fs`, the command leaves them out and never fails for them: its report counts the messages that a live consumer of their topic did not pass on the line `left out`, and a warning goes to stderr.
+
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. With `--from-data-fs`, the command creates the store when it does not exist. With `--to-data-fs`, the store must exist. |
@@ -83,6 +85,7 @@ Serve stores with the ZEO 6 msgpack protocol until SIGTERM or SIGINT, each store
 | `--path STORE` | `ZOE_PATH` | none | The directory of the store of the storage name `1`. |
 | `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store of `--path`. It needs `--path`. The key `blob-dir` of a `[storages.NAME]` table sets the blob directory of that store. The store does not record its blob directory, so give the same one at each start. |
 | `--quota BYTES` | `ZOE_QUOTA` | none: no quota | The quota of the store of `--path`, 1 or more, with the units of `--cache-size`. It needs `--path`. The key `quota` of a `[storages.NAME]` table sets the quota of that store. A vote that stores a record or a blob while the store holds its quota or more fails with `StorageError`, whose text names the storage and `quota`, and the connection stays open. A read, a pack and an undo never check it. The quota counts the keys and the values of the rows of the store, the commits of the write-ahead log as the rows that they become, and the blob files. The disk use is higher by the overhead of redb. |
+| `--outbox-max-age SECONDS` | `ZOE_OUTBOX_MAX_AGE` | `7d` | The longest time that a consumer of the outbox of each store can fall behind, in whole seconds with the syntax of `--lock-timeout`. A sweep step drops a live consumer whose oldest message after its position is older, and logs a WARN line; its reads then fail until it subscribes again (ADR 0064). The key `outbox-max-age` of a `[storages.NAME]` table sets it for one store. |
 | `--storage NAME=PATH` | `ZOE_STORAGE` | none | A store under the storage name `NAME`, which a client gives to `register`. Repeat the option for more stores. The twin gives one store. |
 | `--config FILE` | `ZOE_CONFIG` | none | The [configuration file](config-file.md), a TOML file of options and stores. A file that does not read or parse, or an unknown key, is a usage error. |
 | `--listen ADDRESS` | `ZOE_LISTEN` | `127.0.0.1:8100` | The address of the ZEO port: `HOST:PORT` with an IP address, or the path of a unix domain socket. A value with a `/` is a path, such as `./zeo.sock`. A port of 0 takes a free port. The server binds a relative path as it is, so the path must be shorter than 108 bytes. At its start, the server removes a socket file on which no process accepts connections, and fails when a process accepts there. At its stop, it removes its socket file. TLS needs `HOST:PORT`. |
@@ -142,6 +145,7 @@ Print the committed transactions of a storage of `zoe serve` after a tid, one JS
 - When the stream ends, or no byte comes for 60 seconds, the command connects again from the tid of the last line that it printed. It waits 1 second before it connects again, and doubles the wait after each connect that fails or gets 503, up to 30 seconds. A message resets the wait. So a restart of the server loses no line and prints no line twice.
 - A reply 400, 404 or 410 ends the command with 1, and its message names the error and its keys, such as the `first` tid of a 410. A reader that closes stdout ends the command with 0.
 - To resume after the command ends, give the tid of the last line that the consumer handled to `--after`.
+- With `--consumer NAME`, the feed starts after the position of the named consumer, which `zoe admin subscribe` creates, and the command acknowledges the tid of the last line that it printed: the first line at once, then at most once a second, and at the end of each stream. So it connects again after the last line that it printed, and a new run starts where the last one stopped. An acknowledgement that fails for another reason than 400, 404 or 410 waits for the next one. An unknown consumer (404) and a dropped one (410) end the command with 1.
 
 ```text
 zoe feed --admin 127.0.0.1:8101 --after 0x00 | jq -c '[.tid, .objects]'
@@ -151,26 +155,37 @@ zoe feed --admin 127.0.0.1:8101 --after 0x00 | jq -c '[.tid, .objects]'
 | --- | --- | --- | --- |
 | `--admin HOST:PORT` | `ZOE_ADMIN` | necessary | The address of the admin port of the server, the `--admin-listen` of `zoe serve`. |
 | `--storage-name NAME` | `ZOE_STORAGE_NAME` | `1` | The storage name, as a client gives it to `register`. `1` is the name of the store of `zoe serve --path`. |
-| `--after TID` | `ZOE_AFTER` | necessary | The tid after which the feed starts: the tid of the last message that the consumer handled, as `0x` and 1 to 16 hexadecimal digits. `0x00` gives every transaction that the store holds. |
+| `--after TID` | `ZOE_AFTER` | necessary, unless `--consumer` is given | The tid after which the feed starts: the tid of the last message that the consumer handled, as `0x` and 1 to 16 hexadecimal digits. `0x00` gives every transaction that the store holds. |
+| `--consumer NAME` | `ZOE_CONSUMER` | none | The named consumer of the feed whose position the feed starts after, in the place of `--after`. |
 
 ## `zoe admin`
 
-Call the admin port of `zoe serve` (ADR 0062, section 12). `zoe admin drain` puts a storage, or every storage, into maintenance mode, and `zoe admin resume` ends the mode (F27). The command sends `POST /admin/drain` or `POST /admin/resume` to the admin port, and prints the JSON object of the reply on stdout, byte for byte as the server sent it. A reply other than 200 ends the command with 1, and its message names the error of the reply, such as `unknown_storage` or `conflict`.
+Call the admin port of `zoe serve` (ADR 0062, section 12). `zoe admin drain` puts a storage, or every storage, into maintenance mode, and `zoe admin resume` ends the mode (F27). `zoe admin subscribe`, `acknowledge`, `unsubscribe` and `consumers` manage the named consumers of the feed (ADR 0064). The command sends the call of [Protocol](protocol.md#the-admin-calls) to the admin port, and prints the JSON object of the reply on stdout, byte for byte as the server sent it. A reply other than 200 ends the command with 1, and its message names the error of the reply, such as `unknown_storage` or `conflict`.
 
 - `zoe admin drain` returns when each storage is quiet: the server refuses new clients and new transactions, lets each transaction whose vote passed finish until the timeout, closes each connection of the storage as at a stop, and checks the store. The reply gives, for each storage, `connections_closed`, `transactions_finished`, `transactions_aborted` and `last_tid`. A drained storage keeps its store open, so no other process opens it. The process and its probes stay up; `/readyz` gives 503 with the line `NAME: drained`.
 - `zoe admin resume` lets the storage serve again. It fails with 1 while a drain of the storage runs (`conflict`).
 - [Server](../guide/server.md#maintenance-mode) gives the steps of a drain.
 
+- `zoe admin subscribe --consumer NAME` creates a named consumer of the feed of a storage, at the last published tid or after `--after`, and prints its position. A live consumer keeps its position, and a dropped one becomes live again at the last published tid (ADR 0064, section 5).
+- `zoe admin acknowledge --consumer NAME --tid TID` moves the position of the consumer to `TID`, never back, and prints it. `zoe admin unsubscribe --consumer NAME` removes the consumer.
+- `zoe admin consumers` lists each consumer of the outbox of a storage, the named consumers of the feed and the consumers of each topic, with their positions, their states and how far behind they are.
+
 ```text
 zoe admin drain --admin 127.0.0.1:8101 --storage-name 1 --timeout 60
 zoe admin resume --admin 127.0.0.1:8101 --storage-name 1
+zoe admin subscribe --admin 127.0.0.1:8101 --consumer mirror --after 0x00
+zoe feed --admin 127.0.0.1:8101 --consumer mirror
+zoe admin consumers --admin 127.0.0.1:8101
 ```
 
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `--admin HOST:PORT` | `ZOE_ADMIN` | necessary | The address of the admin port of the server, the `--admin-listen` of `zoe serve`. |
-| `--storage-name NAME` | `ZOE_STORAGE_NAME` | none: every storage | The storage name, as a client gives it to `register`. Without it, the call acts on every storage of the server. |
+| `--storage-name NAME` | `ZOE_STORAGE_NAME` | none: every storage; `1` for the calls of the consumers | The storage name, as a client gives it to `register`. Without it, a drain and a resume act on every storage of the server, and the calls of the consumers act on the storage `1`, the store of `zoe serve --path`. |
 | `--timeout SECONDS` | `ZOE_TIMEOUT` | the `--shutdown-timeout` of the server | `zoe admin drain` only: the time that the transactions whose vote passed have to finish. Then they abort. |
+| `--consumer NAME` | `ZOE_CONSUMER` | necessary | `subscribe`, `acknowledge` and `unsubscribe` only: the name of the named consumer of the feed. |
+| `--after TID` | `ZOE_AFTER` | the last published tid | `zoe admin subscribe` only: the position of a new consumer, in ZODB form. `0x00` gives every transaction that the store holds. |
+| `--tid TID` | `ZOE_TID` | necessary | `zoe admin acknowledge` only: the tid of the last transaction that the consumer handled. |
 
 ## `zoe verify`
 
@@ -179,6 +194,8 @@ Check the checksums, the blob files, the references and the classes of a store, 
 The check reads every row of `text_deltas` and `text_txn` too (ADR 0060). It checks the frame and the key of each delta, its previous serial, the transaction row at its tid, and that each delta has its key in `text_txn` and each key of `text_txn` its delta. A missing previous delta at or before the pack watermark passes. Each problem is a finding of `checksums`, with the tid of the delta, and its text names the catalog, the index and the rid, never the text.
 
 The check reads every part of every derivation too (ADR 0064): a part that fails its checksum, a missing or an extra part, a length that the parts do not give, and a value whose record the store does not hold or holds as a deletion. Each problem is a finding of `checksums`, with the oid and the tid of the value, and its text names the kind and the name, never the bytes. The report gives the values that read whole and their bytes for each kind: a line `derivations of "KIND": N values, B bytes` in the text format, and the key `derivations`, `{kind: {values, bytes}}`, in JSON.
+
+The check reads every message and every consumer row of the outbox too (ADR 0064): a message or a consumer row that fails its checksum, and a key that does not parse. Each problem is a finding of `checksums`, which names the topic and the index of a message or the name of a consumer, never a payload. The report gives the messages of each topic, the messages that a live consumer of their topic did not pass, and each consumer with its position and its state (the key `outbox` of the JSON report).
 
 On a fork (ADR 0063), the check reads the overlay and the base as of the fork tid, through the fork: it checks the frames of both, and a reference of the overlay to an object of the base does not dangle. The open of the fork checks its link to the base first, so a base that is missing, packed after the fork tid or not the base fails the command with 1. The text report gives the line `fork of BASE at TID, branch N`, and the JSON report the key `fork`, `{base, tid, branch, base_blob_dir}`, or null for a store that is not a fork.
 
@@ -195,8 +212,8 @@ On a fork (ADR 0063), the check reads the overlay and the base as of the fork ti
 
 Walk every frame and every blob file of a store, check each checksum and each blob hash, and list every fault (N13). The command changes nothing, and exits with 1 on a fault.
 
-- The walk reads `records`, `blobs` with their blob files, `txns`, `sequences`, `kv_ephemeral`, `kv_durable`, `text_deltas` and `derivations` in key order, then the entries of the write-ahead log after the folded tid. It checks that each record has its key in the transaction index (`txn_oids`) and each key its record and its transaction row, and that each text delta has its key in `text_txn` and each key its delta.
-- It lists each fault once, with its key space and its key, and goes on: it stops at no fault. A key names a record by its oid and its tid, a row of a namespace by the namespace and the xxh3-64 hash of the key, a text delta by the catalog, the index, the rid and the tid, and a part of a derivation by the oid, the tid, the kind, the name and the number of the part. The report never holds a payload, a text or a key of a namespace.
+- The walk reads `records`, `blobs` with their blob files, `txns`, `sequences`, `kv_ephemeral`, `kv_durable`, `text_deltas`, `derivations`, `outbox` and `outbox_consumers` in key order, then the entries of the write-ahead log after the folded tid. It checks that each record has its key in the transaction index (`txn_oids`) and each key its record and its transaction row, and that each text delta has its key in `text_txn` and each key its delta.
+- It lists each fault once, with its key space and its key, and goes on: it stops at no fault. A key names a record by its oid and its tid, a row of a namespace by the namespace and the xxh3-64 hash of the key, a text delta by the catalog, the index, the rid and the tid, a part of a derivation by the oid, the tid, the kind, the name and the number of the part, a message by its topic, its tid and its index, and a consumer row by its topic and its name. The report never holds a payload, a text or a key of a namespace.
 - It opens the store as `zoe verify` does: read-only, so it changes no byte of a store that was closed cleanly. A damaged write-ahead log is a fault of the key space `log`, and the walk then reads the tables alone. It needs no key of an encryption: it checks the stored bytes.
 - `zoe scrub` reads at full speed. The walks of `zoe serve --scrub-interval` read at `--scrub-rate`.
 

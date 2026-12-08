@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use rmpv::Value;
 use tokio::sync::OwnedMutexGuard;
 use zoe_core::{Flavour, Oid, Tid};
-use zoe_wire::extension::{KV, TEXT};
+use zoe_wire::extension::{KV, OUTBOX, TEXT};
 use zoe_wire::{p64, u64_of};
 
 use super::connection::Inner;
@@ -61,18 +61,21 @@ pub struct Transaction {
     kv: bool,
     /// True when the server accepted the extension `text`.
     text: bool,
+    /// True when the server accepted the extension `outbox`.
+    outbox: bool,
 }
 
 impl Transaction {
     /// Hold the transaction `id` of the connection `inner`, which began
-    /// under the commit lock `guard`. `kv` and `text` tell if the server
-    /// accepted the extensions `kv` and `text`.
+    /// under the commit lock `guard`. `kv`, `text` and `outbox` tell if
+    /// the server accepted the extensions `kv`, `text` and `outbox`.
     pub(super) fn new(
         inner: Arc<Inner>,
         id: u64,
         guard: OwnedMutexGuard<()>,
         kv: bool,
         text: bool,
+        outbox: bool,
     ) -> Transaction {
         Transaction {
             inner,
@@ -82,6 +85,7 @@ impl Transaction {
             guard: Some(guard),
             kv,
             text,
+            outbox,
         }
     }
 
@@ -240,6 +244,21 @@ impl Transaction {
             return Ok(());
         }
         Err(unsupported(TEXT))
+    }
+
+    /// Stage the message `payload` on `topic`, the UTF-8 bytes of the
+    /// topic: `outbox_put`, without a reply (ADR 0064). The message commits
+    /// with the transaction. The server reports an error of the message at
+    /// the vote. It needs the extension `outbox`: without it, it fails with
+    /// `Error::Unsupported` and sends nothing. After a failed vote, it fails
+    /// with `Error::Invalid` and sends nothing.
+    pub async fn outbox_put(&mut self, topic: &[u8], payload: &[u8]) -> Result<(), Error> {
+        self.check()?;
+        if !self.outbox {
+            return Err(unsupported(OUTBOX));
+        }
+        let args = vec![topic.into(), payload.into()];
+        self.inner.notify("outbox_put", args).await
     }
 
     /// Copy a record of another storage into a transaction that began with

@@ -34,6 +34,11 @@ pub struct Report {
     /// the conversion into a `Data.fs` left out: a `Data.fs` holds no delta
     /// (ADR 0060, section 6). A conversion from a `Data.fs` has none.
     pub deltas: u64,
+    /// The messages of the outbox of a store that a live consumer of their
+    /// topic did not pass, which the conversion into a `Data.fs` left out:
+    /// a `Data.fs` holds no message (ADR 0064, section 11). A conversion
+    /// from a `Data.fs` has none.
+    pub messages: u64,
     /// What the verification found, one problem per line. The lines about
     /// the whole source or the whole file come first: where a read of a
     /// `Data.fs` stopped before the end of the file, and the blob records
@@ -57,6 +62,7 @@ impl Report {
             last_tid: Tid::ZERO,
             durable_keys: 0,
             deltas: 0,
+            messages: 0,
             problems: Vec::new(),
             counts: BTreeMap::new(),
         }

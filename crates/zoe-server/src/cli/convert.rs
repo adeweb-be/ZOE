@@ -321,6 +321,9 @@ fn to_data_fs(
     if report.deltas > 0 {
         eprintln!("{}", deltas_warning(report.deltas));
     }
+    if report.messages > 0 {
+        eprintln!("{}", messages_warning(report.messages));
+    }
     if !moved.is_empty() {
         eprintln!("{}", forced_warning(&moved));
     }
@@ -455,6 +458,16 @@ fn deltas_warning(deltas: u64) -> String {
     )
 }
 
+/// Return the warning of a conversion into a `Data.fs` that leaves out
+/// `messages` messages of the outbox that a live consumer did not pass.
+fn messages_warning(messages: u64) -> String {
+    format!(
+        "warning: the Data.fs leaves out {messages} messages of the outbox that a consumer \
+         did not get: a Data.fs holds no message. Let the consumers read them before the \
+         move."
+    )
+}
+
 /// Return the failure of a conversion with the store in `path`. A
 /// mismatch lists all its differences, one per line.
 fn convert_failure(path: &Path, error: zoe_convert::Error) -> Failure {
@@ -508,6 +521,14 @@ fn write_report(
             report.deltas
         )?;
         writeln!(out, "  {}", deltas_warning(report.deltas))?;
+    }
+    if report.messages > 0 {
+        writeln!(
+            out,
+            "  left out      {} messages of the outbox: a Data.fs holds no message",
+            report.messages
+        )?;
+        writeln!(out, "  {}", messages_warning(report.messages))?;
     }
     if !moved.is_empty() {
         writeln!(

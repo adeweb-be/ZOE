@@ -14,7 +14,8 @@
 
 use rmpv::Value;
 use zoe_wire::extension::{
-    CATALOG_QUERY, DERIVATIONS, KV, LOCK_INTENT, SEQUENCES, SERVER_WRITES, TEXT, TRACE_CONTEXT,
+    CATALOG_QUERY, DERIVATIONS, KV, LOCK_INTENT, OUTBOX, SEQUENCES, SERVER_WRITES, TEXT,
+    TRACE_CONTEXT,
 };
 
 use super::method::Method;
@@ -42,6 +43,10 @@ use super::method::Method;
 /// records (ADR 0064): `derivation_get` and `derivation_list` on the read
 /// pool, `derivation_put`, `derivation_delete` and `derivation_drop` each
 /// on a thread of its own, all outside the transaction of the connection.
+/// `outbox` adds the calls of the transactional outbox (ADR 0064):
+/// `outbox_put` in the transaction, `outbox_read` on the read pool, and
+/// `outbox_subscribe`, `outbox_acknowledge` and `outbox_unsubscribe` each on
+/// a thread of its own, outside the transaction.
 pub(crate) const SERVED: &[&str] = &[
     SEQUENCES,
     LOCK_INTENT,
@@ -51,6 +56,7 @@ pub(crate) const SERVED: &[&str] = &[
     CATALOG_QUERY,
     TEXT,
     DERIVATIONS,
+    OUTBOX,
 ];
 
 /// Return the names of the declaration `value`, the third argument of
