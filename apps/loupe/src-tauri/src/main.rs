@@ -112,6 +112,9 @@ struct FolderInfo {
     /// True when the open repaired the store: a writer left it open, and
     /// Loupe wrote its database file once.
     repaired: bool,
+    /// The base of a fork: its folder and the fork tid. `None` for a store
+    /// that is not a fork.
+    base: Option<zoe_loupe::Base>,
 }
 
 /// The progress of a background job, as a `job-progress` event gives it.
@@ -202,6 +205,7 @@ async fn open_folder(
         path,
         last_tid: zoe_loupe::tid_repr(folder.last_tid()),
         repaired: folder.store().repaired(),
+        base: folder.base(),
     };
     *loupe.open() = Some(Open {
         folder: Arc::new(folder),

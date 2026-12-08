@@ -17,6 +17,11 @@
 //! removes the values of each record that it removes (`pack`). A put with a
 //! retention removes the values of its oid and kind that are dead for
 //! longer than the retention.
+//!
+//! A fork reads a value of a record at or before its fork tid from its base
+//! when its overlay has no value under the key, and writes its values into
+//! its overlay (`fork`, ADR 0064, section 11). Each frame carries the
+//! branch id of the store.
 
 use std::collections::BTreeMap;
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
@@ -185,10 +190,16 @@ fn corrupt(oid: Oid, tid: Tid, kind: &str, name: &str) -> ZoeError {
     }
 }
 
-/// Decode the frame of the part `key`. A frame of a newer format is
-/// `Format`. Any other refusal is the error that `corrupt` gives.
-fn decode_part(key: &[u8], bytes: &[u8], corrupt: impl FnOnce() -> ZoeError) -> Result<Vec<u8>> {
-    match format::decode_frame(KeySpace::Derivations, key, bytes) {
+/// Decode the frame of the part `key` of the store whose branch id is
+/// `branch`. A frame of a newer format is `Format`. Any other refusal is
+/// the error that `corrupt` gives.
+fn decode_part(
+    key: &[u8],
+    bytes: &[u8],
+    branch: u32,
+    corrupt: impl FnOnce() -> ZoeError,
+) -> Result<Vec<u8>> {
+    match format::decode_frame_in(KeySpace::Derivations, key, bytes, branch) {
         Ok(frame) => Ok(frame.data.into_owned()),
         Err(FrameError::Unsupported { offset, value }) => Err(ZoeError::Format(format!(
             "a part of a derivation: header byte {offset} is {value:#04x}, which this build cannot read"
@@ -226,7 +237,8 @@ impl Store {
     /// durable, and a crash before it loses the put whole. A kind of 0 or
     /// of more than 255 bytes, a name of more than 255 bytes and a value of
     /// more than 16 MiB are `InvalidDerivation`. A read-only store fails
-    /// with `ReadOnly`, and a fork with `Fork`.
+    /// with `ReadOnly`. A fork puts the value into its overlay, also for a
+    /// record of its base.
     pub fn derivation_put(
         &self,
         oid: Oid,
@@ -237,11 +249,11 @@ impl Store {
         keep: Option<Duration>,
     ) -> Result<()> {
         self.writable()?;
-        self.refuse_fork_derivations()?;
         let prefix = value_prefix(oid, tid, kind, name)?;
         let payloads = outbox::derivation_parts(value)
             .ok_or(ZoeError::InvalidDerivation("a value is longer than 16 MiB"))?;
         let compression = self.compression();
+        let branch = self.backend.branch();
         let parts: Vec<(Vec<u8>, Vec<u8>)> = payloads
             .iter()
             .zip(0u32..)
@@ -250,7 +262,7 @@ impl Store {
                 let frame = format::encode_frame_with(
                     KeySpace::Derivations,
                     &key,
-                    format::MAIN_BRANCH,
+                    branch,
                     Tid::ZERO,
                     payload,
                     compression,
@@ -309,7 +321,7 @@ impl Store {
             if *key != with_part(&prefix, part) {
                 return Err(damaged());
             }
-            payloads.push(decode_part(key, bytes, damaged)?);
+            payloads.push(decode_part(key, bytes, self.backend.branch(), damaged)?);
         }
         outbox::join_derivation_parts(payloads.iter().map(Vec::as_slice))
             .map(Some)
@@ -341,7 +353,9 @@ impl Store {
                     return Err(damaged(Tid::ZERO, ""));
                 };
                 if parsed.kind == kind && parsed.part == 0 {
-                    let payload = decode_part(&key, &bytes, || damaged(parsed.tid, parsed.name))?;
+                    let payload = decode_part(&key, &bytes, self.backend.branch(), || {
+                        damaged(parsed.tid, parsed.name)
+                    })?;
                     let length = payload
                         .first_chunk::<8>()
                         .map(|length| u64::from_le_bytes(*length))
@@ -368,11 +382,10 @@ impl Store {
 
     /// Remove the value under `(oid, tid, kind, name)`, in one backend
     /// write of its own with no sync, as a put does. A key without a value
-    /// changes nothing. A read-only store fails with `ReadOnly`, and a fork
-    /// with `Fork`.
+    /// changes nothing. A read-only store fails with `ReadOnly`. A fork
+    /// removes the value of its overlay: a value of its base stays.
     pub fn derivation_delete(&self, oid: Oid, tid: Tid, kind: &str, name: &str) -> Result<()> {
         self.writable()?;
-        self.refuse_fork_derivations()?;
         let prefix = value_prefix(oid, tid, kind, name)?;
         if self
             .backend
@@ -387,10 +400,10 @@ impl Store {
     /// Remove at most `limit` values of `kind` in the whole store, in one
     /// backend write of its own with no sync, as a put does. Return the
     /// number that it removed. The caller calls it again until it gives 0.
-    /// A read-only store fails with `ReadOnly`, and a fork with `Fork`.
+    /// A read-only store fails with `ReadOnly`. A fork removes the values
+    /// of its overlay: the values of its base stay.
     pub fn derivation_drop(&self, kind: &str, limit: usize) -> Result<u64> {
         self.writable()?;
-        self.refuse_fork_derivations()?;
         check_kind(kind)?;
         if limit == 0 {
             return Ok(0);
@@ -404,21 +417,8 @@ impl Store {
         Ok(removed)
     }
 
-    /// Fail with `Fork` on a fork. A fork keeps no derivation: its reads
-    /// find no value, of the overlay or of the base.
-    fn refuse_fork_derivations(&self) -> Result<()> {
-        match self.fork_info() {
-            Some(info) => Err(ZoeError::Fork(format!(
-                "a write of a derivation on a fork is not supported: the fork of {} at {} keeps no derivation",
-                info.base.display(),
-                info.tid.hex()
-            ))),
-            None => Ok(()),
-        }
-    }
-
     /// Tell if the store has the table of the derivations: a put wrote it
-    /// once.
+    /// once. A fork tells it of its overlay.
     pub fn has_derivations(&self) -> Result<bool> {
         self.backend.has_derivations()
     }
@@ -461,18 +461,23 @@ impl Store {
     /// and a key that does not parse, by the xxh3-64 hash of the key. A
     /// scan that fails or gives a key out of order gives one finding and
     /// ends the check. The values that read whole count by kind.
+    ///
+    /// A fork checks the values of its overlay alone, and their records
+    /// through the fork: `zoe verify` on the base checks the base.
     pub fn verify_derivations(&self) -> Result<DerivationCheck> {
         let mut check = DerivationCheck::default();
-        if !self.backend.has_derivations()? {
+        let table = self.backend.overlay().unwrap_or(&**self.backend);
+        if !table.has_derivations()? {
             return Ok(check);
         }
+        let branch = self.backend.branch();
         let mut value: Option<Checked> = None;
         let mut from: Bound<Vec<u8>> = Unbounded;
         let to: Bound<Vec<u8>> = Unbounded;
         let mut last: Option<Vec<u8>> = None;
         'scan: loop {
             let (start, end) = bounds(&from, &to);
-            let rows = match self.backend.derivation_rows(start, end, false, SCAN_CHUNK) {
+            let rows = match table.derivation_rows(start, end, false, SCAN_CHUNK) {
                 Ok(rows) => rows,
                 Err(error) => {
                     check.findings.push(DerivationFinding::of_scan(format!(
@@ -505,7 +510,7 @@ impl Store {
                     value = Some(Checked::new(prefix, &parsed));
                 }
                 let current = value.as_mut().expect("a value is open");
-                current.part(&key, &bytes, parsed.part);
+                current.part(&key, &bytes, branch, parsed.part);
                 last = Some(key);
             }
             match &last {
@@ -589,8 +594,9 @@ impl Checked {
         }
     }
 
-    /// Check the part `part` under `key`, with the frame `bytes`.
-    fn part(&mut self, key: &[u8], bytes: &[u8], part: u32) {
+    /// Check the part `part` under `key`, with the frame `bytes` of the
+    /// store whose branch id is `branch`.
+    fn part(&mut self, key: &[u8], bytes: &[u8], branch: u32, part: u32) {
         if self.problem.is_some() {
             return;
         }
@@ -599,7 +605,7 @@ impl Checked {
             return;
         }
         self.next += 1;
-        let data = match format::decode_frame(KeySpace::Derivations, key, bytes) {
+        let data = match format::decode_frame_in(KeySpace::Derivations, key, bytes, branch) {
             Ok(frame) => frame.data,
             Err(error) => {
                 self.problem = Some(format!("part {part} does not read: {error:?}"));

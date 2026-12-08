@@ -5,6 +5,7 @@
   "folder.open": "Open",
   "folder.browse": "Browse",
   "folder.opened": "{path}, read-only, last transaction {tid}",
+  "folder.fork": "A fork of {base} as of {tid}",
   "folder.repaired": "{path}: the store was not closed cleanly: repaired the store",
   "folder.none": "Open a store folder to browse its objects. Loupe opens it read-only and holds its lock, so no instance can open it at the same time.",
   "asOf.label": "As of",

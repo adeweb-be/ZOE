@@ -355,13 +355,30 @@ def test_a_storage_without_derivations_takes_the_stock_storage(tmp_path):
         base.close()
 
 
-def test_a_fork_takes_the_stock_storage(db, tmp_path):
+@pytest.mark.usefixtures("plone_parts")
+def test_a_fork_keeps_the_scales_as_derivations(db, tmp_path):
     oid = add_item(db)
+    with db.transaction() as conn:
+        old = adapter(conn.get(oid)).scale(**box(200, 200))
+    assert Factory.calls == 1
     fork = db.storage.fork(str(tmp_path / "fork"), durable=False)
     forked = ZODB.DB(fork)
     try:
         with forked.transaction() as conn:
-            assert scales._record_of(conn.get(oid)) is None
+            item = conn.get(oid)
+            record = scales._record_of(item)
+            serial = item._p_serial
+            assert record == (fork, oid, serial)
+            # The scale of the base reads through the fork.
+            again = adapter(item).scale(**box(200, 200))
+            assert again["uid"] == old["uid"]
+            assert again["data"].data == old["data"].data
+            assert Factory.calls == 1
+            # A new scale goes to the fork only.
+            new = adapter(item).scale(**box(100, 100))
+            assert Factory.calls == 2
+        assert values_of(forked, oid, serial) == sorted([old["uid"], new["uid"]])
+        assert values_of(db, oid, serial) == [old["uid"]]
         with db.transaction() as conn:
             item = conn.get(oid)
             assert scales._record_of(item) == (db.storage, oid, item._p_serial)
