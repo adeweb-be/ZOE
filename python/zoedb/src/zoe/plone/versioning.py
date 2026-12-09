@@ -9,10 +9,12 @@ a version is a record of the object itself:
   dict with a token, the system metadata (comment, principal, timestamp)
   and the application metadata. The save writes no other record. The
   record that the commit writes for the object is the version.
-- A record of the object is a version when its marker has a token that
-  differs from the token of the record before it. A write that does not
-  save a version keeps the marker of the last version, so it is not a
-  version.
+- A record of the object is a version when it is the first record that
+  holds the token of its marker, and the marker names the oid of the
+  object. The commit of a save puts the oid in the marker. A write that
+  does not save a version keeps the marker of the last version, an undo
+  gives back a token of an earlier record, and a copy of the state names
+  another oid, so none of them is a version.
 - The number of a version is its position in the history of the object,
   as CMFEditions numbers its versions. The backend does not write
   `version_id`.
@@ -38,6 +40,7 @@ the merge policy of `zoe.plone`.
 
 import copy
 import pickle
+import shutil
 import threading
 import time
 import uuid
@@ -112,6 +115,9 @@ _PENDING = "zoe.plone.versioning.pending"
 _MARKS = "zoe.plone.versioning.marks"
 # The key of the historical connections of a transaction.
 _READERS = "zoe.plone.versioning.readers"
+# The key in the pending versions that tells that the hook of the oids is
+# in the transaction.
+_HOOKED = "hooked"
 
 
 def installed():
@@ -175,13 +181,14 @@ def copied(obj, event):
 
 
 def _swap(site, name, klass):
-    tool = site._getOb(name)
-    if type(aq_base(tool)) is klass:
+    """Give the tool `name` of `site` the class `klass` in place: its oid
+    and its state stay."""
+    tool = aq_base(site._getOb(name))
+    if type(tool) is klass:
         return False
-    new = klass.__new__(klass)
-    new.__dict__.update(aq_base(tool).__dict__)
-    site._delOb(name)
-    site._setOb(name, new)
+    tool._p_activate()
+    tool.__class__ = klass
+    tool._p_changed = True
     return True
 
 
@@ -337,7 +344,7 @@ def _committed(obj):
     tids = {entry["tid"] for entry in entries}
     tids.update(_kept_tids(storage, oid))
     found = []
-    previous = None
+    seen = set()
     for tid in sorted(tids):
         if tid > serial:
             break
@@ -346,10 +353,12 @@ def _committed(obj):
         except POSKeyError:
             continue
         marker = _marker_of(data)
-        token = marker["token"] if marker is not None else None
-        if token is not None and token != previous:
+        if marker is None or marker["token"] in seen:
+            continue
+        seen.add(marker["token"])
+        # A marker that names another oid came with a copy of the state.
+        if marker.get("oid") == oid:
             found.append(_Committed(oid, tid, marker))
-        previous = token
     return found
 
 
@@ -627,10 +636,26 @@ def _historical(obj, version):
     return connection.get(version.oid)
 
 
+def _current_children(found, obj):
+    """Give the version `found` of a container the children of the working
+    copy `obj`, as CMFEditions shows them. The change goes into the dict of
+    the object of the historical connection, which writes nothing."""
+    found = aq_base(found)
+    live = aq_base(obj)
+    found._p_activate()
+    for name in CHILD_ATTRIBUTES:
+        if name in live.__dict__:
+            found.__dict__[name] = live.__dict__[name]
+        elif name in found.__dict__:
+            del found.__dict__[name]
+
+
 class _KeptAware:
     """A historical storage that reads a kept revision when the records
     hold none before its tid: the newest marked revision of the oid at or
-    before the tid, read with `loadSerial`."""
+    before the tid, read with `loadSerial`. An object that has neither,
+    which the version does not own and a pack removed from its time, reads
+    as its current record."""
 
     def __init__(self, historical, storage):
         self._historical = historical
@@ -646,7 +671,7 @@ class _KeptAware:
             before = u64(self._historical._before)
             kept = [tid for tid in _kept_tids(self._storage, oid) if u64(tid) < before]
             if not kept:
-                raise
+                return self._storage.load(oid)
             tid = kept[-1]
             return self._storage.loadSerial(oid, tid), tid
 
@@ -766,6 +791,7 @@ class History:
             obj = own.clone
         else:
             obj = _historical(self._obj, own)
+            _current_children(obj, self._obj)
         return (
             version_id,
             obj,
@@ -819,11 +845,36 @@ def save(obj, comment="", metadata=None, sys_metadata=None):
         txn.set_data(_PENDING, pending)
     entry = pending.get(id(base))
     if entry is None or entry[0] is not base:
-        entry = pending[id(base)] = (base, [])
+        entry = pending[id(base)] = (base, [], _jar(obj))
+    if not pending.get(_HOOKED):
+        pending[_HOOKED] = True
+        txn.addBeforeCommitHook(_name_oids, (pending,))
     clone = _clone(base)
     entry[1].append(_Pending(marker, clone))
     _mark(obj, base, token)
     return marker
+
+
+def _name_oids(pending):
+    """Put the oid of each saved object in its marker, before the commit.
+    A new object gets its oid from its connection here."""
+    for key, entry in pending.items():
+        if key == _HOOKED:
+            continue
+        base, saves, jar = entry
+        marker = getattr(base, FIELD, None)
+        if (
+            not isinstance(marker, dict)
+            or marker.get("token") != saves[-1].marker["token"]
+        ):
+            # A rollback to a savepoint undid the save.
+            continue
+        if base._p_oid is None:
+            if jar is None:
+                continue
+            jar.add(base)
+        if marker.get("oid") != base._p_oid:
+            setattr(base, FIELD, dict(marker, oid=base._p_oid))
 
 
 def _modified(obj):
@@ -1005,24 +1056,105 @@ def revert(obj, found):
     current = base.__getstate__()
     jar = base._p_jar
     hjar = getattr(found, "_p_jar", None)
+    found._p_activate()
     if hjar is not None and hjar is not jar:
-        # A committed version: read each record of the version again
-        # through the connection of `obj`, so its references give the live
-        # objects.
-        data, _serial = hjar._storage.load(found._p_oid)
-        state = jar._reader.getState(data)
-        for value in owned(found):
-            data, _serial = hjar._storage.load(value._p_oid)
-            live = jar.get(value._p_oid)
-            live._p_activate()
-            live.__setstate__(jar._reader.getState(data))
-            live._p_changed = True
+        # A committed version: map each object of the historical connection
+        # to an object of the connection of `obj`.
+        state = _remap(found.__getstate__(), _Resolver(jar, owned(found)))
     else:
         # A pending version: its copy shares the other persistent objects
         # with `obj`, so only the state of `obj` goes back.
-        found._p_activate()
         state = copy.copy(found.__getstate__())
     state = {name: value for name, value in state.items() if not _retained(name)}
     state.update({name: value for name, value in current.items() if _retained(name)})
     base.__setstate__(state)
     base._p_changed = True
+
+
+def _remap(state, resolve):
+    """Return a copy of `state` in which `resolve` gives each persistent
+    object."""
+    refs = {}
+
+    def persistent_id(value):
+        if isinstance(value, Persistent):
+            refs[id(value)] = value
+            return id(value)
+        return None
+
+    stream = BytesIO()
+    pickler = pickle.Pickler(stream, 3)
+    pickler.persistent_id = persistent_id
+    pickler.dump(state)
+    stream.seek(0)
+    unpickler = pickle.Unpickler(stream)
+    unpickler.persistent_load = lambda key: resolve(refs[key])
+    return unpickler.load()
+
+
+class _Resolver:
+    """Give, for an object of a historical connection, the object of the
+    connection `jar` of a revert.
+
+    An object that the version does not own is the live object of its oid.
+    An object that the version owns gets the state of the version: the
+    live object of its oid when the oid has a current record, else a new
+    object with a new oid, as for the blob of a version that a pack with
+    garbage collection moved into the kept revisions."""
+
+    def __init__(self, jar, owned_objects):
+        self._jar = jar
+        self._owned = {id(value) for value in owned_objects}
+        self._done = {}
+
+    def __call__(self, value):
+        key = id(value)
+        if key in self._done:
+            return self._done[key]
+        oid = value._p_oid
+        if key not in self._owned:
+            live = self._jar.get(oid)
+            self._done[key] = live
+            return live
+        if self._current(oid):
+            live = self._jar.get(oid)
+            self._done[key] = live
+            live._p_activate()
+            self._fill(live, value)
+            return live
+        new = self._copy(value)
+        return new
+
+    def _current(self, oid):
+        try:
+            self._jar._storage.load(oid)
+        except POSKeyError:
+            return False
+        return True
+
+    def _copy(self, value):
+        from ZODB.blob import Blob
+
+        key = id(value)
+        if isinstance(value, Blob):
+            new = Blob()
+            self._done[key] = new
+            with value.open("r") as source, new.open("w") as target:
+                shutil.copyfileobj(source, target)
+            return new
+        new = type(value).__new__(type(value))
+        self._done[key] = new
+        self._fill(new, value)
+        self._jar.add(new)
+        return new
+
+    def _fill(self, target, value):
+        from ZODB.blob import Blob
+
+        if isinstance(value, Blob):
+            with value.open("r") as source, target.open("w") as sink:
+                shutil.copyfileobj(source, sink)
+        else:
+            value._p_activate()
+            target.__setstate__(_remap(value.__getstate__(), self))
+        target._p_changed = True

@@ -259,6 +259,79 @@ class Cases:
         if hasattr(self.storage, "_marks_of"):
             self.assertEqual(after, before)
 
+    def undo_last(self):
+        """Undo the last transaction of the database, in a transaction of
+        its own."""
+        undo_id = self.db.undoLog(0, 1)[0]["id"]
+        self.db.undo(undo_id)
+        transaction.commit()
+
+    def test_an_undo_of_a_save_makes_no_version(self):
+        self.create("undone", "Undo 0")
+        self.edit("undone", title="Undo 1")
+        # The undo of the save gives back the record of version 0, and the
+        # undo of that undo the record of version 1.
+        self.undo_last()
+        with opened(self.db) as site:
+            undone = (site["undone"].Title(), titles(site, site["undone"]))
+        self.undo_last()
+        with opened(self.db) as site:
+            redone = (site["undone"].Title(), titles(site, site["undone"]))
+        time.sleep(0.01)
+        self.db.pack()
+        with opened(self.db) as site:
+            packed = titles(site, site["undone"])
+        print(
+            f"\nversioning: {self.kind()}: after an undo {undone}, after its undo"
+            f" {redone}, after a pack {packed}"
+        )
+        versions = [(0, "Undo 0"), (1, "Undo 1")]
+        self.assertEqual(undone, ("Undo 0", versions))
+        self.assertEqual(redone, ("Undo 1", versions))
+        if hasattr(self.storage, "_marks_of"):
+            self.assertEqual(packed, versions)
+
+    def test_a_folder_version_holds_the_current_children(self):
+        with opened(self.db) as site:
+            site.invokeFactory("Folder", "box", title="Box 0")
+            site["box"].invokeFactory("Document", "first", title="First")
+            site.portal_repository.save(site["box"], comment="box 0")
+            transaction.commit()
+        with opened(self.db) as site:
+            site["box"].invokeFactory("Document", "second", title="Second")
+            site["box"].title = "Box 1"
+            site.portal_repository.save(site["box"], comment="box 1")
+            transaction.commit()
+
+        def versions():
+            with opened(self.db) as site:
+                box = site["box"]
+                repository = site.portal_repository
+                found = []
+                history = repository.getHistoryMetadata(box)
+                for i in range(history.getLength(countPurged=True)):
+                    version = repository.retrieve(box, i)
+                    if str(version.comment).startswith("box"):
+                        found.append(
+                            (version.object.Title(), sorted(version.object.objectIds()))
+                        )
+                return found
+
+        before = versions()
+        time.sleep(0.01)
+        self.db.pack()
+        after = versions()
+        print(
+            f"\nversioning: {self.kind()}: the versions of a folder: {before}"
+            f" before a pack, {after} after"
+        )
+        # The order of plone.folder is an annotation that the version owns,
+        # so the ids of version 0 are those of its time.
+        self.assertEqual([title for title, _ids in before], ["Box 0", "Box 1"])
+        self.assertEqual(before[1][1], ["first", "second"])
+        if hasattr(self.storage, "_marks_of"):
+            self.assertEqual(after, before)
+
     def test_a_converted_site_keeps_the_versions_of_cmfeditions(self):
         with opened(self.db) as site:
             versioning.uninstall_site(site)
@@ -342,6 +415,53 @@ class TestInProcess(Cases, unittest.TestCase):
                 print(f"versioning:   {mode} edit: {count} x {cls} {total} bytes")
         self.assertEqual(results["stock"][2], EDITS + 1)
         self.assertEqual(results["backend"][2], EDITS + 1)
+
+    def test_a_revert_after_a_pack_copies_a_blob_that_the_pack_kept(self):
+        """The blob of version 0 has no current record after a pack with
+        garbage collection: the pack moved it into the kept revisions. A
+        revert to version 0 copies it to a new oid."""
+        from plone.namedfile.file import NamedBlobFile
+        from ZODB.POSException import POSKeyError
+
+        with opened(self.db) as site:
+            site.invokeFactory("File", "reverted", title="Reverted")
+            site["reverted"].file = NamedBlobFile(b"one", filename="one.txt")
+            site.portal_repository.save(site["reverted"], comment="one")
+            transaction.commit()
+        with opened(self.db) as site:
+            old = aq_base(site["reverted"].file)
+            old_oids = (old._p_oid, old._blob._p_oid)
+            site["reverted"].file = NamedBlobFile(b"two", filename="two.txt")
+            site.portal_repository.save(site["reverted"], comment="two")
+            transaction.commit()
+        time.sleep(0.01)
+        self.db.pack()
+        for oid in old_oids:
+            with self.assertRaises(POSKeyError):
+                self.storage.load(oid)
+        with opened(self.db) as site:
+            site.portal_repository.revert(site["reverted"], 0)
+            transaction.commit()
+        time.sleep(0.01)
+        self.db.pack()
+        with opened(self.db) as site:
+            document = site["reverted"]
+            file = aq_base(document.file)
+            new_oids = (file._p_oid, file._blob._p_oid)
+            data = file.data
+            found = [
+                site.portal_repository.retrieve(document, i).object.file.data
+                for i in range(len(site.portal_repository.getHistoryMetadata(document)))
+            ]
+        print(
+            f"\nversioning: {self.kind()}: a revert after a pack with garbage"
+            f" collection: {data!r}, the versions {found}"
+        )
+        self.assertEqual(data, b"one")
+        self.assertNotIn(new_oids[0], old_oids)
+        self.assertNotIn(new_oids[1], old_oids)
+        # The catalog fixup of the revert can save a version.
+        self.assertEqual(found[:2], [b"one", b"two"])
 
 
 class TestOverZoeServeNative(Cases, unittest.TestCase):
