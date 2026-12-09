@@ -24,7 +24,9 @@
 //! clause, filter)` and `text_info(catalog, index, tid, rid)` of the
 //! extension `text` read the text index without the mirror. A store whose
 //! mirrors did not start has no text index: its text queries answer from
-//! the staged texts of an index in `cl`, or give `unavailable`.
+//! the staged texts of an index in `cl`, or give `unavailable`. An
+//! encrypted store has no text index (ADR 0065, section 10): a text clause
+//! of `catalog_query`, `text_query` and `text_info` give `Unsupported`.
 
 use std::fmt::{self, Write as _};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -65,6 +67,9 @@ impl fmt::Debug for CatalogConfig {
 pub(crate) struct Catalog {
     config: Config,
     store: Weak<Store>,
+    /// True for an encrypted store, which has no text index (ADR 0065,
+    /// section 10).
+    encrypted: bool,
     /// Held while the mirrors start, so they start once.
     starting: Mutex<()>,
     /// The counters of the mirrors, from the start of the host.
@@ -78,6 +83,7 @@ impl Catalog {
         Self {
             config,
             store: Arc::downgrade(store),
+            encrypted: store.is_encrypted(),
             starting: Mutex::new(()),
             counters: Arc::default(),
         }
@@ -142,8 +148,8 @@ impl Catalog {
     /// Answer `catalog_query` on the catalog `catalog`, at the exclusive
     /// tid `tid`, with the plan `plan` and the overlay `overlay`, on the
     /// mirrors that follow `hub`. A plan or an overlay that does not have
-    /// the form of section 8 is an error: its text. The plan is decoded
-    /// once.
+    /// the form of section 8 is `Malformed`, with its text. A text clause
+    /// on an encrypted store is `Unsupported`. The plan is decoded once.
     pub(crate) fn query(
         &self,
         hub: &Invalidations,
@@ -151,15 +157,19 @@ impl Catalog {
         tid: u64,
         plan: &Value,
         overlay: &Value,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, CallError> {
         // The text clause comes apart from the plan.
-        let (rest, text) = split_text(&Wire::from_value(plan)?).map_err(|e| match e {
-            PlanError::Malformed(why) | PlanError::Unknown(why) => why,
+        let plan = Wire::from_value(plan).map_err(CallError::Malformed)?;
+        let (rest, text) = split_text(&plan).map_err(|e| match e {
+            PlanError::Malformed(why) | PlanError::Unknown(why) => CallError::Malformed(why),
         })?;
+        if text.is_some() && self.encrypted {
+            return Err(CallError::Unsupported(engine::ENCRYPTED.to_owned()));
+        }
         let decoded = decode_ordered(&rest);
         let records = match decoded {
-            Err(PlanError::Malformed(why)) => return Err(why),
-            _ => overlay::decode(overlay)?,
+            Err(PlanError::Malformed(why)) => return Err(CallError::Malformed(why)),
+            _ => overlay::decode(overlay).map_err(CallError::Malformed)?,
         };
         let answer = match (decoded, hub.follower()) {
             (Err(e), _) => {

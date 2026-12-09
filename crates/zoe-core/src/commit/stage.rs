@@ -541,8 +541,9 @@ impl<S: Deref<Target = Store>> Txn<S> {
     /// `oid` replaces the first.
     ///
     /// A refused call leaves the file in its place: a call from another
-    /// thread, after the vote, with an empty pickle or a reserved oid, or
-    /// with a path outside the blob temporary directory. A file that the
+    /// thread, after the vote, with an empty pickle or a reserved oid, with
+    /// a path outside the blob temporary directory, or on an encrypted
+    /// store, which takes no file by its path (`Protocol`). A file that the
     /// transaction took belongs to it: an error after the rename, an abort
     /// or a drop of the transaction removes the file. So a blob longer
     /// than `max-blob-size`, which the call can measure only after it took
@@ -565,7 +566,8 @@ impl<S: Deref<Target = Store>> Txn<S> {
     /// `.tmp-`. Another name is refused with `Protocol`. The call syncs the
     /// levels of the oid directory and the file, then takes the file by
     /// rename, as `store_blob_at` does. A refused call leaves the file in
-    /// its place, and a file that the transaction took belongs to it.
+    /// its place, and a file that the transaction took belongs to it. An
+    /// encrypted store refuses the call with `Protocol`.
     pub fn store_blob_shared(
         &mut self,
         oid: Oid,
@@ -576,7 +578,7 @@ impl<S: Deref<Target = Store>> Txn<S> {
         self.check_store(oid, data)?;
         let stored_bytes = self.check_size(oid, data)?;
         self.store.writable()?;
-        self.store.refuse_sealed_blobs()?;
+        self.store.refuse_blob_paths()?;
         let blob =
             self.store
                 .blobs()

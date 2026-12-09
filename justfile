@@ -219,7 +219,11 @@ fuzz seconds="60" *targets="frame handshake merge fields plan":
 # collect them. The test forker of ZEO starts the `zoe` binary of the debug
 # build. `just conformance PYTHONS TESTS` runs only the given interpreters
 # and pytest arguments, for example
-# `just conformance 3.13 zoedb/tests/conformance/test_zeo_suites.py`.
+# `just conformance 3.13 zoedb/tests/conformance/test_zeo_suites.py`. The
+# variable ZOE_TEST_ENCRYPTION reaches the tests: with
+# `ZOE_TEST_ENCRYPTION=1 just conformance`, the stores of the layers of
+# `zoe.testing` are encrypted under a key made at run time, and the tests
+# of a shared blob directory run on plain stores (ADR 0065, D10).
 conformance only=pythons *tests="zoedb/tests/conformance":
     ZOE_BINARY="$(just _zoe debug)"; \
     export ZOE_BINARY; \

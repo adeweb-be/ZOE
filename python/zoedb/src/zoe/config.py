@@ -27,9 +27,10 @@ not read their twins: `zoe.Storage` reads the environment itself when no
 source is named, so that `ZOE_ENCRYPTION_KEY`, the key text, takes part in
 the same rule. A source that the section or the URI names wins over the
 environment, and two sources of the environment raise
-`EncryptionKeyError`. ZConfig gives each value of the section as
-text, and this module converts the section, the twins and the URI with the
-same converters.
+`EncryptionKeyError`. `zoe.Storage` reads the twin of `plain-blob-dir`,
+`ZOE_PLAIN_BLOB_DIR`, itself too (ADR 0065, section 8). ZConfig gives each
+value of the section as text, and this module converts the section, the
+twins and the URI with the same converters.
 """
 
 import os
@@ -239,11 +240,18 @@ KEYS = {
     "catalog-wait": seconds,
     "encryption-key-file": stock_datatypes["string"],
     "encryption-key-command": stock_datatypes["string"],
+    "plain-blob-dir": stock_datatypes["string"],
+    "plain-blob-cache-size": cache_size,
 }
 
 # The keys of the source of the wrapping key. `zoe.Storage` and `zoe
 # serve` read their twins, and `ZOE_ENCRYPTION_KEY`, themselves.
 KEY_SOURCES = ("encryption-key-file", "encryption-key-command")
+
+# The keys whose twins `zoe.Storage` reads itself, so the section does not
+# read them: the key sources and the directory of the plain blob directory
+# (ADR 0065, section 8).
+OWN_TWINS = (*KEY_SOURCES, "plain-blob-dir")
 
 # The keys that a section and a URI can give more than once. Their values
 # add up.
@@ -321,6 +329,7 @@ def open_storage(settings):
     resolution_log = settings.get("resolution-log")
     conflict_log = settings.get("conflict-log")
     key_file = settings.get("encryption-key-file")
+    plain_blob_dir = settings.get("plain-blob-dir")
     return zoe.Storage(
         os.path.expanduser(path),
         read_only=settings.get("read-only", False),
@@ -354,6 +363,8 @@ def open_storage(settings):
         catalog_wait=settings.get("catalog-wait"),
         encryption_key_file=os.path.expanduser(key_file) if key_file else None,
         encryption_key_command=settings.get("encryption-key-command"),
+        plain_blob_dir=os.path.expanduser(plain_blob_dir) if plain_blob_dir else None,
+        plain_blob_cache_size=settings.get("plain-blob-cache-size"),
     )
 
 
@@ -376,7 +387,7 @@ class ZoeStorage(BaseConfig):
                 given = None
             text = given
             source = f"<zoe> {key} {text!r}"
-            if not text and key not in KEY_SOURCES:
+            if not text and key not in OWN_TWINS:
                 text = os.environ.get(twin(key), "")
                 source = f"{twin(key)}={text!r}"
             if text:

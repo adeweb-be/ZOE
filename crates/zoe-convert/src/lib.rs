@@ -24,6 +24,7 @@
 //! dump the first time, then the transactions after the last dump, with
 //! their blobs and the ends of the sequences. [`restore`] rebuilds the
 //! store from the dumps, and [`verify_backup`] compares them with a store.
+//! The dumps of an encrypted store are sealed (ADR 0065, section 11).
 //!
 //! With the feature `parquet`, `export_parquet` writes the current records
 //! of one class, with the attributes that the caller names, as a Parquet
@@ -31,6 +32,7 @@
 
 use std::path::PathBuf;
 
+use zoe_core::crypt::KeyId;
 use zoe_core::{Tid, ZoeError};
 
 mod backup;
@@ -51,7 +53,9 @@ mod verify;
 mod walk;
 mod writer;
 
-pub use backup::{Backup, BackupCheck, Restored, backup, restore, restore_with, verify_backup};
+pub use backup::{
+    Backup, BackupCheck, Restored, backup, restore, restore_with, verify_backup, verify_backup_with,
+};
 pub use classes::{ClassRecord, records_of_classes};
 pub use datafs::from_datafs;
 #[cfg(feature = "parquet")]
@@ -237,6 +241,40 @@ pub enum Error {
         last: Tid,
         /// The pack watermark of the store.
         watermark: Tid,
+    },
+
+    /// The dumps of the backup directory are sealed and the store is
+    /// plain, or the reverse (ADR 0065, section 11). A chain holds one kind
+    /// of dump, so the backup writes nothing.
+    #[error(
+        "{}: the dumps are {}, and the store is {}: a chain holds one kind of dump; \
+         write a new full dump into a new directory",
+        path.display(),
+        if *.sealed { "sealed" } else { "plain" },
+        if *.sealed { "plain" } else { "encrypted" }
+    )]
+    BackupKind {
+        /// The path of the backup directory.
+        path: PathBuf,
+        /// The dumps are sealed.
+        sealed: bool,
+    },
+
+    /// The last dump of the backup directory is sealed under another
+    /// wrapping key than the key of the store (ADR 0065, section 11). A
+    /// chain holds one key id, so the backup writes nothing.
+    #[error(
+        "{}: the dumps are sealed under the key {dumps}, and the store has the key {store}: \
+         a chain holds one key; write a new full dump into a new directory",
+        path.display()
+    )]
+    BackupKey {
+        /// The path of the backup directory.
+        path: PathBuf,
+        /// The key id of the last dump.
+        dumps: KeyId,
+        /// The key id of the store.
+        store: KeyId,
     },
 
     /// The tid of an export is before the pack watermark of the store. A

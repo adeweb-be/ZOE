@@ -17,7 +17,7 @@ import time
 
 import zope.interface
 from ZODB.BaseStorage import DataRecord, TransactionRecord
-from ZODB.blob import BlobFile, is_blob_record
+from ZODB.blob import BlobFile, is_blob_record, rename_or_copy_blob
 from ZODB.ConflictResolution import ConflictResolvingStorage
 from ZODB.Connection import TransactionMetaData
 from ZODB.interfaces import (
@@ -35,6 +35,7 @@ from ZODB.POSException import (
     UndoError,
 )
 from ZODB.TimeStamp import TimeStamp
+from ZODB.utils import mktemp
 
 from zoe import _zoe, zodb
 
@@ -143,9 +144,14 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
     shadow mode without `resolution_log` raises `ValueError`: nothing else
     would tell what it found.
 
-    `storeBlob` takes a file of `temporaryDirectory()` by rename, never by
-    copy, and copies a file from elsewhere. `loadBlob` returns the path of a
-    read-only file.
+    `storeBlob` moves the file into `temporaryDirectory()` with ZODB's
+    `rename_or_copy_blob`, as ZODB's blob storages do, and the store takes
+    it from there by rename. `loadBlob` returns the path of a read-only
+    file. An encrypted store copies each file (see below). `loadBlob`,
+    `openCommittedBlobFile` and `temporaryDirectory()` work after `close`,
+    as on ZODB's blob storages: they read only the blob directory, and a
+    missing blob file raises `POSKeyError`. Every other call of a closed
+    storage raises `StorageError`.
 
     All the connections of a process share one storage. The thread that
     begins a transaction stores and votes in it; another thread gets
@@ -180,8 +186,25 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
     encrypted: no payload reaches its files in plain bytes. An encrypted
     store opens only with its key. A missing key, a wrong key, a key for a
     plain store and a source that gives no key raise `EncryptionKeyError`.
-    Until a later build seals the blob files, an encrypted store refuses a
-    blob with `Unsupported`.
+
+    An encrypted store seals its blob files. ZODB opens a blob by its path,
+    so an encrypted storage has a plain blob directory outside the store
+    folder (ADR 0065, section 8): it makes a new directory with the mode
+    `0700` in `plain_blob_dir`, else in `ZOE_PLAIN_BLOB_DIR`, else in
+    `XDG_RUNTIME_DIR`, and removes it when Python frees the storage, not at
+    `close`. Put it on a file system in memory: it holds plain blob bytes.
+    Its open first removes each directory there that a storage which
+    crashed left. `loadBlob` gives a read-only plain copy there, made once
+    from the sealed file, and `plain_blob_cache_size` bounds the copies,
+    256 MiB by default: the oldest go first, but not a copy whose path
+    `loadBlob` gave in the last minute. `temporaryDirectory()` is its
+    subdirectory `tmp`. `storeBlob` seals a file of it into the store, and
+    keeps the plain file as the copy of the blob at the tid of the commit.
+    After `close`, `loadBlob` gives a copy that the directory holds, and
+    raises `StorageError` without one: a closed storage holds no key.
+    Without a place for the directory, the open of an encrypted store with
+    blobs raises `StorageError`, which names `plain-blob-dir`, and so does
+    `temporaryDirectory()` of one without blobs.
 
     `compression` is the compression of the records that the store writes:
     `"none"`, `"zstd"` or `"zstd:LEVEL"`, such as `"zstd:3"`. `None` keeps
@@ -453,12 +476,40 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
         except Exception:
             raise ConflictError(oid=oid, serials=(committed, read)) from None
 
+    def storeBlob(self, oid, serial, data, blobfilename, version, transaction):
+        """Stage `data` for `oid` with the blob in the file `blobfilename`.
+
+        The storage takes the file as ZODB's blob storages take it. First it
+        moves the file into `temporaryDirectory()` with ZODB's
+        `rename_or_copy_blob`: when the rename fails, it copies the file,
+        logs the copy on `ZODB.blob.copied` and removes the file. Then the
+        extension takes the file from there. A file of the store directory,
+        or of the blob directory outside `temporaryDirectory()`, is refused
+        with `StorageTransactionError` before it moves. When the extension
+        refuses the call, the file goes back to its place.
+        """
+        taken = mktemp(dir=self._blob_directory(blobfilename))
+        try:
+            rename_or_copy_blob(blobfilename, taken, chmod=False)
+        except BaseException:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(taken)
+            raise
+        try:
+            super().storeBlob(oid, serial, data, taken, version, transaction)
+        except BaseException:
+            # The extension leaves a file that it refuses where it was.
+            if os.path.lexists(taken):
+                with contextlib.suppress(OSError):
+                    rename_or_copy_blob(taken, blobfilename, chmod=False)
+            raise
+
     def openCommittedBlobFile(self, oid, serial, blob=None):
         """Open the blob file of `oid` at `serial` for reading.
 
         Return a `BlobFile` of `blob` when `blob` is given, otherwise a
         binary file. Raise `POSKeyError` when `serial` wrote no blob for
-        `oid`.
+        `oid`. The call works after `close`, as `loadBlob` does.
         """
         path = self.loadBlob(oid, serial)
         if blob is None:

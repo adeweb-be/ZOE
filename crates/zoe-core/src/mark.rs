@@ -52,7 +52,8 @@ pub struct KeptRevision {
     pub pack: Tid,
     /// The length of its pickle.
     pub size: u64,
-    /// The size of its blob file, when it has a blob.
+    /// The size of its blob, when it has a blob. On an encrypted store,
+    /// its sealed blob file is longer.
     pub blob: Option<u64>,
 }
 

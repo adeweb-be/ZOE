@@ -12,6 +12,11 @@
 //! marks and the kept revisions of the last dump of the chain. A backup
 //! and a restore refuse a dump of version 2 or 3.
 //!
+//! The dump of an encrypted store is a sealed dump (ADR 0065, section 11):
+//! the plain dump in chunks sealed under a dump key, which the wrapping key
+//! of the store wraps. A chain holds one kind of dump and one key id. A
+//! restore and a check of sealed dumps need the key.
+//!
 //! A backup reads the store through its transaction iterator. It writes a
 //! dump file once, under a temporary name, syncs it and renames it into
 //! place. So it never changes a dump file that the directory holds.
@@ -36,7 +41,7 @@ mod restore;
 mod tests;
 
 pub use backup::{Backup, backup};
-pub use check::{BackupCheck, verify_backup};
+pub use check::{BackupCheck, verify_backup, verify_backup_with};
 pub use restore::{Restored, restore, restore_with};
 
 /// Return the `Dump` error of the dump file `path`.

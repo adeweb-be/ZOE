@@ -202,9 +202,15 @@ def test_the_password_function_decrypts_the_key_for_the_start_only(layer, tmp_pa
     stop()
 
 
-def test_the_store_has_the_name_and_the_blob_directory_of_the_section(layer, tmp_path):
+def test_the_store_has_the_name_and_the_blob_directory_of_the_section(
+    layer, tmp_path, monkeypatch
+):
     import ZODB.blob
     from ZEO.ClientStorage import ClientStorage
+
+    # The test reads the bytes of a blob file of the store, so it runs on
+    # a plain store only. An encrypted store seals its blob files.
+    monkeypatch.delenv("ZOE_TEST_ENCRYPTION", raising=False)
 
     storage_conf = (
         "<blobstorage 2>\nblob-dir blobs\n"
@@ -477,9 +483,14 @@ def test_a_filestorage_file_with_a_blob_directory_fails_the_start(layer, tmp_pat
         layer.start_zeo_server(storage_conf, zeo_config())
 
 
-def test_a_client_shares_the_blob_directory_of_the_section(layer, tmp_path):
+def test_a_client_shares_the_blob_directory_of_the_section(
+    layer, tmp_path, monkeypatch
+):
     import ZODB.blob
     from ZEO.ClientStorage import ClientStorage
+
+    # A shared blob directory runs on plain stores only (ADR 0065, D10).
+    monkeypatch.delenv("ZOE_TEST_ENCRYPTION", raising=False)
 
     storage_conf = (
         "<blobstorage>\nblob-dir blobs\n"

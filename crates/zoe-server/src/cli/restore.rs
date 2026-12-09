@@ -3,7 +3,9 @@
 //! `zoe_convert::restore` does the work. It checks every dump before it
 //! writes anything, and never writes into a directory that holds a store.
 //! A restore that fails leaves nothing at the target. With a wrapping key
-//! (`KeyArgs`), the new store is encrypted (ADR 0065, section 11).
+//! (`KeyArgs`), the new store is encrypted (ADR 0065, section 11). Sealed
+//! dumps need the key that seals them: without it, the command fails and
+//! makes no store.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};

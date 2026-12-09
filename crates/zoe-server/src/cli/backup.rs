@@ -7,19 +7,17 @@
 //! transactions after the last dump. With nothing new, the command writes
 //! nothing.
 //!
-//! This build writes no sealed dump (ADR 0065, section 11), and a dump of
-//! an encrypted store is never plain. So the command opens the store
-//! without a key, and refuses an encrypted store before it writes
-//! anything.
+//! An encrypted store opens with its key (`KeyArgs`), as in the other
+//! commands, and its dumps are sealed dumps under that key (ADR 0065,
+//! section 11). The plain dump never reaches a file in plain bytes.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use clap::Args;
 use zoe_convert::Backup;
-use zoe_core::Options;
 
-use super::{Failure, open_read_only, write_counts};
+use super::{Failure, KeyArgs, open_read_only, write_counts};
 
 /// The options of `zoe backup`.
 #[derive(Debug, Args)]
@@ -35,26 +33,17 @@ pub(super) struct BackupArgs {
     /// last dump. It never changes a dump.
     #[arg(long, env = "ZOE_TO", value_name = "DIR")]
     to: PathBuf,
+
+    #[command(flatten)]
+    key: KeyArgs,
 }
 
 /// Run `zoe backup` and write its report to `out`.
 pub(super) fn run(args: &BackupArgs, out: &mut dyn Write) -> Result<(), Failure> {
     let path = &args.path;
     // A read-only open changes no byte of a clean store, and fails on a
-    // directory without a store. An encrypted store opens without its
-    // key, so the command can refuse it.
-    let options = Options {
-        without_key: true,
-        ..Options::default()
-    };
-    let store = open_read_only(path, options)?;
-    if store.is_encrypted() {
-        return Err(Failure::Message(format!(
-            "{}: the store is encrypted, and this build writes no sealed dump: zoe backup \
-             never writes a plain dump of an encrypted store",
-            path.display()
-        )));
-    }
+    // directory without a store. An encrypted store needs its key.
+    let store = open_read_only(path, args.key.options()?)?;
     let report = zoe_convert::backup(&store, &args.to)
         .map_err(|error| Failure::Message(error.to_string()))?;
     drop(store);

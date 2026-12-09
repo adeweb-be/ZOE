@@ -34,12 +34,24 @@ This module needs the test extra of ZODB.
 - `NATIVE_LAYER` is a layer of zope.testrunner. Between its `setUp` and its
   `tearDown`, `ZEO.ClientStorage.ClientStorage` and the `<zoeclient>`
   section open the native client. It needs ZEO.
+- With `ZOE_TEST_ENCRYPTION=1` (`encrypted()`), the stores of the layers
+  are encrypted (ADR 0065, D10), under one key that the process makes at
+  run time. Between its `setUp` and its `tearDown`, `STORAGE_LAYER`, and
+  `FORK_LAYER` with it, gives the key to each store that the process
+  opens through `ZOE_ENCRYPTION_KEY`, and a new plain blob directory
+  through `ZOE_PLAIN_BLOB_DIR`. The test forker of `ZEO_LAYER` gives the
+  key to `zoe serve` and to the stores that it makes, and starts the
+  server without `--shared-blob-dir`, which an encrypted store refuses.
+  The stores of `NATIVE_LAYER` are those of `ZEO_LAYER`.
+- `plain_bytes(folder, needles)` gives each file under `folder` that holds
+  one of `needles` in plain bytes.
 """
 
 import atexit
 import contextlib
 import ctypes
 import fcntl
+import functools
 import importlib
 import io
 import itertools
@@ -66,6 +78,44 @@ from ZODB.tests import StorageTestBase
 
 import zoe
 
+# The variables that give a key and a plain blob directory to the stores
+# that the process opens (ADR 0065).
+_KEY = "ZOE_ENCRYPTION_KEY"
+_PLAIN_BLOB_DIR = "ZOE_PLAIN_BLOB_DIR"
+
+
+def encrypted():
+    """Tell if the stores of the layers are encrypted:
+    `ZOE_TEST_ENCRYPTION` is 1."""
+    return os.environ.get("ZOE_TEST_ENCRYPTION") == "1"
+
+
+@functools.cache
+def _key():
+    """Return the key of the encrypted test stores of this process: 32
+    random bytes as 64 hexadecimal digits, made at the first call."""
+    return os.urandom(32).hex()
+
+
+def plain_bytes(folder, needles):
+    """Return the path of each regular file under `folder` that holds one
+    of the byte strings of `needles`. The scan follows no symbolic link,
+    and skips a file that goes while it runs."""
+    found = []
+    for root, _, names in os.walk(folder):
+        for name in names:
+            path = os.path.join(root, name)
+            if os.path.islink(path) or not os.path.isfile(path):
+                continue
+            try:
+                with open(path, "rb") as file:
+                    data = file.read()
+            except FileNotFoundError:
+                continue
+            if any(needle in data for needle in needles):
+                found.append(path)
+    return found
+
 
 def _default_db(*args, **kw):
     """Open a database on the default storage.
@@ -89,6 +139,10 @@ class StorageLayer:
         self._names = None
         self._storages = []
         self._patches = []
+        # The values of the variables of the key and of the plain blob
+        # directory before `setUp`, and the plain blob directory.
+        self._environment = {}
+        self._plain = None
 
     def __repr__(self):
         return f"<{type(self).__module__}.{self.__name__}>"
@@ -96,6 +150,7 @@ class StorageLayer:
     def setUp(self):
         self._directory = tempfile.mkdtemp(prefix="zoe-layer-")
         self._names = itertools.count()
+        self._encrypt()
 
     def tearDown(self):
         # Abort the current transaction and remove the connections that the
@@ -107,6 +162,32 @@ class StorageLayer:
             self._storages.pop().close()
         shutil.rmtree(self._directory, ignore_errors=True)
         self._directory = None
+        self._restore()
+
+    def _encrypt(self):
+        """With `ZOE_TEST_ENCRYPTION=1`, give each store that the process
+        opens the key of the run and a new plain blob directory, through
+        the environment."""
+        names = (_KEY, _PLAIN_BLOB_DIR)
+        self._environment = {name: os.environ.get(name) for name in names}
+        if not encrypted():
+            return
+        self._plain = tempfile.mkdtemp(prefix="zoe-plain-blobs-")
+        os.environ[_KEY] = _key()
+        os.environ[_PLAIN_BLOB_DIR] = self._plain
+
+    def _restore(self):
+        """Give the variables of `_encrypt` their values of before, and
+        remove the plain blob directory."""
+        for name, value in self._environment.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        self._environment = {}
+        if self._plain is not None:
+            shutil.rmtree(self._plain, ignore_errors=True)
+            self._plain = None
 
     def testSetUp(self):
         init = ZODB.DB.__init__
@@ -327,6 +408,7 @@ class _ForkLayer(StorageLayer):
             db.close()
         shutil.rmtree(self._directory, ignore_errors=True)
         self._directory = None
+        self._restore()
 
     def testTearDown(self):
         super().testTearDown()
@@ -768,19 +850,23 @@ class _Store:
         # The FileStorage file that the store gets its content from.
         self.data_fs = data_fs
 
-    def make_ready(self, read_only_server):
+    def make_ready(self, read_only_server, key=None):
         """Make the store ready for `zoe serve`.
 
         A store of a FileStorage file gets the content of the file as it is
         now. A read-only server needs an existing store, so a store that
         does not exist becomes a new, empty store, as ZEO's FileStorage
         creates its file. A read-only section does not create its store,
-        as for ZEO.
+        as for ZEO. With `key`, the text of a wrapping key, a new store is
+        encrypted under it.
         """
         if self.data_fs is not None:
-            _convert(self.data_fs, self.path)
+            _convert(self.data_fs, self.path, key)
         elif read_only_server and not self.read_only and not _is_store(self.path):
-            zoe.Storage(self.path, blob_dir=self.blob_dir).close()
+            with _key_file(key) as key_file:
+                zoe.Storage(
+                    self.path, blob_dir=self.blob_dir, encryption_key_file=key_file
+                ).close()
 
     def toml(self):
         """Return the [storages.NAME] table of the store."""
@@ -803,14 +889,36 @@ def _is_store(path):
     return os.path.isdir(path) and bool(os.listdir(path))
 
 
-def _convert(data_fs, path):
+@contextlib.contextmanager
+def _key_file(key):
+    """Give the path of a new file of mode 0600 that holds `key`, the text
+    of a wrapping key, or None without a key. The file goes at the end."""
+    if key is None:
+        yield None
+        return
+    directory = tempfile.mkdtemp(prefix="zoe-key-")
+    try:
+        path = os.path.join(directory, "key")
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "w") as file:
+            file.write(key + "\n")
+        yield path
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+def _convert(data_fs, path, key=None):
     """Convert the FileStorage file `data_fs` into a new store in `path`.
 
     The store that is in `path` goes first. `zoe convert` does the work.
+    With `key`, the text of a wrapping key, the store is encrypted under
+    it.
     """
     shutil.rmtree(path, ignore_errors=True)
     command = [ZoeServer.binary(), "convert", "--path", path, "--from-data-fs", data_fs]
     environ = {k: v for k, v in os.environ.items() if not k.startswith("ZOE_")}
+    if key is not None:
+        environ[_KEY] = key
     result = subprocess.run(
         command,
         stdin=subprocess.DEVNULL,
@@ -976,7 +1084,9 @@ class ZeoLayer:
         `_zeo_options`), and each storage section a store (see `_store`).
         When a storage section has a blob directory, a client can share
         it: the server accepts `storeBlobShared` (`--shared-blob-dir`). A
-        client that does not share it still uploads its blobs. The <logfile>
+        client that does not share it still uploads its blobs. With
+        `ZOE_TEST_ENCRYPTION=1`, the stores are encrypted under the key of
+        the run, and no client can share a blob directory. The <logfile>
         of an <eventlog> section names the file that gets the log lines of
         `zoe serve`. Without it, they go to stderr.
         """
@@ -1018,10 +1128,13 @@ class ZeoLayer:
         if not sections:
             raise ValueError("the configuration has no storage section")
         stores = [_store(section) for section in sections]
-        if any(store.blob_dir is not None for store in stores):
+        # An encrypted store has no shared blob directory (ADR 0065,
+        # section 8).
+        key = _key() if encrypted() else None
+        if key is None and any(store.blob_dir is not None for store in stores):
             args.append("--shared-blob-dir=true")
         for store in stores:
-            store.make_ready(read_only)
+            store.make_ready(read_only, key)
 
         descriptor, file = tempfile.mkstemp(".toml", prefix="zoe-forker", dir=".")
         with os.fdopen(descriptor, "w") as out:
@@ -1033,7 +1146,10 @@ class ZeoLayer:
                 tls_args, tls_files = tls.server_args()
                 args += tls_args
                 files += tls_files
-            server = ZoeServer(args=["--config", files[0], *args], log=log_file)
+            env = {} if key is None else {_KEY: key}
+            server = ZoeServer(
+                args=["--config", files[0], *args], env=env, log=log_file
+            )
             server.address = address
             server.start(start_timeout)
         finally:
