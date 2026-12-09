@@ -1,15 +1,24 @@
 //! The layout of a dump file (ADR 0030): its writer and its reader.
+//!
+//! The dump of an encrypted store is a sealed dump (ADR 0065, section 11):
+//! its content is the plain dump, which never reaches a file in plain
+//! bytes. The writer seals each chunk before it writes it, and the reader
+//! opens each chunk before it reads the plain dump in it.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
+use zoe_core::crypt::{
+    SEALED_DUMP_HEAD_LEN, SEALED_DUMP_MAGIC, SealedDumpHead, SealedDumpReader, SealedDumpWriter,
+    WrappingKey, check_sealed_dump,
+};
 use zoe_core::{
     BlobRecord, DurableRow, LiveText, MAX_OWNER_LEN, Mark, Oid, Store, TextDelta, Tid, ZoeError,
 };
 
 use super::Backup;
-use super::chain::DumpFile;
+use super::chain::{DumpFile, Kind};
 use super::damaged;
 use crate::Error;
 use crate::fsutil::{CHUNK, io_error};
@@ -56,12 +65,24 @@ const CLEAR: u8 = b'C';
 /// The tag of the end of the file. The hash follows it.
 const END: u8 = b'E';
 
-/// Check the hash at the end of the dump file `path` against every byte
+/// The reason of a dump whose hash does not match.
+const NO_MATCH: &str = "the checksum does not match: the file is damaged";
+
+/// Check the hash at the end of the dump file `dump` against every byte
 /// before it. The pass reads the file as a stream and reads no length of
-/// the file, so a damaged length allocates nothing.
-pub(super) fn check_hash(path: &Path) -> Result<(), Error> {
+/// the file, so a damaged length allocates nothing. It needs no key: the
+/// trailer of a sealed dump covers its stored bytes.
+pub(super) fn check_hash(dump: &DumpFile) -> Result<(), Error> {
+    let path = &dump.path;
     let io = |source| io_error(path, source);
     let file = File::open(path).map_err(io)?;
+    if let Kind::Sealed(_) = dump.kind {
+        let sound = check_sealed_dump(BufReader::with_capacity(CHUNK, file)).map_err(io)?;
+        return match sound {
+            true => Ok(()),
+            false => Err(damaged(path, NO_MATCH.to_owned())),
+        };
+    }
     let len = file.metadata().map_err(io)?.len();
     let Some(body) = len
         .checked_sub(HASH as u64)
@@ -75,24 +96,59 @@ pub(super) fn check_hash(path: &Path) -> Result<(), Error> {
     let mut hash = [0; HASH];
     let complete = read == body && reader.read_exact(&mut hash).is_ok();
     if !complete || hash != *hasher.finalize().as_bytes() {
-        let reason = "the checksum does not match: the file is damaged";
-        return Err(damaged(path, reason.to_owned()));
+        return Err(damaged(path, NO_MATCH.to_owned()));
     }
     Ok(())
 }
 
-/// Read the header of the dump file `path`: its two tids.
-pub(super) fn read_header(path: &Path) -> Result<(Tid, Tid), Error> {
+/// Read the header of the dump file `path`: its two tids and its kind. A
+/// sealed dump gives them without the key.
+pub(super) fn read_header(path: &Path) -> Result<(Tid, Tid, Kind), Error> {
     let mut file = File::open(path).map_err(|source| io_error(path, source))?;
     let mut header = [0; HEADER];
-    match file.read_exact(&mut header) {
-        Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::UnexpectedEof => {
-            return Err(damaged(path, "the file ends inside the header".to_owned()));
-        }
-        Err(error) => return Err(io_error(path, error)),
+    read_head(&mut file, path, &mut header)?;
+    if header[..7] != SEALED_DUMP_MAGIC[..7] {
+        let (after, last) = parse_header(path, &header)?;
+        return Ok((after, last, Kind::Plain));
     }
-    parse_header(path, &header)
+    if header[..8] != SEALED_DUMP_MAGIC[..] {
+        let reason = format!(
+            "a sealed dump of version {}, which this build does not read",
+            header[7]
+        );
+        return Err(damaged(path, reason));
+    }
+    let mut head = [0; SEALED_DUMP_HEAD_LEN];
+    head[..HEADER].copy_from_slice(&header);
+    read_head(&mut file, path, &mut head[HEADER..])?;
+    let head = SealedDumpHead::read(&head).map_err(|error| sealed_error(path, error))?;
+    Ok((head.after, head.last, Kind::Sealed(head.key_id)))
+}
+
+/// Fill `head` from `file`, the dump file `path`.
+fn read_head(file: &mut File, path: &Path, head: &mut [u8]) -> Result<(), Error> {
+    match file.read_exact(head) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => {
+            Err(damaged(path, "the file ends inside the header".to_owned()))
+        }
+        Err(error) => Err(io_error(path, error)),
+    }
+}
+
+/// Return the error of the sealed dump `path` for the error `error` of
+/// the store: `Dump` for a head that does not read, and `WrongKey` with
+/// the path of the dump.
+fn sealed_error(path: &Path, error: ZoeError) -> Error {
+    match error {
+        ZoeError::Format(reason) => damaged(path, reason),
+        ZoeError::WrongKey { store, given, .. } => Error::Store(ZoeError::WrongKey {
+            store,
+            given,
+            folder: Some(path.to_owned()),
+        }),
+        error => Error::Store(error),
+    }
 }
 
 /// Check the magic of `header` and return its two tids.
@@ -113,7 +169,9 @@ fn parse_header(path: &Path, header: &[u8; HEADER]) -> Result<(Tid, Tid), Error>
 }
 
 /// Write the dump of the transactions of `store` after `after` up to
-/// `last` into the new file `path`, and sync it.
+/// `last` into the new file `path`, and sync it. The dump of an encrypted
+/// store is a sealed dump under the wrapping key that opened the store:
+/// without that key, the call fails with `KeyRequired` and writes nothing.
 pub(super) fn write_dump(
     store: &Store,
     path: &Path,
@@ -121,14 +179,26 @@ pub(super) fn write_dump(
     last: Tid,
     report: &mut Backup,
 ) -> Result<(), Error> {
+    let key = match store.is_encrypted() {
+        true => Some(store.wrapping_key().ok_or(ZoeError::KeyRequired)?),
+        false => None,
+    };
+    let io = |source| io_error(path, source);
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
-        .map_err(|source| io_error(path, source))?;
+        .map_err(io)?;
+    let out = match key {
+        None => Out::Plain(BufWriter::new(file)),
+        Some(key) => {
+            let sealed = SealedDumpWriter::new(file, key, after, last).map_err(io)?;
+            Out::Sealed(Box::new(sealed))
+        }
+    };
     let mut out = DumpWriter {
         path,
-        out: BufWriter::new(file),
+        out,
         hasher: blake3::Hasher::new(),
     };
     out.put(MAGIC)?;
@@ -233,10 +303,47 @@ pub(super) fn write_dump(
     out.finish()
 }
 
-/// The writer of a dump file. It hashes each byte that it writes.
+/// The file of a dump that a backup writes: plain, or sealed.
+enum Out {
+    Plain(BufWriter<File>),
+    /// The writer seals each chunk of the plain dump, and keeps at most
+    /// one chunk of plain bytes in memory. Its key and its hasher make it
+    /// large, so it lives on the heap.
+    Sealed(Box<SealedDumpWriter<File>>),
+}
+
+impl Out {
+    /// Write the bytes that the writer holds, the last chunk and the
+    /// trailer of a sealed dump included, and return the file.
+    fn finish(self) -> io::Result<File> {
+        match self {
+            Out::Plain(out) => out.into_inner().map_err(|e| e.into_error()),
+            Out::Sealed(out) => out.finish(),
+        }
+    }
+}
+
+impl Write for Out {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Out::Plain(out) => out.write(buf),
+            Out::Sealed(out) => out.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Out::Plain(out) => out.flush(),
+            Out::Sealed(out) => out.flush(),
+        }
+    }
+}
+
+/// The writer of a dump file. It hashes each byte of the plain dump that
+/// it writes.
 struct DumpWriter<'a> {
     path: &'a Path,
-    out: BufWriter<File>,
+    out: Out,
     hasher: blake3::Hasher,
 }
 
@@ -310,7 +417,7 @@ impl DumpWriter<'_> {
         let path = self.path;
         let io = |source| io_error(path, source);
         self.out.write_all(hash.as_bytes()).map_err(io)?;
-        let file = self.out.into_inner().map_err(|e| io(e.into_error()))?;
+        let file = self.out.finish().map_err(io)?;
         file.sync_all().map_err(io)
     }
 }
@@ -407,10 +514,11 @@ impl<R: Read> Read for Hashed<R> {
 }
 
 /// The reader of a dump file. It checks the grammar of the file, the hash
-/// of each blob and the hash of the file.
+/// of each blob and the hash of the file. For a sealed dump, it reads the
+/// plain dump in it, and checks the hash of that plain dump.
 pub(super) struct DumpReader {
     path: PathBuf,
-    input: Hashed<BufReader<File>>,
+    input: Hashed<Box<dyn Read>>,
     last: Tid,
     state: State,
     /// The tid of the last transaction read, or the last tid of the dump
@@ -429,14 +537,32 @@ pub(super) struct DumpReader {
 }
 
 impl DumpReader {
-    /// Open the dump file `dump` and read its header.
-    pub(super) fn open(dump: &DumpFile) -> Result<Self, Error> {
+    /// Open the dump file `dump` and read its header. A sealed dump opens
+    /// with the wrapping key `key` only: without a key, the call fails with
+    /// `KeyRequired`, and with another key with `WrongKey`, which names the
+    /// dump file.
+    pub(super) fn open(dump: &DumpFile, key: Option<&WrappingKey>) -> Result<Self, Error> {
         let path = &dump.path;
-        let file = File::open(path).map_err(|source| io_error(path, source))?;
+        let io = |source| io_error(path, source);
+        let file = File::open(path).map_err(io)?;
+        let inner: Box<dyn Read> = match dump.kind {
+            Kind::Plain => Box::new(BufReader::with_capacity(CHUNK, file)),
+            Kind::Sealed(_) => {
+                let len = file.metadata().map_err(io)?.len();
+                let sealed = SealedDumpReader::open(file, len, key)
+                    .map_err(|error| sealed_error(path, error))?;
+                let head = sealed.head();
+                if (head.after, head.last) != (dump.after, dump.last) {
+                    let reason = "the head names other tids than the file name";
+                    return Err(damaged(path, reason.to_owned()));
+                }
+                Box::new(sealed)
+            }
+        };
         let mut reader = Self {
             path: path.clone(),
             input: Hashed {
-                inner: BufReader::with_capacity(CHUNK, file),
+                inner,
                 hasher: blake3::Hasher::new(),
                 pos: 0,
             },
@@ -766,7 +892,7 @@ impl DumpReader {
             Err(error) if error.kind() == ErrorKind::UnexpectedEof => {
                 return Err(self.damaged("the file ends inside the checksum".to_owned()));
             }
-            Err(error) => return Err(io_error(&self.path, error)),
+            Err(error) => return Err(self.read_error(error)),
         }
         if hash != *expected.as_bytes() {
             let reason = "the checksum does not match: the file is damaged";
@@ -776,7 +902,7 @@ impl DumpReader {
         match self.input.inner.read(&mut byte) {
             Ok(0) => {}
             Ok(_) => return Err(self.damaged("bytes after the checksum".to_owned())),
-            Err(error) => return Err(io_error(&self.path, error)),
+            Err(error) => return Err(self.read_error(error)),
         }
         self.state = State::Ended;
         Ok(Entry::End)
@@ -788,7 +914,7 @@ impl DumpReader {
             Err(error) if error.kind() == ErrorKind::UnexpectedEof => {
                 Err(self.damaged(format!("the file ends inside {what}")))
             }
-            Err(error) => Err(io_error(&self.path, error)),
+            Err(error) => Err(self.read_error(error)),
         }
     }
 
@@ -815,7 +941,7 @@ impl DumpReader {
         (&mut self.input)
             .take(len)
             .read_to_end(&mut bytes)
-            .map_err(|source| io_error(&self.path, source))?;
+            .map_err(|error| self.read_error(error))?;
         if bytes.len() as u64 != len {
             return Err(self.damaged(format!("the file ends inside {what}")));
         }
@@ -824,5 +950,16 @@ impl DumpReader {
 
     pub(super) fn damaged(&self, reason: String) -> Error {
         damaged(&self.path, reason)
+    }
+
+    /// Return the error of a failed read: `Dump` for a chunk of a sealed
+    /// dump that does not open, else `Io`.
+    fn read_error(&self, error: io::Error) -> Error {
+        match error.kind() {
+            ErrorKind::InvalidData => {
+                self.damaged("a sealed chunk does not open: the file is damaged".to_owned())
+            }
+            _ => io_error(&self.path, error),
+        }
     }
 }

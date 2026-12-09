@@ -112,6 +112,8 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_ENCRYPTION_KEY_COMMAND` | the readers of `ZOE_ENCRYPTION_KEY_FILE` | the command that prints the wrapping key of each store that names no source |
 | `ZOE_NEW_ENCRYPTION_KEY_FILE` | `zoe rekey` | the file of the new wrapping key |
 | `ZOE_NEW_ENCRYPTION_KEY_COMMAND` | `zoe rekey` | the command that prints the new wrapping key |
+| `ZOE_PLAIN_BLOB_DIR` | `<zoe>`, `zoe://`, `zoe.Storage` | the directory in which an encrypted `zoe.Storage` makes its plain blob directory, when no argument, key or parameter names one; `zoe.Storage` reads it itself (see [Blobs in the process](../guide/encryption.md#blobs-in-the-process)) |
+| `ZOE_PLAIN_BLOB_CACHE_SIZE` | `<zoe>` | the bound of the plain copies of the blobs of an encrypted store |
 
 ## Other variables
 

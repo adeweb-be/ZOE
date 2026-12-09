@@ -346,8 +346,8 @@ impl Frames {
         !matches!(self.seal, Seal::Plain)
     }
 
-    /// Return the frame key of an encrypted store opened with its key.
-    #[cfg(feature = "testing")]
+    /// Return the frame key of an encrypted store opened with its key. The
+    /// blob store takes the keys of its files from it.
     pub(crate) fn key(&self) -> Option<&Arc<FrameKey>> {
         match &self.seal {
             Seal::Key(key) => Some(key),

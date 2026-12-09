@@ -31,7 +31,9 @@
 //!   of the fork on a record of the base goes to the overlay, sealed. The
 //!   pack of the overlay keeps every read, and the rows that it writes
 //!   again are sealed.
-//! - An encrypted store takes no blob: `Unsupported`.
+//! - An encrypted store takes no blob file by its path: `Protocol`, and
+//!   the refusal makes no blob directory. `tests/encryption_blobs.rs`
+//!   tests the sealed blob files.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -1014,29 +1016,22 @@ fn a_fork_of_an_encrypted_store_is_encrypted_and_one_key_opens_every_level() {
 }
 
 #[test]
-fn an_encrypted_store_takes_no_blob() {
+fn an_encrypted_store_takes_no_blob_file_by_its_path() {
     let root = testing::fresh_dir("encryption-blobs");
     let dir = root.join("store");
     let store = Store::open_with(&dir, options(Some(&key(11)))).unwrap();
-    assert!(matches!(
-        store.new_blob_file(),
-        Err(ZoeError::Unsupported(_))
-    ));
-    assert!(matches!(
-        store.blob_temp_dir(),
-        Err(ZoeError::Unsupported(_))
-    ));
+    assert!(matches!(store.blob_temp_dir(), Err(ZoeError::Protocol(_))));
     let oid = new_oid(&store);
     let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
     let path = root.join("client.tmp");
     std::fs::write(&path, b"a blob").unwrap();
     assert!(matches!(
         txn.store_blob_at(oid, Tid::ZERO, b"a pickle", &path),
-        Err(ZoeError::Unsupported(_))
+        Err(ZoeError::Protocol(_))
     ));
     assert!(matches!(
         txn.store_blob_shared(oid, Tid::ZERO, b"a pickle", "client.tmp"),
-        Err(ZoeError::Unsupported(_))
+        Err(ZoeError::Protocol(_))
     ));
     assert!(path.exists(), "a refused call leaves the file in its place");
     drop(txn);

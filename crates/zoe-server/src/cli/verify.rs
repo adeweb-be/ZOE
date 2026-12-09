@@ -8,7 +8,8 @@
 //! store that a writer left open, and then says so on stderr. A damaged
 //! write-ahead log is the finding `log`: the check then reads the tables
 //! alone (ADR 0056). With `--backup`, it opens the store only after it
-//! built its copy of the dumps. It fails with a report that lists a
+//! built its copy of the dumps, with the key of the store: sealed dumps
+//! need it (ADR 0065, section 11). It fails with a report that lists a
 //! finding.
 
 use std::collections::BTreeSet;
@@ -165,8 +166,12 @@ fn run_backup(args: &VerifyArgs, dumps: &Path, out: &mut dyn Write) -> Result<()
         ..args.key.options()?
     };
     // The check builds its copy before it opens the store, and drops the
-    // store before it returns.
-    let check = zoe_convert::verify_backup(dumps, &scratch, || open_with_blobs(path, options))?;
+    // store before it returns. Sealed dumps need the key of the store, and
+    // with a key the copy is encrypted.
+    let key = options.encryption_key.clone();
+    let check = zoe_convert::verify_backup_with(dumps, &scratch, key.as_ref(), || {
+        open_with_blobs(path, options)
+    })?;
     let written = match args.format {
         Format::Text => write_backup_text(out, path, dumps, &check),
         Format::Json => write_backup_json(out, &check),

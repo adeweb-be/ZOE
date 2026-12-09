@@ -252,15 +252,30 @@ pub(crate) fn check_blob(
         }
         Err(error) => return unreadable(format!("the store does not read the blob: {error}")),
     };
+    // The blob file of an encrypted store holds the sealed form of the
+    // blob, which has a length of its own.
+    let stored = if target.is_encrypted() {
+        zoe_core::crypt::sealed_blob_len(size)
+    } else {
+        size
+    };
     match fs::metadata(&path) {
-        Ok(meta) if meta.len() == size => {}
+        Ok(meta) if meta.len() == stored => {}
         Ok(meta) => {
             return Ok(Some((
                 ProblemKind::BlobDiffers,
-                format!(
-                    "the sizes differ: {} bytes in the store, {size} in the blob file",
-                    meta.len()
-                ),
+                if stored == size {
+                    format!(
+                        "the sizes differ: {} bytes in the store, {size} in the blob file",
+                        meta.len()
+                    )
+                } else {
+                    format!(
+                        "the sizes differ: {} bytes in the store, {stored} for the {size} bytes \
+                        of the blob file",
+                        meta.len()
+                    )
+                },
             )));
         }
         Err(error) => return unreadable(format!("the blob file of the store: {error}")),

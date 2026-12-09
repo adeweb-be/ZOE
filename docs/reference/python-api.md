@@ -27,8 +27,9 @@ zoe.Storage(
     max_transaction_size=None, max_blob_size=None, staging_memory=None, quota=None, structural_merges=None,
     structural_merge_classes=None, posting_dicts=None, resolution_log=None, early_locks=False,
     early_lock_classes=None, native_reader=True, outbox_max_age=None,
-    encryption_key_file=None, encryption_key_command=None, read_sets=None,
-    read_sets_limit=None, conflict_log=None, conflict_log_size=None,
+    encryption_key_file=None, encryption_key_command=None, plain_blob_dir=None,
+    plain_blob_cache_size=None, read_sets=None, read_sets_limit=None, conflict_log=None,
+    conflict_log_size=None,
 )
 ```
 
@@ -65,6 +66,8 @@ A ZODB storage in the directory `path`, in this process. The open creates the di
 | `native_reader` | `True` | With `True`, `zoe.reader.install` and `zoe.plone` give the reader of ZOE to the connections of a database on the storage; with `False`, they give nothing. The storage keeps it as the attribute `native_reader`. |
 | `encryption_key_file` | `None` | A file that holds the wrapping key of an encrypted store (ADR 0065): 64 hexadecimal digits or the base64 of 32 bytes. A new store with a key is encrypted, and no payload reaches its files in plain bytes. See [Encryption at rest](../guide/encryption.md). |
 | `encryption_key_command` | `None` | A command that prints the wrapping key. The storage runs it with no shell at the open. It does not go with `encryption_key_file`. Without both, the key comes from `ZOE_ENCRYPTION_KEY_FILE`, `ZOE_ENCRYPTION_KEY_COMMAND` or the key text in `ZOE_ENCRYPTION_KEY`. |
+| `plain_blob_dir` | `None` | The directory in which an encrypted store makes its plain blob directory (ADR 0065, section 8), else `ZOE_PLAIN_BLOB_DIR`, else `XDG_RUNTIME_DIR`: a new directory of mode `0700` for the read-only plain copies that `loadBlob` gives and for `temporaryDirectory()`. It stays after `close`, and goes when Python frees the storage. It holds plain blob bytes: put it on a file system in memory. A directory in the store folder or in the blob directory raises `StorageError`. Without a place, the open of an encrypted store with blobs, or of a fork whose base has blobs, raises `StorageError`, which names `plain-blob-dir`. |
+| `plain_blob_cache_size` | `None` | The bound of the plain copies, in bytes; `None` is 256 MiB. The oldest copies go first, but not a copy that `loadBlob` gave in the last minute. |
 
 It implements `IBlobStorageRestoreable`, `IStorageCurrentRecordIteration`, `IStorageIteration`, `IStorageUndoable` and `IExternalGC`, and the interfaces that they extend: `IStorage`, `IBlobStorage` and `IStorageRestoreable`. Its methods beyond these interfaces:
 
@@ -110,7 +113,9 @@ The open installs handlers of SIGTERM and SIGHUP that close the stores of the pr
 
 A fork folder opens as any store folder, read-only too. A `pack` of a fork raises `StorageError`.
 
-An encrypted store opens only with its key. A missing key, a wrong key, a key for a plain store and a source that gives no key raise `zoe.EncryptionKeyError`. Until a later build seals the blob files, an encrypted store refuses a blob: `temporaryDirectory`, `storeBlob` and `restoreBlob` raise `ZODB.POSException.Unsupported`.
+An encrypted store opens only with its key. A missing key, a wrong key, a key for a plain store and a source that gives no key raise `zoe.EncryptionKeyError`. An encrypted store seals its blob files, and gives ZODB its blobs in the plain blob directory of `plain_blob_dir`.
+
+`storeBlob` moves the file into `temporaryDirectory()` with ZODB's `rename_or_copy_blob`, as ZODB's blob storages do: by rename, else by a copy that it logs on the logger `ZODB.blob.copied`. `loadBlob`, `openCommittedBlobFile` and `temporaryDirectory` work after `close`, as on ZODB's blob storages; every other call of a closed storage raises `StorageError`. On an encrypted store, `loadBlob` of a closed storage gives a plain copy that the plain blob directory holds, the copy of a blob that the storage stored or loaded included, and raises `StorageError` without one.
 
 ## `zoe.fork`
 

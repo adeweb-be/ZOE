@@ -190,7 +190,8 @@ enum Command {
     /// 1 on a fault.
     Scrub(scrub::ScrubArgs),
     /// Write a dump of a store into a backup directory: the full dump the
-    /// first time, then the transactions after the last dump.
+    /// first time, then the transactions after the last dump. The dumps of
+    /// an encrypted store are sealed under its key.
     Backup(backup::BackupArgs),
     /// Rebuild a store from the dumps of a backup directory.
     Restore(restore::RestoreArgs),

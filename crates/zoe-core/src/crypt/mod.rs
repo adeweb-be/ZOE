@@ -1,12 +1,15 @@
 //! Encryption at rest (ADR 0065): the keys of a store, the seal of its
-//! frames and of its spill files, and the sources of its wrapping key.
+//! frames, of its blob files and of its spill files, and the sources of
+//! its wrapping key.
 //!
 //! The wrapping key is 32 bytes that the operator keeps outside the store
 //! (`WrappingKey`). The data key is 32 random bytes that the store makes at
 //! its creation (`DataKey`). The row `encryption` of `meta` holds the data
 //! key, sealed under the wrapping key (`wrap`, `unwrap`). The frame key
-//! derives from the data key, and seals each frame (`FrameKey`). The data
-//! key itself seals nothing.
+//! derives from the data key, and seals each frame (`FrameKey`). The blob
+//! key derives from the data key too, and the key of each blob file from
+//! the blob key and the salt of the file (`FrameKey::blob_file_key`). The
+//! data key itself seals nothing.
 //!
 //! Each `FrameKey` has the nonce generator of one open (section 4): a seed
 //! of 32 random bytes and a counter. The nonce of a seal never comes from
@@ -26,13 +29,26 @@ use zeroize::Zeroizing;
 use crate::error::{Result, ZoeError};
 use crate::format::Frames;
 use crate::format::seal::{
-    self, AES_256_GCM as ALGORITHM, EncryptionRow, FRAME_KEY_CONTEXT, NONCE_LEN, ROW_LEN,
-    ROW_VERSION, TAG_LEN, WRAPPING_KEY_ID_CONTEXT,
+    self, AES_256_GCM as ALGORITHM, BLOB_KEY_CONTEXT, EncryptionRow, FRAME_KEY_CONTEXT, NONCE_LEN,
+    ROW_LEN, ROW_VERSION, SALT_LEN, TAG_LEN, WRAPPING_KEY_ID_CONTEXT,
 };
 
+mod chunk;
+mod dump;
 mod source;
 
+#[cfg(test)]
+pub(crate) use chunk::body_len;
+pub(crate) use chunk::{ChunkKey, OpenReader, SealWriter, StreamCheck, check_stream, chunk_count};
+pub use dump::{
+    SEALED_DUMP_HEAD_LEN, SEALED_DUMP_MAGIC, SealedDumpHead, SealedDumpReader, SealedDumpWriter,
+    check_sealed_dump,
+};
 pub use source::{CURRENT, EnvNames, KeySource, NEW, resolve};
+
+/// The length of the sealed blob file of a blob of a size (ADR 0065,
+/// section 8).
+pub use crate::format::seal::sealed_blob_len;
 
 /// The length of a key: AES-256 takes 32 bytes.
 pub const KEY_LEN: usize = 32;
@@ -343,6 +359,9 @@ pub(crate) fn unwrap(wrapping: &WrappingKey, row: &[u8]) -> Result<DataKey> {
 /// then `n mod 2^24` as 3 bytes big-endian.
 pub struct FrameKey {
     key: LessSafeKey,
+    /// The blob key: `blake3::derive_key("ZOE format 5 blob key", data
+    /// key)`.
+    blob: Zeroizing<[u8; KEY_LEN]>,
     seed: Zeroizing<[u8; KEY_LEN]>,
     next: AtomicU64,
     /// Each nonce that the key gave, for the tests of the nonces.
@@ -364,11 +383,19 @@ impl FrameKey {
         let key = Zeroizing::new(blake3::derive_key(FRAME_KEY_CONTEXT, &data.0[..]));
         Self {
             key: aead_key(&key),
+            blob: Zeroizing::new(blake3::derive_key(BLOB_KEY_CONTEXT, &data.0[..])),
             seed: Zeroizing::new(seed),
             next: AtomicU64::new(next),
             #[cfg(feature = "testing")]
             given: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Return the key of the chunks of the blob file whose salt is `salt`:
+    /// `blake3::keyed_hash(blob key, salt)` (ADR 0065, section 8).
+    pub(crate) fn blob_file_key(&self, salt: &[u8; SALT_LEN]) -> ChunkKey {
+        let key = Zeroizing::new(*blake3::keyed_hash(&self.blob, salt).as_bytes());
+        ChunkKey::new(&key)
     }
 
     /// Return each nonce that the key gave, in the order of the seals.
@@ -718,6 +745,67 @@ mod tests {
             let decoded = sealed.decode(space, &key, &frame).unwrap();
             assert_eq!(decoded.data.as_ref(), &payload[..]);
             assert_eq!(decoded.prev, prev);
+        }
+
+        // The sealed blob files of the vector, byte for byte.
+        assert_eq!(
+            blake3::derive_key(BLOB_KEY_CONTEXT, &data.0[..])[..],
+            bytes(&vector, "blob_key")[..]
+        );
+        let frame_key = FrameKey::with_seed(&data, seed, 0);
+        let blobs = vector["blobs"].as_array().unwrap();
+        assert_eq!(blobs.len(), 2);
+        for case in blobs {
+            let size = usize::try_from(case["size"].as_u64().unwrap()).unwrap();
+            let plain: Vec<u8> = (0..size).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+            let salt: [u8; SALT_LEN] = bytes(case, "salt").try_into().unwrap();
+            let head = crate::format::blob::sealed_head(&salt);
+            let key = frame_key.blob_file_key(&salt);
+            let mut writer = SealWriter::new(Vec::new(), key, head.to_vec()).unwrap();
+            std::io::Write::write_all(&mut writer, &plain).unwrap();
+            let file = writer.finish().unwrap();
+            assert_eq!(file.len() as u64, case["file_len"].as_u64().unwrap());
+            assert_eq!(file.len() as u64, seal::sealed_blob_len(size as u64));
+            assert_eq!(
+                blake3::hash(&file).as_bytes()[..],
+                bytes(case, "file_blake3")[..]
+            );
+            assert_eq!(file[file.len() - 32..], bytes(case, "trailer")[..]);
+            if case.get("file").is_some() {
+                assert_eq!(file, bytes(case, "file"));
+            }
+            if case.get("head").is_some() {
+                assert_eq!(file[..40], bytes(case, "head")[..]);
+            }
+            if let Some(tags) = case.get("chunk_tags") {
+                let tags = tags.as_array().unwrap();
+                let mut end = 40;
+                for (i, tag) in tags.iter().enumerate() {
+                    let plain_len = (size - i * seal::CHUNK_LEN).min(seal::CHUNK_LEN);
+                    end += plain_len + TAG_LEN;
+                    let want: Vec<u8> = (0..TAG_LEN)
+                        .map(|j| {
+                            u8::from_str_radix(&tag.as_str().unwrap()[2 * j..2 * j + 2], 16)
+                                .unwrap()
+                        })
+                        .collect();
+                    assert_eq!(file[end - TAG_LEN..end], want[..], "the tag of chunk {i}");
+                }
+                assert_eq!(end + 32, file.len());
+            }
+            // The file opens to its plain bytes.
+            let body = (file.len() - 72) as u64;
+            let mut reader = OpenReader::new(
+                &file[40..],
+                frame_key.blob_file_key(&salt),
+                head.to_vec(),
+                body,
+                0,
+            )
+            .unwrap();
+            let mut opened = Vec::new();
+            std::io::Read::read_to_end(&mut reader, &mut opened).unwrap();
+            assert!(opened == plain, "the blob of {size} bytes opens");
         }
     }
 }

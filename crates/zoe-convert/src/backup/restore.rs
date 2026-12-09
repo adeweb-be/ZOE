@@ -7,9 +7,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use zoe_core::crypt::WrappingKey;
-use zoe_core::{Mark, Options, RestoredKept, Store, TextDelta, Tid, Txn};
+use zoe_core::{Mark, Options, RestoredKept, Store, TextDelta, Tid, Txn, ZoeError};
 
-use super::chain::{DumpFile, chain};
+use super::chain::{DumpFile, Kind, chain};
 use super::dump::{DumpReader, Entry, Head, check_hash};
 use crate::Error;
 use crate::fsutil::{create_dirs, exists, io_error, parent, sibling, sync_dir};
@@ -91,6 +91,11 @@ pub fn restore(dir: &Path, target: &Path) -> Result<Restored, Error> {
 /// [`restore`] does. With the wrapping key `key`, the new store is
 /// encrypted (ADR 0065, section 11): plain dumps and a key give an
 /// encrypted store.
+///
+/// Sealed dumps need the key that seals them. Without a key, the call
+/// fails with `KeyRequired` before it reads a dump. With another key, it
+/// fails with `WrongKey`, which names the full dump, after the check of
+/// the hashes. Both come before the call writes anything.
 pub fn restore_with(
     dir: &Path,
     target: &Path,
@@ -103,8 +108,21 @@ pub fn restore_with(
             path: dir.to_owned(),
         });
     }
+    // The chain holds one kind and one key id: the full dump gives them.
+    let sealed = match dumps[0].kind {
+        Kind::Plain => None,
+        Kind::Sealed(sealed) => Some((sealed, key.ok_or(ZoeError::KeyRequired)?)),
+    };
     for dump in &dumps {
-        check_hash(&dump.path)?;
+        check_hash(dump)?;
+    }
+    // After the check of the hashes, so a damaged key id is a damaged dump.
+    if let Some((sealed, key)) = sealed.filter(|(sealed, key)| *sealed != key.key_id()) {
+        return Err(Error::Store(ZoeError::WrongKey {
+            store: sealed,
+            given: key.key_id(),
+            folder: Some(dumps[0].path.clone()),
+        }));
     }
 
     let parent = parent(target);
@@ -158,7 +176,7 @@ fn build(dumps: &[DumpFile], work: &Path, key: Option<&WrappingKey>) -> Result<R
     let mut rows = Vec::new();
     for (at, dump) in dumps.iter().enumerate() {
         let last = at + 1 == dumps.len();
-        let mut reader = DumpReader::open(dump)?;
+        let mut reader = DumpReader::open(dump, key)?;
         rows.clear();
         // The marks and the kept revisions of the last dump that wait for
         // their write. The kept revisions are at or before the last tid of

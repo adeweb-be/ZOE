@@ -164,9 +164,9 @@ fn in_folder(folder: &Path, error: ZoeError) -> ZoeError {
     }
 }
 
-/// The message of the refusal of a blob by an encrypted store.
-const NO_SEALED_BLOBS: &str =
-    "an encrypted store takes no blob: this build does not seal blob files";
+/// The message of the refusal of a blob file by its path on an encrypted
+/// store.
+const NO_PLAIN_BLOB_FILES: &str = "an encrypted store takes no blob file by its path: encryption at rest seals each blob file as its bytes come";
 
 /// Return `error`, an error of the open of the base of the fork in the
 /// folder `fork`, with the folder of the fork in the text of a `Fork`.
@@ -444,6 +444,18 @@ impl Opened {
         match &self.fork {
             Some(link) if tid <= link.info.tid => link.base.blob_store(tid),
             _ => &self.blobs,
+        }
+    }
+
+    /// Tell if this store or a base below it holds a blob record. The
+    /// backend of a fork counts the blob records of its overlay only.
+    fn has_blobs_below(&self) -> Result<bool> {
+        if self.backend.has_blobs()? {
+            return Ok(true);
+        }
+        match &self.fork {
+            Some(link) => link.base.has_blobs_below(),
+            None => Ok(false),
         }
     }
 
@@ -1427,11 +1439,12 @@ impl Store {
         RedbBackend::rekey(&db, current, new)
     }
 
-    /// Fail with `Unsupported` when the store is encrypted: this build
-    /// writes no sealed blob file, so an encrypted store takes no blob.
-    pub(crate) fn refuse_sealed_blobs(&self) -> Result<()> {
+    /// Fail with `Protocol` when the store is encrypted: another program
+    /// writes the file of a blob that a path names in plain bytes, so an
+    /// encrypted store takes none (ADR 0065, section 8).
+    pub(crate) fn refuse_blob_paths(&self) -> Result<()> {
         if self.backend.frames().is_sealed() {
-            return Err(ZoeError::Unsupported(NO_SEALED_BLOBS));
+            return Err(ZoeError::Protocol(NO_PLAIN_BLOB_FILES));
         }
         Ok(())
     }
@@ -1439,6 +1452,13 @@ impl Store {
     /// Tell if the store is encrypted (ADR 0065).
     pub fn is_encrypted(&self) -> bool {
         self.backend.frames().is_sealed()
+    }
+
+    /// Return the wrapping key that opened the store, or `None`: a plain
+    /// store, and an encrypted store that opened without its key. A sealed
+    /// dump wraps its dump key under it (ADR 0065, section 11).
+    pub fn wrapping_key(&self) -> Option<&WrappingKey> {
+        self.wrapping.as_ref()
     }
 
     /// Return the merge policy of the store (ADR 0046): the object
@@ -1731,11 +1751,11 @@ impl Store {
 
     /// Return a new, empty blob file. Write the blob into it, then give it
     /// to `Txn::store_blob`. Dropping a file that no transaction took
-    /// removes it. A read-only store fails with `ReadOnly`, and an
-    /// encrypted store with `Unsupported`, and they create nothing.
+    /// removes it. A read-only store fails with `ReadOnly`, and creates
+    /// nothing. On an encrypted store, the file seals the bytes as they
+    /// come, so no plain byte of the blob reaches it.
     pub fn new_blob_file(&self) -> Result<BlobFile> {
         self.writable()?;
-        self.refuse_sealed_blobs()?;
         self.blobs().new_file(Arc::downgrade(&self.backend))
     }
 
@@ -1745,19 +1765,21 @@ impl Store {
     /// `Txn::store_blob_at` or `Txn::restore_blob_at`, which take the file
     /// by rename. The call creates the blob store when it does not exist. A
     /// read-only store fails with `ReadOnly`, and an encrypted store with
-    /// `Unsupported`, and they create nothing.
+    /// `Protocol`, and they create nothing: an encrypted store takes no
+    /// file by its path.
     pub fn blob_temp_dir(&self) -> Result<PathBuf> {
         self.writable()?;
-        self.refuse_sealed_blobs()?;
+        self.refuse_blob_paths()?;
         self.blobs().temp_dir()
     }
 
     /// Take the file at `path` in the blob temporary directory by rename,
     /// and return the blob, ready for a commit. A read-only store fails with
-    /// `ReadOnly`. `BlobStore::take` tells which files it takes.
+    /// `ReadOnly`, and an encrypted store with `Protocol`.
+    /// `BlobStore::take` tells which files it takes.
     pub(crate) fn take_blob_file(&self, path: &Path) -> Result<PendingBlob> {
         self.writable()?;
-        self.refuse_sealed_blobs()?;
+        self.refuse_blob_paths()?;
         self.blobs().take(Arc::downgrade(&self.backend), path)
     }
 
@@ -1766,9 +1788,27 @@ impl Store {
     /// The reader checks the size and the BLAKE3 hash of the blob when it
     /// reaches the end of the file. A mismatch fails that read with
     /// `InvalidData`. A missing file is `CorruptBlob`.
+    ///
+    /// On an encrypted store, the open reads the sealed file once and
+    /// checks its stored bytes: the magic, its length and its trailer. A
+    /// file that fails is `CorruptBlob`. Then the reader opens each chunk
+    /// before it gives its bytes, and a chunk that does not open fails the
+    /// read as a mismatch does.
     pub fn open_blob(&self, oid: Oid, tid: Tid) -> Result<BlobReader> {
         let record = self.blob_record(oid, tid)?;
         self.backend.blob_store(tid).reader(oid, tid, record)
+    }
+
+    /// Open the blob that `tid` wrote for `oid` from the byte `offset` of
+    /// the blob, as `open_blob` does. An offset at or after the size of the
+    /// blob gives no byte. The reader checks the size of the blob at the
+    /// end of the file, and not its hash. On an encrypted store, the read
+    /// starts at the chunk that holds `offset`.
+    pub fn open_blob_from(&self, oid: Oid, tid: Tid, offset: u64) -> Result<BlobReader> {
+        let record = self.blob_record(oid, tid)?;
+        self.backend
+            .blob_store(tid)
+            .reader_from(oid, tid, record, offset)
     }
 
     /// Read the whole blob that `tid` wrote for `oid`, and check its size
@@ -1785,7 +1825,9 @@ impl Store {
     }
 
     /// Return the path of the blob file that `tid` wrote for `oid`. The
-    /// file is read-only. A read through the path checks no hash.
+    /// file is read-only. A read through the path checks no hash. On an
+    /// encrypted store, the file holds the sealed form of the blob: read
+    /// the blob with `open_blob`.
     pub fn blob_path(&self, oid: Oid, tid: Tid) -> Result<PathBuf> {
         self.blob_record(oid, tid)?;
         self.backend.blob_store(tid).path(oid, tid)
@@ -1800,6 +1842,13 @@ impl Store {
     /// a reader that needs the blob files calls it.
     pub fn check_blob_dir(&self) -> Result<()> {
         self.blobs().check_present(&**self.backend)
+    }
+
+    /// Tell if the store holds a blob record. A fork counts the blob
+    /// records of its overlay and of each base below it, also those after
+    /// its fork tid. This reads no blob file.
+    pub fn has_blobs(&self) -> Result<bool> {
+        self.backend.has_blobs_below()
     }
 
     /// Tell if the blob file that `tid` wrote for `oid` exists. This reads
@@ -3037,5 +3086,30 @@ mod tests {
         assert_eq!(second_load(None), 0);
         assert_eq!(second_load(Some(1 << 20)), 0);
         assert!(second_load(Some(0)) > 0);
+    }
+
+    #[test]
+    fn a_fork_counts_the_blob_records_of_each_base_below_it() {
+        let fork = |base: &Store| base.fork_in(MemVfs::new(), SystemClock, Options::default());
+        let base = Store::open_vfs(MemVfs::new()).unwrap();
+        assert!(!base.has_blobs().unwrap());
+        assert!(!fork(&base).unwrap().has_blobs().unwrap());
+
+        let mut file = base.new_blob_file().unwrap();
+        io::Write::write_all(&mut file, b"bytes").unwrap();
+        let mut txn = base.tpc_begin(b"", b"", b"").unwrap();
+        txn.store_blob(Oid(1), Tid::ZERO, b"a", file).unwrap();
+        txn.vote().unwrap();
+        txn.finish().unwrap();
+        assert!(base.has_blobs().unwrap());
+
+        // The overlays hold no blob record. The blob record is in the base,
+        // one level down and two levels down.
+        let first = fork(&base).unwrap();
+        assert!(!first.backend.has_blobs().unwrap());
+        assert!(first.has_blobs().unwrap());
+        let second = fork(&first).unwrap();
+        assert!(!second.backend.has_blobs().unwrap());
+        assert!(second.has_blobs().unwrap());
     }
 }

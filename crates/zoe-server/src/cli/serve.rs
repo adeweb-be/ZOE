@@ -924,6 +924,9 @@ pub(super) fn configure(
             ));
         }
         serve.storages = storages(serve, config.storages).map_err(usage_error)?;
+        if serve.shared_blob_dir {
+            check_unshared(&serve.storages).map_err(usage_error)?;
+        }
         if serve.conflict_log.is_some() && names_a_key(&serve.storages) {
             return Err(usage_error(
                 "--conflict-log refuses an encrypted store: a record holds pickles in plain \
@@ -933,6 +936,32 @@ pub(super) fn configure(
         }
     }
     Ok(cli)
+}
+
+/// Fail when a storage of `storages` names a source of an encryption key,
+/// or when the environment gives one: an encrypted store has no shared
+/// blob directory (ADR 0065, section 8). The check reads no key. An error
+/// of the sources is left to the start, which reports it.
+#[cfg(feature = "serve")]
+fn check_unshared(storages: &[Storage]) -> Result<(), String> {
+    use zoe_core::crypt::{CURRENT, KeySource};
+
+    for storage in storages {
+        let source = KeySource::choose(
+            storage.encryption_key_file.as_deref(),
+            storage.encryption_key_command.as_deref(),
+            CURRENT,
+        );
+        if let Ok(Some(_)) = source {
+            return Err(format!(
+                "--shared-blob-dir with the storage {}, which has an encryption key: an \
+                encrypted store has no shared blob directory, because its clients would read \
+                the sealed blob files",
+                storage.name
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Tells if a store of `storages` or the environment names a source of an

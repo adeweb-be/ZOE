@@ -295,6 +295,15 @@ impl Writer<'_> {
         };
         match store.load_blob(oid, serial)? {
             None => txn.store(oid, serial, data)?,
+            // An encrypted store takes no blob file by its path. The copy
+            // goes through a blob file of the store, which seals it.
+            Some(_) if store.is_encrypted() => {
+                store.verify_blob(oid, serial)?;
+                let mut reader = store.open_blob(oid, serial)?;
+                let mut file = store.new_blob_file()?;
+                io::copy(&mut reader, &mut file).map_err(ZoeError::from)?;
+                txn.store_blob(oid, serial, data, file)?;
+            }
             Some(_) => {
                 let path = blob_copy(store, oid, serial)?;
                 if let Err(error) = txn.store_blob_at(oid, serial, data, &path) {

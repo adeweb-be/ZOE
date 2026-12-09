@@ -15,7 +15,8 @@
       twin takes the same values as the key. ZConfig gives each value as
       text, and zoe.config converts it, so that an empty value of any key
       reaches the twin. zoe.Storage reads the twins of encryption-key-file
-      and encryption-key-command itself, with ZOE_ENCRYPTION_KEY.
+      and encryption-key-command itself, with ZOE_ENCRYPTION_KEY, and the
+      twin of plain-blob-dir.
     </description>
     <key name="path" datatype="string">
       <description>
@@ -294,6 +295,24 @@
         program and its arguments, and runs with no shell at each open. A
         failure, a run of more than 30 seconds or an output that is not a
         key raises EncryptionKeyError. Give a file or a command, not both.
+      </description>
+    </key>
+    <key name="plain-blob-dir" datatype="string">
+      <description>
+        The directory in which an encrypted store makes its plain blob
+        directory: the plain copies of its blobs for ZODB and the
+        temporaryDirectory() of ZODB. Put it on a file system in memory,
+        as it holds plain blob bytes. The default is XDG_RUNTIME_DIR. A
+        leading ~ is the home directory. zoe.Storage reads the twin
+        ZOE_PLAIN_BLOB_DIR itself.
+      </description>
+    </key>
+    <key name="plain-blob-cache-size" datatype="string">
+      <description>
+        The bound of the plain copies of the blobs of an encrypted store,
+        in bytes, as ZConfig's byte-size gives it, such as 256MB. The
+        oldest copies go first, but not a copy that loadBlob gave in the
+        last minute. The default is 256 MiB.
       </description>
     </key>
   </sectiontype>

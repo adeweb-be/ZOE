@@ -376,15 +376,15 @@ impl Session {
     /// connection. A wait for the mirror holds its thread of the read
     /// pool, at most `catalog-wait`. `overlay` is nil or the records of the
     /// transaction of the client. A plan or an overlay that does not have
-    /// the form of section 8 fails with `ValueError`, and the connection
-    /// stays open.
+    /// the form of section 8 fails with `ValueError`, and a text clause on
+    /// an encrypted store with `Unsupported`. The connection stays open.
     fn catalog_query(&self, args: Args<'_>) -> Result<Value, Fault> {
         let [catalog, tid, plan, overlay] = args.exactly::<4>()?;
         let (catalog, tid) = (u64_of(catalog)?, u64_of(tid)?);
         self.storage
             .catalog
             .query(&self.storage.invalidations, catalog, tid, plan, overlay)
-            .map_err(Fault::value_error)
+            .map_err(Fault::of_text)
     }
 
     /// Answer a text clause on the text index of a catalog (ADR 0060,

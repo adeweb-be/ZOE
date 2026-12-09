@@ -65,6 +65,8 @@ KEYS = {
     "outbox-max-age",
     "encryption-key-file",
     "encryption-key-command",
+    "plain-blob-dir",
+    "plain-blob-cache-size",
 }
 # The ways to give a value to a key.
 SOURCES = ["stanza", "environment", "uri"]
