@@ -163,6 +163,36 @@ def test_pack_step_and_pack_pause_go_to_the_file_and_to_their_table(tmp_path):
     assert "pack-pause" not in config["storages"]["main"]
 
 
+def test_a_step_of_1_and_a_pause_of_1000_go_to_the_table(tmp_path):
+    found = section(
+        tmp_path,
+        "<storage paced>",
+        "  path /var/zoe/paced",
+        "  pack-step 1",
+        "  pack-pause 1000",
+        "</storage>",
+    )
+    paced = tomllib.loads(serve.toml(found))["storages"]["paced"]
+    assert (paced["pack-step"], paced["pack-pause"]) == (1, 1000)
+
+
+@pytest.mark.parametrize(
+    "line, error",
+    [
+        ("pack-step 0", "step of a pack"),
+        ("pack-step -1", "not a count"),
+        ("pack-pause -1", "not a count"),
+        ("pack-pause 1001", "pause after a step"),
+    ],
+)
+def test_the_parse_refuses_a_step_or_a_pause_out_of_the_range(
+    tmp_path, capsys, line, error
+):
+    conf = write(tmp_path, "<storage main>", "  path /a", f"  {line}", "</storage>")
+    assert serve.main(["-C", str(conf)]) == serve.USAGE
+    assert error in capsys.readouterr().err
+
+
 def test_quota_goes_to_the_file_and_to_its_table(tmp_path):
     found = section(
         tmp_path,

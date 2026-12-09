@@ -195,6 +195,22 @@ def pack_step(value):
     return number
 
 
+# The longest pause after a step of a pack, in milliseconds.
+MAX_PACK_PAUSE = 1000
+
+
+def pack_pause(value):
+    """Return the pause after a step of a pack, in milliseconds: an int
+    from 0 to 1,000."""
+    number = count(value)
+    if number > MAX_PACK_PAUSE:
+        raise ValueError(
+            f"{value!r}: a pause after a step of a pack is 0 to "
+            f"{MAX_PACK_PAUSE} milliseconds"
+        )
+    return number
+
+
 def window_tids(value):
     """Return the change sets of the mirror window: an int, 1 or more."""
     number = count(value)
@@ -224,7 +240,7 @@ KEYS = {
     "pack-gc": stock_datatypes["boolean"],
     "pack-retention": count,
     "pack-step": pack_step,
-    "pack-pause": count,
+    "pack-pause": pack_pause,
     "compression": compression,
     "cache-size": cache_size,
     "max-record-size": size_limit,

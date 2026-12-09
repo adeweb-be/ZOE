@@ -70,12 +70,16 @@
 //! The steps (ADR 0066, section 8). A step is one batch. `Store::pack` and
 //! `Store::pack_until` run in steps of at most `Options::pack_step` rows,
 //! and pause `Options::pack_pause` after each step, with no lock and no
-//! backend transaction held, so the commits that waited run. A commit
-//! waits for at most one step. The mark is not cut into steps: it holds
-//! no lock. `Store::pack_full` runs the full pack of `zoe pack`: batches of
-//! 1,000 and no pause. The steps and the batches remove the same rows, so
-//! a pack in steps and a full pack at one tid leave the same store. A pack
-//! keeps its state in memory only: the next pack marks again.
+//! backend transaction held, so the commits that waited run. A pause is
+//! at most `MAX_PACK_PAUSE`, and the stop runs after it. A wake of the
+//! `PackWaker` of the store ends a pause at once, so a stop with a wake
+//! ends the pack at once. A commit waits for at most one step. The mark
+//! is not cut into steps: it holds no lock. `Store::pack_full` runs the
+//! full pack of `zoe pack`: batches of 1,000 and no pause. The steps and
+//! the batches remove the same rows, so a pack in steps and a full pack
+//! at one tid leave the same store. No size of a step makes the pack
+//! reserve memory for that size: a step holds the rows that it removes.
+//! A pack keeps its state in memory only: the next pack marks again.
 //!
 //! Each batch runs in a `tracing` span `pack_batch`, with the field
 //! `records`, the number of records that it removes. The span changes
@@ -150,7 +154,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Bound::{Excluded, Included, Unbounded};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use zoe_pickle::{PersistentId, decode_class_name, persistent_ids};
@@ -182,6 +186,10 @@ pub(crate) const DEFAULT_STEP: usize = 100;
 
 /// The pause after each step of a pack by default.
 pub(crate) const DEFAULT_PAUSE: Duration = Duration::from_millis(2);
+
+/// The longest pause after a step of a pack. A longer `Options::pack_pause`
+/// pauses this long, so a pack never holds the lock of a pack for ever.
+pub const MAX_PACK_PAUSE: Duration = Duration::from_secs(1);
 
 /// The number of record keys that one read of the key scan asks for.
 const KEY_CHUNK: usize = 4096;
@@ -263,9 +271,35 @@ pub(crate) struct PackState {
     written: Mutex<Option<Noted>>,
     /// The tid of each `PackCap` that a holder holds.
     caps: Arc<Mutex<Caps>>,
+    /// The waiter of the pauses between two steps, from the store clock.
+    /// The store keeps one for its life, so a wake before a pause is not
+    /// lost.
+    pause: OnceLock<PackWaker>,
     /// The test hook of the steps.
     #[cfg(feature = "testing")]
     hook: Mutex<StepHook>,
+}
+
+/// The handle that ends the pause between two steps of a pack or of a
+/// close of the windows of one store (ADR 0066, section 8). It holds no
+/// share of the store. A caller that sets the stop of a pack calls
+/// `wake`, so the pack calls its stop at once, not at the end of the
+/// pause.
+#[derive(Clone)]
+pub struct PackWaker(Arc<dyn Waiter>);
+
+impl PackWaker {
+    /// End the pause that runs, or make the next pause end at once. The
+    /// pack then calls its stop and goes on when the stop returns false.
+    pub fn wake(&self) {
+        self.0.wake();
+    }
+}
+
+impl std::fmt::Debug for PackWaker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PackWaker")
+    }
 }
 
 /// The kind of the rows of one step of a pack or of a close, as the test
@@ -331,45 +365,40 @@ impl PackState {
 }
 
 /// The steps of a pack or of a close (ADR 0066, section 8): the most rows
-/// of a step, and what runs after each step: the stop, then the pause.
+/// of a step, and what runs after each step: the pause, then the stop.
 pub(super) struct Steps<'s, F> {
     store: &'s Store,
     /// The most rows of a step, 1 or more.
     pub(super) size: usize,
-    /// The pause after each step.
+    /// The pause after each step, at most `MAX_PACK_PAUSE`.
     pause: Duration,
-    /// The waiter of the pauses, from the store clock, so a simulator
-    /// runs them on its own time.
-    waiter: Option<Arc<dyn Waiter>>,
     /// The stop: true ends the pack or the close with `Closed`.
     stop: F,
 }
 
 impl<'s, F: FnMut() -> bool> Steps<'s, F> {
     /// Return the steps of at most `size` rows, a size of 0 is 1, with a
-    /// pause of `pause` and the stop `stop`.
+    /// pause of `pause`, at most `MAX_PACK_PAUSE`, and the stop `stop`.
     pub(super) fn new(store: &'s Store, size: usize, pause: Duration, stop: F) -> Self {
         Steps {
             store,
             size: size.max(1),
-            pause,
-            waiter: None,
+            pause: pause.min(MAX_PACK_PAUSE),
             stop,
         }
     }
 
-    /// End a step: fail with `Closed` when the stop returns true, else
-    /// pause with no lock and no backend transaction held. The pause can
-    /// end early: a waiter can return before its timeout.
+    /// End a step: pause with no lock and no backend transaction held,
+    /// then fail with `Closed` when the stop returns true. A wake of the
+    /// `PackWaker` of the store ends the pause at once, so a stop with a
+    /// wake does not wait for the pause. A pause can also end early for
+    /// another reason: a waiter can return before its timeout.
     pub(super) fn ended(&mut self) -> Result<()> {
+        if !self.pause.is_zero() {
+            self.store.pack_waker().0.wait(self.pause);
+        }
         if (self.stop)() {
             return Err(ZoeError::Closed);
-        }
-        if !self.pause.is_zero() {
-            let store = self.store;
-            self.waiter
-                .get_or_insert_with(|| store.clock.waiter())
-                .wait(self.pause);
         }
         Ok(())
     }
@@ -501,6 +530,17 @@ impl Store {
         PackCap { caps, id }
     }
 
+    /// Return the handle that ends the pause between two steps of a pack
+    /// or of a close of the windows of the store. The store keeps one
+    /// waiter of its clock for these pauses, so a wake before a pause
+    /// ends that pause at once.
+    pub fn pack_waker(&self) -> PackWaker {
+        self.packing
+            .pause
+            .get_or_init(|| PackWaker(self.clock.waiter()))
+            .clone()
+    }
+
     /// Pack the store at `at`: remove the records that no reader at or
     /// after `at` needs, and the objects that such a reader cannot reach.
     /// Return what the pack removed.
@@ -561,11 +601,13 @@ impl Store {
     }
 
     /// Pack the store at `at` in steps, as `pack` does, and stop between
-    /// two steps when `stop` returns true. `stop` runs after each step,
-    /// before the pause, the steps of the close of the due windows
-    /// included. It does not run during the mark, so a stop during the
-    /// mark waits for the mark and the first step. At most one step runs
-    /// after the stop.
+    /// two steps when `stop` returns true. `stop` runs after the pause of
+    /// each step, the steps of the close of the due windows included. It
+    /// does not run during the mark, so a stop during the mark waits for
+    /// the mark and the first step. At most one step runs after the stop.
+    /// The caller that sets the stop also calls `wake` of `pack_waker`:
+    /// the pause then ends at once, and so does the pack. Without the
+    /// wake, the pack ends at the end of the pause.
     ///
     /// A stopped pack ends with `Closed` and removes no more records. Each
     /// step is one backend write, so the store keeps the records of the
@@ -2205,6 +2247,116 @@ mod tests {
         let store = Store::open_vfs(built.durable_copy()).unwrap();
         assert_eq!(store.pack_until(last, || false).unwrap(), full);
         assert_eq!(transactions(&store), transactions(&packed));
+    }
+
+    #[test]
+    fn a_step_of_the_largest_size_packs_as_the_full_pack() {
+        let built = MemVfs::new();
+        let store = revisions(built.clone(), 5);
+        let last = store.last_transaction();
+        drop(store);
+        let full = Store::open_vfs(built.durable_copy()).unwrap();
+        let report = full.pack_full(last).unwrap();
+        // No size of a step makes the pack reserve memory for that size.
+        let options = Options {
+            pack_step: usize::MAX,
+            ..Options::default()
+        };
+        let store = Store::open_full(built.durable_copy(), SystemClock, options).unwrap();
+        assert_eq!(store.pack(last).unwrap(), report);
+        assert_eq!(transactions(&store), transactions(&full));
+    }
+
+    /// Open a copy of `built` whose packs take steps of 1 record and a
+    /// pause of an hour, and start a pack at `last` on another thread
+    /// with the stop `stopped`. Return the store, and the pack once its
+    /// first step is done.
+    fn pack_in_a_pause(
+        built: &MemVfs,
+        last: Tid,
+        stopped: &Arc<AtomicBool>,
+    ) -> (Arc<Store>, thread::JoinHandle<Result<PackReport>>) {
+        let options = Options {
+            pack_step: 1,
+            pack_pause: Duration::from_secs(3600),
+            ..Options::default()
+        };
+        let store = Arc::new(Store::open_full(built.durable_copy(), SystemClock, options).unwrap());
+        let (stepped, steps) = std::sync::mpsc::channel();
+        store.packing.set_hook(Some(Arc::new(move |_, _| {
+            let _ = stepped.send(());
+        })));
+        let pack = {
+            let (store, stopped) = (Arc::clone(&store), Arc::clone(stopped));
+            thread::spawn(move || store.pack_until(last, || stopped.load(Ordering::SeqCst)))
+        };
+        steps.recv().unwrap();
+        (store, pack)
+    }
+
+    #[test]
+    fn a_stop_with_a_wake_ends_the_pause_and_the_pack_at_once() {
+        let built = MemVfs::new();
+        let store = revisions(built.clone(), 5);
+        let last = store.last_transaction();
+        drop(store);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (store, pack) = pack_in_a_pause(&built, last, &stopped);
+        // The pack pauses after its first step. A stop and a wake end the
+        // pause, and the pack ends with `Closed` at once.
+        thread::sleep(Duration::from_millis(50));
+        let woken = std::time::Instant::now();
+        stopped.store(true, Ordering::SeqCst);
+        store.pack_waker().wake();
+        let ended = pack.join().unwrap();
+        assert!(matches!(ended, Err(ZoeError::Closed)), "{ended:?}");
+        let waited = woken.elapsed();
+        assert!(
+            waited < MAX_PACK_PAUSE / 2,
+            "the pack ended {waited:?} after the wake"
+        );
+        // The pack removed the record of its first step and no more.
+        assert_eq!(store.pack_full(last).unwrap().records, 9);
+    }
+
+    #[test]
+    fn a_pause_lasts_at_most_a_second() {
+        let built = MemVfs::new();
+        let store = revisions(built.clone(), 5);
+        let last = store.last_transaction();
+        drop(store);
+        // A stop without a wake ends the pack at the end of the pause, and
+        // a pause of an hour lasts one second.
+        let stopped = Arc::new(AtomicBool::new(true));
+        let started = std::time::Instant::now();
+        let (_store, pack) = pack_in_a_pause(&built, last, &stopped);
+        let ended = pack.join().unwrap();
+        assert!(matches!(ended, Err(ZoeError::Closed)), "{ended:?}");
+        let took = started.elapsed();
+        assert!(took >= MAX_PACK_PAUSE, "the pack took {took:?}");
+        assert!(took < MAX_PACK_PAUSE * 10, "the pack took {took:?}");
+    }
+
+    #[test]
+    fn a_wake_before_the_pause_ends_that_pause() {
+        let built = MemVfs::new();
+        let store = revisions(built.clone(), 5);
+        let last = store.last_transaction();
+        drop(store);
+        let options = Options {
+            pack_step: 1,
+            pack_pause: Duration::from_secs(3600),
+            ..Options::default()
+        };
+        let store = Store::open_full(built.durable_copy(), SystemClock, options).unwrap();
+        // A stop and its wake before the first pause end the pack after
+        // its first step, with no pause.
+        store.pack_waker().wake();
+        let started = std::time::Instant::now();
+        let ended = store.pack_until(last, || true);
+        assert!(matches!(ended, Err(ZoeError::Closed)), "{ended:?}");
+        let took = started.elapsed();
+        assert!(took < MAX_PACK_PAUSE / 2, "the pack took {took:?}");
     }
 
     #[test]

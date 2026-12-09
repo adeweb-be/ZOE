@@ -432,8 +432,10 @@ impl Store {
     /// Before each write, an intent file names the blob files of its rows.
     /// After the write, remove the files and the intent.
     ///
-    /// `stop` runs after each write, before the pause. When it returns
-    /// true, the close ends with `Closed`. A stopped close leaves the store
+    /// `stop` runs after the pause of each write. When it returns true,
+    /// the close ends with `Closed`. A wake of `Store::pack_waker` ends the
+    /// pause at once, so the caller that sets the stop calls it too. A
+    /// stopped close leaves the store
     /// of a crash between two writes: the windows without a header stay,
     /// and the next close goes on.
     ///

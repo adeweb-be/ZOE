@@ -97,9 +97,14 @@ struct PackArgs {
     /// The rows of a step of the mode steps: the default of a store.
     #[arg(long, default_value = "100", value_name = "ROWS", value_parser = positive)]
     pack_step: usize,
-    /// The pause after each step of the mode steps, in milliseconds: the
-    /// default of a store.
-    #[arg(long, default_value = "2", value_name = "MILLISECONDS")]
+    /// The pause after each step of the mode steps, in milliseconds, 0 to
+    /// 1,000: the default of a store.
+    #[arg(
+        long,
+        default_value = "2",
+        value_name = "MILLISECONDS",
+        value_parser = clap::value_parser!(u64).range(0..=1_000)
+    )]
     pack_pause: u64,
     /// The seed of the readers.
     #[arg(long, default_value = "0")]

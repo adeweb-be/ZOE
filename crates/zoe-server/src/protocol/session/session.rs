@@ -1090,7 +1090,8 @@ impl Session {
     ///
     /// When the server stops, or a drain of the storage closes the
     /// connection, the pack stops between two steps and fails with
-    /// `StorageError`. It does not stop during the mark. The store
+    /// `StorageError`. The stop wakes the pause of the step, so the pack
+    /// ends at once. It does not stop during the mark. The store
     /// keeps what the pack did not remove, and the next pack marks again
     /// and removes it.
     fn pack(&self, args: Args<'_>) -> Result<Value, Fault> {

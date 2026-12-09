@@ -13,6 +13,11 @@
 //! - With writers that commit, link and unlink objects during a pack in
 //!   steps, every object that a reader at or after the pack tid can reach
 //!   still loads.
+//! - A writer with a view of before the pack tid links, between two steps,
+//!   objects that no reader at the pack tid reaches and that the pack has
+//!   begun to remove. Each object that it linked while its newest record
+//!   was there stays, with the objects that it holds: the mark of the
+//!   noted finishes before each step keeps them.
 //! - No step holds the commit sequencer for more rows than its bound: the
 //!   test hook of the steps counts the rows of each step under the commit
 //!   sequencer. The clear deltas are the one exception: the last step of
@@ -947,6 +952,112 @@ fn writers_that_link_and_unlink_during_a_pack_in_steps_lose_no_reachable_object(
         if let Err(error) = reach(&store, later) {
             panic!("a reader at {later:?} after the pack: {error}");
         }
+    }
+}
+
+/// Tell if `store` holds the record of `oid` at `tid`.
+fn holds(store: &Store, oid: Oid, tid: Tid) -> bool {
+    match store.load_serial(oid, tid) {
+        Ok(_) => true,
+        Err(ZoeError::NotFound { .. }) => false,
+        Err(error) => panic!("{oid:?} at {tid:?}: {error}"),
+    }
+}
+
+#[test]
+fn a_writer_with_a_stale_view_that_links_during_a_pack_in_steps_keeps_what_it_links() {
+    // Steps of a few records and a pause, so the writer commits between
+    // two steps.
+    let options = options(true, 0, 3, Duration::from_millis(5));
+    let store = Store::open_full(MemVfs::new(), ManualClock::new(), options).unwrap();
+    // Each a_i holds b_i, and each has four records. A holder links every
+    // a_i, then drops them all: no reader at the pack tid reaches them.
+    // The writer object stays reachable.
+    let (holder, writer) = (store.new_oid().unwrap(), store.new_oid().unwrap());
+    let pairs: Vec<(Oid, Oid)> = (0..30)
+        .map(|_| (store.new_oid().unwrap(), store.new_oid().unwrap()))
+        .collect();
+    let all: Vec<Oid> = pairs.iter().map(|&(a, _)| a).collect();
+    let mut revisions = Vec::new();
+    for round in 0..4 {
+        let mut txn = store.tpc_begin(b"", b"revisions", b"").unwrap();
+        let serial = revisions.last().copied().unwrap_or(Tid::ZERO);
+        for &(a, b) in &pairs {
+            txn.store(a, serial, &record(&format!("a-{round}"), &[b]))
+                .unwrap();
+            txn.store(b, serial, &record(&format!("b-{round}"), &[]))
+                .unwrap();
+        }
+        if round == 0 {
+            txn.store(ROOT, Tid::ZERO, &record("root", &[holder, writer]))
+                .unwrap();
+            txn.store(holder, Tid::ZERO, &record("links", &all))
+                .unwrap();
+            txn.store(writer, Tid::ZERO, &record("writer", &[]))
+                .unwrap();
+        }
+        txn.vote().unwrap();
+        revisions.push(txn.finish().unwrap());
+    }
+    let (first, newest) = (revisions[0], revisions[3]);
+    // The writer reads the links before the pack tid: its view is stale.
+    let stale = refs_of(&store.load_serial(holder, first).unwrap());
+    assert_eq!(stale, all);
+    let tid = testing::commit(&store, holder, first, &record("dropped", &[]));
+
+    let packing = AtomicBool::new(true);
+    let (report, linked) = std::thread::scope(|scope| {
+        let (store, packing, stale) = (&store, &packing, &stale);
+        let linker = scope.spawn(move || {
+            // Link each object that the pack has begun to remove: its
+            // first record is gone, and its newest one is still there.
+            let mut serial = first;
+            let mut links = Vec::new();
+            let mut linked = Vec::new();
+            let mut tried = BTreeSet::new();
+            while packing.load(Ordering::SeqCst) {
+                let next = stale.iter().copied().find(|&a| {
+                    !tried.contains(&a) && !holds(store, a, first) && holds(store, a, newest)
+                });
+                let Some(a) = next else {
+                    std::thread::yield_now();
+                    continue;
+                };
+                tried.insert(a);
+                links.push(a);
+                serial = testing::commit(store, writer, serial, &record("writer", &links));
+                if holds(store, a, newest) {
+                    linked.push(a);
+                } else {
+                    // A step removed the newest record before the link:
+                    // the limit of a stale view that ZODB's pack shares.
+                    // Drop the link, so every link of the writer loads.
+                    links.pop();
+                    serial = testing::commit(store, writer, serial, &record("writer", &links));
+                }
+            }
+            linked
+        });
+        let report = store.pack(tid);
+        packing.store(false, Ordering::SeqCst);
+        (report, linker.join().unwrap())
+    });
+    let report = report.unwrap();
+    assert!(report.records > 0, "{report:?}");
+    assert!(
+        !linked.is_empty(),
+        "the writer linked nothing during the pack"
+    );
+    for (a, b) in pairs.iter().filter(|(a, _)| linked.contains(a)) {
+        assert!(holds(&store, *a, newest), "{a:?} was linked and removed");
+        assert!(
+            holds(&store, *b, newest),
+            "{b:?}, which {a:?} holds, was removed"
+        );
+    }
+    // Every object that a reader at the last commit reaches loads.
+    if let Err(error) = reach(&store, store.last_transaction()) {
+        panic!("a reader after the pack: {error}");
     }
 }
 

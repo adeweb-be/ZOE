@@ -544,15 +544,17 @@ pub(super) struct ServeArgs {
     pack_step: u64,
 
     /// The pause after each step of a pack and of the close of a retention
-    /// window, in milliseconds, 2 by default (ADR 0066, section 8). The
-    /// pack holds no lock during the pause, so the commits that waited
-    /// run. 0 runs the steps with no pause. The key pack-pause of a
-    /// [storages.NAME] table sets it for one store.
+    /// window, in milliseconds, 0 to 1,000, 2 by default (ADR 0066, section
+    /// 8). The pack holds no lock during the pause, so the commits that
+    /// waited run. 0 runs the steps with no pause. A stop of the server
+    /// ends a pause at once. The key pack-pause of a [storages.NAME] table
+    /// sets it for one store.
     #[arg(
         long,
         env = "ZOE_PACK_PAUSE",
         value_name = "MILLISECONDS",
-        default_value_t = defaults::PACK_PAUSE
+        default_value_t = defaults::PACK_PAUSE,
+        value_parser = clap::value_parser!(u64).range(0..=defaults::PACK_PAUSE_MAX)
     )]
     pack_pause: u64,
 

@@ -15,7 +15,8 @@
 //! their headers, then their rows and their blob files, in steps of
 //! `pack-step` rows with a pause of `pack-pause` after each. It skips the
 //! close while a pack runs. The stop ends the close between two steps, and
-//! logs nothing. A failed close logs one WARN line. Then the runner walks
+//! logs nothing. The stop of the server wakes the pause, so the close ends
+//! at once. A failed close logs one WARN line. Then the runner walks
 //! the rows of the windows for `zoe_pack_window_bytes`, when the pack
 //! watermark changed or the close removed something since its last walk.
 //!

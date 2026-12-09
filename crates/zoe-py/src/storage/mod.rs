@@ -89,12 +89,12 @@ use std::time::Duration;
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyString};
+use pyo3::types::{PyBytes, PyDict, PyInt, PyString};
 use zoe_catalog::{Config as CatalogConfig, Mirrors, Opener, Reads};
 use zoe_client::lock;
 use zoe_core::{
-    Compression, Flavour, IntentLocks, Mode, Oid, Options, SWEEP_INTERVAL, SWEEP_LIMIT, Store, Tid,
-    Txn, ZoeError,
+    Compression, Flavour, IntentLocks, MAX_PACK_PAUSE, Mode, Oid, Options, PackWaker,
+    SWEEP_INTERVAL, SWEEP_LIMIT, Store, Tid, Txn, ZoeError,
 };
 use zoe_server::conflicts::{
     ConflictLog, DEFAULT_SIZE as CONFLICT_LOG_SIZE, Listed, READ_SET, Raised,
@@ -214,6 +214,9 @@ type Dropped = Arc<Mutex<Vec<(String, String)>>>;
 struct Sweeper {
     /// True when the thread stops, and the signal that wakes it.
     stop: Arc<(Mutex<bool>, Condvar)>,
+    /// The waker of the pauses of the close of the windows, so a stop
+    /// ends a pause at once. It holds no share of the store.
+    pack: PackWaker,
     /// The thread, until `stop` waits for it.
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -234,15 +237,18 @@ impl Sweeper {
             .ok()?;
         Some(Self {
             stop,
+            pack: store.0.store.pack_waker(),
             thread: Some(thread),
         })
     }
 
-    /// Tell the thread to stop.
+    /// Tell the thread to stop. A close of the windows in a pause ends at
+    /// once.
     fn signal(&self) {
         let (stopped, changed) = &*self.stop;
         *lock(stopped) = true;
         changed.notify_all();
+        self.pack.wake();
     }
 
     /// Stop the thread and wait for its end. Call it without the GIL: the
@@ -528,10 +534,11 @@ impl Storage {
     /// it as `Options::pack_gc`. `pack_retention` is the days of the retention
     /// window of a pack, 0 or more: 0 opens no window. The core takes it as
     /// `Options::pack_retention`. A pack runs in steps (ADR 0066, section 8):
-    /// `pack_step` is the most rows of one step, 1 or more, and `pack_pause`
-    /// the pause after each step in milliseconds, 0 or more; `None` keeps the
-    /// default of the store, 100 rows and 2 ms. The core takes them as
-    /// `Options::pack_step` and `Options::pack_pause`. `compression` is the
+    /// `pack_step` is the most rows of one step, an int of 1 or more, and
+    /// `pack_pause` the pause after each step in milliseconds, an int of 0 to
+    /// 1,000; another int raises `ValueError`. `None` keeps the default of the
+    /// store, 100 rows and 2 ms. The core takes them as `Options::pack_step`
+    /// and `Options::pack_pause`. `compression` is the
     /// compression of the records that the store writes, as text: `none`,
     /// `zstd` or `zstd:LEVEL`;
     /// `None` keeps the default of the store. The core takes it as
@@ -598,8 +605,8 @@ impl Storage {
         blob_dir: Option<PathBuf>,
         pack_gc: bool,
         pack_retention: i64,
-        pack_step: Option<i64>,
-        pack_pause: Option<i64>,
+        pack_step: Option<Bound<'_, PyInt>>,
+        pack_pause: Option<Bound<'_, PyInt>>,
         compression: Option<&str>,
         cache_size: Option<u64>,
         max_record_size: Option<u64>,
@@ -698,16 +705,27 @@ impl Storage {
         options.pack_gc = pack_gc;
         options.pack_retention = u64::try_from(pack_retention)
             .map_err(|_| PyValueError::new_err("pack_retention is a number of days, 0 or more"))?;
+        // A value out of the range raises `ValueError`, also an int that
+        // no `u64` holds.
         if let Some(rows) = pack_step {
-            options.pack_step = usize::try_from(rows)
+            let rows = rows
+                .extract::<u64>()
                 .ok()
                 .filter(|&rows| rows > 0)
                 .ok_or_else(|| PyValueError::new_err("pack_step is a number of rows, 1 or more"))?;
+            options.pack_step = usize::try_from(rows).unwrap_or(usize::MAX);
         }
         if let Some(milliseconds) = pack_pause {
-            let milliseconds = u64::try_from(milliseconds).map_err(|_| {
-                PyValueError::new_err("pack_pause is a number of milliseconds, 0 or more")
-            })?;
+            let longest = MAX_PACK_PAUSE.as_millis();
+            let milliseconds = milliseconds
+                .extract::<u64>()
+                .ok()
+                .filter(|&milliseconds| u128::from(milliseconds) <= longest)
+                .ok_or_else(|| {
+                    PyValueError::new_err(format!(
+                        "pack_pause is a number of milliseconds, 0 to {longest}"
+                    ))
+                })?;
             options.pack_pause = Duration::from_millis(milliseconds);
         }
         // A record holds pickles in plain bytes, so an encrypted store

@@ -36,7 +36,7 @@ Each key has an environment twin: `ZOE_` and the key in upper case, with `_` for
 | `pack-gc` | `ZOE_PACK_GC` | `true` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If false, a pack removes old revisions only, as the `pack-gc` of FileStorage does. The store does not record it. |
 | `pack-retention` | `ZOE_PACK_RETENTION` | `0` | The days of the retention window of each pack that the storage runs, 0 or more. Above 0, a pack moves the rows that it removes into a window, and `zoe pack --revert` gives them back, with the storage closed, until the window closes, this number of days after the pack. The storage closes each window that is due once a minute. The store does not record it. |
 | `pack-step` | `ZOE_PACK_STEP` | `100` | The most rows that one step of a pack removes in one write, 1 or more (ADR 0066, section 8). A commit waits for at most one step. The close of the retention windows takes the same steps. The store does not record it. |
-| `pack-pause` | `ZOE_PACK_PAUSE` | `2` | The pause after each step of a pack, in milliseconds, 0 or more. The commits that wait for a step run in it. The store does not record it. |
+| `pack-pause` | `ZOE_PACK_PAUSE` | `2` | The pause after each step of a pack, in milliseconds, 0 to 1,000. The commits that wait for a step run in it. The store does not record it. |
 | `compression` | `ZOE_COMPRESSION` | `none` | The compression of the records that the store writes: `none`, `zstd` or `zstd:LEVEL`. `zstd` is zstd at level 3. A store reads every compression, so the key can change between opens. Another value raises `ValueError`. |
 | `cache-size` | `ZOE_CACHE_SIZE` | `1GB` | The most bytes that the page cache of the store holds, as a byte size such as `256MB` or `1GB`, 0 or more, as `--cache-size` of `zoe serve`. The page cache is a term of the resident memory of the process. |
 | `max-record-size` | `ZOE_MAX_RECORD_SIZE` | none: no limit | The longest pickle that the store takes, as a byte size such as `16MB`, 1 or more. A longer pickle raises `StorageError` at its store, and the text names `max-record-size`. A restore transaction checks no size limit. |
@@ -156,7 +156,7 @@ An unknown key, a bad boolean, a storage without a path and a storage name that 
 | `pack-gc` | `--pack-gc` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If false, a pack of each store removes old revisions only. The default is true. |
 | `pack-retention` | `--pack-retention` | The days of the retention window of each pack of each store, 0 or more. The default is 0: a pack removes the rows for good. |
 | `pack-step` | `--pack-step` | The most rows of one step of a pack of each store, 1 or more. The default is 100. |
-| `pack-pause` | `--pack-pause` | The pause after each step of a pack of each store, in milliseconds, 0 or more. The default is 2. |
+| `pack-pause` | `--pack-pause` | The pause after each step of a pack of each store, in milliseconds, 0 to 1,000. The default is 2. |
 | `shared-blob-dir` | `--shared-blob-dir` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If true, the server accepts `storeBlobShared`. The default is false. |
 | `structural-merges` | `--structural-merges` | `on`, the default, `shadow` or `off`. |
 | `structural-merge-class` | `--structural-merge-class` | The mode of one class, as `CLASS MODE`. The key comes once for each class. It becomes the table `[structural-merge-classes]`. |
@@ -180,8 +180,8 @@ A store that `zoe serve` serves under the storage name `NAME`, the name of the s
 | `read-only` | `false` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If true, the server serves this store for reads only. |
 | `pack-gc` | `true` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If false, a pack of this store removes old revisions only. |
 | `pack-retention` | the `pack-retention` of the section | The days of the retention window of each pack of this store, an integer, 0 or more. |
-| `pack-step` | the `pack-step` of the section | The most rows of one step of a pack of this store, an integer, 1 or more. |
-| `pack-pause` | the `pack-pause` of the section | The pause after each step of a pack of this store, in milliseconds, an integer, 0 or more. |
+| `pack-step` | the `pack-step` of the section | The most rows of one step of a pack of this store, an integer, 1 or more. The parse refuses another value. |
+| `pack-pause` | the `pack-pause` of the section | The pause after each step of a pack of this store, in milliseconds, an integer, 0 to 1,000. The parse refuses another value. |
 | `quota` | none: no quota | The quota of this store, as a byte size such as `50GB`, 1 or more. |
 | `outbox-max-age` | the `outbox-max-age` of the section | The longest time that a consumer of the outbox of this store can fall behind, in whole seconds. |
 | `encryption-key-file` | none: the key of the variables | The file of the wrapping key of this store. A leading `~` is the home directory. |

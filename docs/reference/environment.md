@@ -27,7 +27,7 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_KEEP` | `zoe pack` | a boolean: the pack keeps the marked revisions; `true` when not set |
 | `ZOE_PACK_RETENTION` | `zoe pack`, `zoe serve`, `<zoe>` | the days of the retention window of a pack, 0 or more; 0 when not set |
 | `ZOE_PACK_STEP` | `zoe serve`, `<zoe>` | the most rows of one step of a pack, 1 or more; 100 when not set |
-| `ZOE_PACK_PAUSE` | `zoe serve`, `<zoe>` | the pause after each step of a pack, in milliseconds, 0 or more; 2 when not set |
+| `ZOE_PACK_PAUSE` | `zoe serve`, `<zoe>` | the pause after each step of a pack, in milliseconds, 0 to 1,000; 2 when not set |
 | `ZOE_REVERT` | `zoe pack` | a boolean: give back the retention window of the last pack |
 | `ZOE_COMPRESSION` | `zoe serve`, `<zoe>` | `none`, `zstd` or `zstd:LEVEL` |
 | `ZOE_STRUCTURAL_MERGES` | `zoe serve`, `<zoe>` | the mode of tier 1: `on`, `shadow` or `off` |

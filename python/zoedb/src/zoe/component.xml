@@ -97,7 +97,7 @@
     </key>
     <key name="pack-pause" datatype="string">
       <description>
-        The pause after each step of a pack, in milliseconds, 0 or more.
+        The pause after each step of a pack, in milliseconds, 0 to 1,000.
         The commits that wait for a step run in it. The store does not
         record it. The default is 2.
       </description>
@@ -467,16 +467,16 @@
         more. It wins over the pack-retention of the section.
       </description>
     </key>
-    <key name="pack-step" datatype="integer">
+    <key name="pack-step" datatype=".pack_step">
       <description>
         The most rows of one step of a pack of this store, 1 or more. It
         wins over the pack-step of the section.
       </description>
     </key>
-    <key name="pack-pause" datatype="integer">
+    <key name="pack-pause" datatype=".pack_pause">
       <description>
         The pause after each step of a pack of this store, in milliseconds,
-        0 or more. It wins over the pack-pause of the section.
+        0 to 1,000. It wins over the pack-pause of the section.
       </description>
     </key>
     <key name="quota" datatype="string">
@@ -769,7 +769,7 @@
     <key name="pack-pause" datatype="string">
       <description>
         The pause after each step of a pack of each store, in milliseconds,
-        0 or more. The default is 2.
+        0 to 1,000. The default is 2.
       </description>
     </key>
     <key name="shared-blob-dir" datatype="string">

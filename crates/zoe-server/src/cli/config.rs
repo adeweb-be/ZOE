@@ -30,6 +30,7 @@ use clap::{ArgMatches, Command};
 use toml::{Table, Value};
 
 use super::serve::{Storage, size_limit, whole_seconds};
+use crate::defaults;
 
 /// The top-level key of the stores.
 const STORAGES: &str = "storages";
@@ -196,9 +197,12 @@ fn storage(name: &str, value: &Value) -> Result<Storage, String> {
                 let pause = value
                     .as_integer()
                     .and_then(|pause| u64::try_from(pause).ok())
+                    .filter(|pause| *pause <= defaults::PACK_PAUSE_MAX)
                     .ok_or_else(|| {
                         format!(
-                            "{STORAGES}.{name}.{key} takes an integer of milliseconds, 0 or more"
+                            "{STORAGES}.{name}.{key} takes an integer of milliseconds, \
+                             0 to {}",
+                            defaults::PACK_PAUSE_MAX
                         )
                     })?;
                 pack_pause = Some(pause);
@@ -494,6 +498,26 @@ mod tests {
                 "{bad}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn pack_pause_takes_0_to_1000_milliseconds() {
+        let config = parse_with("[storages.a]\npath = \"a\"\npack-pause = 1000\n", &[]).unwrap();
+        assert_eq!(config.storages[0].pack_pause, Some(1000));
+        let error = parse_with("[storages.a]\npath = \"a\"\npack-pause = 1001\n", &[]);
+        assert!(error.unwrap_err().contains("0 to 1000"));
+        // The top-level key goes to the option, which takes the same range.
+        let option = |args: &[&str]| {
+            let line = ["zoe", "serve"].iter().chain(args);
+            Cli::command().try_get_matches_from(line).is_ok()
+        };
+        assert!(option(&["--pack-pause", "0"]));
+        assert!(option(&["--pack-pause", "1000"]));
+        assert!(!option(&["--pack-pause", "1001"]));
+        assert!(!option(&["--pack-pause", "-1"]));
+        assert!(option(&["--pack-step", "1"]));
+        assert!(option(&["--pack-step", "18446744073709551615"]));
+        assert!(!option(&["--pack-step", "0"]));
     }
 
     #[test]

@@ -176,10 +176,11 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
     A pack runs in steps (ADR 0066, section 8): each step removes at most
     `pack_step` rows in one write, then the pack pauses `pack_pause`
     milliseconds, so the commits that wait for the step run. `None` keeps
-    the default of the store: 100 rows and 2 milliseconds. `pack_step` is 1
-    or more, and `pack_pause` 0 or more; another value raises `ValueError`.
-    The close of the retention windows runs in the same steps. The store
-    does not record them, so each open gives them.
+    the default of the store: 100 rows and 2 milliseconds. `pack_step` is an
+    int of 1 or more, and `pack_pause` an int of 0 to 1,000; another int
+    raises `ValueError`. The close of the retention windows runs in the same
+    steps, and `close` ends a pause of that close at once. The store does
+    not record them, so each open gives them.
 
     `encryption_key_file` is a file that holds the wrapping key of an
     encrypted store, and `encryption_key_command` a command that prints it,

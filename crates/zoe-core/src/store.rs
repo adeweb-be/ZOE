@@ -271,17 +271,19 @@ pub struct Options {
     /// records, the text deltas, the kept revisions or the empty
     /// transaction rows that one backend write under the commit sequencer
     /// removes, and the rows of a window that one step of the close
-    /// removes. A commit waits for at most one step. 0 is a step of 1. The
-    /// default is 100. `Store::pack`, `Store::pack_until` and
-    /// `Store::close_windows` take it; `Store::pack_full` does not. The
-    /// store does not record it. This is `pack-step` in the configuration.
+    /// removes. A commit waits for at most one step. 0 is a step of 1. No
+    /// size makes the pack reserve memory for that size. The default is
+    /// 100. `Store::pack`, `Store::pack_until` and `Store::close_windows`
+    /// take it; `Store::pack_full` does not. The store does not record
+    /// it. This is `pack-step` in the configuration, 1 or more.
     pub pack_step: usize,
     /// The pause after each step of a pack and of the close, with no lock
     /// and no backend transaction held, so the commits that waited run.
-    /// The default is 2 ms. `Store::pack`, `Store::pack_until` and
-    /// `Store::close_windows` take it; `Store::pack_full` does not. The
-    /// store does not record it. This is `pack-pause` in the
-    /// configuration, in milliseconds.
+    /// The default is 2 ms. A pause longer than `MAX_PACK_PAUSE`, 1 s,
+    /// pauses 1 s. A wake of `Store::pack_waker` ends a pause at once.
+    /// `Store::pack`, `Store::pack_until` and `Store::close_windows` take
+    /// it; `Store::pack_full` does not. The store does not record it. This
+    /// is `pack-pause` in the configuration, in milliseconds, 0 to 1,000.
     pub pack_pause: Duration,
     /// Open a store whose revert stopped, for `zoe pack --revert` (ADR
     /// 0066, section 3). Every other open of such a store fails with

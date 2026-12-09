@@ -29,7 +29,7 @@ The steps make the pack longer. To pack faster, take larger steps or a shorter p
 | `zoe.Storage` | `pack_step=100` and `pack_pause=2` |
 | `zoe serve` | `--pack-step 100` and `--pack-pause 2` for every store, or `pack-step = 100` and `pack-pause = 2` in the table of one store of the configuration file |
 
-`pack-step` is a number of rows, 1 or more. `pack-pause` is a number of milliseconds, 0 or more. Before its steps, a pack reads the whole graph of the objects once, with no lock: the reads and the commits go on during that time. The server counts the steps of the packs of its clients in `zoe_pack_steps_total` (see [Metrics](../reference/metrics.md)).
+`pack-step` is a number of rows, 1 or more. `pack-pause` is a number of milliseconds, 0 to 1,000. A stop of the server, a drain and the close of `zoe.Storage` end a pause at once. Before its steps, a pack reads the whole graph of the objects once, with no lock: the reads and the commits go on during that time. The server counts the steps of the packs of its clients in `zoe_pack_steps_total` (see [Metrics](../reference/metrics.md)).
 
 ## Pack a stopped store
 

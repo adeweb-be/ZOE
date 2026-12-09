@@ -7,7 +7,8 @@ steps of the packs that the open storage runs. A pack removes at most
 a pack of N old revisions in steps of 1 takes at least N pauses, and a
 commit of another thread ends during the pack. The steps change no read: a
 pack in steps of 1 gives the reads of a pack with the defaults. A step of 0
-rows and a negative pause raise `ValueError`.
+rows, a negative pause, a pause over 1,000 milliseconds and an int that 64
+bits do not hold raise `ValueError`.
 """
 
 import threading
@@ -134,3 +135,35 @@ def test_a_step_of_no_row_and_a_negative_pause_raise_value_error(tmp_path):
     for line in ["pack-step 0", "pack-step -1", "pack-pause -1"]:
         with pytest.raises(ValueError):
             ZODB.config.storageFromString(stanza(tmp_path / "other", line))
+
+
+@pytest.mark.parametrize(
+    "keyword, value",
+    [
+        ("pack_step", 0),
+        ("pack_step", -1),
+        ("pack_step", 2**64),
+        ("pack_step", -(2**64)),
+        ("pack_pause", -1),
+        ("pack_pause", 1001),
+        ("pack_pause", 2**64),
+        ("pack_pause", -(2**64)),
+    ],
+)
+def test_a_value_out_of_the_range_raises_value_error(tmp_path, keyword, value):
+    path = tmp_path / "store"
+    with pytest.raises(ValueError, match=keyword):
+        zoe.Storage(str(path), **{keyword: value})
+    assert not path.exists()
+
+
+def test_the_longest_pause_is_1000_milliseconds(tmp_path, monkeypatch):
+    zoe.Storage(str(tmp_path / "store"), pack_pause=1000).close()
+    zoe.Storage(str(tmp_path / "store"), pack_step=2**64 - 1).close()
+    config = stanza(tmp_path / "store", "pack-pause 1000")
+    ZODB.config.storageFromString(config).close()
+    with pytest.raises(ValueError):
+        ZODB.config.storageFromString(stanza(tmp_path / "other", "pack-pause 1001"))
+    monkeypatch.setenv("ZOE_PACK_PAUSE", "1001")
+    with pytest.raises(ValueError):
+        ZODB.config.storageFromString(stanza(tmp_path / "other"))
