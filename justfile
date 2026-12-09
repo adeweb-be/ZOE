@@ -1156,8 +1156,11 @@ loupe command="run":
             ;;
         e2e)
             cargo tauri build --debug --no-bundle -- --locked
-            # Xvfb has no GPU, so Mesa renders in software.
-            LIBGL_ALWAYS_SOFTWARE=1 exec xvfb-run --auto-servernum npm run e2e
+            # Xvfb has no GPU, so Mesa renders in software. The screen holds
+            # the whole window of Loupe. At 96 dots per inch, WebKitGTK does
+            # not scale the page, so a WebDriver click hits its element.
+            LIBGL_ALWAYS_SOFTWARE=1 exec xvfb-run --auto-servernum \
+                --server-args="-screen 0 1920x1080x24 -dpi 96" npm run e2e
             ;;
         *)
             echo "just loupe: unknown command {{ command }}. Use run, dev, check or e2e." >&2
