@@ -90,12 +90,12 @@ use std::time::Duration;
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyString};
+use pyo3::types::{PyBytes, PyDict, PyInt, PyString};
 use zoe_catalog::{Config as CatalogConfig, Mirrors, Opener, Reads};
 use zoe_client::lock;
 use zoe_core::{
-    Compression, Flavour, IntentLocks, Mode, Oid, Options, SWEEP_INTERVAL, SWEEP_LIMIT, Store, Tid,
-    Txn, ZoeError,
+    Compression, Flavour, IntentLocks, MAX_PACK_PAUSE, Mode, Oid, Options, PackWaker,
+    SWEEP_INTERVAL, SWEEP_LIMIT, Store, Tid, Txn, ZoeError,
 };
 use zoe_server::conflicts::{
     ConflictLog, DEFAULT_SIZE as CONFLICT_LOG_SIZE, Listed, READ_SET, Raised,
@@ -228,6 +228,9 @@ enum Plain {
 struct Sweeper {
     /// True when the thread stops, and the signal that wakes it.
     stop: Arc<(Mutex<bool>, Condvar)>,
+    /// The waker of the pauses of the close of the windows, so a stop
+    /// ends a pause at once. It holds no share of the store.
+    pack: PackWaker,
     /// The thread, until `stop` waits for it.
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -248,15 +251,18 @@ impl Sweeper {
             .ok()?;
         Some(Self {
             stop,
+            pack: store.0.store.pack_waker(),
             thread: Some(thread),
         })
     }
 
-    /// Tell the thread to stop.
+    /// Tell the thread to stop. A close of the windows in a pause ends at
+    /// once.
     fn signal(&self) {
         let (stopped, changed) = &*self.stop;
         *lock(stopped) = true;
         changed.notify_all();
+        self.pack.wake();
     }
 
     /// Stop the thread and wait for its end. Call it without the GIL: the
@@ -280,7 +286,8 @@ impl Drop for Sweeper {
 /// `SWEEP_LIMIT` messages, the next step runs at once. A step that fails
 /// waits for the next minute: a read-only or a halted store runs no step.
 /// Keep each consumer of the outbox that a step drops in `dropped`. After
-/// the steps of each minute, close the retention windows that are due.
+/// the steps of each minute, close the retention windows that are due, in
+/// steps, until `stop`.
 fn sweep(
     store: &Weak<Owned>,
     stop: &(Mutex<bool>, Condvar),
@@ -319,8 +326,9 @@ fn sweep(
         let Some(owned) = store.upgrade() else {
             return;
         };
-        // A failed close goes on at the next minute.
-        let _ = owned.store.close_windows();
+        // The close runs in steps, and the stop ends it between two
+        // steps. A failed or a stopped close goes on at the next minute.
+        let _ = owned.store.close_windows_until(is_stopped);
         drop(owned);
     }
 }
@@ -619,8 +627,14 @@ impl Storage {
     /// false, a pack keeps the objects that no reader can reach: the core takes
     /// it as `Options::pack_gc`. `pack_retention` is the days of the retention
     /// window of a pack, 0 or more: 0 opens no window. The core takes it as
-    /// `Options::pack_retention`. `compression` is the compression of the
-    /// records that the store writes, as text: `none`, `zstd` or `zstd:LEVEL`;
+    /// `Options::pack_retention`. A pack runs in steps (ADR 0066, section 8):
+    /// `pack_step` is the most rows of one step, an int of 1 or more, and
+    /// `pack_pause` the pause after each step in milliseconds, an int of 0 to
+    /// 1,000; another int raises `ValueError`. `None` keeps the default of the
+    /// store, 100 rows and 2 ms. The core takes them as `Options::pack_step`
+    /// and `Options::pack_pause`. `compression` is the
+    /// compression of the records that the store writes, as text: `none`,
+    /// `zstd` or `zstd:LEVEL`;
     /// `None` keeps the default of the store. The core takes it as
     /// `Options::compression`. `cache_size` is the most bytes that the page
     /// cache of the store holds; `None` keeps the default of the store, 1 GiB.
@@ -677,7 +691,8 @@ impl Storage {
     #[new]
     #[pyo3(signature = (
         path, *, read_only = false, lock_timeout = None, blob_dir = None, pack_gc = true,
-        pack_retention = 0, compression = None, cache_size = None, max_record_size = None,
+        pack_retention = 0, pack_step = None, pack_pause = None, compression = None,
+        cache_size = None, max_record_size = None,
         max_transaction_size = None, max_blob_size = None, staging_memory = None,
         quota = None, outbox_max_age = None, structural_merges = None,
         structural_merge_classes = None, posting_dicts = None, resolution_log = None,
@@ -695,6 +710,8 @@ impl Storage {
         blob_dir: Option<PathBuf>,
         pack_gc: bool,
         pack_retention: i64,
+        pack_step: Option<Bound<'_, PyInt>>,
+        pack_pause: Option<Bound<'_, PyInt>>,
         compression: Option<&str>,
         cache_size: Option<u64>,
         max_record_size: Option<u64>,
@@ -795,6 +812,29 @@ impl Storage {
         options.pack_gc = pack_gc;
         options.pack_retention = u64::try_from(pack_retention)
             .map_err(|_| PyValueError::new_err("pack_retention is a number of days, 0 or more"))?;
+        // A value out of the range raises `ValueError`, also an int that
+        // no `u64` holds.
+        if let Some(rows) = pack_step {
+            let rows = rows
+                .extract::<u64>()
+                .ok()
+                .filter(|&rows| rows > 0)
+                .ok_or_else(|| PyValueError::new_err("pack_step is a number of rows, 1 or more"))?;
+            options.pack_step = usize::try_from(rows).unwrap_or(usize::MAX);
+        }
+        if let Some(milliseconds) = pack_pause {
+            let longest = MAX_PACK_PAUSE.as_millis();
+            let milliseconds = milliseconds
+                .extract::<u64>()
+                .ok()
+                .filter(|&milliseconds| u128::from(milliseconds) <= longest)
+                .ok_or_else(|| {
+                    PyValueError::new_err(format!(
+                        "pack_pause is a number of milliseconds, 0 to {longest}"
+                    ))
+                })?;
+            options.pack_pause = Duration::from_millis(milliseconds);
+        }
         // A record holds pickles in plain bytes, so an encrypted store
         // refuses the conflict log (ADR 0068, section 4). A key source
         // refuses it before anything is on disk. A fork reads no key
@@ -1155,8 +1195,10 @@ impl Storage {
     /// reader can reach, except an object whose newest record at or before
     /// `tid` is a deletion.
     ///
-    /// The whole pack runs without the GIL. Other threads read and commit
-    /// while it runs. A read-only storage refuses the pack.
+    /// The pack runs in steps of `pack_step` rows, with a pause of
+    /// `pack_pause` after each. The whole pack runs without the GIL. Other
+    /// threads read and commit while it runs. A read-only storage refuses
+    /// the pack.
     #[pyo3(name = "_pack")]
     fn pack(&self, py: Python<'_>, tid: &Bound<'_, PyAny>) -> PyResult<()> {
         self.writable(py)?;

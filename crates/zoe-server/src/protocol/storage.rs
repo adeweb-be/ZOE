@@ -107,6 +107,7 @@ impl NamedStorage {
         // the hub published (ADR 0064, section 2).
         let hub = Arc::clone(&invalidations);
         store.set_published(Arc::new(move || hub.published()));
+        let maintenance = Maintenance::new().waking(store.pack_waker());
         Self {
             name: name.to_owned(),
             path: path.to_path_buf(),
@@ -123,7 +124,7 @@ impl NamedStorage {
             conflict_log: None,
             intent_hold: session::INTENT_HOLD,
             transaction_timeout: None,
-            maintenance: Arc::new(Maintenance::new()),
+            maintenance: Arc::new(maintenance),
             #[cfg(feature = "sim")]
             in_memory: false,
         }
@@ -317,6 +318,15 @@ impl Storages {
     /// Stop the catalog mirrors of each storage, and wait for them.
     pub(crate) fn stop_catalogs(&self) {
         stop_catalogs(&self.storages);
+    }
+
+    /// End the pause of the pack, or of the close of the windows, of each
+    /// store. Call it after the stop signal: the pack then calls its stop
+    /// at once, not at the end of its pause.
+    pub(crate) fn wake_packs(&self) {
+        for storage in &self.storages {
+            storage.store.pack_waker().wake();
+        }
     }
 
     /// Return the reply to `ruok`: the status of each storage. It reads the

@@ -226,6 +226,17 @@ pub fn hold_puts(store: &Store, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
     store.derivations.set_hook(hook);
 }
 
+pub use crate::pack::StepKind;
+
+/// Run `hook` in each later step of a pack and of a close of `store`
+/// (ADR 0066, section 8), or run nothing for `None`. The hook runs under
+/// the commit sequencer, before the backend commit of the step, with the
+/// kind and the number of the rows that the step writes. A test counts
+/// the rows of each step with it.
+pub fn watch_pack_steps(store: &Store, hook: Option<Arc<dyn Fn(StepKind, usize) + Send + Sync>>) {
+    store.packing.set_hook(hook);
+}
+
 /// Return each nonce that the frame key of `store` gave since its open, in
 /// the order of the seals: the frames of the commits, of the log, of the
 /// rows that a pack wrote again and of every other write. A plain store

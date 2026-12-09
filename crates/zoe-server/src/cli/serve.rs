@@ -106,7 +106,8 @@ pub(super) struct ServeArgs {
     /// serve without --, except config and storage, such as listen =
     /// "127.0.0.1:8100". Each [storages.NAME] table adds a store, with the
     /// keys path, blob-dir, read-only, pack-gc, quota, outbox-max-age,
-    /// pack-retention, encryption-key-file and encryption-key-command. An
+    /// pack-retention, pack-step, pack-pause, encryption-key-file and
+    /// encryption-key-command. An
     /// option on the command line or in its twin wins over the file. An
     /// unknown key is an error.
     #[arg(long, env = "ZOE_CONFIG", value_name = "FILE")]
@@ -526,6 +527,37 @@ pub(super) struct ServeArgs {
     )]
     pack_retention: u64,
 
+    /// The most rows of one step of a pack, 1 or more, 100 by default (ADR
+    /// 0066, section 8). A pack of a client runs in steps: each removes at
+    /// most this many records, text deltas, kept revisions or empty
+    /// transaction rows in one write, and a commit waits for at most one
+    /// step. The close of a retention window takes steps of this many rows
+    /// too. The key pack-step of a [storages.NAME] table sets it for one
+    /// store. zoe pack runs batches of 1,000, whatever this option.
+    #[arg(
+        long,
+        env = "ZOE_PACK_STEP",
+        value_name = "ROWS",
+        default_value_t = defaults::PACK_STEP,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pack_step: u64,
+
+    /// The pause after each step of a pack and of the close of a retention
+    /// window, in milliseconds, 0 to 1,000, 2 by default (ADR 0066, section
+    /// 8). The pack holds no lock during the pause, so the commits that
+    /// waited run. 0 runs the steps with no pause. A stop of the server
+    /// ends a pause at once. The key pack-pause of a [storages.NAME] table
+    /// sets it for one store.
+    #[arg(
+        long,
+        env = "ZOE_PACK_PAUSE",
+        value_name = "MILLISECONDS",
+        default_value_t = defaults::PACK_PAUSE,
+        value_parser = clap::value_parser!(u64).range(0..=defaults::PACK_PAUSE_MAX)
+    )]
+    pack_pause: u64,
+
     /// The mode of the structural merges (tier 1) of each class that
     /// --structural-merge-class does not name (ADR 0042). on, the default,
     /// merges BTree buckets, sets, BTrees of one bucket and Length at the
@@ -722,6 +754,12 @@ pub(super) struct Storage {
     /// The days of the retention window of a pack of the store. `None`
     /// takes `--pack-retention`.
     pub(super) pack_retention: Option<u64>,
+    /// The most rows of one step of a pack of the store. `None` takes
+    /// `--pack-step`.
+    pub(super) pack_step: Option<u64>,
+    /// The pause after each step of a pack of the store, in milliseconds.
+    /// `None` takes `--pack-pause`.
+    pub(super) pack_pause: Option<u64>,
 }
 
 impl Storage {
@@ -739,6 +777,8 @@ impl Storage {
             encryption_key_command: None,
             outbox_max_age: None,
             pack_retention: None,
+            pack_step: None,
+            pack_pause: None,
         }
     }
 }
@@ -1071,6 +1111,12 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
         if let Some(days) = storage.pack_retention {
             options = options.pack_retention(days);
         }
+        if let Some(rows) = storage.pack_step {
+            options = options.pack_step(rows);
+        }
+        if let Some(pause) = storage.pack_pause {
+            options = options.pack_pause(Duration::from_millis(pause));
+        }
         if let Some(key) = key {
             options = options.encryption_key(key);
         }
@@ -1095,6 +1141,8 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
         .pack_gc(args.pack_gc)
         .outbox_max_age(args.outbox_max_age)
         .pack_retention(args.pack_retention)
+        .pack_step(args.pack_step)
+        .pack_pause(Duration::from_millis(args.pack_pause))
         .shared_blob_dir(args.shared_blob_dir)
         .structural_merges(zoe_core::StructuralMerges {
             mode: args.structural_merges,

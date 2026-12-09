@@ -89,6 +89,20 @@
         removes the revisions for good.
       </description>
     </key>
+    <key name="pack-step" datatype="string">
+      <description>
+        The most rows that one step of a pack removes in one write, 1 or
+        more. The close of the retention windows takes the same steps. The
+        store does not record it. The default is 100.
+      </description>
+    </key>
+    <key name="pack-pause" datatype="string">
+      <description>
+        The pause after each step of a pack, in milliseconds, 0 to 1,000.
+        The commits that wait for a step run in it. The store does not
+        record it. The default is 2.
+      </description>
+    </key>
     <key name="compression" datatype="string">
       <description>
         The compression of the records that the store writes: none, zstd
@@ -472,6 +486,18 @@
         more. It wins over the pack-retention of the section.
       </description>
     </key>
+    <key name="pack-step" datatype=".pack_step">
+      <description>
+        The most rows of one step of a pack of this store, 1 or more. It
+        wins over the pack-step of the section.
+      </description>
+    </key>
+    <key name="pack-pause" datatype=".pack_pause">
+      <description>
+        The pause after each step of a pack of this store, in milliseconds,
+        0 to 1,000. It wins over the pack-pause of the section.
+      </description>
+    </key>
     <key name="quota" datatype="string">
       <description>
         The quota of this store, in bytes, 1 or more, such as 10GB. A vote
@@ -751,6 +777,18 @@
         more. Above 0, a pack moves the revisions that it removes into a
         window, and zoe pack --revert gives them back until the window
         closes. The default is 0: a pack removes them for good.
+      </description>
+    </key>
+    <key name="pack-step" datatype="string">
+      <description>
+        The most rows that one step of a pack of each store removes in one
+        write, 1 or more. The default is 100.
+      </description>
+    </key>
+    <key name="pack-pause" datatype="string">
+      <description>
+        The pause after each step of a pack of each store, in milliseconds,
+        0 to 1,000. The default is 2.
       </description>
     </key>
     <key name="shared-blob-dir" datatype="string">

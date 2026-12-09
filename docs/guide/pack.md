@@ -17,9 +17,23 @@ zeopack -d 7 127.0.0.1:8100
 
 For a named store, add its storage name: `127.0.0.1:8100:catalog`. `zeopack` connects read-only. The server lets a read-only connection pack, as ZEO does. A read-only store, and a client of `--tls-read-only-client-ca`, cannot pack.
 
+### Steps
+
+A pack of a store that runs removes its rows in steps. Each step removes at most 100 rows in one write, and a commit that comes during the step waits for it. Then the pack pauses 2 milliseconds, and the commits that waited go on. So a commit waits for one short step, never for the whole pack, and you can pack in the middle of the day.
+
+The steps make the pack longer. To pack faster, take larger steps or a shorter pause. To leave more room to the commits, take a longer pause. The store does not record these settings. Give them to the process that packs:
+
+| Where | Setting |
+| --- | --- |
+| `<zoe>` | `pack-step 100` and `pack-pause 2` |
+| `zoe.Storage` | `pack_step=100` and `pack_pause=2` |
+| `zoe serve` | `--pack-step 100` and `--pack-pause 2` for every store, or `pack-step = 100` and `pack-pause = 2` in the table of one store of the configuration file |
+
+`pack-step` is a number of rows, 1 or more. `pack-pause` is a number of milliseconds, 0 to 1,000. A stop of the server, a drain and the close of `zoe.Storage` end a pause at once. Before its steps, a pack reads the whole graph of the objects once, with no lock: the reads and the commits go on during that time. The server counts the steps of the packs of its clients in `zoe_pack_steps_total` (see [Metrics](../reference/metrics.md)).
+
 ## Pack a stopped store
 
-`zoe pack` opens the store itself. It runs only while no other process holds the store: stop the Zope instance or the server first.
+`zoe pack` opens the store itself. It runs only while no other process holds the store: stop the Zope instance or the server first. No commit waits for it, so it runs the full pack, with no steps: it removes 1,000 rows in each write, and does not pause.
 
 See first what the pack would remove, and change nothing:
 
@@ -92,7 +106,7 @@ The pack report has two more lines:
 
 ## The retention window
 
-A pack with a retention window does not delete at once. It moves what it removes into the window of the pack, and `zoe pack --revert` gives it back while the window is open. The window closes a number of days after the pack, and the close removes its rows and its blob files for good.
+A pack with a retention window does not delete at once. It moves what it removes into the window of the pack, and `zoe pack --revert` gives it back while the window is open. The window closes a number of days after the pack, and the close removes its rows and its blob files for good. The close takes the steps of the pack (see [Steps](#steps)), and a stop ends it between two steps; the next close goes on.
 
 Give the number of days to the process that packs. The store does not record it, and 0, the default, opens no window:
 
@@ -134,4 +148,4 @@ A revert that stops, such as at a crash, leaves the store in a state that no oth
 
 ## A stopped pack
 
-A stop of the server stops a pack between two batches. A later pack at the same time removes what the first one left. A record that fails its checksum stops the pack, which then removes nothing more. Check the store, and restore it from a backup when the check finds damage (see [Verify and repair](verify-repair.md)).
+A stop of the server stops a pack between two steps. A later pack at the same time removes what the first one left. It reads the graph of the objects again first: a pack keeps nothing of its work across a restart, except what it removed. A record that fails its checksum stops the pack, which then removes nothing more. Check the store, and restore it from a backup when the check finds damage (see [Verify and repair](verify-repair.md)).

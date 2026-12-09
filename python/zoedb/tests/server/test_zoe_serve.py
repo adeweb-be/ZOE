@@ -59,6 +59,8 @@ def test_the_keys_are_the_options_of_zoe_serve():
         "read-only",
         "pack-gc",
         "pack-retention",
+        "pack-step",
+        "pack-pause",
         "quota",
         "outbox-max-age",
         "encryption-key-file",
@@ -136,6 +138,59 @@ def test_pack_retention_goes_to_the_file_and_to_its_table(tmp_path):
     assert config["storages"]["kept"]["pack-retention"] == 30
     # A store without the key takes the key of the section.
     assert "pack-retention" not in config["storages"]["main"]
+
+
+def test_pack_step_and_pack_pause_go_to_the_file_and_to_their_table(tmp_path):
+    found = section(
+        tmp_path,
+        "pack-step 500",
+        "pack-pause 5",
+        "<storage paced>",
+        "  path /var/zoe/paced",
+        "  pack-step 50",
+        "  pack-pause 0",
+        "</storage>",
+        "<storage main>",
+        "  path /var/zoe/main",
+        "</storage>",
+    )
+    config = tomllib.loads(serve.toml(found))
+    assert (config["pack-step"], config["pack-pause"]) == ("500", "5")
+    paced = config["storages"]["paced"]
+    assert (paced["pack-step"], paced["pack-pause"]) == (50, 0)
+    # A store without the keys takes the keys of the section.
+    assert "pack-step" not in config["storages"]["main"]
+    assert "pack-pause" not in config["storages"]["main"]
+
+
+def test_a_step_of_1_and_a_pause_of_1000_go_to_the_table(tmp_path):
+    found = section(
+        tmp_path,
+        "<storage paced>",
+        "  path /var/zoe/paced",
+        "  pack-step 1",
+        "  pack-pause 1000",
+        "</storage>",
+    )
+    paced = tomllib.loads(serve.toml(found))["storages"]["paced"]
+    assert (paced["pack-step"], paced["pack-pause"]) == (1, 1000)
+
+
+@pytest.mark.parametrize(
+    "line, error",
+    [
+        ("pack-step 0", "step of a pack"),
+        ("pack-step -1", "not a count"),
+        ("pack-pause -1", "not a count"),
+        ("pack-pause 1001", "pause after a step"),
+    ],
+)
+def test_the_parse_refuses_a_step_or_a_pause_out_of_the_range(
+    tmp_path, capsys, line, error
+):
+    conf = write(tmp_path, "<storage main>", "  path /a", f"  {line}", "</storage>")
+    assert serve.main(["-C", str(conf)]) == serve.USAGE
+    assert error in capsys.readouterr().err
 
 
 def test_quota_goes_to_the_file_and_to_its_table(tmp_path):

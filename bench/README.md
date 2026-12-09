@@ -30,12 +30,13 @@ This directory holds the reference baseline: a harness that runs [zodbshootout](
 | `just bench catalog plans [--fixture NAME] [--log LOG...]` | the plans of a catalog fixture for `zoe-bench catalog`, once (see [`zoe-bench catalog`](#zoe-bench-catalog)) |
 | `just bench catalog` | `zoe-bench catalog` on a copy of `catalog-1m` through `zoe serve`: the scenarios `cold`, `intersect`, `mix` and `text` (G2, G3, G4); `just bench catalog SCENARIO` runs one of them, or `text-rebuild` |
 | `just bench catalog replay --text DIR...` | the replay of the text queries of `just plone zoe catalog text` in the mode `compat` of `ZoeTextIndex`, against ZCTextIndex, on a ZOE store that holds the texts of the suites, in-process and through `zoe serve`, with commits during the replay; fails on a mismatch |
+| `just bench pack` | `zoe-bench pack`: the p50 and the p99 of the reads and of the commits during a full pack and during a pack in steps, on a store of its own (F26); writes `target/bench/zoe-bench/pack-<started>.json` (see [The pack benchmark](#the-pack-benchmark)) |
 | `just bench showcase` | the publishable set in one command: the builds, B5 on `small` and `medium`, a B5 summary per fixture, the native gate and the client benchmark on CPython 3.13 and 3.14t; writes `target/bench/showcase/<started>/` (see [The showcase](#the-showcase)) |
 | `just bench showcase --plan` | each run of the set with its estimate; runs nothing |
 
 Every harness of `bench/` (the baseline, the Plone end-to-end benchmark, the log replay, the showcase and `publish`) starts and stops its servers, and records where its numbers come from, through `bench/common`, the package `benchcommon`. It uses the standard library only, so the log replay, which runs in the interpreter of a Plone instance, takes it from `PYTHONPATH`; the other harnesses take it as an editable path source. It holds a free port; the start of a ZEO server, and the start of `zoe serve`, which waits for its line `listening <address>`; the stop of a server: SIGTERM, then a wait, then SIGKILL; the `zoe` binary; the environment of a server, without the `ZOE_*` variables of the caller; the atomic write of a result; the bench lock; and the provenance of a result: the machine, its CPU model, the commit and whether the tree differs from it. `just check` checks that the harnesses that build zoedb pin the forks of `persistent`, `zodbpickle` and `BTrees` that `python/` pins.
 
-**The bench lock.** One benchmark runs at a time. Each benchmark of `just bench` holds an exclusive `flock(2)` on `ZOE_BENCH_LOCK` (`target/bench/bench.lock` by default) from before its build to its end: `run`, `native`, `client`, `load`, `saturate`, `plone prepare`, `plone run`, `plone campaign`, `catalog prepare`, `catalog replay` (also `--text`), `catalog plans`, `catalog` and its scenarios, `replay RUN` and `replay conflicts`. When another holds it, the recipe says `wait for the bench lock` and waits. The showcase holds it for each of its runs. A child command of a holder, such as the native gate of a run of the showcase, takes the lock through the open file of its parent, which `ZOE_BENCH_LOCK_FD` names, so it does not wait for its parent. The tests, the reports, `gate`, `index`, `publish` and `--plan` take no lock.
+**The bench lock.** One benchmark runs at a time. Each benchmark of `just bench` holds an exclusive `flock(2)` on `ZOE_BENCH_LOCK` (`target/bench/bench.lock` by default) from before its build to its end: `run`, `native`, `client`, `load`, `saturate`, `pack`, `plone prepare`, `plone run`, `plone campaign`, `catalog prepare`, `catalog replay` (also `--text`), `catalog plans`, `catalog` and its scenarios, `replay RUN` and `replay conflicts`. When another holds it, the recipe says `wait for the bench lock` and waits. The showcase holds it for each of its runs. A child command of a holder, such as the native gate of a run of the showcase, takes the lock through the open file of its parent, which `ZOE_BENCH_LOCK_FD` names, so it does not wait for its parent. The tests, the reports, `gate`, `index`, `publish` and `--plan` take no lock.
 
 The bench project takes `python/zoedb` as an editable path source, as the uv workspace of the Python tests does. So the harness runs the Python code of the tree. uv builds the extension with maturin in the release profile, and the cache keys in `python/zoedb/pyproject.toml` tell uv to build it again when the Rust code changes.
 
@@ -303,6 +304,22 @@ just bench replay test                                   # the tests of the repl
 just bench replay conflicts                     # B5 edit on small, then zoe replay for each conflict
 just bench replay test bench/replay/tests/test_conflicts.py
 ```
+
+## The pack benchmark
+
+F26 of the specification: a pack of a store that serves must not stop its reads and its commits (ADR 0066, section 8). `zoe-bench pack` (`crates/zoe-bench/src/pack.rs`) measures the reads and the commits during a pack, in the process, on `zoe-core`. It starts no server: the pack holds the commit sequencer of the store, so a commit through `zoe serve` waits for it in the same way.
+
+```sh
+just bench pack                                    # the default store: 20,000 live objects, 200,000 garbage objects
+just bench pack --live 50000 --garbage 500000      # a larger store
+just bench pack --pack-step 1000 --pack-pause 0    # other steps
+```
+
+**The store.** The run builds a store in `target/bench/work/zoe-bench`: `--live` objects that a level of index objects links to the root, each with `--revisions` revisions, and `--garbage` objects that no object refers to. Each record holds 400 bytes of text. A pack at the last tid removes the old revisions and the garbage.
+
+**The modes.** The run copies the store once for each mode. `full` is the pack of `zoe pack`: batches of 1,000 rows and no pause. `steps` is the pack of `zoe serve`, of ZEO and of `zoe.Storage`: steps of `--pack-step` rows (100) with a pause of `--pack-pause` milliseconds (2) after each. In each copy, `--readers` threads (4) load random live objects, and `--writers` threads (2) commit new revisions of their own live objects, one record a transaction: first for `--baseline-seconds` (5) without a pack, then while the pack runs. A read is one `loadBefore` of the current record. A commit is the time from its begin to the return of its finish, so it holds the wait for a batch or a step of the pack.
+
+**The result.** One JSON document on stdout and in `target/bench/zoe-bench/pack-<started>.json`: the machine, the commit, the settings, and for each mode the time of the pack, the rows that it removed, and for the baseline and for the time of the pack the count, the p50, the p99, the p99.9 and the most of the reads and of the commits. The p99 of the reads and of the commits during the pack in the mode `steps` against the baseline is the number of F26. A full pack slows few commits, each by a whole batch, so its waits show in the p99.9 and the most rather than in the p99. A copy goes at the end of its mode, and the run removes its directory at its end.
 
 ## The catalog fixture
 

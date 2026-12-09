@@ -267,6 +267,24 @@ pub struct Options {
     /// option. The store does not record it. This is `pack-retention` in
     /// the configuration.
     pub pack_retention: u64,
+    /// The most rows of one step of a pack (ADR 0066, section 8): the
+    /// records, the text deltas, the kept revisions or the empty
+    /// transaction rows that one backend write under the commit sequencer
+    /// removes, and the rows of a window that one step of the close
+    /// removes. A commit waits for at most one step. 0 is a step of 1. No
+    /// size makes the pack reserve memory for that size. The default is
+    /// 100. `Store::pack`, `Store::pack_until` and `Store::close_windows`
+    /// take it; `Store::pack_full` does not. The store does not record
+    /// it. This is `pack-step` in the configuration, 1 or more.
+    pub pack_step: usize,
+    /// The pause after each step of a pack and of the close, with no lock
+    /// and no backend transaction held, so the commits that waited run.
+    /// The default is 2 ms. A pause longer than `MAX_PACK_PAUSE`, 1 s,
+    /// pauses 1 s. A wake of `Store::pack_waker` ends a pause at once.
+    /// `Store::pack`, `Store::pack_until` and `Store::close_windows` take
+    /// it; `Store::pack_full` does not. The store does not record it. This
+    /// is `pack-pause` in the configuration, in milliseconds, 0 to 1,000.
+    pub pack_pause: Duration,
     /// Open a store whose revert stopped, for `zoe pack --revert` (ADR
     /// 0066, section 3). Every other open of such a store fails with
     /// `Format`. False by default.
@@ -379,6 +397,8 @@ impl Default for Options {
             pack_gc: true,
             pack_keep: true,
             pack_retention: 0,
+            pack_step: crate::pack::DEFAULT_STEP,
+            pack_pause: crate::pack::DEFAULT_PAUSE,
             pack_revert: false,
             structural_merges: StructuralMerges::default(),
             write_log: WriteLog::default(),
@@ -502,6 +522,10 @@ pub struct Store {
     /// The days of the retention window of the packs of this open. This
     /// is `Options::pack_retention`.
     pub(crate) pack_retention: u64,
+    /// The most rows of one step of a pack. This is `Options::pack_step`.
+    pub(crate) pack_step: usize,
+    /// The pause after each step of a pack. This is `Options::pack_pause`.
+    pub(crate) pack_pause: Duration,
     /// True when the open repaired the store.
     repaired: bool,
     /// The state that a pack shares with the finishes. A finish takes its
@@ -1351,6 +1375,9 @@ impl Store {
         if options.quota.is_some() {
             opened.backend.stored_bytes(&clock);
         }
+        // The waiter of the pauses of the packs. The open makes it, so a
+        // later wake never calls the clock.
+        let pauses = clock.waiter();
         Ok(Self {
             backend: opened,
             clock,
@@ -1365,8 +1392,10 @@ impl Store {
             pack_gc: options.pack_gc,
             pack_keep: options.pack_keep,
             pack_retention: options.pack_retention,
+            pack_step: options.pack_step,
+            pack_pause: options.pack_pause,
             repaired: false,
-            packing: PackState::default(),
+            packing: PackState::new(pauses),
             sequences: Sequences::default(),
             structural_merges: options.structural_merges,
             policy: Mutex::new(PolicyCache::default()),
