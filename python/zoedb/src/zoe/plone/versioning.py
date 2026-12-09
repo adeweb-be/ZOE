@@ -113,6 +113,8 @@ _install_lock = threading.Lock()
 _PENDING = "zoe.plone.versioning.pending"
 # The key of the data manager of the marks of a transaction.
 _MARKS = "zoe.plone.versioning.marks"
+# The key of the listings of a transaction.
+_LISTINGS = "zoe.plone.versioning.listings"
 # The key of the historical connections of a transaction.
 _READERS = "zoe.plone.versioning.readers"
 # The key in the pending versions that tells that the hook of the oids is
@@ -337,6 +339,28 @@ def _committed(obj):
     if serial == z64:
         return []
     storage = jar.db().storage
+    listings = _listings(obj)
+    key = (id(storage), oid, serial)
+    if key not in listings:
+        listings[key] = _list(storage, oid, serial)
+    return list(listings[key])
+
+
+def _listings(obj):
+    """Return the listings of the current transaction, keyed by the
+    storage, the oid and the serial. The records of an oid up to a serial
+    do not change, so a listing stays true for the whole transaction."""
+    txn = _transaction(obj)
+    try:
+        return txn.data(_LISTINGS)
+    except KeyError:
+        listings = {}
+        txn.set_data(_LISTINGS, listings)
+        return listings
+
+
+def _list(storage, oid, serial):
+    """Return the versions of the records of `oid` up to `serial`."""
     try:
         entries = storage.history(oid, HISTORY_SIZE)
     except POSKeyError:
@@ -638,16 +662,45 @@ def _historical(obj, version):
 
 def _current_children(found, obj):
     """Give the version `found` of a container the children of the working
-    copy `obj`, as CMFEditions shows them. The change goes into the dict of
-    the object of the historical connection, which writes nothing."""
+    copy `obj` and their order, as the modifiers of CMFEditions do. The
+    change goes into the dict of the object of the historical connection,
+    which writes nothing."""
     found = aq_base(found)
     live = aq_base(obj)
     found._p_activate()
+    live._p_activate()
     for name in CHILD_ATTRIBUTES:
         if name in live.__dict__:
             found.__dict__[name] = live.__dict__[name]
         elif name in found.__dict__:
             del found.__dict__[name]
+    _current_order(found, live)
+
+
+def _current_order(found, live):
+    """Give the annotations of `found` the order of the children of `live`.
+    The annotations of `found` become a copy that no connection holds, with
+    the oid of the annotations of the version."""
+    try:
+        from plone.folder.default import DefaultOrdering
+    except ImportError:
+        return
+    keys = (DefaultOrdering.ORDER_KEY, DefaultOrdering.POS_KEY)
+    annotations = found.__dict__.get("__annotations__")
+    current = live.__dict__.get("__annotations__")
+    if annotations is None or current is None:
+        return
+    if not any(key in current or key in annotations for key in keys):
+        return
+    copied = type(annotations)()
+    copied.update(annotations.items())
+    for key in keys:
+        if key in current:
+            copied[key] = current[key]
+        elif key in copied:
+            del copied[key]
+    copied._p_oid = annotations._p_oid
+    found.__dict__["__annotations__"] = copied
 
 
 class _KeptAware:
@@ -929,6 +982,10 @@ class HistoryRepositoryTool(_StockRepository):
         from Products.CMFEditions.Permissions import SaveNewVersion
 
         self._assertAuthorized(obj, SaveNewVersion, "save")
+        if not comment and History(obj) and self.isUpToDate(obj):
+            # A save without a comment of an object that is up to date with
+            # its last version makes no version.
+            return
         save(obj, comment, metadata)
 
     def applyVersionControl(self, obj, comment="", metadata=None):
@@ -1112,11 +1169,11 @@ class _Resolver:
         if key in self._done:
             return self._done[key]
         oid = value._p_oid
-        if key not in self._owned:
+        if key not in self._owned and oid is not None:
             live = self._jar.get(oid)
             self._done[key] = live
             return live
-        if self._current(oid):
+        if oid is not None and self._current(oid):
             live = self._jar.get(oid)
             self._done[key] = live
             live._p_activate()

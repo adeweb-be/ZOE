@@ -12,6 +12,7 @@ Some cases print what they measure, in lines that start with
 `versioning:`, for the finding of the spike.
 """
 
+import collections
 import contextlib
 import time
 import unittest
@@ -313,7 +314,7 @@ class Cases:
                     version = repository.retrieve(box, i)
                     if str(version.comment).startswith("box"):
                         found.append(
-                            (version.object.Title(), sorted(version.object.objectIds()))
+                            (version.object.Title(), list(version.object.objectIds()))
                         )
                 return found
 
@@ -321,16 +322,20 @@ class Cases:
         time.sleep(0.01)
         self.db.pack()
         after = versions()
+        with opened(self.db) as site:
+            site.portal_repository.revert(site["box"], 0)
+            transaction.commit()
+        with opened(self.db) as site:
+            reverted = (site["box"].Title(), list(site["box"].objectIds()))
         print(
             f"\nversioning: {self.kind()}: the versions of a folder: {before}"
-            f" before a pack, {after} after"
+            f" before a pack, {after} after, {reverted} after a revert to 0"
         )
-        # The order of plone.folder is an annotation that the version owns,
-        # so the ids of version 0 are those of its time.
-        self.assertEqual([title for title, _ids in before], ["Box 0", "Box 1"])
-        self.assertEqual(before[1][1], ["first", "second"])
+        children = ["first", "second"]
+        self.assertEqual(before, [("Box 0", children), ("Box 1", children)])
         if hasattr(self.storage, "_marks_of"):
             self.assertEqual(after, before)
+            self.assertEqual(reverted, ("Box 0", children))
 
     def test_a_converted_site_keeps_the_versions_of_cmfeditions(self):
         with opened(self.db) as site:
@@ -415,6 +420,74 @@ class TestInProcess(Cases, unittest.TestCase):
                 print(f"versioning:   {mode} edit: {count} x {cls} {total} bytes")
         self.assertEqual(results["stock"][2], EDITS + 1)
         self.assertEqual(results["backend"][2], EDITS + 1)
+
+    def test_the_cost_of_a_listing(self):
+        """Count the calls of the storage that a listing, `getHistory` and a
+        save make, on a Document with `EDITS` versions after its first."""
+        self.create("listed", "Listed 0")
+        for i in range(1, EDITS + 1):
+            self.edit("listed", title=f"Listed {i}")
+        counts = collections.Counter()
+        storage = self.db.storage
+
+        class Counting:
+            def __getattr__(self, name):
+                value = getattr(storage, name)
+                if name in ("history", "loadSerial", "_marks_of"):
+
+                    def counted(*args, **kwargs):
+                        counts[name] += 1
+                        return value(*args, **kwargs)
+
+                    return counted
+                return value
+
+        load = versioning._KeptAware.load
+
+        def counted_load(self, oid, version=""):
+            counts["loadBefore"] += 1
+            return load(self, oid, version)
+
+        measures = {}
+
+        def measure(name):
+            measures[name] = dict(counts)
+            counts.clear()
+
+        self.db.storage = Counting()
+        versioning._KeptAware.load = counted_load
+        try:
+            with opened(self.db) as site:
+                document = site["listed"]
+                repository = site.portal_repository
+                records = len(storage.history(document._p_oid, 1000))
+                counts.clear()
+                length = len(repository.getHistoryMetadata(document))
+                measure("a listing")
+                len(repository.getHistoryMetadata(document))
+                measure("a second listing in the transaction")
+                titles = [v.object.Title() for v in repository.getHistory(document)]
+                measure("getHistory and the title of each version")
+                transaction.abort()
+            with opened(self.db) as site:
+                document = site["listed"]
+                site.portal_repository.save(document)
+                measure("a save without a comment of an object up to date")
+                transaction.commit()
+            self.edit("listed", title="Listed last")
+            measure("an edit with its save")
+        finally:
+            self.db.storage = storage
+            versioning._KeptAware.load = load
+        with opened(self.db) as site:
+            after = len(site.portal_repository.getHistoryMetadata(site["listed"]))
+        for name, found in measures.items():
+            print(f"\nversioning: {name}: {found}", end="")
+        print(f"\nversioning: {records} records, {length} versions, then {after}")
+        self.assertEqual(length, EDITS + 1)
+        self.assertEqual(len(titles), EDITS + 1)
+        self.assertEqual(measures["a second listing in the transaction"], {})
+        self.assertEqual(after, EDITS + 2)
 
     def test_a_revert_after_a_pack_copies_a_blob_that_the_pack_kept(self):
         """The blob of version 0 has no current record after a pack with
