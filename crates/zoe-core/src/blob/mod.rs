@@ -532,9 +532,9 @@ impl BlobStore {
     /// return the name of the intent file.
     ///
     /// The intent file is durable before the first rename. Each blob file
-    /// becomes read-only, then it is renamed into its place, then its
-    /// directory is synced. So each blob file is durable when this
-    /// returns.
+    /// is renamed into its place, then it becomes read-only with the read
+    /// bits of its oid directory, as ZODB gives them, then its directory
+    /// is synced. So each blob file is durable when this returns.
     pub(crate) fn place(
         &self,
         tid: Tid,
@@ -556,12 +556,13 @@ impl BlobStore {
                 self.create_dir(&level)?;
             }
             let temp = blob.temp.as_deref().expect("a blob is placed once");
+            let name = blob_name(oid, tid);
+            self.dir.rename(temp, &name)?;
+            blob.temp = None;
             // A link names a committed file, which is read-only already.
             if !blob.linked {
-                self.dir.set_read_only(temp)?;
+                self.dir.set_read_only(&name)?;
             }
-            self.dir.rename(temp, &blob_name(oid, tid))?;
-            blob.temp = None;
             self.dir.sync_dir_at(&dir)?;
         }
         Ok(Some(intent))
@@ -874,8 +875,9 @@ impl Waiting {
     /// The call writes an intent file for each tid of the blobs, without a
     /// sync. Then one `Vfs::sync_many` makes the blob files, the intent
     /// files and `blobs/tmp/` durable. Then the call creates the missing
-    /// levels of each oid directory, makes each blob file read-only and
-    /// renames it into its place, all without a sync. A second
+    /// levels of each oid directory, renames each blob file into its place
+    /// and makes it read-only with the read bits of its oid directory, all
+    /// without a sync. A second
     /// `Vfs::sync_many` makes the new directories and the renames durable.
     /// So each blob file is durable in its place when this returns, and an
     /// intent file names it before it can be on disk in the tree.
@@ -912,12 +914,12 @@ impl Waiting {
                     created.push(level);
                 }
             }
+            let name = blob_name(blob.oid, blob.tid);
+            self.dir.rename(&blob.temp, &name)?;
             // A link names a committed file, which is read-only already.
             if !blob.linked {
-                self.dir.set_read_only(&blob.temp)?;
+                self.dir.set_read_only(&name)?;
             }
-            self.dir
-                .rename(&blob.temp, &blob_name(blob.oid, blob.tid))?;
             dirs.insert(oid_dir(blob.oid));
         }
         let dirs: Vec<String> = dirs.into_iter().collect();

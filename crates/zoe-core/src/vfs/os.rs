@@ -298,11 +298,19 @@ impl Vfs for OsVfs {
         Ok(())
     }
 
+    /// The file keeps its other bits, as with ZODB's `set_not_writable`.
+    /// So a file of the mode 0600 in a directory of the mode 0755 gets
+    /// the mode 0444.
     fn set_read_only(&self, name: &str) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        const WRITE: u32 = 0o222;
+        const READ: u32 = 0o444;
         let path = self.dir.join(name);
-        let mut permissions = fs::metadata(&path)?.permissions();
-        permissions.set_readonly(true);
-        fs::set_permissions(path, permissions)
+        let dir = path.parent().unwrap_or(&self.dir);
+        let read = fs::metadata(dir)?.permissions().mode() & READ;
+        let mode = fs::metadata(&path)?.permissions().mode() & 0o7777;
+        fs::set_permissions(&path, fs::Permissions::from_mode((mode & !WRITE) | read))
     }
 
     fn lock_dir(&self, name: &str) -> io::Result<DirLock> {
@@ -823,6 +831,27 @@ mod tests {
         vfs.remove("g").unwrap();
         assert!(!vfs.exists("g").unwrap());
         assert!(vfs.exists("d").unwrap());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_read_only_file_gets_the_read_bits_of_its_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("zoe-vfs-modes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vfs = OsVfs::new(&root).unwrap();
+        for (dir, dir_mode, file_mode) in [("open", 0o755, 0o444), ("closed", 0o700, 0o400)] {
+            vfs.create_dir(dir).unwrap();
+            fs::set_permissions(vfs.path(dir), fs::Permissions::from_mode(dir_mode)).unwrap();
+            let name = format!("{dir}/f");
+            fs::write(vfs.path(&name), b"x").unwrap();
+            fs::set_permissions(vfs.path(&name), fs::Permissions::from_mode(0o600)).unwrap();
+
+            vfs.set_read_only(&name).unwrap();
+            let mode = fs::metadata(vfs.path(&name)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o7777, file_mode, "{dir}: {mode:o}");
+        }
         fs::remove_dir_all(&root).unwrap();
     }
 

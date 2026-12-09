@@ -109,6 +109,30 @@ def test_a_refused_store_blob_leaves_the_file(storage):
     assert read(storage.loadBlob(oid, tid)) == DATA
 
 
+def test_a_committed_blob_has_the_read_bits_of_its_directory(storage):
+    # ZODB's `set_not_writable` clears the write bits of a committed blob
+    # file and adds the read bits of its directory. The umask 022 gives
+    # each new directory of the store every read bit.
+    umask = os.umask(0o022)
+    try:
+        oid = storage.new_oid()
+        path = write_temporary(storage, DATA)
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+        tid = store_blob(storage, oid, ZERO, path)
+    finally:
+        os.umask(umask)
+
+    readable = stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH
+    writable = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
+    committed = storage.loadBlob(oid, tid)
+    directory = stat.S_IMODE(os.stat(os.path.dirname(committed)).st_mode)
+    assert directory & readable == readable
+    mode = stat.S_IMODE(os.stat(committed).st_mode)
+    assert mode & readable == directory & readable
+    assert mode & writable == 0
+    assert read(committed) == DATA
+
+
 def test_a_file_from_elsewhere_moves_into_the_store(storage, tmp_path):
     oid = storage.new_oid()
     outside = tmp_path / "outside.blob"
