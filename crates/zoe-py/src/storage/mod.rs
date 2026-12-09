@@ -961,6 +961,44 @@ impl Storage {
             .collect())
     }
 
+    /// Return the marks of `oid` (ADR 0066, section 7), in tid order, as
+    /// pairs of the tid, 8 bytes, and the owner. A prototype read of the
+    /// versioning backend of `zoe.plone`: the tids of the kept revisions of
+    /// an object.
+    #[pyo3(name = "_marks_of")]
+    fn marks_of<'py>(
+        &self,
+        py: Python<'py>,
+        oid: &Bound<'py, PyAny>,
+    ) -> PyResult<Vec<(Bound<'py, PyBytes>, String)>> {
+        let oid = Oid(u64_of(oid)?);
+        let store = self.opened(py)?;
+        let marks = py
+            .detach(move || -> zoe_core::Result<Vec<(Tid, String)>> {
+                let mut found = Vec::new();
+                let mut cursor = (Tid(0), String::from("\u{0}"));
+                loop {
+                    let page = store.marks(Some((oid, cursor.0, cursor.1.as_str())), 1024)?;
+                    let full = page.len() == 1024;
+                    for mark in page {
+                        if mark.oid != oid {
+                            return Ok(found);
+                        }
+                        cursor = (mark.tid, mark.owner.clone());
+                        found.push((mark.tid, mark.owner));
+                    }
+                    if !full {
+                        return Ok(found);
+                    }
+                }
+            })
+            .map_err(|e| core(py, e))?;
+        Ok(marks
+            .into_iter()
+            .map(|(tid, owner)| (p64(py, tid.0), owner))
+            .collect())
+    }
+
     /// Return an iterator over the transactions from `start` to `stop`,
     /// both included, in tid order. `None` leaves a bound open. Each item
     /// is a tuple of the tid, the user name, the description, the pickled

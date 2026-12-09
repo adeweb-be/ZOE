@@ -141,10 +141,10 @@ class BaseStorage(Layer):
     def setUp(self):
         from zope.component import getGlobalSiteManager
 
-        from zoe.plone import scales, security
+        from zoe.plone import scales, security, versioning
 
         self._handlers = []
-        for backend in (security, scales):
+        for backend in (security, scales, versioning):
             if backend.installed():
                 self._handlers.extend(backend._handlers())
         registry = getGlobalSiteManager()

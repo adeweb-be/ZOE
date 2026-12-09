@@ -92,8 +92,13 @@ def backends_from_environment():
             from zoe.plone import scales
 
             scales.install()
+        elif name == "versioning":
+            from zoe.plone import versioning
+
+            versioning.install()
         else:
             raise ValueError(
                 f"no backend {name!r} of zoe.plone:"
-                " use locking, indexing, registry, catalog, security or scales"
+                " use locking, indexing, registry, catalog, security, scales"
+                " or versioning"
             )

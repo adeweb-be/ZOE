@@ -435,7 +435,7 @@ plone scenario="zoe" command="start" *args:
         esac
         parts=("buildout:parts+=test")
     fi
-    if [ "{{ command }}" = backends ] || [ "{{ command }}" = catalog ]; then
+    if [ "{{ command }}" = backends ] || [ "{{ command }}" = catalog ] || [ "{{ command }}" = versioning ]; then
         if [ "{{ scenario }}" != zoe ]; then
             echo "just plone: the suites of the backends run on zoe." >&2
             exit 2
@@ -585,6 +585,20 @@ plone scenario="zoe" command="start" *args:
             zoe="$(just _zoe debug)"
             ZOE_BINARY="$zoe" ZOE_PLONE_BACKENDS=locking "$target/{{ scenario }}/bin/test" \
                 -s plone.locking -s zoe.plone "$@"
+            ;;
+        versioning)
+            # The tests that the options name, with the backends of
+            # ZOE_PLONE_BACKENDS, versioning when the variable is unset:
+            # `just plone zoe versioning -s plone.app.versioningbehavior`.
+            # An empty ZOE_PLONE_BACKENDS runs them on the stock tools of
+            # CMFEditions. ZOE_PLONE_FORKS=1 stacks forks, as for `suites`.
+            if [ "${ZOE_PLONE_FORKS:-}" = 1 ]; then
+                echo "just plone: ZOE_PLONE_FORKS=1, the layers stack forks over a zoe.Storage"
+            fi
+            set -- "${args[@]}"
+            zoe="$(just _zoe debug)"
+            ZOE_BINARY="$zoe" ZOE_PLONE_BACKENDS="${ZOE_PLONE_BACKENDS-versioning}" \
+                "$target/{{ scenario }}/bin/test" "$@"
             ;;
         catalog)
             # The suites of `suites`, unchanged, with the backend catalog in
