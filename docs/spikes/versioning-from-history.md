@@ -80,7 +80,7 @@ The runs (`test_versioning.py`; each line holds for the three sites):
 | a copy | 1 version of its own | same | same |
 | a converted site (section 4) | pass | pass | pass |
 
-On a test storage (a `DemoStorage` over the base of the layer) and on stacked forks, the 20 tests of plone.app.versioningbehavior pass, with their browser tests: the version view, `@@download-version`, `versions_history_form` with the comments and the titles of each version, the copy and paste, and versioned containers. A `DemoStorage` has no marks and a fork refuses them (ADR 0066), so the backend marks nothing there: `keep_revision` raises before it stages anything, and the backend commits without marks. A pack of the overlay of a fork can then remove a version of the fork.
+On a test storage (a `DemoStorage` over the base of the layer) and on stacked forks, the 20 tests of plone.app.versioningbehavior pass, with their browser tests: the version view, `@@download-version`, `versions_history_form` with the comments and the titles of each version, the copy and paste, and versioned containers. A `DemoStorage` has no `keep_revision`, and a fork refuses it before it stages anything (ADR 0066), so the backend marks nothing there and commits without marks. A pack of the overlay of a fork can then remove a version of the fork.
 
 ### 4. A converted site
 
