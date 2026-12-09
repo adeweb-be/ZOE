@@ -7,7 +7,8 @@ With `ZOE_TEST_ENCRYPTION=1`, the stores of the layers of `zoe.testing`
 are encrypted (ADR 0065, D10). `cases_and_layers` then gives each test of
 `plain_only` the layer `PLAIN_LAYER` too, so the test runs on plain stores.
 `EXPECTED` lists the examples of a doctest that fail on an encrypted
-store, and `expected_failure` tells a failure of them.
+store, `expected_lines` gives them for a test, and `expected_failure`
+tells their failure.
 """
 
 import contextlib
@@ -153,30 +154,60 @@ class PlainStores:
 PLAIN_LAYER = PlainStores()
 
 # The examples of a doctest that fail on an encrypted store, by the name of
-# the doctest and the line of the example (ADR 0065, D10).
-EXPECTED = {
-    "blob_transaction_txt": {
-        239: "it counts the savepoint directories in blob_dir/tmp and finds 0, "
-        "because temporaryDirectory() is in the plain blob directory",
-        262: "it counts the savepoint directories in blob_dir/tmp and finds 0, "
-        "because temporaryDirectory() is in the plain blob directory",
-    },
-}
+# the doctest and the line of the example (ADR 0065, D10). Each counts the
+# savepoint directories in `blob_dir/tmp` and finds 0, because
+# `temporaryDirectory()` is in the plain blob directory.
+EXPECTED = {"blob_transaction_txt": {239, 262}}
+
+# The source of each example of `EXPECTED`, with each run of white space as
+# one space, and the end of its report when it finds 0.
+SAVEPOINT_COUNT = (
+    "len([name for name in os.listdir(os.path.join(blob_dir, 'tmp')) "
+    "if name.startswith('savepoint')])"
+)
+FOUND_NONE = "Expected:\n    1\nGot:\n    0"
+
+# A failed example in the report of a doctest: its line, its source, and
+# what it expected and got, or the exception that it raised.
+FAILED_EXAMPLE = re.compile(
+    r'^File "[^"\n]*", line (\d+), in [^\n]*\nFailed example:\n(.*?)\n'
+    r"((?:Expected:|Exception raised:).*?)\s*(?=^-{70}$|\Z)",
+    re.MULTILINE | re.DOTALL,
+)
 
 
-def failed_lines(trace):
-    """Return the lines of the examples that failed in the trace of a
-    doctest."""
-    return {int(line) for line in re.findall(r'\.txt", line (\d+), in ', trace)}
+def failed_examples(trace):
+    """Return the failed examples in the trace of a doctest: for each line,
+    the source of the example, with each run of white space as one space,
+    and the end of its report."""
+    return {
+        int(line): (" ".join(source.split()), report)
+        for line, source, report in FAILED_EXAMPLE.findall(trace)
+    }
 
 
-def expected_failure(test, trace):
-    """Tell if the failure of `test` with `trace` is the failure of the
-    examples of `EXPECTED`, and of no other example, in an encrypted run."""
-    if not zoe.testing.encrypted() or not isinstance(test, doctest.DocTestCase):
-        return False
-    expected = EXPECTED.get(name_of(test))
-    return expected is not None and failed_lines(trace) == set(expected)
+def expected_lines(test, layers=()):
+    """Return the lines of the examples of `test` that fail as D10 says: in
+    an encrypted run, outside `PLAIN_LAYER`. Return an empty set for any
+    other test."""
+    if not zoe.testing.encrypted() or PLAIN_LAYER in layers:
+        return set()
+    if not isinstance(test, doctest.DocTestCase):
+        return set()
+    return EXPECTED.get(name_of(test), set())
+
+
+def expected_failure(test, trace, layers=()):
+    """Tell if `test`, in `layers`, failed with `trace` as D10 says, and in
+    nothing else: each example of `expected_lines` found no savepoint
+    directory in `blob_dir/tmp`, and no other example failed."""
+    lines = expected_lines(test, layers)
+    failed = failed_examples(trace)
+    return (
+        bool(lines)
+        and set(failed) == lines
+        and all(failed[line] == (SAVEPOINT_COUNT, FOUND_NONE) for line in lines)
+    )
 
 
 def select(suite, ids):

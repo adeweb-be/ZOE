@@ -163,12 +163,12 @@ Each blob file of an encrypted store is sealed, in chunks of 64 KiB, from its fi
 
 ZODB in the process needs plain files: it opens the path that `loadBlob` gives, and writes a new blob into `temporaryDirectory()`. So an encrypted `zoe.Storage` makes a plain blob directory outside the store folder:
 
-- It makes the directory in `plain-blob-dir` (`ZOE_PLAIN_BLOB_DIR`, `zoe.Storage(plain_blob_dir=)`), else in `$XDG_RUNTIME_DIR`. Its name starts with `zoe-plain-`, and its mode is `0700`.
-- `loadBlob` puts a plain copy of the blob there, readable only, and gives its path. `plain-blob-cache-size` (`ZOE_PLAIN_BLOB_CACHE_SIZE`, 256 MiB by default) bounds the copies: the oldest go first. A copy whose path `loadBlob` gave in the last minute stays, so the copies can pass the bound for that time.
+- It makes the directory in `plain-blob-dir` (`ZOE_PLAIN_BLOB_DIR`, `zoe.Storage(plain_blob_dir=)`), else in `$XDG_RUNTIME_DIR`. Its name starts with `zoe-plain-`, and its mode is `0700`. The open refuses a `plain-blob-dir` in the store folder or in the blob directory.
+- `loadBlob` puts a plain copy of the blob there, readable only, and gives its path. `plain-blob-cache-size` (`ZOE_PLAIN_BLOB_CACHE_SIZE`, 256 MiB by default) bounds the copies: the oldest go first. A copy whose path `loadBlob` gave in the last minute stays, so the copies can pass the bound for that time. `loadBlob` of a revision that a pack removed raises `POSKeyError`, as on a plain store, also when the directory holds its copy.
 - `temporaryDirectory()` is its subdirectory `tmp`. `storeBlob` seals the file that ZODB wrote there into the store, and keeps the file as the plain copy of the blob, under the same bound.
 - The directory stays after the close of the storage: `loadBlob` of a closed storage gives a copy that the directory holds. The directory goes when Python frees the storage. A process that crashes leaves its directory, and the next open of an encrypted store in the same place removes it.
 
-Put `plain-blob-dir` on a file system in memory, as `$XDG_RUNTIME_DIR` is on most Linux systems: a directory on a disk puts plain blob bytes on that disk. macOS and most containers have no `$XDG_RUNTIME_DIR`. There, the open of an encrypted store that holds blobs raises `StorageError`, which names `plain-blob-dir`, and a store without blobs raises it at its first blob.
+Put `plain-blob-dir` on a file system in memory, as `$XDG_RUNTIME_DIR` is on most Linux systems: a directory on a disk puts plain blob bytes on that disk. macOS and most containers have no `$XDG_RUNTIME_DIR`. There, the open of an encrypted store that holds blobs raises `StorageError`, which names `plain-blob-dir`, and a store without blobs raises it at its first blob. A fork counts the blobs of its base.
 
 ```
 <zoe>

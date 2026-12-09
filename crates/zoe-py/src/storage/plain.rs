@@ -70,6 +70,37 @@ pub(super) fn parent(given: Option<PathBuf>) -> Option<PathBuf> {
     })
 }
 
+/// Return the text of the refusal of `parent` when it is one of `dirs`, or
+/// is inside one of them, else `None`. `dirs` are the store folder and the
+/// blob directory: they hold no plain byte of a blob. The paths compare
+/// with their links resolved. A directory of `dirs` that does not exist
+/// holds nothing.
+pub(super) fn refusal(parent: &Path, dirs: &[&Path]) -> io::Result<Option<String>> {
+    let real = fs::canonicalize(parent).map_err(|error| named(parent, error))?;
+    for dir in dirs {
+        let Ok(dir) = fs::canonicalize(dir) else {
+            continue;
+        };
+        if real.starts_with(&dir) {
+            return Ok(Some(format!(
+                "plain-blob-dir {} is in {}: the plain blob directory must be \
+                 outside the store folder and the blob directory",
+                parent.display(),
+                dir.display(),
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// Return `error` with a text that names `plain-blob-dir` and `parent`.
+fn named(parent: &Path, error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("plain-blob-dir {}: {error}", parent.display()),
+    )
+}
+
 /// The plain blob directory of an open storage. The drop removes it.
 pub(super) struct PlainBlobs {
     /// The directory, with the mode `0700`.
@@ -93,6 +124,16 @@ struct Copies {
     bytes: u64,
 }
 
+impl Copies {
+    /// Forget the copy of `blob`, and return it. Its file stays.
+    fn remove(&mut self, blob: (Oid, Tid)) -> Option<Copy> {
+        let copy = self.by_blob.remove(&blob)?;
+        self.order.retain(|&other| other != blob);
+        self.bytes -= copy.size;
+        Some(copy)
+    }
+}
+
 /// A plain copy of a blob.
 struct Copy {
     path: PathBuf,
@@ -106,12 +147,7 @@ impl PlainBlobs {
     /// `bound` bytes. First remove each plain blob directory there whose
     /// lock this call can take: a storage that crashed left it.
     pub(super) fn make(parent: &Path, bound: u64) -> io::Result<Self> {
-        let named = |error: io::Error| {
-            io::Error::new(
-                error.kind(),
-                format!("plain-blob-dir {}: {error}", parent.display()),
-            )
-        };
+        let named = |error| named(parent, error);
         remove_stale(parent).map_err(named)?;
         let (dir, lock) = make_locked(parent).map_err(named)?;
         Ok(Self {
@@ -133,7 +169,17 @@ impl PlainBlobs {
     /// `oid`. Make the copy when the directory does not hold it. The copy
     /// reads through `Store::open_blob`, which checks the size and the
     /// hash of the blob.
+    ///
+    /// First find the blob record, also for a copy that the directory
+    /// holds: a pack can remove the revision of a copy. A revision without
+    /// a blob record fails with `NotFound`, as on a plain store, and its
+    /// copy goes (`forget`). A revision that a mark keeps has its blob
+    /// record.
     pub(super) fn load(&self, store: &Store, oid: Oid, tid: Tid) -> zoe_core::Result<OsString> {
+        if store.load_blob(oid, tid)?.is_none() {
+            self.forget(oid, tid);
+            return Err(ZoeError::NotFound { oid });
+        }
         if let Some(path) = self.given(oid, tid) {
             return Ok(path.into_os_string());
         }
@@ -200,11 +246,24 @@ impl PlainBlobs {
             copy.given = Instant::now();
             return Some(copy.path.clone());
         }
-        let size = copy.size;
-        copies.by_blob.remove(&(oid, tid));
-        copies.order.retain(|&blob| blob != (oid, tid));
-        copies.bytes -= size;
+        copies.remove((oid, tid));
         None
+    }
+
+    /// Remove the copy of a blob whose revision is gone, but not a copy
+    /// whose path a call gave in the last minute: a reader can still open
+    /// that path.
+    fn forget(&self, oid: Oid, tid: Tid) {
+        let mut copies = self.lock();
+        let Some(copy) = copies.by_blob.get(&(oid, tid)) else {
+            return;
+        };
+        if copy.given.elapsed() < KEPT {
+            return;
+        }
+        if let Some(copy) = copies.remove((oid, tid)) {
+            let _ = fs::remove_file(&copy.path);
+        }
     }
 
     /// Keep the copy at `path`, and return the path to give. When another

@@ -15,10 +15,14 @@
   0700 that stays after the close and that the drop of the storage
   removes, a read-only copy for `loadBlob` and `temporaryDirectory()`. Its
   open removes a directory that a crashed storage left, and keeps one that
-  another storage holds.
+  another storage holds. The open refuses a directory in the store folder
+  or in the blob directory. An encrypted fork whose base holds blobs needs
+  one at its open.
 - A pack moves a marked revision with its blob into the kept revisions
   (ADR 0066): `loadBlob` of it gives a plain copy of its sealed file, and
-  no file of the store holds a plain piece of the blob.
+  no file of the store holds a plain piece of the blob. `loadBlob` of a
+  revision that a pack removed raises `POSKeyError`, also when the plain
+  blob directory holds its copy.
 - `python -m zoe.serve` passes the key source to `zoe serve` by a path or
   by the environment: the arguments of the server process hold no key.
 """
@@ -339,6 +343,21 @@ def test_an_encrypted_store_gives_zodb_its_blobs_in_a_plain_blob_directory(
     transaction.abort()
 
 
+def store_blob(storage, oid, serial, data):
+    """Commit `data` as the blob of `oid` over `serial` in `storage`, as
+    ZODB does: from a file of `temporaryDirectory()`. Return the tid."""
+    from ZODB.Connection import TransactionMetaData
+
+    fd, path = tempfile.mkstemp(dir=storage.temporaryDirectory(), suffix=".tmp")
+    with os.fdopen(fd, "wb") as file:
+        file.write(data)
+    txn = TransactionMetaData()
+    storage.tpc_begin(txn)
+    storage.storeBlob(oid, serial, BLOB_RECORD, path, "", txn)
+    storage.tpc_vote(txn)
+    return storage.tpc_finish(txn)
+
+
 def test_load_blob_of_a_kept_revision_copies_its_sealed_file(tmp_path):
     import time
 
@@ -351,21 +370,10 @@ def test_load_blob_of_a_kept_revision_copies_its_sealed_file(tmp_path):
     storage = zoe.Storage(
         str(store), encryption_key_file=str(key_file), plain_blob_dir=str(plain)
     )
-
-    def store_blob(oid, serial, data):
-        fd, path = tempfile.mkstemp(dir=storage.temporaryDirectory(), suffix=".tmp")
-        with os.fdopen(fd, "wb") as file:
-            file.write(data)
-        txn = TransactionMetaData()
-        storage.tpc_begin(txn)
-        storage.storeBlob(oid, serial, BLOB_RECORD, path, "", txn)
-        storage.tpc_vote(txn)
-        return storage.tpc_finish(txn)
-
     try:
         oid = storage.new_oid()
-        old = store_blob(oid, ZERO, BLOB)
-        store_blob(oid, old, b"a later blob")
+        old = store_blob(storage, oid, ZERO, BLOB)
+        store_blob(storage, oid, old, b"a later blob")
         # storeBlob kept the plain copy of the blob at `old`. Remove it, so
         # that loadBlob reads the sealed file of the kept revision.
         copy = storage.loadBlob(oid, old)
@@ -383,6 +391,125 @@ def test_load_blob_of_a_kept_revision_copies_its_sealed_file(tmp_path):
         with open(storage.loadBlob(oid, old), "rb") as file:
             assert file.read() == BLOB
         assert zoe.testing.plain_bytes(str(store), [BLOB[:64]]) == []
+    finally:
+        storage.close()
+
+
+def test_load_blob_of_a_revision_that_a_pack_removed_raises_pos_key_error(tmp_path):
+    import time
+
+    from ZODB.Connection import TransactionMetaData
+
+    key_file = write_key(tmp_path / "key", new_key())
+    store = tmp_path / "store"
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    # Without garbage collection, a pack keeps the newest revision of each
+    # oid, so no root needs to reach the oids.
+    storage = zoe.Storage(
+        str(store),
+        encryption_key_file=str(key_file),
+        plain_blob_dir=str(plain),
+        pack_gc=False,
+    )
+    try:
+        gone, kept = storage.new_oid(), storage.new_oid()
+        old = store_blob(storage, gone, ZERO, BLOB)
+        new = store_blob(storage, gone, old, b"the blob after the first one")
+        marked = store_blob(storage, kept, ZERO, b"the blob that a mark keeps")
+        store_blob(storage, kept, marked, b"the blob after the marked one")
+        txn = TransactionMetaData()
+        storage.tpc_begin(txn)
+        storage.keep_revision(kept, marked, "versions", txn)
+        storage.tpc_vote(txn)
+        storage.tpc_finish(txn)
+        # storeBlob kept a plain copy of each blob at the tid of its commit.
+        copy = storage.loadBlob(gone, old)
+
+        storage.pack(time.time() + 3600, None)
+        # The pack removed the revision at `old`. The copy stays for the
+        # readers that got its path in the last minute.
+        with pytest.raises(ZODB.POSException.POSKeyError):
+            storage.loadBlob(gone, old)
+        with pytest.raises(ZODB.POSException.POSKeyError):
+            storage.openCommittedBlobFile(gone, old)
+        with open(copy, "rb") as file:
+            assert file.read() == BLOB
+        with storage.openCommittedBlobFile(gone, new) as file:
+            assert file.read() == b"the blob after the first one"
+        # A mark keeps its revision.
+        with storage.openCommittedBlobFile(kept, marked) as file:
+            assert file.read() == b"the blob that a mark keeps"
+    finally:
+        storage.close()
+    # A closed storage holds no table: it gives the copies that it holds.
+    assert storage.loadBlob(gone, old) == copy
+
+
+def test_the_plain_blob_directory_is_outside_the_store_folder_and_the_blob_directory(
+    tmp_path,
+):
+    key_file = write_key(tmp_path / "key", new_key())
+    store = tmp_path / "store"
+    blobs = tmp_path / "blobs"
+    blobs.mkdir()
+
+    def open_storage(parent):
+        return zoe.Storage(
+            str(store),
+            encryption_key_file=str(key_file),
+            blob_dir=str(blobs),
+            plain_blob_dir=str(parent),
+        )
+
+    # The folder that holds both is outside both.
+    open_storage(tmp_path).close()
+    (store / "inside").mkdir()
+    (tmp_path / "link").symlink_to(store)
+    for parent in (store, store / "inside", tmp_path / "link", blobs):
+        with pytest.raises(
+            ZODB.POSException.StorageError, match="plain-blob-dir.*outside"
+        ):
+            open_storage(parent)
+    made = [
+        name
+        for folder in (store, blobs)
+        for _, dirs, files in os.walk(folder)
+        for name in dirs + files
+        if name.startswith(("zoe-plain-", ".zoe-plain-new-"))
+    ]
+    assert made == []
+
+
+def test_an_encrypted_fork_of_a_base_with_blobs_needs_a_plain_blob_directory(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    key_file = write_key(tmp_path / "key", new_key())
+    # zoe.fork reads the key of the base from the variables.
+    monkeypatch.setenv("ZOE_ENCRYPTION_KEY_FILE", str(key_file))
+    base = tmp_path / "base"
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    storage = zoe.Storage(str(base), plain_blob_dir=str(plain))
+    try:
+        oid = storage.new_oid()
+        serial = store_blob(storage, oid, ZERO, BLOB)
+        # The fork of an open storage opens with the defaults of zoe.Storage.
+        with pytest.raises(ZODB.POSException.StorageError, match="plain-blob-dir"):
+            storage.fork(str(tmp_path / "open-fork"))
+    finally:
+        storage.close()
+
+    # The overlay of the fork holds no blob record. Its base does.
+    fork = tmp_path / "fork"
+    zoe.fork(str(base), str(fork))
+    with pytest.raises(ZODB.POSException.StorageError, match="plain-blob-dir"):
+        zoe.Storage(str(fork))
+    storage = zoe.Storage(str(fork), plain_blob_dir=str(plain))
+    try:
+        with storage.openCommittedBlobFile(oid, serial) as file:
+            assert file.read() == BLOB
     finally:
         storage.close()
 

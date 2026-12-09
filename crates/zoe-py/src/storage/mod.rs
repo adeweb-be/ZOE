@@ -859,19 +859,26 @@ impl Storage {
                 let last = store.last_transaction();
                 let path = fs::canonicalize(&path)?;
                 let blob_dir = blob_dir.unwrap_or_else(|| path.join("blobs"));
+                // A refusal closes the store here, without the GIL.
                 let plain = match (store.is_encrypted(), plain::parent(plain_blob_dir)) {
                     (false, _) => Plain::None,
-                    (true, Some(parent)) => Plain::Dir(Arc::new(PlainBlobs::make(&parent, bound)?)),
-                    // The store closes here, without the GIL.
-                    (true, None) if store.has_blobs()? => return Ok(None),
+                    (true, Some(parent)) => {
+                        if let Some(refusal) = plain::refusal(&parent, &[&path, &blob_dir])? {
+                            return Ok(Err(refusal));
+                        }
+                        Plain::Dir(Arc::new(PlainBlobs::make(&parent, bound)?))
+                    }
+                    // A fork counts the blob records of its base too.
+                    (true, None) if store.has_blobs()? => {
+                        return Ok(Err(plain::MISSING.to_owned()));
+                    }
                     (true, None) => Plain::Missing,
                 };
-                Ok::<_, ZoeError>(Some((store, last, path, blob_dir, plain)))
+                Ok::<_, ZoeError>(Ok((store, last, path, blob_dir, plain)))
             })
             .map_err(|error| core(py, error))?;
-        let Some((store, last, path, blob_dir, plain)) = opened else {
-            return Err(errors::storage_failure(py, plain::MISSING.to_owned()));
-        };
+        let (store, last, path, blob_dir, plain) =
+            opened.map_err(|refusal| errors::storage_failure(py, refusal))?;
         // A read-only storage votes nothing, so it records nothing and
         // opens no file.
         let conflict_log = match conflict_log {
@@ -2258,7 +2265,9 @@ impl Storage {
     ///
     /// On an encrypted store, the path is a plain copy of the blob in the
     /// plain blob directory, which the call makes once (ADR 0065, section
-    /// 8). The copy checks the size and the hash of the blob.
+    /// 8). The copy checks the size and the hash of the blob. The call
+    /// finds the blob record before it gives a copy, so a revision that a
+    /// pack removed raises `POSKeyError`, as on a plain store.
     ///
     /// The call works after `close`, as on ZODB's blob storages: a plain
     /// store gives the path in its blob directory, and an encrypted store

@@ -427,6 +427,18 @@ impl Opened {
         }
     }
 
+    /// Tell if this store or a base below it holds a blob record. The
+    /// backend of a fork counts the blob records of its overlay only.
+    fn has_blobs_below(&self) -> Result<bool> {
+        if self.backend.has_blobs()? {
+            return Ok(true);
+        }
+        match &self.fork {
+            Some(link) => link.base.has_blobs_below(),
+            None => Ok(false),
+        }
+    }
+
     /// Return the branch id of this store and of each level below it.
     fn branches(&self) -> Vec<u32> {
         let mut branches = vec![self.backend.frames().branch()];
@@ -1804,9 +1816,10 @@ impl Store {
     }
 
     /// Tell if the store holds a blob record. A fork counts the blob
-    /// records of its overlay only. This reads no blob file.
+    /// records of its overlay and of each base below it, also those after
+    /// its fork tid. This reads no blob file.
     pub fn has_blobs(&self) -> Result<bool> {
-        self.backend.has_blobs()
+        self.backend.has_blobs_below()
     }
 
     /// Tell if the blob file that `tid` wrote for `oid` exists. This reads
@@ -3044,5 +3057,30 @@ mod tests {
         assert_eq!(second_load(None), 0);
         assert_eq!(second_load(Some(1 << 20)), 0);
         assert!(second_load(Some(0)) > 0);
+    }
+
+    #[test]
+    fn a_fork_counts_the_blob_records_of_each_base_below_it() {
+        let fork = |base: &Store| base.fork_in(MemVfs::new(), SystemClock, Options::default());
+        let base = Store::open_vfs(MemVfs::new()).unwrap();
+        assert!(!base.has_blobs().unwrap());
+        assert!(!fork(&base).unwrap().has_blobs().unwrap());
+
+        let mut file = base.new_blob_file().unwrap();
+        io::Write::write_all(&mut file, b"bytes").unwrap();
+        let mut txn = base.tpc_begin(b"", b"", b"").unwrap();
+        txn.store_blob(Oid(1), Tid::ZERO, b"a", file).unwrap();
+        txn.vote().unwrap();
+        txn.finish().unwrap();
+        assert!(base.has_blobs().unwrap());
+
+        // The overlays hold no blob record. The blob record is in the base,
+        // one level down and two levels down.
+        let first = fork(&base).unwrap();
+        assert!(!first.backend.has_blobs().unwrap());
+        assert!(first.has_blobs().unwrap());
+        let second = fork(&first).unwrap();
+        assert!(!second.backend.has_blobs().unwrap());
+        assert!(second.has_blobs().unwrap());
     }
 }
