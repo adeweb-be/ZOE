@@ -71,3 +71,4 @@ The records merge by theme. In a theme, one record holds the current decision, a
 | [0066](0066-pack-safety.md) | Pack safety: the retention window, the marks of kept revisions, and the paced pack, and their section of ZOE format 5 | accepted | |
 | [0067](0067-zoe-format-5.md) | ZOE format 5: every row, table, tag, flag and stored form of phase 7, declared at once | accepted | |
 | [0068](0068-replay.md) | Replay: the read set of a transaction, the record of a conflict, and `zoe replay` | accepted | |
+| [0069](0069-versioning-from-history.md) | Versioning from history: a version is a record of the object, marked for pack | proposed | |
