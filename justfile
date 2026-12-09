@@ -1186,28 +1186,35 @@ docs:
 # writes. The other packages and projects stay as they are. Then move each
 # named crate in each Cargo.lock that holds it, to the newest release that
 # the requirements allow. cargo update can also resolve other crates of that
-# lock again.
+# lock again. A package given as NAME==VERSION moves to VERSION, not to its
+# newest release, in each lock.
 lock +packages:
     #!/usr/bin/env bash
     set -euo pipefail
     for lock in $(git ls-files '*uv.lock'); do
         dir="$(dirname "$lock")"
-        for pkg in {{ packages }}; do
+        for arg in {{ packages }}; do
+            pkg="${arg%%==*}"
             if grep -qx "name = \"$pkg\"" "$lock" \
                 || grep -qE "^[[:space:]]*\"$pkg[][<>=!~; \"]" "$dir/pyproject.toml"; then
-                echo "== $dir: $pkg"
-                uv lock --directory "$dir" --upgrade-package "$pkg"
+                echo "== $dir: $arg"
+                uv lock --directory "$dir" --upgrade-package "$arg"
             fi
         done
     done
     for lock in $(git ls-files '*Cargo.lock'); do
-        for pkg in {{ packages }}; do
+        for arg in {{ packages }}; do
+            pkg="${arg%%==*}"
+            precise=()
+            if [ "$pkg" != "$arg" ]; then
+                precise=(--precise "${arg#*==}")
+            fi
             # A Cargo.lock can hold more than one version of a crate. cargo
             # update needs the version when it does.
             versions="$(awk -v n="name = \"$pkg\"" '$0 == n { getline; gsub(/version = |"/, ""); print }' "$lock")"
             for version in $versions; do
                 echo "== $lock: $pkg@$version"
-                cargo update --manifest-path "$(dirname "$lock")/Cargo.toml" "$pkg@$version"
+                cargo update --manifest-path "$(dirname "$lock")/Cargo.toml" "$pkg@$version" "${precise[@]}"
             done
         done
     done
