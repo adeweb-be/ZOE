@@ -224,6 +224,41 @@ class Cases:
         if hasattr(self.storage, "_marks_of"):
             self.assertEqual(after, before)
 
+    def test_a_version_holds_the_blob_of_its_time(self):
+        from plone.namedfile.file import NamedBlobFile
+
+        with opened(self.db) as site:
+            site.invokeFactory("File", "blobbed", title="Blob")
+            site["blobbed"].file = NamedBlobFile(b"one", filename="one.txt")
+            site.portal_repository.save(site["blobbed"], comment="one")
+            transaction.commit()
+        with opened(self.db) as site:
+            site["blobbed"].file = NamedBlobFile(b"two", filename="two.txt")
+            site.portal_repository.save(site["blobbed"], comment="two")
+            transaction.commit()
+
+        def blobs():
+            with opened(self.db) as site:
+                document = site["blobbed"]
+                repository = site.portal_repository
+                history = repository.getHistoryMetadata(document)
+                return [
+                    repository.retrieve(document, i).object.file.data
+                    for i in range(history.getLength(countPurged=True))
+                ]
+
+        before = blobs()
+        time.sleep(0.01)
+        self.db.pack()
+        after = blobs()
+        print(
+            f"\nversioning: {self.kind()}: the blobs of the versions:"
+            f" {before} before a pack, {after} after"
+        )
+        self.assertEqual(before, [b"one", b"two"])
+        if hasattr(self.storage, "_marks_of"):
+            self.assertEqual(after, before)
+
     def test_a_converted_site_keeps_the_versions_of_cmfeditions(self):
         with opened(self.db) as site:
             versioning.uninstall_site(site)
