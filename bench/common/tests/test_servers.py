@@ -62,6 +62,25 @@ def test_load_and_saturate_give_zoe_serve_no_zoe_variable_of_the_caller(
     assert [path.name for path in out.iterdir()] == [result.name]
 
 
+def test_pack_starts_no_server_and_gives_its_work_directory(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZOE_BINARY", str(tmp_path / "no-zoe"))
+    monkeypatch.setenv("ZOE_BENCH_COMMIT", "c" * 40)
+    zoe_bench = program(tmp_path, "zoe-bench", FAKE_ZOE_BENCH)
+    work, out = tmp_path / "work", tmp_path / "out"
+    work.mkdir()
+    (work / "left").write_text("")
+
+    result = zoebench.run(str(zoe_bench), work, out, "pack", ["--live", "10"])
+
+    assert result.parent == out and result.name.startswith("pack-")
+    assert json.loads(result.read_text()) == {
+        "command": "pack",
+        "server": str(work),
+        "commit": "c" * 40,
+    }
+    assert list(work.iterdir()) == []
+
+
 def test_a_missing_zoe_binary_names_how_to_build_it(tmp_path, monkeypatch):
     monkeypatch.delenv("ZOE_BINARY", raising=False)
     monkeypatch.setenv("CARGO_TARGET_DIR", str(tmp_path))

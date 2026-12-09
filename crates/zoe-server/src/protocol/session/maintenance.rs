@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use tokio::sync::watch;
-use zoe_core::{Store, Tid};
+use zoe_core::{PackWaker, Store, Tid};
 
 use crate::protocol::{Pool, Stopping};
 use crate::runtime::Runtime;
@@ -45,6 +45,10 @@ pub(crate) struct Maintenance {
     state: Mutex<State>,
     /// A new value at each change of `state` that a drain waits for.
     changed: watch::Sender<()>,
+    /// The waker of the pauses of the packs of the store. The close of the
+    /// connections wakes it, so a pack of a closed connection ends at
+    /// once, not at the end of its pause.
+    pack: Option<PackWaker>,
 }
 
 /// The state of a storage, as the admin port shows it.
@@ -124,6 +128,15 @@ impl Maintenance {
         Self {
             state: Mutex::default(),
             changed: watch::Sender::new(()),
+            pack: None,
+        }
+    }
+
+    /// Wake `pack` when a drain closes the connections.
+    pub(crate) fn waking(self, pack: PackWaker) -> Self {
+        Self {
+            pack: Some(pack),
+            ..self
         }
     }
 
@@ -240,8 +253,12 @@ impl Maintenance {
         self.wait(&mut changes, runtime, stop, voted, Some(deadline))
             .await?;
         // Each connection closes as at a stop. A connection that did not end
-        // after `GRACE` drops.
+        // after `GRACE` drops. A pack of a closed connection ends after its
+        // step: the wake ends its pause.
         let closed_at = self.close(runtime.now());
+        if let Some(pack) = &self.pack {
+            pack.wake();
+        }
         let ended = |state: &State| state.sessions.is_empty();
         if !self
             .wait(&mut changes, runtime, stop, ended, Some(closed_at + GRACE))

@@ -485,6 +485,11 @@ impl Server {
         // more calls. The sessions run the calls that wait, then end. Each
         // connection drops the bytes that arrive until it closes.
         self.stop_signal.send_replace(true);
+        // A pack, or a close of the windows in the sweep, ends after its
+        // step: the wake ends its pause.
+        if let Some(storages) = &self.storages {
+            storages.wake_packs();
+        }
         // A walk of the scrub ends after its current chunk.
         if let Some(scrubber) = &self.scrubber {
             scrubber.signal();

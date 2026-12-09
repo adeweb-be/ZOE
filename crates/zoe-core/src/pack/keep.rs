@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Unbounded};
 
-use super::{Pack, Removal, class_name};
+use super::{Pack, Removal, StepKind, class_name};
 use crate::backend::Windowed;
 use crate::error::{Result, ZoeError};
 use crate::format;
@@ -84,6 +84,7 @@ impl Pack<'_> {
             .into_iter()
             .filter(|key| !self.keeping.noted_keep(key))
             .collect();
+        store.packing.step(StepKind::Marks, removed.len());
         // With a window, the marks move into it, so this batch writes the
         // header of a new window and the watermark when they are due.
         let written = (|| {
@@ -213,6 +214,7 @@ impl Pack<'_> {
             // No finish runs from here to the commit below.
             self.mark_written()?;
             let removed = self.confirm_kept(removals);
+            store.packing.step(StepKind::Kept, removed.len());
             let written = (|| {
                 let mut write = store.backend.begin_write()?;
                 for removal in &removed {

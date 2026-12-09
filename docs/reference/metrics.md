@@ -65,6 +65,7 @@ Each metric has the label `storage`, the storage name. A duration is a histogram
 | `zoe_feed_messages_total` | counter | `storage` | The messages that the streams of the feed of the storage wrote. |
 | `zoe_maintenance` | gauge | `storage` | 1 while the storage drains or is drained (`zoe admin drain`), 0 while it serves. |
 | `zoe_backlog_bytes` | gauge | `storage` | The backlog of the write-ahead log, in bytes: the commits that the log holds and the tables do not hold yet. |
+| `zoe_pack_steps_total` | counter | `storage` | The steps of the packs of the clients of the store (`--pack-step`). Each step removes at most `--pack-step` rows in one write. |
 | `zoe_pack_window_bytes` | gauge | `storage` | The bytes of the rows of the retention windows of the store (`--pack-retention`), keys and values, as `zoe verify` counts them. The sweep reads them again when the pack watermark changed or a close removed rows. 0 without a window. |
 | `zoe_store_bytes` | gauge | `storage` | The bytes that the store holds, as its quota counts them: the keys and the values of its rows, the commits of the write-ahead log as the rows that they become, and its blob files. The disk use is higher by the overhead of redb. A walk of the tables counts them once after the start, on a thread; until it ends, the length of `zoe.redb` stands in for the tables. |
 | `zoe_quota_bytes` | gauge | `storage` | The quota of the store (`--quota`, the key `quota` of a `[storages.NAME]` table). 0 without a quota. |

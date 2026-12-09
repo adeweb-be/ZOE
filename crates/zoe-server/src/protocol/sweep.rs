@@ -11,9 +11,12 @@
 //! the consumers of a store with an outbox for `zoe_outbox_behind`.
 //!
 //! After the steps, the runner closes the retention windows of the store
-//! that are due (ADR 0066, section 6): `Store::close_windows` removes their
-//! headers, then their rows and their blob files. It skips the close while
-//! a pack runs. A failed close logs one WARN line. Then the runner walks
+//! that are due (ADR 0066, section 6): `Store::close_windows_until` removes
+//! their headers, then their rows and their blob files, in steps of
+//! `pack-step` rows with a pause of `pack-pause` after each. It skips the
+//! close while a pack runs. The stop ends the close between two steps, and
+//! logs nothing. The stop of the server wakes the pause, so the close ends
+//! at once. A failed close logs one WARN line. Then the runner walks
 //! the rows of the windows for `zoe_pack_window_bytes`, when the pack
 //! watermark changed or the close removed something since its last walk.
 //!
@@ -65,7 +68,7 @@ pub(crate) async fn run(stores: Vec<Swept>, stopping: Stopping) {
             // A step that panics ends only its thread.
             let _ = tokio::task::spawn_blocking(move || {
                 sweep(&name, &store, &stopping);
-                let closed = close(&name, &store);
+                let closed = close(&name, &store, &stopping);
                 measure(&name, &store, &metrics);
                 measure_windows(&name, &store, &metrics, closed);
             })
@@ -102,12 +105,13 @@ fn sweep(name: &str, store: &Store, stopping: &Stopping) {
     }
 }
 
-/// Close the retention windows of `store` that are due. Return true when
-/// the close removed a header or a row. A halted store logs nothing.
-fn close(name: &str, store: &Store) -> bool {
-    match store.close_windows() {
+/// Close the retention windows of `store` that are due, in steps, until
+/// the stop. Return true when the close removed a header or a row. A halted
+/// store and a stop log nothing.
+fn close(name: &str, store: &Store, stopping: &Stopping) -> bool {
+    match store.close_windows_until(|| stopping.is_set()) {
         Ok(closed) => !closed.windows.is_empty() || closed.rows > 0,
-        Err(ZoeError::Halted) => false,
+        Err(ZoeError::Halted | ZoeError::Closed) => false,
         Err(error) => {
             tracing::warn!(storage = name, error = %error, "the close of the retention windows failed");
             false
@@ -187,6 +191,7 @@ mod tests {
             ..Options::default()
         };
         let store = Store::open_full(MemVfs::new(), clock.clone(), options).unwrap();
+        let (_signal, stopping) = Stopping::new();
         let first = zoe_core::testing::commit(&store, Oid(1), Tid::ZERO, b"one");
         zoe_core::testing::commit(&store, Oid(1), first, b"two");
         let report = store.pack(store.last_transaction()).unwrap();
@@ -198,14 +203,14 @@ mod tests {
 
         // Before its close time, the window stays.
         clock.advance(Duration::from_secs(86_399));
-        assert!(!close("1", &store));
+        assert!(!close("1", &store, &stopping));
         measure_windows("1", &store, &metrics, false);
         assert_eq!(metrics.pack_window_bytes(), bytes);
         assert_eq!(store.pack_windows().unwrap().len(), 1);
 
         // At its close time, the sweep removes it.
         clock.advance(Duration::from_secs(1));
-        assert!(close("1", &store));
+        assert!(close("1", &store, &stopping));
         measure_windows("1", &store, &metrics, true);
         assert_eq!(metrics.pack_window_bytes(), 0);
         assert!(store.pack_windows().unwrap().is_empty());

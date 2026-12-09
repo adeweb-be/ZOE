@@ -39,6 +39,8 @@ KEYS = {
     "read-only",
     "pack-gc",
     "pack-retention",
+    "pack-step",
+    "pack-pause",
     "compression",
     "cache-size",
     "max-record-size",
