@@ -3,10 +3,13 @@
 //!
 //! The walk reads each table in key order, a chunk at a time: `records`,
 //! `blobs` with the file of each blob record, `txns`, `txn_oids`,
-//! `sequences`, `kv_ephemeral`, `kv_durable`, `text_deltas` and
-//! `text_txn`. Then it reads the entries of the write-ahead log after the
-//! folded tid, from the disk. It checks the checksum of each frame and the
-//! size and the BLAKE3 hash of each blob file. It checks that each record
+//! `sequences`, `kv_ephemeral`, `kv_durable`, `text_deltas`, `text_txn`,
+//! `outbox`, `outbox_consumers`, `derivations`, `pack_window` with the
+//! frames inside each row of a window, `pack_marks` and `pack_kept`, with
+//! the frames inside each kept revision and its blob file. Then it reads
+//! the entries of the write-ahead log after the folded tid, from the
+//! disk. It checks the checksum of each frame and the size
+//! and the BLAKE3 hash of each blob file. It checks that each record
 //! has its key in the transaction index, that each key of the index has
 //! its record and its transaction row, and that each delta has its key in
 //! `text_txn` and each key of `text_txn` its delta. One snapshot of the
@@ -35,8 +38,10 @@ use std::time::Duration;
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::backend::Bytes;
+use crate::crypt::StreamCheck;
 use crate::error::ZoeError;
-use crate::format::{self, FrameError, KeySpace, text};
+use crate::format::seal::{BLOB_HEAD_LEN, BLOB_MAGIC};
+use crate::format::{self, FrameError, KeySpace, outbox, text, window};
 use crate::kv::Flavour;
 use crate::store::Store;
 use crate::types::{Oid, Tid};
@@ -79,6 +84,19 @@ pub enum Space {
     /// The index of the deltas by tid, `text_txn`: a key without its
     /// delta, or a delta without its key.
     TextIndex,
+    /// The messages of the outbox, `outbox`.
+    Outbox,
+    /// The consumers of the outbox, `outbox_consumers`.
+    OutboxConsumers,
+    /// The parts of the derivations, `derivations`.
+    Derivations,
+    /// The headers and the rows of the retention windows, `pack_window`,
+    /// with the frames inside the rows.
+    PackWindow,
+    /// The marks, `pack_marks`.
+    PackMarks,
+    /// The kept revisions, `pack_kept`, with the frames inside them.
+    PackKept,
     /// The entries of the write-ahead log after the folded tid.
     Log,
 }
@@ -97,6 +115,12 @@ impl Space {
             Space::KvDurable => "kv_durable",
             Space::TextDeltas => "text_deltas",
             Space::TextIndex => "text_txn",
+            Space::Outbox => "outbox",
+            Space::OutboxConsumers => "outbox_consumers",
+            Space::Derivations => "derivations",
+            Space::PackWindow => "pack_window",
+            Space::PackMarks => "pack_marks",
+            Space::PackKept => "pack_kept",
             Space::Log => "log",
         }
     }
@@ -164,6 +188,58 @@ pub enum Row {
         /// The tid of the delta.
         tid: Tid,
     },
+    /// A message of the outbox.
+    Message {
+        /// The topic of the message.
+        topic: String,
+        /// The tid of its commit.
+        tid: Tid,
+        /// The index of the message in its commit.
+        index: u32,
+    },
+    /// A consumer of the outbox.
+    Consumer {
+        /// The topic. The empty topic is the topic of the feed.
+        topic: String,
+        /// The name of the consumer.
+        consumer: String,
+    },
+    /// A part of a derivation.
+    Derivation {
+        /// The oid of the record.
+        oid: Oid,
+        /// The tid of the record.
+        tid: Tid,
+        /// The kind of the derivation.
+        kind: String,
+        /// The name of the derivation.
+        name: String,
+        /// The number of the part.
+        part: u32,
+    },
+    /// A mark.
+    Mark {
+        /// The oid of the revision.
+        oid: Oid,
+        /// The tid of the revision.
+        tid: Tid,
+        /// The owner of the mark.
+        owner: String,
+    },
+    /// The header of a retention window.
+    Header {
+        /// The pack tid of the window.
+        pack: Tid,
+    },
+    /// A row of a retention window.
+    Window {
+        /// The pack tid of the window.
+        pack: Tid,
+        /// The key space that the row comes from.
+        space: Space,
+        /// The key of the row in that key space.
+        row: Box<Row>,
+    },
     /// A key that does not decode.
     Key {
         /// The xxh3-64 hash of the key.
@@ -204,6 +280,31 @@ impl fmt::Display for Row {
                     catalog.hex(),
                     tid.hex()
                 )
+            }
+            Row::Message { topic, tid, index } => {
+                write!(f, "topic {topic:?}, tid {}, index {index}", tid.hex())
+            }
+            Row::Consumer { topic, consumer } => {
+                write!(f, "topic {topic:?}, consumer {consumer:?}")
+            }
+            Row::Derivation {
+                oid,
+                tid,
+                kind,
+                name,
+                part,
+            } => write!(
+                f,
+                "oid {}, tid {}, kind {kind:?}, name {name:?}, part {part}",
+                oid.hex(),
+                tid.hex()
+            ),
+            Row::Mark { oid, tid, owner } => {
+                write!(f, "oid {}, tid {}, owner {owner:?}", oid.hex(), tid.hex())
+            }
+            Row::Header { pack } => write!(f, "the header of the window of {}", pack.hex()),
+            Row::Window { pack, space, row } => {
+                write!(f, "the window of {}, {space}: {row}", pack.hex())
             }
             Row::Key { hash } => write!(f, "a key of xxh3-64 {hash:#018x}"),
             Row::Scan => f.write_str("the scan"),
@@ -331,6 +432,18 @@ pub(crate) enum Table {
     TextDeltas,
     /// `text_txn`. The link is the delta of the key.
     TextTxn,
+    /// `outbox`.
+    Outbox,
+    /// `outbox_consumers`.
+    OutboxConsumers,
+    /// `derivations`.
+    Derivations,
+    /// `pack_window`.
+    PackWindow,
+    /// `pack_marks`.
+    PackMarks,
+    /// `pack_kept`.
+    PackKept,
 }
 
 /// A row that the scan of a link does not find.
@@ -404,6 +517,12 @@ impl Walk<'_, '_> {
         self.table(Table::Kv(Flavour::Durable), Self::kv_row)?;
         self.table(Table::TextDeltas, Self::delta)?;
         self.table(Table::TextTxn, Self::text_key)?;
+        self.table(Table::Outbox, Self::message)?;
+        self.table(Table::OutboxConsumers, Self::consumer)?;
+        self.table(Table::Derivations, Self::derivation)?;
+        self.table(Table::PackWindow, Self::window_row)?;
+        self.table(Table::PackMarks, Self::mark)?;
+        self.table(Table::PackKept, Self::kept)?;
         self.log()
     }
 
@@ -472,7 +591,10 @@ impl Walk<'_, '_> {
     /// the frame error, if any, as a fault text.
     fn frame(&mut self, space: KeySpace, key: &[u8], value: &[u8]) -> Option<&'static str> {
         self.report.frames += 1;
-        format::verify_frame(space, key, value)
+        self.store
+            .backend
+            .frames()
+            .verify(space, key, value)
             .err()
             .map(frame_problem)
     }
@@ -505,7 +627,17 @@ impl Walk<'_, '_> {
         };
         let (oid, tid) = format::split_record_key(key);
         self.report.frames += 1;
-        let record = match format::decode_frame(KeySpace::Blobs, key, &row.value) {
+        let frames = self.store.backend.frames();
+        if frames.is_sealed() {
+            // The blob record is in a sealed frame: the scrub checks the
+            // frame and the stored bytes of the file, and opens no seal.
+            if let Err(error) = frames.verify(KeySpace::Blobs, key, &row.value) {
+                self.fault(Space::Blobs, Row::Record { oid, tid }, frame_problem(error));
+                return ControlFlow::Continue(());
+            }
+            return self.sealed_blob_file(oid, tid);
+        }
+        let record = match frames.decode(KeySpace::Blobs, key, &row.value) {
             Ok(frame) => format::blob::decode_blob(&frame.data)
                 .map_err(|_| "the blob record is not 40 bytes"),
             Err(error) => Err(frame_problem(error)),
@@ -555,6 +687,43 @@ impl Walk<'_, '_> {
         }
     }
 
+    /// Read the sealed blob file of `oid` at `tid`, a piece at a time, and
+    /// check its stored bytes without the key (ADR 0065, section 8): the
+    /// magic, a length that a sealed blob file can have, and the trailer.
+    /// This check takes the place of the check of the size and the hash of
+    /// the blob record, which are in a sealed frame. A file whose blob
+    /// record a pack removed meanwhile is no fault.
+    fn sealed_blob_file(&mut self, oid: Oid, tid: Tid) -> ControlFlow<()> {
+        self.report.blob_files += 1;
+        let mut file = match self.store.blobs().stored(oid, tid) {
+            Ok(file) => file,
+            // The open of a missing file gives `CorruptBlob`.
+            Err(ZoeError::CorruptBlob { .. }) => {
+                return self.blob_failed(oid, tid, BlobFault::Missing);
+            }
+            Err(error) => return self.blob_failed(oid, tid, BlobFault::Unread(error.to_string())),
+        };
+        let mut check = StreamCheck::new(&BLOB_MAGIC, BLOB_HEAD_LEN);
+        let mut piece = vec![0; BLOB_PIECE];
+        loop {
+            match file.read(&mut piece) {
+                Ok(0) if check.finish().sound => return ControlFlow::Continue(()),
+                Ok(0) => return self.blob_failed(oid, tid, BlobFault::Sealed),
+                Ok(n) => {
+                    check.update(&piece[..n]);
+                    self.report.bytes += n as u64;
+                    if n == piece.len() {
+                        self.tell()?;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => {
+                    return self.blob_failed(oid, tid, BlobFault::Unread(error.to_string()));
+                }
+            }
+        }
+    }
+
     /// Add the fault `fault` of the blob file of `oid` at `tid`, unless a
     /// pack removed its blob record meanwhile.
     fn blob_failed(&mut self, oid: Oid, tid: Tid, fault: BlobFault) -> ControlFlow<()> {
@@ -567,6 +736,11 @@ impl Walk<'_, '_> {
             BlobFault::Missing => "the blob file is missing".to_owned(),
             BlobFault::Damaged => {
                 "the blob file does not match the size and the BLAKE3 hash of its blob record"
+                    .to_owned()
+            }
+            BlobFault::Sealed => {
+                "the sealed blob file does not have its magic, the length of a sealed blob \
+                file or its trailer"
                     .to_owned()
             }
             BlobFault::Unread(error) => format!("the blob file does not read: {error}"),
@@ -658,6 +832,177 @@ impl Walk<'_, '_> {
         ControlFlow::Continue(())
     }
 
+    /// Check a message in `outbox`.
+    fn message(&mut self, _: Table, row: ScanRow) -> ControlFlow<()> {
+        if let Some(problem) = self.frame(KeySpace::Outbox, &row.key, &row.value) {
+            self.fault(Space::Outbox, message_row(&row.key), problem);
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Check a consumer in `outbox_consumers`: its frame, and its payload
+    /// when the store opened with its key. A scrub without the key checks
+    /// the stored bytes only.
+    fn consumer(&mut self, _: Table, row: ScanRow) -> ControlFlow<()> {
+        let space = KeySpace::OutboxConsumers;
+        let problem = self.frame(space, &row.key, &row.value).or_else(|| {
+            let frames = self.store.backend.frames();
+            let frame = frames.decode(space, &row.key, &row.value).ok()?;
+            outbox::decode_consumer(&frame.data)
+                .is_none()
+                .then_some("the payload of the consumer does not decode")
+        });
+        if let Some(problem) = problem {
+            self.fault(Space::OutboxConsumers, consumer_row(&row.key), problem);
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Check a part of a derivation in `derivations`.
+    fn derivation(&mut self, _: Table, row: ScanRow) -> ControlFlow<()> {
+        if let Some(problem) = self.frame(KeySpace::Derivations, &row.key, &row.value) {
+            self.fault(Space::Derivations, derivation_row(&row.key), problem);
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Check a row of `pack_window`: its frame, then in a plain store the
+    /// frames inside the row of a window. The scrub opens no seal, so on an
+    /// encrypted store it checks the frame of the row alone (ADR 0066,
+    /// section 10). It checks no blob file of a window: the window keeps
+    /// no blob record.
+    fn window_row(&mut self, _: Table, row: ScanRow) -> ControlFlow<()> {
+        let (at, inner) = match window_fault_row(&row.key) {
+            Some(found) => found,
+            None => {
+                self.fault(
+                    Space::PackWindow,
+                    key_row(&row.key),
+                    "the key does not parse",
+                );
+                return ControlFlow::Continue(());
+            }
+        };
+        if let Some(problem) = self.frame(KeySpace::PackWindow, &row.key, &row.value) {
+            self.fault(Space::PackWindow, at, problem);
+            return ControlFlow::Continue(());
+        }
+        let store = self.store;
+        let frames = store.backend.frames();
+        let Some((space, key)) = inner else {
+            return ControlFlow::Continue(());
+        };
+        if frames.is_sealed() {
+            return ControlFlow::Continue(());
+        }
+        let Ok(outer) = frames.decode(KeySpace::PackWindow, &row.key, &row.value) else {
+            return ControlFlow::Continue(());
+        };
+        let mut problems = Vec::new();
+        match space {
+            KeySpace::Records => match window::decode_record(&outer.data) {
+                Some((record, blob)) => {
+                    problems.extend(self.frame(KeySpace::Records, &key, record));
+                    if let Some(blob) = blob {
+                        problems.extend(self.frame(KeySpace::Blobs, &key, blob));
+                    }
+                }
+                None => problems.push("the payload of the record does not decode"),
+            },
+            KeySpace::PackKept => {
+                problems.extend(self.frame(KeySpace::PackKept, &key, &outer.data));
+                if let Ok(kept) = frames.decode(KeySpace::PackKept, &key, &outer.data) {
+                    match window::decode_kept(&kept.data) {
+                        Some((_, record, blob)) => {
+                            problems.extend(self.frame(KeySpace::Records, &key, record));
+                            if let Some(blob) = blob {
+                                problems.extend(self.frame(KeySpace::Blobs, &key, blob));
+                            }
+                        }
+                        None => problems.push("the payload of the kept revision does not decode"),
+                    }
+                }
+            }
+            _ => problems.extend(self.frame(space, &key, &outer.data)),
+        }
+        for problem in problems {
+            self.fault(Space::PackWindow, at.clone(), problem);
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Check a mark in `pack_marks`.
+    fn mark(&mut self, _: Table, row: ScanRow) -> ControlFlow<()> {
+        if let Some(problem) = self.frame(KeySpace::PackMarks, &row.key, &row.value) {
+            self.fault(Space::PackMarks, mark_row(&row.key), problem);
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Check a kept revision in `pack_kept`: its frame, the frame of its
+    /// record and of its blob record inside it, then its blob file. The
+    /// scrub opens no seal, so on an encrypted store it checks the frame
+    /// of the kept revision alone (ADR 0065, section 15).
+    fn kept(&mut self, _: Table, row: ScanRow) -> ControlFlow<()> {
+        let Ok(key) = <&[u8; 16]>::try_from(row.key.as_slice()) else {
+            self.fault(
+                Space::PackKept,
+                key_row(&row.key),
+                "the key is not 16 bytes",
+            );
+            return ControlFlow::Continue(());
+        };
+        let (oid, tid) = format::split_record_key(key);
+        let at = Row::Record { oid, tid };
+        let frames = self.store.backend.frames();
+        if frames.is_sealed() {
+            if let Some(problem) = self.frame(KeySpace::PackKept, key, &row.value) {
+                self.fault(Space::PackKept, at, problem);
+            }
+            return ControlFlow::Continue(());
+        }
+        self.report.frames += 1;
+        let outer = match frames.decode(KeySpace::PackKept, key, &row.value) {
+            Ok(outer) => outer,
+            Err(error) => {
+                self.fault(Space::PackKept, at, frame_problem(error));
+                return ControlFlow::Continue(());
+            }
+        };
+        let Some((_, record, blob)) = window::decode_kept(&outer.data) else {
+            self.fault(
+                Space::PackKept,
+                at,
+                "the payload of the kept revision does not decode",
+            );
+            return ControlFlow::Continue(());
+        };
+        if let Some(problem) = self.frame(KeySpace::Records, key, record) {
+            self.fault(Space::PackKept, at.clone(), problem);
+        }
+        let Some(blob) = blob else {
+            return ControlFlow::Continue(());
+        };
+        self.report.frames += 1;
+        let blob = match self
+            .store
+            .backend
+            .frames()
+            .decode(KeySpace::Blobs, key, blob)
+        {
+            Ok(frame) => format::blob::decode_blob(&frame.data)
+                .map_err(|_| "the blob record is not 40 bytes"),
+            Err(error) => Err(frame_problem(error)),
+        };
+        match blob {
+            Ok(blob) => self.blob_file(oid, tid, blob),
+            Err(problem) => {
+                self.fault(Space::PackKept, at, problem);
+                ControlFlow::Continue(())
+            }
+        }
+    }
+
     /// Check the entries of the write-ahead log after the folded tid.
     fn log(&mut self) -> ControlFlow<()> {
         let store = self.store;
@@ -683,6 +1028,8 @@ enum BlobFault {
     Missing,
     /// The size or the BLAKE3 hash of the file does not match.
     Damaged,
+    /// The stored bytes of a sealed file do not pass their check.
+    Sealed,
     /// The file does not read: the text of the error, which names no path.
     Unread(String),
 }
@@ -698,6 +1045,12 @@ fn space_of(table: Table) -> Space {
         Table::Kv(flavour) => Space::kv(flavour),
         Table::TextDeltas => Space::TextDeltas,
         Table::TextTxn => Space::TextIndex,
+        Table::Outbox => Space::Outbox,
+        Table::OutboxConsumers => Space::OutboxConsumers,
+        Table::Derivations => Space::Derivations,
+        Table::PackWindow => Space::PackWindow,
+        Table::PackMarks => Space::PackMarks,
+        Table::PackKept => Space::PackKept,
     }
 }
 
@@ -706,8 +1059,46 @@ fn frame_problem(error: FrameError) -> &'static str {
     match error {
         FrameError::Unsupported { .. } => "the frame has a header byte that this build cannot read",
         FrameError::Version(_) => "the frame has a version byte that this build does not read",
+        FrameError::Branch(_) => "the frame has a branch id other than the branch id of the store",
+        FrameError::Unsealed => "the frame of an encrypted store has no seal",
         _ => "the frame fails its checksum",
     }
+}
+
+/// The key space and the key that a row of a window comes from.
+type WindowSource = (KeySpace, Vec<u8>);
+
+/// Return the row of the fault of the row `key` of `pack_window`, and for
+/// a row of a window the key space and the key that the row comes from.
+/// A key that does not parse gives `None`.
+fn window_fault_row(key: &[u8]) -> Option<(Row, Option<WindowSource>)> {
+    if key.first() == Some(&0) {
+        let pack = Tid(u64::from_be_bytes(key.get(1..)?.try_into().ok()?));
+        return Some((Row::Header { pack }, None));
+    }
+    let (space, pack, inner) = window::split_row_key(key)?;
+    let (of, row) = match space {
+        KeySpace::Records | KeySpace::PackKept => {
+            let (oid, tid) = format::split_record_key(inner.try_into().ok()?);
+            let of = match space {
+                KeySpace::Records => Space::Records,
+                _ => Space::PackKept,
+            };
+            (of, Row::Record { oid, tid })
+        }
+        KeySpace::Txns => {
+            let tid = Tid(u64::from_be_bytes(inner.try_into().ok()?));
+            (Space::Txns, Row::Txn { tid })
+        }
+        KeySpace::TextDeltas => (Space::TextDeltas, delta_row(inner)),
+        _ => (Space::PackMarks, mark_row(inner)),
+    };
+    let row = Row::Window {
+        pack,
+        space: of,
+        row: Box::new(row),
+    };
+    Some((row, Some((space, inner.to_vec()))))
 }
 
 /// Return the row of a key that does not decode: the hash of the key.
@@ -738,6 +1129,57 @@ fn delta_row(key: &[u8]) -> Row {
             index: parts.index.to_owned(),
             rid: parts.rid,
             tid,
+        },
+        None => key_row(key),
+    }
+}
+
+/// Return the row of the message under `key`, a key of `outbox`.
+fn message_row(key: &[u8]) -> Row {
+    match outbox::split_message_key(key) {
+        Some(parts) => Row::Message {
+            topic: parts.topic.to_owned(),
+            tid: parts.tid,
+            index: parts.index,
+        },
+        None => key_row(key),
+    }
+}
+
+/// Return the row of the consumer under `key`, a key of
+/// `outbox_consumers`.
+fn consumer_row(key: &[u8]) -> Row {
+    match outbox::split_consumer_key(key) {
+        Some((topic, consumer)) => Row::Consumer {
+            topic: topic.to_owned(),
+            consumer: consumer.to_owned(),
+        },
+        None => key_row(key),
+    }
+}
+
+/// Return the row of the mark under `key`, a key of `pack_marks`.
+fn mark_row(key: &[u8]) -> Row {
+    match window::split_mark_key(key) {
+        Some((oid, tid, owner)) => Row::Mark {
+            oid,
+            tid,
+            owner: owner.to_owned(),
+        },
+        None => key_row(key),
+    }
+}
+
+/// Return the row of the part of a derivation under `key`, a key of
+/// `derivations`.
+fn derivation_row(key: &[u8]) -> Row {
+    match outbox::split_derivation_key(key) {
+        Some(parts) => Row::Derivation {
+            oid: parts.oid,
+            tid: parts.tid,
+            kind: parts.kind.to_owned(),
+            name: parts.name.to_owned(),
+            part: parts.part,
         },
         None => key_row(key),
     }

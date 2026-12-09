@@ -13,16 +13,17 @@ use super::KV_EXPIRY;
 use super::write::RedbWrite;
 use super::{
     BLOBS, Bounds, Db, META, META_PACK_WATERMARK, RECORDS, RedbBackend, SEQUENCES, TXN_OIDS, TXNS,
-    backend, corrupt_index, corrupt_record, corrupt_txn, inside, kv, newest, open_optional,
-    refused, text,
+    backend, corrupt_index, corrupt_record, corrupt_txn, derivation, inside, kv, marks, newest,
+    open_optional, outbox, refused, text, window,
 };
 use crate::backend::{
-    Backend, BeforeSync, BlobRecord, Bytes, Record, RecordEncoding, RecordMeta, TxnIter, TxnMeta,
-    TxnRecords, Walk, WriteTxn,
+    Backend, BeforeSync, BlobRecord, Bytes, DerivationWrite, Record, RecordEncoding, RecordMeta,
+    TxnIter, TxnMeta, TxnRecords, Walk, WriteTxn,
 };
 use crate::clock::Clock;
 use crate::error::{Result, ZoeError};
-use crate::format::{self, KeySpace};
+use crate::format::declared::StoredFormat;
+use crate::format::{self, Frames, KeySpace};
 use crate::kv::Flavour;
 use crate::types::{Oid, Tid};
 
@@ -33,7 +34,7 @@ impl Backend for RedbBackend {
         let start = format::record_key(oid, Tid::ZERO);
         let end = format::record_key(oid, tid);
         newest(&records, oid, &start..&end, |key, value| {
-            Self::record(oid, key, value)
+            self.record(oid, key, value)
         })
     }
 
@@ -56,10 +57,16 @@ impl Backend for RedbBackend {
         let txn = self.db.begin_read().map_err(backend)?;
         let records = txn.open_table(RECORDS).map_err(backend)?;
         let key = format::record_key(oid, tid);
-        match records.get(&key).map_err(backend)? {
-            Some(value) => Ok(Some(Self::record(oid, &key, value.value())?.data)),
-            None => Ok(None),
+        if let Some(value) = records.get(&key).map_err(backend)? {
+            return Ok(Some(self.record(oid, &key, value.value())?.data));
         }
+        // A pack moves a marked revision into `pack_kept`.
+        let Some(kept) = marks::kept_of(&txn, oid, tid)? else {
+            return Ok(None);
+        };
+        let corrupt = ZoeError::CorruptRecord { oid, tid };
+        let (_, record, _) = marks::split_kept(oid, tid, &kept, self.frames(), corrupt)?;
+        Ok(Some(self.record(oid, &key, &record)?.data))
     }
 
     fn record_info(&self, oid: Oid, tid: Tid) -> Result<Option<RecordEncoding>> {
@@ -69,7 +76,7 @@ impl Backend for RedbBackend {
         let Some(value) = records.get(&key).map_err(backend)? else {
             return Ok(None);
         };
-        let (_, frame) = Self::frame(oid, &key, value.value())?;
+        let (_, frame) = self.frame(oid, &key, value.value())?;
         Ok(Some(RecordEncoding {
             codec: frame.codec,
             stored_len: frame.stored_len as u64,
@@ -79,14 +86,32 @@ impl Backend for RedbBackend {
 
     fn load_blob(&self, oid: Oid, tid: Tid) -> Result<Option<BlobRecord>> {
         let txn = self.db.begin_read().map_err(backend)?;
-        let Some(blobs) = open_optional(&txn, BLOBS)? else {
-            return Ok(None);
-        };
         let key = format::record_key(oid, tid);
-        let Some(value) = blobs.get(&key).map_err(backend)? else {
-            return Ok(None);
+        let stored = match open_optional(&txn, BLOBS)? {
+            Some(blobs) => blobs
+                .get(&key)
+                .map_err(backend)?
+                .map(|value| value.value().to_vec()),
+            None => None,
         };
-        let blob = format::decode_frame(KeySpace::Blobs, &key, value.value())
+        let value = match stored {
+            Some(value) => value,
+            // A pack moves the blob record of a marked revision into
+            // `pack_kept`.
+            None => {
+                let Some(kept) = marks::kept_of(&txn, oid, tid)? else {
+                    return Ok(None);
+                };
+                let corrupt = ZoeError::CorruptBlob { oid, tid };
+                match marks::split_kept(oid, tid, &kept, self.frames(), corrupt)? {
+                    (_, _, Some(blob)) => blob,
+                    (_, _, None) => return Ok(None),
+                }
+            }
+        };
+        let blob = self
+            .frames()
+            .decode(KeySpace::Blobs, &key, &value)
             .and_then(|frame| format::blob::decode_blob(&frame.data))
             .map_err(|e| {
                 let row = format!("blob record of oid {oid:?}, tid {tid:?}");
@@ -106,6 +131,10 @@ impl Backend for RedbBackend {
 
     fn last_tid(&self) -> Tid {
         Tid(self.last_tid.load(Ordering::Acquire))
+    }
+
+    fn frames(&self) -> &Frames {
+        RedbBackend::frames(self)
     }
 
     fn begin_write(&self) -> Result<Box<dyn WriteTxn + '_>> {
@@ -139,7 +168,7 @@ impl Backend for RedbBackend {
             }
             let row = range.next()?.map_err(backend).and_then(|(key, value)| {
                 bounds.next(key.value(), corrupt_txn)?;
-                Ok(Self::txn_row(key.value(), value.value()))
+                Ok(self.txn_row(key.value(), value.value()))
             });
             Some(row.unwrap_or_else(|e| {
                 failed = true;
@@ -169,7 +198,7 @@ impl Backend for RedbBackend {
         {
             let (key, value) = entry.map_err(backend)?;
             bounds.next_back(key.value(), corrupt_txn)?;
-            rows.push(Self::txn_row(key.value(), value.value())?);
+            rows.push(self.txn_row(key.value(), value.value())?);
         }
         Ok(rows)
     }
@@ -190,7 +219,7 @@ impl Backend for RedbBackend {
         {
             let (key, value) = entry.map_err(backend)?;
             bounds.next_back(key.value(), corrupt_record(oid))?;
-            let record = Self::record(oid, key.value(), value.value())?;
+            let record = self.record(oid, key.value(), value.value())?;
             history.push(RecordMeta {
                 tid: record.tid,
                 prev: record.prev,
@@ -207,7 +236,7 @@ impl Backend for RedbBackend {
         let split = format::record_key(oid, tid);
         let end = format::record_key(oid, Tid::MAX);
         let before = newest(&records, oid, &start..&split, |key, value| {
-            Self::record(oid, key, value)
+            self.record(oid, key, value)
         })?;
         // The key of the next record gives its serial. Its frame is
         // verified and not decoded: the load returns no byte of it.
@@ -219,7 +248,7 @@ impl Backend for RedbBackend {
             Some(entry) => {
                 let (key, value) = entry.map_err(backend)?;
                 inside(key.value(), split..=end, corrupt_record(oid))?;
-                Some(Self::verified(oid, key.value(), value.value())?)
+                Some(self.verified(oid, key.value(), value.value())?)
             }
             None => None,
         };
@@ -293,7 +322,7 @@ impl Backend for RedbBackend {
         let first = format::record_key(oid, Tid::ZERO);
         let last = format::record_key(oid, Tid::MAX);
         newest(&records, oid, &first..=&last, |key, value| {
-            Ok((oid, Self::record(oid, key, value)?))
+            Ok((oid, self.record(oid, key, value)?))
         })
     }
 
@@ -306,6 +335,18 @@ impl Backend for RedbBackend {
                 .map(Tid)
                 .ok_or_else(|| ZoeError::Format("pack watermark is not 8 bytes".to_owned())),
         }
+    }
+
+    fn stored_format(&self) -> Result<Option<StoredFormat>> {
+        let txn = self.db.begin_read().map_err(backend)?;
+        let name = {
+            let meta = txn.open_table(META).map_err(backend)?;
+            let name = meta.get(super::META_FORMAT).map_err(backend)?;
+            name.map(|v| String::from_utf8_lossy(v.value()).into_owned())
+                .unwrap_or_default()
+        };
+        let held = super::declared::held(&txn, false)?;
+        Ok(Some(StoredFormat { name, held }))
     }
 
     fn object_count(&self) -> Option<u64> {
@@ -352,7 +393,7 @@ impl Backend for RedbBackend {
         let txns = txn.open_table(TXNS).map_err(backend)?;
         let key = format::txn_key(tid);
         let row = match txns.get(&key).map_err(backend)? {
-            Some(value) => Self::txn_row(&key, value.value())?,
+            Some(value) => self.txn_row(&key, value.value())?,
             // A pack removes a row in the write that removes its last
             // index key.
             None if oids.is_empty() => return Ok(None),
@@ -366,7 +407,7 @@ impl Backend for RedbBackend {
                 .get(&key)
                 .map_err(backend)?
                 .ok_or(ZoeError::CorruptTxn { tid })?;
-            found.push((oid, Self::record(oid, &key, value.value())?.data));
+            found.push((oid, self.record(oid, &key, value.value())?.data));
         }
         Ok(Some((row, found)))
     }
@@ -529,7 +570,9 @@ impl Backend for RedbBackend {
         let Some(value) = sequences.get(name).map_err(backend)? else {
             return Ok(None);
         };
-        let end = format::decode_frame(KeySpace::Sequences, name.as_bytes(), value.value())
+        let end = self
+            .frames()
+            .decode(KeySpace::Sequences, name.as_bytes(), value.value())
             .and_then(|frame| format::decode_sequence(&frame.data))
             .map_err(|e| {
                 let corrupt = ZoeError::CorruptSequence {
@@ -582,6 +625,118 @@ impl Backend for RedbBackend {
 
     fn kv_row(&self, flavour: Flavour, row: &[u8]) -> Result<Option<Bytes>> {
         kv::row(&self.db, flavour, row)
+    }
+
+    fn write_derivations(&self, write: &DerivationWrite<'_>) -> Result<u64> {
+        self.write_derivations_with(write, &derivation::NoBacklog)
+    }
+
+    fn derivation_rows(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        reverse: bool,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        derivation::rows_of(&self.db, from, to, reverse, limit)
+    }
+
+    fn has_derivations(&self) -> Result<bool> {
+        derivation::has(&self.db)
+    }
+
+    #[cfg(feature = "testing")]
+    fn write_derivation_stored(&self, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
+        let Db::ReadWrite(db) = &self.db else {
+            return Err(ZoeError::ReadOnly);
+        };
+        let txn = db.begin_write().map_err(backend)?;
+        derivation::write_stored(&txn, key, bytes)?;
+        txn.commit().map_err(backend)
+    }
+
+    fn outbox_rows(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+        frames: bool,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        outbox::messages(&self.db, from, to, limit, frames)
+    }
+
+    fn consumer_rows(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        outbox::consumer_rows(&self.db, from, to, limit)
+    }
+
+    fn has_outbox(&self) -> Result<bool> {
+        outbox::has(&self.db)
+    }
+
+    fn mark_rows(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        marks::marks(&self.db, from, to, limit)
+    }
+
+    fn has_marks(&self) -> Result<bool> {
+        marks::has_marks(&self.db)
+    }
+
+    fn kept_rows(
+        &self,
+        from: Bound<&[u8; 16]>,
+        to: Bound<&[u8; 16]>,
+        limit: usize,
+    ) -> Result<Vec<([u8; 16], Bytes)>> {
+        marks::kept(&self.db, from, to, limit)
+    }
+
+    #[cfg(feature = "testing")]
+    fn write_mark_stored(&self, kept: bool, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
+        let Db::ReadWrite(db) = &self.db else {
+            return Err(ZoeError::ReadOnly);
+        };
+        let txn = db.begin_write().map_err(backend)?;
+        marks::write_stored(&txn, kept, key, bytes)?;
+        txn.commit().map_err(backend)
+    }
+
+    fn window_rows(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        window::rows(&self.db, from, to, limit)
+    }
+
+    #[cfg(feature = "testing")]
+    fn write_window_stored(&self, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
+        let Db::ReadWrite(db) = &self.db else {
+            return Err(ZoeError::ReadOnly);
+        };
+        let txn = db.begin_write().map_err(backend)?;
+        window::write_stored(&txn, key, bytes)?;
+        txn.commit().map_err(backend)
+    }
+
+    #[cfg(feature = "testing")]
+    fn write_outbox_stored(&self, consumers: bool, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
+        let Db::ReadWrite(db) = &self.db else {
+            return Err(ZoeError::ReadOnly);
+        };
+        let txn = db.begin_write().map_err(backend)?;
+        outbox::write_stored(&txn, consumers, key, bytes)?;
+        txn.commit().map_err(backend)
     }
 
     fn kv_rows(
@@ -648,9 +803,34 @@ impl Backend for RedbBackend {
         txn.delete_table(text::TEXT_TXN).map_err(backend)?;
         {
             let mut meta = txn.open_table(META).map_err(backend)?;
-            meta.insert(super::META_FORMAT, format::PREVIOUS_FORMAT_NAME)
+            meta.insert(super::META_FORMAT, format::FORMAT_3_NAME)
                 .map_err(backend)?;
         }
+        txn.commit().map_err(backend)
+    }
+
+    #[cfg(feature = "testing")]
+    fn create_table_for_test(&self, name: &str) -> Result<()> {
+        use super::declared::tables;
+        use crate::format::{outbox, window};
+        let Db::ReadWrite(db) = &self.db else {
+            return Err(ZoeError::ReadOnly);
+        };
+        let txn = db.begin_write().map_err(backend)?;
+        match name {
+            outbox::MESSAGES => txn.open_table(tables::OUTBOX).map(drop),
+            outbox::CONSUMERS => txn.open_table(tables::OUTBOX_CONSUMERS).map(drop),
+            outbox::DERIVATIONS => txn.open_table(tables::DERIVATIONS).map(drop),
+            window::WINDOW => txn.open_table(tables::PACK_WINDOW).map(drop),
+            window::MARKS => txn.open_table(tables::PACK_MARKS).map(drop),
+            window::KEPT => txn.open_table(tables::PACK_KEPT).map(drop),
+            _ => {
+                return Err(ZoeError::Backend(
+                    format!("format 5 declares no table {name}").into(),
+                ));
+            }
+        }
+        .map_err(backend)?;
         txn.commit().map_err(backend)
     }
 }

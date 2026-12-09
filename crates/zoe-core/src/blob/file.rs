@@ -5,6 +5,7 @@ use std::io::{self, Read, Write};
 use std::sync::{Arc, Weak};
 
 use crate::backend::BlobRecord;
+use crate::crypt::SealWriter;
 use crate::error::{Result, ZoeError};
 use crate::store::Opened;
 use crate::types::{Oid, Tid};
@@ -17,13 +18,53 @@ use crate::vfs::WriteFile;
 /// The file holds only a weak reference to its store, so it does not keep
 /// the store open. After the store is dropped, a write fails with
 /// `Closed`, and the next open of the store removes the file.
+///
+/// On an encrypted store, the file holds the sealed form of the blob from
+/// its first byte (ADR 0065, section 8). The hash and the size are those
+/// of the plain bytes.
 pub struct BlobFile {
     pub(super) store: Weak<Opened>,
     pub(super) name: String,
     /// The open file. It is `None` after `close`.
-    pub(super) file: Option<Box<dyn WriteFile>>,
+    pub(super) file: Option<Sink>,
     pub(super) hasher: blake3::Hasher,
     pub(super) size: u64,
+}
+
+/// The file of a new blob: the plain bytes on a plain store, the seal of
+/// the bytes on an encrypted store.
+pub(crate) enum Sink {
+    Plain(Box<dyn WriteFile>),
+    /// The seal keeps the plain bytes of one chunk in memory, and writes a
+    /// chunk only when it is sealed.
+    Sealed(Box<SealWriter<Box<dyn WriteFile>>>),
+}
+
+impl Sink {
+    /// Write the last chunk and the trailer of a sealed file, and return
+    /// the file.
+    pub(crate) fn finish(self) -> io::Result<Box<dyn WriteFile>> {
+        match self {
+            Sink::Plain(file) => Ok(file),
+            Sink::Sealed(seal) => seal.finish(),
+        }
+    }
+}
+
+impl Write for Sink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Sink::Plain(file) => file.write(buf),
+            Sink::Sealed(seal) => seal.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Sink::Plain(file) => file.flush(),
+            Sink::Sealed(seal) => seal.flush(),
+        }
+    }
 }
 
 impl BlobFile {
@@ -53,7 +94,8 @@ impl BlobFile {
     /// writes them to the file, and the next durable commit syncs them.
     pub(crate) fn close(mut self, store: &Arc<Opened>, sync: bool) -> Result<PendingBlob> {
         self.check_owner(store)?;
-        let mut file = self.file.take().expect("a blob file is closed once");
+        let sink = self.file.take().expect("a blob file is closed once");
+        let mut file = sink.finish()?;
         if sync {
             file.sync()?;
         } else {
@@ -141,12 +183,16 @@ impl Drop for PendingBlob {
 /// It hashes the bytes as it reads them. At the end of the file, it checks
 /// the size and the BLAKE3 hash against the blob record. A mismatch fails
 /// the read with `InvalidData`, and the error holds `CorruptBlob`. A
-/// reader that stops before the end checks nothing.
+/// reader that stops before the end checks nothing. On an encrypted store,
+/// it reads the plain bytes of the sealed file, and a chunk that does not
+/// open fails the read the same way.
 pub struct BlobReader {
     pub(super) file: Box<dyn Read + Send>,
-    pub(super) hasher: blake3::Hasher,
+    /// The hash of the bytes read, or `None` for a reader from an offset,
+    /// which checks only the size.
+    pub(super) hasher: Option<blake3::Hasher>,
     pub(super) record: BlobRecord,
-    /// The number of bytes read.
+    /// The number of bytes of the blob before the place of the reader.
     pub(super) read: u64,
     pub(super) oid: Oid,
     pub(super) tid: Tid,
@@ -164,17 +210,27 @@ impl BlobReader {
 
 impl Read for BlobReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.file.read(buf)?;
+        let n = match self.file.read(buf) {
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                return Err(self.corrupt());
+            }
+            other => other?,
+        };
         if n == 0 && !buf.is_empty() {
             let intact = self.read == self.record.size
-                && *self.hasher.finalize().as_bytes() == self.record.hash;
+                && self
+                    .hasher
+                    .as_ref()
+                    .is_none_or(|hasher| *hasher.finalize().as_bytes() == self.record.hash);
             return if intact { Ok(0) } else { Err(self.corrupt()) };
         }
         self.read += n as u64;
         if self.read > self.record.size {
             return Err(self.corrupt());
         }
-        self.hasher.update(&buf[..n]);
+        if let Some(hasher) = &mut self.hasher {
+            hasher.update(&buf[..n]);
+        }
         Ok(n)
     }
 }

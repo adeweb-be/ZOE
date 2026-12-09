@@ -4,8 +4,8 @@ The `zoedb` wheel gives the package `zoe`. The extension module `zoe._zoe` holds
 
 | Module | What it gives |
 | --- | --- |
-| `zoe` | `Storage`, `WrongThread`, `__version__` |
-| `zoe.storage` | the module of `zoe.Storage` and `zoe.WrongThread` |
+| `zoe` | `Storage`, `WrongThread`, `EncryptionKeyError`, `fork`, `__version__` |
+| `zoe.storage` | the module of `zoe.Storage`, `zoe.WrongThread` and `zoe.EncryptionKeyError` |
 | `zoe.zeo` | `ClientStorage`, `Sequence`, `EXTENSIONS` |
 | `zoe.kv` | `Namespace`, `scan_all`, `SCAN_LIMIT`, `MAX_KEY`, `MAX_TTL` |
 | `zoe.policy` | `MergePolicy`, `validate`, `install`, `read`, and the constants of a merge policy |
@@ -16,17 +16,20 @@ The `zoedb` wheel gives the package `zoe`. The extension module `zoe._zoe` holds
 | `zoe.testing` | the test layers and `ZoeServer` |
 | `zoe.plone` | the Plone integration, with the extra `zoedb[plone]` |
 
-`import zoe` does not import ZODB. `zoe.Storage` and `zoe.WrongThread` import `zoe.storage`, and so ZODB, at their first use.
+`import zoe` does not import ZODB. `zoe.Storage`, `zoe.WrongThread` and `zoe.EncryptionKeyError` import `zoe.storage`, and so ZODB, at their first use.
 
 ## `zoe.Storage`
 
 ```python
 zoe.Storage(
-    path, *, read_only=False, lock_timeout=None, blob_dir=None, pack_gc=True,
+    path, *, read_only=False, lock_timeout=None, blob_dir=None, pack_gc=True, pack_retention=0,
     compression=None, cache_size=None, max_record_size=None, max_transaction_size=None,
     max_blob_size=None, staging_memory=None, quota=None, structural_merges=None,
     structural_merge_classes=None, posting_dicts=None, resolution_log=None, early_locks=False,
-    early_lock_classes=None, native_reader=True,
+    early_lock_classes=None, native_reader=True, outbox_max_age=None,
+    encryption_key_file=None, encryption_key_command=None, plain_blob_dir=None,
+    plain_blob_cache_size=None, read_sets=None, read_sets_limit=None, conflict_log=None,
+    conflict_log_size=None,
 )
 ```
 
@@ -39,6 +42,7 @@ A ZODB storage in the directory `path`, in this process. The open creates the di
 | `lock_timeout` | `None`, the default of the store: 10 seconds | The longest time, in seconds, that a vote waits for the lock of an object. A longer wait raises `ConflictError`. |
 | `blob_dir` | `None`, `blobs` in `path` | The directory of the blob files, in ZODB's BushyLayout. The store does not record it. A store with blobs refuses a `blob_dir` without the layout file of its blobs with `StorageError`. |
 | `pack_gc` | `True` | With `False`, a pack removes old revisions only, as the `pack-gc` of FileStorage does. |
+| `pack_retention` | `0`, no window | The days of the retention window of each pack that the storage runs, an `int`, 0 or more. Above 0, a pack moves the rows that it removes into a window, which `zoe pack --revert` gives back, with the storage closed, until the window closes. No read sees the window. The storage closes each window that is due once a minute. A negative value raises `ValueError`. |
 | `compression` | `None`, the default of the store: `"none"` | `"none"`, `"zstd"` or `"zstd:LEVEL"`. Another value raises `ValueError`. |
 | `cache_size` | `None`, the default of the store: 1 GiB | The most bytes that the page cache of the store holds, an `int`, 0 or more. The page cache is a term of the resident memory of the process. |
 | `max_record_size` | `None`, no limit | The longest pickle that the store takes, an `int` of bytes, 1 or more. A longer pickle raises `StorageError` at its `store`, whose text names `max-record-size`, and stages nothing. A restore transaction checks no size limit. 0 raises `ValueError`. |
@@ -46,13 +50,22 @@ A ZODB storage in the directory `path`, in this process. The open creates the di
 | `max_blob_size` | `None`, no limit | The longest blob that the store takes, an `int` of bytes, 1 or more. A longer blob raises `StorageError` at its `storeBlob`, whose text names `max-blob-size`. 0 raises `ValueError`. |
 | `staging_memory` | `None`, the default of the store: 16 MiB | The most bytes of staged pickles that one transaction keeps in memory, an `int`, 0 or more. The other pickles go to a spill file in `staging/` of the store. |
 | `quota` | `None`, no quota | The quota of the store, an `int` of bytes, 1 or more. A `tpc_vote` that stores a record or a blob while the store holds its quota or more raises `StorageError`, whose text names the path of the store and `quota`. It writes nothing and holds no lock. A read, a pack and an undo never check it, so a pack can free room. The quota counts the keys and the values of the rows of the store, the commits of the write-ahead log as the rows that they become, and the blob files. The disk use is higher by the overhead of redb. 0 raises `ValueError`. |
+| `outbox_max_age` | `None`, 7 days | The longest time, in seconds, that a consumer of the outbox can fall behind: a sweep step drops a live consumer whose oldest message after its position is older, and logs a warning under the logger `zoe.storage`. |
 | `structural_merges` | `None`, `"on"` | The mode of tier 1: `"on"`, `"shadow"` or `"off"`. |
 | `structural_merge_classes` | `None` | A dict of class, as `module.name`, to its own mode of tier 1. |
 | `posting_dicts` | `None`, `"off"` | The mode of the posting-dict rule and the first-key rule of ADR 0042. |
 | `resolution_log` | `None` | A file that gets one JSON line for each result of tier 1. A shadow mode without it raises `ValueError`. |
+| `read_sets` | `None`, 0 | The share of the transactions of a Connection that send their read set in the transaction extension, a number from 0 to 1 (ADR 0068). With 0, a transaction does and sends nothing more. A read-only storage sends none. Another value raises `ValueError`. |
+| `read_sets_limit` | `None`, 4,000 | The most pairs of an oid and a serial of one read set, an `int` from 1 to 4,000. A longer read set is not sent. Another value raises `ValueError`. |
+| `conflict_log` | `None` | A file that gets one record for each conflict of a vote of the storage, with the pickles of the transaction, for `zoe replay` (ADR 0068). The storage creates it with the mode 0600, opens it in append mode and never syncs it. A conflict that `_p_resolveConflict` refuses gets a record too. A key source or an encrypted store raises `ValueError`. A read-only storage opens no file. |
+| `conflict_log_size` | `None`, 1 GiB | The most bytes of the file of `conflict_log`, an `int`, 1 or more. A record that would pass it is not written, and the logger `zoe.storage` gets one warning. |
 | `early_locks` | `False` | Turn on the early write-intent locks of ADR 0044, part B, for the classes of `early_lock_classes`. |
 | `early_lock_classes` | `None` | The hot classes, each as `module.name`. Each must be a leaf record. A class of tier 1 raises `ValueError`. |
 | `native_reader` | `True` | With `True`, `zoe.reader.install` and `zoe.plone` give the reader of ZOE to the connections of a database on the storage; with `False`, they give nothing. The storage keeps it as the attribute `native_reader`. |
+| `encryption_key_file` | `None` | A file that holds the wrapping key of an encrypted store (ADR 0065): 64 hexadecimal digits or the base64 of 32 bytes. A new store with a key is encrypted, and no payload reaches its files in plain bytes. See [Encryption at rest](../guide/encryption.md). |
+| `encryption_key_command` | `None` | A command that prints the wrapping key. The storage runs it with no shell at the open. It does not go with `encryption_key_file`. Without both, the key comes from `ZOE_ENCRYPTION_KEY_FILE`, `ZOE_ENCRYPTION_KEY_COMMAND` or the key text in `ZOE_ENCRYPTION_KEY`. |
+| `plain_blob_dir` | `None` | The directory in which an encrypted store makes its plain blob directory (ADR 0065, section 8), else `ZOE_PLAIN_BLOB_DIR`, else `XDG_RUNTIME_DIR`: a new directory of mode `0700` for the read-only plain copies that `loadBlob` gives and for `temporaryDirectory()`. It stays after `close`, and goes when Python frees the storage. It holds plain blob bytes: put it on a file system in memory. A directory in the store folder or in the blob directory raises `StorageError`. Without a place, the open of an encrypted store with blobs, or of a fork whose base has blobs, raises `StorageError`, which names `plain-blob-dir`. |
+| `plain_blob_cache_size` | `None` | The bound of the plain copies, in bytes; `None` is 256 MiB. The oldest copies go first, but not a copy that `loadBlob` gave in the last minute. |
 
 It implements `IBlobStorageRestoreable`, `IStorageCurrentRecordIteration`, `IStorageIteration`, `IStorageUndoable` and `IExternalGC`, and the interfaces that they extend: `IStorage`, `IBlobStorage` and `IStorageRestoreable`. Its methods beyond these interfaces:
 
@@ -66,6 +79,20 @@ It implements `IBlobStorageRestoreable`, `IStorageCurrentRecordIteration`, `ISto
 | `text_query(catalog, tid, clause, filter=None)` | Answer a text clause, a dict in the form of ADR 0060, section 12, without `k`, on the text index of `catalog`, as of the snapshot that ends before `tid`. `filter` is `None` or the rids of the result set. Return a dict: `tid`, `r`, every hit in the filter in rid order, and `sc`, the integer score of each. `unavailable` and `too_large` raise `zoe.storage.Unavailable`, `packed` and `cleared` raise `ReadConflictError`, `corrupt` raises `StorageSystemError`. A clause of another form raises `ValueError`. A text clause in a plan of `catalog_query` raises the same errors, and its reply gets `sc` when the plan has no sort. The call releases the GIL. |
 | `text_info(catalog, index, tid, rid=None)` | Return a dict: `tid`, `docs`, the documents of the index at the snapshot, `words`, the distinct words of the index at its tid, and `lang` and `text`, the live text of `rid` at the snapshot, or `None`. The errors raise as for `text_query`. |
 | `text_supported()` | Return `True`: a `zoe.Storage` serves the text calls. |
+| `derivation_put(oid, tid, kind, name, value, keep=None)` | Put `value` under `(oid, tid, kind, name)`, outside any transaction (ADR 0064). `oid` and `tid` are 8 bytes, `kind` a str, `name` and `value` bytes. `keep` is the retention of the kind in seconds, or `None`: the put also removes the values of `oid` and `kind` that are dead for more than `keep` seconds. The put takes no lock, sends no invalidation and makes no vote fail. A record that the store does not hold, or holds as a deletion, raises `ValueError`, and so does a name that is not UTF-8. |
+| `derivation_get(oid, tid, kind, name)` | Return the value as bytes, or `None`. A damaged value raises `zoe.storage.CorruptDerivation`. |
+| `derivation_list(oid, kind)` | Return the values of `oid` and `kind`, of all its records: a list of `(tid, name, length)`, newest tid first, at most 1,000. |
+| `derivation_delete(oid, tid, kind, name)` | Remove a value. |
+| `derivation_drop(kind, limit=1000)` | Remove at most `limit` values of `kind` in the whole store, and return the number removed. Call it again until it returns 0. |
+| `derivations_supported()` | Return `True`: a `zoe.Storage` has derivations. |
+| `outbox_put(topic, payload, transaction)` | Stage the message `payload`, bytes of at most 1 MiB, on `topic` in `transaction` (ADR 0064). The message commits or aborts with the transaction. `topic` is the bytes of UTF-8 text of 1 to 255 bytes. A transaction stages at most 1,000 messages and 1 MiB of payloads in all: the message past either bound raises `StorageError` and stages nothing. A read-only storage raises `ReadOnlyError`. |
+| `outbox_subscribe(topic, consumer)` | Subscribe the consumer `consumer` of `topic`, and return its position, 8 bytes: the last commit for a new consumer, its position for a live one. A dropped consumer becomes live again at the last commit, with a warning under the logger `zoe.storage`. |
+| `outbox_read(topic, consumer, after=None, limit=1000)` | Return the messages after `after`, a tid, or after the position: a list of `(tid, index, payload)`, in commit order, in whole transactions only: the messages of the first transaction whole, also when they pass `limit`, then the messages of each next transaction while the count stays at or below `limit` (at most 1,000) and the payloads at or below 1 MiB. It moves no position. An unknown consumer raises `ValueError`, and a dropped one `zoe.storage.ConsumerDropped`. |
+| `outbox_acknowledge(topic, consumer, tid)` | Move the position to `tid`, never back, and return the position. The position is durable when the call returns. A `tid` after the last commit raises `ValueError`. |
+| `outbox_unsubscribe(topic, consumer)` | Remove the consumer. |
+| `outbox_supported()` | Return `True`: a `zoe.Storage` has the outbox. |
+| `keep_revision(oid, tid, owner, transaction)` | Mark the revision of `oid` at `tid` for `owner` in `transaction`, so that no pack removes it (ADR 0066, section 7). `oid` is 8 bytes, `tid` 8 bytes or `None` for the record that the transaction stores for `oid`, and `owner` a str of 1 to 255 bytes of UTF-8. The mark commits or aborts with the transaction, takes no lock and never conflicts. A pack that would remove a marked revision moves it aside: `loadSerial` and `loadBlob` still give it, and no other read sees it. The mark keeps the record and its blob, nothing that the record refers to. The vote raises `POSKeyError` when the revision is not there or is a deletion, and `tpc_finish` when a pack removed it after the vote. A bad owner raises `ValueError`, another type `TypeError`, a read-only storage `ReadOnlyError`, and a fork `StorageError`. |
+| `release_revision(oid, tid, owner, transaction)` | Remove the mark of `owner` on the revision of `oid` at `tid` in `transaction`. A release never fails at the vote or at the finish, also for a mark that is not there. The next pack removes a kept revision that no mark names. It refuses the calls that `keep_revision` refuses. |
 | `kv_get(flavour, name, key)` | Return the last committed value of `key` in the namespace `name` of `flavour`, `"ephemeral"` or `"durable"`, or `None`. |
 | `kv_scan(flavour, name, start=None, stop=None, limit=1000)` | Return the pairs `(key, value)` in the byte order of the keys, from `start` (included) to `stop` (excluded), at most `limit` and at most 1,000. |
 | `kv_generation(name)` | Return the generation of the durable namespace `name`: the 8 bytes of the tid of the last commit that wrote it. |
@@ -75,15 +102,34 @@ It implements `IBlobStorageRestoreable`, `IStorageCurrentRecordIteration`, `ISto
 | `unlock_intent(owner=None)` | Release every early write-intent lock of the owner. |
 | `new_intent_owner()` | Return a new owner of early write-intent locks. |
 | `bind_intent_owner(owner)` | Make `owner` the owner of the intent locks that the next `tpc_begin` of the calling thread adopts. `None` gives the default owner back. |
+| `fork(path, *, durable=True)` | Make a fork of the store at its last transaction in the new folder `path`, and return the storage of the fork, of the class of the storage (ADR 0063). The fork reads this store as of its last transaction, and writes only in `path`. While the fork is open, a pack of this store stops at the fork tid. With `durable=False`, the fork syncs no file: use it for a fork that a test throws away. See [Forks](../guide/forks.md). |
 | `cleanup()` | Close the storage and remove the store directory and the blob directory, as `cleanup` of FileStorage does. |
 
 Use `zoe.kv.Namespace` for the KV namespaces in an application: it joins the transaction of a connection.
 
 The open installs handlers of SIGTERM and SIGHUP that close the stores of the process, each only when the action of the signal is the default (ADR 0031).
 
+A fork folder opens as any store folder, read-only too. A `pack` of a fork raises `StorageError`.
+
+An encrypted store opens only with its key. A missing key, a wrong key, a key for a plain store and a source that gives no key raise `zoe.EncryptionKeyError`. An encrypted store seals its blob files, and gives ZODB its blobs in the plain blob directory of `plain_blob_dir`.
+
+`storeBlob` moves the file into `temporaryDirectory()` with ZODB's `rename_or_copy_blob`, as ZODB's blob storages do: by rename, else by a copy that it logs on the logger `ZODB.blob.copied`. `loadBlob`, `openCommittedBlobFile` and `temporaryDirectory` work after `close`, as on ZODB's blob storages; every other call of a closed storage raises `StorageError`. On an encrypted store, `loadBlob` of a closed storage gives a plain copy that the plain blob directory holds, the copy of a blob that the storage stored or loaded included, and raises `StorageError` without one.
+
+## `zoe.fork`
+
+```python
+zoe.fork(base, path, *, at=None, base_blob_dir=None)
+```
+
+Make a fork of the closed store in the folder `base`, in the new folder `path`, and return the fork tid as 8 bytes (ADR 0063). The fork tid is the newest tid of the base at or before `at`, 8 bytes, or the last tid of the base. `base_blob_dir` is the blob directory of the base when it is not `blobs` in `base`. A folder `path` that holds a file raises `OSError`. A missing base, a base that a writer holds, a base packed after the fork tid and an `at` before the first transaction of the base raise `StorageError`, and the call writes nothing. It is `zoe fork` of the command line (see [Forks](../guide/forks.md)). The key of an encrypted base comes from `ZOE_ENCRYPTION_KEY_FILE`, `ZOE_ENCRYPTION_KEY_COMMAND` or `ZOE_ENCRYPTION_KEY`, and the fork is encrypted with a data key of its own.
+
 ## `zoe.WrongThread`
 
 A subclass of `StorageTransactionError`. Only the thread that calls `tpc_begin` can call `store`, `checkCurrentSerialInTransaction` and `tpc_vote` in the transaction. Another thread gets `WrongThread`, and the call changes nothing. Any thread can call `tpc_finish` and `tpc_abort`.
+
+## `zoe.EncryptionKeyError`
+
+A subclass of `StorageError`, in `zoe.storage` (ADR 0065). The open of `zoe.Storage` raises it when the store is encrypted and no key was given, when a key was given for a plain store, when the key is not the key of the store, and when the source of the key fails: a file that does not read, a command that fails, runs more than 30 seconds or prints no key, two sources. The text gives the key ids and names the source, never a key.
 
 ## `zoe.storage.Unavailable`
 
@@ -93,13 +139,18 @@ A subclass of `StorageError`. The text index of a catalog cannot answer a text q
 
 | Name | What it is |
 | --- | --- |
-| `ClientStorage(*args, native=None, early_locks=False, early_lock_classes=None, **kw)` | A subclass of `ZEO.ClientStorage.ClientStorage`, with the same arguments. `<zoeclient>` opens it. By default, the native client of the Rust crate `zoe-client` runs inside. `native=False` keeps the asyncio client of ZEO. A subclass of `ClientStorage` keeps the asyncio client of ZEO, and `native=True` on it raises `TypeError`. `early_locks=True` needs the native client. The instance keeps the key `native-reader` of `<zoeclient>` as `native_reader`, `True` by default. |
+| `ClientStorage(*args, native=None, early_locks=False, early_lock_classes=None, **kw)` | A subclass of `ZEO.ClientStorage.ClientStorage`, with the same arguments. `<zoeclient>` opens it. By default, the native client of the Rust crate `zoe-client` runs inside. `native=False` keeps the asyncio client of ZEO. A subclass of `ClientStorage` keeps the asyncio client of ZEO, and `native=True` on it raises `TypeError`. `early_locks=True` needs the native client. The instance keeps the key `native-reader` of `<zoeclient>` as `native_reader`, `True` by default. Both modes take `read_sets` and `read_sets_limit`, as `zoe.Storage` does, and read `ZOE_READ_SETS` and `ZOE_READ_SETS_LIMIT` when they are not given; a read-only client sends no read set. |
 | `ClientStorage.sequence(name)` | The sequence `name` of the store, a `Sequence`. It needs a server that accepted the extension `sequences`. |
 | `ClientStorage.kv_supported()`, `kv_get`, `kv_scan`, `kv_generation`, `kv_set`, `kv_delete` | The KV namespaces of the store, as on `zoe.Storage`. They need a server that accepted the extension `kv`. Without it, each raises `ZODB.POSException.Unsupported`, and `kv_supported()` returns `False`. |
 | `ClientStorage.catalog_query(catalog, tid, plan, overlay=None)` | The native mode only: a catalog query of the catalog mirror of `zoe serve`, through the extension `catalog_query` (ADR 0059, section 9), with the arguments and the reply of `zoe.Storage.catalog_query`, the transaction overlay included. `rows` keeps the msgpack of each row until the row is read. A plan or an overlay of another form raises `ValueError`, and the connection stays open. Without the extension, it raises `ZODB.POSException.Unsupported`. The asyncio mode has no such method. |
 | `ClientStorage.catalog_supported()` | The native mode only: return `True` when the server accepted the extension `catalog_query`. While the client has no server, it returns the answer of the last server. |
 | `ClientStorage.text_set`, `text_unindex`, `text_clear`, `text_query`, `text_info` | The native mode only: the text calls of `zoe.Storage` through the extension `text` of `zoe serve` (ADR 0060), with the same arguments, replies and errors. The server reports an error of a delta at the vote. Without the extension, they raise `ZODB.POSException.Unsupported`. The asyncio mode has none. |
 | `ClientStorage.text_supported()` | The native mode only: return `True` when the server accepted the extension `text`. |
+| `ClientStorage.derivation_put`, `derivation_get`, `derivation_list`, `derivation_delete`, `derivation_drop` | The derivations of `zoe.Storage` through the extension `derivations` of `zoe serve` (ADR 0064), with the same arguments, replies and errors. The client caches no value. Without the extension, they raise `ZODB.POSException.Unsupported`. In the asyncio mode, they always raise `Unsupported`. |
+| `ClientStorage.derivations_supported()` | Return `True` when the server accepted the extension `derivations`; `False` in the asyncio mode. While the client has no server, it returns the answer of the last server. |
+| `ClientStorage.outbox_put`, `outbox_subscribe`, `outbox_read`, `outbox_acknowledge`, `outbox_unsubscribe` | The native mode only: the outbox of `zoe.Storage` through the extension `outbox` of `zoe serve` (ADR 0064), with the same arguments, replies and errors. A read gives only the commits that the server published. |
+| `ClientStorage.outbox_supported()` | Return `True` when the server accepted the extension `outbox`; `False` in the asyncio mode, whose outbox methods raise `Unsupported`. |
+| `ClientStorage.keep_revision`, `release_revision` | The native mode only: the marks of `zoe.Storage` through the extension `marks` of `zoe serve` (ADR 0066, section 7), with the same arguments. An owner that is not a str raises `TypeError` at the call; the other errors come at the vote, `ValueError` of a bad owner included. Without the extension, and in the asyncio mode, they raise `ZODB.POSException.Unsupported`. |
 | `Sequence(storage, name)` | A named counter of the store of a `ClientStorage`. `next()` returns the next value. Without the extension `sequences`, `next()` raises `Unsupported`. |
 | `EXTENSIONS` | The extensions that each connection declares: `sequences`, `lock_intent`, `kv`, and `trace_context` when the package `opentelemetry` is installed. The native client also declares `server_writes`. |
 
@@ -118,6 +169,37 @@ The native client speaks only the msgpack protocol `M5`. A stock ZEO server need
 | `delete(key)` | Delete `key` in the current transaction. |
 
 The namespaces keep no history: a read gives the last committed value, not the value at the snapshot of the connection. The writes commit with the objects of the transaction, and an abort drops them.
+
+## `zoe.derivations`
+
+The derivations of a store (ADR 0064): values of one record, under a kind and a name, that the store writes outside any transaction. Each function takes a storage: a `zoe.Storage`, or a `zoe.zeo.ClientStorage` whose server accepted `derivations`. Another storage, a `DemoStorage` too, raises `Unsupported`. A name is bytes, or a str that the module gives as UTF-8. The calls run on any thread, also during a transaction of that thread.
+
+| Function | What it does |
+| --- | --- |
+| `put(storage, oid, tid, kind, name, value, keep=None)` | Put `value` under the key, with the retention `keep` in seconds, as `derivation_put` does. |
+| `get(storage, oid, tid, kind, name)` | Return the value, or `None`. |
+| `list(storage, oid, kind)` | Return `(tid, name, length)` of each value of `oid` and `kind`, newest tid first. |
+| `delete(storage, oid, tid, kind, name)` | Remove a value. |
+| `drop(storage, kind, limit=1000)` | Remove at most `limit` values of `kind`, and return the number removed. |
+
+## `zoe.storage.CorruptDerivation`
+
+A subclass of `StorageError`. A derivation does not read: a part fails its checksum, a part is missing, or the parts do not give the length of the value. The text names the oid, the tid, the kind and the name, never the bytes. `derivation_get` and `derivation_list` raise it, on `zoe.Storage` and on `zoe.zeo.ClientStorage`, never an absent value.
+
+## `zoe.outbox`
+
+The transactional outbox of a store (ADR 0064). A transaction stages messages, and the consumers of their topic get each message at least once after the commit. The storage is a `zoe.Storage`, or a `zoe.zeo.ClientStorage` whose server accepted `outbox`; another storage, a `DemoStorage` included, raises `Unsupported`. A topic and the name of a consumer are a str or the bytes of UTF-8 text, of 1 to 255 bytes.
+
+| Name | What it does |
+| --- | --- |
+| `put(connection, topic, payload)` | Stage the message `payload`, bytes of at most 1 MiB, on `topic` in the current transaction of `connection`. It commits with the objects of the transaction, also in a transaction that changes no object, and an abort or the rollback of a savepoint drops it. A transaction holds at most 1,000 messages and 1 MiB of payloads in all: the commit of a transaction past either bound raises `StorageError`, and nothing of the transaction commits. |
+| `Consumer(storage, topic, name)` | The consumer `name` of `topic`. `subscribe()` returns its position; `read(after=None, limit=1000)` returns `(tid, index, payload)` of the messages after its position or after `after`, in whole transactions only, so the first transaction comes whole also when it holds more than `limit` messages; `acknowledge(tid)` moves its position and returns it; `unsubscribe()` removes it. |
+
+A consumer reads, does its work, then acknowledges the tid of the last message that it handled. After a crash it reads from its position again. A message goes when every live consumer of its topic passed it. A consumer that falls behind by more than `outbox-max-age` is dropped: its reads raise `ConsumerDropped` until it subscribes again.
+
+## `zoe.storage.ConsumerDropped`
+
+A subclass of `StorageError`. The sweep dropped the consumer, because the oldest message after its position is older than `outbox-max-age`. The text names the topic and the consumer. `outbox_read` and `outbox_acknowledge` raise it, of `zoe.Storage` and of the native client, until `outbox_subscribe` makes the consumer live again at the last commit.
 
 ## `zoe.policy`
 
@@ -146,6 +228,15 @@ A policy is a dict with the key `classes` and, as switches, `structural_merges`,
 | `LockingConnection` | A ZODB `Connection` that takes the early write-intent locks of the hot classes of its storage. |
 | `hot_classes(early_locks, classes)` | Return the hot classes of a storage, as a frozenset of `module.name`, or `None` when `early_locks` is false. |
 | `install()` | Put the methods of `LockingConnection` on `ZODB.Connection.Connection`, once per process. A storage with early locks calls it at its open. |
+| `READ_SET` | `"zoe.read_set"`, the key of the read set in the transaction extension (ADR 0068): 8 bytes of an oid and 8 bytes of its serial for each pair, in oid order. |
+| `ReadSetConnection` | A ZODB `Connection` that sends the read set of a sampled transaction to its storage, in a copy of the extension of the transaction. |
+| `install_read_sets()` | Put the methods of `ReadSetConnection` on `ZODB.Connection.Connection`, once per process. A storage with `read_sets` above 0 calls it at its open. |
+
+## `zoe.replay`
+
+| Name | What it is |
+| --- | --- |
+| `vote(fork, line, script=None)` | The vote of `zoe replay --python` (ADR 0068, section 5). Open the fork in the directory `fork` with the modes of the record `line`, one line of a conflict log, store the transaction of the record on a ZODB database, vote with the resolver of ZODB and abort. Run the Python file `script` before the abort, with the globals `db`, `record` and `raised`. Return the raised conflict as `(error, oid, class_name, serials)`, or `None` when the vote passed. The console script `zoe` calls it; a site does not. |
 
 ## `zoe.reader`
 
@@ -165,6 +256,8 @@ Test support. It needs the test extra of ZODB, and ZEO for the layers of the ser
 | Name | What it is |
 | --- | --- |
 | `STORAGE_LAYER`, `StorageLayer` | A layer of zope.testrunner. In each test, the default storage of ZODB is a `zoe.Storage` in a new directory. |
+| `fork(storage)` | Make a fork of the `zoe.Storage` `storage` at its last transaction, for a test, and return the storage of the fork, of the class of `storage` (ADR 0063, section 9). The fork syncs no file. It lives in a new folder under `zoe-forks-UID` in the temporary directory, and its close removes the folder. `storage` stays open and can commit; the fork does not see those commits. The first fork of a process removes the forks that a process which ended left. Another storage raises `TypeError`. |
+| `FORK_LAYER` | A layer of zope.testrunner whose tests each run on a fork of the store of the layer. `setUp` opens a `zoe.Storage` in a new directory, `FORK_LAYER.storage`, and a database on it, `FORK_LAYER.db`: a layer above commits its fixture through `db`. In each test, the default storage of ZODB, as for `STORAGE_LAYER`, is a new fork of `storage` at its last transaction. `testTearDown` closes the forks of the test, so a test sees no commit of another test, and the store of the layer gets none. |
 | `StorageTestCase` | The base class of the storage suites of ZODB. |
 | `ZoeServer(path=None, args=(), env=None, log=None)` | A `zoe serve` process for a test. `ZoeServer.binary()` gives the binary: `ZOE_BINARY`, else the debug build of the repository. `start`, `stop` and `kill` drive it. As a context manager, it starts the server and kills it at the end. |
 | `ZEO_LAYER`, `ZeoLayer` | A layer in which the test forker of ZEO starts `zoe serve` in place of a ZEO server. |
@@ -188,7 +281,8 @@ The Plone integration, with the extra `zoedb[plone]`. Plone loads its `configure
 | `zoe.plone.catalog` | `install`, `installed`, `uninstall`, `MODES`, `NAMESPACE`: the catalog backend (ADR 0059). It hooks `Catalog.search`, answers a query on FieldIndex, KeywordIndex, DateIndex, DateRangeIndex, BooleanIndex, UUIDIndex, ExtendedPathIndex and `ZoeSecurityIndex`, and a listing of one folder sorted on the `GopipIndex` of plone.folder, from the catalog mirror of the store, inside a transaction that changed the catalog too (with the transaction overlay), and writes the registration key of the catalog of each site to the durable namespace `zoe.catalog`. It sends the text clause of a `ZoeTextIndex` in the plan, and writes the settings of a `ZoeTextIndex` that `Catalog.addIndex` adds or `Catalog.delIndex` removes; `Catalog.delIndex` stages a clear delta of the index first. `uninstall()` raises `Unsupported` while a catalog of the databases of the process holds a `ZoeTextIndex`. `catalog.zcml` or `ZOE_PLONE_BACKENDS=catalog` installs it; `ZOE_PLONE_CATALOG_MODE` gives its mode, `on` or `compare`. |
 | `zoe.plone.catalog_repair` | `find_damage`, `repair`, `RepairView`, `ROW_INDEXES`, `SAMPLE`: the repair of a damaged catalog for the catalog mirror. `find_damage(catalog)` takes the `portal_catalog` tool of a site, writes nothing, and gives for each kind of damage (`duplicates`, `stale_uids`, `orphan_data`, `ghosts`, `uuid_entries`, `half_catalogued`) its count and its first `SAMPLE` rids with their paths, the `Length` of the catalog against `len(data)`, and `damaged`. `repair(catalog, dry_run=True)` gives that report with a dry run; else it repairs each kind in the current transaction, which the caller commits, and adds `repaired` to each kind, `unrepaired` and `mirror` (`next_open`, `commit` or `None`). `RepairView` is the view `@@zoe-catalog-repair`. |
 | `zoe.plone.security` | `ZoeSecurityIndex`, `install`, `installed`, `uninstall`: the security backend (ADR 0061). `ZoeSecurityIndex` takes the place of the `KeywordIndex` `allowedRolesAndUsers` and keeps the inherited inputs of each entry, so a share or a transition of a folder writes the entry of the folder alone; the catalog mirror and the Python path resolve the value of each entry through its containers. `install()` replaces `reindexObjectSecurity` and `deleteLocalRoles` of CMFCore in the process and puts the index into each catalog, in a thread under the lease of the site; `uninstall()` gives the stock methods and the stock index back. `security.zcml` or `ZOE_PLONE_BACKENDS=security` installs it, in every instance of the site. |
+| `zoe.plone.scales` | `ScaleStorage`, `install`, `installed`, `uninstall`, `KIND`, `TOPIC`, `CONSUMER`, `LEASE`, `KEEP`: the scales of plone.scale as derivations of the store (ADR 0064, section 10). `ScaleStorage(context, modified=None)` is a subclass of the `AnnotationStorage` of plone.scale: `pre_scale`, `scale` and `get_or_generate` read and put the values of the kind `plone.scale` (`KIND`) of the record of the context, named by the uid of stock plone.scale, and write no object. A context that is not persistent, or on a storage without derivations, a `DemoStorage` included, takes the code of `AnnotationStorage`. A fork keeps derivations. `install()` puts `ScaleStorage` in the place of the stock adapter `IImageScaleStorage` of `(*, *)` in the global registry, and registers the subscriber of the saves, which stages a message on the topic `TOPIC` of the outbox, and the subscriber of `IDatabaseOpenedWithRoot`, which subscribes the consumer `CONSUMER` and starts the worker of each database, under the lease of the ephemeral namespace `LEASE`. `uninstall(drop=False)` gives the stock adapter back and stops the workers; with `drop`, it also removes the values of `KIND`. `KEEP` is the retention of a dead value, 86,400 s. `scales.zcml` or `ZOE_PLONE_BACKENDS=scales` installs it, in every instance of the site. |
 | `zoe.plone.textindex` | `ZoeTextIndex`, `translate`, `settings_changed`, `install_text`, `uninstall_text`, `NAMESPACE`, `MODES`, `TEXT_INDEXES`, `BOOSTS`, `BATCH_SIZE`, `PENDING`: the native text index of a catalog (ADR 0060). `ZoeTextIndex(id, extra=None, caller=None)` is a ZCatalog index class, meta type `ZoeTextIndex`. `extra` gives `indexed_attrs` or `doc_attr` (the attributes, separated by commas; the id by default), `lexicon_id` (a ZCTextIndex lexicon of `caller`, whose pipeline parses the queries; a missing one raises `LookupError`), `mode` (`enhanced`, the default, or `compat`: the rids, the order, the counts and the scores of ZCTextIndex with the lexicon `plone_lexicon` of Plone 6.1, at each snapshot that the text clause serves; a query in this mode reads the index alone, with no boost and no language), `language` (the languages of the fields, the default first, separated by commas) and `boosts` (`id:weight` items separated by commas, or a mapping). `getSettings()` gives them as a dict; `setSettings(indexed_attrs=None, mode=None, language=None, boosts=None)` changes those that are not `None`. The settings of the `ZoeTextIndex` indexes of a catalog go to the durable namespace `zoe.text` (`NAMESPACE`), under the 8 bytes of the oid of the `Catalog` object, as `{"indexes": {id: {"indexed_attrs", "mode", "language", "boosts", "fuzzy"}}}`, in the transaction that adds an index, removes one or calls `setSettings`. A change of `mode` or `language` rebuilds the text index of the catalog; a change of `indexed_attrs` needs a reindex of the index; a change of `boosts` applies to the next query. `index_object`, `unindex_object` and `clear()` stage text deltas, an unindex and a clear delta in the transaction; `query_index` and `_apply_index` search; `numObjects` gives the distinct words, `indexSize` the documents (an empty text counts as a document), and `getEntryForObject` the words of the live text of a rid: the text that the transaction staged, else the text of `text_info`. The index needs the backend `catalog` and a storage with the extension `text`, or a test storage over one; elsewhere each of these methods raises `ZODB.POSException.Unsupported`. `translate(lexicon, query)` gives the text clause node of a query, with the `QueryParser` of ZCTextIndex. The profile `zoe.plone:text` (`install_text(setup, mode="enhanced")`) replaces the ZCTextIndex indexes `SearchableText`, `Title` and `Description` (`TEXT_INDEXES`) with `ZoeTextIndex` indexes, `SearchableText` with the boosts `BOOSTS`; `mode="compat"` makes them in the mode `compat`, with no boost; and indexes the catalog into pending indexes, under the key `PENDING` and the id, with a commit after each `BATCH_SIZE` objects, while the old indexes serve; the last batch puts them in place, in the commit of the caller, and an import after a failure finishes the work. It raises `Unsupported` and changes nothing without the backend `catalog` or the extension `text`. The profile `zoe.plone:text-uninstall` (`uninstall_text`) stages a clear delta for each `ZoeTextIndex`, puts ZCTextIndex indexes back and reindexes them, in the same way. |
 | `zoe.plone.registry` | `MovedRecords`, `move`, `move_back`, `copy_rows`, `reset`, `install`, `installed`, `uninstall`, `install_guard`, `uninstall_guard`: the registry backend (ADR 0043, part B). `registry.zcml` or `ZOE_PLONE_BACKENDS=registry` installs it. |
 | `zoe.plone.registry_rows` | `Cache`, `dumps`, `loads`, `encode_marker`, `decode_marker`, `namespace_name`, `new_id`, `record_key`, `scan_rows`, `LAYOUT`, `MARKER`, `PREFIX`: the rows of the registry backend. |
-| `zoe.plone.testing` | `install(zeo=None)`, `ZOE_STORAGE`, `ZOE_SERVE`: a plone.testing layer that puts a ZOE storage under the Plone fixtures. `ZOE_SITE`: a layer over the fixture of plone.app.testing with a Plone site in a database whose storage is a `zoe.Storage` itself, for the tests that need the catalog mirror of the store. `ZOE_TEXT_SITE`: that site in a store of its own, with the backend `catalog` and the profile `zoe.plone:text`, and a mirror window of `TEXT_WINDOW_TIDS` tids. |
+| `zoe.plone.testing` | `install(zeo=None, text=None, forks=False)`, `ZOE_STORAGE`, `ZOE_SERVE`: a plone.testing layer that puts a ZOE storage under the Plone fixtures. With `forks=True`, or `ZOE_PLONE_FORKS=1`, the layer stacks a fork of `zoe.testing.fork` in the place of each `DemoStorage` over a ZOE storage or a fork while it is set up (ADR 0063, section 9); its `tearDown` gives the stock `plone.testing.zodb.stackDemoStorage` back. See [Test layers on forks](../guide/plone.md#test-layers-on-forks). `ZOE_SITE`: a layer over the fixture of plone.app.testing with a Plone site in a database whose storage is a `zoe.Storage` itself, for the tests that need the catalog mirror of the store. `ZOE_TEXT_SITE`: that site in a store of its own, with the backend `catalog` and the profile `zoe.plone:text`, and a mirror window of `TEXT_WINDOW_TIDS` tids. |

@@ -4,7 +4,8 @@ The file is a ZConfig file with one `<zoe-server>` section, which
 `%import zoe` declares. The keys of the section, except `binary`, are the
 options of `zoe serve` without `--`, as in its TOML configuration file.
 Each `<storage NAME>` subsection is a `[storages.NAME]` table, with the
-keys `path`, `blob-dir`, `read-only`, `pack-gc` and `quota`. The key
+keys `path`, `blob-dir`, `read-only`, `pack-gc`, `pack-retention`, `quota`,
+`outbox-max-age`, `encryption-key-file` and `encryption-key-command`. The key
 `structural-merge-class`, once for each class, is the table
 `[structural-merge-classes]`.
 
@@ -14,6 +15,10 @@ On Linux, the file is a memory file. On other platforms, it is a
 temporary file whose name the module removes. So no Python stays in the
 process of the server, a supervisor stops the server with SIGTERM, and no
 value of the section goes into the arguments of the process.
+
+The section names the wrapping key of an encrypted store by a file or a
+command, never by the key itself. `ZOE_ENCRYPTION_KEY`, the key text,
+reaches the server through its environment, never through its arguments.
 
 The wheel has no server. The binary is the `binary` key of the section,
 else `ZOE_BINARY`, else the `zoe` binary on the PATH. The search on the
@@ -32,7 +37,7 @@ import tempfile
 import ZConfig
 from ZConfig.datatypes import stock_datatypes
 
-from zoe.config import twin
+from zoe.config import KEY_SOURCES, twin
 
 # The exit code of a failure, and of a usage error, as for `zoe`.
 FAILURE = 1
@@ -43,6 +48,8 @@ KEYS = (
     "path",
     "blob-dir",
     "quota",
+    "encryption-key-file",
+    "encryption-key-command",
     "listen",
     "admin-listen",
     "feed-connections",
@@ -65,6 +72,7 @@ KEYS = (
     "shutdown-timeout",
     "idle-timeout",
     "transaction-timeout",
+    "outbox-max-age",
     "scrub-interval",
     "scrub-rate",
     "blocking-threads",
@@ -73,6 +81,7 @@ KEYS = (
     "log-format",
     "read-only",
     "pack-gc",
+    "pack-retention",
     "shared-blob-dir",
     "tls-cert",
     "tls-key",
@@ -82,6 +91,8 @@ KEYS = (
     "structural-merge-class",
     "posting-dicts",
     "resolution-log",
+    "conflict-log",
+    "conflict-log-size",
 )
 
 # The keys that come once for each value. They go to tables of the file.
@@ -94,11 +105,13 @@ BOOLEANS = ("read-only", "pack-gc", "shared-blob-dir")
 PATHS = (
     "path",
     "blob-dir",
+    "encryption-key-file",
     "tls-cert",
     "tls-key",
     "tls-client-ca",
     "tls-read-only-client-ca",
     "resolution-log",
+    "conflict-log",
 )
 
 SCHEMA = """
@@ -207,8 +220,18 @@ def toml(section):
         # The key is true by default, so only false goes to the table.
         if not storage.pack_gc:
             lines.append("pack-gc = false")
+        if storage.pack_retention is not None:
+            lines.append(f"pack-retention = {storage.pack_retention}")
         if storage.quota:
             lines.append(f"quota = {toml_string(storage.quota)}")
+        if storage.outbox_max_age:
+            lines.append(f"outbox-max-age = {toml_string(storage.outbox_max_age)}")
+        if storage.encryption_key_file:
+            path = os.path.expanduser(storage.encryption_key_file)
+            lines.append(f"encryption-key-file = {toml_string(path)}")
+        if storage.encryption_key_command:
+            command = storage.encryption_key_command
+            lines.append(f"encryption-key-command = {toml_string(command)}")
     return "\n".join(lines) + "\n"
 
 
@@ -216,9 +239,11 @@ def environment(section, environ):
     """Return the environment of `zoe serve`.
 
     It is `environ` without the twin of each key that the section sets, so
-    the section wins over the twins, as in the `<zoe>` section.
+    the section wins over the twins, as in the `<zoe>` section. The twins
+    of the key sources stay: they give the key of each store that names
+    none, and `zoe serve` puts a source that the section names first.
     """
-    given = {twin(key) for key in settings(section)}
+    given = {twin(key) for key in settings(section) if key not in KEY_SOURCES}
     if class_modes(section):
         given.add(twin("structural-merge-class"))
     return {name: value for name, value in environ.items() if name not in given}

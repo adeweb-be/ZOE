@@ -22,7 +22,7 @@ use std::ops::Bound::{self, Excluded, Included, Unbounded};
 use std::sync::Mutex;
 
 use crate::error::{Result, ZoeError};
-use crate::format::{self, KeySpace, text};
+use crate::format::{Frames, KeySpace, text};
 use crate::store::Store;
 use crate::types::{Oid, Tid};
 
@@ -163,12 +163,19 @@ pub(crate) fn corrupt(prefix: &[u8], key: &[u8]) -> ZoeError {
 }
 
 /// Decode the stored frame `frame` of the delta `key`, a key of the delta
-/// `prefix`. Return its previous serial and its payload. A frame that
-/// fails is `CorruptText`.
-pub(crate) fn decode(prefix: &[u8], key: &[u8], frame: &[u8]) -> Result<(Tid, Vec<u8>)> {
-    match format::decode_frame(KeySpace::TextDeltas, key, frame) {
+/// `prefix`, of the store whose frames are `frames`. Return its previous
+/// serial and its payload. A frame of a newer format is `Format`, as in
+/// the other key spaces, and a sealed frame of a store opened without its
+/// key is `KeyRequired`. Any other frame that fails is `CorruptText`.
+pub(crate) fn decode_in(
+    prefix: &[u8],
+    key: &[u8],
+    frame: &[u8],
+    frames: &Frames,
+) -> Result<(Tid, Vec<u8>)> {
+    match frames.decode(KeySpace::TextDeltas, key, frame) {
         Ok(frame) => Ok((frame.prev, frame.data.into_owned())),
-        Err(_) => Err(corrupt(prefix, key)),
+        Err(e) => Err(e.or_damaged("a text delta", corrupt(prefix, key))),
     }
 }
 
@@ -447,7 +454,7 @@ impl Store {
             let Some((_, frame)) = self.backend.text_rows(at, at, 1)?.pop() else {
                 return Err(corrupt(&prefix, &key));
             };
-            let (_, payload) = decode(&prefix, &key, &frame)?;
+            let (_, payload) = decode_in(&prefix, &key, &frame, self.backend.frames())?;
             let text = match (change.rid, text::decode_payload(&payload)) {
                 (None, _) if !payload.is_empty() => return Err(corrupt(&prefix, &key)),
                 (_, Err(())) => return Err(corrupt(&prefix, &key)),
@@ -526,7 +533,7 @@ impl Store {
             return Ok(None);
         };
         let tid = text::key_tid(&key).ok_or_else(|| corrupt(&prefix, &key))?;
-        let (_, payload) = decode(&prefix, &key, &frame)?;
+        let (_, payload) = decode_in(&prefix, &key, &frame, self.backend.frames())?;
         if text::decode_payload(&payload).is_err() {
             return Err(corrupt(&prefix, &key));
         }
@@ -592,7 +599,7 @@ impl Store {
                 let tid = text::key_tid(key)
                     .filter(|_| key.len() == prefix.len() + 8 && key.starts_with(prefix))
                     .ok_or_else(|| corrupt(prefix, key))?;
-                let (_, payload) = decode(prefix, key, frame)?;
+                let (_, payload) = decode_in(prefix, key, frame, self.backend.frames())?;
                 if !payload.is_empty() {
                     return Err(corrupt(prefix, key));
                 }
@@ -721,7 +728,11 @@ impl Store {
             _ => Tid::ZERO,
         };
         *previous = Some((prefix.to_vec(), tid));
-        match format::decode_frame(KeySpace::TextDeltas, key, frame) {
+        match self
+            .backend
+            .frames()
+            .decode(KeySpace::TextDeltas, key, frame)
+        {
             Err(_) => check
                 .findings
                 .push(named("the frame fails its checksum or does not decode")),
@@ -841,7 +852,7 @@ fn bound(bound: &Bound<Vec<u8>>) -> Bound<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::{MAIN_BRANCH, encode_frame};
+    use crate::format::{self, MAIN_BRANCH};
     use crate::vfs::MemVfs;
 
     const CATALOG: Oid = Oid(7);
@@ -942,7 +953,8 @@ mod tests {
             let prefix = format::text::text_prefix(CATALOG, "T", rid);
             let key = format::text::delta_key(&prefix, ghost);
             let payload = format::text::encode_payload("en", "ghost");
-            let frame = encode_frame(KeySpace::TextDeltas, &key, MAIN_BRANCH, last, &payload);
+            let frame =
+                format::encode_frame(KeySpace::TextDeltas, &key, MAIN_BRANCH, last, &payload);
             store
                 .backend
                 .write_text_stored(false, &key, Some(&frame))

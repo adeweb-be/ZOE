@@ -3,7 +3,9 @@
 //!
 //! `Store::scrub` does the work. The command opens the store as `zoe
 //! verify` does: read-only, so it changes no byte of a store that was
-//! closed cleanly. It writes `zoe.redb` only when it repairs a store that a
+//! closed cleanly. It takes no key: it opens an encrypted store with
+//! `Options::without_key`, and checks the stored bytes of each frame.
+//! It opens no seal (ADR 0065, section 12). It writes `zoe.redb` only when it repairs a store that a
 //! writer left open, and then says so on stderr. A damaged write-ahead log
 //! is the fault of the key space `log`, and the walk then reads the tables
 //! alone. The report names each fault by its key space and its key, never
@@ -16,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Args;
 use serde_json::{Map, Value, json};
-use zoe_core::{Fault, Row, ScrubReport, Space};
+use zoe_core::{Fault, Options, Row, ScrubReport, Space};
 
 use super::verify::{Format, found, open_checked};
 use super::{Failure, write_counts};
@@ -54,7 +56,12 @@ pub(super) struct ScrubArgs {
 /// Run `zoe scrub` and write its report to `out`.
 pub(super) fn run(args: &ScrubArgs, out: &mut dyn Write) -> Result<(), Failure> {
     let path = &args.path;
-    let (store, log) = open_checked(path, args.blob_dir.as_deref())?;
+    let options = Options {
+        blob_dir: args.blob_dir.clone(),
+        without_key: true,
+        ..Options::default()
+    };
+    let (store, log) = open_checked(path, options)?;
     // Nothing stops the walk of the command.
     let mut report = store
         .scrub(&mut |_| ControlFlow::Continue(()))
@@ -114,6 +121,25 @@ fn row_to_json(row: &Row) -> Map<String, Value> {
             rid,
             tid,
         } => json!({"catalog": catalog.0, "index": index, "rid": rid, "tid": tid.0}),
+        Row::Message { topic, tid, index } => {
+            json!({"topic": topic, "tid": tid.0, "index": index})
+        }
+        Row::Consumer { topic, consumer } => json!({"topic": topic, "consumer": consumer}),
+        Row::Derivation {
+            oid,
+            tid,
+            kind,
+            name,
+            part,
+        } => json!({"oid": oid.0, "tid": tid.0, "kind": kind, "name": name, "part": part}),
+        Row::Mark { oid, tid, owner } => json!({"oid": oid.0, "tid": tid.0, "owner": owner}),
+        Row::Header { pack } => json!({"pack": pack.0}),
+        Row::Window { pack, space, row } => {
+            let mut fields = row_to_json(row);
+            fields.insert("pack".to_owned(), json!(pack.0));
+            fields.insert("row_space".to_owned(), json!(space.name()));
+            Value::Object(fields)
+        }
         Row::Key { hash } => json!({"key_hash": hash}),
         Row::Scan => json!({}),
     };

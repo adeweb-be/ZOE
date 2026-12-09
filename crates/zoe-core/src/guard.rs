@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::error::{Result, ZoeError};
 use crate::lock::Held;
+use crate::outbox::OutboxLimit;
 use crate::store::Options;
 use crate::types::{Oid, Tid};
 
@@ -124,6 +125,21 @@ impl Guardrails {
             Err(ZoeError::TooLarge {
                 limit, size, max, ..
             }) => Err(ZoeError::TextTooLarge { limit, size, max }),
+            other => other,
+        }
+    }
+
+    /// Check `size` of a message against `limit`, as `check` does for a
+    /// pickle. A refusal is `OutboxTooLarge`.
+    pub(crate) fn check_outbox(&self, limit: SizeLimit, size: u64) -> Result<()> {
+        match self.check(limit, Oid(0), size) {
+            Err(ZoeError::TooLarge {
+                limit, size, max, ..
+            }) => Err(ZoeError::OutboxTooLarge {
+                limit: OutboxLimit::Size(limit),
+                size,
+                max,
+            }),
             other => other,
         }
     }

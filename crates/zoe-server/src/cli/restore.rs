@@ -2,7 +2,10 @@
 //!
 //! `zoe_convert::restore` does the work. It checks every dump before it
 //! writes anything, and never writes into a directory that holds a store.
-//! A restore that fails leaves nothing at the target.
+//! A restore that fails leaves nothing at the target. With a wrapping key
+//! (`KeyArgs`), the new store is encrypted (ADR 0065, section 11). Sealed
+//! dumps need the key that seals them: without it, the command fails and
+//! makes no store.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -11,7 +14,7 @@ use clap::Args;
 use zoe_convert::Restored;
 use zoe_core::{Tid, civil_from_tid};
 
-use super::{Failure, write_counts};
+use super::{Failure, KeyArgs, write_counts};
 
 /// The options of `zoe restore`.
 #[derive(Debug, Args)]
@@ -26,11 +29,15 @@ pub(super) struct RestoreArgs {
     /// directory that holds a store.
     #[arg(long, env = "ZOE_PATH", value_name = "STORE")]
     path: PathBuf,
+
+    #[command(flatten)]
+    key: KeyArgs,
 }
 
 /// Run `zoe restore` and write its report to `out`.
 pub(super) fn run(args: &RestoreArgs, out: &mut dyn Write) -> Result<(), Failure> {
-    let report = zoe_convert::restore(&args.from, &args.path)
+    let key = args.key.key()?;
+    let report = zoe_convert::restore_with(&args.from, &args.path, key.as_ref())
         .map_err(|error| Failure::Message(error.to_string()))?;
     write_report(out, &args.from, &args.path, &report)?;
     Ok(())
@@ -62,12 +69,14 @@ fn write_report(
             ("sequences", &report.sequences),
             ("durable rows", &report.durable_rows),
             ("deltas", &report.deltas),
+            ("marks", &report.marks),
+            ("kept", &report.kept),
         ],
     )
 }
 
 /// Return the time of `tid` in UTC, as `YYYY-MM-DD HH:MM:SS.mmm UTC`.
-fn utc(tid: Tid) -> String {
+pub(super) fn utc(tid: Tid) -> String {
     let (year, month, day, hour, minute) = civil_from_tid(tid);
     // Round to the millisecond, and stay below the next minute.
     let millis = ((((tid.0 & 0xffff_ffff) * 60_000) + (1 << 31)) >> 32).min(59_999);
@@ -104,6 +113,8 @@ mod tests {
             sequences: 1,
             durable_rows: 0,
             deltas: 1,
+            marks: 0,
+            kept: 0,
             last_tid: Tid(0x10),
         };
         let mut out = Vec::new();

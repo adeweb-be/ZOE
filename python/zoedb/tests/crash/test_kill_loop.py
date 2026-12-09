@@ -15,6 +15,16 @@ of the last message that it got. At the end, its tids equal the tids of
 the transaction rows of the store: none missing, none twice, in order
 (gate item G2).
 
+In each round, one more writer commits messages of the topic `jobs` of the
+outbox through the native client, and aborts one transaction in five after
+it staged a message. A consumer of the topic reads and acknowledges through
+all the rounds, with the native client, which connects again by itself
+after a kill. After each round, the stored position of the consumer is at
+or after each position that an acknowledgement gave back. At the end, the
+consumer got each acknowledged message at least once, each message that it
+got is of a transaction of the store, and none is of a transaction that
+aborted.
+
 `just crash` runs this module with `ZOE_KILL_LOOP_RUNS` rounds, 10,000 in
 the nightly job, and the seed `ZOE_KILL_LOOP_SEED`. `just test` does not
 collect it. The phase 2 gate asks for 0 losses.
@@ -39,6 +49,8 @@ from zoe.testing import ZoeServer
 RUNS = int(os.environ.get("ZOE_KILL_LOOP_RUNS", "20"))
 SEED = int(os.environ.get("ZOE_KILL_LOOP_SEED", "1"))
 WRITERS = 4
+TOPIC = b"jobs"
+CONSUMER = b"kill-loop"
 
 
 BLOB_RECORD = pickle.dumps((("ZODB.blob", "Blob"), None), 3) + pickle.dumps(None, 3)
@@ -87,6 +99,90 @@ def writer(server, cache, rng_seed, done, out):
             storage.close()
         except Exception:
             pass
+
+
+def messenger(server, run, done, out):
+    """Commit one message of `TOPIC` in each transaction through the native
+    client, until done is set or the server dies, and abort each fifth
+    transaction after it staged a message. Append the tid and the payload
+    of each acknowledged message to out."""
+    from ZEO.Exceptions import ClientDisconnected
+    from ZODB.Connection import TransactionMetaData
+
+    storage = support.native(server, wait_timeout=1)
+    try:
+        n = 0
+        while not done.is_set():
+            n += 1
+            txn = TransactionMetaData()
+            storage.tpc_begin(txn)
+            if n % 5 == 0:
+                storage.outbox_put(TOPIC, f"aborted {run}-{n}".encode(), txn)
+                storage.tpc_abort(txn)
+                continue
+            payload = f"{run}-{n}".encode()
+            storage.outbox_put(TOPIC, payload, txn)
+            storage.tpc_vote(txn)
+            out.append((storage.tpc_finish(txn), payload))
+    except (ClientDisconnected, OSError):
+        pass
+    except Exception as error:
+        if not done.is_set():
+            out.append(error)
+    finally:
+        try:
+            storage.close()
+        except Exception:
+            pass
+
+
+class TopicConsumer:
+    """A consumer of `TOPIC` of the storage `1` of `server`, on a thread.
+
+    It reads from its position through the native client, keeps each
+    message in `messages` as `(tid, payload)`, and acknowledges the tid of
+    the last one. `position` is the last position that an acknowledgement
+    gave back. While the server is down, its calls fail with
+    `ClientDisconnected`, and it tries again. Any other error goes to
+    `errors`. Each commit of the messenger holds one message, so each read
+    ends at the end of a commit.
+    """
+
+    def __init__(self, server):
+        self.storage = support.native(server, wait_timeout=1)
+        self.storage.outbox_subscribe(TOPIC, CONSUMER)
+        self.messages = []
+        self.position = 0
+        self.errors = []
+        self._stopping = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+        self._thread.start()
+        return self
+
+    def stop(self):
+        self._stopping.set()
+        self._thread.join(TIMEOUT)
+        self.storage.close()
+
+    def _run(self):
+        from ZEO.Exceptions import ClientDisconnected
+
+        while not self._stopping.is_set():
+            try:
+                read = self.storage.outbox_read(TOPIC, CONSUMER)
+                if not read:
+                    self._stopping.wait(0.02)
+                    continue
+                self.messages.extend((tid, payload) for tid, _, payload in read)
+                position = self.storage.outbox_acknowledge(TOPIC, CONSUMER, read[-1][0])
+                self.position = int.from_bytes(position, "big")
+            except (ClientDisconnected, OSError):
+                self._stopping.wait(0.05)
+            except Exception as error:
+                self.errors.append(error)
+                return
 
 
 class FeedConsumer:
@@ -186,8 +282,10 @@ def test_no_acknowledged_commit_is_lost_through_kills(tmp_path):
     rng = random.Random(SEED)
     path = tmp_path / "store"
     acknowledged = []
+    sent = []
     with ZoeServer(str(path), args=["--admin-listen", "127.0.0.1:0"]) as server:
         consumer = FeedConsumer(server).start()
+        jobs = TopicConsumer(server).start()
         for run in range(RUNS):
             done = threading.Event()
             outs = [[] for _ in range(WRITERS)]
@@ -199,6 +297,14 @@ def test_no_acknowledged_commit_is_lost_through_kills(tmp_path):
                 )
                 for w in range(WRITERS)
             ]
+            messages = []
+            threads.append(
+                threading.Thread(
+                    target=messenger,
+                    args=(server, run, done, messages),
+                    daemon=True,
+                )
+            )
             for thread in threads:
                 thread.start()
             time.sleep(rng.uniform(0.05, 0.5))
@@ -210,6 +316,9 @@ def test_no_acknowledged_commit_is_lost_through_kills(tmp_path):
                 errors = [item for item in out if isinstance(item, Exception)]
                 assert not errors, errors
                 acknowledged.extend(out)
+            errors = [item for item in messages if isinstance(item, Exception)]
+            assert not errors, errors
+            sent.extend(messages)
 
             # Restart, stop cleanly, and verify the store offline.
             server.start()
@@ -235,6 +344,16 @@ def test_no_acknowledged_commit_is_lost_through_kills(tmp_path):
             assert lost == [], f"round {run} lost {len(lost)} acknowledged commits"
             assert not consumer.errors, f"round {run}: {consumer.errors}"
 
+            # Each position that an acknowledgement gave back is durable.
+            given = jobs.position
+            check = support.native(server)
+            try:
+                stored = int.from_bytes(check.outbox_subscribe(TOPIC, CONSUMER), "big")
+            finally:
+                check.close()
+            assert stored >= given, f"round {run}: the position went back"
+            assert not jobs.errors, f"round {run}: {jobs.errors}"
+
         # The consumer catches up with the last tid of the store, then its
         # tids are the tids of the transaction rows.
         storage = client(server, tmp_path / "cache-feed")
@@ -258,4 +377,22 @@ def test_no_acknowledged_commit_is_lost_through_kills(tmp_path):
         assert consumer.tids == rows, (
             f"{len(consumer.tids)} tids from the feed, {len(rows)} rows in the store"
         )
+
+        # The consumer of the topic gets each acknowledged message.
+        deadline = time.monotonic() + TIMEOUT
+        while not set(sent) <= set(jobs.messages):
+            assert not jobs.errors, jobs.errors
+            assert time.monotonic() < deadline, "the consumer of the topic lags"
+            time.sleep(0.05)
+        jobs.stop()
+        assert not jobs.errors, jobs.errors
+        committed = set(rows)
+        foreign = [
+            (tid, payload)
+            for tid, payload in jobs.messages
+            if int.from_bytes(tid, "big") not in committed
+            or payload.startswith(b"aborted")
+        ]
+        assert foreign == [], f"{len(foreign)} messages of no commit of the store"
     assert acknowledged, "no commit was acknowledged"
+    assert sent, "no message was acknowledged"

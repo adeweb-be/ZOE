@@ -53,7 +53,17 @@ def test_the_keys_are_the_options_of_zoe_serve():
     keys = {key for key, info in server if not info.issection()}
     assert keys == {"binary", *serve.KEYS}
     storage = {key for key, _ in schema.gettype("storage")}
-    assert storage == {"path", "blob-dir", "read-only", "pack-gc", "quota"}
+    assert storage == {
+        "path",
+        "blob-dir",
+        "read-only",
+        "pack-gc",
+        "pack-retention",
+        "quota",
+        "outbox-max-age",
+        "encryption-key-file",
+        "encryption-key-command",
+    }
 
 
 def test_the_section_becomes_the_configuration_file(tmp_path):
@@ -109,6 +119,25 @@ def test_pack_gc_false_goes_to_the_file_and_to_its_table(tmp_path):
     assert "pack-gc" not in config["storages"]["main"]
 
 
+def test_pack_retention_goes_to_the_file_and_to_its_table(tmp_path):
+    found = section(
+        tmp_path,
+        "pack-retention 7",
+        "<storage kept>",
+        "  path /var/zoe/kept",
+        "  pack-retention 30",
+        "</storage>",
+        "<storage main>",
+        "  path /var/zoe/main",
+        "</storage>",
+    )
+    config = tomllib.loads(serve.toml(found))
+    assert config["pack-retention"] == "7"
+    assert config["storages"]["kept"]["pack-retention"] == 30
+    # A store without the key takes the key of the section.
+    assert "pack-retention" not in config["storages"]["main"]
+
+
 def test_quota_goes_to_the_file_and_to_its_table(tmp_path):
     found = section(
         tmp_path,
@@ -127,6 +156,26 @@ def test_quota_goes_to_the_file_and_to_its_table(tmp_path):
     assert config["storages"]["full"]["quota"] == "64KB"
     # A store without the key has no quota.
     assert "quota" not in config["storages"]["main"]
+
+
+def test_outbox_max_age_goes_to_the_file_and_to_its_table(tmp_path):
+    found = section(
+        tmp_path,
+        "path /var/zoe/one",
+        "outbox-max-age 2d",
+        "<storage short>",
+        "  path /var/zoe/short",
+        "  outbox-max-age 1h",
+        "</storage>",
+        "<storage main>",
+        "  path /var/zoe/main",
+        "</storage>",
+    )
+    config = tomllib.loads(serve.toml(found))
+    assert config["outbox-max-age"] == "2d"
+    assert config["storages"]["short"]["outbox-max-age"] == "1h"
+    # A store without the key takes the option of the server.
+    assert "outbox-max-age" not in config["storages"]["main"]
 
 
 def test_the_structural_merges_go_to_the_file_and_to_their_table(tmp_path, monkeypatch):
@@ -194,6 +243,38 @@ def test_a_key_of_the_section_removes_its_twin(tmp_path):
         "ZOE_LOCK_TIMEOUT": "2",
         "ZOE_BINARY": "zoe",
         "HOME": "/home",
+    }
+
+
+def test_the_key_sources_go_to_the_file_and_keep_their_twins(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    found = section(
+        tmp_path,
+        "path /var/zoe/one",
+        "encryption-key-file ~/one.key",
+        "<storage two>",
+        "  path /var/zoe/two",
+        "  encryption-key-command /usr/bin/print-key two",
+        "</storage>",
+        "<storage three>",
+        "  path /var/zoe/three",
+        "</storage>",
+    )
+    config = tomllib.loads(serve.toml(found))
+    assert config["encryption-key-file"] == str(tmp_path / "one.key")
+    two = config["storages"]["two"]
+    assert two["encryption-key-command"] == "/usr/bin/print-key two"
+    assert "encryption-key-file" not in config["storages"]["three"]
+    # The twins of the key sources give the key of each store that names
+    # none, so they stay in the environment of the server.
+    environ = {
+        "ZOE_ENCRYPTION_KEY_FILE": "/etc/zoe/key",
+        "ZOE_ENCRYPTION_KEY_COMMAND": "/usr/bin/print-key",
+        "ZOE_PATH": "/var/zoe/other",
+    }
+    assert serve.environment(found, environ) == {
+        "ZOE_ENCRYPTION_KEY_FILE": "/etc/zoe/key",
+        "ZOE_ENCRYPTION_KEY_COMMAND": "/usr/bin/print-key",
     }
 
 

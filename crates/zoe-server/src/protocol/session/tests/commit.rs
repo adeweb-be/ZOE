@@ -213,7 +213,7 @@ fn tpc_begin_with_a_tid_commits_under_that_tid() {
 fn the_calls_that_wait_at_the_end_of_a_connection_still_run() {
     let storage = storage("calls-at-end", Queues::DEFAULT);
     let (calls, received) = tokio::sync::mpsc::channel(16);
-    let (replies, _inbox, _closing) = Outbox::new(16, 16);
+    let (replies, _inbox, _closing) = Sending::new(16, 16);
     let send = |oneway: bool, method: &str, args: Vec<Value>| {
         let call = Call {
             id: Value::from(1),

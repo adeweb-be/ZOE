@@ -35,6 +35,13 @@
 //!    an oid count of 0 and keys in the transaction index is `CorruptTxn`,
 //!    and the pack stops before it removes it.
 //!
+//! A pack keeps every transaction row at or after the lowest position of
+//! the live consumers of the feed (ADR 0064, section 5), also a row that
+//! keeps no record. Each write that can remove a row reads that position
+//! in the write, so a consumer that subscribes before the write keeps its
+//! rows, and one that subscribes after it finds its row gone. Pack never
+//! reads the table `outbox`.
+//!
 //! A pack holds in memory the reachable oids of the mark, one batch of
 //! selected records or text deltas, the clear deltas that it removes, and
 //! `kept_tids`: one tid for each transaction at or before T that keeps a
@@ -97,18 +104,59 @@
 //! other record at or before T. The batches, the watermark, the intent
 //! files of the blob files and the stop between batches stay the same. A
 //! dry run of such a store reports what such a pack removes.
+//!
+//! The pack of a fork packs its overlay (ADR 0063, section 7). A pack at
+//! the fork tid F or before removes nothing and writes nothing. Else T is
+//! after F. The mark reads the graph through the fork: the overlay first,
+//! then the base as of F. The scans read the record keys, the text deltas
+//! and the transaction rows of the overlay alone, and each batch removes
+//! rows of the overlay alone, so no byte of the base changes. The rules
+//! above apply to the records of the overlay, with one more: an oid that
+//! the base holds at or before F keeps its newest record of the overlay at
+//! or before T, also when no reader can reach it and when it is a
+//! deletion. Without it, the record of the base would read again. The
+//! rules of the deltas apply to the deltas of the overlay, with one more:
+//! a delta of the overlay that hides a delta of the base stays. That is the
+//! newest text delta of a key, when the rules remove it (an unindex, or a
+//! catalog that the mark does not reach) and the base holds a delta of the
+//! key at or before F; and the newest clear delta of an index, when the
+//! base holds a text delta of the index at or before F. The overlay keeps
+//! its own `pack_watermark`.
+//!
+//! The marks (ADR 0066, section 7, `keep.rs`). A record that a batch would
+//! remove and that a mark names moves into `pack_kept`, in the same write:
+//! the frame of its record and of its blob record, byte for byte, with the
+//! pack tid. Its blob file stays, and the values of its derivations go. The
+//! rule is the same with and without garbage collection. After the batches
+//! of the records, the pack removes each kept revision that no mark names,
+//! with its blob file behind an intent file. A finish during the pack notes
+//! its keeps and its releases with its oids, and each batch and each step
+//! of that sweep reads them under the commit sequencer, after the marks of
+//! the table, in the order of their commits. With `Options::pack_keep`
+//! false, the pack obeys only the noted keeps: it first removes every mark
+//! of the table that no noted keep sets again, then moves and sweeps as if
+//! only the noted marks existed. A store without a mark packs row for row
+//! as without this rule, and creates no table.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::ops::Bound::{Excluded, Unbounded};
+use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use zoe_pickle::{PersistentId, decode_class_name, persistent_ids};
 
-use crate::backend::TxnMeta;
+use crate::backend::{Backend, TxnMeta, Windowed, WriteTxn};
 use crate::error::{Result, ZoeError};
 use crate::format::text as keys;
+use crate::format::window::WindowHeader;
+use crate::kv::millis;
+use crate::mark::Keeping;
 use crate::store::Store;
 use crate::types::{Oid, Tid};
+
+mod keep;
+mod window;
+
+pub use window::{PackRevert, PackWindow, WindowCheck, WindowFinding, WindowsClosed};
 
 /// The oid of the root object.
 const ROOT: Oid = Oid(0);
@@ -148,6 +196,21 @@ pub struct PackReport {
     pub text_deltas: u64,
     /// The number of clear deltas that the pack removed.
     pub clear_deltas: u64,
+    /// The number of values of derivations that the pack removed with
+    /// their records (ADR 0064, section 8).
+    pub derivations: u64,
+    /// The number of marked records that the pack moved into `pack_kept`
+    /// (ADR 0066, section 7). `records` does not count them.
+    pub kept: u64,
+    /// The size of the pickles of these records, in bytes.
+    pub kept_bytes: u64,
+    /// The number of marks that the pack removed: only a pack with
+    /// `Options::pack_keep` false removes marks.
+    pub marks: u64,
+    /// The pack tid of the retention window that the pack moved its rows
+    /// into, or `None` when it removed them for good (ADR 0066, section
+    /// 1). The other fields count the rows that it moved as removed.
+    pub window: Option<Tid>,
 }
 
 impl PackReport {
@@ -167,8 +230,9 @@ pub struct ClassTotals {
     pub bytes: u64,
 }
 
-/// The tid and the oids of each finish that a pack must read.
-type Noted = Vec<(Tid, Vec<Oid>)>;
+/// The tid, the oids and the ops of the marks of each finish that a pack
+/// must read: the key of each mark, and true for a keep.
+type Noted = Vec<(Tid, Vec<Oid>, Vec<(Vec<u8>, bool)>)>;
 
 /// The state that a pack shares with the finishes of its store.
 #[derive(Debug, Default)]
@@ -176,8 +240,8 @@ pub(crate) struct PackState {
     /// A pack holds this lock from start to end, so one pack runs at a
     /// time.
     running: Mutex<()>,
-    /// The tid and the oids of each finish since the pack started. It is
-    /// `None` when no pack runs.
+    /// The tid, the oids and the marks of each finish since the pack
+    /// started. It is `None` when no pack runs.
     written: Mutex<Option<Noted>>,
     /// The tid of each `PackCap` that a holder holds.
     caps: Arc<Mutex<Caps>>,
@@ -248,12 +312,17 @@ impl PackState {
 }
 
 impl PackState {
-    /// Note the oids that the finish `tid` wrote, when a pack runs. A
-    /// finish calls this under the commit sequencer, after its backend
-    /// commit.
-    pub(crate) fn note(&self, tid: Tid, oids: impl Iterator<Item = Oid>) {
+    /// Note the oids that the finish `tid` wrote and the ops of its marks,
+    /// when a pack runs. A finish calls this under the commit sequencer,
+    /// after its backend commit.
+    pub(crate) fn note(
+        &self,
+        tid: Tid,
+        oids: impl Iterator<Item = Oid>,
+        marks: Vec<(Vec<u8>, bool)>,
+    ) {
         if let Some(written) = lock(&self.written).as_mut() {
-            written.push((tid, oids.collect()));
+            written.push((tid, oids.collect(), marks));
         }
     }
 
@@ -334,7 +403,8 @@ impl Store {
     /// pack with `Format` before the pack removes anything. Such a
     /// record committed during the pack stops the pack before its next
     /// batch. A halted store refuses the pack with `Halted`, and a
-    /// read-only store with `ReadOnly`.
+    /// read-only store with `ReadOnly`. A fork packs its overlay, and a
+    /// pack of a fork at its fork tid or before does nothing.
     pub fn pack_in_batches(
         &self,
         at: Tid,
@@ -376,6 +446,13 @@ impl Store {
         self.pack_or_stop(at, BATCH, after_caps, || false)
     }
 
+    /// Tell if a pack at `tid` removes nothing because the store is a fork
+    /// and `tid` is at or before its fork tid: the overlay holds no record
+    /// there.
+    fn before_fork(&self, tid: Tid) -> bool {
+        self.fork_info().is_some_and(|info| tid <= info.tid)
+    }
+
     /// Pack the store at `at` in batches of at most `batch` records or text
     /// deltas, as `pack_in_batches` does. `after_caps` runs once after the
     /// pack read the caps. After each batch, stop with `Closed` when `stop`
@@ -389,12 +466,16 @@ impl Store {
     ) -> Result<PackReport> {
         self.writable()?;
         let _running = lock(&self.packing.running);
+        // The time of the pack is the time of its start. The windows that
+        // are due close before the mark (ADR 0066, section 6).
+        let now = millis(self.clock.now());
+        self.close_due(batch.max(1), now)?;
         let (tid, last, watermark) = {
             let sequencer = self.lock_sequencer();
             let last = (*sequencer).ok_or(ZoeError::Halted)?;
             let watermark = self.backend.pack_watermark()?;
             let at = self.packing.capped(at);
-            if at < watermark {
+            if at < watermark || self.before_fork(at.min(last)) {
                 return Ok(PackReport::default());
             }
             *lock(&self.packing.written) = Some(Vec::new());
@@ -407,6 +488,9 @@ impl Store {
         // removes rows of the tables only (ADR 0056, section 15).
         self.backend.fold(last)?;
         let mut pack = Pack::new(self, tid, (tid > watermark).then_some(tid));
+        let own = pack.rows().pack_watermark()?;
+        (pack.window, pack.header) = self.window_of_pack(tid, own, now)?;
+        pack.report.window = pack.window;
         pack.mark_roots(last)?;
         // The deltas first, the text deltas in key order, then the clear
         // deltas in the last batch of the deltas.
@@ -423,11 +507,25 @@ impl Store {
         // The clear deltas need no bound: a clear empties a whole index,
         // so a store has few of them, and the store keeps them in memory.
         // One batch removes every clear only after every dead text.
-        let clears = std::mem::take(&mut pack.deltas.clears);
+        let clears = pack.take_clears()?;
         if !clears.is_empty() {
             batch_span(0, clears.len()).in_scope(|| pack.remove_deltas(clears))?;
             if stop() {
                 return Err(ZoeError::Closed);
+            }
+        }
+        // A pack that obeys no mark of the table removes them first, so a
+        // stop or a crash leaves no mark of a record that it removed.
+        if !pack.keeping.table {
+            loop {
+                let keys = pack.plan_marks(batch.max(1))?;
+                if keys.is_empty() {
+                    break;
+                }
+                batch_span(0, 0).in_scope(|| pack.remove_marks(keys))?;
+                if stop() {
+                    return Err(ZoeError::Closed);
+                }
             }
         }
         loop {
@@ -439,6 +537,18 @@ impl Store {
                 break;
             }
             batch_span(removals.len(), 0).in_scope(|| pack.remove(removals))?;
+            if stop() {
+                return Err(ZoeError::Closed);
+            }
+        }
+        // The kept revisions that no mark names go after the batches of
+        // the records, so a revision that this pack moved stays.
+        loop {
+            let removals = pack.plan_kept(batch.max(1))?;
+            if removals.is_empty() {
+                break;
+            }
+            batch_span(removals.len(), 0).in_scope(|| pack.remove_kept(removals))?;
             if stop() {
                 return Err(ZoeError::Closed);
             }
@@ -473,15 +583,19 @@ impl Store {
     ///
     /// A record that the mark reads and that does not decode fails the dry
     /// run with `Format`. A record that fails its checksum fails it with
-    /// `CorruptRecord`.
+    /// `CorruptRecord`. A dry run of a fork reports for its overlay, as
+    /// its pack packs the overlay.
     pub fn pack_dry_run(&self, at: Tid) -> Result<PackReport> {
         let _running = lock(&self.packing.running);
+        let now = millis(self.clock.now());
         let last = (*self.lock_sequencer()).ok_or(ZoeError::Halted)?;
         let at = self.packing.capped(at);
-        if at < self.backend.pack_watermark()? {
+        if at < self.backend.pack_watermark()? || self.before_fork(at.min(last)) {
             return Ok(PackReport::default());
         }
         let mut pack = Pack::new(self, at.min(last), None);
+        let own = pack.rows().pack_watermark()?;
+        pack.report.window = self.window_of_pack(at.min(last), own, now)?.0;
         pack.mark_roots(last)?;
         loop {
             let planned = pack.plan_deltas(BATCH)?;
@@ -491,16 +605,36 @@ impl Store {
             let removed = pack.confirm_deltas(planned);
             pack.account_deltas(&removed);
         }
-        let clears = std::mem::take(&mut pack.deltas.clears);
+        let clears = pack.take_clears()?;
         pack.account_deltas(&clears);
+        if !pack.keeping.table {
+            loop {
+                let keys = pack.plan_marks(BATCH)?;
+                if keys.is_empty() {
+                    break;
+                }
+                pack.report.marks += keys.len() as u64;
+            }
+        }
         loop {
             let planned = pack.plan(BATCH)?;
             if planned.is_empty() {
-                return Ok(pack.report);
+                break;
             }
             // The selection of a pack. No finish is noted for a dry run,
             // so the mark does not change, and each planned record stays.
             let removed = pack.confirm(planned);
+            pack.account(&removed);
+            for removal in &removed {
+                pack.report.derivations += self.derivation_values_of(removal.oid, removal.tid)?;
+            }
+        }
+        loop {
+            let planned = pack.plan_kept(BATCH)?;
+            if planned.is_empty() {
+                return Ok(pack.report);
+            }
+            let removed = pack.confirm_kept(planned);
             pack.account(&removed);
         }
     }
@@ -522,11 +656,82 @@ struct Removal {
     class: String,
     /// The size of the blob file, if the record has a blob.
     blob: Option<u64>,
+    /// The keys of the marks of the table that name the record, as the
+    /// plan read them.
+    marks: Vec<Vec<u8>>,
+    /// True when a mark names the record: the batch moves it into
+    /// `pack_kept`. `confirm` sets it.
+    kept: bool,
+}
+
+/// The parts of a fork that its pack reads (ADR 0063, section 7).
+#[derive(Clone, Copy)]
+struct Fork<'s> {
+    /// The overlay: the scans read its rows alone.
+    overlay: &'s dyn Backend,
+    /// The base, which the pack reads as of the fork tid.
+    base: &'s dyn Backend,
+    /// The fork tid F.
+    tid: Tid,
+}
+
+impl Fork<'_> {
+    /// Return the bound of a read of the base: the tid after F.
+    fn bound(&self) -> Tid {
+        Tid(self.tid.0.saturating_add(1))
+    }
+
+    /// Tell if the base holds a record of `oid` at or before F, a deletion
+    /// included.
+    fn has_oid(&self, oid: Oid) -> Result<bool> {
+        Ok(self.base.load_before(oid, self.bound())?.is_some())
+    }
+
+    /// Tell if the base holds a delta of the key `prefix`, a key of
+    /// `text_deltas` without its tid, at or before F.
+    fn has_delta(&self, prefix: &[u8]) -> Result<bool> {
+        Ok(self.base.text_newest_key(prefix, self.bound())?.is_some())
+    }
+
+    /// Tell if the base holds a text delta of the index `index` of
+    /// `catalog` at or before F.
+    fn has_index(&self, catalog: Oid, index: &str) -> Result<bool> {
+        // The keys of the text deltas of the index start with the catalog,
+        // the length of the index id and the index id.
+        let mut start = catalog.0.to_be_bytes().to_vec();
+        start.push(index.len() as u8);
+        start.extend_from_slice(index.as_bytes());
+        // No byte of UTF-8 is 0xff, so the last byte of the index id has a
+        // next byte, and the keys of the index end before `end`.
+        let mut end = start.clone();
+        *end.last_mut().expect("an index id has a byte") += 1;
+        let mut from = Included(start);
+        loop {
+            let rows = self.base.text_rows(
+                from.as_ref().map(Vec::as_slice),
+                Excluded(end.as_slice()),
+                DELTA_CHUNK,
+            )?;
+            if rows
+                .iter()
+                .any(|(key, _)| keys::key_tid(key).is_some_and(|tid| tid <= self.tid))
+            {
+                return Ok(true);
+            }
+            match rows.last() {
+                Some((last, _)) if rows.len() == DELTA_CHUNK => from = Excluded(last.clone()),
+                _ => return Ok(false),
+            }
+        }
+    }
 }
 
 /// One pack or dry run in progress.
 struct Pack<'s> {
     store: &'s Store,
+    /// The overlay and the base of a fork, or `None` for a store that is
+    /// not a fork.
+    fork: Option<Fork<'s>>,
     /// The pack tid T.
     tid: Tid,
     /// True when the pack collects garbage. When false, the pack marks
@@ -542,11 +747,21 @@ struct Pack<'s> {
     cursor: Option<(Oid, Tid)>,
     /// The watermark that the next batch writes, if it must write one.
     watermark: Option<Tid>,
+    /// The pack tid of the retention window that the batches move their
+    /// rows into, or `None` when they remove the rows for good.
+    window: Option<Tid>,
+    /// The header of a new window, which the batch that writes the
+    /// watermark writes too.
+    header: Option<WindowHeader>,
     /// The scan of the deltas.
     deltas: DeltaScan,
     /// The tids of the deltas at or before T that the pack keeps. A row of
     /// these tids stays, also when it keeps no record.
     kept_tids: HashSet<Tid>,
+    /// The marks that the pack obeys.
+    keeping: Keeping,
+    /// The scans of `pack_marks` and `pack_kept`.
+    sweep: keep::Sweep,
     report: PackReport,
 }
 
@@ -597,17 +812,38 @@ impl<'s> Pack<'s> {
     /// Start a pack of `store` at `tid` with nothing marked. `watermark`
     /// is the watermark that the first batch writes, if any.
     fn new(store: &'s Store, tid: Tid, watermark: Option<Tid>) -> Self {
+        let fork = store.backend.fork.as_ref().and_then(|link| {
+            Some(Fork {
+                overlay: store.backend.overlay()?,
+                base: &**link.base,
+                tid: link.info.tid,
+            })
+        });
         Pack {
             store,
+            fork,
             tid,
             gc: store.pack_gc,
             reachable: HashSet::new(),
             written: HashSet::new(),
             cursor: Some((Oid(0), Tid::ZERO)),
             watermark,
+            window: None,
+            header: None,
             deltas: DeltaScan::default(),
             kept_tids: HashSet::new(),
+            keeping: Keeping::new(store.pack_keep),
+            sweep: keep::Sweep::default(),
             report: PackReport::default(),
+        }
+    }
+
+    /// Return the backend whose rows the scans read: the overlay of a fork,
+    /// else the store. Every record of a fork after T is in its overlay.
+    fn rows(&self) -> &'s dyn Backend {
+        match self.fork {
+            Some(fork) => fork.overlay,
+            None => &**self.store.backend,
         }
     }
 
@@ -619,10 +855,11 @@ impl<'s> Pack<'s> {
             return Ok(());
         }
         let backend = &self.store.backend;
+        let rows = self.rows();
         let mut todo = vec![ROOT];
         let mut from = Some(Oid(0));
         while let Some(start) = from {
-            let keys = backend.record_keys(start, KEY_CHUNK)?;
+            let keys = rows.record_keys(start, KEY_CHUNK)?;
             let Some(&(end, _)) = keys.last() else {
                 break;
             };
@@ -658,7 +895,8 @@ impl<'s> Pack<'s> {
     /// A pack without garbage collection only keeps their oids.
     fn mark_written(&mut self) -> Result<()> {
         let mut todo = Vec::new();
-        for (tid, oids) in self.store.packing.take() {
+        for (tid, oids, marks) in self.store.packing.take() {
+            self.keeping.note(marks);
             for oid in oids {
                 self.written.insert(oid);
                 if self.gc
@@ -709,10 +947,20 @@ impl<'s> Pack<'s> {
     /// The cursor names the next key to select, so the scan does not
     /// depend on the removal of the records that it selected before. A
     /// pack and a dry run select the same records.
+    ///
+    /// A fork selects records of its overlay alone. Of an oid that its base
+    /// holds, the newest record of the overlay at or before T stays.
     fn plan(&mut self, batch: usize) -> Result<Vec<Removal>> {
+        let mut removals = self.select(batch)?;
+        self.read_marks(&mut removals)?;
+        Ok(removals)
+    }
+
+    /// Select the next records to remove, as `plan` says.
+    fn select(&mut self, batch: usize) -> Result<Vec<Removal>> {
         let mut removals = Vec::new();
         while let Some((from, first)) = self.cursor {
-            let keys = self.store.backend.record_keys(from, KEY_CHUNK)?;
+            let keys = self.rows().record_keys(from, KEY_CHUNK)?;
             if keys.is_empty() {
                 self.cursor = None;
                 break;
@@ -729,6 +977,11 @@ impl<'s> Pack<'s> {
                     Some(&newest) if !self.gc => !self.is_deletion(oid, newest)?,
                     _ => self.reachable.contains(&oid),
                 };
+                let kept = kept
+                    || match self.fork {
+                        Some(fork) if !older.is_empty() => fork.has_oid(oid)?,
+                        _ => false,
+                    };
                 let selected = &older[..older.len() - usize::from(kept && !older.is_empty())];
                 // Of the oid at the cursor, the records before the cursor
                 // are selected already.
@@ -762,13 +1015,19 @@ impl<'s> Pack<'s> {
         Ok(data.is_empty())
     }
 
-    /// Return the records of `planned` that the pack removes. A finish
-    /// can link an oid again after the plan. The mark then reaches it, and
-    /// its newest record at or before T stays.
+    /// Return the records of `planned` that the pack removes or moves. A
+    /// finish can link an oid again after the plan. The mark then reaches
+    /// it, and its newest record at or before T stays. A record that a mark
+    /// names, of the table or of a finish noted so far, moves into
+    /// `pack_kept`.
     fn confirm(&self, planned: Vec<Removal>) -> Vec<Removal> {
         planned
             .into_iter()
             .filter(|r| !(r.newest && self.reachable.contains(&r.oid)))
+            .map(|r| Removal {
+                kept: self.keeping.marked(r.oid, r.tid, &r.marks),
+                ..r
+            })
             .collect()
     }
 
@@ -789,16 +1048,38 @@ impl<'s> Pack<'s> {
             size: data.len() as u64,
             class: class_name(&data),
             blob,
+            marks: Vec::new(),
+            kept: false,
         })
     }
 
+    /// Stage the watermark and the header of a new window in `write`, when
+    /// they are due: the first batch of a pack writes them.
+    fn stage_due(&self, write: &mut dyn WriteTxn) -> Result<()> {
+        if let Some(watermark) = self.watermark {
+            write.put_pack_watermark(watermark)?;
+        }
+        if let Some(header) = &self.header {
+            write.put_window_header(self.tid, &header.encode())?;
+        }
+        Ok(())
+    }
+
+    /// Note that the write of `stage_due` committed.
+    fn staged_due(&mut self) {
+        self.watermark = None;
+        self.header = None;
+    }
+
     /// Remove `removals` in one backend write transaction, then their blob
-    /// files. With no removal, write only the watermark.
+    /// files. With no removal, write only the watermark. With a window,
+    /// the records move into it, and their blob files stay.
     fn remove(&mut self, removals: Vec<Removal>) -> Result<()> {
         let store = self.store;
         let blobs = store.blobs();
+        let windowed = self.window.is_some();
         let mut by_tid: BTreeMap<Tid, Vec<Oid>> = BTreeMap::new();
-        for removal in removals.iter().filter(|r| r.blob.is_some()) {
+        for removal in removals.iter().filter(|r| r.blob.is_some() && !windowed) {
             by_tid.entry(removal.tid).or_default().push(removal.oid);
         }
         let mut intents = Vec::new();
@@ -816,14 +1097,17 @@ impl<'s> Pack<'s> {
             // No finish runs from here to the commit below.
             self.mark_written()?;
             let removed = self.confirm(removals);
-            self.commit(&removed, &mut sequencer)?;
+            let values = self.commit(&removed, &mut sequencer)?;
+            self.report.derivations += values;
             removed
         };
         self.account(&removed);
 
+        // The blob file of a record that moved into `pack_kept` or into
+        // the window stays.
         let files: Vec<(Oid, Tid)> = removed
             .iter()
-            .filter(|r| r.blob.is_some())
+            .filter(|r| r.blob.is_some() && !r.kept && !windowed)
             .map(|r| (r.oid, r.tid))
             .collect();
         blobs.remove_files(&files)?;
@@ -833,15 +1117,18 @@ impl<'s> Pack<'s> {
         Ok(())
     }
 
-    /// Commit the removal of `removed`: the records, the blob records and
-    /// the changes to the transaction rows, with the watermark if it is
-    /// due. `sequencer` is the commit sequencer, which the caller holds.
+    /// Commit the removal of `removed`: the records, their blob records
+    /// and the values of their derivations, and the changes to the
+    /// transaction rows, with the watermark if it is due. A record that a
+    /// mark names moves into `pack_kept` with its blob record. `sequencer` is
+    /// the commit sequencer, which the caller holds. Return the number of
+    /// values of derivations that the write removed.
     ///
     /// An error of the backend write leaves the outcome unknown, as an
     /// error in `finish` does. So it empties `sequencer`, and the store
     /// refuses every later finish and pack with `Halted` until it is
     /// reopened.
-    fn commit(&mut self, removed: &[Removal], sequencer: &mut Option<Tid>) -> Result<()> {
+    fn commit(&mut self, removed: &[Removal], sequencer: &mut Option<Tid>) -> Result<u64> {
         let backend = &self.store.backend;
         let mut counts: BTreeMap<Tid, u64> = BTreeMap::new();
         for removal in removed {
@@ -864,18 +1151,37 @@ impl<'s> Pack<'s> {
 
         let written = (|| {
             let mut write = backend.begin_write()?;
+            let floor = crate::outbox::feed_floor(&*write, backend.frames())?;
+            let mut values = 0;
             for removal in removed {
-                write.remove_record(removal.oid, removal.tid)?;
-                if removal.blob.is_some() {
-                    write.remove_blob(removal.oid, removal.tid)?;
+                if removal.kept {
+                    write.keep_record(removal.oid, removal.tid, self.tid)?;
+                } else if let Some(pack) = self.window {
+                    write.window_move(Windowed::Record(removal.oid, removal.tid), pack)?;
+                } else {
+                    write.remove_record(removal.oid, removal.tid)?;
+                    if removal.blob.is_some() {
+                        write.remove_blob(removal.oid, removal.tid)?;
+                    }
                 }
+                // A put checks its record in a backend write of its own, so
+                // no value of a removed record stays after this write.
+                values += write.remove_derivations(removal.oid, removal.tid)?;
             }
             for (row, left) in rows {
                 // The row at T stays: a later backup and the clients name
                 // the last tid of a pack at the last tid. A row that keeps
-                // a delta stays too.
-                if left == 0 && row.tid != self.tid && !self.kept_tids.contains(&row.tid) {
-                    write.remove_txn(row.tid)?;
+                // a delta stays too, and so does a row that a consumer of
+                // the feed can still read.
+                if left == 0
+                    && row.tid != self.tid
+                    && !self.kept_tids.contains(&row.tid)
+                    && floor.is_none_or(|floor| row.tid < floor)
+                {
+                    match self.window {
+                        Some(pack) => write.window_move(Windowed::Txn(row.tid), pack)?,
+                        None => write.remove_txn(row.tid)?,
+                    }
                 } else {
                     write.replace_txn(&TxnMeta {
                         oid_count: left,
@@ -883,24 +1189,27 @@ impl<'s> Pack<'s> {
                     })?;
                 }
             }
-            if let Some(watermark) = self.watermark {
-                write.put_pack_watermark(watermark)?;
-            }
-            write.commit()
+            self.stage_due(&mut *write)?;
+            write.commit()?;
+            Ok(values)
         })();
-        if let Err(error) = written {
-            *sequencer = None;
-            return Err(error);
-        }
-        self.watermark = None;
-        Ok(())
+        let values = match written {
+            Ok(values) => values,
+            Err(error) => {
+                *sequencer = None;
+                return Err(error);
+            }
+        };
+        self.staged_due();
+        Ok(values)
     }
 
     /// Remove the transaction rows from `from` to the tid before T whose
     /// oid count is 0 and that keep no delta, at most `batch` of them, in
-    /// one backend write under the commit sequencer. The row at T stays.
-    /// Return the tid from which the next call goes on, or `None` when no
-    /// such row is left.
+    /// one backend write under the commit sequencer. The row at T stays,
+    /// and so does each row at or after the lowest position of the live
+    /// consumers of the feed. Return the tid from which the next call goes
+    /// on, or `None` when no such row is left.
     ///
     /// Only this pack changes the rows at or before T, so a read outside
     /// the write gives the current rows. A row that does not read stops
@@ -911,6 +1220,11 @@ impl<'s> Pack<'s> {
         let backend = &self.store.backend;
         let Some(before) = self.tid.0.checked_sub(1).map(Tid) else {
             return Ok(None);
+        };
+        // The rows of a fork at or before F are rows of its base.
+        let from = match self.fork {
+            Some(fork) => from.max(fork.bound()),
+            None => from,
         };
         let mut empty = Vec::new();
         let mut next = None;
@@ -936,8 +1250,14 @@ impl<'s> Pack<'s> {
         }
         let written = (|| {
             let mut write = backend.begin_write()?;
+            let floor = crate::outbox::feed_floor(&*write, backend.frames())?;
             for &tid in &empty {
-                write.remove_txn(tid)?;
+                if floor.is_none_or(|floor| tid < floor) {
+                    match self.window {
+                        Some(pack) => write.window_move(Windowed::Txn(tid), pack)?,
+                        None => write.remove_txn(tid)?,
+                    }
+                }
             }
             write.commit()
         })();
@@ -961,6 +1281,11 @@ impl<'s> Pack<'s> {
     /// and the others go. With garbage collection, each delta at or before
     /// T of a catalog that the mark does not reach goes.
     ///
+    /// A fork scans the deltas of its overlay alone. The newest text delta
+    /// of a key that hides a delta of the base stays (`end_group`), and so
+    /// does the newest clear delta of an index that hides a text delta of
+    /// the base (`take_clears`).
+    ///
     /// A key or a frame that fails, at or before T, is `CorruptText`.
     fn plan_deltas(&mut self, batch: usize) -> Result<Vec<DeltaRemoval>> {
         let mut removals = Vec::new();
@@ -975,7 +1300,7 @@ impl<'s> Pack<'s> {
                 return Ok(removals);
             }
             if self.deltas.done {
-                self.end_group();
+                self.end_group()?;
                 if self.deltas.pending.is_empty() {
                     return Ok(removals);
                 }
@@ -985,7 +1310,7 @@ impl<'s> Pack<'s> {
                 Some(key) => Excluded(key.as_slice()),
                 None => Unbounded,
             };
-            let rows = self.store.backend.text_rows(from, Unbounded, DELTA_CHUNK)?;
+            let rows = self.rows().text_rows(from, Unbounded, DELTA_CHUNK)?;
             self.deltas.done = rows.len() < DELTA_CHUNK;
             for (key, frame) in &rows {
                 self.scan_delta(key, frame)?;
@@ -1002,18 +1327,18 @@ impl<'s> Pack<'s> {
         let (parts, prefix, tid) =
             keys::split_key(key).ok_or_else(|| crate::text::corrupt_key(key))?;
         if self.deltas.catalog != Some(parts.catalog) {
-            self.end_group();
+            self.end_group()?;
             self.deltas.catalog = Some(parts.catalog);
             self.deltas.newest_clears.clear();
         }
         let same = matches!(&self.deltas.group, Some((group, _)) if group == prefix);
         if !same {
-            self.end_group();
+            self.end_group()?;
         }
         if tid > self.tid {
             return Ok(());
         }
-        let (_, payload) = crate::text::decode(prefix, key, frame)?;
+        let (_, payload) = crate::text::decode_in(prefix, key, frame, self.store.backend.frames())?;
         let index = parts.index.as_bytes().to_vec();
         match parts.rid {
             None => {
@@ -1045,9 +1370,13 @@ impl<'s> Pack<'s> {
 
     /// Select what goes of the text deltas of the key that the scan read,
     /// and note the tid of the delta that stays.
-    fn end_group(&mut self) {
+    ///
+    /// In a fork, the newest text delta of the key stays when the rules
+    /// remove it, no clear delta of the overlay hides it, and the base
+    /// holds a delta of the key at or before F: it hides that delta.
+    fn end_group(&mut self) -> Result<()> {
         let Some((prefix, rows)) = self.deltas.group.take() else {
-            return;
+            return Ok(());
         };
         let parts = keys::split_prefix(&prefix).expect("the scan read the key");
         let catalog = parts.catalog;
@@ -1063,9 +1392,20 @@ impl<'s> Pack<'s> {
             .filter(|&&(tid, unindex)| clear.is_none_or(|clear| tid >= clear) && !unindex)
             .map(|&(tid, _)| tid);
         let unreached = self.gc && !self.reachable.contains(&catalog);
+        let newest = rows.last().map(|&(tid, _)| tid);
+        let hiding = match (self.fork, newest) {
+            (Some(fork), Some(newest))
+                if (kept != Some(newest) || unreached)
+                    && clear.is_none_or(|clear| newest >= clear)
+                    && fork.has_delta(&prefix)? =>
+            {
+                Some(newest)
+            }
+            _ => None,
+        };
         for (tid, _) in rows {
             let by_rules = kept != Some(tid);
-            if by_rules || unreached {
+            if (by_rules || unreached) && hiding != Some(tid) {
                 self.deltas.pending.push_back(DeltaRemoval {
                     key: keys::delta_key(&prefix, tid),
                     catalog,
@@ -1077,6 +1417,41 @@ impl<'s> Pack<'s> {
                 self.kept_tids.insert(tid);
             }
         }
+        Ok(())
+    }
+
+    /// Return the clear deltas that the last batch of the deltas removes:
+    /// every clear delta at or before T that the scan read. In a fork, the
+    /// newest clear delta of an index stays when the base holds a text
+    /// delta of the index at or before F: it hides that delta.
+    fn take_clears(&mut self) -> Result<Vec<DeltaRemoval>> {
+        let clears = std::mem::take(&mut self.deltas.clears);
+        let Some(fork) = self.fork else {
+            return Ok(clears);
+        };
+        // The scan reads the clear deltas of an index in tid order, so the
+        // last one of each index is its newest.
+        let mut newest: HashMap<(Oid, Vec<u8>), usize> = HashMap::new();
+        for (at, clear) in clears.iter().enumerate() {
+            let (parts, _, _) = keys::split_key(&clear.key).expect("the scan read the key");
+            newest.insert((parts.catalog, parts.index.as_bytes().to_vec()), at);
+        }
+        let mut hiding = HashSet::new();
+        for ((catalog, index), at) in newest {
+            let index = std::str::from_utf8(&index).expect("the scan read the index id");
+            if fork.has_index(catalog, index)? {
+                hiding.insert(at);
+            }
+        }
+        let mut removed = Vec::with_capacity(clears.len());
+        for (at, clear) in clears.into_iter().enumerate() {
+            if hiding.contains(&at) {
+                self.kept_tids.insert(clear.tid);
+            } else {
+                removed.push(clear);
+            }
+        }
+        Ok(removed)
     }
 
     /// Return the deltas of `planned` that the pack removes. A finish can
@@ -1111,11 +1486,12 @@ impl<'s> Pack<'s> {
             let written = (|| {
                 let mut write = store.backend.begin_write()?;
                 for removal in &removed {
-                    write.remove_text(&removal.key)?;
+                    match self.window {
+                        Some(pack) => write.window_move(Windowed::Text(&removal.key), pack)?,
+                        None => write.remove_text(&removal.key)?,
+                    }
                 }
-                if let Some(watermark) = self.watermark {
-                    write.put_pack_watermark(watermark)?;
-                }
+                self.stage_due(&mut *write)?;
                 write.commit()
             })();
             if let Err(error) = written {
@@ -1124,7 +1500,7 @@ impl<'s> Pack<'s> {
                 *sequencer = None;
                 return Err(error);
             }
-            self.watermark = None;
+            self.staged_due();
             removed
         };
         self.account_deltas(&removed);
@@ -1146,11 +1522,16 @@ impl<'s> Pack<'s> {
     fn account(&mut self, removed: &[Removal]) {
         let report = &mut self.report;
         for removal in removed {
-            report.records += 1;
-            report.bytes += removal.size;
             if removal.newest && removal.no_later && !self.written.contains(&removal.oid) {
                 report.objects += 1;
             }
+            if removal.kept {
+                report.kept += 1;
+                report.kept_bytes += removal.size;
+                continue;
+            }
+            report.records += 1;
+            report.bytes += removal.size;
             if let Some(size) = removal.blob {
                 report.blobs += 1;
                 report.blob_bytes += size;

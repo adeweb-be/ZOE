@@ -60,7 +60,7 @@ fn sequence_next_needs_the_declaration_in_both_dispatches() {
         declaring("sequence-none", false, &[]),
         declaring("sequence-other", false, &["unknown"]),
     ] {
-        let mut reply = Reply::new(s.session.outbox.blocking_room());
+        let mut reply = Reply::new(s.session.sending.blocking_room());
         let fault = failed(s.session.call(&next, &mut reply));
         assert_eq!(fault.class, "builtins.ValueError");
         assert_eq!(
@@ -306,7 +306,7 @@ fn the_calls_of_the_namespaces_need_the_declaration_of_kv() {
         registered("kv-stock"),
         declaring("kv-other", false, &["sequences"]),
     ] {
-        let mut reply = Reply::new(s.session.outbox.blocking_room());
+        let mut reply = Reply::new(s.session.sending.blocking_room());
         assert_eq!(
             failed(s.session.call(&get, &mut reply)).class,
             "builtins.ValueError"

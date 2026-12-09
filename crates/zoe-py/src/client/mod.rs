@@ -85,6 +85,7 @@ use zoe_client::{
 use zoe_core::{Oid, Tid};
 use zoe_wire::extension::TRACE_CONTEXT;
 
+use crate::derivation;
 use crate::errors::{self, p64, u64_of};
 use crate::kv;
 use convert::{args_of, blob_error, bytes, client_error, to_python, to_value, zeo_error};
@@ -867,6 +868,172 @@ impl NativeClient {
     fn kv_generation<'py>(&self, py: Python<'py>, name: String) -> PyResult<Bound<'py, PyBytes>> {
         let tid = self.run(py, async move |pool| pool.kv_generation(&name).await)?;
         Ok(p64(py, tid.0))
+    }
+
+    /// Put a derivation on the server, as `zoe.Storage.derivation_put`
+    /// does (ADR 0064). Raise `Unsupported` when the server did not accept
+    /// `derivations`.
+    #[pyo3(signature = (oid, tid, kind, name, value, keep = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn derivation_put(
+        &self,
+        py: Python<'_>,
+        oid: &Bound<'_, PyAny>,
+        tid: &Bound<'_, PyAny>,
+        kind: String,
+        name: Vec<u8>,
+        value: Vec<u8>,
+        keep: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let (oid, tid) = (Oid(u64_of(oid)?), Tid(u64_of(tid)?));
+        derivation::name(&name)?;
+        let keep = derivation::keep(keep)?;
+        self.run(py, async move |pool| {
+            pool.derivation_put(oid, tid, &kind, &name, &value, keep)
+                .await
+        })
+    }
+
+    /// Return a derivation of the server as bytes, or `None`, as
+    /// `zoe.Storage.derivation_get` does. The client caches no derivation.
+    /// Raise `Unsupported` when the server did not accept `derivations`.
+    fn derivation_get<'py>(
+        &self,
+        py: Python<'py>,
+        oid: &Bound<'_, PyAny>,
+        tid: &Bound<'_, PyAny>,
+        kind: String,
+        name: Vec<u8>,
+    ) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        let (oid, tid) = (Oid(u64_of(oid)?), Tid(u64_of(tid)?));
+        derivation::name(&name)?;
+        let value = self.run(py, async move |pool| {
+            pool.derivation_get(oid, tid, &kind, &name).await
+        })?;
+        Ok(value.map(|value| PyBytes::new(py, &value)))
+    }
+
+    /// Return the derivations of `oid` and `kind` on the server, as
+    /// `zoe.Storage.derivation_list` does. Raise `Unsupported` when the
+    /// server did not accept `derivations`.
+    fn derivation_list<'py>(
+        &self,
+        py: Python<'py>,
+        oid: &Bound<'_, PyAny>,
+        kind: String,
+    ) -> PyResult<derivation::Listed<'py>> {
+        let oid = Oid(u64_of(oid)?);
+        let values = self.run(py, async move |pool| pool.derivation_list(oid, &kind).await)?;
+        Ok(values
+            .iter()
+            .map(|(tid, name, length)| (p64(py, tid.0), PyBytes::new(py, name), *length))
+            .collect())
+    }
+
+    /// Remove a derivation on the server, as
+    /// `zoe.Storage.derivation_delete` does. Raise `Unsupported` when the
+    /// server did not accept `derivations`.
+    fn derivation_delete(
+        &self,
+        py: Python<'_>,
+        oid: &Bound<'_, PyAny>,
+        tid: &Bound<'_, PyAny>,
+        kind: String,
+        name: Vec<u8>,
+    ) -> PyResult<()> {
+        let (oid, tid) = (Oid(u64_of(oid)?), Tid(u64_of(tid)?));
+        derivation::name(&name)?;
+        self.run(py, async move |pool| {
+            pool.derivation_delete(oid, tid, &kind, &name).await
+        })
+    }
+
+    /// Remove at most `limit` derivations of `kind` on the server, as
+    /// `zoe.Storage.derivation_drop` does, and return the number that the
+    /// server removed. Raise `Unsupported` when the server did not accept
+    /// `derivations`.
+    #[pyo3(signature = (kind, limit = 1000))]
+    fn derivation_drop(&self, py: Python<'_>, kind: String, limit: i64) -> PyResult<u64> {
+        let limit = derivation::limit(limit)?;
+        self.run(py, async move |pool| {
+            pool.derivation_drop(&kind, limit).await
+        })
+    }
+
+    /// Subscribe the consumer `consumer` to `topic` on the server, and
+    /// return its position as 8 bytes, as `zoe.Storage.outbox_subscribe`
+    /// does. The server logs the warning of a consumer that the subscribe
+    /// made live again. Raise `Unsupported` when the server did not accept
+    /// `outbox`.
+    fn outbox_subscribe<'py>(
+        &self,
+        py: Python<'py>,
+        topic: Vec<u8>,
+        consumer: Vec<u8>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        crate::outbox::topic(&topic)?;
+        crate::outbox::consumer(&consumer)?;
+        let position = self.run(py, async move |pool| {
+            pool.outbox_subscribe(&topic, &consumer).await
+        })?;
+        Ok(p64(py, position.0))
+    }
+
+    /// Return the messages of `topic` on the server, as
+    /// `zoe.Storage.outbox_read` does. The client caches no message. Raise
+    /// `Unsupported` when the server did not accept `outbox`.
+    #[pyo3(signature = (topic, consumer, after = None, limit = 1000))]
+    fn outbox_read<'py>(
+        &self,
+        py: Python<'py>,
+        topic: Vec<u8>,
+        consumer: Vec<u8>,
+        after: Option<&Bound<'_, PyAny>>,
+        limit: i64,
+    ) -> PyResult<crate::outbox::Read<'py>> {
+        crate::outbox::topic(&topic)?;
+        crate::outbox::consumer(&consumer)?;
+        let after = crate::outbox::after(after)?;
+        let limit = crate::outbox::limit(limit)?;
+        let messages = self.run(py, async move |pool| {
+            pool.outbox_read(&topic, &consumer, after, limit).await
+        })?;
+        Ok(crate::outbox::read(py, messages))
+    }
+
+    /// Move the position of `consumer` of `topic` on the server, and return
+    /// the position, as `zoe.Storage.outbox_acknowledge` does. Raise
+    /// `Unsupported` when the server did not accept `outbox`.
+    fn outbox_acknowledge<'py>(
+        &self,
+        py: Python<'py>,
+        topic: Vec<u8>,
+        consumer: Vec<u8>,
+        tid: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        crate::outbox::topic(&topic)?;
+        crate::outbox::consumer(&consumer)?;
+        let tid = Tid(u64_of(tid)?);
+        let position = self.run(py, async move |pool| {
+            pool.outbox_acknowledge(&topic, &consumer, tid).await
+        })?;
+        Ok(p64(py, position.0))
+    }
+
+    /// Remove the consumer `consumer` of `topic` on the server, as
+    /// `zoe.Storage.outbox_unsubscribe` does. Raise `Unsupported` when the
+    /// server did not accept `outbox`.
+    fn outbox_unsubscribe(
+        &self,
+        py: Python<'_>,
+        topic: Vec<u8>,
+        consumer: Vec<u8>,
+    ) -> PyResult<()> {
+        crate::outbox::topic(&topic)?;
+        crate::outbox::consumer(&consumer)?;
+        self.run(py, async move |pool| {
+            pool.outbox_unsubscribe(&topic, &consumer).await
+        })
     }
 
     /// Answer the catalog query `plan` on the catalog whose `Catalog` object

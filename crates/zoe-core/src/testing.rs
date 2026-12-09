@@ -185,13 +185,340 @@ pub fn write_text_txn_key(store: &Store, key: &[u8], present: bool) -> Result<()
         .write_text_stored(true, key, present.then_some(&[][..]))
 }
 
-/// Make the store a store of the format before this one: remove the
-/// tables of the deltas and write the name of that format in `meta`. The
-/// open store keeps the state that it read at its open, so the change
-/// counts from the next open.
+/// Return the key of the part `part` of the derivation `(oid, tid, kind,
+/// name)` in `derivations`.
+pub fn derivation_key(oid: Oid, tid: Tid, kind: &str, name: &str, part: u32) -> Vec<u8> {
+    crate::format::outbox::derivation_key(crate::format::outbox::DerivationKey {
+        oid,
+        tid,
+        kind,
+        name,
+        part,
+    })
+    .expect("a kind of 1 to 255 bytes and a name of at most 255 bytes")
+}
+
+/// Return the bytes that `store` holds for the part `key` of
+/// `derivations`, as stored. A part that does not exist is a `Backend`
+/// error.
+pub fn read_derivation_frame(store: &Store, key: &[u8]) -> Result<Vec<u8>> {
+    use std::ops::Bound::Included;
+    let mut rows = store
+        .backend
+        .derivation_rows(Included(key), Included(key), false, 1)?;
+    match rows.pop() {
+        Some((_, bytes)) => Ok(bytes),
+        None => Err(ZoeError::Backend("no such part of a derivation".into())),
+    }
+}
+
+/// Store `bytes` for the part `key` in `derivations` of `store`, in place
+/// of the part, or remove the part for `None`. The hook checks nothing and
+/// changes no other row.
+pub fn write_derivation_frame(store: &Store, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
+    store.backend.write_derivation_stored(key, bytes)
+}
+
+/// Run `hook` in the backend write of each later put of a derivation of
+/// `store`, before its commit, or run nothing for `None`. A test holds a
+/// put in its write with it.
+pub fn hold_puts(store: &Store, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+    store.derivations.set_hook(hook);
+}
+
+/// Return each nonce that the frame key of `store` gave since its open, in
+/// the order of the seals: the frames of the commits, of the log, of the
+/// rows that a pack wrote again and of every other write. A plain store
+/// gives none. Each open has its own frame key, so a test that reopens the
+/// store adds the nonces of each open.
+pub fn sealed_nonces(store: &Store) -> Vec<[u8; 12]> {
+    store
+        .backend
+        .frames()
+        .key()
+        .map(|key| key.given())
+        .unwrap_or_default()
+}
+
+/// A frame that the tables of a store hold.
+#[derive(Clone, Debug)]
+pub struct StoredFrame {
+    /// The key space of its table.
+    pub space: crate::format::KeySpace,
+    /// The key of its row.
+    pub key: Vec<u8>,
+    /// The frame, as stored.
+    pub frame: Vec<u8>,
+}
+
+/// Return every row of `table` of `store`, in key order.
+fn table_rows(store: &Store, table: crate::scrub::Table) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let mut all = Vec::new();
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        let rows = store
+            .backend
+            .scrub_rows(table, after.as_deref(), 1024, 1 << 20)?;
+        let Some(last) = rows.last() else {
+            return Ok(all);
+        };
+        after = Some(last.key.to_vec());
+        all.extend(
+            rows.into_iter()
+                .map(|row| (row.key.to_vec(), row.value.to_vec())),
+        );
+    }
+}
+
+/// Return every frame that the tables of `store` hold, after a fold of
+/// the whole log: `records`, `blobs`, `txns`, `sequences`, the two tables
+/// of the namespaces, `text_deltas`, `outbox`, `outbox_consumers`,
+/// `derivations`, `pack_window`, `pack_marks` and `pack_kept`, in this
+/// order, each in key order.
+pub fn stored_frames(store: &Store) -> Result<Vec<StoredFrame>> {
+    use crate::format::KeySpace;
+    use crate::scrub::Table;
+    store.fold()?;
+    let tables = [
+        (Table::Records, KeySpace::Records),
+        (Table::Blobs, KeySpace::Blobs),
+        (Table::Txns, KeySpace::Txns),
+        (Table::Sequences, KeySpace::Sequences),
+        (Table::Kv(Flavour::Ephemeral), KeySpace::KvEphemeral),
+        (Table::Kv(Flavour::Durable), KeySpace::KvDurable),
+        (Table::TextDeltas, KeySpace::TextDeltas),
+        (Table::Outbox, KeySpace::Outbox),
+        (Table::OutboxConsumers, KeySpace::OutboxConsumers),
+        (Table::Derivations, KeySpace::Derivations),
+        (Table::PackWindow, KeySpace::PackWindow),
+        (Table::PackMarks, KeySpace::PackMarks),
+        (Table::PackKept, KeySpace::PackKept),
+    ];
+    let mut frames = Vec::new();
+    for (table, space) in tables {
+        frames.extend(
+            table_rows(store, table)?
+                .into_iter()
+                .map(|(key, frame)| StoredFrame { space, key, frame }),
+        );
+    }
+    Ok(frames)
+}
+
+/// Return every key of the two indexes of `store`, after a fold of the
+/// whole log: the keys of `txn_oids`, then the keys of `text_txn`, each in
+/// key order.
+pub fn index_keys(store: &Store) -> Result<Vec<Vec<u8>>> {
+    use crate::scrub::Table;
+    store.fold()?;
+    let mut keys = Vec::new();
+    for table in [Table::TxnOids, Table::TextTxn] {
+        keys.extend(table_rows(store, table)?.into_iter().map(|(key, _)| key));
+    }
+    Ok(keys)
+}
+
+/// Return every key of `pack_window` of `store`, in key order: the keys of
+/// the headers, then the keys of the rows. On a fork, the hook reads the
+/// table of the overlay.
+pub fn window_keys(store: &Store) -> Result<Vec<Vec<u8>>> {
+    use std::ops::Bound::Unbounded;
+    store.fold()?;
+    let rows = store
+        .own_rows()
+        .window_rows(Unbounded, Unbounded, usize::MAX)?;
+    Ok(rows.into_iter().map(|(key, _)| key.to_vec()).collect())
+}
+
+/// Return the bytes that `store` holds for the row `key` of
+/// `pack_window`, as stored. The hook first folds the whole write-ahead
+/// log. A row that does not exist is a `Backend` error.
+pub fn read_window_frame(store: &Store, key: &[u8]) -> Result<Vec<u8>> {
+    use std::ops::Bound::Included;
+    store.fold()?;
+    match store
+        .own_rows()
+        .window_rows(Included(key), Included(key), 1)?
+        .pop()
+    {
+        Some((_, bytes)) => Ok(bytes.to_vec()),
+        None => Err(ZoeError::Backend("no such row of the window".into())),
+    }
+}
+
+/// Store `bytes` for the row `key` of `pack_window` in place of the row,
+/// or remove the row for `None`. The hook first folds the whole
+/// write-ahead log. It checks nothing and changes no other row.
+pub fn write_window_frame(store: &Store, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
+    store.fold()?;
+    store.own_rows().write_window_stored(key, bytes)
+}
+
+/// Return the key of the message `index` of `topic` in the commit `tid`,
+/// in `outbox`.
+pub fn message_key(topic: &str, tid: Tid, index: u32) -> Vec<u8> {
+    crate::format::outbox::message_key(crate::format::outbox::MessageKey { topic, tid, index })
+        .expect("a topic of 1 to 255 bytes")
+}
+
+/// Return the key of the consumer `name` of `topic` in
+/// `outbox_consumers`. The empty topic is the topic of the feed.
+pub fn consumer_key(topic: &str, name: &str) -> Vec<u8> {
+    crate::format::outbox::consumer_key(topic, name)
+        .expect("a topic of at most 255 bytes and a name of 1 to 255 bytes")
+}
+
+/// Return the bytes that `store` holds for the message `key`, or for the
+/// consumer `key` when `consumers` is true, as stored. The hook first
+/// folds the whole write-ahead log. A row that does not exist is a
+/// `Backend` error.
+pub fn read_outbox_frame(store: &Store, consumers: bool, key: &[u8]) -> Result<Vec<u8>> {
+    use std::ops::Bound::Included;
+    store.fold()?;
+    let mut rows = if consumers {
+        store
+            .backend
+            .consumer_rows(Included(key), Included(key), 1)?
+    } else {
+        store
+            .backend
+            .outbox_rows(Included(key), Included(key), 1, true)?
+    };
+    match rows.pop() {
+        Some((_, bytes)) => Ok(bytes),
+        None => Err(ZoeError::Backend("no such row of the outbox".into())),
+    }
+}
+
+/// Store `bytes` for the message `key`, or for the consumer `key` when
+/// `consumers` is true, in place of the row, or remove the row for
+/// `None`. The hook first folds the whole write-ahead log. It checks
+/// nothing and changes no other row.
+pub fn write_outbox_frame(
+    store: &Store,
+    consumers: bool,
+    key: &[u8],
+    bytes: Option<&[u8]>,
+) -> Result<()> {
+    store.fold()?;
+    store.backend.write_outbox_stored(consumers, key, bytes)
+}
+
+/// Return the key of the mark of `owner` on the revision of `oid` at `tid`,
+/// in `pack_marks`.
+pub fn mark_key(oid: Oid, tid: Tid, owner: &str) -> Vec<u8> {
+    crate::format::window::mark_key(oid, tid, owner).expect("an owner of 1 to 255 bytes")
+}
+
+/// Return the bytes that `store` holds for the mark `key`, or for the kept
+/// revision `key` (the key of its record) when `kept` is true, as stored.
+/// The hook first folds the whole write-ahead log. A row that does not
+/// exist is a `Backend` error.
+pub fn read_mark_frame(store: &Store, kept: bool, key: &[u8]) -> Result<Vec<u8>> {
+    use std::ops::Bound::Included;
+    store.fold()?;
+    let mut rows = if kept {
+        let key: [u8; 16] = key
+            .try_into()
+            .map_err(|_| ZoeError::Backend("a key of pack_kept is 16 bytes".into()))?;
+        store
+            .backend
+            .kept_rows(Included(&key), Included(&key), 1)?
+            .into_iter()
+            .map(|(key, bytes)| (key.to_vec(), bytes))
+            .collect()
+    } else {
+        store.backend.mark_rows(Included(key), Included(key), 1)?
+    };
+    match rows.pop() {
+        Some((_, bytes)) => Ok(bytes),
+        None => Err(ZoeError::Backend("no such row of the marks".into())),
+    }
+}
+
+/// Store `bytes` for the mark `key`, or for the kept revision `key` when
+/// `kept` is true, in place of the row, or remove the row for `None`. The
+/// hook first folds the whole write-ahead log. It checks nothing and
+/// changes no other row.
+pub fn write_mark_frame(store: &Store, kept: bool, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
+    store.fold()?;
+    store.backend.write_mark_stored(kept, key, bytes)
+}
+
+/// Make the store a store of `ZOE format 3`: remove the tables of the
+/// deltas and write the name of that format in `meta`. The open store
+/// keeps the state that it read at its open, so the change counts from the
+/// next open. A store of `ZOE format 4` has the tables of this format, so
+/// `write_meta` of its name makes one.
 pub fn write_previous_format(store: &Store) -> Result<()> {
     store.fold()?;
     store.backend.write_previous_format_for_test()
+}
+
+/// Create the table `name` that `ZOE format 5` declares, empty, in
+/// `store`: `outbox`, `outbox_consumers`, `derivations`, `pack_window`,
+/// `pack_marks` or `pack_kept`. The hook checks nothing and changes no
+/// row. The open store keeps the state that it read at its open, so the
+/// change counts from the next open.
+pub fn create_table(store: &Store, name: &str) -> Result<()> {
+    store.fold()?;
+    store.backend.create_table_for_test(name)
+}
+
+/// Return the bytes of an op of the log with a key: the kind, the length
+/// of `key` as a `u16`, `key`, then for `Some` the length of the frame as
+/// a `u32` and the frame.
+pub fn log_op(kind: u8, key: &[u8], frame: Option<&[u8]>) -> Vec<u8> {
+    crate::format::wal::keyed_op(kind, key, frame)
+}
+
+/// Add `op`, the bytes of an op of an entry of the write-ahead log, after
+/// the last op of the newest entry of the log of the store in `vfs`, and
+/// write the checksums of the entry again. No store may have `vfs` open.
+/// The hook checks nothing: it writes an op that this build never writes.
+/// `log_op` gives the bytes of an op. A log without an entry is a
+/// `Backend` error.
+pub fn add_log_op(vfs: &MemVfs, op: &[u8]) -> Result<()> {
+    use redb::StorageBackend;
+
+    use crate::format::wal::{self, EntryHeader, SEGMENT_HEADER_LEN};
+
+    let mut newest: Option<(MemFile, u64, Vec<u8>, Tid)> = None;
+    for name in vfs.names() {
+        if !(name.starts_with("wal/") && name.ends_with(".wal")) {
+            continue;
+        }
+        let file = vfs.file(&name);
+        let mut bytes = vec![0; file.len()? as usize];
+        file.read(0, &mut bytes)?;
+        let mut at = SEGMENT_HEADER_LEN as usize;
+        while let Some(header) = bytes.get(at..).and_then(EntryHeader::decode) {
+            let Some(len) = header.len() else { break };
+            if newest.as_ref().is_none_or(|(.., last)| header.last > *last) {
+                let entry = bytes[at..].to_vec();
+                newest = Some((file.clone(), at as u64, entry, header.last));
+            }
+            at += len as usize;
+        }
+    }
+    let (file, at, entry, _) =
+        newest.ok_or_else(|| ZoeError::Backend("no entry in the write-ahead log".into()))?;
+    let entry = wal::with_op(&entry, op)
+        .ok_or_else(|| ZoeError::Backend("the entry does not read".into()))?;
+    file.write(at, &entry)?;
+    file.sync_data()?;
+    Ok(())
+}
+
+/// The declarations of `ZOE format 5` and the codec of the frames, for the
+/// tests of the format (ADR 0067).
+pub mod format {
+    pub use crate::format::declared::{self, Declared, Held, Mechanism};
+    pub use crate::format::{
+        FLAG_SEALED, FORMAT_3_NAME, FORMAT_4_NAME, FORMAT_NAME, Frame, FrameError, HEADER_LEN,
+        KeySpace, MAIN_BRANCH, decode_frame, encode_frame, encode_kv_ephemeral, fork, kv_key,
+        outbox, record_key, seal, txn_key, window,
+    };
 }
 
 /// A record that zstd shrinks, so that a store with compression keeps it

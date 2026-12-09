@@ -75,7 +75,7 @@ fn a_load_shows_only_the_commits_that_the_hub_published() {
         previous: hidden.previous,
         tid: hidden.tid,
         origin: None,
-        outbox: outbox(),
+        sending: sending(),
         own: Vec::new(),
         others: Others::Send(message::notify(
             "invalidateTransaction",
@@ -147,7 +147,7 @@ fn get_invalidations_covers_the_gap_or_gives_nil() {
         invalidations: 2,
         ..Queues::DEFAULT
     };
-    let mut s = Client::new(storage("get-invalidations", queues), outbox());
+    let mut s = Client::new(storage("get-invalidations", queues), sending());
     done(call(
         &mut s,
         "register",
@@ -180,7 +180,7 @@ fn get_invalidations_covers_a_young_tid_past_the_queue_size() {
         invalidation_age: std::time::Duration::from_secs(3_600),
         ..Queues::DEFAULT
     };
-    let mut s = Client::new(storage("invalidation-age", queues), outbox());
+    let mut s = Client::new(storage("invalidation-age", queues), sending());
     done(call(
         &mut s,
         "register",
@@ -281,8 +281,8 @@ fn a_late_session_gets_exactly_the_commits_after_its_registration() {
         let late = scope.spawn(move || {
             // This session registers after 5 commits of the first one.
             early.wait();
-            let (outbox, frames, _closing) = Outbox::new(1_000, 1_000);
-            let mut s = Client::new(Arc::clone(storage), outbox);
+            let (sending, frames, _closing) = Sending::new(1_000, 1_000);
+            let mut s = Client::new(Arc::clone(storage), sending);
             let register = vec![Value::from("1"), Value::Boolean(false)];
             let registered = u64_of(&done(call(&mut s, "register", register))).unwrap();
             for n in 0..COMMITS {
@@ -316,17 +316,20 @@ fn a_late_session_gets_exactly_the_commits_after_its_registration() {
 #[test]
 fn a_failed_load_puts_its_error_in_its_room_and_never_waits_for_the_client() {
     // A session queue of 2 frames that no writer drains.
-    let (outbox, mut frames, _closing) = Outbox::new(2, 100);
-    let mut s = Client::new(storage("failed-load-room", Queues::DEFAULT), outbox.clone());
+    let (sending, mut frames, _closing) = Sending::new(2, 100);
+    let mut s = Client::new(
+        storage("failed-load-room", Queues::DEFAULT),
+        sending.clone(),
+    );
     let register = vec![Value::from("1"), Value::Boolean(false)];
     done(call(&mut s, "register", register));
     // One reply waits in the queue: the client reads nothing.
     let waiting = message::reply(Value::from(1), Value::Nil);
-    assert!(outbox.blocking_room().put(Some(waiting)));
+    assert!(sending.blocking_room().put(Some(waiting)));
     // The load takes the last room before it starts.
-    let room = outbox.blocking_room();
+    let room = sending.blocking_room();
     // The reader waits for room for the next call.
-    let reader = outbox.clone();
+    let reader = sending.clone();
     let next = std::thread::spawn(move || reader.blocking_room());
     std::thread::sleep(std::time::Duration::from_millis(100));
     let session = Arc::clone(&s.session);
@@ -340,7 +343,7 @@ fn a_failed_load_puts_its_error_in_its_room_and_never_waits_for_the_client() {
         };
         let mut reply = Reply::new(room);
         let outcome = session.call(&call, &mut reply);
-        reply.send(&call, outcome, session.outbox())
+        reply.send(&call, outcome, session.sending())
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while !load.is_finished() {
@@ -427,7 +430,7 @@ fn get_tid_shows_only_the_commits_that_the_hub_published() {
         previous: hidden.previous,
         tid: hidden.tid,
         origin: None,
-        outbox: outbox(),
+        sending: sending(),
         own: Vec::new(),
         others: Others::Send(message::notify(
             "invalidateTransaction",

@@ -20,6 +20,7 @@ use super::resolution::ResolutionLog;
 use super::session;
 use super::session::maintenance::Maintenance;
 use super::status::{self, Stats};
+use crate::conflicts::ConflictLog;
 use crate::defaults;
 
 /// The bounds of the queues of a storage.
@@ -73,6 +74,9 @@ pub(crate) struct NamedStorage {
     pub(super) timeout: bool,
     /// The resolution log of the server, if `--resolution-log` names one.
     pub(super) resolution_log: Option<Arc<ResolutionLog>>,
+    /// The file of the records of conflicts, if `--conflict-log` names one
+    /// (ADR 0068).
+    pub(super) conflict_log: Option<Arc<ConflictLog>>,
     /// The longest time that a session holds intent locks without a
     /// `tpc_begin` (ADR 0045).
     pub(crate) intent_hold: std::time::Duration,
@@ -98,10 +102,15 @@ impl NamedStorage {
     pub(crate) fn new(name: &str, path: &Path, store: Arc<Store>, queues: Queues) -> Self {
         let metrics = Arc::new(Metrics::default());
         store.set_observer(metrics.clone());
+        let invalidations = Arc::new(Invalidations::new(store.last_transaction()));
+        // A read of the outbox gives only the messages of the commits that
+        // the hub published (ADR 0064, section 2).
+        let hub = Arc::clone(&invalidations);
+        store.set_published(Arc::new(move || hub.published()));
         Self {
             name: name.to_owned(),
             path: path.to_path_buf(),
-            invalidations: Arc::new(Invalidations::new(store.last_transaction())),
+            invalidations,
             catalog: Catalog::new(&store, zoe_catalog::Config::default()),
             store,
             stats: Arc::new(Stats::new(SystemTime::now())),
@@ -111,6 +120,7 @@ impl NamedStorage {
             shared_blob_dir: false,
             timeout: false,
             resolution_log: None,
+            conflict_log: None,
             intent_hold: session::INTENT_HOLD,
             transaction_timeout: None,
             maintenance: Arc::new(Maintenance::new()),
@@ -198,6 +208,12 @@ impl NamedStorage {
     /// Write the lines of the resolution log to `log`.
     pub(crate) fn resolution_log(mut self, log: Option<Arc<ResolutionLog>>) -> Self {
         self.resolution_log = log;
+        self
+    }
+
+    /// Write the records of the conflicts of the votes to `log`.
+    pub(crate) fn conflict_log(mut self, log: Option<Arc<ConflictLog>>) -> Self {
+        self.conflict_log = log;
         self
     }
 

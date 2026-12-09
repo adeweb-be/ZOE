@@ -152,6 +152,7 @@ impl<S: Deref<Target = Store>> Txn<S> {
     ) -> Result<()> {
         self.check_kv(name, key)?;
         let ttl_ms = kv::ttl_millis(flavour, ttl)?;
+        self.check_fork_namespace(flavour, name)?;
         let row = format::kv_key(name.as_bytes(), key);
         let stored_bytes = self.check_kv_size(flavour, &row, value.len())?;
         self.stage_kv(flavour, row, Some(value), ttl_ms, stored_bytes)
@@ -162,9 +163,51 @@ impl<S: Deref<Target = Store>> Txn<S> {
     /// that has no row does nothing.
     pub fn kv_delete(&mut self, flavour: Flavour, name: &str, key: &[u8]) -> Result<()> {
         self.check_kv(name, key)?;
+        self.check_fork_namespace(flavour, name)?;
         let row = format::kv_key(name.as_bytes(), key);
         let stored_bytes = self.check_kv_size(flavour, &row, 0)?;
         self.stage_kv(flavour, row, None, 0, stored_bytes)
+    }
+
+    /// Stage the message `payload` on `topic` (ADR 0064, section 1). The
+    /// leader writes it with the records of the transaction, so it commits
+    /// or aborts with them. The messages of a transaction keep the order of
+    /// their calls: the index of a message is its place among them.
+    ///
+    /// A message takes no lock, and the vote checks nothing for it. The
+    /// topic and the payload count toward `max-record-size`, and the
+    /// payload toward `max-transaction-size`. A transaction stages at most
+    /// `TXN_MESSAGES` (1,000) messages and `TXN_BYTES` (1 MiB) of payloads,
+    /// on all its topics, so that one read holds it whole. A refusal is
+    /// `OutboxTooLarge`. A topic of 0 or of more than 255 bytes and a
+    /// payload of more than 1 MiB are `InvalidOutbox`. A call from another
+    /// thread is `WrongThread`. A call after the vote, or in a restore
+    /// transaction, is `Protocol`. A read-only store fails at the vote with
+    /// `ReadOnly`. A refused call stages nothing.
+    pub fn outbox_put(&mut self, topic: &str, payload: &[u8]) -> Result<()> {
+        self.check_thread()?;
+        if self.is_restore() {
+            return Err(ZoeError::Protocol("a message in a restore transaction"));
+        }
+        if self.locked() {
+            return Err(ZoeError::Protocol("a message after vote"));
+        }
+        crate::outbox::check_topic(topic)?;
+        if payload.len() > format::outbox::MAX_MESSAGE_LEN {
+            return Err(ZoeError::InvalidOutbox("a payload is longer than 1 MiB"));
+        }
+        let guardrails = &self.store.guardrails;
+        guardrails.check_outbox(SizeLimit::Record, (topic.len() + payload.len()) as u64)?;
+        let stored_bytes = self.stored_bytes.saturating_add(payload.len() as u64);
+        guardrails.check_outbox(SizeLimit::Transaction, stored_bytes)?;
+        crate::outbox::check_transaction(
+            self.staged.messages().len() + 1,
+            self.staged.message_bytes() + payload.len(),
+        )?;
+        let area = &self.store.backend.staging;
+        self.staged.put_message(area, topic, payload)?;
+        self.stored_bytes = stored_bytes;
+        Ok(())
     }
 
     /// Stage a text delta: the text `text` in the language `language` of
@@ -367,6 +410,20 @@ impl<S: Deref<Target = Store>> Txn<S> {
         kv::check_key(key)
     }
 
+    /// Fail with `Fork` when the store is a fork, the overlay does not hold
+    /// the durable namespace `name`, and the base wrote it after the fork
+    /// tid (ADR 0063, section 5): the first commit of the fork that writes
+    /// the namespace cannot copy its rows as of the fork tid. The read of
+    /// the generation row through the fork makes the check. A store that is
+    /// not a fork reads nothing here.
+    fn check_fork_namespace(&self, flavour: Flavour, name: &str) -> Result<()> {
+        if flavour == Flavour::Durable && self.store.fork_info().is_some() {
+            let row = format::kv_key(name.as_bytes(), b"");
+            self.store.backend.kv_row(Flavour::Durable, &row)?;
+        }
+        Ok(())
+    }
+
     /// Check a value of `size` bytes for the row `row` of `flavour` against
     /// `max-record-size` and `max-transaction-size`, as `check_size` does
     /// for a pickle. The key of the row counts toward the transaction size
@@ -484,8 +541,9 @@ impl<S: Deref<Target = Store>> Txn<S> {
     /// `oid` replaces the first.
     ///
     /// A refused call leaves the file in its place: a call from another
-    /// thread, after the vote, with an empty pickle or a reserved oid, or
-    /// with a path outside the blob temporary directory. A file that the
+    /// thread, after the vote, with an empty pickle or a reserved oid, with
+    /// a path outside the blob temporary directory, or on an encrypted
+    /// store, which takes no file by its path (`Protocol`). A file that the
     /// transaction took belongs to it: an error after the rename, an abort
     /// or a drop of the transaction removes the file. So a blob longer
     /// than `max-blob-size`, which the call can measure only after it took
@@ -508,7 +566,8 @@ impl<S: Deref<Target = Store>> Txn<S> {
     /// `.tmp-`. Another name is refused with `Protocol`. The call syncs the
     /// levels of the oid directory and the file, then takes the file by
     /// rename, as `store_blob_at` does. A refused call leaves the file in
-    /// its place, and a file that the transaction took belongs to it.
+    /// its place, and a file that the transaction took belongs to it. An
+    /// encrypted store refuses the call with `Protocol`.
     pub fn store_blob_shared(
         &mut self,
         oid: Oid,
@@ -519,6 +578,7 @@ impl<S: Deref<Target = Store>> Txn<S> {
         self.check_store(oid, data)?;
         let stored_bytes = self.check_size(oid, data)?;
         self.store.writable()?;
+        self.store.refuse_blob_paths()?;
         let blob =
             self.store
                 .blobs()

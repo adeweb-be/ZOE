@@ -96,7 +96,12 @@ pub struct Rebuilt {
 ///
 /// Settings that do not read fail the call, as does an `only` that names
 /// no such catalog. So a rebuild writes nothing when a catalog fails here.
+/// An encrypted store fails it too: it has no text index (ADR 0065,
+/// section 10).
 pub fn catalogs(store: &Store, only: Option<u64>) -> Result<Vec<(u64, CatalogSettings)>, String> {
+    if store.is_encrypted() {
+        return Err(super::engine::ENCRYPTED.to_owned());
+    }
     let registered =
         texts::registered(store).map_err(|e| format!("the read of the catalogs fails: {e}"))?;
     let mut out = Vec::new();
@@ -154,7 +159,8 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 /// The caller holds the lock of the store. `step` gets each step.
 ///
 /// A failure before the first rename removes `.new` and leaves the old
-/// index. A failure of the second rename puts the old index back.
+/// index. A failure of the second rename puts the old index back. An
+/// encrypted store fails before any write.
 pub fn rebuild(
     store: &Store,
     dir: &Path,
@@ -162,6 +168,9 @@ pub fn rebuild(
     settings: &CatalogSettings,
     step: &dyn Fn(Step),
 ) -> Result<Rebuilt, String> {
+    if store.is_encrypted() {
+        return Err(super::engine::ENCRYPTED.to_owned());
+    }
     let start = Instant::now();
     let failed =
         |what: &str, e: &dyn std::fmt::Display| format!("the catalog {catalog:#018x}: {what}: {e}");

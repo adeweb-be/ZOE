@@ -2,7 +2,7 @@
 
 A pack removes old revisions of the objects, and the objects that no object refers to any more. ZOE packs as ZODB packs a FileStorage: a pack as of a time keeps each revision after that time and, of the older revisions, the newest one of each object that a reader at that time can reach. A pack also removes the blob files of the records that it removes.
 
-After a pack, you cannot undo a transaction at or before the pack time.
+After a pack, you cannot undo a transaction at or before the pack time. A pack with a retention window can itself be reverted while its window is open (see [The retention window](#the-retention-window)).
 
 ## Pack a store that runs
 
@@ -70,6 +70,67 @@ The store does not record this choice. Give it to the process that packs:
 | `zoe serve` | `--pack-gc=false` for every store, or `pack-gc = false` in the table of one store of the configuration file |
 
 Write the boolean option of `zoe` with `=`: `--pack-gc false` is a usage error.
+
+## Marked revisions
+
+An application can mark a revision of an object, so that no pack removes it. The mark has an owner, a name of 1 to 255 bytes, and a commit sets it or clears it, with the methods `keep_revision` and `release_revision` of the storage (see [Python API](../reference/python-api.md)). Through `zoe serve`, only the native client of `zoe.zeo.ClientStorage` has them.
+
+A pack that would remove a marked revision moves it aside, into the kept revisions, with its blob. `loadSerial` and `loadBlob` of that revision still give it. The current state, the history, the undo log and the iterator do not show it, as after a pack without marks. A mark keeps only its own revision and its blob, not the objects that it refers to.
+
+After the mark is cleared, the next pack removes the kept revision and its blob file.
+
+The pack report has two more lines:
+
+```text
+  kept     2 marked revisions (300 bytes), into the kept revisions
+  marks    0
+```
+
+`kept` counts the revisions that the pack moved, or that the dry run would move. `marks` counts the marks that the pack removed: only `--keep=false` removes marks. A pack with `--keep=false` (`ZOE_KEEP=false`) obeys no mark: it removes every mark, every kept revision and every revision that only a mark kept.
+
+`zoe verify` counts the marks and the kept revisions. A backup holds them, and a restore gives them back. A conversion to a `Data.fs` leaves them out and says so: a `Data.fs` has no marks, so a pack of the copy removes the revisions that they keep.
+
+## The retention window
+
+A pack with a retention window does not delete at once. It moves what it removes into the window of the pack, and `zoe pack --revert` gives it back while the window is open. The window closes a number of days after the pack, and the close removes its rows and its blob files for good.
+
+Give the number of days to the process that packs. The store does not record it, and 0, the default, opens no window:
+
+| Where | Setting |
+| --- | --- |
+| `zoe pack` | `--pack-retention 7` |
+| `<zoe>` | `pack-retention 7` |
+| `zoe.Storage` | `pack_retention=7` |
+| `zoe serve` | `--pack-retention 7` for every store, or `pack-retention = 7` in the table of one store of the configuration file |
+
+The pack report has one more line:
+
+```text
+  window   the rows go into the retention window of the pack at tid 0x040c7f8a35f72679
+```
+
+Nothing reads the window. The current state, `loadSerial`, the history, the undo log, the iterator and the backups show the store as packed. The rows of the window stay in the database file until the close, so a pack with a window frees no space, and the rows count toward the quota of the store. The server and the storage close the windows that are due once a minute, and each pack closes them first.
+
+To give back the last pack, stop the processes that hold the store, then revert:
+
+```sh
+zoe pack --path var/zoe --revert
+```
+
+```text
+Reverted the pack of the store var/zoe at tid 0x040c7f8a35f72679. It gave back:
+  records  44
+  txns     3
+  deltas   0
+  kept     0
+  marks    0
+```
+
+The revert gives back the records, the transactions, the text deltas, the kept revisions and the marks that the pack removed, and the pack time of the pack before it. The commits after the pack stay. A second revert gives back the pack before, when its window is still open. The revert checks the window first, and changes nothing when the last pack has no open window, when a commit created again an object that the pack removed whole, or when a row or a blob file of the window is damaged or missing.
+
+A revert that stops, such as at a crash, leaves the store in a state that no other process opens: the message names `zoe pack --revert`. Run it again to finish the revert.
+
+`zoe verify` gives each window with its pack time, its close time, its state and its rows. A backup never holds a window, and a conversion to a `Data.fs` leaves the windows out and says so. After a revert, `zoe verify --backup` accepts the rows that came back, also when the chain of dumps started after the pack.
 
 ## A stopped pack
 

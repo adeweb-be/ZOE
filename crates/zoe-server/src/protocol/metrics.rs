@@ -42,6 +42,16 @@
 //!   conflict: a vote that failed with a conflict, or a transaction that
 //!   ended between the two votes, so that the client raised
 //!   `ConflictError`.
+//! - `zoe_derivations_total{kind, op}`: the puts of the derivations of
+//!   each kind, and the gets that found a value (`hit`) or none (`miss`)
+//!   (ADR 0064).
+//! - `zoe_outbox_messages_total`: the messages of the outbox that the
+//!   commits of the store wrote, from `Store::messages_committed` (ADR
+//!   0064).
+//! - `zoe_outbox_behind{topic, consumer}`: the messages after the position
+//!   of each live consumer of the outbox, and the transactions for a
+//!   consumer of the feed (`topic=""`), up to 10,000, that the last sweep
+//!   step read (ADR 0064).
 //! - `zoe_writes_on_get_total{class}`: the records that the transactions
 //!   of GET and HEAD requests committed, by class (F32). `zoe.plone`
 //!   marks such a transaction with the key `zoe.request_method` of its
@@ -58,6 +68,9 @@
 //!   `zoe_scrub_last_end_seconds`: the frames that the walks of the scrub
 //!   read, the faults of the last whole walk, and the time of its end
 //!   (N13).
+//! - `zoe_pack_window_bytes`: the bytes of the rows of the retention
+//!   windows of the store, as the last walk of the sweep read them (ADR
+//!   0066).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -65,7 +78,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
-use zoe_core::Store;
+use zoe_core::{Store, Tid};
 
 use super::invalidation::Invalidations;
 use super::session::maintenance::Maintenance;
@@ -183,6 +196,15 @@ pub(crate) struct Metrics {
     /// The records that the transactions of GET and HEAD requests
     /// committed, by class.
     writes_on_get: Mutex<BTreeMap<String, u64>>,
+    /// The puts, the hits and the misses of the derivations, by kind and
+    /// by op.
+    derivations: Mutex<BTreeMap<(String, &'static str), u64>>,
+    /// The messages after the position of each live consumer of the
+    /// outbox, by topic and by consumer, as the last sweep step read them.
+    outbox_behind: Mutex<Vec<(String, String, u64)>>,
+    /// The pack watermark at the last walk of the retention windows, and
+    /// the bytes of their rows that it read.
+    pack_window: Mutex<(Option<Tid>, u64)>,
     /// The oids in conflict that tier 1 or tier 2 merged in a vote that
     /// passed.
     pub(crate) conflicts_native: AtomicU64,
@@ -228,6 +250,69 @@ impl Metrics {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Count one call of the derivations of `kind`: `op` is `put`, `hit`
+    /// or `miss`.
+    pub(crate) fn count_derivation(&self, kind: &str, op: &'static str) {
+        let mut counts = self
+            .derivations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *counts.entry((kind.to_owned(), op)).or_default() += 1;
+    }
+
+    /// Return the counts of the derivations.
+    fn derivations(&self) -> BTreeMap<(String, &'static str), u64> {
+        self.derivations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Keep `behind`, the messages after the position of each live
+    /// consumer of the outbox, by topic and by consumer, in place of the
+    /// counts that a sweep step kept before.
+    pub(crate) fn set_outbox_behind(&self, behind: Vec<(String, String, u64)>) {
+        *self
+            .outbox_behind
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = behind;
+    }
+
+    /// Return the messages after the position of each live consumer.
+    fn outbox_behind(&self) -> Vec<(String, String, u64)> {
+        self.outbox_behind
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Return the pack watermark at the last walk of the retention
+    /// windows, or `None` before the first walk.
+    pub(crate) fn pack_window_seen(&self) -> Option<Tid> {
+        self.pack_window
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+    }
+
+    /// Keep `bytes`, the bytes of the rows of the retention windows that a
+    /// walk read at the pack watermark `watermark`.
+    pub(crate) fn set_pack_window_bytes(&self, watermark: Tid, bytes: u64) {
+        *self
+            .pack_window
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = (Some(watermark), bytes);
+    }
+
+    /// Return the bytes of the rows of the retention windows that the last
+    /// walk read, or 0 before the first walk.
+    pub(crate) fn pack_window_bytes(&self) -> u64 {
+        self.pack_window
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .1
     }
 
     /// Count the results of tiers 1 and 2 of one vote.
@@ -276,6 +361,9 @@ impl Default for Metrics {
             backlog_wait: Histogram::new(SECONDS),
             conflicts_raised: AtomicU64::new(0),
             writes_on_get: Mutex::new(BTreeMap::new()),
+            derivations: Mutex::new(BTreeMap::new()),
+            outbox_behind: Mutex::new(Vec::new()),
+            pack_window: Mutex::new((None, 0)),
             conflicts_native: AtomicU64::new(0),
             structural_merges: Default::default(),
             shadow_verifications: Default::default(),
@@ -362,6 +450,14 @@ impl Exported {
     /// quota starts the walk of its tables.
     fn store_bytes(&self) -> u64 {
         self.store.upgrade().map_or(0, |store| store.stored_bytes())
+    }
+
+    /// Return the messages of the outbox that the commits of the store
+    /// wrote, or 0 when the store is closed.
+    fn outbox_messages(&self) -> u64 {
+        self.store
+            .upgrade()
+            .map_or(0, |store| store.messages_committed())
     }
 
     /// Return the quota of the store, or 0 when it has none or is closed.
@@ -557,6 +653,42 @@ pub(crate) fn render(storages: &[Exported]) -> String {
             let _ = writeln!(out, "{name}{{{labels},class=\"{class}\"}} {n}");
         }
     }
+    let name = "zoe_derivations_total";
+    head(
+        &mut out,
+        name,
+        "counter",
+        "The number of puts of the derivations, and of gets that found a value (hit) or none (miss), by kind.",
+    );
+    for (storage, labels) in &storages {
+        for ((kind, op), n) in storage.metrics.derivations() {
+            let kind = escape(&kind);
+            let _ = writeln!(out, "{name}{{{labels},kind=\"{kind}\",op=\"{op}\"}} {n}");
+        }
+    }
+    scalar(
+        &mut out,
+        "zoe_outbox_messages_total",
+        "counter",
+        "The number of messages of the outbox that the commits of the store wrote.",
+        &Exported::outbox_messages,
+    );
+    let name = "zoe_outbox_behind";
+    head(
+        &mut out,
+        name,
+        "gauge",
+        "The messages after the position of each live consumer of the outbox, and the transactions for a consumer of the feed (topic \"\"), up to 10000, by topic and consumer, as the last sweep step read them.",
+    );
+    for (storage, labels) in &storages {
+        for (topic, consumer, n) in storage.metrics.outbox_behind() {
+            let (topic, consumer) = (escape(&topic), escape(&consumer));
+            let _ = writeln!(
+                out,
+                "{name}{{{labels},topic=\"{topic}\",consumer=\"{consumer}\"}} {n}"
+            );
+        }
+    }
     scalar(
         &mut out,
         "zoe_clients_connected",
@@ -584,6 +716,13 @@ pub(crate) fn render(storages: &[Exported]) -> String {
         "gauge",
         "The bytes that the store holds, as its quota counts them: the keys and the values of its rows and its blob files, below the disk use by the overhead of redb.",
         &Exported::store_bytes,
+    );
+    scalar(
+        &mut out,
+        "zoe_pack_window_bytes",
+        "gauge",
+        "The bytes of the rows of the retention windows of the store, as the last walk of the sweep read them.",
+        &|s| s.metrics.pack_window_bytes(),
     );
     scalar(
         &mut out,
@@ -720,8 +859,22 @@ mod tests {
         one.metrics.long_locks(3);
         one.metrics.long_locks(2);
         one.metrics.slow_transaction();
+        one.metrics.count_derivation("plone.scale", "put");
+        one.metrics.count_derivation("plone.scale", "hit");
+        one.metrics.count_derivation("plone.scale", "hit");
+        one.metrics.set_pack_window_bytes(zoe_core::Tid(7), 1_234);
         let text = render(&[one, exported("a\"b")]);
-        assert_eq!(text.matches("# TYPE ").count(), 31);
+        assert_eq!(text.matches("# TYPE ").count(), 35);
+        assert!(
+            text.contains("zoe_pack_window_bytes{storage=\"1\"} 1234\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "zoe_derivations_total{storage=\"1\",kind=\"plone.scale\",op=\"hit\"} 2\n"
+            ),
+            "{text}"
+        );
         assert!(
             text.contains("zoe_long_locks_total{storage=\"1\"} 5\n"),
             "{text}"
@@ -812,6 +965,7 @@ mod tests {
         assert!(help("zoe_conflicts_resolved_total").contains("oids"));
         assert!(help("zoe_conflicts_raised_total").contains("transactions"));
         assert!(help("zoe_writes_on_get_total").contains("by class"));
+        assert!(help("zoe_derivations_total").contains("by kind"));
         assert!(help("zoe_lock_handoffs_total").contains("locks"));
         assert!(help("zoe_intent_locks_total").contains("intent locks"));
         assert!(help("zoe_intent_lock_wait_seconds").ends_with("in seconds."));

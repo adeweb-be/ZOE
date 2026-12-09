@@ -12,7 +12,7 @@
 //! | Offset | Size | Field |
 //! | --- | --- | --- |
 //! | 0 | 1 | frame version |
-//! | 1 | 1 | flags: 0; the encrypted flag is reserved for a later phase; no flag is defined yet |
+//! | 1 | 1 | flags: 0; `0x01` the sealed flag (`FLAG_SEALED`, ADR 0065) |
 //! | 2 | 1 | codec: 0 none, 1 zstd (see `codec`) |
 //! | 3 | 1 | reserved, 0 |
 //! | 4 | 4 | branch id |
@@ -66,16 +66,48 @@
 //! The text deltas have two key spaces (ADR 0060): `text_deltas`, whose
 //! frames have the tag 9, and `text_txn`, the index of the deltas by tid,
 //! with an empty value and no frame. `text` gives their keys.
+//!
+//! `ZOE format 5` (ADR 0067) declares the rows, the tables, the tags, the
+//! flag, the ops of the log and the stored forms of the mechanisms of
+//! phase 7: `fork` (ADR 0063), `outbox` (ADR 0064), `seal` (ADR 0065) and
+//! `window` (ADR 0066). This build has each of these mechanisms.
+//! `declared` lists the declarations that make an open of a build without
+//! a mechanism refuse a store, and names the mechanism of each.
+//!
+//! `Frames` gives how a store writes and reads its frames: the branch id
+//! of the store (ADR 0063), and the seal of an encrypted store (ADR 0065).
+//! A frame whose branch id is not the branch id of the store is `Branch`,
+//! a damaged frame of its key space. In a plain store, a frame with a flag
+//! is `Unsupported`.
+//!
+//! A sealed frame has the flag `FLAG_SEALED` and no slots. Its stored
+//! payload is the nonce (12 bytes), the payload of its codec sealed with
+//! AES-256-GCM under the frame key, then the tag (16 bytes). The
+//! associated data of the seal is the tag of the key space, the key, then
+//! header bytes 0 to 23. The checksum covers the stored bytes, as in every
+//! frame, so a check of the checksum needs no key. A read checks the
+//! checksum, then the flag, then opens the seal, then decodes the codec.
+//! In an encrypted store, a frame without the flag is `Unsealed` and a
+//! seal that does not open is `Seal`: each is a damaged frame of its key
+//! space.
 
 pub mod blob;
+pub mod declared;
+pub mod fork;
+pub mod outbox;
+pub mod seal;
 pub(crate) mod text;
 pub(crate) mod wal;
+pub mod window;
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use xxhash_rust::xxh3::Xxh3;
 
 use crate::backend::{TxnMeta, TxnStatus};
+use crate::crypt::FrameKey;
+use crate::error::ZoeError;
 use crate::types::{Oid, Tid};
 
 mod codec;
@@ -88,26 +120,38 @@ pub(crate) use codec::EMPTY_ZSTD_PAYLOADS;
 pub(crate) use codec::compressions;
 pub(crate) use codec::{decode as decode_payload, encode as encode_payload};
 
-/// The name and version of the format, in the `format` row of `meta`.
-/// A store of this format has the row `object_count` in `meta`, the
-/// tables `text_deltas` and `text_txn` (ADR 0060), and its write-ahead log
-/// in `wal/`, with the op of a delta (`wal`, ADR 0056). An open refuses a
-/// store with another name. `zoe migrate` moves a store of
-/// `PREVIOUS_FORMAT_NAME` to this format.
-pub const FORMAT_NAME: &[u8] = b"ZOE format 4";
+/// The name and version of the format, in the `format` row of `meta`
+/// (ADR 0067). A store of this format has the tables, the `meta` rows and
+/// the write-ahead log of `FORMAT_4_NAME`, and the declarations of
+/// `declared` when it uses their mechanisms. An open refuses a store with
+/// another name. `zoe migrate` moves a store of `FORMAT_4_NAME` or of
+/// `FORMAT_3_NAME` to this format.
+pub const FORMAT_NAME: &[u8] = b"ZOE format 5";
 
-/// The name of the format before `FORMAT_NAME`: the same tables without
-/// the text deltas, and the same log without the op of a delta. An open
-/// refuses it with a message that names `zoe migrate`.
-pub const PREVIOUS_FORMAT_NAME: &[u8] = b"ZOE format 3";
+/// The name of format 4: the row `object_count` in `meta`, the tables
+/// `text_deltas` and `text_txn` (ADR 0060), and the write-ahead log in
+/// `wal/` with the op of a delta (`wal`, ADR 0056). An open refuses it
+/// with a message that names `zoe migrate`.
+pub const FORMAT_4_NAME: &[u8] = b"ZOE format 4";
+
+/// The name of format 3: the tables of format 4 without the text deltas,
+/// and the same log without the op of a delta. An open refuses it with a
+/// message that names `zoe migrate`.
+pub const FORMAT_3_NAME: &[u8] = b"ZOE format 3";
+
+/// The flag of a sealed frame: header byte 1 (ADR 0065). Every other bit
+/// of the byte stays reserved. Each frame of an encrypted store has it,
+/// and no frame of a plain store has it.
+pub const FLAG_SEALED: u8 = 0x01;
 
 /// The key space of a frame. Its tag is the first byte of the checksum
 /// input, so a frame verifies only in the key space that wrote it.
 ///
 /// A tag never changes, and no key space takes the tag of another, also
 /// after one is removed. 0 is not a tag. The tag 6 is reserved for the
-/// key space `vectors` that the specification plans. A later frame kind
-/// takes the next free tag: 10.
+/// key space `vectors` that the specification plans. The tags 10 to 15
+/// are the key spaces of format 5 (ADR 0067). A later frame kind takes the
+/// tag 16, with another format name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum KeySpace {
@@ -127,6 +171,20 @@ pub enum KeySpace {
     KvDurable = 8,
     /// The text deltas, in `text_deltas`.
     TextDeltas = 9,
+    /// The messages of the outbox, in `outbox` (ADR 0064).
+    Outbox = 10,
+    /// The consumers of the outbox, in `outbox_consumers` (ADR 0064).
+    OutboxConsumers = 11,
+    /// The parts of the values of the derivations, in `derivations`
+    /// (ADR 0064).
+    Derivations = 12,
+    /// The headers and the rows of the retention windows, in
+    /// `pack_window` (ADR 0066).
+    PackWindow = 13,
+    /// The marks of the revisions, in `pack_marks` (ADR 0066).
+    PackMarks = 14,
+    /// The kept revisions, in `pack_kept` (ADR 0066).
+    PackKept = 15,
 }
 
 impl KeySpace {
@@ -173,6 +231,35 @@ pub enum FrameError {
     /// not one standard zstd frame, does not state the data length, states
     /// 0 bytes or a length over the bound, or decodes to another length.
     Payload,
+    /// The branch id is not the branch id of the store that reads the
+    /// frame (ADR 0063). The frame is a damaged frame of its key space.
+    Branch(u32),
+    /// The frame of an encrypted store has no seal flag (ADR 0065). No
+    /// frame reads as plain in an encrypted store, so the frame is a
+    /// damaged frame of its key space.
+    Unsealed,
+    /// The seal of the frame does not open under the key of the store. The
+    /// open of the store checked the key, so the frame is a damaged frame
+    /// of its key space.
+    Seal,
+    /// The frame is sealed, and the store was opened without its key, for
+    /// `zoe scrub`. Its checksum and its flag passed.
+    KeyRequired,
+}
+
+impl FrameError {
+    /// Return the error of the store for this refusal of a frame of `row`:
+    /// `Format` for a frame of a newer format, `KeyRequired` for a sealed
+    /// frame of a store opened without its key, else `damaged`.
+    pub(crate) fn or_damaged(self, row: impl std::fmt::Display, damaged: ZoeError) -> ZoeError {
+        match self {
+            FrameError::Unsupported { offset, value } => ZoeError::Format(format!(
+                "{row}: header byte {offset} is {value:#04x}, which this build cannot read"
+            )),
+            FrameError::KeyRequired => ZoeError::KeyRequired,
+            _ => damaged,
+        }
+    }
 }
 
 /// A frame that `decode_frame` read, checked and decoded.
@@ -188,20 +275,295 @@ pub struct Frame<'a> {
     pub prev: Tid,
     /// The typed-field slots.
     pub slots: &'a [u8],
-    /// The length of the payload as stored, before the codec decodes it.
+    /// The length of the payload as stored, before the seal opens and the
+    /// codec decodes it.
     pub stored_len: usize,
-    /// The data: the payload, decoded with its codec.
+    /// The data: the payload, opened and decoded with its codec.
     pub data: Cow<'a, [u8]>,
 }
 
-/// Encode the frame of the row `key` of `space`, with the data as it is,
-/// no flags and no typed-field slots.
+/// How a store writes and reads its frames: the branch id that each frame
+/// carries (ADR 0063), and the seal of an encrypted store (ADR 0065).
+///
+/// The frames of a plain store are the frames of `encode_frame_with` and
+/// `decode_frame_in`, byte for byte. Each frame of an encrypted store is
+/// sealed with a new nonce of its frame key.
+#[derive(Clone, Debug)]
+pub struct Frames {
+    branch: u32,
+    seal: Seal,
+}
+
+/// The seal of the frames of a store.
+#[derive(Clone, Debug)]
+enum Seal {
+    /// A plain store: no frame has a flag.
+    Plain,
+    /// An encrypted store opened with its key: each frame is sealed under
+    /// the frame key.
+    Key(Arc<FrameKey>),
+    /// An encrypted store opened without its key, for `zoe scrub`: each
+    /// frame must have the flag, and no seal opens. Such a store writes no
+    /// frame.
+    Locked,
+}
+
+impl Frames {
+    /// Return the frames of a plain store whose branch id is `branch`.
+    pub const fn plain(branch: u32) -> Self {
+        Self {
+            branch,
+            seal: Seal::Plain,
+        }
+    }
+
+    /// Return the frames of an encrypted store whose branch id is `branch`,
+    /// sealed under `key`.
+    pub(crate) fn sealed(branch: u32, key: Arc<FrameKey>) -> Self {
+        Self {
+            branch,
+            seal: Seal::Key(key),
+        }
+    }
+
+    /// Return the frames of an encrypted store whose branch id is `branch`,
+    /// opened without its key: a check passes on the checksum and the flag,
+    /// and a decode fails with `KeyRequired`.
+    pub(crate) fn locked(branch: u32) -> Self {
+        Self {
+            branch,
+            seal: Seal::Locked,
+        }
+    }
+
+    /// Return the branch id of the frames.
+    pub fn branch(&self) -> u32 {
+        self.branch
+    }
+
+    /// Tell if the store is encrypted: each of its frames has the flag.
+    pub fn is_sealed(&self) -> bool {
+        !matches!(self.seal, Seal::Plain)
+    }
+
+    /// Return the frame key of an encrypted store opened with its key. The
+    /// blob store takes the keys of its files from it.
+    pub(crate) fn key(&self) -> Option<&Arc<FrameKey>> {
+        match &self.seal {
+            Seal::Key(key) => Some(key),
+            _ => None,
+        }
+    }
+
+    /// Encode the frame of the row `key` of `space`, with no typed-field
+    /// slots. `compression` selects the codec of the payload.
+    pub fn encode(
+        &self,
+        space: KeySpace,
+        key: &[u8],
+        prev: Tid,
+        data: &[u8],
+        compression: Compression,
+    ) -> Vec<u8> {
+        let mut frame = Vec::new();
+        self.append(&mut frame, space, key, prev, data, compression);
+        frame
+    }
+
+    /// Encode the frame of the row `key` of `space` around `payload`, a
+    /// payload that `encode_payload` gave with `codec`. It is the frame
+    /// that `encode` gives for the same data and compression, with another
+    /// nonce in an encrypted store.
+    pub(crate) fn encode_payload(
+        &self,
+        space: KeySpace,
+        key: &[u8],
+        prev: Tid,
+        codec: Codec,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut frame = Vec::new();
+        self.append_payload(&mut frame, space, key, prev, codec, payload);
+        frame
+    }
+
+    /// Append to `out` the frame that `encode` gives.
+    pub(crate) fn append(
+        &self,
+        out: &mut Vec<u8>,
+        space: KeySpace,
+        key: &[u8],
+        prev: Tid,
+        data: &[u8],
+        compression: Compression,
+    ) {
+        // The reader refuses a longer data length, for every codec.
+        assert!(
+            u32::try_from(data.len()).is_ok(),
+            "the data of a frame fits in 4 GiB"
+        );
+        let (codec, payload) = codec::encode(data, compression);
+        self.append_payload(out, space, key, prev, codec, &payload);
+    }
+
+    /// Append to `out` the frame that `encode_payload` gives. The log
+    /// writes its frames into its entry with this call, so no frame is
+    /// copied after its encode.
+    ///
+    /// A sealed frame takes the header first, then the seal of `payload`
+    /// with the next nonce of the frame key, then the checksum over the
+    /// stored bytes.
+    pub(crate) fn append_payload(
+        &self,
+        out: &mut Vec<u8>,
+        space: KeySpace,
+        key: &[u8],
+        prev: Tid,
+        codec: Codec,
+        payload: &[u8],
+    ) {
+        let frames = match &self.seal {
+            Seal::Plain => {
+                return append_plain(out, space, key, self.branch, prev, codec, payload);
+            }
+            Seal::Key(frames) => frames,
+            Seal::Locked => panic!("a store opened without its key writes no frame"),
+        };
+        let stored_len = payload.len() + seal::SEAL_OVERHEAD;
+        let stored_len = u32::try_from(stored_len).expect("a payload fits in 4 GiB");
+        let start = out.len();
+        out.reserve(HEADER_LEN + stored_len as usize);
+        push_header(out, FLAG_SEALED, codec, self.branch, prev, stored_len);
+        let aad =
+            seal::frame_associated_data(space, key, out[start..start + 24].try_into().unwrap());
+        out.extend_from_slice(&[0; 8]);
+        frames.seal_into(&aad, payload, out);
+        let sum = checksum(
+            space,
+            key,
+            &out[start..start + 24],
+            &[],
+            &out[start + HEADER_LEN..],
+        );
+        out[start + 24..start + HEADER_LEN].copy_from_slice(&sum.to_le_bytes());
+    }
+
+    /// Read the frame of the row `key` of `space`, verify its checksum, its
+    /// flag and its branch id, open its seal and decode its payload. A
+    /// frame that another key space wrote fails the checksum.
+    ///
+    /// A frame with a flag that the store does not write, a codec that this
+    /// code does not know or a non-zero reserved byte is refused with
+    /// `Unsupported`. A frame whose branch id is not the branch id of the
+    /// frames is refused with `Branch`. In an encrypted store, a frame
+    /// without the flag is `Unsealed`, a seal that does not open is `Seal`,
+    /// and a store opened without its key gives `KeyRequired`. The
+    /// typed-field slots of a plain frame are opaque, so slots of any
+    /// length are accepted.
+    pub fn decode<'a>(
+        &self,
+        space: KeySpace,
+        key: &[u8],
+        bytes: &'a [u8],
+    ) -> Result<Frame<'a>, FrameError> {
+        let (frame, payload) = self.check(space, key, bytes)?;
+        let data = match &self.seal {
+            Seal::Plain => codec::decode(frame.codec, payload)?,
+            Seal::Key(frames) => {
+                let aad = seal::frame_associated_data(space, key, bytes[..24].try_into().unwrap());
+                let opened = frames.open(&aad, payload).ok_or(FrameError::Seal)?;
+                match codec::decode(frame.codec, &opened)? {
+                    Cow::Borrowed(_) => Cow::Owned(opened),
+                    Cow::Owned(data) => Cow::Owned(data),
+                }
+            }
+            Seal::Locked => return Err(FrameError::KeyRequired),
+        };
+        Ok(Frame { data, ..frame })
+    }
+
+    /// Verify the frame of the row `key` of `space` as `decode` does, and
+    /// leave its payload as it is stored: the checksum, the flag, the
+    /// header bytes and the branch id. The call opens no seal, so it needs
+    /// no key. A reader that needs only the key of a row, the fold and the
+    /// scrub verify a frame with this call.
+    pub fn verify(&self, space: KeySpace, key: &[u8], bytes: &[u8]) -> Result<(), FrameError> {
+        self.check(space, key, bytes).map(drop)
+    }
+
+    /// Check the header and the checksum of a frame, its flag against the
+    /// seal of the frames, and its branch id. Return the frame with the
+    /// stored payload in `data`, and the stored payload.
+    fn check<'a>(
+        &self,
+        space: KeySpace,
+        key: &[u8],
+        bytes: &'a [u8],
+    ) -> Result<(Frame<'a>, &'a [u8]), FrameError> {
+        let header = bytes.get(..HEADER_LEN).ok_or(FrameError::Truncated)?;
+        // This check comes before the checksum. A newer version and a
+        // damaged version byte look the same here, so both are a corrupt
+        // frame.
+        if header[0] != FRAME_VERSION {
+            return Err(FrameError::Version(header[0]));
+        }
+        let payload_len = u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize;
+        let slots_len = usize::from(u16::from_le_bytes(header[20..22].try_into().unwrap()));
+        let body = &bytes[HEADER_LEN..];
+        if body.len() != slots_len + payload_len {
+            return Err(FrameError::Truncated);
+        }
+        let (slots, payload) = body.split_at(slots_len);
+        let stored = u64::from_le_bytes(header[24..32].try_into().unwrap());
+        if checksum(space, key, &header[..24], slots, payload) != stored {
+            return Err(FrameError::Checksum);
+        }
+        let unsupported = |offset: usize| FrameError::Unsupported {
+            offset,
+            value: header[offset],
+        };
+        let sealed = self.is_sealed();
+        match header[1] {
+            0 if sealed => return Err(FrameError::Unsealed),
+            0 => {}
+            // A later format that uses the slots of a sealed frame says how
+            // they are sealed.
+            FLAG_SEALED if sealed && slots_len != 0 => return Err(unsupported(20)),
+            FLAG_SEALED if sealed => {}
+            _ => return Err(unsupported(1)),
+        }
+        for offset in [3, 22, 23] {
+            if header[offset] != 0 {
+                return Err(unsupported(offset));
+            }
+        }
+        let codec = Codec::from_byte(header[2]).ok_or_else(|| unsupported(2))?;
+        let branch = u32::from_le_bytes(header[4..8].try_into().unwrap());
+        if branch != self.branch {
+            return Err(FrameError::Branch(branch));
+        }
+        let frame = Frame {
+            flags: header[1],
+            codec,
+            branch,
+            prev: Tid(u64::from_le_bytes(header[8..16].try_into().unwrap())),
+            slots,
+            stored_len: payload.len(),
+            data: Cow::Borrowed(payload),
+        };
+        Ok((frame, payload))
+    }
+}
+
+/// Encode the frame of the row `key` of `space` of a plain store, with the
+/// data as it is, no flags and no typed-field slots.
 pub fn encode_frame(space: KeySpace, key: &[u8], branch: u32, prev: Tid, data: &[u8]) -> Vec<u8> {
     encode_frame_with(space, key, branch, prev, data, Compression::None)
 }
 
-/// Encode the frame of the row `key` of `space`, with no flags and no
-/// typed-field slots. `compression` selects the codec of the payload.
+/// Encode the frame of the row `key` of `space` of a plain store, with no
+/// flags and no typed-field slots. `compression` selects the codec of the
+/// payload.
 pub fn encode_frame_with(
     space: KeySpace,
     key: &[u8],
@@ -210,36 +572,27 @@ pub fn encode_frame_with(
     data: &[u8],
     compression: Compression,
 ) -> Vec<u8> {
-    // The reader refuses a longer data length, for every codec.
-    assert!(
-        u32::try_from(data.len()).is_ok(),
-        "the data of a frame fits in 4 GiB"
-    );
-    let (codec, payload) = codec::encode(data, compression);
-    encode_frame_payload(space, key, branch, prev, codec, &payload)
+    Frames::plain(branch).encode(space, key, prev, data, compression)
 }
 
-/// Encode the frame of the row `key` of `space` around `payload`, a
-/// payload that `encode_payload` gave with `codec`. The frame has no flags
-/// and no typed-field slots. It is the frame that `encode_frame_with` gives
-/// for the same data and compression.
-pub(crate) fn encode_frame_payload(
-    space: KeySpace,
-    key: &[u8],
-    branch: u32,
-    prev: Tid,
-    codec: Codec,
-    payload: &[u8],
-) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(HEADER_LEN + payload.len());
-    append_frame_payload(&mut frame, space, key, branch, prev, codec, payload);
-    frame
+/// Push the first 24 bytes of a frame header to `out`: the version, the
+/// flags `flags`, the codec, the branch id, the previous serial, the
+/// stored payload length `len` and no slots.
+fn push_header(out: &mut Vec<u8>, flags: u8, codec: Codec, branch: u32, prev: Tid, len: u32) {
+    out.push(FRAME_VERSION);
+    out.push(flags);
+    out.push(codec.byte());
+    out.push(0);
+    out.extend_from_slice(&branch.to_le_bytes());
+    out.extend_from_slice(&prev.0.to_le_bytes());
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
 }
 
-/// Append to `out` the frame that `encode_frame_payload` gives. The log
-/// writes its frames into its entry with this call, so no frame is copied
-/// after its encode.
-pub(crate) fn append_frame_payload(
+/// Append to `out` the frame of a plain store around `payload`, with no
+/// flags and no typed-field slots.
+fn append_plain(
     out: &mut Vec<u8>,
     space: KeySpace,
     key: &[u8],
@@ -251,36 +604,52 @@ pub(crate) fn append_frame_payload(
     let payload_len = u32::try_from(payload.len()).expect("a payload fits in 4 GiB");
     let start = out.len();
     out.reserve(HEADER_LEN + payload.len());
-    out.push(FRAME_VERSION);
-    out.push(0);
-    out.push(codec.byte());
-    out.push(0);
-    out.extend_from_slice(&branch.to_le_bytes());
-    out.extend_from_slice(&prev.0.to_le_bytes());
-    out.extend_from_slice(&payload_len.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
+    push_header(out, 0, codec, branch, prev, payload_len);
     let checksum = checksum(space, key, &out[start..start + 24], &[], payload);
     out.extend_from_slice(&checksum.to_le_bytes());
     out.extend_from_slice(payload);
 }
 
-/// Append to `out` the frame that `encode_frame_with` gives for `data` and
-/// `compression`.
-pub(crate) fn append_frame_with(
-    out: &mut Vec<u8>,
+/// Return `frame`, a frame of the row `key` of `space` that `from` wrote,
+/// as `to` writes it: with the branch id of `to`. The call checks the
+/// frame with `from` first, so a damaged frame gives its error and no new
+/// frame.
+///
+/// Between plain frames, only the branch id and the checksum change. A
+/// sealed frame opens under the key of `from` and seals again under the
+/// key of `to`, with a new nonce (ADR 0065, section 5): its codec, its
+/// previous serial and its payload stay.
+pub(crate) fn rebranch(
     space: KeySpace,
     key: &[u8],
-    prev: Tid,
-    data: &[u8],
-    compression: Compression,
-) {
-    assert!(
-        u32::try_from(data.len()).is_ok(),
-        "the data of a frame fits in 4 GiB"
-    );
-    let (codec, payload) = codec::encode(data, compression);
-    append_frame_payload(out, space, key, MAIN_BRANCH, prev, codec, &payload);
+    frame: &[u8],
+    from: &Frames,
+    to: &Frames,
+) -> Result<Vec<u8>, FrameError> {
+    let (checked, payload) = from.check(space, key, frame)?;
+    let opened = match &from.seal {
+        Seal::Plain if !to.is_sealed() => {
+            let slots_end = frame.len() - payload.len();
+            let mut out = frame.to_vec();
+            out[4..8].copy_from_slice(&to.branch.to_le_bytes());
+            let sum = checksum(
+                space,
+                key,
+                &out[..24],
+                &frame[HEADER_LEN..slots_end],
+                payload,
+            );
+            out[24..HEADER_LEN].copy_from_slice(&sum.to_le_bytes());
+            return Ok(out);
+        }
+        Seal::Plain => Cow::Borrowed(payload),
+        Seal::Key(frames) => {
+            let aad = seal::frame_associated_data(space, key, frame[..24].try_into().unwrap());
+            Cow::Owned(frames.open(&aad, payload).ok_or(FrameError::Seal)?)
+        }
+        Seal::Locked => return Err(FrameError::KeyRequired),
+    };
+    Ok(to.encode_payload(space, key, checked.prev, checked.codec, &opened))
 }
 
 /// Return the previous serial in the header of `frame`, a frame that a
@@ -320,79 +689,25 @@ pub(crate) fn seal(space: KeySpace, key: &[u8], frame: &mut [u8]) {
     frame[24..HEADER_LEN].copy_from_slice(&sum.to_le_bytes());
 }
 
-/// Read the frame of the row `key` of `space`, verify its checksum and
-/// decode its payload. A frame that another key space wrote fails the
-/// checksum.
-///
-/// A frame with a flag, a codec that this code does not know or a non-zero
-/// reserved byte is refused. The typed-field slots are opaque, so slots
-/// of any length are accepted.
+/// Read the frame of the row `key` of `space` of a plain store that is not
+/// a fork, as `decode_frame_in` does with the branch id `MAIN_BRANCH`.
 pub fn decode_frame<'a>(
     space: KeySpace,
     key: &[u8],
     bytes: &'a [u8],
 ) -> Result<Frame<'a>, FrameError> {
-    let (frame, payload) = check_frame(space, key, bytes)?;
-    Ok(Frame {
-        data: codec::decode(frame.codec, payload)?,
-        ..frame
-    })
+    decode_frame_in(space, key, bytes, MAIN_BRANCH)
 }
 
-/// Verify the frame of the row `key` of `space` as `decode_frame` does,
-/// and leave its payload as it is stored. A reader that needs only the
-/// key of a row verifies its frame with this call, which decodes
-/// nothing.
-pub fn verify_frame(space: KeySpace, key: &[u8], bytes: &[u8]) -> Result<(), FrameError> {
-    check_frame(space, key, bytes).map(drop)
-}
-
-/// Check the header and the checksum of a frame. Return the frame with
-/// the stored payload in `data`, and the stored payload.
-fn check_frame<'a>(
+/// Read the frame of the row `key` of `space` of the plain store whose
+/// branch id is `branch`, as `Frames::decode` does.
+pub fn decode_frame_in<'a>(
     space: KeySpace,
     key: &[u8],
     bytes: &'a [u8],
-) -> Result<(Frame<'a>, &'a [u8]), FrameError> {
-    let header = bytes.get(..HEADER_LEN).ok_or(FrameError::Truncated)?;
-    // This check comes before the checksum. A newer version and a damaged
-    // version byte look the same here, so both are a corrupt frame.
-    if header[0] != FRAME_VERSION {
-        return Err(FrameError::Version(header[0]));
-    }
-    let payload_len = u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize;
-    let slots_len = usize::from(u16::from_le_bytes(header[20..22].try_into().unwrap()));
-    let body = &bytes[HEADER_LEN..];
-    if body.len() != slots_len + payload_len {
-        return Err(FrameError::Truncated);
-    }
-    let (slots, payload) = body.split_at(slots_len);
-    let stored = u64::from_le_bytes(header[24..32].try_into().unwrap());
-    if checksum(space, key, &header[..24], slots, payload) != stored {
-        return Err(FrameError::Checksum);
-    }
-    for offset in [1, 3, 22, 23] {
-        if header[offset] != 0 {
-            return Err(FrameError::Unsupported {
-                offset,
-                value: header[offset],
-            });
-        }
-    }
-    let codec = Codec::from_byte(header[2]).ok_or(FrameError::Unsupported {
-        offset: 2,
-        value: header[2],
-    })?;
-    let frame = Frame {
-        flags: header[1],
-        codec,
-        branch: u32::from_le_bytes(header[4..8].try_into().unwrap()),
-        prev: Tid(u64::from_le_bytes(header[8..16].try_into().unwrap())),
-        slots,
-        stored_len: payload.len(),
-        data: Cow::Borrowed(payload),
-    };
-    Ok((frame, payload))
+    branch: u32,
+) -> Result<Frame<'a>, FrameError> {
+    Frames::plain(branch).decode(space, key, bytes)
 }
 
 /// Return the checksum of a frame: the xxh3-64 hash of the tag of
@@ -692,7 +1007,7 @@ mod tests {
     }
 
     /// Every key space of this build.
-    const SPACES: [KeySpace; 8] = [
+    const SPACES: [KeySpace; 14] = [
         KeySpace::Records,
         KeySpace::Blobs,
         KeySpace::Txns,
@@ -701,12 +1016,18 @@ mod tests {
         KeySpace::KvEphemeral,
         KeySpace::KvDurable,
         KeySpace::TextDeltas,
+        KeySpace::Outbox,
+        KeySpace::OutboxConsumers,
+        KeySpace::Derivations,
+        KeySpace::PackWindow,
+        KeySpace::PackMarks,
+        KeySpace::PackKept,
     ];
 
     #[test]
     fn the_tags_of_the_key_spaces_never_change() {
         let tags = SPACES.map(KeySpace::tag);
-        assert_eq!(tags, [1, 2, 3, 4, 5, 7, 8, 9]);
+        assert_eq!(tags, [1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
     }
 
     #[test]

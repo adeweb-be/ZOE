@@ -66,6 +66,30 @@ pub(super) struct ServeArgs {
     )]
     quota: Option<u64>,
 
+    /// A file that holds the wrapping key of the store of --path, an
+    /// encrypted store: 64 hexadecimal digits or the base64 of 32 bytes.
+    /// Twin: ZOE_ENCRYPTION_KEY_FILE.
+    ///
+    /// The key encryption-key-file of a [storages.NAME] table names the key
+    /// of that store. A store that names no source of its key takes it from
+    /// ZOE_ENCRYPTION_KEY_FILE, ZOE_ENCRYPTION_KEY_COMMAND or
+    /// ZOE_ENCRYPTION_KEY, the key text. Two of them fail the start. The
+    /// server reads each key once, at its start. A new store with a key is
+    /// encrypted.
+    #[arg(long, value_name = "PATH", conflicts_with = "encryption_key_command")]
+    encryption_key_file: Option<PathBuf>,
+
+    /// A command that prints the wrapping key of the store of --path. Twin:
+    /// ZOE_ENCRYPTION_KEY_COMMAND.
+    ///
+    /// The command splits on white space into a program and its arguments,
+    /// and runs once at the start, with no shell and with the standard
+    /// input closed. A failure, a run of more than 30 seconds or an output
+    /// that is not a key fails the start. The key encryption-key-command of
+    /// a [storages.NAME] table names the command of that store.
+    #[arg(long, value_name = "COMMAND")]
+    encryption_key_command: Option<String>,
+
     /// A store that the server serves under the storage name NAME, which a
     /// client gives to register. Repeat the option to serve more stores.
     /// The twin gives one store. The server creates a store that does not
@@ -81,8 +105,10 @@ pub(super) struct ServeArgs {
     /// A TOML file of options. Its top-level keys are the options of zoe
     /// serve without --, except config and storage, such as listen =
     /// "127.0.0.1:8100". Each [storages.NAME] table adds a store, with the
-    /// keys path, blob-dir, read-only, pack-gc and quota. An option on the command
-    /// line or in its twin wins over the file. An unknown key is an error.
+    /// keys path, blob-dir, read-only, pack-gc, quota, outbox-max-age,
+    /// pack-retention, encryption-key-file and encryption-key-command. An
+    /// option on the command line or in its twin wins over the file. An
+    /// unknown key is an error.
     #[arg(long, env = "ZOE_CONFIG", value_name = "FILE")]
     config: Option<PathBuf>,
 
@@ -471,6 +497,35 @@ pub(super) struct ServeArgs {
     #[arg(long, env = "ZOE_PACK_GC", boolish = defaults::PACK_GC)]
     pack_gc: bool,
 
+    /// The longest time that a consumer of the outbox can fall behind, in
+    /// whole seconds, such as 604800, 168h or 7d (the default). A sweep
+    /// step drops a consumer when the oldest message after its position
+    /// is older, and logs a WARN line. Its reads then fail until it
+    /// subscribes again. The key outbox-max-age of a [storages.NAME] table
+    /// sets it for one store.
+    #[arg(
+        long,
+        env = "ZOE_OUTBOX_MAX_AGE",
+        value_name = "SECONDS",
+        default_value = defaults::OUTBOX_MAX_AGE,
+        value_parser = whole_seconds
+    )]
+    outbox_max_age: Duration,
+
+    /// The days that a pack keeps the rows that it removes in a retention
+    /// window, 0 (the default) for none (ADR 0066). During the window, zoe
+    /// pack --revert on the stopped store gives them back. When the window
+    /// closes, the sweep removes them and their blob files for good. The
+    /// key pack-retention of a [storages.NAME] table sets it for one
+    /// store. The store records nothing, so give it at each start.
+    #[arg(
+        long,
+        env = "ZOE_PACK_RETENTION",
+        value_name = "DAYS",
+        default_value_t = 0
+    )]
+    pack_retention: u64,
+
     /// The mode of the structural merges (tier 1) of each class that
     /// --structural-merge-class does not name (ADR 0042). on, the default,
     /// merges BTree buckets, sets, BTrees of one bucket and Length at the
@@ -524,6 +579,29 @@ pub(super) struct ServeArgs {
     /// no such line.
     #[arg(long, env = "ZOE_RESOLUTION_LOG", value_name = "FILE")]
     resolution_log: Option<PathBuf>,
+
+    /// The conflict log: a file of JSON lines, one record for each conflict
+    /// of a vote, with the staged pickles, the serials, the results of the
+    /// tiers and the read set of the transaction (ADR 0068). zoe replay
+    /// raises a recorded conflict again on a fork. A record holds pickles,
+    /// so the file has the rights of the store: the server creates it with
+    /// the mode 0600, opens it in append mode at its start, and never syncs
+    /// it. An encrypted store refuses it. Without it, the server writes no
+    /// record.
+    #[arg(long, env = "ZOE_CONFLICT_LOG", value_name = "FILE")]
+    conflict_log: Option<PathBuf>,
+
+    /// The bound of the length of the conflict log, with the units of
+    /// --cache-size. The server writes no record that would pass it, and
+    /// logs one WARN line each time the file reaches it. The default is
+    /// 1GB.
+    #[arg(
+        long,
+        env = "ZOE_CONFLICT_LOG_SIZE",
+        value_name = "BYTES",
+        value_parser = size_limit
+    )]
+    conflict_log_size: Option<u64>,
 
     /// Accept storeBlobShared: the server and its clients share the blob
     /// directory of each store, as with the option shared-blob-dir of a ZEO
@@ -634,6 +712,16 @@ pub(super) struct Storage {
     pub(super) pack_gc: bool,
     /// The quota of the store, in bytes. `None` sets no quota.
     pub(super) quota: Option<u64>,
+    /// The file of the wrapping key of the store, or `None`.
+    pub(super) encryption_key_file: Option<PathBuf>,
+    /// The command that prints the wrapping key of the store, or `None`.
+    pub(super) encryption_key_command: Option<String>,
+    /// The longest time that a consumer of the outbox of the store can
+    /// fall behind. `None` takes `--outbox-max-age`.
+    pub(super) outbox_max_age: Option<Duration>,
+    /// The days of the retention window of a pack of the store. `None`
+    /// takes `--pack-retention`.
+    pub(super) pack_retention: Option<u64>,
 }
 
 impl Storage {
@@ -647,6 +735,10 @@ impl Storage {
             read_only: defaults::READ_ONLY,
             pack_gc: defaults::PACK_GC,
             quota: None,
+            encryption_key_file: None,
+            encryption_key_command: None,
+            outbox_max_age: None,
+            pack_retention: None,
         }
     }
 }
@@ -792,8 +884,61 @@ pub(super) fn configure(
             ));
         }
         serve.storages = storages(serve, config.storages).map_err(usage_error)?;
+        if serve.shared_blob_dir {
+            check_unshared(&serve.storages).map_err(usage_error)?;
+        }
+        if serve.conflict_log.is_some() && names_a_key(&serve.storages) {
+            return Err(usage_error(
+                "--conflict-log refuses an encrypted store: a record holds pickles in plain \
+                 bytes, and a key source names the encryption key of a store"
+                    .to_owned(),
+            ));
+        }
     }
     Ok(cli)
+}
+
+/// Fail when a storage of `storages` names a source of an encryption key,
+/// or when the environment gives one: an encrypted store has no shared
+/// blob directory (ADR 0065, section 8). The check reads no key. An error
+/// of the sources is left to the start, which reports it.
+#[cfg(feature = "serve")]
+fn check_unshared(storages: &[Storage]) -> Result<(), String> {
+    use zoe_core::crypt::{CURRENT, KeySource};
+
+    for storage in storages {
+        let source = KeySource::choose(
+            storage.encryption_key_file.as_deref(),
+            storage.encryption_key_command.as_deref(),
+            CURRENT,
+        );
+        if let Ok(Some(_)) = source {
+            return Err(format!(
+                "--shared-blob-dir with the storage {}, which has an encryption key: an \
+                encrypted store has no shared blob directory, because its clients would read \
+                the sealed blob files",
+                storage.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Tells if a store of `storages` or the environment names a source of an
+/// encryption key (ADR 0068, section 4).
+#[cfg(feature = "serve")]
+fn names_a_key(storages: &[Storage]) -> bool {
+    let named = storages.iter().any(|storage| {
+        storage.encryption_key_file.is_some() || storage.encryption_key_command.is_some()
+    });
+    named
+        || [
+            "ZOE_ENCRYPTION_KEY",
+            "ZOE_ENCRYPTION_KEY_FILE",
+            "ZOE_ENCRYPTION_KEY_COMMAND",
+        ]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
 }
 
 /// Tells if tier 1, a class of tier 1 or the rules of ADR 0042 are in shadow
@@ -845,6 +990,15 @@ fn storages(args: &ServeArgs, file: Vec<Storage>) -> Result<Vec<Storage>, String
                 .to_owned(),
         );
     }
+    if args.path.is_none()
+        && (args.encryption_key_file.is_some() || args.encryption_key_command.is_some())
+    {
+        return Err(
+            "--encryption-key-file and --encryption-key-command name the key of the store of \
+             --path: give --path too, or the key of a [storages.NAME] table"
+                .to_owned(),
+        );
+    }
     if args.path.is_none() && args.quota.is_some() {
         return Err(
             "--quota is the quota of the store of --path: give --path too, \
@@ -855,6 +1009,8 @@ fn storages(args: &ServeArgs, file: Vec<Storage>) -> Result<Vec<Storage>, String
     let path = args.path.iter().map(|path| Storage {
         blob_dir: args.blob_dir.clone(),
         quota: args.quota,
+        encryption_key_file: args.encryption_key_file.clone(),
+        encryption_key_command: args.encryption_key_command.clone(),
         ..Storage::new(crate::protocol::STORAGE_NAME, path.clone())
     });
     let storages: Vec<Storage> = path
@@ -885,16 +1041,38 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
 
     use crate::serve::{Address, ServeOptions, Server, StorageOptions, TlsOptions};
 
+    // The key of each store comes before anything on disk. An error names
+    // the storage and the source, never the key.
+    let keys = args
+        .storages
+        .iter()
+        .map(|storage| {
+            zoe_core::crypt::resolve(
+                storage.encryption_key_file.as_deref(),
+                storage.encryption_key_command.as_deref(),
+            )
+            .map_err(|error| Failure::Message(format!("the storage {}: {error}", storage.name)))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     // Each thread that the command starts from here on blocks SIGTERM and
     // SIGINT, the thread of the OTLP exporter too, until the start
     // installed the handlers.
     crate::serve::block_stop_signals()?;
-    let storages = args.storages.iter().map(|storage| {
+    let storages = args.storages.iter().zip(keys).map(|(storage, key)| {
         let mut options = StorageOptions::new(&storage.name, &storage.path)
             .read_only(storage.read_only)
             .pack_gc(storage.pack_gc);
         if let Some(bytes) = storage.quota {
             options = options.quota(bytes);
+        }
+        if let Some(age) = storage.outbox_max_age {
+            options = options.outbox_max_age(age);
+        }
+        if let Some(days) = storage.pack_retention {
+            options = options.pack_retention(days);
+        }
+        if let Some(key) = key {
+            options = options.encryption_key(key);
         }
         match &storage.blob_dir {
             Some(dir) => options.blob_dir(dir),
@@ -915,6 +1093,8 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
         .transaction_timeout(args.transaction_timeout)
         .read_only(args.read_only)
         .pack_gc(args.pack_gc)
+        .outbox_max_age(args.outbox_max_age)
+        .pack_retention(args.pack_retention)
         .shared_blob_dir(args.shared_blob_dir)
         .structural_merges(zoe_core::StructuralMerges {
             mode: args.structural_merges,
@@ -924,6 +1104,12 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
         });
     if let Some(path) = &args.resolution_log {
         options = options.resolution_log(path);
+    }
+    if let Some(path) = &args.conflict_log {
+        options = options.conflict_log(path);
+    }
+    if let Some(bytes) = args.conflict_log_size {
+        options = options.conflict_log_size(bytes);
     }
     if let Some(timeout) = args.lock_timeout {
         options = options.lock_timeout(timeout);
@@ -1348,6 +1534,15 @@ mod tests {
         ] {
             assert!(serve(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_outbox_max_age_is_7_days_by_default_and_takes_whole_seconds() {
+        let age = serve(&[]).unwrap().outbox_max_age;
+        assert_eq!(age, zoe_core::DEFAULT_MAX_AGE);
+        let args = serve(&["--outbox-max-age", "1h"]).unwrap();
+        assert_eq!(args.outbox_max_age, Duration::from_secs(3_600));
+        assert!(serve(&["--outbox-max-age", "-1"]).is_err());
     }
 
     #[test]

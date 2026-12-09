@@ -6,7 +6,7 @@ use std::path::Path;
 use zoe_core::{Oid, Options, PackReport, Store, Tid, ZoeError};
 
 use crate::diff::{self, Change};
-use crate::model::{Object, Revision, note};
+use crate::model::{Base, Object, Revision, note};
 use crate::snapshot::Snapshot;
 use crate::space::{self, PathSpace, Progress, Space};
 use crate::{Error, Result, state};
@@ -45,11 +45,18 @@ impl Folder {
     /// directory is `blobs` in the folder. The call writes nothing in the
     /// blob directory and in its parent, also when it repairs the store.
     pub fn open_with_blob_dir(path: impl AsRef<Path>, blob_dir: Option<&Path>) -> Result<Self> {
-        let path = path.as_ref();
         let options = Options {
             blob_dir: blob_dir.map(Path::to_path_buf),
             ..Options::default()
         };
+        Self::open_with(path, options)
+    }
+
+    /// Open the store in the folder `path` for reads only, as
+    /// [`Folder::open`] does, with `options`: the blob directory and the
+    /// wrapping key of an encrypted store (ADR 0065).
+    pub fn open_with(path: impl AsRef<Path>, options: Options) -> Result<Self> {
+        let path = path.as_ref();
         let store = Store::open_read_only_repairing(path, options).map_err(|e| match e {
             ZoeError::Io(e) if e.kind() == std::io::ErrorKind::NotFound => Error::NoStore {
                 path: path.display().to_string(),
@@ -63,6 +70,16 @@ impl Folder {
     /// write call fails with `ReadOnly`.
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    /// Return the base of the folder when the folder is a fork (ADR 0063):
+    /// the folder of the base and the fork tid. A store that is not a fork
+    /// gives `None`.
+    pub fn base(&self) -> Option<Base> {
+        self.store.fork_info().map(|info| Base {
+            path: info.base.display().to_string(),
+            tid: info.tid,
+        })
     }
 
     /// Return the tid of the last transaction of the store.

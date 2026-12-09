@@ -936,6 +936,107 @@ impl Pool {
         self.shared.listener()?.kv_generation(name).await
     }
 
+    /// Put a derivation, as `Client::derivation_put` does, on the listener.
+    pub async fn derivation_put(
+        &self,
+        oid: Oid,
+        tid: Tid,
+        kind: &str,
+        name: &[u8],
+        value: &[u8],
+        keep: Option<u64>,
+    ) -> Result<(), Error> {
+        let listener = self.shared.listener()?;
+        listener
+            .derivation_put(oid, tid, kind, name, value, keep)
+            .await
+    }
+
+    /// Return a derivation, as `Client::derivation_get` does, on the
+    /// listener. The pool keeps no derivation in its cache.
+    pub async fn derivation_get(
+        &self,
+        oid: Oid,
+        tid: Tid,
+        kind: &str,
+        name: &[u8],
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let listener = self.shared.listener()?;
+        listener.derivation_get(oid, tid, kind, name).await
+    }
+
+    /// Return the derivations of an oid and a kind, as
+    /// `Client::derivation_list` does, on the listener.
+    pub async fn derivation_list(
+        &self,
+        oid: Oid,
+        kind: &str,
+    ) -> Result<Vec<(Tid, Vec<u8>, u64)>, Error> {
+        self.shared.listener()?.derivation_list(oid, kind).await
+    }
+
+    /// Remove a derivation, as `Client::derivation_delete` does, on the
+    /// listener.
+    pub async fn derivation_delete(
+        &self,
+        oid: Oid,
+        tid: Tid,
+        kind: &str,
+        name: &[u8],
+    ) -> Result<(), Error> {
+        let listener = self.shared.listener()?;
+        listener.derivation_delete(oid, tid, kind, name).await
+    }
+
+    /// Remove the derivations of a kind, as `Client::derivation_drop` does,
+    /// on the listener.
+    pub async fn derivation_drop(&self, kind: &str, limit: u64) -> Result<u64, Error> {
+        self.shared.listener()?.derivation_drop(kind, limit).await
+    }
+
+    /// Subscribe a consumer of the outbox, as `Client::outbox_subscribe`
+    /// does, on the listener.
+    pub async fn outbox_subscribe(&self, topic: &[u8], consumer: &[u8]) -> Result<Tid, Error> {
+        self.shared
+            .listener()?
+            .outbox_subscribe(topic, consumer)
+            .await
+    }
+
+    /// Read messages of the outbox, as `Client::outbox_read` does, on the
+    /// listener. The pool keeps no message in its cache.
+    pub async fn outbox_read(
+        &self,
+        topic: &[u8],
+        consumer: &[u8],
+        after: Option<Tid>,
+        limit: u64,
+    ) -> Result<Vec<(Tid, u32, Vec<u8>)>, Error> {
+        let listener = self.shared.listener()?;
+        listener.outbox_read(topic, consumer, after, limit).await
+    }
+
+    /// Move the position of a consumer of the outbox, as
+    /// `Client::outbox_acknowledge` does, on the listener.
+    pub async fn outbox_acknowledge(
+        &self,
+        topic: &[u8],
+        consumer: &[u8],
+        tid: Tid,
+    ) -> Result<Tid, Error> {
+        let listener = self.shared.listener()?;
+        listener.outbox_acknowledge(topic, consumer, tid).await
+    }
+
+    /// Remove a consumer of the outbox, as `Client::outbox_unsubscribe`
+    /// does, on the listener.
+    pub async fn outbox_unsubscribe(&self, topic: &[u8], consumer: &[u8]) -> Result<(), Error> {
+        self.shared
+            .listener()?
+            .outbox_unsubscribe(topic, consumer)
+            .await
+    }
+
     /// Query the catalog mirror of the server, as `Client::catalog_query`
     /// does, on any connection of the pool.
     pub async fn catalog_query(

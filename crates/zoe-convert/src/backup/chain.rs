@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use zoe_core::Tid;
+use zoe_core::crypt::KeyId;
 
 use super::damaged;
 use super::dump::read_header;
@@ -20,6 +21,18 @@ pub(super) struct DumpFile {
     pub(super) after: Tid,
     /// The last tid that the dump covers.
     pub(super) last: Tid,
+    /// The kind of the dump, from its header.
+    pub(super) kind: Kind,
+}
+
+/// The kind of a dump file (ADR 0065, section 11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    /// A plain dump of ADR 0030.
+    Plain,
+    /// A sealed dump, whose dump key the wrapping key of this key id
+    /// wraps.
+    Sealed(KeyId),
 }
 
 /// Return the name of the dump file of the tids after `after` up to
@@ -43,7 +56,9 @@ pub(super) fn parse_name(name: &str) -> Option<(Tid, Tid)> {
 /// last tid of the one before it, and the first one at the start.
 ///
 /// The call reads the header of each dump file and checks that it names
-/// the tids of the file name. Names of other forms do not count.
+/// the tids of the file name. Names of other forms do not count. A chain
+/// holds one kind of dump and one key id: a dump of another kind or key id
+/// than the first dump fails the call with `Dump`.
 pub(super) fn chain(dir: &Path) -> Result<Vec<DumpFile>, Error> {
     let entries = fs::read_dir(dir).map_err(|source| io_error(dir, source))?;
     let mut dumps = Vec::new();
@@ -59,12 +74,19 @@ pub(super) fn chain(dir: &Path) -> Result<Vec<DumpFile>, Error> {
         if !kind.is_file() {
             return Err(damaged(&path, "not a regular file".to_owned()));
         }
-        dumps.push(DumpFile { path, after, last });
+        dumps.push(DumpFile {
+            path,
+            after,
+            last,
+            kind: Kind::Plain,
+        });
     }
     dumps.sort_by_key(|dump| (dump.after, dump.last));
 
     let mut end: Option<Tid> = None;
-    for dump in &dumps {
+    // The kind of the full dump.
+    let mut full: Option<Kind> = None;
+    for dump in &mut dumps {
         let reason = match end {
             None if dump.after != Tid::ZERO => Some(format!(
                 "the full dump is missing: the first dump starts after tid {}",
@@ -89,15 +111,32 @@ pub(super) fn chain(dir: &Path) -> Result<Vec<DumpFile>, Error> {
         if let Some(reason) = reason {
             return Err(damaged(&dump.path, reason));
         }
-        let header = read_header(&dump.path)?;
-        if header != (dump.after, dump.last) {
+        let (after, last, kind) = read_header(&dump.path)?;
+        if (after, last) != (dump.after, dump.last) {
             let reason = format!(
                 "the header names the tids {} and {}, not those of the file name",
-                header.0.hex(),
-                header.1.hex()
+                after.hex(),
+                last.hex()
             );
             return Err(damaged(&dump.path, reason));
         }
+        let first = *full.get_or_insert(kind);
+        if kind != first {
+            let reason = match (first, kind) {
+                (Kind::Sealed(first), Kind::Sealed(kind)) => format!(
+                    "the dump is sealed under the key {kind}, and the full dump under the key \
+                     {first}: a chain holds one key"
+                ),
+                (Kind::Plain, _) => "the dump is sealed, and the full dump is plain: \
+                                     a chain holds one kind of dump"
+                    .to_owned(),
+                (Kind::Sealed(_), _) => "the dump is plain, and the full dump is sealed: \
+                                         a chain holds one kind of dump"
+                    .to_owned(),
+            };
+            return Err(damaged(&dump.path, reason));
+        }
+        dump.kind = kind;
         end = Some(dump.last);
     }
     Ok(dumps)

@@ -23,7 +23,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::error::{Result, ZoeError};
-use crate::format::{self, FrameError, KeySpace};
+use crate::format::{self, FrameError, Frames, KeySpace};
 use crate::store::Store;
 use crate::types::Tid;
 
@@ -152,13 +152,8 @@ pub(crate) fn corrupt(flavour: Flavour, row: &[u8]) -> ZoeError {
 /// Return the error of the frame of the row `row` of `flavour` that
 /// `decode_frame` refused. A frame of a newer format is a format error.
 fn refused(flavour: Flavour, row: &[u8], error: FrameError) -> ZoeError {
-    match error {
-        FrameError::Unsupported { offset, value } => ZoeError::Format(format!(
-            "a row of the {} namespaces: header byte {offset} is {value:#04x}, which this build cannot read",
-            flavour.name()
-        )),
-        _ => corrupt(flavour, row),
-    }
+    let what = format!("a row of the {} namespaces", flavour.name());
+    error.or_damaged(what, corrupt(flavour, row))
 }
 
 /// A row of a namespace, read and checked.
@@ -172,9 +167,10 @@ struct Row {
 /// Decode and check the stored bytes of the row `row` of `flavour`. The
 /// checksum comes first, so a flipped bit in an expiry is a corruption
 /// error, never an expired key.
-fn decode_row(flavour: Flavour, row: &[u8], bytes: &[u8]) -> Result<Row> {
-    let frame =
-        format::decode_frame(flavour.space(), row, bytes).map_err(|e| refused(flavour, row, e))?;
+fn decode_row(flavour: Flavour, row: &[u8], bytes: &[u8], frames: &Frames) -> Result<Row> {
+    let frame = frames
+        .decode(flavour.space(), row, bytes)
+        .map_err(|e| refused(flavour, row, e))?;
     match flavour {
         Flavour::Ephemeral => {
             let (expiry, value) =
@@ -199,13 +195,28 @@ impl Row {
 }
 
 /// What one sweep step did.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Swept {
     /// The keys of the index of the expiries that the step took and
     /// removed. A step that takes `SWEEP_LIMIT` keys can leave more.
     pub taken: usize,
     /// The ephemeral rows that the step removed.
     pub removed: usize,
+    /// The messages of the outbox that the step removed. A step that
+    /// removes `SWEEP_LIMIT` messages can leave more.
+    pub messages: usize,
+    /// The topic and the name of each consumer of the outbox that the step
+    /// dropped. The empty topic is the topic of a consumer of the feed.
+    /// The skin logs one WARN line for each.
+    pub dropped: Vec<(String, String)>,
+}
+
+impl Swept {
+    /// Tell if the step reached `limit`, the limit of its call, so that
+    /// another step can find more work at once.
+    pub fn full(&self, limit: usize) -> bool {
+        self.taken == limit || self.messages == limit
+    }
 }
 
 /// A durable row, as a dump or a copy carries it.
@@ -263,7 +274,7 @@ impl Store {
         let Some(bytes) = self.backend.kv_row(flavour, &row)? else {
             return Ok(None);
         };
-        let decoded = decode_row(flavour, &row, &bytes)?;
+        let decoded = decode_row(flavour, &row, &bytes, self.backend.frames())?;
         if decoded.expired(millis(self.clock.now())) {
             return Ok(None);
         }
@@ -308,6 +319,7 @@ impl Store {
             Some(stop) => Bound::Excluded(format::kv_key(name, stop)),
             None => namespace_end(name),
         };
+        let frames = self.backend.frames();
         let mut pairs = Vec::new();
         // The bytes of the keys and the values of `pairs`.
         let mut size = 0;
@@ -321,7 +333,7 @@ impl Store {
             from = Bound::Excluded(last.clone());
             let full = rows.len() == SCAN_CHUNK;
             for (row, bytes) in rows {
-                let decoded = decode_row(flavour, &row, &bytes)?;
+                let decoded = decode_row(flavour, &row, &bytes, frames)?;
                 if decoded.expired(now) {
                     continue;
                 }
@@ -349,7 +361,10 @@ impl Store {
         let Some(bytes) = self.backend.kv_row(Flavour::Durable, &row)? else {
             return Ok(Tid::ZERO);
         };
-        let frame = format::decode_frame(KeySpace::KvDurable, &row, &bytes)
+        let frame = self
+            .backend
+            .frames()
+            .decode(KeySpace::KvDurable, &row, &bytes)
             .map_err(|e| refused(Flavour::Durable, &row, e))?;
         format::decode_kv_generation(&frame.data).map_err(|_| corrupt(Flavour::Durable, &row))
     }
@@ -371,6 +386,16 @@ impl Store {
     /// removes a live key. A row that fails its checksum stays, as
     /// evidence.
     ///
+    /// In the same write, after the expired keys, the step drops the
+    /// consumers of the outbox that `outbox-max-age` bounds, and removes at
+    /// most `limit` messages that every live consumer of their topic passed
+    /// (ADR 0064, sections 3 and 4). It holds the mutex of the outbox that a
+    /// subscribe takes, from its first read of the consumers to its commit.
+    ///
+    /// A step that follows a write of the derivations commits with a sync
+    /// also when it removes nothing, so it makes that write durable (ADR
+    /// 0064, section 7). Any other empty step writes nothing.
+    ///
     /// The step runs outside the commit sequencer, as a sequence
     /// reservation does. A read-only store fails with `ReadOnly`, and a
     /// halted store with `Halted`.
@@ -379,18 +404,43 @@ impl Store {
         if self.lock_sequencer().is_none() {
             return Err(ZoeError::Halted);
         }
-        if !self.backend.has_kv(Flavour::Ephemeral)? {
+        let expiries = self.backend.has_kv(Flavour::Ephemeral)?;
+        let outbox = self.backend.has_outbox()?;
+        let derived = self.derivations.take();
+        if !expiries && !outbox && !derived {
             return Ok(Swept::default());
         }
-        let now = millis(self.clock.now());
-        let mut write = self.backend.begin_write()?;
-        let swept = write.sweep_kv(now, limit)?;
-        if swept.taken == 0 {
-            // An empty step writes nothing.
-            return Ok(swept);
+        let stepped = (|| {
+            let time = self.clock.now();
+            // The mutex holds until the commit of the step.
+            let _outbox = outbox.then(|| self.lock_outbox());
+            let (until, stale) = if outbox {
+                let until = self.published();
+                (until, self.stale_consumers(time, until)?)
+            } else {
+                (Tid::ZERO, Vec::new())
+            };
+            let mut write = self.backend.begin_write()?;
+            let mut swept = if expiries {
+                write.sweep_kv(millis(time), limit)?
+            } else {
+                Swept::default()
+            };
+            if outbox {
+                let (messages, dropped) = self.sweep_outbox(&mut *write, until, stale, limit)?;
+                swept.messages = messages;
+                swept.dropped = dropped;
+            }
+            if swept.taken == 0 && swept.messages == 0 && swept.dropped.is_empty() && !derived {
+                return Ok(swept);
+            }
+            write.commit()?;
+            Ok(swept)
+        })();
+        if stepped.is_err() && derived {
+            self.derivations.mark();
         }
-        write.commit()?;
-        Ok(swept)
+        stepped
     }
 
     /// Return the durable rows from the row key `after` (excluded), at most
@@ -409,10 +459,12 @@ impl Store {
         let rows = self
             .backend
             .kv_rows(Flavour::Durable, from, Bound::Unbounded, limit)?;
+        let frames = self.backend.frames();
         let next = rows.last().map(|(row, _)| row.clone());
         let mut out = Vec::with_capacity(rows.len());
         for (row, bytes) in rows {
-            let frame = format::decode_frame(KeySpace::KvDurable, &row, &bytes)
+            let frame = frames
+                .decode(KeySpace::KvDurable, &row, &bytes)
                 .map_err(|e| refused(Flavour::Durable, &row, e))?;
             let (name, key) =
                 format::split_kv_key(&row).ok_or_else(|| corrupt(Flavour::Durable, &row))?;
@@ -468,11 +520,15 @@ impl Store {
     /// durable namespace with rows and no generation row, and a generation
     /// after the last tid. An index key without its row, or with another
     /// expiry, is no finding: writes leave such keys. A scan that fails
-    /// gives one finding and ends the check of its flavour.
+    /// gives one finding and ends the check of its flavour. An ephemeral
+    /// marker is a finding in a store that is not a fork, and is skipped in
+    /// a fork.
     pub fn verify_kv(&self) -> Result<KvCheck> {
         let mut check = KvCheck::default();
         let now = millis(self.clock.now());
         let last = self.last_transaction();
+        let frames = self.backend.frames();
+        let fork = self.fork_info().is_some();
         for flavour in [Flavour::Ephemeral, Flavour::Durable] {
             if !self.backend.has_kv(flavour)? {
                 continue;
@@ -528,7 +584,18 @@ impl Store {
                             .push(finding(None, "the name of the namespace is not UTF-8"));
                         continue;
                     };
-                    let frame = match format::decode_frame(flavour.space(), &row, &bytes) {
+                    if flavour == Flavour::Ephemeral && key.is_empty() {
+                        // The ephemeral marker of an overlay has no key in
+                        // the index of the expiries (ADR 0063, section 5).
+                        if !fork {
+                            check.findings.push(finding(
+                                Some(name),
+                                "an ephemeral marker in a store that is not a fork",
+                            ));
+                        }
+                        continue;
+                    }
+                    let frame = match frames.decode(flavour.space(), &row, &bytes) {
                         Ok(frame) => frame,
                         Err(_) => {
                             check
@@ -605,7 +672,7 @@ fn slice(bound: &Bound<Vec<u8>>) -> Bound<&[u8]> {
 /// after every key of `name`. The keys of a namespace start with its
 /// length and its name, so the end is the same prefix with its last byte
 /// raised by one. A name whose bytes are all 0xff ends at the next length.
-fn namespace_end(name: &[u8]) -> Bound<Vec<u8>> {
+pub(crate) fn namespace_end(name: &[u8]) -> Bound<Vec<u8>> {
     let mut prefix = format::kv_key(name, b"");
     while let Some(last) = prefix.pop() {
         if last < u8::MAX {

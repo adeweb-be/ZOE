@@ -25,7 +25,12 @@ The run collects the suites of ZODB unchanged and runs each test under
 - the test modules of ZODB in `FULL`, on the default storage.
 
 The run skips only the tests in `SKIPS`, each with its reason. ZODB itself
-skips the tests in `OWN_SKIPS`.
+skips the tests in `OWN_SKIPS`. With `ZOE_TEST_ENCRYPTION=1`, the stores are
+encrypted, and two examples of `blob_transaction.txt` fail as
+`suite_support.EXPECTED` says (ADR 0065, D10): each finds no savepoint
+directory in `blob_dir/tmp`. Any other failure of the doctest, a failure
+of it on plain stores, and a pass of those two examples on an encrypted
+store fail the run.
 
 These parts of ZODB do not apply to the storage, so the run does not
 collect them:
@@ -50,10 +55,17 @@ collect them:
 
 import doctest
 import importlib
+import os
 import unittest
 
 import pytest
-from suite_support import cases_and_layers
+from suite_support import (
+    PLAIN_LAYER,
+    cases_and_layers,
+    expected_failure,
+    expected_lines,
+    failed_examples,
+)
 from ZODB.tests.TransactionalUndoStorage import TransactionalUndoStorage
 
 import zoe
@@ -135,13 +147,6 @@ OUT = {
     "ZODB.tests.testDB.connectionDebugInfo": (
         "it replaces time.time, and the store takes its tids from its own clock"
     ),
-    "ZODB.tests.testblob.loadblob_tmpstore": (
-        "it calls loadBlob after close, and a closed storage refuses each call"
-    ),
-    "ZODB.tests.testblob.commit_from_wrong_partition": (
-        "it replaces os.rename to test the copy helper of the blob storages "
-        "of ZODB, and the store moves its blob files itself"
-    ),
 }
 
 
@@ -172,11 +177,13 @@ def run(suite):
     """Run suite under STORAGE_LAYER and the layers of its tests.
 
     Skip the tests in SKIPS with their reason. Do not run the tests in OUT.
-    Return the result and the number of tests that the run collected.
+    Return the result, the number of tests that the run collected, and each
+    test that ran with its layers.
     """
     result = unittest.TestResult()
     started = []
     collected = 0
+    ran = []
     try:
         for test, layers in cases_and_layers(suite, (zoe.testing.STORAGE_LAYER,)):
             name = name_of(test)
@@ -195,6 +202,7 @@ def run(suite):
             for layer in layers:
                 if hasattr(layer, "testSetUp"):
                     layer.testSetUp()
+            ran.append((test, layers))
             try:
                 test.run(result)
             finally:
@@ -204,13 +212,26 @@ def run(suite):
     finally:
         for layer in reversed(started):
             layer.tearDown()
-    return result, collected
+    return result, collected, ran
 
 
-def check(result, collected):
-    """Assert that each collected test ran and passed, or has a skip."""
+def check(result, collected, ran):
+    """Assert that each collected test ran and passed, or has a skip. In an
+    encrypted run, a doctest of `suite_support.EXPECTED` fails in the
+    examples that it names, as D10 says, and in nothing else: a pass of it
+    is a problem too, since the list is then stale."""
+    layers = {id(test): test_layers for test, test_layers in ran}
+    failed = result.failures + result.errors
     problems = [
-        f"{test.id()}\n{trace}" for test, trace in result.failures + result.errors
+        f"{test.id()}\n{trace}"
+        for test, trace in failed
+        if not expected_failure(test, trace, layers.get(id(test), ()))
+    ]
+    failed_ids = {id(test) for test, _ in failed}
+    problems += [
+        f"{test.id()}: passed, so suite_support.EXPECTED is stale"
+        for test, test_layers in ran
+        if expected_lines(test, test_layers) and id(test) not in failed_ids
     ]
     problems += [
         f"{test.id()}: unexpected success" for test in result.unexpectedSuccesses
@@ -306,6 +327,88 @@ def test_the_blob_suite_of_zodb_passes():
     assert "blob_transaction_txt" in names
 
     check(*run(suite))
+
+
+def blob_transaction(tmp_path, savepoints=0, extra=()):
+    """Return a doctest with the name of ZODB's `blob_transaction.txt`.
+
+    As in ZODB's, its examples at the lines 239 and 262 count the savepoint
+    directories in `blob_dir/tmp` and expect 1. That directory holds
+    `savepoints` of them. The lines of `extra` come after.
+    """
+    count = [
+        "    >>> len([name for name in os.listdir(os.path.join(blob_dir, 'tmp'))",
+        "    ...      if name.startswith('savepoint')])",
+        "    1",
+    ]
+    lines = ["Text", *[""] * 237, *count, *[""] * 20, *count, "", *extra]
+    path = tmp_path / "blob_transaction.txt"
+    path.write_text("\n".join(lines) + "\n")
+    tmp = tmp_path / "blobs" / "tmp"
+    tmp.mkdir(parents=True)
+    for n in range(savepoints):
+        (tmp / f"savepoint{n}").mkdir()
+    globs = {"os": os, "blob_dir": str(tmp_path / "blobs")}
+    (test,) = doctest.DocFileSuite(str(path), module_relative=False, globs=globs)
+    return test
+
+
+def run_alone(test):
+    """Run `test` without a layer and return what `check` takes."""
+    result = unittest.TestResult()
+    test.run(result)
+    return result, 1, [(test, ())]
+
+
+def test_the_failure_of_d10_is_expected_on_an_encrypted_store_only(
+    tmp_path, monkeypatch
+):
+    test = blob_transaction(tmp_path)
+    result, collected, tests = run_alone(test)
+    ((_, trace),) = result.failures
+    assert sorted(failed_examples(trace)) == [239, 262]
+
+    monkeypatch.setenv("ZOE_TEST_ENCRYPTION", "1")
+    assert expected_failure(test, trace)
+    check(result, collected, tests)
+    # A test on plain stores runs every example.
+    assert not expected_failure(test, trace, (PLAIN_LAYER,))
+    with pytest.raises(AssertionError, match="Failed example"):
+        check(result, collected, [(test, (PLAIN_LAYER,))])
+
+    monkeypatch.delenv("ZOE_TEST_ENCRYPTION")
+    assert not expected_failure(test, trace)
+    with pytest.raises(AssertionError, match="Failed example"):
+        check(result, collected, tests)
+
+
+@pytest.mark.parametrize(
+    ("savepoints", "extra"),
+    [(0, ["    >>> 1 + 1", "    3"]), (2, [])],
+    ids=["another-example", "another-count"],
+)
+def test_another_failure_of_the_examples_of_d10_is_a_problem(
+    tmp_path, monkeypatch, savepoints, extra
+):
+    monkeypatch.setenv("ZOE_TEST_ENCRYPTION", "1")
+    result, collected, tests = run_alone(blob_transaction(tmp_path, savepoints, extra))
+    ((test, trace),) = result.failures
+    assert not expected_failure(test, trace)
+    with pytest.raises(AssertionError, match="Failed example"):
+        check(result, collected, tests)
+
+
+def test_a_pass_of_the_examples_of_d10_on_an_encrypted_store_is_a_problem(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("ZOE_TEST_ENCRYPTION", raising=False)
+    result, collected, tests = run_alone(blob_transaction(tmp_path, savepoints=1))
+    assert result.wasSuccessful()
+    check(result, collected, tests)
+    monkeypatch.setenv("ZOE_TEST_ENCRYPTION", "1")
+    check(result, collected, [(test, (PLAIN_LAYER,)) for test, _ in tests])
+    with pytest.raises(AssertionError, match="EXPECTED is stale"):
+        check(result, collected, tests)
 
 
 @pytest.mark.parametrize("module_name", FULL)

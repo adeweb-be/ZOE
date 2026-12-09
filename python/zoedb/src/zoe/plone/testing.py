@@ -10,11 +10,24 @@ stack does not change, so the suites run unchanged.
 - `install(zeo="host:port")` uses a `ZEO.ClientStorage` of the `zoe serve`
   at that address.
 
+`install(forks=True)`, or `ZOE_PLONE_FORKS=1`, turns the forks on (ADR
+0063, section 9): while the layer is set up, `stackDemoStorage` stacks a
+fork of `zoe.testing.fork` in the place of each `DemoStorage` over a ZOE
+storage or a fork. So the stack of the layers of plone.app.testing over
+`ZOE_STORAGE` holds no `DemoStorage`: a fork of the store of the layer
+under `STARTUP`, a fork of that fork under the fixture of Plone, and a
+fork for each functional test. On such a stack, the backends of
+`zoe.plone` and `ZoeTextIndex` write the store of the fork, and the
+overlays of a test storage stay unused. Over another storage, such as the
+client of `ZOE_SERVE`, and with the forks off, the layers stack
+`DemoStorage`s as before. `tearDown` gives the stock `stackDemoStorage`
+back. `ZOE_PLONE_FORKS=1 just plone zoe suites` runs the suites on forks.
+
 `ZOE_PLONE_BACKENDS` names the backends of `zoe.plone` that the suites run
-on, separated by commas: `locking`, `indexing`, `registry` or `security`. `install`
-installs them, the guard of a stock registry (ADR 0050) and the patch of
-the mutable property sheet of PlonePAS (ADR 0046, section 9), which an
-instance installs through `configure.zcml`.
+on, separated by commas: `locking`, `indexing`, `registry`, `security` or
+`scales`. `install` installs them, the guard of a stock registry (ADR
+0050) and the patch of the mutable property sheet of PlonePAS (ADR 0046,
+section 9), which an instance installs through `configure.zcml`.
 The suites of Plone run without `indexing`: they search the catalog right
 after a change, in the same transaction. The tests of queued indexing
 install it themselves.
@@ -26,6 +39,14 @@ it, the suites keep the stock index and run the stock methods of CMFCore.
 the index: they install the backend and put the index into their own
 sites. `ZOE_PLONE_BACKENDS=security just plone zoe suites -s zoe.plone -t
 TestTheFixtureOfTheSuites` checks that the site of the fixture holds it.
+With `scales`, the adapter `ScaleStorage` of `zoe.plone.scales` takes the
+place of the stock adapter of plone.namedfile after the ZCML of the fixture
+of plone.app.testing loads, and the layer registers the subscribers of the
+backend. A `DemoStorage` keeps no derivation, so on the layers of
+plone.app.testing the adapter runs the code of the stock adapter (ADR 0064,
+section 10). With the forks on, the layers stack forks, and the adapter
+keeps the scales as derivations of the fork. `zoe.plone.tests.test_scales`
+runs the backend on a site in a ZOE store.
 
 `ZOE_PLONE_TEXT=compat` (or `install(text="compat")`) replaces the
 ZCTextIndex indexes `SearchableText`, `Title` and `Description` of each
@@ -92,14 +113,26 @@ class BaseStorage(Layer):
     `setUp` opens the storage in a new directory. While the layer is set up,
     `plone.testing.zodb.stackDemoStorage` without a database stacks a
     `DemoStorage` on this storage. With a database, it does not change.
-    `tearDown` closes the storage and removes the directory.
+    `tearDown` closes the storage and removes the directory, and gives
+    `stackDemoStorage` back.
+
+    With the forks on (`install(forks=True)`), `stackDemoStorage` stacks a
+    fork in the place of each `DemoStorage` over a ZOE storage or a fork:
+    without a database, over the storage of the layer when it is a
+    `zoe.Storage`; with a database, over its storage when it is one. It
+    makes the fork with `zoe.testing.fork`, and the close of the database
+    removes the fork. Over any other storage, it does as without the forks.
 
     The layer comes after `LAYER_CLEANUP` of plone.testing, which clears
     the global registry. So `setUp` registers the handlers of the security
-    backend again when `install` installed it, and `tearDown` removes them.
+    and scales backends again when `install` installed them, and `tearDown`
+    removes them.
     """
 
     defaultBases = (zca.LAYER_CLEANUP,)
+
+    # Stack forks in the place of `DemoStorage`s. `install` sets it.
+    _forks = False
 
     def open(self, directory):
         """Open the base storage in `directory`."""
@@ -108,9 +141,12 @@ class BaseStorage(Layer):
     def setUp(self):
         from zope.component import getGlobalSiteManager
 
-        from zoe.plone import security
+        from zoe.plone import scales, security
 
-        self._handlers = security._handlers() if security.installed() else []
+        self._handlers = []
+        for backend in (security, scales):
+            if backend.installed():
+                self._handlers.extend(backend._handlers())
         registry = getGlobalSiteManager()
         for handler, required in self._handlers:
             registry.registerHandler(handler, required)
@@ -137,8 +173,17 @@ class BaseStorage(Layer):
         Without `db`, the base is the storage of the layer. When the
         `DemoStorage` closes, the base stays open: the layers above close
         their storages many times. With `db`, the base is the storage of
-        `db`, as plone.testing does.
+        `db`, as plone.testing does. With the forks on, a base that is a
+        `zoe.Storage` gets a fork in the place of the `DemoStorage`.
         """
+        if self._forks:
+            import zoe
+
+            base = self._storage if db is None else db.storage
+            if isinstance(base, zoe.Storage):
+                import zoe.testing
+
+                return DB(zoe.testing.fork(base))
         if db is not None:
             return self._stack(db, name)
         storage = DemoStorage(name=name, base=self._storage, close_base_on_close=False)
@@ -186,18 +231,25 @@ TEXT = "ZOE_PLONE_TEXT"
 #: suites, for the replay of the text queries.
 TEXT_LOG = "ZOE_PLONE_TEXT_LOG"
 
+# The variable that stacks forks in the place of `DemoStorage`s.
+_FORKS = "ZOE_PLONE_FORKS"
 
-def install(zeo=None, text=None):
+
+def install(zeo=None, text=None, forks=False):
     """Make a ZOE storage the base storage of the Plone fixtures.
 
     Without `zeo`, the base is a `zoe.Storage` (`ZOE_STORAGE`). With `zeo`,
     as `host:port`, it is a ZEO client of the `zoe serve` at that address
     (`ZOE_SERVE`). `text`, else `ZOE_PLONE_TEXT`, names the mode of the
     `ZoeTextIndex` indexes that replace the ZCTextIndex indexes of each
-    new Plone site: `compat`. Return the layer.
+    new Plone site: `compat`. `forks`, or `ZOE_PLONE_FORKS=1`, makes the
+    layer stack a fork in the place of each `DemoStorage` over a ZOE
+    storage or a fork (see `BaseStorage`). Another value of the variable
+    than `1`, `0` or empty raises `ValueError`. Return the layer.
     """
-    from zoe.plone import backends_from_environment, properties, registry
+    from zoe.plone import backends_from_environment, properties, registry, scales
 
+    forks = forks or _forks_from_environment()
     backends_from_environment()
     text = text or os.environ.get(TEXT, "").strip() or None
     if text is not None:
@@ -210,15 +262,50 @@ def install(zeo=None, text=None):
     # sheet, as configure.zcml does in an instance.
     registry.install_guard()
     properties.install()
+    if scales.installed():
+        replace_scale_storage()
     if zeo is None:
         layer = ZOE_STORAGE
     else:
         layer = ZOE_SERVE
         layer.address = zeo
+    layer._forks = bool(forks)
     startup = zope_layers.STARTUP
     if layer not in startup.__bases__:
         startup.__bases__ = (layer, *startup.__bases__)
     return layer
+
+
+def _forks_from_environment():
+    """Tell if `ZOE_PLONE_FORKS` turns the forks on: `1` turns them on, and
+    `0` or an empty value keeps them off. Another value raises
+    `ValueError`."""
+    value = os.environ.get(_FORKS, "").strip()
+    if value not in ("", "0", "1"):
+        raise ValueError(f"{_FORKS}={value!r}: use 1 to stack forks, or 0")
+    return value == "1"
+
+
+def replace_scale_storage():
+    """Register the adapter of the backend `scales` in the registry that
+    the fixture of plone.app.testing pushes, after its ZCML: the ZCML of
+    plone.namedfile registers the stock adapter there. A second call does
+    nothing."""
+    from plone.app.testing.layers import PloneFixture
+    from zope.component import getGlobalSiteManager
+
+    from zoe.plone import scales
+
+    original = PloneFixture.setUpZCML
+    if getattr(original, "_zoe_original", None) is not None:
+        return
+
+    def setUpZCML(self):
+        original(self)
+        scales._register(getGlobalSiteManager())
+
+    setUpZCML._zoe_original = original
+    PloneFixture.setUpZCML = setUpZCML
 
 
 def replace_text_indexes(mode):
@@ -441,7 +528,8 @@ class ZoeTextSite(ZoeSite):
 class ZoeServeSite(ZoeSite):
     """The Plone site of `ZoeSite` in a database whose storage is a
     `zoe.zeo.ClientStorage` with the native client inside, of a `zoe serve`
-    on a new store, with no `DemoStorage` on it.
+    on a new store, with no `DemoStorage` on it. The server has an admin
+    port, whose address is `admin` of the server, for `GET /metrics`.
 
     `setUp` starts the server, then makes the site. `tearDown` closes the
     database, then stops the server.
@@ -451,7 +539,9 @@ class ZoeServeSite(ZoeSite):
         import zoe.zeo
         from zoe.testing import ZoeServer
 
-        server = ZoeServer(f"{directory}/zoe").start(60)
+        server = ZoeServer(
+            f"{directory}/zoe", args=["--admin-listen", "127.0.0.1:0"]
+        ).start(60)
         self["zoeServer"] = server
         return zoe.zeo.ClientStorage(
             server.address,

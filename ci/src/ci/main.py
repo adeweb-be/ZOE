@@ -196,7 +196,10 @@ class Ci:
     @function
     async def test(self, source: Source) -> str:
         """Run the Rust tests and the Python tests on every interpreter."""
-        ctr = await self.recipe(source, "test")
+        # The Python tests run the blob suite of ZODB, which opens a
+        # committed blob for writing and expects a PermissionError. Root
+        # gets none unless file modes apply.
+        ctr = await self.recipe(source, "test", file_modes=True)
         return await ctr.stdout()
 
     @function

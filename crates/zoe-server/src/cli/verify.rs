@@ -8,7 +8,8 @@
 //! store that a writer left open, and then says so on stderr. A damaged
 //! write-ahead log is the finding `log`: the check then reads the tables
 //! alone (ADR 0056). With `--backup`, it opens the store only after it
-//! built its copy of the dumps. It fails with a report that lists a
+//! built its copy of the dumps, with the key of the store: sealed dumps
+//! need it (ADR 0065, section 11). It fails with a report that lists a
 //! finding.
 
 use std::collections::BTreeSet;
@@ -18,11 +19,11 @@ use std::path::{Path, PathBuf};
 use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
 use zoe_convert::{BackupCheck, IdForm, LogProblem, Verification};
-use zoe_core::{Options, Store};
+use zoe_core::{Options, Store, WindowState, civil_from_days};
 
 use super::{
-    Failure, blob_dir_failure, closed_by_reader, open_repairing, open_with_blobs, store_failure,
-    write_counts,
+    Failure, KeyArgs, blob_dir_failure, closed_by_reader, open_repairing, open_with_blobs,
+    store_failure, write_counts,
 };
 
 /// The width of the names of the counts of the report.
@@ -52,6 +53,9 @@ pub(super) struct VerifyArgs {
     /// the check.
     #[arg(long, env = "ZOE_BLOB_DIR", value_name = "DIR")]
     blob_dir: Option<PathBuf>,
+
+    #[command(flatten)]
+    key: KeyArgs,
 
     /// The format of the report.
     #[arg(
@@ -103,11 +107,15 @@ pub(super) fn run(args: &VerifyArgs, out: &mut dyn Write) -> Result<(), Failure>
     }
     let known = args.classes.as_deref().map(read_classes).transpose()?;
     let path = &args.path;
+    let options = Options {
+        blob_dir: args.blob_dir.clone(),
+        ..args.key.options()?
+    };
     // A read-only open changes no byte of a clean store. It writes
     // `zoe.redb` only when it repairs a store that a writer left open. It
     // fails on a directory without a store. A wrong blob directory fails
     // here, so the report does not list each blob.
-    let (store, log) = open_checked(path, args.blob_dir.as_deref())?;
+    let (store, log) = open_checked(path, options)?;
     let mut report = zoe_convert::verify(&store, known.as_ref());
     report.log = log;
     drop(store);
@@ -119,7 +127,8 @@ pub(super) fn run(args: &VerifyArgs, out: &mut dyn Write) -> Result<(), Failure>
     found(path, report.problems(), "finding", written)
 }
 
-/// Open the store in `path` for the check, as `open_with_blobs` does.
+/// Open the store in `path` for the check, with `options`, as
+/// `open_with_blobs` does.
 ///
 /// A damaged write-ahead log fails the open of the tools with `CorruptTxn`
 /// (ADR 0056). Then the call opens the tables alone with
@@ -128,12 +137,8 @@ pub(super) fn run(args: &VerifyArgs, out: &mut dyn Write) -> Result<(), Failure>
 /// so the strict open of the tables reads the file.
 pub(super) fn open_checked(
     path: &Path,
-    blob_dir: Option<&Path>,
+    options: Options,
 ) -> Result<(Store, Option<LogProblem>), Failure> {
-    let options = Options {
-        blob_dir: blob_dir.map(Path::to_path_buf),
-        ..Options::default()
-    };
     let (store, log) = match open_repairing(path, options.clone()) {
         Ok(store) => (store, None),
         Err(error) => match LogProblem::of(&error) {
@@ -156,10 +161,16 @@ pub(super) fn open_checked(
 fn run_backup(args: &VerifyArgs, dumps: &Path, out: &mut dyn Write) -> Result<(), Failure> {
     let path = &args.path;
     let scratch = args.scratch.clone().unwrap_or_else(std::env::temp_dir);
+    let options = Options {
+        blob_dir: args.blob_dir.clone(),
+        ..args.key.options()?
+    };
     // The check builds its copy before it opens the store, and drops the
-    // store before it returns.
-    let check = zoe_convert::verify_backup(dumps, &scratch, || {
-        open_with_blobs(path, args.blob_dir.as_deref())
+    // store before it returns. Sealed dumps need the key of the store, and
+    // with a key the copy is encrypted.
+    let key = options.encryption_key.clone();
+    let check = zoe_convert::verify_backup_with(dumps, &scratch, key.as_ref(), || {
+        open_with_blobs(path, options)
     })?;
     let written = match args.format {
         Format::Text => write_backup_text(out, path, dumps, &check),
@@ -181,6 +192,8 @@ fn backup_to_json(check: &BackupCheck) -> Value {
         "sequences": restored.sequences,
         "durable_rows": restored.durable_rows,
         "deltas": restored.deltas,
+        "marks": restored.marks,
+        "kept": restored.kept,
         "differences": check.differences,
     })
 }
@@ -217,6 +230,8 @@ fn write_backup_text(
             ("sequences", &restored.sequences),
             ("durable rows", &restored.durable_rows),
             ("deltas", &restored.deltas),
+            ("marks", &restored.marks),
+            ("kept", &restored.kept),
         ],
     )?;
     writeln!(out, "Differences: {}", check.differences.len())?;
@@ -275,6 +290,60 @@ fn to_json(report: &Verification) -> Value {
         "durable_keys": report.durable_keys,
         "expired_keys": report.expired_keys,
     });
+    value["derivations"] = json!(
+        report
+            .derivations
+            .iter()
+            .map(|(kind, totals)| (
+                kind.clone(),
+                json!({"values": totals.values, "bytes": totals.bytes})
+            ))
+            .collect::<serde_json::Map<String, Value>>()
+    );
+    value["marks"] = json!({
+        "marks": report.marks,
+        "kept": report.kept,
+        "kept_bytes": report.kept_bytes,
+    });
+    value["windows"] = json!(
+        report
+            .windows
+            .iter()
+            .map(|window| {
+                let header = window.header.map(|header| {
+                    json!({
+                        "time": header.time,
+                        "watermark": header.watermark.0,
+                        "state": state(header.state),
+                        "close": header.close,
+                    })
+                });
+                json!({
+                    "pack": window.pack.0,
+                    "header": header,
+                    "rows": window.rows,
+                    "bytes": window.bytes,
+                })
+            })
+            .collect::<Vec<Value>>()
+    );
+    value["outbox"] = json!({
+        "messages": report.messages,
+        "pending": report.pending,
+        "consumers": report
+            .consumers
+            .iter()
+            .map(|consumer| json!({
+                "topic": consumer.topic,
+                "consumer": consumer.name,
+                "position": consumer.position.0,
+                "state": match consumer.state {
+                    zoe_core::ConsumerState::Live => "live",
+                    zoe_core::ConsumerState::Dropped => "dropped",
+                },
+            }))
+            .collect::<Vec<Value>>(),
+    });
     value["count"] = json!(
         report
             .count
@@ -292,6 +361,15 @@ fn write_json(out: &mut dyn Write, report: &Verification) -> io::Result<()> {
 /// Write the report for a person.
 fn write_text(out: &mut dyn Write, path: &Path, report: &Verification) -> io::Result<()> {
     writeln!(out, "Verified the store {}", path.display())?;
+    if let Some(fork) = &report.fork {
+        writeln!(
+            out,
+            "  fork of          {} at {}, branch {}",
+            fork.base.display(),
+            fork.tid.hex(),
+            fork.branch
+        )?;
+    }
     write_counts(
         out,
         COUNTS,
@@ -306,6 +384,48 @@ fn write_text(out: &mut dyn Write, path: &Path, report: &Verification) -> io::Re
             ("blobs", &report.blobs),
         ],
     )?;
+    for (kind, totals) in &report.derivations {
+        writeln!(
+            out,
+            "  derivations of {kind:?}: {} values, {} bytes",
+            totals.values, totals.bytes
+        )?;
+    }
+    for (topic, messages) in &report.messages {
+        writeln!(out, "  messages of {topic:?}: {messages}")?;
+    }
+    if report.marks > 0 || report.kept > 0 {
+        writeln!(
+            out,
+            "  marks            {}, {} kept revisions ({} bytes)",
+            report.marks, report.kept, report.kept_bytes
+        )?;
+    }
+    for window in &report.windows {
+        let pack = window.pack.hex();
+        let (rows, bytes) = (window.rows, window.bytes);
+        match window.header {
+            Some(header) => writeln!(
+                out,
+                "  window of {pack}: packed {}, closes {}, {}, {rows} rows ({bytes} bytes)",
+                utc_millis(header.time),
+                utc_millis(header.close),
+                state(header.state)
+            )?,
+            None => writeln!(
+                out,
+                "  window of {pack}: closing, {rows} rows ({bytes} bytes)"
+            )?,
+        }
+    }
+    if !report.consumers.is_empty() || report.pending > 0 {
+        writeln!(
+            out,
+            "  outbox           {} consumers, {} messages pending",
+            report.consumers.len(),
+            report.pending
+        )?;
+    }
     match report.object_count {
         Some(count) => writeln!(out, "  object count     {count}")?,
         None => writeln!(out, "  object count     none: the store has no count yet")?,
@@ -378,6 +498,25 @@ fn write_text(out: &mut dyn Write, path: &Path, report: &Verification) -> io::Re
     Ok(())
 }
 
+/// Return the name of the state of a retention window.
+fn state(state: WindowState) -> &'static str {
+    match state {
+        WindowState::Open => "open",
+        WindowState::Reverting => "reverting",
+    }
+}
+
+/// Return `millis`, milliseconds since the Unix epoch, as
+/// `YYYY-MM-DD HH:MM:SS UTC`.
+fn utc_millis(millis: u64) -> String {
+    let secs = millis / 1000;
+    // The days of a u64 of milliseconds fit an i64.
+    let (year, month, day) = civil_from_days((secs / 86_400) as i64);
+    let in_day = secs % 86_400;
+    let (hour, minute, second) = (in_day / 3_600, in_day % 3_600 / 60, in_day % 60);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
+}
+
 #[cfg(test)]
 mod tests {
     use zoe_convert::{Dangling, FrameProblem};
@@ -426,6 +565,47 @@ mod tests {
         let dangling = "oid 0x0000000000000063 has no current record";
         assert!(text.contains(dangling), "{text}");
         assert!(text.contains("\n  2  app.Thing\n"), "{text}");
+    }
+
+    #[test]
+    fn the_report_gives_each_retention_window() {
+        let header = zoe_core::WindowHeader {
+            time: 1_709_186_828_000,
+            watermark: Tid(0),
+            state: WindowState::Open,
+            close: 1_709_186_828_000 + 7 * 86_400_000,
+        };
+        let report = Verification {
+            windows: vec![
+                zoe_core::PackWindow {
+                    pack: Tid(0x10),
+                    header: Some(header),
+                    rows: 3,
+                    bytes: 300,
+                },
+                zoe_core::PackWindow {
+                    pack: Tid(0x20),
+                    header: None,
+                    rows: 1,
+                    bytes: 40,
+                },
+            ],
+            ..Verification::default()
+        };
+        let mut out = Vec::new();
+        write_text(&mut out, Path::new("store"), &report).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let open = "\n  window of 0x0000000000000010: packed 2024-02-29 06:07:08 UTC, \
+                    closes 2024-03-07 06:07:08 UTC, open, 3 rows (300 bytes)\n";
+        assert!(text.contains(open), "{text}");
+        let closing = "\n  window of 0x0000000000000020: closing, 1 rows (40 bytes)\n";
+        assert!(text.contains(closing), "{text}");
+        let json = to_json(&report);
+        assert_eq!(json["windows"][0]["pack"], 0x10);
+        assert_eq!(json["windows"][0]["header"]["state"], "open");
+        assert_eq!(json["windows"][0]["header"]["close"], header.close);
+        assert_eq!(json["windows"][1]["header"], Value::Null);
+        assert_eq!(json["windows"][1]["rows"], 1);
     }
 
     #[test]
@@ -506,6 +686,8 @@ mod tests {
                 sequences: 1,
                 durable_rows: 0,
                 deltas: 0,
+                marks: 0,
+                kept: 0,
                 last_tid: Tid(0x10),
             },
             differences: vec!["the store lacks transaction 0x0000000000000010".to_owned()],

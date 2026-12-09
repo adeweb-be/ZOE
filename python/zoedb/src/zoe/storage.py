@@ -17,7 +17,7 @@ import time
 
 import zope.interface
 from ZODB.BaseStorage import DataRecord, TransactionRecord
-from ZODB.blob import BlobFile, is_blob_record
+from ZODB.blob import BlobFile, is_blob_record, rename_or_copy_blob
 from ZODB.ConflictResolution import ConflictResolvingStorage
 from ZODB.Connection import TransactionMetaData
 from ZODB.interfaces import (
@@ -35,8 +35,43 @@ from ZODB.POSException import (
     UndoError,
 )
 from ZODB.TimeStamp import TimeStamp
+from ZODB.utils import mktemp
 
 from zoe import _zoe, zodb
+
+
+class CorruptDerivation(StorageError):
+    """A derivation does not read (ADR 0064).
+
+    A part fails its checksum, a part is missing, or the parts do not give
+    the length of the value. The text names the oid, the tid, the kind and
+    the name of the value, never its bytes. `derivation_get` and
+    `derivation_list` raise it, on `zoe.Storage` and on
+    `zoe.zeo.ClientStorage`, never an absent value.
+    """
+
+
+class EncryptionKeyError(StorageError):
+    """The wrapping key of an encrypted store does not open it (ADR 0065).
+
+    The store is encrypted and no key was given, a key was given for a
+    plain store, the key is not the key of the store, or its source failed:
+    the file does not read, or the command fails, runs too long or prints
+    no key. The text names the key ids and the source, never a key.
+    `zoe.Storage` raises it at its open.
+    """
+
+
+class ConsumerDropped(StorageError):
+    """A consumer of the outbox is dropped (ADR 0064, section 4).
+
+    The sweep dropped the consumer: the oldest message of its topic after
+    its position was older than `outbox-max-age`. The messages that only it
+    held are gone. The text names the topic and the consumer. `outbox_read`
+    and `outbox_acknowledge` raise it, on `zoe.Storage` and on
+    `zoe.zeo.ClientStorage`, until `outbox_subscribe` makes the consumer
+    live again or `outbox_unsubscribe` removes it.
+    """
 
 
 class Unavailable(StorageError):
@@ -82,7 +117,7 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
     """A ZODB storage in the directory `path`, in this process.
 
     `Storage(path, *, read_only=False, lock_timeout=None, blob_dir=None,
-    pack_gc=True, compression=None, structural_merges=None,
+    pack_gc=True, pack_retention=0, compression=None, structural_merges=None,
     structural_merge_classes=None, posting_dicts=None,
     resolution_log=None)` opens the store in `path` and creates the
     directory when it is missing.
@@ -109,9 +144,14 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
     shadow mode without `resolution_log` raises `ValueError`: nothing else
     would tell what it found.
 
-    `storeBlob` takes a file of `temporaryDirectory()` by rename, never by
-    copy, and copies a file from elsewhere. `loadBlob` returns the path of a
-    read-only file.
+    `storeBlob` moves the file into `temporaryDirectory()` with ZODB's
+    `rename_or_copy_blob`, as ZODB's blob storages do, and the store takes
+    it from there by rename. `loadBlob` returns the path of a read-only
+    file. An encrypted store copies each file (see below). `loadBlob`,
+    `openCommittedBlobFile` and `temporaryDirectory()` work after `close`,
+    as on ZODB's blob storages: they read only the blob directory, and a
+    missing blob file raises `POSKeyError`. Every other call of a closed
+    storage raises `StorageError`.
 
     All the connections of a process share one storage. The thread that
     begins a transaction stores and votes in it; another thread gets
@@ -129,6 +169,42 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
     when no reader can reach the object. An object whose newest record at or
     before the pack time is a deletion goes. The store does not record
     `pack_gc`, so each open gives it.
+
+    `pack_retention` is a number of days, 0 by default (ADR 0066). Above 0,
+    a pack does not delete at once: it moves the records that it removes
+    into a retention window, and `zoe pack --revert` gives them back until
+    the window closes, `pack_retention` days after the pack. During the
+    window, no read sees them. The storage closes each window whose close
+    time passed, once a minute, whatever its own `pack_retention`. The store
+    does not record `pack_retention`, so each open gives it.
+
+    `encryption_key_file` is a file that holds the wrapping key of an
+    encrypted store, and `encryption_key_command` a command that prints it,
+    which runs with no shell (ADR 0065). Without either, the key comes from
+    the environment: `ZOE_ENCRYPTION_KEY_FILE`, `ZOE_ENCRYPTION_KEY_COMMAND`
+    or the key text in `ZOE_ENCRYPTION_KEY`. A new store with a key is
+    encrypted: no payload reaches its files in plain bytes. An encrypted
+    store opens only with its key. A missing key, a wrong key, a key for a
+    plain store and a source that gives no key raise `EncryptionKeyError`.
+
+    An encrypted store seals its blob files. ZODB opens a blob by its path,
+    so an encrypted storage has a plain blob directory outside the store
+    folder (ADR 0065, section 8): it makes a new directory with the mode
+    `0700` in `plain_blob_dir`, else in `ZOE_PLAIN_BLOB_DIR`, else in
+    `XDG_RUNTIME_DIR`, and removes it when Python frees the storage, not at
+    `close`. Put it on a file system in memory: it holds plain blob bytes.
+    Its open first removes each directory there that a storage which
+    crashed left. `loadBlob` gives a read-only plain copy there, made once
+    from the sealed file, and `plain_blob_cache_size` bounds the copies,
+    256 MiB by default: the oldest go first, but not a copy whose path
+    `loadBlob` gave in the last minute. `temporaryDirectory()` is its
+    subdirectory `tmp`. `storeBlob` seals a file of it into the store, and
+    keeps the plain file as the copy of the blob at the tid of the commit.
+    After `close`, `loadBlob` gives a copy that the directory holds, and
+    raises `StorageError` without one: a closed storage holds no key.
+    Without a place for the directory, the open of an encrypted store with
+    blobs raises `StorageError`, which names `plain-blob-dir`, and so does
+    `temporaryDirectory()` of one without blobs.
 
     `compression` is the compression of the records that the store writes:
     `"none"`, `"zstd"` or `"zstd:LEVEL"`, such as `"zstd:3"`. `None` keeps
@@ -178,10 +254,46 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
     owner of its own (`new_intent_owner`), and binds it to its thread for
     its `tpc_begin` (`bind_intent_owner`).
 
+    The outbox (ADR 0064): `outbox_put(topic, payload, transaction)` stages
+    a message that commits or aborts with the transaction, at most 1,000
+    messages and 1 MiB of payloads in a transaction. A consumer subscribes
+    to a topic (`outbox_subscribe`), reads the messages after its position
+    in whole transactions (`outbox_read`), and moves its position after it
+    handled them (`outbox_acknowledge`), so it gets each message at least
+    once, in commit order. `outbox_max_age` is the bound of the outbox, in
+    seconds, 7 days by default: the sweep drops a consumer that falls
+    behind by more, and its reads then raise `ConsumerDropped`.
+    `zoe.outbox` gives these calls to an application.
+
+    The marks (ADR 0066, section 7): `keep_revision(oid, tid, owner,
+    transaction)` marks the revision of `oid` at `tid` for `owner`, a name
+    of 1 to 255 bytes of UTF-8, so that a pack keeps its record and its
+    blob. `tid=None` names the record that the transaction writes for
+    `oid`. The vote raises `POSKeyError` when the revision is not there.
+    `release_revision(oid, tid, owner, transaction)` removes the mark; a
+    mark that is not there is no error. A pack moves a marked revision that
+    it would remove into the kept revisions, where `loadSerial` and
+    `loadBlob` still read it, and no other read sees it.
+
     `native_reader` is the key `native-reader` of `<zoe>`: when it is true,
     the default, `zoe.reader.install` and `zoe.plone` give the reader of ZOE
     to the connections of a database on the storage (ADR 0057). The storage
     keeps it as `native_reader` and does not read it otherwise.
+
+    The read sets and the records of conflicts (ADR 0068): `read_sets` is
+    the share of the transactions, from 0 to 1, that send their read set,
+    the oids that they read with their serials, in their extension under
+    the key `zoe.zodb.READ_SET`; 0, the default, sends none. A writable
+    storage with `read_sets` above 0 puts the methods of
+    `zoe.zodb.ReadSetConnection` on the `Connection` of ZODB. A read-only
+    storage samples nothing: its `read_sets` is 0. `read_sets_limit` is the
+    most pairs of one read set, from 1 to 4,000, the default: a larger read
+    set is not sent. `conflict_log` is a file that gets one record of each
+    conflict of a vote, with the pickles that the transaction stored, for
+    `zoe replay`; `conflict_log_size` is its bound in bytes, 1 GiB by
+    default. An encrypted store, or a key source, refuses `conflict_log`
+    with `ValueError` before the open: a record holds pickles in plain
+    bytes.
     """
 
     def __new__(
@@ -191,10 +303,15 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
         early_locks=False,
         early_lock_classes=None,
         native_reader=True,
+        read_sets=None,
+        read_sets_limit=None,
         **options,
     ):
-        # A bad list of hot classes raises before the store opens.
+        # A bad list of hot classes or a bad setting of the read sets
+        # raises before the store opens.
         zodb.hot_classes(early_locks, early_lock_classes)
+        zodb.read_sets_rate(read_sets)
+        zodb.read_sets_limit(read_sets_limit)
         return super().__new__(cls, path, **options)
 
     def __init__(
@@ -205,9 +322,17 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
         early_locks=False,
         early_lock_classes=None,
         native_reader=True,
+        read_sets=None,
+        read_sets_limit=None,
         **options,
     ):
         self.native_reader = bool(native_reader)
+        # A read-only storage commits nothing, so it samples nothing.
+        rate = zodb.read_sets_rate(read_sets)
+        self.read_sets = 0.0 if self.isReadOnly() else rate
+        self.read_sets_limit = zodb.read_sets_limit(read_sets_limit)
+        if self.read_sets > 0:
+            zodb.install_read_sets()
         # The extension opens the store. Keep the blob directory for cleanup.
         self._blob_dir = None if blob_dir is None else os.path.abspath(blob_dir)
         # A read-only storage writes nothing, so it takes no early lock.
@@ -227,6 +352,27 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
 
     def _release_intents(self, owner):
         self._unlock_intent(owner)
+
+    def fork(self, path, *, durable=True):
+        """Make a fork of the store of this storage at its last transaction,
+        in the new folder `path`, and return the storage of the fork, of the
+        class of this storage (ADR 0063).
+
+        The fork reads this store as of that transaction, the fork tid, and
+        writes into `path` only. It shares the open store, so it takes no
+        lock of it, and this storage goes on: its later commits stay out of
+        the fork, and each pack of it stops at the fork tid while the fork
+        is open. A durable namespace that this storage writes after the
+        fork tid fails its reads in the fork until the fork writes it. The
+        fork opens with the defaults of `zoe.Storage` and the
+        `native_reader` of this storage. With `durable` false, the fork
+        syncs no file and no directory: a crash can leave it in any state,
+        so only a fork that a test throws away takes it. After this storage
+        closes, `zoe.Storage(path)` opens the fork from its folder.
+        """
+        return type(self)(
+            path, _fork_of=self, _durable=durable, native_reader=self.native_reader
+        )
 
     def close(self):
         """Release the intent locks of the default owner, which hold a share
@@ -272,14 +418,24 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
         resolved: it raises `ReadConflictError`. A failed first vote
         releases the locks. An error during the resolution or the second
         vote aborts the transaction, and that releases the locks.
+
+        With `conflict_log`, a `ConflictError` of the resolution writes the
+        record of the side `client`, with the oids that did not resolve.
         """
         conflicts = self._vote_resolving(transaction, self._crs_untransform_record_data)
         resolved = self._natively_resolved(transaction)
         if not conflicts:
             return resolved
         try:
-            for oid, committed, read, committed_data, data in conflicts:
-                data = self._resolve(oid, committed, read, data, committed_data)
+            for place, (oid, committed, read, committed_data, data) in enumerate(
+                conflicts
+            ):
+                try:
+                    data = self._resolve(oid, committed, read, data, committed_data)
+                except ConflictError as error:
+                    unresolved = [conflict[0] for conflict in conflicts[place:]]
+                    self._record_unresolved(transaction, error, unresolved)
+                    raise
                 self.store(oid, committed, data, "", transaction)
             super().tpc_vote(transaction)
         except BaseException:
@@ -289,6 +445,21 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
             self.tpc_abort(transaction)
             raise
         return resolved + [conflict[0] for conflict in conflicts]
+
+    def _record_unresolved(self, transaction, error, unresolved):
+        """Write the record of the conflict `error` of the resolution of
+        `transaction`, the side `client`, when the storage has a conflict
+        log. `unresolved` gives the oids that did not resolve."""
+        kind = type(error)
+        serials = getattr(error, "serials", None)
+        self._conflict_unresolved(
+            transaction,
+            f"{kind.__module__}.{kind.__qualname__}",
+            getattr(error, "oid", None),
+            getattr(error, "class_name", None),
+            tuple(serials) if serials and len(serials) == 2 else None,
+            unresolved,
+        )
 
     def _resolve(self, oid, committed, read, data, committed_data):
         """Return the resolved pickle of `oid`, or raise `ConflictError`.
@@ -305,12 +476,40 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
         except Exception:
             raise ConflictError(oid=oid, serials=(committed, read)) from None
 
+    def storeBlob(self, oid, serial, data, blobfilename, version, transaction):
+        """Stage `data` for `oid` with the blob in the file `blobfilename`.
+
+        The storage takes the file as ZODB's blob storages take it. First it
+        moves the file into `temporaryDirectory()` with ZODB's
+        `rename_or_copy_blob`: when the rename fails, it copies the file,
+        logs the copy on `ZODB.blob.copied` and removes the file. Then the
+        extension takes the file from there. A file of the store directory,
+        or of the blob directory outside `temporaryDirectory()`, is refused
+        with `StorageTransactionError` before it moves. When the extension
+        refuses the call, the file goes back to its place.
+        """
+        taken = mktemp(dir=self._blob_directory(blobfilename))
+        try:
+            rename_or_copy_blob(blobfilename, taken, chmod=False)
+        except BaseException:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(taken)
+            raise
+        try:
+            super().storeBlob(oid, serial, data, taken, version, transaction)
+        except BaseException:
+            # The extension leaves a file that it refuses where it was.
+            if os.path.lexists(taken):
+                with contextlib.suppress(OSError):
+                    rename_or_copy_blob(taken, blobfilename, chmod=False)
+            raise
+
     def openCommittedBlobFile(self, oid, serial, blob=None):
         """Open the blob file of `oid` at `serial` for reading.
 
         Return a `BlobFile` of `blob` when `blob` is given, otherwise a
         binary file. Raise `POSKeyError` when `serial` wrote no blob for
-        `oid`.
+        `oid`. The call works after `close`, as `loadBlob` does.
         """
         path = self.loadBlob(oid, serial)
         if blob is None:

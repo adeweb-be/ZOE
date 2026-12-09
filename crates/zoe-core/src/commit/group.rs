@@ -258,10 +258,12 @@ fn write_batch(store: &Store, batch: Vec<(u64, Member)>) -> Vec<Outcome> {
     let mut members: Vec<(Member, Result<Finished>)> = batch
         .into_iter()
         .map(|(_, member)| {
-            let tid = check_undone(store, member.undone).and_then(|()| match member.tid {
-                Some(tid) => check_restore_tid(tid, last).map(|()| tid),
-                None => next_tid(now, last),
-            });
+            let tid = check_undone(store, member.undone)
+                .and_then(|()| super::keep::check_kept(store, &member.staged))
+                .and_then(|()| match member.tid {
+                    Some(tid) => check_restore_tid(tid, last).map(|()| tid),
+                    None => next_tid(now, last),
+                });
             // A member commits after each commit that it merged onto.
             let tid = tid.and_then(|tid| {
                 if member.onto.values().all(|commit| commit.tid().is_some()) {
@@ -328,7 +330,9 @@ fn write_batch(store: &Store, batch: Vec<(u64, Member)>) -> Vec<Outcome> {
                         // A running pack marks what these records refer to
                         // before its next removal.
                         let oids = member.staged.iter().map(|(oid, _)| oid);
-                        store.packing.note(finished.tid, oids);
+                        let marks = member.staged.mark_ops(finished.tid);
+                        store.packing.note(finished.tid, oids, marks);
+                        store.outbox.committed(member.staged.messages().len());
                     }
                 }
                 *sequencer = Some(last);
@@ -411,6 +415,18 @@ fn plan(
         for (key, staged) in member.staged.texts() {
             // The key of the delta ends in the tid.
             estimate += KV_OP_FIXED + (key.len() + 8 + staged.payload_len()) as u64;
+        }
+        for message in member.staged.messages() {
+            // The key of a message: the topic, the tid and the index.
+            let key = 1 + message.topic.len() + 12;
+            estimate += KV_OP_FIXED + (key + message.payload_len()) as u64;
+        }
+        for (key, keep) in member.staged.mark_ops(Tid::ZERO) {
+            estimate += if keep {
+                KV_OP_FIXED + (key.len() + 8) as u64
+            } else {
+                1 + 2 + key.len() as u64 + 64
+            };
         }
         for (flavour, key, value, delete) in member.staged.kv_lens() {
             let (key, value) = (key as u64, value as u64);
@@ -507,6 +523,8 @@ fn write(
         }
         write_kv(&mut *write, &member.staged, tid, now_ms)?;
         write_texts(&mut *write, store, &member.staged, tid, &mut written)?;
+        write_messages(&mut *write, &member.staged, tid)?;
+        write_marks(&mut *write, &member.staged, tid)?;
     }
     if deferred {
         write.commit_deferred()?;
@@ -573,6 +591,37 @@ fn write_texts(
         let key = format::text::delta_key(prefix, tid);
         write.put_text(&key, prev, payload.as_deref().unwrap_or(&[]))?;
         written.insert(prefix.to_vec(), tid);
+    }
+    Ok(())
+}
+
+/// Write the messages of `staged`, the staging of the member with the tid
+/// `tid`, in the order of their calls, after its deltas. The index of a
+/// message is its place among them.
+fn write_messages(write: &mut dyn WriteTxn, staged: &Staging, tid: Tid) -> Result<()> {
+    for (message, index) in staged.messages().iter().zip(0u32..) {
+        let key = format::outbox::message_key(format::outbox::MessageKey {
+            topic: &message.topic,
+            tid,
+            index,
+        })
+        .ok_or(ZoeError::InvalidOutbox("a topic does not encode"))?;
+        let payload = staged.message_payload(message)?;
+        write.put_message(&key, &payload)?;
+    }
+    Ok(())
+}
+
+/// Write the marks of `staged`, the staging of the member with the tid
+/// `tid`, after its messages: the keeps, then the releases. The payload of
+/// a mark is `tid`.
+fn write_marks(write: &mut dyn WriteTxn, staged: &Staging, tid: Tid) -> Result<()> {
+    for (key, keep) in staged.mark_ops(tid) {
+        if keep {
+            write.put_mark(&key, &format::window::encode_mark(tid))?;
+        } else {
+            write.remove_mark(&key)?;
+        }
     }
     Ok(())
 }

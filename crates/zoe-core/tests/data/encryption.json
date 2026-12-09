@@ -1,0 +1,59 @@
+{
+  "about": "The known-answer vector of encryption at rest (ADR 0065), written by crates/zoe-core/tests/data/encryption.py.",
+  "wrapping_key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "wrapping_key_base64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+  "key_id": "47fb8896027a2b58",
+  "data_key": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+  "frame_key": "cff021969393a8521c471a18bb5ab8f0ce9872910c1bfc2f8289699a1d0f46eb",
+  "blob_key": "170b9331196c1622b1a77d38a8856e246d07a9f0f77704a152fb2cafdec69d0b",
+  "row_nonce": "404142434445464748494a4b",
+  "row": "010147fb8896027a2b58404142434445464748494a4bc2988c000219a124e5ed3d1db7493d7449f7606f830039144f7e74deab2ed3e43f65802e27470d3dd207be33d2182a24",
+  "seed": "505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f",
+  "frames": [
+    {
+      "space": 1,
+      "key": "000000000000002a03f0000000000001",
+      "branch": 0,
+      "prev": 5,
+      "codec": 0,
+      "payload": "746865207069636b6c65206f662061207265636f7264",
+      "counter": 0,
+      "nonce": "5eabb7f8902086c2f2000000",
+      "frame": "0101000000000000050000000000000032000000000000005847636f48715b075eabb7f8902086c2f2000000e8cf0261431074fc96c90e7434ece288a46ed888faa3db4a3d14950af75644b94420a9a525d5"
+    },
+    {
+      "space": 3,
+      "key": "03f0000000000002",
+      "branch": 7,
+      "prev": 0,
+      "codec": 0,
+      "payload": "01020000000000000004000000757365720b0000006465736372697074696f6e00000000",
+      "counter": 16777221,
+      "nonce": "d4c328080a53b81932000005",
+      "frame": "0101000007000000000000000000000040000000000000006877519cbe4e1d18d4c328080a53b819320000058f1ab8db6f7c12fefc81c864bba264bf5e492a29f372a265a24e2249295e520bf5a0880d7d5a6af7a43ca77a05ccd7ba6ef65a4b"
+    }
+  ],
+  "blobs": [
+    {
+      "size": 0,
+      "salt": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+      "file": "5a4f45424c4f4201808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fc1e035f776e590e477e20d8f4700049f53e9ed70b19162f8e52b52f0abe5672fee2987a3b76cb9235bd440afa4e47898",
+      "file_len": 88,
+      "file_blake3": "f2e162207bd2e177af5b84dbf7996eb825bd757c54e01c0d94750f2ef81b1d18",
+      "trailer": "53e9ed70b19162f8e52b52f0abe5672fee2987a3b76cb9235bd440afa4e47898"
+    },
+    {
+      "size": 65537,
+      "salt": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+      "pattern": "(i * 7 + 3) % 251",
+      "file_len": 65641,
+      "file_blake3": "0fad35cbaaac8d47df3fbd66ecc2ca7de00aef4654bfe110c99e61c60c884b60",
+      "head": "5a4f45424c4f4201a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+      "chunk_tags": [
+        "e2b3c064c22611e623b7196a0a57dd21",
+        "12e5765ff49822dcb7b1b964156b067f"
+      ],
+      "trailer": "89aff5ade20ed40ae99516ca2d85a42d1ebfdce47f66eb1fde1ac55b1fa59576"
+    }
+  ]
+}

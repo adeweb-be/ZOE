@@ -116,12 +116,15 @@ The pack of a fork packs the overlay. Its mark reads the graph through the fork,
 - the text deltas of the overlay follow the rules of ADR 0060, in the overlay;
 - a pack at F or before F removes nothing. The overlay keeps its own `pack_watermark`.
 
+Amendment (ZOE-331): a text delta of the overlay hides the deltas of its key in the base, and a clear delta of the overlay hides the text deltas of its index in the base. So the newest text delta of a key in the overlay stays when the rules of ADR 0060 remove it and the base holds a delta of the key at or before F, and the newest clear delta of an index stays when the base holds a text delta of the index at or before F: without them, a delta of the base would show through the fork again.
+
 No pack of a fork removes or changes a row or a file of the base. The pack of the base stops at F while a fork that shares it in the process is open (section 2). A pack of the base after F, when no fork holds it, makes each fork refuse to open (section 2).
 
 ### 8. The text deltas, the text index and the catalog mirror
 
 - **The text deltas** read as of F through the fork (section 4). The overlay writes its own.
 - **The text index.** The fork reads the index of the base, read-only, as a read-only open of the base does (ADR 0060, section 10), when that index holds the deltas up to a tid at or before F. The deltas of the base after the tid of the index and up to F, and the texts of the fork, go to the query as staged texts (ADR 0060, section 9). When the index of the base holds deltas after F, or the base has no index, or the staged texts pass the cap of a call, the fork builds an index of its own in `text/` of its folder, from the live texts of its view, at its first text query. That build costs as a rebuild: 196 to 243 s for one million documents (ADR 0060, section 10). A fork at the last tid of a store closed cleanly is in the first case.
+  Amendment (ZOE-331): only the last case is built. A fork always builds an index of its own in `text/` of its folder, from the live texts of its view; the read of the index of the base is not built.
 - **The catalog mirror** of a fork is built from the view of the fork, as the mirror of any store at its open. It shares nothing with a mirror of the base. A catalog of one million entries costs a cold build at the first query of the fork (F17: 60 s); the 200 Documents of the rehearsal took 0.02 s, with no mismatch in the mode `compare`. A test fork (section 9) starts a mirror only when its sites registered a catalog, as any `zoe.Storage` does.
 
 ### 9. Forks in memory, on disk, and the test layers
@@ -136,6 +139,8 @@ No pack of a fork removes or changes a row or a file of the base. The pack of th
 The cost of a fork does not grow with its base: 10,000 and 100,000 objects give the same times. A load of an object of the base through 8 stacked forks costs 5.7 µs, and 0.83 µs on the base.
 
 A fork in memory gives ZODB no path for `loadBlob`, so the test layers use unsynced forks on disk: `durable=False` opens the overlay without a sync of any file or directory. A crash can leave it in any state, and a test throws it away. `zoe.plone.testing` with `install(forks=True)` or `ZOE_PLONE_FORKS=1` makes `stackDemoStorage` stack such a fork of the storage below, when that storage is a `zoe.Storage`, in a new folder of the layer that the close of the fork removes. The other storages keep the `DemoStorage`. On 120 tests of plone.restapi, five levels deep, stacked forks took 12.48 and 12.88 s, and stacked `DemoStorage`s 12.34 and 12.86 s (finding, section 7). The overlays of `zoe.kv` and of the text deltas of a test storage stay (plan, point 4).
+
+Amendment (ZOE-332): a test fork lives in a new folder of the folder of the forks of its process, under `zoe-forks-UID` in the temporary directory, and not in the folder of the layer, so that a test process that dies leaves no fork that the next run does not remove. The process holds a `flock` on the file `lock` of its folder while it lives. Its first fork removes, under the `flock` of the file `.lock` of `zoe-forks-UID`, each folder whose lock no process holds, and the process removes its own folder when it exits. `zoe.testing.fork(storage)` makes such a fork of an open `zoe.Storage` at its last tid, with `Storage.fork(path, durable=False)`, and its close removes the folder. `zoe.plone.testing` stacks these forks, and `zoe.testing.FORK_LAYER` runs each test on one. 200 of them, made and closed one after the other, leave no folder, and the resident memory of the process grows by less than the 2.2 MB of one fork.
 
 ### 10. The tools on a fork
 
@@ -161,6 +166,7 @@ A fork in memory gives ZODB no path for `loadBlob`, so the test layers use unsyn
 - `zoe.Storage.fork(path, *, durable=True)` makes a fork of the open storage at its last tid, and returns the storage of the fork, of the class of the storage.
 - `zoe.Storage(path)` and `<zoe>` with `path` open a fork folder as any store folder. No key of `<zoe>` is new: the rows name the base. A `blob-dir` applies to the blobs of the overlay.
 - `zoe.plone.testing.install(forks=True)` and `ZOE_PLONE_FORKS=1` (ZOE-332).
+- Amendment (ZOE-332): `zoe.testing.fork(storage)` makes a test fork of an open `zoe.Storage` at its last tid (section 9), and returns its storage, of the class of the storage. `zoe.testing.FORK_LAYER` is a layer of zope.testrunner: its `storage` is the store of the layer and its `db` a database on it, and its tests each run on test forks of `storage`. The signature is `install(zeo=None, text=None, forks=False)`. `ZOE_PLONE_FORKS` takes `1`, `0` or an empty value; another value raises `ValueError`.
 - The error `Fork` of the core, a `StorageError` in Python, names the fork, the base and the cause: the base is missing, packed after F, not the base, not closed cleanly, or a namespace of the base changed after F; and `zoe backup` of a fork.
 
 ### 13. The cards

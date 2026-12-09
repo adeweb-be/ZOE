@@ -7,11 +7,11 @@ use std::ops::Bound::{self, Excluded, Included, Unbounded};
 
 use redb::{ReadableTable, TableDefinition, WriteTransaction};
 
-use super::write::main_frame;
+use super::write::new_frame;
 use super::{Db, KV_DURABLE, KV_EPHEMERAL, KV_EXPIRY, backend, open_optional};
 use crate::backend::Bytes;
 use crate::error::Result;
-use crate::format::{self, KeySpace};
+use crate::format::{self, Frames, KeySpace};
 use crate::kv::{Flavour, Swept};
 
 /// Return the table of the rows of the namespaces of `flavour`.
@@ -116,8 +116,9 @@ pub(super) fn put(
     flavour: Flavour,
     row: &[u8],
     payload: &[u8],
+    frames: &Frames,
 ) -> Result<i64> {
-    let frame = main_frame(flavour.space(), row, payload);
+    let frame = new_frame(flavour.space(), row, frames, payload);
     put_frame(txn, flavour, row, &frame)
 }
 
@@ -160,7 +161,12 @@ pub(super) fn put_expiry(txn: &WriteTransaction, key: &[u8]) -> Result<i64> {
 /// Stage one sweep step at the time `now` in `txn`, as
 /// `WriteTxn::sweep_kv` tells. Return the step and the change of the bytes
 /// of the rows.
-pub(super) fn sweep(txn: &WriteTransaction, now: u64, limit: usize) -> Result<(Swept, i64)> {
+pub(super) fn sweep(
+    txn: &WriteTransaction,
+    now: u64,
+    limit: usize,
+    frames: &Frames,
+) -> Result<(Swept, i64)> {
     let mut index = txn.open_table(KV_EXPIRY).map_err(backend)?;
     // A key of the index starts with its expiry, big-endian. So the
     // keys before the first key of `now + 1` have an expiry at or before
@@ -200,7 +206,8 @@ pub(super) fn sweep(txn: &WriteTransaction, now: u64, limit: usize) -> Result<(S
         };
         // A row that fails its checksum stays, as evidence. A row that a
         // later write refreshed has a later expiry, and stays too.
-        let expired = format::decode_frame(KeySpace::KvEphemeral, row, &bytes)
+        let expired = frames
+            .decode(KeySpace::KvEphemeral, row, &bytes)
             .ok()
             .and_then(|frame| {
                 format::decode_kv_ephemeral(&frame.data)

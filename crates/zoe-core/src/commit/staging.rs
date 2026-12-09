@@ -25,6 +25,12 @@
 //! key of the delta and its payload count in `staging-memory`, and a
 //! payload that does not fit goes to the spill file.
 //!
+//! In an encrypted store, each spill file has a key of its own, made at
+//! random when the file is created. The key lives in the memory of the
+//! transaction only. Each spilled pickle is sealed under it, so the file
+//! holds no pickle in plain bytes. The hash in the index is the hash of
+//! the plain pickle.
+//!
 //! A spill file is never part of the durable store. Nothing syncs it or
 //! `staging/`: the transaction reads the file in the same process, and a
 //! crash ends the transaction. A transaction removes its spill file when it
@@ -42,8 +48,9 @@ use xxhash_rust::xxh3::xxh3_64;
 
 use super::Encoded;
 use crate::backend::{NewPayload, Payload};
+use crate::crypt::SpillKey;
 use crate::error::{Result, ZoeError};
-use crate::format::Codec;
+use crate::format::{self, Codec};
 use crate::kv::Flavour;
 use crate::types::{Oid, Tid};
 use crate::vfs::Dir;
@@ -62,6 +69,9 @@ pub(crate) struct StagingArea {
     /// True when the store is open for reads only. Then the area writes
     /// nothing.
     read_only: bool,
+    /// True when the store is encrypted. Then each spill file seals its
+    /// pickles.
+    sealed: bool,
     /// Tells if `staging/` exists.
     ready: Mutex<bool>,
     /// The number of the next spill file.
@@ -71,13 +81,15 @@ pub(crate) struct StagingArea {
 impl StagingArea {
     /// Return the staging area of the store directory `dir`. Each
     /// transaction keeps at most `memory` bytes of pickles in memory. The
-    /// area of a read-only store writes nothing. This reads nothing:
-    /// `open` checks the directory.
-    pub(crate) fn new(dir: Arc<dyn Dir>, memory: usize, read_only: bool) -> Self {
+    /// area of a read-only store writes nothing. The spill files of an
+    /// area with `sealed` seal their pickles. This reads nothing: `open`
+    /// checks the directory.
+    pub(crate) fn new(dir: Arc<dyn Dir>, memory: usize, read_only: bool, sealed: bool) -> Self {
         Self {
             dir,
             memory,
             read_only,
+            sealed,
             ready: Mutex::new(false),
             next: AtomicU64::new(0),
         }
@@ -125,10 +137,20 @@ impl StagingArea {
         // The creation fails when the name exists, as a file or as a
         // symbolic link. So a spill file is always new and empty, and a
         // write never goes through a link.
+        let key = if self.sealed {
+            Some(SpillKey::new()?)
+        } else {
+            None
+        };
         let n = self.next.fetch_add(1, Ordering::Relaxed);
         let name = format!("{STAGING_DIR}/{n}.spill");
         let file = self.dir.create_new(&name)?;
-        Ok(Spill { name, file, len: 0 })
+        Ok(Spill {
+            name,
+            file,
+            len: 0,
+            key,
+        })
     }
 }
 
@@ -138,18 +160,38 @@ struct Spill {
     file: Box<dyn StorageBackend>,
     /// The number of bytes in the file.
     len: u64,
+    /// The key of the file in an encrypted store.
+    key: Option<SpillKey>,
 }
 
 impl Spill {
-    /// Write `data` at the end of the file and return its offset.
+    /// Write `data` at the end of the file and return its offset. In an
+    /// encrypted store, write `data` sealed.
     ///
     /// Nothing syncs the file, because it is never durable data. The same
     /// process reads it back, and a crash ends the transaction.
     fn append(&mut self, data: &[u8]) -> io::Result<u64> {
         let offset = self.len;
-        self.file.write(offset, data)?;
-        self.len += data.len() as u64;
+        let sealed;
+        let bytes = match &mut self.key {
+            Some(key) => {
+                sealed = key.seal(data);
+                &sealed[..]
+            }
+            None => data,
+        };
+        self.file.write(offset, bytes)?;
+        self.len += bytes.len() as u64;
         Ok(offset)
+    }
+
+    /// Return the number of bytes that the file holds for a pickle of
+    /// `len` bytes.
+    fn stored_len(&self, len: usize) -> usize {
+        match self.key {
+            Some(_) => len + SpillKey::overhead(),
+            None => len,
+        }
     }
 }
 
@@ -158,7 +200,8 @@ enum Pickle {
     /// In memory.
     Memory(Vec<u8>),
     /// In the spill file, at `offset`, with `len` bytes whose xxh3-64 hash
-    /// is `hash`.
+    /// is `hash`. In an encrypted store, `len` and `hash` are those of the
+    /// pickle before the seal.
     Spilled { offset: u64, len: usize, hash: u64 },
 }
 
@@ -233,6 +276,23 @@ impl StagedText {
     }
 }
 
+/// A message of the outbox waiting for the commit.
+pub(crate) struct StagedMessage {
+    /// The topic.
+    pub(crate) topic: String,
+    payload: Pickle,
+}
+
+impl StagedMessage {
+    /// Return the length of the payload. This reads no payload.
+    pub(crate) fn payload_len(&self) -> usize {
+        match &self.payload {
+            Pickle::Memory(bytes) => bytes.len(),
+            Pickle::Spilled { len, .. } => *len,
+        }
+    }
+}
+
 /// The staged records of one transaction.
 ///
 /// The buffer does not hold its staging area: each call that needs it
@@ -245,6 +305,14 @@ pub(crate) struct Staging {
     /// The deltas, by key of `text_deltas` without the tid. The order of
     /// the keys is the order of `text_deltas`.
     texts: BTreeMap<Vec<u8>, StagedText>,
+    /// The messages of the outbox, in the order of their calls.
+    messages: Vec<StagedMessage>,
+    /// The bytes of the payloads of the messages.
+    message_bytes: usize,
+    /// The keeps and the releases of revisions, by oid, tid and owner: true
+    /// for a keep. A keep without a tid names the record that the commit
+    /// writes. The last call on a key wins.
+    marks: BTreeMap<(Oid, Option<Tid>, String), bool>,
     /// The bytes of the pickles in memory.
     in_memory: usize,
     /// The spill file. It exists after the first pickle that does not fit
@@ -485,6 +553,87 @@ impl Staging {
             .transpose()
     }
 
+    /// Stage the message `payload` on `topic`, after the messages that the
+    /// transaction staged before it. The topic counts in memory, and the
+    /// payload as a namespace value does. If the call fails, nothing is
+    /// staged.
+    pub(crate) fn put_message(
+        &mut self,
+        area: &StagingArea,
+        topic: &str,
+        payload: &[u8],
+    ) -> Result<()> {
+        let len = payload.len();
+        let others = self.in_memory + topic.len();
+        let payload = if others.saturating_add(len) <= area.memory {
+            self.in_memory = others + payload.len();
+            Pickle::Memory(payload.to_vec())
+        } else {
+            let pickle = self.spill(area, payload)?;
+            self.in_memory = others;
+            pickle
+        };
+        self.message_bytes += len;
+        self.messages.push(StagedMessage {
+            topic: topic.to_owned(),
+            payload,
+        });
+        Ok(())
+    }
+
+    /// Return each staged message, in the order of their calls. This
+    /// reads no payload.
+    pub(crate) fn messages(&self) -> &[StagedMessage] {
+        &self.messages
+    }
+
+    /// Return the bytes of the payloads of the staged messages. This reads
+    /// no payload.
+    pub(crate) fn message_bytes(&self) -> usize {
+        self.message_bytes
+    }
+
+    /// Return the payload of `staged`, a staged message. A spilled payload
+    /// is read from the spill file.
+    pub(crate) fn message_payload<'a>(
+        &'a self,
+        staged: &'a StagedMessage,
+    ) -> io::Result<Cow<'a, [u8]>> {
+        self.read(&staged.payload)
+    }
+
+    /// Stage a keep, when `keep` is true, or a release of the revision of
+    /// `oid` at `tid` for `owner`, in place of an earlier call on the same
+    /// revision and owner.
+    pub(crate) fn put_mark(&mut self, oid: Oid, tid: Option<Tid>, owner: &str, keep: bool) {
+        self.marks.insert((oid, tid, owner.to_owned()), keep);
+    }
+
+    /// Return each staged keep: the oid and the tid of its revision.
+    pub(crate) fn keeps(&self) -> impl Iterator<Item = (Oid, Option<Tid>)> + '_ {
+        self.marks
+            .iter()
+            .filter(|&(_, &keep)| keep)
+            .map(|((oid, tid, _), _)| (*oid, *tid))
+    }
+
+    /// Return the ops of the marks of the commit with the tid `tid`: the
+    /// key of each mark in `pack_marks`, and true for a keep. A keep
+    /// without a tid names `tid`. The keeps come first, then the releases,
+    /// each in key order.
+    pub(crate) fn mark_ops(&self, tid: Tid) -> Vec<(Vec<u8>, bool)> {
+        let mut ops: Vec<(Vec<u8>, bool)> = self
+            .marks
+            .iter()
+            .filter_map(|((oid, revision, owner), &keep)| {
+                let key = format::window::mark_key(*oid, revision.unwrap_or(tid), owner)?;
+                Some((key, keep))
+            })
+            .collect();
+        ops.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ops
+    }
+
     /// Return the number of staged namespace writes.
     #[cfg(test)]
     pub(crate) fn kv_len(&self) -> usize {
@@ -635,8 +784,16 @@ impl Staging {
             .spill
             .as_ref()
             .expect("a spilled pickle has a spill file");
-        let mut bytes = vec![0; len];
+        let mut bytes = vec![0; spill.stored_len(len)];
         spill.file.read(offset, &mut bytes)?;
+        if let Some(key) = &spill.key {
+            bytes = key.open(&bytes).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("a spilled pickle in {} does not open", spill.name),
+                )
+            })?;
+        }
         if xxh3_64(&bytes) != hash {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -668,7 +825,7 @@ mod tests {
     /// `memory` bytes of pickles in memory.
     fn area(memory: usize) -> (MemVfs, StagingArea) {
         let vfs = MemVfs::new();
-        let area = StagingArea::new(Arc::new(vfs.clone()), memory, false);
+        let area = StagingArea::new(Arc::new(vfs.clone()), memory, false, false);
         (vfs, area)
     }
 

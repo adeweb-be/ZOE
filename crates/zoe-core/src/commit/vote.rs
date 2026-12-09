@@ -295,7 +295,15 @@ impl<S: Deref<Target = Store>> Txn<S> {
         let checked = self
             .check_undone()
             .and_then(|()| if native { self.check_texts() } else { Ok(()) })
-            .and_then(|()| VoteCheck::new(resolve, native, self.stored_bytes).run(self));
+            .and_then(|()| VoteCheck::new(resolve, native, self.stored_bytes).run(self))
+            .and_then(|check| match check {
+                // The keeps are checked after the resolution of the
+                // conflicts, against the records that the commit writes.
+                Check::Passed(conflicts) if conflicts.is_empty() => {
+                    self.check_keeps().map(|()| Check::Passed(conflicts))
+                }
+                check => Ok(check),
+            });
         let error = match checked {
             Ok(Check::Passed(conflicts)) => return Ok(conflicts),
             Ok(Check::Failed(stale)) => {
@@ -309,7 +317,7 @@ impl<S: Deref<Target = Store>> Txn<S> {
             }
             Err(error) => error,
         };
-        self.release();
+        self.release_held();
         self.resolving.clear();
         Err(error)
     }

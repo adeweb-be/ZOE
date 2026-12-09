@@ -181,12 +181,12 @@ impl<S: Deref<Target = Store>> Txn<S> {
     /// Abort the transaction: drop the staged records and deltas, remove
     /// the spill file and release the reservations and the locks.
     pub fn abort(mut self) {
-        self.release();
+        self.release_held();
     }
 
     /// Release the reservations of the text deltas and the locks, then log
     /// each lock held past `lock-warn`.
-    pub(super) fn release(&mut self) {
+    pub(super) fn release_held(&mut self) {
         self.store
             .text_reservations
             .release(&std::mem::take(&mut self.reserved));
@@ -200,7 +200,7 @@ impl<S: Deref<Target = Store>> Txn<S> {
 
 impl<S: Deref<Target = Store>> Drop for Txn<S> {
     fn drop(&mut self) {
-        self.release();
+        self.release_held();
         self.staged.remove_spill(&self.store.backend.staging);
         // `finish` and `abort` also end here. So each transaction is
         // checked against `transaction-warn` once, when it ends.

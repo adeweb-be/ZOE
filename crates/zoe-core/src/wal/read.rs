@@ -14,24 +14,27 @@ use std::ops::Bound::{self, Excluded, Included};
 use std::sync::{Arc, RwLockReadGuard};
 
 use crate::backend::{
-    Backend, BatchPlan, BeforeSync, BlobRecord, Bytes, Record, RecordEncoding, RecordMeta, TxnIter,
-    TxnMeta, TxnRecords, Walk, WriteTxn,
+    Backend, BatchPlan, BeforeSync, BlobRecord, Bytes, DerivationWrite, Record, RecordEncoding,
+    RecordMeta, TxnIter, TxnMeta, TxnRecords, Walk, WriteTxn,
 };
 use crate::clock::Clock;
 use crate::commit::Observer;
 use crate::error::{Result, ZoeError};
+use crate::format::declared::StoredFormat;
 use crate::format::wal::OpKind;
-use crate::format::{self, KeySpace};
+use crate::format::{self, Frames, KeySpace};
 use crate::kv::Flavour;
+use crate::redb::derivation::Backlog;
 use crate::types::{Oid, Tid};
 
 use super::table::{LogEntry, Picked, Table};
 use super::{Core, Logged};
 
-/// Decode the record frame `bytes` of `oid` at `tid`, and check it.
-fn record(oid: Oid, tid: Tid, bytes: &[u8]) -> Result<Record> {
+/// Decode the record frame `bytes` of `oid` at `tid`, and check it with
+/// the frames `frames` of the store.
+fn record(oid: Oid, tid: Tid, bytes: &[u8], frames: &Frames) -> Result<Record> {
     let key = format::record_key(oid, tid);
-    let frame = format::decode_frame(KeySpace::Records, &key, bytes).map_err(|e| {
+    let frame = frames.decode(KeySpace::Records, &key, bytes).map_err(|e| {
         refused(
             e,
             &format!("record of oid {oid:?}, tid {tid:?}"),
@@ -45,23 +48,26 @@ fn record(oid: Oid, tid: Tid, bytes: &[u8]) -> Result<Record> {
     })
 }
 
-/// Return the error for a frame that `decode_frame` refused: a frame of a
-/// newer format is a format error, any other refusal is `corrupt`.
+/// Return the error for a frame that `Frames::decode` refused: a frame of
+/// a newer format is a format error, a sealed frame of a store opened
+/// without its key is `KeyRequired`, any other refusal is `corrupt`.
 fn refused(error: format::FrameError, row: &str, corrupt: ZoeError) -> ZoeError {
-    match error {
-        format::FrameError::Unsupported { offset, value } => ZoeError::Format(format!(
-            "{row}: header byte {offset} is {value:#04x}, which this build cannot read"
-        )),
-        _ => corrupt,
-    }
+    error.or_damaged(row, corrupt)
 }
 
-/// Decode the transaction row of the commit `tid` of the backlog.
-fn txn_row(entry: &LogEntry, ops: &std::ops::Range<usize>, tid: Tid) -> Result<TxnMeta> {
+/// Decode the transaction row of the commit `tid` of the backlog, and
+/// check it with the frames `frames` of the store.
+fn txn_row(
+    entry: &LogEntry,
+    ops: &std::ops::Range<usize>,
+    tid: Tid,
+    frames: &Frames,
+) -> Result<TxnMeta> {
     let op = &entry.ops[ops.start];
     debug_assert_eq!(op.kind, OpKind::Txn);
     let key = format::txn_key(tid);
-    format::decode_frame(KeySpace::Txns, &key, entry.frame(op))
+    frames
+        .decode(KeySpace::Txns, &key, entry.frame(op))
         .and_then(|frame| format::decode_txn(tid, &frame.data))
         .map_err(|e| {
             refused(
@@ -107,6 +113,8 @@ struct Merged<'a> {
     /// are given.
     held: Option<Result<TxnMeta>>,
     tables_done: bool,
+    /// How the store reads its frames.
+    frames: &'a Frames,
 }
 
 impl Iterator for Merged<'_> {
@@ -116,7 +124,7 @@ impl Iterator for Merged<'_> {
         loop {
             if self.held.is_some() || self.tables_done {
                 if let Some(commit) = self.backlog.pop_front() {
-                    return Some(txn_row(&commit.entry, &commit.ops, commit.tid));
+                    return Some(txn_row(&commit.entry, &commit.ops, commit.tid, self.frames));
                 }
                 if let Some(held) = self.held.take() {
                     return Some(held);
@@ -136,13 +144,36 @@ impl Iterator for Merged<'_> {
     }
 }
 
+/// The backlog of the log, as a put of a derivation reads it beside the
+/// tables.
+struct LogBacklog<'a>(&'a Core);
+
+impl Backlog for LogBacklog<'_> {
+    fn record(&self, oid: Oid, tid: Tid) -> Result<Option<bool>> {
+        let Some((p, table)) = self.0.view() else {
+            return Ok(None);
+        };
+        match table.record(oid, tid, p) {
+            Some(frame) => record(oid, tid, frame, self.0.redb.frames())
+                .map(|record| Some(record.data.is_empty())),
+            None => Ok(None),
+        }
+    }
+
+    fn next_after(&self, oid: Oid, tid: Tid) -> Option<Tid> {
+        let (p, table) = self.0.view()?;
+        let after = Tid(tid.0.checked_add(1)?);
+        table.first_from(oid, after, p)
+    }
+}
+
 impl Backend for Logged {
     fn load_before(&self, oid: Oid, tid: Tid) -> Result<Option<Record>> {
         let core = &self.core;
         if let Some((p, table)) = core.view()
             && let Some((serial, frame)) = table.newest_before(oid, tid, p)
         {
-            return record(oid, serial, frame).map(Some);
+            return record(oid, serial, frame, self.frames()).map(Some);
         }
         core.redb.load_before(oid, tid)
     }
@@ -191,7 +222,7 @@ impl Backend for Logged {
         if let Some((p, table)) = core.view()
             && let Some(frame) = table.record(oid, tid, p)
         {
-            return record(oid, tid, frame).map(|record| Some(record.data));
+            return record(oid, tid, frame, self.frames()).map(|record| Some(record.data));
         }
         core.redb.load_serial(oid, tid)
     }
@@ -202,7 +233,8 @@ impl Backend for Logged {
             && let Some(bytes) = table.record(oid, tid, p)
         {
             let key = format::record_key(oid, tid);
-            let frame = format::decode_frame(KeySpace::Records, &key, bytes).map_err(|e| {
+            let frames = self.frames();
+            let frame = frames.decode(KeySpace::Records, &key, bytes).map_err(|e| {
                 refused(
                     e,
                     &format!("record of oid {oid:?}, tid {tid:?}"),
@@ -224,7 +256,9 @@ impl Backend for Logged {
             && let Some(bytes) = table.blob(oid, tid, p)
         {
             let key = format::record_key(oid, tid);
-            let blob = format::decode_frame(KeySpace::Blobs, &key, bytes)
+            let blob = self
+                .frames()
+                .decode(KeySpace::Blobs, &key, bytes)
                 .and_then(|frame| format::blob::decode_blob(&frame.data))
                 .map_err(|e| {
                     refused(
@@ -255,8 +289,37 @@ impl Backend for Logged {
         self.core.redb.last_tid().max(self.core.published())
     }
 
+    fn frames(&self) -> &Frames {
+        self.core.redb.frames()
+    }
+
     fn begin_write(&self) -> Result<Box<dyn WriteTxn + '_>> {
         self.core.redb.begin_write()
+    }
+
+    fn write_derivations(&self, write: &DerivationWrite<'_>) -> Result<u64> {
+        self.core
+            .redb
+            .write_derivations_with(write, &LogBacklog(&self.core))
+    }
+
+    fn derivation_rows(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        reverse: bool,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        self.core.redb.derivation_rows(from, to, reverse, limit)
+    }
+
+    fn has_derivations(&self) -> Result<bool> {
+        self.core.redb.has_derivations()
+    }
+
+    #[cfg(feature = "testing")]
+    fn write_derivation_stored(&self, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
+        self.core.redb.write_derivation_stored(key, bytes)
     }
 
     fn begin_batch(&self, plan: &BatchPlan) -> Result<Box<dyn WriteTxn + '_>> {
@@ -319,6 +382,7 @@ impl Backend for Logged {
             last,
             held: None,
             tables_done: false,
+            frames: core.redb.frames(),
         })
     }
 
@@ -334,7 +398,7 @@ impl Backend for Logged {
                 if rows.len() == limit {
                     break;
                 }
-                rows.push(txn_row(entry, &commit.ops, commit.tid)?);
+                rows.push(txn_row(entry, &commit.ops, commit.tid, self.frames())?);
                 first = commit.tid;
             }
         }
@@ -353,7 +417,7 @@ impl Backend for Logged {
                 if history.len() == limit {
                     return Ok(history);
                 }
-                let read = record(oid, tid, frame)?;
+                let read = record(oid, tid, frame, self.frames())?;
                 history.push(RecordMeta {
                     tid,
                     prev: read.prev,
@@ -385,7 +449,7 @@ impl Backend for Logged {
             if let Some((serial, frame)) = table.newest_before(oid, tid, p) {
                 // The versions of the table are newer than each version that
                 // only the tables hold: no lookup in redb.
-                return Ok((Some(record(oid, serial, frame)?), next));
+                return Ok((Some(record(oid, serial, frame, self.frames())?), next));
             }
         }
         let (before, after) = core.redb.load_before_next(oid, tid)?;
@@ -451,7 +515,7 @@ impl Backend for Logged {
             let (serial, frame) = table
                 .newest_before(oid, Tid::MAX, p)
                 .expect("the oid has a version");
-            found = Some((oid, record(oid, serial, frame)?));
+            found = Some((oid, record(oid, serial, frame, self.frames())?));
         }
         if let Some((oid, _)) = &found
             && *oid == from
@@ -518,11 +582,12 @@ impl Backend for Logged {
         if let Some((p, table)) = core.view()
             && let Some((entry, commit)) = table.commit(tid, p)
         {
-            let row = txn_row(entry, &commit.ops, tid)?;
+            let row = txn_row(entry, &commit.ops, tid, self.frames())?;
             let mut records = Vec::with_capacity(commit.records);
             for op in &entry.ops[commit.ops.clone()] {
                 if op.kind == OpKind::Record {
-                    records.push((op.oid, record(op.oid, tid, entry.frame(op))?.data));
+                    let read = record(op.oid, tid, entry.frame(op), self.frames())?;
+                    records.push((op.oid, read.data));
                 }
             }
             records.sort_by_key(|&(oid, _)| oid);
@@ -766,6 +831,15 @@ impl Backend for Logged {
         self.core.redb.write_previous_format_for_test()
     }
 
+    #[cfg(feature = "testing")]
+    fn create_table_for_test(&self, name: &str) -> Result<()> {
+        self.core.redb.create_table_for_test(name)
+    }
+
+    fn stored_format(&self) -> Result<Option<StoredFormat>> {
+        self.core.redb.stored_format()
+    }
+
     fn kv_expiry_has(&self, key: &[u8]) -> Result<bool> {
         let core = &self.core;
         if let Some((p, table)) = core.view()
@@ -774,6 +848,135 @@ impl Backend for Logged {
             return Ok(true);
         }
         core.redb.kv_expiry_has(key)
+    }
+
+    fn outbox_rows(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+        frames: bool,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        let core = &self.core;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        // The table first: a commit leaves it only after the tables hold
+        // it, so the read of the tables after it misses no commit.
+        let backlog = match core.view() {
+            Some((p, table)) => table.messages(from, to, p, limit, frames),
+            None => Vec::new(),
+        };
+        let tables = core.redb.outbox_rows(from, to, limit, frames)?;
+        if backlog.is_empty() {
+            return Ok(tables);
+        }
+        let mut merged: BTreeMap<Bytes, Bytes> = tables.into_iter().collect();
+        merged.extend(backlog);
+        Ok(merged.into_iter().take(limit).collect())
+    }
+
+    fn consumer_rows(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        self.core.redb.consumer_rows(from, to, limit)
+    }
+
+    fn has_outbox(&self) -> Result<bool> {
+        let core = &self.core;
+        if core
+            .counters
+            .messages
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+        {
+            return Ok(true);
+        }
+        core.redb.has_outbox()
+    }
+
+    #[cfg(feature = "testing")]
+    fn write_outbox_stored(&self, consumers: bool, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
+        self.core.redb.write_outbox_stored(consumers, key, bytes)
+    }
+
+    fn mark_rows(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        let core = &self.core;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        // The table first: a commit leaves it only after the tables hold
+        // it, so the read of the tables after it misses no commit.
+        let backlog = match core.view() {
+            Some((p, table)) => table.marks(from, to, p),
+            None => Vec::new(),
+        };
+        if backlog.is_empty() {
+            return core.redb.mark_rows(from, to, limit);
+        }
+        // Each removal of the backlog hides at most one row of the tables,
+        // so the first `limit` rows after the merge are in this read.
+        let removals = backlog.iter().filter(|(_, frame)| frame.is_none()).count();
+        let tables = core
+            .redb
+            .mark_rows(from, to, limit.saturating_add(removals))?;
+        let mut merged: BTreeMap<Bytes, Bytes> = tables.into_iter().collect();
+        for (key, frame) in backlog {
+            match frame {
+                Some(frame) => merged.insert(key, frame),
+                None => merged.remove(&key),
+            };
+        }
+        Ok(merged.into_iter().take(limit).collect())
+    }
+
+    fn has_marks(&self) -> Result<bool> {
+        let core = &self.core;
+        if core
+            .counters
+            .marks
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+        {
+            return Ok(true);
+        }
+        core.redb.has_marks()
+    }
+
+    fn kept_rows(
+        &self,
+        from: Bound<&[u8; 16]>,
+        to: Bound<&[u8; 16]>,
+        limit: usize,
+    ) -> Result<Vec<([u8; 16], Bytes)>> {
+        self.core.redb.kept_rows(from, to, limit)
+    }
+
+    #[cfg(feature = "testing")]
+    fn write_mark_stored(&self, kept: bool, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
+        self.core.redb.write_mark_stored(kept, key, bytes)
+    }
+
+    fn window_rows(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        self.core.redb.window_rows(from, to, limit)
+    }
+
+    #[cfg(feature = "testing")]
+    fn write_window_stored(&self, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
+        self.core.redb.write_window_stored(key, bytes)
     }
 
     fn has_kv(&self, flavour: Flavour) -> Result<bool> {

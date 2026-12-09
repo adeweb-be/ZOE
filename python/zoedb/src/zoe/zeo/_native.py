@@ -31,7 +31,7 @@ from ZODB.POSException import (
 from ZODB.utils import z64
 
 from zoe import zodb
-from zoe.config import prefetch_references
+from zoe.config import client_read_sets, prefetch_references
 from zoe.zeo._asyncio import (
     _KV,
     _LOCK_INTENT,
@@ -53,18 +53,29 @@ _zeo_logger = logging.getLogger("ZEO.ClientStorage")
 _MB = 1024**2
 
 # The extensions that the native client declares: those of the client of
-# ZEO, `server_writes` (ADR 0049), `catalog_query` (ADR 0059) and `text`
-# (ADR 0060). With
+# ZEO, `server_writes` (ADR 0049), `catalog_query` (ADR 0059), `text`
+# (ADR 0060), `derivations` and `outbox` (ADR 0064). With
 # `server_writes`, the vote of the server can write a record that the
 # transaction did not store, and the finish gives every Connection of the
 # process every oid of the commit. The asyncio client does not keep that
 # promise, so it does not declare it. Only the native client gives
-# `catalog_query` and the text calls, so the asyncio client does not declare
-# them either.
+# `catalog_query`, the text calls, the derivations, the outbox and the
+# marks, so the asyncio client does not declare them either.
 _SERVER_WRITES = "server_writes"
 _CATALOG_QUERY = "catalog_query"
 _TEXT = "text"
-_NATIVE_EXTENSIONS = (*EXTENSIONS, _SERVER_WRITES, _CATALOG_QUERY, _TEXT)
+_DERIVATIONS = "derivations"
+_OUTBOX = "outbox"
+_MARKS = "marks"
+_NATIVE_EXTENSIONS = (
+    *EXTENSIONS,
+    _SERVER_WRITES,
+    _CATALOG_QUERY,
+    _TEXT,
+    _DERIVATIONS,
+    _OUTBOX,
+    _MARKS,
+)
 
 # The protocols of a server for which a `ClientStorage` without `native`
 # takes the asyncio client of ZEO inside: the pickle protocol of a stock
@@ -450,6 +461,13 @@ class _NativeClientStorage(zodb._IntentOwners, ClientStorage):
     default, takes the value of `ZOE_PREFETCH_REFERENCES`, else true. The
     key `prefetch-references` of `<zoeclient>` gives it.
 
+    `read_sets` and `read_sets_limit` are those of `zoe.Storage` (ADR
+    0068): the share of the transactions that send their read set, and the
+    most pairs of one read set. None takes the value of `ZOE_READ_SETS` and
+    `ZOE_READ_SETS_LIMIT`, else 0 and 4,000. A read-only client samples
+    nothing: its `read_sets` is 0. The keys `read-sets` and
+    `read-sets-limit` of `<zoeclient>` give them.
+
     `_native_reader` is the key `native-reader` of `<zoeclient>`, kept as
     `native_reader`: when it is true, the default, `zoe.reader.install`
     and `zoe.plone` give the reader of ZOE to the connections of a database
@@ -498,6 +516,8 @@ class _NativeClientStorage(zodb._IntentOwners, ClientStorage):
         native=True,
         early_locks=False,
         early_lock_classes=None,
+        read_sets=None,
+        read_sets_limit=None,
         _ssl_section=None,
         _prefetch_references=None,
         _native_reader=True,
@@ -509,6 +529,7 @@ class _NativeClientStorage(zodb._IntentOwners, ClientStorage):
         given = dict(locals())
         # A bad twin raises before the client connects too.
         prefetch = prefetch_references(_prefetch_references)
+        rate, limit = client_read_sets(read_sets, read_sets_limit)
         fall_back = self.__dict__.pop("_fall_back", False) and wait
         cache_path = _native_cache_path(cache, var, client, storage)
         if ssl is not None:
@@ -528,6 +549,9 @@ class _NativeClientStorage(zodb._IntentOwners, ClientStorage):
         self._storage = storage
         self._read_only = bool(read_only)
         self._read_only_fallback = bool(read_only_fallback)
+        # The read sets (ADR 0068). A read-only client samples nothing.
+        self.read_sets = 0.0 if self._read_only else rate
+        self.read_sets_limit = limit
         self.native_reader = bool(_native_reader)
         self._server_addr = None
         self._client_label = None
@@ -574,6 +598,8 @@ class _NativeClientStorage(zodb._IntentOwners, ClientStorage):
         # The answer of `catalog_supported` from the last server.
         self._catalog_accepted = False
         self._text_accepted = False
+        self._derivations_accepted = False
+        self._outbox_accepted = False
 
         from zoe import _zoe
 
@@ -609,6 +635,8 @@ class _NativeClientStorage(zodb._IntentOwners, ClientStorage):
         self._init_intents()
         if self._early_lock_classes:
             zodb.install()
+        if self.read_sets > 0:
+            zodb.install_read_sets()
         try:
             if wait:
                 # The connect and the verification of a cache file share one
@@ -1372,6 +1400,119 @@ class _NativeClientStorage(zodb._IntentOwners, ClientStorage):
         arguments and the reply of `zoe.Storage.text_info`."""
         return self._with_server(
             lambda: self._native.text_info(catalog, index, tid, rid)
+        )
+
+    # The derivations (ADR 0064). Each call runs outside any transaction,
+    # on the listener. The client caches no value.
+
+    def derivations_supported(self):
+        """Tell if the server accepted `derivations` on the connection.
+        While the client has no server, give the answer of the last server,
+        as `kv_supported` does."""
+        connected = self._native.is_connected()
+        extensions = self._native.extensions()
+        if extensions or (connected and self._native.is_connected()):
+            self._derivations_accepted = _DERIVATIONS in extensions
+        return self._derivations_accepted
+
+    def derivation_put(self, oid, tid, kind, name, value, keep=None):
+        """Put `value` under `(oid, tid, kind, name)` on the server, with
+        the arguments of `zoe.Storage.derivation_put`."""
+        self._with_server(
+            lambda: self._native.derivation_put(oid, tid, kind, name, value, keep),
+            again=True,
+        )
+
+    def derivation_get(self, oid, tid, kind, name):
+        """Return the value under `(oid, tid, kind, name)` as bytes, or
+        None, as `zoe.Storage.derivation_get` does."""
+        return self._with_server(
+            lambda: self._native.derivation_get(oid, tid, kind, name), again=True
+        )
+
+    def derivation_list(self, oid, kind):
+        """Return the values of `oid` and `kind`, as
+        `zoe.Storage.derivation_list` does."""
+        return self._with_server(
+            lambda: self._native.derivation_list(oid, kind), again=True
+        )
+
+    def derivation_delete(self, oid, tid, kind, name):
+        """Remove the value under `(oid, tid, kind, name)` on the server."""
+        self._with_server(
+            lambda: self._native.derivation_delete(oid, tid, kind, name), again=True
+        )
+
+    def derivation_drop(self, kind, limit=1000):
+        """Remove at most `limit` values of `kind` on the server, and return
+        the number that the server removed."""
+        return self._with_server(lambda: self._native.derivation_drop(kind, limit))
+
+    # The outbox (ADR 0064). `outbox_put` stages a message in the
+    # transaction of its connection. The other calls run outside any
+    # transaction, on the listener. The client caches no message.
+
+    def outbox_supported(self):
+        """Tell if the server accepted `outbox` on the connection. While
+        the client has no server, give the answer of the last server, as
+        `kv_supported` does."""
+        connected = self._native.is_connected()
+        extensions = self._native.extensions()
+        if extensions or (connected and self._native.is_connected()):
+            self._outbox_accepted = _OUTBOX in extensions
+        return self._outbox_accepted
+
+    def outbox_put(self, topic, payload, transaction):
+        """Stage the message `payload` on `topic` in `transaction`, as
+        `zoe.Storage.outbox_put` does. The server reports an error of the
+        message at the vote."""
+        self._check_trans(transaction, "outbox_put").outbox_put(topic, payload)
+
+    def outbox_subscribe(self, topic, consumer):
+        """Subscribe the consumer `consumer` to `topic` on the server, and
+        return its position, as `zoe.Storage.outbox_subscribe` does."""
+        return self._with_server(
+            lambda: self._native.outbox_subscribe(topic, consumer), again=True
+        )
+
+    def outbox_read(self, topic, consumer, after=None, limit=1000):
+        """Return the messages of `topic` on the server, as
+        `zoe.Storage.outbox_read` does."""
+        return self._with_server(
+            lambda: self._native.outbox_read(topic, consumer, after, limit),
+            again=True,
+        )
+
+    def outbox_acknowledge(self, topic, consumer, tid):
+        """Move the position of `consumer` of `topic` on the server, and
+        return the position, as `zoe.Storage.outbox_acknowledge` does."""
+        return self._with_server(
+            lambda: self._native.outbox_acknowledge(topic, consumer, tid),
+            again=True,
+        )
+
+    def outbox_unsubscribe(self, topic, consumer):
+        """Remove the consumer `consumer` of `topic` on the server."""
+        self._with_server(
+            lambda: self._native.outbox_unsubscribe(topic, consumer), again=True
+        )
+
+    # The marks (ADR 0066, section 7). `keep_revision` and
+    # `release_revision` stage a mark and its removal in the transaction of
+    # their connection. A server that did not accept the extension `marks`
+    # gives `Unsupported`.
+
+    def keep_revision(self, oid, tid, owner, transaction):
+        """Mark the revision of `oid` at `tid` for `owner` in
+        `transaction`, as `zoe.Storage.keep_revision` does. The server
+        reports an error of the mark at the vote."""
+        self._check_trans(transaction, "keep_revision").keep_revision(oid, tid, owner)
+
+    def release_revision(self, oid, tid, owner, transaction):
+        """Remove the mark of `owner` on the revision of `oid` at `tid` in
+        `transaction`, as `zoe.Storage.release_revision` does."""
+        self._check_trans(transaction, "release_revision").release_revision(
+            oid, tid, owner
         )
 
     # The owners of the early write-intent locks of `zodb._IntentOwners`

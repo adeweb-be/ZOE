@@ -213,6 +213,40 @@ ModuleNotFoundError: No module named 'msgpack'
 
 **Fix.** Zope retries the request. When it happens often, look for the slow commits with `--lock-warn` and `--transaction-warn` (see [Monitoring](monitoring.md#logs)). `--transaction-timeout` closes a client that holds its locks too long after its vote.
 
+### A conflict that happened once
+
+**Cause.** A `ConflictError` or a `ReadConflictError` that Zope logged, under a load that no test gives again. The Zope log gives its oid and its time, not what the transaction read and wrote.
+
+**Fix.** Record the conflicts, then raise one again on a fork with `zoe replay` (ADR 0068):
+
+1. Start `zoe serve` with `--conflict-log FILE`, or give `conflict-log` to the `<zoe>` section of an in-process site. Each conflict of a vote then gets one record in the file, with the pickles that the transaction stored. To record what each transaction read too, give `read-sets 1` to `<zoeclient>` or `<zoe>`, or a smaller share such as `0.1`.
+2. Find the record: `zoe replay --list --conflict-log FILE --oid OID --since TIME` prints one line for each record, with its id.
+3. Copy the store, or stop the server, so that no process holds it. Then run `zoe replay --path STORE --fork DIR --conflict ID --conflict-log FILE`. The report gives the read set, the write set and the conflict that the vote raises on the fork. The command exits with 0 when it is the recorded conflict.
+4. For a conflict that the resolver of a class refused in the client (the side `client`), add `--python` and run the console script `zoe` of the wheel `zoedb` in the environment of the site, so that the classes import. `--python-script SCRIPT` runs a Python file on the fork before the abort, with `db`, `record` and `raised`.
+5. Open the fork with Loupe or with `zoe.Storage`, then delete its directory. The store keeps its bytes.
+
+A record holds pickles of the site: keep the file as you keep the store, and never send it to a log or a ticket. A replay does not raise again a `TextConflict` or a conflict on a blob. See [The `zoe` command](../reference/cli.md#zoe-replay).
+
+### `--conflict-log refuses an encrypted store`
+
+```text
+error: --conflict-log refuses an encrypted store: a record holds pickles in plain bytes, and a key source names the encryption key of a store
+```
+
+**Cause.** A record of the conflict log holds the pickles of a transaction in plain bytes, outside the sealed frames of an encrypted store. So `zoe serve` refuses `--conflict-log` when a store has a key source, or when a `ZOE_ENCRYPTION_KEY*` variable is set. `zoe.Storage` raises `ValueError` with the same reason for `conflict_log` with a key, or on an encrypted store.
+
+**Fix.** Make a plain copy of the store to record conflicts on, or record none. The read sets (`read-sets`) stay allowed on an encrypted store.
+
+### `--python runs the resolver of ZODB, and this binary has no Python`
+
+```text
+zoe replay: --python runs the resolver of ZODB, and this binary has no Python: run the console script zoe of the wheel zoedb, installed in the environment of the site
+```
+
+**Cause.** `zoe replay --python` runs `_p_resolveConflict` of the classes of the site. The static binary has no interpreter.
+
+**Fix.** Run the console script `zoe` of the wheel `zoedb` in the virtual environment of the site, such as `bin/zoe` of a buildout, with the same arguments.
+
 ### ZConfig refuses `%import zoe` with `%import ZEO`
 
 ```text

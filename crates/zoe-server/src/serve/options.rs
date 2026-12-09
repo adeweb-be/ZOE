@@ -7,6 +7,7 @@ use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use zoe_core::crypt::WrappingKey;
 use zoe_core::{Compression, Options, StructuralMerges};
 
 use super::Error;
@@ -27,6 +28,9 @@ pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = whole_seconds(defaults::SHUTDOWN_
 /// The default of `--idle-timeout`: 300 seconds. A stock client sends a
 /// heartbeat every 60 seconds, so it keeps its connection.
 pub const DEFAULT_IDLE_TIMEOUT: Duration = whole_seconds(defaults::IDLE_TIMEOUT);
+
+/// The default of `--outbox-max-age`: 604,800 seconds, 7 days.
+pub const DEFAULT_OUTBOX_MAX_AGE: Duration = whole_seconds(defaults::OUTBOX_MAX_AGE);
 
 /// Return the time of `text`, a whole number of seconds without a unit.
 /// It reads the defaults that the command line shares.
@@ -81,6 +85,9 @@ pub struct StorageOptions {
     pub(super) read_only: bool,
     pub(super) pack_gc: bool,
     pub(super) quota: Option<u64>,
+    pub(super) encryption_key: Option<WrappingKey>,
+    pub(super) outbox_max_age: Option<Duration>,
+    pub(super) pack_retention: Option<u64>,
 }
 
 impl StorageOptions {
@@ -94,7 +101,20 @@ impl StorageOptions {
             read_only: defaults::READ_ONLY,
             pack_gc: defaults::PACK_GC,
             quota: None,
+            encryption_key: None,
+            outbox_max_age: None,
+            pack_retention: None,
         }
+    }
+
+    /// Open the store with the wrapping key `key` (ADR 0065): the store
+    /// gets `Options::encryption_key`. A new store is then encrypted, and
+    /// an existing store must be encrypted under this key. Without this
+    /// call, the store must be plain.
+    #[must_use]
+    pub fn encryption_key(mut self, key: WrappingKey) -> Self {
+        self.encryption_key = Some(key);
+        self
     }
 
     /// Bound the store to `bytes`: a vote that stores a record or a blob
@@ -136,6 +156,25 @@ impl StorageOptions {
         self.pack_gc = pack_gc;
         self
     }
+
+    /// Drop a consumer of the outbox of the store that falls behind by
+    /// more than `age`. The store gets `Options::outbox_max_age`. Without
+    /// this call, the store takes [`ServeOptions::outbox_max_age`].
+    #[must_use]
+    pub fn outbox_max_age(mut self, age: Duration) -> Self {
+        self.outbox_max_age = Some(age);
+        self
+    }
+
+    /// Keep the rows that a pack of the store removes in a retention
+    /// window of `days` days (ADR 0066): the store gets
+    /// `Options::pack_retention`. 0 opens no window. Without this call,
+    /// the store takes [`ServeOptions::pack_retention`].
+    #[must_use]
+    pub fn pack_retention(mut self, days: u64) -> Self {
+        self.pack_retention = Some(days);
+        self
+    }
 }
 
 /// The settings of a server.
@@ -164,10 +203,14 @@ pub struct ServeOptions {
     pub(super) blocking_threads: Option<NonZeroUsize>,
     pub(super) read_only: bool,
     pub(super) pack_gc: bool,
+    pub(super) outbox_max_age: Duration,
+    pub(super) pack_retention: u64,
     pub(super) shared_blob_dir: bool,
     pub(super) tls: Option<TlsOptions>,
     pub(super) structural_merges: StructuralMerges,
     pub(super) resolution_log: Option<PathBuf>,
+    pub(super) conflict_log: Option<PathBuf>,
+    pub(super) conflict_log_size: u64,
     pub(super) catalog: CatalogConfig,
 }
 
@@ -212,10 +255,14 @@ impl ServeOptions {
             blocking_threads: None,
             read_only: defaults::READ_ONLY,
             pack_gc: defaults::PACK_GC,
+            outbox_max_age: DEFAULT_OUTBOX_MAX_AGE,
+            pack_retention: 0,
             shared_blob_dir: false,
             tls: None,
             structural_merges: StructuralMerges::default(),
             resolution_log: None,
+            conflict_log: None,
+            conflict_log_size: crate::conflicts::DEFAULT_SIZE,
             catalog: CatalogConfig::default(),
         }
     }
@@ -457,6 +504,26 @@ impl ServeOptions {
         self
     }
 
+    /// Drop a consumer of the outbox that falls behind by more than `age`,
+    /// in each store whose [`StorageOptions::outbox_max_age`] gives no
+    /// other time. Without this call, the time is
+    /// [`DEFAULT_OUTBOX_MAX_AGE`].
+    #[must_use]
+    pub fn outbox_max_age(mut self, age: Duration) -> Self {
+        self.outbox_max_age = age;
+        self
+    }
+
+    /// Keep the rows that a pack removes in a retention window of `days`
+    /// days, in each store whose [`StorageOptions::pack_retention`] gives
+    /// no other number. Without this call, or with 0, a pack opens no
+    /// window.
+    #[must_use]
+    pub fn pack_retention(mut self, days: u64) -> Self {
+        self.pack_retention = days;
+        self
+    }
+
     /// Accept `storeBlobShared` when `shared` is true: the clients share
     /// the blob directory of each store, and give the name of a blob file
     /// in the directory of its oid. `Server::start` then makes the blob
@@ -485,6 +552,26 @@ impl ServeOptions {
     #[must_use]
     pub fn resolution_log(mut self, path: impl AsRef<Path>) -> Self {
         self.resolution_log = Some(path.as_ref().to_path_buf());
+        self
+    }
+
+    /// Write one record for each conflict of a vote to the file `path`, in
+    /// append mode, with the mode 0600 when the start creates it (ADR 0068,
+    /// section 3). The start fails when it cannot open the file, and when
+    /// a store is encrypted. Without this call, the server writes no
+    /// record.
+    #[must_use]
+    pub fn conflict_log(mut self, path: impl AsRef<Path>) -> Self {
+        self.conflict_log = Some(path.as_ref().to_path_buf());
+        self
+    }
+
+    /// Bound the length of the file of `conflict_log` to `bytes`: a record
+    /// that would pass it is not written. Without this call, the bound is
+    /// 1 GiB.
+    #[must_use]
+    pub fn conflict_log_size(mut self, bytes: u64) -> Self {
+        self.conflict_log_size = bytes;
         self
     }
 
@@ -580,17 +667,31 @@ impl ServeOptions {
         options.transaction_warn = self.transaction_warn;
         options.blob_dir.clone_from(&storage.blob_dir);
         options.pack_gc = self.pack_gc && storage.pack_gc;
+        options.outbox_max_age = storage.outbox_max_age.unwrap_or(self.outbox_max_age);
+        options.pack_retention = storage.pack_retention.unwrap_or(self.pack_retention);
         options.quota = storage.quota;
+        options.encryption_key.clone_from(&storage.encryption_key);
         options.structural_merges = self.structural_merges.clone();
         options.structural_merges.resolution_log = self.resolution_log.is_some();
         options
     }
 
-    /// Check that one storage at least is given, and that no name comes
-    /// twice.
+    /// Check that one storage at least is given, that no name comes twice,
+    /// and that no storage with an encryption key has a shared blob
+    /// directory: its clients would read the sealed blob files in place
+    /// (ADR 0065, section 8).
     pub(super) fn check_storages(&self) -> Result<(), Error> {
         if self.storages.is_empty() {
             return Err(Error::Storages("no storage to serve".to_owned()));
+        }
+        if self.shared_blob_dir
+            && let Some(storage) = self.storages.iter().find(|s| s.encryption_key.is_some())
+        {
+            return Err(Error::Storages(format!(
+                "the storage {} is encrypted: an encrypted store has no shared blob directory \
+                (--shared-blob-dir)",
+                storage.name
+            )));
         }
         for (n, storage) in self.storages.iter().enumerate() {
             if self.storages[..n].iter().any(|s| s.name == storage.name) {

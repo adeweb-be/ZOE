@@ -11,7 +11,7 @@ use redb::{TableDefinition, WriteTransaction};
 use super::{Db, backend, open_optional};
 use crate::backend::Bytes;
 use crate::error::{Result, ZoeError};
-use crate::format::{self, Compression, KeySpace, text};
+use crate::format::{Compression, Frames, KeySpace, text};
 use crate::types::Tid;
 
 /// The rows of the deltas.
@@ -161,23 +161,17 @@ pub(super) fn txn_keys(
 }
 
 /// Stage the delta `key` in `txn` with the frame of `payload`, whose
-/// previous serial is `prev`, and its key in `text_txn`. A key without a
-/// tid is a `Backend` error.
+/// previous serial is `prev`, in the frames `frames`, and its key in
+/// `text_txn`. A key without a tid is a `Backend` error.
 pub(super) fn put(
     txn: &WriteTransaction,
     key: &[u8],
     prev: Tid,
     payload: &[u8],
     compression: Compression,
+    frames: &Frames,
 ) -> Result<i64> {
-    let frame = format::encode_frame_with(
-        KeySpace::TextDeltas,
-        key,
-        format::MAIN_BRANCH,
-        prev,
-        payload,
-        compression,
-    );
+    let frame = frames.encode(KeySpace::TextDeltas, key, prev, payload, compression);
     put_frame(txn, key, &frame)
 }
 

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::clock::SystemClock;
-use crate::format::blob::tid_repr;
+use crate::format::blob::{decode_intent, encode_intent, tid_repr};
 use crate::guard::SizeLimit;
 use crate::store::{Options, Store};
 use crate::vfs::{CrashImage, MemVfs, Vfs};

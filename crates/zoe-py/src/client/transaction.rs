@@ -132,6 +132,16 @@ impl NativeTransaction {
         self.run(py, async |txn| txn.kv_delete(flavour, name, key).await)
     }
 
+    /// Stage the message `payload` on `topic`, the UTF-8 bytes of a text
+    /// (ADR 0064, section 9): the arguments of `zoe.Storage.outbox_put`
+    /// without the transaction. The server reports an error of the message
+    /// at the vote. A topic that is not UTF-8 raises `ValueError`. Raise
+    /// `Unsupported` when the server did not accept `outbox`.
+    fn outbox_put(&self, py: Python<'_>, topic: &[u8], payload: &[u8]) -> PyResult<()> {
+        crate::outbox::topic(topic)?;
+        self.run(py, async |txn| txn.outbox_put(topic, payload).await)
+    }
+
     /// Stage a text delta (ADR 0060, section 8): the arguments of
     /// `zoe.Storage.text_set` without the transaction. The server reports
     /// an error of the delta at the vote. A rid outside the signed 32-bit
@@ -190,6 +200,40 @@ impl NativeTransaction {
     ) -> PyResult<()> {
         let (oid, serial) = (Oid(u64_of(oid)?), Tid(u64_of(serial)?));
         self.run(py, async |txn| txn.delete_object(oid, serial).await)
+    }
+
+    /// Mark the revision of `oid` at `tid` for `owner` (ADR 0066, section
+    /// 7): the arguments of `zoe.Storage.keep_revision` without the
+    /// transaction. `tid` is 8 bytes or `None`. The server reports an error
+    /// of the mark at the vote. Raise `Unsupported` when the server did not
+    /// accept `marks`.
+    fn keep_revision(
+        &self,
+        py: Python<'_>,
+        oid: &Bound<'_, PyAny>,
+        tid: &Bound<'_, PyAny>,
+        owner: &str,
+    ) -> PyResult<()> {
+        let oid = Oid(u64_of(oid)?);
+        let tid = if tid.is_none() {
+            None
+        } else {
+            Some(Tid(u64_of(tid)?))
+        };
+        self.run(py, async |txn| txn.keep_revision(oid, tid, owner).await)
+    }
+
+    /// Remove the mark of `owner` on the revision of `oid` at `tid`, with
+    /// the rules of `keep_revision`.
+    fn release_revision(
+        &self,
+        py: Python<'_>,
+        oid: &Bound<'_, PyAny>,
+        tid: &Bound<'_, PyAny>,
+        owner: &str,
+    ) -> PyResult<()> {
+        let (oid, tid) = (Oid(u64_of(oid)?), Tid(u64_of(tid)?));
+        self.run(py, async |txn| txn.release_revision(oid, tid, owner).await)
     }
 
     /// Copy a record of another storage into this transaction, which began

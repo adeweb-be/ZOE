@@ -22,10 +22,10 @@
 //!   it ends, and gives back its room after its first frame.
 //! - The other calls run on the read pool: at most `--blocking-threads`
 //!   calls of all the connections run at once. A call of the read pool
-//!   also takes a turn in the window of its connection (`outbox::Turn`),
+//!   also takes a turn in the window of its connection (`sending::Turn`),
 //!   so a client that reads slowly runs one such call at a time.
 //!
-//! A call starts only while at most `outbox::WAITING` bytes of frames of
+//! A call starts only while at most `sending::WAITING` bytes of frames of
 //! the session wait for the client. It waits for that, and for its turn,
 //! before it starts, never on a thread of the read pool.
 //!
@@ -51,7 +51,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use super::compress::Compressor;
 use super::message::Call;
 use super::method;
-use super::outbox::{Outbox, Room, Turn};
+use super::sending::{Room, Sending, Turn};
 use super::session::{self, Reply, Session, Transaction};
 use super::{QUEUE, Stopping, Storages};
 use crate::runtime::{Runtime, block_on};
@@ -423,7 +423,7 @@ fn run_lane(session: &Arc<Session>, lane: &Lane, ended: &Ended, peer: &str, comp
                 "transaction timeout after the vote: closing the connection"
             );
             lane.stop();
-            session.outbox().close();
+            session.sending().close();
             break;
         }
         let (
@@ -456,7 +456,7 @@ fn run_lane(session: &Arc<Session>, lane: &Lane, ended: &Ended, peer: &str, comp
             Some(_) => voted_at.or_else(|| Some(runtime.now())),
             None => None,
         };
-        if !Reply::new(room).send(&call, outcome, session.outbox()) {
+        if !Reply::new(room).send(&call, outcome, session.sending()) {
             lane.stop();
             ended.end();
             break;
@@ -485,7 +485,7 @@ fn run_call(session: &Session, call: &Call, ticket: Ticket, ended: &Ended, peer:
     let _request = session.request(call).entered();
     let mut reply = Reply::new(room);
     let outcome = session.call(call, &mut reply);
-    if !reply.send(call, outcome, session.outbox()) {
+    if !reply.send(call, outcome, session.sending()) {
         ended.end();
     }
 }
@@ -496,7 +496,7 @@ pub(crate) struct Calls {
     storages: Option<Arc<Storages>>,
     /// The session, from `register` on.
     session: Option<Arc<Session>>,
-    outbox: Outbox,
+    sending: Sending,
     pool: Pool,
     /// The compression pool of the transactions.
     compressor: Compressor,
@@ -520,13 +520,13 @@ pub(crate) struct Calls {
 
 impl Calls {
     /// The calls of a connection to one of `storages`, whose frames go to
-    /// `outbox`. The calls run on `runtime`, and the calls that read on the
+    /// `sending`. The calls run on `runtime`, and the calls that read on the
     /// read pool of `storages`. `peer` names the client in the log lines.
     /// When `stopping` tells that the server stops, a pack of the session
     /// stops between two batches.
     pub(crate) fn new(
         storages: Arc<Storages>,
-        outbox: Outbox,
+        sending: Sending,
         runtime: Arc<dyn Runtime>,
         peer: String,
         stopping: Stopping,
@@ -536,7 +536,7 @@ impl Calls {
             compressor: storages.compressor.clone(),
             storages: Some(storages),
             session: None,
-            outbox,
+            sending,
             runtime: Arc::clone(&runtime),
             peer: peer.into(),
             stopping,
@@ -573,13 +573,13 @@ impl Calls {
 
     /// Wait for the ticket of `call`: first a slot, then a turn in the
     /// window for a call of the read pool, or else until at most
-    /// `outbox::WAITING` bytes wait, then room for its reply. The future
+    /// `sending::WAITING` bytes wait, then room for its reply. The future
     /// holds no borrow of `self`.
     pub(crate) fn ticket(&self, call: &Call) -> impl Future<Output = Ticket> + Send + 'static {
         let reads = self.session.is_some() && method::on_read_pool(&call.method);
         let slots = Arc::clone(&self.slots);
         let ends = Arc::clone(&self.ends);
-        let outbox = self.outbox.clone();
+        let sending = self.sending.clone();
         async move {
             let slot = Slot {
                 _permit: slots
@@ -589,12 +589,12 @@ impl Calls {
                 ends,
             };
             let turn = if reads {
-                outbox.turn().await
+                sending.turn().await
             } else {
-                outbox.below().await;
+                sending.below().await;
                 None
             };
-            let room = outbox.room().await;
+            let room = sending.room().await;
             Ticket { slot, turn, room }
         }
     }
@@ -745,7 +745,7 @@ impl Calls {
         let Some(storages) = self.storages.clone() else {
             return;
         };
-        let outbox = self.outbox.clone();
+        let sending = self.sending.clone();
         let ended = self.ended.clone();
         let peer = Arc::clone(&self.peer);
         let stopping = self.stopping.clone();
@@ -762,7 +762,7 @@ impl Calls {
                 let mut reply = Reply::new(room);
                 let (outcome, session) = match session::select(&storages, &call) {
                     Ok(storage) => {
-                        let session = Session::new(storage, outbox.clone(), stopping)
+                        let session = Session::new(storage, sending.clone(), stopping)
                             .read_only_client(read_only);
                         let _request = session.request(&call).entered();
                         let outcome = session.call(&call, &mut reply);
@@ -770,7 +770,7 @@ impl Calls {
                     }
                     Err(outcome) => (outcome, None),
                 };
-                if !reply.send(&call, outcome, &outbox) {
+                if !reply.send(&call, outcome, &sending) {
                     ended.end();
                 }
                 session
@@ -916,11 +916,11 @@ mod tests {
     #[test]
     fn quiet_waits_until_each_ticket_is_given_back() {
         let (storages, _store) = storages("quiet");
-        let (outbox, _inbox, _closing) = Outbox::new(100, 100);
+        let (sending, _inbox, _closing) = Sending::new(100, 100);
         runtime().block_on(async {
             let connection = Calls::new(
                 storages,
-                outbox,
+                sending,
                 Arc::new(Tokio),
                 "test".into(),
                 never_stops(),
@@ -954,11 +954,11 @@ mod tests {
     }
 
     /// Return a registered connection to `storages` whose frames go to
-    /// `outbox`.
-    async fn registered(storages: Arc<Storages>, outbox: Outbox) -> Calls {
+    /// `sending`.
+    async fn registered(storages: Arc<Storages>, sending: Sending) -> Calls {
         let mut connection = Calls::new(
             storages,
-            outbox,
+            sending,
             Arc::new(Tokio),
             "test".into(),
             never_stops(),
@@ -973,9 +973,9 @@ mod tests {
     fn quiet_waits_for_a_call_that_waits_for_its_turn() {
         let (storages, _store) = storages("quiet-turn");
         // The test reads no frame, so the window stays at one call.
-        let (outbox, _inbox, _closing) = Outbox::new(100, 100);
+        let (sending, _inbox, _closing) = Sending::new(100, 100);
         runtime().block_on(async {
-            let connection = registered(storages, outbox).await;
+            let connection = registered(storages, sending).await;
             let limit = Duration::from_secs(30);
             let load = call(2, "loadBefore", Vec::new());
             let first = tokio::time::timeout(limit, connection.ticket(&load))
@@ -1004,11 +1004,11 @@ mod tests {
     #[test]
     fn quiet_beside_a_ticket_waits_for_the_calls_that_hold_the_other_slots() {
         let (storages, _store) = storages("quiet-beside-slots");
-        let (outbox, _inbox, _closing) = Outbox::new(100, 100);
+        let (sending, _inbox, _closing) = Sending::new(100, 100);
         runtime().block_on(async {
             let connection = Calls::new(
                 storages,
-                outbox,
+                sending,
                 Arc::new(Tokio),
                 "test".into(),
                 never_stops(),
@@ -1043,13 +1043,13 @@ mod tests {
 
     #[test]
     fn quiet_beside_a_ticket_ends_while_the_ticket_waits_for_room() {
-        use crate::protocol::outbox::WAITING;
+        use crate::protocol::sending::WAITING;
 
         let (storages, _store) = storages("quiet-beside-room");
         // The test reads no frame, so the bytes of the reply stay counted.
-        let (outbox, _inbox, _closing) = Outbox::new(100, 100);
+        let (sending, _inbox, _closing) = Sending::new(100, 100);
         runtime().block_on(async {
-            let connection = registered(storages, outbox).await;
+            let connection = registered(storages, sending).await;
             let limit = Duration::from_secs(30);
             let load = call(2, "loadBefore", Vec::new());
             let first = tokio::time::timeout(limit, connection.ticket(&load))
@@ -1074,12 +1074,12 @@ mod tests {
 
     #[test]
     fn the_ticket_of_a_connection_whose_writer_is_gone_ends() {
-        use crate::protocol::outbox::WAITING;
+        use crate::protocol::sending::WAITING;
 
         let (storages, _store) = storages("writer-gone");
-        let (outbox, inbox, _closing) = Outbox::new(100, 100);
+        let (sending, inbox, _closing) = Sending::new(100, 100);
         runtime().block_on(async {
-            let connection = registered(storages, outbox).await;
+            let connection = registered(storages, sending).await;
             let limit = Duration::from_secs(30);
             let load = call(2, "loadBefore", Vec::new());
             let first = tokio::time::timeout(limit, connection.ticket(&load))
@@ -1106,11 +1106,11 @@ mod tests {
     #[test]
     fn the_thread_of_a_transaction_ends_with_the_transaction() {
         let (storages, store) = storages("lane-ends");
-        let (outbox, _inbox, _closing) = Outbox::new(100, 100);
+        let (sending, _inbox, _closing) = Sending::new(100, 100);
         runtime().block_on(async {
             let mut connection = Calls::new(
                 storages,
-                outbox.clone(),
+                sending.clone(),
                 Arc::new(Tokio),
                 "test".into(),
                 never_stops(),
@@ -1149,11 +1149,11 @@ mod tests {
         let mut holder = store.tpc_begin(b"", b"", b"").unwrap();
         holder.store(zoe_core::Oid(2), Tid::ZERO, b"held").unwrap();
         holder.vote().unwrap();
-        let (outbox, _inbox, _closing) = Outbox::new(100, 100);
+        let (sending, _inbox, _closing) = Sending::new(100, 100);
         let ended = runtime().block_on(async {
             let mut connection = Calls::new(
                 storages,
-                outbox.clone(),
+                sending.clone(),
                 Arc::new(Tokio),
                 "test".into(),
                 never_stops(),
@@ -1185,11 +1185,11 @@ mod tests {
     #[test]
     fn a_failed_call_without_a_reply_stops_the_calls_behind_it() {
         let (storages, store) = storages("lane-stops");
-        let (outbox, _inbox, _closing) = Outbox::new(100, 100);
+        let (sending, _inbox, _closing) = Sending::new(100, 100);
         runtime().block_on(async {
             let mut connection = Calls::new(
                 storages,
-                outbox.clone(),
+                sending.clone(),
                 Arc::new(Tokio),
                 "test".into(),
                 never_stops(),

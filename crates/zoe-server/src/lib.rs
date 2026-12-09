@@ -19,7 +19,12 @@
 #[cfg(feature = "serve")]
 mod admin;
 pub mod cli;
+pub mod conflicts;
 mod defaults;
+// The extension of a transaction. `zoe replay` reads the read set from it
+// in every build, so it compiles without the feature `serve` too.
+#[cfg_attr(not(feature = "serve"), allow(dead_code))]
+mod extension;
 #[cfg(feature = "serve")]
 mod feed;
 #[cfg(all(feature = "serve", any(test, feature = "fuzz")))]

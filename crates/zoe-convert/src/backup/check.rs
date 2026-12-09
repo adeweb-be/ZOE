@@ -8,9 +8,11 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use zoe_core::{DurableRow, Oid, Store, TextChange, TextDelta, Tid, TxnInfo, ZoeError};
+use zoe_core::crypt::WrappingKey;
+use zoe_core::{DurableRow, Oid, Options, Store, TextChange, TextDelta, Tid, TxnInfo, ZoeError};
 
-use super::restore::{Restored, restore};
+use super::chain::chain;
+use super::restore::{Restored, restore_with};
 use crate::Error;
 use crate::compare::{RecordDiff, diff_records, txn_records};
 use crate::fsutil::io_error;
@@ -38,7 +40,7 @@ pub struct BackupCheck {
 /// The call builds the copy before it calls `open`. So the store stays
 /// free while the copy is built, and a dump that does not restore fails
 /// the call before the open. The copy is a throwaway store: the call
-/// builds it with [`restore`] and removes it at the end, also when the
+/// builds it with [`restore_with`] and removes it at the end, also when the
 /// call fails. The call writes nothing outside `scratch`. It drops the
 /// store of `open` before it returns.
 ///
@@ -48,13 +50,23 @@ pub struct BackupCheck {
 /// the size and the BLAKE3 hash of its blob. A pack removes records at or
 /// before its tid, and the dumps keep them. So at or before the pack
 /// watermark of the store, a record or a transaction that the store lacks
-/// is no difference. A pack after the last tid of the dumps is a
-/// difference: it changed history that the next dump must hold. A pack at
+/// is no difference. A kept revision (ADR 0066) is such a record: the
+/// comparison reads `records` only. A pack after the last tid of the
+/// dumps is a difference: it changed history that the next dump must
+/// hold. A pack at
 /// that tid is no difference. The current record of each oid at the last
 /// tid of the dumps must be the same too, so a store whose history
 /// diverged differs, unless a pack removed that record. In the store, the
 /// end of each sequence of the dumps must be at or above its end in the
 /// dumps.
+///
+/// A revert of a pack (ADR 0066, section 3) gives back records,
+/// transactions and deltas at or before the tid of the pack, which a chain
+/// that started during its retention window does not hold. So at or
+/// before the last tid of the first dump of the chain, a record, a
+/// transaction or a delta of the store that the chain lacks is no
+/// difference, and neither is a current record of the store that the
+/// chain lacks.
 ///
 /// Each delta of the dumps must be the same in the store, unless the
 /// store lacks it and its tid is at or before the pack watermark: a pack
@@ -70,24 +82,54 @@ pub struct BackupCheck {
 /// open that fails fails the call with the error of `open`. The call
 /// first removes the directories in `scratch` that a check in a process
 /// that is gone left.
+///
+/// Sealed dumps need their key: [`verify_backup_with`] takes it.
 pub fn verify_backup<S: Borrow<Store>, E: From<Error>>(
     dir: &Path,
     scratch: &Path,
+    open: impl FnOnce() -> Result<S, E>,
+) -> Result<BackupCheck, E> {
+    verify_backup_with(dir, scratch, None, open)
+}
+
+/// Compare the dumps of the backup directory `dir` with the store of
+/// `open`, as [`verify_backup`] does, with the wrapping key `key`. With a
+/// key, the copy is an encrypted store under that key (ADR 0065, section
+/// 11), so no plain byte of the dumps reaches `scratch`. Sealed dumps
+/// without their key fail the call with `KeyRequired`, and with another
+/// key with `WrongKey`, before the call writes anything in `scratch`.
+pub fn verify_backup_with<S: Borrow<Store>, E: From<Error>>(
+    dir: &Path,
+    scratch: &Path,
+    key: Option<&WrappingKey>,
     open: impl FnOnce() -> Result<S, E>,
 ) -> Result<BackupCheck, E> {
     static CHECKS: AtomicU64 = AtomicU64::new(0);
     remove_stale_checks(scratch);
     let n = CHECKS.fetch_add(1, Ordering::Relaxed);
     let copy = scratch.join(format!("{CHECK_PREFIX}{}-{n}", std::process::id()));
-    let checked = restore(dir, &copy).map_err(E::from).and_then(|restored| {
-        let opened = Store::open_read_only(&copy).map_err(|e| E::from(Error::from(e)))?;
-        let store = open()?;
-        let differences = compare(store.borrow(), &opened, restored.last_tid).map_err(E::from)?;
-        Ok(BackupCheck {
-            restored,
-            differences,
-        })
-    });
+    let checked = restore_with(dir, &copy, key)
+        .map_err(E::from)
+        .and_then(|restored| {
+            // The restore read the chain, so it has a first dump.
+            let first = chain(dir)
+                .map_err(E::from)?
+                .first()
+                .map_or(Tid::ZERO, |dump| dump.last);
+            let options = Options {
+                encryption_key: key.cloned(),
+                ..Options::default()
+            };
+            let opened =
+                Store::open_read_only_with(&copy, options).map_err(|e| E::from(Error::from(e)))?;
+            let store = open()?;
+            let differences =
+                compare(store.borrow(), &opened, restored.last_tid, first).map_err(E::from)?;
+            Ok(BackupCheck {
+                restored,
+                differences,
+            })
+        });
     match fs::remove_dir_all(&copy) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -139,8 +181,9 @@ fn process_is_gone(pid: u32) -> bool {
 }
 
 /// Return the differences between `store` and the restored dumps `copy`,
-/// up to the last tid `last` of the dumps.
-fn compare(store: &Store, copy: &Store, last: Tid) -> Result<Vec<String>, Error> {
+/// up to the last tid `last` of the dumps. `first` is the last tid of the
+/// first dump of the chain.
+fn compare(store: &Store, copy: &Store, last: Tid, first: Tid) -> Result<Vec<String>, Error> {
     let watermark = store.pack_watermark()?;
     let mut problems = Problems::default();
     let mut ours = store.iterator(None, Some(last))?.peekable();
@@ -148,16 +191,16 @@ fn compare(store: &Store, copy: &Store, last: Tid) -> Result<Vec<String>, Error>
         let dumped = dumped?;
         // A transaction of the store before this one is not in the dumps.
         while let Some(txn) = ours.next_if(|txn| !txn.as_ref().is_ok_and(|t| t.tid >= dumped.tid)) {
-            problems.push(match txn {
-                Ok(txn) => not_in_dumps(txn.tid),
-                Err(error) => format!("the store does not read: {error}"),
-            });
+            if let Some(problem) = not_in_chain(txn, first) {
+                problems.push(problem);
+            }
         }
         let packed = dumped.tid <= watermark;
+        let reverted = dumped.tid <= first;
         match ours.next_if(|txn| txn.as_ref().is_ok_and(|t| t.tid == dumped.tid)) {
             Some(Ok(txn)) => {
-                compare_txn(store, copy, &txn, &dumped, packed, &mut problems)?;
-                compare_deltas(store, copy, dumped.tid, packed, &mut problems)?;
+                compare_txn(store, copy, &txn, &dumped, packed, reverted, &mut problems)?;
+                compare_deltas(store, copy, dumped.tid, packed, reverted, &mut problems)?;
             }
             // A pack removed the transaction.
             _ if packed => {}
@@ -165,10 +208,9 @@ fn compare(store: &Store, copy: &Store, last: Tid) -> Result<Vec<String>, Error>
         }
     }
     for txn in ours {
-        problems.push(match txn {
-            Ok(txn) => not_in_dumps(txn.tid),
-            Err(error) => format!("the store does not read: {error}"),
-        });
+        if let Some(problem) = not_in_chain(txn, first) {
+            problems.push(problem);
+        }
     }
 
     if watermark > last {
@@ -179,7 +221,7 @@ fn compare(store: &Store, copy: &Store, last: Tid) -> Result<Vec<String>, Error>
             last.hex()
         ));
     } else {
-        compare_current(store, copy, last, watermark, &mut problems)?;
+        compare_current(store, copy, last, (watermark, first), &mut problems)?;
         compare_live_texts(store, copy, last, watermark, &mut problems)?;
     }
 
@@ -245,12 +287,15 @@ fn compare_durable(store: &Store, copy: &Store, problems: &mut Problems) -> Resu
 
 /// Compare the current record of each oid at `last` in `store` and in
 /// `copy`. A record that `copy` has and `store` lacks is no difference
-/// when its serial is at or before `watermark`: a pack removed it.
+/// when its serial is at or before `watermark`: a pack removed it. A
+/// record that `store` has and `copy` lacks is no difference when its
+/// serial is at or before `first`, the last tid of the first dump: a
+/// revert gave it back.
 fn compare_current(
     store: &Store,
     copy: &Store,
     last: Tid,
-    watermark: Tid,
+    (watermark, first): (Tid, Tid),
     problems: &mut Problems,
 ) -> Result<(), Error> {
     let before = Tid(last.0.saturating_add(1));
@@ -276,13 +321,27 @@ fn compare_current(
                 continue;
             }
         };
-        match (current_mine, current(copy, oid, before)?) {
-            (a, b) if a == b => {}
-            (None, Some((serial, _))) if serial <= watermark => {}
-            _ => problems.push(format!("{at}: the current record differs")),
+        let same = match (current_mine, current(copy, oid, before)?) {
+            (a, b) if a == b => true,
+            (None, Some((serial, _))) => serial <= watermark,
+            (Some((serial, _)), None) => serial <= first && lacks(copy, oid, serial)?,
+            _ => false,
+        };
+        if !same {
+            problems.push(format!("{at}: the current record differs"));
         }
     }
     Ok(())
+}
+
+/// Tell whether `store` has no record, not even a deletion, that `tid`
+/// wrote for `oid`.
+fn lacks(store: &Store, oid: Oid, tid: Tid) -> zoe_core::Result<bool> {
+    match store.record_info(oid, tid) {
+        Ok(_) => Ok(false),
+        Err(ZoeError::NotFound { .. }) => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 /// Return the serial and the pickle of the current record of `oid` before
@@ -329,11 +388,13 @@ fn delta_order(delta: &TextDelta) -> (Oid, bool, usize, &str, Option<i32>) {
 
 /// Compare the deltas of the transaction `tid` in `store` with those of
 /// `copy`. When `packed`, a delta that `store` lacks is no difference.
+/// When `reverted`, a delta that `copy` lacks is no difference.
 fn compare_deltas(
     store: &Store,
     copy: &Store,
     tid: Tid,
     packed: bool,
+    reverted: bool,
     problems: &mut Problems,
 ) -> Result<(), Error> {
     let ours = match store.text_deltas_at(tid) {
@@ -346,10 +407,12 @@ fn compare_deltas(
     let mut ours = ours.into_iter().peekable();
     for dumped in copy.text_deltas_at(tid)? {
         while let Some(delta) = ours.next_if(|delta| delta_order(delta) < delta_order(&dumped)) {
-            problems.push(format!(
-                "{}: the store has a delta that the dumps do not have",
-                delta_name(&delta, tid)
-            ));
+            if !reverted {
+                problems.push(format!(
+                    "{}: the store has a delta that the dumps do not have",
+                    delta_name(&delta, tid)
+                ));
+            }
         }
         match ours.next_if(|delta| delta_order(delta) == delta_order(&dumped)) {
             Some(delta) if delta == dumped => {}
@@ -361,7 +424,7 @@ fn compare_deltas(
             )),
         }
     }
-    for delta in ours {
+    for delta in ours.filter(|_| !reverted) {
         problems.push(format!(
             "{}: the store has a delta that the dumps do not have",
             delta_name(&delta, tid)
@@ -491,14 +554,27 @@ fn not_in_dumps(tid: Tid) -> String {
     )
 }
 
+/// Return the difference of `txn`, a transaction of the store that the
+/// chain does not have: none at or before `first`, the last tid of the
+/// first dump, where a revert gives back transactions.
+fn not_in_chain(txn: zoe_core::Result<TxnInfo>, first: Tid) -> Option<String> {
+    match txn {
+        Ok(txn) if txn.tid <= first => None,
+        Ok(txn) => Some(not_in_dumps(txn.tid)),
+        Err(error) => Some(format!("the store does not read: {error}")),
+    }
+}
+
 /// Compare the transaction `ours` of `store` with the transaction `dumped`
 /// of `copy`. When `packed`, a record that `store` lacks is no difference.
+/// When `reverted`, a record that `copy` lacks is no difference.
 fn compare_txn(
     store: &Store,
     copy: &Store,
     ours: &TxnInfo,
     dumped: &TxnInfo,
     packed: bool,
+    reverted: bool,
     problems: &mut Problems,
 ) -> Result<(), Error> {
     let at = ours.tid.hex();
@@ -524,6 +600,7 @@ fn compare_txn(
                     ));
                 }
             }
+            RecordDiff::FirstOnly(_) if reverted => {}
             RecordDiff::FirstOnly(oid) => problems.push(format!(
                 "oid {} at {at}: the store has a record that the dumps do not have",
                 oid.hex()

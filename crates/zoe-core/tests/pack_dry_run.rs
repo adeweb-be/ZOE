@@ -1,14 +1,16 @@
 //! Acceptance test of the pack dry run. A dry run at tid T reports what a
 //! pack at T would remove, by class and by size, and writes nothing. Its
 //! report equals the report of the pack that follows. Class names come
-//! from the class pickle of each record.
+//! from the class pickle of each record. On a store with a retention, the
+//! report names the window that the pack opens, and the dry run writes no
+//! window.
 
 use std::collections::BTreeMap;
 use std::io::Write;
 
 use redb::StorageBackend;
 use zoe_core::vfs::MemVfs;
-use zoe_core::{Oid, PackReport, Store, Tid, ZoeError};
+use zoe_core::{Oid, Options, PackReport, Store, SystemClock, Tid, ZoeError};
 
 const ROOT: Oid = Oid(0);
 
@@ -304,4 +306,25 @@ fn a_dry_run_after_the_pack_reports_nothing() {
     );
     assert_eq!((report.blobs, report.blob_bytes), (0, 0), "{report:?}");
     assert!(report.by_class.is_empty(), "{report:?}");
+}
+
+#[test]
+fn a_dry_run_on_a_store_with_a_retention_names_the_window_and_writes_none() {
+    let vfs = MemVfs::new();
+    let options = Options {
+        pack_retention: 7,
+        ..Options::default()
+    };
+    let store = Store::open_full(vfs.clone(), SystemClock, options).unwrap();
+    let (_, tids) = scenario(&store);
+    let before = files(&vfs);
+
+    let dry = store.pack_dry_run(tids[2]).unwrap();
+    assert_eq!(dry.window, Some(tids[2]), "{dry:?}");
+    assert!(files(&vfs) == before, "the dry run changed a file");
+    assert!(store.pack_windows().unwrap().is_empty());
+
+    let packed = store.pack(tids[2]).unwrap();
+    assert_eq!(dry, packed);
+    assert_eq!(store.pack_windows().unwrap().len(), 1);
 }

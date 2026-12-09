@@ -22,8 +22,16 @@
 //! holds a frame of the key space `KeySpace::Intents` with the codec
 //! `CODEC_NONE` under the 8-byte transaction key of the tid. Its payload
 //! is the oids of the blobs of the finish, 8 big-endian bytes each.
+//!
+//! In an encrypted store, the blob file holds the sealed form of the blob
+//! (ADR 0065, section 8; `super::seal`): the head of 40 bytes, the magic
+//! `ZOEBLOB` and `0x01` then a salt of 32 random bytes, the sealed chunks,
+//! and the trailer. The blob record keeps the hash and the size of the
+//! plain blob, in a sealed frame. The temporary file of a blob holds the
+//! sealed form from its first byte.
 
-use super::{FrameError, KeySpace, MAIN_BRANCH, decode_frame, encode_frame, txn_key};
+use super::seal::{BLOB_HEAD_LEN, BLOB_MAGIC, SALT_LEN};
+use super::{Compression, FrameError, Frames, KeySpace, txn_key};
 use crate::backend::BlobRecord;
 use crate::types::{Oid, Tid};
 
@@ -95,6 +103,21 @@ pub fn decode_blob(payload: &[u8]) -> Result<BlobRecord, FrameError> {
     })
 }
 
+/// Return the head of a sealed blob file with the salt `salt`: the magic,
+/// then the salt. It is the associated data of each chunk.
+pub fn sealed_head(salt: &[u8; SALT_LEN]) -> [u8; BLOB_HEAD_LEN] {
+    let mut head = [0; BLOB_HEAD_LEN];
+    head[..BLOB_MAGIC.len()].copy_from_slice(&BLOB_MAGIC);
+    head[BLOB_MAGIC.len()..].copy_from_slice(salt);
+    head
+}
+
+/// Return the salt of the head `head` of a sealed blob file, or `None`
+/// when it does not start with the magic.
+pub fn sealed_salt(head: &[u8; BLOB_HEAD_LEN]) -> Option<[u8; SALT_LEN]> {
+    (head[..BLOB_MAGIC.len()] == BLOB_MAGIC).then(|| head[BLOB_MAGIC.len()..].try_into().unwrap())
+}
+
 /// Return the name of the intent file of the finish `tid`.
 pub fn intent_name(tid: Tid) -> String {
     format!("{TMP_DIR}/0x{:016x}{INTENT_SUFFIX}", tid.0)
@@ -110,22 +133,38 @@ pub fn intent_tid(file: &str) -> Option<Tid> {
     u64::from_str_radix(digits, 16).ok().map(Tid)
 }
 
-/// Encode the intent file of the finish `tid`, which places the blobs of
-/// `oids`.
+/// Encode the intent file of the finish `tid` of a store that is not a
+/// fork, which places the blobs of `oids`.
+#[cfg(test)]
 pub fn encode_intent(tid: Tid, oids: &[Oid]) -> Vec<u8> {
+    encode_intent_in(tid, oids, &Frames::plain(super::MAIN_BRANCH))
+}
+
+/// Encode the intent file of the finish `tid` of the store whose frames
+/// are `frames`, which places the blobs of `oids`. The intent file of an
+/// encrypted store is sealed.
+pub fn encode_intent_in(tid: Tid, oids: &[Oid], frames: &Frames) -> Vec<u8> {
     let payload: Vec<u8> = oids.iter().flat_map(|oid| oid.0.to_be_bytes()).collect();
-    encode_frame(
+    frames.encode(
         KeySpace::Intents,
         &txn_key(tid),
-        MAIN_BRANCH,
         Tid::ZERO,
         &payload,
+        Compression::None,
     )
 }
 
-/// Decode the intent file of the finish `tid` and return its oids.
+/// Decode the intent file of the finish `tid` of a store that is not a
+/// fork, and return its oids.
+#[cfg(test)]
 pub fn decode_intent(tid: Tid, bytes: &[u8]) -> Result<Vec<Oid>, FrameError> {
-    let frame = decode_frame(KeySpace::Intents, &txn_key(tid), bytes)?;
+    decode_intent_in(tid, bytes, &Frames::plain(super::MAIN_BRANCH))
+}
+
+/// Decode the intent file of the finish `tid` of the store whose frames
+/// are `frames`, and return its oids.
+pub fn decode_intent_in(tid: Tid, bytes: &[u8], frames: &Frames) -> Result<Vec<Oid>, FrameError> {
+    let frame = frames.decode(KeySpace::Intents, &txn_key(tid), bytes)?;
     let (oids, rest) = frame.data.as_chunks::<8>();
     if !rest.is_empty() {
         return Err(FrameError::Truncated);
@@ -139,6 +178,7 @@ pub fn decode_intent(tid: Tid, bytes: &[u8]) -> Result<Vec<Oid>, FrameError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::{MAIN_BRANCH, decode_frame, encode_frame};
 
     #[test]
     fn tids_are_written_as_zodb_writes_them() {

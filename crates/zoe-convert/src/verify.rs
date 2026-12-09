@@ -4,9 +4,13 @@
 //! each record, deletions too, and the blob record of each key, so each
 //! frame passes its checksum or gives a finding. It reads and hashes each
 //! blob file. It reads each transaction row, each sequence row, each row
-//! of the KV namespaces (`Store::verify_kv`) and each text delta
-//! (`Store::verify_text`). Of each
-//! oid, the newest record is the current record. A current record gives
+//! of the KV namespaces (`Store::verify_kv`), each text delta
+//! (`Store::verify_text`), each part of each derivation
+//! (`Store::verify_derivations`), each message and each consumer of the
+//! outbox (`Store::verify_outbox`), each mark and each kept revision
+//! (`Store::verify_marks`), and each row of the retention windows
+//! (`Store::verify_windows`). Of each oid, the newest record is the
+//! current record. A current record gives
 //! its class, from the class pickle alone, and its persistent references,
 //! from `zoe_pickle::persistent_ids`. No unpickler runs.
 //!
@@ -17,6 +21,12 @@
 //! included. The store keeps this count in `object_count`, and a count
 //! that differs is a finding. A store without a count gives no finding.
 //!
+//! On a fork (ADR 0063), the store reads the base as of the fork tid
+//! through the overlay. So the walk checks the frames of the overlay and
+//! the frames of the base that the fork reads, and a reference of the
+//! overlay to an object of the base does not dangle. The report gives the
+//! fork rows: the base, the fork tid and the branch id of the overlay.
+//!
 //! A damaged write-ahead log fails the open of the tools with `CorruptTxn`
 //! (ADR 0056). `zoe verify` then reports the damage as the finding `log`
 //! ([`LogProblem`]), opens the tables alone with
@@ -26,7 +36,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde_json::{Value, json};
-use zoe_core::{Oid, PackReport, Store, Tid, ZoeError};
+use zoe_core::{
+    Consumer, ForkInfo, Held, KindTotals, Oid, PackReport, PackWindow, Store, StoredFormat, Tid,
+    ZoeError,
+};
 use zoe_pickle::{decode_class_key, persistent_ids};
 
 use crate::walk::OidVersions;
@@ -134,6 +147,24 @@ pub struct Verification {
     pub text_deltas: u64,
     /// The clear deltas.
     pub clear_deltas: u64,
+    /// The derivations that read whole and have their record, by kind:
+    /// their number and their bytes.
+    pub derivations: BTreeMap<String, KindTotals>,
+    /// The messages of the outbox that read whole, by topic.
+    pub messages: BTreeMap<String, u64>,
+    /// The consumers of the outbox whose rows read whole, in key order.
+    pub consumers: Vec<Consumer>,
+    /// The messages that a live consumer of their topic did not pass.
+    pub pending: u64,
+    /// The marks that read whole.
+    pub marks: u64,
+    /// The kept revisions that read whole.
+    pub kept: u64,
+    /// The bytes of the rows of these kept revisions.
+    pub kept_bytes: u64,
+    /// The retention windows of the store, in the order of their pack
+    /// tids (ADR 0066). No read of the walk sees their rows.
+    pub windows: Vec<PackWindow>,
     /// The record keys, deletions too.
     pub records: u64,
     /// The oids with a current record.
@@ -166,6 +197,17 @@ pub struct Verification {
     /// refused the store and the check read the tables alone. `verify`
     /// does not set it: the caller that opened the store does.
     pub log: Option<LogProblem>,
+    /// The format of the store: its name, and the declarations of `ZOE
+    /// format 5` that it holds (ADR 0067). An open refuses a store with a
+    /// declaration whose mechanism the build does not have, so the list
+    /// holds only declarations of mechanisms that the build has. A store
+    /// whose format does not read gives `None`: that is no finding,
+    /// because the open read it.
+    pub format: Option<StoredFormat>,
+    /// The fork rows of a store that is a fork (ADR 0063): the base, the
+    /// fork tid and the branch id of the overlay. A store that is not a
+    /// fork gives `None`.
+    pub fork: Option<ForkInfo>,
 }
 
 /// The form of the oids and the tids in the JSON of a report.
@@ -191,9 +233,12 @@ impl Verification {
 
     /// Return the findings as one JSON object: the lists `checksums`,
     /// `blobs`, `references` and `pickles`, each with its first `limit`
-    /// findings, then `classes`, `unknown_classes`, and `log`, the damage
-    /// of the write-ahead log or null. The oids and the tids have the form
-    /// `ids`. The caller adds its other keys.
+    /// findings, then `classes`, `unknown_classes`, `log`, the damage of
+    /// the write-ahead log or null, and `format`, the format of the store
+    /// or null: `{"name", "held": [{"name", "kind", "mechanism"}]}`, where
+    /// `kind` is `row`, `marker` or `table`, and `fork`, the fork rows or
+    /// null: `{"base", "tid", "branch", "base_blob_dir"}`. The oids and the
+    /// tids have the form `ids`. The caller adds its other keys.
     pub fn to_json(&self, ids: IdForm, limit: usize) -> Value {
         let oid = |oid: Oid| match ids {
             IdForm::Number => json!(oid.0),
@@ -230,6 +275,33 @@ impl Verification {
             .log
             .as_ref()
             .map(|p| json!({"tid": tid(p.tid), "error": p.error}));
+        let format = self.format.as_ref().map(|format| {
+            let held: Vec<Value> = format
+                .held
+                .iter()
+                .map(|declared| {
+                    let kind = match declared.held {
+                        Held::Row => "row",
+                        Held::Marker => "marker",
+                        Held::Table => "table",
+                    };
+                    json!({
+                        "name": declared.name,
+                        "kind": kind,
+                        "mechanism": declared.mechanism.name(),
+                    })
+                })
+                .collect();
+            json!({"name": format.name, "held": held})
+        });
+        let fork = self.fork.as_ref().map(|fork| {
+            json!({
+                "base": fork.base.to_string_lossy(),
+                "tid": tid(fork.tid),
+                "branch": fork.branch,
+                "base_blob_dir": fork.base_blob_dir.as_ref().map(|dir| dir.to_string_lossy()),
+            })
+        });
         json!({
             "checksums": checksums,
             "blobs": blobs,
@@ -238,6 +310,8 @@ impl Verification {
             "classes": self.classes,
             "unknown_classes": self.unknown_classes,
             "log": log,
+            "format": format,
+            "fork": fork,
         })
     }
 }
@@ -260,11 +334,19 @@ pub fn missing_blob_dir(blobs: &Path) -> String {
 /// For an exact report, no writer changes the store during the call. A
 /// read-only open makes sure of this.
 pub fn verify(store: &Store, known: Option<&BTreeSet<String>>) -> Verification {
-    let mut report = Verification::default();
+    let mut report = Verification {
+        format: store.stored_format().ok().flatten(),
+        fork: store.fork_info().cloned(),
+        ..Verification::default()
+    };
     rows(store, &mut report);
     sequences(store, &mut report);
     namespaces(store, &mut report);
     text_deltas(store, &mut report);
+    derivations(store, &mut report);
+    outbox(store, &mut report);
+    marks(store, &mut report);
+    windows(store, &mut report);
     let mut walk = Walk::default();
     records(store, &mut report, &mut walk);
     report.object_count = store.object_count();
@@ -398,6 +480,111 @@ fn text_deltas(store: &Store, report: &mut Verification) {
             oid: None,
             tid: finding.tid,
             error: format!("{what}: {}", finding.problem),
+        });
+    }
+}
+
+/// Read every part of every derivation. Each problem is a finding in the
+/// checksums, with the oid and the tid of the value. Its text names the
+/// kind and the name, never the bytes of the value.
+fn derivations(store: &Store, report: &mut Verification) {
+    let check = match store.verify_derivations() {
+        Ok(check) => check,
+        Err(error) => {
+            report.checksums.push(frame_problem(None, error));
+            return;
+        }
+    };
+    report.derivations = check.kinds;
+    for finding in check.findings {
+        let what = match (&finding.kind, &finding.name) {
+            (Some(kind), Some(name)) => format!("derivation of kind {kind:?} named {name:?}"),
+            _ => "derivation".to_owned(),
+        };
+        report.checksums.push(FrameProblem {
+            oid: finding.oid,
+            tid: finding.tid,
+            error: format!("{what}: {}", finding.problem),
+        });
+    }
+}
+
+/// Read every message and every consumer row of the outbox. Each problem
+/// is a finding in the checksums, with the tid of a message. Its text
+/// names the topic, and the index of a message or the name of a consumer,
+/// never a payload.
+fn outbox(store: &Store, report: &mut Verification) {
+    let check = match store.verify_outbox() {
+        Ok(check) => check,
+        Err(error) => {
+            report.checksums.push(frame_problem(None, error));
+            return;
+        }
+    };
+    report.messages = check.topics;
+    report.consumers = check.consumers;
+    report.pending = check.pending;
+    for finding in check.findings {
+        let mut what = match (&finding.consumer, finding.index) {
+            (Some(consumer), _) => format!("consumer {consumer:?}"),
+            (None, Some(index)) => format!("message {index}"),
+            (None, None) => "row of the outbox".to_owned(),
+        };
+        if let Some(topic) = &finding.topic {
+            what = format!("{what} of topic {topic:?}");
+        }
+        if let Some(tid) = finding.tid {
+            what = format!("{what} at tid {}", tid.repr());
+        }
+        report.checksums.push(FrameProblem {
+            oid: None,
+            tid: finding.tid,
+            error: format!("{what}: {}", finding.problem),
+        });
+    }
+}
+
+/// Read every mark and every kept revision, and each frame inside a kept
+/// revision. Each problem is a finding in the checksums, with the oid and
+/// the tid of the revision. Its text never names an owner.
+fn marks(store: &Store, report: &mut Verification) {
+    let check = match store.verify_marks() {
+        Ok(check) => check,
+        Err(error) => {
+            report.checksums.push(frame_problem(None, error));
+            return;
+        }
+    };
+    report.marks = check.marks;
+    report.kept = check.kept;
+    report.kept_bytes = check.kept_bytes;
+    for finding in check.findings {
+        report.checksums.push(FrameProblem {
+            oid: finding.oid,
+            tid: finding.tid,
+            error: finding.problem,
+        });
+    }
+}
+
+/// Read every row of the retention windows, and each frame inside a row.
+/// Each problem is a finding in the checksums, with the pack tid of its
+/// window as its tid. A window without a header is no finding: a close
+/// that a crash stopped leaves it.
+fn windows(store: &Store, report: &mut Verification) {
+    let check = match store.verify_windows() {
+        Ok(check) => check,
+        Err(error) => {
+            report.checksums.push(frame_problem(None, error));
+            return;
+        }
+    };
+    report.windows = check.windows;
+    for finding in check.findings {
+        report.checksums.push(FrameProblem {
+            oid: None,
+            tid: finding.pack,
+            error: format!("the retention window: {}", finding.problem),
         });
     }
 }

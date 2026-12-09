@@ -247,6 +247,11 @@ export function App() {
             {t("folder.opened", { path: folder.path, tid: folder.lastTid })}
           </p>
         )}
+        {folder?.base && (
+          <p className="status" data-testid="fork-base">
+            {t("folder.fork", { base: folder.base.path, tid: folder.base.tid })}
+          </p>
+        )}
         {folder?.repaired && (
           <p className="status" role="status" data-testid="repaired">
             {t("folder.repaired", { path: folder.path })}

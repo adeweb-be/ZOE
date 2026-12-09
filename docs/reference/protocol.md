@@ -35,7 +35,7 @@ The methods that the `ZEOStorage` of ZEO 6 exposes, and the ZOE extensions:
 | copy and backup | `restorea`, `iterator_start`, `iterator_next`, `iterator_record_start`, `iterator_record_next`, `iterator_gc` | as ZEO | For `zodbconvert`, backups and `zodbverify`. A connection keeps at most 1,000 open iterators. |
 | maintenance | `pack` | as ZEO | Online: the other calls go on while it runs. A read-only connection packs, as in ZEO, and a read-only store refuses. |
 | undo | `undo`, `undoa`, `undoInfo`, `undoLog` | as ZEO | An undo that no tier merges fails the vote with `MultipleUndoErrors`. |
-| extensions | `sequence_next`, `kv_get`, `kv_scan`, `kv_generation`, `kv_set`, `kv_delete`, `lock_intent`, `unlock_intent`, `catalog_query`, `text_set`, `text_unindex`, `text_clear`, `text_query`, `text_info` | ZOE only | Only after the client declared the extension in `register`. Another connection gets `ValueError`, and stays open. |
+| extensions | `sequence_next`, `kv_get`, `kv_scan`, `kv_generation`, `kv_set`, `kv_delete`, `lock_intent`, `unlock_intent`, `catalog_query`, `text_set`, `text_unindex`, `text_clear`, `text_query`, `text_info`, `derivation_put`, `derivation_get`, `derivation_list`, `derivation_delete`, `derivation_drop`, `outbox_put`, `outbox_subscribe`, `outbox_read`, `outbox_acknowledge`, `outbox_unsubscribe`, `keepRevision`, `releaseRevision` | ZOE only | Only after the client declared the extension in `register`. Another connection gets `ValueError`, and stays open. |
 
 After each commit, every other client of the storage gets one `invalidateTransaction(tid, oids)`, also with an empty list, as ZEO 6.2 does. The client that committed gets `info {length, size}`, then the reply of its `tpc_finish`, and no invalidation.
 
@@ -52,8 +52,11 @@ A client declares the extensions that it wants as a third argument of `register`
 | `server_writes` | none | The client promises to give every Connection of its process the oids of its commit, also an oid that the vote wrote without a store. Only then can the split merge write in the vote the new bucket of the other side (ADR 0048). The native client of `zoe.zeo.ClientStorage` declares it. |
 | `catalog_query` | `catalog_query(catalog, tid, plan, overlay)` | A query of the catalog mirror of the store (ADR 0059), below. The native client of `zoe.zeo.ClientStorage` declares it. |
 | `text` | `text_set(catalog, index, rid, language, text, before)`, `text_unindex(catalog, index, rid, before)`, `text_clear(catalog, index)`, `text_query(catalog, tid, clause, filter)`, `text_info(catalog, index, tid, rid)` | The native text index of each catalog (ADR 0060), below. The native client of `zoe.zeo.ClientStorage` declares it. |
+| `derivations` | `derivation_put(oid, tid, kind, name, value, keep)`, `derivation_get(oid, tid, kind, name)`, `derivation_list(oid, kind)`, `derivation_delete(oid, tid, kind, name)`, `derivation_drop(kind, limit)` | The derivations of the store (ADR 0064), below. The native client of `zoe.zeo.ClientStorage` declares it. |
+| `outbox` | `outbox_put(topic, payload)`, `outbox_subscribe(topic, consumer)`, `outbox_read(topic, consumer, after, limit)`, `outbox_acknowledge(topic, consumer, tid)`, `outbox_unsubscribe(topic, consumer)` | The transactional outbox of the store (ADR 0064), below. The native client of `zoe.zeo.ClientStorage` declares it. |
+| `marks` | `keepRevision(oid, tid, owner, id)`, `releaseRevision(oid, tid, owner, id)` | The marks of revisions that a pack keeps (ADR 0066, section 7), below. The native client of `zoe.zeo.ClientStorage` declares it. |
 
-`zoe.zeo.ClientStorage` declares `sequences`, `lock_intent` and `kv`, `trace_context` when the package `opentelemetry` is installed, and `server_writes`, `catalog_query` and `text` with the native client.
+`zoe.zeo.ClientStorage` declares `sequences`, `lock_intent` and `kv`, `trace_context` when the package `opentelemetry` is installed, and `server_writes`, `catalog_query`, `text`, `derivations`, `outbox` and `marks` with the native client.
 
 ### `catalog_query`
 
@@ -89,6 +92,37 @@ The extension `text` stages the text deltas of a catalog in the transaction of t
 - `text_info(catalog, index, tid, rid)` runs on the read pool. `rid` is an int or nil. The reply is `{"tid", "docs", "words", "lang", "text"}`: the documents of the index at the snapshot, the distinct words of the index at its tid, and the language and the live text of `rid` at the snapshot, or nil.
 - Each reply can be the error form `{"tid", "e", "why"}`. A clause or an argument of another form fails the call with `ValueError`, and the connection stays open. A reply holds at most 16 MiB; a larger one is `too_large`.
 
+### `derivations`
+
+The extension `derivations` reads and writes the derivations of the store: values of one record, under a kind and a name (ADR 0064). Each call runs outside the transaction of the connection, also while a transaction is open. Oids and tids are 8 bytes, `kind` is a str, `name` and `value` are bin; a name is UTF-8 text, and other bytes fail the call with `ValueError`.
+
+- `derivation_put(oid, tid, kind, name, value, keep)` puts `value`, at most 16 MiB, in place of the value of the key. `keep` is an int of seconds or nil: the put also removes the values of the oid and the kind whose record has a next record more than `keep` seconds old. A record that the store does not hold, or holds as a deletion, fails the call with `ValueError`. The put sends no invalidation and makes no vote fail.
+- `derivation_get(oid, tid, kind, name)` gives the value as bin, or nil. A damaged value fails with the class `zoe.storage.CorruptDerivation`, whose text names the oid, the tid, the kind and the name.
+- `derivation_list(oid, kind)` gives `[[tid, name, length], ...]`, the values of the oid and the kind of all its records, newest tid first, at most 1,000.
+- `derivation_delete(oid, tid, kind, name)` removes a value. `derivation_drop(kind, limit)` removes at most `limit` values of the kind in the whole store and gives their number, an int: call it again until it gives 0.
+- The reads run on the read pool, and the writes on a thread of their own. A read-only connection or store fails the writes with `ReadOnlyError`. A bad argument fails with `TypeError` or `ValueError`, and the connection stays open.
+
+### `outbox`
+
+The extension `outbox` stages messages in a transaction and delivers them at least once after its commit (ADR 0064). A topic and a consumer are UTF-8 text of 1 to 255 bytes, sent as bin; other bytes fail the call with `ValueError`. A message is a bin payload of at most 1 MiB.
+
+- `outbox_put(topic, payload)` has no reply. It stages the message into the open transaction of the connection, as `kv_set` does: the message commits or aborts with the transaction. Without an open transaction it fails with `StorageTransactionError`, and the connection closes; its other errors fail the vote. A transaction stages at most 1,000 messages and at most 1 MiB of payloads in all, on all its topics: the message past either bound fails the vote with `StorageError`. The index of a message is its place among the messages of its transaction, from 0.
+- `outbox_subscribe(topic, consumer)` gives the position of the consumer, 8 bytes. A new consumer starts at the last published tid; a live one keeps its position; a dropped one becomes live again at the last published tid.
+- `outbox_read(topic, consumer, after, limit)` gives `[[tid, index, payload], ...]`: the messages after `after`, a tid of 8 bytes, or after the position when `after` is nil, in commit order, in whole transactions only: the messages of the first transaction whole, also when they pass `limit`, then the messages of each next transaction while the count stays at or below `limit` and the payloads at or below 1 MiB. `limit` is at most 1,000. It gives only the commits that the server published, and moves no position.
+- `outbox_acknowledge(topic, consumer, tid)` moves the position to `tid`, forward only, and gives the position, 8 bytes. A position that the call gave back survives a crash. A `tid` after the last published tid fails with `ValueError`.
+- `outbox_unsubscribe(topic, consumer)` removes the consumer, and gives nil.
+- The four calls of the consumers run outside the transaction of the connection: the read on the read pool, the writes on a thread of their own. An unknown consumer and a limit below 1 fail with `ValueError`. A consumer that fell behind by more than `outbox-max-age` is dropped: its read and its acknowledgement fail with the class `zoe.storage.ConsumerDropped`, which names the topic and the consumer, until it subscribes again. A read-only connection or store fails the writes with `ReadOnlyError`. The connection stays open.
+
+A consumer reads, does its work, then acknowledges the tid of the last message that it handled. After a crash, it reads from its position again, so it gets each message at least once. A read never ends inside the messages of one transaction, so an acknowledgement of the tid of the last message read passes no message.
+
+### `marks`
+
+The extension `marks` marks a revision `(oid, tid)` for an owner, so that no pack removes it (ADR 0066, section 7). A pack that would remove a marked revision moves it into the kept revisions, where `loadSerial` and `sendBlob` still give it. No other call sees a kept revision. An owner is a str of 1 to 255 bytes of UTF-8.
+
+- `keepRevision(oid, tid, owner, id)` has no reply. It stages a mark of `owner` on the revision of `oid` at `tid` into the open transaction `id`, in the lane of the transaction, as `storea` does. `tid` is 8 bytes, or nil for the record that the transaction stores for `oid`. The mark commits or aborts with the transaction. It takes no lock and never conflicts.
+- `releaseRevision(oid, tid, owner, id)` has no reply. It stages the removal of the mark. A removal of a mark that is not there does nothing, and the next pack removes a kept revision that no mark names.
+- The errors fail the vote: a revision that the store does not hold, or holds as a deletion, with `POSKeyError`; an owner of a bad length with `ValueError`; an argument of another type with `TypeError`. When a pack removed the revision after the vote, `tpc_finish` fails with `POSKeyError`. A release never fails. A call for a transaction that is not the open one closes the connection, as for `storea`. A read-only connection fails the vote with `ReadOnlyError`, because its `tpc_begin` failed. A fork refuses a mark: the vote fails with `StorageError`.
+
 ## The feed
 
 The admin port of `zoe serve` (`--admin-listen`) serves the feed of each storage: a resumable stream of its committed transactions, as JSON lines over plain HTTP/1.1 (ADR 0062). The feed is not part of the ZEO protocol. A consumer needs only an HTTP client and a JSON parser, such as `curl -N` and `jq`. `zoe feed` reads the feed from the command line (see [The zoe command](cli.md#zoe-feed)).
@@ -100,9 +134,10 @@ GET /feed?storage=NAME&from=TID HTTP/1.1
 | Parameter | Value |
 | --- | --- |
 | `storage` | The storage name, as `register` takes it. It is necessary. |
-| `from` | A tid in ZODB form, `0x` and 1 to 16 hexadecimal digits. It is necessary. The stream starts after it: give the tid of the last message that the consumer handled. `0x00` gives every transaction that the store holds. A tid above the last commit waits for the next commit. |
+| `consumer` | The name of a named consumer of the feed, in the place of `from`. The stream starts after the position of the consumer, which `POST /admin/subscribe` creates and `POST /admin/acknowledge` moves (below). |
+| `from` | A tid in ZODB form, `0x` and 1 to 16 hexadecimal digits. It is necessary, unless `consumer` is given; both together get 400. The stream starts after it: give the tid of the last message that the consumer handled. `0x00` gives every transaction that the store holds. A tid above the last commit waits for the next commit. |
 
-The query has the form encoding of HTML forms. An unknown or a repeated parameter gets 400, and so does `consumer`, which ADR 0064 keeps for the named consumers. A request has no body.
+The query has the form encoding of HTML forms. An unknown or a repeated parameter gets 400. A request has no body.
 
 ### The stream
 
@@ -119,7 +154,7 @@ Zoe-Last-Tid: 0x03f1a2b3c4d5e6f7
 - `Zoe-Last-Tid` is the last tid that the server published when the stream started. The replay of the rows of the store ends there. Then each later commit comes after the server published it to the ZEO clients.
 - The body is a sequence of lines, each with its `\n`: one message for each transaction, in tid order, each transaction once, or an empty line. The server sends an empty line after 15 seconds without a line. A consumer skips it.
 - The body has no length: it ends when the server closes the connection. The server closes it at its stop, when the consumer closes its side or sends a byte, when the store closes, when a read of the store fails, and when a write waits 60 seconds for the consumer.
-- A consumer that sees the end of a stream, or no byte for 60 seconds, connects again with the tid of the last message that it handled. The server keeps no position for a consumer.
+- A consumer that sees the end of a stream, or no byte for 60 seconds, connects again with the tid of the last message that it handled, or as its named consumer after it acknowledged that tid. The stream moves no position.
 
 ### The message
 
@@ -147,7 +182,9 @@ An error comes before the head of a stream, as one reply with `Content-Type: app
 | 400 | `bad_request` | a missing or bad `storage` or `from`, an unknown or a repeated parameter, a request with a body | |
 | 404 | `unknown_storage` | `storage` names no storage of the server | |
 | 405 | `method_not_allowed` | a method other than `GET`; the head has `Allow: GET` | |
+| 404 | `unknown_consumer` | `consumer` names no named consumer of the feed of the storage | |
 | 410 | `packed` | `from` is before the pack watermark, and a pack removed its row | `first`, the oldest tid that the store holds, or `null`; `watermark`, the pack watermark |
+| 410 | `consumer_dropped` | the sweep dropped the named consumer: it fell behind by more than `outbox-max-age` | |
 | 503 | `starting` | the stores are not all open | |
 | 503 | `stopping` | the stop signal came | |
 | 503 | `busy` | `--feed-connections` streams are open; the head has `Retry-After: 1` | |
@@ -157,16 +194,26 @@ An error comes before the head of a stream, as one reply with `Content-Type: app
 
 ## The admin calls
 
-The admin port also takes calls that change the state of the server, by the rule of ADR 0062, section 12. A call is `POST /admin/NAME`; another method gets 405 with `Allow: POST`. Its parameters go in the query, with the form encoding of HTML forms; a request has no body, and an unknown or a repeated parameter gets 400 `bad_request`. `storage=NAME` names one storage; without it, the call acts on every storage of the server, in the order of the configuration. A reply is one JSON object with `Content-Type: application/json`. An error has the form of the errors of the feed: 400 `bad_request`, 404 `unknown_storage`, 409 `conflict` for a call that the state of a storage refuses, 503 `starting` before the stores open, and 503 `stopping` from the stop signal on. `zoe admin` calls them from the command line (see [The zoe command](cli.md#zoe-admin)).
+The admin port also takes calls that change the state of the server, by the rule of ADR 0062, section 12. A call is `POST /admin/NAME`, or `GET /admin/NAME` for a call that reads; another method gets 405 with `Allow`. Its parameters go in the query, with the form encoding of HTML forms; a request has no body, and an unknown or a repeated parameter gets 400 `bad_request`. `storage=NAME` names one storage; without it, a drain and a resume act on every storage of the server, in the order of the configuration, and a call of the consumers gets 400. A reply is one JSON object with `Content-Type: application/json`. An error has the form of the errors of the feed: 400 `bad_request`, 404 `unknown_storage`, 409 `conflict` for a call that the state of a storage refuses, 503 `starting` before the stores open, and 503 `stopping` from the stop signal on. `zoe admin` calls them from the command line (see [The zoe command](cli.md#zoe-admin)).
 
 ```text
 POST /admin/drain?storage=NAME&timeout=SECONDS HTTP/1.1
 POST /admin/resume?storage=NAME HTTP/1.1
+POST /admin/subscribe?storage=NAME&consumer=NAME&from=TID HTTP/1.1
+POST /admin/acknowledge?storage=NAME&consumer=NAME&tid=TID HTTP/1.1
+POST /admin/unsubscribe?storage=NAME&consumer=NAME HTTP/1.1
+GET /admin/consumers?storage=NAME HTTP/1.1
 ```
 
 | Call | Parameters | Reply |
 | --- | --- | --- |
 | `POST /admin/drain` | `storage`; `timeout`, the whole seconds that the transactions whose vote passed have to finish, the `--shutdown-timeout` of the server by default | when each storage is quiet, `{"storages": [{"storage", "state": "drained", "connections_closed", "transactions_finished", "transactions_aborted", "last_tid"}, ...]}`. A drain of a drained storage gives its report again. A failed check of the store gives 503 `unavailable`, and the storage stays in the drain: a new drain tries again. |
 | `POST /admin/resume` | `storage` | `{"storages": [{"storage", "state": "serving"}, ...]}`. While one of the storages drains, 409 `conflict`, and no storage changes. A resume of a storage that serves changes nothing. |
+| `POST /admin/subscribe` | `storage`, `consumer`; `from`, a tid in ZODB form, the last published tid by default | `{"consumer", "position"}`. A new named consumer of the feed starts at `from`; a live one keeps its position; a dropped one becomes live again at the last published tid. A `from` after the last published tid gets 400, and a `from` whose row a pack removed 410 `packed`, with `first` and `watermark`. A read-only storage gets 409 `read_only`. |
+| `POST /admin/acknowledge` | `storage`, `consumer`, `tid` | `{"consumer", "position"}`: the position moves to `tid`, never back. A `tid` after the last published tid gets 400, an unknown consumer 404 `unknown_consumer`, a dropped one 410 `consumer_dropped`. |
+| `POST /admin/unsubscribe` | `storage`, `consumer` | `{"consumer", "removed"}`: `removed` is false for an unknown consumer. |
+| `GET /admin/consumers` | `storage` | `{"consumers": [...]}`: each consumer of the outbox of the storage, the named consumers of the feed with `"topic": ""` and the consumers of each topic, with `topic`, `consumer`, `position`, `state` (`live` or `dropped`), `behind`, the messages or the transactions after its position, up to 10,000, and `oldest`, the tid of the oldest of them, or `null`. |
 
 During a drain and after it, the storage refuses `register` and each new transaction with `StorageError`. A stock client tries to register again later, as while a server is down. [Run a server](../guide/server.md#maintenance-mode) gives the steps of a drain.
+
+A named consumer of the feed keeps the transaction rows after its position from a pack, and the sweep of the server drops it when it falls behind by more than `outbox-max-age`, with a WARN line in the log.

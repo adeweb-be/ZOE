@@ -21,7 +21,9 @@ use std::time::Duration;
 use rmpv::Value;
 use tokio::sync::{broadcast, mpsc};
 use zoe_core::{Flavour, Oid, Tid};
-use zoe_wire::extension::{CATALOG_QUERY, KV, LOCK_INTENT, SEQUENCES, TEXT, TRACE_CONTEXT};
+use zoe_wire::extension::{
+    CATALOG_QUERY, DERIVATIONS, KV, LOCK_INTENT, MARKS, OUTBOX, SEQUENCES, TEXT, TRACE_CONTEXT,
+};
 use zoe_wire::{PROTOCOL, p64, u64_of};
 
 use crate::endpoint::{Address, Endpoint};
@@ -630,6 +632,195 @@ impl Client {
         self::tid(&reply, "kv_generation")
     }
 
+    /// Put `value` under `(oid, tid, kind, name)`, outside any transaction
+    /// (ADR 0064): `derivation_put`. `keep` is the retention of the kind in
+    /// seconds, or `None`. It needs the extension `derivations`: without
+    /// it, it fails with `Error::Unsupported` and sends nothing. A record
+    /// that the server does not hold fails with the `ValueError` of the
+    /// server.
+    pub async fn derivation_put(
+        &self,
+        oid: Oid,
+        tid: Tid,
+        kind: &str,
+        name: &[u8],
+        value: &[u8],
+        keep: Option<u64>,
+    ) -> Result<(), Error> {
+        self.check_extension(DERIVATIONS)?;
+        let keep = keep.map_or(Value::Nil, Value::from);
+        let args = vec![
+            p64(oid.0),
+            p64(tid.0),
+            kind.into(),
+            name.into(),
+            value.into(),
+            keep,
+        ];
+        self.inner.call("derivation_put", args).await.map(drop)
+    }
+
+    /// Return the value under `(oid, tid, kind, name)`, or `None`:
+    /// `derivation_get`. It needs the extension `derivations`, as
+    /// `derivation_put` does. A damaged value fails with the error of the
+    /// server, of the class `zoe.storage.CorruptDerivation`.
+    pub async fn derivation_get(
+        &self,
+        oid: Oid,
+        tid: Tid,
+        kind: &str,
+        name: &[u8],
+    ) -> Result<Option<Vec<u8>>, Error> {
+        self.check_extension(DERIVATIONS)?;
+        let args = vec![p64(oid.0), p64(tid.0), kind.into(), name.into()];
+        match self.inner.call("derivation_get", args).await? {
+            Value::Nil => Ok(None),
+            Value::Binary(value) => Ok(Some(value)),
+            other => Err(bad("derivation_get", &other)),
+        }
+    }
+
+    /// Return the values of `oid` and `kind`, of all its records:
+    /// `derivation_list` gives the tid, the name and the length of each,
+    /// newest tid first, at most 1,000. It needs the extension
+    /// `derivations`, as `derivation_put` does.
+    pub async fn derivation_list(
+        &self,
+        oid: Oid,
+        kind: &str,
+    ) -> Result<Vec<(Tid, Vec<u8>, u64)>, Error> {
+        self.check_extension(DERIVATIONS)?;
+        let reply = self
+            .inner
+            .call("derivation_list", vec![p64(oid.0), kind.into()])
+            .await?;
+        let Value::Array(items) = reply else {
+            return Err(bad("derivation_list", &reply));
+        };
+        items
+            .into_iter()
+            .map(|item| {
+                let Value::Array(parts) = item else {
+                    return Err(bad("derivation_list", &item));
+                };
+                match <[Value; 3]>::try_from(parts) {
+                    Ok([tid, Value::Binary(name), length]) => {
+                        let length = length
+                            .as_u64()
+                            .ok_or_else(|| bad("derivation_list", &length))?;
+                        Ok((self::tid(&tid, "derivation_list")?, name, length))
+                    }
+                    Ok(parts) => Err(bad("derivation_list", &Value::Array(parts.into()))),
+                    Err(parts) => Err(bad("derivation_list", &Value::Array(parts))),
+                }
+            })
+            .collect()
+    }
+
+    /// Remove the value under `(oid, tid, kind, name)`:
+    /// `derivation_delete`. It needs the extension `derivations`, as
+    /// `derivation_put` does.
+    pub async fn derivation_delete(
+        &self,
+        oid: Oid,
+        tid: Tid,
+        kind: &str,
+        name: &[u8],
+    ) -> Result<(), Error> {
+        self.check_extension(DERIVATIONS)?;
+        let args = vec![p64(oid.0), p64(tid.0), kind.into(), name.into()];
+        self.inner.call("derivation_delete", args).await.map(drop)
+    }
+
+    /// Remove at most `limit` values of `kind` in the whole store, and
+    /// return the number that the server removed: `derivation_drop`. It
+    /// needs the extension `derivations`, as `derivation_put` does.
+    pub async fn derivation_drop(&self, kind: &str, limit: u64) -> Result<u64, Error> {
+        self.check_extension(DERIVATIONS)?;
+        let reply = self
+            .inner
+            .call("derivation_drop", vec![kind.into(), limit.into()])
+            .await?;
+        reply.as_u64().ok_or_else(|| bad("derivation_drop", &reply))
+    }
+
+    /// Subscribe the consumer `consumer` to `topic`, both the UTF-8 bytes
+    /// of their text: `outbox_subscribe` gives the position of the
+    /// consumer (ADR 0064). It needs the extension `outbox`: without it, it
+    /// fails with `Error::Unsupported` and sends nothing.
+    pub async fn outbox_subscribe(&self, topic: &[u8], consumer: &[u8]) -> Result<Tid, Error> {
+        self.check_extension(OUTBOX)?;
+        let reply = self
+            .inner
+            .call("outbox_subscribe", vec![topic.into(), consumer.into()])
+            .await?;
+        self::tid(&reply, "outbox_subscribe")
+    }
+
+    /// Return the messages of `topic` after `after`, or after the position
+    /// of `consumer` when it is `None`: `outbox_read` gives the tid, the
+    /// index and the payload of each, in commit order, at most `limit` and
+    /// at most 1,000. It needs the extension `outbox`, as
+    /// `outbox_subscribe` does. A dropped consumer fails with the error of
+    /// the server, of the class `zoe.storage.ConsumerDropped`.
+    pub async fn outbox_read(
+        &self,
+        topic: &[u8],
+        consumer: &[u8],
+        after: Option<Tid>,
+        limit: u64,
+    ) -> Result<Vec<(Tid, u32, Vec<u8>)>, Error> {
+        self.check_extension(OUTBOX)?;
+        let after = after.map_or(Value::Nil, |tid| p64(tid.0));
+        let args = vec![topic.into(), consumer.into(), after, limit.into()];
+        let reply = self.inner.call("outbox_read", args).await?;
+        let Value::Array(items) = reply else {
+            return Err(bad("outbox_read", &reply));
+        };
+        items
+            .into_iter()
+            .map(|item| {
+                let Value::Array(parts) = item else {
+                    return Err(bad("outbox_read", &item));
+                };
+                match <[Value; 3]>::try_from(parts) {
+                    Ok([tid, index, Value::Binary(payload)]) => {
+                        let index = index
+                            .as_u64()
+                            .and_then(|index| u32::try_from(index).ok())
+                            .ok_or_else(|| bad("outbox_read", &index))?;
+                        Ok((self::tid(&tid, "outbox_read")?, index, payload))
+                    }
+                    Ok(parts) => Err(bad("outbox_read", &Value::Array(parts.into()))),
+                    Err(parts) => Err(bad("outbox_read", &Value::Array(parts))),
+                }
+            })
+            .collect()
+    }
+
+    /// Move the position of `consumer` of `topic` to `tid` when `tid` is
+    /// after it: `outbox_acknowledge` gives the position. It needs the
+    /// extension `outbox`, as `outbox_subscribe` does.
+    pub async fn outbox_acknowledge(
+        &self,
+        topic: &[u8],
+        consumer: &[u8],
+        tid: Tid,
+    ) -> Result<Tid, Error> {
+        self.check_extension(OUTBOX)?;
+        let args = vec![topic.into(), consumer.into(), p64(tid.0)];
+        let reply = self.inner.call("outbox_acknowledge", args).await?;
+        self::tid(&reply, "outbox_acknowledge")
+    }
+
+    /// Remove `consumer` of `topic`: `outbox_unsubscribe`. It needs the
+    /// extension `outbox`, as `outbox_subscribe` does.
+    pub async fn outbox_unsubscribe(&self, topic: &[u8], consumer: &[u8]) -> Result<(), Error> {
+        self.check_extension(OUTBOX)?;
+        let args = vec![topic.into(), consumer.into()];
+        self.inner.call("outbox_unsubscribe", args).await.map(drop)
+    }
+
     /// Query the catalog mirror of the server (ADR 0059): the catalog whose
     /// `Catalog` object has the oid `catalog`, as of the snapshot that ends
     /// before `tid`, with `plan` in the form of section 8 and the
@@ -833,9 +1024,13 @@ impl Client {
                 ],
             )
             .await?;
-        let kv = self.check_extension(KV).is_ok();
-        let text = self.check_extension(TEXT).is_ok();
-        Ok(Transaction::new(self.inner.clone(), id, guard, kv, text))
+        let accepted = transaction::Accepted {
+            kv: self.check_extension(KV).is_ok(),
+            text: self.check_extension(TEXT).is_ok(),
+            outbox: self.check_extension(OUTBOX).is_ok(),
+            marks: self.check_extension(MARKS).is_ok(),
+        };
+        Ok(Transaction::new(self.inner.clone(), id, guard, accepted))
     }
 
     /// Return a receiver of the invalidations that the server sends from

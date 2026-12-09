@@ -7,11 +7,14 @@
 //! extension is the JSON of the decoded extension dict, or `null` when it
 //! does not decode. Each pair of `objects` holds the oid of a record of the
 //! transaction and its class, `module.name`, from the class pickle of the
-//! record. A deletion has no class. A message holds no pickle bytes.
+//! record. A deletion has no class. A message holds no pickle bytes. The
+//! extension leaves out the read set of the transaction, the key
+//! `zoe.read_set` (ADR 0068, section 2).
 
 use rmpv::Value;
 use zoe_core::{PackReport, TxnInfo};
 
+use crate::conflicts::READ_SET;
 use crate::protocol::extension;
 
 /// Return the line of `transaction`, with its `\n`.
@@ -30,7 +33,7 @@ pub(crate) fn line(transaction: &TxnInfo) -> Vec<u8> {
     text(&mut out, &transaction.description);
     out.extend_from_slice(b",\"extension\":");
     match extension::unpickle(&transaction.extension) {
-        Ok(value) => json(&mut out, &value),
+        Ok(value) => json(&mut out, &without_read_set(value)),
         Err(_) => out.extend_from_slice(b"null"),
     }
     out.extend_from_slice(b",\"objects\":[");
@@ -49,6 +52,19 @@ pub(crate) fn line(transaction: &TxnInfo) -> Vec<u8> {
     }
     out.extend_from_slice(b"]}\n");
     out
+}
+
+/// Return the extension map `value` without the key of the read set.
+fn without_read_set(value: Value) -> Value {
+    match value {
+        Value::Map(pairs) => Value::Map(
+            pairs
+                .into_iter()
+                .filter(|(key, _)| key.as_str() != Some(READ_SET))
+                .collect(),
+        ),
+        value => value,
+    }
 }
 
 /// Return the class of the record `data` as `module.name`, from its class
@@ -222,5 +238,16 @@ mod tests {
             line.contains("\"extension\":null,\"objects\":[]}"),
             "{line}"
         );
+    }
+
+    #[test]
+    fn the_extension_leaves_out_the_read_set() {
+        let pickle = extension::pickle(&Value::Map(vec![
+            (Value::from(READ_SET), Value::Binary(vec![0; 16])),
+            (Value::from("a"), Value::from(1)),
+        ]))
+        .unwrap();
+        let line = String::from_utf8(line(&transaction(pickle, vec![]))).unwrap();
+        assert!(line.contains("\"extension\":{\"a\":1},"), "{line}");
     }
 }

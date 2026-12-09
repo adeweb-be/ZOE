@@ -219,7 +219,11 @@ fuzz seconds="60" *targets="frame handshake merge fields plan":
 # collect them. The test forker of ZEO starts the `zoe` binary of the debug
 # build. `just conformance PYTHONS TESTS` runs only the given interpreters
 # and pytest arguments, for example
-# `just conformance 3.13 zoedb/tests/conformance/test_zeo_suites.py`.
+# `just conformance 3.13 zoedb/tests/conformance/test_zeo_suites.py`. The
+# variable ZOE_TEST_ENCRYPTION reaches the tests: with
+# `ZOE_TEST_ENCRYPTION=1 just conformance`, the stores of the layers of
+# `zoe.testing` are encrypted under a key made at run time, and the tests
+# of a shared blob directory run on plain stores (ADR 0065, D10).
 conformance only=pythons *tests="zoedb/tests/conformance":
     ZOE_BINARY="$(just _zoe debug)"; \
     export ZOE_BINARY; \
@@ -288,7 +292,9 @@ crash runs="200" seed="" seeds="200" split_seeds="200":
 # the site in the mount point /content. `just plone zoe suites` runs the test suites of
 # Products.CMFPlone, plone.app.contenttypes and plone.restapi with the
 # `bin/test` of the scenario, on the layer of zoe.plone.testing; the options
-# that follow go to `bin/test`. `just plone zeoclient suites` runs them
+# that follow go to `bin/test`. `ZOE_PLONE_FORKS=1 just plone zoe suites`
+# runs them on stacked forks in the place of the DemoStorages (ADR 0063,
+# section 9). `just plone zeoclient suites` runs them
 # against a `zoe serve` on a new store, which it starts and stops, and
 # `just plone filestorage suites` runs them on the stock storages of
 # plone.testing. `just plone zoe catalog` runs the suites of `suites` on
@@ -318,6 +324,16 @@ crash runs="200" seed="" seeds="200" split_seeds="200":
 # last line of stdout is a JSON report. It runs on zoe and zoeclient; for
 # zoeclient, it starts `zoe serve` on a new store,
 # target/plone/zoeclient/var/history, and stops it at the end.
+# `just plone zoe rehearsal [BASE]` rehearses the upgrade of the Plone
+# sites of the store BASE on a fork of it, in
+# target/plone/zoe/var/rehearsal, and never writes BASE: it hashes every
+# file of BASE, makes the fork, runs portal_migration.upgrade() in each
+# site and reads each site over HTTP, runs `zoe verify` on the fork,
+# hashes BASE again and deletes the fork. Without BASE, the base is the
+# stand-in: a copy of the store of the B5 fixture small, whose recorded
+# version of the Plone profile plone/rehearsal.py lowers; the recipe
+# builds the fixture when it is missing. Its last line of stdout is a JSON
+# report of counts and booleans; it fails when the rehearsal fails.
 # The build goes to target/plone. ZOE_PLONE_ADMIN gives the
 # admin user as user:password. Without it, the recipe makes a random
 # password once, in target/plone/admin. The instance listens on 127.0.0.1,
@@ -430,6 +446,10 @@ plone scenario="zoe" command="start" *args:
         fi
         parts=("buildout:parts+=test")
     fi
+    if [ "{{ command }}" = rehearsal ] && [ "{{ scenario }}" != zoe ]; then
+        echo "just plone: the rehearsal runs on zoe." >&2
+        exit 2
+    fi
     # -N installs only what is missing. The user has an empty password, so
     # zope2instance writes no inituser file; set_admin.py gives the password
     # in the instance. Only this user reads the record of buildout.
@@ -541,6 +561,11 @@ plone scenario="zoe" command="start" *args:
             # bin/test runs the suites unchanged. In the zoe and zeoclient
             # scenarios, its initialization installs the layer of
             # zoe.plone.testing, which gives plone.testing its base storage.
+            # The layer reads ZOE_PLONE_FORKS: with 1, the layers of the zoe
+            # scenario stack forks. A client of zoe serve takes no fork.
+            if [ "${ZOE_PLONE_FORKS:-}" = 1 ]; then
+                echo "just plone: ZOE_PLONE_FORKS=1, the layers stack forks over a zoe.Storage"
+            fi
             if [ "{{ scenario }}" = zeoclient ]; then
                 # A new store for each run. The layer reads the address of
                 # the server from ZOE_PLONE_ZEO_ADDRESS.
@@ -633,8 +658,119 @@ plone scenario="zoe" command="start" *args:
             # The last line of stdout is the JSON report of the script.
             "$instance" run "plone/{{ command }}.py" "$@"
             ;;
+        rehearsal)
+            # The rehearsal of an upgrade on a fork of BASE, or of the
+            # stand-in without BASE. The recipe never writes BASE.
+            set -- "${args[@]}"
+            if [ "$#" -gt 1 ]; then
+                echo "just plone: use just plone zoe rehearsal [BASE]." >&2
+                exit 2
+            fi
+            work="$target/zoe/var/rehearsal"
+            if [ "$#" -eq 1 ]; then
+                # A relative BASE is relative to the directory of the call.
+                base="$(cd "{{ invocation_directory() }}" && cd "$1" && pwd)"
+                # The recipe deletes its work folder. A base there goes too.
+                mkdir -p "$work"
+                case "$base/" in
+                    "$(cd "$work" && pwd)"/*)
+                        echo "just plone: the base is in $work, which the rehearsal deletes." >&2
+                        exit 2
+                        ;;
+                esac
+            fi
+            rm -rf "$work"
+            mkdir -p "$work"
+            chmod 700 "$work"
+            fork="$work/fork"
+            # The `zoe` command of the zoedb of this build.
+            interpreter="$target/zoe/parts/instance/bin/interpreter"
+            # Write the configuration of an instance of the zoe scenario on
+            # the store STORE: $work/instance-NAME.conf, its zope.conf, with
+            # the blobs in STORE/blobs; $work/instance-NAME.ini, its
+            # wsgi.ini; and $work/instance-NAME, its bin/instance. The
+            # bin/instance of the scenario gives its own zope.conf to -C,
+            # and a second -C is an error.
+            launcher() {
+                local name="$work/instance-$1" store="$2"
+                local etc="$target/zoe/parts/instance/etc"
+                sed -e "s|^\( *\)path .*|\1path $store|" \
+                    -e "s|^\( *\)blob-dir .*|\1blob-dir $store/blobs|" \
+                    "$etc/zope.conf" >"$name.conf"
+                sed -e "s|^zope_conf = .*|zope_conf = $name.conf|" \
+                    "$etc/wsgi.ini" >"$name.ini"
+                sed -e "s|'-C', '[^']*'|'-C', '$name.conf'|" \
+                    -e "s|'-w', '[^']*'|'-w', '$name.ini'|" \
+                    "$instance" >"$name"
+                chmod 700 "$name"
+                if ! grep -q "^ *path $store\$" "$name.conf" ||
+                    ! grep -q "^zope_conf = $name.conf\$" "$name.ini" ||
+                    ! grep -qF "'-w', '$name.ini'" "$name"; then
+                    echo "just plone: the configuration of the instance has another form." >&2
+                    exit 1
+                fi
+            }
+            if [ "$#" -eq 1 ]; then
+                stand_in=0
+            else
+                # The stand-in: a copy of the ZOE store of the B5 fixture
+                # small, whose recorded version of the profile of Plone
+                # rehearsal.py lowers. The recipe builds the fixture once.
+                fixture="$(python3.13 plone/rehearsal.py fixture)"
+                if [ ! -f "$fixture/equivalence.json" ]; then
+                    echo "just plone: the stand-in needs the B5 fixture small; the recipe builds it"
+                    just plone zeo build
+                    just plone zoeclient build
+                    just bench plone prepare --preset small
+                fi
+                base="$work/stand-in"
+                cp -R "$fixture/store/zoe" "$base"
+                # The fixture can have the format of an older build.
+                "$interpreter" -m zoe migrate "$base"
+                launcher stand-in "$base"
+                "$work/instance-stand-in" run plone/rehearsal.py lower
+                stand_in=1
+            fi
+            # The base, and the blob directory of the base when it is not
+            # in the base. A fork records that directory.
+            folders=("$base")
+            if [ -n "${ZOE_BASE_BLOB_DIR:-}" ]; then
+                folders+=("$ZOE_BASE_BLOB_DIR")
+            fi
+            python3.13 plone/rehearsal.py hash "$work/before.json" "${folders[@]}"
+            # From here on, a failed step leaves its counts out of the
+            # report, and the report fails the recipe. The fork goes at the
+            # exit, also when a step fails.
+            trap 'stop; rm -rf "$fork"' EXIT
+            "$interpreter" -m zoe fork "$base" "$fork"
+            launcher fork "$fork"
+            "$work/instance-fork" run plone/set_admin.py || true
+            "$work/instance-fork" run plone/rehearsal.py upgrade "$work" || true
+            # Read each site over HTTP. When the instance stopped before the
+            # end of the read, another process answered on the port. A page
+            # can write, as the listing of content without `creators` does:
+            # plone.protect would then give its confirm page in place of the
+            # page. Without the check of plone.protect, the write goes to
+            # the fork, which the recipe deletes.
+            PLONE_CSRF_DISABLED=true "$work/instance-fork" console &
+            pid=$!
+            python3.13 plone/rehearsal.py read "$work" "http://127.0.0.1:$port" || true
+            if ! kill -0 "$pid" 2>/dev/null; then
+                echo "just plone: the instance of the fork stopped; is the port $port free?" >&2
+                rm -f "$work/read.json"
+            fi
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" || true
+            pid=""
+            "$interpreter" -m zoe verify --path "$fork" --blob-dir "$fork/blobs" \
+                --format json >"$work/verify.json" || true
+            python3.13 plone/rehearsal.py hash "$work/after.json" "${folders[@]}"
+            rm -rf "$fork"
+            # The last line of stdout is the JSON report.
+            python3.13 plone/rehearsal.py report "$work" "$stand_in"
+            ;;
         *)
-            echo "just plone: unknown command {{ command }}. Use start, build, check, suites, catalog, backends, creators or history." >&2
+            echo "just plone: unknown command {{ command }}. Use start, build, check, suites, catalog, backends, creators, history or rehearsal." >&2
             exit 2
             ;;
     esac
@@ -734,6 +870,13 @@ plone scenario="zoe" command="start" *args:
 # client runs, and builds `zoe` in release first.
 # `just bench replay report FILE` prints the report of a result, and
 # `just bench replay test` runs the tests of the replay.
+# `just bench replay conflicts` runs the stand-in of G6 (ADR 0068): a B5
+# run of the scenario `edit` on zoe-native with the conflict log of zoe
+# serve and the read sets on, then `zoe replay` for each recorded conflict.
+# It prints the count of the conflicts and the count that raised again, and
+# writes target/bench/replay/conflicts/<started>/conflicts.json. It needs
+# `just plone zoeclient build` and a fixture of B5, and builds `zoe` in
+# release first.
 # `just bench showcase` runs the publishable set on this machine: the
 # builds, the fixtures, the B5 runs of `small` and `medium` on `zeo` and
 # `zoe-native-qi-kv`, one B5 summary for each fixture, and the native gate
@@ -876,6 +1019,20 @@ _bench-replay *args:
     if [ "${1:-}" = report ]; then
         shift
         exec "${replay[@]}" python -m replay report "$@"
+    fi
+    if [ "${1:-}" = conflicts ]; then
+        shift
+        ZOE_BINARY="${ZOE_BINARY:-$(just _zoe release)}"
+        export ZOE_BINARY
+        # B5 runs in the environment of bench/plone, which finds the
+        # stand-in on PYTHONPATH. Locust loads greenlet, which links
+        # libstdc++.so.6: on Linux the shell gives its directory.
+        export UV_PROJECT_ENVIRONMENT="{{ justfile_directory() }}/target/bench/plone/venv"
+        if [ -n "${ZOE_CXX_LIBS:-}" ]; then
+            export LD_LIBRARY_PATH="$ZOE_CXX_LIBS${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        fi
+        export PYTHONPATH="{{ justfile_directory() }}/bench/replay/src"
+        exec uv run --locked --python 3.13 --project bench/plone python -m replay.conflicts "$@"
     fi
     if [ "${1:-}" != test ]; then
         run="${1:?just bench replay: give the directory of a B5 run that kept its store}"
@@ -1029,20 +1186,74 @@ docs:
 # Move each named package to its newest release in the lock file of each uv
 # project that locks it. A package that the pyproject.toml of a project names
 # and that its lock does not hold yet goes into the lock at its newest
-# release. The other packages and projects stay as they are. The lock of ci/
-# reads ci/sdk, which `dagger develop --mod ci` writes.
+# release. The lock of ci/ reads ci/sdk, which `dagger develop --mod ci`
+# writes. The other packages and projects stay as they are. Then move each
+# named crate in each Cargo.lock that holds it, to the newest release that
+# the requirements allow. cargo update can also resolve other crates of that
+# lock again. A package given as NAME==VERSION moves to VERSION, not to its
+# newest release, in each lock.
 lock +packages:
     #!/usr/bin/env bash
     set -euo pipefail
     for lock in $(git ls-files '*uv.lock'); do
         dir="$(dirname "$lock")"
-        for pkg in {{ packages }}; do
+        for arg in {{ packages }}; do
+            pkg="${arg%%==*}"
             if grep -qx "name = \"$pkg\"" "$lock" \
                 || grep -qE "^[[:space:]]*\"$pkg[][<>=!~; \"]" "$dir/pyproject.toml"; then
-                echo "== $dir: $pkg"
-                uv lock --directory "$dir" --upgrade-package "$pkg"
+                echo "== $dir: $arg"
+                uv lock --directory "$dir" --upgrade-package "$arg"
             fi
         done
+    done
+    for lock in $(git ls-files '*Cargo.lock'); do
+        for arg in {{ packages }}; do
+            pkg="${arg%%==*}"
+            precise=()
+            if [ "$pkg" != "$arg" ]; then
+                precise=(--precise "${arg#*==}")
+            fi
+            # A Cargo.lock can hold more than one version of a crate. cargo
+            # update needs the version when it does.
+            versions="$(awk -v n="name = \"$pkg\"" '$0 == n { getline; gsub(/version = |"/, ""); print }' "$lock")"
+            for version in $versions; do
+                echo "== $lock: $pkg@$version"
+                cargo update --manifest-path "$(dirname "$lock")/Cargo.toml" "$pkg@$version" "${precise[@]}"
+            done
+        done
+    done
+
+# Show the packages that require PACKAGE, up to the project, in each lock
+# file that holds it: the uv.lock files, the Cargo.lock files and the
+# package-lock.json of Loupe. The recipe reads the lock files and changes
+# nothing.
+why package:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    pkg="{{ package }}"
+    for lock in $(git ls-files '*uv.lock'); do
+        if grep -qx "name = \"$pkg\"" "$lock"; then
+            echo "== $lock"
+            uv tree --directory "$(dirname "$lock")" --frozen --invert --package "$pkg"
+        fi
+    done
+    for lock in $(git ls-files '*Cargo.lock'); do
+        # A Cargo.lock can hold more than one version of a crate. cargo tree
+        # needs the version when it does.
+        versions="$(awk -v n="name = \"$pkg\"" '$0 == n { getline; gsub(/version = |"/, ""); print }' "$lock")"
+        for version in $versions; do
+            echo "== $lock: $pkg@$version"
+            # The tree includes all targets. The GTK crates of Loupe are for
+            # Linux only.
+            cargo tree --locked --target all --manifest-path "$(dirname "$lock")/Cargo.toml" \
+                --invert "$pkg@$version"
+        done
+    done
+    for lock in $(git ls-files '*package-lock.json'); do
+        if grep -qF "node_modules/$pkg\"" "$lock"; then
+            echo "== $lock"
+            npm ls --prefix "$(dirname "$lock")" --package-lock-only --all "$pkg"
+        fi
     done
 
 # Run CI functions locally through Dagger. The default is check, test and docs.

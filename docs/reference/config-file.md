@@ -11,12 +11,14 @@ For each option, the first source that gives it wins:
 3. the configuration file;
 4. the default of the option.
 
+The key sources break this order. A key file or a key command that the command line or the file names wins over the variables `ZOE_ENCRYPTION_KEY_FILE`, `ZOE_ENCRYPTION_KEY_COMMAND` and `ZOE_ENCRYPTION_KEY`, which give the key of each store that names no source (ADR 0065, section 6).
+
 The stores add up. The server serves the store of `--path` under the storage name `1`, then the stores of `--storage`, then the stores of the `[storages.NAME]` tables of the file, in the order of their names. A storage name that comes twice is a usage error.
 
 ## Keys
 
 - The top-level keys are the long options of `zoe serve` without `--`, such as `listen` and `admin-listen` (see [The zoe command](cli.md#zoe-serve)). Three options are not keys: `config`, `storage` and `structural-merge-class`. The `[storages.NAME]` tables take the place of `--storage`, and the table `[structural-merge-classes]` the place of `--structural-merge-class`.
-- A key takes a string, an integer or a boolean, with the syntax of its option: `listen = "127.0.0.1:8100"`, `client-queue-size = 1000`, `feed-connections = 32`, `read-only = true`, `shutdown-timeout = "30s"`, `scrub-interval = "1d"`, `scrub-rate = "16MB"`. The keys of the catalog mirrors are `catalog-memory`, `catalog-window-tids`, `catalog-window-seconds`, `catalog-rebase-rows` and `catalog-wait`: `catalog-memory = "2GB"`, `catalog-wait = "1s"`. The guardrails of each store are `max-record-size`, `max-transaction-size`, `max-blob-size` and `staging-memory`: `max-record-size = "16MB"`, `staging-memory = 0`. The key `quota` is the quota of the store of `--path` only.
+- A key takes a string, an integer or a boolean, with the syntax of its option: `listen = "127.0.0.1:8100"`, `client-queue-size = 1000`, `feed-connections = 32`, `read-only = true`, `shutdown-timeout = "30s"`, `scrub-interval = "1d"`, `scrub-rate = "16MB"`. The keys of the catalog mirrors are `catalog-memory`, `catalog-window-tids`, `catalog-window-seconds`, `catalog-rebase-rows` and `catalog-wait`: `catalog-memory = "2GB"`, `catalog-wait = "1s"`. The guardrails of each store are `max-record-size`, `max-transaction-size`, `max-blob-size` and `staging-memory`: `max-record-size = "16MB"`, `staging-memory = 0`. The keys `quota`, `encryption-key-file` and `encryption-key-command` are for the store of `--path` only.
 - Each `[storages.NAME]` table adds a store under the storage name `NAME`.
 - The table `[structural-merge-classes]` gives the mode of classes of tier 1, as `CLASS = MODE`. When the command line or the twin gives `--structural-merge-class`, the server ignores this table.
 
@@ -26,7 +28,11 @@ The stores add up. The server serves the store of `--path` under the storage nam
 | `blob-dir` | `blobs` in `path` | The blob directory of the store, a string that is not empty. The store does not record it, so give the same one at each start. |
 | `read-only` | `false` | `true` or `false`. If true, the server serves this store for reads only. |
 | `pack-gc` | `true` | `true` or `false`. If false, a pack of this store removes old revisions only. A store packs with garbage collection only when this key and the option `pack-gc` are both true. |
+| `pack-retention` | the option `pack-retention` | An integer, 0 or more: the days of the retention window of each pack of this store. It wins over the option. |
 | `quota` | none: no quota | The quota of the store, 1 byte or more: a string with the syntax of `--quota`, such as `"50GB"`, or an integer of bytes. A vote that stores into the store while it holds its quota or more fails with `StorageError`, whose text names the storage and `quota`. |
+| `outbox-max-age` | the option `outbox-max-age` | The longest time that a consumer of the outbox of the store can fall behind: a string or an integer with the syntax of `--outbox-max-age`, such as `"7d"` or `604800`. It wins over the option for this store. |
+| `encryption-key-file` | none: the key of the variables | The file of the wrapping key of the store, a string that is not empty (see [Keys of an encrypted store](cli.md#keys-of-an-encrypted-store)). |
+| `encryption-key-command` | none: the key of the variables | The command that prints the wrapping key of the store, a string. A table gives one source at most. |
 
 A relative path is relative to the working directory of the server.
 
@@ -38,6 +44,7 @@ These are usage errors. The command exits with 2 before it opens or creates anyt
 - an unknown key, at the top level or in a table;
 - a value of the wrong type, or a value that its option refuses;
 - a `[storages.NAME]` table without `path`, or with an empty name;
+- a `[storages.NAME]` table with both `encryption-key-file` and `encryption-key-command`;
 - no store at all: no `--path`, no `--storage` and no table;
 - a storage name that comes twice.
 

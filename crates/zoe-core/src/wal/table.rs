@@ -1,5 +1,6 @@
 //! The unfolded table: the records, the blob records, the namespace ops,
-//! the expiry keys and the deltas of the backlog in memory, and the
+//! the expiry keys, the deltas and the messages of the backlog in memory,
+//! and the
 //! backlog itself (ADR 0056, section 7; ADR 0060, section 3). One
 //! `RwLock` holds the table. The leader inserts a whole batch under one
 //! write lock, and a slice of the fold leaves it under one write lock.
@@ -118,6 +119,10 @@ pub(super) struct Counters {
     pub(super) blobs: AtomicU64,
     /// The namespace ops of the backlog, ephemeral then durable.
     pub(super) kv: [AtomicU64; 2],
+    /// The messages of the backlog.
+    pub(super) messages: AtomicU64,
+    /// The ops of the marks of the backlog.
+    pub(super) marks: AtomicU64,
 }
 
 /// Return the index of `flavour` in the arrays of the table.
@@ -149,6 +154,8 @@ fn rows_of(entry: &LogEntry, op: &Op) -> u64 {
             let index = crate::format::text::txn_key_of(entry.key(op));
             op.key.len() + frame + index.map_or(0, |index| index.len())
         }
+        OpKind::Message | OpKind::Mark => op.key.len() + frame,
+        OpKind::Unmark => 0,
     };
     bytes as u64
 }
@@ -177,6 +184,10 @@ pub(super) struct Table {
     texts: BTreeMap<Vec<u8>, Place>,
     /// The keys of `text_txn` of the deltas. The key starts with the tid.
     text_txn: BTreeMap<Vec<u8>, ()>,
+    /// The messages, by key of `outbox`. The key holds the tid.
+    messages: BTreeMap<Vec<u8>, Place>,
+    /// The ops on the marks, by key of `pack_marks`, in tid order.
+    marks: BTreeMap<Vec<u8>, Vec<RowOp>>,
     /// The commits after the folded tid, in tid order.
     backlog: VecDeque<Commit>,
 }
@@ -208,7 +219,8 @@ impl Table {
         }
         let mut all_rows = 0;
         let number = self.base + self.entries.len() as u64;
-        let (mut ops, mut blobs, mut kv) = (0u64, 0u64, [0u64; 2]);
+        let (mut ops, mut blobs, mut kv, mut messages) = (0u64, 0u64, [0u64; 2], 0u64);
+        let mut marks = 0u64;
         for commit in commits {
             let mut records = 0;
             for op in &entry.ops[commit.ops.clone()] {
@@ -242,6 +254,24 @@ impl Table {
                             self.text_txn.insert(index, ());
                         }
                         self.texts.insert(key.to_vec(), place);
+                    }
+                    OpKind::Message => {
+                        self.messages.insert(entry.key(op).to_vec(), place);
+                        messages += 1;
+                    }
+                    OpKind::Mark | OpKind::Unmark => {
+                        let row = RowOp {
+                            tid: op.tid,
+                            frame: (op.kind == OpKind::Mark).then_some(place),
+                        };
+                        let key = entry.key(op);
+                        match self.marks.get_mut(key) {
+                            Some(ops) => ops.push(row),
+                            None => {
+                                self.marks.insert(key.to_vec(), vec![row]);
+                            }
+                        }
+                        marks += 1;
                     }
                     kind => {
                         let flavour = kind.flavour().expect("a namespace op");
@@ -279,6 +309,8 @@ impl Table {
         });
         counters.bytes.fetch_add(size, Ordering::AcqRel);
         counters.blobs.fetch_add(blobs, Ordering::AcqRel);
+        counters.messages.fetch_add(messages, Ordering::AcqRel);
+        counters.marks.fetch_add(marks, Ordering::AcqRel);
         for (count, added) in counters.kv.iter().zip(kv) {
             count.fetch_add(added, Ordering::AcqRel);
         }
@@ -314,6 +346,7 @@ impl Table {
     /// An entry leaves memory with its last commit.
     pub(super) fn remove_front(&mut self, n: usize, counters: &Counters) {
         let (mut ops, mut blobs, mut kv, mut freed) = (0u64, 0u64, [0u64; 2], 0u64);
+        let (mut messages, mut marks) = (0u64, 0u64);
         for _ in 0..n {
             let Some(commit) = self.backlog.pop_front() else {
                 break;
@@ -348,6 +381,22 @@ impl Table {
                         }
                         self.texts.remove(key);
                     }
+                    OpKind::Message => {
+                        self.messages.remove(entry.key(op));
+                        messages += 1;
+                    }
+                    OpKind::Mark | OpKind::Unmark => {
+                        let key = entry.key(op);
+                        if let Some(ops) = self.marks.get_mut(key) {
+                            if let Some(i) = ops.iter().position(|row| row.tid == op.tid) {
+                                ops.remove(i);
+                            }
+                            if ops.is_empty() {
+                                self.marks.remove(key);
+                            }
+                        }
+                        marks += 1;
+                    }
                     kind => {
                         let flavour = kind.flavour().expect("a namespace op");
                         let rows = &mut self.rows[index(flavour)];
@@ -377,6 +426,8 @@ impl Table {
             .bytes
             .fetch_sub(freed + OP_INDEX_BYTES * ops, Ordering::AcqRel);
         counters.blobs.fetch_sub(blobs, Ordering::AcqRel);
+        counters.messages.fetch_sub(messages, Ordering::AcqRel);
+        counters.marks.fetch_sub(marks, Ordering::AcqRel);
         for (count, removed) in counters.kv.iter().zip(kv) {
             count.fetch_sub(removed, Ordering::AcqRel);
         }
@@ -616,6 +667,54 @@ impl Table {
             .take(limit)
             .cloned()
             .collect()
+    }
+
+    /// Return the messages from `from` to `to` at or before `p`, in key
+    /// order, at most `limit` of them: the key and a copy of the frame of
+    /// each, or no bytes when `frames` is false.
+    pub(super) fn messages(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        p: Tid,
+        limit: usize,
+        frames: bool,
+    ) -> Vec<(Vec<u8>, Vec<u8>)> {
+        if empty_range(from, to) {
+            return Vec::new();
+        }
+        self.messages
+            .range::<[u8], _>((from, to))
+            .filter(|(key, _)| {
+                crate::format::outbox::split_message_key(key).is_some_and(|key| key.tid <= p)
+            })
+            .take(limit)
+            .map(|(key, place)| {
+                let frame = if frames {
+                    self.bytes(place).to_vec()
+                } else {
+                    Vec::new()
+                };
+                (key.clone(), frame)
+            })
+            .collect()
+    }
+
+    /// Return the last op at or before `p` of each mark from `from` to `to`,
+    /// in key order: the key, and a copy of the frame of a mark or `None`
+    /// for a removal.
+    pub(super) fn marks(&self, from: Bound<&[u8]>, to: Bound<&[u8]>, p: Tid) -> RowOps {
+        if empty_range(from, to) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (key, ops) in self.marks.range::<[u8], _>((from, to)) {
+            if let Some(op) = ops.iter().rev().find(|op| op.tid <= p) {
+                let frame = op.frame.as_ref().map(|place| self.bytes(place).to_vec());
+                out.push((key.clone(), frame));
+            }
+        }
+        out
     }
 
     /// Tell if the backlog wrote `key` of the index of the expiries at or

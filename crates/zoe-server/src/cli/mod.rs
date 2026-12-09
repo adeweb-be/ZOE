@@ -7,6 +7,15 @@
 //! Every option has a `ZOE_*` environment twin, and the help of the option
 //! names it. An option on the command line wins over its twin.
 //!
+//! The options of the wrapping key of an encrypted store are the
+//! exception (ADR 0065, section 6): `--encryption-key-file` and
+//! `--encryption-key-command` (`KeyArgs`) name the source of the store,
+//! and the environment gives the key of a store that names none:
+//! `ZOE_ENCRYPTION_KEY_FILE`, `ZOE_ENCRYPTION_KEY_COMMAND` or the key text
+//! in `ZOE_ENCRYPTION_KEY`. A source that the store names wins over the
+//! environment, and two sources of the environment fail. The core reads
+//! these variables (`zoe_core::crypt::resolve`), so clap does not.
+//!
 //! The report of a subcommand goes to stdout. A message goes to stderr.
 //! The exit code is [`SUCCESS`], [`FAILURE`] or [`USAGE`]. The command
 //! parses all its arguments before it opens a file, so a usage error
@@ -21,10 +30,13 @@ mod config;
 mod convert;
 mod export;
 mod feed;
+mod fork;
 mod mcp;
 mod migrate;
 mod pack;
+mod rekey;
 mod rename_class;
+mod replay;
 mod restore;
 mod scrub;
 mod serve;
@@ -34,10 +46,13 @@ use std::cell::Cell;
 use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+use zoe_core::crypt::WrappingKey;
 use zoe_core::{Clock, Options, Store, SystemClock, ZoeError};
+
+pub use replay::PythonResolver;
 
 /// A boolean option of the command line: `--NAME` is true, `--NAME=BOOL`
 /// takes `true`, `false`, `yes`, `no`, `on`, `off`, `1` or `0`, and so does
@@ -57,6 +72,52 @@ impl Boolish for clap::Arg {
             .default_value(if default { "true" } else { "false" })
             .value_parser(clap::builder::BoolishValueParser::new())
             .action(clap::ArgAction::Set)
+    }
+}
+
+/// The source of the wrapping key of an encrypted store (ADR 0065,
+/// section 6). Without an option, the key comes from the environment.
+#[derive(Debug, Args)]
+struct KeyArgs {
+    /// A file that holds the wrapping key of an encrypted store: 64
+    /// hexadecimal digits or the base64 of 32 bytes. Twin:
+    /// ZOE_ENCRYPTION_KEY_FILE.
+    ///
+    /// Without this option and --encryption-key-command, the key comes
+    /// from ZOE_ENCRYPTION_KEY_FILE, ZOE_ENCRYPTION_KEY_COMMAND or
+    /// ZOE_ENCRYPTION_KEY, the key text. Two of them fail the command. A
+    /// plain store takes no key.
+    #[arg(long, value_name = "PATH", conflicts_with = "encryption_key_command")]
+    encryption_key_file: Option<PathBuf>,
+
+    /// A command that prints the wrapping key of an encrypted store. Twin:
+    /// ZOE_ENCRYPTION_KEY_COMMAND.
+    ///
+    /// The command splits on white space into a program and its
+    /// arguments, and runs with no shell, with the standard input closed.
+    /// It prints the key on its standard output. A failure, a run of more
+    /// than 30 seconds or an output that is not a key fails the command.
+    #[arg(long, value_name = "COMMAND")]
+    encryption_key_command: Option<String>,
+}
+
+impl KeyArgs {
+    /// Return the wrapping key that the options or the environment give,
+    /// or `None`. A source that does not give a key fails.
+    fn key(&self) -> Result<Option<WrappingKey>, Failure> {
+        zoe_core::crypt::resolve(
+            self.encryption_key_file.as_deref(),
+            self.encryption_key_command.as_deref(),
+        )
+        .map_err(|error| Failure::Message(error.to_string()))
+    }
+
+    /// Return the default options of a store, with the wrapping key.
+    fn options(&self) -> Result<Options, Failure> {
+        Ok(Options {
+            encryption_key: self.key()?,
+            ..Options::default()
+        })
     }
 }
 
@@ -117,8 +178,8 @@ enum Command {
     /// tid, one JSON line each, from its admin port, and follow the new
     /// ones.
     Feed(feed::FeedArgs),
-    /// Drain a storage of zoe serve into maintenance mode, or resume it,
-    /// through its admin port.
+    /// Call the admin port of zoe serve: drain a storage into maintenance
+    /// mode or resume it, and manage the named consumers of its feed.
     Admin(admin::AdminArgs),
     /// Check the checksums, the blob files, the references and the classes
     /// of a store, or compare the dumps of a backup directory with it, and
@@ -129,7 +190,8 @@ enum Command {
     /// 1 on a fault.
     Scrub(scrub::ScrubArgs),
     /// Write a dump of a store into a backup directory: the full dump the
-    /// first time, then the transactions after the last dump.
+    /// first time, then the transactions after the last dump. The dumps of
+    /// an encrypted store are sealed under its key.
     Backup(backup::BackupArgs),
     /// Rebuild a store from the dumps of a backup directory.
     Restore(restore::RestoreArgs),
@@ -137,9 +199,12 @@ enum Command {
     /// --attribute names, as a Parquet file. Exit with 1 when a record of
     /// the class does not decode.
     Export(export::ExportArgs),
+    /// Make a fork of a store: a new store that reads the base as of a tid
+    /// and writes only in its own folder. Print the fork tid.
+    Fork(fork::ForkArgs),
     /// Move a store that no process holds to the format of this build:
-    /// ZOE format 3 to ZOE format 4. A store of ZOE format 4 stays as it
-    /// is.
+    /// ZOE format 4 or ZOE format 3 to ZOE format 5. A store of ZOE format
+    /// 5 stays as it is.
     Migrate(migrate::MigrateArgs),
     /// The tools of the catalogs of a store: rebuild-text rebuilds the
     /// text index of each registered catalog from the deltas.
@@ -148,6 +213,13 @@ enum Command {
     /// and new class names, without Python. Exit with 1 when the rename
     /// cannot change a record that names an old class.
     RenameClass(rename_class::RenameClassArgs),
+    /// Wrap the data key of an encrypted store under a new wrapping key.
+    /// No frame changes.
+    Rekey(rekey::RekeyArgs),
+    /// Raise a recorded conflict again on a fork of a store, or replay a
+    /// committed transaction there, and print what the vote does. Exit
+    /// with 1 when the replay does not raise the recorded conflict.
+    Replay(replay::ReplayArgs),
 }
 
 impl Command {
@@ -165,9 +237,12 @@ impl Command {
             Self::Backup(_) => "backup",
             Self::Restore(_) => "restore",
             Self::Export(_) => "export",
+            Self::Fork(_) => "fork",
             Self::Migrate(_) => "migrate",
             Self::Catalog(_) => "catalog",
             Self::RenameClass(_) => "rename-class",
+            Self::Rekey(_) => "rekey",
+            Self::Replay(_) => "replay",
         }
     }
 }
@@ -244,18 +319,14 @@ fn repair_line(path: &Path) -> String {
     format!("zoe {}: {}", COMMAND.get(), Store::repair_message(path))
 }
 
-/// Open the store in `path` read-only, with its blob files in `blob_dir`
-/// (`blobs` in `path` when `None`), for a command that reads the blob
-/// files, as `open_read_only` does.
+/// Open the store in `path` read-only, with `options`, for a command that
+/// reads the blob files, as `open_read_only` does. The blob files are in
+/// `Options::blob_dir`, or in `blobs` in `path` when it is `None`.
 ///
 /// A store with blob records whose blob directory has no layout file
 /// fails: that directory is not the one of the store (ADR 0027). The
 /// message names the blob directory and `--blob-dir`.
-fn open_with_blobs(path: &Path, blob_dir: Option<&Path>) -> Result<Store, Failure> {
-    let options = Options {
-        blob_dir: blob_dir.map(Path::to_path_buf),
-        ..Options::default()
-    };
+fn open_with_blobs(path: &Path, options: Options) -> Result<Store, Failure> {
     let store = open_read_only(path, options)?;
     store
         .check_blob_dir()
@@ -289,10 +360,17 @@ fn closed_by_reader(error: &io::Error) -> bool {
 /// The binary `zoe` and the console script of the `zoedb` wheel call this
 /// function. `zoe pack --days` reads the time of the system clock.
 pub fn main(args: Vec<OsString>) -> i32 {
+    main_with(args, None)
+}
+
+/// Run the `zoe` command with `args`, as [`main`] does, with the resolver
+/// of Python that `zoe replay --python` needs. The console script of the
+/// wheel gives it; the binary gives `None`, and `--python` then fails.
+pub fn main_with(args: Vec<OsString>, python: Option<&dyn PythonResolver>) -> i32 {
     match parse(args) {
         // Each write takes the lock of stdout. `zoe mcp` writes to stdout
         // from other threads, so the command does not hold the lock.
-        Ok(cli) => run(&cli, &SystemClock, &mut io::stdout()),
+        Ok(cli) => run_with(&cli, &SystemClock, &mut io::stdout(), python),
         Err(error) => usage(&error),
     }
 }
@@ -303,14 +381,25 @@ fn parse(args: Vec<OsString>) -> Result<Cli, clap::Error> {
     let mut command = Cli::command();
     let matches = command.try_get_matches_from_mut(&args)?;
     let cli = Cli::from_arg_matches(&matches).map_err(|error| error.format(&mut command))?;
-    if let Command::Export(options) = &cli.command {
-        export::check(options).map_err(|message| {
-            let subcommand = command.find_subcommand_mut("export");
+    let checked = match &cli.command {
+        Command::Export(options) => export::check(options).map_err(|message| ("export", message)),
+        Command::Pack(options) => pack::check(options).map_err(|message| ("pack", message)),
+        _ => Ok(()),
+    };
+    if let Err((name, message)) = checked {
+        return Err(match command.find_subcommand_mut(name) {
+            Some(subcommand) => subcommand.error(clap::error::ErrorKind::ValueValidation, message),
+            None => command.error(clap::error::ErrorKind::ValueValidation, message),
+        });
+    }
+    if let Command::Replay(options) = &cli.command {
+        replay::check(options).map_err(|message| {
+            let subcommand = command.find_subcommand_mut("replay");
             match subcommand {
                 Some(subcommand) => {
-                    subcommand.error(clap::error::ErrorKind::ValueValidation, message)
+                    subcommand.error(clap::error::ErrorKind::ArgumentConflict, message)
                 }
-                None => command.error(clap::error::ErrorKind::ValueValidation, message),
+                None => command.error(clap::error::ErrorKind::ArgumentConflict, message),
             }
         })?;
     }
@@ -335,7 +424,20 @@ fn usage(error: &clap::Error) -> i32 {
 
 /// Run the subcommand of `cli` with the time of `clock`. Write the report
 /// to `out` and a failure to stderr. Return the exit code.
+#[cfg(test)]
 fn run(cli: &Cli, clock: &dyn Clock, out: &mut dyn Write) -> i32 {
+    run_with(cli, clock, out, None)
+}
+
+/// Run the subcommand of `cli` with the time of `clock` and the resolver
+/// of Python `python` of `zoe replay --python`. Write the report to `out`
+/// and a failure to stderr. Return the exit code.
+fn run_with(
+    cli: &Cli,
+    clock: &dyn Clock,
+    out: &mut dyn Write,
+    python: Option<&dyn PythonResolver>,
+) -> i32 {
     let name = cli.command.name();
     COMMAND.set(name);
     let result = match &cli.command {
@@ -350,9 +452,12 @@ fn run(cli: &Cli, clock: &dyn Clock, out: &mut dyn Write) -> i32 {
         Command::Backup(args) => backup::run(args, out),
         Command::Restore(args) => restore::run(args, out),
         Command::Export(args) => export::run(args, out),
+        Command::Fork(args) => fork::run(args, out),
         Command::Migrate(args) => migrate::run(args, out),
         Command::Catalog(args) => catalog::run(args, out),
         Command::RenameClass(args) => rename_class::run(args, out),
+        Command::Rekey(args) => rekey::run(args, out),
+        Command::Replay(args) => replay::run(args, python, out),
     };
     // The console script runs this code in the Python process. Nothing
     // flushes stdout there when the process ends, so flush it here.
