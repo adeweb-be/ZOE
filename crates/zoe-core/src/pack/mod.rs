@@ -154,7 +154,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Bound::{Excluded, Included, Unbounded};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use zoe_pickle::{PersistentId, decode_class_name, persistent_ids};
@@ -261,7 +261,7 @@ pub struct ClassTotals {
 type Noted = Vec<(Tid, Vec<Oid>, Vec<(Vec<u8>, bool)>)>;
 
 /// The state that a pack shares with the finishes of its store.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct PackState {
     /// A pack holds this lock from start to end, so one pack runs at a
     /// time.
@@ -272,9 +272,10 @@ pub(crate) struct PackState {
     /// The tid of each `PackCap` that a holder holds.
     caps: Arc<Mutex<Caps>>,
     /// The waiter of the pauses between two steps, from the store clock.
-    /// The store keeps one for its life, so a wake before a pause is not
-    /// lost.
-    pause: OnceLock<PackWaker>,
+    /// The open makes it, and the store keeps it for its life, so a wake
+    /// before a pause is not lost, and a wake calls no method of the
+    /// clock.
+    pause: PackWaker,
     /// The test hook of the steps.
     #[cfg(feature = "testing")]
     hook: Mutex<StepHook>,
@@ -343,6 +344,19 @@ impl std::fmt::Debug for StepHook {
 }
 
 impl PackState {
+    /// Return the state of a store with no pack, whose pauses wait on
+    /// `waiter`.
+    pub(crate) fn new(waiter: Arc<dyn Waiter>) -> Self {
+        Self {
+            running: Mutex::default(),
+            written: Mutex::default(),
+            caps: Arc::default(),
+            pause: PackWaker(waiter),
+            #[cfg(feature = "testing")]
+            hook: Mutex::default(),
+        }
+    }
+
     /// Set the test hook of the steps.
     #[cfg(feature = "testing")]
     pub(crate) fn set_hook(&self, hook: Option<Arc<dyn Fn(StepKind, usize) + Send + Sync>>) {
@@ -531,14 +545,12 @@ impl Store {
     }
 
     /// Return the handle that ends the pause between two steps of a pack
-    /// or of a close of the windows of the store. The store keeps one
-    /// waiter of its clock for these pauses, so a wake before a pause
-    /// ends that pause at once.
+    /// or of a close of the windows of the store. The open makes one
+    /// waiter of the store clock for these pauses, and the store keeps it,
+    /// so a wake before a pause ends that pause at once. The call and a
+    /// wake call no method of the clock.
     pub fn pack_waker(&self) -> PackWaker {
-        self.packing
-            .pause
-            .get_or_init(|| PackWaker(self.clock.waiter()))
-            .clone()
+        self.packing.pause.clone()
     }
 
     /// Pack the store at `at`: remove the records that no reader at or

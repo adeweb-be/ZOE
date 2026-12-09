@@ -1363,6 +1363,9 @@ impl Store {
         if options.quota.is_some() {
             opened.backend.stored_bytes(&clock);
         }
+        // The waiter of the pauses of the packs. The open makes it, so a
+        // later wake never calls the clock.
+        let pauses = clock.waiter();
         Ok(Self {
             backend: opened,
             clock,
@@ -1380,7 +1383,7 @@ impl Store {
             pack_step: options.pack_step,
             pack_pause: options.pack_pause,
             repaired: false,
-            packing: PackState::default(),
+            packing: PackState::new(pauses),
             sequences: Sequences::default(),
             structural_merges: options.structural_merges,
             policy: Mutex::new(PolicyCache::default()),
