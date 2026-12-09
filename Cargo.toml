@@ -37,7 +37,7 @@ opentelemetry_sdk = { version = "0.33.1", default-features = false, features = [
 # the `zoe` binary links it, through the feature `parquet` of zoe-server.
 parquet = { version = "60.2", default-features = false }
 pyo3 = "0.30"
-redb = "4.3"
+redb = "4.5"
 # The seal of the frames of an encrypted store (ADR 0065): AES-256-GCM and the
 # random source of the system. rustls brings it into the binary and the wheel
 # already.
