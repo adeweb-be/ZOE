@@ -48,6 +48,7 @@ use tokio::sync::watch;
 use zoe_core::{Options, Store, ZoeError};
 
 use crate::admin::{self, Health, StoreHealth};
+use crate::conflicts::ConflictLog;
 use crate::feed::Feeds;
 use crate::protocol::scrub::Scrubber;
 use crate::protocol::{self, NamedStorage, Pool, ResolutionLog, Stopping, Storages};
@@ -91,6 +92,11 @@ pub enum Error {
     Tls(String),
     /// The resolution log does not open.
     ResolutionLog(PathBuf, io::Error),
+    /// The conflict log does not open.
+    ConflictLog(PathBuf, io::Error),
+    /// The conflict log is set, and the store of this storage is
+    /// encrypted.
+    SealedConflictLog(String),
 }
 
 impl fmt::Display for Error {
@@ -107,6 +113,14 @@ impl fmt::Display for Error {
             Self::ResolutionLog(path, error) => {
                 write!(f, "the resolution log {}: {error}", path.display())
             }
+            Self::ConflictLog(path, error) => {
+                write!(f, "the conflict log {}: {error}", path.display())
+            }
+            Self::SealedConflictLog(name) => write!(
+                f,
+                "storage {name}: an encrypted store refuses --conflict-log: \
+                 a record holds pickles in plain bytes"
+            ),
         }
     }
 }
@@ -248,6 +262,21 @@ impl Server {
             }
             None => None,
         };
+        // The conflict log opens before the stores too.
+        let conflict_log = match &options.conflict_log {
+            Some(path) => Some(Arc::new(
+                ConflictLog::open(
+                    path,
+                    options.conflict_log_size,
+                    options.structural_merges.clone(),
+                    options
+                        .staging_memory
+                        .unwrap_or_else(|| zoe_core::Options::default().staging_memory),
+                )
+                .map_err(|error| Error::ConflictLog(path.clone(), error))?,
+            )),
+            None => None,
+        };
         // This thread is not a thread of the runtime. Each store has its
         // own lock manager, and each storage its own invalidations.
         let mut storages = Vec::with_capacity(options.storages.len());
@@ -281,6 +310,11 @@ impl Server {
                         .blob_temp_dir()
                         .map_err(|error| Error::Store(storage.path.clone(), error))?;
                 }
+                // A record holds pickles in plain bytes, outside the sealed
+                // frames of an encrypted store (ADR 0068, section 4).
+                if conflict_log.is_some() && store.is_encrypted() {
+                    return Err(Error::SealedConflictLog(storage.name.clone()));
+                }
                 stores.push(StoreHealth {
                     name: storage.name.clone(),
                     no_stale_locks: store.lock_table_is_empty(),
@@ -289,6 +323,7 @@ impl Server {
                 let named = named
                     .read_only(read_only)
                     .resolution_log(resolution_log.clone())
+                    .conflict_log(conflict_log.clone())
                     .shared_blob_dir(options.shared_blob_dir)
                     .timeout(
                         !options.idle_timeout.is_zero() || !options.transaction_timeout.is_zero(),

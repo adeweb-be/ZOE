@@ -31,7 +31,7 @@ from ZODB.POSException import (
 from ZODB.utils import z64
 
 from zoe import zodb
-from zoe.config import prefetch_references
+from zoe.config import client_read_sets, prefetch_references
 from zoe.zeo._asyncio import (
     _KV,
     _LOCK_INTENT,
@@ -461,6 +461,13 @@ class _NativeClientStorage(zodb._IntentOwners, ClientStorage):
     default, takes the value of `ZOE_PREFETCH_REFERENCES`, else true. The
     key `prefetch-references` of `<zoeclient>` gives it.
 
+    `read_sets` and `read_sets_limit` are those of `zoe.Storage` (ADR
+    0068): the share of the transactions that send their read set, and the
+    most pairs of one read set. None takes the value of `ZOE_READ_SETS` and
+    `ZOE_READ_SETS_LIMIT`, else 0 and 4,000. A read-only client samples
+    nothing: its `read_sets` is 0. The keys `read-sets` and
+    `read-sets-limit` of `<zoeclient>` give them.
+
     `_native_reader` is the key `native-reader` of `<zoeclient>`, kept as
     `native_reader`: when it is true, the default, `zoe.reader.install`
     and `zoe.plone` give the reader of ZOE to the connections of a database
@@ -509,6 +516,8 @@ class _NativeClientStorage(zodb._IntentOwners, ClientStorage):
         native=True,
         early_locks=False,
         early_lock_classes=None,
+        read_sets=None,
+        read_sets_limit=None,
         _ssl_section=None,
         _prefetch_references=None,
         _native_reader=True,
@@ -520,6 +529,7 @@ class _NativeClientStorage(zodb._IntentOwners, ClientStorage):
         given = dict(locals())
         # A bad twin raises before the client connects too.
         prefetch = prefetch_references(_prefetch_references)
+        rate, limit = client_read_sets(read_sets, read_sets_limit)
         fall_back = self.__dict__.pop("_fall_back", False) and wait
         cache_path = _native_cache_path(cache, var, client, storage)
         if ssl is not None:
@@ -539,6 +549,9 @@ class _NativeClientStorage(zodb._IntentOwners, ClientStorage):
         self._storage = storage
         self._read_only = bool(read_only)
         self._read_only_fallback = bool(read_only_fallback)
+        # The read sets (ADR 0068). A read-only client samples nothing.
+        self.read_sets = 0.0 if self._read_only else rate
+        self.read_sets_limit = limit
         self.native_reader = bool(_native_reader)
         self._server_addr = None
         self._client_label = None
@@ -622,6 +635,8 @@ class _NativeClientStorage(zodb._IntentOwners, ClientStorage):
         self._init_intents()
         if self._early_lock_classes:
             zodb.install()
+        if self.read_sets > 0:
+            zodb.install_read_sets()
         try:
             if wait:
                 # The connect and the verification of a cache file share one

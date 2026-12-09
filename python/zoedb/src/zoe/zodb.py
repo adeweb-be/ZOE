@@ -1,4 +1,5 @@
-"""ZODB integration: early write-intent locks (ADR 0045).
+"""ZODB integration: early write-intent locks (ADR 0045) and the read sets
+(ADR 0068).
 
 With `early-locks on`, an object of a hot class, a class that
 `early-lock-classes` names, takes its intent lock when its state loads,
@@ -42,17 +43,38 @@ transaction of the storage, and its end releases them. The end of a
 transaction that did not commit through `tpc_begin` releases them too, with
 an implicit or an explicit transaction manager, and so does the close of
 the connection, which also turns its hot objects into ghosts.
+
+A storage with `read_sets` above 0 samples that share of the transactions
+of its connections: a sampled transaction sends its read set in its
+extension, under the key `READ_SET`. `install_read_sets()` puts the methods
+of `ReadSetConnection` on `ZODB.Connection.Connection`, once per process; a
+writable storage with `read_sets` above 0 calls it when it opens. A
+connection of a storage with `read_sets` at 0, a historical connection and
+a connection of a read-only storage sample nothing, and their transactions
+send nothing more.
 """
 
 import logging
+import random
 import re
 import threading
 
+from persistent import Persistent
+from ZODB._compat import _protocol, dumps
 from ZODB.blob import Blob
 from ZODB.Connection import Connection
 from ZODB.POSException import ConflictError, StorageTransactionError
 
-__all__ = ["LockingConnection", "hot_classes", "install"]
+__all__ = [
+    "READ_SET",
+    "LockingConnection",
+    "ReadSetConnection",
+    "hot_classes",
+    "install",
+    "install_read_sets",
+    "read_sets_limit",
+    "read_sets_rate",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -417,3 +439,210 @@ def install():
             _replaced[name] = getattr(Connection, name)
             setattr(Connection, name, LockingConnection.__dict__[name])
         _installed = True
+
+
+# The read sets (ADR 0068, section 1).
+#
+# A sampled transaction sends its read set in the transaction extension,
+# under the key `READ_SET`: each oid that the transaction read, with the
+# serial that it read, 16 bytes a pair, in oid order. The read set holds
+# oids and serials only: no user, no class and no pickle.
+#
+# The transaction reads most objects from the object cache of its
+# connection, with no call of the connection. So the connection cannot
+# count the reads. The cache of `persistent` keeps its live objects in a
+# ring, and each access of an object moves it to the newest end. At the
+# start of a sampled transaction, a mark goes to the newest end of the
+# ring. At `tpc_begin`, each object after the mark is an object that the
+# transaction read or loaded.
+
+READ_SET = "zoe.read_set"
+
+# The most pairs of one read set, the default of `read_sets_limit` and its
+# most.
+READ_SETS_LIMIT = 4000
+
+# The most bytes of the pickled extension of a transaction that sends a
+# read set. A longer extension goes without the read set.
+_EXTENSION_BYTES = 65_535
+
+# The oid of the mark. ZOE reserves this oid, so no record has it.
+_MARK_OID = b"\xff" * 8
+
+_Z64 = b"\0" * 8
+
+
+def read_sets_rate(value):
+    """Return the sampling rate of the read sets, a float from 0 to 1.
+
+    `value` is a number, or None for 0: no transaction sends a read set.
+    Another value raises `ValueError`.
+    """
+    if value is None:
+        return 0.0
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"read_sets: {value!r} is not a number from 0 to 1")
+    rate = float(value)
+    if not 0.0 <= rate <= 1.0:
+        raise ValueError(f"read_sets: {value!r} is not a number from 0 to 1")
+    return rate
+
+
+def read_sets_limit(value):
+    """Return the most pairs of one read set, an int from 1 to 4,000.
+
+    `value` is an int, or None for 4,000. Another value raises
+    `ValueError`.
+    """
+    if value is None:
+        return READ_SETS_LIMIT
+    valid = (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 1 <= value <= READ_SETS_LIMIT
+    )
+    if not valid:
+        raise ValueError(
+            f"read_sets_limit: {value!r} is not a count of pairs from 1 to"
+            f" {READ_SETS_LIMIT}"
+        )
+    return value
+
+
+class _Mark(Persistent):
+    """The mark of the start of a sampled transaction in the cache ring."""
+
+
+class _Reads:
+    """The read set of the transactions of one connection."""
+
+    def __init__(self, rate, limit):
+        self.rate = rate
+        self.limit = limit
+        self.mark = None
+
+    def begin(self, connection):
+        """Remove the mark of the transaction before. Draw the sample of the
+        new transaction, and put a new mark when it is sampled."""
+        self.end(connection)
+        if random.random() >= self.rate:
+            return
+        mark = _Mark()
+        mark._p_oid = _MARK_OID
+        mark._p_jar = connection
+        connection._cache[_MARK_OID] = mark
+        self.mark = mark
+
+    def end(self, connection):
+        """Remove the mark from the cache."""
+        mark, self.mark = self.mark, None
+        if mark is None:
+            return
+        try:
+            del connection._cache[_MARK_OID]
+        except KeyError:
+            pass
+
+    def pairs(self, connection):
+        """Return the read set of the transaction as bytes, or None when the
+        transaction is not sampled, the cache turned the mark into a ghost,
+        or the read set holds more pairs than the limit."""
+        mark = self.mark
+        if mark is None or mark._p_status == "ghost":
+            # A ghost mark: the start of the transaction is lost.
+            return None
+        items = connection._cache.lru_items()
+        place = len(items) - 1
+        while place >= 0 and items[place][0] != _MARK_OID:
+            place -= 1
+        read = {}
+        for oid, obj in items[place + 1 :]:
+            serial = obj._p_serial
+            if serial != _Z64:
+                read[oid] = serial
+        if len(read) > self.limit:
+            return None
+        return b"".join(oid + read[oid] for oid in sorted(read))
+
+
+def _reads(connection):
+    """Return the read sets of `connection`, or None when it samples
+    nothing: its storage has `read_sets` at 0 or is read-only, or the
+    connection is historical."""
+    reads = connection.__dict__.get("_zoe_reads")
+    if reads is not None:
+        return reads
+    db = connection._db
+    storage = getattr(db, "storage", None) if db is not None else None
+    rate = getattr(storage, "read_sets", 0.0) or 0.0
+    if rate <= 0.0 or connection.before is not None or storage.isReadOnly():
+        return None
+    limit = getattr(storage, "read_sets_limit", READ_SETS_LIMIT)
+    reads = connection.__dict__["_zoe_reads"] = _Reads(rate, limit)
+    return reads
+
+
+# The methods of `Connection` that `install_read_sets` replaced, from the
+# time of the install. Until then, the methods of ZODB.
+_READ_NAMES = ("newTransaction", "tpc_begin", "close")
+_read_replaced = {name: getattr(Connection, name) for name in _READ_NAMES}
+
+
+class ReadSetConnection(Connection):
+    """A ZODB `Connection` that sends the read set of a sampled transaction
+    in its extension.
+
+    `tpc_begin` gives the storage a copy of the extension of the
+    transaction with the read set, and leaves the extension of the
+    transaction as it is: another connection of the transaction, or a retry
+    of it, does not see the read set of this one.
+    """
+
+    def newTransaction(self, transaction, sync=True):
+        result = _read_replaced["newTransaction"](self, transaction, sync)
+        reads = _reads(self)
+        if reads is not None:
+            reads.begin(self)
+        return result
+
+    def tpc_begin(self, transaction):
+        reads = self.__dict__.get("_zoe_reads")
+        pairs = None
+        if reads is not None:
+            pairs = reads.pairs(self)
+            reads.end(self)
+        if pairs is None:
+            return _read_replaced["tpc_begin"](self, transaction)
+        given = transaction.extension
+        extension = dict(given)
+        extension[READ_SET] = pairs
+        if len(dumps(extension, _protocol)) > _EXTENSION_BYTES:
+            return _read_replaced["tpc_begin"](self, transaction)
+        transaction.extension = extension
+        try:
+            return _read_replaced["tpc_begin"](self, transaction)
+        finally:
+            transaction.extension = given
+
+    def close(self, primary=True):
+        reads = self.__dict__.get("_zoe_reads")
+        if reads is not None:
+            reads.end(self)
+        return _read_replaced["close"](self, primary)
+
+
+_read_installed = False
+
+
+def install_read_sets():
+    """Put the methods of `ReadSetConnection` on `ZODB.Connection.Connection`,
+    once per process. The methods that it replaces are those that
+    `Connection` has at this call."""
+    global _read_installed
+    with _install_lock:
+        if _read_installed:
+            return
+        for name in _READ_NAMES:
+            _read_replaced[name] = getattr(Connection, name)
+            setattr(Connection, name, ReadSetConnection.__dict__[name])
+        _read_installed = True

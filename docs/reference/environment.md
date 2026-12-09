@@ -9,14 +9,14 @@ A twin gives a value only when its option or key is not set: the command line an
 
 The twins of the key sources follow another rule (ADR 0065, section 6). The store reads `ZOE_ENCRYPTION_KEY_FILE`, `ZOE_ENCRYPTION_KEY_COMMAND` and `ZOE_ENCRYPTION_KEY` itself, for every store that the process opens and whose option, key, table or argument names no source. So a source that the configuration file of `zoe serve` names wins over them too. Two of them fail the open. `python -m zoe.serve` keeps them in the environment of the server.
 
-One twin can serve several readers. For example, `ZOE_PATH` gives the store of each `zoe` subcommand and of the `<zoe>` section in the same environment. `<zoeclient>` has one twin, `ZOE_PREFETCH_REFERENCES`, which `zoe.zeo.ClientStorage` reads too; its other keys have none, as `<zeoclient>` has none. `python -m zoe.serve` removes from the environment of the server the twin of each key that its `<zoe-server>` section sets.
+One twin can serve several readers. For example, `ZOE_PATH` gives the store of each `zoe` subcommand and of the `<zoe>` section in the same environment. `<zoeclient>` has three twins, `ZOE_PREFETCH_REFERENCES`, `ZOE_READ_SETS` and `ZOE_READ_SETS_LIMIT`, which `zoe.zeo.ClientStorage` reads too; its other keys have none, as `<zeoclient>` has none. `python -m zoe.serve` removes from the environment of the server the twin of each key that its `<zoe-server>` section sets.
 
 ## Twins
 
 | Variable | Read by | Value |
 | --- | --- | --- |
 | `ZOE_PATH` | every `zoe` subcommand, `<zoe>` | the directory of the store |
-| `ZOE_BLOB_DIR` | `zoe convert`, `zoe serve`, `zoe mcp`, `zoe verify`, `zoe scrub`, `<zoe>` | the blob directory of the store |
+| `ZOE_BLOB_DIR` | `zoe convert`, `zoe serve`, `zoe mcp`, `zoe verify`, `zoe scrub`, `zoe replay`, `<zoe>` | the blob directory of the store |
 | `ZOE_BACKEND` | `<zoe>` | the backend of the store: `redb` |
 | `ZOE_LOCK_TIMEOUT` | `zoe serve`, `<zoe>` | the longest lock wait of a vote, in whole seconds |
 | `ZOE_EARLY_LOCKS` | `<zoe>` | a boolean: early write-intent locks of the hot classes |
@@ -32,6 +32,10 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_STRUCTURAL_MERGE_CLASSES` | `zoe serve`, `<zoe>` | `CLASS=MODE` pairs separated by commas |
 | `ZOE_POSTING_DICTS` | `zoe serve`, `<zoe>` | the mode of the rules of ADR 0042: `on`, `shadow` or `off` |
 | `ZOE_RESOLUTION_LOG` | `zoe serve`, `<zoe>` | the file of the resolution log |
+| `ZOE_CONFLICT_LOG` | `zoe serve`, `zoe replay`, `<zoe>` | the conflict log: the file of the records of the conflicts of the votes (ADR 0068); an encrypted store refuses it |
+| `ZOE_CONFLICT_LOG_SIZE` | `zoe serve`, `<zoe>` | the bound of the length of the conflict log, as a byte size such as `1GB`; `1GB` when not set |
+| `ZOE_READ_SETS` | `<zoe>`, `<zoeclient>`, `zoe.zeo.ClientStorage` | the share of the transactions of a Connection that send their read set, a number from 0 to 1 (ADR 0068); `0` when not set |
+| `ZOE_READ_SETS_LIMIT` | `<zoe>`, `<zoeclient>`, `zoe.zeo.ClientStorage` | the most pairs of one read set, from 1 to 4,000; `4000` when not set |
 | `ZOE_NATIVE_READER` | `<zoe>` | a boolean: the connections of a database on the storage decode their records with the reader of ZOE (ADR 0057); `true` when not set |
 | `ZOE_CATALOG_MEMORY` | `zoe serve`, `<zoe>` | the bound of the memory of the catalog mirrors of each store, as a byte size such as `2GB` (ADR 0059); `2GB` when not set |
 | `ZOE_CATALOG_WINDOW_TIDS` | `zoe serve`, `<zoe>` | the newer change sets past which a change set leaves the mirror window; `10000` when not set |
@@ -83,7 +87,7 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_STORAGE_NAME` | `zoe feed`, `zoe admin` | the storage name: of the feed and of a call of the consumers, `1` when not set; of a drain and a resume, every storage when not set |
 | `ZOE_AFTER` | `zoe feed`, `zoe admin subscribe` | the tid after which the feed starts, or the position of a new named consumer of the feed |
 | `ZOE_CONSUMER` | `zoe feed`, `zoe admin subscribe`, `acknowledge`, `unsubscribe` | the name of the named consumer of the feed |
-| `ZOE_TID` | `zoe admin acknowledge` | the tid of the last transaction that the named consumer handled |
+| `ZOE_TID` | `zoe admin acknowledge`, `zoe replay` | the tid of the last transaction that the named consumer handled; the committed transaction that `zoe replay` replays |
 | `ZOE_TIMEOUT` | `zoe admin drain` | the time that the voted transactions of a drain have to finish; the shutdown timeout of the server when not set |
 | `ZOE_MAP` | `zoe rename-class` | the map of the old and the new class names |
 | `ZOE_PARQUET` | `zoe export` | the Parquet file to write |
@@ -95,6 +99,13 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_BASE` | `zoe fork` | the directory of the base store |
 | `ZOE_AT` | `zoe fork` | the tid of the fork: the newest tid of the base at or before it; the last tid when not set |
 | `ZOE_BASE_BLOB_DIR` | `zoe fork` | the blob directory of the base, when it is not `blobs` in the base |
+| `ZOE_FORK` | `zoe replay` | the directory of the new fork of a replay |
+| `ZOE_CONFLICT` | `zoe replay` | the id of the record of the conflict log to replay |
+| `ZOE_LIST` | `zoe replay` | a boolean: print one line for each record of the conflict log |
+| `ZOE_OID` | `zoe replay` | with `ZOE_LIST`, the oid of the records to print |
+| `ZOE_SINCE` | `zoe replay` | with `ZOE_LIST`, the tid or the UTC time of the first record to print |
+| `ZOE_PYTHON` | `zoe replay` | a boolean: vote with the resolver of ZODB in Python; the console script only |
+| `ZOE_PYTHON_SCRIPT` | `zoe replay` | the Python file to run on the fork before the abort |
 | `ZOE_ENCRYPTION_KEY_FILE` | each `zoe` subcommand that takes a key, `<zoe>`, `zoe://`, `zoe.Storage`, `zoe.fork` | the file of the wrapping key of each store that names no source (see [Keys of an encrypted store](cli.md#keys-of-an-encrypted-store)) |
 | `ZOE_ENCRYPTION_KEY_COMMAND` | the readers of `ZOE_ENCRYPTION_KEY_FILE` | the command that prints the wrapping key of each store that names no source |
 | `ZOE_NEW_ENCRYPTION_KEY_FILE` | `zoe rekey` | the file of the new wrapping key |

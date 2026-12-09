@@ -28,7 +28,8 @@ zoe.Storage(
     structural_merge_classes=None, posting_dicts=None, resolution_log=None, early_locks=False,
     early_lock_classes=None, native_reader=True, outbox_max_age=None,
     encryption_key_file=None, encryption_key_command=None, plain_blob_dir=None,
-    plain_blob_cache_size=None,
+    plain_blob_cache_size=None, read_sets=None, read_sets_limit=None, conflict_log=None,
+    conflict_log_size=None,
 )
 ```
 
@@ -54,6 +55,10 @@ A ZODB storage in the directory `path`, in this process. The open creates the di
 | `structural_merge_classes` | `None` | A dict of class, as `module.name`, to its own mode of tier 1. |
 | `posting_dicts` | `None`, `"off"` | The mode of the posting-dict rule and the first-key rule of ADR 0042. |
 | `resolution_log` | `None` | A file that gets one JSON line for each result of tier 1. A shadow mode without it raises `ValueError`. |
+| `read_sets` | `None`, 0 | The share of the transactions of a Connection that send their read set in the transaction extension, a number from 0 to 1 (ADR 0068). With 0, a transaction does and sends nothing more. A read-only storage sends none. Another value raises `ValueError`. |
+| `read_sets_limit` | `None`, 4,000 | The most pairs of an oid and a serial of one read set, an `int` from 1 to 4,000. A longer read set is not sent. Another value raises `ValueError`. |
+| `conflict_log` | `None` | A file that gets one record for each conflict of a vote of the storage, with the pickles of the transaction, for `zoe replay` (ADR 0068). The storage creates it with the mode 0600, opens it in append mode and never syncs it. A conflict that `_p_resolveConflict` refuses gets a record too. A key source or an encrypted store raises `ValueError`. A read-only storage opens no file. |
+| `conflict_log_size` | `None`, 1 GiB | The most bytes of the file of `conflict_log`, an `int`, 1 or more. A record that would pass it is not written, and the logger `zoe.storage` gets one warning. |
 | `early_locks` | `False` | Turn on the early write-intent locks of ADR 0044, part B, for the classes of `early_lock_classes`. |
 | `early_lock_classes` | `None` | The hot classes, each as `module.name`. Each must be a leaf record. A class of tier 1 raises `ValueError`. |
 | `native_reader` | `True` | With `True`, `zoe.reader.install` and `zoe.plone` give the reader of ZOE to the connections of a database on the storage; with `False`, they give nothing. The storage keeps it as the attribute `native_reader`. |
@@ -134,7 +139,7 @@ A subclass of `StorageError`. The text index of a catalog cannot answer a text q
 
 | Name | What it is |
 | --- | --- |
-| `ClientStorage(*args, native=None, early_locks=False, early_lock_classes=None, **kw)` | A subclass of `ZEO.ClientStorage.ClientStorage`, with the same arguments. `<zoeclient>` opens it. By default, the native client of the Rust crate `zoe-client` runs inside. `native=False` keeps the asyncio client of ZEO. A subclass of `ClientStorage` keeps the asyncio client of ZEO, and `native=True` on it raises `TypeError`. `early_locks=True` needs the native client. The instance keeps the key `native-reader` of `<zoeclient>` as `native_reader`, `True` by default. |
+| `ClientStorage(*args, native=None, early_locks=False, early_lock_classes=None, **kw)` | A subclass of `ZEO.ClientStorage.ClientStorage`, with the same arguments. `<zoeclient>` opens it. By default, the native client of the Rust crate `zoe-client` runs inside. `native=False` keeps the asyncio client of ZEO. A subclass of `ClientStorage` keeps the asyncio client of ZEO, and `native=True` on it raises `TypeError`. `early_locks=True` needs the native client. The instance keeps the key `native-reader` of `<zoeclient>` as `native_reader`, `True` by default. Both modes take `read_sets` and `read_sets_limit`, as `zoe.Storage` does, and read `ZOE_READ_SETS` and `ZOE_READ_SETS_LIMIT` when they are not given; a read-only client sends no read set. |
 | `ClientStorage.sequence(name)` | The sequence `name` of the store, a `Sequence`. It needs a server that accepted the extension `sequences`. |
 | `ClientStorage.kv_supported()`, `kv_get`, `kv_scan`, `kv_generation`, `kv_set`, `kv_delete` | The KV namespaces of the store, as on `zoe.Storage`. They need a server that accepted the extension `kv`. Without it, each raises `ZODB.POSException.Unsupported`, and `kv_supported()` returns `False`. |
 | `ClientStorage.catalog_query(catalog, tid, plan, overlay=None)` | The native mode only: a catalog query of the catalog mirror of `zoe serve`, through the extension `catalog_query` (ADR 0059, section 9), with the arguments and the reply of `zoe.Storage.catalog_query`, the transaction overlay included. `rows` keeps the msgpack of each row until the row is read. A plan or an overlay of another form raises `ValueError`, and the connection stays open. Without the extension, it raises `ZODB.POSException.Unsupported`. The asyncio mode has no such method. |
@@ -223,6 +228,15 @@ A policy is a dict with the key `classes` and, as switches, `structural_merges`,
 | `LockingConnection` | A ZODB `Connection` that takes the early write-intent locks of the hot classes of its storage. |
 | `hot_classes(early_locks, classes)` | Return the hot classes of a storage, as a frozenset of `module.name`, or `None` when `early_locks` is false. |
 | `install()` | Put the methods of `LockingConnection` on `ZODB.Connection.Connection`, once per process. A storage with early locks calls it at its open. |
+| `READ_SET` | `"zoe.read_set"`, the key of the read set in the transaction extension (ADR 0068): 8 bytes of an oid and 8 bytes of its serial for each pair, in oid order. |
+| `ReadSetConnection` | A ZODB `Connection` that sends the read set of a sampled transaction to its storage, in a copy of the extension of the transaction. |
+| `install_read_sets()` | Put the methods of `ReadSetConnection` on `ZODB.Connection.Connection`, once per process. A storage with `read_sets` above 0 calls it at its open. |
+
+## `zoe.replay`
+
+| Name | What it is |
+| --- | --- |
+| `vote(fork, line, script=None)` | The vote of `zoe replay --python` (ADR 0068, section 5). Open the fork in the directory `fork` with the modes of the record `line`, one line of a conflict log, store the transaction of the record on a ZODB database, vote with the resolver of ZODB and abort. Run the Python file `script` before the abort, with the globals `db`, `record` and `raised`. Return the raised conflict as `(error, oid, class_name, serials)`, or `None` when the vote passed. The console script `zoe` calls it; a site does not. |
 
 ## `zoe.reader`
 

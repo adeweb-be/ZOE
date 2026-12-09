@@ -279,6 +279,21 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
     the default, `zoe.reader.install` and `zoe.plone` give the reader of ZOE
     to the connections of a database on the storage (ADR 0057). The storage
     keeps it as `native_reader` and does not read it otherwise.
+
+    The read sets and the records of conflicts (ADR 0068): `read_sets` is
+    the share of the transactions, from 0 to 1, that send their read set,
+    the oids that they read with their serials, in their extension under
+    the key `zoe.zodb.READ_SET`; 0, the default, sends none. A writable
+    storage with `read_sets` above 0 puts the methods of
+    `zoe.zodb.ReadSetConnection` on the `Connection` of ZODB. A read-only
+    storage samples nothing: its `read_sets` is 0. `read_sets_limit` is the
+    most pairs of one read set, from 1 to 4,000, the default: a larger read
+    set is not sent. `conflict_log` is a file that gets one record of each
+    conflict of a vote, with the pickles that the transaction stored, for
+    `zoe replay`; `conflict_log_size` is its bound in bytes, 1 GiB by
+    default. An encrypted store, or a key source, refuses `conflict_log`
+    with `ValueError` before the open: a record holds pickles in plain
+    bytes.
     """
 
     def __new__(
@@ -288,10 +303,15 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
         early_locks=False,
         early_lock_classes=None,
         native_reader=True,
+        read_sets=None,
+        read_sets_limit=None,
         **options,
     ):
-        # A bad list of hot classes raises before the store opens.
+        # A bad list of hot classes or a bad setting of the read sets
+        # raises before the store opens.
         zodb.hot_classes(early_locks, early_lock_classes)
+        zodb.read_sets_rate(read_sets)
+        zodb.read_sets_limit(read_sets_limit)
         return super().__new__(cls, path, **options)
 
     def __init__(
@@ -302,9 +322,17 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
         early_locks=False,
         early_lock_classes=None,
         native_reader=True,
+        read_sets=None,
+        read_sets_limit=None,
         **options,
     ):
         self.native_reader = bool(native_reader)
+        # A read-only storage commits nothing, so it samples nothing.
+        rate = zodb.read_sets_rate(read_sets)
+        self.read_sets = 0.0 if self.isReadOnly() else rate
+        self.read_sets_limit = zodb.read_sets_limit(read_sets_limit)
+        if self.read_sets > 0:
+            zodb.install_read_sets()
         # The extension opens the store. Keep the blob directory for cleanup.
         self._blob_dir = None if blob_dir is None else os.path.abspath(blob_dir)
         # A read-only storage writes nothing, so it takes no early lock.
@@ -390,14 +418,24 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
         resolved: it raises `ReadConflictError`. A failed first vote
         releases the locks. An error during the resolution or the second
         vote aborts the transaction, and that releases the locks.
+
+        With `conflict_log`, a `ConflictError` of the resolution writes the
+        record of the side `client`, with the oids that did not resolve.
         """
         conflicts = self._vote_resolving(transaction, self._crs_untransform_record_data)
         resolved = self._natively_resolved(transaction)
         if not conflicts:
             return resolved
         try:
-            for oid, committed, read, committed_data, data in conflicts:
-                data = self._resolve(oid, committed, read, data, committed_data)
+            for place, (oid, committed, read, committed_data, data) in enumerate(
+                conflicts
+            ):
+                try:
+                    data = self._resolve(oid, committed, read, data, committed_data)
+                except ConflictError as error:
+                    unresolved = [conflict[0] for conflict in conflicts[place:]]
+                    self._record_unresolved(transaction, error, unresolved)
+                    raise
                 self.store(oid, committed, data, "", transaction)
             super().tpc_vote(transaction)
         except BaseException:
@@ -407,6 +445,21 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
             self.tpc_abort(transaction)
             raise
         return resolved + [conflict[0] for conflict in conflicts]
+
+    def _record_unresolved(self, transaction, error, unresolved):
+        """Write the record of the conflict `error` of the resolution of
+        `transaction`, the side `client`, when the storage has a conflict
+        log. `unresolved` gives the oids that did not resolve."""
+        kind = type(error)
+        serials = getattr(error, "serials", None)
+        self._conflict_unresolved(
+            transaction,
+            f"{kind.__module__}.{kind.__qualname__}",
+            getattr(error, "oid", None),
+            getattr(error, "class_name", None),
+            tuple(serials) if serials and len(serials) == 2 else None,
+            unresolved,
+        )
 
     def _resolve(self, oid, committed, read, data, committed_data):
         """Return the resolved pickle of `oid`, or raise `ConflictError`.
