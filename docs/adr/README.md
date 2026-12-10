@@ -2,7 +2,7 @@
 
 One record per decision taken in the specification, numbered. Each record gives the context, the decision and its consequences. A new decision goes through a card of its own and adds the next number.
 
-The records merge by theme. In a theme, one record holds the current decision, and each other record of the theme is a short stub that points to it: its status says `merged into ADR MMMM` and names the section. A number never changes, and the file of a number stays, so every citation of a number still finds its subject. The numbers 0051 and 0053 belong to the card ZOE-212, which is parked: their records are on the branch `card/ZOE-212`.
+The records merge by theme. In a theme, one record holds the current decision, and each other record of the theme is a short stub that points to it: its status says `merged into ADR MMMM` and names the section. A number never changes, and the file of a number stays, so every citation of a number still finds its subject. The files of 0051 and 0053, records of the card ZOE-212, are stubs: their full text is on the branch `card/ZOE-212`, in the draft pull request #476.
 
 | Number | Decision | Status | Theme |
 | --- | --- | --- | --- |
@@ -56,7 +56,9 @@ The records merge by theme. In a theme, one record holds the current decision, a
 | [0048](0048-the-split-merge.md) | The split merge: tier 1 merges the splits of a BTree, and rule 3 keeps the bucket of the committed side | accepted | Split merge |
 | [0049](0049-the-split-merge-keeps-the-bucket.md) | The split merge keeps the bucket of the committed side | merged into 0048 | Split merge |
 | [0050](0050-the-registry-backend.md) | The registry backend: a moved registry keeps its records in a durable namespace of its own | merged into 0043 | KV namespaces |
+| [0051](0051-the-version-of-an-edit-in-a-transaction-of-its-own.md) | The version of an edit in a transaction of its own | rejected | Versioned saves |
 | [0052](0052-the-order-of-a-folder-merges-at-the-vote.md) | The order of a folder of plone.folder merges at the vote | accepted | |
+| [0053](0053-the-lock-of-an-edit.md) | The lock of an edit: an edit of versioned content reads its object after the commit of the edit before it | rejected, superseded by 0069 | Versioned saves |
 | [0054](0054-one-published-format-for-every-benchmark.md) | One published format for every benchmark: one layout, the index of version 2, the B5 summary and `just bench publish` | accepted | |
 | [0055](0055-zoe-wire.md) | zoe-wire: the ZEO frame codec and the TLS certificate reader, written once in a sans-IO crate | accepted | |
 | [0056](0056-the-write-ahead-log.md) | A write-ahead log with a background fold: ZOE format 3 | accepted | |
@@ -71,3 +73,4 @@ The records merge by theme. In a theme, one record holds the current decision, a
 | [0066](0066-pack-safety.md) | Pack safety: the retention window, the marks of kept revisions, and the paced pack, and their section of ZOE format 5 | accepted | |
 | [0067](0067-zoe-format-5.md) | ZOE format 5: every row, table, tag, flag and stored form of phase 7, declared at once | accepted | |
 | [0068](0068-replay.md) | Replay: the read set of a transaction, the record of a conflict, and `zoe replay` | accepted | |
+| [0069](0069-versioning-from-history.md) | Versioning from history: a version is a record of the object, marked for pack | accepted | Versioned saves |

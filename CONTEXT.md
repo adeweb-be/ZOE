@@ -328,6 +328,18 @@ _Avoid_: pin, hold
 A revision that a pack would remove and that a mark keeps: the pack moves it out of `records` into `pack_kept`, where only `loadSerial` and `loadBlob` read it.
 _Avoid_: pinned record, version (a version is the set of records that the versioning backend marks)
 
+**Version**:
+A record of an object that a save of the versioning backend of `zoe.plone` gives: the first record of the object that holds the token of its marker, when the marker names the oid of the object. Its number is its position in the history of the object. With the records of the objects that it owns, it is the set of records that the backend marks under one owner, `versions/<token>`, so a pack keeps it (ADR 0069).
+_Avoid_: revision (any record), snapshot, `version_id` (the attribute of CMFEditions, which the backend never writes)
+
+**Marker**:
+The attribute `_zoe_version` that a save of the versioning backend sets on the object: a token, the oid of the object and the metadata of the version (comment, principal, time). The record that the commit writes is a version; a later write that keeps the marker is not (ADR 0069).
+_Avoid_: tag, stamp, marker row (the row of a moved registry or of an ephemeral namespace)
+
+**Tombstone**:
+The row that a purge of the versioning backend writes for a purged version, in the durable namespace `zoe.plone.versioning`, keyed by the oid of the object and the token of the version. The history hides it or numbers it, so the numbers of the other versions stay after the pack that removes the records of the purged version (ADR 0069).
+_Avoid_: deletion (a record that deletes an object), purged record
+
 **Fork**:
 A copy-on-write store over a base store at a fixed tid; its writes never go back to the base.
 _Avoid_: branch, clone, snapshot
