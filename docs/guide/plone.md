@@ -79,7 +79,7 @@ Turn a backend on in each instance, with the variable `ZOE_PLONE_BACKENDS` in `z
 </environment>
 ```
 
-With plone.recipe.zope2instance, set `environment-vars = ZOE_PLONE_BACKENDS locking,indexing`. You can also include the ZCML file of a backend in your add-on: `zoe.plone:locking.zcml`, `zoe.plone:indexing.zcml`, `zoe.plone:registry.zcml` or `zoe.plone:scales.zcml`. An unknown name stops the start with `ValueError`.
+With plone.recipe.zope2instance, set `environment-vars = ZOE_PLONE_BACKENDS locking,indexing`. You can also include the ZCML file of a backend in your add-on: `zoe.plone:locking.zcml`, `zoe.plone:indexing.zcml`, `zoe.plone:registry.zcml`, `zoe.plone:scales.zcml` or `zoe.plone:versioning.zcml`. An unknown name stops the start with `ValueError`.
 
 | Backend | What it does |
 | --- | --- |
@@ -87,6 +87,7 @@ With plone.recipe.zope2instance, set `environment-vars = ZOE_PLONE_BACKENDS lock
 | `indexing` | A save writes its catalog operations to a queue in the store, and writes no object of the catalog. One indexer for each site applies the queue. |
 | `registry` | `zoe.plone.registry.move(site.portal_registry)` moves the records of the registry to a namespace of the store. A write of the registry then writes only the records that change. |
 | `scales` | The scales of images are derivations of the store, beside the records of their objects. A page with images and a GET of a scale then write no object. |
+| `versioning` | With the profile `zoe.plone:versioning` on a site, the versions of an object are records of the object in the store, in place of the copies of CMFEditions. A save of a version then writes no record of its own. |
 
 ### Queued indexing
 
@@ -128,6 +129,20 @@ Stock Plone writes on a GET of a page with images: the information of each new s
 - A `DemoStorage` keeps no derivation. There, and on a stock `<zeoclient>`, the scales work as in stock Plone. A fork keeps derivations: it reads the scales of its base and keeps its own.
 
 `zoe.plone.scales.uninstall()` gives the stock scales back. They are made again on demand. `uninstall(drop=True)` also removes the scales from the store; else the pack removes them with the records of their objects.
+
+### The versioning backend
+
+With `versioning` in each instance, import the profile `zoe.plone:versioning`, "ZOE versioning", on the site. The tools `portal_repository` and `portal_archivist` of the site then take the versions of an object from the history of its records in the store (ADR 0069). The history view, the compare view, a revert and `@history` of plone.restapi work as with CMFEditions.
+
+- A save writes a mark of the version into the object. The record that the commit writes is the version, so a save of a version writes no other record. Two saves of different fields of one Document at the same time both commit.
+- A pack keeps the records of each version and of the objects that it owns, such as its blobs. A retrieve after a pack gives the version as it was.
+- The purge policy of `portal_purgepolicy` purges the old versions. A purged version keeps its number. The next pack removes its records.
+- A delete of an object releases the records of its versions: the next pack removes them.
+- Two saves of one object in one transaction make one version. A save without a comment of an object that did not change since its last version makes no version.
+- On a site with versions of CMFEditions, the history shows those versions first, then the new ones.
+- The import refuses a storage that cannot keep the records of the versions through a pack: a `<zeoclient>` of ZEO and `zoe.zeo.ClientStorage` with `native false`. Use `zoe.Storage` or `zoe.zeo.ClientStorage` with the native client. A `DemoStorage` and a fork are accepted with a warning: their writes never reach the base.
+
+The import step of `zoe.plone:uninstall` gives the stock tools back. The versions of the backend then do not show in the history. Their records stay in the store until `zoe pack --keep=false`.
 
 ### The text index
 
@@ -207,7 +222,7 @@ A client without `zoedb` cannot read the classes of `zoe.plone`. It loads the pr
 
 1. On each site, move each registry back with `registry.move_back`, and commit. With `ZoeTextIndex`, import the profile `zoe.plone:text-uninstall`.
 2. With `indexing`, let the indexer empty the queue: `pending` of `@@zoe-indexing` is 0.
-3. On each site, import the profile `zoe.plone:uninstall`, "ZOE (uninstall)". It removes the behaviour from the types, gives each workflow history back as a `PersistentMapping`, gives the properties back as dicts, and switches off the merges that the profile turned on.
+3. On each site, import the profile `zoe.plone:uninstall`, "ZOE (uninstall)". It removes the behaviour from the types, gives each workflow history back as a `PersistentMapping`, gives the properties back as dicts, gives the stock tools of CMFEditions back to a site with `zoe.plone:versioning`, and switches off the merges that the profile turned on.
 4. Pack the store with garbage collection, at a time after the uninstall (see [Pack](pack.md)). The pack removes the old records of the classes of `zoe.plone`.
 5. Remove the backends from `ZOE_PLONE_BACKENDS`, then remove the wheel.
 

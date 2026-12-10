@@ -17,6 +17,13 @@
 //! until `zoe pack` removes it. A store with a moved registry too gets
 //! both refusals in one message.
 //!
+//! The profile `zoe.plone:versioning` changes the class of the tools
+//! `portal_repository` and `portal_archivist` of a site to
+//! `zoe.plone.versioning.HistoryRepositoryTool` and
+//! `zoe.plone.versioning.HistoryArchivistTool` (ADR 0069). The guard
+//! refuses their records too, and the uninstall gives the stock classes
+//! back.
+//!
 //! The test writes the records directly. It needs no Python and no Plone.
 
 use std::path::Path;
@@ -36,6 +43,14 @@ const PROPERTIES: &str = "zoe.plone.properties.PrincipalProperties";
 
 /// The class of a workflow history.
 const HISTORY: &str = "zoe.plone.history.WorkflowHistory";
+
+/// The classes of the tools of the versioning backend, and the stock
+/// classes that the uninstall gives back.
+const REPOSITORY: &str = "zoe.plone.versioning.HistoryRepositoryTool";
+const ARCHIVIST: &str = "zoe.plone.versioning.HistoryArchivistTool";
+const STOCK_REPOSITORY: &str =
+    "Products.CMFEditions.CopyModifyMergeRepositoryTool.CopyModifyMergeRepositoryTool";
+const STOCK_ARCHIVIST: &str = "Products.CMFEditions.ArchivistTool.ArchivistTool";
 
 /// The oids of two principals and of one history.
 const MEMBER: Oid = Oid(0x2a);
@@ -320,5 +335,57 @@ fn a_moved_registry_and_records_of_the_classes_refuse_in_one_message() {
         "{:?}",
         data_fs_files(&target)
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_tools_of_the_versioning_backend_refuse_until_the_uninstall() {
+    let dir = fresh_dir("versioning");
+    let store_dir = dir.join("zoe");
+    let (repository, archivist) = (Oid(0x50), Oid(0x51));
+    {
+        let store = common::open_store(&store_dir);
+        commit(
+            &store,
+            &[
+                (Oid(0), pickle("persistent.mapping.PersistentMapping", b"}")),
+                (repository, pickle(REPOSITORY, LIVE)),
+                (archivist, pickle(ARCHIVIST, LIVE)),
+            ],
+        );
+    }
+    let target = dir.join("before");
+    std::fs::create_dir_all(&target).unwrap();
+    let output = convert(&store_dir, &target, &[], &[]);
+    assert_exit(&output, 1, "convert a store with the versioning backend");
+    let message = stderr(&output);
+    for text in [
+        "holds 2 records",
+        &format!("{REPOSITORY}: 1 record (0x0000000000000050)"),
+        &format!("{ARCHIVIST}: 1 record (0x0000000000000051)"),
+        "zoe.plone:uninstall",
+    ] {
+        assert!(message.contains(text), "no {text:?} in:\n{message}");
+    }
+    assert!(data_fs_files(&target).is_empty());
+
+    // The uninstall gives the tools their stock classes back, with the
+    // same state.
+    {
+        let store = common::open_store(&store_dir);
+        commit(
+            &store,
+            &[
+                (repository, pickle(STOCK_REPOSITORY, LIVE)),
+                (archivist, pickle(STOCK_ARCHIVIST, LIVE)),
+            ],
+        );
+    }
+    let target = dir.join("after");
+    std::fs::create_dir_all(&target).unwrap();
+    let output = convert(&store_dir, &target, &[], &[]);
+    assert_exit(&output, 0, "convert after the uninstall");
+    assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+    assert!(target.join("Data.fs").is_file(), "no Data.fs");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -61,7 +61,7 @@ The command checks its input before it writes anything:
 - When the store has blobs, its blob directory must hold the layout file of its blobs. A wrong `--blob-dir` fails the command before it writes anything.
 - `--to-data-fs` refuses a store that holds data of `zoe.plone` that a `Data.fs` cannot hold:
   - a registry that the backend `registry` moved into a namespace of the store;
-  - records of the classes `zoe.plone.properties.PrincipalProperties` and `zoe.plone.history.WorkflowHistory`, which a client without `zoedb` loads as broken objects.
+  - records of the classes `zoe.plone.properties.PrincipalProperties`, `zoe.plone.history.WorkflowHistory`, `zoe.plone.versioning.HistoryRepositoryTool` and `zoe.plone.versioning.HistoryArchivistTool`, which a client without `zoedb` loads as broken objects.
 
   The message names each registry and each class, and says what to do: move each registry back, import the profile `zoe.plone:uninstall`, then pack the store with garbage collection (see [Plone](plone.md#uninstall)). The command exits with 1.
 

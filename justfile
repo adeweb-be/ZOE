@@ -311,6 +311,11 @@ crash runs="200" seed="" seeds="200" split_seeds="200":
 # `just plone zoe backends` runs the suite of plone.locking
 # on the locking backend of zoe.plone, with the tests of zoe.plone; it
 # builds the `zoe` binary first, for the tests that start `zoe serve`.
+# `just plone zoe versioning` runs the tests that the options of `bin/test`
+# name with the versioning backend of zoe.plone (ADR 0069), or with the
+# backends of ZOE_PLONE_BACKENDS when it is set: `just plone zoe versioning
+# -s zoe.plone -t test_versioning`, `-s plone.app.versioningbehavior` or
+# `-s Products.CMFEditions`. It builds the `zoe` binary first.
 # `just plone <scenario> creators THREADS ITEMS SEED` creates a Plone site,
 # sets the counter of portal_uidgenerator to SEED, and runs
 # plone/creators.py: THREADS threads that create ITEMS Documents each. Its
@@ -439,7 +444,7 @@ plone scenario="zoe" command="start" *args:
         esac
         parts=("buildout:parts+=test")
     fi
-    if [ "{{ command }}" = backends ] || [ "{{ command }}" = catalog ]; then
+    if [ "{{ command }}" = backends ] || [ "{{ command }}" = catalog ] || [ "{{ command }}" = versioning ]; then
         if [ "{{ scenario }}" != zoe ]; then
             echo "just plone: the suites of the backends run on zoe." >&2
             exit 2
@@ -589,6 +594,23 @@ plone scenario="zoe" command="start" *args:
             zoe="$(just _zoe debug)"
             ZOE_BINARY="$zoe" ZOE_PLONE_BACKENDS=locking "$target/{{ scenario }}/bin/test" \
                 -s plone.locking -s zoe.plone "$@"
+            ;;
+        versioning)
+            # The tests that the options name, with the backends of
+            # ZOE_PLONE_BACKENDS, versioning when the variable is unset:
+            # `just plone zoe versioning -s zoe.plone -t test_versioning`,
+            # `just plone zoe versioning -s plone.app.versioningbehavior`.
+            # Each new Plone site of the layers gets the tools of the
+            # backend. An empty ZOE_PLONE_BACKENDS runs them on the stock
+            # tools of CMFEditions. ZOE_PLONE_FORKS=1 stacks forks, as for
+            # `suites`.
+            if [ "${ZOE_PLONE_FORKS:-}" = 1 ]; then
+                echo "just plone: ZOE_PLONE_FORKS=1, the layers stack forks over a zoe.Storage"
+            fi
+            set -- "${args[@]}"
+            zoe="$(just _zoe debug)"
+            ZOE_BINARY="$zoe" ZOE_PLONE_BACKENDS="${ZOE_PLONE_BACKENDS-versioning}" \
+                "$target/{{ scenario }}/bin/test" "$@"
             ;;
         catalog)
             # The suites of `suites`, unchanged, with the backend catalog in

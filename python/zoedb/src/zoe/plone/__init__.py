@@ -15,9 +15,12 @@ lets the records of a registry move to a durable namespace (`registry`),
 `catalog.zcml` answers `Catalog.search` from the catalog mirror of the
 store (`catalog`), `security.zcml` keeps `allowedRolesAndUsers` as
 inherited inputs, so a share or a transition of a folder writes the entry
-of the folder alone (`security`), and `scales.zcml` keeps the scales of
+of the folder alone (`security`), `scales.zcml` keeps the scales of
 plone.scale as derivations of the store, so a GET of a scale writes no
-record (`scales`).
+record (`scales`), and `versioning.zcml` takes the versions of an object
+from its history in the store, in place of the history storage of
+CMFEditions, on the sites that import the profile `zoe.plone:versioning`
+(`versioning`).
 
 `text.zcml`, which `configure.zcml` includes, registers the index class
 `ZoeTextIndex` of `textindex` (`register_text_index`) and the profiles
@@ -62,8 +65,8 @@ def register_text_index():
 
 def backends_from_environment():
     """Install the backends that `ZOE_PLONE_BACKENDS` names, separated by
-    commas: `locking`, `indexing`, `registry`, `catalog`, `security` and
-    `scales`.
+    commas: `locking`, `indexing`, `registry`, `catalog`, `security`,
+    `scales` and `versioning`.
     `configure.zcml` calls it when the ZCML loads, after `<environment>` of
     `zope.conf` set the variable. An unknown name raises `ValueError`."""
     for name in filter(None, os.environ.get("ZOE_PLONE_BACKENDS", "").split(",")):
@@ -92,8 +95,13 @@ def backends_from_environment():
             from zoe.plone import scales
 
             scales.install()
+        elif name == "versioning":
+            from zoe.plone import versioning
+
+            versioning.install()
         else:
             raise ValueError(
                 f"no backend {name!r} of zoe.plone:"
-                " use locking, indexing, registry, catalog, security or scales"
+                " use locking, indexing, registry, catalog, security, scales"
+                " or versioning"
             )

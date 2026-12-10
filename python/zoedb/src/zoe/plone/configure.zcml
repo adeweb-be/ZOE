@@ -126,7 +126,19 @@
       name="uninstall"
       title="ZOE (uninstall)"
       directory="profiles/uninstall"
-      description="Removes the behaviour zoe.plone.history from the types, gives each workflow history back as a PersistentMapping, gives the properties of each member and group back as a dict, and switches off for this site the merges that the profile default switched on: folder_orders, split_merges and the tier 2 entries of the stock container classes."
+      description="Removes the behaviour zoe.plone.history from the types, gives each workflow history back as a PersistentMapping, gives the properties of each member and group back as a dict, switches off for this site the merges that the profile default switched on: folder_orders, split_merges and the tier 2 entries of the stock container classes, and gives portal_repository and portal_archivist their stock classes back."
+      provides="Products.GenericSetup.interfaces.EXTENSION"
+      />
+  <!-- The versioning backend (ADR 0069). The profile gives the tools
+       portal_repository and portal_archivist of the site the classes of
+       zoe.plone.versioning in place. The profile zoe.plone:uninstall gives
+       them back their stock classes. versioning.zcml installs the event
+       handlers of the backend. -->
+  <genericsetup:registerProfile
+      name="versioning"
+      title="ZOE versioning"
+      directory="profiles/versioning"
+      description="Takes the versions of the objects of the site from their history in the ZOE store, in place of the history storage of CMFEditions: gives portal_repository and portal_archivist the classes of zoe.plone.versioning. It refuses a storage that keeps no marks. The versions that CMFEditions saved before stay in the history."
       provides="Products.GenericSetup.interfaces.EXTENSION"
       />
   <!-- The index class ZoeTextIndex and the profiles zoe.plone:text and
@@ -153,6 +165,13 @@
       description="Gives the properties of each member and group of the mutable property sheets a record of its own, when the profile holds zoe-plone-properties.txt, and gives them back as dicts, when it holds zoe-plone-uninstall.txt."
       handler=".properties.import_properties">
     <depends name="zoe.plone.merge_policy" />
+  </genericsetup:importStep>
+  <genericsetup:importStep
+      name="zoe.plone.versioning"
+      title="ZOE versioning"
+      description="Gives portal_repository and portal_archivist the classes of zoe.plone.versioning, when the profile holds zoe-plone-versioning.txt, and their stock classes, when it holds zoe-plone-uninstall.txt."
+      handler=".versioning.import_step">
+    <depends name="toolset" />
   </genericsetup:importStep>
   <genericsetup:importStep
       name="zoe.plone.uninstall"

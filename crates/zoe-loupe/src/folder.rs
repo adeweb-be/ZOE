@@ -117,12 +117,15 @@ impl Folder {
         self.latest().resolve(path)
     }
 
-    /// Return the revisions of `oid`, newest first. Give at most
+    /// Return the revisions of `oid`, newest first: its records and its
+    /// kept revisions (ADR 0069, section 6). Give at most
     /// [`HISTORY_LIMIT`] of them.
     ///
     /// The user and the description are text. Bytes that are not UTF-8
     /// become U+FFFD. A text longer than 4 KiB shows its start and ends
-    /// with `…`. An oid without a record is an error.
+    /// with `…`. A kept revision whose transaction row a pack removed has
+    /// an empty user and description. A view as of its tid shows it. An
+    /// oid without a record and without a kept revision is an error.
     pub fn history(&self, oid: Oid) -> Result<Vec<Revision>> {
         let entries = self.store.history(oid, HISTORY_LIMIT)?;
         Ok(entries

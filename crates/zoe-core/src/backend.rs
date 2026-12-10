@@ -22,6 +22,10 @@ use crate::types::{Oid, Tid};
 /// The bytes of a pickle or of a metadata field.
 pub type Bytes = Vec<u8>;
 
+/// The number of rows of `pack_kept` that one read of `kept_history` asks
+/// for.
+const KEPT_HISTORY_CHUNK: usize = 256;
+
 /// An iterator over the transaction log, in tid order.
 pub type TxnIter<'a> = Box<dyn Iterator<Item = Result<TxnMeta>> + 'a>;
 
@@ -694,6 +698,58 @@ pub trait Backend: Send + Sync {
         _limit: usize,
     ) -> Result<Vec<([u8; 16], Bytes)>> {
         Ok(Vec::new())
+    }
+
+    /// Return the kept revisions of `oid` whose tids are from `from` to
+    /// `to`, both included (ADR 0069, section 6): the newest `limit` of
+    /// them, newest first, each with the length of its pickle.
+    ///
+    /// The default reads the rows of `kept_rows` and decodes them with
+    /// `frames`. A key outside the range or out of order is
+    /// `CorruptRecord`, and so is a row that does not decode. A store
+    /// without the table gives none.
+    fn kept_history(&self, oid: Oid, from: Tid, to: Tid, limit: usize) -> Result<Vec<(Tid, u64)>> {
+        if from > to || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let start = format::record_key(oid, from);
+        let end = format::record_key(oid, to);
+        // The rows come in key order, oldest first. Keep the newest
+        // `limit` of them, and decode only those.
+        let mut newest: std::collections::VecDeque<([u8; 16], Bytes)> =
+            std::collections::VecDeque::new();
+        let mut last: Option<[u8; 16]> = None;
+        loop {
+            let from = last
+                .as_ref()
+                .map_or(Bound::Included(&start), Bound::Excluded);
+            let rows = self.kept_rows(from, Bound::Included(&end), KEPT_HISTORY_CHUNK)?;
+            let full = rows.len() == KEPT_HISTORY_CHUNK;
+            for (key, bytes) in rows {
+                let (found, tid) = format::split_record_key(&key);
+                if found != oid || key < start || key > end || last.is_some_and(|last| key <= last)
+                {
+                    return Err(ZoeError::CorruptRecord { oid: found, tid });
+                }
+                last = Some(key);
+                newest.push_back((key, bytes));
+                if newest.len() > limit {
+                    newest.pop_front();
+                }
+            }
+            if !full {
+                break;
+            }
+        }
+        newest
+            .into_iter()
+            .rev()
+            .map(|(key, bytes)| {
+                let (_, tid) = format::split_record_key(&key);
+                let kept = crate::mark::decode_kept(oid, tid, &bytes, self.frames())?;
+                Ok((tid, kept.data.len() as u64))
+            })
+            .collect()
     }
 
     /// Write `bytes` as the stored frame of `key` in `pack_marks`, or in
