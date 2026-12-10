@@ -7,7 +7,9 @@
 //! that was closed cleanly. It writes `zoe.redb` only when it repairs a
 //! store that a writer left open, and then says so on stderr. A damaged
 //! write-ahead log is the finding `log`: the check then reads the tables
-//! alone (ADR 0056). With `--backup`, it opens the store only after it
+//! alone (ADR 0056). A header of a retention window that does not read is
+//! a finding with its pack tid (ADR 0066, section 3). With `--backup`, it
+//! opens the store only after it
 //! built its copy of the dumps, with the key of the store: sealed dumps
 //! need it (ADR 0065, section 11). It fails with a report that lists a
 //! finding.
@@ -130,6 +132,10 @@ pub(super) fn run(args: &VerifyArgs, out: &mut dyn Write) -> Result<(), Failure>
 /// Open the store in `path` for the check, with `options`, as
 /// `open_with_blobs` does.
 ///
+/// The open takes `Options::damaged_headers`: a header of a retention
+/// window that does not read does not fail it, and the check reports the
+/// header (ADR 0066, section 3). A header in the state reverting fails it.
+///
 /// A damaged write-ahead log fails the open of the tools with `CorruptTxn`
 /// (ADR 0056). Then the call opens the tables alone with
 /// `Store::open_read_only_tables`, and returns the damage as the finding
@@ -139,6 +145,10 @@ pub(super) fn open_checked(
     path: &Path,
     options: Options,
 ) -> Result<(Store, Option<LogProblem>), Failure> {
+    let options = Options {
+        damaged_headers: true,
+        ..options
+    };
     let (store, log) = match open_repairing(path, options.clone()) {
         Ok(store) => (store, None),
         Err(error) => match LogProblem::of(&error) {
@@ -321,6 +331,7 @@ fn to_json(report: &Verification) -> Value {
                 json!({
                     "pack": window.pack.0,
                     "header": header,
+                    "damaged": window.damaged,
                     "rows": window.rows,
                     "bytes": window.bytes,
                 })
@@ -411,6 +422,10 @@ fn write_text(out: &mut dyn Write, path: &Path, report: &Verification) -> io::Re
                 utc_millis(header.time),
                 utc_millis(header.close),
                 state(header.state)
+            )?,
+            None if window.damaged => writeln!(
+                out,
+                "  window of {pack}: the header does not read, {rows} rows ({bytes} bytes)"
             )?,
             None => writeln!(
                 out,
@@ -580,14 +595,23 @@ mod tests {
                 zoe_core::PackWindow {
                     pack: Tid(0x10),
                     header: Some(header),
+                    damaged: false,
                     rows: 3,
                     bytes: 300,
                 },
                 zoe_core::PackWindow {
                     pack: Tid(0x20),
                     header: None,
+                    damaged: false,
                     rows: 1,
                     bytes: 40,
+                },
+                zoe_core::PackWindow {
+                    pack: Tid(0x30),
+                    header: None,
+                    damaged: true,
+                    rows: 2,
+                    bytes: 80,
                 },
             ],
             ..Verification::default()
@@ -600,12 +624,18 @@ mod tests {
         assert!(text.contains(open), "{text}");
         let closing = "\n  window of 0x0000000000000020: closing, 1 rows (40 bytes)\n";
         assert!(text.contains(closing), "{text}");
+        let damaged = "\n  window of 0x0000000000000030: the header does not read, \
+                       2 rows (80 bytes)\n";
+        assert!(text.contains(damaged), "{text}");
         let json = to_json(&report);
         assert_eq!(json["windows"][0]["pack"], 0x10);
         assert_eq!(json["windows"][0]["header"]["state"], "open");
         assert_eq!(json["windows"][0]["header"]["close"], header.close);
         assert_eq!(json["windows"][1]["header"], Value::Null);
+        assert_eq!(json["windows"][1]["damaged"], false);
         assert_eq!(json["windows"][1]["rows"], 1);
+        assert_eq!(json["windows"][2]["header"], Value::Null);
+        assert_eq!(json["windows"][2]["damaged"], true);
     }
 
     #[test]

@@ -5,7 +5,9 @@
 //! verify` does: read-only, so it changes no byte of a store that was
 //! closed cleanly. It takes no key: it opens an encrypted store with
 //! `Options::without_key`, and checks the stored bytes of each frame.
-//! It opens no seal (ADR 0065, section 12). It writes `zoe.redb` only when it repairs a store that a
+//! It opens no seal (ADR 0065, section 12). It opens a store whose header
+//! of a retention window does not read, and the walk names the header
+//! (ADR 0066, section 3). It writes `zoe.redb` only when it repairs a store that a
 //! writer left open, and then says so on stderr. A damaged write-ahead log
 //! is the fault of the key space `log`, and the walk then reads the tables
 //! alone. The report names each fault by its key space and its key, never

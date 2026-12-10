@@ -14,12 +14,24 @@
 //! window at its close time by the sweep of `zoe serve` runs with a
 //! simulated clock in the unit tests of `protocol::sweep`, because the
 //! sweep of the process runs once a minute on the system clock.
+//!
+//! A header of a window with one flipped bit is a finding (ADR 0066,
+//! section 3): the writer open fails with `Format`, and its message names
+//! the pack tid and `zoe scrub`; `zoe scrub` and `zoe verify` exit with 1
+//! and name the header; `zoe pack --revert` exits with 1. A header in the
+//! state reverting opens only for the revert. No command changes a byte
+//! of the store.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use zoe_client::{Client, Error, Options, Tokio};
-use zoe_core::{Oid, Store, Tid, WindowState};
+use zoe_core::testing::{
+    self,
+    format::{KeySpace, MAIN_BRANCH, encode_frame, window},
+};
+use zoe_core::{Oid, Store, Tid, WindowState, ZoeError};
 
 mod common;
 
@@ -196,6 +208,175 @@ fn zoe_pack_reverts_its_window_with_its_exit_codes() {
 
     // A second revert finds no window.
     assert_exit(&pack(&["--revert"], &[]), 1, "a second revert");
+}
+
+/// Return the bytes of each file under `dir`, at any depth, by its path
+/// under `dir`.
+fn tree(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(next) = dirs.pop() {
+        for entry in std::fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                let name = path.strip_prefix(dir).unwrap().display().to_string();
+                files.push((name, std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// Make a store in `path` with three revisions of an object that no reader
+/// reaches, and pack it with a retention of 7 days: the revisions go into
+/// the window. Return the oid, the tids of the revisions and the pack tid.
+fn packed_with_window(path: &Path) -> (Oid, [Tid; 3], Tid) {
+    let (oid, revisions) = {
+        let store = common::open_store(path);
+        let oid = store.new_oid().unwrap();
+        let first = commit_in(&store, oid, Tid(0), b"1");
+        let second = commit_in(&store, oid, first, b"2");
+        let third = commit_in(&store, oid, second, b"3");
+        (oid, [first, second, third])
+    };
+    let packed = zoe(
+        &[
+            "pack",
+            "--path",
+            s(path),
+            "--days",
+            "0",
+            "--pack-retention",
+            "7",
+        ],
+        &[],
+    );
+    assert_exit(&packed, 0, "the pack");
+    let store = common::open_store(path);
+    let windows = store.pack_windows().unwrap();
+    assert_eq!(windows.len(), 1, "{windows:?}");
+    (oid, revisions, windows[0].pack)
+}
+
+/// Return the text of the output `bytes`.
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+#[test]
+fn a_damaged_header_is_a_finding_of_zoe_scrub_and_zoe_verify() {
+    let dir = fresh_dir("pack-retention-damaged-header");
+    let path = dir.join("store");
+    let (_, _, pack) = packed_with_window(&path);
+    let key = window::header_key(pack);
+    {
+        let store = common::open_store(&path);
+        let mut frame = testing::read_window_frame(&store, &key).unwrap();
+        let last = frame.len() - 1;
+        frame[last] ^= 0x01;
+        testing::write_window_frame(&store, &key, Some(&frame)).unwrap();
+    }
+    let before = tree(&path);
+
+    // The writer open refuses the store, and names the pack tid and the
+    // scrub.
+    let opened = {
+        let _spawn = common::spawn_lock();
+        Store::open(&path)
+    };
+    match opened {
+        Err(ZoeError::Format(message)) => {
+            assert!(message.contains(&pack.hex()), "{message}");
+            assert!(message.contains("zoe scrub"), "{message}");
+            assert!(!message.contains("zoe pack --revert"), "{message}");
+        }
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+
+    // `zoe scrub` opens the store and names the header.
+    let scrubbed = zoe(&["scrub", "--path", s(&path)], &[]);
+    assert_exit(&scrubbed, 1, "zoe scrub");
+    let report = text(&scrubbed.stdout);
+    let header = format!("pack_window the header of the window of {}: ", pack.hex());
+    assert!(report.contains("Faults: 1\n"), "{report}");
+    assert!(report.contains(&header), "{report}");
+
+    // `zoe verify` opens the store and names the header too.
+    let verified = zoe(&["verify", "--path", s(&path)], &[]);
+    assert_exit(&verified, 1, "zoe verify");
+    let report = text(&verified.stdout);
+    assert!(report.contains("Findings: 1\n"), "{report}");
+    let finding = format!("tid {}: the retention window: the header", pack.hex());
+    assert!(report.contains(&finding), "{report}");
+    let line = format!("window of {}: the header does not read", pack.hex());
+    assert!(report.contains(&line), "{report}");
+
+    // The revert refuses the store.
+    let reverted = zoe(&["pack", "--path", s(&path), "--revert"], &[]);
+    assert_exit(&reverted, 1, "zoe pack --revert");
+    let message = text(&reverted.stderr);
+    assert!(message.contains(&pack.hex()), "{message}");
+    assert!(message.contains("zoe scrub"), "{message}");
+
+    assert!(tree(&path) == before, "a command changed the store");
+}
+
+#[test]
+fn a_header_in_the_state_reverting_opens_only_for_the_revert() {
+    let dir = fresh_dir("pack-retention-reverting-header");
+    let path = dir.join("store");
+    let (oid, revisions, pack) = packed_with_window(&path);
+    let key = window::header_key(pack);
+    {
+        let store = common::open_store(&path);
+        let header = store.pack_windows().unwrap()[0].header.unwrap();
+        let reverting = zoe_core::WindowHeader {
+            state: WindowState::Reverting,
+            ..header
+        };
+        let frame = encode_frame(
+            KeySpace::PackWindow,
+            &key,
+            MAIN_BRANCH,
+            Tid::ZERO,
+            &reverting.encode(),
+        );
+        testing::write_window_frame(&store, &key, Some(&frame)).unwrap();
+    }
+    let before = tree(&path);
+
+    let opened = {
+        let _spawn = common::spawn_lock();
+        Store::open(&path)
+    };
+    match opened {
+        Err(ZoeError::Format(message)) => {
+            assert!(message.contains("zoe pack --revert"), "{message}");
+        }
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+    for command in ["scrub", "verify"] {
+        let refused = zoe(&[command, "--path", s(&path)], &[]);
+        assert_exit(&refused, 1, command);
+        let message = text(&refused.stderr);
+        assert!(
+            message.contains("zoe pack --revert"),
+            "{command}: {message}"
+        );
+    }
+    assert!(tree(&path) == before, "a command changed the store");
+
+    // The revert opens the store and gives back each revision.
+    let reverted = zoe(&["pack", "--path", s(&path), "--revert"], &[]);
+    assert_exit(&reverted, 0, "zoe pack --revert");
+    let store = common::open_store(&path);
+    for (tid, value) in revisions.into_iter().zip([b"1", b"2", b"3"]) {
+        assert_eq!(store.load_serial(oid, tid).unwrap(), record(value));
+    }
+    assert!(store.pack_windows().unwrap().is_empty());
 }
 
 /// Commit `value` for `oid` over `serial` through `client`, and return the
