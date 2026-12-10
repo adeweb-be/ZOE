@@ -206,7 +206,40 @@ def _swap(site, name, klass):
     tool._p_activate()
     tool.__class__ = klass
     tool._p_changed = True
+    _write_reference(aq_base(site), name, tool)
+    _require(site, name, klass)
     return True
+
+
+def _write_reference(container, name, tool):
+    """Make `container` write its reference to `tool` again.
+
+    A reference to a persistent object holds the class of the object, and
+    a connection makes the ghost of a reference with that class. So each
+    record that refers to the tool must hold the new class. A BTree folder
+    keeps its items in the buckets of `_tree`: a set of the item marks its
+    bucket as changed. Another folder keeps them in its own state."""
+    tree = getattr(container, "_tree", None)
+    if tree is not None and name in tree:
+        tree[name] = tool
+    else:
+        container._p_changed = True
+
+
+def _require(site, name, klass):
+    """Name `klass` as the class of the required tool `name` in the toolset
+    registry of `portal_setup`. A later import of a `toolset.xml` replaces
+    each required tool whose class is not the class of the registry with a
+    new tool, so the registry must name the class of the tool."""
+    setup = getattr(aq_base(site), "portal_setup", None)
+    if setup is None:
+        return
+    registry = setup.getToolsetRegistry()
+    if name not in registry.listRequiredTools():
+        return
+    registry.addRequiredTool(name, f"{klass.__module__}.{klass.__name__}")
+    # The registry keeps its tools in a plain dict.
+    setup._p_changed = True
 
 
 def _storage_refusal(storage):
@@ -1107,11 +1140,15 @@ class History:
         raise _retrieve_error(self._obj, version_id)
 
 
-class _PolicyStorage:
+class _PolicyStorage(Persistent):
     """The histories storage that the purge policy sees at a save or a
     retrieve of the backend: the history of one object, with the version
     ids of `History`. `KeepLastNVersionsTool` reads its length and purges
-    through it."""
+    through it.
+
+    The `getToolByName` of CMFPlone accepts only a persistent object or an
+    item as a tool, so the class is persistent. No connection stores it.
+    """
 
     def __init__(self, obj):
         from Products.CMFEditions.interfaces.IStorage import StorageRetrieveError

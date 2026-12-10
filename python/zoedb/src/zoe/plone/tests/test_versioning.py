@@ -46,6 +46,8 @@ from Acquisition import aq_base
 from plone.app.testing import SITE_OWNER_NAME
 from plone.testing import zope as zope_testing
 from Testing.makerequest import makerequest
+from ZODB.DB import DB
+from ZODB.DemoStorage import DemoStorage
 from ZODB.POSException import POSKeyError, Unsupported
 from ZODB.utils import get_pickle_metadata, p64, u64
 from zope.component.hooks import getSite, setSite
@@ -212,6 +214,19 @@ class Cases:
             self.assertIsInstance(
                 aq_base(site.portal_archivist), versioning.HistoryArchivistTool
             )
+        # A database with a cache of its own makes each tool from the
+        # reference of the site, which holds the class of the tool.
+        fresh = DB(DemoStorage(base=self.storage, close_base_on_close=False))
+        try:
+            with opened(fresh) as site:
+                self.assertIsInstance(
+                    aq_base(site.portal_repository), versioning.HistoryRepositoryTool
+                )
+                self.assertIsInstance(
+                    aq_base(site.portal_archivist), versioning.HistoryArchivistTool
+                )
+        finally:
+            fresh.close()
 
     def test_a_save_commits_no_record_of_the_history_storage(self):
         created = self.create("saved", "Saved 0")
@@ -232,12 +247,12 @@ class Cases:
 
     def test_the_history_lists_each_save_with_its_user_comment_and_time(self):
         start = time.time()
-        self.create("listed", "Listed 0")
+        self.create("described", "Described 0")
         with opened(self.db) as site:
-            site.portal_repository.save(site["listed"], comment="the second")
+            site.portal_repository.save(site["described"], comment="the second")
             transaction.commit()
         with opened(self.db) as site:
-            history = site.portal_repository.getHistoryMetadata(site["listed"])
+            history = site.portal_repository.getHistoryMetadata(site["described"])
             found = []
             for selector in range(history.getLength(countPurged=False)):
                 meta = history.retrieve(selector, countPurged=False)["metadata"]
@@ -737,8 +752,15 @@ class TestTheHistoryServiceOfPloneRestapi(unittest.TestCase):
 
     def test_history_lists_gives_and_reverts_the_versions(self):
         from plone.app.testing import TEST_USER_ID, TEST_USER_NAME, setRoles
-        from plone.restapi.services.history.get import HistoryGet
         from plone.restapi.services.history.patch import revert
+        from zope.component import getMultiAdapter
+
+        def history(document):
+            # plone.rest registers the service `@history` of the method GET
+            # and the media type application/json under this name.
+            return getMultiAdapter(
+                (document, request), name="GET_application_json_@history"
+            )
 
         portal = self.layer["portal"]
         request = self.layer["request"]
@@ -749,7 +771,7 @@ class TestTheHistoryServiceOfPloneRestapi(unittest.TestCase):
         portal.invokeFactory("Document", "served", title="Served 0")
         document = portal["served"]
         edit(document, title="Served 1")
-        listing = HistoryGet(document, request).reply()
+        listing = history(document).reply()
         versions = [item for item in listing if item["type"] == "versioning"]
         self.assertEqual(sorted(item["version"] for item in versions), [0, 1])
         for item in versions:
@@ -757,7 +779,7 @@ class TestTheHistoryServiceOfPloneRestapi(unittest.TestCase):
             # gives it.
             self.assertEqual(item["actor"]["id"], TEST_USER_NAME)
             self.assertIn("time", item)
-        service = HistoryGet(document, request)
+        service = history(document)
         service.version = "0"
         self.assertEqual(service.reply()["title"], "Served 0")
         revert(document, 0)

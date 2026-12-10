@@ -140,6 +140,8 @@ With `versioning` in each instance, import the profile `zoe.plone:versioning`, "
 - A delete of an object releases the records of its versions: the next pack removes them.
 - Two saves of one object in one transaction make one version. A save without a comment of an object that did not change since its last version makes no version.
 - On a site with versions of CMFEditions, the history shows those versions first, then the new ones.
+- An instance that holds a tool in its cache at the import can keep the stock class until the tool leaves its cache. Restart each instance after the import.
+- A new import of the toolset step of the profile of CMFEditions gives the site new stock tools. Import `zoe.plone:versioning` again after it.
 - The import refuses a storage that cannot keep the records of the versions through a pack: a `<zeoclient>` of ZEO and `zoe.zeo.ClientStorage` with `native false`. Use `zoe.Storage` or `zoe.zeo.ClientStorage` with the native client. A `DemoStorage` and a fork are accepted with a warning: their writes never reach the base.
 
 The import step of `zoe.plone:uninstall` gives the stock tools back. The versions of the backend then do not show in the history. Their records stay in the store until `zoe pack --keep=false`.
