@@ -15,7 +15,10 @@ Dexterity type, by the name that its records give it
 - a class with an invariant whose group is empty is blocked: it never
   merges in tier 2;
 - `modification_date` takes `max`: each save sets it, so two saves of one
-  object both change it; every other field takes `strict`.
+  object both change it; on a site with the versioning backend, the
+  marker of a version `_zoe_version` takes `lww`, so two saves of
+  different fields merge and the merged record holds the marker of the
+  second (ADR 0069, section 10); every other field takes `strict`.
 
 A class that several types use takes the groups of all of them. The policy
 also holds the entries of `zoe.plone.history.WorkflowHistory` and of
@@ -365,6 +368,8 @@ def derive(portal):
     from Products.CMFCore.utils import getToolByName
     from zope.schema import getFieldNames
 
+    from zoe.plone import versioning
+
     typed = []
     for fti in getToolByName(portal, "portal_types").objectValues():
         if not IDexterityFTI.providedBy(fti):
@@ -401,7 +406,12 @@ def derive(portal):
                 if isinstance(other, str) and other != field:
                     stored[field] = other
         typed.append((name, fields, invariants, stored))
-    return {"classes": class_entries(typed, DEFAULT_MODE)}
+    entries = class_entries(typed, DEFAULT_MODE)
+    if versioning._on_site(portal):
+        for entry in entries.values():
+            if "fields" in entry:
+                entry["fields"][versioning.FIELD] = "lww"
+    return {"classes": entries}
 
 
 def site_overrides(site, create=False):

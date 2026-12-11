@@ -16,7 +16,7 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Weak};
 
-use crate::backend::{Backend, BlobRecord, Record, RecordMeta, TxnMeta};
+use crate::backend::{Backend, BlobRecord, Record, TxnMeta};
 use crate::error::{Result, ZoeError};
 use crate::format::declared::StoredFormat;
 use crate::store::{Opened, Store};
@@ -365,19 +365,41 @@ impl Store {
         }
     }
 
-    /// Return at most `size` records of `oid`, newest first, with the user
-    /// and the description of their transactions. Fail with `NotFound`
-    /// when `oid` has no record.
+    /// Return at most `size` revisions of `oid`, newest first, with the
+    /// user and the description of their transactions: the records of
+    /// `oid` and its kept revisions (ADR 0069, section 6). Fail with
+    /// `NotFound` when `oid` has neither.
     ///
-    /// A record without a transaction row is `CorruptTxn`. But when a pack
-    /// removed the record and the row after this call read the record, the
-    /// record is left out.
+    /// A kept revision whose transaction row a pack removed has an empty
+    /// user and an empty description. A record without a transaction row
+    /// is `CorruptTxn`. But when a pack removed the record and the row
+    /// after this call read the record, the record is left out, and when
+    /// the pack moved the record into `pack_kept`, it is a kept revision.
     pub fn history(&self, oid: Oid, size: usize) -> Result<Vec<HistoryEntry>> {
-        let versions = self.backend.history(oid, size.max(1))?;
-        if versions.is_empty() {
+        let want = size.max(1);
+        let records = self.backend.history(oid, want)?;
+        // The kept revisions come after the records: a pack between the
+        // two reads moves a record into `pack_kept`, and this read finds
+        // it there. A pack keeps the newest records of each oid in
+        // `records`, so when the records fill `want`, only a kept revision
+        // after the oldest of them can count.
+        let from = match records.last() {
+            Some(oldest) if records.len() == want => Tid(oldest.tid.0.saturating_add(1)),
+            _ => Tid::ZERO,
+        };
+        let kept = self.backend.kept_history(oid, from, Tid::MAX, want)?;
+        if records.is_empty() && kept.is_empty() {
             return Err(ZoeError::NotFound { oid });
         }
-        self.history_entries(oid, versions, size)
+        let kept_tids: BTreeSet<Tid> = kept.iter().map(|&(tid, _)| tid).collect();
+        let mut revisions: Vec<(Tid, u64)> = records
+            .iter()
+            .map(|record| (record.tid, record.size))
+            .filter(|(tid, _)| !kept_tids.contains(tid))
+            .chain(kept)
+            .collect();
+        revisions.sort_by_key(|&(tid, _)| std::cmp::Reverse(tid));
+        self.entries(oid, revisions, &kept_tids, size)
     }
 
     /// Return the history entries of the first `size` records of
@@ -386,30 +408,63 @@ impl Store {
     /// A record that is gone with its row since that snapshot is left out
     /// only when a pack can have removed it. Otherwise the call raises
     /// `CorruptTxn`.
+    #[cfg(test)]
     pub(crate) fn history_entries(
         &self,
         oid: Oid,
-        versions: Vec<RecordMeta>,
+        versions: Vec<crate::backend::RecordMeta>,
+        size: usize,
+    ) -> Result<Vec<HistoryEntry>> {
+        let revisions = versions
+            .into_iter()
+            .map(|version| (version.tid, version.size))
+            .collect();
+        self.entries(oid, revisions, &BTreeSet::new(), size)
+    }
+
+    /// Return the history entries of the first `size` of `revisions`, the
+    /// tids and the sizes of the revisions of `oid`, newest first. `kept`
+    /// holds the tids of the kept revisions among them.
+    ///
+    /// A kept revision without a row gets an empty user and description. A
+    /// record that is gone with its row since its read is left out only
+    /// when a pack can have removed it, and it is a kept revision when the
+    /// pack moved it into `pack_kept`. Otherwise the call raises
+    /// `CorruptTxn`.
+    fn entries(
+        &self,
+        oid: Oid,
+        revisions: Vec<(Tid, u64)>,
+        kept: &BTreeSet<Tid>,
         size: usize,
     ) -> Result<Vec<HistoryEntry>> {
         let mut entries = Vec::new();
-        for version in versions.into_iter().take(size) {
-            let tid = version.tid;
-            let row = match self.backend.iter_txns(tid, tid).next() {
-                Some(row) => row?,
-                // A pack removed the record and its row since the snapshot.
-                None if self.backend.load_serial(oid, tid)?.is_none()
-                    && packed(&**self.backend, tid)? =>
-                {
-                    continue;
+        for (tid, length) in revisions.into_iter().take(size) {
+            let (user, description) = match self.backend.iter_txns(tid, tid).next() {
+                Some(row) => {
+                    let row = row?;
+                    (row.user, row.description)
                 }
-                None => return Err(ZoeError::CorruptTxn { tid }),
+                // A pack removes the row of the transaction of a kept
+                // revision when no record of it is left.
+                None if kept.contains(&tid) => (Vec::new(), Vec::new()),
+                None => match self.backend.load_serial(oid, tid)? {
+                    // A pack removed the record and its row since the
+                    // snapshot.
+                    None if packed(&**self.backend, tid)? => continue,
+                    // A pack moved the record into `pack_kept` since the
+                    // snapshot.
+                    Some(_) if !self.backend.kept_history(oid, tid, tid, 1)?.is_empty() => {
+                        (Vec::new(), Vec::new())
+                    }
+                    _ => return Err(ZoeError::CorruptTxn { tid }),
+                },
             };
             entries.push(HistoryEntry {
                 tid,
-                user: row.user,
-                description: row.description,
-                size: version.size,
+                user,
+                description,
+                size: length,
             });
         }
         if entries.is_empty() && size > 0 {

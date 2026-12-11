@@ -223,7 +223,9 @@ impl Ops {
     #[tool(
         description = "List the revisions of an object, newest first: the tid, the user and \
                        the description of the transaction, and the size of the record. A \
-                       deletion has size 0.",
+                       deletion has size 0. A revision that a pack kept for a mark has an \
+                       empty user and description when the pack removed its transaction; \
+                       object_get with as_of and diff read it.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn history(&self, Parameters(args): Parameters<OidArgs>) -> CallToolResult {
@@ -609,6 +611,51 @@ mod tests {
         assert_eq!(expected.len(), 1, "{diff}");
         assert_eq!(diff["tid_a"], tid_repr(first));
         assert_eq!(diff["tid_b"], tid_repr(second));
+    }
+
+    #[test]
+    fn history_object_get_and_diff_read_a_kept_revision() {
+        // The store of `store`, then a third transaction that renames the
+        // document again and marks its first revision, and a pack. The
+        // pack moves the first revision into the kept revisions (ADR 0069,
+        // section 6), and removes the second.
+        let (dir, first, second) = store("kept");
+        let third = {
+            let store = Store::open(&dir).unwrap();
+            let mut txn = store.tpc_begin(b"editor", b"rename again", b"").unwrap();
+            txn.store(Oid(2), second, &document("third")).unwrap();
+            txn.keep(Oid(2), Some(first), "versions/test").unwrap();
+            txn.vote().unwrap();
+            let third = txn.finish().unwrap();
+            store.pack(third).unwrap();
+            third
+        };
+        let folder = Folder::open(&dir).unwrap();
+        let history = history_json(&folder, &oid_args("0x02")).unwrap();
+        let tids: Vec<&Value> = history["revisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|revision| &revision["tid"])
+            .collect();
+        assert_eq!(tids, [&json!(tid_repr(third)), &json!(tid_repr(first))]);
+
+        let then = ObjectGetArgs {
+            oid: Some("0x02".to_owned()),
+            as_of: Some(tid_repr(first)),
+            ..ObjectGetArgs::default()
+        };
+        let then = object_json(&folder, &then).unwrap();
+        assert_eq!(then["serial"], tid_repr(first));
+        assert!(then.to_string().contains("first"), "{then}");
+
+        let args = DiffArgs {
+            oid: "0x02".to_owned(),
+            tid_a: tid_repr(first),
+            tid_b: tid_repr(third),
+        };
+        let diff = diff_json(&folder, &args).unwrap();
+        assert_eq!(diff["changes"].as_array().unwrap().len(), 1, "{diff}");
     }
 
     #[test]
