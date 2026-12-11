@@ -50,4 +50,5 @@ The invariants below hold for a folder and for a server, except the ones that na
 ## Tests
 
 - `crates/zoe-server/tests/loupe_server.rs` is the acceptance test of server mode: against a `zoe serve` on a generated store, each screen gives the JSON of the folder source on a copy of the store; a commit of another client; a read-only client certificate; a stop and a new connect; the space.
+- `crates/zoe-server/tests/loupe_server_kept.rs` tests the kept revisions on a server: the history, the views and the diff of a server equal those of a folder on a copy of the store.
 - `apps/loupe/tests/e2e/server.spec.ts` is the end-to-end test of server mode in the window, run by `just loupe e2e` only.
