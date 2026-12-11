@@ -20,9 +20,9 @@ use a copy of it, `test-today-xlarge-mini-<digest>`, that holds only the
 files that a fixture holds today: so they show that a fixture that exists
 runs with no new build, and that the runner writes what Locust needs
 when it is missing. The runs take about 3 minutes and the CPUs of the
-machine: run nothing else beside them. They need `just plone zeo build`, `just plone zoeclient
-build` and the release `zoe` (`cargo build --release -p zoe-server --bin
-zoe`, or `ZOE_BINARY`):
+machine: run nothing else beside them. They need `just plone zeo build`,
+`just plone zoeclient build` and the release `zoe` (`cargo build --release
+-p zoe-server --bin zoe`, or `ZOE_BINARY`):
 
     ZOE_BENCH_B5_MINI=1 just bench plone test bench/plone/tests/test_b5_mini.py
 
