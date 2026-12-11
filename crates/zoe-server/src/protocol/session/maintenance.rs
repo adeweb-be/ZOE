@@ -289,6 +289,11 @@ impl Maintenance {
                 }
             }
         };
+        // The stop can come while the store is checked. The drain then
+        // gives no report.
+        if *stop.borrow() {
+            return Err(Unsettled::Stopping);
+        }
         Ok(self.drained(last_tid))
     }
 
@@ -303,6 +308,12 @@ impl Maintenance {
         until: Option<Duration>,
     ) -> Result<bool, Unsettled> {
         loop {
+            // The stop comes first. The stop of the server aborts the
+            // transactions and closes the connections, and so it can also
+            // make `done` hold.
+            if *stop.borrow() {
+                return Err(Unsettled::Stopping);
+            }
             changes.borrow_and_update();
             if done(&self.lock()) {
                 return Ok(true);
@@ -483,6 +494,7 @@ impl Drop for Mark {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::Tokio;
 
     #[test]
     fn a_drain_refuses_new_connections_and_new_transactions_and_lets_a_voted_one_finish() {
@@ -531,6 +543,55 @@ mod tests {
         assert!(maintenance.join(&stopping.connection()).is_some());
         // A resume of a storage that serves changes nothing.
         assert_eq!(maintenance.resume(), Ok(()));
+    }
+
+    /// Run `settle` of `maintenance` to its end on a new store, with the
+    /// stop signal of the server set when `stopped` is true.
+    fn settle_on_new_store(
+        maintenance: &Maintenance,
+        name: &str,
+        stopped: bool,
+    ) -> Result<Report, Unsettled> {
+        let dir = crate::protocol::testing::fresh_dir(name);
+        let store = Arc::new(Store::open(&dir).unwrap());
+        let weak = Arc::downgrade(&store);
+        let pool = Pool::new(std::num::NonZeroUsize::MIN);
+        let (_stop, mut stop) = watch::channel(stopped);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(maintenance.settle(&weak, &pool, &Tokio, &mut stop))
+    }
+
+    #[test]
+    fn a_drain_that_waits_when_the_stop_comes_ends_with_stopping() {
+        let maintenance = Arc::new(Maintenance::new());
+        let (_stop, stopping) = Stopping::new();
+        let joined = maintenance.join(&stopping.connection()).unwrap();
+        let mut voted = maintenance.begin().unwrap();
+        assert!(voted.vote());
+        assert_eq!(
+            maintenance.enter(Tokio.now(), Duration::from_secs(60)),
+            None
+        );
+        // The stop comes before the drain checks its first wait. The stop
+        // of the server aborts the voted transaction and ends the
+        // connection, so each wait of the drain is over already.
+        drop(voted);
+        drop(joined);
+        let settled = settle_on_new_store(&maintenance, "stop-before-wait", true);
+        assert_eq!(settled, Err(Unsettled::Stopping));
+        assert_eq!(maintenance.phase(), Phase::Draining);
+    }
+
+    #[test]
+    fn a_drain_that_ended_before_the_stop_keeps_its_report() {
+        let maintenance = Maintenance::new();
+        maintenance.enter(Duration::ZERO, Duration::ZERO);
+        let report = maintenance.drained(Tid(7));
+        let settled = settle_on_new_store(&maintenance, "drained-then-stop", true);
+        assert_eq!(settled, Ok(report));
     }
 
     #[test]
