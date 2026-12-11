@@ -5,7 +5,8 @@
 //! `blobs` with the file of each blob record, `txns`, `txn_oids`,
 //! `sequences`, `kv_ephemeral`, `kv_durable`, `text_deltas`, `text_txn`,
 //! `outbox`, `outbox_consumers`, `derivations`, `pack_window` with the
-//! frames inside each row of a window, `pack_marks` and `pack_kept`, with
+//! payload of each header and the frames inside each row of a window,
+//! `pack_marks` and `pack_kept`, with
 //! the frames inside each kept revision and its blob file. Then it reads
 //! the entries of the write-ahead log after the folded tid, from the
 //! disk. It checks the checksum of each frame and the size
@@ -867,10 +868,10 @@ impl Walk<'_, '_> {
     }
 
     /// Check a row of `pack_window`: its frame, then in a plain store the
-    /// frames inside the row of a window. The scrub opens no seal, so on an
-    /// encrypted store it checks the frame of the row alone (ADR 0066,
-    /// section 10). It checks no blob file of a window: the window keeps
-    /// no blob record.
+    /// payload of a header and the frames inside the row of a window. The
+    /// scrub opens no seal, so on an encrypted store it checks the frame
+    /// of the row alone (ADR 0066, section 10). It checks no blob file of
+    /// a window: the window keeps no blob record.
     fn window_row(&mut self, _: Table, row: ScanRow) -> ControlFlow<()> {
         let (at, inner) = match window_fault_row(&row.key) {
             Some(found) => found,
@@ -889,13 +890,21 @@ impl Walk<'_, '_> {
         }
         let store = self.store;
         let frames = store.backend.frames();
-        let Some((space, key)) = inner else {
-            return ControlFlow::Continue(());
-        };
         if frames.is_sealed() {
             return ControlFlow::Continue(());
         }
         let Ok(outer) = frames.decode(KeySpace::PackWindow, &row.key, &row.value) else {
+            return ControlFlow::Continue(());
+        };
+        let Some((space, key)) = inner else {
+            // A header: its payload decodes, with the state 0 or 1.
+            if window::WindowHeader::decode(&outer.data).is_none() {
+                self.fault(
+                    Space::PackWindow,
+                    at,
+                    "the payload of the header does not decode",
+                );
+            }
             return ControlFlow::Continue(());
         };
         let mut problems = Vec::new();

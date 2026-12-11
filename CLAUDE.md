@@ -16,8 +16,8 @@ Enter the environment with `devenv shell`, then run `just <recipe>`. Use recipes
 
 | Recipe | Does |
 | --- | --- |
-| `just check` | `cargo fmt` check, a type check of the fuzz targets with their `Cargo.lock`, clippy with warnings as errors, ruff lint and format check |
-| `just fmt` | formats the Rust code and the Python code in place, as `just check` checks it |
+| `just check` | `cargo fmt` check, a type check of the fuzz targets with their `Cargo.lock`, clippy with warnings as errors, ruff lint and format check of the Python of `python/`, `ci/`, `deploy/`, `plone/` and `bench/` |
+| `just fmt` | formats the Rust code, and the Python code of the paths that `just check` checks, in place |
 | `just test` | Rust tests, then the Python tests on CPython 3.12, 3.13, 3.14 and 3.14t, then `just deploy check` |
 | `just test-crate CRATE [ARGS...]` | the Rust tests of one crate, for the edit-test loop; the arguments go to `cargo test`: `just test-crate zoe-core --test guardrails` |
 | `just tsan` | `zoe-core` tests under ThreadSanitizer, then the canary test, which passes only when ThreadSanitizer reports its deliberate race; builds into `target/tsan`; `just tsan zoe-server FILTER` runs the library tests of `zoe-server` whose name holds FILTER instead |

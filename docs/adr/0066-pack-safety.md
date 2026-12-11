@@ -209,3 +209,24 @@ Numbers in keys are big-endian, numbers in payloads little-endian. Each new fram
 | `meta` `pack_watermark` | unchanged | unchanged: a tid, 8 bytes big-endian, as the other rows of `meta` | not a frame | unchanged | no change. Its meaning grows: a revert sets it back to the watermark before the pack, or removes it |
 
 No row of `meta`, no flag of a frame of its own and no state of a pack. The rules of the mechanisms are not part of the format: the retention, the step and the pause, `--keep`. They need no row. The close time that the retention gives a window is in the header of the window.
+
+## Amendment (ZOE-379): a damaged header is a finding
+
+Status: accepted. Card ZOE-379, from the review of ZOE-341 (#792). It changes no on-disk format and no wire call. It changes the rule of the open of section 3 and the tools of section 10.
+
+Section 3 makes each open read the header of each window, so a header frame that fails its checksum, from one flipped bit, failed every open with `Format`: the opens of `zoe scrub`, `zoe verify` and `zoe pack --revert` too. No tool then named the damage, and the operator could not tell a damaged header from a revert that did not end.
+
+1. **A header that does not read.** Its frame fails its checksum or another check of the frame, or its payload does not decode: a length other than 25 bytes, or a state byte other than 0 or 1. The open tells it from a header in the state reverting.
+2. **The writer open** refuses both with `Format`, each with its own message. A header that does not read names its pack tid and `zoe scrub`; a header in the state reverting names `zoe pack --revert`, as section 3 says.
+3. **`zoe scrub` and `zoe verify`** open a store with a header that does not read (`Options::damaged_headers`, which only a read-only open takes, and the repair of such an open) and report the header as a fault or a finding of `pack_window` with its pack tid, as they report another damaged frame. The scrub also decodes the payload of each header of a plain store. `zoe verify` gives the window with the mark that its header does not read, and the rows and the bytes of the window. They write nothing. A header in the state reverting still refuses their open: the store opens only for the revert.
+4. **`zoe pack --revert`** refuses a header that does not read with `Format`, and the command exits with 1. It checks the store on a read-only database before it opens the database for writes, so the refusal writes no byte. A database that a writer left open does not open read-only: the open for writes repairs it first, as every writer open does.
+
+### Reasons
+
+- A header that does not read can hide the state reverting. So a writer open, a read-only open of the skins and the revert refuse it: a reader of a store whose revert did not end can get a stale record. `zoe scrub` and `zoe verify` read no record for a client, and their report is the way to find the damage.
+- The scrub and the check of `zoe verify` already name every other damaged frame by its key space and its key. A header is one more frame.
+
+### Alternatives of the amendment
+
+- **Every read-only open passes a header that does not read.** `zoe serve --read-only`, `zoe backup` and `zoe.Storage(read_only=True)` would then serve a store whose revert perhaps did not end. Not taken.
+- **The revert repairs a header that does not read.** The revert cannot tell whether the window was open or reverting, so it cannot know which rows to put back. Not taken.

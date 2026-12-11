@@ -20,8 +20,8 @@ check:
     cargo fmt --manifest-path crates/zoe-server/fuzz/Cargo.toml --check
     cargo check --locked --bins --manifest-path crates/zoe-server/fuzz/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}/fuzz-check"
     cargo clippy --workspace --all-targets --locked -- -D warnings
-    ruff check python ci/src deploy
-    ruff format --check python ci/src deploy
+    ruff check python ci/src deploy plone bench
+    ruff format --check python ci/src deploy plone bench
     PYTHONPATH=bench/common/src python3.13 -m benchcommon.pins
 
 # Format the Rust code and the Python code in place, as `just check` checks
@@ -29,7 +29,7 @@ check:
 fmt:
     cargo fmt --all
     cargo fmt --manifest-path crates/zoe-server/fuzz/Cargo.toml
-    ruff format python ci/src deploy
+    ruff format python ci/src deploy plone bench
 
 # Run the Rust tests, then the Python tests on every interpreter, then the
 # checks of the deployment files.
