@@ -11,14 +11,14 @@ default:
     @just --list
 
 # Check the format and run clippy and the Python lints. The fuzz targets of
-# zoe serve are a workspace of their own: check their format, and that their
-# Cargo.lock needs no change, so `just fuzz` builds with --locked. The
+# zoe serve are a workspace of their own: check their format, and type-check
+# them with their Cargo.lock as it is, so `just fuzz` builds with --locked. The
 # harnesses of bench/ that build zoedb must pin the forks of persistent,
 # zodbpickle and BTrees that python/ pins.
 check:
     cargo fmt --all --check
     cargo fmt --manifest-path crates/zoe-server/fuzz/Cargo.toml --check
-    cargo metadata --locked --format-version 1 --manifest-path crates/zoe-server/fuzz/Cargo.toml >/dev/null
+    cargo check --locked --bins --manifest-path crates/zoe-server/fuzz/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}/fuzz-check"
     cargo clippy --workspace --all-targets --locked -- -D warnings
     ruff check python ci/src deploy
     ruff format --check python ci/src deploy

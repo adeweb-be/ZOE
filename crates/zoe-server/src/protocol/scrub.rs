@@ -100,8 +100,9 @@ impl Stop {
 /// The thread of the scrub of a server.
 pub(crate) struct Scrubber {
     stop: Arc<Stop>,
-    /// Disconnects when the thread ends, also after a panic.
-    ended: mpsc::Receiver<()>,
+    /// Disconnects when the thread ends, also after a panic. The mutex
+    /// makes the scrubber `Sync`, and so `Server` too.
+    ended: Mutex<mpsc::Receiver<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -128,7 +129,7 @@ impl Scrubber {
         })?;
         Ok(Some(Self {
             stop,
-            ended: receiver,
+            ended: Mutex::new(receiver),
             thread: Some(thread),
         }))
     }
@@ -143,7 +144,8 @@ impl Scrubber {
     pub(crate) fn wait(mut self, deadline: Instant) -> bool {
         self.stop.set();
         let rest = deadline.saturating_duration_since(Instant::now());
-        match self.ended.recv_timeout(rest) {
+        let ended = self.ended.get_mut().unwrap_or_else(PoisonError::into_inner);
+        match ended.recv_timeout(rest) {
             Ok(()) | Err(RecvTimeoutError::Disconnected) => {
                 if let Some(thread) = self.thread.take() {
                     let _ = thread.join();
