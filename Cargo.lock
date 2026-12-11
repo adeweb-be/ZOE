@@ -3663,6 +3663,7 @@ name = "zoe-convert"
 version = "0.0.0"
 dependencies = [
  "blake3",
+ "libc",
  "parquet",
  "redb",
  "serde_json",
@@ -3680,9 +3681,12 @@ dependencies = [
  "blake3",
  "libc",
  "redb",
+ "ring",
+ "serde_json",
  "thiserror",
  "tracing",
  "xxhash-rust",
+ "zeroize",
  "zoe-core",
  "zoe-pickle",
  "zstd",

@@ -1,0 +1,21 @@
+<configure
+    xmlns="http://namespaces.zope.org/zope"
+    xmlns:zcml="http://namespaces.zope.org/zcml"
+    >
+
+  <!-- Opt in: the scales of plone.scale are derivations of the records of
+       the store, so a GET of a scale writes no record (ADR 0064, section
+       10). Include this file in the ZCML of the site, in every instance of
+       the site. The backend installs when the ZCML loads. The order puts
+       the install after the adapter of plone.namedfile, which the backend
+       replaces. -->
+  <include
+      package="z3c.zcmlhook"
+      file="meta.zcml"
+      />
+  <zcml:customAction
+      handler=".scales.install"
+      order="1"
+      />
+
+</configure>

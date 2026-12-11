@@ -34,24 +34,41 @@ Each key has an environment twin: `ZOE_` and the key in upper case, with `_` for
 | `early-lock-classes` | `ZOE_EARLY_LOCK_CLASSES` | none: no lock | The hot classes of `early-locks`, each as `module.name`, separated by spaces or commas. A hot class must be a leaf record, whose state refers to no other persistent object. A class of tier 1 raises an error. |
 | `read-only` | `ZOE_READ_ONLY` | `false` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If true, the storage refuses writes and does not create a missing directory. |
 | `pack-gc` | `ZOE_PACK_GC` | `true` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If false, a pack removes old revisions only, as the `pack-gc` of FileStorage does. The store does not record it. |
+| `pack-retention` | `ZOE_PACK_RETENTION` | `0` | The days of the retention window of each pack that the storage runs, 0 or more. Above 0, a pack moves the rows that it removes into a window, and `zoe pack --revert` gives them back, with the storage closed, until the window closes, this number of days after the pack. The storage closes each window that is due once a minute. The store does not record it. |
+| `pack-step` | `ZOE_PACK_STEP` | `100` | The most rows that one step of a pack removes in one write, 1 or more (ADR 0066, section 8). A commit waits for at most one step. The close of the retention windows takes the same steps. The store does not record it. |
+| `pack-pause` | `ZOE_PACK_PAUSE` | `2` | The pause after each step of a pack, in milliseconds, 0 to 1,000. The commits that wait for a step run in it. The store does not record it. |
 | `compression` | `ZOE_COMPRESSION` | `none` | The compression of the records that the store writes: `none`, `zstd` or `zstd:LEVEL`. `zstd` is zstd at level 3. A store reads every compression, so the key can change between opens. Another value raises `ValueError`. |
 | `cache-size` | `ZOE_CACHE_SIZE` | `1GB` | The most bytes that the page cache of the store holds, as a byte size such as `256MB` or `1GB`, 0 or more, as `--cache-size` of `zoe serve`. The page cache is a term of the resident memory of the process. |
+| `max-record-size` | `ZOE_MAX_RECORD_SIZE` | none: no limit | The longest pickle that the store takes, as a byte size such as `16MB`, 1 or more. A longer pickle raises `StorageError` at its store, and the text names `max-record-size`. A restore transaction checks no size limit. |
+| `max-transaction-size` | `ZOE_MAX_TRANSACTION_SIZE` | none: no limit | The largest sum of the pickles of one transaction, as a byte size, 1 or more. Blob bytes do not count. The store that passes it raises `StorageError`, and the text names `max-transaction-size`. |
+| `max-blob-size` | `ZOE_MAX_BLOB_SIZE` | none: no limit | The longest blob that the store takes, as a byte size, 1 or more. A longer blob raises `StorageError` at its store, and the text names `max-blob-size`. |
+| `staging-memory` | `ZOE_STAGING_MEMORY` | `16MB` | The most bytes of staged pickles that one transaction keeps in memory, as a byte size, 0 or more. The other pickles go to a spill file in `staging/` of the store. |
+| `quota` | `ZOE_QUOTA` | none: no quota | The quota of the store, as a byte size such as `50GB`, 1 or more. A vote that stores a record or a blob while the store holds its quota or more raises `StorageError`, whose text names the path of the store and `quota`. A read, a pack and an undo never check it. The quota counts the keys and the values of the rows of the store, the commits of the write-ahead log as the rows that they become, and the blob files. The disk use is higher by the overhead of redb. |
+| `outbox-max-age` | `ZOE_OUTBOX_MAX_AGE` | `7d` | The longest time that a consumer of the outbox can fall behind, in whole seconds with the syntax of `lock-timeout`, 0 or more. A sweep step drops a live consumer whose oldest message after its position is older, and logs a warning; its reads then raise `ConsumerDropped` until it subscribes again (ADR 0064). |
 | `structural-merges` | `ZOE_STRUCTURAL_MERGES` | `on` | The mode of the structural merges (tier 1) of each class that `structural-merge-class` does not name: `on`, `shadow` or `off` (ADR 0042). A shadow mode needs `resolution-log`. |
 | `structural-merge-class` | `ZOE_STRUCTURAL_MERGE_CLASSES` | none | The mode of one class of tier 1, as `CLASS MODE`, such as `BTrees.IOBTree.IOBucket shadow`. The key comes once for each class. The twin takes `CLASS=MODE` pairs separated by commas. |
 | `posting-dicts` | `ZOE_POSTING_DICTS` | `off` | The mode of the posting-dict rule and the first-key rule of ADR 0042: `on`, `shadow` or `off`. A shadow mode needs `resolution-log`. |
 | `resolution-log` | `ZOE_RESOLUTION_LOG` | none: no line | A file of JSON lines, one for each result of tier 1. The storage opens it in append mode and never syncs it. A leading `~` is the home directory. |
+| `read-sets` | `ZOE_READ_SETS` | `0`: no read set | The share of the transactions of a Connection that send their read set in the transaction extension, a number from 0 to 1 (ADR 0068): each oid that the transaction read, with the serial that it read. With 0, a transaction does and sends nothing more. A read-only storage sends none. |
+| `read-sets-limit` | `ZOE_READ_SETS_LIMIT` | `4000` | The most pairs of an oid and a serial of one read set, from 1 to 4,000. A longer read set is not sent, and the transaction commits without it. |
+| `conflict-log` | `ZOE_CONFLICT_LOG` | none: no record | The conflict log: a file of JSON lines, one record for each conflict of a vote of the storage, with the pickles that the transaction stored, for `zoe replay` (see [The `zoe` command](cli.md#zoe-replay)). The storage creates it with the mode 0600, opens it in append mode and never syncs it. A leading `~` is the home directory. An encrypted store, or a key source, raises `ValueError`. A read-only storage opens no file. |
+| `conflict-log-size` | `ZOE_CONFLICT_LOG_SIZE` | `1GB` | The bound of the length of the conflict log, as ZConfig's `byte-size`, 1 or more. A record that would pass it is not written, and the logger `zoe.storage` gets one warning. |
 | `native-reader` | `ZOE_NATIVE_READER` | `true` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If true, the connections of a database on the storage decode their records with the reader of ZOE, in Rust, in place of ZODB's `ObjectReader` (ADR 0057): `zoe.plone` gives the reader at the start of Zope, and `zoe.reader.install` outside Zope. If false, they keep ZODB's `ObjectReader`. |
 | `catalog-memory` | `ZOE_CATALOG_MEMORY` | `2GB` | The bound of the memory of the catalog mirrors of the store, as a byte size such as `2GB` or `512MB`, more than 0 (ADR 0059, section 6). A build, a rebase or a growth that would pass it drops the mirror that answered a query least recently. |
 | `catalog-window-tids` | `ZOE_CATALOG_WINDOW_TIDS` | `10000` | The newer change sets past which a change set leaves the mirror window, 1 or more. |
 | `catalog-window-seconds` | `ZOE_CATALOG_WINDOW_SECONDS` | `10m` | The age past which a change set leaves the mirror window, as a time such as `10m`. |
 | `catalog-rebase-rows` | `ZOE_CATALOG_REBASE_ROWS` | `20000` | The rows of the overrides of the last tid past which a mirror rebases in the background, 0 or more. |
 | `catalog-wait` | `ZOE_CATALOG_WAIT` | `1s` | The longest wait of a catalog query for the mirror to apply the commits of its snapshot, as a time such as `1s`; past it, the query takes the Python path. |
+| `encryption-key-file` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds the wrapping key of an encrypted store (ADR 0065): 64 hexadecimal digits or the base64 of 32 bytes. A leading `~` is the home directory. A new store with a key is encrypted. An encrypted store opens only with its key, and a plain store refuses a key: both raise `zoe.EncryptionKeyError`. See [Encryption at rest](../guide/encryption.md). |
+| `encryption-key-command` | `ZOE_ENCRYPTION_KEY_COMMAND` | none | A command that prints the wrapping key, run with no shell at each open. It does not go with `encryption-key-file`. |
+| `plain-blob-dir` | `ZOE_PLAIN_BLOB_DIR` | `XDG_RUNTIME_DIR` | The directory in which an encrypted store makes its plain blob directory (ADR 0065, section 8): a new directory of mode `0700` for the plain copies of its blobs that ZODB opens and for the `temporaryDirectory()` of ZODB. It stays after the close of the storage, and goes when Python frees the storage. Put it on a file system in memory: it holds plain blob bytes. A leading `~` is the home directory. A directory in the store folder or in the blob directory raises `StorageError`. Without a place, an encrypted store with blobs raises `StorageError`. See [Blobs in the process](../guide/encryption.md#blobs-in-the-process). |
+| `plain-blob-cache-size` | `ZOE_PLAIN_BLOB_CACHE_SIZE` | `256MB` | The bound of the plain copies of the blobs of an encrypted store, as a byte size such as `256MB`. The oldest copies go first, but not a copy that `loadBlob` gave in the last minute. |
 
-The keys `staging-memory`, `max-record-size`, `max-transaction-size` and `max-blob-size` are options of the core only. No key of `<zoe>` sets them.
+The store reads the twins of the two key sources itself, and the key text in `ZOE_ENCRYPTION_KEY`, when the section names no source. It reads `ZOE_PLAIN_BLOB_DIR` itself too, when the section names no `plain-blob-dir`. So they apply to the URI too. Two sources raise `zoe.EncryptionKeyError`.
 
 ## `<zoeclient>`
 
-A client of a ZOE server: `zoe.zeo.ClientStorage`, a subclass of `ZEO.ClientStorage` (see [Python API](python-api.md)). It extends `<zeoclient>` of ZODB, so it takes every key of `<zeoclient>` with the same values. It declares the ZOE extensions to the server (see [Protocol](protocol.md)), and works as a `<zeoclient>` against a stock ZEO server. Only `prefetch-references` has an environment twin, `ZOE_PREFETCH_REFERENCES`; the other keys have none, as `<zeoclient>` has none, `native-reader` included.
+A client of a ZOE server: `zoe.zeo.ClientStorage`, a subclass of `ZEO.ClientStorage` (see [Python API](python-api.md)). It extends `<zeoclient>` of ZODB, so it takes every key of `<zeoclient>` with the same values. It declares the ZOE extensions to the server (see [Protocol](protocol.md)), and works as a `<zeoclient>` against a stock ZEO server. `prefetch-references`, `read-sets` and `read-sets-limit` have an environment twin, `ZOE_PREFETCH_REFERENCES`, `ZOE_READ_SETS` and `ZOE_READ_SETS_LIMIT`; the other keys have none, as `<zeoclient>` has none, `native-reader` included.
 
 The keys of `<zeoclient>`: `server` (one for each address), `storage`, `cache-size`, `name`, `client`, `var`, `min-disconnect-poll`, `max-disconnect-poll`, `wait`, `read-only`, `read-only-fallback`, `drop-cache-rather-verify`, `username`, `password`, `realm`, `blob-dir`, `shared-blob-dir`, `blob-cache-size`, `blob-cache-size-check` and `client-label`. The keys that `<zoeclient>` adds:
 
@@ -62,6 +79,8 @@ The keys of `<zeoclient>`: `server` (one for each address), `storage`, `cache-si
 | `early-locks` | `false` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If true, an object of a class of `early-lock-classes` takes its early write-intent lock on the server when its state loads (ADR 0044, part B). It needs the native client: with `native false`, the open raises an error. A server that does not accept the extension `lock_intent` gives no early lock and one warning. |
 | `early-lock-classes` | none | The hot classes of `early-locks`, each as `module.name`, separated by spaces or commas, as in `<zoe>`. |
 | `prefetch-references` | `ZOE_PREFETCH_REFERENCES`, else `true` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If true, a load that the server serves also prefetches into the client cache the objects of the same database that its record refers to, one level deep: at most 256 objects, for a record of at most 16 KiB. The record goes to the application first. Only the native client reads it. The twin gives the value when the key is not set; an empty twin counts as not set. |
+| `read-sets` | `ZOE_READ_SETS`, else `0` | The share of the transactions of a Connection that send their read set to the server, a number from 0 to 1, as in `<zoe>`. The conflict log of `zoe serve` keeps it with the record of a conflict. Both the native client and the asyncio client of ZEO inside take it. A read-only client sends none. |
+| `read-sets-limit` | `ZOE_READ_SETS_LIMIT`, else `4000` | The most pairs of one read set, from 1 to 4,000, as in `<zoe>`. |
 | `native-reader` | `true` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If true, the connections of a database on the client decode their records with the reader of ZOE, as with `native-reader` of `<zoe>`; the native client and the asyncio client of ZEO inside both take it. If false, they keep ZODB's `ObjectReader`. It has no twin. |
 
 ### `<ssl>`
@@ -94,7 +113,7 @@ The settings of `zoe serve`. `python -m zoe.serve -C FILE` reads the one `<zoe-s
 </zoe-server>
 ```
 
-The keys other than `binary` are the options of `zoe serve` without `--`, with the syntax of the option (see [The zoe command](cli.md#zoe-serve)). Each option has its environment twin. The section wins over the twins: `zoe.serve` removes from the environment of the server the twin of each key that the section sets. An empty value counts as not set. A leading `~` in a key that names a file or a directory is the home directory.
+The keys other than `binary` are the options of `zoe serve` without `--`, with the syntax of the option (see [The zoe command](cli.md#zoe-serve)). Each option has its environment twin. The section wins over the twins: `zoe.serve` removes from the environment of the server the twin of each key that the section sets. The twins of the key sources stay, because they give the key of each store that names none, and a source that the section names wins over them. So the key reaches `zoe serve` as a path, a command or a variable, never as an argument. An empty value counts as not set. A leading `~` in a key that names a file or a directory is the home directory.
 
 An unknown key, a bad boolean, a storage without a path and a storage name that comes twice exit with 2 before the server starts. A missing binary exits with 1.
 
@@ -103,6 +122,10 @@ An unknown key, a bad boolean, a storage without a path and a storage name that 
 | `binary` | none | The `zoe` binary to run. The default is `ZOE_BINARY`, else the `zoe` binary on the PATH that is not a script. The wheel has no server. |
 | `path` | `--path` | The directory of the store of the storage name `1`. |
 | `blob-dir` | `--blob-dir` | The blob directory of the store of `path`. |
+| `quota` | `--quota` | The quota of the store of `path`, as a byte size, 1 or more. No quota by default. |
+| `outbox-max-age` | `--outbox-max-age` | The longest time that a consumer of the outbox of each store can fall behind. 7 days by default. |
+| `encryption-key-file` | `--encryption-key-file` | The file of the wrapping key of the store of `path`. A leading `~` is the home directory. |
+| `encryption-key-command` | `--encryption-key-command` | The command that prints the wrapping key of the store of `path`. |
 | `listen` | `--listen` | The address of the ZEO port, `HOST:PORT` or the path of a unix domain socket. The default is `127.0.0.1:8100`. |
 | `admin-listen` | `--admin-listen` | The address of the admin port. Without it, the server opens no admin port. |
 | `feed-connections` | `--feed-connections` | The most streams of the feed at once, 1 or more. The default is 32. |
@@ -110,6 +133,10 @@ An unknown key, a bad boolean, a storage without a path and a storage name that 
 | `invalidation-age` | `--invalidation-age` | The age under which `getInvalidations` covers every transaction, in whole seconds. 0, the default, turns it off. |
 | `client-queue-size` | `--client-queue-size` | The most messages that wait for one client. |
 | `cache-size` | `--cache-size` | The page cache of each store, such as `512MB`. The default is 1 GiB. |
+| `max-record-size` | `--max-record-size` | The longest pickle that each store takes, as a byte size, 1 or more. No limit by default. |
+| `max-transaction-size` | `--max-transaction-size` | The largest sum of the pickles of one transaction, as a byte size, 1 or more. No limit by default. |
+| `max-blob-size` | `--max-blob-size` | The longest blob that each store takes, as a byte size, 1 or more. No limit by default. |
+| `staging-memory` | `--staging-memory` | The staged pickles that one transaction keeps in memory, as a byte size. The default is 16 MiB. |
 | `catalog-memory` | `--catalog-memory` | The bound of the catalog mirrors of each store with a registered catalog, such as `2GB`. The default is 2 GiB. |
 | `catalog-window-tids` | `--catalog-window-tids` | The change sets of the mirror window. The default is 10000. |
 | `catalog-window-seconds` | `--catalog-window-seconds` | The age past which a change set leaves the mirror window, in whole seconds. The default is 600. |
@@ -129,11 +156,16 @@ An unknown key, a bad boolean, a storage without a path and a storage name that 
 | `log-format` | `--log-format` | `text` or `json`. |
 | `read-only` | `--read-only` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If true, every store serves reads only. The default is false. |
 | `pack-gc` | `--pack-gc` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If false, a pack of each store removes old revisions only. The default is true. |
+| `pack-retention` | `--pack-retention` | The days of the retention window of each pack of each store, 0 or more. The default is 0: a pack removes the rows for good. |
+| `pack-step` | `--pack-step` | The most rows of one step of a pack of each store, 1 or more. The default is 100. |
+| `pack-pause` | `--pack-pause` | The pause after each step of a pack of each store, in milliseconds, 0 to 1,000. The default is 2. |
 | `shared-blob-dir` | `--shared-blob-dir` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If true, the server accepts `storeBlobShared`. The default is false. |
 | `structural-merges` | `--structural-merges` | `on`, the default, `shadow` or `off`. |
 | `structural-merge-class` | `--structural-merge-class` | The mode of one class, as `CLASS MODE`. The key comes once for each class. It becomes the table `[structural-merge-classes]`. |
 | `posting-dicts` | `--posting-dicts` | `on`, `shadow` or `off`, the default. |
 | `resolution-log` | `--resolution-log` | A file of JSON lines, one for each result of tier 1. |
+| `conflict-log` | `--conflict-log` | The conflict log: one record for each conflict of a vote, for `zoe replay`. |
+| `conflict-log-size` | `--conflict-log-size` | The bound of the length of the conflict log, as a byte size such as `1GB`. |
 | `tls-cert` | `--tls-cert` | The certificate chain of the server, as PEM. |
 | `tls-key` | `--tls-key` | The private key of `tls-cert`, as PEM. |
 | `tls-client-ca` | `--tls-client-ca` | The CA certificates of the clients, as PEM. |
@@ -149,6 +181,13 @@ A store that `zoe serve` serves under the storage name `NAME`, the name of the s
 | `blob-dir` | `blobs` in `path` | The directory of the blob files. A leading `~` is the home directory. |
 | `read-only` | `false` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If true, the server serves this store for reads only. |
 | `pack-gc` | `true` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If false, a pack of this store removes old revisions only. |
+| `pack-retention` | the `pack-retention` of the section | The days of the retention window of each pack of this store, an integer, 0 or more. |
+| `pack-step` | the `pack-step` of the section | The most rows of one step of a pack of this store, an integer, 1 or more. The parse refuses another value. |
+| `pack-pause` | the `pack-pause` of the section | The pause after each step of a pack of this store, in milliseconds, an integer, 0 to 1,000. The parse refuses another value. |
+| `quota` | none: no quota | The quota of this store, as a byte size such as `50GB`, 1 or more. |
+| `outbox-max-age` | the `outbox-max-age` of the section | The longest time that a consumer of the outbox of this store can fall behind, in whole seconds. |
+| `encryption-key-file` | none: the key of the variables | The file of the wrapping key of this store. A leading `~` is the home directory. |
+| `encryption-key-command` | none: the key of the variables | The command that prints the wrapping key of this store. It does not go with `encryption-key-file`. |
 
 ## The `zoe://` URI
 
@@ -160,5 +199,5 @@ zoe:///var/zoe?lock-timeout=10s&compression=zstd
 
 - The path of the URI is the key `path`, and it must be absolute. A URI with a host or a fragment raises `ValueError`.
 - The query takes the other keys of `<zoe>`, with the same values. Each key comes at most once, except `structural-merge-class`, which comes once for each class, as `structural-merge-class=CLASS=MODE`.
-- The URI does not read the environment twins.
+- The URI does not read the environment twins. The store reads the variables of the key sources itself when the URI names no source, as for `<zoe>`.
 - The other keys of the query go to zodburi, which takes the keys of the database, such as `database_name`, and refuses the rest.

@@ -112,7 +112,7 @@ fn storage(name: &str) -> Arc<NamedStorage> {
 /// A registered connection of `storage` whose transactions encode
 /// on `compressor`. Call it inside a tokio runtime.
 fn client(storage: &Arc<NamedStorage>, compressor: &Compressor) -> Client {
-    let session = Arc::new(Session::new(Arc::clone(storage), outbox(), never_stops()));
+    let session = Arc::new(Session::new(Arc::clone(storage), sending(), never_stops()));
     let txn =
         Transaction::new(Arc::clone(&session)).compressing(compressor.clone(), Arc::new(Tokio));
     let mut s = Client {
@@ -279,7 +279,7 @@ fn a_lost_connection_cancels_the_encodes_that_wait_and_leaves_no_lock() {
             .with_compressor(compressor.clone()),
     );
     let (calls, received) = tokio::sync::mpsc::channel(crate::protocol::QUEUE);
-    let (replies, _sent, _closing) = Outbox::new(1_000, 1_000);
+    let (replies, _sent, _closing) = Sending::new(1_000, 1_000);
     let session = std::thread::spawn(move || run(storages, received, replies));
     let send = |method: &str, args: Vec<Value>| {
         let call = Call {
@@ -327,7 +327,7 @@ fn the_pool_stores_the_records_of_an_inline_encode() {
     let compressor = Compressor::new(NonZeroUsize::new(2).unwrap());
     let (pooled, inline) = (storage("pooled"), storage("inline"));
     let mut a = client(&pooled, &compressor);
-    let mut b = Client::new(Arc::clone(&inline), outbox());
+    let mut b = Client::new(Arc::clone(&inline), sending());
     done(call(
         &mut b,
         "register",

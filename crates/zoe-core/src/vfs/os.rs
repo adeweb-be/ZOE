@@ -28,6 +28,9 @@ pub struct OsVfs {
     /// The lock file of the store. A directory that holds the blob
     /// directory of a store has none.
     _lock: Option<File>,
+    /// False for a store that no crash must survive, such as a fork that a
+    /// test throws away. Then no call syncs a file or a directory.
+    synced: bool,
 }
 
 impl OsVfs {
@@ -43,6 +46,23 @@ impl OsVfs {
         Self::locked(dir, lock)
     }
 
+    /// Open the directory `dir`, create it if necessary, and take the lock,
+    /// as `new` does. No call syncs a file or a directory of it, so a crash
+    /// can leave any state: use it only for a store that no crash must
+    /// survive.
+    pub fn unsynced(dir: &Path) -> Result<Self> {
+        fs::create_dir_all(dir)?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(LOCK))?;
+        let mut vfs = Self::locked(dir, lock)?;
+        vfs.synced = false;
+        Ok(vfs)
+    }
+
     /// Open the directory `dir` without a lock, and create it if necessary.
     /// It is the directory that holds the blob directory of a store whose
     /// blob files are outside the store directory. The lock of the store
@@ -53,6 +73,7 @@ impl OsVfs {
             dir: dir.to_owned(),
             root: File::open(dir)?,
             _lock: None,
+            synced: true,
         })
     }
 
@@ -81,6 +102,39 @@ impl OsVfs {
         Self::locked(dir, lock)
     }
 
+    /// Open the directory `dir` of an existing store to read it as the
+    /// base of a fork, and take a shared lock. Other forks can hold the
+    /// shared lock at the same time. A writer, which takes the exclusive
+    /// lock, cannot. The call creates the lock file only when the store has
+    /// none, as `existing` does.
+    pub(crate) fn existing_shared(dir: &Path, database: &str) -> Result<Self> {
+        if !dir.join(database).is_file() {
+            let message = format!("no store in {}", dir.display());
+            return Err(io::Error::new(io::ErrorKind::NotFound, message).into());
+        }
+        let path = dir.join(LOCK);
+        let lock = match File::open(&path) {
+            Ok(lock) => lock,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)?,
+            Err(e) => return Err(e.into()),
+        };
+        match lock.try_lock_shared() {
+            Ok(()) => Ok(Self {
+                dir: dir.to_owned(),
+                root: File::open(dir)?,
+                _lock: Some(lock),
+                synced: true,
+            }),
+            Err(TryLockError::WouldBlock) => Err(ZoeError::Locked),
+            Err(TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
     /// Take the exclusive lock on the open lock file `lock` of `dir`.
     fn locked(dir: &Path, lock: File) -> Result<Self> {
         match lock.try_lock() {
@@ -88,6 +142,7 @@ impl OsVfs {
                 dir: dir.to_owned(),
                 root: File::open(dir)?,
                 _lock: Some(lock),
+                synced: true,
             }),
             Err(TryLockError::WouldBlock) => Err(ZoeError::Locked),
             Err(TryLockError::Error(e)) => Err(e.into()),
@@ -117,7 +172,7 @@ impl Vfs for OsVfs {
             .create(true)
             .truncate(false)
             .open(self.dir.join(name))?;
-        OsFile::new(file, Mode::Database)
+        OsFile::new(file, Mode::Database, self.synced)
     }
 
     fn open_log(&self, name: &str) -> io::Result<Self::File> {
@@ -127,7 +182,7 @@ impl Vfs for OsVfs {
             .create(true)
             .truncate(false)
             .open(self.dir.join(name))?;
-        OsFile::new(file, Mode::Log)
+        OsFile::new(file, Mode::Log, self.synced)
     }
 
     fn create_new(&self, name: &str) -> io::Result<Self::File> {
@@ -138,7 +193,7 @@ impl Vfs for OsVfs {
             .write(true)
             .create_new(true)
             .open(self.dir.join(name))?;
-        OsFile::new(file, Mode::Spill)
+        OsFile::new(file, Mode::Spill, self.synced)
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
@@ -158,6 +213,9 @@ impl Vfs for OsVfs {
     }
 
     fn sync_dir_at(&self, dir: &str) -> io::Result<()> {
+        if !self.synced {
+            return Ok(());
+        }
         sync(&File::open(self.dir.join(dir))?)
     }
 
@@ -178,7 +236,7 @@ impl Vfs for OsVfs {
             .write(true)
             .create_new(true)
             .open(self.dir.join(name))?;
-        Ok(Box::new(OsWriteFile(BufWriter::new(file))))
+        Ok(Box::new(OsWriteFile(BufWriter::new(file), self.synced)))
     }
 
     fn read_file(&self, name: &str) -> io::Result<Box<dyn Read + Send>> {
@@ -186,6 +244,9 @@ impl Vfs for OsVfs {
     }
 
     fn sync_file(&self, name: &str) -> io::Result<()> {
+        if !self.synced {
+            return Ok(());
+        }
         let path = self.dir.join(name);
         // O_NOFOLLOW refuses a symbolic link. O_NONBLOCK keeps the open of
         // a pipe from waiting for a writer. A sync needs no write
@@ -208,6 +269,9 @@ impl Vfs for OsVfs {
     /// and it is not FUSE, virtiofs included. Elsewhere, each file and each
     /// directory is synced, as the default does.
     fn sync_many(&self, files: &[String], dirs: &[String]) -> io::Result<()> {
+        if !self.synced {
+            return Ok(());
+        }
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::fs::MetadataExt;
@@ -234,11 +298,19 @@ impl Vfs for OsVfs {
         Ok(())
     }
 
+    /// The file keeps its other bits, as with ZODB's `set_not_writable`.
+    /// So a file of the mode 0600 in a directory of the mode 0755 gets
+    /// the mode 0444.
     fn set_read_only(&self, name: &str) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        const WRITE: u32 = 0o222;
+        const READ: u32 = 0o444;
         let path = self.dir.join(name);
-        let mut permissions = fs::metadata(&path)?.permissions();
-        permissions.set_readonly(true);
-        fs::set_permissions(path, permissions)
+        let dir = path.parent().unwrap_or(&self.dir);
+        let read = fs::metadata(dir)?.permissions().mode() & READ;
+        let mode = fs::metadata(&path)?.permissions().mode() & 0o7777;
+        fs::set_permissions(&path, fs::Permissions::from_mode((mode & !WRITE) | read))
     }
 
     fn lock_dir(&self, name: &str) -> io::Result<DirLock> {
@@ -293,8 +365,8 @@ pub(crate) fn list_dir(dir: &Path, entries: bool) -> io::Result<Vec<String>> {
     Ok(names)
 }
 
-/// A file of an `OsVfs` that the core writes.
-struct OsWriteFile(BufWriter<File>);
+/// A file of an `OsVfs` that the core writes, and whether its sync syncs.
+struct OsWriteFile(BufWriter<File>, bool);
 
 impl Write for OsWriteFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -309,6 +381,9 @@ impl Write for OsWriteFile {
 impl WriteFile for OsWriteFile {
     fn sync(&mut self) -> io::Result<()> {
         self.0.flush()?;
+        if !self.1 {
+            return Ok(());
+        }
         sync(self.0.get_ref())
     }
 }
@@ -384,6 +459,9 @@ pub struct OsFile {
     has_pending: AtomicBool,
     /// What the file holds, which tells how it writes and grows.
     mode: Mode,
+    /// False when the file of an unsynced directory: a sync only makes the
+    /// pending writes.
+    synced: bool,
     /// A test stops a `make` after its first write here: it waits on the
     /// first barrier, then on the second.
     #[cfg(test)]
@@ -413,7 +491,7 @@ struct Pending {
 }
 
 impl OsFile {
-    fn new(file: File, mode: Mode) -> io::Result<Self> {
+    fn new(file: File, mode: Mode, synced: bool) -> io::Result<Self> {
         let clone = file.try_clone()?;
         let backend = redb::backends::FileBackend::new(file).map_err(io::Error::other)?;
         Ok(Self {
@@ -422,6 +500,7 @@ impl OsFile {
             pending: Mutex::new(Pending::default()),
             has_pending: AtomicBool::new(false),
             mode,
+            synced,
             #[cfg(test)]
             pause: Mutex::new(None),
         })
@@ -529,6 +608,9 @@ impl redb::StorageBackend for OsFile {
     }
 
     fn sync_data(&self) -> io::Result<()> {
+        if !self.synced {
+            return self.make(&mut self.lock());
+        }
         // A segment of the log and a spill file hold no write, so their sync
         // does not wait for a growth that another thread makes.
         if self.mode != Mode::Database {
@@ -749,6 +831,27 @@ mod tests {
         vfs.remove("g").unwrap();
         assert!(!vfs.exists("g").unwrap());
         assert!(vfs.exists("d").unwrap());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_read_only_file_gets_the_read_bits_of_its_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("zoe-vfs-modes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vfs = OsVfs::new(&root).unwrap();
+        for (dir, dir_mode, file_mode) in [("open", 0o755, 0o444), ("closed", 0o700, 0o400)] {
+            vfs.create_dir(dir).unwrap();
+            fs::set_permissions(vfs.path(dir), fs::Permissions::from_mode(dir_mode)).unwrap();
+            let name = format!("{dir}/f");
+            fs::write(vfs.path(&name), b"x").unwrap();
+            fs::set_permissions(vfs.path(&name), fs::Permissions::from_mode(0o600)).unwrap();
+
+            vfs.set_read_only(&name).unwrap();
+            let mode = fs::metadata(vfs.path(&name)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o7777, file_mode, "{dir}: {mode:o}");
+        }
         fs::remove_dir_all(&root).unwrap();
     }
 

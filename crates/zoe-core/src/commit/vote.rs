@@ -194,8 +194,20 @@ impl<S: Deref<Target = Store>> Txn<S> {
     /// a failed vote. A lock timeout releases the locks that the call took,
     /// and logs each one held past `lock-warn`. A read-only store fails
     /// with `ReadOnly` and gives no lock.
+    ///
+    /// A transaction that stored a record or a blob fails with
+    /// `QuotaExceeded` when the store holds its quota or more, before any
+    /// lock wait. The call then releases the intent locks that the
+    /// transaction adopted, so the transaction holds no lock.
     fn lock(&mut self) -> Result<()> {
         self.store.writable()?;
+        if self.stores
+            && let Err(error) = self.store.check_quota()
+        {
+            let adopted = std::mem::take(&mut self.intents);
+            self.store.release_locks(&adopted);
+            return Err(error);
+        }
         let store: &Store = &self.store;
         let mut requests = self.lock_requests();
         let watch = Stopwatch::start(store);
@@ -283,7 +295,15 @@ impl<S: Deref<Target = Store>> Txn<S> {
         let checked = self
             .check_undone()
             .and_then(|()| if native { self.check_texts() } else { Ok(()) })
-            .and_then(|()| VoteCheck::new(resolve, native, self.stored_bytes).run(self));
+            .and_then(|()| VoteCheck::new(resolve, native, self.stored_bytes).run(self))
+            .and_then(|check| match check {
+                // The keeps are checked after the resolution of the
+                // conflicts, against the records that the commit writes.
+                Check::Passed(conflicts) if conflicts.is_empty() => {
+                    self.check_keeps().map(|()| Check::Passed(conflicts))
+                }
+                check => Ok(check),
+            });
         let error = match checked {
             Ok(Check::Passed(conflicts)) => return Ok(conflicts),
             Ok(Check::Failed(stale)) => {
@@ -297,7 +317,7 @@ impl<S: Deref<Target = Store>> Txn<S> {
             }
             Err(error) => error,
         };
-        self.release();
+        self.release_held();
         self.resolving.clear();
         Err(error)
     }

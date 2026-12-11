@@ -4,7 +4,8 @@
 //!
 //! The command runs on a store folder that no process holds. It opens the
 //! store read-only, which takes the lock of the store, so a held store
-//! fails. It writes nothing in the tables: on a store that was closed
+//! fails. It refuses an encrypted store, with or without a key, and writes
+//! nothing: an encrypted store has no text index (ADR 0065, section 10). It writes nothing in the tables: on a store that was closed
 //! cleanly, it changes no byte outside `text/`. `zoe_catalog::text::rebuild`
 //! does the work. The report gives the documents and the time of each
 //! catalog, never a text.
@@ -63,7 +64,20 @@ pub(super) fn run(args: &CatalogArgs, out: &mut dyn Write) -> Result<(), Failure
 /// Run `zoe catalog rebuild-text` and write its report to `out`.
 fn rebuild_text(args: &RebuildTextArgs, out: &mut dyn Write) -> Result<(), Failure> {
     let path = &args.store;
-    let store = open_read_only(path, Options::default())?;
+    // An encrypted store opens without its key, so the command can refuse
+    // it before it writes anything (ADR 0065, section 10).
+    let options = Options {
+        without_key: true,
+        ..Options::default()
+    };
+    let store = open_read_only(path, options)?;
+    if store.is_encrypted() {
+        return Err(Failure::Message(format!(
+            "{}: the store is encrypted, and an encrypted store has no text index: its text/ \
+             would hold the words in plain bytes",
+            path.display()
+        )));
+    }
     let fail = |why: String| Failure::Message(format!("{}: {why}", path.display()));
     let catalogs = rebuild::catalogs(&store, args.catalog.map(|o| o.0)).map_err(fail)?;
     if catalogs.is_empty() {

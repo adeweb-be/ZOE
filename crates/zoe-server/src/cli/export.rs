@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use clap::Args;
 use zoe_core::Tid;
 
-use super::Failure;
+use super::{Failure, KeyArgs};
 
 /// The names of the columns that the file has before the attributes.
 const KEYS: [&str; 2] = ["oid", "tid"];
@@ -35,6 +35,9 @@ pub(super) struct ExportArgs {
     /// The directory of the store.
     #[arg(long, env = "ZOE_PATH", value_name = "STORE")]
     path: PathBuf,
+
+    #[command(flatten)]
+    key: KeyArgs,
 
     /// The class of the records, as module.name. Each current record of
     /// the class is one row.
@@ -62,7 +65,7 @@ pub(super) struct ExportArgs {
 }
 
 /// Read a tid in ZODB form.
-fn tid(value: &str) -> Result<Tid, String> {
+pub(super) fn tid(value: &str) -> Result<Tid, String> {
     Tid::parse(value)
         .ok_or_else(|| format!("{value:?} is not a tid in ZODB form: 0x and 1 to 16 hex digits"))
 }
@@ -98,7 +101,8 @@ pub(super) fn run(args: &ExportArgs, out: &mut dyn std::io::Write) -> Result<(),
     const COUNTS: usize = 17;
 
     let path = &args.path;
-    let folder = zoe_loupe::Folder::open(path).map_err(|error| match error {
+    let options = args.key.options()?;
+    let folder = zoe_loupe::Folder::open_with(path, options).map_err(|error| match error {
         zoe_loupe::Error::Store(error) => store_failure(path, error),
         other => Failure::Message(other.to_string()),
     })?;

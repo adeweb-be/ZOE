@@ -15,6 +15,8 @@ from ZEO.asyncio.futures import run_coroutine_threadsafe
 from ZEO.ClientStorage import ClientStorage as ZEOClientStorage
 from ZODB.POSException import ReadOnlyError, Unsupported
 
+from zoe import zodb
+from zoe.config import client_read_sets
 from zoe.kv import _check_flavour
 
 try:
@@ -266,6 +268,10 @@ class ClientStorage(ZEOClientStorage):
     at the open with `wait` gives the asyncio client of ZEO inside: the
     instance becomes a `ClientStorage` with `native=False`. With
     `native=True`, such a server is a failed connection.
+
+    `read_sets` and `read_sets_limit` are those of `zoe.Storage` (ADR
+    0068), with the twins `ZOE_READ_SETS` and `ZOE_READ_SETS_LIMIT`. A
+    read-only client samples nothing.
     """
 
     def __new__(cls, *args, native=None, **kw):
@@ -293,6 +299,8 @@ class ClientStorage(ZEOClientStorage):
         native=None,
         early_locks=False,
         early_lock_classes=None,
+        read_sets=None,
+        read_sets_limit=None,
         _client_factory=_ClientThread,
         _ssl_section=None,
         _prefetch_references=None,
@@ -304,6 +312,8 @@ class ClientStorage(ZEOClientStorage):
         if early_locks:
             raise ValueError("early-locks on needs the native client: native true")
         self.early_lock_classes = None
+        # A bad setting of the read sets raises before the client connects.
+        rate, limit = client_read_sets(read_sets, read_sets_limit)
         # The asyncio client of ZEO prefetches no references, so it ignores
         # `_prefetch_references`, the key `prefetch-references` of
         # `<zoeclient>`.
@@ -318,6 +328,11 @@ class ClientStorage(ZEOClientStorage):
             kw["ssl"], server_hostname = client_ssl(_ssl_section)
             if kw.get("ssl_server_hostname") is None:
                 kw["ssl_server_hostname"] = server_hostname
+        # The read sets (ADR 0068). A read-only client samples nothing.
+        self.read_sets = 0.0 if kw.get("read_only") else rate
+        self.read_sets_limit = limit
+        if self.read_sets > 0:
+            zodb.install_read_sets()
         super().__init__(*args, _client_factory=_client_factory, **kw)
 
     def notify_connected(self, conn, info):
@@ -392,3 +407,70 @@ class ClientStorage(ZEOClientStorage):
         self._check_kv(flavour)
         self._check_trans(transaction, "kv_delete")
         self._async("kv_delete", flavour, name, key)
+
+    # The derivations (ADR 0064): only the native client gives them.
+
+    def derivations_supported(self):
+        """Tell if the client gives the derivations: the asyncio client
+        does not."""
+        return False
+
+    def derivation_put(self, oid, tid, kind, name, value, keep=None):
+        _no_derivations()
+
+    def derivation_get(self, oid, tid, kind, name):
+        _no_derivations()
+
+    def derivation_list(self, oid, kind):
+        _no_derivations()
+
+    def derivation_delete(self, oid, tid, kind, name):
+        _no_derivations()
+
+    def derivation_drop(self, kind, limit=1000):
+        _no_derivations()
+
+    # The outbox (ADR 0064): only the native client gives it.
+
+    def outbox_supported(self):
+        """Tell if the client gives the outbox: the asyncio client does
+        not."""
+        return False
+
+    def outbox_put(self, topic, payload, transaction):
+        _no_outbox()
+
+    def outbox_subscribe(self, topic, consumer):
+        _no_outbox()
+
+    def outbox_read(self, topic, consumer, after=None, limit=1000):
+        _no_outbox()
+
+    def outbox_acknowledge(self, topic, consumer, tid):
+        _no_outbox()
+
+    def outbox_unsubscribe(self, topic, consumer):
+        _no_outbox()
+
+    # The marks (ADR 0066, section 7): only the native client gives them.
+
+    def keep_revision(self, oid, tid, owner, transaction):
+        _no_marks()
+
+    def release_revision(self, oid, tid, owner, transaction):
+        _no_marks()
+
+
+def _no_derivations():
+    """Raise `Unsupported`: the asyncio client has no derivations."""
+    raise Unsupported("the asyncio client of zoe.zeo has no derivations")
+
+
+def _no_outbox():
+    """Raise `Unsupported`: the asyncio client has no outbox."""
+    raise Unsupported("the asyncio client of zoe.zeo has no outbox")
+
+
+def _no_marks():
+    """Raise `Unsupported`: the asyncio client has no marks."""
+    raise Unsupported("the asyncio client of zoe.zeo has no marks")

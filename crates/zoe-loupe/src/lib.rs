@@ -47,7 +47,7 @@ pub use diff::Change;
 pub use folder::{Folder, HISTORY_LIMIT};
 pub use ids::{oid_repr, parse_oid, parse_tid, tid_repr};
 pub use inbound::{INDEX_DIR, Origin, ReverseIndex};
-pub use model::{MAX_NOTE, Object, Reference, Revision, note};
+pub use model::{Base, MAX_NOTE, Object, Reference, Revision, note};
 pub use server::{Server, Settings, TlsSettings};
 pub use snapshot::Snapshot;
 pub use source::{Source, Transactions};

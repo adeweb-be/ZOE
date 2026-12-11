@@ -384,6 +384,14 @@ export function App() {
             })}
           </p>
         )}
+        {opened?.mode === "folder" && opened.folder.base && (
+          <p className="status" data-testid="fork-base">
+            {t("folder.fork", {
+              base: opened.folder.base.path,
+              tid: opened.folder.base.tid,
+            })}
+          </p>
+        )}
         {opened?.mode === "folder" && opened.folder.repaired && (
           <p className="status" role="status" data-testid="repaired">
             {t("folder.repaired", { path: opened.folder.path })}

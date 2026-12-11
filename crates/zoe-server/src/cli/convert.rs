@@ -12,7 +12,7 @@ use clap::{ArgGroup, Args};
 use zoe_convert::{ClassRecord, Report, records_of_classes};
 use zoe_core::{DurableRow, Options, Store};
 
-use super::{Boolish, Failure, blob_dir_failure, open_with_blobs, store_failure};
+use super::{Boolish, Failure, KeyArgs, blob_dir_failure, open_with_blobs, store_failure};
 
 /// The first bytes of a FileStorage file.
 const MAGIC: &[u8] = b"FS30";
@@ -166,6 +166,11 @@ pub(super) struct ConvertArgs {
     #[arg(long, env = "ZOE_BLOB_DIR", value_name = "DIR")]
     blob_dir: Option<PathBuf>,
 
+    /// The key of an encrypted store. With --from-data-fs, a key makes a
+    /// new store encrypted. With --to-data-fs, the Data.fs is plain.
+    #[command(flatten)]
+    key: KeyArgs,
+
     /// Copy the transactions of this Data.fs into the store.
     ///
     /// The command creates the store if it does not exist, and resumes
@@ -210,12 +215,18 @@ pub(super) struct ConvertArgs {
 
 /// Run `zoe convert` and write its report to `out`.
 pub(super) fn run(args: &ConvertArgs, out: &mut dyn Write) -> Result<(), Failure> {
-    let (path, blob_dir) = (&args.path, args.blob_dir.as_deref());
+    let path = &args.path;
+    let options = || {
+        Ok::<_, Failure>(Options {
+            blob_dir: args.blob_dir.clone(),
+            ..args.key.options()?
+        })
+    };
     let data_fs_blobs = args.data_fs_blob_dir.as_deref();
     match (&args.from_data_fs, &args.to_data_fs, data_fs_blobs) {
-        (Some(data_fs), None, _) => from_data_fs(data_fs, data_fs_blobs, path, blob_dir, out),
+        (Some(data_fs), None, _) => from_data_fs(data_fs, data_fs_blobs, path, options()?, out),
         (None, Some(data_fs), Some(data_fs_blobs)) => {
-            to_data_fs(path, blob_dir, data_fs, data_fs_blobs, args.force, out)
+            to_data_fs(path, options()?, data_fs, data_fs_blobs, args.force, out)
         }
         // The parser refuses these cases. This arm keeps the match whole.
         _ => Err(Failure::Message(
@@ -225,22 +236,17 @@ pub(super) fn run(args: &ConvertArgs, out: &mut dyn Write) -> Result<(), Failure
 }
 
 /// Convert the `Data.fs` `data_fs`, with its blob files in
-/// `data_fs_blobs`, into the store in `path`, with its blob files in
-/// `blob_dir` (`blobs` in `path` when `None`).
+/// `data_fs_blobs`, into the store in `path`, opened with `options`.
 fn from_data_fs(
     data_fs: &Path,
     data_fs_blobs: Option<&Path>,
     path: &Path,
-    blob_dir: Option<&Path>,
+    options: Options,
     out: &mut dyn Write,
 ) -> Result<(), Failure> {
     // The open of the store creates it. Check the file first, so that a
     // wrong file creates no store.
     check_data_fs(data_fs)?;
-    let options = Options {
-        blob_dir: blob_dir.map(Path::to_path_buf),
-        ..Options::default()
-    };
     let store = Store::open_with(path, options).map_err(|e| blob_dir_failure(path, e))?;
     let report = zoe_convert::from_datafs(data_fs, data_fs_blobs, &store)
         .map_err(|e| convert_failure(path, e))?;
@@ -275,15 +281,15 @@ fn check_data_fs(data_fs: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Convert the store in `path`, with its blob files in `blob_dir`, into
-/// the `Data.fs` `data_fs` and the blob directory `data_fs_blobs`.
+/// Convert the store in `path`, opened with `options`, into the `Data.fs`
+/// `data_fs` and the blob directory `data_fs_blobs`.
 ///
 /// A store that holds a moved registry, or current records of the classes
 /// of `PLONE_CLASSES`, fails before the conversion writes anything, unless
 /// `force` is true.
 fn to_data_fs(
     path: &Path,
-    blob_dir: Option<&Path>,
+    options: Options,
     data_fs: &Path,
     data_fs_blobs: &Path,
     force: bool,
@@ -294,7 +300,7 @@ fn to_data_fs(
     // store that a writer left open. It fails on a directory without a
     // store. A wrong blob directory fails here, before the conversion
     // writes anything.
-    let store = open_with_blobs(path, blob_dir)?;
+    let store = open_with_blobs(path, options)?;
     // The guard runs before the conversion, so a refusal writes nothing.
     let moved = moved_registries(&store).map_err(|e| store_failure(path, e))?;
     let classes = records_of_classes(&store, PLONE_CLASSES)
@@ -320,6 +326,15 @@ fn to_data_fs(
     }
     if report.deltas > 0 {
         eprintln!("{}", deltas_warning(report.deltas));
+    }
+    if report.messages > 0 {
+        eprintln!("{}", messages_warning(report.messages));
+    }
+    if report.marks > 0 || report.kept > 0 {
+        eprintln!("{}", marks_warning(report.marks, report.kept));
+    }
+    if report.windows > 0 {
+        eprintln!("{}", windows_warning(report.windows));
     }
     if !moved.is_empty() {
         eprintln!("{}", forced_warning(&moved));
@@ -455,6 +470,34 @@ fn deltas_warning(deltas: u64) -> String {
     )
 }
 
+/// Return the warning of a conversion into a `Data.fs` that leaves out
+/// `marks` marks and `kept` kept revisions.
+fn marks_warning(marks: u64, kept: u64) -> String {
+    format!(
+        "warning: the Data.fs leaves out {marks} marks and {kept} kept revisions: a Data.fs \
+         holds no mark, so a pack of the copy removes the revisions that the marks keep."
+    )
+}
+
+/// Return the warning of a conversion into a `Data.fs` that leaves out
+/// `windows` retention windows.
+fn windows_warning(windows: u64) -> String {
+    format!(
+        "warning: the Data.fs leaves out {windows} retention windows: a Data.fs holds no \
+         window, so zoe pack --revert cannot give back a pack of the copy."
+    )
+}
+
+/// Return the warning of a conversion into a `Data.fs` that leaves out
+/// `messages` messages of the outbox that a live consumer did not pass.
+fn messages_warning(messages: u64) -> String {
+    format!(
+        "warning: the Data.fs leaves out {messages} messages of the outbox that a consumer \
+         did not get: a Data.fs holds no message. Let the consumers read them before the \
+         move."
+    )
+}
+
 /// Return the failure of a conversion with the store in `path`. A
 /// mismatch lists all its differences, one per line.
 fn convert_failure(path: &Path, error: zoe_convert::Error) -> Failure {
@@ -508,6 +551,30 @@ fn write_report(
             report.deltas
         )?;
         writeln!(out, "  {}", deltas_warning(report.deltas))?;
+    }
+    if report.messages > 0 {
+        writeln!(
+            out,
+            "  left out      {} messages of the outbox: a Data.fs holds no message",
+            report.messages
+        )?;
+        writeln!(out, "  {}", messages_warning(report.messages))?;
+    }
+    if report.marks > 0 || report.kept > 0 {
+        writeln!(
+            out,
+            "  left out      {} marks and {} kept revisions: a Data.fs holds no mark",
+            report.marks, report.kept
+        )?;
+        writeln!(out, "  {}", marks_warning(report.marks, report.kept))?;
+    }
+    if report.windows > 0 {
+        writeln!(
+            out,
+            "  left out      {} retention windows: a Data.fs holds no window",
+            report.windows
+        )?;
+        writeln!(out, "  {}", windows_warning(report.windows))?;
     }
     if !moved.is_empty() {
         writeln!(

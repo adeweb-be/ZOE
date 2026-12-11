@@ -20,9 +20,25 @@
 //! `initialise` writes it, and each write that puts or removes records
 //! updates it.
 //!
+//! `ZOE format 5` declares six more tables and six more rows of `meta`
+//! (ADR 0067). This backend writes the five rows of a fork when it
+//! creates an overlay (`initialise_fork`, ADR 0063), the table
+//! `derivations` at the first put of a derivation (`derivation`), `outbox`
+//! at the first message and `outbox_consumers` at the first subscribe
+//! (`outbox`). An open refuses a store that holds a declaration of another
+//! mechanism, after the row `format` and before any other read
+//! (`declared`). An open of an overlay reads its fork rows, and checks
+//! each frame against the branch id of `fork_branch`. The row `encryption`
+//! (ADR 0065) holds the data key of an encrypted store: `initialise`
+//! writes it with the row `format`, and each open reads it before any
+//! frame (`crypt::frames`).
+//!
 //! `read` holds the `Backend` trait of the backend, `write` its write
-//! transaction, `kv` the tables of the KV namespaces and `text` the
-//! tables of the text deltas.
+//! transaction, `kv` the tables of the KV namespaces, `text` the tables
+//! of the text deltas and `declared` the declared tables and the check of
+//! the declarations. `rows` keeps the bytes of the rows of the
+//! store, the number that the quota counts, and walks the tables once to
+//! count them.
 
 use std::ops::Bound::{self, Excluded};
 use std::ops::RangeBounds;
@@ -34,17 +50,29 @@ use redb::{
 };
 
 use crate::backend::{BeforeSync, Record, TxnMeta};
+use crate::clock::Clock;
+use crate::crypt::{self, Given, WrappingKey};
 use crate::error::{Result, ZoeError};
-use crate::format::{self, Compression, KeySpace};
+use crate::fork::ForkInfo;
+use crate::format::seal::{ENCRYPTION, ROW_LEN};
+use crate::format::{self, Compression, Frames, KeySpace};
 use crate::types::{Oid, Tid};
 
+mod declared;
+pub(crate) mod derivation;
 mod kv;
+pub(crate) mod marks;
+mod outbox;
 mod read;
+mod rows;
 mod scrub;
 #[cfg(test)]
 mod tests;
 pub(crate) mod text;
+mod window;
 mod write;
+
+pub(crate) use rows::{Walk, blob_size};
 
 const RECORDS: TableDefinition<&[u8; 16], &[u8]> = TableDefinition::new("records");
 const TXN_OIDS: TableDefinition<&[u8; 16], ()> = TableDefinition::new("txn_oids");
@@ -76,16 +104,12 @@ fn backend(error: impl Into<redb::Error>) -> ZoeError {
     ZoeError::Backend(Box::new(error.into()))
 }
 
-/// Return the error for the frame of `row` that `decode_frame` refused.
-/// A frame of a newer format is a format error. Any other refusal is
+/// Return the error for the frame of `row` that a decode refused. A frame
+/// of a newer format is a format error, and a sealed frame of a store
+/// opened without its key is `KeyRequired`. Any other refusal is
 /// `corrupt`.
 fn refused(error: format::FrameError, row: &str, corrupt: ZoeError) -> ZoeError {
-    match error {
-        format::FrameError::Unsupported { offset, value } => ZoeError::Format(format!(
-            "{row}: header byte {offset} is {value:#04x}, which this build cannot read"
-        )),
-        _ => corrupt,
-    }
+    error.or_damaged(row, corrupt)
 }
 
 /// Check that `key`, which a scan gave, is inside `range`. A key outside
@@ -243,13 +267,26 @@ fn decode_object_count(value: Option<&[u8]>) -> Result<u64> {
         .ok_or_else(|| ZoeError::Format("the object count is missing or is not 8 bytes".to_owned()))
 }
 
-/// The redb database of a store.
+/// Why an open opens a store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Purpose {
+    /// The reads and the writes of a store of this format.
+    Use,
+    /// `zoe migrate`: a store of format 4 or 3 opens too.
+    Migrate,
+    /// `zoe pack --revert`: a window whose revert started opens too.
+    Revert,
+}
+
+/// The redb database of a store. The walk of the tables holds a share of
+/// it until its end.
+#[derive(Clone)]
 enum Db {
     /// The database is open for reads and writes. `RedbBackend::abandon`
     /// keeps a share of it, so that it never closes.
     ReadWrite(Arc<Database>),
     /// The database file is open read-only. Every write fails.
-    ReadOnly(ReadOnlyDatabase),
+    ReadOnly(Arc<ReadOnlyDatabase>),
 }
 
 impl Db {
@@ -263,6 +300,11 @@ impl Db {
 
 /// A store in one redb database.
 pub(crate) struct RedbBackend {
+    /// The bytes of the rows of the store, the number that the quota
+    /// counts. It drops before `db`, so the walk of the tables stops while
+    /// the backend holds the database, and the database closes on the
+    /// thread that drops the backend.
+    rows: rows::Number,
     db: Db,
     last_tid: AtomicU64,
     /// The object count in memory. Each write that changes records adds
@@ -278,11 +320,18 @@ pub(crate) struct RedbBackend {
     before_sync: OnceLock<Arc<dyn BeforeSync>>,
     /// How new records are written.
     compression: Compression,
+    /// The fork rows of an overlay, or `None` for a store that is not a
+    /// fork. Each frame of the store carries the branch id of the rows.
+    fork: Option<ForkInfo>,
+    /// How the store writes and reads its frames: the branch id of the
+    /// fork rows, or 0, and the seal of an encrypted store.
+    frames: Frames,
 }
 
 impl RedbBackend {
-    /// Write the tables and the `meta` rows of an empty store.
-    pub(crate) fn initialise(db: &Database) -> Result<()> {
+    /// Write the tables and the `meta` rows of an empty store, with the row
+    /// `encryption` `encryption` of an encrypted store.
+    pub(crate) fn initialise(db: &Database, encryption: Option<&[u8; ROW_LEN]>) -> Result<()> {
         let txn = db.begin_write().map_err(backend)?;
         {
             txn.open_table(RECORDS).map_err(backend)?;
@@ -300,29 +349,162 @@ impl RedbBackend {
                 .map_err(backend)?;
             meta.insert(META_OBJECT_COUNT, &format::encode_u64(0)[..])
                 .map_err(backend)?;
+            if let Some(row) = encryption {
+                meta.insert(ENCRYPTION, &row[..]).map_err(backend)?;
+            }
         }
         txn.commit().map_err(backend)
     }
 
-    /// Open a store that `initialise` wrote, and check its format.
-    pub(crate) fn open(db: Database) -> Result<Self> {
-        Self::open_db(Db::ReadWrite(Arc::new(db)), false).map(|(backend, _)| backend)
+    /// Write the tables and the `meta` rows of a new overlay (ADR 0063,
+    /// section 1): the rows of `initialise` with the last tid `last_tid`,
+    /// the next oid `next_oid` and the object count `object_count` of the
+    /// base at the fork tid, then the fork rows `rows` and the row
+    /// `encryption` of an encrypted overlay, in one write transaction.
+    pub(crate) fn initialise_fork(
+        db: &Database,
+        last_tid: Tid,
+        next_oid: Oid,
+        object_count: u64,
+        rows: &ForkInfo,
+        encryption: Option<&[u8; ROW_LEN]>,
+    ) -> Result<()> {
+        let txn = db.begin_write().map_err(backend)?;
+        {
+            txn.open_table(RECORDS).map_err(backend)?;
+            txn.open_table(TXN_OIDS).map_err(backend)?;
+            txn.open_table(BLOBS).map_err(backend)?;
+            txn.open_table(TXNS).map_err(backend)?;
+            txn.open_table(SEQUENCES).map_err(backend)?;
+            text::create(&txn)?;
+            let mut meta = txn.open_table(META).map_err(backend)?;
+            meta.insert(META_FORMAT, format::FORMAT_NAME)
+                .map_err(backend)?;
+            meta.insert(META_LAST_TID, &format::encode_u64(last_tid.0)[..])
+                .map_err(backend)?;
+            meta.insert(META_NEXT_OID, &format::encode_u64(next_oid.0)[..])
+                .map_err(backend)?;
+            meta.insert(META_OBJECT_COUNT, &format::encode_u64(object_count)[..])
+                .map_err(backend)?;
+            for (key, value) in rows.encode()? {
+                meta.insert(key, &value[..]).map_err(backend)?;
+            }
+            if let Some(row) = encryption {
+                meta.insert(ENCRYPTION, &row[..]).map_err(backend)?;
+            }
+        }
+        txn.commit().map_err(backend)
     }
 
-    /// Open a store for `zoe migrate`: a store of the format before this
-    /// one opens too. Return the backend, and true when the store has the
-    /// format before this one.
-    pub(crate) fn open_migrating(db: Database) -> Result<(Self, bool)> {
-        Self::open_db(Db::ReadWrite(Arc::new(db)), true)
+    /// Wrap the data key of the store in `db` under `new`, with a new
+    /// random nonce, and write the row `encryption` in one write with a
+    /// sync (ADR 0065, section 7). `current` must open the row. No frame
+    /// changes. A store of another format fails with `Format`, and a store
+    /// without the row with `NotEncrypted`.
+    pub(crate) fn rekey(db: &Database, current: &WrappingKey, new: &WrappingKey) -> Result<()> {
+        let txn = db.begin_write().map_err(backend)?;
+        {
+            let mut meta = txn.open_table(META).map_err(backend)?;
+            let name = meta.get(META_FORMAT).map_err(backend)?;
+            let name = name.map(|v| v.value().to_vec()).unwrap_or_default();
+            if name != format::FORMAT_NAME {
+                let name = String::from_utf8_lossy(&name).into_owned();
+                return Err(ZoeError::Format(name));
+            }
+            let row = meta.get(ENCRYPTION).map_err(backend)?;
+            let row = row.map(|v| v.value().to_vec());
+            let row = row.ok_or(ZoeError::NotEncrypted)?;
+            let data = crypt::unwrap(current, &row)?;
+            let row = crypt::wrap(new, &data)?;
+            meta.insert(ENCRYPTION, &row[..]).map_err(backend)?;
+        }
+        txn.commit().map_err(backend)
     }
 
-    /// Open a store that `initialise` wrote, for reads only, and check its
-    /// format. `begin_write` fails with `ReadOnly`.
-    pub(crate) fn open_read_only(db: ReadOnlyDatabase) -> Result<Self> {
-        Self::open_db(Db::ReadOnly(db), false).map(|(backend, _)| backend)
+    /// Return the fork rows of the store, or `None` for a store that is
+    /// not a fork.
+    pub(crate) fn fork_rows(&self) -> Option<&ForkInfo> {
+        self.fork.as_ref()
+    }
+
+    /// Return how the store writes and reads its frames: the branch id of
+    /// its fork rows, or 0 for a store that is not a fork, and its seal.
+    pub(crate) fn frames(&self) -> &Frames {
+        &self.frames
+    }
+
+    /// Return the fork tid of an overlay, or `None` for a store that is
+    /// not a fork.
+    pub(crate) fn fork_tid(&self) -> Option<Tid> {
+        self.fork.as_ref().map(|rows| rows.tid)
+    }
+
+    /// Open a store that `initialise` wrote, with the key `given`, and
+    /// check its format.
+    pub(crate) fn open(db: Database, given: Given<'_>) -> Result<Self> {
+        Self::open_db(Db::ReadWrite(Arc::new(db)), Purpose::Use, given)
+    }
+
+    /// Open a store as `open` does, for `zoe pack --revert`: a window whose
+    /// revert started does not refuse the open (ADR 0066, section 3).
+    pub(crate) fn open_reverting(db: Database, given: Given<'_>) -> Result<Self> {
+        Self::open_db(Db::ReadWrite(Arc::new(db)), Purpose::Revert, given)
+    }
+
+    /// Let `len`, the length of the database file at the open, stand in
+    /// for the bytes of the tables until the walk of the tables ends.
+    pub(crate) fn with_file_len(mut self, len: u64) -> Self {
+        self.rows = rows::Number::new(len);
+        self
+    }
+
+    /// Return the name in the row `format` of the store in `db`, or the
+    /// empty name when the row is missing. The call reads no other row:
+    /// `zoe migrate` reads the name first (ADR 0067, section 2).
+    pub(crate) fn read_format(db: &impl ReadableDatabase) -> Result<Vec<u8>> {
+        let txn = db.begin_read().map_err(backend)?;
+        let meta = txn.open_table(META).map_err(backend)?;
+        let name = meta.get(META_FORMAT).map_err(backend)?;
+        Ok(name.map(|v| v.value().to_vec()).unwrap_or_default())
+    }
+
+    /// Return the fork rows of the store in `db`, or `None` for a store
+    /// that is not a fork. The call reads no other row.
+    pub(crate) fn read_fork_rows(db: &impl ReadableDatabase) -> Result<Option<ForkInfo>> {
+        let txn = db.begin_read().map_err(backend)?;
+        let meta = txn.open_table(META).map_err(backend)?;
+        ForkInfo::read(|key| Ok(meta.get(key).map_err(backend)?.map(|v| v.value().to_vec())))
+    }
+
+    /// Open a store for `zoe migrate`: a store of `FORMAT_4_NAME` or of
+    /// `FORMAT_3_NAME` opens too, with the rules of its format.
+    pub(crate) fn open_migrating(db: Database) -> Result<Self> {
+        Self::open_db(
+            Db::ReadWrite(Arc::new(db)),
+            Purpose::Migrate,
+            Given::Nothing,
+        )
+    }
+
+    /// Open a store that `initialise` wrote, for reads only, with the key
+    /// `given`, and check its format. `begin_write` fails with `ReadOnly`.
+    pub(crate) fn open_read_only(db: ReadOnlyDatabase, given: Given<'_>) -> Result<Self> {
+        Self::open_db(Db::ReadOnly(Arc::new(db)), Purpose::Use, given)
     }
 
     /// Open the store in `db` and check its format.
+    ///
+    /// The open reads the row `format` first. A store of `FORMAT_4_NAME` or
+    /// of `FORMAT_3_NAME` fails with `Format`, and the message names `zoe
+    /// migrate`. With `migrating`, such a store opens. Any other format name
+    /// fails the open with `Format`. Then the open refuses a store that
+    /// holds a declaration of format 5 whose mechanism this build does not
+    /// have (`declared`), with `Format` that names the mechanism, before it
+    /// reads any other row.
+    ///
+    /// The open reads the header of each retention window (ADR 0066,
+    /// section 3). A header that does not read fails it with `Format`. So
+    /// does a window whose revert started, unless `purpose` is the revert.
     ///
     /// A store without the transaction index is not in this format. Its
     /// records have no index keys, so the open fails with `Format`.
@@ -332,31 +514,46 @@ impl RedbBackend {
     /// a second time. The row counts only when its frame passes the
     /// checksum under its key. So a damaged key cannot raise the last tid.
     ///
-    /// A store of the current format must have `object_count`. Any other
-    /// format name fails the open with `Format`. The message of the format
-    /// before this one names `zoe migrate`. With `migrating`, a store of
-    /// that format opens, and the call returns true for it.
-    fn open_db(db: Db, migrating: bool) -> Result<(Self, bool)> {
-        let (last_tid, object_count, previous) = {
+    /// A store must have `object_count`.
+    ///
+    /// The open reads the fork rows of an overlay (`ForkInfo::read`). A
+    /// fork row that is missing or does not decode fails the open with
+    /// `Fork`. So does an overlay whose last transaction row passes its
+    /// checksum with a branch id other than the branch id of its rows.
+    ///
+    /// The open reads the row `encryption` with the key `given` before any
+    /// frame (ADR 0065, section 2): `crypt::frames` gives the frames of the
+    /// store, or `KeyRequired`, `NotEncrypted`, `WrongKey` or `Format`.
+    fn open_db(db: Db, purpose: Purpose, given: Given<'_>) -> Result<Self> {
+        let migrating = purpose == Purpose::Migrate;
+        let (last_tid, object_count, fork, frames) = {
             let txn = db.begin_read().map_err(backend)?;
             let meta = txn.open_table(META).map_err(backend)?;
             let read = |key: &str| -> Result<Option<Vec<u8>>> {
                 Ok(meta.get(key).map_err(backend)?.map(|v| v.value().to_vec()))
             };
             let format_name = read(META_FORMAT)?.unwrap_or_default();
-            let previous = format_name == format::PREVIOUS_FORMAT_NAME;
-            if previous && !migrating {
+            let older = [format::FORMAT_4_NAME, format::FORMAT_3_NAME].contains(&&format_name[..]);
+            if older && !migrating {
                 return Err(ZoeError::Format(format!(
                     "{}: run `zoe migrate STORE` to move the store to {}",
                     String::from_utf8_lossy(&format_name),
                     String::from_utf8_lossy(format::FORMAT_NAME)
                 )));
             }
-            if format_name != format::FORMAT_NAME && !previous {
+            if format_name != format::FORMAT_NAME && !older {
                 return Err(ZoeError::Format(
                     String::from_utf8_lossy(&format_name).into_owned(),
                 ));
             }
+            declared::refuse_held(&txn)?;
+            let fork = ForkInfo::read(read)?;
+            let branch = fork
+                .as_ref()
+                .map_or(format::MAIN_BRANCH, |rows| rows.branch);
+            let frames = crypt::frames(read(ENCRYPTION)?.as_deref(), given, branch)?;
+            window::check_headers(&txn, &frames, purpose == Purpose::Revert)?;
+
             let object_count = decode_object_count(read(META_OBJECT_COUNT)?.as_deref())?;
             match txn.open_table(TXN_OIDS) {
                 Ok(_) => {}
@@ -370,16 +567,30 @@ impl RedbBackend {
                 .and_then(format::decode_u64)
                 .ok_or_else(|| ZoeError::Format("no last tid".to_owned()))?;
             let txns = txn.open_table(TXNS).map_err(backend)?;
-            let last_row = txns.last().map_err(backend)?.filter(|(key, value)| {
-                // A frame of a newer format passed the checksum too.
-                matches!(
-                    format::decode_frame(KeySpace::Txns, key.value(), value.value()),
-                    Ok(_) | Err(format::FrameError::Unsupported { .. })
-                )
-            });
-            let last_tid =
-                stored.max(last_row.map_or(0, |(key, _)| u64::from_be_bytes(*key.value())));
-            (last_tid, object_count, previous)
+            let mut last_row = None;
+            if let Some((key, value)) = txns.last().map_err(backend)? {
+                // A frame of a newer format, or of another branch, passed
+                // the checksum too. The check opens no seal.
+                match frames.verify(KeySpace::Txns, key.value(), value.value()) {
+                    Ok(_) | Err(format::FrameError::Unsupported { .. }) => {
+                        last_row = Some(u64::from_be_bytes(*key.value()));
+                    }
+                    Err(format::FrameError::Branch(other)) => match &fork {
+                        Some(rows) => {
+                            return Err(ZoeError::Fork(format!(
+                                "the transaction rows of the overlay carry the branch id {other}, \
+                                 and its row `{}` gives {}",
+                                format::fork::FORK_BRANCH,
+                                rows.branch
+                            )));
+                        }
+                        None => last_row = Some(u64::from_be_bytes(*key.value())),
+                    },
+                    Err(_) => {}
+                }
+            }
+            let last_tid = stored.max(last_row.unwrap_or(0));
+            (last_tid, object_count, fork, frames)
         };
         let backend = Self {
             db,
@@ -388,8 +599,11 @@ impl RedbBackend {
             unsynced: AtomicBool::new(false),
             before_sync: OnceLock::new(),
             compression: Compression::default(),
+            rows: rows::Number::default(),
+            fork,
+            frames,
         };
-        Ok((backend, previous))
+        Ok(backend)
     }
 
     /// Tell if the tables hold a deferred commit that no sync covered yet.
@@ -422,6 +636,24 @@ impl RedbBackend {
         }
     }
 
+    /// Run `write`, a write of the derivations, in one redb write of its
+    /// own with no sync, and read the records of `backlog` beside the
+    /// tables. Return the number of values that it removed.
+    pub(crate) fn write_derivations_with(
+        &self,
+        write: &crate::backend::DerivationWrite<'_>,
+        backlog: &dyn derivation::Backlog,
+    ) -> Result<u64> {
+        let Db::ReadWrite(db) = &self.db else {
+            return Err(ZoeError::ReadOnly);
+        };
+        let txn = db.begin_write().map_err(backend)?;
+        let mut write_txn = Box::new(write::RedbWrite::new(txn, self));
+        let removed = write_txn.stage_derivations(write, backlog)?;
+        write_txn.finish(write::Mode::Lazy)?;
+        Ok(removed)
+    }
+
     /// Return the compression of the records that the backend writes.
     pub(crate) fn compression(&self) -> Compression {
         self.compression
@@ -436,6 +668,31 @@ impl RedbBackend {
         }
     }
 
+    /// Add `bytes`, the rows that the log counts for a batch that it
+    /// publishes, to the bytes of the rows of the store.
+    pub(crate) fn add_logged(&self, bytes: u64) {
+        self.rows.add_logged(bytes);
+    }
+
+    /// Return the bytes of the rows of the store now, and the state of the
+    /// walk of the tables. Start the walk on a thread of `clock` when it
+    /// did not start.
+    pub(crate) fn stored_bytes(&self, clock: &Arc<dyn Clock>) -> (u64, rows::Walk) {
+        self.rows.start(&self.db, clock);
+        (self.rows.bytes(), self.rows.walk())
+    }
+
+    /// Begin a write of a slice of the fold. `logged` is the bytes of the
+    /// rows that the log counted for the commits of the slice: the commit
+    /// of the write subtracts them.
+    pub(crate) fn begin_fold(&self, logged: u64) -> Result<Box<dyn crate::backend::WriteTxn + '_>> {
+        let Db::ReadWrite(db) = &self.db else {
+            return Err(ZoeError::ReadOnly);
+        };
+        let txn = db.begin_write().map_err(backend)?;
+        Ok(Box::new(write::RedbWrite::new(txn, self).logged(logged)))
+    }
+
     /// Return the next oid that no committed record uses.
     pub(crate) fn next_oid(&self) -> Result<Oid> {
         let txn = self.db.begin_read().map_err(backend)?;
@@ -448,8 +705,8 @@ impl RedbBackend {
     }
 
     /// Read the record frame stored under `key` for `oid`.
-    fn record(oid: Oid, key: &[u8; 16], bytes: &[u8]) -> Result<Record> {
-        let (tid, frame) = Self::frame(oid, key, bytes)?;
+    fn record(&self, oid: Oid, key: &[u8; 16], bytes: &[u8]) -> Result<Record> {
+        let (tid, frame) = self.frame(oid, key, bytes)?;
         Ok(Record {
             tid,
             prev: frame.prev,
@@ -458,33 +715,44 @@ impl RedbBackend {
     }
 
     /// Decode and verify the transaction row stored under `key`.
-    fn txn_row(key: &[u8; 8], bytes: &[u8]) -> Result<TxnMeta> {
+    fn txn_row(&self, key: &[u8; 8], bytes: &[u8]) -> Result<TxnMeta> {
         let tid = Tid(u64::from_be_bytes(*key));
         let corrupt = ZoeError::CorruptTxn { tid };
-        format::decode_frame(KeySpace::Txns, key, bytes)
+        self.frames
+            .decode(KeySpace::Txns, key, bytes)
             .and_then(|frame| format::decode_txn(tid, &frame.data))
             .map_err(|e| refused(e, &format!("transaction row {tid:?}"), corrupt))
     }
 
     /// Verify the record frame stored under `key` for `oid` without
     /// decoding it. Return the tid of the key.
-    fn verified(oid: Oid, key: &[u8; 16], bytes: &[u8]) -> Result<Tid> {
+    fn verified(&self, oid: Oid, key: &[u8; 16], bytes: &[u8]) -> Result<Tid> {
         let (_, tid) = format::split_record_key(key);
-        format::verify_frame(KeySpace::Records, key, bytes).map_err(|e| {
-            let row = format!("record of oid {oid:?}, tid {tid:?}");
-            refused(e, &row, ZoeError::CorruptRecord { oid, tid })
-        })?;
+        self.frames
+            .verify(KeySpace::Records, key, bytes)
+            .map_err(|e| {
+                let row = format!("record of oid {oid:?}, tid {tid:?}");
+                refused(e, &row, ZoeError::CorruptRecord { oid, tid })
+            })?;
         Ok(tid)
     }
 
     /// Decode and verify the record frame stored under `key` for `oid`.
     /// Return the tid of the key and the frame.
-    fn frame<'a>(oid: Oid, key: &[u8; 16], bytes: &'a [u8]) -> Result<(Tid, format::Frame<'a>)> {
+    fn frame<'a>(
+        &self,
+        oid: Oid,
+        key: &[u8; 16],
+        bytes: &'a [u8],
+    ) -> Result<(Tid, format::Frame<'a>)> {
         let (_, tid) = format::split_record_key(key);
-        let frame = format::decode_frame(KeySpace::Records, key, bytes).map_err(|e| {
-            let row = format!("record of oid {oid:?}, tid {tid:?}");
-            refused(e, &row, ZoeError::CorruptRecord { oid, tid })
-        })?;
+        let frame = self
+            .frames
+            .decode(KeySpace::Records, key, bytes)
+            .map_err(|e| {
+                let row = format!("record of oid {oid:?}, tid {tid:?}");
+                refused(e, &row, ZoeError::CorruptRecord { oid, tid })
+            })?;
         Ok((tid, frame))
     }
 

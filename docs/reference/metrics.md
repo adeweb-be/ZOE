@@ -56,12 +56,21 @@ Each metric has the label `storage`, the storage name. A duration is a histogram
 | `zoe_shadow_verifications_total` | counter | `storage`, `tier`, `same` | The merges of shadow mode that a second vote compared with the record of the client. `same` is `true` when the two records are the same. |
 | `zoe_conflicts_raised_total` | counter | `storage` | The transactions that raised a conflict: a vote that failed with a conflict, or a transaction that ended between the two votes, so that the client raised `ConflictError`. |
 | `zoe_writes_on_get_total` | counter | `storage`, `class` | The records that the transactions of GET and HEAD requests committed, by class. `zoe.plone` marks such a transaction with the key `zoe.request_method` of its extension. A deletion and a pickle whose class does not decode count nothing. The metric has no sample before the first such record. |
+| `zoe_derivations_total` | counter | `storage`, `kind`, `op` | The puts of the derivations of each kind (`op="put"`), and the gets that found a value (`hit`) or none (`miss`) (ADR 0064). The metric has no sample before the first such call. |
+| `zoe_outbox_messages_total` | counter | `storage` | The messages of the outbox that the commits of the store wrote (ADR 0064). |
+| `zoe_outbox_behind` | gauge | `storage`, `topic`, `consumer` | For each live consumer of the outbox, the messages after its position, or the transactions for a named consumer of the feed (`topic=""`), up to 10,000, as the last sweep step read them. A consumer far behind nears `outbox-max-age`. |
 | `zoe_clients_connected` | gauge | `storage` | The connections that registered. |
 | `zoe_invalidation_queue_depth` | gauge | `storage` | The messages that wait in the deepest hub queue among the connections of the storage. |
 | `zoe_feed_clients` | gauge | `storage` | The open streams of the feed of the storage. |
 | `zoe_feed_messages_total` | counter | `storage` | The messages that the streams of the feed of the storage wrote. |
 | `zoe_maintenance` | gauge | `storage` | 1 while the storage drains or is drained (`zoe admin drain`), 0 while it serves. |
 | `zoe_backlog_bytes` | gauge | `storage` | The backlog of the write-ahead log, in bytes: the commits that the log holds and the tables do not hold yet. |
+| `zoe_pack_steps_total` | counter | `storage` | The steps of the packs of the clients of the store (`--pack-step`). Each step removes at most `--pack-step` rows in one write. |
+| `zoe_pack_window_bytes` | gauge | `storage` | The bytes of the rows of the retention windows of the store (`--pack-retention`), keys and values, as `zoe verify` counts them. The sweep reads them again when the pack watermark changed or a close removed rows. 0 without a window. |
+| `zoe_store_bytes` | gauge | `storage` | The bytes that the store holds, as its quota counts them: the keys and the values of its rows, the commits of the write-ahead log as the rows that they become, and its blob files. The disk use is higher by the overhead of redb. A walk of the tables counts them once after the start, on a thread; until it ends, the length of `zoe.redb` stands in for the tables. |
+| `zoe_quota_bytes` | gauge | `storage` | The quota of the store (`--quota`, the key `quota` of a `[storages.NAME]` table). 0 without a quota. |
+| `zoe_long_locks_total` | counter | `storage` | The locks held longer than `--lock-warn`, counted when a release logs them. 0 without `--lock-warn`. |
+| `zoe_slow_transactions_total` | counter | `storage` | The transactions open longer than `--transaction-warn`, counted when they end. 0 without `--transaction-warn`. |
 | `zoe_scrub_frames_total` | counter | `storage` | The frames that the walks of the scrub of the store read (`--scrub-interval`), the walks that a stop ended included. |
 | `zoe_scrub_faults` | gauge | `storage` | The faults that the last whole walk of the scrub of the store found, 0 before the end of the first walk. |
 | `zoe_scrub_last_end_seconds` | gauge | `storage` | The end of the last whole walk of the scrub of the store, in seconds since the Unix epoch, 0 before the end of the first walk. |

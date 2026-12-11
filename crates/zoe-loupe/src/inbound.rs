@@ -15,6 +15,11 @@
 //! folder. Only the window of Loupe calls it. [`Folder::open`] and the
 //! tools never make or change the index.
 //!
+//! An encrypted store gets no file (ADR 0065, D8): its pairs give the
+//! reference graph that the sealed records hold. For it,
+//! [`ReverseIndex::open`] reads no file, builds the index in memory at
+//! each call and writes nothing.
+//!
 //! [`ReverseIndex::open`] reads the file, then:
 //!
 //! - a file at the last tid of the store is the index, as it is;
@@ -132,12 +137,16 @@ impl ReverseIndex {
     ///
     /// Call `progress` after each record that a build or a catch-up reads.
     /// When it gives `Break`, the call stops with `Stopped` and writes
-    /// nothing. A failed write of the file is `Index`.
+    /// nothing. A failed write of the file is `Index`. On an encrypted
+    /// store, the call builds the index and touches no file in `dir`.
     pub fn open(
         folder: &Folder,
         dir: &Path,
         mut progress: impl FnMut(Progress) -> ControlFlow<()>,
     ) -> Result<(Self, Origin)> {
+        if folder.store().is_encrypted() {
+            return Ok((Self::build(folder, &mut progress)?, Origin::Built));
+        }
         let (index, origin) = match read(&dir.join(FILE)) {
             Found::Missing => (Self::build(folder, &mut progress)?, Origin::Built),
             Found::Unreadable => (Self::build(folder, &mut progress)?, Origin::Unreadable),
@@ -477,6 +486,32 @@ mod tests {
         assert_eq!(words.len(), 12);
         assert!(!index_dir.join(TEMPORARY).exists());
         assert_eq!(read(&index_dir.join(FILE)).index(), Some(index));
+    }
+
+    #[test]
+    fn an_encrypted_store_gets_the_index_in_memory_and_no_file() {
+        let dir = fresh_dir("inbound-encrypted");
+        let key = zoe_core::crypt::WrappingKey::parse("cd".repeat(32).as_bytes()).unwrap();
+        let options = || zoe_core::Options {
+            encryption_key: Some(key.clone()),
+            ..zoe_core::Options::default()
+        };
+        {
+            let store = Store::open_with(&dir, options()).unwrap();
+            let mut txn = store.tpc_begin_restore(Tid(0x10), b"", b"", b"").unwrap();
+            txn.restore(Oid(0), Some(&record(&[1]))).unwrap();
+            txn.vote().unwrap();
+            txn.finish().unwrap();
+        }
+        let folder = Folder::open_with(&dir, options()).unwrap();
+        let index_dir = dir.join(INDEX_DIR);
+        for _ in 0..2 {
+            let (index, origin) =
+                ReverseIndex::open(&folder, &index_dir, |_| ControlFlow::Continue(())).unwrap();
+            assert_eq!(origin, Origin::Built);
+            assert_eq!(index.inbound(Oid(1)), [Oid(0)]);
+            assert!(!index_dir.exists());
+        }
     }
 
     #[test]

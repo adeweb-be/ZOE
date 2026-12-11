@@ -15,10 +15,16 @@
 //!   every storage without `storage`, into maintenance mode, and replies
 //!   when each one is quiet, with its report (F27,
 //!   `protocol::maintenance`). `POST /admin/resume?storage=NAME` ends the
-//!   mode. These calls follow the rule of ADR 0062, section 12: the
-//!   parameters in the query, no body, a JSON object as the reply.
+//!   mode.
+//! - `POST /admin/subscribe?storage=NAME&consumer=NAME[&from=TID]`,
+//!   `POST /admin/acknowledge?storage=NAME&consumer=NAME&tid=TID`,
+//!   `POST /admin/unsubscribe?storage=NAME&consumer=NAME` and
+//!   `GET /admin/consumers?storage=NAME` act on the named consumers of the
+//!   feed, and list every consumer of the outbox (ADR 0064, section 5).
+//! - The calls follow the rule of ADR 0062, section 12: the parameters in
+//!   the query, no body, a JSON object as the reply.
 //! - Each other path gives 404. A probe with a method other than `GET` or
-//!   `HEAD` gives 405, and a call with a method other than `POST` too.
+//!   `HEAD` gives 405, and a call with another method than its own too.
 //!
 //! The body of the probes is plain text, one line for each storage. A reply to `HEAD`
 //! has no body, whatever its status. The server reads one request on each
@@ -34,13 +40,14 @@
 //! the probes. A call holds its place until its reply.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use serde_json::{Value as Json, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
+use zoe_core::{ConsumerState, Store, Tid, ZoeError};
 
 use crate::feed::{self, Feeds};
 use crate::protocol::maintenance::{Phase, Report, Unsettled};
@@ -310,6 +317,31 @@ enum Call {
     /// `POST /admin/resume`: end the maintenance mode of the storage, or
     /// of each storage when it is `None`.
     Resume { storage: Option<String> },
+    /// A call on the consumers of the storage `storage` (ADR 0064, section
+    /// 5).
+    Consumers { storage: String, act: Act },
+}
+
+/// What a call on the consumers does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Act {
+    /// `GET /admin/consumers`: list every consumer of the outbox.
+    List,
+    /// A write of a named consumer of the feed.
+    Write(Write),
+}
+
+/// A write of a named consumer of the feed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Write {
+    /// `POST /admin/subscribe`: create the consumer at `from`, or at the
+    /// last published tid.
+    Subscribe { consumer: String, from: Option<Tid> },
+    /// `POST /admin/acknowledge`: move the position of the consumer to
+    /// `tid`.
+    Acknowledge { consumer: String, tid: Tid },
+    /// `POST /admin/unsubscribe`: remove the consumer.
+    Unsubscribe { consumer: String },
 }
 
 /// Return the method and the target of the request line of `head`, or
@@ -356,15 +388,19 @@ fn route(health: &Health, head: &[u8], more: bool) -> Answer {
 /// the whole request head. `more` tells if bytes came after the head.
 fn call(method: &str, target: &str, head: &[u8], more: bool) -> Result<Call, Reply> {
     let name = &path_of(target)["/admin/".len()..];
-    let known: &[&str] = match name {
-        "drain" => &["storage", "timeout"],
-        "resume" => &["storage"],
+    let (known, own, allow): (&[&str], _, _) = match name {
+        "drain" => (&["storage", "timeout"], "POST", "Allow: POST\r\n"),
+        "resume" => (&["storage"], "POST", "Allow: POST\r\n"),
+        "subscribe" => (&["storage", "consumer", "from"], "POST", "Allow: POST\r\n"),
+        "acknowledge" => (&["storage", "consumer", "tid"], "POST", "Allow: POST\r\n"),
+        "unsubscribe" => (&["storage", "consumer"], "POST", "Allow: POST\r\n"),
+        "consumers" => (&["storage"], "GET", "Allow: GET\r\n"),
         _ => return Err(Reply::text(Status::NotFound, "not found\n")),
     };
-    if method != "POST" {
-        let message = format!("/admin/{name} takes only POST");
+    if method != own {
+        let message = format!("/admin/{name} takes only {own}");
         return Err(Reply {
-            headers: "Allow: POST\r\n",
+            headers: allow,
             ..feed::refusal(
                 Status::MethodNotAllowed,
                 "method_not_allowed",
@@ -387,6 +423,12 @@ fn call(method: &str, target: &str, head: &[u8], more: bool) -> Result<Call, Rep
     if name == "resume" {
         return Ok(Call::Resume { storage });
     }
+    if name != "drain" {
+        let storage =
+            storage.ok_or_else(|| bad("the parameter storage is necessary".to_owned()))?;
+        let act = consumers_act(name, &mut values).map_err(bad)?;
+        return Ok(Call::Consumers { storage, act });
+    }
     let timeout = match values.remove("timeout") {
         None => None,
         Some(value) => Some(value.parse().map(Duration::from_secs).map_err(|_| {
@@ -396,6 +438,43 @@ fn call(method: &str, target: &str, head: &[u8], more: bool) -> Result<Call, Rep
         })?),
     };
     Ok(Call::Drain { storage, timeout })
+}
+
+/// Return what the call `/admin/NAME` on the consumers does, from its
+/// parameters `values` without `storage`.
+fn consumers_act(name: &str, values: &mut BTreeMap<String, String>) -> Result<Act, String> {
+    if name == "consumers" {
+        return Ok(Act::List);
+    }
+    let consumer = match values.remove("consumer") {
+        Some(consumer) if !consumer.is_empty() => consumer,
+        Some(_) => return Err("the parameter consumer names no consumer".to_owned()),
+        None => return Err("the parameter consumer is necessary".to_owned()),
+    };
+    let tid = |parameter: &str, value: String| {
+        Tid::parse(&value).ok_or_else(|| {
+            format!("{parameter} {value:?} is not a tid in ZODB form: 0x and 1 to 16 hex digits")
+        })
+    };
+    Ok(Act::Write(match name {
+        "subscribe" => Write::Subscribe {
+            consumer,
+            from: values
+                .remove("from")
+                .map(|value| tid("from", value))
+                .transpose()?,
+        },
+        "acknowledge" => Write::Acknowledge {
+            consumer,
+            tid: tid(
+                "tid",
+                values
+                    .remove("tid")
+                    .ok_or("the parameter tid is necessary")?,
+            )?,
+        },
+        _ => Write::Unsubscribe { consumer },
+    }))
 }
 
 /// Read the parameters of `query`, in the form encoding of HTML forms.
@@ -441,8 +520,19 @@ async fn run(health: &Health, call: Call, runtime: &dyn Runtime) -> Reply {
     if *stop.borrow() {
         return stopping();
     }
-    let (Call::Drain { storage, .. } | Call::Resume { storage }) = &call;
-    let storages: Vec<&Exported> = match storage {
+    // A drain gets its timeout, and a resume none.
+    let (storage, drain_for) = match call {
+        Call::Drain { storage, timeout } => (storage, Some(timeout.unwrap_or(calls.timeout))),
+        Call::Resume { storage } => (storage, None),
+        Call::Consumers { storage, act } => {
+            let Some(exported) = calls.storages.iter().find(|s| s.name == storage) else {
+                let message = format!("the server serves no storage {storage:?}");
+                return feed::refusal(Status::NotFound, "unknown_storage", &message, Json::Null);
+            };
+            return consumers(exported, act, calls, runtime).await;
+        }
+    };
+    let storages: Vec<&Exported> = match &storage {
         None => calls.storages.iter().collect(),
         Some(name) => match calls.storages.iter().find(|storage| &storage.name == name) {
             Some(storage) => vec![storage],
@@ -452,12 +542,9 @@ async fn run(health: &Health, call: Call, runtime: &dyn Runtime) -> Reply {
             }
         },
     };
-    let states = match call {
-        Call::Drain { timeout, .. } => {
-            let timeout = timeout.unwrap_or(calls.timeout);
-            drain(&storages, calls, timeout, runtime, &mut stop).await
-        }
-        Call::Resume { .. } => resume(&storages),
+    let states = match drain_for {
+        Some(timeout) => drain(&storages, calls, timeout, runtime, &mut stop).await,
+        None => resume(&storages),
     };
     match states {
         Ok(states) => Reply {
@@ -560,6 +647,148 @@ fn resume(storages: &[&Exported]) -> Result<Vec<Json>, Reply> {
         states.push(json!({ "storage": storage.name, "state": "serving" }));
     }
     Ok(states)
+}
+
+/// Run the call `act` on the consumers of `storage`, and return its reply.
+/// A write runs on a blocking thread of its own, as a write of a consumer
+/// of the extension `outbox` does, and the list on the read pool.
+async fn consumers(storage: &Exported, act: Act, calls: &Calls, runtime: &dyn Runtime) -> Reply {
+    let store = storage.store.clone();
+    let name = storage.name.clone();
+    let done = match act {
+        Act::List => calls.pool.run(runtime, move || consumer_list(&store)).await,
+        Act::Write(write) => blocking(runtime, move || consumer_write(&name, &store, write)).await,
+    };
+    match done {
+        Some(Ok(body)) => Reply {
+            content_type: "application/json",
+            ..Reply::text(Status::Ok, format!("{body}\n"))
+        },
+        Some(Err(refused)) => consumer_refusal(&storage.name, refused),
+        None => feed::refusal(
+            Status::Unavailable,
+            "unavailable",
+            "the call ended before its reply",
+            Json::Null,
+        ),
+    }
+}
+
+/// Run `work` on a blocking thread of `runtime`. Return `None` when `work`
+/// panics, or when the runtime drops it.
+async fn blocking<T: Send + 'static>(
+    runtime: &dyn Runtime,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (sender, output) = oneshot::channel();
+    runtime.spawn_blocking(Box::new(move || {
+        let _ = sender.send(work());
+    }));
+    output.await.ok()
+}
+
+/// Why a call on the consumers fails.
+enum Refused {
+    /// The store closed.
+    Closed,
+    /// A pack removed the row of `from`: the oldest tid that the store
+    /// holds, and the pack watermark.
+    Packed(Option<Tid>, Tid),
+    /// The store refused the call.
+    Store(ZoeError),
+}
+
+impl From<ZoeError> for Refused {
+    fn from(error: ZoeError) -> Self {
+        Self::Store(error)
+    }
+}
+
+/// Run `write` on the named consumer of the feed of `store`, the store of
+/// the storage `name`. Return the JSON body of the reply.
+fn consumer_write(name: &str, store: &Weak<Store>, write: Write) -> Result<Json, Refused> {
+    let store = store.upgrade().ok_or(Refused::Closed)?;
+    match write {
+        Write::Subscribe { consumer, from } => match store.feed_subscribe(&consumer, from) {
+            Ok(subscribed) => {
+                if subscribed.revived {
+                    protocol::sweep::revived(name, "", &consumer);
+                }
+                Ok(json!({ "consumer": consumer, "position": subscribed.position.repr() }))
+            }
+            Err(ZoeError::FeedPacked { watermark, .. }) => {
+                let first = store.txn_rows().next().transpose()?.map(|row| row.tid);
+                Err(Refused::Packed(first, watermark))
+            }
+            Err(error) => Err(error.into()),
+        },
+        Write::Acknowledge { consumer, tid } => {
+            let position = store.feed_acknowledge(&consumer, tid)?;
+            Ok(json!({ "consumer": consumer, "position": position.repr() }))
+        }
+        Write::Unsubscribe { consumer } => {
+            let removed = store.feed_unsubscribe(&consumer)?;
+            Ok(json!({ "consumer": consumer, "removed": removed }))
+        }
+    }
+}
+
+/// Return the JSON body of the list of the consumers of `store`: each
+/// consumer of the feed and of each topic, with its position, its state,
+/// what it has not passed (up to `zoe_core::BEHIND_LIMIT`) and the tid of
+/// the oldest of it.
+fn consumer_list(store: &Weak<Store>) -> Result<Json, Refused> {
+    let store = store.upgrade().ok_or(Refused::Closed)?;
+    let consumers: Vec<Json> = store
+        .outbox_consumers()?
+        .into_iter()
+        .map(|consumer| {
+            json!({
+                "topic": consumer.topic,
+                "consumer": consumer.name,
+                "position": consumer.position.repr(),
+                "state": match consumer.state {
+                    ConsumerState::Live => "live",
+                    ConsumerState::Dropped => "dropped",
+                },
+                "behind": consumer.behind,
+                "oldest": consumer.oldest.map(Tid::repr),
+            })
+        })
+        .collect();
+    Ok(json!({ "consumers": consumers }))
+}
+
+/// Return the reply of a call on the consumers of the storage `name` that
+/// failed with `refused`.
+fn consumer_refusal(name: &str, refused: Refused) -> Reply {
+    let refuse = |status, error, message: &str| feed::refusal(status, error, message, Json::Null);
+    match refused {
+        Refused::Closed => refuse(Status::Unavailable, "stopping", "the store closed"),
+        Refused::Packed(first, watermark) => feed::refusal(
+            Status::Gone,
+            "packed",
+            "a pack removed the transaction of from: start from first, or from 0x00",
+            json!({ "first": first.map(Tid::repr), "watermark": watermark.repr() }),
+        ),
+        Refused::Store(error @ ZoeError::InvalidOutbox(_)) => {
+            refuse(Status::BadRequest, "bad_request", &error.to_string())
+        }
+        Refused::Store(error @ ZoeError::UnknownConsumer { .. }) => {
+            refuse(Status::NotFound, "unknown_consumer", &error.to_string())
+        }
+        Refused::Store(error @ ZoeError::ConsumerDropped { .. }) => {
+            refuse(Status::Gone, "consumer_dropped", &error.to_string())
+        }
+        Refused::Store(ZoeError::ReadOnly) => {
+            refuse(Status::Conflict, "read_only", "the storage is read-only")
+        }
+        Refused::Store(error) => {
+            tracing::warn!(storage = name, "a call on the consumers failed: {error}");
+            let message = format!("the storage {name}: {error}");
+            refuse(Status::Unavailable, "unavailable", &message)
+        }
+    }
 }
 
 /// Return the state of the drained storage `name`, with the report of its
@@ -966,6 +1195,96 @@ mod tests {
             (code(&reply), reply.headers, reply.content_type),
             (405, "Allow: POST\r\n", "application/json")
         );
+    }
+
+    #[test]
+    fn a_call_on_the_consumers_needs_its_storage_and_its_consumer() {
+        let (_stop, health) = health(&[true]);
+        let call = |head: &str| parsed(&health, head, false);
+        let consumers = |storage: &str, act| {
+            Ok(Call::Consumers {
+                storage: storage.to_owned(),
+                act,
+            })
+        };
+        assert_eq!(
+            call("POST /admin/subscribe?storage=1&consumer=mirror HTTP/1.1\r\n\r\n"),
+            consumers(
+                "1",
+                Act::Write(Write::Subscribe {
+                    consumer: "mirror".to_owned(),
+                    from: None
+                })
+            )
+        );
+        assert_eq!(
+            call("POST /admin/subscribe?storage=1&consumer=a+b&from=0x0f HTTP/1.1\r\n\r\n"),
+            consumers(
+                "1",
+                Act::Write(Write::Subscribe {
+                    consumer: "a b".to_owned(),
+                    from: Some(Tid(15))
+                })
+            )
+        );
+        assert_eq!(
+            call("POST /admin/acknowledge?storage=1&consumer=m&tid=0x10 HTTP/1.1\r\n\r\n"),
+            consumers(
+                "1",
+                Act::Write(Write::Acknowledge {
+                    consumer: "m".to_owned(),
+                    tid: Tid(16)
+                })
+            )
+        );
+        assert_eq!(
+            call("POST /admin/unsubscribe?storage=1&consumer=m HTTP/1.1\r\n\r\n"),
+            consumers(
+                "1",
+                Act::Write(Write::Unsubscribe {
+                    consumer: "m".to_owned()
+                })
+            )
+        );
+        assert_eq!(
+            call("GET /admin/consumers?storage=1 HTTP/1.1\r\n\r\n"),
+            consumers("1", Act::List)
+        );
+        for head in [
+            "POST /admin/subscribe?consumer=m HTTP/1.1\r\n\r\n",
+            "POST /admin/subscribe?storage=1 HTTP/1.1\r\n\r\n",
+            "POST /admin/subscribe?storage=1&consumer= HTTP/1.1\r\n\r\n",
+            "POST /admin/subscribe?storage=1&consumer=m&from=12 HTTP/1.1\r\n\r\n",
+            "POST /admin/subscribe?storage=1&consumer=m&tid=0x01 HTTP/1.1\r\n\r\n",
+            "POST /admin/acknowledge?storage=1&consumer=m HTTP/1.1\r\n\r\n",
+            "POST /admin/acknowledge?storage=1&consumer=m&tid=0x HTTP/1.1\r\n\r\n",
+            "POST /admin/unsubscribe?storage=1&consumer=m&from=0x01 HTTP/1.1\r\n\r\n",
+            "GET /admin/consumers HTTP/1.1\r\n\r\n",
+            "GET /admin/consumers?storage=1&consumer=m HTTP/1.1\r\n\r\n",
+        ] {
+            let (status, body) = call(head).unwrap_err();
+            assert_eq!(status, 400, "{head:?}");
+            assert!(
+                body.contains("\"error\":\"bad_request\""),
+                "{head:?}: {body}"
+            );
+        }
+        for (head, allow) in [
+            (
+                "GET /admin/subscribe?storage=1&consumer=m HTTP/1.1\r\n\r\n",
+                "Allow: POST\r\n",
+            ),
+            (
+                "POST /admin/consumers?storage=1 HTTP/1.1\r\n\r\n",
+                "Allow: GET\r\n",
+            ),
+        ] {
+            let reply = match route(&health, head.as_bytes(), false) {
+                Answer::Reply(reply) => reply,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!((code(&reply), reply.headers), (405, allow), "{head:?}");
+        }
     }
 
     #[test]

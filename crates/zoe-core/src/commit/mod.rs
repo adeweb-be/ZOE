@@ -84,6 +84,7 @@ mod encoded;
 mod finish;
 mod group;
 mod intent;
+mod keep;
 mod log;
 mod observer;
 mod order;
@@ -179,6 +180,10 @@ pub struct Txn<S: Deref<Target = Store>> {
     /// The sum of the lengths of the pickles that `store` and `store_blob`
     /// staged. `max-transaction-size` limits it.
     stored_bytes: u64,
+    /// True once `store`, a blob store, `restore` of a pickle or a blob
+    /// restore staged a record. The vote of such a transaction checks the
+    /// quota of the store. A deletion and an undo do not set it.
+    stores: bool,
     /// The time on the store clock when the transaction began.
     began: SystemTime,
     /// The tid of the commit, after a `finish` that succeeded.
@@ -269,6 +274,7 @@ impl<S: Deref<Target = Store>> Txn<S> {
             passed: BTreeSet::new(),
             conflict: None,
             stored_bytes: 0,
+            stores: false,
             began,
             committed: None,
             lock_cancel: None,
@@ -464,9 +470,12 @@ impl Store {
     }
 
     /// Log each lock of `held` held past `lock-warn`, once the lock manager
-    /// released it.
+    /// released it, and tell the observer how many there were.
     pub(crate) fn log_released(&self, held: &[Held]) {
-        self.guardrails.locks_released(held, self.clock.now());
+        let long = self.guardrails.locks_released(held, self.clock.now());
+        if let Some(observer) = self.observer().filter(|_| long > 0) {
+            observer.long_locks(long);
+        }
     }
 }
 

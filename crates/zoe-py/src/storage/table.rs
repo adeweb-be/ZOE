@@ -3,6 +3,8 @@
 //! of the signals shares with it.
 
 use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, TryLockError};
 use std::thread;
@@ -10,8 +12,9 @@ use std::time::Duration;
 
 use pyo3::prelude::*;
 use zoe_client::lock;
-use zoe_core::{Store, ZoeError};
+use zoe_core::{Oid, Store, ZoeError};
 
+use super::conflicts::Notes;
 use super::{Owned, SetOnDrop, SharedTxn, StoreRef};
 use crate::errors::Failure;
 
@@ -23,11 +26,52 @@ pub(super) struct Entry {
     /// The transaction of the core. It is `None` after `tpc_finish` or
     /// `tpc_abort` took it.
     pub(super) txn: Mutex<Option<SharedTxn>>,
+    /// The notes for the record of a conflict, when the storage has a
+    /// conflict log. A call takes this mutex alone or under the mutex of
+    /// `txn`, never the other way.
+    pub(super) notes: Option<Mutex<Notes>>,
+    /// The plain files that `storeBlob` sealed into the store of an
+    /// encrypted storage, by oid. They wait in the plain blob directory
+    /// for the tid of the commit. The drop of the entry removes those that
+    /// `tpc_finish` did not take.
+    pub(super) held: Mutex<HashMap<Oid, PathBuf>>,
 }
 
 impl Entry {
+    /// Return a new entry of `transaction` with the transaction of the
+    /// core `txn` and the notes of its conflicts.
+    pub(super) fn new(transaction: Py<PyAny>, txn: SharedTxn, notes: Option<Mutex<Notes>>) -> Self {
+        Self {
+            _transaction: transaction,
+            txn: Mutex::new(Some(txn)),
+            notes,
+            held: Mutex::default(),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Option<SharedTxn>> {
         lock(&self.txn)
+    }
+
+    /// Keep the plain file `path` of the blob of `oid` until the commit.
+    /// A file that a store of the same oid held before goes: the core
+    /// keeps the last blob of an oid.
+    pub(super) fn hold(&self, oid: Oid, path: PathBuf) {
+        if let Some(old) = lock(&self.held).insert(oid, path) {
+            let _ = fs::remove_file(old);
+        }
+    }
+
+    /// Take the plain files that the entry holds.
+    pub(super) fn take_held(&self) -> HashMap<Oid, PathBuf> {
+        std::mem::take(&mut *lock(&self.held))
+    }
+
+    /// Remove the plain files that the entry holds.
+    pub(super) fn remove_held(&self) {
+        for path in self.take_held().into_values() {
+            let _ = fs::remove_file(path);
+        }
     }
 
     /// Call `f` with the transaction of the core. Fail when `tpc_finish`
@@ -72,6 +116,12 @@ impl Entry {
             Err(TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner().take()),
             Err(TryLockError::WouldBlock) => Err(()),
         }
+    }
+}
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        self.remove_held();
     }
 }
 

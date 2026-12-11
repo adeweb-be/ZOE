@@ -186,6 +186,14 @@ _Avoid_: validation, proof
 A mode where a conflict tier computes its merge and writes it to the resolution log, and the conflict then goes on as without that tier, to show what merging would have done.
 _Avoid_: dry run (that word belongs to pack)
 
+**Read set**:
+The oids that a sampled transaction read, loaded or wrote in one Connection, each with the serial that it read, which the client puts in the transaction extension under `zoe.read_set` (ADR 0068).
+_Avoid_: access log, read log
+
+**Record of a conflict**:
+One JSON line that `zoe serve` or `zoe.Storage` writes into the file of `conflict-log` for a vote that ends in a conflict: the staged pickles with their serials, what the tiers did, the read-current oids, the read set and the fork tid, so that `zoe replay` raises the conflict again on a fork (ADR 0068).
+_Avoid_: conflict dump, conflict log line
+
 **Invalidation**:
 The message that tells every other client which oids a committed transaction changed.
 _Avoid_: cache purge, notification
@@ -215,7 +223,7 @@ The tid of the last commit that wrote a durable namespace. A cache of the namesp
 _Avoid_: version, revision
 
 **Sweep step**:
-One backend write that removes the expired keys of the ephemeral namespaces, at most 1,000.
+One backend write that removes the expired keys of the ephemeral namespaces, at most 1,000, then the messages that every live consumer of their topic passed, at most 1,000, and drops each consumer that fell behind by more than `outbox-max-age` (ADR 0064).
 _Avoid_: garbage collection, expiry pack
 
 **Moved registry**:
@@ -225,6 +233,30 @@ _Avoid_: registry storage, KV registry
 **Write counter**:
 The number in the state of a moved registry and in its marker that each transaction that writes the registry raises by 1. A registry whose marker holds a lower counter is a copy with stale rows.
 _Avoid_: version, generation
+
+**Outbox**:
+The messages that the transactions of a store staged, kept in the table `outbox` until every live consumer of their topic passed them (ADR 0064).
+_Avoid_: queue (that is the queue of queued indexing), event log
+
+**Message**:
+A topic and a payload of at most 1 MiB that a transaction stages in the outbox; it commits or aborts with its transaction, and names work without the data of the work.
+_Avoid_: event, job, notification
+
+**Topic**:
+The name of a kind of message, 1 to 255 bytes of UTF-8; a consumer reads one topic, and the empty topic is the feed.
+_Avoid_: channel, queue
+
+**Named consumer**:
+A name on one topic, or on the feed, whose position the store keeps in a row of `outbox_consumers`; it gets each message after its position at least once, in commit order.
+_Avoid_: subscriber, listener, worker (the worker of `zoe.plone.scales` is a thread that reads as one)
+
+**Position**:
+The tid of the last transaction whose messages a named consumer passed; only an acknowledgement moves it, and only forward.
+_Avoid_: offset, cursor (that is the scan cursor of a pack)
+
+**Dropped consumer**:
+A named consumer that the sweep step took out because it fell behind by more than `outbox-max-age`: it holds no message, its reads fail, and a subscribe makes it live again at the last published tid.
+_Avoid_: dead consumer (that is a consumer that does not read), expired consumer
 
 ## Server
 
@@ -273,16 +305,48 @@ The removal of record versions that no reader can reach, older than a given tid.
 _Avoid_: garbage collection, compaction, vacuum
 
 **Pack watermark**:
-The tid of the last pack, which the first batch of a pack writes in the store; undo never reaches back past it, and a pack at an earlier tid does nothing.
+The tid of the last pack, which the first batch of a pack writes in the store; undo never reaches back past it, and a pack at an earlier tid does nothing. Only a revert lowers it: to the watermark before the pack that the revert gives back (ADR 0066).
 _Avoid_: pack horizon, low-water mark
 
 **Retention window**:
-The period during which records that a pack removed can still be restored.
+The rows that one pack removed, kept in `pack_window` under its pack tid until its close time; until then a revert can give them back (ADR 0066).
 _Avoid_: grace period, trash
+
+**Revert**:
+`zoe pack --revert`: the offline command that gives back the retention window at the pack watermark, whole or not at all, and sets the watermark back to the one before that pack; the commits after the pack stay.
+_Avoid_: undo (that undoes one transaction), restore (that is a restore transaction or a restore of dumps), rollback
+
+**Close of a window**:
+The removal of a retention window whose close time has passed: first its header, after which no revert can give it back, then its rows and its blob files. The close time is in the header: the time of the pack plus the `pack-retention` that the pack ran with.
+_Avoid_: expiry, purge
+
+**Mark**:
+A row of `pack_marks`: a revision `(oid, tid)` and an owner, set by a keep and cleared by a release in a transaction; a pack keeps a marked revision while a mark names it. It is not the mark phase of a pack, the walk of the references from the root that finds the objects that a reader can reach.
+_Avoid_: pin, hold
+
+**Kept revision**:
+A revision that a pack would remove and that a mark keeps: the pack moves it out of `records` into `pack_kept`, where only `loadSerial` and `loadBlob` read it.
+_Avoid_: pinned record, version (a version is the set of records that the versioning backend marks)
+
+**Version**:
+A record of an object that a save of the versioning backend of `zoe.plone` gives: the first record of the object that holds the token of its marker, when the marker names the oid of the object. Its number is its position in the history of the object. With the records of the objects that it owns, it is the set of records that the backend marks under one owner, `versions/<token>`, so a pack keeps it (ADR 0069).
+_Avoid_: revision (any record), snapshot, `version_id` (the attribute of CMFEditions, which the backend never writes)
+
+**Marker**:
+The attribute `_zoe_version` that a save of the versioning backend sets on the object: a token, the oid of the object and the metadata of the version (comment, principal, time). The record that the commit writes is a version; a later write that keeps the marker is not (ADR 0069).
+_Avoid_: tag, stamp, marker row (the row of a moved registry or of an ephemeral namespace)
+
+**Tombstone**:
+The row that a purge of the versioning backend writes for a purged version, in the durable namespace `zoe.plone.versioning`, keyed by the oid of the object and the token of the version. The history hides it or numbers it, so the numbers of the other versions stay after the pack that removes the records of the purged version (ADR 0069).
+_Avoid_: deletion (a record that deletes an object), purged record
 
 **Fork**:
 A copy-on-write store over a base store at a fixed tid; its writes never go back to the base.
 _Avoid_: branch, clone, snapshot
+
+**Fork tid**:
+The fixed tid F at which a fork reads its base (ADR 0063). For a record of a conflict, the newest committed serial that the vote met, at which each staged oid has the serial that the vote met (ADR 0068).
+_Avoid_: base tid, winning tid
 
 **Feed**:
 The resumable stream of committed transactions, from any tid, in commit order, exactly once.
@@ -407,8 +471,16 @@ A catalog entry of `ZoeSecurityIndex` whose object or container has an input tha
 _Avoid_: opaque node, stale entry
 
 **Derivation**:
-A value computed from one record and keyed by oid, tid and kind, such as an image scale or an embedding.
+A value computed from one record and keyed by oid, tid, kind and name, such as an image scale or an embedding; the name tells apart the values of one kind of one record, such as the uid of a scale.
 _Avoid_: artefact, cache entry
+
+**Kind**:
+What a derivation is, 1 to 255 bytes of UTF-8, such as `plone.scale`; a kind that starts with `zoe.` belongs to ZOE.
+_Avoid_: type, category
+
+**Part**:
+One frame of the value of a derivation, under its own key: part 0 starts with the length of the value, and every part but the last holds 32,000 bytes of it.
+_Avoid_: chunk (a chunk is a piece of a text that one embedding covers), page (that is a page of redb)
 
 ## Way of working
 

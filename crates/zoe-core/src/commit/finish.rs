@@ -117,9 +117,12 @@ impl<S: Deref<Target = Store>> Txn<S> {
                 .locks
                 .settle(handed.iter().map(|(lock, handoff)| (lock.oid, handoff)));
             let locks: Vec<Held> = handed.iter().map(|(lock, _)| *lock).collect();
-            store.guardrails.locks_released(&locks, released);
+            let long = store.guardrails.locks_released(&locks, released);
             if let Some(observer) = store.observer() {
                 observer.locks_handed_off(locks.len());
+                if long > 0 {
+                    observer.long_locks(long);
+                }
             }
         }
         if !own.is_empty() {
@@ -178,12 +181,12 @@ impl<S: Deref<Target = Store>> Txn<S> {
     /// Abort the transaction: drop the staged records and deltas, remove
     /// the spill file and release the reservations and the locks.
     pub fn abort(mut self) {
-        self.release();
+        self.release_held();
     }
 
     /// Release the reservations of the text deltas and the locks, then log
     /// each lock held past `lock-warn`.
-    pub(super) fn release(&mut self) {
+    pub(super) fn release_held(&mut self) {
         self.store
             .text_reservations
             .release(&std::mem::take(&mut self.reserved));
@@ -197,7 +200,7 @@ impl<S: Deref<Target = Store>> Txn<S> {
 
 impl<S: Deref<Target = Store>> Drop for Txn<S> {
     fn drop(&mut self) {
-        self.release();
+        self.release_held();
         self.staged.remove_spill(&self.store.backend.staging);
         // `finish` and `abort` also end here. So each transaction is
         // checked against `transaction-warn` once, when it ends.
@@ -207,9 +210,13 @@ impl<S: Deref<Target = Store>> Drop for Txn<S> {
             oid: self.staged.iter().next().map(|(oid, _)| oid),
             tid: self.committed,
         };
-        self.store
+        let slow = self
+            .store
             .guardrails
             .transaction_ended(self.began, now, ended);
+        if let Some(observer) = self.store.observer().filter(|_| slow) {
+            observer.slow_transaction();
+        }
     }
 }
 

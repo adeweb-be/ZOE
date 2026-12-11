@@ -9,7 +9,19 @@
 //! transaction index is a fault, and so is a key without its record. A
 //! progress function that stops the walk gives `Stopped`. A walk beside
 //! writers and packs reports no fault on a sound store. A damaged entry of
-//! the write-ahead log after the folded tid is a fault of the log.
+//! the write-ahead log after the folded tid is a fault of the log. Random
+//! flips in the parts of the derivations, beside a flip in another key
+//! space, give each damaged part once, with the key of its value and its
+//! number. Random flips in the messages and the consumers of the outbox,
+//! beside a flip in another key space, give each damaged row once, with
+//! its topic and its tid and index, or its topic and its name. Random
+//! flips in the marks, in the kept revisions and in their blob files,
+//! beside a flip in another key space, give each damaged row or file once:
+//! a mark with its revision and its owner, a kept revision with its oid and
+//! its tid. Random flips in the headers and the rows of a retention
+//! window, beside a flip in another key space, give each damaged row once:
+//! a header with its pack tid, a row with its pack tid, its key space and
+//! its key there.
 
 mod support;
 
@@ -24,6 +36,7 @@ use std::time::Duration;
 use redb::StorageBackend;
 use support::Rng;
 use xxhash_rust::xxh3::xxh3_64;
+use zoe_core::testing::format::{KeySpace, window};
 use zoe_core::testing::{self, Key};
 use zoe_core::vfs::MemVfs;
 use zoe_core::{
@@ -75,6 +88,18 @@ enum Target {
     Kv(Flavour, Vec<u8>),
     /// A row of `text_deltas`: its key.
     Text(Vec<u8>),
+    /// A part of a derivation: its key and the row of its fault.
+    Derivation(Vec<u8>, Row),
+    /// A row of the outbox: true for a consumer, its key and the row of
+    /// its fault.
+    Outbox(bool, Vec<u8>, Row),
+    /// A mark: its key and the row of its fault.
+    Mark(Vec<u8>, Row),
+    /// A kept revision: its oid and its tid.
+    Kept(Oid, Tid),
+    /// A header or a row of a retention window: its key and the row of
+    /// its fault.
+    Window(Vec<u8>, Row),
     /// A blob file of the filesystem: its name, the oid and the tid.
     BlobFile(String, Oid, Tid),
 }
@@ -136,6 +161,18 @@ impl Target {
                 };
                 (Space::TextDeltas, row)
             }
+            Target::Derivation(_, row) => (Space::Derivations, row.clone()),
+            Target::Outbox(false, _, row) => (Space::Outbox, row.clone()),
+            Target::Outbox(true, _, row) => (Space::OutboxConsumers, row.clone()),
+            Target::Mark(_, row) => (Space::PackMarks, row.clone()),
+            Target::Kept(oid, tid) => (
+                Space::PackKept,
+                Row::Record {
+                    oid: *oid,
+                    tid: *tid,
+                },
+            ),
+            Target::Window(_, row) => (Space::PackWindow, row.clone()),
             Target::BlobFile(_, oid, tid) => (
                 Space::BlobFiles,
                 Row::Record {
@@ -157,6 +194,12 @@ impl Target {
             Target::Kv(Flavour::Ephemeral, _) => "kv_ephemeral",
             Target::Kv(Flavour::Durable, _) => "kv_durable",
             Target::Text(_) => "text_deltas",
+            Target::Derivation(..) => "derivations",
+            Target::Outbox(false, ..) => "outbox",
+            Target::Outbox(true, ..) => "outbox_consumers",
+            Target::Mark(..) => "pack_marks",
+            Target::Kept(..) => "pack_kept",
+            Target::Window(..) => "pack_window",
             Target::BlobFile(..) => "blob files",
         }
     }
@@ -167,6 +210,16 @@ impl Target {
             Target::Frame(key) => testing::read_frame(store, *key).unwrap(),
             Target::Kv(flavour, row) => testing::read_kv_frame(store, *flavour, row).unwrap(),
             Target::Text(key) => testing::read_text_frame(store, key).unwrap(),
+            Target::Derivation(key, _) => testing::read_derivation_frame(store, key).unwrap(),
+            Target::Outbox(consumers, key, _) => {
+                testing::read_outbox_frame(store, *consumers, key).unwrap()
+            }
+            Target::Mark(key, _) => testing::read_mark_frame(store, false, key).unwrap(),
+            Target::Kept(oid, tid) => {
+                let key = kept_key(*oid, *tid);
+                testing::read_mark_frame(store, true, &key).unwrap()
+            }
+            Target::Window(key, _) => testing::read_window_frame(store, key).unwrap(),
             Target::BlobFile(name, ..) => {
                 let file = vfs.file(name);
                 let mut bytes = vec![0; file.len().unwrap() as usize];
@@ -184,6 +237,22 @@ impl Target {
                 testing::write_kv_frame(store, *flavour, row, Some(bytes)).unwrap();
             }
             Target::Text(key) => testing::write_text_frame(store, key, Some(bytes)).unwrap(),
+            Target::Derivation(key, _) => {
+                testing::write_derivation_frame(store, key, Some(bytes)).unwrap();
+            }
+            Target::Outbox(consumers, key, _) => {
+                testing::write_outbox_frame(store, *consumers, key, Some(bytes)).unwrap();
+            }
+            Target::Mark(key, _) => {
+                testing::write_mark_frame(store, false, key, Some(bytes)).unwrap()
+            }
+            Target::Kept(oid, tid) => {
+                let key = kept_key(*oid, *tid);
+                testing::write_mark_frame(store, true, &key, Some(bytes)).unwrap();
+            }
+            Target::Window(key, _) => {
+                testing::write_window_frame(store, key, Some(bytes)).unwrap();
+            }
             Target::BlobFile(name, ..) => {
                 let file = vfs.file(name);
                 file.set_len(bytes.len() as u64).unwrap();
@@ -285,6 +354,197 @@ fn build(store: &Store) -> Vec<Target> {
     targets
 }
 
+/// Commit a record of each of 4 new oids in `store`, and put values of
+/// each: an empty value, a short value, a value that zstd shrinks and a
+/// value of 3 parts. Return each part as a place of a flip.
+fn derive(store: &Store) -> Vec<Target> {
+    let mut targets = Vec::new();
+    let mut rng = Rng::new(0x0d0e_0a0d_0b0e_0e0f);
+    for n in 0..4u64 {
+        let oid = Oid(100 + n);
+        let tid = testing::commit(store, oid, Tid::ZERO, &pickle(oid, Tid::ZERO, 64));
+        let large: Vec<u8> = (0..70_000).map(|_| rng.below(256) as u8).collect();
+        let values: [(&str, &str, Vec<u8>); 4] = [
+            ("preview", "", Vec::new()),
+            ("preview", "short", b"a short value".to_vec()),
+            ("scale", "thumb", b"a value that zstd shrinks ".repeat(40)),
+            ("scale", "large", large),
+        ];
+        for (kind, name, value) in values {
+            store
+                .derivation_put(oid, tid, kind, name, &value, None)
+                .unwrap();
+            for part in 0..value.len().div_ceil(32_000).max(1) as u32 {
+                let key = testing::derivation_key(oid, tid, kind, name, part);
+                let row = Row::Derivation {
+                    oid,
+                    tid,
+                    kind: kind.to_owned(),
+                    name: name.to_owned(),
+                    part,
+                };
+                targets.push(Target::Derivation(key, row));
+            }
+        }
+    }
+    store.fold().unwrap();
+    targets
+}
+
+/// Subscribe two consumers of two topics and one consumer of the feed in
+/// `store`, and commit 8 transactions with messages: short payloads,
+/// empty payloads and payloads that zstd shrinks. Return each message and
+/// each consumer row as a place of a flip.
+fn send(store: &Store) -> Vec<Target> {
+    let mut targets = Vec::new();
+    for (topic, name) in [("events", "indexer"), ("mail", "sender"), ("", "mirror")] {
+        if topic.is_empty() {
+            store.feed_subscribe(name, None).unwrap();
+        } else {
+            store.outbox_subscribe(topic, name).unwrap();
+        }
+        let row = Row::Consumer {
+            topic: topic.to_owned(),
+            consumer: name.to_owned(),
+        };
+        targets.push(Target::Outbox(
+            true,
+            testing::consumer_key(topic, name),
+            row,
+        ));
+    }
+    for n in 0..8u64 {
+        let messages: [(&str, Vec<u8>); 3] = [
+            ("events", format!("a message {n}").into_bytes()),
+            ("mail", Vec::new()),
+            ("events", b"a message that zstd shrinks ".repeat(40)),
+        ];
+        let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+        for (topic, payload) in &messages {
+            txn.outbox_put(topic, payload).unwrap();
+        }
+        txn.vote().unwrap();
+        let tid = txn.finish().unwrap();
+        for (index, (topic, _)) in messages.iter().enumerate() {
+            let index = index as u32;
+            let row = Row::Message {
+                topic: (*topic).to_owned(),
+                tid,
+                index,
+            };
+            targets.push(Target::Outbox(
+                false,
+                testing::message_key(topic, tid, index),
+                row,
+            ));
+        }
+    }
+    store.fold().unwrap();
+    targets
+}
+
+/// Return the key of the kept revision of `oid` at `tid`: the key of its
+/// record.
+fn kept_key(oid: Oid, tid: Tid) -> Vec<u8> {
+    let mut key = oid.0.to_be_bytes().to_vec();
+    key.extend_from_slice(&tid.0.to_be_bytes());
+    key
+}
+
+/// Commit 3 revisions of each of 6 new oids in `store`, with a blob for the
+/// first 2 oids. Mark the first revision of each oid, the second revision
+/// of every other oid under a second owner, and the last revision of the
+/// last oid. Then pack at the last tid: no reader reaches these oids, so
+/// each marked revision moves into `pack_kept`. Return each mark, each
+/// kept revision and the blob file of each kept blob as a place of a flip.
+fn keep(store: &Store) -> Vec<Target> {
+    let mut targets = Vec::new();
+    let mut tids: BTreeMap<Oid, Vec<Tid>> = BTreeMap::new();
+    for _ in 0..3 {
+        for n in 0..6u64 {
+            let oid = Oid(200 + n);
+            let serial = tids
+                .get(&oid)
+                .and_then(|revisions| revisions.last())
+                .copied()
+                .unwrap_or(Tid::ZERO);
+            let before = Tid(store.last_transaction().0 + 1);
+            let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+            if n < 2 {
+                let mut file = store.new_blob_file().unwrap();
+                file.write_all(&blob_bytes(oid, before)).unwrap();
+                txn.store_blob(oid, serial, BLOB_PICKLE, file).unwrap();
+            } else {
+                txn.store(oid, serial, &pickle(oid, before, 80)).unwrap();
+            }
+            txn.vote().unwrap();
+            let tid = txn.finish().unwrap();
+            tids.entry(oid).or_default().push(tid);
+        }
+    }
+    let mut marks = Vec::new();
+    for (&oid, revisions) in &tids {
+        marks.push((oid, revisions[0], "reader"));
+        if oid.0.is_multiple_of(2) {
+            marks.push((oid, revisions[1], "backup"));
+        }
+    }
+    marks.push((Oid(205), tids[&Oid(205)][2], "reader"));
+    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+    for &(oid, tid, owner) in &marks {
+        txn.keep(oid, Some(tid), owner).unwrap();
+        let row = Row::Mark {
+            oid,
+            tid,
+            owner: owner.to_owned(),
+        };
+        targets.push(Target::Mark(testing::mark_key(oid, tid, owner), row));
+    }
+    txn.vote().unwrap();
+    txn.finish().unwrap();
+    store.pack(store.last_transaction()).unwrap();
+    let kept = store.kept_revisions(None, 100).unwrap();
+    assert_eq!(kept.len(), marks.len(), "{kept:?}");
+    for revision in kept {
+        targets.push(Target::Kept(revision.oid, revision.tid));
+        if revision.blob.is_some() {
+            let path = store.blob_path(revision.oid, revision.tid).unwrap();
+            let name = path.to_str().unwrap().to_owned();
+            targets.push(Target::BlobFile(name, revision.oid, revision.tid));
+        }
+    }
+    store.fold().unwrap();
+    targets
+}
+
+/// Return the row of the fault of a flip in the row `key` of
+/// `pack_window`.
+fn window_row(key: &[u8]) -> Row {
+    if key[0] == 0 {
+        let pack = Tid(u64::from_be_bytes(key[1..9].try_into().unwrap()));
+        return Row::Header { pack };
+    }
+    let (space, pack, inner) = window::split_row_key(key).unwrap();
+    let (space, row) = match space {
+        KeySpace::Records => {
+            let oid = Oid(u64::from_be_bytes(inner[..8].try_into().unwrap()));
+            let tid = Tid(u64::from_be_bytes(inner[8..].try_into().unwrap()));
+            (Space::Records, Row::Record { oid, tid })
+        }
+        KeySpace::Txns => {
+            let tid = Tid(u64::from_be_bytes(inner.try_into().unwrap()));
+            (Space::Txns, Row::Txn { tid })
+        }
+        KeySpace::TextDeltas => Target::Text(inner.to_vec()).fault(),
+        other => panic!("the fixture moves no row of {other:?}"),
+    };
+    Row::Window {
+        pack,
+        space,
+        row: Box::new(row),
+    }
+}
+
 /// Scrub `store` to the end and return the report.
 fn scrub(store: &Store) -> zoe_core::ScrubReport {
     match store.scrub(&mut |_| ControlFlow::Continue(())) {
@@ -377,6 +637,224 @@ fn random_flips_in_each_key_space_and_in_blob_files_give_exactly_that_set() {
         chosen
             .retain(|t| !matches!(t, Target::BlobFile(..)) || !blob_records.contains(&t.fault().1));
 
+        let mut saved = Vec::new();
+        for target in &chosen {
+            let bytes = target.read(&store, &vfs);
+            let (byte, bit) = (rng.below(bytes.len()), rng.below(8));
+            target.write(&store, &vfs, &flip(&bytes, byte, bit));
+            saved.push((*target, bytes));
+        }
+        let expected: BTreeSet<(Space, Row)> = chosen.iter().map(|t| t.fault()).collect();
+        let report = scrub(&store);
+        assert_eq!(
+            faults(&report),
+            expected,
+            "round {round}, seed {SEED:#x}: {:#?}",
+            report.faults
+        );
+        for (target, bytes) in saved {
+            target.write(&store, &vfs, &bytes);
+        }
+    }
+    assert!(scrub(&store).faults.is_empty());
+}
+
+#[test]
+fn random_flips_in_the_parts_of_the_derivations_give_exactly_that_set() {
+    let vfs = MemVfs::new();
+    let store = open(&vfs);
+    let others = build(&store);
+    let parts = derive(&store);
+    let report = scrub(&store);
+    assert!(report.faults.is_empty(), "{:#?}", report.faults);
+
+    let mut rng = Rng::new(SEED ^ 0x0de7_1a7e);
+    for round in 0..ROUNDS {
+        // One to four parts, each once, and a frame of another key space.
+        let mut chosen: Vec<&Target> = Vec::new();
+        for _ in 0..1 + rng.below(4) {
+            let target = &parts[rng.below(parts.len())];
+            if !chosen.iter().any(|c| c.fault() == target.fault()) {
+                chosen.push(target);
+            }
+        }
+        chosen.push(&others[rng.below(others.len())]);
+
+        let mut saved = Vec::new();
+        for target in &chosen {
+            let bytes = target.read(&store, &vfs);
+            let (byte, bit) = (rng.below(bytes.len()), rng.below(8));
+            target.write(&store, &vfs, &flip(&bytes, byte, bit));
+            saved.push((*target, bytes));
+        }
+        let expected: BTreeSet<(Space, Row)> = chosen.iter().map(|t| t.fault()).collect();
+        let report = scrub(&store);
+        assert_eq!(
+            faults(&report),
+            expected,
+            "round {round}, seed {SEED:#x}: {:#?}",
+            report.faults
+        );
+        for (target, bytes) in saved {
+            target.write(&store, &vfs, &bytes);
+        }
+    }
+    assert!(scrub(&store).faults.is_empty());
+}
+
+#[test]
+fn random_flips_in_the_rows_of_the_outbox_give_exactly_that_set() {
+    let vfs = MemVfs::new();
+    let store = open(&vfs);
+    let others = build(&store);
+    let rows = send(&store);
+    let report = scrub(&store);
+    assert!(report.faults.is_empty(), "{:#?}", report.faults);
+
+    let mut rng = Rng::new(SEED ^ 0x00a7_b0c5);
+    for round in 0..ROUNDS {
+        // One to four rows, each once, and a frame of another key space.
+        let mut chosen: Vec<&Target> = Vec::new();
+        for _ in 0..1 + rng.below(4) {
+            let target = &rows[rng.below(rows.len())];
+            if !chosen.iter().any(|c| c.fault() == target.fault()) {
+                chosen.push(target);
+            }
+        }
+        chosen.push(&others[rng.below(others.len())]);
+
+        let mut saved = Vec::new();
+        for target in &chosen {
+            let bytes = target.read(&store, &vfs);
+            let (byte, bit) = (rng.below(bytes.len()), rng.below(8));
+            target.write(&store, &vfs, &flip(&bytes, byte, bit));
+            saved.push((*target, bytes));
+        }
+        let expected: BTreeSet<(Space, Row)> = chosen.iter().map(|t| t.fault()).collect();
+        let report = scrub(&store);
+        assert_eq!(
+            faults(&report),
+            expected,
+            "round {round}, seed {SEED:#x}: {:#?}",
+            report.faults
+        );
+        for (target, bytes) in saved {
+            target.write(&store, &vfs, &bytes);
+        }
+    }
+    assert!(scrub(&store).faults.is_empty());
+}
+
+#[test]
+fn random_flips_in_the_marks_and_the_kept_revisions_give_exactly_that_set() {
+    let vfs = MemVfs::new();
+    let store = open(&vfs);
+    // The pack of `keep` removes every record before it, so the other
+    // places come after it.
+    let rows = keep(&store);
+    let others = build(&store);
+    let report = scrub(&store);
+    assert!(report.faults.is_empty(), "{:#?}", report.faults);
+    let files = rows
+        .iter()
+        .filter(|t| matches!(t, Target::BlobFile(..)))
+        .count();
+    assert!(files > 0, "the fixture keeps no blob");
+
+    let mut rng = Rng::new(SEED ^ 0x0a1e_4ee9);
+    for round in 0..ROUNDS {
+        // One to four places of the marks, each once, and a frame of
+        // another key space. A blob file whose kept revision is in the set
+        // is left out: the walk cannot check a file against a blob record
+        // that fails.
+        let mut chosen: Vec<&Target> = Vec::new();
+        for _ in 0..1 + rng.below(4) {
+            let target = &rows[rng.below(rows.len())];
+            if !chosen.iter().any(|c| c.fault() == target.fault()) {
+                chosen.push(target);
+            }
+        }
+        chosen.push(&others[rng.below(others.len())]);
+        let kept: BTreeSet<Row> = chosen
+            .iter()
+            .filter(|t| matches!(t, Target::Kept(..)))
+            .map(|t| t.fault().1)
+            .collect();
+        chosen.retain(|t| !matches!(t, Target::BlobFile(..)) || !kept.contains(&t.fault().1));
+
+        let mut saved = Vec::new();
+        for target in &chosen {
+            let bytes = target.read(&store, &vfs);
+            let (byte, bit) = (rng.below(bytes.len()), rng.below(8));
+            target.write(&store, &vfs, &flip(&bytes, byte, bit));
+            saved.push((*target, bytes));
+        }
+        let expected: BTreeSet<(Space, Row)> = chosen.iter().map(|t| t.fault()).collect();
+        let report = scrub(&store);
+        assert_eq!(
+            faults(&report),
+            expected,
+            "round {round}, seed {SEED:#x}: {:#?}",
+            report.faults
+        );
+        for (target, bytes) in saved {
+            target.write(&store, &vfs, &bytes);
+        }
+    }
+    assert!(scrub(&store).faults.is_empty());
+}
+
+#[test]
+fn random_flips_in_the_rows_of_a_retention_window_give_exactly_that_set() {
+    let vfs = MemVfs::new();
+    let options = Options {
+        compression: Compression::Zstd { level: 3 },
+        pack_retention: 7,
+        ..Options::default()
+    };
+    let store = Store::open_full(vfs.clone(), SystemClock, options).unwrap();
+    // No reader reaches the oids of `build`, so the pack moves every
+    // record, blob record, transaction row and text delta before it into
+    // its window. The other places come after it.
+    build(&store);
+    let report = store.pack(store.last_transaction()).unwrap();
+    assert_eq!(report.window, Some(store.last_transaction()), "{report:?}");
+    let rows: Vec<Target> = testing::window_keys(&store)
+        .unwrap()
+        .into_iter()
+        .map(|key| {
+            let row = window_row(&key);
+            Target::Window(key, row)
+        })
+        .collect();
+    let spaces: BTreeSet<Space> = rows
+        .iter()
+        .map(|target| match target.fault().1 {
+            Row::Window { space, .. } => space,
+            _ => Space::PackWindow,
+        })
+        .collect();
+    let all = [
+        Space::PackWindow,
+        Space::Records,
+        Space::Txns,
+        Space::TextDeltas,
+    ];
+    assert_eq!(spaces, all.into_iter().collect(), "{rows:?}");
+    let others = build(&store);
+    let report = scrub(&store);
+    assert!(report.faults.is_empty(), "{:#?}", report.faults);
+
+    let mut rng = Rng::new(SEED ^ 0x0e1d_0e1d);
+    for round in 0..ROUNDS {
+        let mut chosen: Vec<&Target> = Vec::new();
+        for _ in 0..1 + rng.below(4) {
+            let target = &rows[rng.below(rows.len())];
+            if !chosen.iter().any(|c| c.fault() == target.fault()) {
+                chosen.push(target);
+            }
+        }
+        chosen.push(&others[rng.below(others.len())]);
         let mut saved = Vec::new();
         for target in &chosen {
             let bytes = target.read(&store, &vfs);

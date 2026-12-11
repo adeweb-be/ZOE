@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use crate::guard::SizeLimit;
 use crate::kv::Flavour;
+use crate::outbox::OutboxLimit;
 use crate::types::{Oid, Tid};
 
 /// The result type of the core.
@@ -136,6 +137,139 @@ pub enum ZoeError {
         max: u64,
     },
 
+    /// A put of a derivation names a record that the store does not hold,
+    /// or a deletion (ADR 0064, section 7). The put writes nothing.
+    #[error("no record for a derivation: oid {oid:?}, tid {tid:?}")]
+    NoRecord {
+        /// The oid of the record.
+        oid: Oid,
+        /// The tid of the record.
+        tid: Tid,
+    },
+
+    /// A part of a derivation does not pass its checksum, a part is
+    /// missing or extra, the parts do not give the length that part 0
+    /// states, or a scan gave a key outside the scan or out of order. A
+    /// read never gives an absent value for it. The error names the oid,
+    /// the tid, the kind and the name, never the value.
+    #[error("corrupt derivation: oid {oid:?}, tid {tid:?}, kind {kind:?}, name {name:?}")]
+    CorruptDerivation {
+        /// The oid of the record of the value.
+        oid: Oid,
+        /// The tid of the record of the value, when the key gives it,
+        /// else 0.
+        tid: Tid,
+        /// The kind of the value.
+        kind: String,
+        /// The name of the value.
+        name: String,
+    },
+
+    /// A call of the derivations has a bad argument: a kind of 0 bytes or
+    /// of more than 255 bytes, a name of more than 255 bytes, or a value of
+    /// more than 16 MiB. The call writes nothing.
+    #[error("invalid derivation call: {0}")]
+    InvalidDerivation(&'static str),
+
+    /// A call of the outbox has a bad argument: a topic of 0 or of more
+    /// than 255 bytes, a consumer name of 0 or of more than 255 bytes, a
+    /// payload of more than 1 MiB, a read limit of 0, or the tid of an
+    /// acknowledgement after the last published tid. The call changes
+    /// nothing.
+    #[error("invalid outbox call: {0}")]
+    InvalidOutbox(&'static str),
+
+    /// A keep or a release of a revision has a bad argument: an owner of 0
+    /// or of more than 255 bytes (ADR 0066, section 7). The call stages
+    /// nothing.
+    #[error("invalid mark: {0}")]
+    InvalidMark(&'static str),
+
+    /// The frame of a mark does not pass its checksum, its key does not
+    /// parse, or a scan of the marks gave a key outside the scan or out of
+    /// order. The error names the revision of the mark, when the key gives
+    /// it, else 0 for both.
+    #[error("corrupt mark: oid {oid:?}, tid {tid:?}")]
+    CorruptMark {
+        /// The oid of the revision.
+        oid: Oid,
+        /// The tid of the revision.
+        tid: Tid,
+    },
+
+    /// A message is over `max-record-size` with its topic, or its payload
+    /// takes the transaction past `max-transaction-size`, or the message
+    /// takes the transaction past the bound of the outbox: 1,000 messages
+    /// or 1 MiB of payloads. The transaction refuses the call and stages
+    /// nothing. The message holds no payload.
+    #[error(
+        "message refused: {} of {size} {}, over {} ({max} {})",
+        .limit.subject(), .limit.unit(), .limit.bound(), .limit.unit()
+    )]
+    OutboxTooLarge {
+        /// The bound that refused the call.
+        limit: OutboxLimit,
+        /// The size that the call gives, in the unit of the bound.
+        size: u64,
+        /// The bound, in its unit.
+        max: u64,
+    },
+
+    /// The topic has no consumer of this name. The empty topic is the
+    /// topic of the named consumers of the feed.
+    #[error("unknown consumer {consumer:?} of the topic {topic:?}")]
+    UnknownConsumer {
+        /// The topic.
+        topic: String,
+        /// The name of the consumer.
+        consumer: String,
+    },
+
+    /// The sweep step dropped the consumer: a message after its position
+    /// was older than `outbox-max-age` (ADR 0064, section 4). Its reads and
+    /// its acknowledgements fail until a subscribe makes it live again.
+    #[error("the consumer {consumer:?} of the topic {topic:?} is dropped")]
+    ConsumerDropped {
+        /// The topic.
+        topic: String,
+        /// The name of the consumer.
+        consumer: String,
+    },
+
+    /// The frame of a message does not pass its checksum, or a scan of the
+    /// messages gave a key outside the scan or out of order. The error
+    /// names the topic, the tid and the index, never the payload.
+    #[error("corrupt message: topic {topic:?}, tid {tid:?}, index {index}")]
+    CorruptMessage {
+        /// The topic, when the key gives it.
+        topic: String,
+        /// The tid of the message, when the key gives it, else 0.
+        tid: Tid,
+        /// The index of the message, when the key gives it, else 0.
+        index: u32,
+    },
+
+    /// The row of a consumer does not pass its checksum, or its payload
+    /// does not decode.
+    #[error("corrupt consumer: topic {topic:?}, consumer {consumer:?}")]
+    CorruptConsumer {
+        /// The topic.
+        topic: String,
+        /// The name of the consumer.
+        consumer: String,
+    },
+
+    /// A named consumer of the feed asked for a position before the pack
+    /// watermark whose transaction row a pack removed (ADR 0062, section
+    /// 6; ADR 0064, section 5). The call leaves the consumer as it was.
+    #[error("the feed from {from:?} is packed: the pack watermark is {watermark:?}")]
+    FeedPacked {
+        /// The position that the call asked for.
+        from: Tid,
+        /// The pack watermark.
+        watermark: Tid,
+    },
+
     /// Another transaction committed another text for a key of a text
     /// delta of this transaction since its snapshot, or reserves the key
     /// in its own commit, or a pack ran at or after the snapshot. This is
@@ -211,6 +345,18 @@ pub enum ZoeError {
         size: u64,
         /// The limit, in bytes.
         max: u64,
+    },
+
+    /// The store holds as many bytes as its quota, or more, and the vote
+    /// stores a record or a blob. The vote writes nothing and holds no lock
+    /// after it. The message names the configuration key, `quota`.
+    #[error("vote refused: the store holds {bytes} bytes, at or over quota ({quota} bytes)")]
+    QuotaExceeded {
+        /// The bytes that the store holds, as `Store::stored_bytes` counts
+        /// them.
+        bytes: u64,
+        /// The quota, in bytes.
+        quota: u64,
     },
 
     /// A thread that did not begin the transaction called `store`,
@@ -293,6 +439,51 @@ pub enum ZoeError {
     #[error("unknown store format: {0}")]
     Format(String),
 
+    /// The store is encrypted, and the open gave no key (ADR 0065). The
+    /// open read no frame.
+    #[error(
+        "the store is encrypted: give its key with encryption-key-file, encryption-key-command or ZOE_ENCRYPTION_KEY"
+    )]
+    KeyRequired,
+
+    /// The open gave a key, and the store is not encrypted (ADR 0065). A
+    /// store is encrypted from its creation, so the open refuses it.
+    #[error("the store is not encrypted: open it without a key")]
+    NotEncrypted,
+
+    /// The key that the open gave is not the key of the store (ADR 0065).
+    /// The message gives both key ids, never a key.
+    #[error("{}", wrong_key(*store, *given, folder.as_deref()))]
+    WrongKey {
+        /// The key id that the row `encryption` of the store names.
+        store: crate::crypt::KeyId,
+        /// The key id of the key given.
+        given: crate::crypt::KeyId,
+        /// The folder of the store whose row does not open: a level of a
+        /// fork, or `None` when the error does not name it.
+        folder: Option<PathBuf>,
+    },
+
+    /// The source of a wrapping key failed: a key file that does not read,
+    /// a key command that fails, a text that is not a key, or two sources
+    /// (ADR 0065, section 6). The text names the source, never a key.
+    #[error("encryption key: {0}")]
+    KeySource(String),
+
+    /// The store cannot do what the call asks: an encrypted store refuses
+    /// a blob (ADR 0065).
+    #[error("unsupported: {0}")]
+    Unsupported(&'static str),
+
+    /// A fork cannot open or cannot do what the call asks (ADR 0063). The
+    /// text names the fork or the base, and the cause: the base is missing,
+    /// was packed after the fork tid, is not the base, or was not closed
+    /// cleanly; a durable namespace of the base changed after the fork tid;
+    /// a fork row is missing or does not decode; the call is a backup of a
+    /// fork; or the call migrates a fork whose base has another format.
+    #[error("fork: {0}")]
+    Fork(String),
+
     /// The backend failed.
     #[error("backend error: {0}")]
     Backend(#[source] Box<dyn std::error::Error + Send + Sync>),
@@ -300,6 +491,19 @@ pub enum ZoeError {
     /// An I/O operation failed.
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+/// Return the message of `WrongKey`.
+fn wrong_key(
+    store: crate::crypt::KeyId,
+    given: crate::crypt::KeyId,
+    folder: Option<&std::path::Path>,
+) -> String {
+    let store_text = match folder {
+        Some(folder) => format!("the store {}", folder.display()),
+        None => "the store".to_owned(),
+    };
+    format!("wrong key: {store_text} needs the key {store}, and the key given is {given}")
 }
 
 /// Return the words of a rid in the message of `CorruptText`.

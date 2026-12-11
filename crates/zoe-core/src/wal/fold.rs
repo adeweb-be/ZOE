@@ -20,11 +20,11 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use crate::backend::{Backend, Framed, WriteTxn};
+use crate::backend::{Framed, WriteTxn};
 use crate::clock::Waiter;
 use crate::error::{Result, ZoeError};
 use crate::format::wal::OpKind;
-use crate::format::{self, KeySpace};
+use crate::format::{self, Frames, KeySpace};
 use crate::kv::Flavour;
 
 use super::table::{LogEntry, Picked};
@@ -199,8 +199,8 @@ fn fold_slice(core: &Core, waiter: &dyn Waiter) -> Result<Option<Report>> {
     let span = tracing::info_span!("fold", commits);
     let _entered = span.enter();
     let started = core.clock.monotonic();
-    check(&picked)?;
-    let mut write = core.redb.begin_write()?;
+    check(&picked, core.redb.frames())?;
+    let mut write = core.redb.begin_fold(rows(&picked))?;
     write_commits(&mut *write, &picked)?;
     // The sync of a slice does not start during the sync of a finish.
     core.mark.wait_end(waiter);
@@ -220,21 +220,28 @@ fn fold_slice(core: &Core, waiter: &dyn Waiter) -> Result<Option<Report>> {
     }))
 }
 
+/// Return the bytes of the rows that the log counted for `picked`. The
+/// write of the slice subtracts them, since it counts the rows that it
+/// writes itself.
+fn rows(picked: &[Picked]) -> u64 {
+    picked.iter().map(Picked::rows).sum()
+}
+
 /// Check the checksum of each frame of `picked` under its key space and its
-/// key. A frame that fails gives the corruption error of its key space.
-pub(super) fn check(picked: &[Picked]) -> Result<()> {
+/// key, and its flag and its branch id against `frames`, the frames of the
+/// store. A frame that fails gives the corruption error of its key space.
+pub(super) fn check(picked: &[Picked], frames: &Frames) -> Result<()> {
     for commit in picked {
         let entry: &LogEntry = &commit.entry;
         for op in &entry.ops[commit.ops.clone()] {
             let frame = entry.frame(op);
             let checked = match op.kind {
-                OpKind::Txn => {
-                    format::verify_frame(KeySpace::Txns, &format::txn_key(op.tid), frame)
-                        .map_err(|_| ZoeError::CorruptTxn { tid: op.tid })
-                }
+                OpKind::Txn => frames
+                    .verify(KeySpace::Txns, &format::txn_key(op.tid), frame)
+                    .map_err(|_| ZoeError::CorruptTxn { tid: op.tid }),
                 OpKind::Record => {
                     let key = format::record_key(op.oid, op.tid);
-                    format::verify_frame(KeySpace::Records, &key, frame).map_err(|_| {
+                    frames.verify(KeySpace::Records, &key, frame).map_err(|_| {
                         ZoeError::CorruptRecord {
                             oid: op.oid,
                             tid: op.tid,
@@ -243,25 +250,40 @@ pub(super) fn check(picked: &[Picked]) -> Result<()> {
                 }
                 OpKind::Blob => {
                     let key = format::record_key(op.oid, op.tid);
-                    format::verify_frame(KeySpace::Blobs, &key, frame).map_err(|_| {
-                        ZoeError::CorruptBlob {
+                    frames
+                        .verify(KeySpace::Blobs, &key, frame)
+                        .map_err(|_| ZoeError::CorruptBlob {
                             oid: op.oid,
                             tid: op.tid,
-                        }
-                    })
+                        })
                 }
                 OpKind::Ephemeral | OpKind::Durable => {
                     let flavour = op.kind.flavour().expect("a namespace op");
                     let key = entry.key(op);
-                    format::verify_frame(flavour.space(), key, frame)
+                    frames
+                        .verify(flavour.space(), key, frame)
                         .map_err(|_| crate::kv::corrupt(flavour, key))
                 }
                 OpKind::RemoveEphemeral | OpKind::RemoveDurable | OpKind::Expiry => Ok(()),
                 OpKind::Text => {
                     let key = entry.key(op);
-                    format::verify_frame(KeySpace::TextDeltas, key, frame)
+                    frames
+                        .verify(KeySpace::TextDeltas, key, frame)
                         .map_err(|_| crate::text::corrupt_key(key))
                 }
+                OpKind::Message => {
+                    let key = entry.key(op);
+                    frames
+                        .verify(KeySpace::Outbox, key, frame)
+                        .map_err(|_| crate::outbox::corrupt_message(key))
+                }
+                OpKind::Mark => {
+                    let key = entry.key(op);
+                    frames
+                        .verify(KeySpace::PackMarks, key, frame)
+                        .map_err(|_| crate::mark::corrupt_mark(key))
+                }
+                OpKind::Unmark => Ok(()),
             };
             checked?;
         }
@@ -289,6 +311,9 @@ pub(super) fn write_commits(write: &mut dyn WriteTxn, picked: &[Picked]) -> Resu
                 OpKind::RemoveDurable => write.remove_kv(Flavour::Durable, entry.key(op))?,
                 OpKind::Expiry => write.put_kv_expiry(entry.key(op))?,
                 OpKind::Text => write.put_frame(Framed::Text(entry.key(op), frame))?,
+                OpKind::Message => write.put_frame(Framed::Message(entry.key(op), frame))?,
+                OpKind::Mark => write.put_frame(Framed::Mark(entry.key(op), frame))?,
+                OpKind::Unmark => write.remove_mark(entry.key(op))?,
             }
         }
     }

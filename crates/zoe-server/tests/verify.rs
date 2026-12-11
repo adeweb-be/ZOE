@@ -15,11 +15,19 @@
 //! `--format json` (`ZOE_FORMAT`) prints one JSON document:
 //! `{"checksums": [{"oid", "tid", "error"}], "blobs": [{"oid", "tid",
 //! "error"}], "references": [{"oid", "tid", "missing"}], "classes":
-//! {"module.name": count}, "unknown_classes": ["module.name"]}`, with oids
-//! and tids as integers. The text format says the same for a person. The
-//! command exits with 0 when it finds nothing, with 1 when it finds
-//! something, and with 2 on a usage error. It changes no byte of the store.
-//! References come from zoe-pickle, never from an unpickler.
+//! {"module.name": count}, "unknown_classes": ["module.name"], "format":
+//! {"name", "held": [{"name", "kind", "mechanism"}]}}`, with oids and tids
+//! as integers. The key `format` gives the format name of the store and
+//! the declarations of `ZOE format 5` that it holds (ADR 0067). The text
+//! format says the same for a person. The command exits with 0 when it
+//! finds nothing, with 1 when it finds something, and with 2 on a usage
+//! error. It changes no byte of the store. References come from
+//! zoe-pickle, never from an unpickler. A store that holds a declaration
+//! of a mechanism that the build does not have fails the open, and the
+//! command exits with 1 and names the mechanism. This build has every
+//! mechanism of format 5, so a store whose revert of a pack did not end
+//! stands for such a store: it fails the open, and the command exits with
+//! 1 and names `zoe pack --revert`.
 
 use std::path::Path;
 
@@ -245,4 +253,70 @@ fn a_sound_store_passes_and_a_missing_store_is_an_error() {
 
     let output = zoe(&["verify"], &[]);
     assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn the_report_names_the_format_and_a_stopped_revert_fails_the_check() {
+    use zoe_core::testing::format::{self, KeySpace, window};
+    use zoe_core::{WindowHeader, WindowState};
+
+    let dir = fresh_dir("format");
+    let tid = {
+        let store = open_store(&dir);
+        let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+        txn.store(Oid(0), Tid(0), &mapping(&[])).unwrap();
+        txn.vote().unwrap();
+        txn.finish().unwrap()
+    };
+    let (code, json) = report(&dir, &[]);
+    assert_eq!(code, 0, "{json}");
+    assert_eq!(
+        json["format"],
+        serde_json::json!({"name": "ZOE format 5", "held": []}),
+        "{json}"
+    );
+
+    // A declared table of a mechanism that this build has opens, and the
+    // report names it with its mechanism.
+    {
+        let store = open_store(&dir);
+        zoe_core::testing::create_table(&store, "pack_window").unwrap();
+    }
+    let (code, json) = report(&dir, &[]);
+    assert_eq!(code, 0, "{json}");
+    assert_eq!(
+        json["format"],
+        serde_json::json!({"name": "ZOE format 5", "held": [
+            {"name": "pack_window", "kind": "table", "mechanism": "the retention window"}
+        ]}),
+        "{json}"
+    );
+
+    // The header of a window whose revert did not end refuses every open
+    // but the open of the revert.
+    {
+        let store = open_store(&dir);
+        let key = window::header_key(tid);
+        let header = WindowHeader {
+            time: 0,
+            watermark: Tid::ZERO,
+            state: WindowState::Reverting,
+            close: 0,
+        };
+        let frame = format::encode_frame(
+            KeySpace::PackWindow,
+            &key,
+            format::MAIN_BRANCH,
+            Tid::ZERO,
+            &header.encode(),
+        );
+        zoe_core::testing::write_window_frame(&store, &key, Some(&frame)).unwrap();
+    }
+    let before = digest(&dir);
+    let output = zoe(&["verify", "--path", s(&dir), "--format", "json"], &[]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("zoe pack --revert"), "{stderr}");
+    assert!(output.stdout.is_empty());
+    assert_eq!(digest(&dir), before);
 }

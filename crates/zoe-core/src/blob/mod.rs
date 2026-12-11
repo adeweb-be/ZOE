@@ -53,14 +53,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::backend::{BeforeSync, BlobRecord};
+use crate::crypt::{self, OpenReader, SealWriter};
 use crate::error::{Result, ZoeError};
 use crate::format::blob::{
-    BLOB_DIR, LAYOUT, LAYOUT_FILE, NEW_LAYOUT_FILE, TMP_DIR, blob_name, decode_intent,
-    encode_intent, intent_name, intent_tid, oid_dir,
+    BLOB_DIR, LAYOUT, LAYOUT_FILE, NEW_LAYOUT_FILE, TMP_DIR, blob_name, decode_intent_in,
+    encode_intent_in, intent_name, intent_tid, oid_dir, sealed_head, sealed_salt,
 };
+use crate::format::seal::{
+    BLOB_HEAD_LEN, BLOB_MAGIC, CHUNK_LEN, SALT_LEN, TRAILER_LEN, sealed_blob_len,
+};
+use crate::format::{FrameError, Frames};
 use crate::store::Opened;
 use crate::types::{Oid, Tid};
-use crate::vfs::{Dir, DirLock, parent};
+use crate::vfs::{Dir, DirLock, WriteFile, parent};
 
 mod dir;
 mod file;
@@ -69,8 +74,8 @@ mod recover;
 mod tests;
 
 pub(crate) use dir::{ReadOnlyDir, Relocated};
-pub(crate) use file::PendingBlob;
 pub use file::{BlobFile, BlobReader};
+pub(crate) use file::{PendingBlob, Sink};
 
 /// The blob files of a store.
 pub(crate) struct BlobStore {
@@ -86,6 +91,9 @@ pub(crate) struct BlobStore {
     /// The waiting blobs and the kept intent files. The backend shares it,
     /// to place the blobs before a durable commit.
     waiting: Arc<Waiting>,
+    /// How the store writes its frames: the intent files carry its branch
+    /// id, and an encrypted store seals them.
+    frames: Frames,
 }
 
 /// The blobs of the deferred commits that defer their blobs, and the intent
@@ -105,6 +113,9 @@ pub(crate) struct Waiting {
     /// The intent files of the deferred commits that no durable commit
     /// covers yet. The holder of this mutex takes no other lock.
     kept: Mutex<Vec<String>>,
+    /// How the store writes its frames: the intent files carry its branch
+    /// id, and an encrypted store seals them.
+    frames: Frames,
 }
 
 /// The waiting blobs, and the outcome of the placements.
@@ -129,21 +140,31 @@ struct WaitingBlob {
 }
 
 impl BlobStore {
-    /// Return the blob store of the store directory `dir`. This reads
-    /// nothing: `open` checks the store directory.
+    /// Return the blob store of the store directory `dir` of a store that
+    /// is not a fork. This reads nothing: `open` checks the store
+    /// directory.
+    #[cfg(test)]
     pub(crate) fn new(dir: Arc<dyn Dir>) -> Self {
+        Self::new_in(dir, Frames::plain(crate::format::MAIN_BRANCH))
+    }
+
+    /// Return the blob store of the store directory `dir` of the store
+    /// whose frames are `frames`, as `new` does.
+    pub(crate) fn new_in(dir: Arc<dyn Dir>, frames: Frames) -> Self {
         let waiting = Arc::new(Waiting {
             dir: Arc::clone(&dir),
             next_temp: AtomicU64::new(0),
             state: Mutex::new(WaitingState::default()),
             fresh: Mutex::new(BTreeSet::new()),
             kept: Mutex::new(Vec::new()),
+            frames: frames.clone(),
         });
         Self {
             dir,
             ready: Mutex::new(false),
             dir_lock: Mutex::new(None),
             waiting,
+            frames,
         }
     }
 
@@ -255,18 +276,38 @@ impl BlobStore {
         self.waiting.new_temp_name()
     }
 
-    /// Return a new temporary file for a blob of the store `store`.
+    /// Return a new temporary file for a blob of the store `store`. On an
+    /// encrypted store, the file seals the bytes as they come.
     pub(crate) fn new_file(&self, store: Weak<Opened>) -> Result<BlobFile> {
         self.make_ready()?;
         let name = self.new_temp_name();
         let file = self.dir.create_file(&name)?;
-        Ok(BlobFile {
+        // The blob file owns the new file from here, so an error removes
+        // it.
+        let mut blob = BlobFile {
             store,
             name,
-            file: Some(file),
+            file: None,
             hasher: blake3::Hasher::new(),
             size: 0,
-        })
+        };
+        blob.file = Some(self.sink(file)?);
+        Ok(blob)
+    }
+
+    /// Return the sink of the new blob file `file`: the file itself on a
+    /// plain store, or a seal under the key of a new random salt on an
+    /// encrypted store. The seal writes the head of the file.
+    fn sink(&self, file: Box<dyn WriteFile>) -> Result<Sink> {
+        if !self.frames.is_sealed() {
+            return Ok(Sink::Plain(file));
+        }
+        let key = self.frames.key().ok_or(ZoeError::KeyRequired)?;
+        let mut salt = [0; SALT_LEN];
+        crypt::random(&mut salt)?;
+        let head = sealed_head(&salt).to_vec();
+        let seal = SealWriter::new(file, key.blob_file_key(&salt), head)?;
+        Ok(Sink::Sealed(Box::new(seal)))
     }
 
     /// Return the path of `blobs/tmp/`. Create the blob store when it does
@@ -419,6 +460,41 @@ impl BlobStore {
         Ok(blob)
     }
 
+    /// Stage a copy of the committed blob file of `oid` at `tid` of the
+    /// blob store `source`, another store, with its blob record `record`.
+    /// The undo of a fork stages a blob of its base with it. The call
+    /// reads the blob of `source` as `reader` does, writes its bytes into a
+    /// new temporary file of this store and syncs it. So a sealed blob of
+    /// the base opens under the key of the base, and the copy is sealed
+    /// under the key of this store with a new salt. It never makes a hard
+    /// link: the base can be on another filesystem, and a link changes the
+    /// inode of the base. A missing file, and a file that does not match
+    /// its blob record, are a corrupt blob.
+    pub(crate) fn copy_from(
+        &self,
+        store: Weak<Opened>,
+        source: &BlobStore,
+        oid: Oid,
+        tid: Tid,
+        record: BlobRecord,
+    ) -> Result<PendingBlob> {
+        self.make_ready()?;
+        let mut from = source.reader(oid, tid, record)?;
+        let temp = self.new_temp_name();
+        let file = self.dir.create_file(&temp)?;
+        // The blob owns the new file from here, so an error removes it.
+        let blob = PendingBlob {
+            store,
+            temp: Some(temp),
+            record,
+            linked: false,
+        };
+        let mut sink = self.sink(file)?;
+        io::copy(&mut from, &mut sink).map_err(|e| read_error(e, oid, tid))?;
+        sink.finish()?.sync()?;
+        Ok(blob)
+    }
+
     /// Return the name of the file at `path` in `blobs/tmp/`. Return `None`
     /// when `path` is not in `blobs/tmp/`, or when it names a file that the
     /// core makes there: a temporary file, an intent file or the new
@@ -456,9 +532,9 @@ impl BlobStore {
     /// return the name of the intent file.
     ///
     /// The intent file is durable before the first rename. Each blob file
-    /// becomes read-only, then it is renamed into its place, then its
-    /// directory is synced. So each blob file is durable when this
-    /// returns.
+    /// is renamed into its place, then it becomes read-only with the read
+    /// bits of its oid directory, as ZODB gives them, then its directory
+    /// is synced. So each blob file is durable when this returns.
     pub(crate) fn place(
         &self,
         tid: Tid,
@@ -469,7 +545,7 @@ impl BlobStore {
         }
         let intent = intent_name(tid);
         let oids: Vec<Oid> = blobs.keys().copied().collect();
-        self.write_synced(&intent, &encode_intent(tid, &oids))?;
+        self.write_synced(&intent, &encode_intent_in(tid, &oids, &self.frames))?;
         self.dir.sync_dir_at(TMP_DIR)?;
 
         for (&oid, blob) in blobs.iter_mut() {
@@ -480,12 +556,13 @@ impl BlobStore {
                 self.create_dir(&level)?;
             }
             let temp = blob.temp.as_deref().expect("a blob is placed once");
+            let name = blob_name(oid, tid);
+            self.dir.rename(temp, &name)?;
+            blob.temp = None;
             // A link names a committed file, which is read-only already.
             if !blob.linked {
-                self.dir.set_read_only(temp)?;
+                self.dir.set_read_only(&name)?;
             }
-            self.dir.rename(temp, &blob_name(oid, tid))?;
-            blob.temp = None;
             self.dir.sync_dir_at(&dir)?;
         }
         Ok(Some(intent))
@@ -557,7 +634,7 @@ impl BlobStore {
         }
         let named: Vec<Oid> = named.into_iter().collect();
         let temp = self.new_temp_name();
-        self.write_synced(&temp, &encode_intent(tid, &named))?;
+        self.write_synced(&temp, &encode_intent_in(tid, &named, &self.frames))?;
         self.dir.rename(&temp, &intent)?;
         self.dir.sync_dir_at(TMP_DIR)?;
         Ok(intent)
@@ -593,21 +670,104 @@ impl BlobStore {
     }
 
     /// Open the blob file of `oid` at `tid`, whose blob record is
-    /// `record`. A missing file is a corrupt blob.
+    /// `record`. A missing file is a corrupt blob. On an encrypted store,
+    /// the call checks the stored bytes of the file first, as `open_sealed`
+    /// does.
     pub(crate) fn reader(&self, oid: Oid, tid: Tid, record: BlobRecord) -> Result<BlobReader> {
-        self.waiting.place_for(oid, tid)?;
-        let file = self
-            .dir
-            .read_file(&blob_name(oid, tid))
-            .map_err(|e| missing_is_corrupt(e, oid, tid))?;
+        let file: Box<dyn Read + Send> = if self.frames.is_sealed() {
+            Box::new(self.open_sealed(oid, tid, record.size, 0)?)
+        } else {
+            self.stored(oid, tid)?
+        };
         Ok(BlobReader {
             file,
-            hasher: blake3::Hasher::new(),
+            hasher: Some(blake3::Hasher::new()),
             record,
             read: 0,
             oid,
             tid,
         })
+    }
+
+    /// Open the blob file of `oid` at `tid`, whose blob record is
+    /// `record`, from the byte `offset` of the blob. A read from the size
+    /// of the blob on gives no byte. The reader checks the size at the end
+    /// of the file, not the hash. On an encrypted store, the call checks
+    /// the stored bytes of the file first, as `open_sealed` does, and opens
+    /// no chunk before the chunk that holds `offset`.
+    pub(crate) fn reader_from(
+        &self,
+        oid: Oid,
+        tid: Tid,
+        record: BlobRecord,
+        offset: u64,
+    ) -> Result<BlobReader> {
+        let offset = offset.min(record.size);
+        let mut file: Box<dyn Read + Send> = if self.frames.is_sealed() {
+            let first = offset / CHUNK_LEN as u64;
+            let mut file = self.open_sealed(oid, tid, record.size, first)?;
+            let skip = offset - first * CHUNK_LEN as u64;
+            io::copy(&mut (&mut file).take(skip), &mut io::sink())
+                .map_err(|e| read_error(e, oid, tid))?;
+            Box::new(file)
+        } else {
+            self.stored(oid, tid)?
+        };
+        let read = if self.frames.is_sealed() {
+            offset
+        } else {
+            io::copy(&mut (&mut file).take(offset), &mut io::sink())?
+        };
+        Ok(BlobReader {
+            file,
+            hasher: None,
+            record,
+            read,
+            oid,
+            tid,
+        })
+    }
+
+    /// Return the stored bytes of the blob file of `oid` at `tid`. The
+    /// waiting blobs go into their place first. A missing file is a
+    /// corrupt blob.
+    pub(crate) fn stored(&self, oid: Oid, tid: Tid) -> Result<Box<dyn Read + Send>> {
+        self.waiting.place_for(oid, tid)?;
+        self.dir
+            .read_file(&blob_name(oid, tid))
+            .map_err(|e| missing_is_corrupt(e, oid, tid))
+    }
+
+    /// Open the sealed blob file of `oid` at `tid`, of a blob of `size`
+    /// plain bytes, from the chunk `first` on.
+    ///
+    /// The call reads the whole file once and checks its stored bytes
+    /// before it opens a seal: the magic, the length of a sealed blob of
+    /// `size` bytes and the trailer. A file that fails is a corrupt blob.
+    /// Then it reads the file again and gives the reader of its chunks,
+    /// which opens each chunk under the key of the salt of the file before
+    /// it gives its bytes.
+    fn open_sealed(
+        &self,
+        oid: Oid,
+        tid: Tid,
+        size: u64,
+        first: u64,
+    ) -> Result<OpenReader<Box<dyn Read + Send>>> {
+        let corrupt = || ZoeError::CorruptBlob { oid, tid };
+        let key = self.frames.key().ok_or(ZoeError::KeyRequired)?;
+        let checked = crypt::check_stream(self.stored(oid, tid)?, &BLOB_MAGIC, BLOB_HEAD_LEN)?;
+        if !checked.sound || checked.len != sealed_blob_len(size) {
+            return Err(corrupt());
+        }
+        let mut file = self.stored(oid, tid)?;
+        let mut head = [0; BLOB_HEAD_LEN];
+        file.read_exact(&mut head)
+            .map_err(|e| read_error(e, oid, tid))?;
+        let salt = sealed_salt(&head).ok_or_else(corrupt)?;
+        let body = checked.len - (BLOB_HEAD_LEN + TRAILER_LEN) as u64;
+        OpenReader::new(file, key.blob_file_key(&salt), head.to_vec(), body, first)
+            .map_err(|e| read_error(e, oid, tid))
     }
 
     /// Return the path of the blob file of `oid` at `tid`. The waiting
@@ -629,7 +789,7 @@ impl BlobStore {
     /// Read the intent file `name` of `tid`, and return the oids that it
     /// names. Return `None` when the intent does not decode.
     fn read_intent(&self, name: &str, tid: Tid) -> Result<Option<Vec<Oid>>> {
-        read_intent(&*self.dir, name, tid)
+        read_intent(&*self.dir, name, tid, &self.frames)
     }
 }
 
@@ -715,8 +875,9 @@ impl Waiting {
     /// The call writes an intent file for each tid of the blobs, without a
     /// sync. Then one `Vfs::sync_many` makes the blob files, the intent
     /// files and `blobs/tmp/` durable. Then the call creates the missing
-    /// levels of each oid directory, makes each blob file read-only and
-    /// renames it into its place, all without a sync. A second
+    /// levels of each oid directory, renames each blob file into its place
+    /// and makes it read-only with the read bits of its oid directory, all
+    /// without a sync. A second
     /// `Vfs::sync_many` makes the new directories and the renames durable.
     /// So each blob file is durable in its place when this returns, and an
     /// intent file names it before it can be on disk in the tree.
@@ -753,12 +914,12 @@ impl Waiting {
                     created.push(level);
                 }
             }
+            let name = blob_name(blob.oid, blob.tid);
+            self.dir.rename(&blob.temp, &name)?;
             // A link names a committed file, which is read-only already.
             if !blob.linked {
-                self.dir.set_read_only(&blob.temp)?;
+                self.dir.set_read_only(&name)?;
             }
-            self.dir
-                .rename(&blob.temp, &blob_name(blob.oid, blob.tid))?;
             dirs.insert(oid_dir(blob.oid));
         }
         let dirs: Vec<String> = dirs.into_iter().collect();
@@ -782,17 +943,17 @@ impl Waiting {
         if !self.dir.exists(name)? {
             let named: Vec<Oid> = named.into_iter().collect();
             let mut file = self.dir.create_file(name)?;
-            file.write_all(&encode_intent(tid, &named))?;
+            file.write_all(&encode_intent_in(tid, &named, &self.frames))?;
             file.flush()?;
             return Ok(());
         }
-        if let Some(old) = read_intent(&*self.dir, name, tid)? {
+        if let Some(old) = read_intent(&*self.dir, name, tid, &self.frames)? {
             named.extend(old);
         }
         let named: Vec<Oid> = named.into_iter().collect();
         let temp = self.new_temp_name();
         let mut file = self.dir.create_file(&temp)?;
-        file.write_all(&encode_intent(tid, &named))?;
+        file.write_all(&encode_intent_in(tid, &named, &self.frames))?;
         file.sync()?;
         drop(file);
         self.dir.rename(&temp, name)?;
@@ -815,12 +976,29 @@ impl BeforeSync for Waiting {
     }
 }
 
-/// Read the intent file `name` of `tid` in `dir`, and return the oids that
-/// it names. Return `None` when the intent does not decode.
-fn read_intent(dir: &dyn Dir, name: &str, tid: Tid) -> Result<Option<Vec<Oid>>> {
+/// Read the intent file `name` of `tid` in `dir`, the blob directory of
+/// the store whose frames are `own`, and return the oids that it names.
+/// Return `None` when the intent does not decode. An intent that passes
+/// its checksum with a header that this build does not read, a flag or a
+/// codec, fails with `Format`: a build with a mechanism of format 5 wrote
+/// it (ADR 0067). So does an intent with another branch id: another store
+/// wrote it. An intent of an encrypted store opened without its key fails
+/// with `KeyRequired`.
+fn read_intent(dir: &dyn Dir, name: &str, tid: Tid, own: &Frames) -> Result<Option<Vec<Oid>>> {
     let mut bytes = Vec::new();
     dir.read_file(name)?.read_to_end(&mut bytes)?;
-    Ok(decode_intent(tid, &bytes).ok())
+    match decode_intent_in(tid, &bytes, own) {
+        Ok(oids) => Ok(Some(oids)),
+        Err(FrameError::Unsupported { offset, value }) => Err(ZoeError::Format(format!(
+            "the intent file {name}: header byte {offset} is {value:#04x}, which this build cannot read"
+        ))),
+        Err(FrameError::Branch(branch)) => Err(ZoeError::Format(format!(
+            "the intent file {name}: the branch id is {branch}, and the store has the branch id {}",
+            own.branch()
+        ))),
+        Err(FrameError::KeyRequired) => Err(ZoeError::KeyRequired),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Create the directory `name` in `dir`. A directory that another thread
@@ -878,6 +1056,18 @@ fn oid_levels(oid: Oid) -> Vec<String> {
     ends.chain([dir.len()])
         .map(|end| dir[..end].to_owned())
         .collect()
+}
+
+/// Return the error of `error`, of a read of the bytes of the blob of `oid`
+/// at `tid`. Bytes that do not match the blob, and a file that ends too
+/// soon, are a corrupt blob.
+fn read_error(error: io::Error, oid: Oid, tid: Tid) -> ZoeError {
+    match error.kind() {
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
+            ZoeError::CorruptBlob { oid, tid }
+        }
+        _ => error.into(),
+    }
 }
 
 /// Return the error of `error`, of a read or a link of the blob file of

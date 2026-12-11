@@ -9,6 +9,7 @@ use pyo3::types::{
 };
 use rmpv::Value;
 use zoe_client::{Copier, Error};
+use zoe_wire::class::{CONSUMER_DROPPED, CORRUPT_DERIVATION};
 
 use crate::errors;
 
@@ -80,6 +81,14 @@ pub(super) fn client_error(py: Python<'_>, error: Error) -> PyErr {
         // A class of the factories of ZEO's client gets what its factory
         // makes of the value, as from `ZEO.ClientStorage`: for example a
         // `MultipleUndoErrors` with its `_errs`.
+        // A damaged derivation and a dropped consumer raise the class of
+        // `zoe.storage`, as `zoe.Storage` raises it.
+        Error::Server { class, message, .. } if class == CORRUPT_DERIVATION => {
+            errors::corrupt_derivation_failure(py, message)
+        }
+        Error::Server { class, message, .. } if class == CONSUMER_DROPPED => {
+            errors::consumer_dropped_failure(py, message)
+        }
         Error::Server {
             class,
             value,

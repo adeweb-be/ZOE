@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::clock::SystemClock;
-use crate::format::blob::tid_repr;
+use crate::format::blob::{decode_intent, encode_intent, tid_repr};
 use crate::guard::SizeLimit;
 use crate::store::{Options, Store};
 use crate::vfs::{CrashImage, MemVfs, Vfs};
@@ -1027,6 +1027,58 @@ fn a_taken_file_keeps_its_inode_and_a_link_is_refused() {
     assert!(!path.exists());
     assert!(tmp.join("link").is_symlink());
     assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_placed_blob_gets_the_read_bits_of_its_oid_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    let set_mode = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    // A file of the mode 0600, as `mkstemp` makes it.
+    let write_private = |path: &Path, bytes: &[u8]| {
+        std::fs::write(path, bytes).unwrap();
+        set_mode(path, 0o600);
+    };
+
+    let dir = std::env::temp_dir().join(format!("zoe-blob-modes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = Store::open(&dir).unwrap();
+    let tmp = store.blob_temp_dir().unwrap();
+    let oid = store.new_oid().unwrap();
+    let first = commit_blobs(&store, &[oid], b"first");
+    // The oid directory and `blobs/tmp/` get different modes, so the read
+    // bits of a placed file tell which directory gave them.
+    set_mode(&dir.join(oid_dir(oid)), 0o750);
+    set_mode(&tmp, 0o700);
+
+    // A finish places the file.
+    let path = tmp.join("taken");
+    write_private(&path, b"taken");
+    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+    txn.store_blob_at(oid, first, PICKLE, &path).unwrap();
+    txn.vote().unwrap();
+    let taken = txn.finish().unwrap();
+    let placed = mode(&store.blob_path(oid, taken).unwrap());
+    assert_eq!(placed, 0o440, "{placed:o}");
+
+    // A durable commit places the file of a restore with deferred blobs.
+    let path = tmp.join("restored");
+    write_private(&path, b"restored");
+    let restored = Tid(taken.0 + 1);
+    let mut txn = store
+        .tpc_begin_restore_deferred_blobs(restored, b"", b"", b"")
+        .unwrap();
+    txn.restore_blob_at(oid, PICKLE, &path).unwrap();
+    txn.vote().unwrap();
+    txn.finish().unwrap();
+    store.sync().unwrap();
+    let placed = mode(&store.blob_path(oid, restored).unwrap());
+    assert_eq!(placed, 0o440, "{placed:o}");
     drop(store);
     std::fs::remove_dir_all(&dir).unwrap();
 }

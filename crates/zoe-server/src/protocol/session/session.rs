@@ -2,6 +2,7 @@
 //! calls that are not calls of the transaction. These calls run on many
 //! threads at once.
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -23,7 +24,7 @@ use crate::protocol::iteration::{Iterators, Refused};
 use crate::protocol::message::{self, Call};
 use crate::protocol::method::{self, Op};
 use crate::protocol::negotiation;
-use crate::protocol::outbox::{Outbox, Parts};
+use crate::protocol::sending::{Parts, Sending};
 use crate::protocol::status::Stats;
 use crate::protocol::{NamedStorage, Stopping};
 
@@ -83,7 +84,7 @@ pub(crate) struct Session {
     /// The store of `storage`.
     pub(super) store: Arc<Store>,
     /// The frames that wait for the client.
-    pub(super) outbox: Outbox,
+    pub(super) sending: Sending,
     /// The registration of the connection, from `register` on.
     registration: OnceLock<Registration>,
     /// The iterators of the connection. One call at a time uses them.
@@ -92,7 +93,7 @@ pub(crate) struct Session {
     /// lines of the calls that start after it.
     pub(super) label: Mutex<Option<String>>,
     /// The stop of the server, or the close of the connection by a drain.
-    /// A pack stops between two batches when either comes.
+    /// A pack stops between two steps when either comes.
     pub(super) stopping: Stopping,
     /// The end of the connection ends the lock wait of each transaction of
     /// the session, also a wait that starts after the end.
@@ -104,13 +105,13 @@ pub(crate) struct Session {
 
 impl Session {
     /// Return the session of a connection to `storage`, whose frames go to
-    /// `outbox`. `stopping` is the stop of the server, or the close of the
+    /// `sending`. `stopping` is the stop of the server, or the close of the
     /// connection.
-    pub(crate) fn new(storage: Arc<NamedStorage>, outbox: Outbox, stopping: Stopping) -> Self {
+    pub(crate) fn new(storage: Arc<NamedStorage>, sending: Sending, stopping: Stopping) -> Self {
         Self {
             store: Arc::clone(&storage.store),
             storage,
-            outbox,
+            sending,
             registration: OnceLock::new(),
             iterators: Mutex::new(Iterators::default()),
             label: Mutex::new(None),
@@ -210,8 +211,8 @@ impl Session {
     }
 
     /// The frames that wait for the client.
-    pub(crate) fn outbox(&self) -> &Outbox {
-        &self.outbox
+    pub(crate) fn sending(&self) -> &Sending {
+        &self.sending
     }
 
     /// Run one call that is not a call of the transaction, and count it in
@@ -301,6 +302,15 @@ impl Session {
             Op::CatalogQuery => self.catalog_query(args),
             Op::TextQuery => self.text_query(args),
             Op::TextInfo => self.text_info(args),
+            Op::DerivationGet => self.derivation_get(args),
+            Op::DerivationList => self.derivation_list(args),
+            Op::DerivationPut => self.derivation_put(args),
+            Op::DerivationDelete => self.derivation_delete(args),
+            Op::DerivationDrop => self.derivation_drop(args),
+            Op::OutboxRead => self.outbox_read(args),
+            Op::OutboxSubscribe => self.outbox_subscribe(args),
+            Op::OutboxAcknowledge => self.outbox_acknowledge(args),
+            Op::OutboxUnsubscribe => self.outbox_unsubscribe(args),
             // The calls of the transaction run in `Transaction::dispatch`.
             _ => return Outcome::Close(format!("unknown method {}", call.method)),
         };
@@ -366,15 +376,15 @@ impl Session {
     /// connection. A wait for the mirror holds its thread of the read
     /// pool, at most `catalog-wait`. `overlay` is nil or the records of the
     /// transaction of the client. A plan or an overlay that does not have
-    /// the form of section 8 fails with `ValueError`, and the connection
-    /// stays open.
+    /// the form of section 8 fails with `ValueError`, and a text clause on
+    /// an encrypted store with `Unsupported`. The connection stays open.
     fn catalog_query(&self, args: Args<'_>) -> Result<Value, Fault> {
         let [catalog, tid, plan, overlay] = args.exactly::<4>()?;
         let (catalog, tid) = (u64_of(catalog)?, u64_of(tid)?);
         self.storage
             .catalog
             .query(&self.storage.invalidations, catalog, tid, plan, overlay)
-            .map_err(Fault::value_error)
+            .map_err(Fault::of_text)
     }
 
     /// Answer a text clause on the text index of a catalog (ADR 0060,
@@ -467,7 +477,7 @@ impl Session {
             .join(&self.stopping)
             .ok_or_else(|| Fault::maintenance(&self.storage.name))?;
         // The client gets the invalidation of each commit after this tid.
-        let (client, published) = self.storage.invalidations.subscribe(self.outbox.clone());
+        let (client, published) = self.storage.invalidations.subscribe(self.sending.clone());
         let registration = Registration {
             client,
             read_only,
@@ -553,7 +563,7 @@ impl Session {
         let mut room = reply
             .room
             .take()
-            .unwrap_or_else(|| self.outbox.blocking_room());
+            .unwrap_or_else(|| self.sending.blocking_room());
         for _ in 0..LOAD_TRIES {
             let seen = invalidations.published();
             // An error goes into the queue too, so it goes out in the room
@@ -599,7 +609,7 @@ impl Session {
     /// reply, never as a chunk.
     ///
     /// The first frame takes the room of the call. Each later frame waits
-    /// while more than `outbox::WAITING` bytes of frames of the session
+    /// while more than `sending::WAITING` bytes of frames of the session
     /// wait, then for room in the session queue, without holding room. So
     /// many downloads of one connection never wait for each other in a
     /// circle.
@@ -616,7 +626,7 @@ impl Session {
         };
         let send = |frame| match reply.room.take() {
             Some(room) => room.put(Some(frame)),
-            None => self.outbox.send(frame),
+            None => self.sending.send(frame),
         };
         match download.send(send) {
             Ok(true) => Outcome::Done(Value::Nil),
@@ -856,7 +866,7 @@ impl Session {
             previous: finished.previous,
             tid: finished.tid,
             origin: self.client(),
-            outbox: self.outbox.clone(),
+            sending: self.sending.clone(),
             own: reply.into_iter().collect(),
             others: Others::Close,
         });
@@ -1072,10 +1082,18 @@ impl Session {
     /// read-only. A store that the server opened read-only refuses the pack
     /// with `ReadOnlyError`.
     ///
+    /// The pack runs in steps (ADR 0066, section 8): each step is one
+    /// backend write of at most `pack-step` rows under the commit
+    /// sequencer, then a pause of `pack-pause`. So a commit of another
+    /// connection waits for at most one step. `zoe_pack_steps_total`
+    /// counts the steps.
+    ///
     /// When the server stops, or a drain of the storage closes the
-    /// connection, the pack stops between two batches and fails with
-    /// `StorageError`. It does not stop during the mark. The store
-    /// keeps what the pack did not remove, and the next pack removes it.
+    /// connection, the pack stops between two steps and fails with
+    /// `StorageError`. The stop wakes the pause of the step, so the pack
+    /// ends at once. It does not stop during the mark. The store
+    /// keeps what the pack did not remove, and the next pack marks again
+    /// and removes it.
     fn pack(&self, args: Args<'_>) -> Result<Value, Fault> {
         // A pack deletes data. A read-only client may not pack. A
         // connection that registered read-only by its own choice packs, as
@@ -1101,8 +1119,13 @@ impl Session {
         let invalidations = &self.storage.invalidations;
         let tid = tid.min(invalidations.published());
         let stopping = &self.stopping;
+        let steps = &self.storage.metrics.pack_steps;
+        // The stop runs after each step of the pack: it counts the step.
         self.store
-            .pack_until(tid, || stopping.is_set())
+            .pack_until(tid, || {
+                steps.fetch_add(1, Ordering::Relaxed);
+                stopping.is_set()
+            })
             .map_err(|error| match error {
                 // A drain closed the connection, and the server goes on.
                 ZoeError::Closed if !self.storage.maintenance.serves() => {

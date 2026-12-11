@@ -22,7 +22,7 @@ mod blob;
 pub(crate) mod catalog;
 mod clock;
 mod compress;
-pub(crate) mod extension;
+pub(crate) use crate::extension;
 pub(crate) mod frame;
 mod invalidation;
 mod iteration;
@@ -30,11 +30,11 @@ mod message;
 mod method;
 pub(crate) mod metrics;
 pub(crate) mod negotiation;
-mod outbox;
 mod pipeline;
 mod resolution;
 pub(crate) mod scrub;
 mod send_queue;
+mod sending;
 mod session;
 mod status;
 mod storage;
@@ -60,10 +60,10 @@ use zoe_wire::PROTOCOL;
 
 use crate::runtime::{BoxFuture, Runtime, Tokio};
 
-use outbox::{Closing, Outbox};
 use pipeline::Calls;
 pub(crate) use pipeline::Pool;
 pub(crate) use resolution::ResolutionLog;
+use sending::{Closing, Sending};
 pub(crate) use session::maintenance;
 pub(crate) use storage::{NamedStorage, Queues, Storages, stop_catalogs};
 
@@ -156,7 +156,7 @@ impl Stopping {
 
     /// Tell if the server stops, or the connection closes. It does not
     /// wait, so a thread of the blocking pool can call it, as a pack does
-    /// between two batches.
+    /// between two steps.
     pub(crate) fn is_set(&self) -> bool {
         *self.server.borrow() || self.closed(Close::Stop)
     }
@@ -414,10 +414,10 @@ pub(crate) async fn serve_stream(
         }
     }
 
-    let (outbox, mut inbox, mut closing) = Outbox::new(QUEUE, storages.client_queue);
+    let (sending, mut inbox, mut closing) = Sending::new(QUEUE, storages.client_queue);
     let mut calls = Calls::new(
         storages,
-        outbox.clone(),
+        sending.clone(),
         Arc::clone(&runtime),
         peer.clone(),
         stopping.clone(),
@@ -495,7 +495,7 @@ pub(crate) async fn serve_stream(
                 // No call runs now. The writer stops at once, also when it
                 // waits for a client that reads nothing. Then the
                 // transaction aborts.
-                outbox.close();
+                sending.close();
                 break;
             }
         };
@@ -536,7 +536,7 @@ pub(crate) async fn serve_stream(
             continue;
         }
         // The reader waits while `QUEUE` calls run or wait, while more
-        // than `outbox::WAITING` bytes of replies wait, while the window
+        // than `sending::WAITING` bytes of replies wait, while the window
         // of the read pool is full, and while the session queue is full.
         // The idle time counts during this wait while no call runs. So a
         // client that reads nothing loses its connection and its locks.
@@ -557,7 +557,7 @@ pub(crate) async fn serve_stream(
                 // No call runs now. The writer stops at once, also when it
                 // waits for a client that reads nothing. Then the
                 // transaction aborts.
-                outbox.close();
+                sending.close();
                 break;
             }
         };
@@ -573,17 +573,17 @@ pub(crate) async fn serve_stream(
     }
     if refused {
         // The calls end and the transaction aborts while the reader drops
-        // the bytes of the client, so the locks go at once. The outbox of
+        // the bytes of the client, so the locks go at once. The send queues of
         // the reader keeps the writer open until both end, so the FIN comes
         // after the drain.
         tokio::join!(calls.finish(), drain(&mut reader, &*runtime, &mut closing));
-        drop(outbox);
+        drop(sending);
         let _ = writer_ended.await;
         return;
     }
-    // The writer ends when every outbox is gone: the outbox of the reader,
+    // The writer ends when every clone of `Sending` is gone: the one of the reader,
     // of the calls and of the session.
-    drop(outbox);
+    drop(sending);
     let finished = async move {
         calls.finish().await;
         let _ = writer_ended.await;
@@ -788,12 +788,12 @@ mod tests {
         assert_eq!(storage.stats.connections.load(Ordering::Relaxed), 1);
 
         // A commit whose oids are unknown closes every other connection.
-        let (outbox, _inbox, _closing) = Outbox::new(1, 1);
+        let (sending, _inbox, _closing) = Sending::new(1, 1);
         storage.invalidations.publish(Commit {
             previous: Tid(0),
             tid: Tid(1),
             origin: None,
-            outbox,
+            sending,
             own: Vec::new(),
             others: Others::Close,
         });
@@ -1164,12 +1164,12 @@ mod tests {
         assert!(!storage.store.lock_table_is_empty());
 
         // The hub closes the connection, as on a full hub queue.
-        let (outbox, _inbox, _closing) = Outbox::new(1, 1);
+        let (sending, _inbox, _closing) = Sending::new(1, 1);
         storage.invalidations.publish(Commit {
             previous: Tid(0),
             tid: Tid(1),
             origin: None,
-            outbox,
+            sending,
             own: Vec::new(),
             others: Others::Close,
         });

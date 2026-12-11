@@ -49,6 +49,12 @@ SOURCE_IGNORE = [
     "python/zoedb/src/zoe/*.so",
     "ci/.venv",
     "ci/sdk",
+    # The build output of Loupe on the host. Its node modules can hold
+    # binaries of another platform.
+    "apps/loupe/node_modules",
+    "apps/loupe/dist",
+    "apps/loupe/src-tauri/target",
+    "apps/loupe/src-tauri/gen/schemas",
 ]
 
 Source = Annotated[
@@ -76,8 +82,10 @@ def just(
     args: tuple[str, ...] = (),
     privileged: bool = False,
     file_modes: bool = False,
+    profile: str | None = None,
 ) -> dagger.Container:
-    """Run one just recipe inside the devenv shell of `ctr`."""
+    """Run one just recipe inside the devenv shell of `ctr`, in the shell
+    profile `profile` if it is set."""
     command = ["just", name, *args]
     if file_modes:
         # Root keeps its other capabilities. Without these two, the
@@ -88,8 +96,9 @@ def just(
             f"--bounding-set={FILE_MODE_CAPS}",
             *command,
         ]
+    devenv = ["devenv", *(("--profile", profile) if profile else ()), "shell"]
     return ctr.with_exec(
-        ["devenv", "shell", "--", *command],
+        [*devenv, "--", *command],
         insecure_root_capabilities=privileged,
     )
 
@@ -152,9 +161,11 @@ class Ci:
         file_modes: bool = False,
         env: dict[str, str] | None = None,
         services: dict[str, dagger.Service] | None = None,
+        profile: str | None = None,
     ) -> dagger.Container:
         """Run one just recipe inside the devenv shell, with the variables
-        of `env` and the services of `services` under their host names."""
+        of `env` and the services of `services` under their host names, in
+        the shell profile `profile` if it is set."""
         ctr = await self.devenv(source)
         if cache_target:
             ctr = ctr.with_mounted_cache("/src/target", dag.cache_volume("zoe-target"))
@@ -162,7 +173,14 @@ class Ci:
             ctr = ctr.with_service_binding(host, service)
         for key, value in (env or {}).items():
             ctr = ctr.with_env_variable(key, value)
-        return just(ctr, name, args, privileged=privileged, file_modes=file_modes)
+        return just(
+            ctr,
+            name,
+            args,
+            privileged=privileged,
+            file_modes=file_modes,
+            profile=profile,
+        )
 
     async def workspace(self, source: dagger.Directory) -> dict:
         """Return the workspace package table of Cargo.toml."""
@@ -178,7 +196,10 @@ class Ci:
     @function
     async def test(self, source: Source) -> str:
         """Run the Rust tests and the Python tests on every interpreter."""
-        ctr = await self.recipe(source, "test")
+        # The Python tests run the blob suite of ZODB, which opens a
+        # committed blob for writing and expects a PermissionError. Root
+        # gets none unless file modes apply.
+        ctr = await self.recipe(source, "test", file_modes=True)
         return await ctr.stdout()
 
     @function
@@ -211,6 +232,12 @@ class Ci:
         # The book goes to target/book, so target must not be a cache volume here.
         ctr = await self.recipe(source, "docs", cache_target=False)
         return ctr.directory("/src/target/book")
+
+    @function
+    async def loupe_e2e(self, source: Source) -> str:
+        """Build Loupe and run its end-to-end tests under xvfb-run."""
+        ctr = await self.recipe(source, "loupe", ("e2e",), profile="loupe")
+        return await ctr.stdout()
 
     @function
     async def conformance(self, source: Source) -> str:

@@ -1,6 +1,6 @@
 # The `zoe` command
 
-`zoe` is one binary with fourteen subcommands. This page gives each subcommand, each of its options, the environment twin of each option, its default and the exit codes. ADR 0028 records the decisions of the command.
+`zoe` is one binary with seventeen subcommands. This page gives each subcommand, each of its options, the environment twin of each option, its default and the exit codes. ADR 0028 records the decisions of the command.
 
 ## Entry points
 
@@ -17,7 +17,7 @@ The extension module of the wheel has no server, no MCP server, no feed, no Parq
 
 ## Rules of all subcommands
 
-- Each option has an environment twin, `ZOE_` and the name of the option in upper case, with `_` for `-`. One option breaks this rule: the twin of `--structural-merge-class` is `ZOE_STRUCTURAL_MERGE_CLASSES`, which takes `CLASS=MODE` pairs separated by commas. The help of each option names its twin. An option on the command line wins over its twin. [Environment variables](environment.md) lists the twins.
+- Each option has an environment twin, `ZOE_` and the name of the option in upper case, with `_` for `-`. Three options break this rule: the twin of `--structural-merge-class` is `ZOE_STRUCTURAL_MERGE_CLASSES`, which takes `CLASS=MODE` pairs separated by commas, and the twins of `--new-key-file` and `--new-key-command` of `zoe rekey` are `ZOE_NEW_ENCRYPTION_KEY_FILE` and `ZOE_NEW_ENCRYPTION_KEY_COMMAND`. The help of each option names its twin. An option on the command line wins over its twin. [Environment variables](environment.md) lists the twins.
 - `zoe serve` also reads a [configuration file](config-file.md). The command line wins over the twin, and the twin wins over the file.
 - The command parses all its arguments before it opens a file. So a usage error changes nothing on disk.
 - The report of a subcommand goes to stdout. A failure goes to stderr, as `zoe <subcommand>: <message>`. A usage error goes to stderr, as `error: <message>` and the usage.
@@ -30,6 +30,23 @@ The extension module of the wheel has no server, no MCP server, no feed, no Parq
 | 0 | success; also `--help`, `--version`, and the end of `zoe serve` on SIGTERM or SIGINT |
 | 1 | a failure: the work failed, a conversion does not verify, `zoe verify` found a problem, `zoe scrub` found a fault, `zoe rename-class` cannot change a record that names an old class, `zoe export` left out a record that does not decode, or the report cannot go out |
 | 2 | a usage error: no argument, a bad option, a bad value, a missing option, or for `zoe serve` a configuration file that does not read or parse |
+
+## Keys of an encrypted store
+
+An encrypted store opens only with its wrapping key (ADR 0065). The subcommands that open a store take the key from one source. [Encryption at rest](../guide/encryption.md) tells how to make and keep a key.
+
+| Source | Option | Variable |
+| --- | --- | --- |
+| a file that holds the key text | `--encryption-key-file PATH` | `ZOE_ENCRYPTION_KEY_FILE` |
+| a command that prints the key text | `--encryption-key-command COMMAND` | `ZOE_ENCRYPTION_KEY_COMMAND` |
+| the key text itself | none | `ZOE_ENCRYPTION_KEY` |
+
+- The key text is 64 hexadecimal digits, or the standard base64 of 32 bytes. White space before and after it does not count. `openssl rand -hex 32` makes one.
+- The store reads the variables itself, and only when the command line names no source. So an option wins over all three variables. Both options together are a usage error, and two variables fail the command with 1. The help shows no `[env: ...]` for these options.
+- The command runs with no shell: the store splits it on white space into a program and its arguments. It runs with the standard input closed, and prints the key on its standard output. An exit status other than 0, a run of more than 30 seconds, or an output that is not a key text fails the command with 1.
+- A missing key, a wrong key, a key for a plain store and a source that gives no key fail the command with 1. The message gives the key id of the store and of the key given, never a key or the text of a source.
+- A store that a subcommand creates with a key is encrypted, and a store created without a key is plain. No subcommand encrypts or decrypts a store in place.
+- `zoe scrub`, `zoe migrate` and `zoe catalog rebuild-text` take no key. `zoe catalog rebuild-text` refuses an encrypted store, which has no text index (ADR 0065, section 10). `zoe feed` and `zoe admin` open no store.
 
 ## Values
 
@@ -47,6 +64,12 @@ Convert a `Data.fs` into a store, or a store into a `Data.fs`. Give `--from-data
 
 A `Data.fs` has no place for the text deltas of the text indexes of ZOE (ADR 0060, section 6). With `--to-data-fs`, the command leaves them out and never fails for them: its report counts them on the line `left out`, with no text, and a warning goes to stderr. With `--from-data-fs`, it writes no delta.
 
+A `Data.fs` has no place for the messages of the outbox either (ADR 0064, section 11). With `--to-data-fs`, the command leaves them out and never fails for them: its report counts the messages that a live consumer of their topic did not pass on the line `left out`, and a warning goes to stderr.
+
+A `Data.fs` has no place for the marks and the kept revisions either (ADR 0066, section 10). With `--to-data-fs`, the command leaves them out and never fails for them: its report counts them on the line `left out`, and a warning goes to stderr, because a pack of the copy removes the revisions that the marks keep.
+
+A `Data.fs` has no place for the retention windows either. With `--to-data-fs`, the command leaves them out and never fails for them: its report counts them on the line `left out`, and a warning goes to stderr, because `zoe pack --revert` cannot give back a pack of the copy.
+
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. With `--from-data-fs`, the command creates the store when it does not exist. With `--to-data-fs`, the store must exist. |
@@ -54,20 +77,33 @@ A `Data.fs` has no place for the text deltas of the text indexes of ZOE (ADR 006
 | `--from-data-fs FILE` | `ZOE_FROM_DATA_FS` | none | Copy the transactions of this `Data.fs` into the store. |
 | `--to-data-fs FILE` | `ZOE_TO_DATA_FS` | none | Copy the transactions of the store into this `Data.fs`. It needs `--data-fs-blob-dir`. |
 | `--data-fs-blob-dir DIR` | `ZOE_DATA_FS_BLOB_DIR` | none | The blob directory of the `Data.fs`. A conversion from a `Data.fs` without it copies no blob, and its report counts the blob records as a problem. |
+| `--encryption-key-file PATH` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds the wrapping key of the store (see [Keys of an encrypted store](#keys-of-an-encrypted-store)). With `--from-data-fs`, a new store with a key is encrypted. With `--to-data-fs`, the `Data.fs` is plain. |
+| `--encryption-key-command COMMAND` | `ZOE_ENCRYPTION_KEY_COMMAND` | none | A command that prints the wrapping key of the store. It does not go with `--encryption-key-file`. |
 | `--force[=BOOL]` | `ZOE_FORCE` | `false` | With `--to-data-fs`, convert a store that holds a moved registry of `zoe.plone` (ADR 0043, part B) or records of the classes of `zoe.plone`, and write a warning that names each registry and each class. Without it, the command refuses such a store and writes nothing: a `Data.fs` holds no namespace, and a client without `zoedb` loads these records as broken objects. `--force=false` refuses also when the twin forces. It has no effect with `--from-data-fs`. |
 
 ## `zoe pack`
 
-Pack a store as of a number of days ago, or report what that pack would remove.
+Pack a store as of a number of days ago, report what that pack would remove, or give back the retention window of the last pack.
 
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. It must hold a store. |
-| `--days N` | `ZOE_DAYS` | necessary | Pack as of N days ago: the time of the clock minus N times 86,400 seconds, as ZODB's `DB.pack(days=N)` computes it. The pack keeps every revision after that time. Of the older revisions, it keeps the newest one of each object that a reader at that time can reach, and removes the others. |
+| `--days N` | `ZOE_DAYS` | necessary, except with `--revert` | Pack as of N days ago: the time of the clock minus N times 86,400 seconds, as ZODB's `DB.pack(days=N)` computes it. The pack keeps every revision after that time. Of the older revisions, it keeps the newest one of each object that a reader at that time can reach, and removes the others. |
 | `--pack-gc[=BOOL]` | `ZOE_PACK_GC` | `true` | Collect garbage. With `false`, the pack removes old revisions only, as the `pack-gc` of FileStorage does: of the revisions at or before the pack time, it keeps the newest one of each object, also when no reader can reach the object. An object whose newest revision there is a deletion goes. |
+| `--keep[=BOOL]` | `ZOE_KEEP` | `true` | Keep the marked revisions (ADR 0066, section 7): the pack moves each marked revision that it would remove into the kept revisions, where `loadSerial` and `loadBlob` still read it, and removes each kept revision that no mark names. With `false`, the pack obeys no mark: it removes every mark, every kept revision and every revision that only a mark kept. |
+| `--pack-retention DAYS` | `ZOE_PACK_RETENTION` | `0` | The days of the retention window of the pack (ADR 0066). Above 0, the pack moves each row that it removes into a window that closes DAYS days after the pack, and `--revert` gives the rows back until then. 0 removes them for good. A pack closes each window whose close time passed, whatever this option. |
+| `--revert[=BOOL]` | `ZOE_REVERT` | `false` | Give back the retention window of the last pack, and pack nothing. The revert first checks every row of the window and changes nothing when a row is damaged, when an object of the window was written again, when a blob file of the window is missing, or when the last pack has no open window: the command then exits with 1. It keeps the commits after the pack. A revert that stops goes on at the next `zoe pack --revert`; until then, no other command and no server opens the store. It does not go with `--days` or `--dry-run`. |
 | `--dry-run[=BOOL]` | `ZOE_DRY_RUN` | `false` | Report what the pack would remove, by class, and change nothing. A dry run opens the store read-only. `--dry-run=false` packs, also when the twin asks for a dry run. |
+| `--encryption-key-file PATH` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds the wrapping key of an encrypted store (see [Keys of an encrypted store](#keys-of-an-encrypted-store)). A pack reads the pickles, so it needs the key. |
+| `--encryption-key-command COMMAND` | `ZOE_ENCRYPTION_KEY_COMMAND` | none | A command that prints the wrapping key of the store. It does not go with `--encryption-key-file`. |
+
+The pack runs with no other process on the store, so it runs the full pack: it removes 1,000 rows in each write and does not pause. It has no option of the steps of `zoe serve`.
 
 The pack applies the rules of the text deltas too (ADR 0060, section 4): it keeps every delta after the pack time and the newest text of each document at or before it, and removes the texts that a newer text, an unindex or a clear of the index replaced. The report gives the text deltas and the clear deltas that it removes, on the line `deltas`.
+
+The report gives the marked revisions that the pack moves into the kept revisions, with their bytes, on the line `kept`, and the marks that it removes, on the line `marks`: only `--keep=false` removes marks. A dry run counts them too.
+
+With `--pack-retention`, the report gives the line `window` with the pack tid of the window that takes the rows. A pack at the tid of an open window, such as a pack after a stopped pack, moves its rows into that window whatever `--pack-retention` says. The report of `--revert` gives the pack tid of the window, then the rows that came back: `records`, `txns` (the transaction rows), `deltas` (the text deltas), `kept` (the kept revisions) and `marks`. With two windows, a revert gives back the newer one, and a second revert the older one.
 
 ## `zoe serve`
 
@@ -82,6 +118,10 @@ Serve stores with the ZEO 6 msgpack protocol until SIGTERM or SIGINT, each store
 | --- | --- | --- | --- |
 | `--path STORE` | `ZOE_PATH` | none | The directory of the store of the storage name `1`. |
 | `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store of `--path`. It needs `--path`. The key `blob-dir` of a `[storages.NAME]` table sets the blob directory of that store. The store does not record its blob directory, so give the same one at each start. |
+| `--quota BYTES` | `ZOE_QUOTA` | none: no quota | The quota of the store of `--path`, 1 or more, with the units of `--cache-size`. It needs `--path`. The key `quota` of a `[storages.NAME]` table sets the quota of that store. A vote that stores a record or a blob while the store holds its quota or more fails with `StorageError`, whose text names the storage and `quota`, and the connection stays open. A read, a pack and an undo never check it. The quota counts the keys and the values of the rows of the store, the commits of the write-ahead log as the rows that they become, and the blob files. The disk use is higher by the overhead of redb. |
+| `--encryption-key-file PATH` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds the wrapping key of the store of `--path` (see [Keys of an encrypted store](#keys-of-an-encrypted-store)). It needs `--path`. The keys `encryption-key-file` and `encryption-key-command` of a `[storages.NAME]` table name the source of that store. A store that names no source, the stores of `--storage` included, takes its key from the variables. The server reads each key once, at its start. A new store with a key is encrypted. |
+| `--encryption-key-command COMMAND` | `ZOE_ENCRYPTION_KEY_COMMAND` | none | A command that prints the wrapping key of the store of `--path`. It needs `--path`, and does not go with `--encryption-key-file`. |
+| `--outbox-max-age SECONDS` | `ZOE_OUTBOX_MAX_AGE` | `7d` | The longest time that a consumer of the outbox of each store can fall behind, in whole seconds with the syntax of `--lock-timeout`. A sweep step drops a live consumer whose oldest message after its position is older, and logs a WARN line; its reads then fail until it subscribes again (ADR 0064). The key `outbox-max-age` of a `[storages.NAME]` table sets it for one store. |
 | `--storage NAME=PATH` | `ZOE_STORAGE` | none | A store under the storage name `NAME`, which a client gives to `register`. Repeat the option for more stores. The twin gives one store. |
 | `--config FILE` | `ZOE_CONFIG` | none | The [configuration file](config-file.md), a TOML file of options and stores. A file that does not read or parse, or an unknown key, is a usage error. |
 | `--listen ADDRESS` | `ZOE_LISTEN` | `127.0.0.1:8100` | The address of the ZEO port: `HOST:PORT` with an IP address, or the path of a unix domain socket. A value with a `/` is a path, such as `./zeo.sock`. A port of 0 takes a free port. The server binds a relative path as it is, so the path must be shorter than 108 bytes. At its start, the server removes a socket file on which no process accepts connections, and fails when a process accepts there. At its stop, it removes its socket file. TLS needs `HOST:PORT`. |
@@ -91,14 +131,18 @@ Serve stores with the ZEO 6 msgpack protocol until SIGTERM or SIGINT, each store
 | `--invalidation-age SECONDS` | `ZOE_INVALIDATION_AGE` | `0`, off | Past `--invalidation-queue-size`, `getInvalidations` also covers every transaction after the tid of a client when the time of that tid is less than this before the clock of the server, as the key `invalidation-age` of ZEO's `<zeo>` section. |
 | `--client-queue-size MESSAGES` | `ZOE_CLIENT_QUEUE_SIZE` | `1000`, at least 1 | The most messages that wait in the hub queue of one connection. Past it, the server closes the connection, and the client reconnects and verifies its cache. |
 | `--cache-size BYTES` | `ZOE_CACHE_SIZE` | the default of the store, 1 GiB | The most bytes that the page cache of each store holds, such as `512MB` or `1GB`. |
+| `--max-record-size BYTES` | `ZOE_MAX_RECORD_SIZE` | none: no limit | The longest pickle that a store of each storage takes, 1 or more, with the units of `--cache-size`. A longer pickle fails the vote with `StorageError`, whose text names `max-record-size`, and the connection stays open. A restore transaction checks no size limit. |
+| `--max-transaction-size BYTES` | `ZOE_MAX_TRANSACTION_SIZE` | none: no limit | The largest sum of the pickles of one transaction, 1 or more, with the units of `--cache-size`. Blob bytes do not count. A larger sum fails the vote with `StorageError`, whose text names `max-transaction-size`. |
+| `--max-blob-size BYTES` | `ZOE_MAX_BLOB_SIZE` | none: no limit | The longest blob that a store takes, 1 or more, with the units of `--cache-size`. A longer blob fails the vote with `StorageError`, whose text names `max-blob-size`. |
+| `--staging-memory BYTES` | `ZOE_STAGING_MEMORY` | the default of the store, 16 MiB | The most bytes of staged pickles that one transaction keeps in memory, 0 or more, with the units of `--cache-size`. The other pickles go to a spill file in `staging/` of the store. The memory of an open transaction can reach about three times this value. |
 | `--catalog-memory BYTES` | `ZOE_CATALOG_MEMORY` | 2 GiB | The bound of the memory of the catalog mirrors of each store with a registered catalog, with the units of `--cache-size`, more than 0 (ADR 0059). A build, a rebase or a growth that would pass it drops the mirror that answered a query least recently, and its queries take the Python path (`dropped`). |
 | `--catalog-window-tids TIDS` | `ZOE_CATALOG_WINDOW_TIDS` | `10000`, at least 1 | The change set of a commit leaves the mirror window when this many newer change sets exist. A query at an older tid takes the Python path (`outside_window`). |
 | `--catalog-window-seconds SECONDS` | `ZOE_CATALOG_WINDOW_SECONDS` | `600`, 10 minutes | The age past which a change set leaves the mirror window. |
 | `--catalog-rebase-rows ROWS` | `ZOE_CATALOG_REBASE_ROWS` | `20000`, at least 1 | The rows of the overrides of the last tid past which a catalog mirror rebases in the background. |
 | `--catalog-wait SECONDS` | `ZOE_CATALOG_WAIT` | `1` | The longest wait of a `catalog_query` for the mirror to apply the commits of its snapshot. The wait holds a thread of the read pool. Past it, the reply is `lag`. |
 | `--lock-timeout SECONDS` | `ZOE_LOCK_TIMEOUT` | the default of the store, 10 seconds | The longest time that a vote waits for the lock of an object. A longer wait fails the vote with `ConflictError`. |
-| `--lock-warn SECONDS` | `ZOE_LOCK_WARN` | none: no line | Log each lock held longer than this, when the lock is released. 0 logs no lock. |
-| `--transaction-warn SECONDS` | `ZOE_TRANSACTION_WARN` | none: no line | Log each transaction open longer than this, when it ends. 0 logs no transaction. |
+| `--lock-warn SECONDS` | `ZOE_LOCK_WARN` | none: no line | Log each lock held longer than this, when the lock is released, and count it in `zoe_long_locks_total`. 0 logs no lock. |
+| `--transaction-warn SECONDS` | `ZOE_TRANSACTION_WARN` | none: no line | Log each transaction open longer than this, when it ends, and count it in `zoe_slow_transactions_total`. 0 logs no transaction. |
 | `--log-format FORMAT` | `ZOE_LOG_FORMAT` | `text` | The format of the log lines on stderr: `text`, or `json` for one JSON object on each line. |
 | `--max-frame-size BYTES` | `ZOE_MAX_FRAME_SIZE` | `268435456`, 256 MiB | The longest frame that a client can send: a whole number of bytes, 1 or more, with no suffix. A longer frame closes its connection. A `storea` or `restorea` frame holds a whole record, so a copy through the server needs a limit above the largest record of its source. |
 | `--shutdown-timeout SECONDS` | `ZOE_SHUTDOWN_TIMEOUT` | `30` | The longest time that a stop on SIGTERM or SIGINT takes. The server commits each `tpc_finish` that it received, aborts the other transactions, closes the connections and closes the stores. A call that still runs at the end keeps the store of its session open, and that store does not close cleanly. |
@@ -110,10 +154,15 @@ Serve stores with the ZEO 6 msgpack protocol until SIGTERM or SIGINT, each store
 | `--compression CODEC` | `ZOE_COMPRESSION` | the default of the store, `none` | The compression of the records that the stores write. A store reads every compression, whatever this option. |
 | `--read-only[=BOOL]` | `ZOE_READ_ONLY` | `false` | Serve every store for reads only. The store must exist. The server holds the lock of each store, so no writer opens it. A client that registers to write gets `ReadOnlyError`. The key `read-only` of a `[storages.NAME]` table makes one store read-only. |
 | `--pack-gc[=BOOL]` | `ZOE_PACK_GC` | `true` | Pack each store with garbage collection. With `false`, a pack removes old revisions only. The key `pack-gc = false` of a `[storages.NAME]` table sets it for one store. The store records nothing, so give it at each start. |
+| `--pack-retention DAYS` | `ZOE_PACK_RETENTION` | `0` | The days of the retention window of each pack of each store. Above 0, a pack moves the rows that it removes into a window, which `zoe pack --revert` gives back, with the server stopped, until the window closes. The key `pack-retention` of a `[storages.NAME]` table sets it for one store. The server closes the windows that are due once a minute, whatever this option. |
+| `--pack-step ROWS` | `ZOE_PACK_STEP` | `100` | The most rows of one step of a pack, 1 or more (ADR 0066, section 8). A pack of a client runs in steps: each removes at most ROWS records, text deltas, kept revisions or empty transaction rows in one write, and a commit waits for at most one step. The close of a retention window takes the same steps. The key `pack-step` of a `[storages.NAME]` table sets it for one store. |
+| `--pack-pause MILLISECONDS` | `ZOE_PACK_PAUSE` | `2` | The pause after each step of a pack and of the close of a retention window, 0 to 1,000. A stop of the server ends a pause at once. The pack holds no lock during the pause, so the commits that wait run. The key `pack-pause` of a `[storages.NAME]` table sets it for one store. |
 | `--structural-merges MODE` | `ZOE_STRUCTURAL_MERGES` | `on` | The mode of the structural merges (tier 1) of each class that `--structural-merge-class` does not name (ADR 0042). A shadow mode needs `--resolution-log`. |
 | `--structural-merge-class CLASS=MODE` | `ZOE_STRUCTURAL_MERGE_CLASSES` | none | The mode of one class of tier 1, such as `BTrees.IOBTree.IOBucket=shadow`. Repeat the option for more classes. The twin takes pairs separated by commas. The configuration file takes a table `[structural-merge-classes]`. |
 | `--posting-dicts MODE` | `ZOE_POSTING_DICTS` | `off` | The mode of the posting-dict rule and the first-key rule of ADR 0042. A shadow mode needs `--resolution-log`. |
 | `--resolution-log FILE` | `ZOE_RESOLUTION_LOG` | none: no line | A file of JSON lines, one for each result of tier 1. The server opens it in append mode at its start, and never syncs it. |
+| `--conflict-log FILE` | `ZOE_CONFLICT_LOG` | none: no record | The conflict log: a file of JSON lines, one record for each conflict of a vote of every storage, with the staged pickles, the serials, the results of the tiers and the read set of the transaction (ADR 0068). [`zoe replay`](#zoe-replay) raises a recorded conflict again on a fork. A record holds pickles, so the file has the rights of the store: the server creates it with the mode 0600, opens it in append mode at its start, and never syncs it. An encrypted store refuses it with a usage error. |
+| `--conflict-log-size BYTES` | `ZOE_CONFLICT_LOG_SIZE` | `1GB` | The bound of the length of the conflict log, with the units of `--cache-size`, 1 or more. The server writes no record that would pass it, and logs one WARN line the first time that a record does not fit. |
 | `--shared-blob-dir[=BOOL]` | `ZOE_SHARED_BLOB_DIR` | `false` | Accept `storeBlobShared`: the server and its clients share the blob directory of each store, as with the option `shared-blob-dir` of a ZEO client. Run the clients as the user of the server. Without it, `storeBlobShared` fails the vote. |
 | `--tls-cert FILE` | `ZOE_TLS_CERT` | none: no TLS | The certificate chain of the server, as PEM, leaf first. It needs `--tls-key`. With both, the ZEO port speaks TLS. The admin port stays plain HTTP. The server reads the file at its start only. |
 | `--tls-key FILE` | `ZOE_TLS_KEY` | none | The private key of `--tls-cert`, as PEM. It needs `--tls-cert`. |
@@ -128,6 +177,8 @@ Serve the read-only ops tools of a store to an agent, over MCP on stdin and stdo
 | --- | --- | --- | --- |
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. The command opens it for reads only, and holds the lock of the store. |
 | `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store. The tools `verify` and `space` read the blob files there. For a store with blobs whose blob directory has no layout file, `verify` is a tool error. |
+| `--encryption-key-file PATH` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds the wrapping key of an encrypted store (see [Keys of an encrypted store](#keys-of-an-encrypted-store)). |
+| `--encryption-key-command COMMAND` | `ZOE_ENCRYPTION_KEY_COMMAND` | none | A command that prints the wrapping key of the store. It does not go with `--encryption-key-file`. |
 
 ## `zoe feed`
 
@@ -137,6 +188,7 @@ Print the committed transactions of a storage of `zoe serve` after a tid, one JS
 - When the stream ends, or no byte comes for 60 seconds, the command connects again from the tid of the last line that it printed. It waits 1 second before it connects again, and doubles the wait after each connect that fails or gets 503, up to 30 seconds. A message resets the wait. So a restart of the server loses no line and prints no line twice.
 - A reply 400, 404 or 410 ends the command with 1, and its message names the error and its keys, such as the `first` tid of a 410. A reader that closes stdout ends the command with 0.
 - To resume after the command ends, give the tid of the last line that the consumer handled to `--after`.
+- With `--consumer NAME`, the feed starts after the position of the named consumer, which `zoe admin subscribe` creates, and the command acknowledges the tid of the last line that it printed: the first line at once, then at most once a second, and at the end of each stream. So it connects again after the last line that it printed, and a new run starts where the last one stopped. An acknowledgement that fails for another reason than 400, 404 or 410 waits for the next one. An unknown consumer (404) and a dropped one (410) end the command with 1.
 
 ```text
 zoe feed --admin 127.0.0.1:8101 --after 0x00 | jq -c '[.tid, .objects]'
@@ -146,26 +198,37 @@ zoe feed --admin 127.0.0.1:8101 --after 0x00 | jq -c '[.tid, .objects]'
 | --- | --- | --- | --- |
 | `--admin HOST:PORT` | `ZOE_ADMIN` | necessary | The address of the admin port of the server, the `--admin-listen` of `zoe serve`. |
 | `--storage-name NAME` | `ZOE_STORAGE_NAME` | `1` | The storage name, as a client gives it to `register`. `1` is the name of the store of `zoe serve --path`. |
-| `--after TID` | `ZOE_AFTER` | necessary | The tid after which the feed starts: the tid of the last message that the consumer handled, as `0x` and 1 to 16 hexadecimal digits. `0x00` gives every transaction that the store holds. |
+| `--after TID` | `ZOE_AFTER` | necessary, unless `--consumer` is given | The tid after which the feed starts: the tid of the last message that the consumer handled, as `0x` and 1 to 16 hexadecimal digits. `0x00` gives every transaction that the store holds. |
+| `--consumer NAME` | `ZOE_CONSUMER` | none | The named consumer of the feed whose position the feed starts after, in the place of `--after`. |
 
 ## `zoe admin`
 
-Call the admin port of `zoe serve` (ADR 0062, section 12). `zoe admin drain` puts a storage, or every storage, into maintenance mode, and `zoe admin resume` ends the mode (F27). The command sends `POST /admin/drain` or `POST /admin/resume` to the admin port, and prints the JSON object of the reply on stdout, byte for byte as the server sent it. A reply other than 200 ends the command with 1, and its message names the error of the reply, such as `unknown_storage` or `conflict`.
+Call the admin port of `zoe serve` (ADR 0062, section 12). `zoe admin drain` puts a storage, or every storage, into maintenance mode, and `zoe admin resume` ends the mode (F27). `zoe admin subscribe`, `acknowledge`, `unsubscribe` and `consumers` manage the named consumers of the feed (ADR 0064). The command sends the call of [Protocol](protocol.md#the-admin-calls) to the admin port, and prints the JSON object of the reply on stdout, byte for byte as the server sent it. A reply other than 200 ends the command with 1, and its message names the error of the reply, such as `unknown_storage` or `conflict`.
 
 - `zoe admin drain` returns when each storage is quiet: the server refuses new clients and new transactions, lets each transaction whose vote passed finish until the timeout, closes each connection of the storage as at a stop, and checks the store. The reply gives, for each storage, `connections_closed`, `transactions_finished`, `transactions_aborted` and `last_tid`. A drained storage keeps its store open, so no other process opens it. The process and its probes stay up; `/readyz` gives 503 with the line `NAME: drained`.
 - `zoe admin resume` lets the storage serve again. It fails with 1 while a drain of the storage runs (`conflict`).
 - [Server](../guide/server.md#maintenance-mode) gives the steps of a drain.
 
+- `zoe admin subscribe --consumer NAME` creates a named consumer of the feed of a storage, at the last published tid or after `--after`, and prints its position. A live consumer keeps its position, and a dropped one becomes live again at the last published tid (ADR 0064, section 5).
+- `zoe admin acknowledge --consumer NAME --tid TID` moves the position of the consumer to `TID`, never back, and prints it. `zoe admin unsubscribe --consumer NAME` removes the consumer.
+- `zoe admin consumers` lists each consumer of the outbox of a storage, the named consumers of the feed and the consumers of each topic, with their positions, their states and how far behind they are.
+
 ```text
 zoe admin drain --admin 127.0.0.1:8101 --storage-name 1 --timeout 60
 zoe admin resume --admin 127.0.0.1:8101 --storage-name 1
+zoe admin subscribe --admin 127.0.0.1:8101 --consumer mirror --after 0x00
+zoe feed --admin 127.0.0.1:8101 --consumer mirror
+zoe admin consumers --admin 127.0.0.1:8101
 ```
 
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `--admin HOST:PORT` | `ZOE_ADMIN` | necessary | The address of the admin port of the server, the `--admin-listen` of `zoe serve`. |
-| `--storage-name NAME` | `ZOE_STORAGE_NAME` | none: every storage | The storage name, as a client gives it to `register`. Without it, the call acts on every storage of the server. |
+| `--storage-name NAME` | `ZOE_STORAGE_NAME` | none: every storage; `1` for the calls of the consumers | The storage name, as a client gives it to `register`. Without it, a drain and a resume act on every storage of the server, and the calls of the consumers act on the storage `1`, the store of `zoe serve --path`. |
 | `--timeout SECONDS` | `ZOE_TIMEOUT` | the `--shutdown-timeout` of the server | `zoe admin drain` only: the time that the transactions whose vote passed have to finish. Then they abort. |
+| `--consumer NAME` | `ZOE_CONSUMER` | necessary | `subscribe`, `acknowledge` and `unsubscribe` only: the name of the named consumer of the feed. |
+| `--after TID` | `ZOE_AFTER` | the last published tid | `zoe admin subscribe` only: the position of a new consumer, in ZODB form. `0x00` gives every transaction that the store holds. |
+| `--tid TID` | `ZOE_TID` | necessary | `zoe admin acknowledge` only: the tid of the last transaction that the consumer handled. |
 
 ## `zoe verify`
 
@@ -173,29 +236,39 @@ Check the checksums, the blob files, the references and the classes of a store, 
 
 The check reads every row of `text_deltas` and `text_txn` too (ADR 0060). It checks the frame and the key of each delta, its previous serial, the transaction row at its tid, and that each delta has its key in `text_txn` and each key of `text_txn` its delta. A missing previous delta at or before the pack watermark passes. Each problem is a finding of `checksums`, with the tid of the delta, and its text names the catalog, the index and the rid, never the text.
 
+The check reads every part of every derivation too (ADR 0064): a part that fails its checksum, a missing or an extra part, a length that the parts do not give, and a value whose record the store does not hold or holds as a deletion. Each problem is a finding of `checksums`, with the oid and the tid of the value, and its text names the kind and the name, never the bytes. The report gives the values that read whole and their bytes for each kind: a line `derivations of "KIND": N values, B bytes` in the text format, and the key `derivations`, `{kind: {values, bytes}}`, in JSON.
+
+The check reads every message and every consumer row of the outbox too (ADR 0064): a message or a consumer row that fails its checksum, and a key that does not parse. Each problem is a finding of `checksums`, which names the topic and the index of a message or the name of a consumer, never a payload. The report gives the messages of each topic, the messages that a live consumer of their topic did not pass, and each consumer with its position and its state (the key `outbox` of the JSON report).
+
+The check reads every mark and every kept revision too (ADR 0066, section 10), with the frames of the record and of the blob record inside each kept revision: a frame that fails its checksum, a key that does not parse, and a kept revision whose record `records` also holds. Each problem is a finding of `checksums`, which names the oid and the tid of the revision, never the owner of a mark. The report gives the marks and the kept revisions with their bytes (the key `marks` of the JSON report).
+
+On a fork (ADR 0063), the check reads the overlay and the base as of the fork tid, through the fork: it checks the frames of both, and a reference of the overlay to an object of the base does not dangle. The open of the fork checks its link to the base first, so a base that is missing, packed after the fork tid or not the base fails the command with 1. The text report gives the line `fork of BASE at TID, branch N`, and the JSON report the key `fork`, `{base, tid, branch, base_blob_dir}`, or null for a store that is not a fork.
+
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. |
 | `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store. A store with blobs whose blob directory has no layout file fails the command before the check. |
-| `--format FORMAT` | `ZOE_FORMAT` | `text` | The format of the report: `text`, lines for a person, or `json`, one JSON document for a program, with oids and tids as integers. |
+| `--format FORMAT` | `ZOE_FORMAT` | `text` | The format of the report: `text`, lines for a person, or `json`, one JSON document for a program, with oids and tids as integers. The key `format` gives the format name of the store and each declaration of `ZOE format 5` that it holds, `{name, held: [{name, kind, mechanism}]}` (ADR 0067). |
 | `--classes FILE` | `ZOE_CLASSES` | none | A file of the classes that the application provides, one `module.name` on each line. A class of the store that the file does not name is a finding. It does not go with `--backup`. |
 | `--backup DIR` | `ZOE_BACKUP` | none | Compare the dumps of this backup directory with the store, in place of the check of the store. The command restores the dumps into a copy, opens the store read-only, compares the copy with the store up to the last tid of the dumps, and removes the copy. A difference is a finding. The comparison covers the text deltas and the live text of each document at the last tid of the dumps; a delta that a pack removed at or before the pack watermark is no difference, and a difference of a delta names the catalog, the index, the rid and the tid, never the text. |
 | `--scratch SCRATCH` | `ZOE_SCRATCH` | the temporary directory, `TMPDIR` | The directory of the copy of `--backup`, on a filesystem with room for the whole store. It needs `--backup`. The command removes the copy at the end, also when the check fails. |
+| `--encryption-key-file PATH` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds the wrapping key of an encrypted store (see [Keys of an encrypted store](#keys-of-an-encrypted-store)). The check decodes the pickles, so it needs the key. |
+| `--encryption-key-command COMMAND` | `ZOE_ENCRYPTION_KEY_COMMAND` | none | A command that prints the wrapping key of the store. It does not go with `--encryption-key-file`. |
 
 ## `zoe scrub`
 
 Walk every frame and every blob file of a store, check each checksum and each blob hash, and list every fault (N13). The command changes nothing, and exits with 1 on a fault.
 
-- The walk reads `records`, `blobs` with their blob files, `txns`, `sequences`, `kv_ephemeral`, `kv_durable` and `text_deltas` in key order, then the entries of the write-ahead log after the folded tid. It checks that each record has its key in the transaction index (`txn_oids`) and each key its record and its transaction row, and that each text delta has its key in `text_txn` and each key its delta.
-- It lists each fault once, with its key space and its key, and goes on: it stops at no fault. A key names a record by its oid and its tid, a row of a namespace by the namespace and the xxh3-64 hash of the key, and a text delta by the catalog, the index, the rid and the tid. The report never holds a payload, a text or a key of a namespace.
-- It opens the store as `zoe verify` does: read-only, so it changes no byte of a store that was closed cleanly. A damaged write-ahead log is a fault of the key space `log`, and the walk then reads the tables alone. It needs no key of an encryption: it checks the stored bytes.
+- The walk reads `records`, `blobs` with their blob files, `txns`, `sequences`, `kv_ephemeral`, `kv_durable`, `text_deltas`, `derivations`, `outbox`, `outbox_consumers`, `pack_marks` and `pack_kept`, with the frames inside each kept revision and its blob file, in key order, then the entries of the write-ahead log after the folded tid. It checks that each record has its key in the transaction index (`txn_oids`) and each key its record and its transaction row, and that each text delta has its key in `text_txn` and each key its delta.
+- It lists each fault once, with its key space and its key, and goes on: it stops at no fault. A key names a record by its oid and its tid, a row of a namespace by the namespace and the xxh3-64 hash of the key, a text delta by the catalog, the index, the rid and the tid, a part of a derivation by the oid, the tid, the kind, the name and the number of the part, a message by its topic, its tid and its index, a consumer row by its topic and its name, a mark by its oid, its tid and its owner, and a kept revision by its oid and its tid. The report never holds a payload, a text or a key of a namespace.
+- It opens the store as `zoe verify` does: read-only, so it changes no byte of a store that was closed cleanly. A damaged write-ahead log is a fault of the key space `log`, and the walk then reads the tables alone. It takes no key, also on an encrypted store: it checks the checksum and the flag of each frame, over the stored bytes, and opens no seal (ADR 0065, section 12). There it checks the outer frame of a kept revision alone, not the frames inside it (ADR 0065, section 15).
 - `zoe scrub` reads at full speed. The walks of `zoe serve --scrub-interval` read at `--scrub-rate`.
 
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. |
 | `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store. A store with blobs whose blob directory has no layout file fails the command before the walk. |
-| `--format FORMAT` | `ZOE_FORMAT` | `text` | The format of the report: `text`, lines for a person, or `json`, one JSON document for a program: `frames`, `bytes`, `blob_files`, `log_entries` and `faults`, a list of objects with `space`, the fields of the key (`oid`, `tid`, `name`, `namespace`, `key_hash`, `catalog`, `index`, `rid`), and `problem`. Oids and tids are integers. |
+| `--format FORMAT` | `ZOE_FORMAT` | `text` | The format of the report: `text`, lines for a person, or `json`, one JSON document for a program: `frames`, `bytes`, `blob_files`, `log_entries` and `faults`, a list of objects with `space`, the fields of the key (`oid`, `tid`, `name`, `namespace`, `key_hash`, `catalog`, `index`, `rid`, `kind`, `part`), and `problem`. Oids and tids are integers. |
 
 ## `zoe rename-class`
 
@@ -233,6 +306,8 @@ Renamed the classes of the map classes.map in the store var/zoe:
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. It must hold a store. No process may hold it. |
 | `--map FILE` | `ZOE_MAP` | necessary | The map of the old and the new class names. |
 | `--dry-run[=BOOL]` | `ZOE_DRY_RUN` | `false` | Report what the rename would change, and change nothing. The report of a dry run gives the counts of the rename that follows it. `--dry-run=false` renames, also when the twin asks for a dry run. |
+| `--encryption-key-file PATH` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds the wrapping key of an encrypted store (see [Keys of an encrypted store](#keys-of-an-encrypted-store)). The rename seals each changed record as a commit does. |
+| `--encryption-key-command COMMAND` | `ZOE_ENCRYPTION_KEY_COMMAND` | none | A command that prints the wrapping key of the store. It does not go with `--encryption-key-file`. |
 | `--format FORMAT` | `ZOE_FORMAT` | `text` | The format of the report: `text`, lines for a person, or `json`, one JSON document for a program, with oids and tids as integers. Its keys are `dry_run`, `records`, `rewritten`, `transactions`, `classes` (each with `old`, `new`, `records`, `states`, `references` and `unchanged`), `unchanged` (each with `oid`, `tid` and `classes`) and `unreadable` (each with `oid`, `tid` and `error`). |
 
 ## `zoe export`
@@ -267,16 +342,80 @@ Columns:
 | `--class CLASS` | `ZOE_CLASS` | necessary | The class of the records, as `module.name`. |
 | `--attribute NAME...` | `ZOE_ATTRIBUTE` | necessary | The attributes, one column each: several names after one option, the option several times, or names separated by commas. An empty name, a name that comes twice, and the names `oid` and `tid` are usage errors. |
 | `--as-of TID` | `ZOE_AS_OF` | the last tid of the store | Read the store as of this tid, as `0x` and 1 to 16 hexadecimal digits. A later tid reads as of the last tid. A tid before the pack watermark fails the command with 1. |
+| `--encryption-key-file PATH` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds the wrapping key of an encrypted store (see [Keys of an encrypted store](#keys-of-an-encrypted-store)). The Parquet file is plain. |
+| `--encryption-key-command COMMAND` | `ZOE_ENCRYPTION_KEY_COMMAND` | none | A command that prints the wrapping key of the store. It does not go with `--encryption-key-file`. |
 
 ## `zoe migrate`
 
-Move a store to the format of this build: `ZOE format 3` to `ZOE format 4` (ADR 0060). The command runs on a store folder that no process holds: it takes the lock of the store, so a store that `zoe serve` or another process holds fails with 1. It opens the store with the rules of format 3, folds its write-ahead log, then writes the format name and creates the tables of the text deltas in one backend write with a sync. A crash during the command leaves a store of format 3, which the command moves on its next run, or a store of format 4. On a store of format 4 it changes nothing and exits with 0. Any other format fails with 1 and gets no write. A directory without a store fails with 1 and gets nothing.
+Move a store to the format of this build: `ZOE format 4` or `ZOE format 3` to `ZOE format 5` (ADR 0060, ADR 0067). The command runs on a store folder that no process holds: it takes the lock of the store, so a store that `zoe serve` or another process holds fails with 1. It reads the format name first, from a read-only open of the database. A store of format 5 that was closed cleanly gets no write: the command exits with 0 and changes no byte, whatever the store holds. A store that a crash left open gets its repair first.
 
-An open of a store of `ZOE format 3` by this build fails, and the message names `zoe migrate`.
+- A store of format 4: the command opens it with the rules of format 4, folds its write-ahead log, then writes the format name in one backend write with a sync. A crash during the command leaves a store of format 4, which the command moves on its next run, or a store of format 5.
+- A store of format 3: the command opens it with the rules of format 3, folds its write-ahead log, then writes the format name and creates the tables of the text deltas in one backend write with a sync. A crash leaves a store of format 3 or of format 5.
+- An entry of the log with an op of format 5, or a row or a table that format 5 declares, in a store of format 4 or 3 fails with 1 before any write.
+- Any other format fails with 1 and gets no write. A directory without a store fails with 1 and gets nothing.
+
+An open of a store of `ZOE format 4` or `ZOE format 3` by this build fails, and the message names `zoe migrate`. This build has every mechanism of format 5. A store whose revert of a pack stopped fails every open but the one of `zoe pack --revert`, and the message names `zoe pack --revert`. The rows of a fork open the store as a fork (see `zoe fork`).
 
 | Argument | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `STORE` | `ZOE_PATH` | necessary | The directory of the store. |
+
+The command takes no key. It reads the row `format` first, so a store of format 5, encrypted or not, is current.
+
+## `zoe fork`
+
+Make a fork of a store: a new store in the folder `FORK` that reads the base `BASE` as of a tid, the fork tid, and writes only into `FORK` (ADR 0063). The command prints the fork tid in ZODB form. It copies no record, so its time does not grow with the base. Deleting the folder `FORK` discards the fork. The [guide](../guide/forks.md) tells how to use a fork.
+
+The command opens the base read-only, with a shared lock: it writes no byte of the base, and a base that a writer holds (`zoe serve`, a `zoe.Storage`, another tool that writes) fails with 1. Other forks and other readers that take the shared lock can hold the base at the same time. The fork tid is the newest tid of the base at or before `--at`, or the last tid of the base. Each later open of the fork takes the same shared lock of the base and checks that the base still holds the fork tid.
+
+The command fails with 1 and writes nothing in `FORK` when `FORK` holds a file, the base is missing, a writer holds the base or left it open, `--at` is before the first transaction of a base that has one, or the pack watermark of the base is after the fork tid. A tid that is not in ZODB form is a usage error, with 2.
+
+```text
+$ zoe fork var/zoe var/fork --at 0x03f6db4f22222222
+0x03f6db4f22222222
+```
+
+| Argument or option | Twin | Default | Value |
+| --- | --- | --- | --- |
+| `BASE` | `ZOE_BASE` | necessary | The directory of the base store. |
+| `FORK` | `ZOE_PATH` | necessary | The directory of the new fork. It must be missing or empty. |
+| `--at TID` | `ZOE_AT` | the last tid of the base | The fork tid is the newest tid of the base at or before this tid, in ZODB form. |
+| `--base-blob-dir DIR` | `ZOE_BASE_BLOB_DIR` | `blobs` in `BASE` | The blob directory of the base, when it is not in the base. The fork records it as an absolute path. |
+| `--encryption-key-file PATH` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds the wrapping key of an encrypted base (see [Keys of an encrypted store](#keys-of-an-encrypted-store)). The fork of an encrypted base is encrypted, with a data key of its own, wrapped by this key. One key then opens the fork and its base. The fork of a plain base is plain. |
+| `--encryption-key-command COMMAND` | `ZOE_ENCRYPTION_KEY_COMMAND` | none | A command that prints the wrapping key of the store. It does not go with `--encryption-key-file`. |
+
+## `zoe replay`
+
+Raise a recorded conflict again on a fork of a store, or replay a committed transaction there, and print what the vote does (ADR 0068). The command takes one of `--conflict ID`, `TID` and `--list`. It makes the fork as [`zoe fork`](#zoe-fork) does: no process may hold the store, the command writes no byte of it, and the fork stays in `--fork` for the operator, who deletes it. The [troubleshooting guide](../guide/troubleshooting.md#a-conflict-that-happened-once) tells how to record a conflict and replay it.
+
+- **A conflict.** `--conflict ID --conflict-log FILE` reads the record `ID`, makes a fork at its fork tid and opens it with the modes of tier 1 of the record. It prints the read set, the read-current oids, the write set with the serial and the class of each record, and the recorded conflict. Then it stores each pickle of the record on the fork, checks each read-current oid, votes as `zoe serve` does, prints what the vote raised or listed, and aborts. It exits with 0 when the vote raises the recorded conflict again: for a record of the side `server`, the same exception class on the same oid with the same class; for a record of the side `client`, the first unresolved oid listed with its recorded serials. Otherwise it exits with 1.
+- **The resolver of Python.** `--python` votes with the resolver of ZODB, so that the `_p_resolveConflict` of each class of the site runs. Only the console script `zoe` of the wheel `zoedb` has it: run it in the environment of the site, where the classes import. The static binary refuses it with 1. A record of the side `client` then replays when the vote raises `ConflictError` on the first unresolved oid with its class.
+- **A committed transaction.** `TID` makes a fork at the transaction before `TID`, prints the read set of the transaction from its extension and its write set, stores its records again and votes: the vote passes unless the store is damaged.
+- **The list.** `--list --conflict-log FILE` prints one line for each record: its id, its side, the oid, the class and the exception class of its conflict, its fork tid and its time.
+
+The report holds oids, tids and class names, never pickle bytes. An id that the log does not hold, a merge policy of the fork that is not the policy of the record, and a store that a pack passed after the fork tid fail with 1. A replay does not raise again a `TextConflict`, a conflict on a blob, or a read of a namespace that the base wrote after the fork tid.
+
+```text
+$ zoe replay --list --conflict-log var/conflicts.log
+0x03f6db4f3a1b2c00 server 0x0000000000000007 BTrees.OOBTree.OOBucket ZODB.POSException.ConflictError fork 0x03f6db4f22222222 2026-01-02 10:00:00.000 UTC
+$ zoe replay --path var/zoe --fork var/replay --conflict 0x03f6db4f3a1b2c00 --conflict-log var/conflicts.log
+```
+
+| Argument or option | Twin | Default | Value |
+| --- | --- | --- | --- |
+| `TID` | `ZOE_TID` | none | Replay the committed transaction TID, in ZODB form, on a fork at the transaction before it. |
+| `--path STORE` | `ZOE_PATH` | necessary for a replay | The directory of the store. No process may hold it. |
+| `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store | The blob directory of the store, the key `blob-dir` of the `<zoe>` section. |
+| `--fork DIR` | `ZOE_FORK` | necessary for a replay | The directory of the new fork. It must be missing or empty. |
+| `--conflict ID` | `ZOE_CONFLICT` | none | The id of the record to replay, in ZODB form, as the conflict log and `--list` give it. It needs `--conflict-log`. |
+| `--conflict-log FILE` | `ZOE_CONFLICT_LOG` | none | The conflict log of `zoe serve` or of `zoe.Storage`. |
+| `--list[=BOOL]` | `ZOE_LIST` | `false` | Print one line for each record of `--conflict-log`. |
+| `--oid OID` | `ZOE_OID` | none | With `--list`, print only the records of the conflicts on this oid, in ZODB form. |
+| `--since TIME` | `ZOE_SINCE` | none | With `--list`, print only the records from this time on: a tid in ZODB form, or a UTC time `YYYY-MM-DDTHH:MM:SS`. |
+| `--python[=BOOL]` | `ZOE_PYTHON` | `false` | With `--conflict`, vote with the resolver of ZODB in Python. The console script only. |
+| `--python-script SCRIPT` | `ZOE_PYTHON_SCRIPT` | none | With `--python`, run this Python file on a ZODB database over the fork before the abort. It finds the database as `db`, the record as `record` and the raised conflict, or `None`, as `raised`. Its output comes after the report of the record. |
+| `--encryption-key-file PATH` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds the wrapping key of an encrypted store (see [Keys of an encrypted store](#keys-of-an-encrypted-store)). |
+| `--encryption-key-command COMMAND` | `ZOE_ENCRYPTION_KEY_COMMAND` | none | A command that prints the wrapping key of the store. It does not go with `--encryption-key-file`. |
 
 ## `zoe catalog`
 
@@ -306,18 +445,47 @@ The text indexes of the store var/zoe at tid 0x03f6db4f22222222:
 
 Write a dump of a store into a backup directory: the full dump the first time, then the transactions after the last dump. With nothing new, the command writes nothing. A running `zoe serve` holds the lock of its stores, so back up a store while no server serves it.
 
-A dump has the version 3: it holds the text deltas of each transaction (ADR 0060, section 6), and the report counts them on the line `deltas`. The command refuses a backup directory that holds a dump of version 2: write a new full dump into a new directory.
+A dump has the version 4: it holds the text deltas of each transaction (ADR 0060, section 6), and the report counts them on the line `deltas`, and every mark and every kept revision of the store (ADR 0066, section 10), on the lines `marks` and `kept`. The command refuses a backup directory that holds a dump of version 2 or 3: write a new full dump into a new directory.
+
+An encrypted store needs its key, as in the other commands: without it, the command fails with 1 and writes nothing. Its dumps are sealed dumps (ADR 0065, section 11): the whole plain dump, in chunks sealed with AES-256-GCM under a dump key of 32 random bytes that the wrapping key wraps. The plain dump never reaches a file in plain bytes, the temporary file included. The command never writes a plain dump of an encrypted store. One backup directory holds one kind of dump and one key id: plain dumps and an encrypted store, sealed dumps and a plain store, and a last dump under another key than the key of the store fail the command with 1, also when nothing is new. It writes nothing, and the message asks for a new full dump in a new directory; for a key, it gives both key ids. So a `zoe rekey` starts a new chain.
 
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. The command opens it read-only. |
 | `--to DIR` | `ZOE_TO` | necessary | The backup directory. The command creates it when it is missing. It never changes a dump. |
+| `--encryption-key-file PATH` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds the wrapping key of an encrypted store (see [Keys of an encrypted store](#keys-of-an-encrypted-store)). The dumps of an encrypted store are sealed under a dump key that it wraps. |
+| `--encryption-key-command COMMAND` | `ZOE_ENCRYPTION_KEY_COMMAND` | none | A command that prints the wrapping key of the store. It does not go with `--encryption-key-file`. |
 
 ## `zoe restore`
 
-Rebuild a store from the dumps of a backup directory. The command checks every dump before it writes anything. A restore that fails leaves nothing at the target. It reads only the dumps of version 3, and restores each text delta under its tid. A dump of version 2 fails the command with 1.
+Rebuild a store from the dumps of a backup directory. The command checks every dump before it writes anything. A restore that fails leaves nothing at the target. It reads only the dumps of version 4, restores each text delta under its tid, and writes the marks and the kept revisions of the last dump. A kept revision whose record an earlier dump holds stays a record. A dump of version 2 or 3 fails the command with 1. Sealed dumps need the key that sealed them: without a key, the command fails with 1 before it reads a dump, and with another key after the check of the hashes, with a message that gives both key ids. Neither makes a store. The check of the hashes reads the trailer of a sealed dump without the key.
 
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `--from DIR` | `ZOE_FROM` | necessary | The backup directory. |
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the new store. It must not exist, or be an empty directory. The command refuses a directory that holds a store. |
+| `--encryption-key-file PATH` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds a wrapping key (see [Keys of an encrypted store](#keys-of-an-encrypted-store)). With a key, the new store is encrypted under it: a restore of the dumps of a plain store with a key is the way to an encrypted store. Without a key, the new store is plain. |
+| `--encryption-key-command COMMAND` | `ZOE_ENCRYPTION_KEY_COMMAND` | none | A command that prints the wrapping key of the store. It does not go with `--encryption-key-file`. |
+
+## `zoe rekey`
+
+Wrap the data key of an encrypted store under a new wrapping key (ADR 0065, section 7). The command rewrites the row `encryption` of the store only, in one backend write with a sync. No frame and no blob file changes. A crash leaves the old row or the new one.
+
+- The command reads both keys before it opens the store. A missing key, two sources of one key, and a source that gives no key fail the command with 1 and change nothing.
+- It takes the lock of the store, so a store that `zoe serve` or another process holds fails with 1. A plain store fails with 1. A current key that is not the key of the store fails with 1, and the message gives both key ids.
+- It prints the key id of the new key, never a key. After it, the store opens with the new key only.
+- A fork has one row in each folder: run the command on the fork and on each base.
+- It does not revoke a key that leaked: the data key stays the same, and a copy of the folder from before the command still opens with the old key. [Encryption at rest](../guide/encryption.md#a-new-wrapping-key) tells what to do after a leak.
+
+```text
+$ zoe rekey --path var/zoe --encryption-key-file old.key --new-key-file new.key
+Wrapped the data key of the store var/zoe under the key 5d0e3c1a9b7f2468
+```
+
+| Option | Twin | Default | Value |
+| --- | --- | --- | --- |
+| `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. No process may hold it. |
+| `--encryption-key-file PATH` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds the current wrapping key (see [Keys of an encrypted store](#keys-of-an-encrypted-store)). |
+| `--encryption-key-command COMMAND` | `ZOE_ENCRYPTION_KEY_COMMAND` | none | A command that prints the current wrapping key. It does not go with `--encryption-key-file`. |
+| `--new-key-file PATH` | `ZOE_NEW_ENCRYPTION_KEY_FILE` | none | A file that holds the new wrapping key. Without it and `--new-key-command`, the new key comes from `ZOE_NEW_ENCRYPTION_KEY_FILE`, `ZOE_NEW_ENCRYPTION_KEY_COMMAND` or the key text in `ZOE_NEW_ENCRYPTION_KEY`, with the rules of the current key. |
+| `--new-key-command COMMAND` | `ZOE_NEW_ENCRYPTION_KEY_COMMAND` | none | A command that prints the new wrapping key. It does not go with `--new-key-file`. |

@@ -45,11 +45,34 @@
 //! the extension that runs no Python. The thread starts at the open of
 //! such a store, or at its first ephemeral write, and stops at the close.
 //!
+//! The derivations (ADR 0064): `derivation_put`, `derivation_get`,
+//! `derivation_list`, `derivation_delete` and `derivation_drop` run
+//! outside any transaction, each one call of the core. The first put also
+//! starts the thread of the sweep steps, whose step after a put makes the
+//! put durable.
+//!
+//! The outbox (ADR 0064): `outbox_put` stages a message in a transaction,
+//! as `kv_set` stages a write. `outbox_subscribe`, `outbox_read`,
+//! `outbox_acknowledge` and `outbox_unsubscribe` run outside any
+//! transaction, each one call of the core. A read gives the messages of the
+//! published commits only. The thread of the sweep steps starts at the
+//! open of a store with an outbox, or at the first message, and removes
+//! the messages that every live consumer passed. It runs no Python, so it
+//! keeps each consumer that it drops, and the next outbox call or `close`
+//! logs it.
+//!
+//! The retention window (ADR 0066): with `pack_retention` above 0, a pack
+//! moves the rows that it removes into a window. The thread of the sweep
+//! steps closes each window whose close time passed. It starts at the open
+//! of a store with a window, or at a pack that opens one.
+//!
 //! `table` holds the table of the open transactions and the part of the
 //! storage that the watcher shares. `resolution_log` holds the resolution
 //! log, and `blob` the take of a blob file.
 
 mod blob;
+mod conflicts;
+mod plain;
 mod resolution_log;
 mod table;
 
@@ -67,21 +90,28 @@ use std::time::Duration;
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyString};
+use pyo3::types::{PyBytes, PyDict, PyInt, PyString};
 use zoe_catalog::{Config as CatalogConfig, Mirrors, Opener, Reads};
 use zoe_client::lock;
 use zoe_core::{
-    Compression, Flavour, IntentLocks, Mode, Oid, Options, SWEEP_INTERVAL, SWEEP_LIMIT, Store, Tid,
-    Txn, ZoeError,
+    Compression, Flavour, IntentLocks, MAX_PACK_PAUSE, Mode, Oid, Options, PackWaker,
+    SWEEP_INTERVAL, SWEEP_LIMIT, Store, Tid, Txn, ZoeError,
+};
+use zoe_server::conflicts::{
+    ConflictLog, DEFAULT_SIZE as CONFLICT_LOG_SIZE, Listed, READ_SET, Raised,
 };
 
 use crate::catalog;
+use crate::derivation;
 use crate::errors::{self, Failure, p64, u64_of};
 use crate::kv;
+use crate::outbox;
 use crate::publish::{Publication, Published};
 use crate::sequence::Sequence;
 use crate::signals;
 use blob::take_blob;
+use conflicts::Notes;
+use plain::PlainBlobs;
 use resolution_log::{ResolutionLog, warn_log_failure};
 pub(crate) use table::Shared;
 use table::{Entry, Table, abort_all};
@@ -173,40 +203,66 @@ impl Intents {
     }
 }
 
-/// The thread that runs the sweep steps of the ephemeral namespaces of a
-/// store, once a minute. It holds a weak reference to the store, so it
-/// never keeps the store open between two steps, and it runs no Python.
+/// The consumers of the outbox that the sweep steps dropped and that no
+/// call logged yet: the topic and the name of each.
+type Dropped = Arc<Mutex<Vec<(String, String)>>>;
+
+/// The plain blob directory of a storage.
+enum Plain {
+    /// A plain store: ZODB reads and writes the blob directory of the
+    /// store. A dropped storage has none too.
+    None,
+    /// An encrypted store without a directory for it: `loadBlob` and
+    /// `temporaryDirectory()` raise `StorageError`.
+    Missing,
+    /// An encrypted store and its directory.
+    Dir(Arc<PlainBlobs>),
+}
+
+/// The thread that runs the sweep steps of the ephemeral namespaces and of
+/// the outbox of a store, once a minute. It holds a weak reference to the
+/// store, so it never keeps the store open between two steps, and it runs
+/// no Python: it keeps the consumers that a step drops in `Dropped`.
 /// `stop` stops it and waits for its end, so a step that runs ends before
 /// the store closes. The drop only tells it to stop.
 struct Sweeper {
     /// True when the thread stops, and the signal that wakes it.
     stop: Arc<(Mutex<bool>, Condvar)>,
+    /// The waker of the pauses of the close of the windows, so a stop
+    /// ends a pause at once. It holds no share of the store.
+    pack: PackWaker,
     /// The thread, until `stop` waits for it.
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl Sweeper {
-    /// Start the thread of `store`. Return `None` when the system gives no
-    /// thread: the expired keys then stay until a later open.
-    fn start(store: &StoreRef) -> Option<Self> {
+    /// Start the thread of `store`, which keeps the consumers that it
+    /// drops in `dropped`. Return `None` when the system gives no thread:
+    /// the expired keys and the passed messages then stay until a later
+    /// open.
+    fn start(store: &StoreRef, dropped: &Dropped) -> Option<Self> {
         let weak = Arc::downgrade(&store.0);
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let signal = Arc::clone(&stop);
+        let dropped = Arc::clone(dropped);
         let thread = thread::Builder::new()
             .name("zoe-sweep".to_owned())
-            .spawn(move || sweep(&weak, &signal))
+            .spawn(move || sweep(&weak, &signal, &dropped))
             .ok()?;
         Some(Self {
             stop,
+            pack: store.0.store.pack_waker(),
             thread: Some(thread),
         })
     }
 
-    /// Tell the thread to stop.
+    /// Tell the thread to stop. A close of the windows in a pause ends at
+    /// once.
     fn signal(&self) {
         let (stopped, changed) = &*self.stop;
         *lock(stopped) = true;
         changed.notify_all();
+        self.pack.wake();
     }
 
     /// Stop the thread and wait for its end. Call it without the GIL: the
@@ -226,10 +282,17 @@ impl Drop for Sweeper {
 }
 
 /// Run a sweep step of `store` once a minute, until `stop` or until the
-/// store closes. When a step takes `SWEEP_LIMIT` keys, the next step runs
-/// at once. A step that fails waits for the next minute: a read-only or a
-/// halted store runs no step.
-fn sweep(store: &Weak<Owned>, stop: &(Mutex<bool>, Condvar)) {
+/// store closes. When a step takes `SWEEP_LIMIT` keys or removes
+/// `SWEEP_LIMIT` messages, the next step runs at once. A step that fails
+/// waits for the next minute: a read-only or a halted store runs no step.
+/// Keep each consumer of the outbox that a step drops in `dropped`. After
+/// the steps of each minute, close the retention windows that are due, in
+/// steps, until `stop`.
+fn sweep(
+    store: &Weak<Owned>,
+    stop: &(Mutex<bool>, Condvar),
+    dropped: &Mutex<Vec<(String, String)>>,
+) {
     let (stopped, changed) = stop;
     let is_stopped = || *lock(stopped);
     loop {
@@ -246,8 +309,13 @@ fn sweep(store: &Weak<Owned>, stop: &(Mutex<bool>, Condvar)) {
             let Some(owned) = store.upgrade() else {
                 return;
             };
-            let full =
-                matches!(owned.store.sweep(SWEEP_LIMIT), Ok(swept) if swept.taken == SWEEP_LIMIT);
+            let full = match owned.store.sweep(SWEEP_LIMIT) {
+                Ok(swept) => {
+                    lock(dropped).extend(swept.dropped.iter().cloned());
+                    swept.full(SWEEP_LIMIT)
+                }
+                Err(_) => false,
+            };
             // A close during the step leaves the last share here, so the
             // database closes on this thread.
             drop(owned);
@@ -255,6 +323,13 @@ fn sweep(store: &Weak<Owned>, stop: &(Mutex<bool>, Condvar)) {
                 break;
             }
         }
+        let Some(owned) = store.upgrade() else {
+            return;
+        };
+        // The close runs in steps, and the stop ends it between two
+        // steps. A failed or a stopped close goes on at the next minute.
+        let _ = owned.store.close_windows_until(is_stopped);
+        drop(owned);
     }
 }
 
@@ -265,13 +340,28 @@ pub(crate) struct Storage {
     shared: Arc<Shared>,
     /// The absolute path of the store directory.
     path: String,
+    /// The absolute path of the blob directory.
+    blob_dir: PathBuf,
+    /// The plain blob directory of an encrypted store (ADR 0065, section
+    /// 8). It stays after `close`, so that `loadBlob` of a closed storage
+    /// gives the copies that it holds. The drop of the storage takes it,
+    /// and its drop removes the directory.
+    plain: Mutex<Plain>,
     read_only: bool,
-    published: Published,
+    /// The last published tid. The store reads it for the outbox too.
+    published: Arc<Published>,
     /// The thread of the sweep steps, from the open of a store with
-    /// ephemeral namespaces or from the first ephemeral write.
+    /// ephemeral namespaces or an outbox, from the first ephemeral write,
+    /// from the first message or from the first put of a derivation.
     sweeper: Mutex<Option<Sweeper>>,
+    /// The consumers of the outbox that the sweep steps dropped and that
+    /// no call logged yet.
+    dropped: Dropped,
     /// The resolution log (ADR 0042), if `resolution_log` names one.
     resolution_log: Option<Arc<ResolutionLog>>,
+    /// The file of the records of conflicts (ADR 0068), if `conflict_log`
+    /// names one and the storage is writable.
+    conflict_log: Option<Arc<ConflictLog>>,
     /// True when the database of the storage gives each Connection the
     /// oids of a commit that the vote wrote without a store (ADR 0049).
     server_writes: AtomicBool,
@@ -294,15 +384,18 @@ impl Storage {
 
     /// Return the store, or fail when the storage is closed.
     fn opened(&self, py: Python<'_>) -> PyResult<StoreRef> {
-        // The guard drops at the end of this statement. Building the
-        // exception runs Python code, so it must come after.
-        let store = self
-            .shared
+        // The guard drops in `open_store`. Building the exception runs
+        // Python code, so it must come after.
+        self.open_store().ok_or_else(|| errors::closed(py))
+    }
+
+    /// Return the store, or `None` when the storage is closed.
+    fn open_store(&self) -> Option<StoreRef> {
+        self.shared
             .store
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        store.ok_or_else(|| errors::closed(py))
+            .clone()
     }
 
     /// Fail when the storage is closed. Take no reference to the store, so
@@ -325,6 +418,76 @@ impl Storage {
 
     fn table(&self) -> MutexGuard<'_, Table> {
         self.shared.table()
+    }
+
+    /// Return the plain blob directory of an encrypted store, or `None`
+    /// for a plain store. Raise `StorageError` for an encrypted store
+    /// without one.
+    fn plain_blobs(&self, py: Python<'_>) -> PyResult<Option<Arc<PlainBlobs>>> {
+        // The guard drops in `plain_state`. Building the exception runs
+        // Python code, so it must come after.
+        self.plain_state()
+            .map_err(|()| errors::storage_failure(py, plain::MISSING.to_owned()))
+    }
+
+    /// Return the plain blob directory of an encrypted store, `None` for a
+    /// plain store, and `Err` for an encrypted store without one.
+    fn plain_state(&self) -> Result<Option<Arc<PlainBlobs>>, ()> {
+        match &*lock(&self.plain) {
+            Plain::None => Ok(None),
+            Plain::Missing => Err(()),
+            Plain::Dir(plain) => Ok(Some(Arc::clone(plain))),
+        }
+    }
+
+    /// Return the plain blob directory of an encrypted store, or `None`
+    /// when the storage has none.
+    fn plain_dir(&self) -> Option<Arc<PlainBlobs>> {
+        self.plain_state().ok().flatten()
+    }
+
+    /// Return the path of the blob that `serial` wrote for `oid`, after
+    /// `close`. ZODB's blob storages read only the blob directory there,
+    /// and so does a closed storage. A plain store gives the path of the
+    /// blob file in its blob directory, and raises `POSKeyError` when the
+    /// file is missing. An encrypted store gives a plain copy that its
+    /// plain blob directory holds, and raises `StorageError` without one: a
+    /// closed storage holds no key and no table.
+    fn closed_blob(&self, py: Python<'_>, oid: Oid, serial: Tid) -> PyResult<OsString> {
+        let Ok(plain) = self.plain_state() else {
+            return Err(errors::closed(py));
+        };
+        match plain {
+            None => {
+                let path = blob::committed_path(&self.blob_dir, oid, serial);
+                match py.detach(|| fs::exists(&path)) {
+                    Ok(true) => Ok(path.into_os_string()),
+                    Ok(false) => Err(core(py, ZoeError::NotFound { oid })),
+                    Err(error) => Err(core(py, error.into())),
+                }
+            }
+            Some(plain) => match py.detach(|| plain.given(oid, serial)) {
+                Some(path) => Ok(path.into_os_string()),
+                None => Err(errors::closed(py)),
+            },
+        }
+    }
+
+    /// Return `temporaryDirectory()` after `close`: `tmp` in the blob
+    /// directory of a plain store, or in the plain blob directory of an
+    /// encrypted store. Raise `StorageError` for an encrypted store
+    /// without a plain blob directory.
+    fn closed_temporary_directory(&self, py: Python<'_>) -> PyResult<OsString> {
+        let Ok(plain) = self.plain_state() else {
+            return Err(errors::closed(py));
+        };
+        match plain {
+            None => Ok(self.blob_dir.join("tmp").into_os_string()),
+            Some(plain) => py
+                .detach(|| plain.temporary_directory())
+                .map(PathBuf::into_os_string)
+                .map_err(|error| core(py, error.into())),
+        }
     }
 
     /// Return the entry of `transaction`. Fail when the storage did not
@@ -360,7 +523,7 @@ impl Storage {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         if let Some(store) = &store {
-            *sweeper = Sweeper::start(store);
+            *sweeper = Sweeper::start(store, &self.dropped);
         }
         drop(sweeper);
         // The share drops without the GIL, as each share of a call does.
@@ -371,6 +534,17 @@ impl Storage {
     /// stops it without the GIL.
     fn take_sweeper(&self) -> Option<Sweeper> {
         lock(&self.sweeper).take()
+    }
+
+    /// Log the consumers of the outbox that the sweep steps dropped since
+    /// the last call, under the logger `zoe.storage`.
+    fn log_dropped(&self, py: Python<'_>) {
+        // The guard drops at the end of this statement, before the log runs
+        // Python code.
+        let dropped = std::mem::take(&mut *lock(&self.dropped));
+        for (topic, consumer) in dropped {
+            outbox::log_dropped(py, &self.path, &topic, &consumer);
+        }
     }
 
     /// Stage a namespace write in `transaction` with `stage`, as `store`
@@ -430,22 +604,86 @@ impl Storage {
         py.detach(move || store.sequence(name).next())
             .map_err(|e| core(py, e))
     }
+
+    /// Return the exception of a vote that failed with `failure`. The
+    /// refusal of the quota is a `StorageError` whose text names the path
+    /// of the store.
+    fn vote_error(&self, py: Python<'_>, failure: Failure) -> PyErr {
+        match &failure.error {
+            ZoeError::QuotaExceeded { .. } => {
+                errors::storage_failure(py, format!("{}: {}", self.path, failure.error))
+            }
+            _ => failure.into_py(py),
+        }
+    }
 }
 
 #[pymethods]
 impl Storage {
     /// Open the store in the directory `path`, and create it if necessary.
-    /// `lock_timeout` is the longest wait of a vote for its locks, in
-    /// seconds. `blob_dir` is the directory of the blob files, `None` for
-    /// `<path>/blobs`. The core takes it as `Options::blob_dir`. With
-    /// `pack_gc` false, a pack keeps the objects that no reader can reach:
-    /// the core takes it as `Options::pack_gc`. `compression` is the
+    /// `lock_timeout` is the longest wait of a vote for its locks, in seconds.
+    /// `blob_dir` is the directory of the blob files, `None` for
+    /// `<path>/blobs`. The core takes it as `Options::blob_dir`. With `pack_gc`
+    /// false, a pack keeps the objects that no reader can reach: the core takes
+    /// it as `Options::pack_gc`. `pack_retention` is the days of the retention
+    /// window of a pack, 0 or more: 0 opens no window. The core takes it as
+    /// `Options::pack_retention`. A pack runs in steps (ADR 0066, section 8):
+    /// `pack_step` is the most rows of one step, an int of 1 or more, and
+    /// `pack_pause` the pause after each step in milliseconds, an int of 0 to
+    /// 1,000; another int raises `ValueError`. `None` keeps the default of the
+    /// store, 100 rows and 2 ms. The core takes them as `Options::pack_step`
+    /// and `Options::pack_pause`. `compression` is the
     /// compression of the records that the store writes, as text: `none`,
-    /// `zstd` or `zstd:LEVEL`; `None` keeps the default of the store. The
-    /// core takes it as `Options::compression`. `cache_size` is the most
-    /// bytes that the page cache of the store holds; `None` keeps the
-    /// default of the store, 1 GiB. The core takes it as
-    /// `Options::cache_size`.
+    /// `zstd` or `zstd:LEVEL`;
+    /// `None` keeps the default of the store. The core takes it as
+    /// `Options::compression`. `cache_size` is the most bytes that the page
+    /// cache of the store holds; `None` keeps the default of the store, 1 GiB.
+    /// The core takes it as `Options::cache_size`. `max_record_size`,
+    /// `max_transaction_size` and `max_blob_size` are the size limits of the
+    /// core, in bytes, 1 or more; `None` sets no limit. `staging_memory` is the
+    /// most bytes of staged pickles that one transaction keeps in memory, 0 or
+    /// more; `None` keeps the default of the store, 16 MiB. `quota` is the
+    /// quota of the store, in bytes, 1 or more; `None` sets no quota. The core
+    /// takes it as `Options::quota`. `outbox_max_age` is the bound of the
+    /// outbox in seconds, 0 or more: the sweep drops a consumer that falls
+    /// behind by more. `None` keeps the default of the store, 7 days. The core
+    /// takes it as `Options::outbox_max_age`.
+    ///
+    /// `conflict_log` is a file that gets one record of each conflict of a
+    /// vote (ADR 0068, section 3): one JSON line with the staged pickles,
+    /// for `zoe replay`. The storage creates it with the mode 0600 and
+    /// never syncs it. `conflict_log_size` bounds its length in bytes, 1
+    /// or more; `None` gives 1 GiB. An encrypted store refuses it with
+    /// `ValueError`, before the open when a key source is named. A
+    /// read-only storage opens no file.
+    ///
+    /// `encryption_key_file` and `encryption_key_command` name the source
+    /// of the wrapping key of an encrypted store (ADR 0065, section 6):
+    /// a file that holds the key, or a command that prints it, run with no
+    /// shell. Without either, `zoe_core::crypt::resolve` reads the
+    /// environment: `ZOE_ENCRYPTION_KEY_FILE`, `ZOE_ENCRYPTION_KEY_COMMAND`
+    /// or `ZOE_ENCRYPTION_KEY`. The core takes the key as
+    /// `Options::encryption_key`: a new store with a key is encrypted, and
+    /// a key error raises `zoe.EncryptionKeyError`. A fork takes the key of
+    /// its base and reads no source.
+    ///
+    /// An encrypted store has a plain blob directory for the blobs of ZODB
+    /// (ADR 0065, section 8): the storage makes a new directory with the
+    /// mode `0700` in `plain_blob_dir`, else in `ZOE_PLAIN_BLOB_DIR`, else
+    /// in `XDG_RUNTIME_DIR`, and removes it at the drop of the storage, not
+    /// at the close. First it removes each directory there that a storage
+    /// which crashed left. Without a place for it, the open of a store with
+    /// blob records raises `StorageError`, which names `plain-blob-dir`.
+    /// `loadBlob` gives a plain copy there, and so does `storeBlob` for the
+    /// tid of its commit. `plain_blob_cache_size` bounds the copies, in
+    /// bytes; `None` is 256 MiB.
+    ///
+    /// A folder that holds a fork (ADR 0063) opens as a fork: the store
+    /// reads its base as of the fork tid and writes into the folder only.
+    /// `_fork_of` is the private argument of `zoe.Storage.fork`: an open
+    /// storage whose store the call forks at its last tid into the new
+    /// folder `path` (`Store::fork_to`). With `_durable` false, that fork
+    /// syncs no file.
     ///
     /// The open installs the handlers of SIGTERM and SIGHUP that close the
     /// stores of the process, each only when its action is the default
@@ -453,11 +691,15 @@ impl Storage {
     #[new]
     #[pyo3(signature = (
         path, *, read_only = false, lock_timeout = None, blob_dir = None, pack_gc = true,
-        compression = None, cache_size = None, structural_merges = None,
+        pack_retention = 0, pack_step = None, pack_pause = None, compression = None,
+        cache_size = None, max_record_size = None,
+        max_transaction_size = None, max_blob_size = None, staging_memory = None,
+        quota = None, outbox_max_age = None, structural_merges = None,
         structural_merge_classes = None, posting_dicts = None, resolution_log = None,
-        catalog_memory = None,
+        conflict_log = None, conflict_log_size = None, catalog_memory = None,
         catalog_window_tids = None, catalog_window_seconds = None, catalog_rebase_rows = None,
-        catalog_wait = None
+        catalog_wait = None, encryption_key_file = None, encryption_key_command = None,
+        plain_blob_dir = None, plain_blob_cache_size = None, _fork_of = None, _durable = true
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -467,17 +709,34 @@ impl Storage {
         lock_timeout: Option<f64>,
         blob_dir: Option<PathBuf>,
         pack_gc: bool,
+        pack_retention: i64,
+        pack_step: Option<Bound<'_, PyInt>>,
+        pack_pause: Option<Bound<'_, PyInt>>,
         compression: Option<&str>,
         cache_size: Option<u64>,
+        max_record_size: Option<u64>,
+        max_transaction_size: Option<u64>,
+        max_blob_size: Option<u64>,
+        staging_memory: Option<u64>,
+        quota: Option<u64>,
+        outbox_max_age: Option<f64>,
         structural_merges: Option<&str>,
         structural_merge_classes: Option<HashMap<String, String>>,
         posting_dicts: Option<&str>,
         resolution_log: Option<PathBuf>,
+        conflict_log: Option<PathBuf>,
+        conflict_log_size: Option<u64>,
         catalog_memory: Option<u64>,
         catalog_window_tids: Option<u64>,
         catalog_window_seconds: Option<f64>,
         catalog_rebase_rows: Option<u64>,
         catalog_wait: Option<f64>,
+        encryption_key_file: Option<PathBuf>,
+        encryption_key_command: Option<String>,
+        plain_blob_dir: Option<PathBuf>,
+        plain_blob_cache_size: Option<u64>,
+        _fork_of: Option<Py<Storage>>,
+        _durable: bool,
     ) -> PyResult<Self> {
         let mut catalog_config = catalog_config(
             catalog_memory,
@@ -536,10 +795,79 @@ impl Storage {
                     .map_err(|_| PyValueError::new_err("cache_size is too large"))?,
             );
         }
+        options.max_record_size = size_limit("max_record_size", max_record_size)?;
+        options.max_transaction_size = size_limit("max_transaction_size", max_transaction_size)?;
+        options.max_blob_size = size_limit("max_blob_size", max_blob_size)?;
+        options.quota = size_limit("quota", quota)?;
+        if let Some(seconds) = outbox_max_age {
+            options.outbox_max_age = Duration::try_from_secs_f64(seconds).map_err(|_| {
+                PyValueError::new_err("outbox_max_age is a number of seconds, 0 or more")
+            })?;
+        }
+        if let Some(bytes) = staging_memory {
+            options.staging_memory = usize::try_from(bytes)
+                .map_err(|_| PyValueError::new_err("staging_memory is too large"))?;
+        }
         options.blob_dir = blob_dir;
         options.pack_gc = pack_gc;
-        let (store, last, path) = py
+        options.pack_retention = u64::try_from(pack_retention)
+            .map_err(|_| PyValueError::new_err("pack_retention is a number of days, 0 or more"))?;
+        // A value out of the range raises `ValueError`, also an int that
+        // no `u64` holds.
+        if let Some(rows) = pack_step {
+            let rows = rows
+                .extract::<u64>()
+                .ok()
+                .filter(|&rows| rows > 0)
+                .ok_or_else(|| PyValueError::new_err("pack_step is a number of rows, 1 or more"))?;
+            options.pack_step = usize::try_from(rows).unwrap_or(usize::MAX);
+        }
+        if let Some(milliseconds) = pack_pause {
+            let longest = MAX_PACK_PAUSE.as_millis();
+            let milliseconds = milliseconds
+                .extract::<u64>()
+                .ok()
+                .filter(|&milliseconds| u128::from(milliseconds) <= longest)
+                .ok_or_else(|| {
+                    PyValueError::new_err(format!(
+                        "pack_pause is a number of milliseconds, 0 to {longest}"
+                    ))
+                })?;
+            options.pack_pause = Duration::from_millis(milliseconds);
+        }
+        // A record holds pickles in plain bytes, so an encrypted store
+        // refuses the conflict log (ADR 0068, section 4). A key source
+        // refuses it before anything is on disk. A fork reads no key
+        // source: the check after the open covers it.
+        let conflict_log_size =
+            size_limit("conflict_log_size", conflict_log_size)?.unwrap_or(CONFLICT_LOG_SIZE);
+        if conflict_log.is_some()
+            && _fork_of.is_none()
+            && names_a_key(
+                encryption_key_file.as_deref(),
+                encryption_key_command.as_deref(),
+            )
+        {
+            return Err(PyValueError::new_err(SEALED_CONFLICT_LOG));
+        }
+        let conflict_modes = options.structural_merges.clone();
+        let conflict_staging = options.staging_memory;
+        let base = match &_fork_of {
+            Some(base) => Some(base.get().opened(py)?),
+            None => None,
+        };
+        let bound = plain_blob_cache_size.unwrap_or(plain::DEFAULT_BOUND);
+        let opened = py
             .detach(|| {
+                // The key comes before anything on disk: from the file or
+                // the command of the arguments, else from the environment
+                // (ADR 0065, section 6). A fork takes the key of its base.
+                if base.is_none() {
+                    options.encryption_key = zoe_core::crypt::resolve(
+                        encryption_key_file.as_deref(),
+                        encryption_key_command.as_deref(),
+                    )?;
+                }
                 // A read-only storage creates no directory. It does not use
                 // the read-only open of the core: it opens the store for
                 // writes and takes the exclusive lock.
@@ -560,12 +888,63 @@ impl Storage {
                 // The blob paths that the storage gives do not depend on the
                 // current directory.
                 let path = std::path::absolute(&path)?;
-                let store = Store::open_with(&path, options)?;
+                let blob_dir = match &options.blob_dir {
+                    Some(blob_dir) => Some(std::path::absolute(blob_dir)?),
+                    None => None,
+                };
+                let store = match base {
+                    Some(base) => base.fork_to(&path, options, _durable)?,
+                    None => Store::open_with(&path, options)?,
+                };
                 let last = store.last_transaction();
                 let path = fs::canonicalize(&path)?;
-                Ok::<_, ZoeError>((store, last, path))
+                let blob_dir = blob_dir.unwrap_or_else(|| path.join("blobs"));
+                // A refusal closes the store here, without the GIL.
+                let plain = match (store.is_encrypted(), plain::parent(plain_blob_dir)) {
+                    (false, _) => Plain::None,
+                    (true, Some(parent)) => {
+                        if let Some(refusal) = plain::refusal(&parent, &[&path, &blob_dir])? {
+                            return Ok(Err(refusal));
+                        }
+                        Plain::Dir(Arc::new(PlainBlobs::make(&parent, bound)?))
+                    }
+                    // A fork counts the blob records of its base too.
+                    (true, None) if store.has_blobs()? => {
+                        return Ok(Err(plain::MISSING.to_owned()));
+                    }
+                    (true, None) => Plain::Missing,
+                };
+                Ok::<_, ZoeError>(Ok((store, last, path, blob_dir, plain)))
             })
             .map_err(|error| core(py, error))?;
+        let (store, last, path, blob_dir, plain) =
+            opened.map_err(|refusal| errors::storage_failure(py, refusal))?;
+        // A read-only storage votes nothing, so it records nothing and
+        // opens no file.
+        let conflict_log = match conflict_log {
+            Some(_) if store.is_encrypted() => {
+                py.detach(move || drop((store, plain)));
+                return Err(PyValueError::new_err(SEALED_CONFLICT_LOG));
+            }
+            Some(file) if !read_only => {
+                let opened = py.detach(|| {
+                    ConflictLog::open(&file, conflict_log_size, conflict_modes, conflict_staging)
+                });
+                match opened {
+                    Ok(log) => Some(Arc::new(log)),
+                    Err(error) => {
+                        py.detach(move || drop((store, plain)));
+                        return Err(core(py, error.into()));
+                    }
+                }
+            }
+            _ => None,
+        };
+        // A read of the outbox gives the messages of the commits whose
+        // callback ran.
+        let published = Arc::new(Published::new(last));
+        let last_published = Arc::clone(&published);
+        store.set_published(Arc::new(move || last_published.last()));
         let shared = Arc::new(Shared::new(store));
         signals::register(&shared);
         if let Err(error) = signals::install(py) {
@@ -583,17 +962,23 @@ impl Storage {
         let storage = Self {
             shared,
             path: path.to_string_lossy().into_owned(),
+            blob_dir,
+            plain: Mutex::new(plain),
             read_only,
-            published: Published::new(last),
+            published,
             sweeper: Mutex::new(None),
+            dropped: Arc::default(),
             resolution_log,
+            conflict_log,
             server_writes: AtomicBool::new(false),
             catalog: Mutex::new(None),
             catalog_config,
         };
         let store = storage.opened(py)?;
         let (ephemeral, registered) = py.detach(move || {
-            let ephemeral = store.has_ephemeral_namespaces().unwrap_or(false);
+            let ephemeral = store.has_ephemeral_namespaces().unwrap_or(false)
+                || store.has_outbox().unwrap_or(false)
+                || store.has_pack_windows().unwrap_or(false);
             let registered = store
                 .kv_scan(Flavour::Durable, zoe_catalog::NAMESPACE, None, None, 1)
                 .is_ok_and(|keys| !keys.is_empty());
@@ -810,16 +1195,23 @@ impl Storage {
     /// reader can reach, except an object whose newest record at or before
     /// `tid` is a deletion.
     ///
-    /// The whole pack runs without the GIL. Other threads read and commit
-    /// while it runs. A read-only storage refuses the pack.
+    /// The pack runs in steps of `pack_step` rows, with a pause of
+    /// `pack_pause` after each. The whole pack runs without the GIL. Other
+    /// threads read and commit while it runs. A read-only storage refuses
+    /// the pack.
     #[pyo3(name = "_pack")]
     fn pack(&self, py: Python<'_>, tid: &Bound<'_, PyAny>) -> PyResult<()> {
         self.writable(py)?;
         let tid = Tid(u64_of(tid)?);
         let store = self.opened(py)?;
-        py.detach(move || store.pack(tid))
-            .map(|_report| ())
-            .map_err(|error| errors::pack_failure(py, error))
+        let report = py
+            .detach(move || store.pack(tid))
+            .map_err(|error| errors::pack_failure(py, error))?;
+        // The sweep steps close the window that the pack opened.
+        if report.window.is_some() {
+            self.start_sweeper(py);
+        }
+        Ok(())
     }
 
     /// Return the sequence `name` of the store. Its `next()` gives values
@@ -946,6 +1338,283 @@ impl Storage {
             transaction,
             |txn| Ok(txn.kv_delete(flavour, name, key)?),
         )
+    }
+
+    /// Put `value` under `(oid, tid, kind, name)`, outside any transaction
+    /// (ADR 0064). `oid` and `tid` are 8 bytes, `kind` is a str, `name`
+    /// and `value` are bytes. `keep` is the retention of the kind in
+    /// seconds, an int of 0 or more, or `None`. The put takes no lock,
+    /// sends no invalidation and makes no vote fail. A record that the
+    /// store does not hold, or holds as a deletion, raises `ValueError`,
+    /// and so does a name that is not UTF-8. A read-only storage raises
+    /// `ReadOnlyError`. The call releases the GIL.
+    #[pyo3(signature = (oid, tid, kind, name, value, keep = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn derivation_put(
+        &self,
+        py: Python<'_>,
+        oid: &Bound<'_, PyAny>,
+        tid: &Bound<'_, PyAny>,
+        kind: &str,
+        name: &[u8],
+        value: &[u8],
+        keep: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        self.writable(py)?;
+        let (oid, tid) = (Oid(u64_of(oid)?), Tid(u64_of(tid)?));
+        let (name, keep) = (derivation::name(name)?, derivation::keep(keep)?);
+        let store = self.opened(py)?;
+        py.detach(move || {
+            store.derivation_put(oid, tid, kind, name, value, keep.map(Duration::from_secs))
+        })
+        .map_err(|e| core(py, e))?;
+        // The sweep steps make the put durable.
+        self.start_sweeper(py);
+        Ok(())
+    }
+
+    /// Return the value under `(oid, tid, kind, name)` as bytes, or `None`.
+    /// A damaged value raises `zoe.storage.CorruptDerivation`, never
+    /// `None`. The call releases the GIL.
+    fn derivation_get<'py>(
+        &self,
+        py: Python<'py>,
+        oid: &Bound<'_, PyAny>,
+        tid: &Bound<'_, PyAny>,
+        kind: &str,
+        name: &[u8],
+    ) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        let (oid, tid) = (Oid(u64_of(oid)?), Tid(u64_of(tid)?));
+        let name = derivation::name(name)?;
+        let store = self.opened(py)?;
+        let value = py
+            .detach(move || store.derivation_get(oid, tid, kind, name))
+            .map_err(|e| core(py, e))?;
+        Ok(value.map(|value| PyBytes::new(py, &value)))
+    }
+
+    /// Return the values of `oid` and `kind`, of all the records of `oid`:
+    /// a list of `(tid, name, length)`, with `tid` and `name` as bytes,
+    /// newest tid first, at most 1,000. The call releases the GIL.
+    fn derivation_list<'py>(
+        &self,
+        py: Python<'py>,
+        oid: &Bound<'_, PyAny>,
+        kind: &str,
+    ) -> PyResult<derivation::Listed<'py>> {
+        let oid = Oid(u64_of(oid)?);
+        let store = self.opened(py)?;
+        let values = py
+            .detach(move || store.derivation_list(oid, kind))
+            .map_err(|e| core(py, e))?;
+        Ok(values
+            .iter()
+            .map(|value| {
+                let name = PyBytes::new(py, value.name.as_bytes());
+                (p64(py, value.tid.0), name, value.length)
+            })
+            .collect())
+    }
+
+    /// Remove the value under `(oid, tid, kind, name)`. A key without a
+    /// value changes nothing. A read-only storage raises `ReadOnlyError`.
+    /// The call releases the GIL.
+    fn derivation_delete(
+        &self,
+        py: Python<'_>,
+        oid: &Bound<'_, PyAny>,
+        tid: &Bound<'_, PyAny>,
+        kind: &str,
+        name: &[u8],
+    ) -> PyResult<()> {
+        self.writable(py)?;
+        let (oid, tid) = (Oid(u64_of(oid)?), Tid(u64_of(tid)?));
+        let name = derivation::name(name)?;
+        let store = self.opened(py)?;
+        py.detach(move || store.derivation_delete(oid, tid, kind, name))
+            .map_err(|e| core(py, e))
+    }
+
+    /// Remove at most `limit` values of `kind` in the whole store, and
+    /// return the number that it removed. Call it again until it returns
+    /// 0. A negative `limit` raises `ValueError`. A read-only storage
+    /// raises `ReadOnlyError`. The call releases the GIL.
+    #[pyo3(signature = (kind, limit = 1000))]
+    fn derivation_drop(&self, py: Python<'_>, kind: &str, limit: i64) -> PyResult<u64> {
+        self.writable(py)?;
+        let limit = usize::try_from(derivation::limit(limit)?).unwrap_or(usize::MAX);
+        let store = self.opened(py)?;
+        py.detach(move || store.derivation_drop(kind, limit))
+            .map_err(|e| core(py, e))
+    }
+
+    /// Tell if the storage has derivations: a `zoe.Storage` always has.
+    fn derivations_supported(&self) -> bool {
+        true
+    }
+
+    /// Stage the message `payload` on `topic` in `transaction`, with the
+    /// rules of `kv_set` (ADR 0064, section 1). `topic` is the UTF-8 bytes
+    /// of a text of 1 to 255 bytes, and `payload` bytes of at most 1 MiB.
+    /// The message commits or aborts with the transaction, takes no lock,
+    /// and keeps the order of the calls. A transaction stages at most 1,000
+    /// messages and 1 MiB of payloads in all: the message past either bound
+    /// raises `StorageError` and stages nothing. A bad topic or payload
+    /// raises `ValueError`. A read-only storage refuses the call. The first
+    /// message starts the thread of the sweep steps, which removes the
+    /// messages that every live consumer passed.
+    fn outbox_put(
+        &self,
+        py: Python<'_>,
+        topic: &[u8],
+        payload: &[u8],
+        transaction: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        self.log_dropped(py);
+        let topic = outbox::topic(topic)?;
+        self.stage_kv(py, transaction, |txn| Ok(txn.outbox_put(topic, payload)?))?;
+        self.start_sweeper(py);
+        Ok(())
+    }
+
+    /// Mark the revision of `oid` at `tid` for `owner` in `transaction`,
+    /// so that a pack keeps it (ADR 0066, section 7). `tid` is 8 bytes, or
+    /// `None` for the record that the transaction writes for `oid`. The
+    /// vote raises `POSKeyError` when the revision is not there. An owner
+    /// of 0 or of more than 255 bytes raises `ValueError`, and a read-only
+    /// storage `ReadOnlyError`.
+    fn keep_revision(
+        &self,
+        py: Python<'_>,
+        oid: &Bound<'_, PyAny>,
+        tid: &Bound<'_, PyAny>,
+        owner: &str,
+        transaction: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let oid = Oid(u64_of(oid)?);
+        let tid = if tid.is_none() {
+            None
+        } else {
+            Some(Tid(u64_of(tid)?))
+        };
+        self.stage_kv(py, transaction, |txn| Ok(txn.keep(oid, tid, owner)?))
+    }
+
+    /// Remove the mark of `owner` on the revision of `oid` at `tid` in
+    /// `transaction`, with the rules of `keep_revision`. `tid` is 8 bytes.
+    /// A mark that is not there is no error.
+    fn release_revision(
+        &self,
+        py: Python<'_>,
+        oid: &Bound<'_, PyAny>,
+        tid: &Bound<'_, PyAny>,
+        owner: &str,
+        transaction: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let (oid, tid) = (Oid(u64_of(oid)?), Tid(u64_of(tid)?));
+        self.stage_kv(py, transaction, |txn| Ok(txn.release(oid, tid, owner)?))
+    }
+
+    /// Subscribe the consumer `consumer` to `topic`, both the UTF-8 bytes
+    /// of their text, and return its position as 8 bytes (ADR 0064,
+    /// section 2). A new consumer starts at the last published tid. A live
+    /// consumer keeps its position. A dropped consumer becomes live again at
+    /// the last published tid, and the call logs one warning under the
+    /// logger `zoe.storage`. A read-only storage raises `ReadOnlyError`.
+    /// The call releases the GIL.
+    fn outbox_subscribe<'py>(
+        &self,
+        py: Python<'py>,
+        topic: &[u8],
+        consumer: &[u8],
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        self.log_dropped(py);
+        self.writable(py)?;
+        let (topic, consumer) = (outbox::topic(topic)?, outbox::consumer(consumer)?);
+        let store = self.opened(py)?;
+        let subscribed = py
+            .detach(move || store.outbox_subscribe(topic, consumer))
+            .map_err(|e| core(py, e))?;
+        if subscribed.revived {
+            outbox::log_revived(py, &self.path, topic, consumer);
+        }
+        Ok(p64(py, subscribed.position.0))
+    }
+
+    /// Return the messages of `topic` after `after`, 8 bytes, or after the
+    /// position of `consumer` when `after` is `None`: a list of `(tid,
+    /// index, payload)`, with `tid` and `payload` as bytes, in commit order,
+    /// in whole transactions only. It gives the messages of the first
+    /// transaction whole, also when they pass `limit`, then the messages of
+    /// each next transaction while the count stays at or below `limit` and
+    /// 1,000, and the payloads at or below 1 MiB. A read gives the messages
+    /// of the published commits only, does not wait and does not move the
+    /// position. An unknown
+    /// consumer raises `ValueError`, and a dropped one
+    /// `zoe.storage.ConsumerDropped`. The call releases the GIL.
+    #[pyo3(signature = (topic, consumer, after = None, limit = 1000))]
+    fn outbox_read<'py>(
+        &self,
+        py: Python<'py>,
+        topic: &[u8],
+        consumer: &[u8],
+        after: Option<&Bound<'_, PyAny>>,
+        limit: i64,
+    ) -> PyResult<outbox::Read<'py>> {
+        self.log_dropped(py);
+        let (topic, consumer) = (outbox::topic(topic)?, outbox::consumer(consumer)?);
+        let after = outbox::after(after)?;
+        let limit = usize::try_from(outbox::limit(limit)?).unwrap_or(usize::MAX);
+        let store = self.opened(py)?;
+        let messages = py
+            .detach(move || store.outbox_read(topic, consumer, after, limit))
+            .map_err(|e| core(py, e))?;
+        let messages = messages
+            .into_iter()
+            .map(|message| (message.tid, message.index, message.payload))
+            .collect();
+        Ok(outbox::read(py, messages))
+    }
+
+    /// Move the position of `consumer` of `topic` to `tid`, 8 bytes, when
+    /// `tid` is after it, and return the position. The position never goes
+    /// back. A `tid` after the last published tid raises `ValueError`. The
+    /// write is durable when the call returns. A read-only storage raises
+    /// `ReadOnlyError`. The call releases the GIL.
+    fn outbox_acknowledge<'py>(
+        &self,
+        py: Python<'py>,
+        topic: &[u8],
+        consumer: &[u8],
+        tid: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        self.log_dropped(py);
+        self.writable(py)?;
+        let (topic, consumer) = (outbox::topic(topic)?, outbox::consumer(consumer)?);
+        let tid = Tid(u64_of(tid)?);
+        let store = self.opened(py)?;
+        let position = py
+            .detach(move || store.outbox_acknowledge(topic, consumer, tid))
+            .map_err(|e| core(py, e))?;
+        Ok(p64(py, position.0))
+    }
+
+    /// Remove the consumer `consumer` of `topic`. A consumer that does not
+    /// exist changes nothing. A read-only storage raises `ReadOnlyError`.
+    /// The call releases the GIL.
+    fn outbox_unsubscribe(&self, py: Python<'_>, topic: &[u8], consumer: &[u8]) -> PyResult<()> {
+        self.log_dropped(py);
+        self.writable(py)?;
+        let (topic, consumer) = (outbox::topic(topic)?, outbox::consumer(consumer)?);
+        let store = self.opened(py)?;
+        py.detach(move || store.outbox_unsubscribe(topic, consumer))
+            .map(drop)
+            .map_err(|e| core(py, e))
+    }
+
+    /// Tell if the storage has the outbox: a `zoe.Storage` always has.
+    fn outbox_supported(&self) -> bool {
+        true
     }
 
     /// Answer the catalog query `plan` on the catalog whose `Catalog`
@@ -1254,6 +1923,16 @@ impl Storage {
         let user = text(&transaction.getattr("user")?)?;
         let description = text(&transaction.getattr("description")?)?;
         let extension = text(&transaction.getattr("extension_bytes")?)?;
+        // A restore transaction copies a commit: it raises no conflict to
+        // record.
+        let notes = match &self.conflict_log {
+            Some(log) if tid.is_none() => Some(Mutex::new(Notes::new(
+                log,
+                &self.path,
+                read_set_of(transaction),
+            ))),
+            _ => None,
+        };
         let store = self.opened(py)?;
         let server_writes = self.server_writes.load(Ordering::Acquire);
         let txn = py
@@ -1274,10 +1953,7 @@ impl Storage {
                 Ok(txn)
             })
             .map_err(|e| core(py, e))?;
-        let entry = Arc::new(Entry {
-            _transaction: transaction.clone().unbind(),
-            txn: Mutex::new(Some(txn)),
-        });
+        let entry = Arc::new(Entry::new(transaction.clone().unbind(), txn, notes));
         // `close` can run since the store was read. The table refuses the
         // transaction then, so that no transaction keeps the store open
         // after `close`.
@@ -1348,8 +2024,16 @@ impl Storage {
     ) -> PyResult<()> {
         let entry = self.entry(py, transaction)?;
         let (oid, serial) = (Oid(u64_of(oid)?), Tid(u64_of(serial)?));
-        py.detach(|| entry.with(|txn| Ok(txn.check_current_serial(oid, serial)?)))
-            .map_err(|failure| failure.into_py(py))
+        py.detach(|| {
+            entry.with(|txn| {
+                txn.check_current_serial(oid, serial)?;
+                if let Some(notes) = &entry.notes {
+                    lock(notes).read_current(oid, serial);
+                }
+                Ok(())
+            })
+        })
+        .map_err(|failure| failure.into_py(py))
     }
 
     /// Stage a deletion of `oid` in `transaction`: a record with an empty
@@ -1472,6 +2156,13 @@ impl Storage {
     /// is refused with `StorageTransactionError`. A file from elsewhere is
     /// copied, then removed. A refused call leaves the file in its place.
     /// An abort removes a file that the transaction took.
+    ///
+    /// On an encrypted store, the call copies each file into the seal, and
+    /// keeps the plain file in the plain blob directory: the commit makes
+    /// it the plain copy of the blob at its tid, and an abort removes it.
+    ///
+    /// `zoe.Storage.storeBlob` moves the file into `temporaryDirectory()`
+    /// first, with ZODB's `rename_or_copy_blob`, then calls this method.
     #[pyo3(name = "storeBlob")]
     #[allow(clippy::too_many_arguments)]
     fn store_blob(
@@ -1492,6 +2183,7 @@ impl Storage {
         }
         let oid = Oid(u64_of(oid)?);
         let serial = serial_of(serial)?;
+        let plain = self.plain_dir();
         // The entry holds a Python reference, so it drops while the thread
         // is attached. The store drops while it is detached.
         py.detach(|| {
@@ -1499,13 +2191,37 @@ impl Storage {
             take_blob(
                 &store,
                 Path::new(&self.path),
+                &self.blob_dir,
                 &entry,
                 &blobfilename,
+                plain.as_deref().map(|plain| (plain, oid)),
                 |txn, path| txn.store_blob_at(oid, serial, data, path),
                 |txn, file| txn.store_blob(oid, serial, data, file),
             )
         })
         .map_err(|failure| failure.into_py(py))
+    }
+
+    /// Return the directory into which `zoe.Storage.storeBlob` moves the
+    /// file `blobfilename` before the take: `temporaryDirectory()`. Raise
+    /// `StorageTransactionError` when the file is a file of the store
+    /// directory, or of the blob directory outside that directory: the
+    /// store owns it, so it never moves. Raise as `temporaryDirectory()`
+    /// raises on a read-only or a closed storage.
+    #[pyo3(name = "_blob_directory")]
+    fn blob_directory(&self, py: Python<'_>, blobfilename: PathBuf) -> PyResult<OsString> {
+        self.writable(py)?;
+        let store = self.opened(py)?;
+        let plain = self.plain_blobs(py)?;
+        py.detach(move || {
+            blob::refuse_store_file(&store, Path::new(&self.path), &self.blob_dir, &blobfilename)?;
+            let directory = match plain {
+                Some(plain) => plain.temporary_directory()?,
+                None => store.blob_temp_dir()?,
+            };
+            Ok(directory.into_os_string())
+        })
+        .map_err(|failure: Failure| failure.into_py(py))
     }
 
     /// Stage a copy of a version of `oid` in a restore transaction: a
@@ -1573,8 +2289,10 @@ impl Storage {
             take_blob(
                 &store,
                 Path::new(&self.path),
+                &self.blob_dir,
                 &entry,
                 &blobfilename,
+                None,
                 |txn, path| txn.restore_blob_at(oid, data, path),
                 |txn, file| txn.restore_blob(oid, data, file),
             )
@@ -1586,6 +2304,16 @@ impl Storage {
     /// for `oid`. The file is read-only. Raise `POSKeyError` when that
     /// transaction wrote no blob for `oid`, or when its file is missing, as
     /// ZODB's blob storages do.
+    ///
+    /// On an encrypted store, the path is a plain copy of the blob in the
+    /// plain blob directory, which the call makes once (ADR 0065, section
+    /// 8). The copy checks the size and the hash of the blob. The call
+    /// finds the blob record before it gives a copy, so a revision that a
+    /// pack removed raises `POSKeyError`, as on a plain store.
+    ///
+    /// The call works after `close`, as on ZODB's blob storages: a plain
+    /// store gives the path in its blob directory, and an encrypted store
+    /// a plain copy that its plain blob directory holds.
     #[pyo3(name = "loadBlob")]
     fn load_blob(
         &self,
@@ -1594,28 +2322,42 @@ impl Storage {
         serial: &Bound<'_, PyAny>,
     ) -> PyResult<OsString> {
         let (oid, serial) = (Oid(u64_of(oid)?), Tid(u64_of(serial)?));
-        let store = self.opened(py)?;
-        let path = py
-            .detach(move || {
+        let Some(store) = self.open_store() else {
+            return self.closed_blob(py, oid, serial);
+        };
+        let plain = self.plain_blobs(py)?;
+        py.detach(move || match plain {
+            Some(plain) => plain.load(&store, oid, serial),
+            None => {
                 let path = store.blob_path(oid, serial)?;
                 match fs::exists(&path)? {
-                    true => Ok(path),
+                    true => Ok(path.into_os_string()),
                     false => Err(ZoeError::NotFound { oid }),
                 }
-            })
-            .map_err(|e| core(py, e))?;
-        Ok(path.into_os_string())
+            }
+        })
+        .map_err(|e| core(py, e))
     }
 
     /// Return the directory for the files of uncommitted blobs: `tmp` in
     /// the blob directory. `storeBlob` takes a file of this directory by
-    /// rename. A read-only storage raises `ReadOnlyError`.
+    /// rename. A read-only storage raises `ReadOnlyError`. On an encrypted
+    /// store, it is `tmp` in the plain blob directory, and `storeBlob`
+    /// copies a file of it into the store. The call works after `close`,
+    /// as on ZODB's blob storages: it gives the same directory, and
+    /// creates none in the blob directory.
     #[pyo3(name = "temporaryDirectory")]
     fn temporary_directory(&self, py: Python<'_>) -> PyResult<OsString> {
         self.writable(py)?;
-        let store = self.opened(py)?;
+        let Some(store) = self.open_store() else {
+            return self.closed_temporary_directory(py);
+        };
+        let plain = self.plain_blobs(py)?;
         let path = py
-            .detach(move || store.blob_temp_dir())
+            .detach(move || match plain {
+                Some(plain) => Ok(plain.temporary_directory()?),
+                None => store.blob_temp_dir(),
+            })
             .map_err(|e| core(py, e))?;
         Ok(path.into_os_string())
     }
@@ -1629,6 +2371,7 @@ impl Storage {
         let entry = self.entry(py, transaction)?;
         let log = self.resolution_log.clone();
         let mut log_failure = None;
+        let mut warning = None;
         let voted = py
             .detach(|| {
                 entry.with(|txn| {
@@ -1639,13 +2382,18 @@ impl Storage {
                     if let Some(log) = &log {
                         log_failure = log.write_verifications(txn);
                     }
+                    if let Some(notes) = &entry.notes {
+                        let raised = voted.as_ref().err().and_then(|e| Raised::of(e, txn));
+                        warning = lock(notes).second_vote(raised.as_ref());
+                    }
                     voted.map_err(|error| vote_failure(txn, error))
                 })
             })
-            .map_err(|failure| failure.into_py(py));
+            .map_err(|failure| self.vote_error(py, failure));
         if let Some(error) = log_failure {
             warn_log_failure(py, &error);
         }
+        conflicts::warn(py, warning);
         voted
     }
 
@@ -1702,6 +2450,59 @@ impl Storage {
         oids.into_iter().map(|oid| p64(py, oid.0)).collect()
     }
 
+    /// Write the record of the conflict that the resolver of Python refused
+    /// in `transaction`, the side `client` (ADR 0068, section 3). `error` is
+    /// the class of the exception as `module.name`; `oid`, `class_name` and
+    /// `serials` are its fields; `unresolved` are the listed oids that did
+    /// not resolve. Without `oid`, the first unresolved oid is the oid of
+    /// the record. Do nothing without a conflict log, or when no first vote
+    /// of `transaction` listed conflicts.
+    #[pyo3(name = "_conflict_unresolved")]
+    #[allow(clippy::too_many_arguments)]
+    fn conflict_unresolved(
+        &self,
+        py: Python<'_>,
+        transaction: &Bound<'_, PyAny>,
+        error: String,
+        oid: Option<&Bound<'_, PyAny>>,
+        class_name: Option<String>,
+        serials: Option<(Bound<'_, PyAny>, Bound<'_, PyAny>)>,
+        unresolved: Vec<Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let key = transaction.as_ptr() as usize;
+        // The guard drops at the end of this statement.
+        let entry = self.table().entries.get(&key).cloned();
+        let Some(entry) = entry.filter(|entry| entry.notes.is_some()) else {
+            return Ok(());
+        };
+        let unresolved = unresolved
+            .iter()
+            .map(|oid| Ok(Oid(u64_of(oid)?)))
+            .collect::<PyResult<Vec<_>>>()?;
+        let oid = match oid {
+            Some(oid) => Oid(u64_of(oid)?),
+            None => unresolved.first().copied().unwrap_or(Oid(0)),
+        };
+        let serials = match serials {
+            Some((current, read)) => Some((Tid(u64_of(&current)?), Tid(u64_of(&read)?))),
+            None => None,
+        };
+        let raised = Raised {
+            error,
+            oid,
+            class: class_name,
+            serials,
+        };
+        let warning = py.detach(|| {
+            entry
+                .notes
+                .as_ref()
+                .and_then(|notes| lock(notes).unresolved(&raised, &unresolved))
+        });
+        conflicts::warn(py, warning);
+        Ok(())
+    }
+
     /// Vote on `transaction` as `tpc_vote` does, but keep the locks when
     /// the vote finds conflicts that Python can resolve. An empty list
     /// means that the vote succeeded.
@@ -1724,8 +2525,15 @@ impl Storage {
         let entry = self.entry(py, transaction)?;
         let log = self.resolution_log.clone();
         let mut log_failure = None;
+        let mut warning = None;
+        // The snapshot of a conflict reads the store.
+        let store = match &entry.notes {
+            Some(_) => Some(self.opened(py)?),
+            None => None,
+        };
         let conflicts = py
             .detach(|| {
+                let store = store;
                 let read = entry.with(|txn| {
                     let voted = txn.vote_resolving();
                     // The vote that takes the locks runs tier 1: log its
@@ -1733,10 +2541,18 @@ impl Storage {
                     if let Some(log) = &log {
                         log_failure = log.write(txn);
                     }
-                    let conflicts = voted.map_err(|error| vote_failure(txn, error))?;
+                    let notes = entry.notes.as_ref().zip(store.as_deref());
+                    let conflicts = voted.map_err(|error| {
+                        if let Some((notes, store)) = notes {
+                            let raised = Raised::of(&error, txn);
+                            warning =
+                                lock(notes).first_vote(store, txn, raised.as_ref(), Vec::new());
+                        }
+                        vote_failure(txn, error)
+                    })?;
                     // A staged pickle in the spill file of the transaction
                     // is read from the file, and that read can fail.
-                    Ok(conflicts
+                    let read = conflicts
                         .into_iter()
                         .map(|(oid, committed)| {
                             let (read, data) = txn
@@ -1746,7 +2562,19 @@ impl Storage {
                                 });
                             Ok((oid, committed, read, data))
                         })
-                        .collect::<Result<Vec<_>, ZoeError>>())
+                        .collect::<Result<Vec<_>, ZoeError>>();
+                    if let (Some((notes, store)), Ok(conflicts)) = (notes, &read) {
+                        let listed = conflicts
+                            .iter()
+                            .map(|(oid, committed, read, _)| Listed {
+                                oid: *oid,
+                                committed: committed.tid,
+                                read: *read,
+                            })
+                            .collect();
+                        warning = lock(notes).first_vote(store, txn, None, listed);
+                    }
+                    Ok(read)
                 })?;
                 if read.is_err() {
                     // The vote keeps its locks for the resolution. The abort
@@ -1761,11 +2589,12 @@ impl Storage {
                 failure.data = failure
                     .data
                     .and_then(|data| untransformed(untransform, &data));
-                failure.into_py(py)
+                self.vote_error(py, failure)
             });
         if let Some(error) = log_failure {
             warn_log_failure(py, &error);
         }
+        conflicts::warn(py, warning);
         let conflicts = conflicts?.map_err(|error| unreadable_pickle(py, error))?;
         Ok(conflicts
             .into_iter()
@@ -1798,19 +2627,35 @@ impl Storage {
         let entry = self
             .remove(transaction)
             .ok_or_else(|| errors::unknown_transaction(py))?;
+        let plain = self.plain_dir();
+        let mut warning = None;
         let publication = py
             .detach(|| {
                 let txn = entry
                     .take()
                     .ok_or(ZoeError::Protocol("the transaction is finished or aborted"))?;
+                // A finish before a second vote passed ends the conflicts
+                // that the first vote listed.
+                if let Some(notes) = &entry.notes {
+                    warning = lock(notes).end(Some(&txn));
+                }
                 let finished = txn.finish_after()?;
+                // The plain file that `storeBlob` sealed becomes the plain
+                // copy of the blob at the tid of the commit.
+                if let Some(plain) = &plain {
+                    for (oid, held) in entry.take_held() {
+                        plain.keep_committed(oid, finished.tid, &held);
+                    }
+                }
                 Ok::<_, ZoeError>(Publication::after(
                     &self.published,
                     finished.previous,
                     finished.tid,
                 ))
             })
-            .map_err(|e| core(py, e))?;
+            .map_err(|e| core(py, e));
+        conflicts::warn(py, warning);
+        let publication = publication?;
         let committed = publication.tid();
         let tid = p64(py, committed.0);
         let called = match func {
@@ -1832,7 +2677,17 @@ impl Storage {
     fn tpc_abort(&self, py: Python<'_>, transaction: &Bound<'_, PyAny>) {
         if let Some(entry) = self.remove(transaction) {
             // Dropping the transaction of the core aborts it.
-            py.detach(|| drop(entry.take()));
+            let warning = py.detach(|| {
+                let txn = entry.take();
+                let warning = entry
+                    .notes
+                    .as_ref()
+                    .and_then(|notes| lock(notes).end(txn.as_ref()));
+                drop(txn);
+                entry.remove_held();
+                warning
+            });
+            conflicts::warn(py, warning);
         }
     }
 
@@ -1844,9 +2699,27 @@ impl Storage {
         Ok(py.detach(|| store.lock_table_is_empty()))
     }
 
+    /// Run one sweep step of the store, and return the messages of the
+    /// outbox that it removed. Log each consumer that it dropped. This is
+    /// a private hook for the tests: the thread of the sweep steps runs a
+    /// step once a minute.
+    #[pyo3(name = "_sweep_step")]
+    fn sweep_step(&self, py: Python<'_>) -> PyResult<usize> {
+        self.writable(py)?;
+        let store = self.opened(py)?;
+        let swept = py
+            .detach(move || store.sweep(SWEEP_LIMIT))
+            .map_err(|e| core(py, e))?;
+        lock(&self.dropped).extend(swept.dropped);
+        self.log_dropped(py);
+        Ok(swept.messages)
+    }
+
     /// Close the storage: abort its open transactions and close the store.
-    /// The storage refuses every later call. A call that runs when `close`
-    /// starts keeps the store open until it returns.
+    /// The storage refuses every later call but `loadBlob` and
+    /// `temporaryDirectory`, which read only the blob directory or the
+    /// plain blob directory. A call that runs when `close` starts keeps the
+    /// store open until it returns.
     fn close(&self, py: Python<'_>) {
         let mirrors = lock(&self.catalog).take();
         let sweeper = self.take_sweeper();
@@ -1856,6 +2729,8 @@ impl Storage {
             table.drain()
         };
         let store = self.shared.take_store();
+        // The plain blob directory stays until the drop of the storage, so
+        // `loadBlob` of the closed storage gives its copies.
         let entries = py.detach(move || {
             // The thread of the mirrors and a sweep step that runs hold the
             // store: they end first, so the store closes before `close`
@@ -1867,25 +2742,31 @@ impl Storage {
                 sweeper.stop();
             }
             abort_all(&entries);
+            for entry in &entries {
+                entry.remove_held();
+            }
             drop(store);
             entries
         });
         // The entries hold Python references, so they drop while the thread
         // is attached.
         drop(entries);
+        self.log_dropped(py);
     }
 }
 
 impl Drop for Storage {
     /// Close the store without the GIL when Python frees a storage that
     /// was not closed. This also holds during the shutdown of the
-    /// interpreter, on the thread that finalizes it.
+    /// interpreter, on the thread that finalizes it. Remove the plain blob
+    /// directory of an encrypted store there too, also after `close`.
     fn drop(&mut self) {
         let mirrors = lock(&self.catalog).take();
         let sweeper = self.take_sweeper();
         let store = self.shared.take_store();
         let entries: Vec<Arc<Entry>> = self.shared.table().drain();
         let txns: Vec<SharedTxn> = entries.iter().filter_map(|entry| entry.take()).collect();
+        let plain = std::mem::replace(&mut *lock(&self.plain), Plain::None);
         let close = move || {
             if let Some(mirrors) = mirrors {
                 mirrors.stop();
@@ -1893,7 +2774,7 @@ impl Drop for Storage {
             if let Some(sweeper) = sweeper {
                 sweeper.stop();
             }
-            drop((txns, store));
+            drop((txns, store, plain));
         };
         Python::try_attach(|py| py.detach(close));
         // The entries hold Python references. They drop here, so that the
@@ -2152,6 +3033,45 @@ fn catalog_config(
     Ok(config)
 }
 
+/// Check the size limit `name` of the core: 1 byte or more, or `None` for
+/// no limit.
+fn size_limit(name: &str, bytes: Option<u64>) -> PyResult<Option<u64>> {
+    match bytes {
+        Some(0) => Err(PyValueError::new_err(format!(
+            "{name} is a number of bytes, 1 or more"
+        ))),
+        bytes => Ok(bytes),
+    }
+}
+
+/// Return the read set in the extension of `transaction`, the bytes under
+/// the key `zoe.read_set`, or `None`.
+fn read_set_of(transaction: &Bound<'_, PyAny>) -> Option<Vec<u8>> {
+    let extension = transaction.getattr("extension").ok()?;
+    let value = extension.get_item(READ_SET).ok()?;
+    let bytes = value.cast::<PyBytes>().ok()?;
+    Some(bytes.as_bytes().to_vec())
+}
+
+/// The refusal of a conflict log with an encrypted store.
+const SEALED_CONFLICT_LOG: &str = "conflict_log refuses an encrypted store: a record holds \
+    pickles in plain bytes, and an encryption key (encryption_key_file, encryption_key_command \
+    or a ZOE_ENCRYPTION_KEY variable) names the key of the store";
+
+/// Tell if the arguments or the environment name the key source of an
+/// encrypted store.
+fn names_a_key(file: Option<&Path>, command: Option<&str>) -> bool {
+    file.is_some()
+        || command.is_some()
+        || [
+            "ZOE_ENCRYPTION_KEY",
+            "ZOE_ENCRYPTION_KEY_FILE",
+            "ZOE_ENCRYPTION_KEY_COMMAND",
+        ]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
 /// Return the total size of the files in the directory `dir`, in bytes.
 fn directory_size(dir: &Path) -> io::Result<u64> {
     let mut size = 0;
@@ -2162,4 +3082,38 @@ fn directory_size(dir: &Path) -> io::Result<u64> {
         }
     }
     Ok(size)
+}
+
+/// Make a fork of the store in the folder `base` in the new folder `path`
+/// (ADR 0063), and return its fork tid as 8 bytes. This is `zoe.fork`.
+///
+/// The call opens `base` read-only with a shared lock, so it writes nothing
+/// there, and a writer that holds `base` fails it. The fork tid is the
+/// newest tid of `base` at or before `at`, 8 bytes, or the last tid of
+/// `base`. `path` must be missing or empty. `base_blob_dir` is the blob
+/// directory of `base` when it is not in `base`: the fork records it. The
+/// call copies no record. `zoe.Storage(path)` then opens the fork. The
+/// wrapping key of an encrypted base comes from the environment, as for
+/// `zoe.Storage` without a key source (ADR 0065): the fork is then
+/// encrypted too.
+#[pyfunction]
+#[pyo3(name = "fork", signature = (base, path, *, at = None, base_blob_dir = None))]
+pub(crate) fn create_fork<'py>(
+    py: Python<'py>,
+    base: PathBuf,
+    path: PathBuf,
+    at: Option<Bound<'py, PyAny>>,
+    base_blob_dir: Option<PathBuf>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let at = match at {
+        Some(value) => Some(Tid(u64_of(&value)?)),
+        None => None,
+    };
+    let tid = py
+        .detach(|| {
+            let key = zoe_core::crypt::resolve(None, None)?;
+            Store::create_fork_with(&base, &path, at, base_blob_dir.as_deref(), key.as_ref())
+        })
+        .map_err(|error| core(py, error))?;
+    Ok(p64(py, tid.0))
 }

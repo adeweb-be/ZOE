@@ -4,12 +4,14 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
-use zoe_core::{DurableRow, Oid, Store, Tid, TxnInfo, ZoeError};
+use zoe_core::crypt::WrappingKey;
+use zoe_core::{DurableRow, Flavour, Oid, Options, Store, Tid, TxnInfo, ZoeError};
 
 use super::backup::{TEMP_SUFFIX, lock_dir};
 use super::chain::{dump_name, parse_name};
-use super::check::CHECK_PREFIX;
+use super::check::{CHECK_PREFIX, remove_stale_checks};
 use super::dump::{HASH, HEADER};
 use super::restore::{DATABASE, WORK_SUFFIX};
 use super::*;
@@ -308,11 +310,11 @@ fn a_restore_refuses_a_dump_of_version_1() {
     let store = sample(&source);
     let full = backup(&store, &dumps).unwrap();
     drop(store);
-    // A dump of version 1 gets the refusal of an unknown version, 4.
+    // A dump of version 1 gets the refusal of an unknown version, 5.
     let path = full.dump.unwrap();
     let good = fs::read(&path).unwrap();
     let mut refusals = Vec::new();
-    for version in [1, 4] {
+    for version in [1, 5] {
         let mut bytes = good.clone();
         bytes[7] = version;
         let end = bytes.len() - HASH;
@@ -694,8 +696,13 @@ fn the_check_of_a_backup_finds_each_difference() {
         text.contains("oid 0x0000000000000001 at 0x0000000000000064: the record differs"),
         "{text}"
     );
+    // The transaction at 150 and the object of oid 5 are at or before the
+    // last tid of the first dump, where a revert of a pack gives back
+    // what a chain lacks: no difference (ADR 0066, section 10). The test
+    // `a_revert_of_a_pack_that_a_chain_started_after_is_no_difference`
+    // checks such a difference after the first dump.
     assert!(
-        text.contains("transaction 0x0000000000000096, which the dumps do not have"),
+        !text.contains("transaction 0x0000000000000096, which the dumps do not have"),
         "{text}"
     );
     assert!(
@@ -706,17 +713,16 @@ fn the_check_of_a_backup_finds_each_difference() {
         text.contains("sequence \"intids\": the store has no row"),
         "{text}"
     );
-    // At the last tid of the dumps, the current records of oids 1, 2,
-    // 3 and 5 differ: another pickle, a deletion, a blob and an object
-    // that the dumps do not have.
-    for oid in [1, 2, 3, 5] {
+    // At the last tid of the dumps, the current records of oids 1, 2
+    // and 3 differ: another pickle, a deletion and a blob.
+    for oid in [1, 2, 3] {
         let line = format!(
             "oid {} at 0x00000000000000c8: the current record differs",
             Oid(oid).hex()
         );
         assert!(text.contains(&line), "{text}");
     }
-    assert_eq!(check.differences.len(), 8, "{text}");
+    assert_eq!(check.differences.len(), 6, "{text}");
     drop(other);
 
     // A damaged dump fails the check.
@@ -801,6 +807,77 @@ fn records_that_a_pack_removed_are_no_difference() {
 }
 
 #[test]
+fn a_revert_of_a_pack_that_a_chain_started_after_is_no_difference() {
+    let dir = test_dir("backup-revert");
+    let (source, dumps, scratch) = (dir.join("source"), dir.join("dumps"), dir.join("scratch"));
+    let options = zoe_core::Options {
+        pack_retention: 7,
+        ..zoe_core::Options::default()
+    };
+    let store = Store::open_with(&source, options).unwrap();
+    // The root refers to no object, so the pack removes each record of
+    // oids 1 and 2, and the whole transaction at 150.
+    commit(
+        &store,
+        100,
+        &[
+            W::Data(0, &pickle(b"root")),
+            W::Data(1, &pickle(b"4")),
+            W::Data(2, &pickle(b"two")),
+        ],
+    );
+    commit(&store, 150, &[W::Data(1, &pickle(b"5"))]);
+    commit(&store, 200, &[W::Data(1, &pickle(b"6")), W::Delete(2)]);
+    let report = store.pack(Tid(200)).unwrap();
+    assert_eq!(report.window, Some(Tid(200)));
+
+    // A chain that starts in the window holds the packed store.
+    backup(&store, &dumps).unwrap();
+    let check = check_dumps(&store, &dumps, &scratch).unwrap();
+    assert_eq!(check.differences, Vec::<String>::new());
+
+    // The revert gives back records, a transaction and current records
+    // that the chain lacks, all at or before the last tid of its first
+    // dump.
+    store.pack_revert().unwrap();
+    assert_eq!(store.pack_watermark().unwrap(), Tid::ZERO);
+    assert_eq!(store.load_serial(Oid(1), Tid(150)).unwrap(), pickle(b"5"));
+    let check = check_dumps(&store, &dumps, &scratch).unwrap();
+    assert_eq!(check.differences, Vec::<String>::new());
+
+    // The chain goes on after the revert.
+    commit(&store, 300, &[W::Data(1, &pickle(b"7"))]);
+    backup(&store, &dumps).unwrap();
+    let check = check_dumps(&store, &dumps, &scratch).unwrap();
+    assert_eq!(check.differences, Vec::<String>::new());
+    assert_eq!(check.restored.last_tid, Tid(300));
+    drop(store);
+
+    // After the first dump, a transaction that the chain lacks still
+    // differs. A copy of the first dump goes on with another commit at
+    // 250 and the commit at 300.
+    let part = dir.join("part");
+    fs::create_dir(&part).unwrap();
+    let full = dump_files(&dumps).remove(0);
+    fs::copy(&full, part.join(full.file_name().unwrap())).unwrap();
+    let other = dir.join("other");
+    restore(&part, &other).unwrap();
+    let other = Store::open(&other).unwrap();
+    commit(&other, 250, &[W::Data(5, &pickle(b"five"))]);
+    commit(&other, 300, &[W::Data(1, &pickle(b"7"))]);
+    let check = check_dumps(&other, &dumps, &scratch).unwrap();
+    let text = check.differences.join("\n");
+    assert!(
+        text.contains("transaction 0x00000000000000fa, which the dumps do not have"),
+        "{text}"
+    );
+    let five = "oid 0x0000000000000005 at 0x000000000000012c: the current record differs";
+    assert!(text.contains(five), "{text}");
+    drop(other);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_store_restored_from_a_part_of_the_dumps_does_not_continue_them() {
     let dir = test_dir("backup-rollback");
     let (source, dumps, scratch) = (dir.join("source"), dir.join("dumps"), dir.join("scratch"));
@@ -870,6 +947,38 @@ fn a_check_removes_the_directories_of_a_killed_check() {
 }
 
 #[test]
+fn a_check_keeps_the_directories_of_a_check_that_runs() {
+    let dir = test_dir("backup-live");
+    // A child that waits for its input runs until the test closes it.
+    let spawn = || {
+        Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let mut running = spawn();
+    let mut ended = spawn();
+    drop(ended.stdin.take());
+    ended.wait().unwrap();
+    let live = dir.join(format!("{CHECK_PREFIX}{}-0", running.id()));
+    let live_work = dir.join(format!("{CHECK_PREFIX}{}-1{WORK_SUFFIX}", running.id()));
+    // The process 1 always runs. A test that does not run as root has no
+    // right to signal it.
+    let first = dir.join(format!("{CHECK_PREFIX}1-0"));
+    let gone = dir.join(format!("{CHECK_PREFIX}{}-0", ended.id()));
+    for path in [&live, &live_work, &first, &gone] {
+        fs::create_dir_all(path.join("inside")).unwrap();
+    }
+    remove_stale_checks(&dir);
+    let kept = [&live, &live_work, &first, &gone].map(|path| path.exists());
+    drop(running.stdin.take());
+    running.wait().unwrap();
+    assert_eq!(kept, [true, true, true, false]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn an_open_that_fails_fails_the_check_and_removes_the_copy() {
     let dir = test_dir("backup-open");
     let (source, dumps, scratch) = (dir.join("source"), dir.join("dumps"), dir.join("scratch"));
@@ -883,5 +992,517 @@ fn an_open_that_fails_fails_the_check_and_removes_the_copy() {
     assert!(matches!(error, Error::Store(_)), "{error}");
     assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
     drop(store);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A marker that the records and the durable rows of the sealed dumps
+/// hold.
+const MARKER: &[u8] = b"a plain marker of a sealed dump";
+
+/// A text of a text delta of the sealed dumps.
+const TEXT: &str = "the plain words of a sealed dump";
+
+/// The wrapping key `n` of the tests.
+fn wrapping_key(n: u8) -> WrappingKey {
+    WrappingKey::from_bytes(std::array::from_fn(|i| (i as u8).wrapping_mul(n)))
+}
+
+/// Open the encrypted store in `dir` under `key`, or create it.
+fn open_sealed(dir: &Path, key: &WrappingKey) -> Store {
+    let options = Options {
+        encryption_key: Some(key.clone()),
+        ..Options::default()
+    };
+    Store::open_with(dir, options).unwrap()
+}
+
+/// Commit a text delta of the catalog 9 and a durable row in a normal
+/// transaction. Return the tid.
+fn commit_text(store: &Store, rid: i32, text: &str) -> Tid {
+    let mut txn = store.tpc_begin(b"", b"text", b"").unwrap();
+    txn.text_set(Oid(9), "Title", rid, "en", text, Tid::ZERO)
+        .unwrap();
+    txn.kv_set(Flavour::Durable, "registry", b"k", MARKER, None)
+        .unwrap();
+    txn.vote().unwrap();
+    txn.finish().unwrap()
+}
+
+/// An encrypted store in `dir` under `key`, with two restore
+/// transactions, a record of several chunks, a deletion, a text delta, a
+/// durable row and a sequence.
+fn sealed_sample(dir: &Path, key: &WrappingKey) -> Store {
+    let store = open_sealed(dir, key);
+    let (marked, large) = (pickle(MARKER), MARKER.repeat(5_000));
+    commit(
+        &store,
+        100,
+        &[W::Data(1, &marked), W::Data(2, b"two"), W::Data(3, &large)],
+    );
+    commit(&store, 200, &[W::Delete(2)]);
+    commit_text(&store, 7, TEXT);
+    store.sequence("intids").next().unwrap();
+    store
+}
+
+/// Tell if `bytes` holds `needle`.
+fn holds(bytes: &[u8], needle: &[u8]) -> bool {
+    bytes.windows(needle.len()).any(|window| window == needle)
+}
+
+/// Return the paths of the files under `dir` that hold `needle`.
+fn holders(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut todo = vec![dir.to_owned()];
+    while let Some(dir) = todo.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                todo.push(path);
+            } else if holds(&fs::read(&path).unwrap(), needle) {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// Check that each dump file of `dir` is a sealed dump, and that no file
+/// of `dir` holds a plain marker, a plain text or a plain dump.
+fn assert_sealed_dumps(dir: &Path) {
+    for file in dump_files(dir) {
+        let bytes = fs::read(&file).unwrap();
+        assert_eq!(&bytes[..8], b"ZOESDMP\x01", "{}", file.display());
+    }
+    for needle in [MARKER, TEXT.as_bytes(), b"ZOEDUMP", b"registry"] {
+        let found = holders(dir, needle);
+        assert!(found.is_empty(), "{found:?}");
+    }
+}
+
+#[test]
+fn a_sealed_dump_restores_with_its_key_only() {
+    let dir = test_dir("backup-sealed");
+    let (source, dumps, target) = (dir.join("source"), dir.join("dumps"), dir.join("target"));
+    let key = wrapping_key(3);
+    let store = sealed_sample(&source, &key);
+    let full = backup(&store, &dumps).unwrap();
+    assert_eq!((full.transactions, full.records, full.deltas), (3, 4, 1));
+    assert_eq!((full.sequences, full.durable_rows), (1, 2));
+    commit(
+        &store,
+        store.last_transaction().0 + 1,
+        &[W::Data(4, b"four")],
+    );
+    let last = commit_text(&store, 8, "more words");
+    let incremental = backup(&store, &dumps).unwrap();
+    assert_eq!((incremental.last, incremental.transactions), (last, 2));
+    assert_eq!(dump_files(&dumps).len(), 2);
+    assert_sealed_dumps(&dumps);
+
+    // Without the key, and with another key, the restore writes nothing.
+    let error = restore(&dumps, &target).unwrap_err();
+    assert!(
+        matches!(error, Error::Store(ZoeError::KeyRequired)),
+        "{error}"
+    );
+    let other = wrapping_key(5);
+    let error = restore_with(&dumps, &target, Some(&other)).unwrap_err();
+    match &error {
+        Error::Store(ZoeError::WrongKey {
+            store,
+            given,
+            folder,
+        }) => {
+            assert_eq!((*store, *given), (key.key_id(), other.key_id()));
+            assert_eq!(folder.as_deref(), Some(dump_files(&dumps)[0].as_path()));
+        }
+        error => panic!("{error}"),
+    }
+    assert!(!target.exists());
+    assert!(!sibling(&target, WORK_SUFFIX).unwrap().exists());
+
+    let restored = restore_with(&dumps, &target, Some(&key)).unwrap();
+    assert_eq!((restored.dumps, restored.transactions), (2, 5));
+    assert_eq!((restored.records, restored.deltas), (5, 2));
+    assert_eq!((restored.sequences, restored.durable_rows), (1, 2));
+    let copy = open_sealed(&target, &key);
+    assert!(copy.is_encrypted());
+    assert_eq!(transactions(&store), transactions(&copy));
+    assert_eq!(copy.load(Oid(1)).unwrap().0, pickle(MARKER));
+    for (rid, text) in [(7, TEXT), (8, "more words")] {
+        let live = copy.text_before(Oid(9), "Title", rid, Tid::MAX).unwrap();
+        assert_eq!(live.unwrap().text, text);
+    }
+    assert_eq!(
+        copy.kv_get(Flavour::Durable, "registry", b"k").unwrap(),
+        Some(MARKER.to_vec())
+    );
+    assert!(copy.sequence("intids").next().unwrap() > 1);
+    drop(copy);
+    let found = holders(&target, MARKER);
+    assert!(found.is_empty(), "{found:?}");
+
+    // The check of the backup needs the key too, and leaves no copy.
+    let scratch = dir.join("scratch");
+    fs::create_dir(&scratch).unwrap();
+    let error = check_dumps(&store, &dumps, &scratch).unwrap_err();
+    assert!(
+        matches!(error, Error::Store(ZoeError::KeyRequired)),
+        "{error}"
+    );
+    let check =
+        verify_backup_with(&dumps, &scratch, Some(&key), || Ok::<_, Error>(&store)).unwrap();
+    assert!(check.differences.is_empty(), "{:?}", check.differences);
+    assert_eq!(check.restored.last_tid, last);
+    assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_damaged_sealed_dump_fails_the_restore_before_it_writes_anything() {
+    let dir = test_dir("backup-sealed-damage");
+    let (source, dumps, target) = (dir.join("source"), dir.join("dumps"), dir.join("target"));
+    let key = wrapping_key(3);
+    let store = sealed_sample(&source, &key);
+    backup(&store, &dumps).unwrap();
+    drop(store);
+    let file = dump_files(&dumps).remove(0);
+    let good = fs::read(&file).unwrap();
+    let len = good.len();
+    // The magic, its version, `after`, the key id, the sealed dump key, a
+    // chunk, its tag and the trailer.
+    for at in [0, 7, 10, 28, 60, 99, len / 2, len - HASH - 1, len - 1] {
+        let mut bytes = good.clone();
+        bytes[at] ^= 0x01;
+        fs::write(&file, &bytes).unwrap();
+        let error = restore_with(&dumps, &target, Some(&key)).unwrap_err();
+        assert!(
+            matches!(error, Error::Dump { .. }),
+            "a flip at {at}: {error}"
+        );
+        assert!(!target.exists(), "a flip at {at} left a target");
+    }
+    // A chunk that does not open, under a trailer that matches.
+    let mut bytes = good.clone();
+    bytes[len / 2] ^= 0x01;
+    let trailer = *blake3::hash(&bytes[..len - HASH]).as_bytes();
+    bytes[len - HASH..].copy_from_slice(&trailer);
+    fs::write(&file, &bytes).unwrap();
+    let error = restore_with(&dumps, &target, Some(&key)).unwrap_err();
+    assert!(matches!(error, Error::Dump { .. }), "{error}");
+    assert!(error.to_string().contains("does not open"), "{error}");
+    assert!(!target.exists());
+    assert!(!sibling(&target, WORK_SUFFIX).unwrap().exists());
+    // A cut dump.
+    fs::write(&file, &good[..len - 1]).unwrap();
+    let error = restore_with(&dumps, &target, Some(&key)).unwrap_err();
+    assert!(matches!(error, Error::Dump { .. }), "{error}");
+    fs::write(&file, &good).unwrap();
+    restore_with(&dumps, &target, Some(&key)).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_chain_holds_one_kind_of_dump_and_one_key() {
+    let dir = test_dir("backup-sealed-chain");
+    let key = wrapping_key(3);
+    let source = dir.join("sealed");
+    let plain = sample(&dir.join("plain"));
+    let sealed = sealed_sample(&source, &key);
+
+    // Plain dumps, then an encrypted store, and the reverse.
+    let (plain_dumps, sealed_dumps) = (dir.join("plain-dumps"), dir.join("sealed-dumps"));
+    backup(&plain, &plain_dumps).unwrap();
+    backup(&sealed, &sealed_dumps).unwrap();
+    let error = backup(&sealed, &plain_dumps).unwrap_err();
+    assert!(
+        matches!(error, Error::BackupKind { sealed: false, .. }),
+        "{error}"
+    );
+    let error = backup(&plain, &sealed_dumps).unwrap_err();
+    assert!(
+        matches!(error, Error::BackupKind { sealed: true, .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("new full dump"), "{error}");
+    assert_eq!(dump_files(&plain_dumps).len(), 1);
+    assert_eq!(dump_files(&sealed_dumps).len(), 1);
+    drop(plain);
+
+    // A plain dump after a sealed full dump breaks the chain.
+    let last = sealed.last_transaction();
+    let other = Store::open(dir.join("other")).unwrap();
+    let other_dumps = dir.join("other-dumps");
+    commit(&other, last.0, &[W::Data(1, b"one")]);
+    backup(&other, &other_dumps).unwrap();
+    commit(&other, last.0 + 1, &[W::Data(1, b"two")]);
+    let plain_incremental = backup(&other, &other_dumps).unwrap().dump.unwrap();
+    drop(other);
+    let mixed = dir.join("mixed");
+    fs::create_dir(&mixed).unwrap();
+    for file in [&dump_files(&sealed_dumps)[0], &plain_incremental] {
+        fs::copy(file, mixed.join(file.file_name().unwrap())).unwrap();
+    }
+    let error = restore_with(&mixed, &dir.join("target"), Some(&key)).unwrap_err();
+    assert!(matches!(error, Error::Dump { .. }), "{error}");
+    assert!(error.to_string().contains("one kind of dump"), "{error}");
+
+    // After a new wrapping key, the chain of the old key does not go on,
+    // also with nothing new, and the backup writes nothing.
+    drop(sealed);
+    let new = wrapping_key(5);
+    Store::rekey(&source, &key, &new).unwrap();
+    let sealed = open_sealed(&source, &new);
+    let before = dump_files(&sealed_dumps);
+    for round in 0..2 {
+        let error = backup(&sealed, &sealed_dumps).unwrap_err();
+        match &error {
+            Error::BackupKey { dumps, store, .. } => {
+                assert_eq!((*dumps, *store), (key.key_id(), new.key_id()));
+            }
+            error => panic!("{round}: {error}"),
+        }
+        let text = error.to_string();
+        for id in [key.key_id(), new.key_id()] {
+            assert!(text.contains(&id.to_string()), "{text}");
+        }
+        assert!(text.contains("new full dump"), "{text}");
+        assert_eq!(dump_files(&sealed_dumps), before);
+        commit(
+            &sealed,
+            sealed.last_transaction().0 + 1,
+            &[W::Data(5, b"five")],
+        );
+    }
+    drop(sealed);
+
+    // An encrypted store that opened without its key writes no dump.
+    let options = Options {
+        without_key: true,
+        ..Options::default()
+    };
+    let locked = Store::open_read_only_with(&source, options).unwrap();
+    let fresh = dir.join("fresh");
+    let error = backup(&locked, &fresh).unwrap_err();
+    assert!(
+        matches!(error, Error::Store(ZoeError::KeyRequired)),
+        "{error}"
+    );
+    assert!(!fresh.exists());
+    drop(locked);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Commit the marks of `keeps` and the releases of `releases` in a normal
+/// transaction, with a store of the root when `root` holds a value. Return
+/// the tid.
+fn commit_marks(
+    store: &Store,
+    root: Option<&[u8]>,
+    keeps: &[(u64, Option<u64>, &str)],
+    releases: &[(u64, u64, &str)],
+) -> Tid {
+    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+    if let Some(value) = root {
+        let (_, serial) = store.load(Oid(0)).unwrap();
+        txn.store(Oid(0), serial, &pickle(value)).unwrap();
+    }
+    for &(oid, tid, owner) in keeps {
+        txn.keep(Oid(oid), tid.map(Tid), owner).unwrap();
+    }
+    for &(oid, tid, owner) in releases {
+        txn.release(Oid(oid), Tid(tid), owner).unwrap();
+    }
+    txn.vote().unwrap();
+    txn.finish().unwrap()
+}
+
+#[test]
+fn a_dump_holds_the_marks_and_the_kept_revisions_and_the_restore_writes_those_of_the_last_dump() {
+    let dir = test_dir("backup-marks");
+    let (source, dumps, target) = (dir.join("store"), dir.join("dumps"), dir.join("target"));
+    let store = Store::open(&source).unwrap();
+    let (root, a1, a2) = (pickle(b"root"), pickle(b"a1"), pickle(b"a2"));
+    commit(
+        &store,
+        100,
+        &[W::Data(0, &root), W::Data(1, &a1), W::Blob(3, &[1; 1000])],
+    );
+    commit(&store, 200, &[W::Data(1, &a2), W::Blob(3, &[2; 1000])]);
+    let marked = commit_marks(
+        &store,
+        None,
+        &[(1, Some(100), "versions"), (3, Some(100), "versions")],
+        &[],
+    );
+    // No reader reaches oids 1 and 3: the pack moves their marked
+    // revisions into `pack_kept` and removes the others.
+    store.pack(marked).unwrap();
+    assert_eq!(store.kept_revisions(None, 10).unwrap().len(), 2);
+    let full = backup(&store, &dumps).unwrap();
+    assert_eq!((full.marks, full.kept), (2, 2));
+
+    let later = commit_marks(
+        &store,
+        Some(b"root2"),
+        &[(0, None, "other")],
+        &[(3, 100, "versions")],
+    );
+    let incremental = backup(&store, &dumps).unwrap();
+    assert_eq!((incremental.marks, incremental.kept), (2, 2));
+    assert!(
+        check_dumps(&store, &dumps, &dir)
+            .unwrap()
+            .differences
+            .is_empty()
+    );
+    let marks = store.marks(None, 10).unwrap();
+    let kept = store.kept_revisions(None, 10).unwrap();
+    assert_eq!(marks.len(), 2);
+    assert_eq!(marks[0].tid, later);
+    drop(store);
+
+    let restored = restore(&dumps, &target).unwrap();
+    assert_eq!((restored.marks, restored.kept), (2, 2));
+    let copy = Store::open(&target).unwrap();
+    assert_eq!(copy.marks(None, 10).unwrap(), marks);
+    assert_eq!(copy.kept_revisions(None, 10).unwrap(), kept);
+    assert_eq!(copy.load_serial(Oid(1), Tid(100)).unwrap(), a1);
+    assert_eq!(blob(&copy, 3, 100), [1; 1000]);
+    let check = copy.verify_marks().unwrap();
+    assert!(check.findings.is_empty(), "{check:?}");
+    assert_eq!((check.marks, check.kept), (2, 2));
+    // A load and the iterator do not see a kept revision.
+    assert!(copy.load_before(Oid(1), Tid(201)).is_err());
+    assert_eq!(transactions(&copy).last().unwrap().tid, later);
+    drop(copy);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_kept_revision_that_an_earlier_dump_holds_is_its_record() {
+    let dir = test_dir("backup-kept-record");
+    let (source, dumps, target) = (dir.join("store"), dir.join("dumps"), dir.join("target"));
+    let store = Store::open(&source).unwrap();
+    let (root, a1, a2) = (pickle(b"root"), pickle(b"a1"), pickle(b"a2"));
+    commit(&store, 100, &[W::Data(0, &root), W::Data(1, &a1)]);
+    commit(&store, 200, &[W::Data(1, &a2)]);
+    let marked = commit_marks(&store, None, &[(1, Some(100), "versions")], &[]);
+    backup(&store, &dumps).unwrap();
+    // A pack at the last tid of the dumps: the dumps hold what it moves.
+    store.pack(marked).unwrap();
+    assert_eq!(store.kept_revisions(None, 10).unwrap().len(), 1);
+    commit_marks(&store, Some(b"root2"), &[], &[]);
+    let incremental = backup(&store, &dumps).unwrap();
+    assert_eq!((incremental.marks, incremental.kept), (1, 1));
+    assert!(
+        check_dumps(&store, &dumps, &dir)
+            .unwrap()
+            .differences
+            .is_empty()
+    );
+    drop(store);
+
+    let restored = restore(&dumps, &target).unwrap();
+    assert_eq!((restored.marks, restored.kept), (1, 0));
+    let copy = Store::open(&target).unwrap();
+    assert!(copy.kept_revisions(None, 10).unwrap().is_empty());
+    assert_eq!(copy.load_serial(Oid(1), Tid(100)).unwrap(), a1);
+    let check = copy.verify_marks().unwrap();
+    assert!(check.findings.is_empty(), "{check:?}");
+    assert_eq!(check.marks, 1);
+    drop(copy);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_restore_refuses_a_dump_of_version_3() {
+    let dir = test_dir("backup-version-3");
+    let (source, dumps, target) = (dir.join("store"), dir.join("dumps"), dir.join("target"));
+    let store = sample(&source);
+    let full = backup(&store, &dumps).unwrap();
+    drop(store);
+    let path = full.dump.unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[7] = 3;
+    let end = bytes.len() - HASH;
+    let hash = blake3::hash(&bytes[..end]);
+    bytes[end..].copy_from_slice(hash.as_bytes());
+    fs::write(&path, bytes).unwrap();
+    let error = restore(&dumps, &target).unwrap_err();
+    assert!(
+        matches!(&error, Error::Dump { reason, .. }
+            if reason.contains("version 3") && reason.contains("new full dump")),
+        "{error}"
+    );
+    assert!(!target.exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The owner of the marks of the sealed dumps.
+const SEALED_OWNER: &str = "a plain owner of a sealed mark";
+
+/// A piece of the blob of a kept revision of the sealed dumps.
+const KEPT_BLOB: &[u8] = b"a plain piece of the blob of a kept revision";
+
+#[test]
+fn a_sealed_dump_holds_the_marks_and_the_kept_revisions_sealed() {
+    let dir = test_dir("backup-sealed-marks");
+    let (source, dumps, target) = (dir.join("source"), dir.join("dumps"), dir.join("target"));
+    let key = wrapping_key(7);
+    let store = open_sealed(&source, &key);
+    let (root, a1, a2) = (pickle(b"root"), pickle(MARKER), pickle(b"a2"));
+    let kept_blob = KEPT_BLOB.repeat(2_000);
+    commit(
+        &store,
+        100,
+        &[W::Data(0, &root), W::Data(1, &a1), W::Blob(3, &kept_blob)],
+    );
+    commit(&store, 200, &[W::Data(1, &a2), W::Blob(3, b"a later blob")]);
+    let marked = commit_marks(
+        &store,
+        None,
+        &[(1, Some(100), SEALED_OWNER), (3, Some(100), SEALED_OWNER)],
+        &[],
+    );
+    // No reader reaches oids 1 and 3: the pack moves their marked
+    // revisions into `pack_kept`.
+    store.pack(marked).unwrap();
+    let full = backup(&store, &dumps).unwrap();
+    assert_eq!((full.marks, full.kept), (2, 2));
+    assert_sealed_dumps(&dumps);
+    for needle in [KEPT_BLOB, SEALED_OWNER.as_bytes()] {
+        let found = holders(&dumps, needle);
+        assert!(found.is_empty(), "{found:?}");
+    }
+    let scratch = dir.join("scratch");
+    fs::create_dir(&scratch).unwrap();
+    let check =
+        verify_backup_with(&dumps, &scratch, Some(&key), || Ok::<_, Error>(&store)).unwrap();
+    assert!(check.differences.is_empty(), "{:?}", check.differences);
+    let marks = store.marks(None, 10).unwrap();
+    let kept = store.kept_revisions(None, 10).unwrap();
+    assert_eq!((marks.len(), kept.len()), (2, 2));
+    drop(store);
+
+    let restored = restore_with(&dumps, &target, Some(&key)).unwrap();
+    assert_eq!((restored.marks, restored.kept), (2, 2));
+    let copy = open_sealed(&target, &key);
+    assert_eq!(copy.marks(None, 10).unwrap(), marks);
+    assert_eq!(copy.kept_revisions(None, 10).unwrap(), kept);
+    assert_eq!(copy.load_serial(Oid(1), Tid(100)).unwrap(), a1);
+    assert_eq!(blob(&copy, 3, 100), kept_blob);
+    // The restore seals the blob file of the kept revision.
+    let path = copy.blob_path(Oid(3), Tid(100)).unwrap();
+    assert_eq!(&fs::read(&path).unwrap()[..8], b"ZOEBLOB\x01");
+    drop(copy);
+    // The owner of a mark stays plain in the store: it is in the key of
+    // `pack_marks` (ADR 0065, section 14).
+    for needle in [MARKER, KEPT_BLOB] {
+        let found = holders(&target, needle);
+        assert!(found.is_empty(), "{found:?}");
+    }
     let _ = fs::remove_dir_all(&dir);
 }

@@ -7,25 +7,40 @@ use std::sync::{Arc, OnceLock};
 
 use redb::ReadableTable;
 
+use super::derivation::{self, Backlog};
+use super::rows::{self, Rows};
 use super::{
     BLOBS, META, META_LAST_TID, META_NEXT_OID, META_OBJECT_COUNT, META_PACK_WATERMARK, RECORDS,
-    RedbBackend, SEQUENCES, TXN_OIDS, TXNS, backend, decode_object_count, has_records,
-    has_records_from, kv, refused, text,
+    RedbBackend, SEQUENCES, TXN_OIDS, TXNS, backend, blob_size, decode_object_count, has_records,
+    has_records_from, kv, marks, outbox, refused, text, window,
 };
 use crate::backend::{
-    BeforeSync, BlobRecord, Framed, NewPayload, NewRecord, Payload, TxnMeta, TxnStatus, WriteTxn,
+    Back, BeforeSync, BlobRecord, DerivationWrite, Framed, NewPayload, NewRecord, Payload, TxnMeta,
+    TxnStatus, Windowed, WriteTxn,
 };
 use crate::error::{Result, ZoeError};
-use crate::format::{self, Compression, KeySpace};
+use crate::format::{self, Compression, Frames, KeySpace};
 use crate::kv::{Flavour, Swept};
 use crate::types::{Oid, Tid};
 
-/// Return the frame of `payload` under `key` in the key space `space`, on
-/// the main branch, with no previous serial. The blob records, the
-/// transaction rows, the sequence rows and the namespace rows have such
-/// frames.
-pub(super) fn main_frame(space: KeySpace, key: &[u8], payload: &[u8]) -> Vec<u8> {
-    format::encode_frame(space, key, format::MAIN_BRANCH, Tid::ZERO, payload)
+/// Return the frame of `payload` under `key` in the key space `space`,
+/// as `frames` write it, with no previous serial. The blob records,
+/// the transaction rows, the sequence rows and the namespace rows have
+/// such frames.
+pub(super) fn new_frame(space: KeySpace, key: &[u8], frames: &Frames, payload: &[u8]) -> Vec<u8> {
+    frames.encode(space, key, Tid::ZERO, payload, Compression::None)
+}
+
+/// How a write commits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mode {
+    /// With a sync.
+    Durable,
+    /// Without a sync. The write marks the tables unsynced, so the next
+    /// durable commit runs the hook `BeforeSync` first.
+    Deferred,
+    /// Without a sync, and without the mark: a write of the derivations.
+    Lazy,
 }
 
 /// One redb write transaction.
@@ -36,6 +51,15 @@ pub(super) struct RedbWrite<'a> {
     unsynced: &'a AtomicBool,
     before_sync: &'a OnceLock<Arc<dyn BeforeSync>>,
     compression: Compression,
+    /// The bytes of the rows of the store.
+    rows: &'a Rows,
+    /// The change of the bytes of the rows of the tables that the write
+    /// makes, from the lengths of the rows that it puts and removes, and
+    /// of the old rows that redb gives back.
+    change: i64,
+    /// The bytes of the rows that the write-ahead log counted already for
+    /// the frames of a slice of the fold.
+    logged: u64,
     /// The records of the write that the write-ahead log counted already
     /// as new oids: the frames with the previous serial `Tid::ZERO` that
     /// `put_frame` stores.
@@ -43,11 +67,20 @@ pub(super) struct RedbWrite<'a> {
     written_tid: Option<Tid>,
     max_oid: Option<Oid>,
     pack_watermark: Option<Tid>,
+    /// True when the write removes `pack_watermark` from `meta`: the last
+    /// batch of a revert after a pack of a store never packed before.
+    no_watermark: bool,
     /// Each oid that the write puts or removes a record of.
     touched: BTreeMap<Oid, Touched>,
     /// The next oid that `meta` held when the write began, read at the
     /// first put. No record has this oid or a greater one.
     fresh: Option<Oid>,
+    /// How the write makes its frames: the branch id of the store and the
+    /// seal of an encrypted store.
+    frames: &'a Frames,
+    /// The fork tid of an overlay. A put whose previous serial is at or
+    /// before it changes an object of the base.
+    fork_tid: Option<Tid>,
 }
 
 /// What a write did to the records of one oid.
@@ -70,13 +103,26 @@ impl<'a> RedbWrite<'a> {
             unsynced: &backend.unsynced,
             before_sync: &backend.before_sync,
             compression: backend.compression,
+            rows: &backend.rows,
+            change: 0,
+            logged: 0,
             counted: 0,
             written_tid: None,
             max_oid: None,
             pack_watermark: None,
+            no_watermark: false,
             touched: BTreeMap::new(),
             fresh: None,
+            frames: backend.frames(),
+            fork_tid: backend.fork_tid(),
         }
+    }
+
+    /// Set the bytes of the rows that the log counted for the commits of
+    /// a slice of the fold that this write writes.
+    pub(super) fn logged(mut self, bytes: u64) -> Self {
+        self.logged = bytes;
+        self
     }
 
     /// Note that the write touches `oid`, before it changes a record of
@@ -87,28 +133,34 @@ impl<'a> RedbWrite<'a> {
         oid: Oid,
         removed: bool,
     ) -> Result<()> {
-        Self::touch_put(touched, records, oid, Tid::ZERO, None, removed)
+        Self::touch_put(touched, records, oid, Tid::ZERO, None, None, removed)
     }
 
     /// Note that the write touches `oid`, as `touch` does. `prev` is the
     /// serial of the previous record of the put, or `Tid::ZERO`. An oid at
     /// or after `fresh`, the next oid of `meta`, has no record, so the
-    /// note reads nothing for it.
+    /// note reads nothing for it. In an overlay whose fork tid is
+    /// `fork_tid`, a previous serial at or before the fork tid is a record
+    /// of the base: the oid has a record in the view of the fork.
+    #[allow(clippy::too_many_arguments)]
     fn touch_put(
         touched: &mut BTreeMap<Oid, Touched>,
         records: &impl ReadableTable<&'static [u8; 16], &'static [u8]>,
         oid: Oid,
         prev: Tid,
         fresh: Option<Oid>,
+        fork_tid: Option<Tid>,
         removed: bool,
     ) -> Result<()> {
         let entry = match touched.entry(oid) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
-                let before = match fresh {
-                    Some(fresh) if oid >= fresh => false,
-                    _ => has_records_from(records, oid, prev)?,
-                };
+                let in_base = prev != Tid::ZERO && fork_tid.is_some_and(|tid| prev <= tid);
+                let before = in_base
+                    || match fresh {
+                        Some(fresh) if oid >= fresh => false,
+                        _ => has_records_from(records, oid, prev)?,
+                    };
                 entry.insert(Touched {
                     before,
                     removed: false,
@@ -131,31 +183,85 @@ impl<'a> RedbWrite<'a> {
         Ok(self.fresh)
     }
 
+    /// Stage the frame `frame` of the blob record under `key`, which records
+    /// a blob file of `size` bytes.
+    fn put_blob_frame(&mut self, key: &[u8; 16], frame: &[u8], size: u64) -> Result<()> {
+        let mut blobs = self.txn.open_table(BLOBS).map_err(backend)?;
+        let old = blobs
+            .insert(key, frame)
+            .map_err(backend)?
+            .map(|old| (old.value().len(), blob_size(key, old.value())));
+        let file = size as i64 - old.map_or(0, |(_, size)| size) as i64;
+        self.change += rows::put(key.len(), frame.len(), old.map(|(len, _)| len)) + file;
+        Ok(())
+    }
+
+    /// Stage the frame `frame` of the transaction row under `key`.
+    fn put_txn_frame(&mut self, key: &[u8; 8], frame: &[u8]) -> Result<()> {
+        let mut txns = self.txn.open_table(TXNS).map_err(backend)?;
+        let old = txns
+            .insert(key, frame)
+            .map_err(backend)?
+            .map(|old| old.value().len());
+        self.change += rows::put(key.len(), frame.len(), old);
+        Ok(())
+    }
+
     /// Stage the frame `frame` of the record of `oid` at `tid` as it is,
     /// with its key in the transaction index. The previous serial comes
-    /// from the frame.
-    fn put_record_frame(&mut self, oid: Oid, tid: Tid, frame: &[u8]) -> Result<()> {
+    /// from the frame. With `logged`, a frame with the previous serial
+    /// `Tid::ZERO` is a new oid that the log counted already.
+    fn put_record_frame(&mut self, oid: Oid, tid: Tid, frame: &[u8], logged: bool) -> Result<()> {
         let fresh = self.fresh()?;
         let prev = format::frame_prev(frame);
         let mut records = self.txn.open_table(RECORDS).map_err(backend)?;
-        Self::touch_put(&mut self.touched, &records, oid, prev, fresh, false)?;
-        records
+        let fork_tid = self.fork_tid;
+        Self::touch_put(
+            &mut self.touched,
+            &records,
+            oid,
+            prev,
+            fresh,
+            fork_tid,
+            false,
+        )?;
+        let old = records
             .insert(&format::record_key(oid, tid), frame)
-            .map_err(backend)?;
+            .map_err(backend)?
+            .map(|old| old.value().len());
+        self.change += rows::put(16, frame.len(), old);
         let mut index = self.txn.open_table(TXN_OIDS).map_err(backend)?;
-        index
+        let old = index
             .insert(&format::txn_oid_key(tid, oid), ())
-            .map_err(backend)?;
+            .map_err(backend)?
+            .map(|_| 0);
+        self.change += rows::put(16, 0, old);
         self.max_oid = self.max_oid.max(Some(oid));
-        if prev == Tid::ZERO {
+        if logged && prev == Tid::ZERO {
             self.counted += 1;
         }
         Ok(())
     }
 
-    /// Commit the staged writes, with a sync unless `deferred`.
-    fn finish(mut self: Box<Self>, deferred: bool) -> Result<()> {
-        if deferred {
+    /// Stage `write`, a write of the derivations. Return the number of
+    /// values that it removed.
+    pub(super) fn stage_derivations(
+        &mut self,
+        write: &DerivationWrite<'_>,
+        backlog: &dyn Backlog,
+    ) -> Result<u64> {
+        let writer = derivation::Writer {
+            frames: self.frames,
+            fork_tid: self.fork_tid,
+        };
+        let (removed, change) = derivation::stage(&self.txn, write, backlog, writer)?;
+        self.change += change;
+        Ok(removed)
+    }
+
+    /// Commit the staged writes as `mode` says.
+    pub(super) fn finish(mut self: Box<Self>, mode: Mode) -> Result<()> {
+        if mode != Mode::Durable {
             // redb does not sync a commit without durability. The next
             // durable commit makes it durable.
             self.txn
@@ -176,38 +282,62 @@ impl<'a> RedbWrite<'a> {
         };
         {
             let mut meta = self.txn.open_table(META).map_err(backend)?;
-            if let Some((_, count)) = counts {
-                meta.insert(META_OBJECT_COUNT, &format::encode_u64(count)[..])
-                    .map_err(backend)?;
-            }
-            if let Some(tid) = self.pack_watermark {
-                meta.insert(META_PACK_WATERMARK, &format::encode_u64(tid.0)[..])
-                    .map_err(backend)?;
-            }
-            if let Some(tid) = self.written_tid {
-                meta.insert(META_LAST_TID, &format::encode_u64(tid.0)[..])
-                    .map_err(backend)?;
-            }
-            if let Some(oid) = self.max_oid {
-                let stored = meta
-                    .get(META_NEXT_OID)
+            let next_oid = match self.max_oid {
+                Some(oid) => {
+                    let stored = meta
+                        .get(META_NEXT_OID)
+                        .map_err(backend)?
+                        .and_then(|v| format::decode_u64(v.value()))
+                        .unwrap_or(1);
+                    Some(stored.max(oid.0 + 1))
+                }
+                None => None,
+            };
+            let values = [
+                (META_OBJECT_COUNT, counts.map(|(_, count)| count)),
+                (META_PACK_WATERMARK, self.pack_watermark.map(|tid| tid.0)),
+                (META_LAST_TID, self.written_tid.map(|tid| tid.0)),
+                (META_NEXT_OID, next_oid),
+            ];
+            for (key, value) in values {
+                let Some(value) = value else {
+                    continue;
+                };
+                let old = meta
+                    .insert(key, &format::encode_u64(value)[..])
                     .map_err(backend)?
-                    .and_then(|v| format::decode_u64(v.value()))
-                    .unwrap_or(1);
-                let next = stored.max(oid.0 + 1);
-                meta.insert(META_NEXT_OID, &format::encode_u64(next)[..])
-                    .map_err(backend)?;
+                    .map(|old| old.value().len());
+                self.change += rows::put(key.len(), 8, old);
+            }
+            if self.no_watermark {
+                let old = meta
+                    .remove(META_PACK_WATERMARK)
+                    .map_err(backend)?
+                    .map(|old| old.value().len());
+                self.change += rows::removed(META_PACK_WATERMARK.len(), old);
             }
         }
-        if deferred {
+        match mode {
             // Set before the commit: a durable commit that takes the writer
             // after it must run the hook.
-            self.unsynced.store(true, Ordering::Release);
-        } else {
-            super::before_sync(self.unsynced, self.before_sync)?;
+            Mode::Deferred => self.unsynced.store(true, Ordering::Release),
+            Mode::Durable => super::before_sync(self.unsynced, self.before_sync)?,
+            // A lost write of the derivations is a miss: it needs no hook,
+            // and the tables stay as synced as they were.
+            Mode::Lazy => {}
         }
-        self.txn.commit().map_err(backend)?;
-        if !deferred {
+        // The change counts from here on, also when the commit fails: the
+        // outcome of a failed commit is unknown.
+        let counts_rows = self.change != 0 || self.logged != 0;
+        if counts_rows {
+            self.rows.writes(self.change, self.logged);
+        }
+        let committed = self.txn.commit();
+        if counts_rows {
+            self.rows.wrote();
+        }
+        committed.map_err(backend)?;
+        if mode == Mode::Durable {
             self.unsynced.store(false, Ordering::Release);
         }
         if let Some((stored, count)) = counts {
@@ -267,26 +397,39 @@ impl WriteTxn for RedbWrite<'_> {
         new: &mut dyn Iterator<Item = Result<NewPayload<'_>>>,
     ) -> Result<()> {
         let fresh = self.fresh()?;
+        let fork_tid = self.fork_tid;
         // The two tables stay open for all the records of the call.
         let mut records = self.txn.open_table(RECORDS).map_err(backend)?;
         let mut index = self.txn.open_table(TXN_OIDS).map_err(backend)?;
         for record in new {
             let (oid, prev, payload) = record?;
-            Self::touch_put(&mut self.touched, &records, oid, prev, fresh, false)?;
+            Self::touch_put(
+                &mut self.touched,
+                &records,
+                oid,
+                prev,
+                fresh,
+                fork_tid,
+                false,
+            )?;
             let key = format::record_key(oid, tid);
-            let (space, branch) = (KeySpace::Records, format::MAIN_BRANCH);
+            let (space, frames) = (KeySpace::Records, self.frames);
             let frame = match payload {
-                Payload::Pickle(data) => {
-                    format::encode_frame_with(space, &key, branch, prev, &data, self.compression)
-                }
+                Payload::Pickle(data) => frames.encode(space, &key, prev, &data, self.compression),
                 Payload::Encoded(codec, stored) => {
-                    format::encode_frame_payload(space, &key, branch, prev, codec, &stored)
+                    frames.encode_payload(space, &key, prev, codec, &stored)
                 }
             };
-            records.insert(&key, frame.as_slice()).map_err(backend)?;
-            index
+            let old = records
+                .insert(&key, frame.as_slice())
+                .map_err(backend)?
+                .map(|old| old.value().len());
+            self.change += rows::put(key.len(), frame.len(), old);
+            let old = index
                 .insert(&format::txn_oid_key(tid, oid), ())
-                .map_err(backend)?;
+                .map_err(backend)?
+                .map(|_| 0);
+            self.change += rows::put(16, 0, old);
             self.max_oid = self.max_oid.max(Some(oid));
         }
         Ok(())
@@ -295,9 +438,8 @@ impl WriteTxn for RedbWrite<'_> {
     fn put_blob(&mut self, oid: Oid, tid: Tid, blob: &BlobRecord) -> Result<()> {
         let key = format::record_key(oid, tid);
         let payload = format::blob::encode_blob(blob);
-        let frame = main_frame(KeySpace::Blobs, &key, &payload);
-        let mut blobs = self.txn.open_table(BLOBS).map_err(backend)?;
-        blobs.insert(&key, frame.as_slice()).map_err(backend)?;
+        let frame = new_frame(KeySpace::Blobs, &key, self.frames, &payload);
+        self.put_blob_frame(&key, &frame, blob.size)?;
         self.max_oid = self.max_oid.max(Some(oid));
         Ok(())
     }
@@ -308,22 +450,34 @@ impl WriteTxn for RedbWrite<'_> {
     /// change of the count in memory.
     fn put_frame(&mut self, row: Framed<'_>) -> Result<()> {
         match row {
-            Framed::Record(oid, tid, frame) => self.put_record_frame(oid, tid, frame),
+            Framed::Record(oid, tid, frame) => self.put_record_frame(oid, tid, frame, true),
             Framed::Blob(oid, tid, frame) => {
                 let key = format::record_key(oid, tid);
-                let mut blobs = self.txn.open_table(BLOBS).map_err(backend)?;
-                blobs.insert(&key, frame).map_err(backend)?;
+                self.put_blob_frame(&key, frame, blob_size(&key, frame))?;
                 self.max_oid = self.max_oid.max(Some(oid));
                 Ok(())
             }
             Framed::Txn(tid, frame) => {
-                let mut txns = self.txn.open_table(TXNS).map_err(backend)?;
-                txns.insert(&format::txn_key(tid), frame).map_err(backend)?;
+                self.put_txn_frame(&format::txn_key(tid), frame)?;
                 self.written_tid = Some(tid);
                 Ok(())
             }
-            Framed::Kv(flavour, row, frame) => kv::put_frame(&self.txn, flavour, row, frame),
-            Framed::Text(key, frame) => text::put_frame(&self.txn, key, frame),
+            Framed::Kv(flavour, row, frame) => {
+                self.change += kv::put_frame(&self.txn, flavour, row, frame)?;
+                Ok(())
+            }
+            Framed::Text(key, frame) => {
+                self.change += text::put_frame(&self.txn, key, frame)?;
+                Ok(())
+            }
+            Framed::Message(key, frame) => {
+                self.change += outbox::put_frame(&self.txn, key, frame)?;
+                Ok(())
+            }
+            Framed::Mark(key, frame) => {
+                self.change += marks::put_frame(&self.txn, key, frame)?;
+                Ok(())
+            }
         }
     }
 
@@ -331,9 +485,8 @@ impl WriteTxn for RedbWrite<'_> {
         debug_assert_eq!(meta.status, TxnStatus::Committed);
         let key = format::txn_key(meta.tid);
         let payload = format::encode_txn(meta);
-        let frame = main_frame(KeySpace::Txns, &key, &payload);
-        let mut txns = self.txn.open_table(TXNS).map_err(backend)?;
-        txns.insert(&key, frame.as_slice()).map_err(backend)?;
+        let frame = new_frame(KeySpace::Txns, &key, self.frames, &payload);
+        self.put_txn_frame(&key, &frame)?;
         self.written_tid = Some(meta.tid);
         Ok(())
     }
@@ -341,14 +494,17 @@ impl WriteTxn for RedbWrite<'_> {
     fn remove_record(&mut self, oid: Oid, tid: Tid) -> Result<()> {
         let mut records = self.txn.open_table(RECORDS).map_err(backend)?;
         Self::touch(&mut self.touched, &records, oid, true)?;
-        records
+        let old = records
             .remove(&format::record_key(oid, tid))
-            .map_err(backend)?;
+            .map_err(backend)?
+            .map(|old| old.value().len());
+        self.change += rows::removed(16, old);
         let mut index = self.txn.open_table(TXN_OIDS).map_err(backend)?;
         let removed = index
             .remove(&format::txn_oid_key(tid, oid))
             .map_err(backend)?
             .is_some();
+        self.change += rows::removed(16, removed.then_some(0));
         // A record without its index key is a damaged store. The removal
         // fails, so the write does not erase the evidence.
         if !removed {
@@ -358,10 +514,14 @@ impl WriteTxn for RedbWrite<'_> {
     }
 
     fn remove_blob(&mut self, oid: Oid, tid: Tid) -> Result<()> {
+        let key = format::record_key(oid, tid);
         let mut blobs = self.txn.open_table(BLOBS).map_err(backend)?;
-        blobs
-            .remove(&format::record_key(oid, tid))
-            .map_err(backend)?;
+        let old = blobs
+            .remove(&key)
+            .map_err(backend)?
+            .map(|old| (old.value().len(), blob_size(&key, old.value())));
+        let file = old.map_or(0, |(_, size)| size) as i64;
+        self.change += rows::removed(key.len(), old.map(|(len, _)| len)) - file;
         Ok(())
     }
 
@@ -369,90 +529,262 @@ impl WriteTxn for RedbWrite<'_> {
         let key = format::txn_key(meta.tid);
         let mut txns = self.txn.open_table(TXNS).map_err(backend)?;
         // The new frame keeps the branch id and the previous serial of the
-        // row. This code writes no typed-field slots, so it refuses to
-        // rewrite a row that has some.
-        let (branch, prev) = {
+        // row, and takes a new seal in an encrypted store. This code writes
+        // no typed-field slots, so it refuses to rewrite a row that has
+        // some.
+        let prev = {
             let tid = meta.tid;
             let old = txns
                 .get(&key)
                 .map_err(backend)?
                 .ok_or(ZoeError::CorruptTxn { tid })?;
-            let frame = format::decode_frame(KeySpace::Txns, &key, old.value()).map_err(|e| {
-                refused(
-                    e,
-                    &format!("transaction row {tid:?}"),
-                    ZoeError::CorruptTxn { tid },
-                )
-            })?;
+            let frame = self
+                .frames
+                .decode(KeySpace::Txns, &key, old.value())
+                .map_err(|e| {
+                    refused(
+                        e,
+                        &format!("transaction row {tid:?}"),
+                        ZoeError::CorruptTxn { tid },
+                    )
+                })?;
             if !frame.slots.is_empty() {
                 return Err(ZoeError::Format(format!(
                     "transaction row {tid:?} has typed-field slots, which this build cannot rewrite"
                 )));
             }
-            (frame.branch, frame.prev)
+            frame.prev
         };
         let payload = format::encode_txn(meta);
-        let frame = format::encode_frame(KeySpace::Txns, &key, branch, prev, &payload);
-        txns.insert(&key, frame.as_slice()).map_err(backend)?;
+        let frame = self
+            .frames
+            .encode(KeySpace::Txns, &key, prev, &payload, Compression::None);
+        let old = txns
+            .insert(&key, frame.as_slice())
+            .map_err(backend)?
+            .map(|old| old.value().len());
+        self.change += rows::put(key.len(), frame.len(), old);
         Ok(())
     }
 
     fn remove_txn(&mut self, tid: Tid) -> Result<()> {
+        let key = format::txn_key(tid);
         let mut txns = self.txn.open_table(TXNS).map_err(backend)?;
-        txns.remove(&format::txn_key(tid)).map_err(backend)?;
+        let old = txns
+            .remove(&key)
+            .map_err(backend)?
+            .map(|old| old.value().len());
+        self.change += rows::removed(key.len(), old);
         Ok(())
     }
 
     fn put_pack_watermark(&mut self, tid: Tid) -> Result<()> {
         self.pack_watermark = Some(tid);
+        self.no_watermark = false;
+        Ok(())
+    }
+
+    fn remove_pack_watermark(&mut self) -> Result<()> {
+        self.pack_watermark = None;
+        self.no_watermark = true;
         Ok(())
     }
 
     fn put_sequence_end(&mut self, name: &str, end: u64) -> Result<()> {
         let payload = format::encode_sequence(end);
-        let frame = main_frame(KeySpace::Sequences, name.as_bytes(), &payload);
+        let frame = new_frame(KeySpace::Sequences, name.as_bytes(), self.frames, &payload);
         let mut sequences = self.txn.open_table(SEQUENCES).map_err(backend)?;
-        sequences.insert(name, frame.as_slice()).map_err(backend)?;
+        let old = sequences
+            .insert(name, frame.as_slice())
+            .map_err(backend)?
+            .map(|old| old.value().len());
+        self.change += rows::put(name.len(), frame.len(), old);
         Ok(())
     }
 
     fn put_kv(&mut self, flavour: Flavour, row: &[u8], payload: &[u8]) -> Result<()> {
-        kv::put(&self.txn, flavour, row, payload)
+        self.change += kv::put(&self.txn, flavour, row, payload, self.frames)?;
+        Ok(())
     }
 
     fn remove_kv(&mut self, flavour: Flavour, row: &[u8]) -> Result<()> {
-        kv::remove(&self.txn, flavour, row)
+        self.change += kv::remove(&self.txn, flavour, row)?;
+        Ok(())
     }
 
     fn put_kv_expiry(&mut self, key: &[u8]) -> Result<()> {
-        kv::put_expiry(&self.txn, key)
+        self.change += kv::put_expiry(&self.txn, key)?;
+        Ok(())
     }
 
     fn sweep_kv(&mut self, now: u64, limit: usize) -> Result<Swept> {
-        kv::sweep(&self.txn, now, limit)
+        let (swept, change) = kv::sweep(&self.txn, now, limit, self.frames)?;
+        self.change += change;
+        Ok(swept)
     }
 
     fn put_text(&mut self, key: &[u8], prev: Tid, payload: &[u8]) -> Result<()> {
-        text::put(&self.txn, key, prev, payload, self.compression)
+        let (compression, frames) = (self.compression, self.frames);
+        self.change += text::put(&self.txn, key, prev, payload, compression, frames)?;
+        Ok(())
     }
 
     fn remove_text(&mut self, key: &[u8]) -> Result<()> {
-        text::remove(&self.txn, key)
+        self.change += text::remove(&self.txn, key)?;
+        Ok(())
     }
 
     fn migrate_format(&mut self) -> Result<()> {
         text::create(&self.txn)?;
         let mut meta = self.txn.open_table(META).map_err(backend)?;
-        meta.insert(super::META_FORMAT, format::FORMAT_NAME)
-            .map_err(backend)?;
+        let old = meta
+            .insert(super::META_FORMAT, format::FORMAT_NAME)
+            .map_err(backend)?
+            .map(|old| old.value().len());
+        let key = super::META_FORMAT.len();
+        self.change += rows::put(key, format::FORMAT_NAME.len(), old);
+        Ok(())
+    }
+
+    fn remove_derivations(&mut self, oid: Oid, tid: Tid) -> Result<u64> {
+        let (removed, change) = derivation::remove_record_values(&self.txn, oid, tid)?;
+        self.change += change;
+        Ok(removed)
+    }
+
+    fn put_message(&mut self, key: &[u8], payload: &[u8]) -> Result<()> {
+        self.change += outbox::put(&self.txn, key, payload, self.frames, self.compression)?;
+        Ok(())
+    }
+
+    fn message_keys(
+        &self,
+        from: std::ops::Bound<&[u8]>,
+        to: std::ops::Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>> {
+        outbox::keys(&self.txn, from, to, limit)
+    }
+
+    fn remove_message(&mut self, key: &[u8]) -> Result<()> {
+        self.change += outbox::remove(&self.txn, key)?;
+        Ok(())
+    }
+
+    fn consumer(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        outbox::consumer(&self.txn, key)
+    }
+
+    fn consumers(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        outbox::consumers(&self.txn)
+    }
+
+    fn put_consumer(&mut self, key: &[u8], payload: &[u8]) -> Result<()> {
+        self.change += outbox::put_consumer(&self.txn, key, payload, self.frames)?;
+        Ok(())
+    }
+
+    fn remove_consumer(&mut self, key: &[u8]) -> Result<bool> {
+        let (removed, change) = outbox::remove_consumer(&self.txn, key)?;
+        self.change += change;
+        Ok(removed)
+    }
+
+    fn put_mark(&mut self, key: &[u8], payload: &[u8]) -> Result<()> {
+        self.change += marks::put(&self.txn, key, payload, self.frames)?;
+        Ok(())
+    }
+
+    fn remove_mark(&mut self, key: &[u8]) -> Result<()> {
+        self.change += marks::remove(&self.txn, key)?;
+        Ok(())
+    }
+
+    fn keep_record(&mut self, oid: Oid, tid: Tid, pack: Tid) -> Result<()> {
+        self.change += marks::keep(&self.txn, oid, tid, pack, self.frames)?;
+        self.remove_record(oid, tid)?;
+        self.remove_blob(oid, tid)
+    }
+
+    fn put_kept(
+        &mut self,
+        oid: Oid,
+        tid: Tid,
+        pack: Tid,
+        data: &[u8],
+        blob: Option<&BlobRecord>,
+    ) -> Result<()> {
+        let key = format::record_key(oid, tid);
+        let (space, frames) = (KeySpace::Records, self.frames);
+        let record = frames.encode(space, &key, Tid::ZERO, data, self.compression);
+        let blob = blob.map(|blob| {
+            let payload = format::blob::encode_blob(blob);
+            new_frame(KeySpace::Blobs, &key, frames, &payload)
+        });
+        let payload = format::window::encode_kept(pack, &record, blob.as_deref());
+        let frame = new_frame(KeySpace::PackKept, &key, frames, &payload);
+        self.change += marks::put_kept(&self.txn, &key, &frame)?;
+        Ok(())
+    }
+
+    fn remove_kept(&mut self, oid: Oid, tid: Tid) -> Result<()> {
+        self.change += marks::remove_kept(&self.txn, &format::record_key(oid, tid))?;
+        Ok(())
+    }
+
+    fn window_move(&mut self, row: Windowed<'_>, pack: Tid) -> Result<()> {
+        let Some((key, payload)) = window::moved(&self.txn, row, pack)? else {
+            return Ok(());
+        };
+        self.change += window::put(&self.txn, &key, &payload, self.frames)?;
+        match row {
+            Windowed::Record(oid, tid) => {
+                self.remove_record(oid, tid)?;
+                self.remove_blob(oid, tid)
+            }
+            Windowed::Txn(tid) => self.remove_txn(tid),
+            Windowed::Text(key) => self.remove_text(key),
+            Windowed::Mark(key) => self.remove_mark(key),
+            Windowed::Kept(oid, tid) => self.remove_kept(oid, tid),
+        }
+    }
+
+    fn put_window_header(&mut self, pack: Tid, payload: &[u8]) -> Result<()> {
+        let key = format::window::header_key(pack);
+        self.change += window::put(&self.txn, &key, payload, self.frames)?;
+        Ok(())
+    }
+
+    fn remove_window_row(&mut self, key: &[u8]) -> Result<()> {
+        self.change += window::remove(&self.txn, key)?;
+        Ok(())
+    }
+
+    fn window_back(&mut self, row: Back<'_>) -> Result<()> {
+        match row {
+            Back::Record(oid, tid, record, blob) => {
+                self.put_record_frame(oid, tid, record, false)?;
+                if let Some(blob) = blob {
+                    let key = format::record_key(oid, tid);
+                    self.put_blob_frame(&key, blob, blob_size(&key, blob))?;
+                }
+            }
+            Back::Txn(frame, meta) => {
+                self.put_txn_frame(&format::txn_key(meta.tid), frame)?;
+                self.replace_txn(meta)?;
+            }
+            Back::Text(key, frame) => self.change += text::put_frame(&self.txn, key, frame)?,
+            Back::Mark(key, frame) => self.change += marks::put_frame(&self.txn, key, frame)?,
+            Back::Kept(key, frame) => self.change += marks::put_kept(&self.txn, key, frame)?,
+        }
         Ok(())
     }
 
     fn commit(self: Box<Self>) -> Result<()> {
-        self.finish(false)
+        self.finish(Mode::Durable)
     }
 
     fn commit_deferred(self: Box<Self>) -> Result<()> {
-        self.finish(true)
+        self.finish(Mode::Deferred)
     }
 }

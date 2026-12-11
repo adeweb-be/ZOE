@@ -10,12 +10,17 @@ mod backend;
 mod blob;
 mod clock;
 mod commit;
+pub mod crypt;
+mod derivation;
 mod error;
+mod fork;
 mod format;
 mod guard;
 mod kv;
 mod lock;
+mod mark;
 pub mod merge;
+mod outbox;
 mod pack;
 mod read;
 mod redb;
@@ -35,7 +40,11 @@ pub use backend::{BlobRecord, Bytes, Record, RecordEncoding, TxnMeta, TxnStatus}
 pub use blob::{BlobFile, BlobReader};
 pub use clock::{Clock, SystemClock, Waiter, civil_from_days, civil_from_tid, timestamp};
 pub use commit::{Encoded, Finished, IntentLocks, Observer, Txn};
+pub use derivation::{DerivationCheck, DerivationFinding, Derived, KindTotals, LIST_LIMIT};
 pub use error::{Result, ZoeError};
+pub use fork::ForkInfo;
+pub use format::declared::{Declared, Held, Mechanism, StoredFormat};
+pub use format::window::{WindowHeader, WindowState};
 pub use format::{Codec, Compression};
 pub use guard::SizeLimit;
 pub use kv::{
@@ -43,8 +52,16 @@ pub use kv::{
     SWEEP_INTERVAL, SWEEP_LIMIT, Swept,
 };
 pub use lock::LockCancel;
+pub use mark::{KeptRevision, MAX_OWNER_LEN, Mark, MarkCheck, MarkFinding, RestoredKept};
 pub use merge::{Mode, Reason, Resolution, Resolved, StructuralMerges};
-pub use pack::{ClassTotals, PackCap, PackReport};
+pub use outbox::{
+    BEHIND_LIMIT, Consumer, ConsumerState, DEFAULT_MAX_AGE, Message, OutboxCheck, OutboxFinding,
+    OutboxLimit, Published, READ_BYTES, READ_LIMIT, Subscribed, TXN_BYTES, TXN_MESSAGES,
+};
+pub use pack::{
+    ClassTotals, MAX_PACK_PAUSE, PackCap, PackReport, PackRevert, PackWaker, PackWindow,
+    WindowCheck, WindowFinding, WindowsClosed,
+};
 pub use read::{CurrentRecord, HistoryEntry, LoadedRecord, RecordInfo, Transactions, TxnInfo};
 pub use scrub::{Fault, Pace, Progress, Row, ScrubReport, Scrubbed, Space};
 pub use sequence::Sequence;

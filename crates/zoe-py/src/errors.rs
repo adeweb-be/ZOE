@@ -1,5 +1,7 @@
 //! The exceptions that `zoe.Storage` raises: the exceptions of ZODB,
-//! `zoe.WrongThread` and `zoe.storage.Unavailable`. The native client also raises `ClientDisconnected`
+//! `zoe.WrongThread`, `zoe.EncryptionKeyError`, `zoe.storage.Unavailable`,
+//! `zoe.storage.CorruptDerivation` and `zoe.storage.ConsumerDropped`. The
+//! native client also raises `ClientDisconnected`
 //! of ZEO, and `LockError` of `zc.lockfile` for a cache file that another
 //! open holds.
 //!
@@ -46,6 +48,9 @@ exception!(undo_error, "ZODB.POSException", "UndoError");
 exception!(unsupported, "ZODB.POSException", "Unsupported");
 exception!(wrong_thread, "zoe.storage", "WrongThread");
 exception!(unavailable, "zoe.storage", "Unavailable");
+exception!(corrupt_derivation, "zoe.storage", "CorruptDerivation");
+exception!(encryption_key_error, "zoe.storage", "EncryptionKeyError");
+exception!(consumer_dropped, "zoe.storage", "ConsumerDropped");
 exception!(
     client_disconnected_error,
     "ZEO.Exceptions",
@@ -96,6 +101,18 @@ pub(crate) fn unavailable_failure(py: Python<'_>, text: String) -> PyErr {
 /// at a snapshot that the text index refuses.
 pub(crate) fn read_conflict_failure(py: Python<'_>, text: String) -> PyErr {
     raise(read_conflict_error(py), (text,), None)
+}
+
+/// Return a `zoe.storage.CorruptDerivation` with the text `text`: a
+/// derivation that does not read (ADR 0064).
+pub(crate) fn corrupt_derivation_failure(py: Python<'_>, text: String) -> PyErr {
+    raise(corrupt_derivation(py), (text,), None)
+}
+
+/// Return a `zoe.storage.ConsumerDropped` with the text `text`: a
+/// consumer of the outbox that the sweep dropped (ADR 0064, section 4).
+pub(crate) fn consumer_dropped_failure(py: Python<'_>, text: String) -> PyErr {
+    raise(consumer_dropped(py), (text,), None)
 }
 
 /// Return a `StorageSystemError` of ZODB with the text `text`.
@@ -161,18 +178,33 @@ impl Failure {
             ZoeError::TextConflict { catalog } => {
                 conflict(py, conflict_error(py), catalog, None, None)
             }
-            ZoeError::InvalidKv(_) | ZoeError::InvalidText(_) => {
-                PyValueError::new_err(self.error.to_string())
-            }
+            ZoeError::InvalidKv(_)
+            | ZoeError::InvalidText(_)
+            | ZoeError::InvalidDerivation(_)
+            | ZoeError::NoRecord { .. }
+            | ZoeError::InvalidOutbox(_)
+            | ZoeError::InvalidMark(_)
+            | ZoeError::UnknownConsumer { .. } => PyValueError::new_err(self.error.to_string()),
+            ZoeError::CorruptDerivation { .. } => message(corrupt_derivation(py), &self.error),
+            ZoeError::KeyRequired
+            | ZoeError::NotEncrypted
+            | ZoeError::WrongKey { .. }
+            | ZoeError::KeySource(_) => message(encryption_key_error(py), &self.error),
+            ZoeError::Unsupported(_) => message(unsupported(py), &self.error),
+            ZoeError::ConsumerDropped { .. } => message(consumer_dropped(py), &self.error),
             ZoeError::Locked
             | ZoeError::Closed
             | ZoeError::Format(_)
+            | ZoeError::Fork(_)
             | ZoeError::ReadOnly
             | ZoeError::NotClosedCleanly
             | ZoeError::RepairFailed(_)
             | ZoeError::TooLarge { .. }
             | ZoeError::KvTooLarge { .. }
             | ZoeError::TextTooLarge { .. }
+            | ZoeError::OutboxTooLarge { .. }
+            | ZoeError::FeedPacked { .. }
+            | ZoeError::QuotaExceeded { .. }
             | ZoeError::MissingBlobDir { .. }
             | ZoeError::NotBlobDir { .. } => message(storage_error(py), &self.error),
             ZoeError::Halted
@@ -182,6 +214,9 @@ impl Failure {
             | ZoeError::CorruptSequence { .. }
             | ZoeError::CorruptKv { .. }
             | ZoeError::CorruptText { .. }
+            | ZoeError::CorruptMessage { .. }
+            | ZoeError::CorruptMark { .. }
+            | ZoeError::CorruptConsumer { .. }
             | ZoeError::Backend(_) => message(storage_system_error(py), &self.error),
         }
     }

@@ -3,7 +3,9 @@
 //!
 //! `open_folder` starts a background job that opens the index: it reads
 //! `loupe-index` in the store folder, brings it to the last transaction,
-//! or builds it, and writes it back. The job runs in a thread of the
+//! or builds it, and writes it back. For an encrypted store, the job
+//! builds the index in memory at each open and writes no file (ADR 0065,
+//! D8): `ReverseIndex::open` does it. The job runs in a thread of the
 //! blocking pool. It sends its progress as `job-progress` events with the
 //! job `index`, and the event `index-state` when it ends. While it runs,
 //! `inbound` gives `building` and no list, so a list is whole or absent.

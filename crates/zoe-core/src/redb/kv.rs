@@ -7,11 +7,11 @@ use std::ops::Bound::{self, Excluded, Included, Unbounded};
 
 use redb::{ReadableTable, TableDefinition, WriteTransaction};
 
-use super::write::main_frame;
+use super::write::new_frame;
 use super::{Db, KV_DURABLE, KV_EPHEMERAL, KV_EXPIRY, backend, open_optional};
 use crate::backend::Bytes;
 use crate::error::Result;
-use crate::format::{self, KeySpace};
+use crate::format::{self, Frames, KeySpace};
 use crate::kv::{Flavour, Swept};
 
 /// Return the table of the rows of the namespaces of `flavour`.
@@ -109,50 +109,64 @@ pub(super) fn has(db: &Db, flavour: Flavour) -> Result<bool> {
 }
 
 /// Stage the row `row` of the namespaces of `flavour` with `payload` in
-/// `txn`, as `WriteTxn::put_kv` tells.
+/// `txn`, as `WriteTxn::put_kv` tells. Return the change of the bytes of
+/// the rows.
 pub(super) fn put(
     txn: &WriteTransaction,
     flavour: Flavour,
     row: &[u8],
     payload: &[u8],
-) -> Result<()> {
-    let frame = main_frame(flavour.space(), row, payload);
-    let mut table = txn.open_table(table(flavour)).map_err(backend)?;
-    table.insert(row, frame.as_slice()).map_err(backend)?;
-    Ok(())
+    frames: &Frames,
+) -> Result<i64> {
+    let frame = new_frame(flavour.space(), row, frames, payload);
+    put_frame(txn, flavour, row, &frame)
 }
 
 /// Stage the row `row` of the namespaces of `flavour` in `txn` with
-/// `frame`, a frame that is ready, as it is.
+/// `frame`, a frame that is ready, as it is. Return the change of the
+/// bytes of the rows.
 pub(super) fn put_frame(
     txn: &WriteTransaction,
     flavour: Flavour,
     row: &[u8],
     frame: &[u8],
-) -> Result<()> {
+) -> Result<i64> {
     let mut table = txn.open_table(table(flavour)).map_err(backend)?;
-    table.insert(row, frame).map_err(backend)?;
-    Ok(())
+    let old = table
+        .insert(row, frame)
+        .map_err(backend)?
+        .map(|old| old.value().len());
+    Ok(super::rows::put(row.len(), frame.len(), old))
 }
 
 /// Stage the removal of the row `row` of the namespaces of `flavour` in
-/// `txn`.
-pub(super) fn remove(txn: &WriteTransaction, flavour: Flavour, row: &[u8]) -> Result<()> {
+/// `txn`. Return the change of the bytes of the rows.
+pub(super) fn remove(txn: &WriteTransaction, flavour: Flavour, row: &[u8]) -> Result<i64> {
     let mut table = txn.open_table(table(flavour)).map_err(backend)?;
-    table.remove(row).map_err(backend)?;
-    Ok(())
+    let old = table
+        .remove(row)
+        .map_err(backend)?
+        .map(|old| old.value().len());
+    Ok(super::rows::removed(row.len(), old))
 }
 
-/// Stage `key` in the index of the expiries in `txn`.
-pub(super) fn put_expiry(txn: &WriteTransaction, key: &[u8]) -> Result<()> {
+/// Stage `key` in the index of the expiries in `txn`. Return the change of
+/// the bytes of the rows.
+pub(super) fn put_expiry(txn: &WriteTransaction, key: &[u8]) -> Result<i64> {
     let mut index = txn.open_table(KV_EXPIRY).map_err(backend)?;
-    index.insert(key, ()).map_err(backend)?;
-    Ok(())
+    let old = index.insert(key, ()).map_err(backend)?.map(|_| 0);
+    Ok(super::rows::put(key.len(), 0, old))
 }
 
 /// Stage one sweep step at the time `now` in `txn`, as
-/// `WriteTxn::sweep_kv` tells.
-pub(super) fn sweep(txn: &WriteTransaction, now: u64, limit: usize) -> Result<Swept> {
+/// `WriteTxn::sweep_kv` tells. Return the step and the change of the bytes
+/// of the rows.
+pub(super) fn sweep(
+    txn: &WriteTransaction,
+    now: u64,
+    limit: usize,
+    frames: &Frames,
+) -> Result<(Swept, i64)> {
     let mut index = txn.open_table(KV_EXPIRY).map_err(backend)?;
     // A key of the index starts with its expiry, big-endian. So the
     // keys before the first key of `now + 1` have an expiry at or before
@@ -179,8 +193,10 @@ pub(super) fn sweep(txn: &WriteTransaction, now: u64, limit: usize) -> Result<Sw
     }
     let mut rows = txn.open_table(KV_EPHEMERAL).map_err(backend)?;
     let mut swept = Swept::default();
+    let mut change = 0;
     for key in &keys {
-        index.remove(key.as_slice()).map_err(backend)?;
+        let old = index.remove(key.as_slice()).map_err(backend)?.map(|_| 0);
+        change += super::rows::removed(key.len(), old);
         swept.taken += 1;
         let Some((_, row)) = format::split_kv_expiry_key(key) else {
             continue;
@@ -190,7 +206,8 @@ pub(super) fn sweep(txn: &WriteTransaction, now: u64, limit: usize) -> Result<Sw
         };
         // A row that fails its checksum stays, as evidence. A row that a
         // later write refreshed has a later expiry, and stays too.
-        let expired = format::decode_frame(KeySpace::KvEphemeral, row, &bytes)
+        let expired = frames
+            .decode(KeySpace::KvEphemeral, row, &bytes)
             .ok()
             .and_then(|frame| {
                 format::decode_kv_ephemeral(&frame.data)
@@ -199,9 +216,13 @@ pub(super) fn sweep(txn: &WriteTransaction, now: u64, limit: usize) -> Result<Sw
             })
             .is_some_and(|expiry| expiry <= now);
         if expired {
-            rows.remove(row).map_err(backend)?;
+            let old = rows
+                .remove(row)
+                .map_err(backend)?
+                .map(|old| old.value().len());
+            change += super::rows::removed(row.len(), old);
             swept.removed += 1;
         }
     }
-    Ok(swept)
+    Ok((swept, change))
 }

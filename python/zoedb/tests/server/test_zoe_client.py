@@ -52,6 +52,8 @@ def test_the_zoeclient_section_takes_every_key_of_zeoclient():
         "early-locks",
         "early-lock-classes",
         "prefetch-references",
+        "read-sets",
+        "read-sets-limit",
         "native-reader",
     }
 
@@ -760,6 +762,9 @@ def test_the_native_client_declares_the_extensions_of_the_client_of_zeo():
         "server_writes",
         "catalog_query",
         "text",
+        "derivations",
+        "outbox",
+        "marks",
     )
     traces = "trace_context" in zoe.zeo._NATIVE_EXTENSIONS
     assert traces == (zoe.zeo._PROPAGATOR is not None)

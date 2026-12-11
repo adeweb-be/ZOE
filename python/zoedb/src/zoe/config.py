@@ -7,19 +7,30 @@ as their storage. The `zoe` entry point of `zodburi.resolvers` names
 
 `<zoeclient>` opens a `zoe.zeo.ClientStorage`. It takes every key of
 `<zeoclient>`, with the same values, `wait-timeout`, `native`,
-`early-locks`, `early-lock-classes`, `prefetch-references` and
-`native-reader`, and an `<ssl>` section with the keys of the `<ssl>` section of ZEO's
-`<clientstorage>`. Only `prefetch-references` has an environment twin,
-`ZOE_PREFETCH_REFERENCES`, which `zoe.zeo.ClientStorage` reads too; the
-other keys have none, as `<zeoclient>` has none.
+`early-locks`, `early-lock-classes`, `prefetch-references`, `read-sets`,
+`read-sets-limit` and `native-reader`, and an `<ssl>` section with the keys
+of the `<ssl>` section of ZEO's `<clientstorage>`. Only
+`prefetch-references`, `read-sets` and `read-sets-limit` have an
+environment twin, `ZOE_PREFETCH_REFERENCES`, `ZOE_READ_SETS` and
+`ZOE_READ_SETS_LIMIT`, which `zoe.zeo.ClientStorage` reads too; the other
+keys have none, as `<zeoclient>` has none.
 
 The keys are in kebab-case. The query of the URI takes the same keys with
 the same values. Each key has an environment variable, its twin: `ZOE_` and
 the key in upper case, with `_` for `-`. The twin gives the value of a key
 only when the section does not set it. The URI does not read the twins. An
-empty value counts as not set. ZConfig gives each value of the section as
-text, and this module converts the section, the twins and the URI with the
-same converters.
+empty value counts as not set.
+
+`encryption-key-file` and `encryption-key-command` name the source of the
+wrapping key of an encrypted store (ADR 0065, section 6). The section does
+not read their twins: `zoe.Storage` reads the environment itself when no
+source is named, so that `ZOE_ENCRYPTION_KEY`, the key text, takes part in
+the same rule. A source that the section or the URI names wins over the
+environment, and two sources of the environment raise
+`EncryptionKeyError`. `zoe.Storage` reads the twin of `plain-blob-dir`,
+`ZOE_PLAIN_BLOB_DIR`, itself too (ADR 0065, section 8). ZConfig gives each
+value of the section as text, and this module converts the section, the
+twins and the URI with the same converters.
 """
 
 import os
@@ -28,6 +39,8 @@ import urllib.parse
 
 from ZConfig.datatypes import stock_datatypes
 from ZODB.config import BaseConfig
+
+from zoe import zodb
 
 # The backends that this version builds.
 BACKENDS = ("redb",)
@@ -113,6 +126,51 @@ def cache_size(value):
     return size
 
 
+def size_limit(value):
+    """Return a size limit of the store, in bytes, as ZConfig's byte-size
+    gives it, such as 16MB. Refuse 0 and less."""
+    size = stock_datatypes["byte-size"](value)
+    if size <= 0:
+        raise ValueError("a size limit is 1 byte or more")
+    return size
+
+
+def staging_memory(value):
+    """Return the staged pickles that one transaction keeps in memory, in
+    bytes, as ZConfig's byte-size gives them, such as 16MB. Refuse less
+    than 0."""
+    size = stock_datatypes["byte-size"](value)
+    if size < 0:
+        raise ValueError("the staging memory is 0 or more bytes")
+    return size
+
+
+def quota(value):
+    """Return the quota of the store, in bytes, as ZConfig's byte-size
+    gives it, such as 10GB. Refuse 0 and less."""
+    size = stock_datatypes["byte-size"](value)
+    if size <= 0:
+        raise ValueError("a quota is 1 byte or more")
+    return size
+
+
+def read_sets(value):
+    """Return the share of the transactions that send their read set: a
+    number from 0 to 1."""
+    return zodb.read_sets_rate(stock_datatypes["float"](value))
+
+
+def read_sets_limit(value):
+    """Return the most pairs of one read set: an int from 1 to 4,000."""
+    return zodb.read_sets_limit(stock_datatypes["integer"](value))
+
+
+def outbox_max_age(value):
+    """Return the bound of the outbox, in seconds, as ZConfig's
+    time-interval gives it, such as 7d. Refuse a negative time."""
+    return seconds(value)
+
+
 def catalog_memory(value):
     """Return the bound of the catalog mirrors of the store, in bytes, as
     ZConfig's byte-size gives it, such as 2GB. Refuse 0 and less."""
@@ -127,6 +185,30 @@ def count(value):
     number = stock_datatypes["integer"](value)
     if number < 0:
         raise ValueError(f"{value!r} is not a count, 0 or more")
+    return number
+
+
+def pack_step(value):
+    """Return the most rows of one step of a pack: an int, 1 or more."""
+    number = count(value)
+    if number < 1:
+        raise ValueError("a step of a pack holds 1 row or more")
+    return number
+
+
+# The longest pause after a step of a pack, in milliseconds.
+MAX_PACK_PAUSE = 1000
+
+
+def pack_pause(value):
+    """Return the pause after a step of a pack, in milliseconds: an int
+    from 0 to 1,000."""
+    number = count(value)
+    if number > MAX_PACK_PAUSE:
+        raise ValueError(
+            f"{value!r}: a pause after a step of a pack is 0 to "
+            f"{MAX_PACK_PAUSE} milliseconds"
+        )
     return number
 
 
@@ -157,19 +239,45 @@ KEYS = {
     "early-lock-classes": class_names,
     "read-only": stock_datatypes["boolean"],
     "pack-gc": stock_datatypes["boolean"],
+    "pack-retention": count,
+    "pack-step": pack_step,
+    "pack-pause": pack_pause,
     "compression": compression,
     "cache-size": cache_size,
+    "max-record-size": size_limit,
+    "max-transaction-size": size_limit,
+    "max-blob-size": size_limit,
+    "staging-memory": staging_memory,
+    "quota": quota,
+    "outbox-max-age": outbox_max_age,
     "structural-merges": merge_mode,
     "structural-merge-class": class_modes,
     "posting-dicts": merge_mode,
     "resolution-log": stock_datatypes["string"],
+    "read-sets": read_sets,
+    "read-sets-limit": read_sets_limit,
+    "conflict-log": stock_datatypes["string"],
+    "conflict-log-size": size_limit,
     "native-reader": stock_datatypes["boolean"],
     "catalog-memory": catalog_memory,
     "catalog-window-tids": window_tids,
     "catalog-window-seconds": seconds,
     "catalog-rebase-rows": count,
     "catalog-wait": seconds,
+    "encryption-key-file": stock_datatypes["string"],
+    "encryption-key-command": stock_datatypes["string"],
+    "plain-blob-dir": stock_datatypes["string"],
+    "plain-blob-cache-size": cache_size,
 }
+
+# The keys of the source of the wrapping key. `zoe.Storage` and `zoe
+# serve` read their twins, and `ZOE_ENCRYPTION_KEY`, themselves.
+KEY_SOURCES = ("encryption-key-file", "encryption-key-command")
+
+# The keys whose twins `zoe.Storage` reads itself, so the section does not
+# read them: the key sources and the directory of the plain blob directory
+# (ADR 0065, section 8).
+OWN_TWINS = (*KEY_SOURCES, "plain-blob-dir")
 
 # The keys that a section and a URI can give more than once. Their values
 # add up.
@@ -213,6 +321,25 @@ def prefetch_references(value):
         raise ValueError(f"{name}={text!r}: {error}") from None
 
 
+def client_read_sets(rate, limit):
+    """Return the settings `read-sets` and `read-sets-limit` of a client.
+
+    `rate` and `limit` are the values of the section or of the caller, or
+    None when neither sets them. Then their twins, `ZOE_READ_SETS` and
+    `ZOE_READ_SETS_LIMIT`, give them, and without a twin the default
+    applies: 0 and 4,000. An empty twin counts as not set.
+    """
+    found = []
+    for key, value in (("read-sets", rate), ("read-sets-limit", limit)):
+        if value is None:
+            name = twin(key)
+            text = os.environ.get(name, "")
+            if text:
+                value = convert(key, text, f"{name}={text!r}")
+        found.append(value)
+    return zodb.read_sets_rate(found[0]), zodb.read_sets_limit(found[1])
+
+
 def open_storage(settings):
     """Open a `zoe.Storage` with settings, a dict of converted values.
 
@@ -226,6 +353,9 @@ def open_storage(settings):
         raise ValueError(f"<zoe> needs path, or the {twin('path')} variable")
     blob_dir = settings.get("blob-dir")
     resolution_log = settings.get("resolution-log")
+    conflict_log = settings.get("conflict-log")
+    key_file = settings.get("encryption-key-file")
+    plain_blob_dir = settings.get("plain-blob-dir")
     return zoe.Storage(
         os.path.expanduser(path),
         read_only=settings.get("read-only", False),
@@ -234,18 +364,35 @@ def open_storage(settings):
         early_lock_classes=settings.get("early-lock-classes"),
         blob_dir=os.path.expanduser(blob_dir) if blob_dir else None,
         pack_gc=settings.get("pack-gc", True),
+        pack_retention=settings.get("pack-retention", 0),
+        pack_step=settings.get("pack-step"),
+        pack_pause=settings.get("pack-pause"),
         compression=settings.get("compression"),
         cache_size=settings.get("cache-size"),
+        max_record_size=settings.get("max-record-size"),
+        max_transaction_size=settings.get("max-transaction-size"),
+        max_blob_size=settings.get("max-blob-size"),
+        staging_memory=settings.get("staging-memory"),
+        quota=settings.get("quota"),
+        outbox_max_age=settings.get("outbox-max-age"),
         structural_merges=settings.get("structural-merges"),
         structural_merge_classes=settings.get("structural-merge-class"),
         posting_dicts=settings.get("posting-dicts"),
         resolution_log=os.path.expanduser(resolution_log) if resolution_log else None,
+        read_sets=settings.get("read-sets"),
+        read_sets_limit=settings.get("read-sets-limit"),
+        conflict_log=os.path.expanduser(conflict_log) if conflict_log else None,
+        conflict_log_size=settings.get("conflict-log-size"),
         native_reader=settings.get("native-reader", True),
         catalog_memory=settings.get("catalog-memory"),
         catalog_window_tids=settings.get("catalog-window-tids"),
         catalog_window_seconds=settings.get("catalog-window-seconds"),
         catalog_rebase_rows=settings.get("catalog-rebase-rows"),
         catalog_wait=settings.get("catalog-wait"),
+        encryption_key_file=os.path.expanduser(key_file) if key_file else None,
+        encryption_key_command=settings.get("encryption-key-command"),
+        plain_blob_dir=os.path.expanduser(plain_blob_dir) if plain_blob_dir else None,
+        plain_blob_cache_size=settings.get("plain-blob-cache-size"),
     )
 
 
@@ -268,7 +415,7 @@ class ZoeStorage(BaseConfig):
                 given = None
             text = given
             source = f"<zoe> {key} {text!r}"
-            if not text:
+            if not text and key not in OWN_TWINS:
                 text = os.environ.get(twin(key), "")
                 source = f"{twin(key)}={text!r}"
             if text:
@@ -311,10 +458,11 @@ class ZoeClient(BaseConfig):
     `wait-timeout` as `wait_timeout`, `native` as `native`,
     `early-locks` and `early-lock-classes` as `early_locks` and
     `early_lock_classes`, `prefetch-references` as `_prefetch_references`,
-    None when the section does not set it, and `native-reader` as
-    `_native_reader`. It gives the `<ssl>` section as it is: the native
-    client reads its files, and ZEO's client gets the context that ZEO's
-    `<ssl>` section gives.
+    None when the section does not set it, `read-sets` and
+    `read-sets-limit` as `read_sets` and `read_sets_limit`, None when the
+    section does not set them, and `native-reader` as `_native_reader`. It
+    gives the `<ssl>` section as it is: the native client reads its files,
+    and ZEO's client gets the context that ZEO's `<ssl>` section gives.
     """
 
     def open(self):
@@ -355,6 +503,8 @@ class ZoeClient(BaseConfig):
             early_locks=config.early_locks,
             early_lock_classes=class_names(config.early_lock_classes or ""),
             _ssl_section=config.ssl,
+            read_sets=config.read_sets,
+            read_sets_limit=config.read_sets_limit,
             _prefetch_references=config.prefetch_references,
             _native_reader=config.native_reader,
             **options,

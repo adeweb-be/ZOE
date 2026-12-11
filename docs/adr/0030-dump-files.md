@@ -1,6 +1,6 @@
 # 0030. Dump files: a format of ZOE's own, one file per tid range
 
-Status: accepted. Amended by ADR 0060, section 6: the version `0x03` adds the entries `X`, `Y` and `C` of the text deltas after the records of each transaction, and a build that writes it refuses a dump of version `0x02`.
+Status: accepted. Amended by ADR 0060, section 6: the version `0x03` adds the entries `X`, `Y` and `C` of the text deltas after the records of each transaction, and a build that writes it refuses a dump of version `0x02`. Amended by ADR 0066, section 10: the version `0x04` adds, after the durable rows and before the transactions, every mark and every kept revision at `last`, each kind in key order: `M` (`0x4D`, a mark: the oid and the tid, 8 bytes each; the owner, as a byte string of 1 to 255 bytes of UTF-8; the tid of the commit that set it, 8 bytes), `P` (`0x50`, a kept revision: the oid, the tid and the pack tid, 8 bytes each; the pickle, as a byte string, never empty) and `Q` (`0x51`, a kept revision with its blob: the fields of `P`, then the blob size, 8 bytes, the BLAKE3 hash of the blob, 32 bytes, and the blob bytes). A mark is set at or after its revision and at or before `last`; a kept revision is packed at or after its tid and at or before `last`. A restore writes the marks and the kept revisions of the last dump of the chain, and leaves out a kept revision whose record an earlier dump holds: that record is the same revision. `zoe verify --backup` reads `records` only, so a kept revision is a record that a pack removed. A build that writes the version `0x04` refuses a dump of version `0x02` or `0x03` with a message that asks for a new full dump in a new directory. Amended by ADR 0065, section 11: the sealed dump of an encrypted store (see "Amendment (ZOE-338): sealed dumps").
 
 ## Context
 
@@ -57,6 +57,7 @@ A reader refuses a file that breaks a rule, a blob that does not match its hash,
 - `zoe backup` creates `DIR` when it is missing, and takes the `flock` on a descriptor of `DIR`, so the lock adds no file. It removes the `.tmp` files of a stopped backup. A chain with a missing dump or an overlap fails the backup. The pack watermark never excuses a last tid of the dumps that the store does not have. The backup syncs the dump, renames it, then syncs `DIR`. A failed backup removes its `.tmp` file.
 - `zoe restore` refuses a target that is not a directory. Its hash pass reads no length, so a damaged length allocates nothing. It fails when the work directory `<STORE>.restore` exists. It restores with `tpc_begin_restore`, `restore` and `restore_blob`, and raises each sequence with `Sequence::restore_end`. It renames the work directory to the target, then syncs the parent directory. A crash leaves the work directory, never a store at the target.
 - `zoe verify --backup` writes nothing outside the scratch directory. It forgives a current record that the store lacks when its serial is at or before the pack watermark.
+- A revert of a pack (ADR 0066, section 3) gives back rows that a chain started during the window does not hold. So `zoe verify --backup` forgives a record, a transaction or a delta of the store that the chain lacks when it is at or before the last tid of the first dump of the chain, and a current record of the store at or before that tid when the copy has no record of its oid at its tid. A store that a commit after the first dump changed still differs.
 
 ## Consequences
 
@@ -78,3 +79,27 @@ A reader refuses a file that breaks a rule, a blob that does not match its hash,
 - **The record frame of ADR 0020 for each entry.** The dumps would follow each change of the store format. One hash for the file is enough.
 - **A dump as a directory with blob files.** The blobs are outside the hash of the file, and each needs an entry in a list.
 - **A copy of the redb file.** No incremental dump by tid range, and it depends on the page format of redb.
+
+## Amendment (ZOE-338): sealed dumps
+
+Status: accepted. ADR 0065, section 11, decides it. The dump of an encrypted store is a sealed dump. A plain dump keeps the layout above.
+
+**The file.** The content of a sealed dump is a whole plain dump of the version that the build writes: its magic, its header, its entries, its end tag and its hash. With the version `0x04`, the entries `M`, `P` and `Q` of the marks and the kept revisions are inside it, and so is the blob of each kept revision. That plain dump never reaches a file in plain bytes, the `.tmp` file included. The name of a sealed dump is the name of a plain dump.
+
+| Part | Bytes |
+| --- | --- |
+| magic | `ZOESDMP`, then the version `0x01`: 8 bytes |
+| header | `after`, 8 bytes; `last`, 8 bytes; the dump key, wrapped: 70 bytes |
+| chunks | the plain dump in chunks of 65,536 bytes, the last chunk with the rest (at least 1 byte, because a plain dump is never empty); each chunk sealed with AES-256-GCM under the dump key, followed by its tag of 16 bytes |
+| trailer | the BLAKE3 hash of every byte before it: 32 bytes |
+
+- The dump key is 32 random bytes, one for each dump. The wrapped key has the form of the row `encryption` (ADR 0065, "What format 5 declares"): the version `0x01`, the algorithm `0x01`, the key id of the wrapping key (8 bytes), a random nonce (12 bytes), the sealed dump key (32 bytes) and its tag (16 bytes). Its associated data is the 19 bytes `ZOE sealed dump key`, then bytes 0 to 9 of the wrapped key. So the key id is at bytes 26 to 33 of the file.
+- The nonce of chunk `i` is 7 zero bytes, `i` as a u32 big-endian, then 1 for the last chunk and 0 for the others: the nonce of a chunk of a sealed blob file (ADR 0065, section 8). The associated data of each chunk is the 94 bytes of the magic and the header. So a chunk moved to another place or into another dump fails its tag, and a file cut after a chunk has no last chunk.
+- A sealed dump of a plain dump of `n` bytes has 94 + `n` + 16 × ⌈`n` / 65,536⌉ + 32 bytes.
+- `after` and `last` of the header are those of the file name and of the plain dump inside. A dump file holds the wrapped dump key, never the wrapping key.
+
+**The chain.** A chain holds one kind of dump, plain or sealed, and one key id. A reader of the chain reads `after`, `last` and the key id of a sealed dump without the key. A dump of another kind or of another key id than the full dump breaks the chain, as a missing dump does. `zoe backup` of an encrypted store writes a sealed dump under the wrapping key that opened the store, and of a plain store a plain dump. Plain dumps and an encrypted store, or sealed dumps and a plain store, fail the backup. A last dump whose key id is not the key id of the key of the store fails it too, and the message names both key ids. Both refusals write nothing, also when nothing is new, and ask for a new full dump in a new directory. So a `zoe rekey` starts a new chain.
+
+**The restore.** `zoe restore` checks the trailer of each sealed dump without the key, in its pass of the hashes. Sealed dumps without a key fail with `KeyRequired` before the restore reads a dump. With another key, the restore fails with `WrongKey` after the pass of the hashes, so a damaged key id is a damaged dump. Neither creates the work directory. With the key, the restore opens each chunk and reads the plain dump in it with the rules above, the check of its hash included, and makes a store encrypted under that key. A chunk that does not open fails the restore as a damaged dump. Plain dumps with a key give an encrypted store, and without a key a plain store. `zoe verify --backup` of sealed dumps needs the key, and its copy in the scratch directory is encrypted under it.
+
+**Versions.** A change of the sealed form takes the next version of `ZOESDMP`, and a change of the plain dump the next version of `ZOEDUMP`. A build reads only the versions that it writes: a sealed dump of another version breaks the chain, and a sealed dump whose plain dump has another version fails the restore as a plain dump of that version does. The version `0x04` of the plain dump (ADR 0066, section 10) does not change the sealed form, so a sealed dump stays `ZOESDMP` `0x01`.

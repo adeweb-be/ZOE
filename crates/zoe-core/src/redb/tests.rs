@@ -27,8 +27,8 @@ fn empty() -> RedbBackend {
     let db = redb::Builder::new()
         .create_with_backend(InMemoryBackend::new())
         .unwrap();
-    RedbBackend::initialise(&db).unwrap();
-    RedbBackend::open(db).unwrap()
+    RedbBackend::initialise(&db, None).unwrap();
+    RedbBackend::open(db, Given::Nothing).unwrap()
 }
 
 /// Return the record frame of the row `key` with the codec byte `codec` and a
@@ -280,7 +280,7 @@ fn the_last_transaction_row_raises_a_damaged_last_tid() {
         .unwrap();
     txn.commit().unwrap();
 
-    let reopened = RedbBackend::open_db(backend.db, false).unwrap().0;
+    let reopened = RedbBackend::open_db(backend.db, Purpose::Use, Given::Nothing).unwrap();
     assert_eq!(reopened.last_tid(), Tid(500));
 }
 
@@ -306,7 +306,7 @@ fn a_last_row_under_a_damaged_key_does_not_raise_the_last_tid() {
     }
     txn.commit().unwrap();
 
-    let reopened = RedbBackend::open_db(backend.db, false).unwrap().0;
+    let reopened = RedbBackend::open_db(backend.db, Purpose::Use, Given::Nothing).unwrap();
     assert_eq!(reopened.last_tid(), Tid(500));
 }
 
@@ -334,14 +334,20 @@ fn a_corrupt_transaction_row_names_its_tid() {
 }
 
 #[test]
-fn a_replaced_row_keeps_its_branch_and_its_previous_serial() {
+fn a_replaced_row_keeps_its_previous_serial() {
     let backend = empty();
     let tid = Tid(5);
     commit_txn(&backend, tid);
-    // A row of another branch, with a previous serial.
+    // A row with a previous serial.
     let key = format::txn_key(tid);
     let row = backend.iter_txns(tid, tid).next().unwrap().unwrap();
-    let frame = format::encode_frame(KeySpace::Txns, &key, 7, Tid(3), &format::encode_txn(&row));
+    let frame = format::encode_frame(
+        KeySpace::Txns,
+        &key,
+        format::MAIN_BRANCH,
+        Tid(3),
+        &format::encode_txn(&row),
+    );
     let txn = backend.database().begin_write().unwrap();
     txn.open_table(TXNS)
         .unwrap()
@@ -362,11 +368,40 @@ fn a_replaced_row_keeps_its_branch_and_its_previous_serial() {
     let txns = txn.open_table(TXNS).unwrap();
     let stored = txns.get(&key).unwrap().unwrap();
     let frame = format::decode_frame(KeySpace::Txns, &key, stored.value()).unwrap();
-    assert_eq!((frame.branch, frame.prev), (7, Tid(3)));
+    assert_eq!((frame.branch, frame.prev), (format::MAIN_BRANCH, Tid(3)));
     let replaced = format::decode_txn(tid, &frame.data).unwrap();
     assert_eq!(replaced.oid_count, 4);
     assert_eq!(replaced.user, row.user);
     assert_eq!(backend.last_tid(), tid);
+}
+
+#[test]
+fn a_row_of_another_branch_is_not_replaced() {
+    let backend = empty();
+    let tid = Tid(5);
+    commit_txn(&backend, tid);
+    // The frame of a fork: the branch id 7.
+    let key = format::txn_key(tid);
+    let row = backend.iter_txns(tid, tid).next().unwrap().unwrap();
+    let frame = format::encode_frame(KeySpace::Txns, &key, 7, Tid(3), &format::encode_txn(&row));
+    let txn = backend.database().begin_write().unwrap();
+    txn.open_table(TXNS)
+        .unwrap()
+        .insert(&key, frame.as_slice())
+        .unwrap();
+    txn.commit().unwrap();
+
+    let mut write = backend.begin_write().unwrap();
+    let err = write
+        .replace_txn(&TxnMeta {
+            oid_count: 4,
+            ..row.clone()
+        })
+        .unwrap_err();
+    assert!(
+        matches!(err, ZoeError::CorruptTxn { tid: t } if t == tid),
+        "{err:?}"
+    );
 }
 
 #[test]
@@ -490,7 +525,7 @@ fn a_store_without_the_blobs_table_has_no_blob_record() {
     }
     txn.commit().unwrap();
 
-    let backend = RedbBackend::open(db).unwrap();
+    let backend = RedbBackend::open(db, Given::Nothing).unwrap();
     assert_eq!(backend.load_blob(Oid(1), Tid(5)).unwrap(), None);
     let mut write = backend.begin_write().unwrap();
     write.put_blob(Oid(1), Tid(5), &blob()).unwrap();
@@ -546,8 +581,8 @@ fn backend_in(vfs: &MemVfs) -> RedbBackend {
     let db = redb::Builder::new()
         .create_with_backend(vfs.file("db"))
         .unwrap();
-    RedbBackend::initialise(&db).unwrap();
-    RedbBackend::open(db)
+    RedbBackend::initialise(&db, None).unwrap();
+    RedbBackend::open(db, Given::Nothing)
         .unwrap()
         .with_compression(Compression::None)
 }
@@ -589,7 +624,7 @@ fn with_damage(
     target.write(0, &damaged).unwrap();
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let db = redb::Builder::new().create_with_backend(target).ok()?;
-        check(&RedbBackend::open(db).ok()?);
+        check(&RedbBackend::open(db, Given::Nothing).ok()?);
         Some(())
     }));
 }
@@ -1155,7 +1190,7 @@ fn a_store_without_the_transaction_index_does_not_open() {
     }
     txn.commit().unwrap();
 
-    let error = RedbBackend::open(db).err();
+    let error = RedbBackend::open(db, Given::Nothing).err();
     assert!(
         matches!(&error, Some(ZoeError::Format(message)) if message.contains("transaction index")),
         "{error:?}"
@@ -1244,7 +1279,7 @@ fn every_crash_image_keeps_the_index_and_the_records_together() {
         let db = redb::Builder::new()
             .create_with_backend(image.vfs().file("zoe.redb"))
             .unwrap_or_else(|e| panic!("{image:?} does not open: {e}"));
-        let backend = RedbBackend::open(db).unwrap();
+        let backend = RedbBackend::open(db, Given::Nothing).unwrap();
         let tids = assert_consistent(&backend, image);
         // A commit is whole or absent, and no acknowledged commit is
         // lost.
@@ -1278,7 +1313,7 @@ fn a_sequence_row_round_trips_and_changes_no_meta_row() {
     assert_eq!(backend.last_tid(), Tid::ZERO);
     assert_eq!(backend.next_oid().unwrap(), Oid(1));
 
-    let reopened = RedbBackend::open_db(backend.db, false).unwrap().0;
+    let reopened = RedbBackend::open_db(backend.db, Purpose::Use, Given::Nothing).unwrap();
     assert_eq!(reopened.last_tid(), Tid::ZERO);
     assert_eq!(reopened.sequence_end("intids").unwrap(), Some(101));
 }
@@ -1304,7 +1339,7 @@ fn a_store_without_the_sequences_table_has_no_sequence_row() {
     }
     txn.commit().unwrap();
 
-    let backend = RedbBackend::open(db).unwrap();
+    let backend = RedbBackend::open(db, Given::Nothing).unwrap();
     assert_eq!(backend.sequence_end("intids").unwrap(), None);
     assert!(backend.sequence_names().unwrap().is_empty());
     commit_sequence(&backend, "intids", 101);
@@ -1364,7 +1399,7 @@ fn a_sequence_name_that_is_not_utf8_fails_the_list_without_a_panic() {
     target.set_len(file.len() as u64).unwrap();
     target.write(0, &file).unwrap();
     let db = redb::Builder::new().create_with_backend(target).unwrap();
-    let backend = RedbBackend::open(db).unwrap();
+    let backend = RedbBackend::open(db, Given::Nothing).unwrap();
 
     let error = backend.sequence_names().unwrap_err();
     assert!(matches!(error, ZoeError::Backend(_)), "{error}");
@@ -1434,4 +1469,100 @@ fn a_sequence_row_of_a_newer_format_is_a_format_error() {
         matches!(&error, Err(ZoeError::Format(message)) if message.contains("header byte 2")),
         "{error:?}"
     );
+}
+
+/// Open the store in `vfs` with the clock `clock`, and return it with its
+/// number after the walk of its tables.
+fn counted(vfs: &MemVfs, clock: &crate::testing::ManualClock) -> (Store, u64) {
+    let options = crate::store::Options {
+        pack_gc: false,
+        ..crate::store::Options::default()
+    };
+    let store = Store::open_full(vfs.clone(), clock.clone(), options).unwrap();
+    let bytes = store.count_stored_bytes().unwrap();
+    (store, bytes)
+}
+
+#[test]
+fn the_number_follows_each_kind_of_write_and_equals_a_new_walk() {
+    use crate::kv::Flavour;
+    use std::time::Duration;
+
+    let vfs = MemVfs::new();
+    let clock = crate::testing::ManualClock::new();
+    let (store, empty) = counted(&vfs, &clock);
+    let catalog = Oid(1);
+    let oid = store.new_oid().unwrap();
+    let minute = Some(Duration::from_secs(60));
+
+    // Records, keys of both flavours, text deltas and a sequence.
+    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+    txn.store(oid, Tid::ZERO, &[7; 3000]).unwrap();
+    for key in [&b"a"[..], b"b", b"c"] {
+        txn.kv_set(Flavour::Ephemeral, "sessions", key, &[1; 200], minute)
+            .unwrap();
+        txn.kv_set(Flavour::Durable, "registry", key, &[2; 300], None)
+            .unwrap();
+    }
+    let before = Tid(store.last_transaction().0 + 1);
+    for rid in 1..=3 {
+        txn.text_set(catalog, "Title", rid, "en", "the words of a title", before)
+            .unwrap();
+        txn.text_set(catalog, "Body", rid, "en", "the words of a body", before)
+            .unwrap();
+    }
+    txn.vote().unwrap();
+    let serial = txn.finish().unwrap();
+    store.sequence("intids").next().unwrap();
+    let full = store.stored_bytes();
+    assert!(full > empty + 3000 + 6 * 200, "{full}, empty {empty}");
+
+    // A fold, then changes that the log holds: a longer value over a
+    // shorter one, removals of rows, an unindex and a clear.
+    store.fold().unwrap();
+    assert_eq!(store.stored_bytes(), full);
+    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+    txn.store(oid, serial, &[8; 1000]).unwrap();
+    txn.kv_set(Flavour::Durable, "registry", b"a", &[3; 900], None)
+        .unwrap();
+    txn.kv_delete(Flavour::Durable, "registry", b"b").unwrap();
+    txn.kv_delete(Flavour::Ephemeral, "sessions", b"c").unwrap();
+    let before = Tid(store.last_transaction().0 + 1);
+    txn.text_set(
+        catalog,
+        "Title",
+        1,
+        "en",
+        "a much longer title than the first",
+        before,
+    )
+    .unwrap();
+    txn.text_unindex(catalog, "Title", 2, before).unwrap();
+    txn.text_clear(catalog, "Body").unwrap();
+    txn.vote().unwrap();
+    let last = txn.finish().unwrap();
+    // The log counts each row of a commit in full, and a removal as 0,
+    // until the fold writes the commit. So the number of a backlog is at
+    // or over the number after the fold.
+    let logged = store.stored_bytes();
+    store.fold().unwrap();
+    let bytes = store.stored_bytes();
+    assert!(logged >= bytes, "{logged}, folded {bytes}");
+    drop(store);
+    let (store, walked) = counted(&vfs, &clock);
+    assert_eq!(walked, bytes);
+
+    // A fold of the changes, a sweep of the expired keys and a pack.
+    store.fold().unwrap();
+    clock.advance(Duration::from_secs(120));
+    // The delete of "c" left its key in the index of the expiries.
+    assert_eq!(store.sweep(1000).unwrap().taken, 3);
+    store.pack(last).unwrap();
+    store.sequence("intids").next().unwrap();
+    store.fold().unwrap();
+    let bytes = store.stored_bytes();
+    assert!(bytes < walked, "{bytes}, before {walked}");
+    drop(store);
+    let (_, walked) = counted(&vfs, &clock);
+    assert_eq!(walked, bytes);
 }

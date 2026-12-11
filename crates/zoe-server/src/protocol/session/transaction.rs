@@ -9,8 +9,10 @@ use zoe_core::{BlobFile, Compression, Finished, IntentLocks, Oid, Store, Tid, Tx
 use zoe_wire::p64;
 
 use super::args::{
-    Args, ArgsMut, bin_of, flavour_of, serial_of, store_serial, str_of, text_bytes, ttl_of, u64_of,
+    Args, ArgsMut, bin_of, flavour_of, optional_tid, serial_of, store_serial, str_of, text_bytes,
+    ttl_of, u64_of,
 };
+use super::conflicts::Notes;
 use super::maintenance::Mark;
 use super::{Fault, Outcome, Session};
 use crate::protocol::catalog;
@@ -92,6 +94,9 @@ pub(super) struct Open {
     /// storage, or `None` for a transaction that did not begin. A drain
     /// waits for a marked transaction whose first vote passed.
     pub(super) mark: Option<Mark>,
+    /// What the transaction keeps for the record of a conflict, when the
+    /// storage has a conflict log (ADR 0068).
+    pub(super) notes: Option<Box<Notes>>,
 }
 
 impl Open {
@@ -319,6 +324,9 @@ impl Transaction {
             Some(Op::TextSet) => self.text_set(args),
             Some(Op::TextUnindex) => self.text_unindex(args),
             Some(Op::TextClear) => self.text_clear(args),
+            Some(Op::OutboxPut) => self.outbox_put(args),
+            Some(Op::KeepRevision) => self.keep_revision(args),
+            Some(Op::ReleaseRevision) => self.release_revision(args),
             Some(Op::Undoa) => self.undoa(args),
             Some(Op::Vote) => self.vote(args),
             Some(Op::TpcFinish) => return self.tpc_finish(&*call),
@@ -370,6 +378,13 @@ impl Transaction {
             {
                 intents.release();
             }
+            let storage = &self.session.storage;
+            let notes = match (&storage.conflict_log, &txn) {
+                (Some(log), Ok(_)) => {
+                    Some(Box::new(Notes::new(log, &storage.name, args.values.get(3))))
+                }
+                _ => None,
+            };
             self.open = Some(Open {
                 id: id.clone(),
                 txn,
@@ -381,6 +396,7 @@ impl Transaction {
                 undos: Vec::new(),
                 voted: false,
                 mark,
+                notes,
             });
         }
         Ok(Value::Nil)
@@ -489,7 +505,8 @@ impl Transaction {
     fn storea(&mut self, args: ArgsMut<'_>) -> Result<Value, Fault> {
         let [oid, serial, data, id] = args.exactly::<4>()?;
         let mut staged = None;
-        self.current(id)?.stage(|txn| {
+        let open = self.current(id)?;
+        open.stage(|txn| {
             let (oid, serial) = (Oid(u64_of(oid)?), store_serial(serial)?);
             let Value::Binary(data) = data else {
                 return Err(Fault::type_error("data is not bytes"));
@@ -498,6 +515,12 @@ impl Transaction {
             staged = Some((oid, std::mem::take(data)));
             Ok(())
         });
+        // A store between the two votes resolves a listed conflict.
+        if let (Some((oid, _)), Some(notes)) = (&staged, open.notes.as_deref_mut())
+            && open.listed > 0
+        {
+            notes.stored(*oid);
+        }
         if let Some((oid, data)) = staged {
             self.queue(oid, data);
         }
@@ -560,7 +583,19 @@ impl Transaction {
     /// a shared lock on `oid`, and a stale serial fails the vote with
     /// `ReadConflictError`.
     fn check_current_serial(&mut self, args: Args<'_>) -> Result<Value, Fault> {
-        self.stage_serial(args, Txn::check_current_serial)
+        let [oid, serial, id] = args.exactly::<3>()?;
+        let open = self.current(id)?;
+        let mut noted = None;
+        open.stage(|txn| {
+            let (oid, serial) = (Oid(u64_of(oid)?), serial_of(serial)?);
+            txn.check_current_serial(oid, serial)?;
+            noted = Some((oid, serial));
+            Ok(())
+        });
+        if let (Some((oid, serial)), Some(notes)) = (noted, open.notes.as_deref_mut()) {
+            notes.read_current(oid, serial);
+        }
+        Ok(Value::Nil)
     }
 
     /// Stage a deletion of `oid`. The vote checks `serial` as it does for
@@ -670,6 +705,47 @@ impl Transaction {
             let catalog = Oid(u64_of(catalog)?);
             let index = str_of(index, "index id")?;
             Ok(txn.text_clear(catalog, index)?)
+        });
+        Ok(Value::Nil)
+    }
+
+    /// Stage a message of the outbox in the open transaction (ADR 0064,
+    /// section 9): `outbox_put(topic, payload)`, both bin. The call has no
+    /// reply: an error fails the vote, as an error of `kv_set` does.
+    fn outbox_put(&mut self, args: Args<'_>) -> Result<Value, Fault> {
+        let [topic, payload] = args.exactly::<2>()?;
+        self.opened(args.method)?.stage(|txn| {
+            let topic = super::outbox::topic_of(topic)?;
+            let payload = bin_of(payload, "payload of a message")?;
+            Ok(txn.outbox_put(topic, payload)?)
+        });
+        Ok(Value::Nil)
+    }
+
+    /// Stage a mark of the revision of `oid` at `tid` in the open
+    /// transaction `id` (ADR 0066, section 7): `keepRevision(oid, tid,
+    /// owner, id)`, with `owner` a str. A nil tid names the record that the
+    /// commit writes for `oid`. The call has no reply: an error fails the
+    /// vote, as an error of `storea` does.
+    fn keep_revision(&mut self, args: Args<'_>) -> Result<Value, Fault> {
+        let [oid, tid, owner, id] = args.exactly::<4>()?;
+        self.current(id)?.stage(|txn| {
+            let (oid, tid) = (Oid(u64_of(oid)?), optional_tid(tid)?);
+            let owner = str_of(owner, "owner of a mark")?;
+            Ok(txn.keep(oid, tid, owner)?)
+        });
+        Ok(Value::Nil)
+    }
+
+    /// Stage the removal of a mark in the open transaction `id`:
+    /// `releaseRevision(oid, tid, owner, id)`, with the rules of
+    /// `keepRevision`. The tid is 8 bytes.
+    fn release_revision(&mut self, args: Args<'_>) -> Result<Value, Fault> {
+        let [oid, tid, owner, id] = args.exactly::<4>()?;
+        self.current(id)?.stage(|txn| {
+            let (oid, tid) = (Oid(u64_of(oid)?), Tid(u64_of(tid)?));
+            let owner = str_of(owner, "owner of a mark")?;
+            Ok(txn.release(oid, tid, owner)?)
         });
         Ok(Value::Nil)
     }

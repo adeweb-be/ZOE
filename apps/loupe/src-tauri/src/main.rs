@@ -190,6 +190,9 @@ struct FolderInfo {
     /// True when the open repaired the store: a writer left it open, and
     /// Loupe wrote its database file once.
     repaired: bool,
+    /// The base of a fork: its folder and the fork tid. `None` for a store
+    /// that is not a fork.
+    base: Option<zoe_loupe::Base>,
 }
 
 /// What the window shows of a connection to a server.
@@ -339,6 +342,7 @@ async fn open_folder(
         path,
         last_tid: zoe_loupe::tid_repr(folder.last_tid()),
         repaired: folder.store().repaired(),
+        base: folder.base(),
     };
     let folder = Arc::new(folder);
     let closed = Arc::new(AtomicBool::new(false));

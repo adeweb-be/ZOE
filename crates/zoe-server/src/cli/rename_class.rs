@@ -16,11 +16,10 @@ use std::path::{Path, PathBuf};
 use clap::Args;
 use serde_json::{Value, json};
 use zoe_convert::{ClassMap, RenameReport};
-use zoe_core::Options;
 
 use super::pack::open_existing;
 use super::verify::Format;
-use super::{Boolish, Failure, closed_by_reader, open_read_only, write_counts};
+use super::{Boolish, Failure, KeyArgs, closed_by_reader, open_read_only, write_counts};
 
 /// The width of the names of the counts of the report.
 const COUNTS: usize = 14;
@@ -31,6 +30,9 @@ pub(super) struct RenameClassArgs {
     /// The directory of the store.
     #[arg(long, env = "ZOE_PATH", value_name = "STORE")]
     path: PathBuf,
+
+    #[command(flatten)]
+    key: KeyArgs,
 
     /// The map of the classes: one line for each old class, with its name
     /// and its new name, each as module.name, separated by spaces.
@@ -65,10 +67,10 @@ pub(super) fn run(args: &RenameClassArgs, out: &mut dyn Write) -> Result<(), Fai
     // The description of each transaction names the map.
     let description = format!("zoe rename-class --map {}", args.map.display());
     let renamed = if args.dry_run {
-        let store = open_read_only(path, Options::default())?;
+        let store = open_read_only(path, args.key.options()?)?;
         zoe_convert::rename_classes(&store, &map, &description, true)
     } else {
-        let store = open_existing(path, Options::default())?;
+        let store = open_existing(path, args.key.options()?)?;
         zoe_convert::rename_classes(&store, &map, &description, false)
     };
     let report = renamed.map_err(|e| Failure::Message(format!("{}: {e}", path.display())))?;

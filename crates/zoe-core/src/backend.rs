@@ -9,10 +9,13 @@ use std::collections::BTreeMap;
 use std::ops::{Bound, ControlFlow};
 use std::sync::Arc;
 
+use crate::clock::Clock;
 use crate::commit::Observer;
 use crate::error::{Result, ZoeError};
-use crate::format::{self, Codec, KeySpace};
+use crate::format::declared::StoredFormat;
+use crate::format::{self, Codec, Frames, KeySpace};
 use crate::kv::{Flavour, Swept};
+pub(crate) use crate::redb::Walk;
 use crate::scrub::{LogItem, ScanRow, Table};
 use crate::types::{Oid, Tid};
 
@@ -159,6 +162,25 @@ pub trait Backend: Send + Sync {
     /// Return the tid of the last committed transaction.
     fn last_tid(&self) -> Tid;
 
+    /// Return how the store writes and reads its frames: the branch id
+    /// that each frame carries, the branch id of an overlay (ADR 0063) or
+    /// `MAIN_BRANCH` for a store that is not a fork, and the seal of an
+    /// encrypted store (ADR 0065). A reader of a frame that the backend
+    /// gives as it is checks and decodes the frame with it. This default
+    /// gives the frames of a plain store that is not a fork.
+    fn frames(&self) -> &Frames {
+        static MAIN: Frames = Frames::plain(format::MAIN_BRANCH);
+        &MAIN
+    }
+
+    /// Return the backend of the overlay of a fork (ADR 0063), or `None`
+    /// for a store that is not a fork. The pack of a fork and `zoe verify`
+    /// read the rows of the overlay alone with it. This default gives
+    /// `None`.
+    fn overlay(&self) -> Option<&dyn Backend> {
+        None
+    }
+
     /// Open a write transaction of the tables. A pack batch, `sync`, a
     /// sequence reservation, a sweep step and a restore of durable rows
     /// open one.
@@ -292,6 +314,15 @@ pub trait Backend: Send + Sync {
     /// changed records. A store without a count gives `None`. This default
     /// gives `None`. A backend that keeps no count uses this default.
     fn object_count(&self) -> Option<u64> {
+        None
+    }
+
+    /// Return the bytes that the store holds, as its quota counts them,
+    /// and the state of the walk of the tables. Start the walk on a thread
+    /// of `clock` when it did not start. This default gives `None`. A
+    /// backend that keeps no such number uses this default.
+    fn stored_bytes(&self, clock: &Arc<dyn Clock>) -> Option<(u64, Walk)> {
+        let _ = clock;
         None
     }
 
@@ -516,13 +547,214 @@ pub trait Backend: Send + Sync {
         Err(ZoeError::Backend("no text deltas in this backend".into()))
     }
 
-    /// Remove the tables of the deltas and write `format` in `meta`, as a
-    /// store of the format before this one has them. The test hook makes
-    /// such a store with it. The default fails.
+    /// Remove the tables of the deltas and write `ZOE format 3` in `meta`,
+    /// as a store of format 3 has them. The test hook makes such a store
+    /// with it. The default fails.
     #[cfg(feature = "testing")]
     fn write_previous_format_for_test(&self) -> Result<()> {
         Err(ZoeError::Backend("no text deltas in this backend".into()))
     }
+
+    /// Return the format of the store: the name in the row `format`, and
+    /// the declarations of format 5 that the store holds (ADR 0067). The
+    /// default gives `None`: a backend without the row.
+    fn stored_format(&self) -> Result<Option<StoredFormat>> {
+        Ok(None)
+    }
+
+    /// Create the declared table `name` of format 5, empty, in a write
+    /// transaction of its own. A name that format 5 does not declare is a
+    /// `Backend` error. Only the test hook calls it. The default fails.
+    #[cfg(feature = "testing")]
+    fn create_table_for_test(&self, name: &str) -> Result<()> {
+        Err(ZoeError::Backend(
+            format!("no test hook to create the table {name}").into(),
+        ))
+    }
+
+    /// Run `write` in one backend write of its own, outside the commit
+    /// sequencer, with no sync (ADR 0064, section 7). The next durable
+    /// commit of the store makes it durable. The write does not mark the
+    /// tables unsynced. Return the number of values that it removed. The
+    /// default fails: the backend keeps no derivation.
+    fn write_derivations(&self, _write: &DerivationWrite<'_>) -> Result<u64> {
+        Err(ZoeError::Backend("no derivations in this backend".into()))
+    }
+
+    /// Return the parts of the derivations from `from` to `to`, at most
+    /// `limit`, from one snapshot: each key with its frame as stored. With
+    /// `reverse`, the scan starts at `to`. The call checks no key: the
+    /// caller checks that each key is inside the scan and in its order. A
+    /// store without the table `derivations` gives none, and so does the
+    /// default.
+    fn derivation_rows(
+        &self,
+        _from: Bound<&[u8]>,
+        _to: Bound<&[u8]>,
+        _reverse: bool,
+        _limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        Ok(Vec::new())
+    }
+
+    /// Tell if the store has the table `derivations`: a put wrote it once.
+    /// The default gives false.
+    fn has_derivations(&self) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Write `bytes` as the stored frame of the part `key` of
+    /// `derivations`, or remove the part when `bytes` is `None`, in a
+    /// write transaction of its own. Only the test hook calls it. The
+    /// default fails.
+    #[cfg(feature = "testing")]
+    fn write_derivation_stored(&self, _key: &[u8], _bytes: Option<&[u8]>) -> Result<()> {
+        Err(ZoeError::Backend("no test hook for the derivations".into()))
+    }
+
+    /// Return the messages of `outbox` from `from` to `to`, in key order,
+    /// at most `limit`: each key with its frame as stored, or with no bytes
+    /// when `frames` is false. The tables and the backlog of the log give
+    /// them: a message of the backlog counts when its commit is at or
+    /// before the published tid of the log. The call checks no key: the
+    /// caller checks that each key is inside the scan and in its order. A
+    /// store without the table gives none, and so does the default.
+    fn outbox_rows(
+        &self,
+        _from: Bound<&[u8]>,
+        _to: Bound<&[u8]>,
+        _limit: usize,
+        _frames: bool,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        Ok(Vec::new())
+    }
+
+    /// Return the rows of `outbox_consumers` from `from` to `to`, in key
+    /// order, at most `limit`, from one snapshot: each key with its frame
+    /// as stored. The call checks no key. A store without the table gives
+    /// none, and so does the default.
+    fn consumer_rows(
+        &self,
+        _from: Bound<&[u8]>,
+        _to: Bound<&[u8]>,
+        _limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        Ok(Vec::new())
+    }
+
+    /// Tell if the store has the table `outbox` or `outbox_consumers`, or
+    /// a message in the backlog of the log. The default gives false.
+    fn has_outbox(&self) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Write `bytes` as the stored frame of `key` in `outbox`, or in
+    /// `outbox_consumers` when `consumers` is true, or remove the row when
+    /// `bytes` is `None`, in a write transaction of its own. Only the test
+    /// hook calls it. The default fails.
+    #[cfg(feature = "testing")]
+    fn write_outbox_stored(
+        &self,
+        _consumers: bool,
+        _key: &[u8],
+        _bytes: Option<&[u8]>,
+    ) -> Result<()> {
+        Err(ZoeError::Backend("no test hook for the outbox".into()))
+    }
+
+    /// Return the marks of `pack_marks` from `from` to `to`, in key order,
+    /// at most `limit`: each key with its frame as stored (ADR 0066,
+    /// section 7). The tables and the backlog of the log give them: an op
+    /// of the backlog counts when its commit is at or before the published
+    /// tid of the log, and the last op on a key wins. The call checks no
+    /// key. A store without the table gives none, and so does the default.
+    fn mark_rows(
+        &self,
+        _from: Bound<&[u8]>,
+        _to: Bound<&[u8]>,
+        _limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        Ok(Vec::new())
+    }
+
+    /// Tell if the store has the table `pack_marks`, or an op of the marks
+    /// in the backlog of the log. The default gives false.
+    fn has_marks(&self) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Return the kept revisions of `pack_kept` from `from` to `to`, in key
+    /// order, at most `limit`, from one snapshot: each key with its frame as
+    /// stored. The call checks no key. A store without the table gives
+    /// none, and so does the default.
+    fn kept_rows(
+        &self,
+        _from: Bound<&[u8; 16]>,
+        _to: Bound<&[u8; 16]>,
+        _limit: usize,
+    ) -> Result<Vec<([u8; 16], Bytes)>> {
+        Ok(Vec::new())
+    }
+
+    /// Write `bytes` as the stored frame of `key` in `pack_marks`, or in
+    /// `pack_kept` when `kept` is true, or remove the row when `bytes` is
+    /// `None`, in a write transaction of its own. Only the test hook calls
+    /// it. The default fails.
+    #[cfg(feature = "testing")]
+    fn write_mark_stored(&self, _kept: bool, _key: &[u8], _bytes: Option<&[u8]>) -> Result<()> {
+        Err(ZoeError::Backend("no test hook for the marks".into()))
+    }
+
+    /// Return the rows of `pack_window` from `from` to `to`, in key order,
+    /// at most `limit`, from one snapshot: each key with its frame as
+    /// stored (ADR 0066, section 1). The log never holds a row of the
+    /// window. The call checks no key. A store without the table gives
+    /// none, and so does the default.
+    fn window_rows(
+        &self,
+        _from: Bound<&[u8]>,
+        _to: Bound<&[u8]>,
+        _limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        Ok(Vec::new())
+    }
+
+    /// Write `bytes` as the stored frame of `key` in `pack_window`, or
+    /// remove the row when `bytes` is `None`, in a write transaction of its
+    /// own. Only the test hook calls it. The default fails.
+    #[cfg(feature = "testing")]
+    fn write_window_stored(&self, _key: &[u8], _bytes: Option<&[u8]>) -> Result<()> {
+        Err(ZoeError::Backend("no test hook for the window".into()))
+    }
+}
+
+/// A write of the derivations: one backend write of its own, outside the
+/// commit sequencer (ADR 0064, section 7).
+pub enum DerivationWrite<'a> {
+    /// Put the value of one key. The write checks that the record of
+    /// `oid` at `tid` exists and is not a deletion, in the tables or in
+    /// the backlog of the log, or fails with `NoRecord`. It removes the
+    /// parts of the key, then writes `parts`. With `dead_before`, it also
+    /// removes each value of `oid` and `kind` of another tid whose next
+    /// record of `oid` is before `dead_before`.
+    Put {
+        oid: Oid,
+        tid: Tid,
+        kind: &'a str,
+        /// The key of the value without the number of the part.
+        prefix: &'a [u8],
+        /// The key and the frame of each part, from part 0.
+        parts: &'a [(Vec<u8>, Vec<u8>)],
+        dead_before: Option<Tid>,
+        /// A test hook that runs in the write, before its commit.
+        before_commit: Option<&'a (dyn Fn() + Send + Sync)>,
+    },
+    /// Remove every part of the value whose key without the number of the
+    /// part is `prefix`.
+    Delete { prefix: &'a [u8] },
+    /// Remove every part of at most `limit` values of `kind`, in key
+    /// order.
+    Drop { kind: &'a str, limit: usize },
 }
 
 /// A version that a commit writes: the oid, the serial of the previous
@@ -557,6 +789,50 @@ pub enum Framed<'a> {
     Kv(Flavour, &'a [u8], &'a [u8]),
     /// A delta, under its key in `text_deltas`.
     Text(&'a [u8], &'a [u8]),
+    /// A message, under its key in `outbox`.
+    Message(&'a [u8], &'a [u8]),
+    /// A mark, under its key in `pack_marks`.
+    Mark(&'a [u8], &'a [u8]),
+}
+
+/// A row that a pack moves into its retention window (ADR 0066, section
+/// 1). The write copies the stored frames of the row into `pack_window`,
+/// byte for byte, then removes the row as the pack removes it without a
+/// window.
+#[derive(Clone, Copy, Debug)]
+pub enum Windowed<'a> {
+    /// The record of an oid at a tid, with its blob record: the record and
+    /// its key in the transaction index go as `remove_record` removes them,
+    /// and the blob record as `remove_blob` removes it.
+    Record(Oid, Tid),
+    /// The transaction row of a tid, as `remove_txn` removes it.
+    Txn(Tid),
+    /// A delta, under its key in `text_deltas`, as `remove_text` removes
+    /// it.
+    Text(&'a [u8]),
+    /// A mark, under its key in `pack_marks`, as `remove_mark` removes it.
+    Mark(&'a [u8]),
+    /// The kept revision of an oid at a tid, as `remove_kept` removes it.
+    Kept(Oid, Tid),
+}
+
+/// A row that a revert puts back from a retention window (ADR 0066,
+/// section 3): the stored frames, byte for byte.
+#[derive(Clone, Copy, Debug)]
+pub enum Back<'a> {
+    /// The frame of the record of an oid at a tid, with its key in the
+    /// transaction index, and the frame of its blob record. The write
+    /// counts the oid in `object_count` as a commit does.
+    Record(Oid, Tid, &'a [u8], Option<&'a [u8]>),
+    /// The frame of a transaction row. The write then stages `meta` over
+    /// it, as `replace_txn` does, and does not change the last tid.
+    Txn(&'a [u8], &'a TxnMeta),
+    /// A delta under its key, with its key in `text_txn`.
+    Text(&'a [u8], &'a [u8]),
+    /// A mark under its key.
+    Mark(&'a [u8], &'a [u8]),
+    /// A kept revision under its key.
+    Kept(&'a [u8; 16], &'a [u8]),
 }
 
 /// One backend write transaction. It holds the records, their keys in
@@ -660,6 +936,16 @@ pub trait WriteTxn {
                     .map_err(|_| crate::text::corrupt_key(key))?;
                 self.put_text(key, frame.prev, &frame.data)
             }
+            Framed::Message(key, bytes) => {
+                let frame = format::decode_frame(KeySpace::Outbox, key, bytes)
+                    .map_err(|_| crate::outbox::corrupt_message(key))?;
+                self.put_message(key, &frame.data)
+            }
+            Framed::Mark(key, bytes) => {
+                let frame = format::decode_frame(KeySpace::PackMarks, key, bytes)
+                    .map_err(|_| crate::mark::corrupt_mark(key))?;
+                self.put_mark(key, &frame.data)
+            }
         }
     }
 
@@ -729,11 +1015,170 @@ pub trait WriteTxn {
         Err(ZoeError::Backend("no text deltas in this backend".into()))
     }
 
-    /// Stage the move of a store of the format before this one to this
+    /// Stage the move of a store of format 4 or of format 3 to this
     /// format: the row `format` of `meta`, and the tables of the deltas,
-    /// empty. Only `zoe migrate` calls it. The default fails.
+    /// empty, when the store has none. A store of format 4 has them, so
+    /// the move writes only the row. Only `zoe migrate` calls it. The
+    /// default fails.
     fn migrate_format(&mut self) -> Result<()> {
         Err(ZoeError::Backend("no migration in this backend".into()))
+    }
+
+    /// Stage the removal of every part of every derivation of the record
+    /// of `oid` at `tid`. Return the number of values. A pack batch calls
+    /// it for each record that it removes. The default removes nothing: the
+    /// backend keeps no derivation.
+    fn remove_derivations(&mut self, _oid: Oid, _tid: Tid) -> Result<u64> {
+        Ok(0)
+    }
+
+    /// Stage the message `key`, a key of `outbox`, with `payload`. The
+    /// backend encodes the payload with its own compression. Create the
+    /// table when the store has none. The default fails: the backend keeps
+    /// no message.
+    fn put_message(&mut self, _key: &[u8], _payload: &[u8]) -> Result<()> {
+        Err(ZoeError::Backend("no outbox in this backend".into()))
+    }
+
+    /// Return the keys of `outbox` from `from` to `to`, in key order, at
+    /// most `limit`, as the write sees them. The tables give them, never
+    /// the backlog of the log. A store without the table has none, and so
+    /// has the default.
+    fn message_keys(
+        &self,
+        _from: Bound<&[u8]>,
+        _to: Bound<&[u8]>,
+        _limit: usize,
+    ) -> Result<Vec<Bytes>> {
+        Ok(Vec::new())
+    }
+
+    /// Stage the removal of the message `key`. A missing row stays absent.
+    /// The default fails.
+    fn remove_message(&mut self, _key: &[u8]) -> Result<()> {
+        Err(ZoeError::Backend("no outbox in this backend".into()))
+    }
+
+    /// Return the stored frame of the consumer `key` of `outbox_consumers`,
+    /// as the write sees it. The default has none.
+    fn consumer(&self, _key: &[u8]) -> Result<Option<Bytes>> {
+        Ok(None)
+    }
+
+    /// Return every row of `outbox_consumers`, as the write sees them: the
+    /// key and the stored frame of each, in key order. The default has
+    /// none.
+    fn consumers(&self) -> Result<Vec<(Bytes, Bytes)>> {
+        Ok(Vec::new())
+    }
+
+    /// Stage the consumer `key` with `payload`, in a frame of its key
+    /// space. Create the table when the store has none. The default fails.
+    fn put_consumer(&mut self, _key: &[u8], _payload: &[u8]) -> Result<()> {
+        Err(ZoeError::Backend("no outbox in this backend".into()))
+    }
+
+    /// Stage the removal of the consumer `key`. Return true when the row
+    /// existed. The default fails.
+    fn remove_consumer(&mut self, _key: &[u8]) -> Result<bool> {
+        Err(ZoeError::Backend("no outbox in this backend".into()))
+    }
+
+    /// Stage the mark `key`, a key of `pack_marks`, with `payload`, in a
+    /// frame of its key space. Create the table when the store has none.
+    /// The default fails: the backend keeps no mark.
+    fn put_mark(&mut self, _key: &[u8], _payload: &[u8]) -> Result<()> {
+        Err(ZoeError::Backend("no marks in this backend".into()))
+    }
+
+    /// Stage the removal of the mark `key`. A missing row stays absent. The
+    /// default fails.
+    fn remove_mark(&mut self, _key: &[u8]) -> Result<()> {
+        Err(ZoeError::Backend("no marks in this backend".into()))
+    }
+
+    /// Stage the move of the record of `oid` at `tid`, and of its blob
+    /// record, into `pack_kept` with the pack tid `pack`: the stored frames
+    /// byte for byte, in a frame of `pack_kept`. The record and its key in
+    /// the transaction index leave `records` as `remove_record` removes
+    /// them, and the blob record leaves `blobs`. Create the table when the
+    /// store has none. A missing record or index key is `CorruptTxn`, as
+    /// for `remove_record`. A pack batch calls it. The default fails.
+    fn keep_record(&mut self, _oid: Oid, _tid: Tid, _pack: Tid) -> Result<()> {
+        Err(ZoeError::Backend(
+            "no kept revisions in this backend".into(),
+        ))
+    }
+
+    /// Stage the kept revision of `oid` at `tid` with the pack tid `pack`:
+    /// a record frame of `data` with the previous serial `Tid::ZERO`, and
+    /// the frame of the blob record `blob`, if any. Create the table when
+    /// the store has none. A restore of dumps calls it. The default fails.
+    fn put_kept(
+        &mut self,
+        _oid: Oid,
+        _tid: Tid,
+        _pack: Tid,
+        _data: &[u8],
+        _blob: Option<&BlobRecord>,
+    ) -> Result<()> {
+        Err(ZoeError::Backend(
+            "no kept revisions in this backend".into(),
+        ))
+    }
+
+    /// Stage the removal of the kept revision of `oid` at `tid`. A missing
+    /// row stays absent. The default fails.
+    fn remove_kept(&mut self, _oid: Oid, _tid: Tid) -> Result<()> {
+        Err(ZoeError::Backend(
+            "no kept revisions in this backend".into(),
+        ))
+    }
+
+    /// Stage the move of `row` into the window of the pack at `pack`: a
+    /// row of `pack_window` under the key of `format::window::row_key`,
+    /// whose payload holds the stored frames of the row. Then stage the
+    /// removal of the row. Create the table when the store has none. A
+    /// missing record or transaction row is `CorruptTxn`, and a missing
+    /// delta `CorruptText`. A missing mark or kept revision moves nothing.
+    /// The default fails: the backend keeps no window.
+    fn window_move(&mut self, _row: Windowed<'_>, _pack: Tid) -> Result<()> {
+        Err(ZoeError::Backend(
+            "no retention window in this backend".into(),
+        ))
+    }
+
+    /// Stage the header of the window of the pack at `pack` with
+    /// `payload`, in a frame of `pack_window`. Create the table when the
+    /// store has none. The default fails.
+    fn put_window_header(&mut self, _pack: Tid, _payload: &[u8]) -> Result<()> {
+        Err(ZoeError::Backend(
+            "no retention window in this backend".into(),
+        ))
+    }
+
+    /// Stage the removal of the row `key` of `pack_window`, a header or a
+    /// row. A missing row stays absent. The default fails.
+    fn remove_window_row(&mut self, _key: &[u8]) -> Result<()> {
+        Err(ZoeError::Backend(
+            "no retention window in this backend".into(),
+        ))
+    }
+
+    /// Stage `row`, a row that a revert puts back. The default fails.
+    fn window_back(&mut self, _row: Back<'_>) -> Result<()> {
+        Err(ZoeError::Backend(
+            "no retention window in this backend".into(),
+        ))
+    }
+
+    /// Stage the removal of `pack_watermark` from `meta`, so the store
+    /// reads as never packed. Only the last batch of a revert calls it.
+    /// The default fails.
+    fn remove_pack_watermark(&mut self) -> Result<()> {
+        Err(ZoeError::Backend(
+            "no retention window in this backend".into(),
+        ))
     }
 
     /// Commit the staged writes. The writes are durable when this returns.

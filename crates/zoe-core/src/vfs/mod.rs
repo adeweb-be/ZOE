@@ -116,7 +116,9 @@ pub trait Vfs: Send + Sync + 'static {
         Ok(())
     }
 
-    /// Remove the write permissions of the file `name`.
+    /// Remove the write permissions of the file `name`, and give it the
+    /// read permissions of the directory that holds it, as ZODB's
+    /// `set_not_writable` does.
     fn set_read_only(&self, name: &str) -> io::Result<()>;
 
     /// Take an exclusive lock on the directory `name` itself, and keep it

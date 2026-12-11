@@ -38,10 +38,64 @@
 //! index, the rid and the tid of the delta, never another text or an absent
 //! one, and `verify_text` reports it.
 //!
-//! The cases of the scrub flip bits in the stored frames, in the blob files
-//! and in the frames of the text deltas, one place at a time, and walk the
-//! store with `Store::scrub` after each flip: the report lists the damaged
-//! place once, with its key space and its key, and nothing else.
+//! The cases of the derivations flip bits in the frames of the parts of
+//! the values of `derivations`: every bit of a small frame and of the
+//! header of a large one, and seeded bits in the rest. Each read of the
+//! damaged value gives `CorruptDerivation` with its oid, its tid, its kind
+//! and its name, never an absent value or other bytes, each other value
+//! reads back exactly, and `verify_derivations` reports the damaged value
+//! alone. A part moved under the key of another part fails too.
+//!
+//! The cases of the outbox flip bits in the frames of the messages and of
+//! the consumers: every bit of a small frame and of the header of a large
+//! one, and seeded bits in the rest. Each read that meets a damaged message
+//! gives `CorruptMessage` with its topic, its tid and its index, and each
+//! read of a damaged consumer gives `CorruptConsumer` with its topic and
+//! its name, never an absent message, other bytes or another position.
+//! Each other read gives the exact messages, and `verify_outbox` reports
+//! the damaged row alone. A row moved under the key of another row fails
+//! too.
+//!
+//! The cases of the marks flip bits in the frames of `pack_marks` and of
+//! `pack_kept`: every bit of each mark and of the header of each kept
+//! revision, and seeded bits in the rest. `load_serial` of a damaged kept
+//! revision gives `CorruptRecord` with its oid and its tid, and the read of
+//! its blob `CorruptBlob`, never an absent revision or other bytes. A
+//! damaged mark changes no read. The lists of the marks and of the kept
+//! revisions and a dry run give the error of the damaged row, each other
+//! kept revision reads back exactly, and `verify_marks` reports the damaged
+//! row alone. A row moved under the key of another row fails too.
+//!
+//! The cases of the retention window flip bits in the rows of
+//! `pack_window`: every bit of each header and of the frame header of each
+//! row, and seeded bits in the rest. A revert gives the error of the
+//! damaged row: `CorruptRecord` for a record, `CorruptTxn` for a
+//! transaction row, `CorruptText` for a text delta, `Format` for a header.
+//! No read gives a row of the window, and `verify_windows` reports the
+//! damaged row alone.
+//!
+//! The cases of the scrub flip bits in the stored frames, in the blob files,
+//! in the frames of the text deltas, in the parts of the derivations, in
+//! the rows of the outbox, in the marks and the kept revisions and in the
+//! rows of a retention window, one place at a time, and walk the store with
+//! `Store::scrub` after each flip: the report lists the damaged place once,
+//! with its key space and its key, and nothing else.
+//!
+//! The cases of the declared `meta` rows of `ZOE format 5` flip a bit of
+//! the key or of the value of a row, one row at a time, with the other
+//! rows of its mechanism: every open still fails with `Format` and names
+//! the mechanism, or the store opens and each read gives the exact answer
+//! or an error.
+//!
+//! The cases of encryption at rest (ADR 0065) build the same store with a
+//! wrapping key, without its blobs: an encrypted store takes no blob. A
+//! flip in a sealed frame gives no wrong, no stale and no hidden read. A
+//! flip under a checksum that the case writes again reaches the seal: the
+//! tag of the seal refuses it, and each read of the record raises
+//! `CorruptRecord`. The scrub, which opens the store without the key, lists
+//! each flip in a sealed frame once and nothing else. The cases of the
+//! outbox run on the sealed rows of an encrypted store too, the scrub
+//! without the key.
 //!
 //! Every flip comes from a seeded generator, and the counts and a failure
 //! give the seed and the build profile. `ZOE_FLIP_SEED` sets another seed,
@@ -52,9 +106,11 @@ mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::ops::ControlFlow;
 use std::panic::{self, AssertUnwindSafe};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Once, mpsc};
 use std::thread;
@@ -63,11 +119,13 @@ use std::time::Duration;
 use redb::StorageBackend;
 use support::Rng;
 use xxhash_rust::xxh3::{Xxh3, xxh3_64};
+use zoe_core::crypt::WrappingKey;
+use zoe_core::testing::format::{FLAG_SEALED, KeySpace, declared, fork, seal, window};
 use zoe_core::testing::{self, Key};
 use zoe_core::vfs::MemVfs;
 use zoe_core::{
-    Codec, Compression, Oid, Options, Row, ScrubReport, Scrubbed, Space, Store, SystemClock, Tid,
-    ZoeError,
+    Codec, Compression, Migrated, Oid, Options, Row, ScrubReport, Scrubbed, Space, Store,
+    SystemClock, Tid, ZoeError,
 };
 
 /// The default seed of the flips.
@@ -388,13 +446,56 @@ fn open_vfs(vfs: MemVfs) -> zoe_core::Result<Store> {
     Store::open_full(vfs, SystemClock, options)
 }
 
+/// The wrapping key of the encrypted store of the harness.
+fn sealed_key() -> WrappingKey {
+    WrappingKey::from_bytes(std::array::from_fn(|i| 0xa0 ^ i as u8))
+}
+
+/// Open the encrypted store in `vfs` with zstd at level 3, with the key of
+/// the harness, or without it for `without_key`: only a read-only open
+/// takes that, so the store opens for reads only.
+fn open_sealed(vfs: MemVfs, without_key: bool) -> zoe_core::Result<Store> {
+    let options = Options {
+        compression: Compression::Zstd { level: 3 },
+        encryption_key: (!without_key).then(sealed_key),
+        ..Options::default()
+    };
+    if without_key {
+        // Tests run in parallel: each thread takes a folder of its own.
+        let thread = format!("{:?}", std::thread::current().id());
+        let thread: String = thread.chars().filter(char::is_ascii_digit).collect();
+        let dir = support::fresh_dir(&format!("sealed-without-key-{thread}"));
+        for (name, bytes) in files(&vfs) {
+            let path = dir.join(&name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        let store = Store::open_read_only_with(
+            &dir,
+            Options {
+                without_key,
+                ..options
+            },
+        );
+        // The open store keeps the files it opened.
+        std::mem::forget(dir);
+        return store;
+    }
+    Store::open_full(vfs, SystemClock, options)
+}
+
 /// Commit 100 restore transactions on 40 oids in `vfs`: records in several
 /// revisions, compressed records, deletions and blobs. The tables are large
 /// enough to have branch pages. The tids and the
 /// data depend on nothing else, so the database file is the same at each
 /// run.
 fn build(vfs: &MemVfs) -> Model {
-    let store = open_vfs(vfs.clone()).unwrap();
+    build_with(open_vfs(vfs.clone()).unwrap(), true)
+}
+
+/// Commit the transactions of `build` in `store`, with blobs when `blobs`
+/// is true. Without blobs, the place of each blob takes a record.
+fn build_with(store: Store, blobs: bool) -> Model {
     let mut model = Model::default();
     let mut current: BTreeMap<Oid, Tid> = BTreeMap::new();
     let mut rng = Rng::new(0x0123_4567_89ab_cdef);
@@ -416,7 +517,7 @@ fn build(vfs: &MemVfs) -> Model {
                     txn.restore(oid, None).unwrap();
                     None
                 }
-                1 => {
+                1 if blobs => {
                     let bytes = blob_bytes(oid, tid);
                     let mut file = store.new_blob_file().unwrap();
                     file.write_all(&bytes).unwrap();
@@ -444,7 +545,7 @@ fn build(vfs: &MemVfs) -> Model {
         model.txns.insert(tid, meta);
     }
     assert!(model.records.values().any(Option::is_none), "no deletion");
-    assert!(!model.blobs.is_empty(), "no blob");
+    assert_eq!(model.blobs.is_empty(), !blobs, "the blobs");
     let (&(oid, tid), _) = model
         .records
         .iter()
@@ -1225,6 +1326,199 @@ fn flips_in_stored_frames_and_blob_files_are_errors_and_hide_nothing() {
     );
 }
 
+/// The encrypted store of the harness: the store of `build` with a
+/// wrapping key and without blobs.
+struct SealedFixture {
+    vfs: MemVfs,
+    model: Model,
+}
+
+impl SealedFixture {
+    fn new() -> Self {
+        let vfs = MemVfs::new();
+        let model = build_with(open_sealed(vfs.clone(), false).unwrap(), false);
+        let store = open_sealed(vfs.clone(), false).unwrap();
+        let mut reads = Reads::default();
+        classify(&store, &model, &mut reads);
+        assert_eq!(reads.counts[1..], [0; 4], "{:?}", reads.notes);
+        Self { vfs, model }
+    }
+
+    /// Return the key and the stored frame of each record and each
+    /// transaction row, from `store`. Each frame has the flag of a seal.
+    fn frames(&self, store: &Store) -> Vec<(Key, Vec<u8>)> {
+        let keys = self
+            .model
+            .records
+            .keys()
+            .map(|&(oid, tid)| Key::Record(oid, tid))
+            .chain(self.model.txns.keys().map(|&tid| Key::Txn(tid)));
+        keys.map(|key| {
+            let frame = testing::read_frame(store, key).unwrap();
+            assert_eq!(frame[1], FLAG_SEALED, "{key:?}");
+            (key, frame)
+        })
+        .collect()
+    }
+}
+
+/// A flip in a sealed frame, of a record of either codec or of a
+/// transaction row, makes the reads of it fail: the checksum of the frame
+/// covers the stored bytes. No read in the whole store gives wrong, stale
+/// or hidden data, and each flip gives at least one error.
+#[test]
+fn flips_in_sealed_frames_are_errors_and_hide_nothing() {
+    let fixture = SealedFixture::new();
+    let store = open_sealed(fixture.vfs.clone(), false).unwrap();
+    let targets = fixture.frames(&store);
+    let seed = seed();
+    let mut rng = Rng::new(seed);
+    let mut tally = Tally::default();
+    for n in 0..flips() {
+        let (key, bytes) = &targets[rng.below(targets.len())];
+        let (byte, bit) = (rng.below(bytes.len()), rng.below(8));
+        testing::write_frame(&store, *key, &flip(bytes, byte, bit)).unwrap();
+        let mut reads = Reads::default();
+        classify(&store, &fixture.model, &mut reads);
+        testing::write_frame(&store, *key, bytes).unwrap();
+        let what = format!("flip {n}: byte {byte} bit {bit} of the sealed {key:?}");
+        assert!(reads.has(Class::Error), "{what} went unseen");
+        tally.add(
+            &what,
+            &Outcome::Read(reads),
+            &[Class::Wrong, Class::Stale, Class::Hidden],
+        );
+    }
+    let run = format!(
+        "flips in sealed frames, seed {seed:#x}, {} build",
+        profile()
+    );
+    eprintln!("bit {run}: {tally}");
+    assert!(
+        tally.failures.is_empty(),
+        "{} {run} gave wrong, stale or hidden data. ZOE_FLIP_SEED={seed:#x} runs them again.\n{}",
+        tally.failures.len(),
+        tally.failures.join("\n")
+    );
+}
+
+/// A flip in the previous serial, the codec, the nonce, the cipher text or
+/// the tag of a sealed record, under a checksum that the case writes
+/// again, passes the checksum and reaches the seal. The tag of the seal
+/// refuses it: each read of the record raises `CorruptRecord` with its oid
+/// and its tid, never data. Every bit of the header bytes of the seal and
+/// of the nonce, and one seeded bit of each later byte, is flipped.
+#[test]
+fn a_flip_in_a_sealed_record_under_a_valid_checksum_fails_the_tag_of_the_seal() {
+    let fixture = SealedFixture::new();
+    let store = open_sealed(fixture.vfs.clone(), false).unwrap();
+    let seed = seed();
+    let mut rng = Rng::new(seed);
+    let current: Vec<(Oid, Tid)> = fixture
+        .model
+        .oids()
+        .into_iter()
+        .filter_map(|oid| match fixture.model.newest(oid) {
+            Some((tid, Some(_))) => Some((oid, tid)),
+            _ => None,
+        })
+        .collect();
+    let mut count = 0;
+    for &(oid, tid) in current.iter().take(4) {
+        let frame = testing::read_frame(&store, Key::Record(oid, tid)).unwrap();
+        assert_eq!(
+            frame[20..22],
+            [0, 0],
+            "a sealed frame has no typed-field slots"
+        );
+        let key = record_key(oid, tid);
+        let mut places: Vec<(usize, usize)> = Vec::new();
+        // The codec byte: its low bit turns one codec into the other.
+        places.push((2, 0));
+        // The previous serial and the nonce, every bit.
+        for byte in (8..16).chain(32..44) {
+            places.extend((0..8).map(|bit| (byte, bit)));
+        }
+        // The cipher text and the tag, one seeded bit of each byte.
+        places.extend((44..frame.len()).map(|byte| (byte, rng.below(8))));
+        for (byte, bit) in places {
+            let mut damaged = frame.clone();
+            damaged[byte] ^= 1 << bit;
+            seal(&key, &mut damaged);
+            testing::write_frame(&store, Key::Record(oid, tid), &damaged).unwrap();
+            let what = format!(
+                "byte {byte} bit {bit} of the sealed record of {oid:?} at {tid:?}, seed {seed:#x}, {} build",
+                profile()
+            );
+            for (read, result) in read_current(&store, oid, tid) {
+                match result {
+                    Err(ZoeError::CorruptRecord { oid: o, tid: t }) if (o, t) == (oid, tid) => {}
+                    other => panic!("{what}: {read} gave {other:?}"),
+                }
+            }
+            count += 1;
+        }
+        testing::write_frame(&store, Key::Record(oid, tid), &frame).unwrap();
+        assert!(store.load(oid).is_ok());
+    }
+    eprintln!(
+        "flips under a valid checksum in sealed records, seed {seed:#x}, {} build: {count} flips, each refused by the tag",
+        profile()
+    );
+}
+
+/// The scrub opens the encrypted store without its key. A flip in a
+/// sealed frame, of a record or of a transaction row, is the one fault of
+/// its report, with its key space and its key.
+#[test]
+fn the_scrub_without_the_key_lists_each_flip_in_a_sealed_frame_and_nothing_else() {
+    let fixture = SealedFixture::new();
+    let store = open_sealed(fixture.vfs.clone(), false).unwrap();
+    let targets = fixture.frames(&store);
+    drop(store);
+    let scrub = |vfs: &MemVfs| {
+        let store = open_sealed(vfs.clone(), true).unwrap();
+        assert!(matches!(
+            store.load(fixture.model.live()[0]),
+            Err(ZoeError::KeyRequired)
+        ));
+        scrubbed(&store)
+    };
+    let (report, faults) = scrub(&fixture.vfs);
+    assert!(faults.is_empty(), "the intact store: {:#?}", report.faults);
+    assert!(report.frames > 0);
+
+    let seed = seed();
+    let mut rng = Rng::new(seed);
+    let count = flips().min(60);
+    for n in 0..count {
+        let (key, bytes) = &targets[rng.below(targets.len())];
+        let (byte, bit) = (rng.below(bytes.len()), rng.below(8));
+        let vfs = fixture.vfs.durable_copy();
+        {
+            let store = open_sealed(vfs.clone(), false).unwrap();
+            testing::write_frame(&store, *key, &flip(bytes, byte, bit)).unwrap();
+        }
+        let expected = match *key {
+            Key::Record(oid, tid) => (Space::Records, Row::Record { oid, tid }),
+            Key::Txn(tid) => (Space::Txns, Row::Txn { tid }),
+            other => panic!("{other:?}"),
+        };
+        let (report, faults) = scrub(&vfs);
+        assert_eq!(
+            faults,
+            std::slice::from_ref(&expected),
+            "flip {n}: byte {byte} bit {bit} of the sealed {key:?}, seed {seed:#x}, {} build: {:#?}",
+            profile(),
+            report.faults
+        );
+    }
+    eprintln!(
+        "scrub without the key of flips in sealed frames, seed {seed:#x}, {} build: {count} flips, each listed once",
+        profile()
+    );
+}
+
 /// The tag of the key space `records`, the first byte of the checksum
 /// input of a record.
 const RECORDS_TAG: u8 = 1;
@@ -1639,4 +1933,1715 @@ fn the_scrub_lists_each_flip_in_a_frame_of_a_text_delta_and_nothing_else() {
         profile()
     );
     assert!(scrubbed(&store).1.is_empty());
+}
+
+/// The oid of the records of the cases of the derivations.
+const DERIVED: Oid = Oid(9);
+
+/// The frames up to this length take a flip of each of their bits. A
+/// longer frame takes a flip of each bit of its header, and seeded flips
+/// in the rest.
+const SMALL_FRAME: usize = 256;
+
+/// One value of the cases of the derivations, with the key and the stored
+/// bytes of each of its parts.
+struct DerivedValue {
+    tid: Tid,
+    kind: &'static str,
+    name: &'static str,
+    value: Vec<u8>,
+    parts: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+/// Commit two records of `DERIVED` into a new store in `vfs` and put the
+/// values of the cases: an empty value and a short value of the first
+/// record, a value that zstd shrinks and a value of 3 parts of the second.
+fn derived_values(vfs: &MemVfs) -> Vec<DerivedValue> {
+    let store = open_vfs(vfs.clone()).unwrap();
+    let first = testing::commit(&store, DERIVED, Tid::ZERO, b"first");
+    let second = testing::commit(&store, DERIVED, first, b"second");
+    let mut rng = Rng::new(0x5eed_00da_7a00);
+    let large: Vec<u8> = (0..70_000).map(|_| rng.below(256) as u8).collect();
+    let cases: [(Tid, &'static str, &'static str, Vec<u8>); 4] = [
+        (first, "preview", "", Vec::new()),
+        (first, "preview", "short", b"a short value".to_vec()),
+        (
+            second,
+            "scale",
+            "thumb",
+            b"a value that zstd shrinks ".repeat(40),
+        ),
+        (second, "scale", "large", large),
+    ];
+    let values: Vec<DerivedValue> = cases
+        .into_iter()
+        .map(|(tid, kind, name, value)| {
+            store
+                .derivation_put(DERIVED, tid, kind, name, &value, None)
+                .unwrap();
+            let count = value.len().div_ceil(32_000).max(1) as u32;
+            let parts = (0..count)
+                .map(|part| {
+                    let key = testing::derivation_key(DERIVED, tid, kind, name, part);
+                    let bytes = testing::read_derivation_frame(&store, &key).unwrap();
+                    (key, bytes)
+                })
+                .collect();
+            DerivedValue {
+                tid,
+                kind,
+                name,
+                value,
+                parts,
+            }
+        })
+        .collect();
+    // The frame of the value that zstd shrinks has codec 1.
+    assert_eq!(values[2].parts[0].1[2], 1);
+    assert_eq!(values[3].parts.len(), 3);
+    values
+}
+
+/// One flip of a part: the value, the part, the byte and the bit.
+#[derive(Clone, Copy, Debug)]
+struct PartFlip {
+    value: usize,
+    part: usize,
+    byte: usize,
+    bit: usize,
+}
+
+/// Return the flips of the cases: each bit of each frame of at most
+/// `SMALL_FRAME` bytes, each bit of the header of each longer frame, and
+/// `count` seeded flips in the longer frames.
+fn part_flips(values: &[DerivedValue], rng: &mut Rng, count: usize) -> Vec<PartFlip> {
+    let mut flips = Vec::new();
+    let mut large = Vec::new();
+    for (value, derived) in values.iter().enumerate() {
+        for (part, (_, bytes)) in derived.parts.iter().enumerate() {
+            let every = if bytes.len() <= SMALL_FRAME {
+                bytes.len()
+            } else {
+                large.push((value, part, bytes.len()));
+                testing::FRAME_HEADER_LEN
+            };
+            for byte in 0..every {
+                for bit in 0..8 {
+                    flips.push(PartFlip {
+                        value,
+                        part,
+                        byte,
+                        bit,
+                    });
+                }
+            }
+        }
+    }
+    for _ in 0..count {
+        let (value, part, len) = large[rng.below(large.len())];
+        flips.push(PartFlip {
+            value,
+            part,
+            byte: rng.below(len),
+            bit: rng.below(8),
+        });
+    }
+    flips
+}
+
+/// Tell if `error` is the `CorruptDerivation` of `value`.
+fn names_value(error: &ZoeError, value: &DerivedValue) -> bool {
+    matches!(
+        error,
+        ZoeError::CorruptDerivation { oid, tid, kind, name }
+            if *oid == DERIVED && *tid == value.tid && kind == value.kind && name == value.name
+    )
+}
+
+/// Return the list of `kind` that `values` give: the tid, the name and the
+/// length of each, newest tid first, then in the order of the names.
+fn listed_values(values: &[DerivedValue], kind: &str) -> Vec<(Tid, String, u64)> {
+    let mut listed: Vec<(Tid, String, u64)> = values
+        .iter()
+        .filter(|derived| derived.kind == kind)
+        .map(|derived| {
+            (
+                derived.tid,
+                derived.name.to_owned(),
+                derived.value.len() as u64,
+            )
+        })
+        .collect();
+    listed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    listed
+}
+
+/// Check every read of the values of `store`: the value `damaged`, whose
+/// part `part` is damaged, gives `CorruptDerivation` with its key, and
+/// every other value reads back exactly. `what` names the damage for a
+/// failure.
+fn check_values(store: &Store, values: &[DerivedValue], damaged: usize, part: usize, what: &str) {
+    let bad = &values[damaged];
+    for (n, derived) in values.iter().enumerate() {
+        let read = store.derivation_get(DERIVED, derived.tid, derived.kind, derived.name);
+        if n == damaged {
+            match read {
+                Err(error) => assert!(names_value(&error, bad), "{what}: {error}"),
+                Ok(read) => panic!("{what} went unseen: {:?}", read.map(|value| value.len())),
+            }
+        } else {
+            assert_eq!(read.unwrap().as_ref(), Some(&derived.value), "{what}");
+        }
+    }
+    for kind in ["preview", "scale"] {
+        let listed = store.derivation_list(DERIVED, kind);
+        // The list reads the length from part 0 alone.
+        if part == 0 && bad.kind == kind {
+            match listed {
+                Err(error) => assert!(names_value(&error, bad), "{what}: {error}"),
+                Ok(list) => panic!("{what}: the list of {kind} gave {list:?}"),
+            }
+            continue;
+        }
+        let listed: Vec<(Tid, String, u64)> = listed
+            .unwrap()
+            .into_iter()
+            .map(|derived| (derived.tid, derived.name, derived.length))
+            .collect();
+        assert_eq!(listed, listed_values(values, kind), "{what}");
+    }
+    let checked = store.verify_derivations().unwrap();
+    assert_eq!(checked.findings.len(), 1, "{what}: {:?}", checked.findings);
+    let finding = &checked.findings[0];
+    assert_eq!(
+        (
+            finding.oid,
+            finding.tid,
+            finding.kind.as_deref(),
+            finding.name.as_deref()
+        ),
+        (Some(DERIVED), Some(bad.tid), Some(bad.kind), Some(bad.name)),
+        "{what}"
+    );
+    for kind in ["preview", "scale"] {
+        let counted = checked.kinds.get(kind).map_or(0, |totals| totals.values);
+        let whole = values
+            .iter()
+            .enumerate()
+            .filter(|(n, derived)| *n != damaged && derived.kind == kind)
+            .count() as u64;
+        assert_eq!(counted, whole, "{what}");
+    }
+}
+
+/// A flip in a part of a derivation gives `CorruptDerivation` with the key
+/// of its value in every read of it, never an absent value or other bytes.
+/// Each other value reads back exactly, and `verify_derivations` reports
+/// the damaged value alone.
+#[test]
+fn flips_in_the_parts_of_derivations_give_corrupt_derivation_and_hide_nothing() {
+    let vfs = MemVfs::new();
+    let values = derived_values(&vfs);
+    let store = open_vfs(vfs).unwrap();
+    let seed = seed();
+    let flips = part_flips(&values, &mut Rng::new(seed), flips());
+    for at in &flips {
+        let (key, bytes) = &values[at.value].parts[at.part];
+        let what = format!(
+            "byte {} bit {} of part {} of {:?}, seed {seed:#x}",
+            at.byte, at.bit, at.part, values[at.value].name
+        );
+        let damaged = flip(bytes, at.byte, at.bit);
+        testing::write_derivation_frame(&store, key, Some(&damaged)).unwrap();
+        check_values(&store, &values, at.value, at.part, &what);
+        testing::write_derivation_frame(&store, key, Some(bytes)).unwrap();
+    }
+    eprintln!(
+        "bit flips in the parts of derivations, seed {seed:#x}, {} build: {} flips, every one CorruptDerivation",
+        profile(),
+        flips.len()
+    );
+    let checked = store.verify_derivations().unwrap();
+    assert!(checked.findings.is_empty(), "{checked:?}");
+}
+
+/// A part under the key of another part fails its checksum: the frame of a
+/// part moved to another part of its value, or to a part of another value,
+/// gives `CorruptDerivation`, never the bytes of the moved part.
+#[test]
+fn a_part_moved_under_the_key_of_another_part_gives_corrupt_derivation() {
+    let vfs = MemVfs::new();
+    let values = derived_values(&vfs);
+    let store = open_vfs(vfs).unwrap();
+    let moves = [
+        // Part 2 of the large value in the place of its part 1.
+        (3, 1, values[3].parts[2].1.clone()),
+        // Part 0 of the short value in the place of part 0 of the large one.
+        (3, 0, values[1].parts[0].1.clone()),
+        // Part 0 of the value that zstd shrinks in the place of the empty one.
+        (0, 0, values[2].parts[0].1.clone()),
+    ];
+    for (value, part, moved) in moves {
+        let (key, bytes) = &values[value].parts[part];
+        let what = format!("a frame moved to part {part} of {:?}", values[value].name);
+        testing::write_derivation_frame(&store, key, Some(&moved)).unwrap();
+        check_values(&store, &values, value, part, &what);
+        testing::write_derivation_frame(&store, key, Some(bytes)).unwrap();
+    }
+    assert!(store.verify_derivations().unwrap().findings.is_empty());
+}
+
+/// A flip in a part of a derivation is the one fault of the report of the
+/// scrub: it names the oid, the tid, the kind, the name and the part.
+#[test]
+fn the_scrub_lists_each_flip_in_a_part_of_a_derivation_and_nothing_else() {
+    let vfs = MemVfs::new();
+    let values = derived_values(&vfs);
+    let store = open_vfs(vfs).unwrap();
+    assert!(scrubbed(&store).1.is_empty());
+    let seed = seed();
+    let flips = part_flips(&values, &mut Rng::new(seed), flips());
+    for at in &flips {
+        let derived = &values[at.value];
+        let (key, bytes) = &derived.parts[at.part];
+        let expected = (
+            Space::Derivations,
+            Row::Derivation {
+                oid: DERIVED,
+                tid: derived.tid,
+                kind: derived.kind.to_owned(),
+                name: derived.name.to_owned(),
+                part: at.part as u32,
+            },
+        );
+        let damaged = flip(bytes, at.byte, at.bit);
+        testing::write_derivation_frame(&store, key, Some(&damaged)).unwrap();
+        let (report, faults) = scrubbed(&store);
+        testing::write_derivation_frame(&store, key, Some(bytes)).unwrap();
+        assert_eq!(
+            faults,
+            std::slice::from_ref(&expected),
+            "{at:?}, seed {seed:#x}: {:#?}",
+            report.faults
+        );
+    }
+    eprintln!(
+        "scrub of flips in the parts of derivations, seed {seed:#x}, {} build: {} flips, each listed once",
+        profile(),
+        flips.len()
+    );
+    assert!(scrubbed(&store).1.is_empty());
+}
+
+/// The topics of the cases of the outbox, each with the name of its
+/// consumer.
+const TOPICS: [(&str, &str); 2] = [("events", "indexer"), ("mail", "sender")];
+
+/// The named consumer of the feed in the cases of the outbox.
+const MIRROR: &str = "mirror";
+
+/// One row of the outbox in the cases of the outbox, with its stored
+/// bytes and what it names.
+struct OutboxRow {
+    /// True for a consumer, false for a message.
+    consumer: bool,
+    key: Vec<u8>,
+    bytes: Vec<u8>,
+    /// The topic. The consumer of the feed has the empty topic.
+    topic: &'static str,
+    /// The name of a consumer. A message has none.
+    name: &'static str,
+    /// The tid of the commit of a message, or 0 for a consumer.
+    tid: Tid,
+    /// The index of a message in its commit, or 0 for a consumer.
+    index: u32,
+}
+
+/// The messages of each topic, in key order: the tid, the index and the
+/// payload of each.
+type Sent = BTreeMap<&'static str, Vec<(Tid, u32, Vec<u8>)>>;
+
+/// Return the rows of the outbox of a new plain store in `vfs`, as
+/// `outbox_rows_in` makes them.
+fn outbox_rows(vfs: &MemVfs) -> (Vec<OutboxRow>, Sent) {
+    outbox_rows_in(&open_vfs(vfs.clone()).unwrap())
+}
+
+/// Subscribe a consumer of each topic and a consumer of the feed in the
+/// new `store`, then commit 3 transactions with messages: a short payload,
+/// an empty payload, a payload that zstd shrinks and a payload of random
+/// bytes, of more than `SMALL_FRAME` bytes. Return each row with its
+/// stored bytes, and the messages of each topic.
+fn outbox_rows_in(store: &Store) -> (Vec<OutboxRow>, Sent) {
+    for (topic, name) in TOPICS {
+        store.outbox_subscribe(topic, name).unwrap();
+    }
+    store.feed_subscribe(MIRROR, None).unwrap();
+    let mut sent: Sent = BTreeMap::new();
+    let mut rng = Rng::new(0x00a7_b0c5_5eed);
+    for n in 0..3 {
+        let random: Vec<u8> = (0..2_000).map(|_| rng.below(256) as u8).collect();
+        let messages: [(&'static str, Vec<u8>); 4] = [
+            ("events", format!("a short message {n}").into_bytes()),
+            ("mail", Vec::new()),
+            ("events", b"a message that zstd shrinks ".repeat(40)),
+            ("mail", random),
+        ];
+        let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+        for (topic, payload) in &messages {
+            txn.outbox_put(topic, payload).unwrap();
+        }
+        txn.vote().unwrap();
+        let tid = txn.finish().unwrap();
+        for (index, (topic, payload)) in messages.into_iter().enumerate() {
+            let index = index as u32;
+            sent.entry(topic).or_default().push((tid, index, payload));
+        }
+    }
+    let mut rows = Vec::new();
+    for (topic, name) in TOPICS.into_iter().chain([("", MIRROR)]) {
+        let key = testing::consumer_key(topic, name);
+        let bytes = testing::read_outbox_frame(store, true, &key).unwrap();
+        rows.push(OutboxRow {
+            consumer: true,
+            key,
+            bytes,
+            topic,
+            name,
+            tid: Tid::ZERO,
+            index: 0,
+        });
+    }
+    for (topic, messages) in &sent {
+        for (tid, index, _) in messages {
+            let key = testing::message_key(topic, *tid, *index);
+            let bytes = testing::read_outbox_frame(store, false, &key).unwrap();
+            rows.push(OutboxRow {
+                consumer: false,
+                key,
+                bytes,
+                topic,
+                name: "",
+                tid: *tid,
+                index: *index,
+            });
+        }
+    }
+    // The frame of the message that zstd shrinks has codec 1.
+    assert!(rows.iter().any(|row| !row.consumer && row.bytes[2] == 1));
+    (rows, sent)
+}
+
+/// One flip of a row of the outbox: the row, the byte and the bit.
+#[derive(Clone, Copy, Debug)]
+struct OutboxFlip {
+    row: usize,
+    byte: usize,
+    bit: usize,
+}
+
+/// Return the flips of the cases: each bit of each frame of at most
+/// `SMALL_FRAME` bytes, each bit of the header of each longer frame, and
+/// `count` seeded flips in the longer frames.
+fn outbox_flips(rows: &[OutboxRow], rng: &mut Rng, count: usize) -> Vec<OutboxFlip> {
+    let mut flips = Vec::new();
+    let mut large = Vec::new();
+    for (row, stored) in rows.iter().enumerate() {
+        let every = if stored.bytes.len() <= SMALL_FRAME {
+            stored.bytes.len()
+        } else {
+            large.push((row, stored.bytes.len()));
+            testing::FRAME_HEADER_LEN
+        };
+        for byte in 0..every {
+            for bit in 0..8 {
+                flips.push(OutboxFlip { row, byte, bit });
+            }
+        }
+    }
+    for _ in 0..count {
+        let (row, len) = large[rng.below(large.len())];
+        flips.push(OutboxFlip {
+            row,
+            byte: rng.below(len),
+            bit: rng.below(8),
+        });
+    }
+    flips
+}
+
+/// Tell if `error` is the error of the damaged `row`: `CorruptMessage`
+/// with its topic, tid and index, or `CorruptConsumer` with its topic and
+/// name.
+fn names_row(error: &ZoeError, row: &OutboxRow) -> bool {
+    if row.consumer {
+        matches!(
+            error,
+            ZoeError::CorruptConsumer { topic, consumer }
+                if topic == row.topic && consumer == row.name
+        )
+    } else {
+        matches!(
+            error,
+            ZoeError::CorruptMessage { topic, tid, index }
+                if topic == row.topic && *tid == row.tid && *index == row.index
+        )
+    }
+}
+
+/// Return the messages of `read` as triples.
+fn triples(read: Vec<zoe_core::Message>) -> Vec<(Tid, u32, Vec<u8>)> {
+    read.into_iter()
+        .map(|message| (message.tid, message.index, message.payload))
+        .collect()
+}
+
+/// Check every read of the outbox of `store`: each read that meets the
+/// row `damaged` gives its error, and every other read gives the exact
+/// messages and positions. `what` names the damage for a failure.
+fn check_outbox(store: &Store, rows: &[OutboxRow], sent: &Sent, damaged: usize, what: &str) {
+    let bad = &rows[damaged];
+    for (topic, name) in TOPICS {
+        let read = store.outbox_read(topic, name, None, 1_000);
+        let position = store.outbox_position(topic, name);
+        if bad.topic != topic {
+            assert_eq!(triples(read.unwrap()), sent[topic], "{what}");
+            assert_eq!(position.unwrap(), Tid::ZERO, "{what}");
+            continue;
+        }
+        match read {
+            Err(error) => assert!(names_row(&error, bad), "{what}: {error}"),
+            Ok(read) => panic!("{what} went unseen: {} messages", read.len()),
+        }
+        if bad.consumer {
+            match position {
+                Err(error) => assert!(names_row(&error, bad), "{what}: {error}"),
+                Ok(position) => panic!("{what} went unseen: the position {position:?}"),
+            }
+            continue;
+        }
+        // The messages after the commit of the damaged one read whole.
+        let after: Vec<(Tid, u32, Vec<u8>)> = sent[topic]
+            .iter()
+            .filter(|(tid, ..)| *tid > bad.tid)
+            .cloned()
+            .collect();
+        let read = store.outbox_read(topic, name, Some(bad.tid), 1_000);
+        assert_eq!(triples(read.unwrap()), after, "{what}");
+    }
+    match store.feed_position(MIRROR) {
+        Err(error) => assert!(
+            bad.topic.is_empty() && names_row(&error, bad),
+            "{what}: {error}"
+        ),
+        Ok(position) => assert!(
+            !bad.topic.is_empty() && position == Tid::ZERO,
+            "{what} went unseen: the position {position:?}"
+        ),
+    }
+    let checked = store.verify_outbox().unwrap();
+    assert_eq!(checked.findings.len(), 1, "{what}: {:?}", checked.findings);
+    let finding = &checked.findings[0];
+    let named = if bad.consumer {
+        (Some(bad.topic), None, None, Some(bad.name))
+    } else {
+        (Some(bad.topic), Some(bad.tid), Some(bad.index), None)
+    };
+    assert_eq!(
+        (
+            finding.topic.as_deref(),
+            finding.tid,
+            finding.index,
+            finding.consumer.as_deref()
+        ),
+        named,
+        "{what}"
+    );
+    for (topic, messages) in sent {
+        let whole = messages.len() as u64 - u64::from(!bad.consumer && bad.topic == *topic);
+        assert_eq!(checked.topics.get(*topic).copied(), Some(whole), "{what}");
+    }
+}
+
+/// A flip in a message gives `CorruptMessage` with its topic, its tid and
+/// its index in every read that meets it, and a flip in a consumer gives
+/// `CorruptConsumer` with its topic and its name, never an absent message,
+/// other bytes or another position. Each other read gives the exact
+/// answer, and `verify_outbox` reports the damaged row alone.
+#[test]
+fn flips_in_the_rows_of_the_outbox_give_their_errors_and_hide_nothing() {
+    let vfs = MemVfs::new();
+    let (rows, sent) = outbox_rows(&vfs);
+    let store = open_vfs(vfs).unwrap();
+    read_outbox_flips(&store, &rows, &sent, "the rows of the outbox");
+}
+
+/// Write each flip of `outbox_flips` into its row of the outbox of
+/// `store`, one at a time, and check every read of the outbox with
+/// `check_outbox`. `run` names the rows in the line of the counts.
+fn read_outbox_flips(store: &Store, rows: &[OutboxRow], sent: &Sent, run: &str) {
+    let seed = seed();
+    let flips = outbox_flips(rows, &mut Rng::new(seed), flips());
+    for at in &flips {
+        let row = &rows[at.row];
+        let what = format!(
+            "byte {} bit {} of the row {:?} {:?} {:?} {}, seed {seed:#x}",
+            at.byte, at.bit, row.topic, row.name, row.tid, row.index
+        );
+        let damaged = flip(&row.bytes, at.byte, at.bit);
+        testing::write_outbox_frame(store, row.consumer, &row.key, Some(&damaged)).unwrap();
+        check_outbox(store, rows, sent, at.row, &what);
+        testing::write_outbox_frame(store, row.consumer, &row.key, Some(&row.bytes)).unwrap();
+    }
+    eprintln!(
+        "bit flips in {run}, seed {seed:#x}, {} build: {} flips, every one an error",
+        profile(),
+        flips.len()
+    );
+    let checked = store.verify_outbox().unwrap();
+    assert!(checked.findings.is_empty(), "{checked:?}");
+}
+
+/// A row of the outbox under the key of another row fails its checksum: a
+/// message moved to another message, of its topic or of another topic,
+/// gives `CorruptMessage`, and a consumer moved to another consumer gives
+/// `CorruptConsumer`, never the bytes or the position of the moved row.
+#[test]
+fn a_row_of_the_outbox_moved_under_the_key_of_another_row_gives_its_error() {
+    let vfs = MemVfs::new();
+    let (rows, sent) = outbox_rows(&vfs);
+    let store = open_vfs(vfs).unwrap();
+    let find = |topic: &str, name: &str, index: Option<u32>| {
+        rows.iter()
+            .position(|row| {
+                row.topic == topic
+                    && row.name == name
+                    && index.is_none_or(|index| !row.consumer && row.index == index)
+            })
+            .unwrap()
+    };
+    let moves = [
+        // The message 2 of a commit in the place of the message 0 of the
+        // first commit of its topic.
+        (find("events", "", Some(0)), find("events", "", Some(2))),
+        // A message of `events` in the place of a message of `mail`.
+        (find("mail", "", Some(1)), find("events", "", Some(0))),
+        // The consumer of `mail` in the place of the consumer of `events`.
+        (
+            find("events", "indexer", None),
+            find("mail", "sender", None),
+        ),
+        // The consumer of `events` in the place of the consumer of the feed.
+        (find("", MIRROR, None), find("events", "indexer", None)),
+    ];
+    for (target, source) in moves {
+        let row = &rows[target];
+        let what = format!("the row {source} moved to the row {target}");
+        let moved = &rows[source].bytes;
+        testing::write_outbox_frame(&store, row.consumer, &row.key, Some(moved)).unwrap();
+        check_outbox(&store, &rows, &sent, target, &what);
+        testing::write_outbox_frame(&store, row.consumer, &row.key, Some(&row.bytes)).unwrap();
+    }
+    assert!(store.verify_outbox().unwrap().findings.is_empty());
+}
+
+/// A flip in a row of the outbox is the one fault of the report of the
+/// scrub: it names the topic, the tid and the index of a message, or the
+/// topic and the name of a consumer.
+#[test]
+fn the_scrub_lists_each_flip_in_a_row_of_the_outbox_and_nothing_else() {
+    let vfs = MemVfs::new();
+    let (rows, _) = outbox_rows(&vfs);
+    let store = open_vfs(vfs).unwrap();
+    assert!(scrubbed(&store).1.is_empty());
+    let seed = seed();
+    let flips = outbox_flips(&rows, &mut Rng::new(seed), flips());
+    for at in &flips {
+        let row = &rows[at.row];
+        let expected = outbox_fault(row);
+        let damaged = flip(&row.bytes, at.byte, at.bit);
+        testing::write_outbox_frame(&store, row.consumer, &row.key, Some(&damaged)).unwrap();
+        let (report, faults) = scrubbed(&store);
+        testing::write_outbox_frame(&store, row.consumer, &row.key, Some(&row.bytes)).unwrap();
+        assert_eq!(
+            faults,
+            std::slice::from_ref(&expected),
+            "{at:?}, seed {seed:#x}: {:#?}",
+            report.faults
+        );
+    }
+    eprintln!(
+        "scrub of flips in the rows of the outbox, seed {seed:#x}, {} build: {} flips, each listed once",
+        profile(),
+        flips.len()
+    );
+    assert!(scrubbed(&store).1.is_empty());
+}
+
+/// The oids of the cases of the marks: the first has a blob in a plain
+/// store, and the second has records that zstd shrinks.
+const KEPT: [Oid; 3] = [Oid(21), Oid(22), Oid(23)];
+
+/// One row of `pack_marks` or of `pack_kept` in the cases of the marks,
+/// with its stored bytes and the revision that it names.
+struct MarkRow {
+    /// True for a kept revision, false for a mark.
+    kept: bool,
+    key: Vec<u8>,
+    bytes: Vec<u8>,
+    oid: Oid,
+    tid: Tid,
+    /// The owner of a mark. A kept revision has none.
+    owner: &'static str,
+}
+
+/// A kept revision in the cases of the marks: its pickle and the bytes of
+/// its blob.
+struct KeptValue {
+    oid: Oid,
+    tid: Tid,
+    data: Vec<u8>,
+    blob: Option<Vec<u8>>,
+}
+
+/// Return the rows of the marks of a new plain store in `vfs`, as
+/// `mark_rows_in` makes them, with a blob.
+fn mark_rows(vfs: &MemVfs) -> (Vec<MarkRow>, Vec<KeptValue>) {
+    mark_rows_in(&open_vfs(vfs.clone()).unwrap(), true)
+}
+
+/// Commit 3 revisions of each oid of `KEPT` in the new `store`, the first
+/// oid with a blob when `blobs` is true. Mark the first revision of each
+/// under two owners and the second under one. Then pack at the last tid:
+/// no reader reaches these oids, so each marked revision moves into
+/// `pack_kept`, and the pack removes the third. Return each row with its
+/// stored bytes, and each kept revision.
+fn mark_rows_in(store: &Store, blobs: bool) -> (Vec<MarkRow>, Vec<KeptValue>) {
+    let mut values = Vec::new();
+    let mut marks = Vec::new();
+    for (n, oid) in KEPT.into_iter().enumerate() {
+        let mut serial = Tid::ZERO;
+        for revision in 0..3 {
+            let before = Tid(store.last_transaction().0 + 1);
+            let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+            let (data, blob) = match n {
+                0 if blobs => {
+                    let bytes = blob_bytes(oid, before);
+                    let mut file = store.new_blob_file().unwrap();
+                    file.write_all(&bytes).unwrap();
+                    txn.store_blob(oid, serial, BLOB_PICKLE, file).unwrap();
+                    (BLOB_PICKLE.to_vec(), Some(bytes))
+                }
+                1 => (compressible_record(oid, before), None),
+                _ => (pickle(oid, before, 120), None),
+            };
+            if blob.is_none() {
+                txn.store(oid, serial, &data).unwrap();
+            }
+            txn.vote().unwrap();
+            serial = txn.finish().unwrap();
+            if revision == 2 {
+                continue;
+            }
+            marks.push((oid, serial, "reader"));
+            if revision == 0 {
+                marks.push((oid, serial, "backup"));
+            }
+            values.push(KeptValue {
+                oid,
+                tid: serial,
+                data,
+                blob,
+            });
+        }
+    }
+    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+    for &(oid, tid, owner) in &marks {
+        txn.keep(oid, Some(tid), owner).unwrap();
+    }
+    txn.vote().unwrap();
+    txn.finish().unwrap();
+    store.pack(store.last_transaction()).unwrap();
+    assert_eq!(store.kept_revisions(None, 100).unwrap().len(), values.len());
+    let mut rows = Vec::new();
+    for (oid, tid, owner) in marks {
+        let key = testing::mark_key(oid, tid, owner);
+        let bytes = testing::read_mark_frame(store, false, &key).unwrap();
+        rows.push(MarkRow {
+            kept: false,
+            key,
+            bytes,
+            oid,
+            tid,
+            owner,
+        });
+    }
+    for value in &values {
+        let key = kept_key(value.oid, value.tid);
+        let bytes = testing::read_mark_frame(store, true, &key).unwrap();
+        rows.push(MarkRow {
+            kept: true,
+            key,
+            bytes,
+            oid: value.oid,
+            tid: value.tid,
+            owner: "",
+        });
+    }
+    (rows, values)
+}
+
+/// Return the key of the kept revision of `oid` at `tid`: the key of its
+/// record.
+fn kept_key(oid: Oid, tid: Tid) -> Vec<u8> {
+    let mut key = oid.0.to_be_bytes().to_vec();
+    key.extend_from_slice(&tid.0.to_be_bytes());
+    key
+}
+
+/// One flip of a row of the marks: the row, the byte and the bit.
+#[derive(Clone, Copy, Debug)]
+struct MarkFlip {
+    row: usize,
+    byte: usize,
+    bit: usize,
+}
+
+/// Return the flips of the cases: each bit of each mark, each bit of the
+/// header of each kept revision, and `count` seeded flips in the kept
+/// revisions.
+fn mark_flips(rows: &[MarkRow], rng: &mut Rng, count: usize) -> Vec<MarkFlip> {
+    let mut flips = Vec::new();
+    let mut kept = Vec::new();
+    for (row, stored) in rows.iter().enumerate() {
+        let every = if stored.kept {
+            kept.push((row, stored.bytes.len()));
+            testing::FRAME_HEADER_LEN
+        } else {
+            stored.bytes.len()
+        };
+        for byte in 0..every {
+            for bit in 0..8 {
+                flips.push(MarkFlip { row, byte, bit });
+            }
+        }
+    }
+    for _ in 0..count {
+        let (row, len) = kept[rng.below(kept.len())];
+        flips.push(MarkFlip {
+            row,
+            byte: rng.below(len),
+            bit: rng.below(8),
+        });
+    }
+    flips
+}
+
+/// Tell if `error` is the error of the damaged `row`: `CorruptMark` with
+/// the revision of a mark, or `CorruptRecord` with the revision of a kept
+/// revision.
+fn names_mark(error: &ZoeError, row: &MarkRow) -> bool {
+    match error {
+        ZoeError::CorruptMark { oid, tid } => !row.kept && *oid == row.oid && *tid == row.tid,
+        ZoeError::CorruptRecord { oid, tid } => row.kept && *oid == row.oid && *tid == row.tid,
+        _ => false,
+    }
+}
+
+/// Read the blob of `oid` at `tid` from `store` to its end.
+fn read_kept_blob(store: &Store, oid: Oid, tid: Tid) -> zoe_core::Result<Vec<u8>> {
+    let mut reader = store.open_blob(oid, tid)?;
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Check the reads of the marks of `store`: `load_serial` and the blob of
+/// the damaged kept revision give `CorruptRecord` and `CorruptBlob` with
+/// its revision, and a mark changes no read. Each other kept revision reads
+/// back exactly. The lists of the marks and of the kept revisions, and a
+/// dry run, give the error of the damaged row, and `verify_marks` reports
+/// it alone. `what` names the damage for a failure.
+fn check_marks(store: &Store, rows: &[MarkRow], values: &[KeptValue], damaged: usize, what: &str) {
+    let bad = &rows[damaged];
+    for value in values {
+        let hit = bad.kept && bad.oid == value.oid && bad.tid == value.tid;
+        match store.load_serial(value.oid, value.tid) {
+            Ok(data) => {
+                assert!(!hit, "{what} went unseen");
+                assert_eq!(data, value.data, "{what}");
+            }
+            Err(error) => assert!(hit && names_mark(&error, bad), "{what}: {error}"),
+        }
+        let Some(blob) = &value.blob else {
+            continue;
+        };
+        match read_kept_blob(store, value.oid, value.tid) {
+            Ok(bytes) => {
+                assert!(!hit, "{what} went unseen in the blob");
+                assert_eq!(&bytes, blob, "{what}");
+            }
+            Err(error) => assert!(
+                hit && matches!(
+                    error,
+                    ZoeError::CorruptBlob { oid, tid } if oid == value.oid && tid == value.tid
+                ),
+                "{what}: {error}"
+            ),
+        }
+    }
+    let marks = rows.iter().filter(|row| !row.kept).count();
+    match store.marks(None, 100) {
+        Ok(listed) => {
+            assert!(bad.kept, "{what} went unseen in the marks");
+            assert_eq!(listed.len(), marks, "{what}");
+        }
+        Err(error) => assert!(!bad.kept && names_mark(&error, bad), "{what}: {error}"),
+    }
+    match store.kept_revisions(None, 100) {
+        Ok(listed) => {
+            assert!(!bad.kept, "{what} went unseen in the kept revisions");
+            assert_eq!(listed.len(), values.len(), "{what}");
+        }
+        Err(error) => assert!(bad.kept && names_mark(&error, bad), "{what}: {error}"),
+    }
+    match store.pack_dry_run(store.last_transaction()) {
+        Ok(report) => panic!("{what} went unseen in a dry run: {report:?}"),
+        Err(error) => assert!(names_mark(&error, bad), "{what}: {error}"),
+    }
+    let checked = store.verify_marks().unwrap();
+    assert_eq!(checked.findings.len(), 1, "{what}: {:?}", checked.findings);
+    let finding = &checked.findings[0];
+    assert_eq!(
+        (finding.oid, finding.tid),
+        (Some(bad.oid), Some(bad.tid)),
+        "{what}"
+    );
+    assert!(!finding.problem.contains(bad.owner) || bad.kept, "{what}");
+    assert_eq!(
+        checked.marks as usize,
+        marks - usize::from(!bad.kept),
+        "{what}"
+    );
+    assert_eq!(
+        checked.kept as usize,
+        values.len() - usize::from(bad.kept),
+        "{what}"
+    );
+}
+
+/// A flip in a mark gives `CorruptMark` with its revision in each read of
+/// the marks, and a flip in a kept revision gives `CorruptRecord` with its
+/// revision in `load_serial` and `CorruptBlob` in the read of its blob,
+/// never an absent revision or other bytes. A mark changes no read. Each
+/// other kept revision reads back exactly, a pack stops, and
+/// `verify_marks` reports the damaged row alone.
+#[test]
+fn flips_in_the_marks_and_the_kept_revisions_give_their_errors_and_hide_nothing() {
+    let vfs = MemVfs::new();
+    let (rows, values) = mark_rows(&vfs);
+    let store = open_vfs(vfs).unwrap();
+    read_mark_flips(&store, &rows, &values, "the marks and the kept revisions");
+}
+
+/// Write each flip of `mark_flips` into its row of the marks of `store`,
+/// one at a time, and check every read of the marks with `check_marks`.
+/// `run` names the rows in the line of the counts.
+fn read_mark_flips(store: &Store, rows: &[MarkRow], values: &[KeptValue], run: &str) {
+    let seed = seed();
+    let flips = mark_flips(rows, &mut Rng::new(seed), flips());
+    for at in &flips {
+        let row = &rows[at.row];
+        let what = format!(
+            "byte {} bit {} of the row {:?} {:?} {:?} {:?}, seed {seed:#x}",
+            at.byte, at.bit, row.kept, row.oid, row.tid, row.owner
+        );
+        let damaged = flip(&row.bytes, at.byte, at.bit);
+        testing::write_mark_frame(store, row.kept, &row.key, Some(&damaged)).unwrap();
+        check_marks(store, rows, values, at.row, &what);
+        testing::write_mark_frame(store, row.kept, &row.key, Some(&row.bytes)).unwrap();
+    }
+    eprintln!(
+        "bit flips in {run}, seed {seed:#x}, {} build: {} flips, every one an error",
+        profile(),
+        flips.len()
+    );
+    let checked = store.verify_marks().unwrap();
+    assert!(checked.findings.is_empty(), "{checked:?}");
+}
+
+/// A row of the marks under the key of another row fails its checksum: a
+/// mark moved to another mark gives `CorruptMark`, and a kept revision
+/// moved to another kept revision gives `CorruptRecord`, never the bytes of
+/// the moved row.
+#[test]
+fn a_row_of_the_marks_moved_under_the_key_of_another_row_gives_its_error() {
+    let vfs = MemVfs::new();
+    let (rows, values) = mark_rows(&vfs);
+    let store = open_vfs(vfs).unwrap();
+    let marks: Vec<usize> = (0..rows.len()).filter(|&n| !rows[n].kept).collect();
+    let kept: Vec<usize> = (0..rows.len()).filter(|&n| rows[n].kept).collect();
+    let moves = [
+        // The second owner of a revision in the place of the first.
+        (marks[0], marks[1]),
+        // A mark of another oid.
+        (marks[0], marks[marks.len() - 1]),
+        // A kept revision of the same oid, and one of another oid.
+        (kept[0], kept[1]),
+        (kept[kept.len() - 1], kept[0]),
+    ];
+    for (target, source) in moves {
+        let row = &rows[target];
+        let what = format!("the row {source} moved to the row {target}");
+        let moved = &rows[source].bytes;
+        testing::write_mark_frame(&store, row.kept, &row.key, Some(moved)).unwrap();
+        check_marks(&store, &rows, &values, target, &what);
+        testing::write_mark_frame(&store, row.kept, &row.key, Some(&row.bytes)).unwrap();
+    }
+    assert!(store.verify_marks().unwrap().findings.is_empty());
+}
+
+/// A flip in a mark or in a kept revision is the one fault of the report of
+/// the scrub: it names the revision and the owner of a mark, or the
+/// revision of a kept revision.
+#[test]
+fn the_scrub_lists_each_flip_in_a_mark_or_a_kept_revision_and_nothing_else() {
+    let vfs = MemVfs::new();
+    let (rows, _) = mark_rows(&vfs);
+    let store = open_vfs(vfs).unwrap();
+    assert!(scrubbed(&store).1.is_empty());
+    let seed = seed();
+    let flips = mark_flips(&rows, &mut Rng::new(seed), flips());
+    for at in &flips {
+        let row = &rows[at.row];
+        let expected = mark_fault(row);
+        let damaged = flip(&row.bytes, at.byte, at.bit);
+        testing::write_mark_frame(&store, row.kept, &row.key, Some(&damaged)).unwrap();
+        let (report, faults) = scrubbed(&store);
+        testing::write_mark_frame(&store, row.kept, &row.key, Some(&row.bytes)).unwrap();
+        assert_eq!(
+            faults,
+            std::slice::from_ref(&expected),
+            "{at:?}, seed {seed:#x}: {:#?}",
+            report.faults
+        );
+    }
+    eprintln!(
+        "scrub of flips in the marks and the kept revisions, seed {seed:#x}, {} build: {} flips, each listed once",
+        profile(),
+        flips.len()
+    );
+    assert!(scrubbed(&store).1.is_empty());
+}
+
+/// Return the fault of the scrub for a damaged `row`: the revision of a
+/// kept revision, or the revision and the owner of a mark.
+fn mark_fault(row: &MarkRow) -> (Space, Row) {
+    if row.kept {
+        (
+            Space::PackKept,
+            Row::Record {
+                oid: row.oid,
+                tid: row.tid,
+            },
+        )
+    } else {
+        (
+            Space::PackMarks,
+            Row::Mark {
+                oid: row.oid,
+                tid: row.tid,
+                owner: row.owner.to_owned(),
+            },
+        )
+    }
+}
+
+/// The oids of the cases of the retention window.
+const WINDOWED: [Oid; 3] = [Oid(31), Oid(32), Oid(33)];
+
+/// The catalog and the index of the text deltas of the cases of the
+/// retention window.
+const WINDOW_CATALOG: Oid = Oid(34);
+const WINDOW_INDEX: &str = "SearchableText";
+
+/// One row of `pack_window` in the cases of the window, with its stored
+/// bytes.
+struct WindowRow {
+    key: Vec<u8>,
+    bytes: Vec<u8>,
+}
+
+/// A revision that a pack moved into its window: its pickle and the bytes
+/// of its blob.
+struct WindowValue {
+    oid: Oid,
+    tid: Tid,
+    data: Vec<u8>,
+    blob: Option<Vec<u8>>,
+}
+
+/// Commit 2 revisions of each oid of `WINDOWED` in a new store in `vfs`
+/// with a retention, the first oid with a blob, each with a text delta.
+/// Then pack at the last tid: no reader reaches these oids or the catalog,
+/// so the pack moves each record, blob record, transaction row and text
+/// delta into its window. Return each row of the window with its stored
+/// bytes, and each moved revision.
+fn window_rows(vfs: &MemVfs) -> (Vec<WindowRow>, Vec<WindowValue>) {
+    let options = Options {
+        compression: Compression::Zstd { level: 3 },
+        pack_retention: 7,
+        ..Options::default()
+    };
+    let store = Store::open_full(vfs.clone(), SystemClock, options).unwrap();
+    let mut values = Vec::new();
+    for (n, oid) in WINDOWED.into_iter().enumerate() {
+        let mut serial = Tid::ZERO;
+        for revision in 0..2 {
+            let before = Tid(store.last_transaction().0 + 1);
+            let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+            let (data, blob) = match n {
+                0 => {
+                    let bytes = blob_bytes(oid, before);
+                    let mut file = store.new_blob_file().unwrap();
+                    file.write_all(&bytes).unwrap();
+                    txn.store_blob(oid, serial, BLOB_PICKLE, file).unwrap();
+                    (BLOB_PICKLE.to_vec(), Some(bytes))
+                }
+                1 => (compressible_record(oid, before), None),
+                _ => (pickle(oid, before, 120), None),
+            };
+            if blob.is_none() {
+                txn.store(oid, serial, &data).unwrap();
+            }
+            let text = format!("text {n} {revision}");
+            txn.text_set(WINDOW_CATALOG, WINDOW_INDEX, n as i32, "en", &text, before)
+                .unwrap();
+            txn.vote().unwrap();
+            serial = txn.finish().unwrap();
+            values.push(WindowValue {
+                oid,
+                tid: serial,
+                data,
+                blob,
+            });
+        }
+    }
+    let last = store.last_transaction();
+    assert_eq!(store.pack(last).unwrap().window, Some(last));
+    let rows = testing::window_keys(&store)
+        .unwrap()
+        .into_iter()
+        .map(|key| {
+            let bytes = testing::read_window_frame(&store, &key).unwrap();
+            WindowRow { key, bytes }
+        })
+        .collect();
+    (rows, values)
+}
+
+/// Return the flips of the cases of the window: each bit of each header,
+/// each bit of the frame header of each row, and `count` seeded flips in
+/// the rows.
+fn window_flips(rows: &[WindowRow], rng: &mut Rng, count: usize) -> Vec<MarkFlip> {
+    let mut flips = Vec::new();
+    for (row, stored) in rows.iter().enumerate() {
+        let every = if stored.key[0] == 0 {
+            stored.bytes.len()
+        } else {
+            testing::FRAME_HEADER_LEN
+        };
+        for byte in 0..every {
+            for bit in 0..8 {
+                flips.push(MarkFlip { row, byte, bit });
+            }
+        }
+    }
+    for _ in 0..count {
+        let row = rng.below(rows.len());
+        flips.push(MarkFlip {
+            row,
+            byte: rng.below(rows[row].bytes.len()),
+            bit: rng.below(8),
+        });
+    }
+    flips
+}
+
+/// Return the fault of the scrub for a damaged row of the window under
+/// `key`: a header with its pack tid, a row with its pack tid, its key
+/// space and its key there.
+fn window_fault(key: &[u8]) -> (Space, Row) {
+    if key[0] == 0 {
+        let pack = Tid(u64::from_be_bytes(key[1..9].try_into().unwrap()));
+        return (Space::PackWindow, Row::Header { pack });
+    }
+    let (space, pack, inner) = window::split_row_key(key).unwrap();
+    let tid_at = |at: usize| Tid(u64::from_be_bytes(inner[at..at + 8].try_into().unwrap()));
+    let (space, row) = match space {
+        KeySpace::Records => {
+            let oid = Oid(u64::from_be_bytes(inner[..8].try_into().unwrap()));
+            (
+                Space::Records,
+                Row::Record {
+                    oid,
+                    tid: tid_at(8),
+                },
+            )
+        }
+        KeySpace::Txns => (Space::Txns, Row::Txn { tid: tid_at(0) }),
+        KeySpace::TextDeltas => {
+            let at = inner.len() - 12;
+            let rid = u32::from_be_bytes(inner[at..at + 4].try_into().unwrap()) ^ 0x8000_0000;
+            let row = Row::Text {
+                catalog: WINDOW_CATALOG,
+                index: WINDOW_INDEX.to_owned(),
+                rid: Some(rid as i32),
+                tid: tid_at(inner.len() - 8),
+            };
+            (Space::TextDeltas, row)
+        }
+        other => panic!("the fixture moves no row of {other:?}"),
+    };
+    let row = Row::Window {
+        pack,
+        space,
+        row: Box::new(row),
+    };
+    (Space::PackWindow, row)
+}
+
+/// Tell if `error` is the error of a revert for the damaged row of the
+/// window under `key`.
+fn names_window_row(error: &ZoeError, key: &[u8]) -> bool {
+    match (window_fault(key).1, error) {
+        (Row::Header { .. }, ZoeError::Format(text)) => text.contains("header"),
+        (Row::Window { row, .. }, error) => match (*row, error) {
+            (Row::Record { oid, tid }, ZoeError::CorruptRecord { oid: o, tid: t }) => {
+                oid == *o && tid == *t
+            }
+            (Row::Txn { tid }, ZoeError::CorruptTxn { tid: t }) => tid == *t,
+            (Row::Text { tid, .. }, ZoeError::CorruptText { tid: t, .. }) => tid == *t,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// A flip in a row of a retention window refuses the revert with the
+/// error of the row, and the revert writes nothing. No read gives a row of
+/// the window, and `verify_windows` reports the damaged row alone. After
+/// the flips, the revert gives back each revision exactly.
+#[test]
+fn flips_in_the_rows_of_a_retention_window_refuse_the_revert_and_hide_nothing() {
+    let vfs = MemVfs::new();
+    let (rows, values) = window_rows(&vfs);
+    let options = Options {
+        pack_retention: 7,
+        ..Options::default()
+    };
+    let store = Store::open_full(vfs, SystemClock, options).unwrap();
+    let seed = seed();
+    let flips = window_flips(&rows, &mut Rng::new(seed), flips());
+    for at in &flips {
+        let row = &rows[at.row];
+        let what = format!(
+            "byte {} bit {} of the row {:02x?}, seed {seed:#x}",
+            at.byte, at.bit, row.key
+        );
+        let damaged = flip(&row.bytes, at.byte, at.bit);
+        testing::write_window_frame(&store, &row.key, Some(&damaged)).unwrap();
+        match store.pack_revert() {
+            Ok(report) => panic!("{what} went unseen in a revert: {report:?}"),
+            Err(error) => assert!(names_window_row(&error, &row.key), "{what}: {error}"),
+        }
+        assert_eq!(
+            testing::read_window_frame(&store, &row.key).unwrap(),
+            damaged,
+            "{what}"
+        );
+        for value in &values {
+            match store.load_serial(value.oid, value.tid) {
+                Err(ZoeError::NotFound { .. }) => {}
+                other => panic!("{what}: a read gave a row of the window: {other:?}"),
+            }
+        }
+        match store.verify_windows() {
+            Ok(checked) => {
+                assert_eq!(checked.findings.len(), 1, "{what}: {checked:?}");
+                assert!(checked.findings[0].pack.is_some(), "{what}");
+            }
+            Err(error) => assert!(
+                row.key[0] == 0 && matches!(error, ZoeError::Format(_)),
+                "{what}: {error}"
+            ),
+        }
+        testing::write_window_frame(&store, &row.key, Some(&row.bytes)).unwrap();
+    }
+    eprintln!(
+        "bit flips in the rows of a retention window, seed {seed:#x}, {} build: {} flips, every one an error",
+        profile(),
+        flips.len()
+    );
+    assert!(store.verify_windows().unwrap().findings.is_empty());
+    store.pack_revert().unwrap();
+    for value in &values {
+        let data = store.load_serial(value.oid, value.tid).unwrap();
+        assert_eq!(data, value.data, "{:?} {:?}", value.oid, value.tid);
+        if let Some(blob) = &value.blob {
+            assert_eq!(&read_kept_blob(&store, value.oid, value.tid).unwrap(), blob);
+        }
+    }
+}
+
+/// A flip in a header or a row of a retention window is the one fault of
+/// the report of the scrub: a header with its pack tid, a row with its
+/// pack tid, its key space and its key there.
+#[test]
+fn the_scrub_lists_each_flip_in_a_row_of_a_retention_window_and_nothing_else() {
+    let vfs = MemVfs::new();
+    let (rows, _) = window_rows(&vfs);
+    let store = open_vfs(vfs).unwrap();
+    assert!(scrubbed(&store).1.is_empty());
+    let seed = seed();
+    let flips = window_flips(&rows, &mut Rng::new(seed), flips());
+    for at in &flips {
+        let row = &rows[at.row];
+        let expected = window_fault(&row.key);
+        let damaged = flip(&row.bytes, at.byte, at.bit);
+        testing::write_window_frame(&store, &row.key, Some(&damaged)).unwrap();
+        let (report, faults) = scrubbed(&store);
+        testing::write_window_frame(&store, &row.key, Some(&row.bytes)).unwrap();
+        assert_eq!(
+            faults,
+            std::slice::from_ref(&expected),
+            "{at:?}, seed {seed:#x}: {:#?}",
+            report.faults
+        );
+    }
+    eprintln!(
+        "scrub of flips in the rows of a retention window, seed {seed:#x}, {} build: {} flips, each listed once",
+        profile(),
+        flips.len()
+    );
+    assert!(scrubbed(&store).1.is_empty());
+}
+
+/// Return the rows of the marks of a new encrypted store in `vfs`, as
+/// `mark_rows_in` makes them, without a blob: an encrypted store takes no
+/// blob. Each row holds a sealed frame.
+fn sealed_mark_rows(vfs: &MemVfs) -> (Vec<MarkRow>, Vec<KeptValue>) {
+    let (rows, values) = mark_rows_in(&open_sealed(vfs.clone(), false).unwrap(), false);
+    for row in &rows {
+        assert_eq!(row.bytes[1], FLAG_SEALED, "{:?} {:?}", row.oid, row.owner);
+    }
+    (rows, values)
+}
+
+/// A flip in a sealed mark or a sealed kept revision gives the error of
+/// the row in every read that meets it, as in a plain store, and each
+/// other read gives the exact answer.
+#[test]
+fn flips_in_the_sealed_marks_and_kept_revisions_give_their_errors_and_hide_nothing() {
+    let vfs = MemVfs::new();
+    let (rows, values) = sealed_mark_rows(&vfs);
+    let store = open_sealed(vfs, false).unwrap();
+    read_mark_flips(
+        &store,
+        &rows,
+        &values,
+        "the sealed marks and kept revisions",
+    );
+}
+
+/// The scrub opens the encrypted store without its key. A flip in a sealed
+/// mark or a sealed kept revision is the one fault of its report.
+#[test]
+fn the_scrub_without_the_key_lists_each_flip_in_a_sealed_mark_or_kept_revision() {
+    let vfs = MemVfs::new();
+    let (rows, _) = sealed_mark_rows(&vfs);
+    let scrub = |vfs: &MemVfs| scrubbed(&open_sealed(vfs.clone(), true).unwrap());
+    let store = open_sealed(vfs.clone(), true).unwrap();
+    let read = store.marks(None, 100);
+    assert!(matches!(read, Err(ZoeError::KeyRequired)), "{read:?}");
+    let (report, faults) = scrubbed(&store);
+    assert!(faults.is_empty(), "the intact store: {:#?}", report.faults);
+    drop(store);
+
+    let seed = seed();
+    let mut rng = Rng::new(seed);
+    let all = mark_flips(&rows, &mut rng, flips());
+    let count = flips().min(60);
+    for n in 0..count {
+        let at = all[rng.below(all.len())];
+        let row = &rows[at.row];
+        let vfs = vfs.durable_copy();
+        {
+            let store = open_sealed(vfs.clone(), false).unwrap();
+            let damaged = flip(&row.bytes, at.byte, at.bit);
+            testing::write_mark_frame(&store, row.kept, &row.key, Some(&damaged)).unwrap();
+        }
+        let (report, faults) = scrub(&vfs);
+        assert_eq!(
+            faults,
+            [mark_fault(row)],
+            "flip {n}: {at:?}, seed {seed:#x}, {} build: {:#?}",
+            profile(),
+            report.faults
+        );
+    }
+    eprintln!(
+        "scrub without the key of flips in the sealed marks and kept revisions, seed {seed:#x}, {} build: {count} flips, each listed once",
+        profile()
+    );
+}
+
+/// Return the fault of the scrub for a damaged `row`: the topic, the tid
+/// and the index of a message, or the topic and the name of a consumer.
+fn outbox_fault(row: &OutboxRow) -> (Space, Row) {
+    if row.consumer {
+        (
+            Space::OutboxConsumers,
+            Row::Consumer {
+                topic: row.topic.to_owned(),
+                consumer: row.name.to_owned(),
+            },
+        )
+    } else {
+        (
+            Space::Outbox,
+            Row::Message {
+                topic: row.topic.to_owned(),
+                tid: row.tid,
+                index: row.index,
+            },
+        )
+    }
+}
+
+/// Return the rows of the outbox of a new encrypted store in `vfs`, as
+/// `outbox_rows_in` makes them. Each row holds a sealed frame.
+fn sealed_outbox_rows(vfs: &MemVfs) -> (Vec<OutboxRow>, Sent) {
+    let (rows, sent) = outbox_rows_in(&open_sealed(vfs.clone(), false).unwrap());
+    for row in &rows {
+        assert_eq!(row.bytes[1], FLAG_SEALED, "{:?} {:?}", row.topic, row.name);
+    }
+    (rows, sent)
+}
+
+/// A flip in a sealed row of the outbox gives the error of the row in
+/// every read that meets it, as in a plain store, and each other read
+/// gives the exact answer.
+#[test]
+fn flips_in_the_sealed_rows_of_the_outbox_give_their_errors_and_hide_nothing() {
+    let vfs = MemVfs::new();
+    let (rows, sent) = sealed_outbox_rows(&vfs);
+    let store = open_sealed(vfs, false).unwrap();
+    read_outbox_flips(&store, &rows, &sent, "the sealed rows of the outbox");
+}
+
+/// The scrub opens the encrypted store without its key. A flip in a sealed
+/// row of the outbox is the one fault of its report.
+#[test]
+fn the_scrub_without_the_key_lists_each_flip_in_a_sealed_row_of_the_outbox() {
+    let vfs = MemVfs::new();
+    let (rows, _) = sealed_outbox_rows(&vfs);
+    let scrub = |vfs: &MemVfs| scrubbed(&open_sealed(vfs.clone(), true).unwrap());
+    let store = open_sealed(vfs.clone(), true).unwrap();
+    let read = store.outbox_read(TOPICS[0].0, TOPICS[0].1, None, 1_000);
+    assert!(matches!(read, Err(ZoeError::KeyRequired)), "{read:?}");
+    let (report, faults) = scrubbed(&store);
+    assert!(faults.is_empty(), "the intact store: {:#?}", report.faults);
+    drop(store);
+
+    let seed = seed();
+    let mut rng = Rng::new(seed);
+    let all = outbox_flips(&rows, &mut rng, flips());
+    let count = flips().min(60);
+    for n in 0..count {
+        let at = all[rng.below(all.len())];
+        let row = &rows[at.row];
+        let vfs = vfs.durable_copy();
+        {
+            let store = open_sealed(vfs.clone(), false).unwrap();
+            let damaged = flip(&row.bytes, at.byte, at.bit);
+            testing::write_outbox_frame(&store, row.consumer, &row.key, Some(&damaged)).unwrap();
+        }
+        let (report, faults) = scrub(&vfs);
+        assert_eq!(
+            faults,
+            [outbox_fault(row)],
+            "flip {n}: {at:?}, seed {seed:#x}, {} build: {:#?}",
+            profile(),
+            report.faults
+        );
+    }
+    eprintln!(
+        "scrub without the key of flips in the sealed rows of the outbox, seed {seed:#x}, {} build: {count} flips, each listed once",
+        profile()
+    );
+}
+
+/// The declared `meta` rows that one mechanism writes together, each with
+/// a value, and the name of the mechanism that a refusal gives.
+struct Group {
+    mechanism: &'static str,
+    rows: Vec<(&'static str, Vec<u8>)>,
+}
+
+/// Return the declared `meta` rows of `ZOE format 5` (ADR 0067) in the
+/// groups that their mechanisms write: the row `encryption` alone, and the
+/// rows of a fork together, as the write that creates an overlay does.
+fn declared_groups() -> Vec<Group> {
+    let mut groups: Vec<Group> = Vec::new();
+    for row in declared::ROWS {
+        let value = match row.name {
+            seal::ENCRYPTION => seal::EncryptionRow {
+                key_id: [0x11; 8],
+                nonce: [0x22; 12],
+                sealed_key: [0x33; 32],
+                tag: [0x44; 16],
+            }
+            .encode()
+            .to_vec(),
+            fork::FORK_BASE => b"../base".to_vec(),
+            fork::FORK_TID => 0x03f0_0000_0000_4200u64.to_be_bytes().to_vec(),
+            fork::FORK_BASE_TXN => 0x5a17_c0de_9e3b_0001u64.to_be_bytes().to_vec(),
+            fork::FORK_BRANCH => fork::encode_branch(7).unwrap().to_vec(),
+            fork::FORK_BASE_BLOB_DIR => b"/srv/base/blobs".to_vec(),
+            other => panic!("the declared row {other} has no value in the harness"),
+        };
+        let mechanism = row.mechanism.name();
+        match groups.iter_mut().find(|group| group.mechanism == mechanism) {
+            Some(group) => group.rows.push((row.name, value)),
+            None => groups.push(Group {
+                mechanism,
+                rows: vec![(row.name, value)],
+            }),
+        }
+    }
+    assert_eq!(groups.len(), 2, "the rows of encryption and of forks");
+    groups
+}
+
+/// The part of a declared row that a flip damages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part {
+    Key,
+    Value,
+}
+
+/// One flip of a declared row: the group, the row in the group, the part,
+/// the byte and the bit.
+#[derive(Clone, Copy, Debug)]
+struct RowFlip {
+    group: usize,
+    row: usize,
+    part: Part,
+    byte: usize,
+    bit: usize,
+}
+
+/// Return the flips of a run: one in the key and one in the value of each
+/// declared row, then flips anywhere in the rows, `count` in all.
+fn row_flips(groups: &[Group], rng: &mut Rng, count: usize) -> Vec<RowFlip> {
+    let mut places = Vec::new();
+    for (group, rows) in groups.iter().enumerate() {
+        for (row, (name, value)) in rows.rows.iter().enumerate() {
+            places.push((group, row, Part::Key, name.len()));
+            places.push((group, row, Part::Value, value.len()));
+        }
+    }
+    let bits: usize = places.iter().map(|place| place.3 * 8).sum();
+    let mut flips: Vec<RowFlip> = places
+        .iter()
+        .map(|&(group, row, part, len)| RowFlip {
+            group,
+            row,
+            part,
+            byte: rng.below(len),
+            bit: rng.below(8),
+        })
+        .collect();
+    while flips.len() < count.max(places.len()) {
+        let mut at = rng.below(bits);
+        let mut place = places.iter();
+        let &(group, row, part, len) = loop {
+            let next = place.next().unwrap();
+            if at < next.3 * 8 {
+                break next;
+            }
+            at -= next.3 * 8;
+        };
+        assert!(at < len * 8);
+        flips.push(RowFlip {
+            group,
+            row,
+            part,
+            byte: at / 8,
+            bit: at % 8,
+        });
+    }
+    flips
+}
+
+/// Return the files of the store of `fixture` with the rows of `group`,
+/// the row `damage.row` damaged by `damage`, written with the test hook.
+/// Return `None` when the damaged key is not UTF-8: the keys of `meta` are
+/// text, and redb cannot store such a key (see "Known limits").
+fn with_rows(fixture: &Fixture, group: &Group, damage: RowFlip) -> Option<MemVfs> {
+    let mut rows = Vec::new();
+    for (n, (name, value)) in group.rows.iter().enumerate() {
+        let row = match (n == damage.row, damage.part) {
+            (true, Part::Key) => {
+                let key = flip(name.as_bytes(), damage.byte, damage.bit);
+                (String::from_utf8(key).ok()?, value.clone())
+            }
+            (true, Part::Value) => ((*name).to_owned(), flip(value, damage.byte, damage.bit)),
+            (false, _) => ((*name).to_owned(), value.clone()),
+        };
+        rows.push(row);
+    }
+    let vfs = filesystem(&fixture.files, fixture.database());
+    let store = open_vfs(vfs.clone()).unwrap();
+    for (key, value) in &rows {
+        testing::write_meta(&store, key, value).unwrap();
+    }
+    drop(store);
+    Some(vfs)
+}
+
+/// Tell if `error` is a refusal of `ZOE format 5` that names `mechanism`.
+/// This build has forks (ADR 0063): a store with the fork rows opens as a
+/// fork, and the open fails with `Fork` on a row that is missing or does
+/// not decode, and on a base that is missing or is not the base. This
+/// build has encryption at rest (ADR 0065): a store with the row
+/// `encryption` is encrypted, and an open without its key fails with
+/// `KeyRequired`.
+fn refuses_for(error: &ZoeError, mechanism: &str) -> bool {
+    match error {
+        ZoeError::Fork(_) => mechanism == "forks",
+        ZoeError::KeyRequired => mechanism == "encryption at rest",
+        ZoeError::Format(text) => {
+            text.contains("a declaration of ZOE format 5") && text.contains(mechanism)
+        }
+        _ => false,
+    }
+}
+
+/// An open of a store in a directory.
+type Open = fn(&Path) -> zoe_core::Result<Store>;
+
+/// The read-only opens, which change no byte.
+const READ_ONLY: [(&str, Open); 4] = [
+    ("read-only", |dir| Store::open_read_only(dir)),
+    ("read-only with options", |dir| {
+        Store::open_read_only_with(dir, Options::default())
+    }),
+    ("tables", |dir| {
+        Store::open_read_only_tables(dir, Options::default())
+    }),
+    ("repairing", |dir| {
+        Store::open_read_only_repairing(dir, Options::default())
+    }),
+];
+
+/// Check that every kind of open of the store of `vfs` fails with a
+/// refusal that names `mechanism`, and that the read-only opens and `zoe
+/// migrate` change no byte. The read-only opens read a copy of the files
+/// in `dir`. `what` names the flip for a failure.
+fn every_open_refuses(vfs: &MemVfs, dir: &Path, mechanism: &str, what: &str) {
+    let stored = files(vfs);
+    let _ = fs::remove_dir_all(dir);
+    for (name, bytes) in &stored {
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    for (kind, open) in READ_ONLY {
+        match open(dir) {
+            Err(error) => assert!(refuses_for(&error, mechanism), "{what}, {kind}: {error}"),
+            Ok(_) => panic!("{what}: the {kind} open opened the store"),
+        }
+    }
+    assert!(
+        fs::read(dir.join("zoe.redb")).unwrap() == stored["zoe.redb"],
+        "{what}: a read-only open changed a byte"
+    );
+    assert_eq!(
+        Store::migrate_in(vfs.clone(), SystemClock).unwrap(),
+        Migrated::Current,
+        "{what}"
+    );
+    assert!(files(vfs) == stored, "{what}: zoe migrate changed a byte");
+    match open_vfs(vfs.clone()) {
+        Err(error) => assert!(refuses_for(&error, mechanism), "{what}, writer: {error}"),
+        Ok(_) => panic!("{what}: the writer open opened the store"),
+    }
+}
+
+/// A flip in a declared `meta` row of `ZOE format 5` never lets a build
+/// give wrong data. A flip in the value leaves the key: a store holds a
+/// row whatever its value, so every open still fails with `Format` and
+/// names the mechanism. This build has forks, so the open of a store with
+/// the fork rows fails with `Fork` instead: the base of the rows is
+/// missing. This build has encryption at rest, so an open without a key of
+/// a store with the row `encryption` fails with `KeyRequired`. A flip in
+/// the key of a fork row leaves the other fork rows, so
+/// every open still fails, with `Fork`: a fork row is missing. A flip in the
+/// key of the row `encryption` leaves a row that no build declares: the
+/// store opens, and each read gives the exact answer or an error, never
+/// wrong, stale or hidden data. A key that the flip makes invalid UTF-8
+/// cannot be a key of `meta`, and the run counts it apart.
+#[test]
+fn flips_in_the_declared_rows_of_meta_refuse_the_store_or_hide_nothing() {
+    let fixture = Fixture::new();
+    let groups = declared_groups();
+    let seed = seed();
+    let mut rng = Rng::new(seed);
+    let flips = row_flips(&groups, &mut rng, flips());
+    let dir = support::fresh_dir("declared-rows");
+    let (mut refused, mut opened, mut not_text) = (0, 0, 0);
+    for (n, &damage) in flips.iter().enumerate() {
+        let group = &groups[damage.group];
+        let (name, _) = &group.rows[damage.row];
+        let what = format!(
+            "flip {n}: byte {} bit {} of the {:?} of `{name}`, seed {seed:#x}, {} build",
+            damage.byte,
+            damage.bit,
+            damage.part,
+            profile()
+        );
+        let Some(vfs) = with_rows(&fixture, group, damage) else {
+            assert_eq!(damage.part, Part::Key, "{what}");
+            not_text += 1;
+            continue;
+        };
+        if damage.part == Part::Value || group.rows.len() > 1 {
+            every_open_refuses(&vfs, &dir, group.mechanism, &what);
+            refused += 1;
+            continue;
+        }
+        match open_vfs(vfs) {
+            Err(error) => {
+                assert!(refuses_for(&error, group.mechanism), "{what}: {error}");
+                refused += 1;
+            }
+            Ok(store) => {
+                let mut reads = Reads::default();
+                classify(&store, &fixture.model, &mut reads);
+                for class in [Class::Hidden, Class::Stale, Class::Wrong] {
+                    assert!(!reads.has(class), "{what}: {:?}", reads.notes);
+                }
+                opened += 1;
+            }
+        }
+    }
+    eprintln!(
+        "flips in the declared rows of meta, seed {seed:#x}, {} build: {} flips, \
+         {refused} refused, {opened} opened with exact reads, {not_text} keys not UTF-8",
+        profile(),
+        flips.len()
+    );
+    assert!(refused > 0, "no flip refused the store");
 }

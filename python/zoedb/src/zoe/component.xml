@@ -14,7 +14,9 @@
       section does not set the key. An empty value counts as not set. The
       twin takes the same values as the key. ZConfig gives each value as
       text, and zoe.config converts it, so that an empty value of any key
-      reaches the twin.
+      reaches the twin. zoe.Storage reads the twins of encryption-key-file
+      and encryption-key-command itself, with ZOE_ENCRYPTION_KEY, and the
+      twin of plain-blob-dir.
     </description>
     <key name="path" datatype="string">
       <description>
@@ -77,6 +79,30 @@
         record it. The default is true: a pack collects garbage.
       </description>
     </key>
+    <key name="pack-retention" datatype="string">
+      <description>
+        The days of the retention window of a pack, 0 or more. Above 0, a
+        pack moves the revisions that it removes into a window, and zoe pack
+        --revert gives them back until the window closes, this number of
+        days after the pack. The storage closes each window whose close time
+        passed. The store does not record it. The default is 0: a pack
+        removes the revisions for good.
+      </description>
+    </key>
+    <key name="pack-step" datatype="string">
+      <description>
+        The most rows that one step of a pack removes in one write, 1 or
+        more. The close of the retention windows takes the same steps. The
+        store does not record it. The default is 100.
+      </description>
+    </key>
+    <key name="pack-pause" datatype="string">
+      <description>
+        The pause after each step of a pack, in milliseconds, 0 to 1,000.
+        The commits that wait for a step run in it. The store does not
+        record it. The default is 2.
+      </description>
+    </key>
     <key name="compression" datatype="string">
       <description>
         The compression of the records that the store writes: none, zstd
@@ -90,6 +116,52 @@
         The most bytes that the page cache of the store holds, such as
         512MB or 1GB. The default is 1GB. The page cache is a term of the
         resident memory of the process.
+      </description>
+    </key>
+    <key name="max-record-size" datatype="string">
+      <description>
+        The longest pickle that the store takes, in bytes, 1 or more, such
+        as 16MB. A longer pickle raises StorageError at its store. A
+        restore transaction checks no size limit. No limit by default.
+      </description>
+    </key>
+    <key name="max-transaction-size" datatype="string">
+      <description>
+        The largest sum of the pickles of one transaction, in bytes, 1 or
+        more, such as 256MB. Blob bytes do not count. A larger sum raises
+        StorageError at the store that passes it. No limit by default.
+      </description>
+    </key>
+    <key name="max-blob-size" datatype="string">
+      <description>
+        The longest blob that the store takes, in bytes, 1 or more, such
+        as 1GB. A longer blob raises StorageError at its store. No limit
+        by default.
+      </description>
+    </key>
+    <key name="staging-memory" datatype="string">
+      <description>
+        The most bytes of staged pickles that one transaction keeps in
+        memory, 0 or more, such as 16MB. The other pickles go to a spill
+        file in staging/ of the store. The default is 16MB.
+      </description>
+    </key>
+    <key name="quota" datatype="string">
+      <description>
+        The quota of the store, in bytes, 1 or more, such as 10GB. A vote
+        that stores a record or a blob while the store holds its quota or
+        more raises StorageError, which names the store and quota. The
+        quota counts the keys and the values of the rows of the store and
+        its blob files: the disk use is higher by the overhead of redb. No
+        quota by default.
+      </description>
+    </key>
+    <key name="outbox-max-age" datatype="string">
+      <description>
+        The bound of the outbox, in seconds, such as 7d. The sweep drops a
+        consumer of the outbox whose oldest message after its position is
+        older, and the messages that only it held go. The default is 7
+        days.
       </description>
     </key>
     <key name="structural-merges" datatype="string">
@@ -127,6 +199,37 @@
         with the user and the description of both transactions and the keys
         that it merged. The storage opens it in append mode and never syncs
         it. Without it, the storage writes no such line.
+      </description>
+    </key>
+    <key name="read-sets" datatype="string">
+      <description>
+        The share of the transactions, a number from 0 to 1, that send
+        their read set (ADR 0068): the oids that the transaction read, each
+        with its serial, in its extension under the key zoe.read_set. The
+        default, 0, sends none, and a transaction does nothing more. A
+        read-only storage samples nothing.
+      </description>
+    </key>
+    <key name="read-sets-limit" datatype="string">
+      <description>
+        The most pairs of an oid and its serial in one read set, from 1 to
+        4000, the default. A larger read set is not sent.
+      </description>
+    </key>
+    <key name="conflict-log" datatype="string">
+      <description>
+        A file that gets one record of each conflict of a vote, one JSON
+        line with the pickles that the transaction stored, for zoe replay
+        (ADR 0068). The storage creates it with the mode 0600, opens it in
+        append mode and never syncs it. An encrypted store refuses it. A
+        leading ~ is the home directory. Without it, the storage records no
+        conflict.
+      </description>
+    </key>
+    <key name="conflict-log-size" datatype="string">
+      <description>
+        The most bytes of the conflict log, as a byte size such as 1GB. A
+        record that would pass it is not written. The default is 1GB.
       </description>
     </key>
     <key name="native-reader" datatype="string">
@@ -172,6 +275,44 @@
         The longest wait of a catalog query for the mirror to apply the
         commits of its snapshot, as a time such as 1s. Past it, the query
         takes the Python path. The default is 1 second.
+      </description>
+    </key>
+    <key name="encryption-key-file" datatype="string">
+      <description>
+        A file that holds the wrapping key of an encrypted store: 64
+        hexadecimal digits or the base64 of 32 bytes. A new store with a
+        key is encrypted, and an encrypted store opens only with its key.
+        A leading ~ is the home directory. zoe.Storage reads the twin
+        ZOE_ENCRYPTION_KEY_FILE itself, with ZOE_ENCRYPTION_KEY_COMMAND and
+        ZOE_ENCRYPTION_KEY, the key text: a key that the section names wins
+        over them, and two of them raise EncryptionKeyError.
+      </description>
+    </key>
+    <key name="encryption-key-command" datatype="string">
+      <description>
+        A command that prints the wrapping key of an encrypted store, such
+        as the command line of a KMS. It splits on white space into a
+        program and its arguments, and runs with no shell at each open. A
+        failure, a run of more than 30 seconds or an output that is not a
+        key raises EncryptionKeyError. Give a file or a command, not both.
+      </description>
+    </key>
+    <key name="plain-blob-dir" datatype="string">
+      <description>
+        The directory in which an encrypted store makes its plain blob
+        directory: the plain copies of its blobs for ZODB and the
+        temporaryDirectory() of ZODB. Put it on a file system in memory,
+        as it holds plain blob bytes. The default is XDG_RUNTIME_DIR. A
+        leading ~ is the home directory. zoe.Storage reads the twin
+        ZOE_PLAIN_BLOB_DIR itself.
+      </description>
+    </key>
+    <key name="plain-blob-cache-size" datatype="string">
+      <description>
+        The bound of the plain copies of the blobs of an encrypted store,
+        in bytes, as ZConfig's byte-size gives it, such as 256MB. The
+        oldest copies go first, but not a copy that loadBlob gave in the
+        last minute. The default is 256 MiB.
       </description>
     </key>
   </sectiontype>
@@ -234,8 +375,8 @@
       A client of a ZOE server: zoe.zeo.ClientStorage, a subclass of
       ZEO.ClientStorage. It takes every key of the zeoclient section, with
       the same values, wait-timeout, native, early-locks,
-      early-lock-classes, prefetch-references and native-reader, and an
-      ssl section. It
+      early-lock-classes, prefetch-references, read-sets, read-sets-limit
+      and native-reader, and an ssl section. It
       declares the ZOE extensions to the server, and works as a zeoclient
       against a stock ZEO server.
     </description>
@@ -283,6 +424,21 @@
         without the variable it is true.
       </description>
     </key>
+    <key name="read-sets" datatype="float">
+      <description>
+        The share of the transactions, a number from 0 to 1, that send
+        their read set (ADR 0068), as in the zoe section. Without the key,
+        the variable ZOE_READ_SETS gives the value, and without the
+        variable it is 0. A read-only client samples nothing.
+      </description>
+    </key>
+    <key name="read-sets-limit" datatype="integer">
+      <description>
+        The most pairs of one read set, from 1 to 4000, as in the zoe
+        section. Without the key, the variable ZOE_READ_SETS_LIMIT gives
+        the value, and without the variable it is 4000.
+      </description>
+    </key>
     <key name="native-reader" datatype="boolean" default="on">
       <description>
         If true, the connections of a database of Zope on this client
@@ -324,6 +480,52 @@
         reach, and removes old revisions only.
       </description>
     </key>
+    <key name="pack-retention" datatype="integer">
+      <description>
+        The days of the retention window of a pack of this store, 0 or
+        more. It wins over the pack-retention of the section.
+      </description>
+    </key>
+    <key name="pack-step" datatype=".pack_step">
+      <description>
+        The most rows of one step of a pack of this store, 1 or more. It
+        wins over the pack-step of the section.
+      </description>
+    </key>
+    <key name="pack-pause" datatype=".pack_pause">
+      <description>
+        The pause after each step of a pack of this store, in milliseconds,
+        0 to 1,000. It wins over the pack-pause of the section.
+      </description>
+    </key>
+    <key name="quota" datatype="string">
+      <description>
+        The quota of this store, in bytes, 1 or more, such as 10GB. A vote
+        that stores into the store while it holds its quota or more fails
+        with StorageError. No quota by default.
+      </description>
+    </key>
+    <key name="outbox-max-age" datatype="string">
+      <description>
+        The bound of the outbox of this store, in whole seconds. It wins
+        over the outbox-max-age of the section.
+      </description>
+    </key>
+    <key name="encryption-key-file" datatype="string">
+      <description>
+        A file that holds the wrapping key of this store, an encrypted
+        store. A leading ~ is the home directory. A store that names no key
+        takes it from ZOE_ENCRYPTION_KEY_FILE, ZOE_ENCRYPTION_KEY_COMMAND or
+        ZOE_ENCRYPTION_KEY, the key text.
+      </description>
+    </key>
+    <key name="encryption-key-command" datatype="string">
+      <description>
+        A command that prints the wrapping key of this store. The server
+        runs it once at its start, with no shell. Give a file or a command,
+        not both.
+      </description>
+    </key>
   </sectiontype>
 
   <sectiontype name="zoe-server">
@@ -352,6 +554,32 @@
       <description>
         The directory of the blob files of the store of path. The default
         is the blobs directory in path. A leading ~ is the home directory.
+      </description>
+    </key>
+    <key name="quota" datatype="string">
+      <description>
+        The quota of the store of path, in bytes, 1 or more, such as 10GB.
+        A vote that stores into the store while it holds its quota or more
+        fails with StorageError. The quota key of a storage subsection sets
+        the quota of that store. No quota by default.
+      </description>
+    </key>
+    <key name="encryption-key-file" datatype="string">
+      <description>
+        A file that holds the wrapping key of the store of path, an
+        encrypted store. A leading ~ is the home directory. The key of a
+        storage subsection names the key of that store. A store that names
+        no key takes it from ZOE_ENCRYPTION_KEY_FILE,
+        ZOE_ENCRYPTION_KEY_COMMAND or ZOE_ENCRYPTION_KEY, the key text,
+        which reach the server through its environment. The key itself is
+        never a key of the section.
+      </description>
+    </key>
+    <key name="encryption-key-command" datatype="string">
+      <description>
+        A command that prints the wrapping key of the store of path. The
+        server runs it once at its start, with no shell. Give a file or a
+        command, not both.
       </description>
     </key>
     <key name="listen" datatype="string">
@@ -394,6 +622,32 @@
       <description>
         The most bytes that the page cache of each store holds, such as
         512MB or 1GB. The default is 1GB.
+      </description>
+    </key>
+    <key name="max-record-size" datatype="string">
+      <description>
+        The longest pickle that each store takes, in bytes, 1 or more,
+        such as 16MB. A longer pickle fails the vote with StorageError. No
+        limit by default.
+      </description>
+    </key>
+    <key name="max-transaction-size" datatype="string">
+      <description>
+        The largest sum of the pickles of one transaction, in bytes, 1 or
+        more. Blob bytes do not count. A larger sum fails the vote with
+        StorageError. No limit by default.
+      </description>
+    </key>
+    <key name="max-blob-size" datatype="string">
+      <description>
+        The longest blob that each store takes, in bytes, 1 or more. A
+        longer blob fails the vote with StorageError. No limit by default.
+      </description>
+    </key>
+    <key name="staging-memory" datatype="string">
+      <description>
+        The most bytes of staged pickles that one transaction keeps in
+        memory, 0 or more, such as 16MB. The default is 16MB.
       </description>
     </key>
     <key name="catalog-memory" datatype="string">
@@ -461,6 +715,13 @@
         transaction aborts. 0 closes no connection for this reason.
       </description>
     </key>
+    <key name="outbox-max-age" datatype="string">
+      <description>
+        The bound of the outbox of each store, in whole seconds. The sweep
+        drops a consumer of the outbox, or a named consumer of the feed,
+        that falls behind by more. The default is 604800, 7 days.
+      </description>
+    </key>
     <key name="scrub-interval" datatype="string">
       <description>
         The time between two walks of the scrub of each store, in whole
@@ -510,6 +771,26 @@
         reach, and removes old revisions only. The default is true.
       </description>
     </key>
+    <key name="pack-retention" datatype="string">
+      <description>
+        The days of the retention window of a pack of each store, 0 or
+        more. Above 0, a pack moves the revisions that it removes into a
+        window, and zoe pack --revert gives them back until the window
+        closes. The default is 0: a pack removes them for good.
+      </description>
+    </key>
+    <key name="pack-step" datatype="string">
+      <description>
+        The most rows that one step of a pack of each store removes in one
+        write, 1 or more. The default is 100.
+      </description>
+    </key>
+    <key name="pack-pause" datatype="string">
+      <description>
+        The pause after each step of a pack of each store, in milliseconds,
+        0 to 1,000. The default is 2.
+      </description>
+    </key>
     <key name="shared-blob-dir" datatype="string">
       <description>
         If true, the server shares the blob directory of each store with
@@ -542,6 +823,22 @@
       <description>
         A file of JSON lines, one for each result of the structural merges.
         A leading ~ is the home directory.
+      </description>
+    </key>
+    <key name="conflict-log" datatype="string">
+      <description>
+        The conflict log: a file of JSON lines, one record for each
+        conflict of a vote, with the pickles that the transaction stored,
+        which zoe replay raises again on a fork. A record holds pickles, so
+        the server creates the file with the mode 0600. An encrypted store
+        refuses it. A leading ~ is the home directory.
+      </description>
+    </key>
+    <key name="conflict-log-size" datatype="string">
+      <description>
+        The bound of the length of the conflict log, in bytes, 1 or more,
+        such as 1GB. The server writes no record past it. The default is
+        1GB.
       </description>
     </key>
     <key name="tls-cert" datatype="string">
