@@ -58,6 +58,9 @@ pub struct PackWindow {
     /// The header of the window. A window without a header is a close
     /// that a crash or a stop left: the next close goes on.
     pub header: Option<WindowHeader>,
+    /// The window has a header that does not read, and `header` is `None`.
+    /// Only `Store::verify_windows` gives such a window, with a finding.
+    pub damaged: bool,
     /// The rows that the pack moved and that are left, the header not
     /// counted.
     pub rows: u64,
@@ -346,13 +349,17 @@ impl Store {
 
     /// Check every row of every window for `zoe verify` (ADR 0066, section
     /// 10): each frame, and each frame inside it. A window without a header
-    /// is no finding: it is a close that a crash stopped.
+    /// is no finding: it is a close that a crash stopped. A header that
+    /// does not read is a finding with its pack tid, and its window is
+    /// damaged (ADR 0066, section 3).
     pub fn verify_windows(&self) -> Result<WindowCheck> {
         self.walk_windows(true)
     }
 
     /// Walk every row of the windows. With `deep`, decode each frame and
-    /// each frame inside it, and give a finding for each one that fails.
+    /// each frame inside it, and give a finding for each one that fails, a
+    /// header included. Without it, a header that does not read fails the
+    /// walk.
     fn walk_windows(&self, deep: bool) -> Result<WindowCheck> {
         let rows = self.own_rows();
         let frames = rows.frames();
@@ -367,18 +374,37 @@ impl Store {
                     let pack = key
                         .get(1..)
                         .and_then(|tid| <[u8; 8]>::try_from(tid).ok())
-                        .map(|tid| Tid(u64::from_be_bytes(tid)))
-                        .ok_or_else(bad_key)?;
-                    let header = decode_header(pack, bytes, frames)?;
-                    windows
-                        .entry(pack)
-                        .or_insert_with(|| PackWindow {
-                            pack,
-                            header: None,
-                            rows: 0,
-                            bytes: 0,
-                        })
-                        .header = Some(header);
+                        .map(|tid| Tid(u64::from_be_bytes(tid)));
+                    let Some(pack) = pack else {
+                        if !deep {
+                            return Err(bad_key());
+                        }
+                        findings.push(WindowFinding {
+                            pack: None,
+                            problem: "a key that does not parse".to_owned(),
+                        });
+                        continue;
+                    };
+                    let header = match decode_header(pack, bytes, frames) {
+                        Ok(header) => Some(header),
+                        Err(_) if deep => {
+                            findings.push(WindowFinding {
+                                pack: Some(pack),
+                                problem: "the header does not read".to_owned(),
+                            });
+                            None
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    let window = windows.entry(pack).or_insert_with(|| PackWindow {
+                        pack,
+                        header: None,
+                        damaged: false,
+                        rows: 0,
+                        bytes: 0,
+                    });
+                    window.header = header;
+                    window.damaged = header.is_none();
                     continue;
                 }
                 let Some((_, pack, _)) = window::split_row_key(key) else {
@@ -391,6 +417,7 @@ impl Store {
                 let entry = windows.entry(pack).or_insert_with(|| PackWindow {
                     pack,
                     header: None,
+                    damaged: false,
                     rows: 0,
                     bytes: 0,
                 });
