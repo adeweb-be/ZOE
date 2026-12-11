@@ -279,7 +279,6 @@ fn a_damaged_header_is_a_finding_of_zoe_scrub_and_zoe_verify() {
         frame[last] ^= 0x01;
         testing::write_window_frame(&store, &key, Some(&frame)).unwrap();
     }
-    let before = tree(&path);
 
     // The writer open refuses the store, and names the pack tid and the
     // scrub.
@@ -295,6 +294,10 @@ fn a_damaged_header_is_a_finding_of_zoe_scrub_and_zoe_verify() {
         }
         other => panic!("{:?}", other.map(|_| ())),
     }
+    // redb writes its own state at the close of a refused writer open
+    // (ADR 0033). The snapshot comes after that open, so the commands
+    // below must change no byte.
+    let before = tree(&path);
 
     // `zoe scrub` opens the store and names the header.
     let scrubbed = zoe(&["scrub", "--path", s(&path)], &[]);
@@ -346,7 +349,6 @@ fn a_header_in_the_state_reverting_opens_only_for_the_revert() {
         );
         testing::write_window_frame(&store, &key, Some(&frame)).unwrap();
     }
-    let before = tree(&path);
 
     let opened = {
         let _spawn = common::spawn_lock();
@@ -358,6 +360,8 @@ fn a_header_in_the_state_reverting_opens_only_for_the_revert() {
         }
         other => panic!("{:?}", other.map(|_| ())),
     }
+    // The snapshot comes after the refused writer open (ADR 0033).
+    let before = tree(&path);
     for command in ["scrub", "verify"] {
         let refused = zoe(&[command, "--path", s(&path)], &[]);
         assert_exit(&refused, 1, command);
