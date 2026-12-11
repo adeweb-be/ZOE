@@ -102,7 +102,7 @@ The pane shows the start of a large state, and a button shows all of it.
 
 ## End-to-end tests
 
-The tests use WebdriverIO, `tauri-driver` and WebKitWebDriver. The `loupe` profile of the shell has all three. `just loupe e2e` runs them under `xvfb-run`, so they need no display, and WebKitGTK renders with Mesa in software. The window has a typed path field next to the native dialog, because a driver cannot reach a native dialog.
+The tests use WebdriverIO, `tauri-driver` and WebKitWebDriver. The `loupe` profile of the shell has all three. `just loupe e2e` runs them under `xvfb-run`, so they need no display, and WebKitGTK renders with Mesa in software. The screen of Xvfb is 1920x1080 at 96 dots per inch: it holds the whole window, and WebKitGTK does not scale the page, so a WebDriver click hits its element. They need Linux; `just ci loupe-e2e` runs them in a Linux container, also on macOS. The window has a typed path field next to the native dialog, because a driver cannot reach a native dialog.
 
 `wdio.conf.ts` picks two free ports for `tauri-driver` and WebKitWebDriver. `tauri-driver` leads a process group of its own, and the configuration stops the whole group after the session, so a failed run leaves no app behind.
 

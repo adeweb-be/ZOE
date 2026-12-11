@@ -1156,8 +1156,11 @@ loupe command="run":
             ;;
         e2e)
             cargo tauri build --debug --no-bundle -- --locked
-            # Xvfb has no GPU, so Mesa renders in software.
-            LIBGL_ALWAYS_SOFTWARE=1 exec xvfb-run --auto-servernum npm run e2e
+            # Xvfb has no GPU, so Mesa renders in software. The screen holds
+            # the whole window of Loupe. At 96 dots per inch, WebKitGTK does
+            # not scale the page, so a WebDriver click hits its element.
+            LIBGL_ALWAYS_SOFTWARE=1 exec xvfb-run --auto-servernum \
+                --server-args="-screen 0 1920x1080x24 -dpi 96" npm run e2e
             ;;
         *)
             echo "just loupe: unknown command {{ command }}. Use run, dev, check or e2e." >&2
@@ -1264,8 +1267,18 @@ why package:
     done
 
 # Run CI functions locally through Dagger. The default is check, test and docs.
+# The run stops at the first function that fails. `just ci loupe-e2e` runs
+# the end-to-end tests of Loupe in a Linux container.
 ci *functions="check test docs":
-    for f in {{ functions }}; do dagger call --mod ci "$f"; done
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for f in {{ functions }}; do
+        # The Dagger CLI puts a hyphen on each side of a digit in a function
+        # name: the function loupe_e2e is loupe-e-2-e. Give the name that
+        # the CLI expects.
+        f="$(printf '%s' "$f" | sed -E 's/([a-z])([0-9])/\1-\2/g; s/([0-9])([a-z])/\1-\2/g')"
+        dagger call --mod ci "$f"
+    done
 
 # Build the release artifacts. `just release` builds the static `zoe`
 # binary and the server image, as an OCI tarball, into target/dist through
