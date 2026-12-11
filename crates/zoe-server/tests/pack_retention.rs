@@ -15,6 +15,12 @@
 //! simulated clock in the unit tests of `protocol::sweep`, because the
 //! sweep of the process runs once a minute on the system clock.
 //!
+//! A SIGTERM during the close of a window of many rows that is due ends
+//! the close between two of its steps: the server exits with 0 within
+//! `--shutdown-timeout`, the store closes cleanly, and the next close
+//! removes the rest. The close runs there at the start of the pack of a
+//! client. The unit tests of `protocol::sweep` stop the close of the sweep.
+//!
 //! A header of a window with one flipped bit is a finding (ADR 0066,
 //! section 3): the writer open fails with `Format`, and its message names
 //! the pack tid and `zoe scrub`; `zoe scrub` and `zoe verify` exit with 1
@@ -22,15 +28,18 @@
 //! state reverting opens only for the revert. No command changes a byte
 //! of the store.
 
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use zoe_client::{Client, Error, Options, Tokio};
 use zoe_core::testing::{
-    self,
+    self, ManualClock,
     format::{KeySpace, MAIN_BRANCH, encode_frame, window},
 };
+use zoe_core::vfs::OsVfs;
 use zoe_core::{Oid, Store, Tid, WindowState, ZoeError};
 
 mod common;
@@ -432,5 +441,111 @@ async fn a_pack_of_a_zeo_client_moves_into_the_window_of_zoe_serve() {
     let store = common::open_store(&path);
     assert_eq!(store.load_serial(oid, first).unwrap(), record(b"1"));
     assert_eq!(store.load_serial(oid, second).unwrap(), record(b"2"));
+    assert!(store.pack_windows().unwrap().is_empty());
+}
+
+/// Return the steps that `/metrics` counts for the storage `1` on the
+/// admin port `admin`.
+fn pack_steps(admin: SocketAddr) -> u64 {
+    let mut stream = TcpStream::connect(admin).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: zoe\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    response
+        .lines()
+        .find_map(|line| line.strip_prefix("zoe_pack_steps_total{storage=\"1\"} "))
+        .map_or(0, |value| value.parse().unwrap())
+}
+
+#[test]
+fn sigterm_during_the_close_of_a_due_window_ends_within_the_shutdown_timeout() {
+    let dir = fresh_dir("pack-retention-close-stop");
+    let path = dir.join("store");
+    // A pack on a clock of the past moves 2,000 objects that nothing
+    // refers to into its window. The window is due on the clock of the
+    // server.
+    let rows = {
+        let _spawn = common::spawn_lock();
+        let options = zoe_core::Options {
+            pack_retention: 1,
+            ..zoe_core::Options::default()
+        };
+        let vfs = OsVfs::new(&path).unwrap();
+        let store = Store::open_full(vfs, ManualClock::new(), options).unwrap();
+        let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+        for oid in 1..=2_000 {
+            txn.store(Oid(oid), Tid::ZERO, &record(b"garbage")).unwrap();
+        }
+        txn.vote().unwrap();
+        txn.finish().unwrap();
+        store.pack(store.last_transaction()).unwrap();
+        let windows = store.pack_windows().unwrap();
+        assert_eq!(windows.len(), 1, "{windows:?}");
+        windows[0].rows
+    };
+    assert_eq!(rows, 2_000);
+
+    // Steps of 10 rows with a pause of 200 ms: the close of the window
+    // takes 40 seconds, so it runs at the stop.
+    let mut server = Server::start(
+        &[
+            "--path",
+            s(&path),
+            "--shutdown-timeout",
+            "5",
+            "--pack-step",
+            "10",
+            "--pack-pause",
+            "200",
+            "--admin-listen",
+            "127.0.0.1:0",
+        ],
+        &[],
+    );
+    let admin = server.admin.unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let mut packer = server.client("1");
+    packer.send_call("pack", vec![Value::F64(now), Value::Boolean(true)]);
+    // A pack closes the windows that are due first, in its steps, and
+    // `zoe_pack_steps_total` counts them.
+    let start = Instant::now();
+    while pack_steps(admin) < 3 {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the close took no step"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let (status, took) = server.terminate(Duration::from_secs(120));
+    assert_eq!(status.code(), Some(0), "zoe serve did not exit cleanly");
+    assert!(took < Duration::from_secs(5), "the shutdown took {took:?}");
+    // The store closed cleanly: the strict read-only open accepts it. The
+    // close stopped between two steps: the window has no header, and it
+    // keeps the rows that the close did not reach.
+    let left = {
+        let _spawn = common::spawn_lock();
+        let store = Store::open_read_only(&path).unwrap();
+        let windows = store.pack_windows().unwrap();
+        assert_eq!(windows.len(), 1, "{windows:?}");
+        assert_eq!(windows[0].header, None);
+        windows[0].rows
+    };
+    assert!(left > 0 && left < rows, "{left} rows left");
+
+    // The next close removes the rest.
+    let store = common::open_store(&path);
+    let closed = store.close_windows().unwrap();
+    assert!(closed.windows.is_empty(), "{closed:?}");
+    assert_eq!(closed.rows, left);
     assert!(store.pack_windows().unwrap().is_empty());
 }
