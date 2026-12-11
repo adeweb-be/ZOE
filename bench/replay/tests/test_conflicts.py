@@ -9,11 +9,11 @@ import json
 import pytest
 import transaction
 import ZODB
+import zoe
 from benchcommon import servers as common
 from persistent.mapping import PersistentMapping
 from ZODB.POSException import ConflictError
 
-import zoe
 from replay import conflicts
 
 

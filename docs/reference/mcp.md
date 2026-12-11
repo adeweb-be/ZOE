@@ -15,7 +15,7 @@
 | Tool | Arguments | Result |
 | --- | --- | --- |
 | `object_get` | `oid` or `path`; `as_of`, a tid, optional | One object as decoded JSON: its class, oid, serial, size, state and outbound references, and the refusal of the decoder when the record does not decode. With `as_of`, the object as it was after the transaction of that tid. |
-| `history` | `oid` | The revisions of the object, newest first, at most 4,096: the tid, the user and the description of each transaction, and the size of the record. A deletion has size 0. |
+| `history` | `oid` | The revisions of the object, newest first, at most 4,096: the tid, the user and the description of each transaction, and the size of the record. A deletion has size 0. The revisions that a pack kept for a mark are in the list, with an empty user and description when the pack removed their transaction; `object_get` with `as_of` and `diff` read them (ADR 0069, section 6). |
 | `diff` | `oid`, `tid_a`, `tid_b` | The changes of the decoded state between the state after `tid_a` and the state after `tid_b`: for each change, a JSON pointer into the state, the value before and the value after. |
 | `references` | `oid` | The strong outbound persistent references of the object as of the last transaction, as ZODB's `referencesf` gives them: for each one, the oid that it leads to and a JSON pointer into the state. |
 | `space` | `largest`, optional: 20 by default, at most 1000 | The measure of the store as of its last transaction: for each class the current records and their bytes, the blob files, the largest current records, and the bytes that each of the newest 100 transactions wrote. The call reads every current record. |

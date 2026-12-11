@@ -2,7 +2,7 @@
 
 One record per decision taken in the specification, numbered. Each record gives the context, the decision and its consequences. A new decision goes through a card of its own and adds the next number.
 
-The records merge by theme. In a theme, one record holds the current decision, and each other record of the theme is a short stub that points to it: its status says `merged into ADR MMMM` and names the section. A number never changes, and the file of a number stays, so every citation of a number still finds its subject. The files of 0051 and 0053, records of the card ZOE-212, are stubs: their full text is on the branch `card/ZOE-212`, in the draft pull request #476.
+The records merge by theme. In a theme, one record holds the current decision, and each other record of the theme is a short stub that points to it: its status says `merged into ADR MMMM` and names the section. A number never changes, and the file of a number stays, so every citation of a number still finds its subject. The files of 0051 and 0053, records of the card ZOE-212, are stubs: their full text is on the branch `card/ZOE-212`, in the draft pull request #476, and their findings are in `docs/spikes/`.
 
 | Number | Decision | Status | Theme |
 | --- | --- | --- | --- |

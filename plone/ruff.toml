@@ -1,0 +1,8 @@
+# The ruff settings of the scripts of the Plone instances and of their
+# tests, as those of `python/`. `bin/instance run` gives each script the
+# global `app`.
+target-version = "py312"
+builtins = ["app"]
+
+[lint]
+select = ["E", "F", "W", "I", "UP", "B"]

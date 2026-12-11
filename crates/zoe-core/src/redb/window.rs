@@ -15,7 +15,7 @@ use super::declared::tables::{PACK_KEPT, PACK_MARKS, PACK_WINDOW};
 use super::marks::has_table;
 use super::text::TEXT_DELTAS;
 use super::write::new_frame;
-use super::{BLOBS, Db, RECORDS, TXNS, backend, open_optional, rows};
+use super::{BLOBS, Db, Purpose, RECORDS, TXNS, backend, open_optional, rows};
 use crate::backend::{Bytes, Windowed};
 use crate::error::{Result, ZoeError};
 use crate::format::window::{self, WindowHeader, WindowState};
@@ -156,13 +156,22 @@ pub(super) fn rows(
     Ok(rows)
 }
 
-/// Check the header of each window of the snapshot `txn`, as `frames` read
-/// them (ADR 0066, section 3). A header that does not read, or whose state
-/// byte is not 0 or 1, fails with `Format`. A window whose revert started
+/// Check the header of each window of the snapshot `txn`, as `frames`
+/// read them, for an open for `purpose` (ADR 0066, section 3).
+///
+/// A header that does not read fails with `Format`, whose message names
+/// the pack tid and `zoe scrub`: its frame fails, or its payload does not
+/// decode, as a state byte that is not 0 or 1. The check of the tools
+/// lets it pass, and the tools report it. A window whose revert started
 /// fails with `Format`, whose message names `zoe pack --revert`, unless
-/// `reverting` is true. An open without the key of an encrypted store
-/// checks each header by its checksum and its flag alone.
-pub(super) fn check_headers(txn: &ReadTransaction, frames: &Frames, reverting: bool) -> Result<()> {
+/// the open is the revert. A writer open thus refuses both, each with its
+/// own message. An open without the key of an encrypted store checks each
+/// header by its checksum and its flag alone.
+pub(super) fn check_headers(
+    txn: &ReadTransaction,
+    frames: &Frames,
+    purpose: Purpose,
+) -> Result<()> {
     let Some(table) = open_optional(txn, PACK_WINDOW)? else {
         return Ok(());
     };
@@ -178,19 +187,27 @@ pub(super) fn check_headers(txn: &ReadTransaction, frames: &Frames, reverting: b
             .get(1..)
             .and_then(|tid| <[u8; 8]>::try_from(tid).ok())
             .map(|tid| Tid(u64::from_be_bytes(tid)));
-        let bad = || {
-            ZoeError::Format(format!(
-                "a header of the retention window in `{}` does not read",
-                window::WINDOW
-            ))
-        };
-        let pack = pack.ok_or_else(bad)?;
         let header = match frames.decode(KeySpace::PackWindow, key, value.value()) {
-            Ok(frame) => WindowHeader::decode(&frame.data).ok_or_else(bad)?,
+            Ok(frame) => WindowHeader::decode(&frame.data),
             Err(FrameError::KeyRequired) => continue,
-            Err(_) => return Err(bad()),
+            Err(_) => None,
         };
-        if header.state == WindowState::Reverting && !reverting {
+        let (Some(pack), Some(header)) = (pack, header) else {
+            if purpose == Purpose::Check {
+                continue;
+            }
+            let header = match pack {
+                Some(pack) => format!(
+                    "the header of the retention window of the pack at {}",
+                    pack.hex()
+                ),
+                None => format!("a header of the retention window in `{}`", window::WINDOW),
+            };
+            return Err(ZoeError::Format(format!(
+                "{header} does not read: run `zoe scrub --path STORE` to find the damage"
+            )));
+        };
+        if header.state == WindowState::Reverting && purpose != Purpose::Revert {
             return Err(ZoeError::Format(format!(
                 "the revert of the pack at {pack:?} did not end: run `zoe pack --revert --path STORE`"
             )));

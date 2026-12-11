@@ -1105,9 +1105,11 @@ impl Storage {
         Ok(PyBytes::new(py, &data))
     }
 
-    /// Return at most `size` records of `oid`, newest first, as tuples of
-    /// the tid, the user name, the description and the size of the pickle.
-    /// `zoe.storage.Storage.history` makes the dictionaries of ZODB.
+    /// Return at most `size` entries of the history of `oid`, newest
+    /// first, as tuples of the tid, the user name, the description and the
+    /// size of the pickle. The entries are the records of `oid` and its
+    /// kept revisions (`Store::history`). `zoe.storage.Storage.history`
+    /// makes the dictionaries of ZODB.
     #[pyo3(name = "_history")]
     fn history<'py>(
         &self,

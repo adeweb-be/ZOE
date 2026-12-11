@@ -344,6 +344,11 @@ impl Source for Server {
             .map_err(|error| self.read_failure(oid, error))
     }
 
+    fn load_serial(&self, oid: Oid, serial: Tid) -> Result<Vec<u8>> {
+        self.call(move |client| async move { client.load_serial(oid, serial).await })
+            .map_err(|error| self.read_failure(oid, error))
+    }
+
     fn revisions(&self, oid: Oid, size: usize) -> Result<Vec<Revision>> {
         let entries = self
             .call(move |client| async move { client.history(oid, size).await })

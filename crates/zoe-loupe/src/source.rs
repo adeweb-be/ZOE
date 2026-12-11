@@ -2,9 +2,9 @@
 //! the screens on either one.
 //!
 //! A [`Source`] gives the reads that the screens need: the last tid, a
-//! record before a tid, the revisions of an object, the current records,
-//! the transactions and the size of a blob. Each screen reads only through
-//! them. So the same object at the same tid gives the same answer from a
+//! record before a tid, the record of a serial, the revisions of an
+//! object, the current records, the transactions and the size of a blob.
+//! Each screen reads only through them. So the same object at the same tid gives the same answer from a
 //! folder and from a server.
 //!
 //! The calls of the screens are methods of `dyn Source`: a view as of a
@@ -40,9 +40,15 @@ pub trait Source: Send + Sync {
     /// when the newest record before `before` is a deletion.
     fn load_before(&self, oid: Oid, before: Tid) -> Result<Option<(Vec<u8>, Tid)>>;
 
-    /// Return at most `size` revisions of `oid`, newest first. A deletion
-    /// has size 0. Fail with the store error `NotFound` when `oid` has no
-    /// record.
+    /// Return the record of `oid` that the transaction `serial` wrote. This
+    /// is `loadSerial` of ZODB, and it also reads a kept revision (ADR
+    /// 0069, section 6). Fail with the store error `NotFound` when `oid`
+    /// has no such record.
+    fn load_serial(&self, oid: Oid, serial: Tid) -> Result<Vec<u8>>;
+
+    /// Return at most `size` revisions of `oid`, newest first: its records
+    /// and its kept revisions. A deletion has size 0. Fail with the store
+    /// error `NotFound` when `oid` has no record and no kept revision.
     fn revisions(&self, oid: Oid, size: usize) -> Result<Vec<Revision>>;
 
     /// Return the current record of the first oid at or after `next` that

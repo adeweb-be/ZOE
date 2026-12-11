@@ -740,6 +740,12 @@ impl Backend for ForkBackend {
         }
     }
 
+    /// The kept revisions of the base up to F. The overlay holds no mark,
+    /// so it has no kept revision.
+    fn kept_history(&self, oid: Oid, from: Tid, to: Tid, limit: usize) -> Result<Vec<(Tid, u64)>> {
+        self.base().kept_history(oid, from, to.min(self.tid), limit)
+    }
+
     fn txns_before(&self, before: Tid, limit: usize) -> Result<Vec<TxnMeta>> {
         // The overlay holds no row at or before F.
         let mut out = if before > self.bound() {

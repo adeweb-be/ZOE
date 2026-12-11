@@ -1,13 +1,16 @@
 //! A view of a source as of a tid, and the reads of a record in it.
 //!
 //! Each read of a record goes through `Snapshot::load`, which loads with
-//! `load_before` at the tid of the view, from a folder or from a server. The other reads change only what
-//! they give for a record that does not decode, or for an oid without a
-//! record in the view.
+//! `load_before` at the tid of the view, from a folder or from a server,
+//! and reads a kept revision with `load_serial` when the source has no
+//! record at that tid. The other reads change only what they give for a
+//! record that does not decode, or for an oid without a record in the
+//! view.
 
 use zoe_core::{Oid, Tid, ZoeError};
 use zoe_pickle::Tree;
 
+use crate::folder::HISTORY_LIMIT;
 use crate::model::Object;
 use crate::source::Source;
 use crate::{Error, Result, path, state};
@@ -15,8 +18,11 @@ use crate::{Error, Result, path, state};
 /// A view of a store folder or of a server as of a tid. It shows each
 /// object as it was after the last transaction at or before that tid.
 ///
-/// Every read of a view loads with `load_before` at the same tid. So a
-/// view never mixes the revisions of two tids, on a server too.
+/// Every read of a view loads with `load_before` at the same tid. When a
+/// pack moved the revision of an object at that tid into the kept
+/// revisions, the read takes it from the history and loads it with
+/// `load_serial` (ADR 0069, section 6). So a view never mixes the
+/// revisions of two tids, on a server too.
 #[derive(Clone, Copy)]
 pub struct Snapshot<'a> {
     source: &'a dyn Source,
@@ -102,8 +108,26 @@ impl Snapshot<'_> {
         // view includes its own tid. `Tid::MAX` is after every
         // transaction, so the saturated add loses no record.
         let before = Tid(self.tid.0.saturating_add(1));
-        match self.source.load_before(oid, before)? {
-            Some(found) => Ok(found),
+        let missing = match self.source.load_before(oid, before) {
+            Ok(Some(found)) => return Ok(found),
+            Ok(None) => Error::NoRecordAsOf { oid, tid: self.tid },
+            Err(error @ Error::Store(ZoeError::NotFound { .. })) => error,
+            Err(error) => return Err(error),
+        };
+        // The source has no record of `oid` at or before the tid, or its
+        // record there is a deletion. A pack can have moved the revision of
+        // that time into the kept revisions: the history gives them, newest
+        // first, and `load_serial` reads them.
+        let history = match self.source.revisions(oid, HISTORY_LIMIT) {
+            Ok(history) => history,
+            Err(Error::Store(ZoeError::NotFound { .. })) => return Err(missing),
+            Err(error) => return Err(error),
+        };
+        match history.iter().find(|entry| entry.tid <= self.tid) {
+            // A deletion.
+            Some(entry) if entry.size == 0 => Err(missing),
+            Some(entry) => Ok((self.source.load_serial(oid, entry.tid)?, entry.tid)),
+            // The object has kept revisions, all after the tid.
             None => Err(Error::NoRecordAsOf { oid, tid: self.tid }),
         }
     }
@@ -137,8 +161,9 @@ impl Snapshot<'_> {
     pub(crate) fn tree_or_deletion(&self, oid: Oid) -> Result<Option<Tree>> {
         match self.tree(oid) {
             Ok(tree) => Ok(Some(tree)),
-            // `load_before` gives `NotFound` for a deletion and for an oid
-            // without a record. Only the oid of a deletion has a history.
+            // `load` gives `NotFound` for a deletion and for an oid without
+            // a record and without a kept revision. Only the oid of a
+            // deletion has a history.
             Err(error @ Error::Store(ZoeError::NotFound { .. })) => {
                 match self.source.revisions(oid, 1) {
                     Ok(_) => Ok(None),

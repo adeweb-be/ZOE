@@ -35,10 +35,14 @@ const ROW_CHUNK: usize = 1024;
 /// The classes of `zoe.plone` whose records a client without `zoedb`
 /// loads as broken objects (ADR 0046, section 9). The profile
 /// `zoe.plone:uninstall` gives the stock values back for each of them. A
-/// new class of this kind joins the list.
+/// new class of this kind joins the list. The two tools of the versioning
+/// backend are `portal_repository` and `portal_archivist` of a site with
+/// the profile `zoe.plone:versioning` (ADR 0069).
 const PLONE_CLASSES: &[&str] = &[
     "zoe.plone.properties.PrincipalProperties",
     "zoe.plone.history.WorkflowHistory",
+    "zoe.plone.versioning.HistoryRepositoryTool",
+    "zoe.plone.versioning.HistoryArchivistTool",
 ];
 
 /// The number of oids of each class that a message names.

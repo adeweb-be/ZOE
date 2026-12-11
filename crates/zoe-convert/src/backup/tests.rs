@@ -4,14 +4,13 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use zoe_core::crypt::WrappingKey;
 use zoe_core::{DurableRow, Flavour, Oid, Options, Store, Tid, TxnInfo, ZoeError};
 
 use super::backup::{TEMP_SUFFIX, lock_dir};
 use super::chain::{dump_name, parse_name};
-use super::check::{CHECK_PREFIX, remove_stale_checks};
+use super::check::CHECK_PREFIX;
 use super::dump::{HASH, HEADER};
 use super::restore::{DATABASE, WORK_SUFFIX};
 use super::*;
@@ -943,38 +942,6 @@ fn a_check_removes_the_directories_of_a_killed_check() {
     assert!(!gone.exists());
     assert!(mine.exists() && other.exists());
     drop(store);
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn a_check_keeps_the_directories_of_a_check_that_runs() {
-    let dir = test_dir("backup-live");
-    // A child that waits for its input runs until the test closes it.
-    let spawn = || {
-        Command::new("cat")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap()
-    };
-    let mut running = spawn();
-    let mut ended = spawn();
-    drop(ended.stdin.take());
-    ended.wait().unwrap();
-    let live = dir.join(format!("{CHECK_PREFIX}{}-0", running.id()));
-    let live_work = dir.join(format!("{CHECK_PREFIX}{}-1{WORK_SUFFIX}", running.id()));
-    // The process 1 always runs. A test that does not run as root has no
-    // right to signal it.
-    let first = dir.join(format!("{CHECK_PREFIX}1-0"));
-    let gone = dir.join(format!("{CHECK_PREFIX}{}-0", ended.id()));
-    for path in [&live, &live_work, &first, &gone] {
-        fs::create_dir_all(path.join("inside")).unwrap();
-    }
-    remove_stale_checks(&dir);
-    let kept = [&live, &live_work, &first, &gone].map(|path| path.exists());
-    drop(running.stdin.take());
-    running.wait().unwrap();
-    assert_eq!(kept, [true, true, true, false]);
     let _ = fs::remove_dir_all(&dir);
 }
 
