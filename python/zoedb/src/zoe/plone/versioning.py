@@ -24,6 +24,8 @@ object itself:
   0066, section 7). So a pack keeps them, and `history` of the store gives
   them after the pack.
 - `retrieve` reads a version through a historical connection at its tid.
+  The version gets the workflow and the permission settings of the
+  working copy, as the stock modifiers of CMFEditions give them.
 - A save in the current transaction is a pending version until the commit.
   A transaction that saves one object twice writes one record: after the
   commit, its saves are one version, the last one.
@@ -94,6 +96,10 @@ CHILD_ATTRIBUTES = frozenset({"_tree", "_mt_index", "_count", "_objects"})
 
 # The most objects that the walk of the owned objects of a version takes.
 MAX_OWNED = 1000
+
+# The attributes of the workflow of an object. A retrieved version takes
+# them, and the permission settings, from the working copy.
+SECURITY_ATTRIBUTES = frozenset({"review_state", "workflow_history"})
 
 # The attributes that a revert keeps as they are: the identity, the place,
 # the workflow and the security of the object. The stock modifiers of
@@ -940,6 +946,33 @@ def _current_children(found, obj):
     _current_order(found, live)
 
 
+def _is_security(name):
+    """Tell if the attribute `name` holds the workflow or the security of an
+    object, as the modifiers `RetainWorkflowStateAndHistory` and
+    `RetainPermissionsSettings` of CMFEditions find them."""
+    return name in SECURITY_ATTRIBUTES or (
+        name.startswith("_") and name.endswith("_Permission")
+    )
+
+
+def _current_security(found, obj):
+    """Give the version `found` the workflow state, the workflow history and
+    the permission settings of the working copy `obj` (ADR 0069, section 3).
+    A view of the version then applies the security of today. An attribute
+    that `obj` does not have leaves the version too. The change goes into
+    the dict of the version, so nothing writes it."""
+    found = aq_base(found)
+    live = aq_base(obj)
+    found._p_activate()
+    live._p_activate()
+    for name in [name for name in found.__dict__ if _is_security(name)]:
+        if name not in live.__dict__:
+            del found.__dict__[name]
+    for name, value in live.__dict__.items():
+        if _is_security(name):
+            found.__dict__[name] = value
+
+
 def _current_order(found, live):
     """Give the annotations of `found` the order of the children of `live`.
     The annotations of `found` become a copy that no connection holds, with
@@ -1123,6 +1156,7 @@ class History:
         else:
             obj = _historical(self._obj, entry)
             _current_children(obj, self._obj)
+        _current_security(obj, self._obj)
         sys_metadata, app_metadata = entry.metadata()
         return version_id, obj, sys_metadata, app_metadata
 

@@ -303,6 +303,36 @@ class Cases:
             print(f"versioning: {self.kind()}: after the revert: {found}")
             self.assertEqual(found[:3], [(0, "First"), (1, "Second"), (2, "Third")])
 
+    def test_a_version_gets_the_workflow_and_the_permissions_of_today(self):
+        self.create("secured", "Secured 0")
+        with opened(self.db) as site:
+            document = site["secured"]
+            site.portal_workflow.doActionFor(document, "publish")
+            site.portal_repository.save(document, comment="published")
+            transaction.commit()
+
+        def security(obj):
+            state = aq_base(obj).__dict__
+            return {
+                name: dict(value) if name == "workflow_history" else value
+                for name, value in state.items()
+                if name == "workflow_history" or name.endswith("_Permission")
+            }
+
+        with opened(self.db) as site:
+            document = site["secured"]
+            today = security(document)
+            first = site.portal_repository.retrieve(document, 0).object
+            found = security(first)
+            states = [
+                entry["review_state"]
+                for entries in first.workflow_history.values()
+                for entry in entries
+            ]
+        self.assertIn("_View_Permission", today)
+        self.assertEqual(found, today)
+        self.assertEqual(states, ["private", "published"])
+
     def test_two_saves_in_one_transaction_make_one_version(self):
         self.create("twice", "Created")
         with opened(self.db) as site:
