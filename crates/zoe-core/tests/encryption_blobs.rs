@@ -8,6 +8,9 @@
 //!   written. An undo and a pack keep the reads.
 //! - A flipped bit at each part of the file, a file cut after a chunk, and
 //!   the sealed file of another blob in its place give `CorruptBlob`.
+//! - `check_blob` and `open_checked_blob`, the two calls of `sendBlob`,
+//!   read a sealed file twice: the check once, and the stream once.
+//!   `verify_blob` reads it once.
 //! - No state that a crash of a blob commit leaves holds a plain piece of
 //!   the blob, and each opens with the key and leaves no temporary file.
 //! - `Store::scrub` checks a sealed blob file without the key: a sound
@@ -377,6 +380,60 @@ fn a_flipped_bit_a_cut_file_or_the_file_of_another_blob_gives_corrupt_blob() {
 
     std::fs::write(&path, &sound).unwrap();
     assert_eq!(read_blob(&store, oid, tid), blob);
+}
+
+#[test]
+fn a_check_and_a_stream_of_a_sealed_blob_read_its_file_twice() {
+    let key = key(9);
+    let blob = content(11, 3 * CHUNK + 1_234);
+    let vfs = MemVfs::new();
+    let store = Store::open_full(vfs.clone(), SystemClock, options(&key)).unwrap();
+    let oid = new_oid(&store);
+    let tid = commit_blob(&store, oid, Tid::ZERO, &blob);
+    let len = sealed_len(blob.len()) as u64;
+    // The first check reads the pages of the blob record into the cache
+    // of the database, so the counts below hold only the blob file.
+    store.check_blob(oid, tid).unwrap();
+    let cost = |read: &dyn Fn()| {
+        let before = vfs.bytes_read();
+        read();
+        vfs.bytes_read() - before
+    };
+    let stream = |mut reader: zoe_core::BlobReader| {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert!(bytes == blob, "the stream is not the blob");
+    };
+    // A check reads the whole file. A stream reads the head and the
+    // chunks: the check read the trailer.
+    let check = len;
+    let streamed = len - TRAILER as u64;
+
+    // The calls of `sendBlob`: one pass checks, one pass streams.
+    let send_blob = || {
+        let checked = store.check_blob(oid, tid).unwrap();
+        stream(store.open_checked_blob(&checked).unwrap());
+    };
+    assert_eq!(cost(&send_blob), check + streamed);
+    let checked = store.check_blob(oid, tid).unwrap();
+    assert_eq!(
+        cost(&|| {
+            store.check_blob(oid, tid).unwrap();
+        }),
+        check
+    );
+    assert_eq!(
+        cost(&|| stream(store.open_checked_blob(&checked).unwrap())),
+        streamed
+    );
+
+    // `verify_blob` reads once. `open_blob` checks the stored bytes, then
+    // streams.
+    assert_eq!(cost(&|| store.verify_blob(oid, tid).unwrap()), check);
+    assert_eq!(
+        cost(&|| stream(store.open_blob(oid, tid).unwrap())),
+        check + streamed
+    );
 }
 
 #[test]

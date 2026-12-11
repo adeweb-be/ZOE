@@ -44,6 +44,14 @@ const LOAD_TRIES: usize = 3;
 #[cfg(test)]
 pub(crate) static LOADED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
+#[cfg(test)]
+thread_local! {
+    /// The action that a test runs in `sendBlob` after the check of the
+    /// blob and before its stream, once.
+    pub(crate) static BETWEEN_BLOB_READS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// The most transactions that one read of the undo log takes.
 const UNDO_LOG_CHUNK: usize = 256;
 
@@ -616,8 +624,11 @@ impl Session {
     fn send_blob(&self, args: Args<'_>, reply: &mut Reply) -> Outcome {
         let download = args.exactly::<2>().and_then(|[oid, serial]| {
             let (oid, serial) = (Oid(u64_of(oid)?), Tid(u64_of(serial)?));
-            self.store.verify_blob(oid, serial)?;
-            let reader = self.store.open_blob(oid, serial)?;
+            // One read checks the whole blob, and a second read streams it.
+            let checked = self.store.check_blob(oid, serial)?;
+            #[cfg(test)]
+            BETWEEN_BLOB_READS.with_borrow_mut(|hook| hook.take().map(|hook| hook()));
+            let reader = self.store.open_checked_blob(&checked)?;
             Ok(Download::new(oid, serial, reader))
         });
         let download = match download {

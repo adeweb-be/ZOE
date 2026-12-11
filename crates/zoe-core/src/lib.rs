@@ -37,7 +37,7 @@ pub mod vfs;
 mod wal;
 
 pub use backend::{BlobRecord, Bytes, Record, RecordEncoding, TxnMeta, TxnStatus};
-pub use blob::{BlobFile, BlobReader};
+pub use blob::{BlobFile, BlobReader, CheckedBlob};
 pub use clock::{Clock, SystemClock, Waiter, civil_from_days, civil_from_tid, timestamp};
 pub use commit::{Encoded, Finished, IntentLocks, Observer, Txn};
 pub use derivation::{DerivationCheck, DerivationFinding, Derived, KindTotals, LIST_LIMIT};
