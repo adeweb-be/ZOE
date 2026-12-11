@@ -345,6 +345,13 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
             zodb.install_read_sets()
         # The extension opens the store. Keep the blob directory for cleanup.
         self._blob_dir = None if blob_dir is None else os.path.abspath(blob_dir)
+        # A fork of this storage makes its plain blob directory in the same
+        # place. The path is absolute, so a change of the current directory
+        # does not move it.
+        plain_blob_dir = options.get("plain_blob_dir")
+        self._plain_blob_dir = (
+            None if plain_blob_dir is None else os.path.abspath(plain_blob_dir)
+        )
         # A read-only storage writes nothing, so it takes no early lock.
         classes = zodb.hot_classes(early_locks, early_lock_classes)
         self.early_lock_classes = None if self.isReadOnly() else classes
@@ -374,14 +381,23 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
         the fork, and each pack of it stops at the fork tid while the fork
         is open. A durable namespace that this storage writes after the
         fork tid fails its reads in the fork until the fork writes it. The
-        fork opens with the defaults of `zoe.Storage` and the
-        `native_reader` of this storage. With `durable` false, the fork
+        fork opens with the defaults of `zoe.Storage`, the `native_reader`
+        of this storage, and its `plain_blob_dir` when it has one: a fork of
+        an encrypted storage makes its own plain blob directory there, with
+        its own lock. With `durable` false, the fork
         syncs no file and no directory: a crash can leave it in any state,
         so only a fork that a test throws away takes it. After this storage
         closes, `zoe.Storage(path)` opens the fork from its folder.
         """
+        options = {}
+        if self._plain_blob_dir is not None:
+            options["plain_blob_dir"] = self._plain_blob_dir
         return type(self)(
-            path, _fork_of=self, _durable=durable, native_reader=self.native_reader
+            path,
+            _fork_of=self,
+            _durable=durable,
+            native_reader=self.native_reader,
+            **options,
         )
 
     def close(self):

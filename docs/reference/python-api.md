@@ -104,7 +104,7 @@ It implements `IBlobStorageRestoreable`, `IStorageCurrentRecordIteration`, `ISto
 | `unlock_intent(owner=None)` | Release every early write-intent lock of the owner. |
 | `new_intent_owner()` | Return a new owner of early write-intent locks. |
 | `bind_intent_owner(owner)` | Make `owner` the owner of the intent locks that the next `tpc_begin` of the calling thread adopts. `None` gives the default owner back. |
-| `fork(path, *, durable=True)` | Make a fork of the store at its last transaction in the new folder `path`, and return the storage of the fork, of the class of the storage (ADR 0063). The fork reads this store as of its last transaction, and writes only in `path`. While the fork is open, a pack of this store stops at the fork tid. With `durable=False`, the fork syncs no file: use it for a fork that a test throws away. See [Forks](../guide/forks.md). |
+| `fork(path, *, durable=True)` | Make a fork of the store at its last transaction in the new folder `path`, and return the storage of the fork, of the class of the storage (ADR 0063). The fork reads this store as of its last transaction, and writes only in `path`. While the fork is open, a pack of this store stops at the fork tid. With `durable=False`, the fork syncs no file: use it for a fork that a test throws away. The fork of an encrypted storage takes the `plain_blob_dir` of the storage, and makes a plain blob directory of its own there. See [Forks](../guide/forks.md). |
 | `cleanup()` | Close the storage and remove the store directory and the blob directory, as `cleanup` of FileStorage does. |
 
 Use `zoe.kv.Namespace` for the KV namespaces in an application: it joins the transaction of a connection.
