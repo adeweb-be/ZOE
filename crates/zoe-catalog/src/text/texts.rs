@@ -29,12 +29,13 @@
 //! that index go to each query through the text overlay, as the deltas
 //! that an index lacks before a snapshot do (ADR 0060, section 13). The
 //! fork builds an index of its own when no base has such an index, when
-//! the index of the base lacks more deltas than the cap of a call, when it
-//! lacks deltas of the base at all, and after the first commit of the fork
-//! that writes a text of the catalog. In the last two cases the queries
-//! read the index of the base, with the text overlay, until the index of
-//! the fork is ready: meanwhile the overlay also holds each text of the
-//! catalog that the fork commits. Nothing writes the folder of a base.
+//! the index of the base lacks more deltas than the cap of a call, after
+//! the first commit of the fork that writes a text of the catalog, and
+//! after the first commit of the fork when the index of the base lacks
+//! deltas of the base. In the last two cases the queries read the index of
+//! the base, with the text overlay, until the index of the fork is ready:
+//! meanwhile the overlay also holds each text of the catalog that the fork
+//! commits. Nothing writes the folder of a base.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -762,20 +763,7 @@ fn open_index(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, Live
                     return;
                 }
                 if publish(shared, catalog, &mut live, &settings).is_ok() {
-                    let lags = live.committed < live.applied;
                     lives.insert(catalog, live);
-                    if lags && !read_only {
-                        // The index of the base lacks deltas of the base.
-                        // Its tid and its cap of pack stay before them, so
-                        // a pack of the fork would remove nothing. The fork
-                        // builds an index of its own, and the queries read
-                        // the index of the base until it is ready.
-                        tracing::info!(
-                            "the text index of the base lacks deltas of {catalog:#x}: the fork \
-                             builds an index of its own"
-                        );
-                        build_index(shared, store, lives, catalog, &settings, true);
-                    }
                     return;
                 }
                 tracing::info!(
@@ -1476,6 +1464,7 @@ fn follow(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, Live>) {
         commit_due(shared, store, lives);
         return;
     }
+    replace_lagging(shared, store, lives, target);
     let Some(from) = lives
         .values()
         .filter(|l| (l.writer.is_some() || l.borrowed) && l.applied < target)
@@ -1547,6 +1536,43 @@ fn follow(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, Live>) {
     commit_due(shared, store, lives);
 }
 
+/// Build an index of its own for each catalog whose index of a base lacks
+/// deltas of the base, when the fork has a commit after the fork tid. Such
+/// an index keeps its tid and its cap of pack before those deltas, so a
+/// pack of the fork removes nothing. A fork with no commit of its own has
+/// nothing to pack, so it builds nothing. The follow runs after the opens
+/// of its pass, so a build delays the open of no other catalog.
+fn replace_lagging(
+    shared: &Arc<Shared>,
+    store: &Store,
+    lives: &mut HashMap<u64, Live>,
+    target: u64,
+) {
+    let Some(fork) = store.fork_info() else {
+        return;
+    };
+    if shared.config.read_only || target <= fork.tid.0 {
+        return;
+    }
+    let lagging: Vec<u64> = lives
+        .iter()
+        .filter(|(_, l)| l.borrowed && l.committed < l.applied)
+        .map(|(c, _)| *c)
+        .collect();
+    for catalog in lagging {
+        if shared.cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(settings) = settings_of(shared, catalog) {
+            tracing::info!(
+                "the text index of the base lacks deltas of {catalog:#x}, and the fork has a \
+                 commit: the fork builds an index of its own"
+            );
+            build_index(shared, store, lives, catalog, &settings, true);
+        }
+    }
+}
+
 /// What the follow of the commits gives for the index of a base that a
 /// fork reads.
 enum Borrowed {
@@ -1561,10 +1587,11 @@ enum Borrowed {
 /// Follow the commits up to `target` with `live`, the index of a base that
 /// a fork reads. The index takes no delta. `quiet` is true when no commit
 /// after `live.applied` wrote a delta of the catalog. Such a delta is a
-/// delta of the fork, and the fork then needs an index of its own. So does
-/// an index that lacks deltas of the base: its tid and its cap stay before
-/// them. Else the index holds every delta up to `target`, and the queries
-/// see `target` as its tid.
+/// delta of the fork, and the fork then needs an index of its own. An
+/// index that lacks deltas of the base never takes a later tid:
+/// `replace_lagging` replaces it first, and a read-only fork keeps it.
+/// Else the index holds every delta up to `target`, and the queries see
+/// `target` as its tid.
 fn follow_borrowed(
     shared: &Shared,
     store: &Store,
