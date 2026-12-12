@@ -339,3 +339,112 @@ fn a_blob_with_a_nil_serial_is_a_new_object() {
     );
     assert_eq!(blob_tree(&s.storage), [path]);
 }
+
+/// Return a storage whose store is encrypted under a key of the tests.
+fn encrypted_storage(name: &str) -> Arc<NamedStorage> {
+    let dir = std::env::temp_dir().join(format!("zoe-session-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let options = Options {
+        encryption_key: Some(zoe_core::crypt::WrappingKey::from_bytes([7; 32])),
+        ..Options::default()
+    };
+    let store = Arc::new(Store::open_with(&dir, options).unwrap());
+    Arc::new(NamedStorage::new("1", &dir, store, Queues::DEFAULT))
+}
+
+/// Return the methods of the messages that wait for a client, and the
+/// bytes of their `receiveBlobChunk` messages, one after the other.
+fn download(frames: &mut Inbox) -> (Vec<String>, Vec<u8>) {
+    let mut methods = Vec::new();
+    let mut bytes = Vec::new();
+    for (method, args) in messages(frames) {
+        if method == "receiveBlobChunk" {
+            bytes.extend_from_slice(args[2].as_slice().unwrap());
+        }
+        methods.push(method);
+    }
+    (methods, bytes)
+}
+
+/// Run `action` in the next `sendBlob` of this thread, after the check of
+/// the blob and before its stream.
+fn between_the_reads(action: impl FnOnce() + 'static) {
+    BETWEEN_BLOB_READS.with_borrow_mut(|hook| *hook = Some(Box::new(action)));
+}
+
+/// Make the file at `path` writable.
+fn writable(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+#[test]
+fn a_sealed_blob_file_that_changes_after_the_check_sends_no_changed_chunk() {
+    let storage = encrypted_storage("send-blob-sealed");
+    let (mut s, mut frames) = connected(&storage);
+    let blob = |seed: u32| -> Vec<u8> {
+        (0..200_000u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) ^ seed) as u8)
+            .collect()
+    };
+    let (first, second) = (blob(1), blob(2));
+    upload(&mut s, 1, 1, &first);
+    done(store_blob_end(&mut s, 1, 1, b"pickle"));
+    let tid = vote_and_finish(&mut s, 1).unwrap();
+    upload(&mut s, 2, 2, &second);
+    done(store_blob_end(&mut s, 2, 2, b"pickle"));
+    let other = vote_and_finish(&mut s, 2).unwrap();
+    messages(&mut frames);
+    let send_blob = |s: &mut Client| call(s, "sendBlob", vec![p64(1), p64(tid)]);
+    let corrupt = Fault::from(ZoeError::CorruptBlob {
+        oid: Oid(1),
+        tid: Tid(tid),
+    });
+
+    // A sound file streams its blob.
+    assert_eq!(done(send_blob(&mut s)), Value::Nil);
+    let (methods, bytes) = download(&mut frames);
+    assert_eq!(methods.first().unwrap(), "receiveBlobStart");
+    assert_eq!(methods.last().unwrap(), "receiveBlobStop");
+    assert!(bytes == first, "the stream is not the blob");
+
+    let path = s.store.blob_path(Oid(1), Tid(tid)).unwrap();
+    let sealed = std::fs::read(&path).unwrap();
+    let path_of_other = s.store.blob_path(Oid(2), Tid(other)).unwrap();
+    writable(&path);
+
+    // The sealed file of another blob of the store takes its place: its
+    // chunks open under its own salt, but its head is not the head that
+    // the check read.
+    let (into, from) = (path.clone(), path_of_other.clone());
+    between_the_reads(move || {
+        std::fs::write(&into, std::fs::read(&from).unwrap()).unwrap();
+    });
+    assert_eq!(failed(send_blob(&mut s)), corrupt);
+    assert!(messages(&mut frames).is_empty());
+
+    // A bit flips in the third chunk: the chunks before it are those of
+    // the blob, and the stream stops before the changed chunk.
+    std::fs::write(&path, &sealed).unwrap();
+    let into = path.clone();
+    let mut flipped = sealed.clone();
+    flipped[40 + 2 * (65_536 + 16) + 100] ^= 1;
+    between_the_reads(move || std::fs::write(&into, &flipped).unwrap());
+    assert_eq!(failed(send_blob(&mut s)), corrupt);
+    let (methods, bytes) = download(&mut frames);
+    assert_eq!(methods.first().unwrap(), "receiveBlobStart");
+    assert!(
+        !methods.contains(&"receiveBlobStop".to_owned()),
+        "{methods:?}"
+    );
+    assert!(bytes.len() <= 2 * 65_536, "{} bytes", bytes.len());
+    assert!(
+        first.starts_with(&bytes),
+        "a chunk is not a chunk of the blob"
+    );
+
+    // The file comes back: the blob streams again.
+    std::fs::write(&path, &sealed).unwrap();
+    assert_eq!(done(send_blob(&mut s)), Value::Nil);
+    assert!(download(&mut frames).1 == first);
+}

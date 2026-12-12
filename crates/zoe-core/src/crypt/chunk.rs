@@ -235,6 +235,12 @@ impl<R: Read> OpenReader<R> {
         })
     }
 
+    /// Return the reader of the stream, which stands after the last chunk
+    /// that this reader read.
+    pub(crate) fn into_inner(self) -> R {
+        self.inner
+    }
+
     /// Read and open the next chunk. Return false after the last chunk.
     fn next_chunk(&mut self) -> io::Result<bool> {
         if u64::from(self.index) >= self.chunks {
@@ -353,6 +359,40 @@ impl StreamCheck {
             sound,
             len: self.len,
         }
+    }
+}
+
+/// A reader that gives the bytes of `inner` as they are, and adds each byte
+/// that it gives to a `StreamCheck`. So one read of a stream checks its
+/// stored bytes and gives them to another reader.
+pub(crate) struct CheckReader<R: Read> {
+    inner: R,
+    check: StreamCheck,
+}
+
+impl<R: Read> CheckReader<R> {
+    /// Return the reader of `inner`, a stream that starts with `magic` and
+    /// has a head of `head_len` bytes.
+    pub(crate) fn new(inner: R, magic: &'static [u8], head_len: usize) -> Self {
+        Self {
+            inner,
+            check: StreamCheck::new(magic, head_len),
+        }
+    }
+
+    /// Read the stream to its end, and return what the check found in all
+    /// its bytes.
+    pub(crate) fn finish(mut self) -> io::Result<Checked> {
+        io::copy(&mut self, &mut io::sink())?;
+        Ok(self.check.finish())
+    }
+}
+
+impl<R: Read> Read for CheckReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.check.update(&buf[..n]);
+        Ok(n)
     }
 }
 
