@@ -33,13 +33,13 @@ use rmpv::Value;
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
 use zoe_client::{Address, Client, Endpoint, Error as ClientError, Options, Tls, TlsOptions};
-use zoe_core::{CurrentRecord, Oid, Tid, ZoeError};
+use zoe_core::{CurrentRecord, Oid, RecordInfo, Tid, ZoeError};
 use zoe_wire::class::{POS_KEY_ERROR, VALUE_ERROR};
 use zoe_wire::extension::SEQUENCES;
 use zoe_wire::{p64, u64_of};
 
 use crate::model::{Revision, note};
-use crate::source::{Source, Transactions};
+use crate::source::{Commit, Commits, Source, Transactions};
 use crate::space::Growth;
 use crate::{Error, Result};
 
@@ -328,6 +328,76 @@ impl Server {
         }
     }
 
+    /// Start a transaction iterator on the server, from `start` to `stop`.
+    /// `None` leaves that end open. Return the iterator, which gives each
+    /// transaction with `next`.
+    fn iterator<T>(
+        &self,
+        start: Option<Tid>,
+        stop: Option<Tid>,
+        next: fn(&Server, &Value) -> Result<Option<T>>,
+    ) -> Result<ServerTransactions<'_, T>> {
+        let tid = |tid: Option<Tid>| tid.map_or(Value::Nil, |tid| p64(tid.0));
+        let (start, stop) = (tid(start), tid(stop));
+        let id = self
+            .call(
+                move |client| async move { client.call("iterator_start", vec![start, stop]).await },
+            )
+            .map_err(|error| self.failure(error))?;
+        Ok(ServerTransactions {
+            server: self,
+            id: Some(id),
+            next,
+        })
+    }
+
+    /// Read the next transaction of the iterator `id`, with its user, its
+    /// description and its records. Return `None` at the end: the server
+    /// then removed the iterator.
+    ///
+    /// The records come in oid order. A server of ZEO gives them in the
+    /// order of its file, so the call sorts them.
+    fn next_commit(&self, id: &Value) -> Result<Option<Commit>> {
+        let id = id.clone();
+        self.call(move |client| async move {
+            let method = "iterator_next";
+            let next = client.call(method, vec![id.clone()]).await?;
+            if next.is_nil() {
+                return Ok(None);
+            }
+            let Some([tid, _status, user, description, ..]) = next.as_array().map(Vec::as_slice)
+            else {
+                return Err(bad(method, &next));
+            };
+            let tid = Tid(number(tid, method)?);
+            let text = |value: &Value| value.as_slice().map(<[u8]>::to_vec);
+            let (Some(user), Some(description)) = (text(user), text(description)) else {
+                return Err(bad(method, &next));
+            };
+            let records = client
+                .call("iterator_record_start", vec![id, p64(tid.0)])
+                .await?;
+            let mut found = Vec::new();
+            loop {
+                let record = client
+                    .call("iterator_record_next", vec![records.clone()])
+                    .await?;
+                if record.is_nil() {
+                    break;
+                }
+                found.push(record_info(&record)?);
+            }
+            found.sort_by_key(|record| record.oid);
+            Ok(Some(Commit {
+                tid,
+                user,
+                description,
+                records: found,
+            }))
+        })
+        .map_err(|error| self.failure(error))
+    }
+
     /// Read the next transaction of the iterator `id`, and every record of
     /// it. Return `None` at the end: the server then removed the iterator.
     fn next_transaction(&self, id: &Value) -> Result<Option<Growth>> {
@@ -431,17 +501,8 @@ impl Source for Server {
     }
 
     fn transactions(&self, stop: Tid) -> Result<Transactions<'_>> {
-        let id = self
-            .call(move |client| async move {
-                client
-                    .call("iterator_start", vec![Value::Nil, p64(stop.0)])
-                    .await
-            })
-            .map_err(|error| self.failure(error))?;
-        Ok(Box::new(ServerTransactions {
-            server: self,
-            id: Some(id),
-        }))
+        let walk = self.iterator(None, Some(stop), Server::next_transaction)?;
+        Ok(Box::new(walk))
     }
 
     fn blob_size(&self, oid: Oid, tid: Tid, record: &[u8]) -> Result<Option<u64>> {
@@ -460,22 +521,30 @@ impl Source for Server {
         });
         size.map_err(|error| self.failure(error))
     }
+
+    fn commits(&self, start: Option<Tid>, stop: Option<Tid>) -> Result<Commits<'_>> {
+        let walk = self.iterator(start, stop, Server::next_commit)?;
+        Ok(Box::new(walk))
+    }
 }
 
-/// The transaction iterator of a server. The drop of an iterator before
-/// its end removes it on the server.
-struct ServerTransactions<'a> {
+/// The transaction iterator of a server. It reads each transaction with
+/// its function `next`. The drop of an iterator before its end removes it
+/// on the server.
+struct ServerTransactions<'a, T> {
     server: &'a Server,
     /// The id of the iterator on the server, or `None` after its end.
     id: Option<Value>,
+    /// The read of the next transaction of the iterator.
+    next: fn(&Server, &Value) -> Result<Option<T>>,
 }
 
-impl Iterator for ServerTransactions<'_> {
-    type Item = Result<Growth>;
+impl<T> Iterator for ServerTransactions<'_, T> {
+    type Item = Result<T>;
 
-    fn next(&mut self) -> Option<Result<Growth>> {
+    fn next(&mut self) -> Option<Result<T>> {
         let id = self.id.as_ref()?;
-        match self.server.next_transaction(id) {
+        match (self.next)(self.server, id) {
             Ok(Some(growth)) => Some(Ok(growth)),
             Ok(None) => {
                 self.id = None;
@@ -489,7 +558,7 @@ impl Iterator for ServerTransactions<'_> {
     }
 }
 
-impl ServerTransactions<'_> {
+impl<T> ServerTransactions<'_, T> {
     /// Remove the iterator on the server, when it is open. A lost
     /// connection removes it too, so a failed call changes nothing.
     fn remove(&mut self) {
@@ -503,7 +572,7 @@ impl ServerTransactions<'_> {
     }
 }
 
-impl Drop for ServerTransactions<'_> {
+impl<T> Drop for ServerTransactions<'_, T> {
     fn drop(&mut self) {
         self.remove();
     }
@@ -564,6 +633,25 @@ fn number(value: &Value, method: &str) -> std::result::Result<u64, ClientError> 
 /// allow.
 fn bad(method: &str, reply: &Value) -> ClientError {
     ClientError::Protocol(format!("{method} gave {reply}"))
+}
+
+/// Return the record of a reply of `iterator_record_next`: `[oid, tid,
+/// data, data_txn]`. The data of a deletion is nil.
+fn record_info(reply: &Value) -> std::result::Result<RecordInfo, ClientError> {
+    let method = "iterator_record_next";
+    let Some([oid, tid, data, ..]) = reply.as_array().map(Vec::as_slice) else {
+        return Err(bad(method, reply));
+    };
+    let data = match data {
+        Value::Binary(data) => Some(data.clone()),
+        Value::Nil => None,
+        _ => return Err(bad(method, reply)),
+    };
+    Ok(RecordInfo {
+        oid: Oid(number(oid, method)?),
+        tid: Tid(number(tid, method)?),
+        data,
+    })
 }
 
 /// Return the current record of a reply of `record_iternext`: `[oid, tid,
@@ -667,6 +755,30 @@ mod tests {
         ]);
         assert_eq!(current_record(&last).unwrap().next, None);
         assert!(current_record(&Value::Nil).is_err());
+    }
+
+    #[test]
+    fn a_reply_of_iterator_record_next_is_a_record() {
+        let reply = Value::Array(vec![
+            p64(1),
+            p64(0x0100),
+            Value::Binary(b"x".to_vec()),
+            Value::Nil,
+        ]);
+        assert_eq!(
+            record_info(&reply).unwrap(),
+            RecordInfo {
+                oid: Oid(1),
+                tid: Tid(0x0100),
+                data: Some(b"x".to_vec()),
+            }
+        );
+        // The data of a deletion is nil.
+        let deletion = Value::Array(vec![p64(2), p64(0x0100), Value::Nil, Value::Nil]);
+        assert_eq!(record_info(&deletion).unwrap().data, None);
+        assert!(record_info(&Value::Nil).is_err());
+        let text = Value::Array(vec![p64(2), p64(0x0100), Value::from("x"), Value::Nil]);
+        assert!(record_info(&text).is_err());
     }
 
     #[test]

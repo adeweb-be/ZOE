@@ -11,18 +11,24 @@
 //!   Loupe: `revisions`, `changes` or `references`. `space` gives the
 //!   `Space` of Loupe with the newest part of its growth.
 //! - `verify` calls `zoe_convert::verify` on the store of the folder and
-//!   gives the keys of `zoe verify --format json`.
-//! - `explain_conflict` reads the transaction with the iterator of the
-//!   core and the neighbours with Loupe's `history`. The module `txn`
-//!   gives the rules.
+//!   gives the keys of `zoe verify --format json`. It needs the files of a
+//!   store: against a server it is a tool error.
+//! - `explain_conflict` reads the transaction with `Source::commits` and
+//!   the neighbours with Loupe's `history`. The module `txn` gives the
+//!   rules.
+//!
+//! The tools read a [`Source`] of Loupe: a store folder, or a running
+//! server through a read-only connection. So a tool gives the same JSON on
+//! a folder and on a server for the same store and tid.
 //!
 //! Each list of a result has a limit, and the result gives its full
 //! count. No result holds a state or pickle bytes, except `object_get`
 //! and `diff`, which give Loupe's decoded state.
 //!
 //! A tool that fails gives a result with `isError` and a message. The
-//! session goes on. Each tool runs on the blocking pool, because the
-//! store is synchronous.
+//! session goes on. A lost connection to a server is such an error, and
+//! the next call connects again. Each tool runs on the blocking pool,
+//! because the reads of a source are synchronous.
 
 use std::fmt::Display;
 use std::sync::Arc;
@@ -35,8 +41,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use zoe_convert::{IdForm, Verification};
 use zoe_core::ZoeError;
-use zoe_loupe::{Folder, oid_repr, parse_oid, parse_tid, tid_repr};
+use zoe_loupe::{Folder, Source, oid_repr, parse_oid, parse_tid, tid_repr};
 
+use crate::target::Target;
 use crate::txn;
 
 /// The number of largest records that `space` gives by default.
@@ -82,6 +89,13 @@ pub(crate) enum ToolError {
     /// text is the message of `zoe_convert::missing_blob_dir`.
     #[error("{0}")]
     BlobDir(String),
+
+    /// `verify` reads the files of a store, and a server gives none.
+    #[error(
+        "verify needs the files of the store, and zoe mcp --server reads a server: run \
+         zoe verify --path on the store folder"
+    )]
+    NoFiles,
 
     /// The result does not convert to JSON.
     #[error("cannot write the JSON: {0}")]
@@ -175,28 +189,38 @@ pub(crate) struct TidArgs {
     pub(crate) tid: String,
 }
 
-/// The MCP server of the read-only ops tools on one store folder.
+/// The MCP server of the read-only ops tools on one store: a store
+/// folder or a storage of a running server.
 #[derive(Clone)]
 pub(crate) struct Ops {
-    pub(crate) folder: Arc<Folder>,
+    pub(crate) target: Arc<Target>,
 }
 
 impl Ops {
-    /// Return the server of the store folder `folder`.
-    pub(crate) fn new(folder: Folder) -> Self {
+    /// Return the server of the store of `target`.
+    pub(crate) fn new(target: Target) -> Self {
         Self {
-            folder: Arc::new(folder),
+            target: Arc::new(target),
         }
     }
 
-    /// Run `work` on the folder in the blocking pool. Return its JSON as a
+    /// Run `work` on the source in the blocking pool. Return its JSON as a
     /// result, or its error as a result with `isError`.
     async fn run<F>(&self, work: F) -> CallToolResult
     where
-        F: FnOnce(&Folder) -> Result<Value, ToolError> + Send + 'static,
+        F: FnOnce(&dyn Source) -> Result<Value, ToolError> + Send + 'static,
     {
-        let folder = Arc::clone(&self.folder);
-        match tokio::task::spawn_blocking(move || work(&folder)).await {
+        let target = Arc::clone(&self.target);
+        self.blocking(move || target.read(work)).await
+    }
+
+    /// Run `work` in the blocking pool. Return its JSON as a result, or its
+    /// error as a result with `isError`.
+    async fn blocking<F>(&self, work: F) -> CallToolResult
+    where
+        F: FnOnce() -> Result<Value, ToolError> + Send + 'static,
+    {
+        match tokio::task::spawn_blocking(work).await {
             Ok(Ok(value)) => CallToolResult::structured(value),
             Ok(Err(error)) => failure(&error),
             // A panic stops the tool, not the session.
@@ -216,7 +240,7 @@ impl Ops {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn object_get(&self, Parameters(args): Parameters<ObjectGetArgs>) -> CallToolResult {
-        self.run(move |folder| object_json(folder, &args)).await
+        self.run(move |source| object_json(source, &args)).await
     }
 
     /// List the revisions of an object.
@@ -229,7 +253,7 @@ impl Ops {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn history(&self, Parameters(args): Parameters<OidArgs>) -> CallToolResult {
-        self.run(move |folder| history_json(folder, &args)).await
+        self.run(move |source| history_json(source, &args)).await
     }
 
     /// Compare two revisions of an object.
@@ -240,7 +264,7 @@ impl Ops {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn diff(&self, Parameters(args): Parameters<DiffArgs>) -> CallToolResult {
-        self.run(move |folder| diff_json(folder, &args)).await
+        self.run(move |source| diff_json(source, &args)).await
     }
 
     /// List the outbound references of an object.
@@ -252,7 +276,7 @@ impl Ops {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn references(&self, Parameters(args): Parameters<OidArgs>) -> CallToolResult {
-        self.run(move |folder| references_json(folder, &args)).await
+        self.run(move |source| references_json(source, &args)).await
     }
 
     /// Measure the space of the store.
@@ -266,7 +290,7 @@ impl Ops {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn space(&self, Parameters(args): Parameters<SpaceArgs>) -> CallToolResult {
-        self.run(move |folder| space_json(folder, &args)).await
+        self.run(move |source| space_json(source, &args)).await
     }
 
     /// Check the store as `zoe verify` does.
@@ -276,11 +300,17 @@ impl Ops {
                        class. The lists checksums, blobs, references and pickles hold the \
                        findings, at most 100 each; totals gives the full count of each list, \
                        and findings the sum. classes gives the count of each class. The call \
-                       reads the whole store.",
+                       reads the whole store. It needs the files of the store, so against a \
+                       server it is an error.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn verify(&self, Parameters(NoArgs {}): Parameters<NoArgs>) -> CallToolResult {
-        self.run(verify_json).await
+        let target = Arc::clone(&self.target);
+        self.blocking(move || match target.folder() {
+            Some(folder) => verify_json(folder),
+            None => Err(ToolError::NoFiles),
+        })
+        .await
     }
 
     /// Show the transaction of a tid and the neighbours of its objects.
@@ -294,7 +324,7 @@ impl Ops {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn explain_conflict(&self, Parameters(args): Parameters<TidArgs>) -> CallToolResult {
-        self.run(move |folder| txn::explain(folder, parse_tid(&args.tid)?))
+        self.run(move |source| txn::explain(source, parse_tid(&args.tid)?))
             .await
     }
 }
@@ -333,12 +363,12 @@ fn failure(message: &dyn Display) -> CallToolResult {
 }
 
 /// Return the object of `args` as Loupe's `Object`.
-fn object_json(folder: &Folder, args: &ObjectGetArgs) -> Result<Value, ToolError> {
+fn object_json(source: &dyn Source, args: &ObjectGetArgs) -> Result<Value, ToolError> {
     let tid = match &args.as_of {
         Some(tid) => parse_tid(tid)?,
-        None => folder.last_tid(),
+        None => source.last_transaction()?,
     };
-    let view = folder.as_of(tid);
+    let view = source.as_of(tid);
     let object = match (&args.oid, &args.path) {
         (Some(oid), None) => view.object(parse_oid(oid)?)?,
         (None, Some(path)) => view.resolve(path)?,
@@ -348,17 +378,17 @@ fn object_json(folder: &Folder, args: &ObjectGetArgs) -> Result<Value, ToolError
 }
 
 /// Return the revisions of the object of `args`, newest first.
-fn history_json(folder: &Folder, args: &OidArgs) -> Result<Value, ToolError> {
+fn history_json(source: &dyn Source, args: &OidArgs) -> Result<Value, ToolError> {
     let oid = parse_oid(&args.oid)?;
-    let revisions = serde_json::to_value(folder.history(oid)?)?;
+    let revisions = serde_json::to_value(source.history(oid)?)?;
     Ok(json!({"oid": oid_repr(oid), "revisions": revisions}))
 }
 
 /// Return the changes of the object of `args` from `tid_a` to `tid_b`.
-fn diff_json(folder: &Folder, args: &DiffArgs) -> Result<Value, ToolError> {
+fn diff_json(source: &dyn Source, args: &DiffArgs) -> Result<Value, ToolError> {
     let oid = parse_oid(&args.oid)?;
     let (before, after) = (parse_tid(&args.tid_a)?, parse_tid(&args.tid_b)?);
-    let changes = serde_json::to_value(folder.diff(oid, before, after)?)?;
+    let changes = serde_json::to_value(source.diff(oid, before, after)?)?;
     Ok(json!({
         "oid": oid_repr(oid),
         "tid_a": tid_repr(before),
@@ -370,8 +400,9 @@ fn diff_json(folder: &Folder, args: &DiffArgs) -> Result<Value, ToolError> {
 /// Return the outbound references of the object of `args`. A record whose
 /// state or references do not decode is an error, because an empty list
 /// would be wrong.
-fn references_json(folder: &Folder, args: &OidArgs) -> Result<Value, ToolError> {
-    let object = folder.object(parse_oid(&args.oid)?)?;
+fn references_json(source: &dyn Source, args: &OidArgs) -> Result<Value, ToolError> {
+    let oid = parse_oid(&args.oid)?;
+    let object = source.latest()?.object(oid)?;
     if let Some(error) = object.error {
         return Err(ToolError::NotDecoded {
             oid: oid_repr(object.oid),
@@ -387,18 +418,28 @@ fn references_json(folder: &Folder, args: &OidArgs) -> Result<Value, ToolError> 
 
 /// Return the space of the store as Loupe's `Space`, with the newest
 /// [`GROWTH_LIMIT`] transactions of the growth. `transactions` gives the
-/// number of all transactions, and `tid` the last tid.
-fn space_json(folder: &Folder, args: &SpaceArgs) -> Result<Value, ToolError> {
+/// number of all transactions, and `tid` the tid of the walk.
+///
+/// The walk reads as of the last tid at its start. On a server, a commit
+/// can come between the read of the last tid here and that start. The
+/// growth ends with the tid of the walk, so `tid` takes the later of the
+/// two.
+fn space_json(source: &dyn Source, args: &SpaceArgs) -> Result<Value, ToolError> {
     let largest = args
         .largest
         .map_or(LARGEST, |n| (n as usize).min(LARGEST_LIMIT));
-    let mut space = folder.space(largest)?;
+    let last = source.last_transaction()?;
+    let mut space = source.space(largest)?;
+    let tid = space
+        .growth
+        .last()
+        .map_or(last, |growth| growth.tid.max(last));
     let transactions = space.growth.len();
     space
         .growth
         .drain(..transactions.saturating_sub(GROWTH_LIMIT));
     let mut value = serde_json::to_value(space)?;
-    value["tid"] = json!(tid_repr(folder.last_tid()));
+    value["tid"] = json!(tid_repr(tid));
     value["transactions"] = json!(transactions);
     Ok(value)
 }
@@ -723,7 +764,7 @@ mod tests {
     #[test]
     fn a_tool_error_is_a_result_with_is_error() {
         let (dir, _, _) = store("is-error");
-        let ops = Ops::new(Folder::open(&dir).unwrap());
+        let ops = Ops::new(Target::Folder(Box::new(Folder::open(&dir).unwrap())));
         let missing = block_on(ops.history(Parameters(oid_args("0x99"))));
         assert_eq!(missing.is_error, Some(true));
         assert!(missing.structured_content.is_none());
@@ -783,7 +824,7 @@ mod tests {
     #[test]
     fn bad_arguments_are_tool_errors_and_the_session_goes_on() {
         let (dir, _, _) = store("session");
-        let ops = Ops::new(Folder::open(&dir).unwrap());
+        let ops = Ops::new(Target::Folder(Box::new(Folder::open(&dir).unwrap())));
         block_on(async move {
             let (client, server) = tokio::io::duplex(1 << 16);
             let server = tokio::spawn(async move {
@@ -861,8 +902,8 @@ mod tests {
     #[test]
     fn a_panic_in_a_tool_is_a_result_with_is_error_and_the_session_goes_on() {
         let (dir, _, _) = store("panic");
-        let ops = Ops::new(Folder::open(&dir).unwrap());
-        let work = |_: &Folder| -> Result<Value, ToolError> { panic!("a bug in a tool") };
+        let ops = Ops::new(Target::Folder(Box::new(Folder::open(&dir).unwrap())));
+        let work = |_: &dyn Source| -> Result<Value, ToolError> { panic!("a bug in a tool") };
         let panicked = block_on(ops.run(work));
         assert_eq!(panicked.is_error, Some(true));
         assert!(

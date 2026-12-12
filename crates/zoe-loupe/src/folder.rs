@@ -9,7 +9,7 @@ use zoe_core::{CurrentRecord, Oid, Options, PackReport, Store, Tid, ZoeError};
 use crate::diff::Change;
 use crate::model::{Base, Object, Revision, note};
 use crate::snapshot::Snapshot;
-use crate::source::{Source, Transactions};
+use crate::source::{Commit, Commits, Source, Transactions};
 use crate::space::{self, Growth, PathSpace, Progress, Space};
 use crate::{Error, Result};
 
@@ -328,6 +328,19 @@ impl Source for Folder {
 
     fn blob_size(&self, oid: Oid, tid: Tid, _record: &[u8]) -> Result<Option<u64>> {
         space::blob_size(&self.store, oid, tid)
+    }
+
+    fn commits(&self, start: Option<Tid>, stop: Option<Tid>) -> Result<Commits<'_>> {
+        let transactions = self.store.iterator(start, stop)?;
+        Ok(Box::new(transactions.map(|txn| {
+            let txn = txn?;
+            Ok(Commit {
+                tid: txn.tid,
+                user: txn.user,
+                description: txn.description,
+                records: txn.records,
+            })
+        })))
     }
 }
 
