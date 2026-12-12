@@ -61,6 +61,14 @@ impl Transaction {
         {
             open.txn = Err(Fault::maintenance(&storage.name));
         }
+        // The admin calls show that the first vote runs. The cell needs
+        // no lock.
+        if open.listed == 0
+            && open.txn.is_ok()
+            && let Some(showing) = &open.showing
+        {
+            showing.voting();
+        }
         let listed = std::mem::take(&mut open.listed);
         let native = std::mem::take(&mut open.native);
         let jobs = std::mem::take(&mut open.jobs);
@@ -121,6 +129,11 @@ impl Transaction {
             }) => {
                 open.voted = true;
                 open.listed = conflicts.len() as u64;
+                // The admin calls show the locks of the transaction. The
+                // cells need no lock.
+                if let (Some(showing), Ok(txn)) = (&open.showing, &open.txn) {
+                    showing.voted(txn.staged_oids());
+                }
                 // A vote that passes counts the conflicts that the client
                 // resolved and the oids that tier 1 merged. A first vote
                 // that lists conflicts keeps its merged oids for the

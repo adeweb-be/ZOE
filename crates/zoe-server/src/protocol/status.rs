@@ -9,13 +9,19 @@
 //! of a ZEO server without a transaction timeout.
 //! `conflicts_resolved` counts the conflicts that the clients resolved
 //! through the vote. ZEO 6's server keeps it at 0.
+//!
+//! The counters also hold the table of the registered connections of the
+//! storage ([`Clients`]), which the admin calls `/admin/clients` and
+//! `/admin/locks` read.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::SystemTime;
 
 use rmpv::Value;
-use zoe_core::Tid;
+use zoe_core::{Oid, Tid};
 
 use super::clock;
 
@@ -43,6 +49,8 @@ pub(crate) struct Stats {
     /// The conflicts that a vote listed and that the second vote then
     /// passed.
     pub(crate) conflicts_resolved: AtomicU64,
+    /// The registered connections and their open transactions.
+    pub(crate) clients: Clients,
 }
 
 impl Stats {
@@ -58,6 +66,7 @@ impl Stats {
             active_txns: AtomicU64::new(0),
             conflicts: AtomicU64::new(0),
             conflicts_resolved: AtomicU64::new(0),
+            clients: Clients::default(),
         }
     }
 
@@ -95,6 +104,324 @@ impl Stats {
             timeout,
             last_transaction: last,
         }
+    }
+}
+
+/// The registered connections of a storage, for the admin calls
+/// `/admin/clients` and `/admin/locks`.
+///
+/// `register` adds a slot ([`Clients::add`]), and the end of the session
+/// takes it out. `set_client_label` and `tpc_begin` change the slot under
+/// its own mutex. The thread of the transaction then sets the cells of
+/// the transaction ([`Shown`]): a vote and a finish set an atomic and a
+/// `OnceLock` only, and take no mutex. A read takes the mutex of the table
+/// to copy its pointers, then the mutex of each slot to copy the label and
+/// one pointer, and reads the cells without a lock. So a read never holds
+/// a lock that a vote, a finish, the hub, the maintenance state or the
+/// lock manager of the core takes.
+#[derive(Debug, Default)]
+pub(crate) struct Clients {
+    /// The slot of each registered connection, in the order of `register`.
+    slots: Mutex<Vec<Arc<Slot>>>,
+    /// The number of the last connection that registered.
+    last: AtomicU64,
+}
+
+/// One registered connection in the table.
+#[derive(Debug)]
+struct Slot {
+    /// The number of the connection in its storage, from 1.
+    connection: u64,
+    /// The address of the peer, or `None` for a session without one.
+    address: Option<String>,
+    /// True when the connection registered read-only.
+    read_only: bool,
+    /// The time of `register`.
+    connected: SystemTime,
+    /// The label of the client and the last transaction of the connection.
+    state: Mutex<SlotState>,
+}
+
+/// What a slot keeps under its mutex.
+#[derive(Debug, Default)]
+struct SlotState {
+    /// The label of the last `set_client_label`, or `None`.
+    label: Option<String>,
+    /// The last transaction that the connection began.
+    transaction: Option<Arc<Shown>>,
+}
+
+/// The state of a transaction before its first vote.
+const OPEN: u8 = 0;
+/// The state of a transaction whose first vote runs: the vote waits for
+/// its locks or takes them.
+const VOTING: u8 = 1;
+/// The state of a transaction after a vote that passed: it holds its
+/// locks until it ends.
+const VOTED: u8 = 2;
+/// The state of a transaction that ended.
+const ENDED: u8 = 3;
+
+/// What the admin calls show of one transaction.
+#[derive(Debug)]
+pub(crate) struct Shown {
+    /// The time of `tpc_begin`.
+    since: SystemTime,
+    /// `OPEN`, `VOTING`, `VOTED` or `ENDED`.
+    state: AtomicU8,
+    /// The locks that the transaction holds. The vote that passes sets
+    /// them, before the state `VOTED`.
+    locks: OnceLock<Locks>,
+}
+
+/// The locks of a voted transaction.
+#[derive(Debug)]
+struct Locks {
+    /// The time of the vote that took them.
+    since: SystemTime,
+    /// Each oid with its mode, in oid order.
+    oids: Vec<(Oid, Mode)>,
+}
+
+/// The mode of a lock of the core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// The lock of an oid that the transaction writes.
+    Exclusive,
+    /// The lock of an oid that the transaction read current.
+    Shared,
+}
+
+impl Mode {
+    /// Return the name of the mode in the reply of `/admin/locks`.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Mode::Exclusive => "exclusive",
+            Mode::Shared => "shared",
+        }
+    }
+}
+
+/// One connection of the table, as a read copies it.
+pub(crate) struct Client {
+    /// The number of the connection in its storage.
+    pub(crate) connection: u64,
+    /// The label of the client, else the address of the peer.
+    pub(crate) client: String,
+    /// The address of the peer.
+    pub(crate) address: Option<String>,
+    /// True when the connection registered read-only.
+    pub(crate) read_only: bool,
+    /// The time of `register`.
+    pub(crate) connected: SystemTime,
+    /// The last transaction of the connection. It can have ended.
+    transaction: Option<Arc<Shown>>,
+}
+
+impl Client {
+    /// Return the open transaction of the connection, or `None`.
+    pub(crate) fn transaction(&self) -> Option<&Shown> {
+        self.transaction
+            .as_deref()
+            .filter(|shown| shown.state.load(Ordering::Acquire) != ENDED)
+    }
+}
+
+impl Clients {
+    /// Add a slot for a connection that registered with the storage of
+    /// `stats`. `address` is the address of its peer, and `label` its label
+    /// now. The drop of the returned place takes the slot out.
+    pub(crate) fn add(
+        stats: &Arc<Stats>,
+        address: Option<&str>,
+        read_only: bool,
+        label: Option<String>,
+    ) -> Listed {
+        let clients = &stats.clients;
+        let slot = Arc::new(Slot {
+            connection: clients.last.fetch_add(1, Ordering::Relaxed) + 1,
+            address: address.map(str::to_owned),
+            read_only,
+            connected: SystemTime::now(),
+            state: Mutex::new(SlotState {
+                label,
+                transaction: None,
+            }),
+        });
+        lock(&clients.slots).push(Arc::clone(&slot));
+        Listed {
+            stats: Arc::clone(stats),
+            slot,
+        }
+    }
+
+    /// Return a copy of each connection of the table, in the order of
+    /// `register`. `held` runs while the read holds the mutex of the table,
+    /// after the copy of its pointers: a test hook can hold the read there.
+    pub(crate) fn read(&self, held: impl FnOnce()) -> Vec<Client> {
+        let slots = {
+            let slots = lock(&self.slots);
+            let copied = slots.clone();
+            held();
+            copied
+        };
+        slots
+            .iter()
+            .map(|slot| {
+                let (label, transaction) = {
+                    let state = lock(&slot.state);
+                    (state.label.clone(), state.transaction.clone())
+                };
+                Client {
+                    connection: slot.connection,
+                    client: label.or_else(|| slot.address.clone()).unwrap_or_default(),
+                    address: slot.address.clone(),
+                    read_only: slot.read_only,
+                    connected: slot.connected,
+                    transaction,
+                }
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+impl Clients {
+    /// Run `held` while the mutex of the table and the mutex of each slot
+    /// are locked, as no read holds them.
+    pub(crate) fn hold_all(&self, held: impl FnOnce()) {
+        let slots = lock(&self.slots);
+        let states: Vec<_> = slots.iter().map(|slot| lock(&slot.state)).collect();
+        held();
+        drop(states);
+    }
+}
+
+/// Lock `mutex`. A poisoned mutex still gives its value: each change
+/// under it is one assignment or one change of a list.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The place of a registered connection in the table of its storage. Its
+/// drop takes the slot out.
+#[derive(Debug)]
+pub(crate) struct Listed {
+    stats: Arc<Stats>,
+    slot: Arc<Slot>,
+}
+
+impl Listed {
+    /// Show `label` as the label of the client, or the address of the peer
+    /// for `None`.
+    pub(crate) fn label(&self, label: Option<String>) {
+        lock(&self.slot.state).label = label;
+    }
+
+    /// Show a new transaction of the connection, open from now. The drop
+    /// of the returned value ends it.
+    pub(crate) fn begin(&self) -> Showing {
+        let shown = Arc::new(Shown {
+            since: SystemTime::now(),
+            state: AtomicU8::new(OPEN),
+            locks: OnceLock::new(),
+        });
+        lock(&self.slot.state).transaction = Some(Arc::clone(&shown));
+        Showing {
+            shown,
+            read_current: Vec::new(),
+            adopted: Vec::new(),
+        }
+    }
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        lock(&self.stats.clients.slots).retain(|slot| !Arc::ptr_eq(slot, &self.slot));
+    }
+}
+
+/// The transaction of a connection, as its thread sets it. Its drop marks
+/// the end of the transaction.
+#[derive(Debug)]
+pub(crate) struct Showing {
+    shown: Arc<Shown>,
+    /// The oids that the transaction read current.
+    read_current: Vec<Oid>,
+    /// The oids of the intent locks that the transaction adopted.
+    adopted: Vec<Oid>,
+}
+
+impl Showing {
+    /// Note that the transaction read `oid` current, so its vote takes a
+    /// shared lock of `oid`.
+    pub(crate) fn read_current(&mut self, oid: Oid) {
+        self.read_current.push(oid);
+    }
+
+    /// Note that the transaction adopted the intent locks of `oids`.
+    pub(crate) fn adopted(&mut self, oids: Vec<Oid>) {
+        self.adopted.extend(oids);
+    }
+
+    /// Show that the first vote of the transaction runs.
+    pub(crate) fn voting(&self) {
+        self.shown.state.store(VOTING, Ordering::Release);
+    }
+
+    /// Show that a vote passed. The transaction holds an exclusive lock of
+    /// each oid of `written` and of each adopted intent lock, and a shared
+    /// lock of each other oid that it read current. The first call sets the
+    /// locks, and a later vote keeps them.
+    pub(crate) fn voted(&self, written: impl Iterator<Item = Oid>) {
+        let mut modes: BTreeMap<Oid, Mode> = self
+            .read_current
+            .iter()
+            .map(|&oid| (oid, Mode::Shared))
+            .collect();
+        for oid in written.chain(self.adopted.iter().copied()) {
+            modes.insert(oid, Mode::Exclusive);
+        }
+        let _ = self.shown.locks.set(Locks {
+            since: SystemTime::now(),
+            oids: modes.into_iter().collect(),
+        });
+        self.shown.state.store(VOTED, Ordering::Release);
+    }
+}
+
+impl Drop for Showing {
+    fn drop(&mut self) {
+        self.shown.state.store(ENDED, Ordering::Release);
+    }
+}
+
+impl Shown {
+    /// Return the name of the state of the transaction: `open`, `voting` or
+    /// `voted`.
+    pub(crate) fn state(&self) -> &'static str {
+        match self.state.load(Ordering::Acquire) {
+            VOTING => "voting",
+            VOTED => "voted",
+            _ => "open",
+        }
+    }
+
+    /// Return the time of `tpc_begin`.
+    pub(crate) fn since(&self) -> SystemTime {
+        self.since
+    }
+
+    /// Return the time of the vote that took the locks, and each locked oid
+    /// with its mode, in oid order. A transaction that holds no lock gives
+    /// `None`.
+    pub(crate) fn locks(&self) -> Option<(SystemTime, &[(Oid, Mode)])> {
+        if self.state.load(Ordering::Acquire) != VOTED {
+            return None;
+        }
+        self.locks
+            .get()
+            .map(|locks| (locks.since, locks.oids.as_slice()))
     }
 }
 
