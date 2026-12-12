@@ -2,7 +2,7 @@
 
 ZOE reads two kinds of `ZOE_*` variables:
 
-- the twins: each option of the `zoe` command and each key of `<zoe>` has a twin, `ZOE_` and the name of the option or key in upper case, with `_` for `-`. Three names break this rule: the twin of `--structural-merge-class` and of the key `structural-merge-class` is `ZOE_STRUCTURAL_MERGE_CLASSES`, with `CLASS=MODE` pairs separated by commas, and the twins of `--new-key-file` and `--new-key-command` of `zoe rekey` are `ZOE_NEW_ENCRYPTION_KEY_FILE` and `ZOE_NEW_ENCRYPTION_KEY_COMMAND`;
+- the twins: each option of the `zoe` command and each key of `<zoe>` has a twin, `ZOE_` and the name of the option or key in upper case, with `_` for `-`. Three names break this rule: the twin of `--structural-merge-class` and of the key `structural-merge-class` is `ZOE_STRUCTURAL_MERGE_CLASSES`, with `CLASS=MODE` pairs separated by commas, and the twins of `--new-key-file` and `--new-key-command` of `zoe rekey` and `zoe restore` are `ZOE_NEW_ENCRYPTION_KEY_FILE` and `ZOE_NEW_ENCRYPTION_KEY_COMMAND`;
 - a few variables that are not twins, such as `ZOE_OTLP_ENDPOINT` and `ZOE_ENCRYPTION_KEY`.
 
 A twin gives a value only when its option or key is not set: the command line and the `<zoe>` section win over the environment. An empty twin of `<zoe>` counts as not set. A twin takes the same values as its option or key (see [Values](cli.md#values)). A boolean twin of the `zoe` command takes the words of clap, and a boolean twin of `<zoe>` the words of ZConfig, which do not include `1` and `0` (see [zope.conf sections](zope-conf.md)). `ZOE_READ_ONLY` and `ZOE_PACK_GC` have both readers, so give them `true` or `false`: both readers accept these.
@@ -112,8 +112,8 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_PYTHON_SCRIPT` | `zoe replay` | the Python file to run on the fork before the abort |
 | `ZOE_ENCRYPTION_KEY_FILE` | each `zoe` subcommand that takes a key, `<zoe>`, `zoe://`, `zoe.Storage`, `zoe.fork` | the file of the wrapping key of each store that names no source (see [Keys of an encrypted store](cli.md#keys-of-an-encrypted-store)) |
 | `ZOE_ENCRYPTION_KEY_COMMAND` | the readers of `ZOE_ENCRYPTION_KEY_FILE` | the command that prints the wrapping key of each store that names no source |
-| `ZOE_NEW_ENCRYPTION_KEY_FILE` | `zoe rekey` | the file of the new wrapping key |
-| `ZOE_NEW_ENCRYPTION_KEY_COMMAND` | `zoe rekey` | the command that prints the new wrapping key |
+| `ZOE_NEW_ENCRYPTION_KEY_FILE` | `zoe rekey`, `zoe restore` | the file of the new wrapping key: the new key of `zoe rekey`, the key of the new store of `zoe restore` |
+| `ZOE_NEW_ENCRYPTION_KEY_COMMAND` | `zoe rekey`, `zoe restore` | the command that prints the new wrapping key |
 | `ZOE_PLAIN_BLOB_DIR` | `<zoe>`, `zoe://`, `zoe.Storage` | the directory in which an encrypted `zoe.Storage` makes its plain blob directory, when no argument, key or parameter names one; `zoe.Storage` reads it itself (see [Blobs in the process](../guide/encryption.md#blobs-in-the-process)) |
 | `ZOE_PLAIN_BLOB_CACHE_SIZE` | `<zoe>` | the bound of the plain copies of the blobs of an encrypted store |
 
@@ -122,7 +122,7 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | Variable | Read by | Value |
 | --- | --- | --- |
 | `ZOE_ENCRYPTION_KEY` | the readers of `ZOE_ENCRYPTION_KEY_FILE` | The key text of the wrapping key of each store that names no source: 64 hexadecimal digits or the base64 of 32 bytes. It has no option and no key: a key text is never an argument or a value of a file. The user of a process can read its environment, so prefer a key file or a key command. |
-| `ZOE_NEW_ENCRYPTION_KEY` | `zoe rekey` | The key text of the new wrapping key. |
+| `ZOE_NEW_ENCRYPTION_KEY` | `zoe rekey`, `zoe restore` | The key text of the new wrapping key. |
 | `ZOE_OTLP_ENDPOINT` | `zoe serve` | The OTLP endpoint of the traces, such as `http://127.0.0.1:4318`. Without it, or empty, no exporter starts. It has no option and no key of the configuration file. See [Traces](metrics.md#traces). |
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | `zoe serve` | The OTLP protocol, with `ZOE_OTLP_ENDPOINT`: `grpc`, `http/protobuf`, the default, or `http/json`. Another value fails the start with 1. |
 | `OTEL_SERVICE_NAME` | `zoe serve` | The service name of the traces. The default is `zoe`. |
