@@ -1720,8 +1720,8 @@ fn the_keys_of_a_restore_follow_the_table_of_the_keys() {
     restore(&plain_dumps, "plain-a", Some(&a), None).unwrap();
     assert_eq!(key_of("plain-a"), Some(a.key_id()));
     // Plain dumps, no key: plain.
-    restore(&plain_dumps, "plain", None, None).unwrap();
-    assert_eq!(key_of("plain"), None);
+    restore(&plain_dumps, "plain-none", None, None).unwrap();
+    assert_eq!(key_of("plain-none"), None);
     // Plain dumps, key A and key B: refused, also when they are one key.
     for new in [&b, &a] {
         let error = restore(&plain_dumps, "plain-ab", Some(&a), Some(new)).unwrap_err();
