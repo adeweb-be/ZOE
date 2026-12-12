@@ -32,6 +32,14 @@
 //! it. After each commit on a folder, the job of the reverse-reference
 //! index starts again, so that the index catches up.
 //!
+//! A create, a delete, a move and a copy take the same path. The window
+//! sends the operation. `plan_dry_run` plans it with provisional oids, so
+//! it allocates no oid and works on a folder open for reads. `plan_commit`
+//! plans and checks it with the reader, then opens the folder for writes,
+//! plans it again with new oids of the store, and commits it. A delete
+//! reads the reverse-reference index of the open folder, and refuses with
+//! `indexNotCurrent` while its job runs or on a server.
+//!
 //! The undo of a transaction takes the same path. The window shows the
 //! preview of the undo and sends back the serial of each object that it
 //! showed. The command reads the preview again with the reader: a serial
@@ -49,8 +57,8 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 use zoe_core::{Oid, Tid};
 use zoe_loupe::{
-    Draft, DryRun, Edit, Editor, Field, Folder, UndoPreview, Upload, oid_repr, parse_oid,
-    parse_tid, tid_repr,
+    Draft, DryRun, Edit, Editor, Field, Folder, NewOids, Operation, PlanDryRun, Planned,
+    UndoPreview, Upload, oid_repr, parse_oid, parse_tid, tid_repr,
 };
 
 use crate::failure::Failure;
@@ -280,6 +288,96 @@ pub(crate) async fn commit(
         tid: tid_repr(committed?),
         writer,
     })
+}
+
+/// Return what the commit of `operation` would change: a create, a
+/// delete, a move or a copy. The plan takes provisional oids, so the dry
+/// run allocates no oid and works on a folder open for reads. A delete
+/// reads the reverse-reference index of the open folder.
+#[tauri::command]
+pub(crate) async fn plan_dry_run(
+    loupe: State<'_, Loupe>,
+    indexes: State<'_, Indexes>,
+    operation: Operation,
+) -> Result<PlanDryRun, Failure> {
+    let index = indexes.ready();
+    with_editor(&loupe, move |editor| {
+        if !editor.expert() {
+            return Err(Failure::NotExpert);
+        }
+        let plan = editor.plan(&operation, index.as_deref(), NewOids::Provisional)?;
+        Ok(editor.dry_run_plan(&plan)?)
+    })
+    .await
+}
+
+/// Commit `operation` in one transaction with the description
+/// `description`. The command checks the plan with the reader first, as
+/// `commit` checks a draft: a refused operation and a changed object fail
+/// there. Then a folder opens for writes, and the command plans the
+/// operation again with new oids of the store and commits it. A change of
+/// an object since the pane read it fails with `conflict`, and the commit
+/// writes nothing.
+#[tauri::command]
+pub(crate) async fn plan_commit(
+    app: AppHandle,
+    loupe: State<'_, Loupe>,
+    indexes: State<'_, Indexes>,
+    operation: Operation,
+    description: String,
+) -> Result<Committed, Failure> {
+    // The operation goes only to the source that plans and checks it: the
+    // open `number`.
+    let (editor, number) = loupe.editor()?;
+    if !editor.expert() {
+        return Err(Failure::NotExpert);
+    }
+    if description.trim().is_empty() {
+        return Err(Failure::EmptyDescription);
+    }
+    let index = indexes.ready();
+    // Plan and check before a folder opens for writes. The thread drops
+    // this editor, so the switch can take the folder.
+    let (operation, index) = with(editor, move |editor| {
+        let plan = editor.plan(&operation, index.as_deref(), NewOids::Provisional)?;
+        let dry = editor.dry_run_plan(&plan)?;
+        if let Some(object) = dry.objects.iter().find(|object| stale(object)) {
+            return Err(Failure::Conflict {
+                oid: oid_repr(object.oid),
+                committed: object.current.map(tid_repr),
+                read: object.serial.map(tid_repr),
+            });
+        }
+        Ok((operation, index))
+    })
+    .await?;
+    let committed = match open_for_writes(&loupe, number).await {
+        Ok(editor) => {
+            with(editor, move |editor| {
+                let plan = editor.plan(&operation, index.as_deref(), NewOids::Allocate)?;
+                Ok(editor.commit_plan(&plan, &description)?)
+            })
+            .await
+        }
+        Err(failure) => Err(failure),
+    };
+    // The open for writes stopped the index job, and a commit makes the
+    // index late. Both need the job again.
+    let writer = index_again(&app, &loupe, &indexes, number);
+    Ok(Committed {
+        tid: tid_repr(committed?),
+        writer,
+    })
+}
+
+/// Tell if another transaction changed an object of a plan since the plan
+/// read it: a new object that has a record, or an object whose current
+/// serial is not the serial that the plan read.
+fn stale(object: &Planned) -> bool {
+    match object.serial {
+        Some(serial) => object.current != Some(serial),
+        None => object.current.is_some(),
+    }
 }
 
 /// An object of the preview of an undo, as the window showed it.
@@ -663,6 +761,57 @@ mod tests {
             request,
             Request::Blob { size: Some(3), hash: Some(hash), .. } if hash == "ab"
         ));
+    }
+
+    #[test]
+    fn an_operation_of_the_window_reads_as_an_operation() {
+        let operation: Operation = serde_json::from_value(serde_json::json!({
+            "op": "delete",
+            "oid": "0x05",
+            "serial": "0x10",
+            "link": {
+                "container": "0x01",
+                "serial": "0x0f",
+                "place": {"kind": "item", "id": "doc", "meta_type": null},
+            },
+            "removal": "cascade",
+        }))
+        .unwrap();
+        assert!(matches!(
+            operation,
+            Operation::Delete {
+                oid: Oid(5),
+                serial: Tid(0x10),
+                link: Some(_),
+                ..
+            }
+        ));
+        let operation: Operation = serde_json::from_value(serde_json::json!({
+            "op": "create",
+            "class": "pkg.Thing",
+            "state": {"type": "dict", "value": []},
+            "link": null,
+        }))
+        .unwrap();
+        assert!(matches!(operation, Operation::Create { link: None, .. }));
+    }
+
+    #[test]
+    fn a_plan_object_is_stale_when_its_record_moved() {
+        let planned = |serial, current| Planned {
+            oid: Oid(1),
+            action: zoe_loupe::Action::Update,
+            class: None,
+            serial,
+            current,
+            changes: Vec::new(),
+            size: 0,
+        };
+        assert!(!stale(&planned(Some(Tid(1)), Some(Tid(1)))));
+        assert!(stale(&planned(Some(Tid(1)), Some(Tid(2)))));
+        assert!(stale(&planned(Some(Tid(1)), None)));
+        assert!(!stale(&planned(None, None)));
+        assert!(stale(&planned(None, Some(Tid(2)))));
     }
 
     /// A new store in a new directory of the temporary directory, open as

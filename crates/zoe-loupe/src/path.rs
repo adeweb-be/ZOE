@@ -419,6 +419,19 @@ impl Key {
     }
 }
 
+/// Tell if the BTree whose root is the record `oid` holds the str key
+/// `key`, whatever its value. Return `None` when the record is not a
+/// BTree with str keys.
+pub(crate) fn btree_has(view: &Snapshot<'_>, oid: Oid, key: &str) -> Result<Option<bool>> {
+    let tree = view.tree(oid)?;
+    match btree_kind(&tree) {
+        Some(kind @ (_, false)) => Ok(Some(
+            btree_value(view, oid, tree, kind, key, |_, _| ())?.is_some(),
+        )),
+        _ => Ok(None),
+    }
+}
+
 /// Return the oid of the value of `key` in the BTree whose root is the
 /// record `oid`, decoded as `tree` of the kind `kind`.
 fn btree_get(
@@ -573,7 +586,11 @@ fn mapping_data<'t>(resolver: &Resolver<'t>, state: &'t Node) -> Option<&'t Node
 
 /// Return the attribute `name` of an object state: a dict, or the pair
 /// `(dict, slots)` of an object with slots.
-fn attribute<'t>(resolver: &Resolver<'t>, state: &'t Node, name: &str) -> Option<&'t Node> {
+pub(crate) fn attribute<'t>(
+    resolver: &Resolver<'t>,
+    state: &'t Node,
+    name: &str,
+) -> Option<&'t Node> {
     match state {
         Node::Tuple(pair) => pair
             .items
@@ -596,7 +613,7 @@ fn get<'t>(resolver: &Resolver<'t>, dict: &'t Node, key: &str) -> Option<&'t Nod
 }
 
 /// Return the oid of a node that holds a persistent reference.
-fn reference<'t>(resolver: &Resolver<'t>, node: &'t Node) -> Option<Oid> {
+pub(crate) fn reference<'t>(resolver: &Resolver<'t>, node: &'t Node) -> Option<Oid> {
     match resolver.resolve(node)? {
         Node::Persistent(pid) => target(resolver, pid).map(|target| target.oid),
         _ => None,

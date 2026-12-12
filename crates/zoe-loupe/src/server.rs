@@ -305,6 +305,12 @@ impl Server {
         }
     }
 
+    /// Return `n` new oids of the server: the call `new_oids`.
+    pub(crate) fn allocate_oids(&self, n: usize) -> Result<Vec<Oid>> {
+        self.call(move |client| async move { client.new_oids(n).await })
+            .map_err(|error| self.failure(error))
+    }
+
     /// Tell if the undo log of the server holds the transaction `tid`. The
     /// log holds the transactions after the last pack, and its entry of
     /// `tid` has the undo id of `tid`. The server reads its log from the

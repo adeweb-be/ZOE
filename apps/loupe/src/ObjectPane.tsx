@@ -3,18 +3,20 @@
 // the history of one object. A server has no reverse-reference index, so
 // the pane shows the inbound references for a store folder only.
 //
-// In expert mode, the pane also shows the editor of the object, and a
+// In expert mode, the pane also shows the editor of the object, the
+// operations that create an object in it or delete, move or copy it, and a
 // revert button and an undo button in the rows of the history. The editor
 // works only on the last transaction, so the "as of" field must be empty.
 
 import { useMemo, useState } from "react";
 
-import type { ChangeRequest, Committed, LoupeObject } from "./api";
+import type { ChangeRequest, Committed, LoupeObject, Operation } from "./api";
 import { referenceClass } from "./api";
 import { CommitDialog, EditPanel } from "./Editor";
 import { formatState } from "./format";
 import { History } from "./History";
 import { Inbound } from "./Inbound";
+import { OperationPanel, PlanDialog } from "./Operations";
 import { t } from "./i18n";
 import { UndoDialog } from "./Undo";
 
@@ -75,6 +77,8 @@ export function ObjectPane({
   const [review, setReview] = useState<Review | null>(null);
   // The tid of the transaction whose undo the dialog shows.
   const [undoing, setUndoing] = useState<string | null>(null);
+  // The operation whose plan the dialog shows.
+  const [operation, setOperation] = useState<Operation | null>(null);
   const editable = expert && latest && object !== null && object.error === null;
   const state = useMemo(
     () =>
@@ -141,6 +145,14 @@ export function ObjectPane({
               onError={onError}
             />
           )}
+          {editable && (
+            <OperationPanel
+              key={`operations:${store}:${object.oid}:${object.serial}`}
+              object={object}
+              onReview={setOperation}
+              onError={onError}
+            />
+          )}
           {expert && !latest && <p className="note">{t("edit.notLatest")}</p>}
           <h2>{t("object.references")}</h2>
           {object.references.length === 0 ? (
@@ -202,6 +214,29 @@ export function ObjectPane({
             onError(failure);
           }}
           onClose={() => setReview(null)}
+        />
+      )}
+      {operation !== null && expert && (
+        <PlanDialog
+          operation={operation}
+          onCommitted={(committed) => {
+            setOperation(null);
+            onCommitted(committed);
+            // A deleted object has no record now: show its container.
+            if (
+              operation.op === "delete" &&
+              operation.removal !== "unlink" &&
+              operation.link !== null
+            ) {
+              onSelect(operation.link.container);
+            }
+          }}
+          onConflict={onConflict}
+          onFolderClosed={(failure) => {
+            setOperation(null);
+            onError(failure);
+          }}
+          onClose={() => setOperation(null)}
         />
       )}
       {undoing !== null && expert && (

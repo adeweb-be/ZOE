@@ -35,6 +35,8 @@
 //! objects whose current record refers to it. It reads a [`Folder`]. The
 //! window keeps it in [`INDEX_DIR`], a directory in the store folder.
 
+mod container;
+mod crud;
 mod diff;
 mod edit;
 mod folder;
@@ -53,6 +55,9 @@ mod write;
 
 use zoe_core::{Oid, Tid, ZoeError};
 
+pub use crud::{
+    Action, Link, NewOids, Note, Operation, Place, Plan, PlanDryRun, Planned, Removal, Stored,
+};
 pub use diff::Change;
 pub use edit::{Edit, Field, Typed};
 pub use folder::{Folder, HISTORY_LIMIT};
@@ -227,6 +232,46 @@ pub enum Error {
         oid: Option<Oid>,
         /// Why the undo is refused.
         reason: String,
+    },
+
+    /// A delete reads the reverse-reference index, and the index is not at
+    /// the last tid of the source, so it can miss an inbound reference.
+    /// `index` is the tid of the index, or `None` when the caller has no
+    /// index.
+    #[error("the reverse-reference index is not at the last tid {}: a delete needs it", .last.repr())]
+    IndexNotCurrent {
+        /// The tid of the index.
+        index: Option<Tid>,
+        /// The last tid of the source.
+        last: Tid,
+    },
+
+    /// Objects that stay refer to an object that the operation deletes, so
+    /// the operation is refused.
+    #[error("oid {}: other objects refer to it: {}", .oid.repr(), .sources.iter().map(|oid| oid.repr()).collect::<Vec<_>>().join(", "))]
+    Referenced {
+        /// The object that the operation deletes.
+        oid: Oid,
+        /// The objects that refer to it and stay.
+        sources: Vec<Oid>,
+    },
+
+    /// The reverse-reference index holds objects whose references
+    /// zoe-pickle refuses. Such an object can refer to any object, so a
+    /// delete is refused.
+    #[error("Loupe cannot read the references of {}: a delete needs every reference", .oids.iter().map(|oid| oid.repr()).collect::<Vec<_>>().join(", "))]
+    Unreadable {
+        /// The objects whose references zoe-pickle refuses.
+        oids: Vec<Oid>,
+    },
+
+    /// The folder keeps the order of its items for `plone.folder`, and
+    /// Loupe does not write the order. Plone must add, remove or move
+    /// the item.
+    #[error("oid {}: the folder keeps an order of plone.folder: use Plone to add, remove or move its items", .folder.repr())]
+    OrderedFolder {
+        /// The folder.
+        folder: Oid,
     },
 }
 

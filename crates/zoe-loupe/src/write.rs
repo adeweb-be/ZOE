@@ -52,6 +52,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use zoe_core::{Oid, Store, Tid, Txn, ZoeError};
 
+use crate::crud::{Plan, check_provisional};
 use crate::diff::{self, Change};
 use crate::edit::{self, Edit, Field};
 use crate::ids::{serialize_oid, serialize_tid};
@@ -267,7 +268,7 @@ pub struct DryRun {
     pub catalog: Option<Catalogued>,
 }
 
-fn serialize_current<S: serde::Serializer>(
+pub(crate) fn serialize_current<S: serde::Serializer>(
     tid: &Option<Tid>,
     serializer: S,
 ) -> std::result::Result<S::Ok, S::Error> {
@@ -293,7 +294,7 @@ pub struct Catalogued {
     pub reindex: Vec<Oid>,
 }
 
-fn serialize_oids<S: serde::Serializer>(
+pub(crate) fn serialize_oids<S: serde::Serializer>(
     oids: &[Oid],
     serializer: S,
 ) -> std::result::Result<S::Ok, S::Error> {
@@ -331,6 +332,18 @@ pub trait Editor: Source {
     /// an object outside the undo, fail with `Conflict` too. A refusal of
     /// the undo fails with `Undo`. A failed call writes nothing.
     fn write_undo(&self, preview: &UndoPreview, description: &str) -> Result<Tid>;
+
+    /// Write `plan` in one transaction with the user, the description and
+    /// the extension of Loupe: a read-current mark for each object of
+    /// `reads`, each record of `stores` over its serial, and the deletion
+    /// of each object of `deletes`. The gates and the conflicts are those
+    /// of `write`. A plan with provisional oids fails with `Edit` before
+    /// the transaction begins. A failed call writes nothing.
+    fn write_plan(&self, plan: &Plan, description: &str) -> Result<Tid>;
+
+    /// Return `n` new oids. A source that cannot write fails with
+    /// `ReadOnly`, and a source without expert mode with `NotExpert`.
+    fn new_oids(&self, n: usize) -> Result<Vec<Oid>>;
 
     /// Tell if an undo can undo the transaction `tid`: a transaction after
     /// the last pack.
@@ -657,6 +670,44 @@ impl Editor for Folder {
         end(txn)
     }
 
+    fn write_plan(&self, plan: &Plan, description: &str) -> Result<Tid> {
+        check_commit(self.expert(), description)?;
+        check_provisional(plan)?;
+        // `plan` never deletes the root. A plan that a caller builds by
+        // hand gets the same refusal here.
+        if plan.deletes.iter().any(|&(oid, _)| oid == Oid(0)) {
+            return Err(Error::Edit {
+                at: String::new(),
+                reason: "oid 0x00 is the root of the database: Loupe does not delete it".into(),
+            });
+        }
+        let mut txn = self.begin(description)?;
+        // The vote checks each serial that the plan read, so the commit
+        // writes the plan that the dry run showed, or nothing.
+        for &(oid, serial) in &plan.reads {
+            txn.check_current_serial(oid, serial)?;
+        }
+        for stored in &plan.stores {
+            txn.store(stored.oid, stored.serial, &stored.record)?;
+        }
+        for &(oid, serial) in &plan.deletes {
+            txn.delete(oid, serial)?;
+        }
+        end(txn)
+    }
+
+    fn new_oids(&self, n: usize) -> Result<Vec<Oid>> {
+        if !self.is_writer() {
+            return Err(Error::ReadOnly);
+        }
+        if !self.expert() {
+            return Err(Error::NotExpert);
+        }
+        (0..n)
+            .map(|_| self.store().new_oid().map_err(Error::from))
+            .collect()
+    }
+
     fn undoable(&self, tid: Tid) -> Result<bool> {
         Ok(tid > self.store().pack_watermark()?)
     }
@@ -697,7 +748,7 @@ impl Folder {
 /// `Conflict`. A vote that merges a record aborts the transaction and
 /// fails with `Conflict` too, because the operator did not see the merged
 /// record.
-fn end(mut txn: Txn<&Store>) -> Result<Tid> {
+pub(crate) fn end(mut txn: Txn<&Store>) -> Result<Tid> {
     match txn.vote() {
         Ok(()) => {}
         Err(ZoeError::Conflict { oid } | ZoeError::ReadConflict { oid }) => {
@@ -823,6 +874,50 @@ impl Editor for Server {
             }
             txn.finish().await.map(Ok)
         })
+    }
+
+    fn write_plan(&self, plan: &Plan, description: &str) -> Result<Tid> {
+        self.check_write(description)?;
+        check_provisional(plan)?;
+        // A delete needs the reverse-reference index, and a server has
+        // none. So a server writes no plan with a deletion, whatever index
+        // made the plan.
+        if !plan.deletes.is_empty() {
+            return Err(Error::Edit {
+                at: String::new(),
+                reason: "a server has no reverse-reference index: Loupe deletes no object on a server, it unlinks only".into(),
+            });
+        }
+        let user = commit_user().into_bytes();
+        let description = description.as_bytes().to_vec();
+        let plan = plan.clone();
+        self.commit_with(move |client| async move {
+            let mut txn = client.begin(&user, &description, &extension_map()).await?;
+            // The vote checks each serial that the plan read, so the commit
+            // writes the plan that the dry run showed, or nothing.
+            for &(oid, serial) in &plan.reads {
+                txn.check_current_serial(oid, serial).await?;
+            }
+            for stored in &plan.stores {
+                txn.store(stored.oid, stored.serial, &stored.record).await?;
+            }
+            let resolved = txn.vote_resolved().await?;
+            if let Some(&oid) = resolved.first() {
+                txn.abort().await?;
+                return Ok(Err(Error::Conflict { oid, serials: None }));
+            }
+            txn.finish().await.map(Ok)
+        })
+    }
+
+    fn new_oids(&self, n: usize) -> Result<Vec<Oid>> {
+        if self.read_only() {
+            return Err(Error::ReadOnly);
+        }
+        if !self.expert() {
+            return Err(Error::NotExpert);
+        }
+        self.allocate_oids(n)
     }
 
     fn undoable(&self, tid: Tid) -> Result<bool> {
