@@ -17,12 +17,19 @@
 //! of the preview. So what the preview marks current is undone plainly, or
 //! the undo fails with `Conflict` and writes nothing.
 //!
-//! Known limits: the preview does not read the text deltas of a
-//! transaction, and it reads a record before the transaction that a pack
-//! removed as a creation. The core then refuses the undo, and Loupe writes
-//! nothing. A blob that a later transaction wrote again is `Fails`, also
-//! when its bytes did not change: the preview does not compare the blob
-//! records.
+//! The preview lists the records of the transaction only, not its text
+//! deltas. The undo of the core also stages, for each text delta of the
+//! transaction, the text of its key before the transaction, and the vote
+//! checks these keys with `TextConflict`. So an undo can write text
+//! changes that the preview does not list. The core refuses the undo with
+//! `Undo` only for a clear delta, in the transaction or after it, and for
+//! a text that a later transaction changed.
+//!
+//! Known limits: the preview reads a record before the transaction that a
+//! pack removed as a creation. The core then refuses the undo, and Loupe
+//! writes nothing. A blob that a later transaction wrote again is `Fails`,
+//! also when its bytes did not change: the preview does not compare the
+//! blob records.
 
 use serde::Serialize;
 use zoe_core::{Oid, Tid, ZoeError};
@@ -121,6 +128,11 @@ impl UndoPreview {
             }),
             None => Ok(()),
         }
+    }
+
+    /// Tell if the preview lists the object `oid`.
+    pub(crate) fn holds(&self, oid: Oid) -> bool {
+        self.objects.iter().any(|object| object.oid == oid)
     }
 }
 

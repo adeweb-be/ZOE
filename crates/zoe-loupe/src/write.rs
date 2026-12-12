@@ -41,8 +41,9 @@
 //!   hash differs, before the vote.
 //! - The undo checks at the vote that the current serial of each object
 //!   is the serial of the preview, so a change since the preview fails
-//!   with `Conflict`. The undo merges only the objects that the preview
-//!   marked as a merge. A refusal of the undo fails with `Undo`.
+//!   with `Conflict`. An undone object that the preview does not list
+//!   fails with `Conflict` too. The undo merges only the objects that the
+//!   preview marked as a merge. A refusal of the undo fails with `Undo`.
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -325,8 +326,9 @@ pub trait Editor: Source {
     /// while expert mode is off and with `EmptyDescription` for an empty
     /// `description`, before it begins a transaction. The vote checks that
     /// the current serial of each object of the preview is the serial of
-    /// the preview: a change since the preview fails with `Conflict`. A
-    /// vote that merges an object fails with `Conflict` too. A refusal of
+    /// the preview: a change since the preview fails with `Conflict`. An
+    /// undone object that the preview does not list, and a vote that merges
+    /// an object outside the undo, fail with `Conflict` too. A refusal of
     /// the undo fails with `Undo`. A failed call writes nothing.
     fn write_undo(&self, preview: &UndoPreview, description: &str) -> Result<Tid>;
 
@@ -639,6 +641,13 @@ impl Editor for Folder {
             txn.check_current_serial(object.oid, object.serial)?;
         }
         let undone = txn.undo(preview.tid).map_err(failure)?;
+        // An oid outside the preview has no read-current mark, so the
+        // tiers could merge it unseen. The server path aborts the same
+        // way at its vote.
+        if let Some(&oid) = undone.oids.iter().find(|&&oid| !preview.holds(oid)) {
+            txn.abort();
+            return Err(Error::Conflict { oid, serials: None });
+        }
         if let Some(conflict) = undone.conflicts.first() {
             return Err(Error::Undo {
                 oid: Some(conflict.oid),

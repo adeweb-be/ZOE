@@ -170,7 +170,7 @@
   "undo.merge": "changed later: the undo goes through the merge tiers of the store, which can refuse it",
   "undo.fails": "fails: {reason}",
   "undo.failsNote": "The undo of an object above fails, so the undo cannot run.",
-  "undo.note": "The undo is one transaction. It fails and writes nothing when another transaction changes one of these objects before it, or when the merge tiers refuse an object. Loupe does not reindex the catalog.",
+  "undo.note": "The undo is one transaction. It fails and writes nothing when another transaction changes one of these objects before it, or when the merge tiers refuse an object. It also puts back the texts of a text index that the transaction changed, which this list does not show. Loupe does not reindex the catalog.",
   "undo.descriptionPlaceholder": "Why you undo the transaction, for the history",
   "undo.confirm": "Undo",
   "undo.conflict": "Another transaction changed {oid} since the preview. The undo wrote nothing. Open the undo again to see the new preview.",
