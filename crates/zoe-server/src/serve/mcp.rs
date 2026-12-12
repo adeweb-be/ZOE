@@ -1,0 +1,186 @@
+//! The MCP listener of `zoe serve` (`--mcp-listen`): the read-only ops
+//! tools, the prompts and the tail of each storage over MCP with
+//! streamable HTTP, through `zoe_mcp::Http`.
+//!
+//! The tools read the stores that the server holds open, through weak
+//! references, on the blocking pool of the runtime, never in the hub. The
+//! tail reads the watch of the hub and the store (`feed::tail`). The ZEO
+//! port takes its threads from the same pool: the thread of each
+//! transaction, the calls of its own lane and the read pool. So the
+//! tools, the prompts and the reads of the tail of all the sessions hold
+//! at most `zoe_mcp::CALLS` threads of the pool at once, and a call past
+//! them waits without a thread. A session takes no mutex of the hub and
+//! no lock of the store, and holds a thread of the pool only while a call
+//! runs. Its reads can still slow the commits a little, as any read of
+//! the disk does.
+//!
+//! With the TLS files of the server, the listener speaks TLS with the same
+//! acceptor as the ZEO port. An address that is not loopback needs TLS with
+//! a client CA, because the tools give decoded object state: a client
+//! without a certificate that the CA verifies fails its handshake. A
+//! certificate of the read-only client CA gets the same tools as one of
+//! the client CA: every tool is read-only.
+//!
+//! At most `SESSIONS` sessions run at once, and at most `CONNECTIONS`
+//! connections are open: the accept loop waits for a free place before it
+//! accepts, and the clients past them wait in the queue of the socket. A
+//! request of a client without a session (MCP 2026-07-28 and later) takes
+//! no session, but takes a connection. A session ends after `KEEP_ALIVE`
+//! without a message. The stop signal ends the sessions and the accept
+//! loop. The connections are not tasks of the stop: the stop of the
+//! runtime drops those that remain. `Server::shutdown` then waits for the
+//! calls that run (`Http::wait`).
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use zoe_mcp::{Http, HttpSettings, Observer, OpenStorage};
+
+use super::Error;
+use crate::feed::tail::Tails;
+use crate::protocol::Stopping;
+use crate::protocol::metrics::{Exported, Metrics};
+use crate::tls::{Tls, TlsOptions};
+
+/// The most sessions of the listener that run at once.
+const SESSIONS: usize = 64;
+
+/// The most connections of the listener that are open at once.
+const CONNECTIONS: usize = 256;
+
+/// The time without a message after which a session ends.
+const KEEP_ALIVE: Duration = Duration::from_secs(300);
+
+/// The longest time of a TLS handshake.
+const HANDSHAKE: Duration = Duration::from_secs(10);
+
+/// Fail when `addr` is not a loopback address and `tls` has no client CA.
+pub(super) fn check(addr: SocketAddr, tls: Option<&TlsOptions>) -> Result<(), Error> {
+    if addr.ip().is_loopback() || tls.is_some_and(TlsOptions::has_client_ca) {
+        return Ok(());
+    }
+    Err(Error::McpNeedsClientCa(addr))
+}
+
+/// The metrics of the listener: the sessions in the metrics of the first
+/// storage, and the calls of each storage in its own.
+struct Counts {
+    storages: Vec<(String, Arc<Metrics>)>,
+}
+
+impl Observer for Counts {
+    fn session_opened(&self) {
+        if let Some((_, metrics)) = self.storages.first() {
+            metrics.mcp_sessions.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn session_closed(&self) {
+        if let Some((_, metrics)) = self.storages.first() {
+            metrics.mcp_sessions.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    fn tool_called(&self, storage: &str, tool: &str) {
+        if let Some((_, metrics)) = self.storages.iter().find(|(name, _)| name == storage) {
+            metrics.add_mcp_call(tool);
+        }
+    }
+}
+
+/// Return the MCP server of the storages of `exported`, in their order.
+/// Take any `Host` header when `loopback` is false: the client CA then
+/// guards the listener.
+pub(super) fn http(exported: Vec<Exported>, loopback: bool) -> Http {
+    let open = exported
+        .iter()
+        .map(|storage| OpenStorage {
+            name: storage.name.clone(),
+            store: storage.store.clone(),
+        })
+        .collect();
+    let counts = Counts {
+        storages: exported
+            .iter()
+            .map(|storage| (storage.name.clone(), Arc::clone(&storage.metrics)))
+            .collect(),
+    };
+    Http::new(
+        open,
+        Arc::new(Tails::new(exported)),
+        HttpSettings {
+            sessions: SESSIONS,
+            keep_alive: KEEP_ALIVE,
+            any_host: !loopback,
+            observer: Some(Arc::new(counts)),
+        },
+    )
+}
+
+/// Accept the clients of the listener until `stopping` tells that the
+/// server stops. Then end the sessions of `http` and drop the listener.
+/// With `tls`, each connection starts with the TLS handshake. At most
+/// `CONNECTIONS` connections are open at once.
+pub(super) async fn serve(
+    listener: TcpListener,
+    http: Arc<Http>,
+    tls: Option<Arc<Tls>>,
+    mut stopping: Stopping,
+) {
+    let places = Arc::new(Semaphore::new(CONNECTIONS));
+    loop {
+        let place = tokio::select! {
+            biased;
+            () = stopping.wait() => break,
+            place = Arc::clone(&places).acquire_owned() => place,
+        };
+        // The semaphore never closes.
+        let Ok(place) = place else { break };
+        let accepted = tokio::select! {
+            biased;
+            () = stopping.wait() => break,
+            accepted = listener.accept() => accepted,
+        };
+        match accepted {
+            Ok((stream, peer)) => {
+                let _ = stream.set_nodelay(true);
+                let http = Arc::clone(&http);
+                tokio::spawn(connection(stream, peer, http, tls.clone(), place));
+            }
+            Err(error) => {
+                tracing::warn!("MCP: accept failed: {error}");
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+    http.stop();
+}
+
+/// Serve one connection of `peer`, after the TLS handshake with `tls`.
+/// The connection holds `_place` until it ends.
+async fn connection(
+    stream: TcpStream,
+    peer: SocketAddr,
+    http: Arc<Http>,
+    tls: Option<Arc<Tls>>,
+    _place: OwnedSemaphorePermit,
+) {
+    let Some(tls) = tls else {
+        http.serve_connection(stream).await;
+        return;
+    };
+    match tokio::time::timeout(HANDSHAKE, tls.accept(stream)).await {
+        // Every tool is read-only, so a read-only certificate gets them all.
+        Ok(Ok((stream, _read_only))) => http.serve_connection(stream).await,
+        Ok(Err(error)) => {
+            tracing::warn!(client = %peer, "MCP: the TLS handshake failed: {error}");
+        }
+        Err(_) => {
+            tracing::warn!(client = %peer, "MCP: the TLS handshake took too long");
+        }
+    }
+}

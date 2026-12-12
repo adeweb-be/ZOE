@@ -1288,6 +1288,13 @@ why package:
         fi
     done
 
+# Show the normal dependencies of the crate CRATE, as the Cargo.lock of the
+# workspace resolves them for a build of that crate alone. It changes
+# nothing. `just tree zoe-py` shows what the extension module links: no
+# rmcp (ADR 0035).
+tree crate:
+    cargo tree --locked -p {{ crate }} -e normal
+
 # Run CI functions locally through Dagger. The default is check, test and docs.
 # The run stops at the first function that fails. `just ci loupe-e2e` runs
 # the end-to-end tests of Loupe in a Linux container.

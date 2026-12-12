@@ -595,6 +595,15 @@
         opens no admin port.
       </description>
     </key>
+    <key name="mcp-listen" datatype="string">
+      <description>
+        The address of the MCP listener, as HOST:PORT: the read-only ops
+        tools, the prompts and the tail of each storage of zoe mcp, over
+        MCP with streamable HTTP on the path /mcp. Without it, the server
+        opens no MCP listener. An address that is not loopback needs
+        tls-cert and tls-client-ca.
+      </description>
+    </key>
     <key name="feed-connections" datatype="string">
       <description>
         The most streams of the feed that the admin port serves at once,

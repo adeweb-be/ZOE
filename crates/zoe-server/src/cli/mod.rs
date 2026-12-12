@@ -40,6 +40,8 @@ mod replay;
 mod restore;
 mod scrub;
 mod serve;
+#[cfg(feature = "serve")]
+mod tail;
 mod verify;
 
 use std::cell::Cell;

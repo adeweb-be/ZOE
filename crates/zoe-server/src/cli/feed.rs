@@ -273,7 +273,7 @@ pub(super) mod client {
             return Ok(Connect::Failed);
         }
         let mut reader = BufReader::new(stream);
-        let Some(status) = read_head(&mut reader) else {
+        let Some((status, _)) = read_head(&mut reader) else {
             return Ok(Connect::Failed);
         };
         match status {
@@ -326,20 +326,102 @@ pub(super) mod client {
         None
     }
 
-    /// Read the head of a reply. Return its status, or `None` when the
-    /// head does not come whole.
-    fn read_head(reader: &mut BufReader<TcpStream>) -> Option<u16> {
+    /// Read the head of a reply. Return its status and the tid of its
+    /// header `Zoe-Last-Tid`, or `None` when the head does not come whole.
+    fn read_head(reader: &mut BufReader<TcpStream>) -> Option<(u16, Option<Tid>)> {
         let mut head = reader.by_ref().take(MAX_HEAD);
         let mut line = String::new();
         head.read_line(&mut line).ok()?;
         let status = line.split(' ').nth(1)?.parse().ok()?;
+        let mut last = None;
         loop {
             line.clear();
             if head.read_line(&mut line).ok()? == 0 {
                 return None;
             }
-            if line.trim_end().is_empty() {
-                return Some(status);
+            let line = line.trim_end();
+            if line.is_empty() {
+                return Some((status, last));
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("zoe-last-tid")
+            {
+                last = Tid::parse(value.trim());
+            }
+        }
+    }
+
+    /// A stream of the feed that the server started.
+    pub(in crate::cli) struct Stream {
+        /// The last tid that the hub published when the stream started.
+        pub(in crate::cli) last: Tid,
+        reader: BufReader<TcpStream>,
+        line: Vec<u8>,
+    }
+
+    /// What a request for a stream gives.
+    pub(in crate::cli) enum Opened {
+        /// The stream of the lines.
+        Stream(Stream),
+        /// The server refused the request with this status: the message
+        /// of the refusal.
+        Refused(u16, String),
+        /// The connect failed, the head did not come whole, or the server
+        /// is busy, starting or stopping.
+        Failed,
+    }
+
+    /// Ask `admin` for the feed of `storage` after `after`.
+    pub(in crate::cli) fn stream(admin: &str, storage: &str, after: Tid) -> Opened {
+        let Some(mut stream) = open(admin) else {
+            return Opened::Failed;
+        };
+        let request = format!(
+            "GET /feed?{} HTTP/1.1\r\nHost: {admin}\r\nConnection: close\r\n\r\n",
+            query(storage, after)
+        );
+        if stream.write_all(request.as_bytes()).is_err() {
+            return Opened::Failed;
+        }
+        let mut reader = BufReader::new(stream);
+        match read_head(&mut reader) {
+            Some((200, Some(last))) if reader.get_ref().set_read_timeout(Some(QUIET)).is_ok() => {
+                Opened::Stream(Stream {
+                    last,
+                    reader,
+                    line: Vec::new(),
+                })
+            }
+            Some((status @ (400 | 404 | 410), _)) => {
+                Opened::Refused(status, refusal(status, &mut reader))
+            }
+            _ => Opened::Failed,
+        }
+    }
+
+    impl Stream {
+        /// Return the next message of the stream with its tid, after the
+        /// heartbeats. Return `None` at the end of the stream, after a line
+        /// that the end cut, after `QUIET` without a byte and after a failed
+        /// read. A line that is not a message is an error.
+        pub(in crate::cli) fn next(&mut self) -> Option<Result<(Tid, String), String>> {
+            loop {
+                self.line.clear();
+                match self.reader.read_until(b'\n', &mut self.line) {
+                    Ok(_) if self.line.ends_with(b"\n") => {}
+                    Ok(_) | Err(_) => return None,
+                }
+                if self.line == b"\n" {
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&self.line).into_owned();
+                return Some(match tid_of(&self.line) {
+                    Some(tid) => Ok((tid, text)),
+                    None => Err(format!(
+                        "the server sent a line that is not a message: {}",
+                        text.trim_end()
+                    )),
+                });
             }
         }
     }

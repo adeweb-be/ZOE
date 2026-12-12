@@ -55,6 +55,7 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_CONFIG` | `zoe serve` | the configuration file |
 | `ZOE_LISTEN` | `zoe serve` | the address of the ZEO port |
 | `ZOE_ADMIN_LISTEN` | `zoe serve` | the address of the admin port |
+| `ZOE_MCP_LISTEN` | `zoe serve` | the address of the MCP listener |
 | `ZOE_FEED_CONNECTIONS` | `zoe serve` | the most streams of the feed at once |
 | `ZOE_INVALIDATION_QUEUE_SIZE` | `zoe serve` | the most transactions that `getInvalidations` covers |
 | `ZOE_INVALIDATION_AGE` | `zoe serve` | the age under which `getInvalidations` covers every transaction |
@@ -87,7 +88,7 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_CLASSES` | `zoe verify` | the file of the classes of the application |
 | `ZOE_BACKUP` | `zoe verify` | the backup directory to compare with the store |
 | `ZOE_SCRATCH` | `zoe verify` | the directory of the copy of `--backup` |
-| `ZOE_ADMIN` | `zoe feed`, `zoe admin` | the address of the admin port of the server |
+| `ZOE_ADMIN` | `zoe feed`, `zoe admin`, `zoe mcp` | the address of the admin port of the server; for `zoe mcp`, the source of the tail resource |
 | `ZOE_STORAGE_NAME` | `zoe feed`, `zoe admin` | the storage name: of the feed and of a call of the consumers, `1` when not set; of a drain and a resume, every storage when not set |
 | `ZOE_AFTER` | `zoe feed`, `zoe admin subscribe` | the tid after which the feed starts, or the position of a new named consumer of the feed |
 | `ZOE_CONSUMER` | `zoe feed`, `zoe admin subscribe`, `acknowledge`, `unsubscribe` | the name of the named consumer of the feed |

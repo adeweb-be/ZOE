@@ -12,8 +12,9 @@
 //!
 //! The command writes the line `listening <address>` to stdout once it
 //! accepts connections, so a port of 0 gives a free port. With
-//! `--admin-listen`, it writes the line `admin <address>` before it. The
-//! logs go to stderr. SIGTERM or SIGINT stops the server within `--shutdown-timeout`:
+//! `--admin-listen`, it writes the line `admin <address>` before it, and
+//! with `--mcp-listen` the line `mcp <address>`, after the line `admin`.
+//! The logs go to stderr. SIGTERM or SIGINT stops the server within `--shutdown-timeout`:
 //! the command closes the connections and the stores, and exits with 0.
 //! The command handles both signals before it creates anything on disk. A
 //! signal during the start stops the server when the start ends, so a
@@ -138,6 +139,19 @@ pub(super) struct ServeArgs {
     /// takes a free port. Without it, the server opens no admin port.
     #[arg(long, env = "ZOE_ADMIN_LISTEN", value_name = "HOST:PORT")]
     admin_listen: Option<SocketAddr>,
+
+    /// The address of the MCP listener, as HOST:PORT: the read-only ops
+    /// tools, the prompts and the tail of each storage of zoe mcp, over
+    /// MCP with streamable HTTP on the path /mcp. A port of 0 takes a free
+    /// port. Without it, the server opens no MCP listener.
+    ///
+    /// The listener speaks TLS with --tls-cert, and checks the client
+    /// certificates as the ZEO port does. An address that is not loopback
+    /// needs --tls-cert and --tls-client-ca, because the tools give decoded
+    /// object state. A certificate of --tls-read-only-client-ca gets the
+    /// same tools: every tool is read-only.
+    #[arg(long, env = "ZOE_MCP_LISTEN", value_name = "HOST:PORT")]
+    mcp_listen: Option<SocketAddr>,
 
     /// The most streams of GET /feed that the admin port serves at once,
     /// for all the storages together, 1 or more. A request past it gets
@@ -916,6 +930,15 @@ pub(super) fn configure(
                 path.display()
             )));
         }
+        if let Some(addr) = serve.mcp_listen
+            && !addr.ip().is_loopback()
+            && (serve.tls_cert.is_none() || serve.tls_client_ca.is_none())
+        {
+            return Err(usage_error(format!(
+                "--mcp-listen {addr} is not a loopback address: it needs --tls-cert and \
+                 --tls-client-ca, because the tools give decoded object state"
+            )));
+        }
         if shadow(serve) && serve.resolution_log.is_none() {
             return Err(usage_error(
                 "a shadow mode needs --resolution-log: the log is where shadow mode writes what \
@@ -1072,7 +1095,8 @@ fn storages(args: &ServeArgs, file: Vec<Storage>) -> Result<Vec<Storage>, String
 }
 
 /// Serve until SIGTERM or SIGINT, then stop. Write the line
-/// `admin <address>` when the server has an admin port, then the line
+/// `admin <address>` when the server has an admin port, the line
+/// `mcp <address>` when it has an MCP listener, then the line
 /// `listening <address>`, to `out`. Handle both signals from before the
 /// start: a signal during the start stops the server when the start ends.
 #[cfg(feature = "serve")]
@@ -1206,6 +1230,9 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
     if let Some(addr) = args.admin_listen {
         options = options.admin_listen(addr);
     }
+    if let Some(addr) = args.mcp_listen {
+        options = options.mcp_listen(addr);
+    }
     options = options
         .feed_connections(args.feed_connections)
         .scrub_interval(args.scrub_interval)
@@ -1230,6 +1257,9 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
         Server::start_with_signals(options).map_err(|error| Failure::Message(error.to_string()))?;
     if let Some(admin) = server.admin_addr() {
         writeln!(out, "admin {admin}")?;
+    }
+    if let Some(mcp) = server.mcp_addr() {
+        writeln!(out, "mcp {mcp}")?;
     }
     server.serve_until_signal(|addr| {
         writeln!(out, "listening {addr}")?;

@@ -15,6 +15,13 @@
 //! server gives a tool error, and a call after the restart answers.
 //! `--path` with `--server` is a usage error.
 //!
+//! With `--admin HOST:PORT`, the admin port of the server, the session also
+//! serves the resource `zoe://tail/NAME` of its storage over stdio: the
+//! lines of the newest 100 transactions of the feed, oldest first, read
+//! from the stream of the feed (ADR 0062). A client that subscribes to it
+//! gets `notifications/resources/updated` after a commit. On a store
+//! folder there is no tail, and `--admin` needs `--server`.
+//!
 //! The store is the fixture of the zoe-loupe tests, a small site with the
 //! shapes of a Plone site, with a deletion and a blob after it. The test
 //! makes its certificates with the `openssl` command, so the repository
@@ -32,7 +39,7 @@ use serde_json::{Value as Json, json};
 use zoe_core::{Oid, Store, Tid};
 use zoe_loupe::{parse_oid, parse_tid, tid_repr};
 
-use common::mcp::Session;
+use common::mcp::{Session, feed_lines};
 use common::{
     Conn, Fresh, Server as Serve, Value, assert_exit, commit, fresh_dir, record, s, spawn_lock, zoe,
 };
@@ -463,6 +470,96 @@ fn path_with_server_is_a_usage_error() {
     // One of them is necessary.
     let output = zoe(&["mcp"], &[]);
     assert_exit(&output, 2, "zoe mcp");
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn the_tail_over_stdio_follows_the_feed_of_the_admin_port() {
+    let (dir, generated) = generated("tail");
+    let serve = Serve::start(
+        &[
+            "--path",
+            s(&dir.join("store")),
+            "--admin-listen",
+            "127.0.0.1:0",
+        ],
+        &[],
+    );
+    let (address, admin) = (serve.addr.to_string(), serve.admin.unwrap());
+    let mut session = Session::start(
+        &[
+            "--server",
+            &address,
+            "--storage",
+            "1",
+            "--admin",
+            &admin.to_string(),
+        ],
+        &[],
+    );
+    let uri = "zoe://tail/1";
+    assert_eq!(
+        session.initialized["capabilities"]["resources"]["subscribe"], true,
+        "{}",
+        session.initialized
+    );
+    let list = session.request("resources/list", json!({}));
+    let uris: Vec<&str> = list["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|resource| resource["uri"].as_str().unwrap())
+        .collect();
+    assert_eq!(uris, [uri], "{list}");
+
+    // The tail holds the line of each transaction, as the feed gives it.
+    let read = |session: &mut Session| {
+        let reply = session.request("resources/read", json!({"uri": uri}));
+        let contents = &reply["result"]["contents"];
+        assert_eq!(contents[0]["uri"], uri, "{reply}");
+        assert_eq!(contents[0]["mimeType"], "application/x-ndjson", "{reply}");
+        contents[0]["text"].as_str().unwrap().to_owned()
+    };
+    let count = generated.tids.len();
+    assert!(count < 100);
+    assert_eq!(read(&mut session), feed_lines(admin, "1", count).concat());
+
+    // A subscription gets a notification after a commit of a ZEO client,
+    // and the next read holds the commit.
+    let reply = session.request("resources/subscribe", json!({"uri": uri}));
+    assert!(reply["result"].is_object(), "{reply}");
+    let mut other = serve.client("1");
+    let (o, serial) = {
+        let root = session.call("object_get", json!({"oid": "0x00"})).1;
+        (
+            parse_oid(root["oid"].as_str().unwrap()).unwrap(),
+            parse_tid(root["serial"].as_str().unwrap()).unwrap(),
+        )
+    };
+    let tid = Tid(commit(&mut other, 1, &[(o.0, serial.0, record(b"tail"))]).unwrap());
+    let params = session.notification("notifications/resources/updated");
+    assert_eq!(params["uri"], uri, "{params}");
+    let text = read(&mut session);
+    let last: Json = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    assert_eq!(last["tid"], tid_repr(tid), "{text}");
+    assert_eq!(text, feed_lines(admin, "1", count + 1).concat());
+
+    // On a store folder there is no tail.
+    let mut folder = Session::path(&dir.join("copy"));
+    assert!(
+        folder.initialized["capabilities"]["resources"].is_null(),
+        "{}",
+        folder.initialized
+    );
+    let reply = folder.request("resources/read", json!({"uri": uri}));
+    assert!(reply["error"].is_object(), "{reply}");
+}
+
+#[test]
+fn admin_needs_a_server() {
+    let dir = fresh_dir("admin-usage");
+    let output = zoe(&["mcp", "--path", s(&dir), "--admin", "127.0.0.1:1"], &[]);
+    assert_exit(&output, 2, "zoe mcp --path --admin");
     assert!(output.stdout.is_empty());
 }
 
