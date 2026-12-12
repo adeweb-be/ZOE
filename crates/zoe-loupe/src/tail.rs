@@ -688,7 +688,7 @@ impl Message {
 /// Connect to the first address of the admin address `admin` that takes
 /// the connect. A name such as `localhost` can resolve to an IPv6 and an
 /// IPv4 address, and the server listens on one of them only.
-fn connect(admin: &str) -> std::result::Result<TcpStream, String> {
+pub(crate) fn connect(admin: &str) -> std::result::Result<TcpStream, String> {
     let addresses = admin
         .to_socket_addrs()
         .map_err(|error| format!("{admin}: the address does not resolve: {error}"))?;
@@ -708,15 +708,15 @@ fn connect(admin: &str) -> std::result::Result<TcpStream, String> {
     Err(failure)
 }
 
-/// The status line and the headers of a reply that the tail reads.
-struct Head {
-    status: u16,
+/// The status line and the headers of a reply of the admin port.
+pub(crate) struct Head {
+    pub(crate) status: u16,
     /// The value of the header `Content-Length`, if any.
-    length: Option<u64>,
+    pub(crate) length: Option<u64>,
 }
 
 /// Read the status line and the headers of a reply.
-fn read_head(reader: &mut BufReader<TcpStream>) -> std::result::Result<Head, String> {
+pub(crate) fn read_head(reader: &mut BufReader<TcpStream>) -> std::result::Result<Head, String> {
     let mut head = reader.by_ref().take(MAX_HEAD);
     let mut line = String::new();
     let failed = |error: std::io::Error| format!("the reply does not read: {error}");
@@ -770,7 +770,7 @@ fn refusal(reader: &mut BufReader<TcpStream>, head: &Head) -> String {
 
 /// Return `text` in the form encoding of a query: each byte that is not a
 /// letter, a digit or one of `-._~` as `%XX`.
-fn form_encode(text: &str) -> String {
+pub(crate) fn form_encode(text: &str) -> String {
     let mut out = String::new();
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {

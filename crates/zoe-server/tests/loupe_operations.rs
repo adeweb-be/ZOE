@@ -344,8 +344,9 @@ fn a_drain_and_a_resume_through_loupe_change_the_state_of_readyz() {
 #[test]
 fn the_dry_run_names_the_transaction_that_holds_a_lock_on_the_object() {
     let (_dir, server, admin) = serve("loupe-operations-dry-run");
-    let editor = loupe(&server, admin, false);
-    let (doc, serial) = oid_at(&editor, DOC);
+    let connection = loupe(&server, admin, false);
+    let editor: &dyn Editor = &connection;
+    let (doc, serial) = oid_at(&connection, DOC);
     editor.set_expert(true).unwrap();
     let draft = editor
         .update(doc, serial, &[set_title("Doc, locked")])
@@ -387,7 +388,8 @@ fn the_dry_run_names_the_transaction_that_holds_a_lock_on_the_object() {
     );
 
     // A connection without the admin address reads no lock table.
-    let bare = Server::connect(&Settings::new(server.addr.to_string())).unwrap();
+    let bare_connection = Server::connect(&Settings::new(server.addr.to_string())).unwrap();
+    let bare: &dyn Editor = &bare_connection;
     bare.set_expert(true).unwrap();
     let draft = bare.update(doc, serial, &[set_title("Doc, bare")]).unwrap();
     assert!(bare.dry_run(&draft, None).unwrap().locks.is_none());

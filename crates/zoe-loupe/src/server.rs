@@ -21,6 +21,10 @@
 //! server: [`Server::is_zoe`] tells it. A lost connection fails each later
 //! call with `Disconnected`. A new `Server::connect` opens a new
 //! connection.
+//!
+//! With the admin address of the server ([`Server::with_admin`]), the dry
+//! run of an edit also reads the lock table of the admin port, and names
+//! each transaction that holds a lock on the object.
 
 use std::future::Future;
 use std::net::ToSocketAddrs;
@@ -38,6 +42,7 @@ use zoe_wire::class::{MULTIPLE_UNDO_ERRORS, POS_KEY_ERROR, VALUE_ERROR};
 use zoe_wire::extension::SEQUENCES;
 use zoe_wire::{p64, u64_of};
 
+use crate::admin::{Admin, Lock};
 use crate::model::{Revision, note};
 use crate::report::{REQUEST_METHOD, RequestRow, RequestRows, Requests, is_get};
 use crate::source::{Commit, Commits, Source, Transactions};
@@ -160,6 +165,9 @@ pub struct Server {
     address: String,
     /// Expert mode. It is off at each connect.
     pub(crate) expert: AtomicBool,
+    /// The admin port of the server, for the storage of the connection,
+    /// or `None` without the admin address.
+    admin: Option<Admin>,
 }
 
 impl Server {
@@ -214,6 +222,7 @@ impl Server {
                 runtime: Some(runtime),
                 address: settings.address.clone(),
                 expert: AtomicBool::new(false),
+                admin: None,
             }),
             Err(message) => {
                 runtime.shutdown_background();
@@ -225,6 +234,37 @@ impl Server {
     /// Return the address of the settings of the connection.
     pub fn address(&self) -> &str {
         &self.address
+    }
+
+    /// Read the lock table of `admin`, the admin port of the server for
+    /// the storage of the connection, in each dry run.
+    #[must_use]
+    pub fn with_admin(mut self, admin: Admin) -> Self {
+        self.admin = Some(admin);
+        self
+    }
+
+    /// Return the admin port of the server, or `None` without the admin
+    /// address.
+    pub fn admin(&self) -> Option<&Admin> {
+        self.admin.as_ref()
+    }
+
+    /// Return the locks that the voted transactions hold on `oid`, as the
+    /// admin port lists them. Without the admin address, and when the
+    /// admin port does not answer, return `None`.
+    pub(crate) fn locks_on(&self, oid: Oid) -> Option<Vec<Lock>> {
+        let locks = self.admin.as_ref()?.locks().ok()?;
+        Some(locks.into_iter().filter(|lock| lock.oid == oid).collect())
+    }
+
+    /// Pack the store with the ZEO call `pack` at `time`, in seconds since
+    /// the Unix epoch, and wait for the end of the pack.
+    pub(crate) fn pack_at(&self, time: f64) -> Result<()> {
+        let args = vec![Value::F64(time), Value::Boolean(true)];
+        self.call(move |client| async move { client.call("pack", args).await })
+            .map(|_| ())
+            .map_err(|error| self.failure(error))
     }
 
     /// Tell if the connection is read-only: the server refused a

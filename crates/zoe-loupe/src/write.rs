@@ -52,6 +52,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use zoe_core::{Oid, Store, Tid, Txn, ZoeError};
 
+use crate::admin::Lock;
 use crate::crud::{Plan, check_provisional};
 use crate::diff::{self, Change};
 use crate::edit::{self, Edit, Field};
@@ -266,6 +267,12 @@ pub struct DryRun {
     pub hash: Option<String>,
     /// The catalog that indexes the object, when the dry run has its path.
     pub catalog: Option<Catalogued>,
+    /// The locks that the voted transactions of the server hold on the
+    /// object, with their holders, as the admin port lists them. A commit
+    /// waits for them. `None` when the source cannot tell: a folder, a
+    /// server without its admin address, or an admin port that does not
+    /// answer.
+    pub locks: Option<Vec<Lock>>,
 }
 
 pub(crate) fn serialize_current<S: serde::Serializer>(
@@ -306,6 +313,13 @@ pub(crate) fn serialize_oids<S: serde::Serializer>(
 pub trait Editor: Source {
     /// Tell if expert mode is on.
     fn expert(&self) -> bool;
+
+    /// Return the locks that the voted transactions of other clients hold
+    /// on `oid`, or `None` when the source cannot tell.
+    fn locks_on(&self, oid: Oid) -> Option<Vec<Lock>> {
+        let _ = oid;
+        None
+    }
 
     /// Switch expert mode on or off. A read-only server connection fails
     /// with `ReadOnly`, and a classic ZEO server with `ClassicServer`, and
@@ -543,6 +557,7 @@ impl dyn Editor + '_ {
             blob,
             hash,
             catalog,
+            locks: self.locks_on(draft.oid),
         })
     }
 
@@ -790,6 +805,10 @@ fn both_blobs() -> Error {
 impl Editor for Server {
     fn expert(&self) -> bool {
         self.expert.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn locks_on(&self, oid: Oid) -> Option<Vec<Lock>> {
+        Server::locks_on(self, oid)
     }
 
     fn set_expert(&self, on: bool) -> Result<()> {
