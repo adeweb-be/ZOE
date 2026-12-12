@@ -1,0 +1,490 @@
+//! Acceptance test of the editor of Loupe ("Full CRUD", rows Update and
+//! Revert).
+//!
+//! In expert mode, an edit changes one value of the decoded tree of a
+//! record, by a JSON pointer of the state, and the encoder writes each
+//! untouched node back in its form. The dry run shows the diff of the two
+//! decoded states. The commit is one transaction with the user
+//! `loupe:<operating-system user>`, a typed description and the extension
+//! of the tool. A commit over a changed record is a conflict and writes
+//! nothing. A revert stores the record of an earlier tid as a new record.
+//! Without expert mode, each editor call is refused.
+
+mod common;
+
+use std::io::{Read, Write};
+use std::path::PathBuf;
+
+use serde_json::Value as Json;
+use zoe_core::{Oid, Store, Tid};
+use zoe_loupe::{Draft, Edit, Editor, Error, Folder, Typed, VERSION, commit_user};
+
+/// The records of the round-trip corpus of zoe-pickle, by file name.
+fn corpus() -> Vec<(String, Vec<u8>)> {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../zoe-pickle/tests/corpus");
+    let mut records: Vec<(String, Vec<u8>)> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "record"))
+        .map(|path| {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            (name, std::fs::read(&path).unwrap())
+        })
+        .collect();
+    records.sort();
+    assert!(
+        records.len() > 50,
+        "the corpus holds {} records",
+        records.len()
+    );
+    records
+}
+
+/// Write each record of the corpus to a new store in `dir`, the record of
+/// index `i` under the oid `i + 1`, in one transaction.
+fn corpus_store(dir: &std::path::Path, records: &[(String, Vec<u8>)]) {
+    let store = Store::open(dir).unwrap();
+    let mut txn = store.tpc_begin_restore(Tid(0x10), b"", b"", b"").unwrap();
+    for (i, (_, data)) in records.iter().enumerate() {
+        txn.restore(Oid(i as u64 + 1), Some(data)).unwrap();
+    }
+    txn.vote().unwrap();
+    txn.finish().unwrap();
+}
+
+/// Add the segment `segment` to the JSON pointer `at`.
+fn push(at: &str, segment: &str) -> String {
+    format!("{at}/{}", segment.replace('~', "~0").replace('/', "~1"))
+}
+
+/// The leaves of a JSON state that an editor can set: each pointer, with
+/// the typed value that the state shows there.
+fn leaves(state: &Json) -> Vec<(String, Typed)> {
+    let mut found = Vec::new();
+    let mut stack = vec![(String::new(), state)];
+    while let Some((at, value)) = stack.pop() {
+        match value {
+            Json::Null => found.push((at, Typed::None)),
+            Json::Bool(b) => found.push((at, Typed::Bool(*b))),
+            Json::Number(n) => match n.as_i64() {
+                Some(i) => found.push((at, Typed::Int(i.to_string()))),
+                None => found.push((at, Typed::Float(n.as_f64().unwrap()))),
+            },
+            Json::String(s) => found.push((at, Typed::Str(s.clone()))),
+            Json::Array(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    stack.push((push(&at, &i.to_string()), item));
+                }
+            }
+            Json::Object(map) => {
+                if let Some(Json::String(int)) = map.get("$int")
+                    && map.len() == 1
+                {
+                    found.push((at, Typed::Int(int.clone())));
+                } else if let Some(Json::String(float)) = map.get("$float")
+                    && map.len() == 1
+                {
+                    let value = match float.as_str() {
+                        "nan" => f64::NAN,
+                        "inf" => f64::INFINITY,
+                        "-inf" => f64::NEG_INFINITY,
+                        text => text.parse().unwrap(),
+                    };
+                    found.push((at, Typed::Float(value)));
+                } else if let Some(Json::Array(pairs)) = map.get("$dict") {
+                    for (i, pair) in pairs.iter().enumerate() {
+                        let at = push(&push(&at, "$dict"), &i.to_string());
+                        stack.push((push(&at, "1"), &pair[1]));
+                    }
+                } else if !map.keys().any(|key| key.starts_with('$')) {
+                    for (key, item) in map {
+                        stack.push((push(&at, key), item));
+                    }
+                }
+            }
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+}
+
+/// Another value of the same kind as `value`.
+fn other(value: &Typed) -> Typed {
+    match value {
+        Typed::None => Typed::Str("edited".into()),
+        Typed::Bool(b) => Typed::Bool(!b),
+        Typed::Int(text) => {
+            let n: i128 = match text.strip_prefix("0x") {
+                Some(hex) => i128::from_str_radix(hex, 16).unwrap_or(1),
+                None => text.parse().unwrap_or(1),
+            };
+            Typed::Int(n.wrapping_add(1).to_string())
+        }
+        // A large float does not change when it adds 1.5.
+        Typed::Float(f) if f.is_finite() && f + 1.5 != *f => Typed::Float(f + 1.5),
+        Typed::Float(f) if f.is_finite() => Typed::Float(f / 2.0),
+        Typed::Float(_) => Typed::Float(0.5),
+        Typed::Str(s) => Typed::Str(format!("{s}!")),
+        other => panic!("no other value for {other:?}"),
+    }
+}
+
+/// Tell if the change at `path` covers the pointer `at`: `path` is `at`
+/// or a value that holds it.
+fn covers(path: &str, at: &str) -> bool {
+    at == path || at.starts_with(&format!("{path}/"))
+}
+
+fn set(at: &str, value: Typed) -> Edit {
+    Edit::Set {
+        at: at.to_owned(),
+        value,
+    }
+}
+
+#[test]
+fn an_edit_of_the_corpus_changes_the_decoded_tree_only_at_its_pointer() {
+    let dir = common::fresh_dir("editor-corpus");
+    let records = corpus();
+    corpus_store(&dir, &records);
+    let folder = Folder::open(&dir).unwrap();
+    let editor: &dyn Editor = &folder;
+    editor.set_expert(true).unwrap();
+
+    let (mut edits, mut refusals) = (0, 0);
+    for (i, (name, data)) in records.iter().enumerate() {
+        let oid = Oid(i as u64 + 1);
+        let object = folder.object(oid).unwrap();
+        if object.error.is_some() {
+            continue;
+        }
+        for (at, value) in leaves(&object.state).into_iter().take(24) {
+            // A set to the value itself gives the record byte for byte.
+            match editor.update(oid, object.serial, &[set(&at, value.clone())]) {
+                Ok(draft) => assert_eq!(&draft.record, data, "{name} {at}: a set to itself"),
+                Err(Error::Edit { .. }) => {}
+                Err(error) => panic!("{name} {at}: {error}"),
+            }
+            match editor.update(oid, object.serial, &[set(&at, other(&value))]) {
+                Ok(draft) => {
+                    edits += 1;
+                    zoe_pickle::decode_record(&draft.record).unwrap();
+                    let dry = editor.dry_run(&draft, None).unwrap();
+                    assert_eq!(dry.changes.len(), 1, "{name} {at}: {:?}", dry.changes);
+                    assert!(
+                        covers(&dry.changes[0].path, &at),
+                        "{name} {at}: {:?}",
+                        dry.changes
+                    );
+                    assert!(!dry.changed);
+                    assert!(dry.bytes > 0, "{name} {at}");
+                }
+                // A value that another place shares is not editable.
+                Err(Error::Edit { .. }) => refusals += 1,
+                Err(error) => panic!("{name} {at}: {error}"),
+            }
+        }
+    }
+    assert!(edits > 200, "{edits} edits, {refusals} refusals");
+    assert!(refusals * 4 < edits, "{edits} edits, {refusals} refusals");
+}
+
+#[test]
+fn an_edit_inside_an_opaque_node_is_refused() {
+    let dir = common::fresh_dir("editor-opaque");
+    let records = corpus();
+    corpus_store(&dir, &records);
+    let folder = Folder::open(&dir).unwrap();
+    let editor: &dyn Editor = &folder;
+    editor.set_expert(true).unwrap();
+
+    let mut opaque = 0;
+    for (i, _) in records.iter().enumerate() {
+        let oid = Oid(i as u64 + 1);
+        let object = folder.object(oid).unwrap();
+        let mut stack = vec![(String::new(), &object.state)];
+        while let Some((at, value)) = stack.pop() {
+            match value {
+                Json::Object(map) if map.contains_key("$opaque") => {
+                    opaque += 1;
+                    for below in [push(&at, "pickle"), push(&at, "0"), push(&at, "$opaque")] {
+                        let refused =
+                            editor.update(oid, object.serial, &[set(&below, Typed::None)]);
+                        assert!(
+                            matches!(refused, Err(Error::Edit { .. })),
+                            "{below}: {refused:?}"
+                        );
+                    }
+                }
+                Json::Object(map) => {
+                    for (key, item) in map {
+                        stack.push((push(&at, key), item));
+                    }
+                }
+                Json::Array(items) => {
+                    for (i, item) in items.iter().enumerate() {
+                        stack.push((push(&at, &i.to_string()), item));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(opaque > 0);
+}
+
+/// The fixture store as a folder that writes, in expert mode, with the oid
+/// of `/plone/folder/doc`.
+fn writer(name: &str) -> (zoe_core::testing::TempDir, Folder, Oid) {
+    let (dir, fixture, folder) = common::open(name);
+    let (doc, _) = fixture.at_path("/plone/folder/doc");
+    let folder = folder.into_writer().unwrap();
+    assert!(folder.is_writer());
+    folder.set_expert(true).unwrap();
+    (dir, folder, doc)
+}
+
+/// The current serial of `oid` in `folder`.
+fn serial(folder: &Folder, oid: Oid) -> Tid {
+    folder.object(oid).unwrap().serial
+}
+
+/// The pickle of the extension that a commit of Loupe writes.
+fn extension() -> Vec<u8> {
+    let mut pickle = b"\x80\x03}(".to_vec();
+    for text in ["tool", "loupe", "version", VERSION] {
+        pickle.push(b'X');
+        pickle.extend((text.len() as u32).to_le_bytes());
+        pickle.extend(text.as_bytes());
+    }
+    pickle.extend(b"u.");
+    pickle
+}
+
+#[test]
+fn a_folder_commit_writes_one_transaction_with_its_user_description_and_extension() {
+    let (_dir, folder, doc) = writer("editor-commit");
+    let editor: &dyn Editor = &folder;
+    let before = folder.last_tid();
+    let read = serial(&folder, doc);
+
+    let draft = editor
+        .update(doc, read, &[set("/title", Typed::Str("Doc, third".into()))])
+        .unwrap();
+    let dry = editor.dry_run(&draft, Some("/plone/folder/doc")).unwrap();
+    assert_eq!(dry.changes.len(), 1);
+    assert_eq!(dry.changes[0].path, "/title");
+    assert_eq!(dry.changes[0].after, Some(Json::from("Doc, third")));
+    assert!(!dry.changed);
+    assert!(dry.catalog.is_none());
+
+    let tid = editor.commit(&draft, "retitle the document").unwrap();
+    assert!(tid > before);
+    let txns: Vec<_> = folder
+        .store()
+        .iterator(Some(Tid(before.0 + 1)), None)
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(txns.len(), 1);
+    let txn = &txns[0];
+    assert_eq!(txn.tid, tid);
+    assert_eq!(txn.user, commit_user().into_bytes());
+    assert!(commit_user().starts_with("loupe:"));
+    assert_eq!(txn.description, b"retitle the document");
+    assert_eq!(txn.extension, extension());
+    assert_eq!(txn.records.len(), 1);
+    assert_eq!(txn.records[0].oid, doc);
+    assert_eq!(txn.records[0].data.as_deref(), Some(&draft.record[..]));
+    assert_eq!(
+        folder.object(doc).unwrap().state["title"],
+        Json::from("Doc, third")
+    );
+
+    // The dry run equals the diff of the two committed records.
+    assert_eq!(folder.diff(doc, read, tid).unwrap(), dry.changes);
+}
+
+#[test]
+fn the_dry_run_equals_the_diff_of_the_two_committed_records() {
+    let (_dir, folder, doc) = writer("editor-dry-run");
+    let editor: &dyn Editor = &folder;
+    let read = serial(&folder, doc);
+    let edits = [
+        set("/title", Typed::Str("Doc, fourth".into())),
+        set("/text", Typed::Int("12".into())),
+        Edit::Add {
+            at: "/note".into(),
+            value: Typed::List(vec![Typed::Bool(true), Typed::None]),
+        },
+    ];
+    let draft = editor.update(doc, read, &edits).unwrap();
+    let dry = editor.dry_run(&draft, None).unwrap();
+    assert_eq!(dry.changes.len(), 3, "{:?}", dry.changes);
+    let tid = editor.commit(&draft, "edit three values").unwrap();
+    assert_eq!(folder.diff(doc, read, tid).unwrap(), dry.changes);
+    let state = folder.object(doc).unwrap().state;
+    assert_eq!(state["text"], Json::from(12));
+    assert_eq!(state["note"], serde_json::json!([true, null]));
+}
+
+#[test]
+fn an_empty_description_is_refused() {
+    let (_dir, folder, doc) = writer("editor-empty");
+    let editor: &dyn Editor = &folder;
+    let before = folder.last_tid();
+    let draft = editor
+        .update(
+            doc,
+            serial(&folder, doc),
+            &[set("/title", Typed::Str("x".into()))],
+        )
+        .unwrap();
+    for description in ["", "   ", "\n\t"] {
+        let refused = editor.commit(&draft, description);
+        assert!(
+            matches!(refused, Err(Error::EmptyDescription)),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(folder.last_tid(), before);
+}
+
+#[test]
+fn a_commit_over_a_changed_record_fails_with_the_conflict_and_writes_nothing() {
+    let (_dir, folder, doc) = writer("editor-conflict");
+    let editor: &dyn Editor = &folder;
+    let read = serial(&folder, doc);
+    let draft = editor
+        .update(doc, read, &[set("/title", Typed::Str("mine".into()))])
+        .unwrap();
+
+    // Another writer changes the document after the pane read it.
+    let theirs = editor
+        .update(doc, read, &[set("/title", Typed::Str("theirs".into()))])
+        .unwrap();
+    let store = folder.store();
+    let mut txn = store.tpc_begin(b"other", b"another edit", b"").unwrap();
+    txn.store(doc, read, &theirs.record).unwrap();
+    txn.vote().unwrap();
+    let changed = txn.finish().unwrap();
+
+    // The dry run tells it, and the commit fails with the conflict.
+    let dry = editor.dry_run(&draft, None).unwrap();
+    assert!(dry.changed);
+    assert_eq!(dry.current, Some(changed));
+    let failed = editor.commit(&draft, "retitle");
+    assert!(
+        matches!(failed, Err(Error::Conflict { oid, .. }) if oid == doc),
+        "{failed:?}"
+    );
+    assert_eq!(folder.last_tid(), changed);
+    assert_eq!(
+        folder.object(doc).unwrap().state["title"],
+        Json::from("theirs")
+    );
+}
+
+#[test]
+fn a_revert_gives_a_record_whose_state_equals_the_old_one() {
+    let (_dir, folder, doc) = writer("editor-revert");
+    let editor: &dyn Editor = &folder;
+    let history = folder.history(doc).unwrap();
+    let first = history.last().unwrap().tid;
+    let current = history[0].tid;
+    let old = folder.store().load_serial(doc, first).unwrap();
+
+    let draft = editor.revert(doc, current, first).unwrap();
+    assert_eq!(draft.record, old);
+    let dry = editor.dry_run(&draft, None).unwrap();
+    assert_eq!(dry.changes, folder.diff(doc, current, first).unwrap());
+    let tid = editor.commit(&draft, "revert the document").unwrap();
+    assert_eq!(folder.store().load_serial(doc, tid).unwrap(), old);
+    assert!(folder.diff(doc, first, tid).unwrap().is_empty());
+    assert_eq!(
+        folder.history(doc).unwrap()[0].description,
+        "revert the document"
+    );
+}
+
+#[test]
+fn a_new_blob_file_replaces_the_blob_of_an_object() {
+    let (_dir, folder, _) = writer("editor-blob");
+    let editor: &dyn Editor = &folder;
+    let blob_record = b"\x80\x03cZODB.blob\nBlob\nq\x00.\x80\x03N.";
+    let store = folder.store();
+    let oid = store.new_oid().unwrap();
+    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+    let mut file = store.new_blob_file().unwrap();
+    file.write_all(b"old bytes").unwrap();
+    txn.store_blob(oid, Tid(0), blob_record, file).unwrap();
+    txn.vote().unwrap();
+    let first = txn.finish().unwrap();
+
+    let draft = editor.replace_blob(oid, first, b"new bytes").unwrap();
+    assert_eq!(draft.record, blob_record);
+    let tid = editor.commit(&draft, "replace the file").unwrap();
+    let mut bytes = Vec::new();
+    store
+        .open_blob(oid, tid)
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert_eq!(bytes, b"new bytes");
+
+    // A revert gives the old file back.
+    let draft = editor.revert(oid, tid, first).unwrap();
+    assert_eq!(draft.blob.as_deref(), Some(&b"old bytes"[..]));
+    let reverted = editor.commit(&draft, "revert the file").unwrap();
+    bytes.clear();
+    store
+        .open_blob(oid, reverted)
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert_eq!(bytes, b"old bytes");
+
+    // An object that is not a blob has no file to replace.
+    let doc = common::fixture().at_path("/plone/folder/doc").0;
+    let refused = editor.replace_blob(doc, serial(&folder, doc), b"x");
+    assert!(matches!(refused, Err(Error::Edit { .. })), "{refused:?}");
+}
+
+#[test]
+fn without_expert_mode_every_write_call_is_refused() {
+    let (_dir, fixture, folder) = common::open("editor-not-expert");
+    let (doc, _) = fixture.at_path("/plone/folder/doc");
+    let read = serial(&folder, doc);
+    let before = folder.last_tid();
+
+    // Expert mode is off at each open, also for a folder that writes.
+    let folder = folder.into_writer().unwrap();
+    let check = |folder: &Folder| {
+        let editor: &dyn Editor = folder;
+        assert!(!editor.expert());
+        let edits = [set("/title", Typed::Str("x".into()))];
+        let draft = Draft {
+            oid: doc,
+            serial: read,
+            record: folder.store().load_serial(doc, read).unwrap(),
+            blob: None,
+        };
+        let refused = [
+            editor.update(doc, read, &edits).err(),
+            editor.dry_run(&draft, None).err(),
+            editor.commit(&draft, "edit").err(),
+            editor.revert(doc, read, fixture.txns[1].tid).err(),
+            editor.replace_blob(doc, read, b"x").err(),
+        ];
+        for error in refused {
+            assert!(matches!(error, Some(Error::NotExpert)), "{error:?}");
+        }
+    };
+    check(&folder);
+    // A switch off after a switch on refuses again.
+    folder.set_expert(true).unwrap();
+    assert!(folder.expert());
+    folder.set_expert(false).unwrap();
+    check(&folder);
+    assert_eq!(folder.last_tid(), before);
+}

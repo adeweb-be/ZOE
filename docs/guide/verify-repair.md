@@ -84,7 +84,7 @@ A process that ends without a close leaves the database file open: after SIGKILL
 The repair happens on its own:
 
 - A writer, such as the Zope instance or `zoe serve`, repairs the file at its next open. The open then reads every page of the file, and takes longer on a large store.
-- A tool that only reads the tables, such as `zoe verify`, `zoe backup`, `zoe mcp`, `zoe catalog rebuild-text` or Loupe, repairs the file first, then opens it read-only. It writes one line that says so:
+- A tool that only reads the tables, such as `zoe verify`, `zoe backup`, `zoe mcp`, `zoe catalog rebuild-text`, or Loupe until its first commit, repairs the file first, then opens it read-only. It writes one line that says so:
 
   ```text
   zoe verify: var/zoe: the store was not closed cleanly: repaired the store
@@ -111,7 +111,7 @@ A finding means damage or a missing part:
 | a reference to an object without a record | An object is gone that another object still refers to. Find the object that refers to it with Loupe, then restore the store from a backup. |
 | a class that the application does not provide | Install the add-on that provides the class, or remove its objects in the application. |
 
-No tool of ZOE edits records yet. Loupe and `zoe mcp` read a store and show each object and its history (see [Loupe](loupe.md) and [MCP](mcp.md)).
+Loupe and `zoe mcp` read a store and show each object and its history (see [Loupe](loupe.md) and [MCP](mcp.md)). In expert mode, Loupe also changes a value of an object, reverts an object to an earlier revision, or gives a blob a new file, one transaction for each commit (see [Edit an object](loupe.md#edit-an-object)). It does not restore a record that is gone, and it does not repair a store.
 
 ## Rebuild a text index
 

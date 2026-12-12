@@ -1,11 +1,16 @@
-// The window of Loupe: the source bar with the "as of" switch and the
-// screens. The source is a store folder or a server, and the same screens
-// read both. The object browser shows the object tree and the object
-// pane. The space screen measures the store.
+// The window of Loupe: the source bar with the "as of" switch, the switch
+// of expert mode and the screens. The source is a store folder or a
+// server, and the same screens read both. The object browser shows the
+// object tree and the object pane. The space screen measures the store.
+//
+// Expert mode is off at each open and each connect. A read-only
+// connection and a classic ZEO server have no switch. In expert mode, the
+// object pane shows the editor.
 
 import { useEffect, useRef, useState } from "react";
 
 import {
+  type Committed,
   connect,
   describe,
   disconnect,
@@ -21,6 +26,7 @@ import {
   root,
   type ServerInfo,
   setAsOf,
+  setExpert,
   type Settings,
 } from "./api";
 import { Connect } from "./Connect";
@@ -35,9 +41,12 @@ type Screen = "browser" | "space";
 /** A kind of source. */
 type Mode = "folder" | "server";
 
-/** The open source, as the window shows it. */
+/**
+ * The open source, as the window shows it. A folder writes after its
+ * first commit.
+ */
 type Opened =
-  | { mode: "folder"; lastTid: string; folder: FolderInfo }
+  | { mode: "folder"; lastTid: string; folder: FolderInfo; writer: boolean }
   | { mode: "server"; lastTid: string; server: ServerInfo };
 
 export function App() {
@@ -54,6 +63,13 @@ export function App() {
   const [rootMissing, setRootMissing] = useState(false);
   const [current, setCurrent] = useState<LoupeObject | null>(null);
   const [objectPath, setObjectPath] = useState("");
+  // The Plone path of the object in the pane, when the window reached it
+  // by its path. The commit dialog reads its catalog.
+  const [currentPath, setCurrentPath] = useState<string | null>(null);
+  // Expert mode. It is off at each open and each connect.
+  const [expert, setExpertOn] = useState(false);
+  // The count of the commits and conflicts. Each one gets a new history.
+  const [commits, setCommits] = useState(0);
   const [error, setError] = useState<string | null>(null);
   // The tid of the "as of" switch, or null for the last transaction, and
   // the text of its field.
@@ -85,16 +101,35 @@ export function App() {
 
   useEffect(() => onConnectionLost(() => setLost(true)), []);
 
+  /** Show that no source is open. */
+  const clearSource = () => {
+    latestMove.current++;
+    setOpened(null);
+    setConnected(null);
+    setLost(false);
+    setRootObject(null);
+    setRootMissing(false);
+    setCurrent(null);
+    setCurrentPath(null);
+    setExpertOn(false);
+    setAsOfTid(null);
+    setAsOfText("");
+  };
+
   /**
    * Show the error of an IPC call. A lost connection shows as the line of
-   * the connection, with its reconnect button.
+   * the connection, with its reconnect button. A folder that a failed
+   * commit closed shows as closed, with the error.
    */
   const fail = (failure: unknown) => {
     if (isKind(failure, "disconnected")) {
       setLost(true);
-    } else {
-      setError(describe(failure));
+      return;
     }
+    if (isKind(failure, "folderClosed")) {
+      clearSource();
+    }
+    setError(describe(failure));
   };
 
   /** Run an IPC call. Show its error, unless a newer request started. */
@@ -147,6 +182,8 @@ export function App() {
       setRootObject(null);
       setRootMissing(false);
       setCurrent(null);
+      setCurrentPath(null);
+      setExpertOn(false);
       const source = await call();
       // The Rust side has the source open, with the switch on the last
       // transaction. The window shows this even when a newer request
@@ -173,7 +210,7 @@ export function App() {
   const open = (path: string) =>
     openWith(async () => {
       const folder = await openFolder(path);
-      return { mode: "folder", lastTid: folder.lastTid, folder };
+      return { mode: "folder", lastTid: folder.lastTid, folder, writer: false };
     }, null);
 
   const connectTo = (settings: Settings) =>
@@ -186,15 +223,7 @@ export function App() {
   const close = () =>
     run(async () => {
       await disconnect();
-      latestMove.current++;
-      setOpened(null);
-      setConnected(null);
-      setLost(false);
-      setRootObject(null);
-      setRootMissing(false);
-      setCurrent(null);
-      setAsOfTid(null);
-      setAsOfText("");
+      clearSource();
     });
 
   /**
@@ -209,6 +238,8 @@ export function App() {
       const move = ++latestMove.current;
       setOpened({ mode: "server", lastTid: server.lastTid, server });
       setLost(false);
+      // A new connection starts with expert mode off.
+      setExpertOn(false);
       setOpens((count) => count + 1);
       setViews((count) => count + 1);
       setRootObject(null);
@@ -254,8 +285,50 @@ export function App() {
       const found = await object(oid);
       if (current()) {
         setCurrent(found);
+        setCurrentPath(null);
       }
     });
+
+  /** Read the object of the pane again. It keeps its path. */
+  const reload = (oid: string) =>
+    run(async (current) => {
+      const found = await object(oid);
+      if (current()) {
+        setCurrent(found);
+      }
+    });
+
+  /** Switch expert mode on or off on the Rust side, then in the window. */
+  const switchExpert = async (on: boolean) => {
+    try {
+      await setExpert(on);
+      setExpertOn(on);
+    } catch (failure) {
+      fail(failure);
+    }
+  };
+
+  /** Show a commit: the new state, the new history, a folder that writes. */
+  const committed = (oid: string, done: Committed) => {
+    setCommits((count) => count + 1);
+    setOpened((source) =>
+      source?.mode === "folder"
+        ? {
+            ...source,
+            lastTid: done.tid,
+            folder: { ...source.folder, lastTid: done.tid },
+            writer: done.writer,
+          }
+        : source,
+    );
+    void reload(oid);
+  };
+
+  /** Show the state after a conflict, so that the operator edits it again. */
+  const conflicted = (oid: string) => {
+    setCommits((count) => count + 1);
+    void reload(oid);
+  };
 
   /** Show the object `oid` in the object browser. */
   const showInBrowser = (oid: string) => {
@@ -268,6 +341,7 @@ export function App() {
       const found = await resolve(path);
       if (current()) {
         setCurrent(found);
+        setCurrentPath(path);
       }
     });
 
@@ -381,7 +455,14 @@ export function App() {
             {t("folder.opened", {
               path: opened.folder.path,
               tid: opened.folder.lastTid,
-            })}
+            })}{" "}
+            <span
+              className={`badge ${opened.writer ? "read-write" : "read-only"}`}
+              data-testid="folder-badge"
+              data-writer={String(opened.writer)}
+            >
+              {t(opened.writer ? "folder.writer" : "folder.reader")}
+            </span>
           </p>
         )}
         {opened?.mode === "folder" && opened.folder.base && (
@@ -455,6 +536,24 @@ export function App() {
             </span>
           </div>
         )}
+        {opened && !(server && (server.readOnly || !server.zoe)) && (
+          <div className="expert">
+            <label>
+              <input
+                data-testid="expert"
+                type="checkbox"
+                checked={expert}
+                onChange={(event) => void switchExpert(event.target.checked)}
+              />
+              <span>{t("expert.label")}</span>
+            </label>
+            {expert && (
+              <span className="error" data-testid="expert-warning">
+                {t("expert.warning")}
+              </span>
+            )}
+          </div>
+        )}
         {opened && (
           <nav className="screens" role="tablist" aria-label={t("screen.label")}>
             {(["browser", "space"] as const).map((name) => (
@@ -524,10 +623,16 @@ export function App() {
             store={opens}
             server={opened.mode === "server"}
             path={objectPath}
+            expert={expert}
+            latest={asOf === null}
+            objectPath={currentPath}
+            commits={commits}
             onPathChange={setObjectPath}
             onGo={(path) => void go(path)}
             onSelect={(oid) => void show(oid)}
             onAsOf={(tid) => void travel(tid)}
+            onCommitted={(done) => current && committed(current.oid, done)}
+            onConflict={() => current && conflicted(current.oid)}
             onError={fail}
           />
         </main>

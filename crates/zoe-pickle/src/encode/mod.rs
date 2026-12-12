@@ -16,9 +16,31 @@ use order::{Op, Order};
 
 /// Encodes a tree: the class pickle, then the state pickle.
 pub fn encode_record(tree: &Tree) -> Result<Vec<u8>, Error> {
+    encode_pickles([
+        (tree.class.protocol, &tree.class.root),
+        (tree.state.protocol, &tree.state.root),
+    ])
+}
+
+/// Encodes the record of `tree` with `state` in the place of the root of
+/// its state pickle. The class pickle, and the PROTO opcode of the state
+/// pickle, are those of `tree`.
+///
+/// An editor clones the state of a tree, changes the clone and encodes
+/// it with this call. Each node of the clone writes the form that it keeps,
+/// so an untouched node gives the bytes that it came from.
+pub fn encode_with_state(tree: &Tree, state: &Node) -> Result<Vec<u8>, Error> {
+    encode_pickles([
+        (tree.class.protocol, &tree.class.root),
+        (tree.state.protocol, state),
+    ])
+}
+
+/// Encodes two pickles, each with its PROTO opcode and its root.
+fn encode_pickles(pickles: [(Option<u8>, &Node); 2]) -> Result<Vec<u8>, Error> {
     let mut out = Vec::new();
-    for pickle in [&tree.class, &tree.state] {
-        if let Some(protocol) = pickle.protocol {
+    for (protocol, root) in pickles {
+        if let Some(protocol) = protocol {
             if protocol > HIGHEST_PROTOCOL {
                 return Err(Error::Encode(format!(
                     "protocol {protocol} is not supported"
@@ -26,7 +48,7 @@ pub fn encode_record(tree: &Tree) -> Result<Vec<u8>, Error> {
             }
             out.extend([PROTO, protocol]);
         }
-        for op in Order::new(&pickle.root) {
+        for op in Order::new(root) {
             match op? {
                 Op::Byte(opcode) => out.push(opcode),
                 Op::Put(put, _) => memo(&mut out, [BINPUT, LONG_BINPUT, PUT], put.index, put.form)?,
@@ -459,5 +481,21 @@ mod tests {
         let mut tree = record(Node::None, Node::None);
         tree.state.protocol = Some(6);
         assert!(matches!(encode_record(&tree), Err(Error::Encode(_))));
+    }
+
+    #[test]
+    fn writes_another_state_with_the_class_and_the_protocol_of_the_tree() {
+        let mut tree = record(global("m", "C"), Node::Int(Int::U8(7)));
+        tree.state.protocol = Some(2);
+        let state = Node::Int(Int::U8(9));
+        assert_eq!(
+            encode_with_state(&tree, &state).unwrap(),
+            b"\x80\x03cm\nC\n.\x80\x02K\x09."
+        );
+        // The state of the tree itself gives the bytes of `encode_record`.
+        assert_eq!(
+            encode_with_state(&tree, &tree.state.root).unwrap(),
+            encode_record(&tree).unwrap()
+        );
     }
 }

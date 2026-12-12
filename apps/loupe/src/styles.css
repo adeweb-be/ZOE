@@ -500,3 +500,88 @@ main {
   width: 26em;
   font-family: ui-monospace, monospace;
 }
+
+/* The switch of expert mode, and its warning. */
+.expert,
+.expert label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* The editor of expert mode in the object pane. */
+.editor {
+  margin: 12px 0;
+  padding: 8px 12px;
+  border: 1px solid var(--error);
+  border-radius: 4px;
+}
+
+.edit-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+  margin: 8px 0;
+}
+
+.edit-row label,
+.dialog .description {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.edit-value {
+  flex: 1;
+  min-width: 16em;
+}
+
+textarea,
+select {
+  font: inherit;
+  color: inherit;
+  padding: 4px 6px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--bg);
+}
+
+textarea {
+  font-family: ui-monospace, monospace;
+}
+
+.edits {
+  margin: 4px 0;
+  font-family: ui-monospace, monospace;
+}
+
+/* The commit dialog covers the window. */
+.overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgb(0 0 0 / 40%);
+}
+
+.dialog {
+  width: min(900px, 90vw);
+  max-height: 85vh;
+  overflow: auto;
+  padding: 12px 16px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+}
+
+.dialog .description textarea {
+  box-sizing: border-box;
+  width: 100%;
+}
+
+.catalog {
+  margin: 8px 0;
+}
