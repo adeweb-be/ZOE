@@ -29,6 +29,9 @@ check:
 fmt:
     cargo fmt --all
     cargo fmt --manifest-path crates/zoe-server/fuzz/Cargo.toml
+    # The Rust code of Loupe is a workspace of its own. `just loupe check`
+    # checks the same files.
+    rustfmt --edition 2024 apps/loupe/src-tauri/build.rs apps/loupe/src-tauri/src/main.rs
     ruff format python ci/src deploy plone bench
 
 # Run the Rust tests, then the Python tests on every interpreter, then the

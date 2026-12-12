@@ -27,12 +27,16 @@
 //! gives the switch, the dry run and the commit, and the open of a folder
 //! for writes at its first commit.
 //!
+//! The module `operations` gives the commands of the operations screen:
+//! one for each panel, on a store folder.
+//!
 //! When the connection to a server closes and nothing closed it on
 //! purpose, the window gets the event `connection-lost`. The switch keeps
 //! its tid.
 
 mod failure;
 mod inbound;
+mod operations;
 mod write;
 
 use std::ops::ControlFlow;
@@ -268,29 +272,39 @@ async fn run_job<T: Send + 'static>(
 ) -> Result<T, Failure> {
     let (source, stop) = loupe.job_source()?;
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let mut last: Option<Instant> = None;
-        let mut progress = |progress: Progress| {
-            if stop.load(Ordering::Relaxed) {
-                return ControlFlow::Break(());
-            }
-            let now = Instant::now();
-            if last.is_none_or(|last| now - last >= PROGRESS_INTERVAL) {
-                last = Some(now);
-                let event = JobProgress {
-                    job: name,
-                    walk: progress.walk,
-                    done: progress.done,
-                };
-                // A window that does not listen loses nothing.
-                let _ = app.emit(PROGRESS_EVENT, event);
-            }
-            ControlFlow::Continue(())
-        };
-        job(source.as_ref(), &mut progress)
+        job(source.as_ref(), &mut job_progress(app, name, stop))
     })
     .await
     .map_err(Failure::other)?;
     Ok(result?)
+}
+
+/// Return the progress function of the job `name`. It sends the progress
+/// as `job-progress` events, at most one each `PROGRESS_INTERVAL`, and
+/// gives `Break` once `stop` is set.
+fn job_progress(
+    app: AppHandle,
+    name: &'static str,
+    stop: Arc<AtomicBool>,
+) -> impl FnMut(Progress) -> ControlFlow<()> {
+    let mut last: Option<Instant> = None;
+    move |progress: Progress| {
+        if stop.load(Ordering::Relaxed) {
+            return ControlFlow::Break(());
+        }
+        let now = Instant::now();
+        if last.is_none_or(|last| now - last >= PROGRESS_INTERVAL) {
+            last = Some(now);
+            let event = JobProgress {
+                job: name,
+                walk: progress.walk,
+                done: progress.done,
+            };
+            // A window that does not listen loses nothing.
+            let _ = app.emit(PROGRESS_EVENT, event);
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 /// Close the source `open` and stop its jobs. For a folder, wait until the
@@ -650,7 +664,22 @@ fn main() {
             write::plan_commit,
             write::undo_floor,
             write::undo_preview,
-            write::undo
+            write::undo,
+            operations::integrity,
+            operations::save_report,
+            operations::pick_save_file,
+            operations::scrub,
+            operations::pack_dry_run,
+            operations::pack,
+            operations::windows,
+            operations::revert,
+            operations::dumps,
+            operations::dump,
+            operations::verify_backup,
+            operations::fork,
+            operations::rename_preview,
+            operations::rename,
+            operations::export
         ])
         .run(tauri::generate_context!())
         .expect("Loupe failed to start");

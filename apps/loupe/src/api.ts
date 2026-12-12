@@ -396,8 +396,15 @@ export interface UndoPreview {
 
 /** The progress of a background job of the Rust side. */
 export interface JobProgress {
-  job: "space" | "pathSpace" | "reclaimable" | "index";
-  walk: "records" | "transactions" | "objects";
+  job:
+    | "space"
+    | "pathSpace"
+    | "reclaimable"
+    | "index"
+    | "integrity"
+    | "scrub"
+    | "pack";
+  walk: "records" | "transactions" | "objects" | "frames" | "steps";
   done: number;
 }
 
@@ -569,6 +576,214 @@ export const undo = (tid: string, shown: UndoObject[], description: string) =>
     shown: shown.map(({ oid, serial }) => ({ oid, serial })),
     description,
   });
+
+// The commands of the operations screen, on a store folder. Each one gives
+// the report of its tool. A panel that writes needs expert mode and the
+// word of the panel in `confirm`.
+
+/** A finding of `verify` about a frame, a blob file or a pickle. */
+export interface ErrorFinding {
+  /** The oid, or null for a frame of no object. */
+  oid: string | null;
+  tid: string | null;
+  error: string;
+}
+
+/** A dangling reference: the object `oid` refers to `missing`. */
+export interface DanglingFinding {
+  oid: string;
+  tid: string;
+  missing: string;
+}
+
+/** The report of `verify`, as `zoe verify --format json` gives it. */
+export interface Integrity {
+  checksums: ErrorFinding[];
+  blobs: ErrorFinding[];
+  references: DanglingFinding[];
+  pickles: ErrorFinding[];
+  classes: Record<string, number>;
+  unknown_classes: string[];
+  log: { tid: string; error: string } | null;
+  format: unknown;
+  fork: unknown;
+}
+
+/** A fault of the scrub. */
+export interface ScrubFault {
+  space: string;
+  oid: string | null;
+  tid: string | null;
+  problem: string;
+  /** The whole fault, as `zoe scrub` writes it. */
+  text: string;
+}
+
+/** The report of the scrub. */
+export interface Scrub {
+  frames: number;
+  bytes: number;
+  blob_files: number;
+  log_entries: number;
+  faults: ScrubFault[];
+}
+
+/** The report of a pack or of its dry run. */
+export interface Packing extends Reclaim {
+  text_deltas: number;
+  clear_deltas: number;
+  derivations: number;
+  kept: number;
+  kept_bytes: number;
+  marks: number;
+}
+
+/** A retention window: what a revert gives back. */
+export interface PackWindow {
+  pack: string;
+  /** The time of the pack in milliseconds, or null without a header. */
+  packed: number | null;
+  closes: number | null;
+  state: "open" | "reverting" | null;
+  rows: number;
+  bytes: number;
+}
+
+/** What a revert gave back. */
+export interface Reverted {
+  pack: string;
+  records: number;
+  txns: number;
+  text_deltas: number;
+  kept: number;
+  marks: number;
+}
+
+/** A dump file of a backup directory. */
+export interface Dump {
+  path: string;
+  after: string;
+  last: string;
+  sealed: boolean;
+  bytes: number;
+  /** The failed check of the hash of the file, or null. */
+  problem: string | null;
+}
+
+/** What a new dump wrote. */
+export interface Dumped {
+  file: string | null;
+  after: string;
+  last: string;
+  transactions: number;
+  records: number;
+  blobs: number;
+  blob_bytes: number;
+  sequences: number;
+  durable_rows: number;
+  deltas: number;
+  marks: number;
+  kept: number;
+}
+
+/** The check of the dumps against the store. */
+export interface BackupState {
+  dumps: number;
+  last_tid: string;
+  transactions: number;
+  records: number;
+  blobs: number;
+  sequences: number;
+  durable_rows: number;
+  deltas: number;
+  marks: number;
+  kept: number;
+  differences: string[];
+}
+
+/** The report of a rename of classes, or of its dry run. */
+export interface Renamed {
+  dry_run: boolean;
+  records: number;
+  rewritten: number;
+  transactions: number;
+  classes: {
+    old: string;
+    new: string;
+    records: number;
+    states: number;
+    references: number;
+    unchanged: number;
+  }[];
+  unchanged: { oid: string; tid: string; classes: string[] }[];
+  unreadable: { oid: string; tid: string; error: string }[];
+}
+
+/** What an export wrote. */
+export interface ExportedFile {
+  path: string;
+  class: string;
+  tid: string;
+  rows: number;
+  not_decoded: number;
+  columns: { name: string; kind: string }[];
+}
+
+/** The report of a panel that wrote, with the folder after it. */
+export interface Written<T> {
+  report: T;
+  lastTid: string;
+  writer: boolean;
+}
+
+export const integrity = () => invoke<Integrity>("integrity");
+
+export const saveReport = (path: string, report: unknown) =>
+  invoke<null>("save_report", { path, report });
+
+export const pickSaveFile = (name: string) =>
+  invoke<string | null>("pick_save_file", { name });
+
+export const scrub = () => invoke<Scrub>("scrub");
+
+export const packDryRun = (tid: string | null) =>
+  invoke<Packing>("pack_dry_run", { tid });
+
+export const pack = (tid: string | null, retention: number, confirm: string) =>
+  invoke<Written<Packing>>("pack", { tid, retention, confirm });
+
+export const packWindows = () => invoke<PackWindow[]>("windows");
+
+export const revertPack = (confirm: string) =>
+  invoke<Written<Reverted>>("revert", { confirm });
+
+export const dumps = (dir: string) => invoke<Dump[]>("dumps", { dir });
+
+export const dump = (dir: string, confirm: string) =>
+  invoke<Dumped>("dump", { dir, confirm });
+
+export const verifyBackup = (dir: string) =>
+  invoke<BackupState>("verify_backup", { dir });
+
+/**
+ * Close the open folder and make a fork of it. No source is open after the
+ * call, so it moves the switch.
+ */
+export const forkFolder = (target: string, tid: string | null) =>
+  moveSwitch(() => invoke<string>("fork", { target, tid }));
+
+export const renamePreview = (map: string) =>
+  invoke<Renamed>("rename_preview", { map });
+
+export const renameClasses = (map: string, description: string, confirm: string) =>
+  invoke<Written<Renamed>>("rename", { map, description, confirm });
+
+export const exportClass = (
+  path: string,
+  className: string,
+  attributes: string[],
+  tid: string | null,
+) => invoke<ExportedFile>("export", { path, class: className, attributes, tid });
 
 /**
  * Call `handler` once the listener is in place, and then each time the

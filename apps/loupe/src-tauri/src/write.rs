@@ -32,6 +32,10 @@
 //! it. After each commit on a folder, the job of the reverse-reference
 //! index starts again, so that the index catches up.
 //!
+//! The pack, the revert of a pack and the rename of classes of the
+//! operations screen take the same switch (`folder_for_writes`). A pack
+//! opens a folder that writes again, with the options of the pack.
+//!
 //! A create, a delete, a move and a copy take the same path. The window
 //! sends the operation. `plan_dry_run` plans it with provisional oids, so
 //! it allocates no oid and works on a folder open for reads. `plan_commit`
@@ -512,6 +516,13 @@ enum Start {
 /// `sourceChanged` when another source is open, and with `notOpen` when
 /// no source is open.
 fn start_switch(loupe: &Loupe, number: u64) -> Result<Start, Failure> {
+    start_switch_with(loupe, number, false)
+}
+
+/// Start the switch of the open `number` to a writer, as `start_switch`
+/// does. With `again`, a folder that writes also leaves the state, so
+/// that it opens again.
+fn start_switch_with(loupe: &Loupe, number: u64, again: bool) -> Result<Start, Failure> {
     let mut guard = loupe.open();
     let open = match &*guard {
         None => return Err(Failure::NotOpen),
@@ -519,7 +530,7 @@ fn start_switch(loupe: &Loupe, number: u64) -> Result<Start, Failure> {
         Some(Open {
             opened: Opened::Folder(folder),
             ..
-        }) if !folder.is_writer() => guard.take(),
+        }) if again || !folder.is_writer() => guard.take(),
         Some(open) => return Ok(Start::Writes(open.editor())),
     };
     let Some(Open {
@@ -540,7 +551,7 @@ fn start_switch(loupe: &Loupe, number: u64) -> Result<Start, Failure> {
 
 /// End the switch of the open `number` with the `outcome` and the `folder`
 /// of `reopen_for_writes`. Put the folder back as the open `number`, and
-/// return the editor of a writer.
+/// return the folder for writes.
 ///
 /// No source is open during the switch, so another open can come. It
 /// wins: the folder closes, and the call fails with `sourceChanged`, also
@@ -553,7 +564,7 @@ fn end_switch(
     as_of: Option<Tid>,
     outcome: Result<(), Failure>,
     folder: Option<Arc<Folder>>,
-) -> Result<Arc<dyn Editor>, Failure> {
+) -> Result<Arc<Folder>, Failure> {
     let mut guard = loupe.open();
     if guard.is_some() {
         return Err(Failure::SourceChanged);
@@ -569,7 +580,7 @@ fn end_switch(
         closed: Arc::new(AtomicBool::new(false)),
         number,
     });
-    outcome.map(|()| folder as Arc<dyn Editor>)
+    outcome.map(|()| folder)
 }
 
 /// Open the folder of the open `number` for writes, unless it writes
@@ -581,10 +592,58 @@ async fn open_for_writes(loupe: &Loupe, number: u64) -> Result<Arc<dyn Editor>, 
         Start::Writes(editor) => return Ok(editor),
         Start::Switch(folder, as_of) => (folder, as_of),
     };
+    let folder = switch(loupe, number, folder, as_of, Folder::into_writer).await?;
+    Ok(folder)
+}
+
+/// Open the folder of the open `number` for writes with `writer`, and
+/// return it. A folder that writes stays as it is, unless `again` is
+/// true: then it opens again with `writer`, so that the options of a pack
+/// count. A server fails with `notOnServer`. Fail with `sourceChanged`
+/// when another source is open, before or after the switch.
+pub(crate) async fn folder_for_writes(
+    loupe: &Loupe,
+    number: u64,
+    again: bool,
+    writer: impl FnOnce(Folder) -> zoe_loupe::Result<Folder> + Send + 'static,
+) -> Result<Arc<Folder>, Failure> {
+    let (folder, as_of) = match start_switch_with(loupe, number, again)? {
+        Start::Writes(_) => return open_writer(loupe, number),
+        Start::Switch(folder, as_of) => (folder, as_of),
+    };
+    switch(loupe, number, folder, as_of, writer).await
+}
+
+/// Return the folder of the open `number`, which writes. Fail with
+/// `sourceChanged` when another source is open, and with `notOnServer`
+/// for a server.
+fn open_writer(loupe: &Loupe, number: u64) -> Result<Arc<Folder>, Failure> {
+    match &*loupe.open() {
+        None => Err(Failure::NotOpen),
+        Some(open) if open.number != number => Err(Failure::SourceChanged),
+        Some(Open {
+            opened: Opened::Folder(folder),
+            ..
+        }) if folder.is_writer() => Ok(Arc::clone(folder)),
+        Some(Open {
+            opened: Opened::Folder(_),
+            ..
+        }) => Err(Failure::SourceChanged),
+        Some(_) => Err(Failure::NotOnServer),
+    }
+}
+
+/// Open `folder`, out of the state, again for writes with `writer` in a
+/// thread of the blocking pool, and put it back as the open `number`.
+async fn switch(
+    loupe: &Loupe,
+    number: u64,
+    folder: Arc<Folder>,
+    as_of: Option<Tid>,
+    writer: impl FnOnce(Folder) -> zoe_loupe::Result<Folder> + Send + 'static,
+) -> Result<Arc<Folder>, Failure> {
     let (outcome, folder) = tauri::async_runtime::spawn_blocking(move || {
-        reopen_for_writes(folder, WRITER_WAIT, Folder::into_writer, |path| {
-            Folder::open(path)
-        })
+        reopen_for_writes(folder, WRITER_WAIT, writer, |path| Folder::open(path))
     })
     .await
     .map_err(Failure::other)?;
@@ -643,7 +702,7 @@ fn reopen_for_writes(
 /// so that it catches up with a commit. Stop the job that runs. Return
 /// true when the open source is a folder open for writes. Another open
 /// than the open `number` keeps its job, and gives false.
-fn index_again(app: &AppHandle, loupe: &Loupe, indexes: &Indexes, number: u64) -> bool {
+pub(crate) fn index_again(app: &AppHandle, loupe: &Loupe, indexes: &Indexes, number: u64) -> bool {
     let mut guard = loupe.open();
     let Some(open) = guard.as_mut().filter(|open| open.number == number) else {
         return false;

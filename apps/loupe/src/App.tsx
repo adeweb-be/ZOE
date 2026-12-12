@@ -2,6 +2,7 @@
 // of expert mode and the screens. The source is a store folder or a
 // server, and the same screens read both. The object browser shows the
 // object tree and the object pane. The space screen measures the store.
+// The operations screen of a store folder runs the operations tools.
 //
 // Expert mode is off at each open and each connect. A read-only
 // connection and a classic ZEO server have no switch. In expert mode, the
@@ -15,6 +16,7 @@ import {
   describe,
   disconnect,
   type FolderInfo,
+  forkFolder,
   isKind,
   type LoupeObject,
   object,
@@ -33,10 +35,18 @@ import { Connect } from "./Connect";
 import { t } from "./i18n";
 import { ObjectPane } from "./ObjectPane";
 import { ObjectTree } from "./ObjectTree";
+import { OperationsScreen } from "./ops/OperationsScreen";
 import { SpaceScreen } from "./Space";
 
-/** A screen of the window. */
-type Screen = "browser" | "space";
+/** A screen of the window. A server has no operations screen. */
+type Screen = "browser" | "space" | "operations";
+
+/** The screens, in the order of their tabs, with their labels. */
+const SCREENS = [
+  ["browser", "screen.browser"],
+  ["space", "screen.space"],
+  ["operations", "screen.operations"],
+] as const;
 
 /** A kind of source. */
 type Mode = "folder" | "server";
@@ -336,6 +346,46 @@ export function App() {
     void show(oid);
   };
 
+  /**
+   * Show a write of the operations screen: the new last tid, a folder that
+   * writes, and the object of the pane again.
+   */
+  const written = (lastTid: string, writer: boolean) => {
+    setCommits((count) => count + 1);
+    setOpened((source) =>
+      source?.mode === "folder"
+        ? { ...source, lastTid, folder: { ...source.folder, lastTid }, writer }
+        : source,
+    );
+    if (current) {
+      void reload(current.oid);
+    }
+  };
+
+  /**
+   * Make a fork of the open folder into `target` at `tid`, then open the
+   * fork. The fork closes the folder: when it fails, the folder opens
+   * again, and the window shows the error of the fork.
+   */
+  const forkTo = async (target: string, tid: string | null) => {
+    if (opened?.mode !== "folder") {
+      return;
+    }
+    const base = opened.folder.path;
+    let failure: unknown = null;
+    try {
+      await forkFolder(target, tid);
+    } catch (forkFailure) {
+      failure = forkFailure;
+    }
+    const next = failure === null ? target : base;
+    setFolderPath(next);
+    await open(next);
+    if (failure !== null) {
+      fail(failure);
+    }
+  };
+
   const go = (path: string) =>
     run(async (current) => {
       const found = await resolve(path);
@@ -404,6 +454,8 @@ export function App() {
   };
 
   const server = opened?.mode === "server" ? opened.server : null;
+  // A server has no operations screen: the window shows the browser.
+  const shown: Screen = screen === "operations" && server ? "browser" : screen;
 
   return (
     <div className="app">
@@ -556,16 +608,18 @@ export function App() {
         )}
         {opened && (
           <nav className="screens" role="tablist" aria-label={t("screen.label")}>
-            {(["browser", "space"] as const).map((name) => (
+            {SCREENS.filter(
+              ([name]) => name !== "operations" || opened.mode === "folder",
+            ).map(([name, label]) => (
               <button
                 key={name}
                 type="button"
                 role="tab"
                 data-testid={`screen-${name}`}
-                aria-selected={screen === name}
+                aria-selected={shown === name}
                 onClick={() => setScreen(name)}
               >
-                {t(name === "browser" ? "screen.browser" : "screen.space")}
+                {t(label)}
               </button>
             ))}
           </nav>
@@ -590,8 +644,22 @@ export function App() {
           {t("error.shown", { message: error })}
         </p>
       )}
+      {opened?.mode === "folder" && (
+        <div className="screen" hidden={shown !== "operations"}>
+          <OperationsScreen
+            key={opens}
+            lastTid={opened.lastTid}
+            asOf={asOf}
+            expert={expert}
+            onShow={showInBrowser}
+            onWritten={written}
+            onFork={forkTo}
+            onError={fail}
+          />
+        </div>
+      )}
       {opened && spaceOpen === opens && (
-        <div className="screen" hidden={screen !== "space"}>
+        <div className="screen" hidden={shown !== "space"}>
           <SpaceScreen
             key={opens}
             lastTid={opened.lastTid}
@@ -602,7 +670,7 @@ export function App() {
         </div>
       )}
       {opened ? (
-        <main hidden={screen !== "browser"}>
+        <main hidden={shown !== "browser"}>
           {rootObject ? (
             <ObjectTree
               key={views}

@@ -41,6 +41,8 @@ const WALKS: Record<JobProgress["walk"], MessageKey> = {
   records: "space.walkRecords",
   transactions: "space.walkTransactions",
   objects: "space.walkObjects",
+  frames: "ops.walkFrames",
+  steps: "ops.walkSteps",
 };
 
 /** Return the path of the item `name` of the path `path`. */
