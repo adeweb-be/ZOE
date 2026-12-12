@@ -1,5 +1,5 @@
-//! The write path of the window: expert mode, and the dry run and the
-//! commit of an edit, a revert or a new blob file.
+//! The write path of the window: expert mode, the dry run and the commit
+//! of an edit, a revert or a new blob file, and the undo of a transaction.
 //!
 //! Expert mode is off at each open and each connect. A read-only server
 //! connection and a classic ZEO server cannot switch it on. Each command
@@ -31,6 +31,14 @@
 //! with `sourceChanged`. The draft goes only to the source that checked
 //! it. After each commit on a folder, the job of the reverse-reference
 //! index starts again, so that the index catches up.
+//!
+//! The undo of a transaction takes the same path. The window shows the
+//! preview of the undo and sends back the serial of each object that it
+//! showed. The command reads the preview again with the reader: a serial
+//! that changed fails with `conflict`, and a preview without an undo, or
+//! with an object that fails, with `undoRefused`. Then the folder opens for
+//! writes, and the undo checks the serials of the preview again at the
+//! vote.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -41,7 +49,8 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 use zoe_core::{Oid, Tid};
 use zoe_loupe::{
-    Draft, DryRun, Edit, Editor, Field, Folder, Upload, parse_oid, parse_tid, tid_repr,
+    Draft, DryRun, Edit, Editor, Field, Folder, UndoPreview, Upload, oid_repr, parse_oid,
+    parse_tid, tid_repr,
 };
 
 use crate::failure::Failure;
@@ -273,6 +282,125 @@ pub(crate) async fn commit(
     })
 }
 
+/// An object of the preview of an undo, as the window showed it.
+#[derive(Debug, Deserialize)]
+pub(crate) struct Shown {
+    /// The oid, in ZODB form.
+    oid: String,
+    /// The serial of its current record, in ZODB form.
+    serial: String,
+}
+
+/// Return the pack watermark of the open folder, in ZODB form: a
+/// transaction at or before it has no undo, so the history shows no undo
+/// button for it. A server gives null: it has no call that gives the
+/// watermark, so the preview of the undo tells.
+#[tauri::command]
+pub(crate) async fn undo_floor(loupe: State<'_, Loupe>) -> Result<Option<String>, Failure> {
+    let folder = match &*loupe.open() {
+        Some(Open {
+            opened: Opened::Folder(folder),
+            ..
+        }) => Arc::clone(folder),
+        Some(_) => return Ok(None),
+        None => return Err(Failure::NotOpen),
+    };
+    let watermark = tauri::async_runtime::spawn_blocking(move || folder.store().pack_watermark())
+        .await
+        .map_err(Failure::other)?
+        .map_err(zoe_loupe::Error::from)?;
+    Ok(Some(tid_repr(watermark)))
+}
+
+/// Return the preview of the undo of the transaction `tid`.
+#[tauri::command]
+pub(crate) async fn undo_preview(
+    loupe: State<'_, Loupe>,
+    tid: String,
+) -> Result<UndoPreview, Failure> {
+    let tid = parse_tid(&tid)?;
+    with_editor(&loupe, move |editor| Ok(editor.undo_preview(tid)?)).await
+}
+
+/// Undo the transaction `tid` in one transaction with the description
+/// `description`. `shown` holds the objects of the preview that the window
+/// showed. A folder opens for writes first, after the checks of the
+/// preview. A change of an object since the window read the preview fails
+/// with `conflict`, and the undo writes nothing.
+#[tauri::command]
+pub(crate) async fn undo(
+    app: AppHandle,
+    loupe: State<'_, Loupe>,
+    indexes: State<'_, Indexes>,
+    tid: String,
+    shown: Vec<Shown>,
+    description: String,
+) -> Result<Committed, Failure> {
+    let tid = parse_tid(&tid)?;
+    // The undo goes only to the source that reads and checks its preview:
+    // the open `number`.
+    let (editor, number) = loupe.editor()?;
+    if !editor.expert() {
+        return Err(Failure::NotExpert);
+    }
+    if description.trim().is_empty() {
+        return Err(Failure::EmptyDescription);
+    }
+    // Read and check the preview before a folder opens for writes. The
+    // thread drops this editor, so the switch can take the folder.
+    let preview = with(editor, move |editor| {
+        let preview = editor.undo_preview(tid)?;
+        compare(&preview, &shown)?;
+        preview.check()?;
+        Ok(preview)
+    })
+    .await?;
+    let undone = match open_for_writes(&loupe, number).await {
+        Ok(editor) => {
+            with(editor, move |editor| {
+                Ok(editor.undo(&preview, &description)?)
+            })
+            .await
+        }
+        Err(failure) => Err(failure),
+    };
+    // The open for writes stopped the index job, and an undo makes the
+    // index late. Both need the job again.
+    let writer = index_again(&app, &loupe, &indexes, number);
+    Ok(Committed {
+        tid: tid_repr(undone?),
+        writer,
+    })
+}
+
+/// Fail with `conflict` when the objects of `preview` are not the objects
+/// that the window showed, each with the same serial.
+fn compare(preview: &UndoPreview, shown: &[Shown]) -> Result<(), Failure> {
+    let mut shown = shown.iter();
+    for object in &preview.objects {
+        let oid = oid_repr(object.oid);
+        let serial = tid_repr(object.serial);
+        match shown.next() {
+            Some(seen) if seen.oid == oid && seen.serial == serial => {}
+            seen => {
+                return Err(Failure::Conflict {
+                    oid,
+                    committed: Some(serial),
+                    read: seen.map(|seen| seen.serial.clone()),
+                });
+            }
+        }
+    }
+    match shown.next() {
+        Some(seen) => Err(Failure::Conflict {
+            oid: seen.oid.clone(),
+            committed: None,
+            read: Some(seen.serial.clone()),
+        }),
+        None => Ok(()),
+    }
+}
+
 /// The start of the switch of the open `number` to a writer.
 enum Start {
     /// The source writes already. The commit goes through it.
@@ -442,6 +570,69 @@ mod tests {
     use zoe_loupe::Error;
 
     use super::*;
+
+    /// A preview of the transaction 0x10 with the objects `objects`, each
+    /// an oid and a serial.
+    fn preview_of(objects: &[(u64, u64)]) -> UndoPreview {
+        UndoPreview {
+            tid: Tid(0x10),
+            user: String::new(),
+            description: String::new(),
+            undoable: true,
+            objects: objects
+                .iter()
+                .map(|&(oid, serial)| zoe_loupe::UndoObject {
+                    oid: Oid(oid),
+                    class: None,
+                    serial: Tid(serial),
+                    kind: zoe_loupe::UndoKind::Current,
+                    reason: None,
+                })
+                .collect(),
+        }
+    }
+
+    /// The objects that a window showed, each an oid and a serial.
+    fn shown(objects: &[(&str, &str)]) -> Vec<Shown> {
+        objects
+            .iter()
+            .map(|&(oid, serial)| Shown {
+                oid: oid.into(),
+                serial: serial.into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_undo_needs_the_serials_that_the_window_showed() {
+        let preview = preview_of(&[(1, 0x10), (2, 0x20)]);
+        assert!(compare(&preview, &shown(&[("0x01", "0x10"), ("0x02", "0x20")])).is_ok());
+        // A later change of an object.
+        let changed = compare(&preview, &shown(&[("0x01", "0x10"), ("0x02", "0x10")]));
+        assert!(
+            matches!(&changed, Err(Failure::Conflict { oid, committed: Some(committed), read: Some(read) })
+                if oid == "0x02" && committed == "0x20" && read == "0x10"),
+            "{changed:?}"
+        );
+        // An object more or less than the window showed.
+        assert!(matches!(
+            compare(&preview, &shown(&[("0x01", "0x10")])),
+            Err(Failure::Conflict { read: None, .. })
+        ));
+        assert!(matches!(
+            compare(
+                &preview,
+                &shown(&[("0x01", "0x10"), ("0x02", "0x20"), ("0x03", "0x10")])
+            ),
+            Err(Failure::Conflict {
+                committed: None,
+                ..
+            })
+        ));
+        let shown: Vec<Shown> =
+            serde_json::from_value(serde_json::json!([{"oid": "0x01", "serial": "0x10"}])).unwrap();
+        assert_eq!(shown[0].oid, "0x01");
+    }
 
     #[test]
     fn a_request_is_a_kind_with_its_values() {

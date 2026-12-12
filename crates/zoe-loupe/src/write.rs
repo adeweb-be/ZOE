@@ -16,6 +16,11 @@
 //!    the user `loupe:<user>`, the description of the operator and the
 //!    extension `{"tool": "loupe", "version": VERSION}`.
 //!
+//! The undo of a transaction takes the same path: `undo_preview` gives an
+//! [`UndoPreview`], and `undo` writes it in one transaction of Loupe, with
+//! the description `loupe:undo <tid>: <description>`. The module `undo`
+//! gives the preview.
+//!
 //! The guards:
 //!
 //! - Expert mode is off at each open. Each call of the write path fails
@@ -34,18 +39,23 @@
 //!   are those that the dry run read. The commit reads the file again, a
 //!   chunk at a time, and fails with `FileChanged` when the size or the
 //!   hash differs, before the vote.
+//! - The undo checks at the vote that the current serial of each object
+//!   is the serial of the preview, so a change since the preview fails
+//!   with `Conflict`. The undo merges only the objects that the preview
+//!   marked as a merge. A refusal of the undo fails with `Undo`.
 
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use zoe_core::{Oid, Tid, ZoeError};
+use zoe_core::{Oid, Store, Tid, Txn, ZoeError};
 
 use crate::diff::{self, Change};
 use crate::edit::{self, Edit, Field};
 use crate::ids::{serialize_oid, serialize_tid};
 use crate::source::Source;
+use crate::undo::{UndoPreview, undo_description};
 use crate::{Error, Folder, Result, Server, path};
 
 /// The version of Loupe, in the extension of each commit.
@@ -309,6 +319,21 @@ pub trait Editor: Source {
     /// `FileChanged`. A failed call writes nothing.
     fn write(&self, draft: &Draft, upload: Option<&Upload>, description: &str) -> Result<Tid>;
 
+    /// Write the undo of the transaction of `preview` in one transaction
+    /// with the user and the extension of Loupe, and the description
+    /// `loupe:undo <tid>: <description>`. The call fails with `NotExpert`
+    /// while expert mode is off and with `EmptyDescription` for an empty
+    /// `description`, before it begins a transaction. The vote checks that
+    /// the current serial of each object of the preview is the serial of
+    /// the preview: a change since the preview fails with `Conflict`. A
+    /// vote that merges an object fails with `Conflict` too. A refusal of
+    /// the undo fails with `Undo`. A failed call writes nothing.
+    fn write_undo(&self, preview: &UndoPreview, description: &str) -> Result<Tid>;
+
+    /// Tell if an undo can undo the transaction `tid`: a transaction after
+    /// the last pack.
+    fn undoable(&self, tid: Tid) -> Result<bool>;
+
     /// Return the bytes of the blob file that `tid` wrote for `oid`, or
     /// `None` when that record has no blob file.
     fn read_blob(&self, oid: Oid, tid: Tid) -> Result<Option<Vec<u8>>>;
@@ -316,7 +341,7 @@ pub trait Editor: Source {
 
 /// Fail with `NotExpert` while expert mode is off, then with
 /// `EmptyDescription` for an empty description.
-fn check_commit(expert: bool, description: &str) -> Result<()> {
+pub(crate) fn check_commit(expert: bool, description: &str) -> Result<()> {
     if !expert {
         return Err(Error::NotExpert);
     }
@@ -328,7 +353,7 @@ fn check_commit(expert: bool, description: &str) -> Result<()> {
 
 impl dyn Editor + '_ {
     /// Fail with `NotExpert` while expert mode is off.
-    fn check_expert(&self) -> Result<()> {
+    pub(crate) fn check_expert(&self) -> Result<()> {
         if self.expert() {
             Ok(())
         } else {
@@ -526,7 +551,7 @@ impl dyn Editor + '_ {
 }
 
 /// Tell if a record is the record of a blob.
-fn is_blob(record: &[u8]) -> bool {
+pub(crate) fn is_blob(record: &[u8]) -> bool {
     zoe_pickle::decode_class_name(record)
         .ok()
         .flatten()
@@ -586,15 +611,8 @@ impl Editor for Folder {
 
     fn write(&self, draft: &Draft, upload: Option<&Upload>, description: &str) -> Result<Tid> {
         check_commit(self.expert(), description)?;
-        if !self.is_writer() {
-            return Err(Error::ReadOnly);
-        }
+        let mut txn = self.begin(description)?;
         let store = self.store();
-        let mut txn = store.tpc_begin(
-            commit_user().as_bytes(),
-            description.as_bytes(),
-            &extension_pickle(),
-        )?;
         match (&draft.blob, upload) {
             (None, None) => txn.store(draft.oid, draft.serial, &draft.record)?,
             (Some(blob), None) => {
@@ -609,21 +627,29 @@ impl Editor for Folder {
             }
             (Some(_), Some(_)) => return Err(both_blobs()),
         }
-        match txn.vote() {
-            Ok(()) => {}
-            Err(ZoeError::Conflict { oid }) => {
-                return Err(Error::Conflict {
-                    oid,
-                    serials: txn.conflict_serials(),
-                });
-            }
-            Err(error) => return Err(error.into()),
+        end(txn)
+    }
+
+    fn write_undo(&self, preview: &UndoPreview, description: &str) -> Result<Tid> {
+        check_commit(self.expert(), description)?;
+        let mut txn = self.begin(&undo_description(preview.tid, description))?;
+        // The vote checks each serial that the preview read, so the undo
+        // reads the state that the preview showed, or fails.
+        for object in &preview.objects {
+            txn.check_current_serial(object.oid, object.serial)?;
         }
-        if let Some(&oid) = txn.natively_resolved().first() {
-            txn.abort();
-            return Err(Error::Conflict { oid, serials: None });
+        let undone = txn.undo(preview.tid).map_err(failure)?;
+        if let Some(conflict) = undone.conflicts.first() {
+            return Err(Error::Undo {
+                oid: Some(conflict.oid),
+                reason: NO_TIER.to_owned(),
+            });
         }
-        Ok(txn.finish()?)
+        end(txn)
+    }
+
+    fn undoable(&self, tid: Tid) -> Result<bool> {
+        Ok(tid > self.store().pack_watermark()?)
     }
 
     fn read_blob(&self, oid: Oid, tid: Tid) -> Result<Option<Vec<u8>>> {
@@ -635,6 +661,60 @@ impl Editor for Folder {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).map_err(ZoeError::Io)?;
         Ok(Some(bytes))
+    }
+}
+
+/// The reason of an undo of an object whose merge no tier gives. Loupe
+/// runs no Python, so it has no other resolution.
+const NO_TIER: &str = "no merge tier gives an answer for the object";
+
+impl Folder {
+    /// Begin a transaction of Loupe with the description `description`.
+    /// A folder that [`Folder::into_writer`] did not open fails with
+    /// `ReadOnly`.
+    fn begin(&self, description: &str) -> Result<Txn<&Store>> {
+        if !self.is_writer() {
+            return Err(Error::ReadOnly);
+        }
+        Ok(self.store().tpc_begin(
+            commit_user().as_bytes(),
+            description.as_bytes(),
+            &extension_pickle(),
+        )?)
+    }
+}
+
+/// Vote and finish `txn`, and return its tid. A stale serial fails with
+/// `Conflict`. A vote that merges a record aborts the transaction and
+/// fails with `Conflict` too, because the operator did not see the merged
+/// record.
+fn end(mut txn: Txn<&Store>) -> Result<Tid> {
+    match txn.vote() {
+        Ok(()) => {}
+        Err(ZoeError::Conflict { oid } | ZoeError::ReadConflict { oid }) => {
+            return Err(Error::Conflict {
+                oid,
+                serials: txn.conflict_serials(),
+            });
+        }
+        Err(error) => return Err(failure(error)),
+    }
+    if let Some(&oid) = txn.natively_resolved().first() {
+        txn.abort();
+        return Err(Error::Conflict { oid, serials: None });
+    }
+    txn.finish().map_err(failure)
+}
+
+/// Return the error of Loupe for the error `error` of the store. A refused
+/// undo is `Undo`.
+fn failure(error: ZoeError) -> Error {
+    match error {
+        ZoeError::Undo { oid, reason } => Error::Undo {
+            oid,
+            reason: reason.to_owned(),
+        },
+        other => Error::Store(other),
     }
 }
 
@@ -666,11 +746,7 @@ impl Editor for Server {
     }
 
     fn write(&self, draft: &Draft, upload: Option<&Upload>, description: &str) -> Result<Tid> {
-        // A read-only connection sends nothing, whatever the other checks.
-        if self.read_only() {
-            return Err(Error::ReadOnly);
-        }
-        check_commit(self.expert(), description)?;
+        self.check_write(description)?;
         if draft.blob.is_some() && upload.is_some() {
             return Err(both_blobs());
         }
@@ -708,8 +784,56 @@ impl Editor for Server {
         })
     }
 
+    fn write_undo(&self, preview: &UndoPreview, description: &str) -> Result<Tid> {
+        self.check_write(description)?;
+        let user = commit_user().into_bytes();
+        let description = undo_description(preview.tid, description).into_bytes();
+        let id = zoe_core::undo_id(preview.tid);
+        let reads: Vec<(Oid, Tid)> = preview
+            .objects
+            .iter()
+            .map(|object| (object.oid, object.serial))
+            .collect();
+        self.commit_with(move |client| async move {
+            let mut txn = client.begin(&user, &description, &extension_map()).await?;
+            // The vote checks each serial that the preview read, so the
+            // undo reads the state that the preview showed, or fails.
+            for &(oid, serial) in &reads {
+                txn.check_current_serial(oid, serial).await?;
+            }
+            txn.undo(&id).await?;
+            // The vote lists the oids of the undo as resolved. Another oid
+            // is a merge of the vote.
+            let resolved = txn.vote_resolved().await?;
+            let merged = resolved
+                .into_iter()
+                .find(|oid| !reads.iter().any(|(read, _)| read == oid));
+            if let Some(oid) = merged {
+                txn.abort().await?;
+                return Ok(Err(Error::Conflict { oid, serials: None }));
+            }
+            txn.finish().await.map(Ok)
+        })
+    }
+
+    fn undoable(&self, tid: Tid) -> Result<bool> {
+        self.in_undo_log(tid)
+    }
+
     fn read_blob(&self, oid: Oid, tid: Tid) -> Result<Option<Vec<u8>>> {
         self.blob(oid, tid)
+    }
+}
+
+impl Server {
+    /// Fail with `ReadOnly` on a read-only connection, then as
+    /// `check_commit` does. A read-only connection sends nothing, whatever
+    /// the other checks.
+    fn check_write(&self, description: &str) -> Result<()> {
+        if self.read_only() {
+            return Err(Error::ReadOnly);
+        }
+        check_commit(self.expert(), description)
     }
 }
 

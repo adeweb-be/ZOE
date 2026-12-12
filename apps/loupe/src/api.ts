@@ -291,6 +291,35 @@ export interface Committed {
   writer: boolean;
 }
 
+/**
+ * What the undo of a transaction does with one object: `current` is a
+ * plain undo, `merge` goes through the merge tiers of the store, and
+ * `fails` stops the undo.
+ */
+export type UndoKind = "current" | "merge" | "fails";
+
+/** One object of the preview of an undo. */
+export interface UndoObject {
+  oid: string;
+  /** The class of the record of the transaction, or null. */
+  class: string | null;
+  /** The serial of the current record of the object. */
+  serial: string;
+  kind: UndoKind;
+  /** Why the undo of the object fails, for `fails` only. */
+  reason: string | null;
+}
+
+/** The preview of the undo of one transaction. */
+export interface UndoPreview {
+  tid: string;
+  user: string;
+  description: string;
+  /** False for a transaction at or before the last pack. */
+  undoable: boolean;
+  objects: UndoObject[];
+}
+
 /** The progress of a background job of the Rust side. */
 export interface JobProgress {
   job: "space" | "pathSpace" | "reclaimable" | "index";
@@ -426,6 +455,28 @@ export const commit = (
   request: ChangeRequest,
   description: string,
 ) => invoke<Committed>("commit", { oid, serial, request, description });
+
+/**
+ * Return the pack watermark of the open folder: a transaction at or
+ * before it has no undo. A server gives null.
+ */
+export const undoFloor = () => invoke<string | null>("undo_floor");
+
+/** Return the preview of the undo of the transaction `tid`. */
+export const undoPreview = (tid: string) =>
+  invoke<UndoPreview>("undo_preview", { tid });
+
+/**
+ * Undo the transaction `tid` in one transaction with `description`.
+ * `shown` holds the objects of the preview that the window showed. A
+ * change of one of them since the preview fails with `conflict`.
+ */
+export const undo = (tid: string, shown: UndoObject[], description: string) =>
+  invoke<Committed>("undo", {
+    tid,
+    shown: shown.map(({ oid, serial }) => ({ oid, serial })),
+    description,
+  });
 
 /**
  * Call `handler` once the listener is in place, and then each time the

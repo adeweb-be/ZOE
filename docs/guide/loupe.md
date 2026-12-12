@@ -1,6 +1,6 @@
 # Loupe
 
-Loupe is a desktop window that inspects a ZOE store. It opens a store folder read-only, or connects to a running `zoe serve`. It shows each object with its class, its state and its history, the difference between two revisions, and where the space of the store goes. In expert mode, it also changes the value of an object or reverts an object to an earlier revision. The screens are the same for a folder and for a server.
+Loupe is a desktop window that inspects a ZOE store. It opens a store folder read-only, or connects to a running `zoe serve`. It shows each object with its class, its state and its history, the difference between two revisions, and where the space of the store goes. In expert mode, it also changes the value of an object, reverts an object to an earlier revision, or undoes a transaction. The screens are the same for a folder and for a server.
 
 No package of Loupe is published yet. You build and run it from the source, on Linux.
 
@@ -73,6 +73,24 @@ On a store folder, the first commit opens the store for writes. Loupe first chec
 
 A revert of a blob holds the old file in memory. On a server, Loupe downloads that file twice: once for the dialog and once for the commit.
 
+## Undo a transaction
+
+An undo writes the state that each object of a transaction had before it, in one new transaction. Like an edit, it does not go through Plone and does not reindex the catalog.
+
+1. Check the box "Expert mode", open an object, and clear the field "As of".
+2. Press "Undo" in a row of the history of the object. The undo is of the whole transaction of that row, not only of this object. On a store folder, a row at or before the last pack has no "Undo" button: the pack removed the states that the undo needs.
+3. The dialog lists each object that the transaction wrote, with its class and the serial of its current record, and what the undo does with it:
+   - `current`: the record of the transaction is still the current record. The undo writes the record before the transaction, or deletes an object that the transaction created.
+   - `changed later`: a later transaction changed the object. The undo goes through the merge tiers of the store, the merges of BTrees and of the merge policy. They can merge the undo with the later change, or refuse it.
+   - `fails`: the undo of this object cannot run, for example the undo of the creation of an object that a later transaction changed, or of a blob that a later transaction changed. The dialog gives the reason and has no "Undo" button.
+4. Type a description, then press "Undo".
+
+The undo is one transaction. Its user is `loupe:` and your user name, its description is `loupe:undo`, the tid of the undone transaction and the description that you typed, for example `loupe:undo 0x03f0b0c0d0e0f000: put the title back`, and its extension is that of a commit of Loupe. When another transaction changed an object of the dialog before the undo, the undo writes nothing and the dialog says so: open the undo again to see the new preview. When the store refuses the undo, for example because the merge tiers refuse an object, the dialog shows the oid of the object and the reason, and the undo writes nothing.
+
+On a store folder, the first undo opens the store for writes, as the first commit does. On a server, the window does not know the last pack before the dialog: the dialog of a transaction at or before it says so and has no "Undo" button. The undo through a server is the `undo` of ZEO, so the other clients get the invalidation of each object that it changes.
+
+The dialog does not show the text deltas of a transaction. A transaction that cleared a text index has no undo: the store refuses it and the undo writes nothing.
+
 ## The space screen
 
 The space screen measures the store as of its last transaction, at the start of the walk on a server:
@@ -87,4 +105,4 @@ Each measure reads the whole store, so it takes time on a large store. On a serv
 
 ## Not built yet
 
-Loupe does not follow a live store. The editor does not create, delete, move or copy an object, and does not undo a transaction. On a server, it shows no inbound references and does not run the dry run of a pack. Loupe only reads a classic ZEO server, and it is tested only for the refusal of expert mode.
+Loupe does not follow a live store. The editor does not create, delete, move or copy an object, and does not undo several transactions in one step. On a server, it shows no inbound references and does not run the dry run of a pack. Loupe only reads a classic ZEO server, and it is tested only for the refusal of expert mode.
