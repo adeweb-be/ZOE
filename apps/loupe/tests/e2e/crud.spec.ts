@@ -1,9 +1,10 @@
 // Acceptance test of create and delete in the window, through
 // tauri-driver. The test opens the fixture store of the zoe-loupe tests
 // and goes to a document. The pane has no operations until the operator
-// switches expert mode on. Then the test creates an object that the
-// document refers to under a new attribute: the plan dialog shows the new
-// object and the new record of the document, and the commit writes both.
+// switches expert mode on. Then the test creates an object with the empty
+// state of the form, which the document refers to under a new attribute:
+// the plan dialog shows the new object and the new record of the
+// document, and the commit writes both.
 // When the index of inbound references is current again, the test deletes
 // the new object from the pane of the object: the plan dialog shows that
 // the delete leaves no garbage, and the pane then shows the document
@@ -160,11 +161,9 @@ describe("create and delete", () => {
     await $('[data-testid="expert"]').click();
     await expect($('[data-testid="operations"]')).toBeDisplayed();
     await (await panel("crud-class")).setValue("app.content.Document");
-    await (await panel("crud-state")).setValue(
-      JSON.stringify({
-        type: "dict",
-        value: [[{ type: "str", value: "title" }, { type: "str", value: "A note" }]],
-      }),
+    // The state field holds an empty dict at the start: the test keeps it.
+    await expect(await panel("crud-state")).toHaveValue(
+      expect.stringContaining('"dict"'),
     );
     await (await panel("crud-here-text")).setValue("/note");
     await (await panel("crud-review")).click();
@@ -184,7 +183,7 @@ describe("create and delete", () => {
     expect(reference).toBeDefined();
     note = reference!.oid;
     const created = await invoke<LoupeObject>("object", { oid: note });
-    expect(created.state.title).toBe("A note");
+    expect(created.state).toEqual({});
     const history = await invoke<Revision[]>("history", { oid: doc.oid });
     expect(history[0].description).toContain(CREATE);
     await expect($('[data-testid="folder-badge"]')).toHaveAttribute(

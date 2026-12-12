@@ -229,16 +229,18 @@ export function OperationPanel({ object, onReview, onError }: PanelProps) {
               />
             </label>
           </div>
-          <label className="description">
-            <span>{t("crud.state")}</span>
-            <textarea
-              data-testid="crud-state"
-              rows={3}
-              spellCheck={false}
-              value={stateText}
-              onChange={(event) => setStateText(event.target.value)}
-            />
-          </label>
+          <div className="edit-row">
+            <label className="edit-value">
+              <span>{t("crud.state")}</span>
+              <textarea
+                data-testid="crud-state"
+                rows={3}
+                spellCheck={false}
+                value={stateText}
+                onChange={(event) => setStateText(event.target.value)}
+              />
+            </label>
+          </div>
           <div className="edit-row">
             <label>
               <input
