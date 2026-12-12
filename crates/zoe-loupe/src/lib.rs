@@ -6,9 +6,13 @@
 //!
 //! [`Folder`] opens a store folder for reads only and holds the lock of
 //! the store. It writes to the folder only to repair a store that a writer
-//! left open, at the open. [`Server`] connects to a running server through
-//! `zoe-client`, over the ZEO protocol, as any client does, and only
-//! reads.
+//! left open, at the open, until [`Folder::into_writer`] opens it for
+//! writes. [`Server`] connects to a running server through `zoe-client`,
+//! over the ZEO protocol, as any client does.
+//!
+//! The editor writes, in expert mode only. [`Editor`] gives the edit of
+//! one object by a JSON pointer of its state, the revert to an earlier
+//! record, a new blob file, the dry run and the commit of one transaction.
 //!
 //! Each object shows as an [`Object`]: the class, the oid, the serial, the
 //! size, the decoded state as JSON and the outbound references. Loupe
@@ -29,6 +33,7 @@
 //! window keeps it in [`INDEX_DIR`], a directory in the store folder.
 
 mod diff;
+mod edit;
 mod folder;
 mod ids;
 mod inbound;
@@ -40,10 +45,12 @@ mod source;
 mod space;
 mod state;
 mod text;
+mod write;
 
 use zoe_core::{Oid, Tid, ZoeError};
 
 pub use diff::Change;
+pub use edit::{Edit, Field, Typed};
 pub use folder::{Folder, HISTORY_LIMIT};
 pub use ids::{oid_repr, parse_oid, parse_tid, tid_repr};
 pub use inbound::{INDEX_DIR, Origin, ReverseIndex};
@@ -54,6 +61,7 @@ pub use source::{Source, Transactions};
 pub use space::{
     Growth, ITEM_LIMIT, Large, Others, PathItem, PathSpace, Progress, Reclaim, Space, Totals, Walk,
 };
+pub use write::{Catalogued, Draft, DryRun, Editor, VERSION, commit_user};
 
 /// An error of Loupe.
 #[derive(Debug, thiserror::Error)]
@@ -142,6 +150,42 @@ pub enum Error {
         /// The error of the system.
         source: std::io::Error,
     },
+
+    /// The editor refuses an edit, a revert or a new blob file: a pointer
+    /// that names no value, a value inside an opaque node, a value that
+    /// another place of the record shares, a value that does not parse, a
+    /// deletion, or an object that is not a blob.
+    #[error("the editor refuses the change: {reason}")]
+    Edit {
+        /// The pointer of the edit, or `""` for the whole record.
+        at: String,
+        /// The reason, with the pointer.
+        reason: String,
+    },
+
+    /// Expert mode is off, so the call of the write path does nothing.
+    #[error("expert mode is off: Loupe does not write")]
+    NotExpert,
+
+    /// A commit needs a description that is not empty.
+    #[error("a commit needs a description")]
+    EmptyDescription,
+
+    /// Another transaction changed the object since the pane read it, so
+    /// the commit wrote nothing. `serials` is `(committed, read)`, or
+    /// `None` when the vote did not give them.
+    #[error("oid {}: another transaction changed the object since the pane read it", .oid.repr())]
+    Conflict {
+        /// The oid of the object.
+        oid: Oid,
+        /// The committed serial and the serial that the pane read.
+        serials: Option<(Tid, Tid)>,
+    },
+
+    /// The source cannot write: a read-only server connection, or a folder
+    /// that is not open for writes.
+    #[error("the source is read-only")]
+    ReadOnly,
 }
 
 /// The result type of Loupe.

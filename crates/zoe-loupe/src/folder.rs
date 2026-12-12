@@ -1,7 +1,8 @@
 //! A store folder, open for reads only, and the calls of the window on it.
 
 use std::ops::ControlFlow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use zoe_core::{CurrentRecord, Oid, Options, PackReport, Store, Tid, ZoeError};
 
@@ -15,12 +16,21 @@ use crate::{Error, Result};
 /// The most revisions that [`Folder::history`] gives, newest first.
 pub const HISTORY_LIMIT: usize = 1 << 12;
 
-/// A store folder, open for reads only.
+/// A store folder, open for reads only, or for writes after
+/// [`Folder::into_writer`].
 ///
 /// The folder holds the lock of the store while it is open. So a running
 /// instance and Loupe never share a store.
 pub struct Folder {
     store: Store,
+    /// The folder of the store.
+    path: PathBuf,
+    /// The options of the open.
+    options: Options,
+    /// Tell if the store is open for writes.
+    writer: bool,
+    /// Expert mode. It is off at each open.
+    pub(crate) expert: AtomicBool,
 }
 
 impl Folder {
@@ -58,17 +68,55 @@ impl Folder {
     /// wrapping key of an encrypted store (ADR 0065).
     pub fn open_with(path: impl AsRef<Path>, options: Options) -> Result<Self> {
         let path = path.as_ref();
-        let store = Store::open_read_only_repairing(path, options).map_err(|e| match e {
-            ZoeError::Io(e) if e.kind() == std::io::ErrorKind::NotFound => Error::NoStore {
-                path: path.display().to_string(),
-            },
-            e => Error::Store(e),
-        })?;
-        Ok(Self { store })
+        let store = Store::open_read_only_repairing(path, options.clone())
+            .map_err(|e| no_store(path, e))?;
+        Ok(Self {
+            store,
+            path: path.to_path_buf(),
+            options,
+            writer: false,
+            expert: AtomicBool::new(false),
+        })
     }
 
-    /// Return the store of the folder. It is open for reads only, so each
-    /// write call fails with `ReadOnly`.
+    /// Open the store of the folder for writes, with the options of the
+    /// open, and return the new folder. A folder that writes gives itself.
+    /// Expert mode keeps its state.
+    ///
+    /// The core cannot change a reader into a writer. So the call closes
+    /// the store, then opens it with `Store::open_with`. Between the two,
+    /// the folder holds no lock, and another process can take it: the
+    /// open then fails with `Locked`. A failed open leaves no folder open,
+    /// and the caller opens the folder again for reads.
+    pub fn into_writer(self) -> Result<Self> {
+        if self.writer {
+            return Ok(self);
+        }
+        let Folder {
+            store,
+            path,
+            options,
+            expert,
+            ..
+        } = self;
+        drop(store);
+        let store = Store::open_with(&path, options.clone()).map_err(|e| no_store(&path, e))?;
+        Ok(Self {
+            store,
+            path,
+            options,
+            writer: true,
+            expert,
+        })
+    }
+
+    /// Tell if the store is open for writes.
+    pub fn is_writer(&self) -> bool {
+        self.writer
+    }
+
+    /// Return the store of the folder. Before [`Folder::into_writer`], it
+    /// is open for reads only, so each write call fails with `ReadOnly`.
     pub fn store(&self) -> &Store {
         &self.store
     }
@@ -210,6 +258,17 @@ impl Folder {
     /// Return the folder as a source of the screens.
     fn source(&self) -> &dyn Source {
         self
+    }
+}
+
+/// Return the error of an open of the store in `path`: `NoStore` when the
+/// folder holds no store.
+fn no_store(path: &Path, error: ZoeError) -> Error {
+    match error {
+        ZoeError::Io(e) if e.kind() == std::io::ErrorKind::NotFound => Error::NoStore {
+            path: path.display().to_string(),
+        },
+        e => Error::Store(e),
     }
 }
 

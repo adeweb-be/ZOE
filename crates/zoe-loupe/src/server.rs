@@ -14,13 +14,16 @@
 //! and a caller in any thread can make them, a thread of another runtime
 //! too.
 //!
-//! The source only reads: it sends no `tpc_begin`. A lost connection fails
-//! each later read with `Disconnected`. A new `Server::connect` opens a new
-//! connection.
+//! The source reads, and writes only through the write path of
+//! [`Editor`](crate::Editor) in expert mode: one transaction for each
+//! commit. A read-only connection cannot switch expert mode on, so it
+//! sends no `tpc_begin`. A lost connection fails each later call with
+//! `Disconnected`. A new `Server::connect` opens a new connection.
 
 use std::future::Future;
 use std::net::ToSocketAddrs;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -144,13 +147,15 @@ impl TlsSettings {
     }
 }
 
-/// A connection to a running server, open for reads only.
+/// A connection to a running server. It writes only in expert mode.
 pub struct Server {
     client: Arc<Client>,
     /// The runtime of the client. The drop shuts it down without a wait.
     runtime: Option<Runtime>,
     /// The address of the settings.
     address: String,
+    /// Expert mode. It is off at each connect.
+    pub(crate) expert: AtomicBool,
 }
 
 impl Server {
@@ -204,6 +209,7 @@ impl Server {
                 client: Arc::new(client),
                 runtime: Some(runtime),
                 address: settings.address.clone(),
+                expert: AtomicBool::new(false),
             }),
             Err(message) => {
                 runtime.shutdown_background();
@@ -267,6 +273,40 @@ impl Server {
                 message: other.to_string(),
             },
         }
+    }
+
+    /// Run the commit `call` with the client, and return its tid. The call
+    /// gives `Err(oid)` when the vote merged `oid` and the call aborted. A
+    /// conflict of the vote is `Conflict`.
+    pub(crate) fn commit_with<F>(&self, call: impl FnOnce(Arc<Client>) -> F) -> Result<Tid>
+    where
+        F: Future<Output = std::result::Result<std::result::Result<Tid, Oid>, ClientError>>
+            + Send
+            + 'static,
+    {
+        match self.call(call) {
+            Ok(Ok(tid)) => Ok(tid),
+            Ok(Err(oid)) => Err(Error::Conflict { oid, serials: None }),
+            Err(
+                ClientError::Conflict { oid, serials, .. }
+                | ClientError::ReadConflict { oid, serials },
+            ) => Err(Error::Conflict { oid, serials }),
+            Err(error) => Err(self.failure(error)),
+        }
+    }
+
+    /// Return the bytes of the blob file that `tid` wrote for `oid`, or
+    /// `None` when the server has no such file.
+    pub(crate) fn blob(&self, oid: Oid, tid: Tid) -> Result<Option<Vec<u8>>> {
+        let bytes = self.call(move |client| async move {
+            let mut bytes = Vec::new();
+            match client.send_blob(oid, tid, &mut bytes).await {
+                Ok(_) => Ok(Some(bytes)),
+                Err(ClientError::Server { class, .. }) if class == POS_KEY_ERROR => Ok(None),
+                Err(error) => Err(error),
+            }
+        });
+        bytes.map_err(|error| self.failure(error))
     }
 
     /// Return the error of Loupe for the error `error` of a read of `oid`.
