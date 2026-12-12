@@ -49,7 +49,7 @@ use crate::kv::{self, Flavour, Swept};
 use crate::pack::PackCap;
 use crate::redb::RedbBackend;
 use crate::scrub::{LogItem, ScanRow, Table};
-use crate::store::Opened;
+use crate::store::{Opened, Store};
 use crate::types::{Oid, Tid};
 
 /// The database file in the folder of a store.
@@ -1405,6 +1405,35 @@ pub(crate) fn base_path(fork: &Path, info: &ForkInfo) -> Result<PathBuf> {
     } else {
         fork.join(&info.base)
     })
+}
+
+impl Store {
+    /// Return the bases of this fork, the nearest first, each with the
+    /// newest tid of it that the fork reads: the lowest fork tid from the
+    /// fork down to that base. A text index of a base at or before that
+    /// tid holds no delta that the fork does not see (ADR 0063, section
+    /// 8).
+    ///
+    /// The folder of a base is the path that the fork rows give. A relative
+    /// path is relative to the folder of this store. A store that is not a
+    /// fork has no base. The walk stops at a base in memory, which has no
+    /// folder.
+    pub fn fork_bases(&self) -> Vec<(PathBuf, Tid)> {
+        let mut bases = Vec::new();
+        let mut level: &Opened = &self.backend;
+        let mut folder = PathBuf::new();
+        let mut tid = Tid::MAX;
+        while let Some(link) = &level.fork {
+            if link.info.base.as_os_str().is_empty() {
+                break;
+            }
+            folder = folder.join(&link.info.base);
+            tid = tid.min(link.info.tid);
+            bases.push((folder.clone(), tid));
+            level = &link.base;
+        }
+        bases
+    }
 }
 
 /// Fail with `Fork` when the store in the folder `dir` is a fork whose base

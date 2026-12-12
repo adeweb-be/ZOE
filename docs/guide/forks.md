@@ -64,7 +64,7 @@ The fork names its base by the path that you gave. A relative path stays relativ
 - A sequence of the fork never gives a value that the base gave before the fork opened.
 - A KV namespace reads from the base until the first commit of the fork that writes it. That commit copies the namespace into the fork.
 - A derivation, such as a scale of `zoe.plone`, reads from the base when the fork has no value under its key. A put, a delete and a drop write into the fork, so a delete or a drop on the fork does not hide a value of the base.
-- A catalog query and a text query on the fork give the answers of the base at the fork tid, then follow the commits of the fork. The fork builds its own text index in its folder, from the texts of its view, when it opens. For a large catalog this takes the time of a rebuild.
+- A catalog query and a text query on the fork give the answers of the base at the fork tid, then follow the commits of the fork. The fork reads the text index of its base, read-only, when that index holds the texts up to the fork tid or before it: a fork of a store that a server closed cleanly answers its first text query with no rebuild. The first commit of the fork that writes a text starts the build of an index of its own in its folder, and its queries read the index of the base until that index is ready; until then each text query also reads the texts that the fork wrote, and gets slower as they grow. The base commits its text index every half second: a fork made less than half a second after a text commit on its base starts that build at its first commit of any kind. A fork whose base has no such index builds its own when it opens. For a large catalog this takes the time of a rebuild.
 
 ## Pack a fork
 
