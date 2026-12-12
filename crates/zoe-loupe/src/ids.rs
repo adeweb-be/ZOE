@@ -1,7 +1,7 @@
 //! The ids at the IPC boundary. Oids and tids cross it as ZODB-form
 //! strings, as `ZODB.utils.oid_repr` writes them: `0x00`, `0x0100`.
 
-use serde::Serializer;
+use serde::{Deserialize, Deserializer, Serializer};
 use zoe_core::{Oid, Tid};
 
 use crate::{Error, Result};
@@ -41,6 +41,22 @@ pub(crate) fn serialize_tid<S: Serializer>(
     serializer: S,
 ) -> std::result::Result<S::Ok, S::Error> {
     serializer.serialize_str(&tid_repr(*tid))
+}
+
+/// Deserialize an oid in ZODB form.
+pub(crate) fn deserialize_oid<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Oid, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    parse_oid(&text).map_err(serde::de::Error::custom)
+}
+
+/// Deserialize a tid in ZODB form.
+pub(crate) fn deserialize_tid<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Tid, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    parse_tid(&text).map_err(serde::de::Error::custom)
 }
 
 #[cfg(test)]

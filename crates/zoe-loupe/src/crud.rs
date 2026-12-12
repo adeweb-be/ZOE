@@ -1,0 +1,1001 @@
+//! Create, delete, move and copy: the operations of the editor that write
+//! more than one record in one transaction.
+//!
+//! An [`Operation`] gives a [`Plan`]: the records that the transaction
+//! stores, each over the serial that the plan read, the objects that it
+//! deletes, and the objects that it marks read-current. The dry run shows
+//! the plan, and the commit writes it with `Editor::write_plan`, through
+//! the gates of `Editor::write`: expert mode, a description, one
+//! transaction of Loupe, and a conflict for a vote that fails, resolves or
+//! merges.
+//!
+//! A container takes the reference to an object in one of two places
+//! ([`Place`]). A raw place is a JSON pointer of the state of the
+//! container: an attribute, or the key of a mapping. A Plone-aware place
+//! is an item of a folder with the data structures of `BTreeFolder2`: the
+//! write changes `_tree`, `_count` and `_mt_index` as `_setOb` and
+//! `_delOb` change them (`src/container.rs`).
+//!
+//! A delete reads the reverse-reference index at the last tid. It refuses
+//! an object that an object that stays refers to, so it never leaves a
+//! reference that the index knew without its object.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use serde::{Deserialize, Serialize, Serializer};
+use zoe_core::{Oid, Tid};
+use zoe_pickle::Node;
+
+use crate::diff::{self, Change};
+use crate::edit::value::{self, Typed};
+use crate::edit::{self, Edit};
+use crate::ids::{deserialize_oid, deserialize_tid, serialize_oid, serialize_tid};
+use crate::inbound::ReverseIndex;
+use crate::snapshot::{Snapshot, strong_references};
+use crate::source::Source;
+use crate::write::{BLOB_CLASS, Editor, check_commit, is_blob, serialize_current, serialize_oids};
+use crate::{Error, Result, container, parse_oid, state};
+
+/// The first provisional oid of a plan for a dry run. The next ones count
+/// down from it. No commit stores them.
+const PROVISIONAL: u64 = u64::MAX - 1;
+
+/// Where a container holds the reference to an object.
+///
+/// In JSON, the container is an oid and the serial a tid, in ZODB form.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Link {
+    /// The oid of the container.
+    #[serde(serialize_with = "serialize_oid", deserialize_with = "deserialize_oid")]
+    pub container: Oid,
+    /// The serial of the container that the pane read. The commit stores
+    /// the container over it, or marks it read-current.
+    #[serde(serialize_with = "serialize_tid", deserialize_with = "deserialize_tid")]
+    pub serial: Tid,
+    /// The place of the reference in the container.
+    pub place: Place,
+}
+
+/// The place of a reference in a container.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Place {
+    /// A raw place: the JSON pointer of a value of the state of the
+    /// container, an attribute or the key of a mapping, as the pane shows
+    /// it. A link adds the key or the list item at `at`, and an unlink
+    /// removes it. The write changes the record of the container only.
+    Attribute {
+        /// The JSON pointer.
+        at: String,
+    },
+    /// A Plone-aware place: the item `id` of a folder with the data
+    /// structures of `BTreeFolder2`. The write changes `_tree`, `_count`
+    /// and `_mt_index`, and the `id` of the object.
+    Item {
+        /// The id of the item in the folder.
+        id: String,
+        /// The meta type of the object, for `_mt_index`. Without it, the
+        /// link reads the `meta_type` of the state of the object, then the
+        /// meta type that the source folder of a move gives, then the meta
+        /// type of an item of the folder with the class of the object.
+        #[serde(default)]
+        meta_type: Option<String>,
+    },
+}
+
+/// What a delete does with the object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Removal {
+    /// Remove the reference of the container only. The object stays, and
+    /// it is garbage when nothing else refers to it.
+    Unlink,
+    /// Delete the object with `deleteObject`.
+    Delete,
+    /// Delete the object, and each object that the delete leaves without
+    /// a reference, until none is left.
+    Cascade,
+}
+
+/// An operation of the editor.
+///
+/// In JSON, `op` names the operation, and oids and tids are in ZODB form.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Operation {
+    /// Create an object of the class `module.Name` with a new oid and the
+    /// state `state`, and link it from a container.
+    Create {
+        /// The dotted name of the class.
+        class: String,
+        /// The state of the object.
+        state: Typed,
+        /// The container that refers to the object, or `None` for an
+        /// object that is garbage at once.
+        link: Option<Link>,
+    },
+    /// Remove an object from a container, delete it, or delete it with the
+    /// objects that the delete leaves without a reference.
+    Delete {
+        /// The oid of the object.
+        #[serde(serialize_with = "serialize_oid", deserialize_with = "deserialize_oid")]
+        oid: Oid,
+        /// The serial of the object that the pane read.
+        #[serde(serialize_with = "serialize_tid", deserialize_with = "deserialize_tid")]
+        serial: Tid,
+        /// The container to remove the reference from.
+        link: Option<Link>,
+        /// What the delete does with the object.
+        removal: Removal,
+    },
+    /// Move an object from a container to a container.
+    Move {
+        /// The oid of the object.
+        #[serde(serialize_with = "serialize_oid", deserialize_with = "deserialize_oid")]
+        oid: Oid,
+        /// The serial of the object that the pane read.
+        #[serde(serialize_with = "serialize_tid", deserialize_with = "deserialize_tid")]
+        serial: Tid,
+        /// The container that refers to the object now.
+        from: Link,
+        /// The container that refers to it after the move.
+        to: Link,
+    },
+    /// Copy the record of an object to a new oid, and link the copy from a
+    /// container. The copy refers to the same objects as the original.
+    Copy {
+        /// The oid of the object.
+        #[serde(serialize_with = "serialize_oid", deserialize_with = "deserialize_oid")]
+        oid: Oid,
+        /// The serial of the object that the pane read.
+        #[serde(serialize_with = "serialize_tid", deserialize_with = "deserialize_tid")]
+        serial: Tid,
+        /// The container of the copy.
+        to: Link,
+    },
+}
+
+/// Where a plan takes its new oids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewOids {
+    /// Oids that no store gives, for a dry run on a source that cannot
+    /// write. The commit refuses such a plan.
+    Provisional,
+    /// New oids of the source: `new_oid` of a folder, `new_oids` of a
+    /// server.
+    Allocate,
+}
+
+/// A record that a plan stores.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stored {
+    /// The oid.
+    pub oid: Oid,
+    /// The serial that the plan read, or `Tid::ZERO` for a new object.
+    pub serial: Tid,
+    /// The new record.
+    pub record: Vec<u8>,
+}
+
+/// What a commit of an operation writes, in one transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plan {
+    /// The records that the commit stores, in oid order.
+    pub stores: Vec<Stored>,
+    /// The objects that the commit deletes, with the serial that the plan
+    /// read, in oid order.
+    pub deletes: Vec<(Oid, Tid)>,
+    /// The objects that the commit marks read-current at the serial that
+    /// the plan read, in oid order. The plan neither stores nor deletes
+    /// them.
+    pub reads: Vec<(Oid, Tid)>,
+    /// The new objects of the operation: the created object or the copy.
+    /// The new records of the data structures of a folder are not in it.
+    pub created: Vec<Oid>,
+    /// The objects of the operation that nothing refers to after it: an
+    /// object that no container links, or that an unlink leaves alone.
+    /// `None` when the plan cannot tell, without a current index.
+    pub garbage: Option<Vec<Oid>>,
+    /// What the operator must know: a folder order that the write leaves
+    /// stale, records that a folder write leaves without a reference, a
+    /// copy that shares the objects below it.
+    pub notes: Vec<String>,
+    /// True for a plan with provisional oids, for a dry run only.
+    pub provisional: bool,
+}
+
+/// What the commit does with a record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    /// A new object.
+    Create,
+    /// A new record of an object.
+    Update,
+    /// A deletion.
+    Delete,
+    /// A read-current mark.
+    Read,
+}
+
+/// One object of a plan, as the dry run shows it.
+///
+/// In JSON, the oid and the tids are in ZODB form.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Planned {
+    /// The oid.
+    #[serde(serialize_with = "serialize_oid")]
+    pub oid: Oid,
+    /// What the commit does with it.
+    pub action: Action,
+    /// The class of its new record, or of its record for a deletion and a
+    /// mark.
+    pub class: Option<String>,
+    /// The serial that the plan read, or `None` for a new object.
+    #[serde(serialize_with = "serialize_current")]
+    pub serial: Option<Tid>,
+    /// The serial of the current record, or `None` when the object has no
+    /// current record.
+    #[serde(serialize_with = "serialize_current")]
+    pub current: Option<Tid>,
+    /// The diff of the decoded states. A new object and a deletion have
+    /// one change of the whole state.
+    pub changes: Vec<Change>,
+    /// The size of the new record in bytes, 0 for a deletion and a mark.
+    pub size: u64,
+}
+
+/// What a commit of a plan would change.
+///
+/// In JSON, the oids are in ZODB form.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PlanDryRun {
+    /// Each object of the plan: the stores, then the deletions, then the
+    /// marks.
+    pub objects: Vec<Planned>,
+    /// Tell if another transaction changed an object of the plan since the
+    /// plan read it. The commit then fails with `Conflict`.
+    pub changed: bool,
+    /// The new objects of the operation.
+    #[serde(serialize_with = "serialize_oids")]
+    pub created: Vec<Oid>,
+    /// The objects of the operation that nothing refers to after it, or
+    /// `None` when the plan cannot tell.
+    #[serde(serialize_with = "serialize_garbage")]
+    pub garbage: Option<Vec<Oid>>,
+    /// What the operator must know.
+    pub notes: Vec<String>,
+    /// True for a plan with provisional oids.
+    pub provisional: bool,
+}
+
+fn serialize_garbage<S: Serializer>(
+    oids: &Option<Vec<Oid>>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    match oids {
+        Some(oids) => serialize_oids(oids, serializer),
+        None => serializer.serialize_none(),
+    }
+}
+
+/// The refusal of an operation, with its reason.
+pub(crate) fn refused(reason: impl Into<String>) -> Error {
+    Error::Edit {
+        at: String::new(),
+        reason: reason.into(),
+    }
+}
+
+/// The records of a plan while it grows. Each read sees the new records
+/// of the plan before the records of the source.
+pub(crate) struct Work<'e> {
+    editor: &'e dyn Editor,
+    view: Snapshot<'e>,
+    oids: NewOids,
+    /// The new record of each oid that the plan stores.
+    records: BTreeMap<Oid, Vec<u8>>,
+    /// The serial that the plan read for each oid of the source.
+    serials: BTreeMap<Oid, Tid>,
+    deletes: BTreeSet<Oid>,
+    marks: BTreeSet<Oid>,
+    /// The class of each new oid.
+    new: BTreeMap<Oid, Option<(String, String)>>,
+    created: Vec<Oid>,
+    notes: Vec<String>,
+}
+
+impl<'e> Work<'e> {
+    fn new(editor: &'e dyn Editor, oids: NewOids) -> Result<Self> {
+        let source: &'e dyn Source = editor;
+        Ok(Work {
+            editor,
+            view: source.latest()?,
+            oids,
+            records: BTreeMap::new(),
+            serials: BTreeMap::new(),
+            deletes: BTreeSet::new(),
+            marks: BTreeSet::new(),
+            new: BTreeMap::new(),
+            created: Vec::new(),
+            notes: Vec::new(),
+        })
+    }
+
+    /// Return the record of `oid` as the plan leaves it: its new record,
+    /// or its record at the serial that the plan read, or its current
+    /// record. The first read of an oid of the source keeps its serial.
+    pub(crate) fn read(&mut self, oid: Oid) -> Result<Vec<u8>> {
+        if self.deletes.contains(&oid) {
+            return Err(refused(format!("oid {}: the plan deletes it", oid.repr())));
+        }
+        if let Some(record) = self.records.get(&oid) {
+            return Ok(record.clone());
+        }
+        if let Some(&serial) = self.serials.get(&oid) {
+            return self.editor.load_serial(oid, serial);
+        }
+        match self.view.record(oid)? {
+            Some((record, serial)) => {
+                self.serials.insert(oid, serial);
+                Ok(record)
+            }
+            None => Err(refused(format!("oid {}: no current record", oid.repr()))),
+        }
+    }
+
+    /// Return the record that `serial` wrote for `oid`: the serial that the
+    /// pane read. A later read of `oid` gives the same record.
+    pub(crate) fn read_at(&mut self, oid: Oid, serial: Tid) -> Result<Vec<u8>> {
+        if let Some(&read) = self.serials.get(&oid)
+            && read != serial
+        {
+            return Err(refused(format!(
+                "oid {}: the operation reads it at the serials {} and {}",
+                oid.repr(),
+                read.repr(),
+                serial.repr()
+            )));
+        }
+        if self.deletes.contains(&oid) || self.records.contains_key(&oid) {
+            return self.read(oid);
+        }
+        let record = self.editor.load_serial(oid, serial)?;
+        if record.is_empty() {
+            return Err(refused(format!(
+                "the record of oid {} at tid {} is a deletion",
+                oid.repr(),
+                serial.repr()
+            )));
+        }
+        self.serials.insert(oid, serial);
+        Ok(record)
+    }
+
+    /// Store `record` for `oid`, an oid that the plan read or a new oid.
+    pub(crate) fn write(&mut self, oid: Oid, record: Vec<u8>) {
+        debug_assert!(self.serials.contains_key(&oid) || self.new.contains_key(&oid));
+        self.records.insert(oid, record);
+    }
+
+    /// Mark `oid`, an oid that the plan read, read-current. The plan drops
+    /// the mark when it stores or deletes `oid`.
+    pub(crate) fn mark(&mut self, oid: Oid) {
+        self.marks.insert(oid);
+    }
+
+    /// Add a note for the operator.
+    pub(crate) fn note(&mut self, note: String) {
+        if !self.notes.contains(&note) {
+            self.notes.push(note);
+        }
+    }
+
+    /// Return a new oid for a record of the class `class`.
+    pub(crate) fn new_oid(&mut self, class: Option<(String, String)>) -> Result<Oid> {
+        let oid = match self.oids {
+            NewOids::Allocate => self
+                .editor
+                .new_oids(1)?
+                .pop()
+                .ok_or_else(|| refused("the source gives no new oid"))?,
+            NewOids::Provisional => Oid(PROVISIONAL - self.new.len() as u64),
+        };
+        self.new.insert(oid, class);
+        Ok(oid)
+    }
+
+    /// Tell if `oid` is a new oid of the plan.
+    pub(crate) fn is_new(&self, oid: Oid) -> bool {
+        self.new.contains_key(&oid)
+    }
+
+    /// Return the class of the record of `oid` as the plan leaves it, for
+    /// a new reference to it. `None` when its class pickle does not name
+    /// one class.
+    pub(crate) fn class_of(&self, oid: Oid) -> std::result::Result<Option<(String, String)>, String> {
+        if let Some(class) = self.new.get(&oid) {
+            return Ok(class.clone());
+        }
+        let record = match self.records.get(&oid) {
+            Some(record) => record.clone(),
+            None => match self.view.record(oid) {
+                Ok(Some((record, _))) => record,
+                Ok(None) => return Err(format!("oid {}: no current record", oid.repr())),
+                Err(error) => return Err(error.to_string()),
+            },
+        };
+        Ok(zoe_pickle::decode_class_name(&record).ok().flatten())
+    }
+
+    /// Add a reference to `target` at the place of `link`. `found` is the
+    /// meta type that the source folder of a move gives.
+    fn link(&mut self, link: &Link, target: Oid, found: Option<String>) -> Result<()> {
+        match &link.place {
+            Place::Attribute { at } => {
+                let record = self.read_at(link.container, link.serial)?;
+                let class = self.class_of(target).map_err(refused)?;
+                let class_of = move |oid: Oid| {
+                    if oid == target {
+                        Ok(class.clone())
+                    } else {
+                        Err(format!("oid {}: not the object of the link", oid.repr()))
+                    }
+                };
+                let value = Typed::Reference(target.repr());
+                let record = edit::apply(
+                    &record,
+                    &[Edit::Add {
+                        at: at.clone(),
+                        value,
+                    }],
+                    &class_of,
+                )?;
+                self.write(link.container, record);
+            }
+            Place::Item { id, meta_type } => {
+                self.set_id(target, id)?;
+                let meta_type = match meta_type.clone().or(found) {
+                    Some(meta_type) => Some(meta_type),
+                    None => self.state_meta_type(target)?,
+                };
+                container::insert(self, link, id, target, meta_type)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove the reference to `target` at the place of `link`. Return the
+    /// meta type under which a folder indexed the item.
+    fn unlink(&mut self, link: &Link, target: Oid) -> Result<Option<String>> {
+        match &link.place {
+            Place::Attribute { at } => {
+                let record = self.read_at(link.container, link.serial)?;
+                let field = edit::field(&record, at)?;
+                let holds = matches!(
+                    &field.value,
+                    Some(Typed::Reference(text)) if parse_oid(text).ok() == Some(target)
+                );
+                if !holds {
+                    return Err(Error::Edit {
+                        at: at.clone(),
+                        reason: format!("the value is not a reference to oid {}", target.repr()),
+                    });
+                }
+                let no_class = |oid: Oid| -> std::result::Result<Option<(String, String)>, String> {
+                    Err(format!("oid {}: an unlink adds no reference", oid.repr()))
+                };
+                let record = edit::apply(&record, &[Edit::Remove { at: at.clone() }], &no_class)?;
+                self.write(link.container, record);
+                Ok(None)
+            }
+            Place::Item { id, .. } => container::remove(self, link, id, target),
+        }
+    }
+
+    /// Set the str `id` of the state of `oid` to `id`, as the record of a
+    /// Plone item holds it. A state without a str `id` keeps its state,
+    /// and the plan notes it.
+    fn set_id(&mut self, oid: Oid, id: &str) -> Result<()> {
+        let record = self.read(oid)?;
+        let current = match edit::field(&record, "/id") {
+            Ok(field) => field.value,
+            Err(_) => None,
+        };
+        match current {
+            Some(Typed::Str(current)) if current == id => Ok(()),
+            Some(Typed::Str(_)) => {
+                let no_class = |oid: Oid| -> std::result::Result<Option<(String, String)>, String> {
+                    Err(format!("oid {}: the id is a str", oid.repr()))
+                };
+                let set = Edit::Set {
+                    at: "/id".into(),
+                    value: Typed::Str(id.to_owned()),
+                };
+                let record = edit::apply(&record, &[set], &no_class)?;
+                self.write(oid, record);
+                Ok(())
+            }
+            _ => {
+                self.note(format!(
+                    "oid {}: the state has no str id, so the object keeps its id",
+                    oid.repr()
+                ));
+                Ok(())
+            }
+        }
+    }
+
+    /// Return the str `meta_type` of the state of `oid`, if it has one.
+    fn state_meta_type(&mut self, oid: Oid) -> Result<Option<String>> {
+        let record = self.read(oid)?;
+        Ok(match edit::field(&record, "/meta_type") {
+            Ok(field) => match field.value {
+                Some(Typed::Str(meta_type)) => Some(meta_type),
+                _ => None,
+            },
+            Err(_) => None,
+        })
+    }
+
+    /// Return the objects of the plan that refer to `target` after it: the
+    /// sources of the index that the plan neither deletes nor writes
+    /// without the reference, and the records of the plan that refer to
+    /// it.
+    fn sources_after(&self, index: &ReverseIndex, target: Oid) -> Result<Vec<Oid>> {
+        let mut sources = BTreeSet::new();
+        for source in index.inbound(target) {
+            if self.deletes.contains(&source) {
+                continue;
+            }
+            if let Some(record) = self.records.get(&source)
+                && !references(source, record)?.contains(&target)
+            {
+                continue;
+            }
+            sources.insert(source);
+        }
+        for (&oid, record) in &self.records {
+            if !self.deletes.contains(&oid) && references(oid, record)?.contains(&target) {
+                sources.insert(oid);
+            }
+        }
+        Ok(sources.into_iter().collect())
+    }
+
+    /// Tell if a record that the plan stores refers to `target`.
+    fn plan_refers_to(&self, target: Oid) -> Result<bool> {
+        for (&oid, record) in &self.records {
+            if !self.deletes.contains(&oid) && references(oid, record)?.contains(&target) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Add to the deletions each object that the deletions leave without
+    /// a reference, until none is left: a reference count, so a cycle
+    /// stays. The root, the objects that the plan writes and the oids
+    /// without a current record stay.
+    fn cascade(&mut self, index: &ReverseIndex) -> Result<()> {
+        let mut queue = VecDeque::new();
+        for &oid in &self.deletes {
+            let record = self.read_deleted(oid)?;
+            queue.extend(strong_references(&record).unwrap_or_default());
+        }
+        while let Some(candidate) = queue.pop_front() {
+            if candidate == Oid(0)
+                || self.deletes.contains(&candidate)
+                || self.records.contains_key(&candidate)
+                || self.is_new(candidate)
+            {
+                continue;
+            }
+            let Some((record, serial)) = self.view.record(candidate)? else {
+                continue;
+            };
+            if !self.sources_after(index, candidate)?.is_empty() {
+                continue;
+            }
+            self.serials.insert(candidate, serial);
+            self.deletes.insert(candidate);
+            queue.extend(strong_references(&record).unwrap_or_default());
+        }
+        Ok(())
+    }
+
+    /// Return the record of a deleted oid at the serial that the plan read.
+    fn read_deleted(&self, oid: Oid) -> Result<Vec<u8>> {
+        let serial = self.serials[&oid];
+        self.editor.load_serial(oid, serial)
+    }
+
+    /// Refuse a deletion that an object that stays refers to.
+    fn check_deletes(&self, index: &ReverseIndex) -> Result<()> {
+        for &oid in &self.deletes {
+            let sources = self.sources_after(index, oid)?;
+            if !sources.is_empty() {
+                return Err(Error::Referenced { oid, sources });
+            }
+        }
+        Ok(())
+    }
+
+    /// Return the objects of `subjects` that nothing refers to after the
+    /// plan, or `None` when it needs an index and has none.
+    fn garbage(&self, index: Option<&ReverseIndex>, subjects: &[Oid]) -> Result<Option<Vec<Oid>>> {
+        let mut garbage = Vec::new();
+        for &subject in subjects {
+            if self.deletes.contains(&subject) || self.plan_refers_to(subject)? {
+                continue;
+            }
+            if self.is_new(subject) {
+                garbage.push(subject);
+                continue;
+            }
+            let Some(index) = index else {
+                return Ok(None);
+            };
+            if self.sources_after(index, subject)?.is_empty() {
+                garbage.push(subject);
+            }
+        }
+        Ok(Some(garbage))
+    }
+
+    /// Return the plan.
+    fn into_plan(self, garbage: Option<Vec<Oid>>) -> Plan {
+        let serial = |oid: &Oid| self.serials.get(oid).copied().unwrap_or(Tid::ZERO);
+        let stores = self
+            .records
+            .iter()
+            .map(|(oid, record)| Stored {
+                oid: *oid,
+                serial: if self.is_new(*oid) {
+                    Tid::ZERO
+                } else {
+                    serial(oid)
+                },
+                record: record.clone(),
+            })
+            .collect();
+        let deletes = self.deletes.iter().map(|oid| (*oid, serial(oid))).collect();
+        let reads = self
+            .marks
+            .iter()
+            .filter(|oid| {
+                !self.records.contains_key(oid) && !self.deletes.contains(oid) && !self.is_new(**oid)
+            })
+            .map(|oid| (*oid, serial(oid)))
+            .collect();
+        Plan {
+            stores,
+            deletes,
+            reads,
+            created: self.created,
+            garbage,
+            notes: self.notes,
+            provisional: self.oids == NewOids::Provisional,
+        }
+    }
+}
+
+/// Return the oids of the strong references of the record of `oid`.
+fn references(oid: Oid, record: &[u8]) -> Result<Vec<Oid>> {
+    strong_references(record).map_err(|reason| refused(format!("oid {}: {reason}", oid.repr())))
+}
+
+/// Return a new record of the class `module.name` with the state
+/// `state`: the class pickle that ZODB writes for a class without
+/// `__getnewargs__`, then the state pickle, both of protocol 3.
+pub(crate) fn new_record(module: &str, name: &str, state: &Node) -> Result<Vec<u8>> {
+    let class = format!("{module}.{name}");
+    if module.is_empty() || name.is_empty() || class.contains(['\n', '\r']) {
+        return Err(refused(format!("{class:?} is not the dotted name of a class")));
+    }
+    let failed = |error: zoe_pickle::Error| refused(format!("{class}: {error}"));
+    let stub = [
+        &b"\x80\x03c"[..],
+        module.as_bytes(),
+        b"\n",
+        name.as_bytes(),
+        b"\nq\x00.\x80\x03N.",
+    ]
+    .concat();
+    let tree = zoe_pickle::decode_record(&stub).map_err(failed)?;
+    let record = zoe_pickle::encode_with_state(&tree, state).map_err(failed)?;
+    // The new record must decode, so the editor never writes bytes that
+    // Loupe cannot read again.
+    zoe_pickle::decode_record(&record).map_err(failed)?;
+    Ok(record)
+}
+
+/// Return the class of a record as `module.name`.
+fn class_name(record: &[u8]) -> Option<String> {
+    zoe_pickle::decode_class_name(record)
+        .ok()
+        .flatten()
+        .map(|(module, name)| format!("{module}.{name}"))
+}
+
+impl dyn Editor + '_ {
+    /// Return the plan of `operation`. A delete and a cascade need `index`
+    /// at the last tid of the source, and refuse without it with
+    /// `IndexNotCurrent`. An unlink, a create, a move and a copy read the
+    /// index only to tell the garbage. `oids` says where the plan takes
+    /// its new oids.
+    pub fn plan(
+        &self,
+        operation: &Operation,
+        index: Option<&ReverseIndex>,
+        oids: NewOids,
+    ) -> Result<Plan> {
+        self.check_expert()?;
+        let last = self.last_transaction()?;
+        let current = index.filter(|index| index.tid() == last);
+        let mut work = Work::new(self, oids)?;
+        let subjects = match operation {
+            Operation::Create { class, state, link } => {
+                let new = create(&mut work, class, state)?;
+                if let Some(link) = link {
+                    work.link(link, new, None)?;
+                }
+                vec![new]
+            }
+            Operation::Delete {
+                oid,
+                serial,
+                link,
+                removal,
+            } => {
+                let index = match removal {
+                    Removal::Unlink => None,
+                    Removal::Delete | Removal::Cascade => Some(current.ok_or(
+                        Error::IndexNotCurrent {
+                            index: index.map(ReverseIndex::tid),
+                            last,
+                        },
+                    )?),
+                };
+                work.read_at(*oid, *serial)?;
+                match link {
+                    Some(link) => {
+                        work.unlink(link, *oid)?;
+                    }
+                    None if *removal == Removal::Unlink => {
+                        return Err(refused("an unlink needs the container of the object"));
+                    }
+                    None => {}
+                }
+                match index {
+                    None => vec![*oid],
+                    Some(index) => {
+                        work.deletes.insert(*oid);
+                        if *removal == Removal::Cascade {
+                            work.cascade(index)?;
+                        }
+                        work.check_deletes(index)?;
+                        Vec::new()
+                    }
+                }
+            }
+            Operation::Move {
+                oid,
+                serial,
+                from,
+                to,
+            } => {
+                work.read_at(*oid, *serial)?;
+                let found = work.unlink(from, *oid)?;
+                work.link(to, *oid, found)?;
+                work.mark(*oid);
+                vec![*oid]
+            }
+            Operation::Copy { oid, serial, to } => {
+                let record = work.read_at(*oid, *serial)?;
+                if is_blob(&record) {
+                    return Err(refused(format!(
+                        "oid {}: a copy of a blob needs its file: Loupe does not copy blobs",
+                        oid.repr()
+                    )));
+                }
+                work.mark(*oid);
+                let class = zoe_pickle::decode_class_name(&record).ok().flatten();
+                let copy = work.new_oid(class)?;
+                let shared = references(*oid, &record)?;
+                work.write(copy, record);
+                work.created.push(copy);
+                if !shared.is_empty() {
+                    work.note(format!(
+                        "the copy {} refers to the same {} objects as oid {}: Loupe copies one record",
+                        copy.repr(),
+                        shared.len(),
+                        oid.repr()
+                    ));
+                }
+                work.link(to, copy, None)?;
+                vec![copy]
+            }
+        };
+        let garbage = work.garbage(current, &subjects)?;
+        Ok(work.into_plan(garbage))
+    }
+
+    /// Return what a commit of `plan` would change: the diff of each
+    /// record that it stores, each deletion and each mark, and whether
+    /// another transaction changed an object of the plan since the plan
+    /// read it.
+    pub fn dry_run_plan(&self, plan: &Plan) -> Result<PlanDryRun> {
+        self.check_expert()?;
+        let source: &dyn Source = self;
+        let view = source.latest()?;
+        let decode = |oid: Oid, record: &[u8]| {
+            zoe_pickle::decode_record(record).map_err(|source| Error::Refused { oid, source })
+        };
+        let whole = |tree: &zoe_pickle::Tree| state::state(tree).0;
+        let mut objects = Vec::new();
+        let mut changed = false;
+        for stored in &plan.stores {
+            let current = view.record(stored.oid)?.map(|(_, serial)| serial);
+            let after = decode(stored.oid, &stored.record)?;
+            let (action, serial, changes) = if stored.serial == Tid::ZERO {
+                changed |= current.is_some();
+                let change = Change {
+                    path: String::new(),
+                    before: None,
+                    after: Some(whole(&after)),
+                };
+                (Action::Create, None, vec![change])
+            } else {
+                changed |= current != Some(stored.serial);
+                let old = self.load_serial(stored.oid, stored.serial)?;
+                let changes = diff::diff(&decode(stored.oid, &old)?, &after);
+                (Action::Update, Some(stored.serial), changes)
+            };
+            objects.push(Planned {
+                oid: stored.oid,
+                action,
+                class: class_name(&stored.record),
+                serial,
+                current,
+                changes,
+                size: stored.record.len() as u64,
+            });
+        }
+        for &(oid, serial) in &plan.deletes {
+            let current = view.record(oid)?.map(|(_, serial)| serial);
+            changed |= current != Some(serial);
+            let old = self.load_serial(oid, serial)?;
+            let change = Change {
+                path: String::new(),
+                before: Some(whole(&decode(oid, &old)?)),
+                after: None,
+            };
+            objects.push(Planned {
+                oid,
+                action: Action::Delete,
+                class: class_name(&old),
+                serial: Some(serial),
+                current,
+                changes: vec![change],
+                size: 0,
+            });
+        }
+        for &(oid, serial) in &plan.reads {
+            let current = view.record(oid)?.map(|(_, serial)| serial);
+            changed |= current != Some(serial);
+            objects.push(Planned {
+                oid,
+                action: Action::Read,
+                class: class_name(&self.load_serial(oid, serial)?),
+                serial: Some(serial),
+                current,
+                changes: Vec::new(),
+                size: 0,
+            });
+        }
+        Ok(PlanDryRun {
+            objects,
+            changed,
+            created: plan.created.clone(),
+            garbage: plan.garbage.clone(),
+            notes: plan.notes.clone(),
+            provisional: plan.provisional,
+        })
+    }
+
+    /// Commit `plan` in one transaction with the description
+    /// `description`, and return its tid. An empty description fails with
+    /// `EmptyDescription`, and a plan with provisional oids with `Edit`,
+    /// before the transaction begins. A change of an object of the plan
+    /// since the plan read it fails with `Conflict`, and the call writes
+    /// nothing.
+    pub fn commit_plan(&self, plan: &Plan, description: &str) -> Result<Tid> {
+        check_commit(self.expert(), description)?;
+        check_provisional(plan)?;
+        self.write_plan(plan, description)
+    }
+}
+
+/// Refuse a plan with provisional oids.
+pub(crate) fn check_provisional(plan: &Plan) -> Result<()> {
+    if plan.provisional {
+        return Err(refused(
+            "the plan has provisional oids, for a dry run only: plan the operation again on a source that writes",
+        ));
+    }
+    Ok(())
+}
+
+/// Add a new object of the class `class` with the state `state` to the
+/// plan, and return its oid.
+fn create(work: &mut Work<'_>, class: &str, state: &Typed) -> Result<Oid> {
+    let Some((module, name)) = class.rsplit_once('.') else {
+        return Err(refused(format!(
+            "{class:?} is not the dotted name of a class"
+        )));
+    };
+    if (module, name) == BLOB_CLASS {
+        return Err(refused(
+            "a blob needs a file: Loupe does not create blobs",
+        ));
+    }
+    let node = value::node(state, &|target| work.class_of(target), 0).map_err(refused)?;
+    let record = new_record(module, name, &node)?;
+    let oid = work.new_oid(Some((module.to_owned(), name.to_owned())))?;
+    work.write(oid, record);
+    work.created.push(oid);
+    Ok(oid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_operation_reads_its_json_form() {
+        let operation: Operation = serde_json::from_value(serde_json::json!({
+            "op": "move",
+            "oid": "0x0e",
+            "serial": "0x03",
+            "from": {"container": "0x00", "serial": "0x03", "place": {"kind": "attribute", "at": "/data/d"}},
+            "to": {"container": "0x03", "serial": "0x03", "place": {"kind": "item", "id": "x"}},
+        }))
+        .unwrap();
+        assert_eq!(
+            operation,
+            Operation::Move {
+                oid: Oid(14),
+                serial: Tid(3),
+                from: Link {
+                    container: Oid(0),
+                    serial: Tid(3),
+                    place: Place::Attribute {
+                        at: "/data/d".into()
+                    },
+                },
+                to: Link {
+                    container: Oid(3),
+                    serial: Tid(3),
+                    place: Place::Item {
+                        id: "x".into(),
+                        meta_type: None
+                    },
+                },
+            }
+        );
+        let json = serde_json::to_value(&operation).unwrap();
+        assert_eq!(json["from"]["container"], "0x00");
+        let removal: Removal = serde_json::from_value(serde_json::json!("cascade")).unwrap();
+        assert_eq!(removal, Removal::Cascade);
+    }
+
+    #[test]
+    fn a_new_record_has_the_class_pickle_of_zodb() {
+        let state = Node::None;
+        let record = new_record("m", "Item", &state).unwrap();
+        assert_eq!(record, b"\x80\x03cm\nItem\nq\x00.\x80\x03N.");
+        assert!(new_record("", "Item", &state).is_err());
+        assert!(new_record("m\nx", "Item", &state).is_err());
+    }
+}

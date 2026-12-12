@@ -31,7 +31,7 @@
 //!   inside such a value: the edit would change both places;
 //! - a pointer that names no value.
 
-mod value;
+pub(crate) mod value;
 
 use std::collections::HashSet;
 
