@@ -326,7 +326,7 @@ The sealed dump (section 11) is not part of the format of a store: it is the ver
 
 ## Amendment (ZOE-377): a restore under a new key
 
-Status: proposed. It amends sections 7 and 11, and the command of ADR 0028.
+Status: accepted. It amends sections 7 and 11, and the command of ADR 0028.
 
 After a leak of a wrapping key, the way to a new data key is a restore of the sealed dumps into a new store (section 7). Without this amendment, `zoe restore` opens the dumps with the key that sealed them and wraps the data key of the new store under that same key. So the leaked key wraps the new data key first. `zoe rekey` then wraps it under the new key, but the old row stays in the free pages of `zoe.redb` until a compaction, and a holder of the leaked key and of a copy of the folder gets the new data key.
 

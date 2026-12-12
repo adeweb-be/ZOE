@@ -16,6 +16,11 @@
 //! - `zoe backup` of an encrypted store needs the key and writes sealed
 //!   dumps. `zoe restore` with a key makes an encrypted store from plain
 //!   dumps.
+//! - `zoe restore` opens sealed dumps with the key of the dumps and seals
+//!   the new store under the new key only: the store opens with the new
+//!   key and not with the key of the dumps, and no file of the store holds
+//!   the key id of the dumps. A wrong key of the dumps makes nothing. The
+//!   new key comes from the options and the variables of `zoe rekey`.
 //!
 //! The python test `test_zoe_encryption.py` checks the arguments of the
 //! process that `python -m zoe.serve` starts.
@@ -26,6 +31,9 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Output, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use zoe_core::crypt::WrappingKey;
+use zoe_core::{Oid, Options, Store, Tid};
 
 mod common;
 
@@ -729,4 +737,245 @@ fn backup_seals_the_dumps_of_an_encrypted_store_and_restore_seals_plain_dumps() 
     );
     let mut conn = server.client("1");
     assert_eq!(load(&mut conn, oid).unwrap().0, record(MARKER));
+}
+
+/// Return the key id of the key text `hex`: its bytes and its text.
+fn key_id(hex: &str) -> ([u8; 8], String) {
+    let id = WrappingKey::parse(hex.as_bytes()).unwrap().key_id();
+    (id.0, id.to_string())
+}
+
+/// Run `zoe backup` of the store `store` into `dumps`, with the variables
+/// `env`.
+fn dump(store: &Path, dumps: &Path, env: &[(&str, &str)]) {
+    let output = zoe(&["backup", "--path", s(store), "--to", s(dumps)], env);
+    assert_exit(&output, 0, "backup");
+}
+
+/// Run `zoe restore` from `dumps` into `target` with `keys`, the key
+/// options, and the variables `env`.
+fn restore(dumps: &Path, target: &Path, keys: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut args = vec!["restore", "--from", s(dumps), "--path", s(target)];
+    args.extend_from_slice(keys);
+    zoe(&args, env)
+}
+
+/// Run `zoe verify` on `store` with the key file `key_file`, or without a
+/// key.
+fn verify(store: &Path, key_file: Option<&Path>) -> Output {
+    let mut args = vec!["verify", "--path", s(store)];
+    if let Some(file) = key_file {
+        args.extend_from_slice(&["--encryption-key-file", s(file)]);
+    }
+    zoe(&args, &[])
+}
+
+/// Check that a restore into `target` made nothing.
+fn assert_no_target(target: &Path, what: &str) {
+    assert!(!target.exists(), "{what}: the target exists");
+    let mut work = target.as_os_str().to_owned();
+    work.push(".restore");
+    assert!(
+        !Path::new(&work).exists(),
+        "{what}: the work directory exists"
+    );
+}
+
+#[test]
+fn restore_opens_the_sealed_dumps_with_one_key_and_seals_the_new_store_under_another() {
+    let dir = fresh_dir("restore-new-key");
+    let (old, new) = (key_text(9), key_text(10));
+    let (old_file, new_file) = (dir.join("old"), dir.join("new"));
+    write_key(&old_file, &old);
+    write_key(&new_file, &new);
+    let ((old_id, old_text), (new_id, new_text)) = (key_id(&old), key_id(&new));
+    let store = dir.join("store");
+    let server = Server::start(
+        &["--path", s(&store), "--encryption-key-file", s(&old_file)],
+        &[],
+    );
+    let oid = commit_marker(&mut server.client("1"), 1);
+    drop(server);
+    let dumps = dir.join("dumps");
+    dump(&store, &dumps, &[("ZOE_ENCRYPTION_KEY_FILE", s(&old_file))]);
+    assert_sealed(&dumps, "in the dumps");
+    assert!(
+        !holders(&dumps, &old_id).is_empty(),
+        "no key id in the dumps"
+    );
+
+    // A wrong key of the dumps fails, and makes nothing.
+    let target = dir.join("target");
+    let keys = [
+        "--encryption-key-file",
+        s(&new_file),
+        "--new-key-file",
+        s(&new_file),
+    ];
+    let output = restore(&dumps, &target, &keys, &[]);
+    assert_exit(&output, 1, "restore with a wrong key of the dumps");
+    let text = stderr(&output);
+    assert!(text.contains("wrong key"), "{text}");
+    assert!(
+        text.contains(&old_text) && text.contains(&new_text),
+        "{text}"
+    );
+    assert_no_key(&streams(&output), &[&old, &new], "the output of restore");
+    assert_no_target(&target, "a wrong key of the dumps");
+
+    // The key of the dumps opens them, and the new key seals the new store.
+    let keys = [
+        "--encryption-key-file",
+        s(&old_file),
+        "--new-key-file",
+        s(&new_file),
+    ];
+    let output = restore(&dumps, &target, &keys, &[]);
+    assert_exit(&output, 0, "restore under a new key");
+    assert_no_key(&streams(&output), &[&old, &new], "the output of restore");
+    assert_sealed(&target, "after the restore under a new key");
+
+    // No file of the new store holds the key id of the dumps, so no row
+    // is wrapped under it. The row `encryption` names the new key.
+    let found = holders(&target, &old_id);
+    assert!(found.is_empty(), "the key id of the dumps is in {found:?}");
+    assert!(!holders(&target, &new_id).is_empty(), "no new key id");
+
+    let output = verify(&target, Some(&old_file));
+    assert_exit(&output, 1, "verify with the key of the dumps");
+    assert!(stderr(&output).contains("wrong key"), "{}", stderr(&output));
+    assert_exit(
+        &verify(&target, Some(&new_file)),
+        0,
+        "verify with the new key",
+    );
+    let server = Server::start(
+        &["--path", s(&target)],
+        &[("ZOE_ENCRYPTION_KEY", new.as_str())],
+    );
+    let mut conn = server.client("1");
+    assert_eq!(load(&mut conn, oid).unwrap().0, record(MARKER));
+}
+
+/// Make a store in `dir` with one record of the marker, encrypted under
+/// the key text `hex` or plain, and its dumps in `dumps`.
+fn dumped_store(dir: &Path, hex: Option<&str>, dumps: &Path) {
+    let options = Options {
+        encryption_key: hex.map(|hex| WrappingKey::parse(hex.as_bytes()).unwrap()),
+        ..Options::default()
+    };
+    let store = {
+        let _spawn = spawn_lock();
+        Store::open_with(dir, options).unwrap()
+    };
+    let mut txn = store.tpc_begin(b"", DESCRIPTION, b"").unwrap();
+    txn.store(Oid(0), Tid::ZERO, &record(MARKER)).unwrap();
+    txn.vote().unwrap();
+    txn.finish().unwrap();
+    drop(store);
+    match hex {
+        Some(hex) => dump(dir, dumps, &[("ZOE_ENCRYPTION_KEY", hex)]),
+        None => dump(dir, dumps, &[]),
+    }
+}
+
+#[test]
+fn restore_takes_the_key_of_the_new_store_as_rekey_takes_its_new_key() {
+    let dir = fresh_dir("restore-new-key-table");
+    let (old, new) = (key_text(11), key_text(12));
+    let (old_file, new_file) = (dir.join("old"), dir.join("new"));
+    write_key(&old_file, &old);
+    write_key(&new_file, &new);
+    let sealed = dir.join("sealed-dumps");
+    dumped_store(&dir.join("sealed"), Some(&old), &sealed);
+    let plain = dir.join("plain-dumps");
+    dumped_store(&dir.join("plain"), None, &plain);
+    let key_of_dumps = ["--encryption-key-file", s(&old_file)];
+    let check = |target: &Path, key_file: &Path, what: &str| {
+        assert_exit(&verify(target, Some(key_file)), 0, what);
+        assert_exit(&verify(target, None), 1, what);
+        assert_sealed(target, what);
+    };
+
+    // Both new key options are a usage error.
+    let target = dir.join("both");
+    let command = format!("cat {}", s(&new_file));
+    let keys = [
+        "--encryption-key-file",
+        s(&old_file),
+        "--new-key-file",
+        s(&new_file),
+        "--new-key-command",
+        &command,
+    ];
+    assert_exit(&restore(&sealed, &target, &keys, &[]), 2, "both new keys");
+    assert_no_target(&target, "both new keys");
+    // Two variables of the new key fail.
+    let env = [
+        ("ZOE_NEW_ENCRYPTION_KEY_FILE", s(&new_file)),
+        ("ZOE_NEW_ENCRYPTION_KEY", new.as_str()),
+    ];
+    let output = restore(&sealed, &target, &key_of_dumps, &env);
+    assert_exit(&output, 1, "two variables of the new key");
+    assert_no_key(&streams(&output), &[&old, &new], "the output of restore");
+    assert_no_target(&target, "two variables of the new key");
+
+    // The command and each variable give the new key.
+    let target = dir.join("command");
+    let mut keys = key_of_dumps.to_vec();
+    keys.extend_from_slice(&["--new-key-command", &command]);
+    assert_exit(&restore(&sealed, &target, &keys, &[]), 0, "a command");
+    check(&target, &new_file, "a new key of a command");
+    let variables = [
+        ("ZOE_NEW_ENCRYPTION_KEY_FILE", s(&new_file)),
+        ("ZOE_NEW_ENCRYPTION_KEY_COMMAND", command.as_str()),
+        ("ZOE_NEW_ENCRYPTION_KEY", new.as_str()),
+    ];
+    for (name, value) in variables {
+        let target = dir.join(name);
+        let output = restore(&sealed, &target, &key_of_dumps, &[(name, value)]);
+        assert_exit(&output, 0, name);
+        check(&target, &new_file, name);
+    }
+
+    // A new key equal to the key of the dumps.
+    let target = dir.join("same");
+    let keys = [
+        "--encryption-key-file",
+        s(&old_file),
+        "--new-key-file",
+        s(&old_file),
+    ];
+    assert_exit(&restore(&sealed, &target, &keys, &[]), 0, "the same key");
+    check(&target, &old_file, "the same key");
+
+    // Sealed dumps with a new key and no key of the dumps fail.
+    let target = dir.join("no-key");
+    let keys = ["--new-key-file", s(&new_file)];
+    let output = restore(&sealed, &target, &keys, &[]);
+    assert_exit(&output, 1, "sealed dumps without their key");
+    assert!(stderr(&output).contains("encrypted"), "{}", stderr(&output));
+    assert_no_target(&target, "sealed dumps without their key");
+
+    // Plain dumps and a new key alone give a store under the new key.
+    let target = dir.join("plain-new");
+    assert_exit(&restore(&plain, &target, &keys, &[]), 0, "plain dumps");
+    check(&target, &new_file, "plain dumps and a new key");
+    // Plain dumps take no key of the dumps.
+    let target = dir.join("plain-both");
+    let keys = [
+        "--encryption-key-file",
+        s(&old_file),
+        "--new-key-file",
+        s(&new_file),
+    ];
+    let output = restore(&plain, &target, &keys, &[]);
+    assert_exit(&output, 1, "plain dumps with a key of the dumps");
+    assert!(stderr(&output).contains("plain"), "{}", stderr(&output));
+    assert_no_key(&streams(&output), &[&old, &new], "the output of restore");
+    assert_no_target(&target, "plain dumps with a key of the dumps");
+    let env = [("ZOE_ENCRYPTION_KEY", old.as_str())];
+    let output = restore(&plain, &target, &["--new-key-file", s(&new_file)], &env);
+    assert_exit(&output, 1, "plain dumps with a variable of the key");
+    assert_no_target(&target, "plain dumps with a variable of the key");
 }
