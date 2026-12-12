@@ -33,7 +33,7 @@ use zoe_core::Oid;
 use zoe_pickle::btrees::{self, BucketNodes, Class, Family, KeyType, Shape, TreeNodes, ValueType};
 use zoe_pickle::{Bytes, Global, Node, Tree, Tuple, Unicode};
 
-use crate::crud::{Link, Work, new_record, refused};
+use crate::crud::{Link, Note, Work, new_record, refused};
 use crate::edit::value::{int_node, reference_node};
 use crate::{Error, Result, path, text};
 
@@ -211,10 +211,10 @@ pub(crate) fn remove(
         remove_key(work, &ids, id)?;
         if walk(work, &ids)?.is_empty() {
             remove_key(work, &index, &meta_type)?;
-            work.note(format!(
-                "the ids of the meta type {meta_type} ({}) leave _mt_index: pack removes them",
-                oid.repr()
-            ));
+            work.note(Note::EmptyMetaType {
+                meta_type: meta_type.clone(),
+                ids: oid,
+            });
         }
         found = Some(meta_type);
     }
@@ -255,10 +255,7 @@ fn folder(work: &mut Work<'_>, link: &Link) -> Result<Folder> {
     if path::attribute(&resolver, state, "__annotations__").is_some()
         || path::attribute(&resolver, state, "_ordering").is_some()
     {
-        work.note(format!(
-            "the folder {} can keep an order of plone.folder: the write does not change it, so the order is stale",
-            oid.repr()
-        ));
+        work.note(Note::StaleOrder { folder: oid });
     }
     Ok(folder)
 }
@@ -537,11 +534,10 @@ fn remove_key(work: &mut Work<'_>, bt: &Btree, key: &str) -> Result<Node> {
             }
             let next = bucket.next.clone();
             rewrite(work, oid, &record, &btrees::bucket_node(bucket))?;
-            work.note(format!(
-                "the empty bucket {} leaves the BTree {}: pack removes it",
-                oid.repr(),
-                bt.root.repr()
-            ));
+            work.note(Note::EmptyBucket {
+                bucket: oid,
+                tree: bt.root,
+            });
             let depth = path.len();
             let (upper, last) = path.split_at_mut(depth - 1);
             let parent = &mut last[0];

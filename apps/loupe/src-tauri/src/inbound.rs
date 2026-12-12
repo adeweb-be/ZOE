@@ -41,7 +41,7 @@ enum Inbound {
     #[default]
     Building,
     /// The index is open.
-    Ready(ReverseIndex),
+    Ready(Arc<ReverseIndex>),
     /// The job failed.
     Failed(Failure),
 }
@@ -80,9 +80,18 @@ impl Indexes {
         let mut current = self.current();
         if current.open == open {
             current.inbound = match outcome {
-                Ok(index) => Inbound::Ready(index),
+                Ok(index) => Inbound::Ready(Arc::new(index)),
                 Err(error) => Inbound::Failed(error.into()),
             };
+        }
+    }
+
+    /// Return the index of the open folder, when its job has opened it.
+    /// A delete checks that it is at the last tid.
+    pub(crate) fn ready(&self) -> Option<Arc<ReverseIndex>> {
+        match &self.current().inbound {
+            Inbound::Ready(index) => Some(Arc::clone(index)),
+            _ => None,
         }
     }
 }
@@ -216,7 +225,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            serde_json::to_value(reply(&Inbound::Ready(index), Oid(1))).unwrap(),
+            serde_json::to_value(reply(&Inbound::Ready(Arc::new(index)), Oid(1))).unwrap(),
             serde_json::json!({"state": "ready", "tid": "0x10", "sources": ["0x00"]})
         );
         drop(folder);

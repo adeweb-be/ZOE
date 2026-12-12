@@ -292,6 +292,76 @@ export interface Committed {
 }
 
 /**
+ * Where a container holds a reference: a JSON pointer of its state (an
+ * attribute or the key of a mapping), or the item `id` of a folder with
+ * the data structures of `BTreeFolder2`, Plone-aware.
+ */
+export type Place =
+  | { kind: "attribute"; at: string }
+  | { kind: "item"; id: string; meta_type?: string | null };
+
+/** A container, at the serial that the pane read, and a place in it. */
+export interface Link {
+  container: string;
+  serial: string;
+  place: Place;
+}
+
+/**
+ * What a delete does: remove the reference only, delete the object, or
+ * delete it with the objects that the delete leaves without a reference.
+ */
+export type Removal = "unlink" | "delete" | "cascade";
+
+/** A create, a delete, a move or a copy. */
+export type Operation =
+  | { op: "create"; class: string; state: Typed; link: Link | null }
+  | {
+      op: "delete";
+      oid: string;
+      serial: string;
+      link: Link | null;
+      removal: Removal;
+    }
+  | { op: "move"; oid: string; serial: string; from: Link; to: Link }
+  | { op: "copy"; oid: string; serial: string; to: Link };
+
+/** One object of the plan of an operation. */
+export interface Planned {
+  oid: string;
+  action: "create" | "update" | "delete" | "read";
+  class: string | null;
+  /** The serial that the plan read, or null for a new object. */
+  serial: string | null;
+  /** The serial of the current record, or null for none. */
+  current: string | null;
+  changes: Change[];
+  size: number;
+}
+
+/** What the commit of an operation would change. */
+export interface PlanDryRun {
+  objects: Planned[];
+  /** True when another transaction changed an object of the plan. */
+  changed: boolean;
+  /** The new objects of the operation, with provisional oids. */
+  created: string[];
+  /** The objects that nothing refers to after the operation, or null when the plan cannot tell. */
+  garbage: string[] | null;
+  /** What the operator must know. */
+  notes: PlanNote[];
+  provisional: boolean;
+}
+
+/** A note of a plan: a kind with parameters. */
+export type PlanNote =
+  | { kind: "staleOrder"; folder: string }
+  | { kind: "emptyBucket"; bucket: string; tree: string }
+  | { kind: "emptyMetaType"; meta_type: string; ids: string }
+  | { kind: "sharedCopy"; copy: string; original: string; references: number }
+  | { kind: "noId"; oid: string };
+
+/**
  * What the undo of a transaction does with one object: `current` is a
  * plain undo, `merge` goes through the merge tiers of the store, and
  * `fails` stops the undo.
@@ -455,6 +525,21 @@ export const commit = (
   request: ChangeRequest,
   description: string,
 ) => invoke<Committed>("commit", { oid, serial, request, description });
+
+/**
+ * Return what the commit of `operation` would change. The plan has
+ * provisional oids. A delete fails with `indexNotCurrent` while the index
+ * job runs, and with `referenced` while other objects refer to the object.
+ */
+export const planDryRun = (operation: Operation) =>
+  invoke<PlanDryRun>("plan_dry_run", { operation });
+
+/**
+ * Commit `operation` in one transaction with `description`. A change of
+ * an object of the plan since the pane read it fails with `conflict`.
+ */
+export const planCommit = (operation: Operation, description: string) =>
+  invoke<Committed>("plan_commit", { operation, description });
 
 /**
  * Return the pack watermark of the open folder: a transaction at or

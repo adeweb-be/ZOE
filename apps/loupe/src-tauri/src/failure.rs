@@ -85,6 +85,13 @@ pub(crate) enum Failure {
     /// the object that stops it, or null, and `reason` the reason of the
     /// store.
     UndoRefused { oid: Option<String>, reason: String },
+    /// A delete needs the reverse-reference index at the last tid `last`,
+    /// and the index is at the tid `index`, or absent (null): its job runs,
+    /// or the source is a server. The delete wrote nothing.
+    IndexNotCurrent { index: Option<String>, last: String },
+    /// Objects that stay refer to the object `oid` that the operation
+    /// deletes: the oids of `sources`. The operation wrote nothing.
+    Referenced { oid: String, sources: Vec<String> },
     /// Another error. `message` is the text of the error, for a report.
     Other { message: String },
 }
@@ -145,6 +152,14 @@ impl From<Error> for Failure {
             Error::Undo { oid, reason } => Failure::UndoRefused {
                 oid: oid.map(oid_repr),
                 reason,
+            },
+            Error::IndexNotCurrent { index, last } => Failure::IndexNotCurrent {
+                index: index.map(tid_repr),
+                last: tid_repr(last),
+            },
+            Error::Referenced { oid, sources } => Failure::Referenced {
+                oid: oid_repr(oid),
+                sources: sources.into_iter().map(oid_repr).collect(),
             },
             other => Failure::other(other),
         }
@@ -253,6 +268,34 @@ mod tests {
                 serde_json::json!({ "kind": kind })
             );
         }
+    }
+
+    #[test]
+    fn a_refused_delete_names_the_index_or_the_sources() {
+        let failure = Failure::from(Error::IndexNotCurrent {
+            index: Some(Tid(0x10)),
+            last: Tid(0x20),
+        });
+        assert_eq!(
+            serde_json::to_value(failure).unwrap(),
+            serde_json::json!({"kind": "indexNotCurrent", "index": "0x10", "last": "0x20"})
+        );
+        let failure = Failure::from(Error::IndexNotCurrent {
+            index: None,
+            last: Tid(0x20),
+        });
+        assert_eq!(
+            serde_json::to_value(failure).unwrap(),
+            serde_json::json!({"kind": "indexNotCurrent", "index": null, "last": "0x20"})
+        );
+        let failure = Failure::from(Error::Referenced {
+            oid: Oid(1),
+            sources: vec![Oid(5), Oid(7)],
+        });
+        assert_eq!(
+            serde_json::to_value(failure).unwrap(),
+            serde_json::json!({"kind": "referenced", "oid": "0x01", "sources": ["0x05", "0x07"]})
+        );
     }
 
     #[test]

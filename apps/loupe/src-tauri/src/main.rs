@@ -646,6 +646,8 @@ fn main() {
             write::field,
             write::dry_run,
             write::commit,
+            write::plan_dry_run,
+            write::plan_commit,
             write::undo_floor,
             write::undo_preview,
             write::undo

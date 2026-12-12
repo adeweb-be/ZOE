@@ -196,12 +196,63 @@ pub struct Plan {
     /// object that no container links, or that an unlink leaves alone.
     /// `None` when the plan cannot tell, without a current index.
     pub garbage: Option<Vec<Oid>>,
-    /// What the operator must know: a folder order that the write leaves
-    /// stale, records that a folder write leaves without a reference, a
-    /// copy that shares the objects below it.
-    pub notes: Vec<String>,
+    /// What the operator must know.
+    pub notes: Vec<Note>,
     /// True for a plan with provisional oids, for a dry run only.
     pub provisional: bool,
+}
+
+/// What the operator must know about a plan.
+///
+/// In JSON, `kind` names the note, and the oids are in ZODB form.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Note {
+    /// The folder can keep an order of `plone.folder` in its annotations.
+    /// The write does not change it, so the order is stale.
+    StaleOrder {
+        /// The folder.
+        #[serde(serialize_with = "serialize_oid")]
+        folder: Oid,
+    },
+    /// A removal empties a bucket, which leaves its BTree. Nothing refers
+    /// to it after the commit, and pack removes it.
+    EmptyBucket {
+        /// The bucket.
+        #[serde(serialize_with = "serialize_oid")]
+        bucket: Oid,
+        /// The root of its BTree.
+        #[serde(serialize_with = "serialize_oid")]
+        tree: Oid,
+    },
+    /// A removal empties the ids of a meta type, which leave `_mt_index`.
+    /// Nothing refers to them after the commit, and pack removes them.
+    EmptyMetaType {
+        /// The meta type.
+        meta_type: String,
+        /// The `OIBTree` of its ids.
+        #[serde(serialize_with = "serialize_oid")]
+        ids: Oid,
+    },
+    /// The copy refers to the same objects as the original: Loupe copies
+    /// one record.
+    SharedCopy {
+        /// The copy.
+        #[serde(serialize_with = "serialize_oid")]
+        copy: Oid,
+        /// The original.
+        #[serde(serialize_with = "serialize_oid")]
+        original: Oid,
+        /// The number of strong references of the record.
+        references: usize,
+    },
+    /// The state of the object has no str `id`, so the object keeps its
+    /// id in a folder.
+    NoId {
+        /// The object.
+        #[serde(serialize_with = "serialize_oid")]
+        oid: Oid,
+    },
 }
 
 /// What the commit does with a record.
@@ -264,7 +315,7 @@ pub struct PlanDryRun {
     #[serde(serialize_with = "serialize_garbage")]
     pub garbage: Option<Vec<Oid>>,
     /// What the operator must know.
-    pub notes: Vec<String>,
+    pub notes: Vec<Note>,
     /// True for a plan with provisional oids.
     pub provisional: bool,
 }
@@ -302,7 +353,7 @@ pub(crate) struct Work<'e> {
     /// The class of each new oid.
     new: BTreeMap<Oid, Option<(String, String)>>,
     created: Vec<Oid>,
-    notes: Vec<String>,
+    notes: Vec<Note>,
 }
 
 impl<'e> Work<'e> {
@@ -385,7 +436,7 @@ impl<'e> Work<'e> {
     }
 
     /// Add a note for the operator.
-    pub(crate) fn note(&mut self, note: String) {
+    pub(crate) fn note(&mut self, note: Note) {
         if !self.notes.contains(&note) {
             self.notes.push(note);
         }
@@ -517,10 +568,7 @@ impl<'e> Work<'e> {
                 Ok(())
             }
             _ => {
-                self.note(format!(
-                    "oid {}: the state has no str id, so the object keeps its id",
-                    oid.repr()
-                ));
+                self.note(Note::NoId { oid });
                 Ok(())
             }
         }
@@ -806,12 +854,11 @@ impl dyn Editor + '_ {
                 work.write(copy, record);
                 work.created.push(copy);
                 if !shared.is_empty() {
-                    work.note(format!(
-                        "the copy {} refers to the same {} objects as oid {}: Loupe copies one record",
-                        copy.repr(),
-                        shared.len(),
-                        oid.repr()
-                    ));
+                    work.note(Note::SharedCopy {
+                        copy,
+                        original: *oid,
+                        references: shared.len(),
+                    });
                 }
                 work.link(to, copy, None)?;
                 vec![copy]

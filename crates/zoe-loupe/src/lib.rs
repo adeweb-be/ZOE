@@ -56,7 +56,7 @@ mod write;
 use zoe_core::{Oid, Tid, ZoeError};
 
 pub use crud::{
-    Action, Link, NewOids, Operation, Place, Plan, PlanDryRun, Planned, Removal, Stored,
+    Action, Link, NewOids, Note, Operation, Place, Plan, PlanDryRun, Planned, Removal, Stored,
 };
 pub use diff::Change;
 pub use edit::{Edit, Field, Typed};
