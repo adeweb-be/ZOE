@@ -25,15 +25,38 @@ The test checks:
 - the uid of a scale equals the uid of stock plone.scale for the same
   parameters, when plone.scale is importable; else that test is skipped,
   and its reason names plone.scale.
+
+The tests of the saves add `Content`s, simple items of OFS, to a folder of
+a Zope application in one transaction, as an import does, and call the
+subscriber of the saves for the added and the modified event of each. They
+run the worker in the thread of the test. They check:
+
+- a transaction that saves 2,500 objects with an image commits, and stages
+  one message that names each object once, with its path;
+- the worker makes the scales of the allowed sizes of each object of the
+  message, then acknowledges it;
+- a transaction whose objects pass the bound of the payload of a message
+  commits: the message names the first objects, up to the bound, and the
+  objects left out get their scales at their first GET;
+- a save in a later hook of the commit is left out of the message;
+- a payload that does not decode gives the objects before its bad bytes,
+  and the worker acknowledges it.
 """
+
+import logging
 
 import pytest
 import transaction
 import ZODB
 from DateTime import DateTime
+from OFS.Application import Application
+from OFS.Folder import Folder
+from OFS.SimpleItem import SimpleItem
 from persistent import Persistent
+from zope.lifecycleevent import ObjectAddedEvent, ObjectModifiedEvent
 
 import zoe
+import zoe.outbox
 from zoe.plone import scales
 
 # The time of the upload of the first picture, in seconds since the epoch.
@@ -42,6 +65,16 @@ UPLOAD = 1_700_000_000.25
 WIDTH, HEIGHT = 1200, 800
 # The allowed sizes of the site of the test: (name, width, height).
 ALLOWED = [("large", 800, 65536), ("preview", 400, 65536), ("thumb", 128, 128)]
+# The number of objects that an import saves in one transaction.
+IMPORT = 2_500
+# The id of a folder whose paths are long: about 130 of its objects fill
+# the payload of a message.
+LONG_FOLDER = "folder-" + "x" * 8_000
+# The number of objects that an import into `LONG_FOLDER` saves.
+OVER = 200
+# The bytes of an object in a payload, before its path: its oid and the
+# length of its path.
+ENTRY = 12
 
 
 class Picture:
@@ -64,6 +97,16 @@ class Item(Persistent):
     """A content object with one image field."""
 
     def __init__(self, picture):
+        self.title = "An item"
+        self.image = picture
+
+
+class Content(SimpleItem):
+    """A content object with one image field, in a folder of a Zope
+    application."""
+
+    def __init__(self, name, picture):
+        self.id = name
         self.title = "An item"
         self.image = picture
 
@@ -128,6 +171,17 @@ def plone_parts(monkeypatch):
         lambda width, height, parameters: size_of(width, height, parameters),
     )
     monkeypatch.setattr(scales, "_allowed_sizes", lambda: list(ALLOWED))
+
+
+@pytest.fixture
+def image_fields(monkeypatch):
+    """Give the subscriber of the saves and the worker the image fields of
+    a `Content`: plone.dexterity is not installed."""
+    monkeypatch.setattr(
+        scales,
+        "_image_fields",
+        lambda obj: ["image"] if getattr(obj, "image", None) else [],
+    )
 
 
 @pytest.fixture
@@ -462,3 +516,176 @@ def test_the_uid_of_a_scale_names_its_field_and_its_width():
     # The modification time is part of the uid.
     later = scales.ScaleStorage(object(), lambda: 1_700_000_000_251)
     assert later.hash_key(**box(400, 65536)) != storage.hash_key(**box(400, 65536))
+
+
+def application(db, folder="folder"):
+    """Commit a Zope application with an empty folder `folder`."""
+    with db.transaction() as conn:
+        app = Application()
+        conn.root()["Application"] = app
+        app._setObject(folder, Folder(folder))
+
+
+def import_contents(db, count, folder="folder"):
+    """Add `count` `Content`s to the folder `folder` in one transaction, as
+    an import does, and call the subscriber of the saves for the added and
+    the modified event of each. Return the oid and the path of each object,
+    in the order of the saves."""
+    with db.transaction() as conn:
+        container = conn.root()["Application"][folder]
+        saved = []
+        for number in range(count):
+            name = f"item-{number}"
+            picture = Picture(b"picture %d" % number, UPLOAD)
+            container._setObject(name, Content(name, picture), set_owner=False)
+            obj = container[name]
+            scales.saved(obj, ObjectAddedEvent(obj))
+            scales.saved(obj, ObjectModifiedEvent(obj))
+            saved.append((obj._p_oid, "/".join(obj.getPhysicalPath())))
+    return saved
+
+
+def objects_of(payload):
+    """Return the oid and the path of each object that the payload of a
+    message names, as the specification gives it: for each object, the 8
+    bytes of its oid, the length of its path in 4 bytes, big-endian, then
+    the path in UTF-8."""
+    objects = []
+    start = 0
+    while start < len(payload):
+        length = int.from_bytes(payload[start + 8 : start + ENTRY], "big")
+        path = payload[start + ENTRY : start + ENTRY + length]
+        assert len(path) == length
+        objects.append((payload[start : start + 8], path.decode("utf-8")))
+        start += ENTRY + length
+    return objects
+
+
+def work(db):
+    """Run the worker of `db` in the thread of the test, until a read of
+    its consumer gives no message."""
+    worker = scales._Worker(db, db)
+    consumer = zoe.outbox.Consumer(db.storage, scales.TOPIC, scales.CONSUMER)
+    try:
+        while worker._turn(consumer):
+            pass
+    finally:
+        worker.stop()
+
+
+def allowed(item):
+    """The uids of the scales of the allowed sizes of `item`, sorted."""
+    return sorted(
+        adapter(item).hash_key(**box(width, height)) for _, width, height in ALLOWED
+    )
+
+
+@pytest.mark.usefixtures("plone_parts", "image_fields")
+def test_a_save_of_2500_images_in_one_transaction_commits_with_one_message(db):
+    application(db)
+    consumer = zoe.outbox.Consumer(db.storage, scales.TOPIC, b"test")
+    consumer.subscribe()
+    saved = import_contents(db, IMPORT)
+    messages = consumer.read()
+    assert [tid for tid, _index, _payload in messages] == [db.storage.lastTransaction()]
+    [(_tid, _index, payload)] = messages
+    assert len(payload) <= zoe.outbox.MAX_PAYLOAD
+    # Each object once, with its path, in the order of the saves.
+    assert objects_of(payload) == saved
+
+
+@pytest.mark.usefixtures("plone_parts", "image_fields")
+def test_the_worker_makes_the_scales_of_each_object_of_the_message(db):
+    application(db)
+    zoe.outbox.Consumer(db.storage, scales.TOPIC, scales.CONSUMER).subscribe()
+    saved = import_contents(db, IMPORT)
+    work(db)
+    with db.transaction() as conn:
+        for oid, _path in saved:
+            item = conn.get(oid)
+            assert values_of(db, oid, item._p_serial) == allowed(item)
+    # The worker acknowledged the message.
+    consumer = zoe.outbox.Consumer(db.storage, scales.TOPIC, scales.CONSUMER)
+    assert consumer.read() == []
+
+
+@pytest.mark.usefixtures("plone_parts", "image_fields")
+def test_the_objects_past_the_bound_of_a_message_get_their_scales_at_a_get(db):
+    application(db, LONG_FOLDER)
+    zoe.outbox.Consumer(db.storage, scales.TOPIC, scales.CONSUMER).subscribe()
+    consumer = zoe.outbox.Consumer(db.storage, scales.TOPIC, b"test")
+    consumer.subscribe()
+    saved = import_contents(db, OVER, LONG_FOLDER)
+
+    # The transaction commits with one message, within the bound.
+    [(tid, _index, payload)] = consumer.read()
+    assert tid == db.storage.lastTransaction()
+    assert len(payload) <= zoe.outbox.MAX_PAYLOAD
+    # The message names the first objects. The next one would pass the
+    # bound, so the subscriber left it out, and each object after it.
+    named = objects_of(payload)
+    assert named == saved[: len(named)]
+    left = saved[len(named) :]
+    assert named and left
+    first_left = ENTRY + len(left[0][1].encode("utf-8"))
+    assert len(payload) + first_left > zoe.outbox.MAX_PAYLOAD
+
+    work(db)
+    with db.transaction() as conn:
+        for oid, _path in named:
+            item = conn.get(oid)
+            assert values_of(db, oid, item._p_serial) == allowed(item)
+        for oid, _path in left:
+            item = conn.get(oid)
+            assert values_of(db, oid, item._p_serial) == []
+            # The first GET of the scale URL of an allowed size makes it.
+            uid = adapter(item).hash_key(**box(400, 65536))
+            served = scales.ScaleStorage(item, None).get_or_generate(uid)
+            assert served["data"].data == scale_bytes(
+                item.image, size_of(WIDTH, HEIGHT, box(400, 65536))
+            )
+            assert values_of(db, oid, item._p_serial) == [uid]
+            assert_no_change(conn, item)
+
+
+@pytest.mark.usefixtures("plone_parts", "image_fields")
+def test_a_save_in_a_later_hook_of_the_commit_is_left_out(db):
+    application(db)
+    consumer = zoe.outbox.Consumer(db.storage, scales.TOPIC, b"test")
+    consumer.subscribe()
+
+    with db.transaction() as conn:
+        container = conn.root()["Application"]["folder"]
+
+        def add(name):
+            picture = Picture(name.encode(), UPLOAD)
+            container._setObject(name, Content(name, picture), set_owner=False)
+            scales.saved(container[name], ObjectAddedEvent(container[name]))
+
+        add("first")
+        conn.transaction_manager.get().addBeforeCommitHook(add, ("late",))
+
+    [(_tid, _index, payload)] = consumer.read()
+    assert [path for _oid, path in objects_of(payload)] == ["/folder/first"]
+
+
+def test_a_payload_that_does_not_decode_gives_the_objects_before_it(caplog):
+    oid = b"\x00" * 7 + b"\x01"
+    good = oid + (5).to_bytes(4, "big") + b"/a/b1"
+    # An object without the length of its path.
+    bad = b"\x00" * 7 + b"\x02" + b"/a/b2"
+    with caplog.at_level(logging.WARNING, logger="zoe.plone.scales"):
+        assert scales._objects(good + bad) == [(oid, "/a/b1")]
+        assert scales._objects(good[:-1]) == []
+    assert "does not decode" in caplog.text
+
+
+@pytest.mark.usefixtures("plone_parts", "image_fields")
+def test_the_worker_acknowledges_a_message_that_does_not_decode(db):
+    application(db)
+    zoe.outbox.Consumer(db.storage, scales.TOPIC, scales.CONSUMER).subscribe()
+    with db.transaction() as conn:
+        zoe.outbox.put(conn, scales.TOPIC, b"\x00" * 7 + b"\x01/folder/item")
+    work(db)
+    consumer = zoe.outbox.Consumer(db.storage, scales.TOPIC, scales.CONSUMER)
+    assert consumer.read() == []
