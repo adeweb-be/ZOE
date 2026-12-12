@@ -44,6 +44,10 @@ path = "src/main.rs"
 name = "mcp"
 required-features = ["serve"]
 
+[[test]]
+name = "mcp_http"
+required-features = ["serve"]
+
 [dependencies]
 clap.workspace = true
 serde_json.workspace = true
@@ -80,6 +84,9 @@ zoe-wire = { workspace = true, optional = true }
 # The reader of the files of `zoe export --parquet`.
 parquet.workspace = true
 rmpv.workspace = true
+# The client of rmcp over streamable HTTP, the reference client of
+# `tests/mcp_http.rs`.
+rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest"] }
 serde.workspace = true
 serde_json.workspace = true
 # The server mode of Loupe, in `tests/loupe_server.rs`.

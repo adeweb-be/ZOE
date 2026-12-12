@@ -1,8 +1,11 @@
-//! A client of `zoe mcp` over its stdio, and a small store for its tests.
+//! A client of `zoe mcp` over its stdio, a small store for its tests, and a
+//! reader of the feed of the admin port.
 
 use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use zoe_core::{Oid, Tid};
@@ -47,6 +50,8 @@ pub struct Session {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
+    /// The result of the `initialize` request.
+    pub initialized: Value,
 }
 
 impl Session {
@@ -77,6 +82,7 @@ impl Session {
             stdin,
             stdout,
             next_id: 0,
+            initialized: Value::Null,
         };
         let init = session.request(
             "initialize",
@@ -90,6 +96,7 @@ impl Session {
             init["result"]["capabilities"]["tools"].is_object(),
             "{init}"
         );
+        session.initialized = init["result"].clone();
         session.notify("notifications/initialized", json!({}));
         session
     }
@@ -123,6 +130,23 @@ impl Session {
         }
     }
 
+    /// Read the messages until the notification `method`, and return its
+    /// params. Skip the other messages. A reply to a request that `request`
+    /// did not read is lost.
+    pub fn notification(&mut self, method: &str) -> Value {
+        loop {
+            let mut line = String::new();
+            assert!(
+                self.stdout.read_line(&mut line).unwrap() > 0,
+                "zoe mcp stopped"
+            );
+            let message: Value = serde_json::from_str(&line).unwrap();
+            if message["method"] == method && message.get("id").is_none() {
+                return message["params"].clone();
+            }
+        }
+    }
+
     /// Call a tool. Return whether it failed, and its result as JSON: the
     /// structured content, or the JSON of its first text.
     pub fn call(&mut self, tool: &str, arguments: Value) -> (bool, Value) {
@@ -138,6 +162,40 @@ impl Session {
         };
         (failed, value)
     }
+}
+
+/// Read the first `count` lines of the feed of `storage` on the admin port
+/// `admin`, from the tid 0: the lines of the first `count` transactions,
+/// each with its line feed. Skip the heartbeats.
+pub fn feed_lines(admin: SocketAddr, storage: &str, count: usize) -> Vec<String> {
+    let wait = Duration::from_secs(30);
+    let mut stream = TcpStream::connect_timeout(&admin, wait).unwrap();
+    stream.set_read_timeout(Some(wait)).unwrap();
+    write!(
+        stream,
+        "GET /feed?storage={storage}&from=0x00 HTTP/1.1\r\nHost: zoe\r\n\r\n"
+    )
+    .unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert!(line.starts_with("HTTP/1.1 200"), "{line}");
+    loop {
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        if line.trim_end().is_empty() {
+            break;
+        }
+    }
+    let mut lines = Vec::new();
+    while lines.len() < count {
+        line.clear();
+        assert!(reader.read_line(&mut line).unwrap() > 0, "the feed ended");
+        if line != "\n" {
+            lines.push(line.clone());
+        }
+    }
+    lines
 }
 
 impl Drop for Session {
