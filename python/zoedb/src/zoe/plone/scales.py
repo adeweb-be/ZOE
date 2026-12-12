@@ -27,17 +27,23 @@ GET or a HEAD that makes a scale commits no record.
   takes the code of `AnnotationStorage`, unchanged. A fork of ZOE keeps
   derivations: it reads the scales of its base and puts its own.
 
-The save of a Dexterity object with an image (`saved`) stages a message on
-the topic `zoe.plone.scales` (`TOPIC`) of the outbox: the 8 bytes of the
-oid, then the physical path in UTF-8. Each process subscribes the consumer
-`zoe.plone.scales` (`CONSUMER`) when a database opens, and runs a worker
-thread for each database whose storage has the derivations, the outbox and
-the KV namespaces. A worker works while it holds the lease of its storage,
-a key of the ephemeral namespace `zoe.plone.scales.lease` (`LEASE`), so
-one thread of the cluster works at a time. For each object of a message,
-it carries to the current record the values of the older records whose uid
-still holds, makes the scales of the allowed sizes that the record lacks,
-then acknowledges the message.
+The save of a Dexterity object with an image (`saved`) adds the object to
+the message of its transaction. A hook before the commit stages the
+message on the topic `zoe.plone.scales` (`TOPIC`) of the outbox, one for
+each transaction and connection: for each object, once, the 8 bytes of
+its oid, the length of its physical path in UTF-8 in 4 bytes, big-endian,
+then the path. The payload stays within `zoe.outbox.MAX_PAYLOAD`, the
+bound of the payloads of a transaction. When an object would pass it, the
+message takes no more objects. An object that the message does not take
+gets its scales at its first GET, as for a miss. Each process subscribes
+the consumer `zoe.plone.scales` (`CONSUMER`) when a database opens, and
+runs a worker thread for each database whose storage has the derivations,
+the outbox and the KV namespaces. A worker works while it holds the lease
+of its storage, a key of the ephemeral namespace `zoe.plone.scales.lease`
+(`LEASE`), so one thread of the cluster works at a time. For each object
+of the messages of a read, it carries to the current record the values of
+the older records whose uid still holds, makes the scales of the allowed
+sizes that the record lacks, then acknowledges the messages.
 
 `install()` registers the adapter, the subscriber of the saves and the
 subscriber of the open of a database; `scales.zcml` and
@@ -110,6 +116,9 @@ POLL = 0.5
 BACKOFF = 30.0
 # The longest wait of `uninstall` for each worker, in seconds.
 STOP_WAIT = 10.0
+# The bytes of an object in a message before its path: its oid and the
+# length of its path.
+ENTRY = 12
 
 # The state of an object that the current transaction changed or added:
 # it has no committed record.
@@ -652,9 +661,88 @@ def _works_on(db):
     )
 
 
+class _Saves:
+    """The objects with an image that one transaction saved through one
+    connection: the message of the transaction. A hook before the commit
+    stages it."""
+
+    def __init__(self, jar):
+        self._jar = jar
+        # The path of each object in UTF-8, by oid, in the order of the
+        # saves.
+        self._paths = {}
+        # The length of the payload.
+        self._size = 0
+        # The oids of the objects that the message does not take.
+        self._left_out = set()
+        self._full = False
+        self._staged = False
+
+    def add(self, oid, path):
+        """Add the object `oid` at `path` to the message. A full message
+        takes no object. A new save of an object in the message changes
+        its path."""
+        if self._staged:
+            # A later hook of the commit saved the object.
+            logger.info(
+                "scales: a save after the message of its transaction; the"
+                " scales of %s come at their first GET",
+                path,
+            )
+            return
+        path = path.encode("utf-8")
+        old = self._paths.get(oid)
+        if old is None:
+            size = self._size + ENTRY + len(path)
+        else:
+            size = self._size - len(old) + len(path)
+        if self._full or size > zoe.outbox.MAX_PAYLOAD:
+            self._full = True
+            if old is None:
+                self._left_out.add(oid)
+            return
+        self._paths[oid] = path
+        self._size = size
+
+    def stage(self):
+        """Stage the message on `TOPIC` in the transaction."""
+        self._staged = True
+        if self._paths:
+            payload = b"".join(
+                oid + len(path).to_bytes(4, "big") + path
+                for oid, path in self._paths.items()
+            )
+            zoe.outbox.put(self._jar, TOPIC, payload)
+        if self._left_out:
+            logger.info(
+                "scales: the message of a transaction is full with %d objects;"
+                " the scales of %d other objects come at their first GET",
+                len(self._paths),
+                len(self._left_out),
+            )
+
+
+def _saves_of(jar):
+    """Return the `_Saves` of the current transaction of the connection
+    `jar`. The first call for a transaction and a connection adds the hook
+    that stages the message. The data of the transaction holds the saves of
+    each connection under the key `_Saves`."""
+    txn = jar.transaction_manager.get()
+    try:
+        saves = txn.data(_Saves)
+    except KeyError:
+        saves = {}
+        txn.set_data(_Saves, saves)
+    found = saves.get(jar)
+    if found is None:
+        found = saves[jar] = _Saves(jar)
+        txn.addBeforeCommitHook(found.stage)
+    return found
+
+
 def saved(obj, event):
-    """Stage a message of the save of `obj` on `TOPIC` when it holds an
-    image, in the current transaction of its connection."""
+    """Add `obj` to the message of the current transaction of its
+    connection when it holds an image."""
     from Acquisition import aq_base
 
     base = aq_base(obj)
@@ -664,21 +752,30 @@ def saved(obj, event):
     if base._p_jar is None:
         # The worker needs the oid of the new object.
         jar.add(base)
-    path = "/".join(obj.getPhysicalPath())
-    zoe.outbox.put(jar, TOPIC, base._p_oid + path.encode("utf-8"))
+    _saves_of(jar).add(base._p_oid, "/".join(obj.getPhysicalPath()))
 
 
-def _whole(messages, limit):
-    """Return the messages of the transactions that a read gives whole. A
-    read that is full can end inside its last transaction: the messages of
-    that transaction come again in the next read. When the read holds one
-    transaction only, it gives all of them."""
-    size = sum(len(payload) for _tid, _index, payload in messages)
-    if len(messages) < limit and size < zoe.outbox.MAX_PAYLOAD:
-        return messages
-    last = messages[-1][0]
-    head = [message for message in messages if message[0] != last]
-    return head or messages
+def _objects(payload):
+    """Return the pairs `(oid, path)` of the objects of a message. When the
+    payload does not decode, log a warning and return the pairs before the
+    bad bytes. The objects after them get their scales at their first
+    GET."""
+    objects = []
+    start = 0
+    while start < len(payload):
+        length = int.from_bytes(payload[start + 8 : start + ENTRY], "big")
+        end = start + ENTRY + length
+        if end > len(payload):
+            logger.warning(
+                "scales: a message does not decode after %d of its %d bytes",
+                start,
+                len(payload),
+            )
+            break
+        path = payload[start + ENTRY : end].decode("utf-8", "replace")
+        objects.append((payload[start : start + 8], path))
+        start = end
+    return objects
 
 
 def _complete(obj, fieldname):
@@ -836,11 +933,10 @@ class _Worker(threading.Thread):
             return True
         if not messages:
             return False
-        messages = _whole(messages, zoe.outbox.READ_LIMIT)
         # One job for each object, with its last path.
         jobs = {}
         for _tid, _index, payload in messages:
-            jobs[payload[:8]] = payload[8:].decode("utf-8", "replace")
+            jobs.update(_objects(payload))
         with private_connection(self._root) as (connection, _manager):
             context = _Context()
             app = context.enter(connection)

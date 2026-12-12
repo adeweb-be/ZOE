@@ -123,7 +123,8 @@ transaction.commit()
 
 Stock Plone writes on a GET of a page with images: the information of each new scale goes into an annotation of the object, and the first request of a scale writes the scale as a blob. With `scales`, the store keeps each scale as a derivation of the record of its object (see [Derivations](../spec/technical-specification.md#derivations-f34-adr-0064)). The URLs of the scales stay the URLs of stock Plone.
 
-- A save of an object with an image stages a message in the outbox of the store. One thread of the cluster, the worker, reads the messages and makes the scales of the allowed sizes of the site, `plone.allowed_sizes`, before the first visitor asks for them. Each Zope process runs a worker, and the one that holds the lease works.
+- A transaction that saves objects with an image stages one message in the outbox of the store. The message names the objects. One thread of the cluster, the worker, reads the messages and makes the scales of the allowed sizes of the site, `plone.allowed_sizes`, before the first visitor asks for them. Each Zope process runs a worker, and the one that holds the lease works.
+- A message holds at most 1 MiB: about 9,000 objects whose paths have 100 bytes. An import of more images in one transaction still commits. The message then names the first objects only, and the log of `zoe.plone.scales` gives the number of the others at the level INFO.
 - A scale that the worker did not make yet is made at its first GET, and the store keeps it.
 - After an edit of the image, the page names new scales. The URL of an old scale, in a page that a cache kept, still answers for one day.
 - A `DemoStorage` keeps no derivation. There, and on a stock `<zeoclient>`, the scales work as in stock Plone. A fork keeps derivations: it reads the scales of its base and keeps its own.
