@@ -5,8 +5,9 @@
 //!   a pack past its tid, with and without garbage collection, and so does
 //!   its blob. An unmarked revision beside it goes.
 //! - A mark keeps its record and its blob, nothing that the record refers
-//!   to. A mark changes no read: `load`, `load_before`, `history` and the
-//!   iterator give what they give without it.
+//!   to. A mark changes no `load`, `load_before` or iterator: they give
+//!   what they give without it. After a pack, `history` gives the kept
+//!   revisions with the records (ADR 0069, section 6).
 //! - After the mark is cleared, the next pack removes the revision, with
 //!   its blob file. A revision with marks of two owners stays until both
 //!   are cleared.
@@ -154,8 +155,9 @@ fn is_gone(store: &Store, oid: Oid, tid: Tid) -> bool {
 }
 
 /// What the reads that a mark does not change give for `oids`: `load`,
-/// `load_before` at each tid of `tids`, `history` and the iterator.
-fn reads(store: &Store, oids: &[Oid], tids: &[Tid]) -> String {
+/// `load_before` at each tid of `tids` and the iterator, and `history`
+/// when `history` is true.
+fn reads(store: &Store, oids: &[Oid], tids: &[Tid], history: bool) -> String {
     let mut out = String::new();
     for &oid in oids {
         out += &format!("load {oid:?}: {:?}\n", store.load(oid).ok());
@@ -165,11 +167,9 @@ fn reads(store: &Store, oids: &[Oid], tids: &[Tid]) -> String {
                 .map(|r| r.map(|r| (r.data, r.serial, r.next)));
             out += &format!("before {oid:?} {tid:?}: {before:?}\n");
         }
-        let history: Vec<_> = store
-            .history(oid, 100)
-            .map(|h| h.into_iter().map(|e| (e.tid, e.size)).collect())
-            .unwrap_or_default();
-        out += &format!("history {oid:?}: {history:?}\n");
+        if history {
+            out += &format!("history {oid:?}: {:?}\n", sizes(store, oid));
+        }
     }
     for txn in store.iterator(None, None).unwrap() {
         let txn = txn.unwrap();
@@ -182,6 +182,14 @@ fn reads(store: &Store, oids: &[Oid], tids: &[Tid]) -> String {
     }
     out += &format!("objects {:?}\n", store.object_count());
     out
+}
+
+/// The tid and the size of each entry of `history` of `oid`.
+fn sizes(store: &Store, oid: Oid) -> Vec<(Tid, u64)> {
+    store
+        .history(oid, 100)
+        .map(|h| h.into_iter().map(|e| (e.tid, e.size)).collect())
+        .unwrap_or_default()
 }
 
 /// The store of the main scenario, and its tids.
@@ -284,7 +292,8 @@ fn a_marked_revision_loads_after_a_pack_and_an_unmarked_one_beside_it_goes() {
         if gc {
             // c is gone from `records`: no reader reaches it.
             assert!(matches!(store.load(s.c), Err(ZoeError::NotFound { .. })));
-            assert!(store.history(s.c, 10).is_err() || store.history(s.c, 10).unwrap().is_empty());
+            // `history` gives its kept revision (ADR 0069, section 6).
+            assert_eq!(sizes(&store, s.c), [(t1, record("c1", &[]).len() as u64)]);
         } else {
             assert_eq!(store.load(s.c).unwrap(), (record("c1", &[]), t1));
         }
@@ -327,18 +336,39 @@ fn a_mark_changes_no_read_but_load_serial_and_the_blob() {
             text
         };
         let before = (
-            rename(reads(&marked, &oids, &s.tids), &s.tids),
-            rename(reads(&plain, &oids, &plain_tids), &plain_tids),
+            rename(reads(&marked, &oids, &s.tids, true), &s.tids),
+            rename(reads(&plain, &oids, &plain_tids, true), &plain_tids),
         );
         assert_eq!(before.0, before.1, "gc {gc}: the marks change no read");
         let last = s.tids[4];
         marked.pack(last).unwrap();
         plain.pack(*plain_tids.last().unwrap()).unwrap();
         assert_eq!(
-            rename(reads(&marked, &oids, &s.tids), &s.tids),
-            rename(reads(&plain, &oids, &plain_tids), &plain_tids),
-            "gc {gc}: after a pack, the kept revisions change no read"
+            rename(reads(&marked, &oids, &s.tids, false), &s.tids),
+            rename(reads(&plain, &oids, &plain_tids, false), &plain_tids),
+            "gc {gc}: after a pack, the kept revisions change no read but history"
         );
+        // `history` gives the entries of the store without marks and the
+        // kept revisions of the oid, newest first (ADR 0069, section 6).
+        let place = |tids: &[Tid], tid: Tid| tids.iter().position(|&t| t == tid).unwrap();
+        let kept = marked.kept_revisions(None, 100).unwrap();
+        for oid in oids {
+            let mut expected: Vec<(usize, u64)> = sizes(&plain, oid)
+                .into_iter()
+                .map(|(tid, size)| (place(&plain_tids, tid), size))
+                .collect();
+            expected.extend(
+                kept.iter()
+                    .filter(|k| k.oid == oid)
+                    .map(|k| (place(&s.tids, k.tid), k.size)),
+            );
+            expected.sort_by(|x, y| y.cmp(x));
+            let found: Vec<(usize, u64)> = sizes(&marked, oid)
+                .into_iter()
+                .map(|(tid, size)| (place(&s.tids, tid), size))
+                .collect();
+            assert_eq!(found, expected, "gc {gc}: history of {oid:?}");
+        }
     }
 }
 

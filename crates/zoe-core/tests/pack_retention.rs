@@ -16,6 +16,11 @@
 //!   close leaves a store from which the same call ends.
 //! - A store without `pack-retention` packs byte for byte as before: no
 //!   window, and every other row as with a window.
+//! - A header that does not read refuses every writer open, and the
+//!   message names the pack tid and `zoe scrub`; the open of the check
+//!   (`Options::damaged_headers`) opens the store, and the check and the
+//!   scrub name the header. A header in the state reverting refuses the
+//!   open of the check.
 //!
 //! The stores of a test run on a `ManualClock`, so two stores with the same
 //! history have the same tids.
@@ -27,7 +32,10 @@ use std::time::Duration;
 use zoe_core::testing::format::{self, KeySpace, window};
 use zoe_core::testing::{self, ManualClock};
 use zoe_core::vfs::{MemVfs, Vfs};
-use zoe_core::{Flavour, Oid, Options, PackReport, Store, Tid, Txn, WindowState, ZoeError};
+use zoe_core::{
+    Fault, Flavour, Oid, Options, PackReport, Row, Space, Store, Tid, Txn, WindowFinding,
+    WindowState, ZoeError,
+};
 
 const ROOT: Oid = Oid(0);
 const A: Oid = Oid(1);
@@ -711,6 +719,138 @@ fn a_header_with_another_state_refuses_every_open() {
             other => panic!("revert {revert}: {:?}", other.map(|_| ())),
         }
     }
+}
+
+/// Make a store in `dir` with the scenario, packed at its fifth tid with a
+/// retention of 1 day, and return the pack tid.
+fn packed_in(dir: &std::path::Path) -> Tid {
+    let store = Store::open_with(dir, options(1)).unwrap();
+    let tids = scenario(&store);
+    store.pack(tids[4]).unwrap();
+    tids[4]
+}
+
+/// The options of the open of `zoe scrub` and `zoe verify`.
+fn checking() -> Options {
+    Options {
+        damaged_headers: true,
+        ..Options::default()
+    }
+}
+
+/// Return the faults of a walk of the whole `store`.
+fn faults(store: &Store) -> Vec<Fault> {
+    store
+        .scrub(&mut |_| std::ops::ControlFlow::Continue(()))
+        .into_report()
+        .faults
+}
+
+#[test]
+fn a_damaged_header_refuses_the_writer_opens_and_opens_for_the_check() {
+    let dir = testing::fresh_dir("window-damaged-header");
+    let pack = packed_in(dir.path());
+    let key = window::header_key(pack);
+    {
+        let store = Store::open_with(dir.path(), Options::default()).unwrap();
+        let mut frame = testing::read_window_frame(&store, &key).unwrap();
+        let last = frame.len() - 1;
+        frame[last] ^= 0x01;
+        testing::write_window_frame(&store, &key, Some(&frame)).unwrap();
+    }
+
+    // Each writer open refuses the store, the revert and an open with the
+    // option of the check included, and names the pack tid and the
+    // scrub. So does a read-only open without that option.
+    let writers = [
+        Options::default(),
+        Options {
+            pack_revert: true,
+            ..Options::default()
+        },
+        checking(),
+    ];
+    for options in writers {
+        match Store::open_with(dir.path(), options) {
+            Err(ZoeError::Format(message)) => {
+                assert!(message.contains(&pack.hex()), "{message}");
+                assert!(message.contains("zoe scrub"), "{message}");
+            }
+            other => panic!("{:?}", other.map(|_| ())),
+        }
+    }
+    match Store::open_read_only_repairing(dir.path(), Options::default()) {
+        Err(ZoeError::Format(message)) => assert!(message.contains("zoe scrub"), "{message}"),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+
+    // The open of the check opens it. The check and the scrub name the
+    // header by its pack tid.
+    let store = Store::open_read_only_repairing(dir.path(), checking()).unwrap();
+    let check = store.verify_windows().unwrap();
+    let finding = WindowFinding {
+        pack: Some(pack),
+        problem: "the header does not read".to_owned(),
+    };
+    assert_eq!(check.findings, vec![finding]);
+    assert_eq!(check.windows.len(), 1, "{:?}", check.windows);
+    let window = &check.windows[0];
+    assert!(window.damaged && window.header.is_none() && window.rows > 0);
+    assert!(matches!(store.pack_windows(), Err(ZoeError::Format(_))));
+    let found = faults(&store);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].space, Space::PackWindow);
+    assert_eq!(found[0].row, Row::Header { pack });
+    drop(store);
+    let store = Store::open_read_only_tables(dir.path(), checking()).unwrap();
+    assert_eq!(store.verify_windows().unwrap().findings.len(), 1);
+}
+
+#[test]
+fn the_check_refuses_a_reverting_header_and_opens_a_header_with_another_state() {
+    let dir = testing::fresh_dir("window-header-states");
+    let pack = packed_in(dir.path());
+    let reverting = Options {
+        pack_revert: true,
+        ..Options::default()
+    };
+
+    // A header in the state reverting refuses the open of the check, and
+    // the message names the revert.
+    {
+        let store = Store::open_with(dir.path(), Options::default()).unwrap();
+        forge_state(&store, pack, 1);
+    }
+    match Store::open_read_only_repairing(dir.path(), checking()) {
+        Err(ZoeError::Format(message)) => {
+            assert!(message.contains("zoe pack --revert"), "{message}");
+            assert!(!message.contains("zoe scrub"), "{message}");
+        }
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+
+    // A header whose frame reads and whose state byte is 2 does not read:
+    // the writer opens refuse it, the check opens the store, and the scrub
+    // names the header.
+    {
+        let store = Store::open_with(dir.path(), reverting.clone()).unwrap();
+        forge_state(&store, pack, 2);
+    }
+    for options in [Options::default(), reverting] {
+        match Store::open_with(dir.path(), options) {
+            Err(ZoeError::Format(message)) => assert!(message.contains("zoe scrub"), "{message}"),
+            other => panic!("{:?}", other.map(|_| ())),
+        }
+    }
+    let store = Store::open_read_only_repairing(dir.path(), checking()).unwrap();
+    assert_eq!(store.verify_windows().unwrap().findings.len(), 1);
+    let found = faults(&store);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].row, Row::Header { pack });
+    assert_eq!(
+        found[0].problem,
+        "the payload of the header does not decode"
+    );
 }
 
 #[test]

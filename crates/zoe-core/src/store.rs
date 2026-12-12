@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::backend::{Backend, BlobRecord, RecordEncoding, Walk};
-use crate::blob::{self, BlobFile, BlobReader, BlobStore, PendingBlob};
+use crate::blob::{self, BlobFile, BlobReader, BlobStore, CheckedBlob, PendingBlob};
 use crate::clock::{Clock, SystemClock};
 use crate::commit::{GroupCommit, StagingArea, Txn};
 use crate::crypt::{self, Given, WrappingKey};
@@ -20,7 +20,7 @@ use crate::lock::LockManager;
 use crate::merge::StructuralMerges;
 use crate::merge::policy::{Policy, PolicyCache};
 use crate::pack::{PackCap, PackState};
-use crate::redb::RedbBackend;
+use crate::redb::{Purpose, RedbBackend};
 use crate::sequence::{Sequence, Sequences};
 use crate::types::{Oid, Tid};
 use crate::vfs::{Dir, MemVfs, OsVfs, Vfs};
@@ -74,8 +74,18 @@ fn repair_database(path: &Path, cache_size: Option<usize>) -> Result<()> {
 /// and folds nothing.
 fn repair_store(dir: &Path, path: &Path, options: &Options) -> Result<()> {
     let db = open_for_repair(path, options.cache_size)?;
-    let backend = RedbBackend::open(db, Given::of(options))?;
+    let backend = RedbBackend::open_for(db, reading(options), Given::of(options))?;
     crate::wal::fold_into(dir, &backend, options.write_log.slice_bytes)
+}
+
+/// Return why a read-only open with `options` opens a store: for the check
+/// of `zoe scrub` and `zoe verify` with `Options::damaged_headers`, else
+/// for its reads.
+fn reading(options: &Options) -> Purpose {
+    match options.damaged_headers {
+        true => Purpose::Check,
+        false => Purpose::Use,
+    }
 }
 
 /// How a read-only open treats the write-ahead log.
@@ -287,7 +297,9 @@ pub struct Options {
     pub pack_pause: Duration,
     /// Open a store whose revert stopped, for `zoe pack --revert` (ADR
     /// 0066, section 3). Every other open of such a store fails with
-    /// `Format`. False by default.
+    /// `Format`. The open reads the header of each window before it opens
+    /// the database for writes, so a header that does not read refuses it
+    /// with no write. False by default.
     pub pack_revert: bool,
     /// The structural merges (tier 1) of the conflict resolution: the
     /// mode of their classes, and the rules of ADR 0042. The default is
@@ -311,6 +323,13 @@ pub struct Options {
     /// open of an encrypted store without a key fails with `KeyRequired`.
     /// False by default.
     pub without_key: bool,
+    /// Open a store whose header of a retention window does not read, for
+    /// `zoe scrub` and `zoe verify`, which report the header (ADR 0066,
+    /// section 3). Only a read-only open takes it: a writer open fails
+    /// with `Format` whatever this option, and the message names the pack
+    /// tid and `zoe scrub`. A header in the state reverting still fails
+    /// the open. False by default.
+    pub damaged_headers: bool,
     /// The age at which a sweep step drops a consumer of the outbox: a
     /// message after its position, or a commit for a consumer of the
     /// feed, whose tid is older than this (ADR 0064, section 4). The
@@ -404,6 +423,7 @@ impl Default for Options {
             write_log: WriteLog::default(),
             encryption_key: None,
             without_key: false,
+            damaged_headers: false,
             outbox_max_age: crate::outbox::DEFAULT_MAX_AGE,
             _more: (),
         }
@@ -702,6 +722,23 @@ impl Store {
         // This sync makes that rename durable. It also covers a new store.
         vfs.sync_dir()?;
 
+        let folder = vfs.path("");
+        let key = options
+            .encryption_key
+            .as_ref()
+            .map_or(Given::Nothing, Given::Key);
+        // redb writes its own state into the file of a database that it
+        // opens for writes. So the revert first checks the store on a
+        // read-only database, and a refusal there writes no byte: a header
+        // that does not read, for example. A database that a writer left
+        // open does not open read-only: the open for writes repairs it,
+        // then checks the store.
+        if options.pack_revert
+            && let Ok(db) = redb::Builder::new().open_read_only_with_backend(vfs.open(DATABASE)?)
+        {
+            RedbBackend::open_read_only(db, Purpose::Revert, key)
+                .map_err(|e| in_folder(&folder, e))?;
+        }
         let mut builder = redb::Builder::new();
         if let Some(bytes) = options.cache_size {
             builder.set_cache_size(bytes);
@@ -715,13 +752,8 @@ impl Store {
         // creates anything for the log. The length of the file stands in
         // for the bytes of the tables until their walk ends. A writer open
         // never opens an encrypted store without its key.
-        let folder = vfs.path("");
-        let key = options
-            .encryption_key
-            .as_ref()
-            .map_or(Given::Nothing, Given::Key);
         let opened = match options.pack_revert {
-            true => RedbBackend::open_reverting(db, key),
+            true => RedbBackend::open_for(db, Purpose::Revert, key),
             false => RedbBackend::open(db, key),
         };
         let backend = opened
@@ -846,7 +878,7 @@ impl Store {
             Err(redb::DatabaseError::RepairAborted) => return Err(unclean()),
             Err(e) => return Err(ZoeError::Backend(Box::new(e))),
         };
-        let backend = RedbBackend::open_read_only(db, key).map_err(|e| match e {
+        let backend = RedbBackend::open_read_only(db, Purpose::Use, key).map_err(|e| match e {
             ZoeError::Format(text) => {
                 ZoeError::Format(format!("the base {}: {text}", dir.display()))
             }
@@ -1261,7 +1293,9 @@ impl Store {
             Err(e) => return Err(ZoeError::Backend(Box::new(e))),
         };
         let key = Given::of(&options);
-        let mut backend = RedbBackend::open_read_only(db, key).map_err(|e| in_folder(dir, e))?;
+        let purpose = reading(&options);
+        let mut backend =
+            RedbBackend::open_read_only(db, purpose, key).map_err(|e| in_folder(dir, e))?;
         if reader != Reader::Tables
             && crate::wal::read_only_check(dir, crate::backend::Backend::last_tid(&backend))?
         {
@@ -1274,7 +1308,7 @@ impl Store {
             repair_store(dir, &path, &options)?;
             repaired = true;
             let db = read_only_database(&path, options.cache_size).map_err(repair_failed)?;
-            backend = RedbBackend::open_read_only(db, key)?;
+            backend = RedbBackend::open_read_only(db, purpose, key)?;
         }
         let next_oid = backend.next_oid()?;
         let backend = backend.with_file_len(std::fs::metadata(&path)?.len());
@@ -1812,16 +1846,39 @@ impl Store {
     }
 
     /// Read the whole blob that `tid` wrote for `oid`, and check its size
-    /// and its BLAKE3 hash. A mismatch is `CorruptBlob`.
+    /// and its BLAKE3 hash. A mismatch is `CorruptBlob`. The call reads the
+    /// blob file once, as `check_blob` does.
     pub fn verify_blob(&self, oid: Oid, tid: Tid) -> Result<()> {
-        let mut reader = self.open_blob(oid, tid)?;
-        match io::copy(&mut reader, &mut io::sink()) {
-            Ok(_) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                Err(ZoeError::CorruptBlob { oid, tid })
-            }
-            Err(e) => Err(e.into()),
-        }
+        self.check_blob(oid, tid).map(drop)
+    }
+
+    /// Read the whole blob that `tid` wrote for `oid` once, and check its
+    /// size and its BLAKE3 hash. A mismatch is `CorruptBlob`. Give the
+    /// checked blob to `open_checked_blob` to read it.
+    ///
+    /// On an encrypted store, the same read checks the stored bytes of the
+    /// sealed file (the magic, the length and the trailer) and opens each
+    /// chunk. A file that fails is `CorruptBlob`.
+    pub fn check_blob(&self, oid: Oid, tid: Tid) -> Result<CheckedBlob> {
+        let record = self.blob_record(oid, tid)?;
+        self.backend.blob_store(tid).check(oid, tid, record)
+    }
+
+    /// Open the blob that `check_blob` checked, as `open_blob` does. So a
+    /// check and a read of the blob read its file twice.
+    ///
+    /// On an encrypted store, the open checks no trailer, because the
+    /// check did. A sealed file whose head is not the head that the check
+    /// read is `CorruptBlob`. The reader opens each chunk under the key of
+    /// the checked file before it gives its bytes, so a file that changed
+    /// after the check fails the read before it gives a changed byte.
+    ///
+    /// The open reads the blob record again, so a blob that a pack removed
+    /// after the check is `NotFound`, as for `open_blob`.
+    pub fn open_checked_blob(&self, checked: &CheckedBlob) -> Result<BlobReader> {
+        let (oid, tid) = checked.key();
+        self.blob_record(oid, tid)?;
+        self.backend.blob_store(tid).checked_reader(checked)
     }
 
     /// Return the path of the blob file that `tid` wrote for `oid`. The

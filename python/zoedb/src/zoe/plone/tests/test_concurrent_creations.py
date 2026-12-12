@@ -77,6 +77,10 @@ from plone.app.testing import (
 from ZODB.POSException import ConflictError
 
 from zoe.plone.tests import helpers
+
+# The acceptance test of the versioned saves imports these two helpers from
+# this module.
+from zoe.plone.tests.helpers import copy_records, describe  # noqa: F401
 from zoe.plone.tests.test_queued_indexing import (
     catalog_state,
     drain,

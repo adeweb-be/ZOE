@@ -269,13 +269,16 @@ fn decode_object_count(value: Option<&[u8]>) -> Result<u64> {
 
 /// Why an open opens a store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Purpose {
+pub(crate) enum Purpose {
     /// The reads and the writes of a store of this format.
     Use,
     /// `zoe migrate`: a store of format 4 or 3 opens too.
     Migrate,
     /// `zoe pack --revert`: a window whose revert started opens too.
     Revert,
+    /// `zoe scrub` and `zoe verify`: a header of a window that does not
+    /// read opens too, so that the tools report it.
+    Check,
 }
 
 /// The redb database of a store. The walk of the tables holds a share of
@@ -445,10 +448,9 @@ impl RedbBackend {
         Self::open_db(Db::ReadWrite(Arc::new(db)), Purpose::Use, given)
     }
 
-    /// Open a store as `open` does, for `zoe pack --revert`: a window whose
-    /// revert started does not refuse the open (ADR 0066, section 3).
-    pub(crate) fn open_reverting(db: Database, given: Given<'_>) -> Result<Self> {
-        Self::open_db(Db::ReadWrite(Arc::new(db)), Purpose::Revert, given)
+    /// Open a store as `open` does, for `purpose`.
+    pub(crate) fn open_for(db: Database, purpose: Purpose, given: Given<'_>) -> Result<Self> {
+        Self::open_db(Db::ReadWrite(Arc::new(db)), purpose, given)
     }
 
     /// Let `len`, the length of the database file at the open, stand in
@@ -486,10 +488,15 @@ impl RedbBackend {
         )
     }
 
-    /// Open a store that `initialise` wrote, for reads only, with the key
-    /// `given`, and check its format. `begin_write` fails with `ReadOnly`.
-    pub(crate) fn open_read_only(db: ReadOnlyDatabase, given: Given<'_>) -> Result<Self> {
-        Self::open_db(Db::ReadOnly(Arc::new(db)), Purpose::Use, given)
+    /// Open a store that `initialise` wrote, for reads only, for
+    /// `purpose`, with the key `given`, and check its format. `begin_write`
+    /// fails with `ReadOnly`.
+    pub(crate) fn open_read_only(
+        db: ReadOnlyDatabase,
+        purpose: Purpose,
+        given: Given<'_>,
+    ) -> Result<Self> {
+        Self::open_db(Db::ReadOnly(Arc::new(db)), purpose, given)
     }
 
     /// Open the store in `db` and check its format.
@@ -503,8 +510,11 @@ impl RedbBackend {
     /// reads any other row.
     ///
     /// The open reads the header of each retention window (ADR 0066,
-    /// section 3). A header that does not read fails it with `Format`. So
-    /// does a window whose revert started, unless `purpose` is the revert.
+    /// section 3). A header that does not read fails it with `Format`,
+    /// whose message names `zoe scrub`, unless `purpose` is the check of
+    /// the tools. A window whose revert started fails it with `Format`,
+    /// whose message names `zoe pack --revert`, unless `purpose` is the
+    /// revert.
     ///
     /// A store without the transaction index is not in this format. Its
     /// records have no index keys, so the open fails with `Format`.
@@ -552,7 +562,7 @@ impl RedbBackend {
                 .as_ref()
                 .map_or(format::MAIN_BRANCH, |rows| rows.branch);
             let frames = crypt::frames(read(ENCRYPTION)?.as_deref(), given, branch)?;
-            window::check_headers(&txn, &frames, purpose == Purpose::Revert)?;
+            window::check_headers(&txn, &frames, purpose)?;
 
             let object_count = decode_object_count(read(META_OBJECT_COUNT)?.as_deref())?;
             match txn.open_table(TXN_OIDS) {

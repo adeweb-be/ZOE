@@ -543,7 +543,15 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
         return BlobFile(path, "r", blob)
 
     def history(self, oid, size=1):
-        """Return at most `size` records of `oid`, newest first."""
+        """Return at most `size` entries of the history of `oid`, newest
+        first.
+
+        The entries are the records of `oid` and the revisions of `oid`
+        that a pack kept for a mark (ADR 0069, section 6). A kept revision
+        has empty `user_name` and `description` when a pack removed the
+        row of its transaction. `loadSerial` reads each entry;
+        `loadBefore` does not read a kept revision.
+        """
         return [
             {
                 "time": TimeStamp(tid).timeTime(),

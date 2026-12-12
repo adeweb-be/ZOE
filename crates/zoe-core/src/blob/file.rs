@@ -7,6 +7,7 @@ use std::sync::{Arc, Weak};
 use crate::backend::BlobRecord;
 use crate::crypt::SealWriter;
 use crate::error::{Result, ZoeError};
+use crate::format::seal::BLOB_HEAD_LEN;
 use crate::store::Opened;
 use crate::types::{Oid, Tid};
 use crate::vfs::WriteFile;
@@ -175,6 +176,25 @@ impl Drop for PendingBlob {
         {
             let _ = store.blobs.dir.remove(&temp);
         }
+    }
+}
+
+/// A committed blob that one whole read checked: its size and its BLAKE3
+/// hash. `Store::check_blob` gives it, and `Store::open_checked_blob` opens
+/// the blob from it. On an encrypted store, it holds the head of the
+/// sealed file that the check read.
+#[derive(Clone, Debug)]
+pub struct CheckedBlob {
+    pub(super) oid: Oid,
+    pub(super) tid: Tid,
+    pub(super) record: BlobRecord,
+    pub(super) head: Option<[u8; BLOB_HEAD_LEN]>,
+}
+
+impl CheckedBlob {
+    /// Return the oid and the tid of the blob.
+    pub(crate) fn key(&self) -> (Oid, Tid) {
+        (self.oid, self.tid)
     }
 }
 

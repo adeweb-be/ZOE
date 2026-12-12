@@ -154,6 +154,8 @@
 - [The log of a B5 run, and its replay](spikes/log-replay.md)
 - [Queued indexing and the catalog conflicts of B5](spikes/queued-indexing.md)
 - [Concurrent creations and the trees whose keys grow](spikes/concurrent-creations.md)
+- [Two concurrent saves of one versioned Document](spikes/concurrent-versioned-saves.md)
+- [Concurrent versioned saves under early write-intent locks](spikes/versioned-saves-early-locks.md)
 - [The values of the metadata buckets of a catalog](spikes/catalog-metadata.md)
 - [The bucket that a split merge replaces](spikes/split-merge-replaced-bucket.md)
 - [Two creations in one folder, and the order of plone.folder](spikes/folder-order.md)

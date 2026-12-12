@@ -42,6 +42,60 @@ export interface Base {
   tid: string;
 }
 
+/** The TLS of a connection: the PEM files and the checks. */
+export interface TlsSettings {
+  /** The client certificate chain, or null to send no certificate. */
+  certificate: string | null;
+  /** The key, or null when the certificate file holds it. */
+  key: string | null;
+  /** The CA certificates, or null for those of the system. */
+  authenticate: string | null;
+  /** Check that the server certificate is valid for the server name. */
+  checkHostname: boolean;
+  /** The server name, or null for the host of the address. */
+  serverHostname: string | null;
+}
+
+/**
+ * The settings of a connection to a server, as `<zoeclient>` gives them:
+ * an address, a storage name and the paths of the TLS files. They hold
+ * no key material and no password.
+ */
+export interface Settings {
+  /** `HOST:PORT`, or the path of a unix domain socket. */
+  address: string;
+  storage: string;
+  /** The TLS of the connection, or null for a connection without TLS. */
+  tls: TlsSettings | null;
+  /**
+   * Register read-only at once. The window leaves it out: the connection
+   * then registers read-write first, and read-only when the server
+   * refuses.
+   */
+  readOnly?: boolean;
+}
+
+/** A connection to a server. */
+export interface ServerInfo {
+  address: string;
+  storage: string;
+  tls: boolean;
+  /** True when the server registered the connection read-only. */
+  readOnly: boolean;
+  /** The last transaction at the connect. */
+  lastTid: string;
+}
+
+/** The state of the connection to a server. */
+export interface Connection {
+  address: string;
+  storage: string;
+  tls: boolean;
+  readOnly: boolean;
+  /** False when the connection is lost. */
+  connected: boolean;
+}
+
 /** One revision of an object: the transaction that wrote a record. */
 export interface Revision {
   tid: string;
@@ -151,7 +205,8 @@ export interface JobProgress {
 /** The number of largest records that the space screen lists. */
 export const LARGEST = 10;
 
-// `open_folder` and `set_as_of` move the "as of" switch of the Rust side.
+// `open_folder`, `connect`, `disconnect` and `set_as_of` move the "as
+// of" switch of the Rust side.
 // They go through one queue, one call at a time and in order, so the last
 // call wins. A read of an object waits for the calls before it, so it
 // reads as of the switch that the window asked for last.
@@ -173,6 +228,35 @@ export const openFolder = (path: string) =>
   moveSwitch(() => invoke<FolderInfo>("open_folder", { path }));
 
 export const pickFolder = () => invoke<string | null>("pick_folder");
+
+/** Ask for a file in the native dialog. Return null when the user cancels. */
+export const pickFile = () => invoke<string | null>("pick_file");
+
+/** Connect to a server. The "as of" switch then holds nothing. */
+export const connect = (settings: Settings) =>
+  moveSwitch(() => invoke<ServerInfo>("connect", { settings }));
+
+/**
+ * Connect again to a server, and set the "as of" switch back to `tid`, in
+ * one call of the queue.
+ */
+export const reconnect = (settings: Settings, tid: string | null) =>
+  moveSwitch(async () => {
+    const info = await invoke<ServerInfo>("connect", { settings });
+    if (tid !== null) {
+      await invoke<null>("set_as_of", { tid });
+    }
+    return info;
+  });
+
+/** Close the source that is open: a connection, or a folder. */
+export const disconnect = () => moveSwitch(() => invoke<null>("disconnect"));
+
+/** Return the state of the connection, or null when no server is connected. */
+export const connection = () => invoke<Connection | null>("connection");
+
+/** Return the settings of the last connect that succeeded, or null. */
+export const savedConnection = () => invoke<Settings | null>("saved_connection");
 
 export const root = () => afterSwitch(() => invoke<LoupeObject>("root"));
 
@@ -200,6 +284,9 @@ export const space = (largest: number) =>
 
 export const pathSpace = (path: string) =>
   afterSwitch(() => invoke<PathSpace>("path_space", { path }));
+
+/** Stop the background jobs that run. They fail with `stopped`. */
+export const stopJobs = () => invoke<null>("stop_jobs");
 
 /** Return what a pack at a tid, or at the last transaction, would remove. */
 export const reclaimable = (tid: string | null) =>
@@ -239,6 +326,27 @@ export function onProgress(handler: (progress: JobProgress) => void): () => void
   return () => {
     void stop.then((unlisten) => unlisten());
   };
+}
+
+/**
+ * Call `handler` when the connection to the server closes and nothing
+ * closed it on purpose. Return a function that stops the calls.
+ */
+export function onConnectionLost(handler: () => void): () => void {
+  const stop = listen("connection-lost", () => handler());
+  return () => {
+    void stop.then((unlisten) => unlisten());
+  };
+}
+
+/** Tell if an error of an IPC call has the kind `kind`. */
+export function isKind(failure: unknown, kind: string): boolean {
+  return (
+    failure !== null &&
+    typeof failure === "object" &&
+    "kind" in failure &&
+    (failure as { kind: unknown }).kind === kind
+  );
 }
 
 /** Return the value at the JSON pointer `at` in `value`. */

@@ -24,8 +24,8 @@ client of `ZOE_SERVE`, and with the forks off, the layers stack
 back. `ZOE_PLONE_FORKS=1 just plone zoe suites` runs the suites on forks.
 
 `ZOE_PLONE_BACKENDS` names the backends of `zoe.plone` that the suites run
-on, separated by commas: `locking`, `indexing`, `registry`, `security` or
-`scales`. `install` installs them, the guard of a stock registry (ADR
+on, separated by commas: `locking`, `indexing`, `registry`, `security`,
+`scales` or `versioning`. `install` installs them, the guard of a stock registry (ADR
 0050) and the patch of the mutable property sheet of PlonePAS (ADR 0046,
 section 9), which an instance installs through `configure.zcml`.
 The suites of Plone run without `indexing`: they search the catalog right
@@ -47,6 +47,14 @@ plone.app.testing the adapter runs the code of the stock adapter (ADR 0064,
 section 10). With the forks on, the layers stack forks, and the adapter
 keeps the scales as derivations of the fork. `zoe.plone.tests.test_scales`
 runs the backend on a site in a ZOE store.
+With `versioning`, each Plone site that `addPloneSite` creates gets the
+tools of `zoe.plone.versioning`, as the import step of the profile
+`zoe.plone:versioning` gives them, in the transaction that creates it, and
+the layer registers the subscribers of the backend. A `DemoStorage` keeps
+no marks, so the site passes with a warning. A site whose storage keeps
+no marks and is no `DemoStorage`, such as a site of the asyncio client,
+keeps the stock tools of CMFEditions, and a warning says so.
+`just plone zoe versioning` runs the tests of the backend.
 
 `ZOE_PLONE_TEXT=compat` (or `install(text="compat")`) replaces the
 ZCTextIndex indexes `SearchableText`, `Title` and `Description` of each
@@ -94,6 +102,7 @@ the `zoe.testing.ZoeServer`. The server is the `zoe` binary that
 """
 
 import json
+import logging
 import os
 import shutil
 import tempfile
@@ -124,9 +133,9 @@ class BaseStorage(Layer):
     removes the fork. Over any other storage, it does as without the forks.
 
     The layer comes after `LAYER_CLEANUP` of plone.testing, which clears
-    the global registry. So `setUp` registers the handlers of the security
-    and scales backends again when `install` installed them, and `tearDown`
-    removes them.
+    the global registry. So `setUp` registers the handlers of the security,
+    scales and versioning backends again when `install` installed them, and
+    `tearDown` removes them.
     """
 
     defaultBases = (zca.LAYER_CLEANUP,)
@@ -141,10 +150,10 @@ class BaseStorage(Layer):
     def setUp(self):
         from zope.component import getGlobalSiteManager
 
-        from zoe.plone import scales, security
+        from zoe.plone import scales, security, versioning
 
         self._handlers = []
-        for backend in (security, scales):
+        for backend in (security, scales, versioning):
             if backend.installed():
                 self._handlers.extend(backend._handlers())
         registry = getGlobalSiteManager()
@@ -224,6 +233,8 @@ ZOE_STORAGE = ZoeStorage()
 ZOE_SERVE = ZoeServe()
 
 
+logger = logging.getLogger("zoe.plone")
+
 #: The variable of the mode of the text indexes of the sites of the suites.
 TEXT = "ZOE_PLONE_TEXT"
 
@@ -247,7 +258,13 @@ def install(zeo=None, text=None, forks=False):
     storage or a fork (see `BaseStorage`). Another value of the variable
     than `1`, `0` or empty raises `ValueError`. Return the layer.
     """
-    from zoe.plone import backends_from_environment, properties, registry, scales
+    from zoe.plone import (
+        backends_from_environment,
+        properties,
+        registry,
+        scales,
+        versioning,
+    )
 
     forks = forks or _forks_from_environment()
     backends_from_environment()
@@ -264,6 +281,8 @@ def install(zeo=None, text=None, forks=False):
     properties.install()
     if scales.installed():
         replace_scale_storage()
+    if versioning.installed():
+        replace_repository_tools()
     if zeo is None:
         layer = ZOE_STORAGE
     else:
@@ -306,6 +325,35 @@ def replace_scale_storage():
 
     setUpZCML._zoe_original = original
     PloneFixture.setUpZCML = setUpZCML
+
+
+def replace_repository_tools():
+    """Give each Plone site that `addPloneSite` creates the tools of
+    `zoe.plone.versioning`, with `install_site`, in the transaction that
+    creates it. A site whose storage keeps no marks keeps the stock tools,
+    and a warning says why. A second call does nothing."""
+    from Products.CMFPlone import factory
+    from ZODB.POSException import Unsupported
+
+    from zoe.plone import versioning
+
+    current = factory.addPloneSite
+    if getattr(current, "_zoe_versioning", False):
+        return
+
+    def addPloneSite(*args, **kwargs):
+        site = current(*args, **kwargs)
+        # The site gets its database, so the install reads its storage.
+        transaction.savepoint(optimistic=True)
+        try:
+            versioning.install_site(site)
+        except Unsupported as error:
+            logger.warning("%s keeps the stock tools of CMFEditions: %s", site, error)
+        return site
+
+    addPloneSite._zoe_versioning = True
+    addPloneSite._zoe_original = getattr(current, "_zoe_original", current)
+    factory.addPloneSite = addPloneSite
 
 
 def replace_text_indexes(mode):

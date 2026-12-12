@@ -201,7 +201,7 @@ for manager, connection in pair:
     manager.begin()
     connection.cacheMinimize()
 changes = [("title", "After, edited"), ("description", "two")]
-for (manager, connection), (field, value) in zip(pair, changes, strict=True):
+for (_manager, connection), (field, value) in zip(pair, changes, strict=True):
     document = enter(connection.root()["Application"], name)["after"]
     setattr(aq_base(document), field, value)
     document.notifyModified()

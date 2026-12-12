@@ -60,6 +60,8 @@ The import step of the profile `zoe.plone:versioning` changes the class of the t
 
 **A container.** The version of a container holds the children of the working copy and their order, as the modifier `OMOutsideChildrensModifier` of CMFEditions gives them: the retrieve takes `_tree`, `_mt_index`, `_count` and `_objects` from the working copy, and the two annotations of the order of plone.folder. The rest of the version is its own. So the retrieve of a container never raises `POSKeyError`, before or after a pack, with or without garbage collection: the children come from the working copy, what the version owns is kept, and the other objects read at their time or as they are now. Only a direct reference from the state of a version to another content item that a pack with garbage collection removed raises `POSKeyError`, on that attribute; Plone keeps such references by UID, not as objects.
 
+**The workflow and the security.** The version gets the workflow state, the workflow history and the permission settings of the working copy, as the modifiers `RetainWorkflowStateAndHistory` and `RetainPermissionsSettings` of CMFEditions give them: `review_state` and `workflow_history` of the working copy, or neither when the working copy has none, and its attributes `_<name>_Permission`. A permission attribute of the version that the working copy does not have leaves the version, so the version acquires that permission as the working copy does. The change goes into the dict of the object in memory and writes nothing. So a view of an old version applies the security of today.
+
 **`revert`** gives the working copy the state of the version. It maps each persistent object of the version to the Connection of the working copy:
 
 - An object that the version does not own is the live object of its oid.
@@ -186,6 +188,7 @@ The orchestrator took these under a delegation of the human, in the review of pu
 - **D3. An edit that does not change the modification date: (b).** The save of the backend skips a save without a comment when the object is up to date with its last version (section 2). The other option: (a) a version, as the first prototype did: no object has `version_id`, so plone.app.versioningbehavior always saves.
 - **D4. Field diffs through zoe-pickle: (a).** CMFDiffTool stays for the history views, and the diff of records stays in Loupe: the views need the fields of the schema, their labels and the HTML of the text, which only Python has. F36 changes (section 9). The other option: (b) a call of `zoe-py` that gives the changed attributes of two records, for a list of the changed fields without a retrieve.
 - **D5. The Python API.** The names of section 11, without `versions(obj)` unless it gets a return shape of public classes; `_marks_of` never ships.
+- **D6. The workflow and the security of a retrieved version.** The human decided, on the card, that a retrieve gives the version the workflow state, the workflow history and the permission settings of the working copy (section 3), as the stock modifiers do. The other option: the version as of its tid, with its own workflow and permissions, so a view of an old version applies the security of that time.
 
 ## What format 5 declares
 

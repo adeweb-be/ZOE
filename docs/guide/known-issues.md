@@ -28,9 +28,9 @@ In a Plone process, other C extensions, such as `ExtensionClass`, also turn the 
 
 ## One process holds a store
 
-A store has one lock. A Zope instance in-process, a server, `zoe pack`, `zoe verify`, `zoe backup`, `zoe mcp` and Loupe each take it. So:
+A store has one lock. A Zope instance in-process, a server, `zoe pack`, `zoe verify`, `zoe backup`, `zoe mcp` and Loupe on a store folder each take it. So:
 
-- the tools of the command line and Loupe run only while the instance or the server is stopped, or on a copy of the store;
+- the tools of the command line and Loupe on a store folder run only while the instance or the server is stopped, or on a copy of the store. Loupe can also connect to a running server, and then takes no lock;
 - `zoe backup` has no online mode yet. Stop the server for a backup;
 - `read-only true` in `<zoe>` does not let a second process open the store.
 
@@ -49,6 +49,6 @@ Some parts of the design that a user can look for:
 - a backup through the server, and a continuous backup;
 - a Helm chart, and servers with replicas;
 - `zoe admin` and the maintenance mode of the server;
-- Loupe on a server, and an editor of records;
+- an editor of records in Loupe, and the dry run of a pack in Loupe on a server;
 - `zoe mcp` against a server;
 - the reload of a TLS certificate without a restart.
