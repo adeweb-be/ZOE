@@ -22,6 +22,17 @@
 //!
 //! A delta that fails its checksum stops the index of its catalog: each
 //! text query of the catalog then fails with `corrupt`.
+//!
+//! A fork with no index of its own in its folder reads the index of a
+//! base, read-only, when that index holds the deltas up to a tid at or
+//! before the fork tid (ADR 0063, section 8). The deltas after the tid of
+//! that index go to each query through the text overlay, as the deltas
+//! that an index lacks before a snapshot do (ADR 0060, section 13). The
+//! fork builds an index of its own when no base has such an index, when
+//! the index of the base lacks more deltas than the cap of a call, and
+//! after the first commit of the fork that writes a text of the catalog.
+//! The queries read the index of the base until the index of the fork is
+//! ready. Nothing writes the folder of a base.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -57,6 +68,12 @@ const TICK: Duration = Duration::from_secs(1);
 
 /// The keys that one scan of the deltas of a rebuild reads.
 const SCAN: usize = 1024;
+
+/// The most texts that a fork gives to its queries through the text
+/// overlay when it reads the index of a base: the cap of a call, 50,000
+/// msgpack values, with 5 values for each staged text (ADR 0060, section
+/// 12).
+const BORROWED_TEXTS: usize = super::clause::MAX_VALUES / 5;
 
 /// Where the text indexes of a store live.
 #[derive(Clone, Debug, Default)]
@@ -467,6 +484,9 @@ struct Live {
     pending: usize,
     first_pending: Option<Instant>,
     cap: Option<PackCap>,
+    /// True when the index is the index of a base that a fork reads. It
+    /// has no writer. Each delta after `applied` is a delta of the fork.
+    borrowed: bool,
 }
 
 /// The thread of the text indexes.
@@ -731,6 +751,24 @@ fn open_index(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, Live
     if !read_only && let Err(e) = super::rebuild::clean(&path) {
         tracing::warn!("the text index of {catalog:#x} keeps a directory of a rebuild: {e}");
     }
+    if !path.exists() && store.fork_info().is_some() {
+        match borrow(shared, store, dir, catalog, &layout) {
+            Ok(mut live) => {
+                if !settings_hold(shared, store) {
+                    // The settings changed: the next pass reads them first.
+                    set_state(shared, catalog, TextState::Opening);
+                    return;
+                }
+                if publish(shared, catalog, &mut live, &settings).is_ok() {
+                    lives.insert(catalog, live);
+                }
+                return;
+            }
+            Err(why) => {
+                tracing::info!("the fork reads no text index of a base for {catalog:#x}: {why}");
+            }
+        }
+    }
     let found = open_existing(store, &path, &layout, read_only);
     match found {
         Ok((index, tid)) => {
@@ -794,6 +832,7 @@ fn open_index(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, Live
                 pending: 0,
                 first_pending: None,
                 cap,
+                borrowed: false,
             };
             if !settings_hold(shared, store) {
                 // The settings changed: the next pass reads them first.
@@ -858,6 +897,146 @@ fn open_existing(
         return Err("its tid is before the pack watermark".into());
     }
     Ok((index, tid))
+}
+
+/// Open read-only the index of `catalog` of the nearest base of the fork
+/// `store` whose index holds the deltas up to a tid at or before the tid
+/// at which the fork reads that base (ADR 0063, section 8). `dir` is the
+/// folder of the fork. Return the index, or why the fork builds an index
+/// of its own.
+///
+/// The queries read the deltas after the tid of that index through the
+/// text overlay. So the fork refuses the index when those deltas hold a
+/// clear delta, more than `BORROWED_TEXTS` texts, or a text of the fork:
+/// a fork that wrote a text of the catalog builds an index of its own. A
+/// read-only fork, which cannot build one, takes the texts of the fork
+/// through the overlay too. The index holds every delta up to the tid before the
+/// first delta that it lacks: a commit of the settings after that tid
+/// needs an index of the fork too.
+fn borrow(
+    shared: &Shared,
+    store: &Store,
+    dir: &Path,
+    catalog: u64,
+    layout: &Layout,
+) -> Result<Live, String> {
+    let fork_tid = store.fork_info().ok_or("the store is not a fork")?.tid.0;
+    let read_only = shared.config.read_only;
+    let mut why = "no base holds an index of the catalog".to_owned();
+    let found = store.fork_bases().into_iter().find_map(|(folder, bound)| {
+        let path = index::directory(&dir.join(folder), catalog);
+        if !path.is_dir() {
+            return None;
+        }
+        match open_existing(store, &path, layout, true) {
+            Ok((index, tid)) if tid <= bound.0 => Some((index, tid, path)),
+            Ok((_, tid)) => {
+                why = format!(
+                    "the index in {} holds the deltas up to {tid:#018x}, after {:#018x}",
+                    path.display(),
+                    bound.0
+                );
+                None
+            }
+            Err(e) => {
+                why = format!("the index in {}: {e}", path.display());
+                None
+            }
+        }
+    });
+    let (index, tid, path) = found.ok_or(why)?;
+    let last = store.last_transaction().0;
+    let changes = store
+        .text_changed(Tid(tid), Tid(last))
+        .map_err(|e| e.to_string())?;
+    let lacks: Vec<&TextChange> = changes
+        .iter()
+        .filter(|c| c.catalog.0 == catalog && layout.iter().any(|(name, _, _)| *name == c.index))
+        .collect();
+    if !read_only && lacks.iter().any(|c| c.tid.0 > fork_tid) {
+        return Err("the fork wrote a text of the catalog".into());
+    }
+    if lacks.iter().any(|c| c.rid.is_none()) {
+        return Err(format!(
+            "the index in {} lacks a clear delta",
+            path.display()
+        ));
+    }
+    let texts: BTreeSet<(&str, i32)> = lacks
+        .iter()
+        .filter_map(|c| c.rid.map(|rid| (c.index.as_str(), rid)))
+        .collect();
+    if texts.len() > BORROWED_TEXTS {
+        return Err(format!(
+            "the index in {} lacks {} texts, past the cap of a call",
+            path.display(),
+            texts.len()
+        ));
+    }
+    let committed = lacks.first().map_or(last, |c| c.tid.0 - 1).max(tid);
+    let (catalogs, settings) = generations(store);
+    if catalogs.max(settings) > committed {
+        return Err(format!(
+            "the settings changed after the deltas that the index in {} lacks",
+            path.display()
+        ));
+    }
+    let cleared = clears(store, catalog, layout, tid).map_err(|e| e.to_string())?;
+    // A base that a process shares with the fork can commit its index
+    // meanwhile: the reader must read the commit whose tid the open read.
+    let seen = commit_of(&index);
+    let reader = index::reader(&index).map_err(|e| e.to_string())?;
+    if seen.is_none()
+        || commit_of(&index) != seen
+        || seen
+            .as_ref()
+            .and_then(|(_, payload)| index::read_payload(payload))
+            .map(|(t, _)| t)
+            != Some(tid)
+    {
+        return Err(format!(
+            "the index in {} changed while the fork opened it",
+            path.display()
+        ));
+    }
+    let cap = if read_only {
+        None
+    } else {
+        if let Some(hook) = &shared.before_cap {
+            hook(catalog);
+        }
+        let cap = store.pack_cap(Tid(committed));
+        if store.pack_watermark().is_ok_and(|w| w.0 > tid) {
+            return Err("a pack passed the tid of the index of the base".into());
+        }
+        Some(cap)
+    };
+    tracing::info!(
+        "the fork reads the text index of {catalog:#x} in {}, at {tid:#018x}",
+        path.display()
+    );
+    Ok(Live {
+        _index: index,
+        writer: None,
+        reader,
+        fields: index::schema(layout).1,
+        layout: layout.clone(),
+        segments: SegmentRids::new(),
+        analyzers: Analyzers::default(),
+        applied: last,
+        committed,
+        cleared,
+        pending: 0,
+        first_pending: None,
+        cap,
+        borrowed: true,
+    })
+}
+
+/// The opstamp and the payload of the commit of `index` on disk.
+fn commit_of(index: &Index) -> Option<(u64, String)> {
+    let metas = index.load_metas().ok()?;
+    Some((metas.opstamp, metas.payload?))
 }
 
 /// The tid of the newest clear delta at or before `tid` of each index of
@@ -1066,6 +1245,7 @@ pub(super) fn build(
 }
 
 /// Rebuild the index of `catalog` from the live texts at the last tid.
+/// The queries wait for it.
 fn rebuild(
     shared: &Arc<Shared>,
     store: &Store,
@@ -1073,8 +1253,25 @@ fn rebuild(
     catalog: u64,
     settings: &CatalogSettings,
 ) {
+    build_index(shared, store, lives, catalog, settings, false);
+}
+
+/// Build the index of `catalog` from the live texts at the last tid, in
+/// the folder of the store. With `serving` true, the snap that the queries
+/// see stays until the new index is ready: the snap of the index of a base
+/// that a fork reads, which the text overlay keeps exact.
+fn build_index(
+    shared: &Arc<Shared>,
+    store: &Store,
+    lives: &mut HashMap<u64, Live>,
+    catalog: u64,
+    settings: &CatalogSettings,
+    serving: bool,
+) {
     lives.remove(&catalog);
-    set_state(shared, catalog, TextState::Building);
+    if !serving {
+        set_state(shared, catalog, TextState::Building);
+    }
     if let Some(hook) = &shared.before_build {
         hook(catalog);
     }
@@ -1086,7 +1283,7 @@ fn rebuild(
     let built = match build(store, catalog, &layout, &path, 1, &shared.cancel, &|_| {}) {
         Ok(built) => built,
         Err(Halt::Cancelled) => return,
-        Err(Halt::Packed) => return rebuild(shared, store, lives, catalog, settings),
+        Err(Halt::Packed) => return build_index(shared, store, lives, catalog, settings, serving),
         Err(Halt::Store(e)) => return fail(shared, catalog, &e),
         Err(Halt::Index(why)) => {
             set_state(shared, catalog, TextState::Unavailable(why));
@@ -1122,6 +1319,7 @@ fn rebuild(
         pending: 0,
         first_pending: None,
         cap: Some(built.cap),
+        borrowed: false,
     };
     if publish(shared, catalog, &mut live, settings).is_ok() {
         lives.insert(catalog, live);
@@ -1254,7 +1452,7 @@ fn follow(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, Live>) {
     }
     let Some(from) = lives
         .values()
-        .filter(|l| l.writer.is_some() && l.applied < target)
+        .filter(|l| (l.writer.is_some() || l.borrowed) && l.applied < target)
         .map(|l| l.applied)
         .min()
     else {
@@ -1276,7 +1474,7 @@ fn follow(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, Live>) {
         let Some(live) = lives.get_mut(&catalog) else {
             continue;
         };
-        if live.writer.is_none() || live.applied >= target {
+        if (live.writer.is_none() && !live.borrowed) || live.applied >= target {
             continue;
         }
         let mine: Vec<&TextChange> = changes
@@ -1287,6 +1485,23 @@ fn follow(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, Live>) {
                     && live.layout.iter().any(|(name, _, _)| *name == c.index)
             })
             .collect();
+        if live.borrowed {
+            match follow_borrowed(shared, store, live, catalog, mine.is_empty(), target) {
+                Borrowed::Follows => {}
+                Borrowed::Packed => rebuild_after_pack(shared, store, lives, catalog),
+                Borrowed::Own if shared.config.read_only => {}
+                Borrowed::Own => {
+                    if let Some(settings) = settings_of(shared, catalog) {
+                        tracing::info!(
+                            "the fork needs a text index of its own for {catalog:#x}: it builds \
+                             it, and its queries read the index of its base meanwhile"
+                        );
+                        build_index(shared, store, lives, catalog, &settings, true);
+                    }
+                }
+            }
+            continue;
+        }
         if mine.iter().any(|c| c.rid.is_none()) {
             if let Some(settings) = settings_of(shared, catalog) {
                 tracing::info!("a clear delta of {catalog:#x}: its text index builds again");
@@ -1304,6 +1519,60 @@ fn follow(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, Live>) {
         }
     }
     commit_due(shared, store, lives);
+}
+
+/// What the follow of the commits gives for the index of a base that a
+/// fork reads.
+enum Borrowed {
+    /// The index serves the queries up to the target.
+    Follows,
+    /// A pack passed the cap of the index.
+    Packed,
+    /// The fork needs an index of its own.
+    Own,
+}
+
+/// Follow the commits up to `target` with `live`, the index of a base that
+/// a fork reads. The index takes no delta. `quiet` is true when no commit
+/// after `live.applied` wrote a delta of the catalog. Such a delta is a
+/// delta of the fork, and the fork then needs an index of its own. When
+/// the index holds every delta up to `live.applied`, it then holds every
+/// delta up to `target`, and the queries see `target` as its tid. When it
+/// lacks deltas of the base, its tid stays. Then a commit of the settings
+/// after its tid needs an index of the fork: a query after that commit
+/// waits for an index at or after it.
+fn follow_borrowed(
+    shared: &Shared,
+    store: &Store,
+    live: &mut Live,
+    catalog: u64,
+    quiet: bool,
+    target: u64,
+) -> Borrowed {
+    if !quiet {
+        return Borrowed::Own;
+    }
+    let lacks = live.committed < live.applied;
+    live.applied = target;
+    if lacks {
+        let (catalogs, settings) = generations(store);
+        if catalogs.max(settings) > live.committed {
+            return Borrowed::Own;
+        }
+        return Borrowed::Follows;
+    }
+    if let Some(hook) = &shared.before_check {
+        hook(catalog);
+    }
+    if cap_lost(store, live) {
+        return Borrowed::Packed;
+    }
+    live.committed = target;
+    if let Some(cap) = &live.cap {
+        cap.advance(Tid(target));
+    }
+    advance(shared, catalog, target);
+    Borrowed::Follows
 }
 
 /// Apply `changes`, the deltas of `catalog` after the tid of `live`, up to
