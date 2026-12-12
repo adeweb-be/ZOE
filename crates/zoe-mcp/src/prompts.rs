@@ -24,7 +24,7 @@ use rmcp::schemars::JsonSchema;
 use rmcp::{prompt, prompt_router};
 use serde::Deserialize;
 use serde_json::Value;
-use zoe_loupe::{Folder, parse_oid, parse_tid};
+use zoe_loupe::{Source, parse_oid, parse_tid};
 
 use crate::ops::{OidArgs, Ops, TidArgs, ToolError};
 use crate::txn;
@@ -54,15 +54,15 @@ fn message(request: &str, data: &Value) -> Vec<PromptMessage> {
 }
 
 impl Ops {
-    /// Run `work` on the folder in the blocking pool. Return its JSON, or
+    /// Run `work` on the source in the blocking pool. Return its JSON, or
     /// its error as a JSON-RPC error: -32602 for a bad argument, -32603
-    /// for the other errors.
+    /// for the other errors, a lost connection to a server too.
     async fn data<F>(&self, work: F) -> Result<Value, ErrorData>
     where
-        F: FnOnce(&Folder) -> Result<Value, ToolError> + Send + 'static,
+        F: FnOnce(&dyn Source) -> Result<Value, ToolError> + Send + 'static,
     {
-        let folder = Arc::clone(&self.folder);
-        match tokio::task::spawn_blocking(move || work(&folder)).await {
+        let target = Arc::clone(&self.target);
+        match tokio::task::spawn_blocking(move || target.read(work)).await {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(error)) if error.is_bad_argument() => {
                 Err(ErrorData::invalid_params(error.to_string(), None))
@@ -89,7 +89,7 @@ impl Ops {
         Parameters(args): Parameters<TidArgs>,
     ) -> Result<Vec<PromptMessage>, ErrorData> {
         let data = self
-            .data(move |folder| txn::explain(folder, parse_tid(&args.tid)?))
+            .data(move |source| txn::explain(source, parse_tid(&args.tid)?))
             .await?;
         Ok(message(
             "Explain this transaction of a ZODB store: who committed it, what it changed, and \
@@ -111,7 +111,7 @@ impl Ops {
         Parameters(args): Parameters<OidArgs>,
     ) -> Result<Vec<PromptMessage>, ErrorData> {
         let data = self
-            .data(move |folder| txn::recent_writers(folder, parse_oid(&args.oid)?))
+            .data(move |source| txn::recent_writers(source, parse_oid(&args.oid)?))
             .await?;
         Ok(message(
             "Explain why this object of a ZODB store can conflict. A ConflictError comes when \
@@ -135,7 +135,7 @@ impl Ops {
         Parameters(args): Parameters<SinceArgs>,
     ) -> Result<Vec<PromptMessage>, ErrorData> {
         let data = self
-            .data(move |folder| txn::changes_since(folder, parse_tid(&args.since)?))
+            .data(move |source| txn::changes_since(source, parse_tid(&args.since)?))
             .await?;
         Ok(message(
             "Summarise what changed in this ZODB store since the tid in since. Group the \
@@ -149,7 +149,9 @@ impl Ops {
 #[cfg(test)]
 mod tests {
     use zoe_core::{Oid, Store, Tid};
-    use zoe_loupe::tid_repr;
+    use zoe_loupe::{Folder, tid_repr};
+
+    use crate::target::Target;
 
     use super::*;
 
@@ -170,7 +172,8 @@ mod tests {
         txn.vote().unwrap();
         let second = txn.finish().unwrap();
         drop(store);
-        (Ops::new(Folder::open(&dir).unwrap()), first, second)
+        let folder = Folder::open(&dir).unwrap();
+        (Ops::new(Target::Folder(Box::new(folder))), first, second)
     }
 
     fn block_on<F: std::future::Future>(future: F) -> F::Output {
@@ -208,19 +211,20 @@ mod tests {
     #[test]
     fn each_prompt_carries_the_data_of_its_tool() {
         let (ops, first, second) = ops("data");
-        let folder = Arc::clone(&ops.folder);
+        let target = Arc::clone(&ops.target);
+        let folder = target.folder().unwrap();
         let tid = TidArgs {
             tid: tid_repr(second),
         };
         let got = text(&block_on(ops.explain_transaction(Parameters(tid))).unwrap());
-        let data = serde_json::to_string_pretty(&txn::explain(&folder, second).unwrap()).unwrap();
+        let data = serde_json::to_string_pretty(&txn::explain(folder, second).unwrap()).unwrap();
         assert!(got.contains(&data), "{got}");
 
         let oid = OidArgs {
             oid: "0x00".to_owned(),
         };
         let got = text(&block_on(ops.why_conflict(Parameters(oid))).unwrap());
-        let data = txn::recent_writers(&folder, Oid(0)).unwrap();
+        let data = txn::recent_writers(folder, Oid(0)).unwrap();
         assert!(
             got.contains(&serde_json::to_string_pretty(&data).unwrap()),
             "{got}"
@@ -230,7 +234,7 @@ mod tests {
             since: tid_repr(first),
         };
         let got = text(&block_on(ops.summarise_changes(Parameters(since))).unwrap());
-        let data = txn::changes_since(&folder, first).unwrap();
+        let data = txn::changes_since(folder, first).unwrap();
         assert!(
             got.contains(&serde_json::to_string_pretty(&data).unwrap()),
             "{got}"
@@ -255,7 +259,7 @@ mod tests {
     #[test]
     fn a_store_error_is_an_internal_error() {
         let (ops, _, _) = ops("internal");
-        let work = |_: &Folder| -> Result<Value, ToolError> {
+        let work = |_: &dyn Source| -> Result<Value, ToolError> {
             Err(zoe_loupe::Error::from(zoe_core::ZoeError::CorruptTxn { tid: Tid(5) }).into())
         };
         let error = block_on(ops.data(work)).unwrap_err();

@@ -173,12 +173,28 @@ Serve stores with the ZEO 6 msgpack protocol until SIGTERM or SIGINT, each store
 
 Serve the read-only ops tools of a store to an agent, over MCP on stdin and stdout. stdout carries only MCP messages. The command ends with 0 when the client closes stdin. [MCP tools](mcp.md) lists the tools and the prompts.
 
+The command reads a store folder (`--path`) or a storage of a running server (`--server`), never both. The twins count: with `ZOE_PATH` set, `--server` is a usage error, so unset `ZOE_PATH` first.
+
+- With `--path`, the command opens the store for reads only and holds its lock. A store that does not open ends it with 1.
+- With `--server`, the command connects to a `zoe serve` or to a ZEO 6 server with msgpack, and registers read-only. It connects before the session: a connection that does not open, within 30 seconds, ends it with 1 and a message that names the address. The tool `verify` is a tool error there. When the connection closes later, the call that finds it closed is a tool error, and the next call connects again with the same options.
+
+```text
+zoe mcp --server 127.0.0.1:8100 --storage 1
+```
+
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |
-| `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. The command opens it for reads only, and holds the lock of the store. |
-| `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store. The tools `verify` and `space` read the blob files there. For a store with blobs whose blob directory has no layout file, `verify` is a tool error. |
-| `--encryption-key-file PATH` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds the wrapping key of an encrypted store (see [Keys of an encrypted store](#keys-of-an-encrypted-store)). |
-| `--encryption-key-command COMMAND` | `ZOE_ENCRYPTION_KEY_COMMAND` | none | A command that prints the wrapping key of the store. It does not go with `--encryption-key-file`. |
+| `--path STORE` | `ZOE_PATH` | necessary without `--server` | The directory of the store. The command opens it for reads only, and holds the lock of the store. |
+| `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store. The tools `verify` and `space` read the blob files there. For a store with blobs whose blob directory has no layout file, `verify` is a tool error. It does not go with `--server`. |
+| `--encryption-key-file PATH` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds the wrapping key of an encrypted store (see [Keys of an encrypted store](#keys-of-an-encrypted-store)). It does not go with `--server`: the server holds the key. |
+| `--encryption-key-command COMMAND` | `ZOE_ENCRYPTION_KEY_COMMAND` | none | A command that prints the wrapping key of the store. It does not go with `--encryption-key-file` or `--server`. |
+| `--server ADDRESS` | `ZOE_SERVER` | necessary without `--path` | The address of the server: `HOST:PORT`, or the path of a unix domain socket. A value with a `/` is a path. |
+| `--storage NAME` | `ZOE_STORAGE` | `1` | The storage name that the connection registers, as the key `storage` of `<zeoclient>`. It does not go with `--path`. |
+| `--tls-cert FILE` | `ZOE_TLS_CERT` | none | The certificate chain of the client, PEM, as the key `certificate` of the `<ssl>` section of ZEO. With `--tls-cert` or `--tls-ca`, the connection speaks TLS and checks the name of the server. Without `--tls-cert`, the client sends no certificate. It does not go with `--path`. |
+| `--tls-key FILE` | `ZOE_TLS_KEY` | in `--tls-cert` | The private key of `--tls-cert`, PEM, when the file of `--tls-cert` does not hold it. It needs `--tls-cert`. |
+| `--tls-ca FILE` | `ZOE_TLS_CA` | the CA certificates of the system | The CA certificates that the certificate of the server must chain to, PEM: a file or a directory, as the key `authenticate` of the `<ssl>` section of ZEO. It does not go with `--path`. |
+
+`ZOE_STORAGE`, `ZOE_TLS_CERT` and `ZOE_TLS_KEY` are twins of `zoe serve` too, with another meaning there: give them to one command only.
 
 ## `zoe feed`
 

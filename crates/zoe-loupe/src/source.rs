@@ -5,14 +5,15 @@
 //! record before a tid, the record of a serial, the revisions of an
 //! object, the current records, the transactions and the size of a blob.
 //! Each screen reads only through them. So the same object at the same tid gives the same answer from a
-//! folder and from a server.
+//! folder and from a server. `zoe mcp` also reads the records of the
+//! transactions through [`Source::commits`].
 //!
 //! The calls of the screens are methods of `dyn Source`: a view as of a
 //! tid, the history, the diff and the space.
 
 use std::ops::ControlFlow;
 
-use zoe_core::{CurrentRecord, Oid, Tid};
+use zoe_core::{CurrentRecord, Oid, RecordInfo, Tid};
 
 use crate::diff::{self, Change};
 use crate::folder::HISTORY_LIMIT;
@@ -23,6 +24,23 @@ use crate::{Result, state};
 
 /// The transactions of a source, each with the bytes that it wrote.
 pub type Transactions<'a> = Box<dyn Iterator<Item = Result<Growth>> + 'a>;
+
+/// The transactions of a source, each with its records.
+pub type Commits<'a> = Box<dyn Iterator<Item = Result<Commit>> + 'a>;
+
+/// A transaction of a source and the records that it wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Commit {
+    /// The tid of the transaction.
+    pub tid: Tid,
+    /// The user of the transaction, as the store holds it.
+    pub user: Vec<u8>,
+    /// The description of the transaction, as the store holds it.
+    pub description: Vec<u8>,
+    /// The records that the transaction wrote, in oid order. The data of
+    /// a deletion is `None`.
+    pub records: Vec<RecordInfo>,
+}
 
 /// Where Loupe reads: a store folder ([`Folder`](crate::Folder)) or a
 /// running server ([`Server`](crate::Server)).
@@ -66,6 +84,11 @@ pub trait Source: Send + Sync {
     /// `None` when that record has no blob. `record` is the record. A
     /// blob record without its file is `CorruptBlob`.
     fn blob_size(&self, oid: Oid, tid: Tid, record: &[u8]) -> Result<Option<u64>>;
+
+    /// Return the transactions from `start` to `stop`, both included, in
+    /// tid order, each with its user, its description and its records.
+    /// `None` leaves that end open. This is `iterator` of ZODB.
+    fn commits(&self, start: Option<Tid>, stop: Option<Tid>) -> Result<Commits<'_>>;
 }
 
 impl dyn Source + '_ {

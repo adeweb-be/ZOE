@@ -12,13 +12,16 @@
 //! just before and just after it, from Loupe's `history`. These are the
 //! other writers of the same objects.
 //!
+//! The transactions come from `Source::commits`, so a folder and a server
+//! give the same JSON.
+//!
 //! Each list has a limit, and the JSON gives the full count next to it.
 
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
-use zoe_core::{Oid, PackReport, Tid, TxnInfo, ZoeError};
-use zoe_loupe::{Folder, HISTORY_LIMIT, Revision, note, oid_repr, tid_repr};
+use zoe_core::{Oid, PackReport, Tid, ZoeError};
+use zoe_loupe::{Commit, HISTORY_LIMIT, Revision, Source, note, oid_repr, tid_repr};
 use zoe_pickle::decode_class_key;
 
 use crate::ops::ToolError;
@@ -51,13 +54,12 @@ fn object_json(oid: Oid, data: Option<&[u8]>) -> Value {
 
 /// Return the transaction of `tid`. A tid without a transaction is an
 /// error.
-fn transaction(folder: &Folder, tid: Tid) -> Result<TxnInfo, ToolError> {
-    let mut transactions = folder
-        .store()
-        .iterator(Some(tid), Some(tid))
-        .map_err(zoe_loupe::Error::from)?;
-    match transactions.next() {
-        Some(txn) => Ok(txn.map_err(zoe_loupe::Error::from)?),
+fn transaction(source: &dyn Source, tid: Tid) -> Result<Commit, ToolError> {
+    match source.commits(Some(tid), Some(tid))?.next() {
+        Some(txn) => match txn? {
+            txn if txn.tid == tid => Ok(txn),
+            _ => Err(ToolError::NoTransaction(tid_repr(tid))),
+        },
         None => Err(ToolError::NoTransaction(tid_repr(tid))),
     }
 }
@@ -103,12 +105,12 @@ fn neighbours(revisions: &[Revision], tid: Tid, limit: usize) -> Neighbours {
 /// Loupe's history holds the newest [`HISTORY_LIMIT`] revisions only. When
 /// it does not reach the revision before `tid`, the object has
 /// `history_cut`, and a neighbour that is null is not known.
-pub(crate) fn explain(folder: &Folder, tid: Tid) -> Result<Value, ToolError> {
-    let txn = transaction(folder, tid)?;
+pub(crate) fn explain(source: &dyn Source, tid: Tid) -> Result<Value, ToolError> {
+    let txn = transaction(source, tid)?;
     let mut objects = Vec::new();
     for record in txn.records.iter().take(OBJECT_LIMIT) {
         let mut object = object_json(record.oid, record.data.as_deref());
-        let revisions = folder.history(record.oid)?;
+        let revisions = source.history(record.oid)?;
         let found = neighbours(&revisions, tid, HISTORY_LIMIT);
         object["before"] = serde_json::to_value(found.before)?;
         object["after"] = serde_json::to_value(found.after)?;
@@ -126,39 +128,40 @@ pub(crate) fn explain(folder: &Folder, tid: Tid) -> Result<Value, ToolError> {
     }))
 }
 
-/// Return the transactions after `since`, oldest first: at most
-/// [`SUMMARY_LIMIT`] of them. `more` tells if the store has more.
+/// Return the transactions after `since` up to the last tid, oldest
+/// first: at most [`SUMMARY_LIMIT`] of them. `more` tells if the store has
+/// more.
 ///
 /// Each transaction gives its tid, user and description, the number of
 /// its records, the number of records of each class (deletions under
 /// `<deleted>`), and at most
 /// [`SUMMARY_OBJECT_LIMIT`] of its objects.
-pub(crate) fn changes_since(folder: &Folder, since: Tid) -> Result<Value, ToolError> {
+///
+/// The call reads the last tid first. On a server, a commit after that
+/// read is not in the summary.
+pub(crate) fn changes_since(source: &dyn Source, since: Tid) -> Result<Value, ToolError> {
+    let last = source.last_transaction()?;
     let mut transactions = Vec::new();
     let mut more = false;
-    if let Some(start) = since.0.checked_add(1) {
-        let store = folder.store();
-        let iterator = store
-            .iterator(Some(Tid(start)), None)
-            .map_err(zoe_loupe::Error::from)?;
-        for txn in iterator {
+    if let Some(start) = since.0.checked_add(1).filter(|&start| start <= last.0) {
+        for txn in source.commits(Some(Tid(start)), Some(last))? {
             if transactions.len() == SUMMARY_LIMIT {
                 more = true;
                 break;
             }
-            transactions.push(summary(&txn.map_err(zoe_loupe::Error::from)?));
+            transactions.push(summary(&txn?));
         }
     }
     Ok(json!({
         "since": tid_repr(since),
-        "last_tid": tid_repr(folder.last_tid()),
+        "last_tid": tid_repr(last),
         "transactions": transactions,
         "more": more,
     }))
 }
 
 /// Return the summary of one transaction.
-fn summary(txn: &TxnInfo) -> Value {
+fn summary(txn: &Commit) -> Value {
     let mut classes: BTreeMap<String, u64> = BTreeMap::new();
     let mut objects = Vec::new();
     for record in &txn.records {
@@ -188,15 +191,15 @@ fn summary(txn: &TxnInfo) -> Value {
 /// Return the newest revisions of `oid`, at most [`REVISION_LIMIT`] of
 /// them, with the class of its current record. `revisions` gives the
 /// number of revisions in Loupe's history, at most [`HISTORY_LIMIT`].
-pub(crate) fn recent_writers(folder: &Folder, oid: Oid) -> Result<Value, ToolError> {
-    let mut revisions = folder.history(oid)?;
+pub(crate) fn recent_writers(source: &dyn Source, oid: Oid) -> Result<Value, ToolError> {
+    let mut revisions = source.history(oid)?;
     let count = revisions.len();
     revisions.truncate(REVISION_LIMIT);
     // A deletion has no current record, so it has no class.
-    let class = match folder.store().load(oid) {
-        Ok((data, _)) => decode_class_key(&data).ok().flatten(),
-        Err(ZoeError::NotFound { .. }) => None,
-        Err(error) => return Err(zoe_loupe::Error::from(error).into()),
+    let class = match source.load_before(oid, Tid::MAX) {
+        Ok(found) => found.and_then(|(data, _)| decode_class_key(&data).ok().flatten()),
+        Err(zoe_loupe::Error::Store(ZoeError::NotFound { .. })) => None,
+        Err(error) => return Err(error.into()),
     };
     Ok(json!({
         "oid": oid_repr(oid),
@@ -211,7 +214,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use zoe_core::Store;
-    use zoe_loupe::MAX_NOTE;
+    use zoe_loupe::{Folder, MAX_NOTE};
     use zoe_pickle::testing::{record, text};
 
     use super::*;

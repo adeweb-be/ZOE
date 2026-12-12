@@ -3,13 +3,16 @@
 //!
 //! [`serve_stdio`] opens a store folder for reads only, with the blob
 //! directory of the store, and speaks MCP on stdin and stdout, with the
-//! `rmcp` SDK. It offers the read-only ops tools `object_get`, `history`,
-//! `diff`, `references`, `space`, `verify` and `explain_conflict`, and the
-//! prompts `explain_transaction`, `why_conflict` and `summarise_changes`.
-//! The tools are the functions of Loupe with an agent face: most call
-//! `zoe-loupe` and give its JSON. `verify` calls `zoe_convert::verify`,
-//! and `explain_conflict` reads the transactions with the iterator of the
-//! core. Each prompt carries the data that its tools give.
+//! `rmcp` SDK. [`serve_server_stdio`] does the same on a storage of a
+//! running server, through a read-only connection. They offer the
+//! read-only ops tools `object_get`, `history`, `diff`, `references`,
+//! `space`, `verify` and `explain_conflict`, and the prompts
+//! `explain_transaction`, `why_conflict` and `summarise_changes`. The
+//! tools are the functions of Loupe with an agent face: most call
+//! `zoe-loupe` and give its JSON. `verify` calls `zoe_convert::verify` on
+//! a folder, and is a tool error on a server. `explain_conflict` reads the
+//! transactions with `Source::commits` of Loupe. Each prompt carries the
+//! data that its tools give.
 //!
 //! The server runs as the user who starts the process. It offers no tool
 //! that writes, and it does not offer `pack` or `backup`.
@@ -19,6 +22,7 @@
 
 mod ops;
 mod prompts;
+mod target;
 mod txn;
 
 use std::io::Write;
@@ -30,6 +34,11 @@ use rmcp::transport::{IntoTransport, Transport};
 use rmcp::{RoleServer, ServiceExt};
 use zoe_core::{Options, Store};
 use zoe_loupe::Folder;
+
+use crate::target::{Remote, Target};
+
+/// The settings of a connection to a server, for [`serve_server_stdio`].
+pub use zoe_loupe::{Settings, TlsSettings};
 
 /// An error of the server.
 #[derive(Debug, thiserror::Error)]
@@ -43,6 +52,12 @@ pub enum Error {
         /// The error of Loupe.
         source: zoe_loupe::Error,
     },
+
+    /// The first connection to the server fails. For example, no server
+    /// listens on the address, the TLS handshake fails, or the server has
+    /// no storage of the name.
+    #[error("{0}")]
+    Connect(zoe_loupe::Error),
 
     /// The MCP session fails. For example, the first message of the client
     /// is a notification.
@@ -88,21 +103,40 @@ pub fn serve_stdio(path: &Path, options: Options) -> Result<(), Error> {
             Store::repair_message(path)
         );
     }
+    serve_target_stdio(Target::Folder(Box::new(folder)))
+}
+
+/// Connect to the server of `settings`, and serve the read-only ops tools
+/// of its storage over MCP on stdin and stdout. Return when the client
+/// closes stdin, also before the `initialize` request.
+///
+/// The connection registers read-only, whatever `Settings::read_only`
+/// says. The first connect happens before the session: when it fails, the
+/// call returns `Connect` and writes nothing to stdout. When the
+/// connection closes later, the read that finds it closed is a tool error,
+/// and the next read connects again with the same settings.
+pub fn serve_server_stdio(settings: Settings) -> Result<(), Error> {
+    let remote = Remote::connect(settings).map_err(Error::Connect)?;
+    serve_target_stdio(Target::Server(remote))
+}
+
+/// Serve the read-only ops tools of `target` over MCP on stdin and stdout.
+fn serve_target_stdio(target: Target) -> Result<(), Error> {
     // One thread runs the session. The tools run on the blocking pool.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| Error::Session(e.to_string()))?;
-    let result = runtime.block_on(serve(folder, rmcp::transport::stdio()));
+    let result = runtime.block_on(serve(target, rmcp::transport::stdio()));
     // The read of stdin cannot stop. Do not wait for it.
     runtime.shutdown_background();
     result
 }
 
-/// Serve the read-only ops tools of `folder` on `transport`. Return when
+/// Serve the read-only ops tools of `target` on `transport`. Return when
 /// the client closes the transport, also before the `initialize` request.
 /// Fail when the first message of the client is a notification.
-async fn serve<T, E, A>(folder: Folder, transport: T) -> Result<(), Error>
+async fn serve<T, E, A>(target: Target, transport: T) -> Result<(), Error>
 where
     T: IntoTransport<RoleServer, E, A>,
     E: std::error::Error + Send + Sync + 'static,
@@ -126,7 +160,7 @@ where
         first: Some(first),
         transport,
     };
-    let service = match ops::Ops::new(folder).serve(transport).await {
+    let service = match ops::Ops::new(target).serve(transport).await {
         Ok(service) => service,
         // The client closed the transport before `initialize`. Nothing
         // failed.
@@ -192,6 +226,28 @@ mod tests {
         assert_eq!(message.matches(&folder).count(), 1, "{message}");
     }
 
+    #[test]
+    fn a_server_that_does_not_answer_fails_before_the_session() {
+        // The port of a socket that closed: no server listens on it.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let address = format!("127.0.0.1:{port}");
+        let error = serve_server_stdio(Settings::new(address.clone())).err();
+        assert!(
+            matches!(
+                &error,
+                Some(Error::Connect(zoe_loupe::Error::Connect { .. }))
+            ),
+            "{error:?}"
+        );
+        // The message names the address.
+        let message = error.unwrap().to_string();
+        assert!(message.starts_with(&address), "{message}");
+    }
+
     /// A store with an empty root, in a new folder.
     fn folder(name: &str) -> Folder {
         let dir = std::env::temp_dir().join(format!("zoe-mcp-{name}-{}", std::process::id()));
@@ -209,6 +265,7 @@ mod tests {
     /// Serve `folder` to a client that writes `input` and then closes its
     /// end. Return the result of the session and what the server wrote.
     fn session(folder: Folder, input: &'static [u8]) -> (Result<(), Error>, String) {
+        let folder = Target::Folder(Box::new(folder));
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
