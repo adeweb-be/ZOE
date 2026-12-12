@@ -27,7 +27,9 @@
 //!
 //! The flips in the raw database file run in child processes of this test,
 //! so that an abort stops only the child. The parent counts the abort and
-//! starts a new child at the next flip.
+//! starts a new child at the next flip. A new child holds the locks of the
+//! stores of this process until its exec. So no child starts while the
+//! cases of the declared rows open a store on disk.
 //!
 //! It also flips bits in a zstd payload and seals the frame again, so that
 //! the decoder gets the damage past the checksum.
@@ -112,7 +114,7 @@ use std::ops::ControlFlow;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Once, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -149,6 +151,21 @@ const CHILD: &str = "ZOE_FLIP_CHILD";
 
 /// The start of each line that a child writes for its parent.
 const TAG: &str = "zoe-flip";
+
+/// The lock that keeps the spawn of a child and the opens of a store on
+/// disk apart. A new child gets a copy of each descriptor of this process,
+/// and keeps it until its exec. So for that time the child also holds the
+/// `flock` of each store that this process has open. A store that this
+/// process closes then keeps its lock, and the next open of the store
+/// fails with `Locked`. The spawn returns after the exec of the child.
+static SPAWNS: Mutex<()> = Mutex::new(());
+
+/// Take the lock of the spawns. A test that panics while it holds the lock
+/// poisons it. The lock keeps no data, so the other tests use it all the
+/// same.
+fn spawns() -> MutexGuard<'static, ()> {
+    SPAWNS.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// The tid of the first transaction. Its high byte is not 0, as with every
 /// tid that the clock gives.
@@ -1089,6 +1106,7 @@ fn run_children(test: &str, fixture: &Fixture, count: usize) -> Vec<Outcome> {
     let mut reader = Reader::new(count);
     let mut from = 0;
     while from < count {
+        let spawning = spawns();
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([test, "--exact", "--nocapture", "--test-threads=1"])
             .env(CHILD, format!("{from} {hash:x}"))
@@ -1096,6 +1114,7 @@ fn run_children(test: &str, fixture: &Fixture, count: usize) -> Vec<Outcome> {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        drop(spawning);
         let stderr = child.stderr.take().unwrap();
         let errors = thread::spawn(move || {
             let mut text = String::new();
@@ -3558,12 +3577,16 @@ fn every_open_refuses(vfs: &MemVfs, dir: &Path, mechanism: &str, what: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, bytes).unwrap();
     }
+    // Each open takes the lock of the store in `dir`, so no child starts
+    // while they run (see `SPAWNS`).
+    let spawning = spawns();
     for (kind, open) in READ_ONLY {
         match open(dir) {
             Err(error) => assert!(refuses_for(&error, mechanism), "{what}, {kind}: {error}"),
             Ok(_) => panic!("{what}: the {kind} open opened the store"),
         }
     }
+    drop(spawning);
     assert!(
         fs::read(dir.join("zoe.redb")).unwrap() == stored["zoe.redb"],
         "{what}: a read-only open changed a byte"
