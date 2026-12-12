@@ -705,7 +705,14 @@ fn a_fork_reads_the_text_index_of_its_base_until_its_first_text_write() {
     let server = start(options(&fork));
     let mut conn = client(server.addr());
     assert_eq!(all_answers(&mut conn, catalog, second + 1), of_fork);
-    assert_eq!(all_answers(&mut conn, catalog, fork_tid + 1), of_base);
+    // The mirror starts at the last tid, so only the text queries, which
+    // need no mirror, read the fork tid.
+    for (n, text) in ["kalo", "mite"].into_iter().enumerate() {
+        let args = vec![p64(catalog), p64(fork_tid + 1), word(text), Value::Nil];
+        let mut rids = settled(&mut conn, "text_query", args).unwrap();
+        rids.sort_unstable();
+        assert_eq!(rids, of_base[TYPES.len() + n]);
+    }
     drop(conn);
     server.stop();
 
