@@ -194,7 +194,7 @@ An error comes before the head of a stream, as one reply with `Content-Type: app
 
 ## The admin calls
 
-The admin port also takes calls that change the state of the server, by the rule of ADR 0062, section 12. A call is `POST /admin/NAME`, or `GET /admin/NAME` for a call that reads; another method gets 405 with `Allow`. Its parameters go in the query, with the form encoding of HTML forms; a request has no body, and an unknown or a repeated parameter gets 400 `bad_request`. `storage=NAME` names one storage; without it, a drain and a resume act on every storage of the server, in the order of the configuration, and a call of the consumers gets 400. A reply is one JSON object with `Content-Type: application/json`. An error has the form of the errors of the feed: 400 `bad_request`, 404 `unknown_storage`, 409 `conflict` for a call that the state of a storage refuses, 503 `starting` before the stores open, and 503 `stopping` from the stop signal on. `zoe admin` calls them from the command line (see [The zoe command](cli.md#zoe-admin)).
+The admin port also takes calls that change the state of the server, by the rule of ADR 0062, section 12. A call is `POST /admin/NAME`, or `GET /admin/NAME` for a call that reads; another method gets 405 with `Allow`. Its parameters go in the query, with the form encoding of HTML forms; a request has no body, and an unknown or a repeated parameter gets 400 `bad_request`. `storage=NAME` names one storage; without it, a drain and a resume act on every storage of the server, in the order of the configuration, and a call of the consumers, `GET /admin/clients` and `GET /admin/locks` get 400. A reply is one JSON object with `Content-Type: application/json`. An error has the form of the errors of the feed: 400 `bad_request`, 404 `unknown_storage`, 409 `conflict` for a call that the state of a storage refuses, 503 `starting` before the stores open, and 503 `stopping` from the stop signal on. `zoe admin` calls them from the command line (see [The zoe command](cli.md#zoe-admin)), except `GET /admin/clients` and `GET /admin/locks`, which have no subcommand yet.
 
 ```text
 POST /admin/drain?storage=NAME&timeout=SECONDS HTTP/1.1
@@ -203,6 +203,8 @@ POST /admin/subscribe?storage=NAME&consumer=NAME&from=TID HTTP/1.1
 POST /admin/acknowledge?storage=NAME&consumer=NAME&tid=TID HTTP/1.1
 POST /admin/unsubscribe?storage=NAME&consumer=NAME HTTP/1.1
 GET /admin/consumers?storage=NAME HTTP/1.1
+GET /admin/clients?storage=NAME HTTP/1.1
+GET /admin/locks?storage=NAME HTTP/1.1
 ```
 
 | Call | Parameters | Reply |
@@ -213,6 +215,15 @@ GET /admin/consumers?storage=NAME HTTP/1.1
 | `POST /admin/acknowledge` | `storage`, `consumer`, `tid` | `{"consumer", "position"}`: the position moves to `tid`, never back. A `tid` after the last published tid gets 400, an unknown consumer 404 `unknown_consumer`, a dropped one 410 `consumer_dropped`. |
 | `POST /admin/unsubscribe` | `storage`, `consumer` | `{"consumer", "removed"}`: `removed` is false for an unknown consumer. |
 | `GET /admin/consumers` | `storage` | `{"consumers": [...]}`: each consumer of the outbox of the storage, the named consumers of the feed with `"topic": ""` and the consumers of each topic, with `topic`, `consumer`, `position`, `state` (`live` or `dropped`), `behind`, the messages or the transactions after its position, up to 10,000, and `oldest`, the tid of the oldest of them, or `null`. |
+| `GET /admin/clients` | `storage` | `{"clients": [{"connection", "client", "address", "read_only", "connected", "transaction"}, ...]}`: each registered connection of the storage, in the order of its `register`. `connection` is its number in the storage. `client` is the label of its last `set_client_label`, else the address of its peer, as the log lines name it, and `address` the address of the peer or `null`. `connected` is the time of the `register`, in seconds since the Unix epoch. `transaction` is `null`, or the open transaction: `{"state", "since", "age"}`, with `state` `open`, `voting` while its first vote waits for its locks or takes them, or `voted` once it holds them, `since` the time of `tpc_begin` and `age` the seconds since then. |
+| `GET /admin/locks` | `storage` | `{"locks": [{"oid", "mode", "connection", "client", "since", "age"}, ...]}`: each lock of a voted transaction of the storage, in oid order, then in the order of the connections. `mode` is `exclusive` for an oid that the transaction writes or an intent lock that it adopted, `shared` for an oid that it read current. `connection` and `client` name the holder as `GET /admin/clients` names it. `since` is the time of the vote that took the lock, and `age` the seconds since then. |
+
+The two reads hold no user, no description and no pickle bytes. They read the table of the clients of the storage, which a vote and a finish change without a lock, so they never delay a commit, and they answer while a vote waits for a lock. A transaction that did not vote holds no lock in the reply, and the intent locks of a connection without an open transaction are not in it.
+
+```text
+$ curl -s 'http://127.0.0.1:8081/admin/locks?storage=1'
+{"locks":[{"age":0.41,"client":"worker-2","connection":3,"mode":"exclusive","oid":"0x2a","since":1700000000.5}]}
+```
 
 During a drain and after it, the storage refuses `register` and each new transaction with `StorageError`. A stock client tries to register again later, as while a server is down. [Run a server](../guide/server.md#maintenance-mode) gives the steps of a drain.
 

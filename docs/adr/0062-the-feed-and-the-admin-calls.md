@@ -4,6 +4,8 @@ Status: accepted. The checkpoint of step 1 of ZOE-328; the human accepted it wit
 
 Amended by ADR 0068: the feed leaves out the key `zoe.read_set`.
 
+Amended by ZOE-357: the calls `GET /admin/clients` and `GET /admin/locks`, which the table of the clients of each storage answers ("Amendment (ZOE-357)" below). It waits for the human, who reads it in the pull request of the card.
+
 ## Context
 
 F23 asks for a change feed: a resumable stream of the committed transactions, with the tid, the oids and their classes, the user, the description and the extension, from any tid, on the admin port, for external indexers, cache purgers, Loupe and MCP. The section "Change feed" of the specification names a gRPC stream and a WebSocket. Q3 replaced both with one long-lived HTTP request that streams JSON lines. The gate item G2 is "an external indexer driven by the feed misses no commit through the kill loop".
@@ -212,3 +214,40 @@ Step 5 of ZOE-328 writes these changes:
 - **A first JSON line with the state of the stream**, in place of the header `Zoe-Last-Tid`. Each consumer would have to tell it from a message, and `zoe feed` would print it at each connect.
 - **Chunked transfer encoding.** It tells a clean end from a cut. The consumer does the same in both cases: it connects again from its tid.
 - **A key per consumer in the store now.** That is the outbox of ZOE-334.
+
+## Amendment (ZOE-357): the clients and the lock table
+
+Status: proposed. The checkpoint of ZOE-357 asks the human to read it in the pull request of the card. It adds two calls that read to the admin port, by the rule of section 12, and a table of the clients of each storage in `zoe serve` that answers them. It changes no message of the ZEO port, no message of the feed, no on-disk format and no public Python API.
+
+1. **`GET /admin/clients?storage=NAME`.** The reply is `{"clients": [...]}`: each registered connection of the storage, in the order of its `register`, as one object:
+
+   ```json
+   {"connection": 2, "client": "worker-2", "address": "127.0.0.1:50412", "read_only": false,
+    "connected": 1700000000.25,
+    "transaction": {"state": "voted", "since": 1700000003.5, "age": 0.41}}
+   ```
+
+   `connection` is the number of the connection in its storage, from 1, never used again in the process. `client` names the connection as the log lines name it: the label of its last `set_client_label`, else the address of its peer. `address` is the address of the peer, or `null` for a session that has none. `read_only` is true for a connection that registered read-only, by its own choice, for a read-only storage, or for a certificate of the read-only client CA. `connected` is the time of the `register`, in seconds since the Unix epoch, as a number with a fraction. `transaction` is `null`, or the open transaction: `state` is `open` from `tpc_begin`, `voting` from the start of its first vote while the vote waits for its locks or takes them, and `voted` once the vote passed and the transaction holds its locks; `since` is the time of `tpc_begin`, and `age` the seconds from then to the reply.
+
+2. **`GET /admin/locks?storage=NAME`.** The reply is `{"locks": [...]}`: each lock of a voted transaction of the storage, in oid order, then in the order of the connections, as one object:
+
+   ```json
+   {"oid": "0x2a", "mode": "exclusive", "connection": 2, "client": "worker-2",
+    "since": 1700000003.9, "age": 0.01}
+   ```
+
+   `mode` is `exclusive` for an oid that the transaction writes, and for an intent lock (ADR 0045) that its `tpc_begin` adopted; `shared` for an oid of `checkCurrentSerialInTransaction`. An oid that the transaction both reads current and writes is `exclusive`, once. `connection` and `client` name the holder as item 1 names it. `since` is the time at which the vote took the locks, and `age` the seconds from then to the reply. A transaction shows its locks from the end of a vote that passed, a first vote that lists conflicts included, until its end.
+
+3. **The rule of section 12.** Both calls are `GET` and change nothing; `storage` is required, without it 400 `bad_request`, and a name that the server does not serve gives 404 `unknown_storage`; another parameter, a repeated one or a body gives 400; another method gets 405 with `Allow: GET`; before the stores open 503 `starting`, and from the stop signal on 503 `stopping`. The ids are in ZODB form. A reply holds no user, no description, no extension and no pickle bytes.
+
+4. **The table of the clients.** Each storage keeps the table in its status (`protocol::status::Clients`, in `Stats`, which the admin port already holds through `Exported`), so the admin port still holds no store. `register` adds the connection, after its checks; the drop of its registration, at the end of the connection, takes it out; `set_client_label` renames it. `tpc_begin` shows a new transaction of the connection. The first vote sets its state to `voting` before it takes a lock. A vote that passes sets the oids that it locked and the time, once, then the state `voted`. The end of the transaction (the finish, after the commit is durable; an abort; a failed vote; the end of the connection) sets the state `ended`, and the table leaves it out. A vote and a finish set only an atomic and a `OnceLock` of their transaction: they take no mutex of the table. `register`, the end of a connection, `tpc_begin` and `set_client_label` take the mutex of the table or of one slot of it, for one push, one removal or one swap.
+
+5. **The read.** A read runs on a blocking thread of the runtime, not on the read pool. It copies the pointers of the table under its mutex, then copies each slot under the mutex of the slot, and builds the reply after it released both. It takes no lock that a vote, a finish, the hub, the maintenance state or the lock manager of the core takes. So it never delays a commit, and it answers while a vote waits for a lock: the case of rule 8 "a read of a state under the mutex that guards it".
+
+6. **Limits.** The lock table of the core has no holder, so the reply comes from the table of the clients, not from the core: a connection that holds intent locks without an open transaction does not show them; an oid of a vote that waits for its locks is not listed until the vote passes. A vote that lists conflicts keeps its locks until its second vote, and shows them.
+
+7. **The command line.** Rule 11 asks for a subcommand of each call. ZOE-357 adds none: `crates/zoe-server/src/cli/admin.rs` is outside its scope fence. `zoe admin clients` and `zoe admin locks`, with `--admin` and `--storage-name`, are left for a later card; until then `curl` reads both calls.
+
+8. **Loupe.** Loupe reads both calls, `/readyz` and `/metrics` for its operations screen of a server, and the lock table for the dry run of an edit. It sends the pack over ZEO, and the drain and the resume as `zoe admin` does, after its own check of a read-only connection: the server keeps its rule that a connection that registered read-only by its own choice may pack.
+
+9. **The scope fence of the card.** The table needed five files outside the first fence of ZOE-357: `protocol/pipeline.rs` (the address of the peer), `session/session.rs` (`register`, the label, the drop of the registration), `session/transaction.rs` (`tpc_begin`, the read-current oids, the end of the transaction), `session/vote.rs` (voting and voted) and `protocol/status.rs` (the table). The orchestrator extended the fence to them, with their unit tests, on the card, on the conditions of items 4 and 5; the human confirms or overturns that extension with this amendment.

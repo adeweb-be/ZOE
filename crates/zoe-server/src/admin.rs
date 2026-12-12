@@ -539,7 +539,7 @@ fn stopping() -> Reply {
 /// A drain first puts each storage that it names into maintenance mode,
 /// then waits until each one is quiet, in turn. A resume refuses a storage
 /// that drains with 409, and then changes no storage. From the stop
-/// signal on, both get 503 `stopping`.
+/// signal on, each call gets 503 `stopping`.
 async fn run(health: &Health, call: Call, runtime: &dyn Runtime) -> Reply {
     let Some(calls) = health.calls.get() else {
         return feed::starting();
