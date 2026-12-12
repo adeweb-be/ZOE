@@ -89,6 +89,22 @@ export interface ServerInfo {
   zoe: boolean;
   /** The last transaction at the connect. */
   lastTid: string;
+  /** The admin address of the live tail, or null without a tail. */
+  admin: string | null;
+  /**
+   * The number of the live tail, or null without a tail. A connect to the
+   * same admin address and storage, such as a reconnect, keeps the tail
+   * and its number.
+   */
+  tail: number | null;
+}
+
+/**
+ * The settings of the last connect, as the Rust side keeps them: the
+ * settings of the client and the admin address of the live tail.
+ */
+export interface SavedConnection extends Settings {
+  admin: string | null;
 }
 
 /** The state of the connection to a server. */
@@ -394,6 +410,132 @@ export interface UndoPreview {
   objects: UndoObject[];
 }
 
+/** What the live tail does now. */
+export type TailStatus =
+  | "connecting"
+  | "following"
+  | "paused"
+  | "waiting"
+  | "failed"
+  | "stopped";
+
+/** The state of the live tail. */
+export interface TailState {
+  status: TailStatus;
+  /** The tid of the start: the tail shows the commits after it. */
+  after: string;
+  /** The tid of the last commit that the tail holds. */
+  last: string;
+  /** The commits that the tail got since its start. */
+  received: number;
+  /** The commits that the tail holds now: at most `TAIL_LIMIT`. */
+  held: number;
+  /** The streams of the feed that started. */
+  connects: number;
+  /** The last error, while the tail waits or failed. */
+  error: string | null;
+  version: number;
+}
+
+/** An object of a commit of the tail. A deletion has no class. */
+export interface TailObject {
+  oid: string;
+  class: string | null;
+}
+
+/** A commit of the live tail. */
+export interface TailCommit {
+  /** The number of the commit in the tail, from 1. */
+  seq: number;
+  tid: string;
+  user: string;
+  description: string;
+  /** The method of the request of the transaction, if it has a mark. */
+  method: string | null;
+  /** The objects of the transaction. */
+  count: number;
+  /**
+   * The distinct classes of every object of the transaction, in name
+   * order: at most `CLASS_LIMIT`. The filter of a class reads them.
+   */
+  classes: string[];
+  /**
+   * The distinct classes of the transaction. When it is more than the
+   * length of `classes`, that list is cut.
+   */
+  class_count: number;
+  /** The first `OBJECT_LIMIT` objects of the transaction, in oid order. */
+  objects: TailObject[];
+}
+
+/** The commits of the tail after a number, and its state. */
+export interface TailPage {
+  /** The number of the tail. Another number is another tail. */
+  number: number;
+  state: TailState;
+  commits: TailCommit[];
+}
+
+/** The payload of a `tail-changed` event. */
+export interface TailChanged {
+  number: number;
+  state: TailState;
+}
+
+/** The most commits that the tail holds: `TAIL_LIMIT` of zoe-loupe. */
+export const TAIL_LIMIT = 10000;
+
+/** The most objects of a commit that the tail holds: `OBJECT_LIMIT` of zoe-loupe. */
+export const OBJECT_LIMIT = 100;
+
+/** The most classes of a commit that the tail holds: `CLASS_LIMIT` of zoe-loupe. */
+export const CLASS_LIMIT = 64;
+
+/** A transaction of a GET or a HEAD request, and the records of one class that it wrote. */
+export interface Write {
+  tid: string;
+  user: string;
+  description: string;
+  method: string;
+  count: number;
+  /** At most 100 oids, in oid order. */
+  oids: string[];
+}
+
+/** The records of one class that the transactions of GET and HEAD requests wrote. */
+export interface ClassWrites {
+  count: number;
+  /** The newest transactions, newest first: at most 20. */
+  newest: Write[];
+}
+
+/** The writes on GET over a range of tids. */
+export interface WritesOnGet {
+  from: string;
+  to: string;
+  /** The transactions of GET and HEAD requests in the range. */
+  transactions: number;
+  /** The records that the report counts. */
+  records: number;
+  /**
+   * The transactions whose extension the source could not read. They
+   * count as transactions without the mark.
+   */
+  unread: number;
+  by_class: Record<string, ClassWrites>;
+}
+
+/** The objects that a path reaches: the oids of the walk of its size. */
+export interface PathReach {
+  path: string;
+  /** The tid of the view that the walk read: the last transaction then. */
+  tid: string;
+  oid: string;
+  oids: string[];
+  /** True when the walk stopped at its limit. */
+  cut: boolean;
+}
+
 /** The progress of a background job of the Rust side. */
 export interface JobProgress {
   job:
@@ -401,6 +543,8 @@ export interface JobProgress {
     | "pathSpace"
     | "reclaimable"
     | "index"
+    | "writesOnGet"
+    | "pathReach"
     | "integrity"
     | "scrub"
     | "pack"
@@ -439,17 +583,24 @@ export const pickFolder = () => invoke<string | null>("pick_folder");
 /** Ask for a file in the native dialog. Return null when the user cancels. */
 export const pickFile = () => invoke<string | null>("pick_file");
 
-/** Connect to a server. The "as of" switch then holds nothing. */
-export const connect = (settings: Settings) =>
-  moveSwitch(() => invoke<ServerInfo>("connect", { settings }));
+/**
+ * Connect to a server. With the admin address `admin`, start the live
+ * tail. The "as of" switch then holds nothing.
+ */
+export const connect = (settings: Settings, admin: string | null) =>
+  moveSwitch(() => invoke<ServerInfo>("connect", { settings, admin }));
 
 /**
  * Connect again to a server, and set the "as of" switch back to `tid`, in
  * one call of the queue.
  */
-export const reconnect = (settings: Settings, tid: string | null) =>
+export const reconnect = (
+  settings: Settings,
+  admin: string | null,
+  tid: string | null,
+) =>
   moveSwitch(async () => {
-    const info = await invoke<ServerInfo>("connect", { settings });
+    const info = await invoke<ServerInfo>("connect", { settings, admin });
     if (tid !== null) {
       await invoke<null>("set_as_of", { tid });
     }
@@ -463,7 +614,8 @@ export const disconnect = () => moveSwitch(() => invoke<null>("disconnect"));
 export const connection = () => invoke<Connection | null>("connection");
 
 /** Return the settings of the last connect that succeeded, or null. */
-export const savedConnection = () => invoke<Settings | null>("saved_connection");
+export const savedConnection = () =>
+  invoke<SavedConnection | null>("saved_connection");
 
 export const root = () => afterSwitch(() => invoke<LoupeObject>("root"));
 
@@ -501,6 +653,48 @@ export const stopJobs = (jobs: JobProgress["job"][]) => invoke<null>("stop_jobs"
 /** Return what a pack at a tid, or at the last transaction, would remove. */
 export const reclaimable = (tid: string | null) =>
   afterSwitch(() => invoke<Reclaim>("reclaimable", { tid }));
+
+// The commands of the live tail and of the writes-on-GET report. The tail
+// reads the feed of the admin port, whatever the switch holds.
+
+/** Return the state of the tail and its commits after the number `seq`. */
+export const tailSince = (seq: number) =>
+  invoke<TailPage>("tail_since", { seq });
+
+/** Pause the tail. It takes no new commit until the resume. */
+export const tailPause = () => invoke<TailState>("tail_pause");
+
+/** Resume the tail after its last tid. */
+export const tailResume = () => invoke<TailState>("tail_resume");
+
+/** Return the writes on GET of the commits of the tail since its start. */
+export const tailReport = () => invoke<WritesOnGet>("tail_report");
+
+/**
+ * Return the writes on GET of the transactions from `from` to `to`, both
+ * included. Null is the first tid or the last transaction.
+ */
+export const writesOnGet = (from: string | null, to: string | null) =>
+  invoke<WritesOnGet>("writes_on_get", { from, to });
+
+/** Return the objects that a path reaches as of the last transaction. */
+export const pathReach = (path: string) =>
+  invoke<PathReach>("path_reach", { path });
+
+/**
+ * Call `handler` with each `tail-changed` event. Return a function that
+ * stops the calls.
+ */
+export function onTailChanged(
+  handler: (changed: TailChanged) => void,
+): () => void {
+  const stop = listen<TailChanged>("tail-changed", (event) =>
+    handler(event.payload),
+  );
+  return () => {
+    void stop.then((unlisten) => unlisten());
+  };
+}
 
 /**
  * Return the inbound references of an object, from the index of the last

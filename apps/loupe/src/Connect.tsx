@@ -1,17 +1,24 @@
 // The connect dialog: the address of a server, the storage and the TLS
-// files, as `<zoeclient>` takes them. The fields hold paths, never key
-// material. The dialog starts with the settings of the last connect that
-// succeeded, which the Rust side keeps.
+// files, as `<zoeclient>` takes them, and the admin address of the live
+// tail. The fields hold paths, never key material. The dialog starts with
+// the settings of the last connect that succeeded, which the Rust side
+// keeps.
 
 import { type FormEvent, useEffect, useState } from "react";
 
-import { pickFile, savedConnection, type Settings } from "./api";
+import {
+  pickFile,
+  type SavedConnection,
+  savedConnection,
+  type Settings,
+} from "./api";
 import { type MessageKey, t } from "./i18n";
 
 /** The fields of the dialog. */
 interface Fields {
   address: string;
   storage: string;
+  admin: string;
   tls: boolean;
   certificate: string;
   key: string;
@@ -26,6 +33,7 @@ type FileField = "certificate" | "key" | "authenticate";
 const EMPTY: Fields = {
   address: "",
   storage: "1",
+  admin: "",
   tls: false,
   certificate: "",
   key: "",
@@ -35,11 +43,12 @@ const EMPTY: Fields = {
 };
 
 /** Return the fields of `settings`. */
-function fieldsOf(settings: Settings): Fields {
+function fieldsOf(settings: SavedConnection): Fields {
   const tls = settings.tls;
   return {
     address: settings.address,
     storage: settings.storage,
+    admin: settings.admin ?? "",
     tls: tls !== null,
     certificate: tls?.certificate ?? "",
     key: tls?.key ?? "",
@@ -80,8 +89,8 @@ const FILES: [FileField, MessageKey, MessageKey][] = [
 ];
 
 interface Props {
-  /** Connect with `settings`. */
-  onConnect: (settings: Settings) => void;
+  /** Connect with `settings`, and the admin address `admin` of the tail. */
+  onConnect: (settings: Settings, admin: string | null) => void;
   onError: (failure: unknown) => void;
 }
 
@@ -121,7 +130,7 @@ export function Connect({ onConnect, onError }: Props) {
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    onConnect(settingsOf(fields));
+    onConnect(settingsOf(fields), given(fields.admin));
   };
 
   return (
@@ -146,6 +155,17 @@ export function Connect({ onConnect, onError }: Props) {
           value={fields.storage}
           spellCheck={false}
           onChange={(event) => set({ storage: event.target.value })}
+        />
+      </label>
+      <label>
+        <span>{t("server.admin")}</span>
+        <input
+          data-testid="server-admin"
+          type="text"
+          value={fields.admin}
+          placeholder={t("server.adminPlaceholder")}
+          spellCheck={false}
+          onChange={(event) => set({ admin: event.target.value })}
         />
       </label>
       <label>

@@ -35,10 +35,17 @@
 //! When the connection to a server closes and nothing closed it on
 //! purpose, the window gets the event `connection-lost`. The switch keeps
 //! its tid.
+//!
+//! A connect with the admin address of the server also starts the live
+//! tail of the storage. A connect to the same admin address and storage,
+//! such as a reconnect after a lost connection, keeps the tail and its
+//! commits, unless the server is before the last tid of the tail. The
+//! module `tail` gives its rules, and the writes-on-GET report.
 
 mod failure;
 mod inbound;
 mod operations;
+mod tail;
 mod write;
 
 use std::collections::HashMap;
@@ -47,7 +54,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_store::StoreExt;
@@ -59,6 +66,7 @@ use zoe_loupe::{
 
 use crate::failure::Failure;
 use crate::inbound::Indexes;
+use crate::tail::Following;
 
 /// The event that carries the progress of a background job.
 const PROGRESS_EVENT: &str = "job-progress";
@@ -82,7 +90,7 @@ const CONNECTION_KEY: &str = "connection";
 enum Opened {
     /// A store folder.
     Folder(Arc<Folder>),
-    /// A connection to a server, and its settings.
+    /// A connection to a server and its settings.
     Server {
         server: Arc<Server>,
         settings: Settings,
@@ -145,12 +153,16 @@ impl Open {
     }
 }
 
-/// The state of the app: the open source, if any.
+/// The state of the app: the open source, if any, and the live tail.
 #[derive(Default)]
 struct Loupe {
     open: Mutex<Option<Open>>,
-    /// The number of the last open.
+    /// The number of the last open or tail.
     opens: AtomicU64,
+    /// The live tail of the last connect with an admin address. It lives
+    /// beside the open source, so a reconnect to the same admin address
+    /// and storage keeps it.
+    tail: Mutex<Option<Following>>,
 }
 
 impl Loupe {
@@ -257,6 +269,23 @@ struct ServerInfo {
     zoe: bool,
     /// The tid of the last transaction at the connect, in ZODB form.
     last_tid: String,
+    /// The admin address of the live tail, or `None` without a tail.
+    admin: Option<String>,
+    /// The number of the live tail, or `None` without a tail. A connect
+    /// to the same admin address and storage keeps the tail and its
+    /// number, unless the server is before the last tid of the tail.
+    tail: Option<u64>,
+}
+
+/// The settings of the last connect, as the store plugin keeps them: the
+/// settings of the client and the admin address. In JSON, one object with
+/// the keys of `Settings` and `admin`.
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    #[serde(flatten)]
+    settings: Settings,
+    #[serde(default)]
+    admin: Option<String>,
 }
 
 /// The state of the connection to a server.
@@ -307,6 +336,22 @@ async fn run_job<T: Send + 'static>(
     + 'static,
 ) -> Result<T, Failure> {
     let (source, stop) = loupe.job_source(name)?;
+    run_job_on(app, source, stop, name, move |source, progress| {
+        job(source, progress)
+    })
+    .await
+}
+
+/// Run `job` on `source` as [`run_job`] does, with the stop flag `stop`.
+async fn run_job_on<S: ?Sized + Send + Sync + 'static, T: Send + 'static>(
+    app: AppHandle,
+    source: Arc<S>,
+    stop: Arc<AtomicBool>,
+    name: &'static str,
+    job: impl FnOnce(&S, &mut dyn FnMut(Progress) -> ControlFlow<()>) -> zoe_loupe::Result<T>
+    + Send
+    + 'static,
+) -> Result<T, Failure> {
     let result = tauri::async_runtime::spawn_blocking(move || {
         job(source.as_ref(), &mut job_progress(app, name, stop))
     })
@@ -391,6 +436,7 @@ async fn open_folder(
     path: String,
 ) -> Result<FolderInfo, Failure> {
     close_open(&loupe).await?;
+    loupe.stop_tail();
     let open = indexes.begin();
     let opening = path.clone();
     let folder = tauri::async_runtime::spawn_blocking(move || Folder::open(&opening))
@@ -443,20 +489,33 @@ async fn pick_file(app: AppHandle) -> Result<Option<String>, Failure> {
 /// server refuses read-write. The "as of" switch holds nothing after the
 /// connect.
 ///
-/// Keep the settings for the next connect with the store plugin. They hold
-/// the address, the storage and the paths of the TLS files: no key
-/// material and no password.
+/// With the admin address `admin`, `HOST:PORT` of the admin port of `zoe
+/// serve`, start the live tail of the storage after the last tid of the
+/// connect. An empty address starts no tail. A tail of the same admin
+/// address and storage goes on, with its commits, also through a connect
+/// that fails. The connect stops a tail of another admin address or
+/// storage before it connects.
+///
+/// Keep the settings and the admin address for the next connect with the
+/// store plugin. They hold the addresses, the storage and the paths of
+/// the TLS files: no key material and no password.
 #[tauri::command]
 async fn connect(
     app: AppHandle,
     loupe: State<'_, Loupe>,
     indexes: State<'_, Indexes>,
     settings: Settings,
+    admin: Option<String>,
 ) -> Result<ServerInfo, Failure> {
     close_open(&loupe).await?;
     // A server has no reverse-reference index. Drop the index of the
     // folder.
     indexes.begin();
+    let admin = admin
+        .map(|admin| admin.trim().to_owned())
+        .filter(|admin| !admin.is_empty());
+    // Read the last tid of a kept tail before the last tid of the server.
+    let kept = loupe.keep_tail(admin.as_deref(), &settings.storage);
     let connecting = settings.clone();
     let (server, last) = tauri::async_runtime::spawn_blocking(move || {
         let server = Server::connect(&connecting)?;
@@ -465,7 +524,12 @@ async fn connect(
     })
     .await
     .map_err(Failure::other)??;
-    keep_settings(&app, &settings);
+    let tail = admin
+        .as_deref()
+        .map(|admin| tail::follow(app.clone(), &loupe, admin, &settings.storage, last, kept))
+        .transpose()?;
+    let number = loupe.next_number();
+    keep_settings(&app, &settings, admin.as_deref());
     let info = ServerInfo {
         address: settings.address.clone(),
         storage: settings.storage.clone(),
@@ -473,8 +537,9 @@ async fn connect(
         read_only: server.read_only(),
         zoe: server.is_zoe(),
         last_tid: zoe_loupe::tid_repr(last),
+        admin,
+        tail,
     };
-    let number = loupe.next_number();
     let watched = Arc::clone(&server);
     *loupe.open() = Some(Open {
         opened: Opened::Server { server, settings },
@@ -492,6 +557,7 @@ async fn connect(
 #[tauri::command]
 async fn disconnect(loupe: State<'_, Loupe>, indexes: State<'_, Indexes>) -> Result<(), Failure> {
     close_open(&loupe).await?;
+    loupe.stop_tail();
     indexes.begin();
     Ok(())
 }
@@ -502,7 +568,9 @@ async fn disconnect(loupe: State<'_, Loupe>, indexes: State<'_, Indexes>) -> Res
 async fn connection(loupe: State<'_, Loupe>) -> Result<Option<Connection>, Failure> {
     Ok(match &*loupe.open() {
         Some(Open {
-            opened: Opened::Server { server, settings },
+            opened: Opened::Server {
+                server, settings, ..
+            },
             ..
         }) => Some(Connection {
             address: settings.address.clone(),
@@ -515,19 +583,25 @@ async fn connection(loupe: State<'_, Loupe>) -> Result<Option<Connection>, Failu
     })
 }
 
-/// Return the settings of the last connect that succeeded, or `None`.
+/// Return the settings and the admin address of the last connect that
+/// succeeded, or `None`.
 #[tauri::command]
-async fn saved_connection(app: AppHandle) -> Result<Option<Settings>, Failure> {
+async fn saved_connection(app: AppHandle) -> Result<Option<Saved>, Failure> {
     let store = app.store(STORE_FILE).map_err(Failure::other)?;
     Ok(store
         .get(CONNECTION_KEY)
         .and_then(|value| serde_json::from_value(value).ok()))
 }
 
-/// Keep `settings` as the settings of the last connect. A failure only
-/// loses them, so the connect still succeeds.
-fn keep_settings(app: &AppHandle, settings: &Settings) {
-    let Ok(value) = serde_json::to_value(settings) else {
+/// Keep `settings` and the admin address `admin` as the settings of the
+/// last connect. A failure only loses them, so the connect still
+/// succeeds.
+fn keep_settings(app: &AppHandle, settings: &Settings, admin: Option<&str>) {
+    let saved = Saved {
+        settings: settings.clone(),
+        admin: admin.map(str::to_owned),
+    };
+    let Ok(value) = serde_json::to_value(saved) else {
         return;
     };
     if let Ok(store) = app.store(STORE_FILE) {
@@ -691,6 +765,12 @@ fn main() {
             path_space,
             stop_jobs,
             reclaimable,
+            tail::tail_since,
+            tail::tail_pause,
+            tail::tail_resume,
+            tail::tail_report,
+            tail::writes_on_get,
+            tail::path_reach,
             inbound::inbound,
             write::set_expert,
             write::field,
