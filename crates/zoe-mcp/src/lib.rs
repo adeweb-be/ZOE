@@ -14,31 +14,85 @@
 //! transactions with `Source::commits` of Loupe. Each prompt carries the
 //! data that its tools give.
 //!
+//! [`serve_server_stdio_with_tail`] adds the resource `zoe://tail/NAME`:
+//! the newest lines of the feed of the storage, from a [`Tail`] that
+//! follows the admin port of the server. [`Http`] serves the same tools,
+//! prompts and resources over streamable HTTP, for the listener of
+//! `zoe serve`, on the stores that the server holds open.
+//!
 //! The server runs as the user who starts the process. It offers no tool
 //! that writes, and it does not offer `pack` or `backup`.
 //!
 //! An error of a tool is a tool result with `isError`. The session goes
 //! on.
 
+mod http;
 mod ops;
 mod prompts;
+mod service;
 mod target;
 mod txn;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
 
 use rmcp::model::JsonRpcMessage;
 use rmcp::service::{RxJsonRpcMessage, ServerInitializeError, TxJsonRpcMessage};
 use rmcp::transport::{IntoTransport, Transport};
 use rmcp::{RoleServer, ServiceExt};
-use zoe_core::{Options, Store};
+use tokio::sync::watch;
+use zoe_core::{Options, Store, Tid};
 use zoe_loupe::Folder;
 
+use crate::ops::Ops;
+use crate::service::{Service, Shared};
 use crate::target::{Remote, Target};
 
+pub use crate::http::{Http, HttpSettings, PATH};
 /// The settings of a connection to a server, for [`serve_server_stdio`].
 pub use zoe_loupe::{Settings, TlsSettings};
+
+/// The most lines that the resource `zoe://tail/NAME` gives.
+pub const TAIL_LINES: usize = 100;
+
+/// The feed of the storages of a target, for the resource
+/// `zoe://tail/NAME`.
+pub trait Tail: Send + Sync + 'static {
+    /// Return the newest lines of the feed of the storage `storage`, at
+    /// most [`TAIL_LINES`], oldest first, each with its line feed, or the
+    /// message of an error. The call can block: the session runs it on the
+    /// blocking pool.
+    fn read(&self, storage: &str) -> Result<String, String>;
+
+    /// Return a watch of the last tid of the feed of `storage`, or `None`
+    /// when the feed does not run. It changes after each commit that the
+    /// feed gives.
+    fn watch(&self, storage: &str) -> Option<watch::Receiver<Tid>>;
+}
+
+/// The observer of the sessions and of the calls of the tools, for the
+/// metrics of a server. Each call must be short and must not block.
+pub trait Observer: Send + Sync + 'static {
+    /// A session started: its `initialize` passed.
+    fn session_opened(&self) {}
+
+    /// A session ended.
+    fn session_closed(&self) {}
+
+    /// A session called the tool `tool` on the storage `storage`.
+    fn tool_called(&self, storage: &str, tool: &str) {
+        let _ = (storage, tool);
+    }
+}
+
+/// A store that the process holds open, under its storage name.
+pub struct OpenStorage {
+    /// The storage name.
+    pub name: String,
+    /// The store. The tools hold it only while they read.
+    pub store: Weak<Store>,
+}
 
 /// An error of the server.
 #[derive(Debug, thiserror::Error)]
@@ -103,7 +157,7 @@ pub fn serve_stdio(path: &Path, options: Options) -> Result<(), Error> {
             Store::repair_message(path)
         );
     }
-    serve_target_stdio(Target::Folder(Box::new(folder)))
+    serve_target_stdio(Target::Folder(Box::new(folder)), "1".to_owned(), None)
 }
 
 /// Connect to the server of `settings`, and serve the read-only ops tools
@@ -116,27 +170,43 @@ pub fn serve_stdio(path: &Path, options: Options) -> Result<(), Error> {
 /// connection closes later, the read that finds it closed is a tool error,
 /// and the next read connects again with the same settings.
 pub fn serve_server_stdio(settings: Settings) -> Result<(), Error> {
+    let name = settings.storage.clone();
     let remote = Remote::connect(settings).map_err(Error::Connect)?;
-    serve_target_stdio(Target::Server(remote))
+    serve_target_stdio(Target::Server(remote), name, None)
 }
 
-/// Serve the read-only ops tools of `target` over MCP on stdin and stdout.
-fn serve_target_stdio(target: Target) -> Result<(), Error> {
+/// Serve as [`serve_server_stdio`] does, with the resource
+/// `zoe://tail/NAME` of the storage of `settings` from `tail`, and its
+/// notifications.
+pub fn serve_server_stdio_with_tail(settings: Settings, tail: Arc<dyn Tail>) -> Result<(), Error> {
+    let name = settings.storage.clone();
+    let remote = Remote::connect(settings).map_err(Error::Connect)?;
+    serve_target_stdio(Target::Server(remote), name, Some(tail))
+}
+
+/// Serve the read-only ops tools of `target`, the storage `name`, over MCP
+/// on stdin and stdout, with the tail of `tail`.
+fn serve_target_stdio(
+    target: Target,
+    name: String,
+    tail: Option<Arc<dyn Tail>>,
+) -> Result<(), Error> {
     // One thread runs the session. The tools run on the blocking pool.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| Error::Session(e.to_string()))?;
-    let result = runtime.block_on(serve(target, rmcp::transport::stdio()));
+    let shared = Shared::new(vec![(name, Ops::new(target))], tail, None, None);
+    let result = runtime.block_on(serve(shared, rmcp::transport::stdio()));
     // The read of stdin cannot stop. Do not wait for it.
     runtime.shutdown_background();
     result
 }
 
-/// Serve the read-only ops tools of `target` on `transport`. Return when
-/// the client closes the transport, also before the `initialize` request.
-/// Fail when the first message of the client is a notification.
-async fn serve<T, E, A>(target: Target, transport: T) -> Result<(), Error>
+/// Serve a session of `shared` on `transport`. Return when the client
+/// closes the transport, also before the `initialize` request. Fail when
+/// the first message of the client is a notification.
+async fn serve<T, E, A>(shared: Arc<Shared>, transport: T) -> Result<(), Error>
 where
     T: IntoTransport<RoleServer, E, A>,
     E: std::error::Error + Send + Sync + 'static,
@@ -160,7 +230,7 @@ where
         first: Some(first),
         transport,
     };
-    let service = match ops::Ops::new(target).serve(transport).await {
+    let service = match Service::new(shared).serve(transport).await {
         Ok(service) => service,
         // The client closed the transport before `initialize`. Nothing
         // failed.
@@ -266,6 +336,7 @@ mod tests {
     /// end. Return the result of the session and what the server wrote.
     fn session(folder: Folder, input: &'static [u8]) -> (Result<(), Error>, String) {
         let folder = Target::Folder(Box::new(folder));
+        let shared = Shared::new(vec![("1".to_owned(), Ops::new(folder))], None, None, None);
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -273,7 +344,7 @@ mod tests {
             .block_on(async move {
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
                 let (client, server) = tokio::io::duplex(1 << 16);
-                let session = tokio::spawn(serve(folder, server));
+                let session = tokio::spawn(serve(shared, server));
                 let (mut read, mut write) = tokio::io::split(client);
                 write.write_all(input).await.unwrap();
                 write.shutdown().await.unwrap();

@@ -75,6 +75,12 @@
 //!   0066, section 8). Each step is one backend write under the commit
 //!   sequencer, the steps of the close of the due windows at the start of
 //!   a pack included.
+//! - `zoe_mcp_sessions`: the sessions of the MCP listener (`--mcp-listen`)
+//!   that run. It has no label: the sessions belong to the listener, not
+//!   to a storage. The listener counts them in the metrics of its first
+//!   storage, and the gauge gives the sum of all the storages.
+//! - `zoe_mcp_calls_total{tool}`: the calls of each tool of the MCP
+//!   listener on the storage.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -235,6 +241,11 @@ pub(crate) struct Metrics {
     pub(crate) scrub_last_end: AtomicU64,
     /// The steps of the packs of the clients.
     pub(crate) pack_steps: AtomicU64,
+    /// The sessions of the MCP listener that run, when the listener counts
+    /// them here.
+    pub(crate) mcp_sessions: AtomicU64,
+    /// The calls of the tools of the MCP listener on the storage, by tool.
+    mcp_calls: Mutex<BTreeMap<String, u64>>,
 }
 
 impl Metrics {
@@ -248,6 +259,28 @@ impl Metrics {
         for (class, n) in classes {
             *counts.entry(class).or_default() += n;
         }
+    }
+
+    /// Count a call of the tool `tool` of the MCP listener.
+    pub(crate) fn add_mcp_call(&self, tool: &str) {
+        let mut counts = self
+            .mcp_calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match counts.get_mut(tool) {
+            Some(count) => *count += 1,
+            None => {
+                counts.insert(tool.to_owned(), 1);
+            }
+        }
+    }
+
+    /// Return the calls of each tool of the MCP listener.
+    fn mcp_calls(&self) -> BTreeMap<String, u64> {
+        self.mcp_calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Return the counts of the report.
@@ -381,6 +414,8 @@ impl Default for Metrics {
             scrub_faults: AtomicU64::new(0),
             scrub_last_end: AtomicU64::new(0),
             pack_steps: AtomicU64::new(0),
+            mcp_sessions: AtomicU64::new(0),
+            mcp_calls: Mutex::new(BTreeMap::new()),
         }
     }
 }
@@ -801,6 +836,30 @@ pub(crate) fn render(storages: &[Exported]) -> String {
         "The number of steps of the packs of the store that the clients asked for: each is one backend write under the commit sequencer.",
         &|s| get(&s.metrics.pack_steps),
     );
+    head(
+        &mut out,
+        "zoe_mcp_sessions",
+        "gauge",
+        "The number of sessions of the MCP listener that run.",
+    );
+    let sessions: u64 = storages
+        .iter()
+        .map(|(storage, _)| get(&storage.metrics.mcp_sessions))
+        .sum();
+    let _ = writeln!(out, "zoe_mcp_sessions {sessions}");
+    let name = "zoe_mcp_calls_total";
+    head(
+        &mut out,
+        name,
+        "counter",
+        "The number of calls of each tool of the MCP listener on the storage.",
+    );
+    for (storage, labels) in &storages {
+        for (tool, n) in storage.metrics.mcp_calls() {
+            let tool = escape(&tool);
+            let _ = writeln!(out, "{name}{{{labels},tool=\"{tool}\"}} {n}");
+        }
+    }
     out
 }
 
@@ -878,8 +937,16 @@ mod tests {
         one.metrics.count_derivation("plone.scale", "hit");
         one.metrics.set_pack_window_bytes(zoe_core::Tid(7), 1_234);
         one.metrics.pack_steps.fetch_add(3, Ordering::Relaxed);
+        one.metrics.mcp_sessions.fetch_add(2, Ordering::Relaxed);
+        one.metrics.add_mcp_call("history");
+        one.metrics.add_mcp_call("history");
         let text = render(&[one, exported("a\"b")]);
-        assert_eq!(text.matches("# TYPE ").count(), 36);
+        assert_eq!(text.matches("# TYPE ").count(), 38);
+        assert!(text.contains("zoe_mcp_sessions 2\n"), "{text}");
+        assert!(
+            text.contains("zoe_mcp_calls_total{storage=\"1\",tool=\"history\"} 2\n"),
+            "{text}"
+        );
         assert!(
             text.contains("zoe_pack_window_bytes{storage=\"1\"} 1234\n"),
             "{text}"

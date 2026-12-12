@@ -9,6 +9,11 @@
 //! ends with 0 when the client closes stdin, also before the `initialize`
 //! request. A first connection to the server that fails ends it with 1.
 //!
+//! With `--admin`, the session against a server also gives the resource
+//! `zoe://tail/NAME`: the newest lines of the feed of the admin port of
+//! the server, which a thread follows (`tail`). On a store folder there is
+//! no tail.
+//!
 //! The console script of the wheel has no MCP server: its extension is
 //! built without the feature `serve` and never links rmcp. There, the
 //! command fails with 1 and names the `zoe` binary.
@@ -110,6 +115,22 @@ pub(super) struct McpArgs {
     /// system. Needs --server.
     #[arg(long, env = "ZOE_TLS_CA", value_name = "FILE", conflicts_with = "path")]
     tls_ca: Option<PathBuf>,
+
+    /// The admin port of the server of --server, as HOST:PORT. With it,
+    /// the session gives the resource zoe://tail/NAME of the storage: the
+    /// newest 100 messages of the feed of the admin port (GET /feed),
+    /// oldest first, one JSON object per line. A client that subscribes
+    /// to it gets a notification after each commit, at most one per
+    /// second. Needs --server.
+    #[arg(
+        long,
+        env = "ZOE_ADMIN",
+        value_name = "HOST:PORT",
+        value_parser = super::feed::admin_address,
+        requires = "server",
+        conflicts_with = "path"
+    )]
+    admin: Option<String>,
 }
 
 #[cfg(feature = "serve")]
@@ -139,7 +160,11 @@ impl McpArgs {
 pub(super) fn run(args: &McpArgs) -> Result<(), Failure> {
     let failed = |error: zoe_mcp::Error| Failure::Message(error.to_string());
     if let Some(settings) = args.settings() {
-        return zoe_mcp::serve_server_stdio(settings).map_err(failed);
+        let Some(admin) = &args.admin else {
+            return zoe_mcp::serve_server_stdio(settings).map_err(failed);
+        };
+        let tail = super::tail::Follower::start(admin.clone(), settings.storage.clone())?;
+        return zoe_mcp::serve_server_stdio_with_tail(settings, tail).map_err(failed);
     }
     // clap requires --path without --server.
     let path = args.path.as_deref().unwrap_or_else(|| ".".as_ref());

@@ -205,6 +205,7 @@ pub struct ServeOptions {
     pub(super) storages: Vec<StorageOptions>,
     pub(super) listen: Address,
     pub(super) admin_listen: Option<SocketAddr>,
+    pub(super) mcp_listen: Option<SocketAddr>,
     pub(super) feed_connections: NonZeroUsize,
     pub(super) scrub_interval: Duration,
     pub(super) scrub_rate: NonZeroU64,
@@ -259,6 +260,7 @@ impl ServeOptions {
             storages: storages.into_iter().collect(),
             listen: Address::Tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
             admin_listen: None,
+            mcp_listen: None,
             feed_connections: defaults::FEED_CONNECTIONS,
             scrub_interval: Duration::ZERO,
             scrub_rate: defaults::SCRUB_RATE,
@@ -309,6 +311,21 @@ impl ServeOptions {
     #[must_use]
     pub fn admin_listen(mut self, addr: SocketAddr) -> Self {
         self.admin_listen = Some(addr);
+        self
+    }
+
+    /// Open the MCP listener on `addr`: the read-only ops tools, the
+    /// prompts and the tail of each storage over MCP with streamable HTTP,
+    /// on the path `/mcp`. A port of 0 takes a free port. Without this call,
+    /// the server opens no MCP listener.
+    ///
+    /// The listener speaks TLS with the files of [`ServeOptions::tls`].
+    /// An address that is not loopback needs TLS with a client CA:
+    /// `Server::start` fails with `Error::McpListen` without it, because
+    /// the tools give decoded object state.
+    #[must_use]
+    pub fn mcp_listen(mut self, addr: SocketAddr) -> Self {
+        self.mcp_listen = Some(addr);
         self
     }
 

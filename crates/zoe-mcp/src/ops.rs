@@ -10,16 +10,18 @@
 //!   `diff` and `references` give an object with the oid and the list of
 //!   Loupe: `revisions`, `changes` or `references`. `space` gives the
 //!   `Space` of Loupe with the newest part of its growth.
-//! - `verify` calls `zoe_convert::verify` on the store of the folder and
-//!   gives the keys of `zoe verify --format json`. It needs the files of a
-//!   store: against a server it is a tool error.
+//! - `verify` calls `zoe_convert::verify` on the store of the folder, or
+//!   on the open store of `zoe serve`, and gives the keys of
+//!   `zoe verify --format json`. It needs the files of a store: through a
+//!   connection to a server it is a tool error.
 //! - `explain_conflict` reads the transaction with `Source::commits` and
 //!   the neighbours with Loupe's `history`. The module `txn` gives the
 //!   rules.
 //!
-//! The tools read a [`Source`] of Loupe: a store folder, or a running
-//! server through a read-only connection. So a tool gives the same JSON on
-//! a folder and on a server for the same store and tid.
+//! The tools read a [`Source`] of Loupe: a store folder, a running
+//! server through a read-only connection, or a store that `zoe serve`
+//! holds open. So a tool gives the same JSON on each for the same store
+//! and tid.
 //!
 //! Each list of a result has a limit, and the result gives its full
 //! count. No result holds a state or pickle bytes, except `object_get`
@@ -36,12 +38,12 @@ use std::sync::Arc;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock};
 use rmcp::schemars::JsonSchema;
-use rmcp::{ServerHandler, prompt_handler, tool, tool_handler, tool_router};
+use rmcp::{tool, tool_router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zoe_convert::{IdForm, Verification};
-use zoe_core::ZoeError;
-use zoe_loupe::{Folder, Source, oid_repr, parse_oid, parse_tid, tid_repr};
+use zoe_core::{Store, ZoeError};
+use zoe_loupe::{Source, oid_repr, parse_oid, parse_tid, tid_repr};
 
 use crate::target::Target;
 use crate::txn;
@@ -189,15 +191,16 @@ pub(crate) struct TidArgs {
     pub(crate) tid: String,
 }
 
-/// The MCP server of the read-only ops tools on one store: a store
-/// folder or a storage of a running server.
+/// The read-only ops tools and prompts on one store: a store folder, a
+/// storage of a running server, or a store that `zoe serve` holds open.
+/// `Service` gives them to a session.
 #[derive(Clone)]
 pub(crate) struct Ops {
     pub(crate) target: Arc<Target>,
 }
 
 impl Ops {
-    /// Return the server of the store of `target`.
+    /// Return the tools of the store of `target`.
     pub(crate) fn new(target: Target) -> Self {
         Self {
             target: Arc::new(target),
@@ -229,7 +232,7 @@ impl Ops {
     }
 }
 
-#[tool_router]
+#[tool_router(vis = "pub(crate)")]
 impl Ops {
     /// Get one object of the store.
     #[tool(
@@ -300,15 +303,16 @@ impl Ops {
                        class. The lists checksums, blobs, references and pickles hold the \
                        findings, at most 100 each; totals gives the full count of each list, \
                        and findings the sum. classes gives the count of each class. The call \
-                       reads the whole store. It needs the files of the store, so against a \
-                       server it is an error.",
+                       reads the whole store. It needs the files of the store, so through a \
+                       connection to a server (zoe mcp --server) it is an error.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn verify(&self, Parameters(NoArgs {}): Parameters<NoArgs>) -> CallToolResult {
         let target = Arc::clone(&self.target);
-        self.blocking(move || match target.folder() {
-            Some(folder) => verify_json(folder),
-            None => Err(ToolError::NoFiles),
+        self.blocking(move || {
+            target
+                .with_store(verify_json)
+                .unwrap_or(Err(ToolError::NoFiles))
         })
         .await
     }
@@ -329,16 +333,6 @@ impl Ops {
     }
 }
 
-#[tool_handler(
-    name = "zoe",
-    instructions = "The read-only ops tools and prompts of one ZOE store. Oids and tids are \
-                    ZODB-form strings, for example 0x00. A path starts at \
-                    root[\"Application\"], for example /plone/folder. No tool writes to the \
-                    store."
-)]
-#[prompt_handler]
-impl ServerHandler for Ops {}
-
 /// Return the message of an error of Loupe. Oids and tids are in ZODB
 /// form, as the tools take them.
 fn loupe_message(error: &zoe_loupe::Error) -> String {
@@ -358,7 +352,7 @@ fn loupe_message(error: &zoe_loupe::Error) -> String {
 }
 
 /// Return a result with `isError` and the message `message`.
-fn failure(message: &dyn Display) -> CallToolResult {
+pub(crate) fn failure(message: &dyn Display) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(message.to_string())])
 }
 
@@ -444,11 +438,10 @@ fn space_json(source: &dyn Source, args: &SpaceArgs) -> Result<Value, ToolError>
     Ok(value)
 }
 
-/// Check the store of `folder` with `zoe_convert::verify`. A store with
-/// blob records whose blob directory has no layout file is an error, as
-/// for `zoe verify`.
-fn verify_json(folder: &Folder) -> Result<Value, ToolError> {
-    let store = folder.store();
+/// Check `store` with `zoe_convert::verify`. A store with blob records
+/// whose blob directory has no layout file is an error, as for
+/// `zoe verify`.
+fn verify_json(store: &Store) -> Result<Value, ToolError> {
     store.check_blob_dir().map_err(|error| match error {
         ZoeError::MissingBlobDir { path } => {
             ToolError::BlobDir(zoe_convert::missing_blob_dir(&path))
@@ -492,9 +485,11 @@ mod tests {
         AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf,
     };
     use zoe_core::{Oid, Store, Tid};
+    use zoe_loupe::Folder;
     use zoe_pickle::testing::{record, text as text_pickle};
 
     use super::*;
+    use crate::service::{Service, Shared};
 
     /// A persistent reference to `oid` with the class `m.C`.
     fn reference(oid: u64) -> Vec<u8> {
@@ -828,7 +823,8 @@ mod tests {
         block_on(async move {
             let (client, server) = tokio::io::duplex(1 << 16);
             let server = tokio::spawn(async move {
-                let service = ops.serve(server).await.unwrap();
+                let shared = Shared::new(vec![("1".to_owned(), ops)], None, None, None);
+                let service = Service::new(shared).serve(server).await.unwrap();
                 service.waiting().await.unwrap();
             });
             let (read, write) = tokio::io::split(client);
@@ -1005,7 +1001,7 @@ mod tests {
     fn verify_gives_the_findings_in_zodb_form() {
         let (dir, first, _) = store("verify");
         let folder = Folder::open(&dir).unwrap();
-        let report = verify_json(&folder).unwrap();
+        let report = verify_json(folder.store()).unwrap();
         // Oid 3 holds a record that does not decode.
         assert_eq!(report["findings"], 1, "{report}");
         assert_eq!(report["totals"]["pickles"], 1);
@@ -1070,7 +1066,7 @@ mod tests {
         drop(store);
 
         let folder = Folder::open(&dir).unwrap();
-        let error = verify_json(&folder).unwrap_err();
+        let error = verify_json(folder.store()).unwrap_err();
         assert!(matches!(error, ToolError::BlobDir(_)), "{error:?}");
         let message = error.to_string();
         assert!(message.contains("has no layout file"), "{message}");

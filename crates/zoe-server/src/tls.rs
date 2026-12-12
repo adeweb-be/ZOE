@@ -60,6 +60,11 @@ impl TlsOptions {
         self
     }
 
+    /// Tells if a client certificate of the client CA is necessary.
+    pub(crate) fn has_client_ca(&self) -> bool {
+        self.client_ca.is_some()
+    }
+
     /// Also accept a client certificate that chains to a CA certificate in
     /// `ca`. Its holder registers read-only only. A client certificate is
     /// then necessary, also without [`TlsOptions::client_ca`].

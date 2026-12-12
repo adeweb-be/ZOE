@@ -212,7 +212,10 @@ mod tests {
     fn each_prompt_carries_the_data_of_its_tool() {
         let (ops, first, second) = ops("data");
         let target = Arc::clone(&ops.target);
-        let folder = target.folder().unwrap();
+        let Target::Folder(folder) = &*target else {
+            unreachable!("the store is a folder")
+        };
+        let folder: &Folder = folder;
         let tid = TidArgs {
             tid: tid_repr(second),
         };

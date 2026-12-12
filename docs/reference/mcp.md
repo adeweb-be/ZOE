@@ -1,6 +1,6 @@
 # MCP tools
 
-`zoe mcp --path STORE` serves the read-only ops tools and prompts of one store to an agent, over MCP on stdin and stdout (see [The zoe command](cli.md#zoe-mcp)). `zoe mcp --server ADDRESS --storage NAME` serves them on a storage of a running server: a `zoe serve`, or a ZEO 6 server with msgpack. The server is named `zoe`. ADR 0028 records the command.
+`zoe mcp --path STORE` serves the read-only ops tools and prompts of one store to an agent, over MCP on stdin and stdout (see [The zoe command](cli.md#zoe-mcp)). `zoe mcp --server ADDRESS --storage NAME` serves them on a storage of a running server: a `zoe serve`, or a ZEO 6 server with msgpack. `zoe serve --mcp-listen HOST:PORT` serves them inside the server, over MCP with streamable HTTP, for each storage that it serves (see [Inside zoe serve](#inside-zoe-serve)). The server is named `zoe`. ADR 0028 records the command.
 
 - Every tool is read-only. No tool writes to the store, and the server offers no pack and no backup.
 - With `--path`, the command opens the store read-only and holds its lock while it runs. It repairs a store that a writer left open, and writes one line to stderr that holds `repaired the store`.
@@ -10,6 +10,7 @@
 - Each tool gives its JSON as the structured content of the result, and as text.
 - Each list of a result has a limit, and the result gives the full count next to it. No result holds pickle bytes. Only `object_get` and `diff` give a decoded state.
 - An error of a tool is a result with `isError` and a message, and the session goes on.
+- With `zoe serve --mcp-listen` on a server with several storages, each tool and each prompt also takes the argument `storage`, which is necessary.
 
 ## Tools
 
@@ -20,7 +21,7 @@
 | `diff` | `oid`, `tid_a`, `tid_b` | The changes of the decoded state between the state after `tid_a` and the state after `tid_b`: for each change, a JSON pointer into the state, the value before and the value after. |
 | `references` | `oid` | The strong outbound persistent references of the object as of the last transaction, as ZODB's `referencesf` gives them: for each one, the oid that it leads to and a JSON pointer into the state. |
 | `space` | `largest`, optional: 20 by default, at most 1000 | The measure of the store as of its last transaction: for each class the current records and their bytes, the blob files, the largest current records, and the bytes that each of the newest 100 transactions wrote. The call reads every current record; against a server, over the connection. |
-| `verify` | none | The check of `zoe verify`: the keys of `zoe verify --format json` (`checksums`, `blobs`, `references`, `pickles`, `classes`, `unknown_classes`), with oids and tids in ZODB form, and `findings`, `totals` and `walked`. Each list holds at most 100 findings. The call reads the whole store. Against a server, it is a tool error: run `zoe verify --path` on the store folder. |
+| `verify` | none | The check of `zoe verify`: the keys of `zoe verify --format json` (`checksums`, `blobs`, `references`, `pickles`, `classes`, `unknown_classes`), with oids and tids in ZODB form, and `findings`, `totals` and `walked`. Each list holds at most 100 findings. The call reads the whole store. Through `zoe mcp --server`, it is a tool error: run `zoe verify --path` on the store folder. Inside `zoe serve`, it reads the open store. |
 | `explain_conflict` | `tid` | The transaction of `tid`: its user and description, and each object that it wrote, at most 100, with its class and size. For each object, `before` and `after` are the revisions just before and just after the transaction. The store keeps no record of conflicts: this is the history only. |
 
 ## Prompts
@@ -34,6 +35,28 @@ Each prompt gives one user message: a request, and the JSON of its tools in a fe
 | `summarise_changes` | `since`, a tid | at most 50 transactions after `since`, oldest first, each with the count of its records by class and at most 16 of its objects |
 
 A bad argument of a prompt is the JSON-RPC error -32602. An error of the store is -32603.
+
+## The tail resource
+
+The resource `zoe://tail/NAME` gives the newest 100 messages of the feed of the storage `NAME`, oldest first, up to the last commit that the server published. Each message is one JSON line, byte for byte as `GET /feed` of the admin port writes it (ADR 0062), and the MIME type is `application/x-ndjson`. `resources/list` gives one resource for each storage.
+
+A client that subscribes to the resource gets `notifications/resources/updated` after a commit, at most one per second. It then reads the resource again.
+
+- Inside `zoe serve` (`--mcp-listen`), the resource reads the open store.
+- `zoe mcp --server ADDRESS --admin HOST:PORT` gives the resource of the storage of `--storage` over stdio. It follows `GET /feed` on the admin port of the server, so the server must be a `zoe serve` with `--admin-listen`. A read before the first fill of the tail waits for it, at most 20 seconds. When the feed stops, the command connects again, as `zoe feed` does.
+- `zoe mcp --path` and `zoe mcp --server` without `--admin` have no tail, and offer no resource.
+
+## Inside zoe serve
+
+`zoe serve --mcp-listen HOST:PORT` serves the tools, the prompts and the tail resource over MCP with streamable HTTP, at the path `/mcp`. Another path gets 404. The command writes the line `mcp <address>` to stdout, after the line `admin`, so a port of 0 gives a free port.
+
+- The tools read the stores that the server holds open. They run beside the ZEO clients, and never make a commit or a client wait.
+- With one storage, the tools and the prompts take the arguments of `zoe mcp`. With several, each takes the argument `storage` too. A tool call without it, or with a name that the server does not serve, is a tool error. A prompt without it is the JSON-RPC error -32602.
+- The listener speaks TLS with `--tls-cert` and `--tls-key`, and checks the client certificates as the ZEO port does. A certificate of `--tls-read-only-client-ca` gets the same tools: every tool is read-only.
+- An address that is not loopback needs `--tls-cert` and `--tls-client-ca`, because the tools give decoded object state. Without them, `zoe serve` exits with 2 and creates no store.
+- On a loopback address, the listener takes only a `Host` header of a loopback name (`localhost`, `127.0.0.1`, `::1`).
+- At most 64 sessions run at once. An `initialize` past them fails. A session with no request and no message for 5 minutes ends, and its client opens a new one.
+- The metrics `zoe_mcp_sessions` and `zoe_mcp_calls_total{storage, tool}` count the sessions and the calls (see [Metrics](metrics.md)).
 
 ## The user and the description of a transaction
 
