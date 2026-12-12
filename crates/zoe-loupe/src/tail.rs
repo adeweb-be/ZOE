@@ -6,28 +6,39 @@
 //! the stream is the message of one transaction: its tid, its user, its
 //! description, its extension and the class of each of its objects. The
 //! tail keeps the newest [`TAIL_LIMIT`] commits in memory, and of each
-//! commit the first [`OBJECT_LIMIT`] objects, in oid order. It holds no
-//! pickle bytes, because the feed carries none.
+//! commit the first [`OBJECT_LIMIT`] objects, in oid order, and its first
+//! [`CLASS_LIMIT`] distinct classes, in name order. It holds no pickle
+//! bytes, because the feed carries none.
 //!
 //! The tail shows each commit of the feed after its start once, in tid
 //! order. It keeps the tid of the last commit that it holds. A pause
-//! closes the stream, and the resume connects again after that tid. So
-//! does the tail after a lost stream: the end of the stream, a read that
-//! fails, or no byte for 60 seconds, as at a restart of the server. It
-//! waits 500 ms before such a connect. It doubles the wait after each
-//! stream or connect that gives no commit, up to 10 seconds, and a commit
-//! sets it back to 500 ms. A commit comes once: the tail drops a message
-//! whose tid is not after its last tid.
+//! closes the stream, and the resume connects again after that tid at
+//! once. So does the tail after a lost stream: the end of the stream, a
+//! read that fails, or no byte for 60 seconds, as at a restart of the
+//! server. It waits 500 ms before such a connect. It doubles the wait
+//! after each stream or connect that gives no commit, up to 10 seconds,
+//! and a commit sets it back to 500 ms. A commit comes once: the tail drops
+//! a message whose tid is not after its last tid.
+//!
+//! The tail connects to each address of the admin address in turn, until
+//! one takes the connect. A pause or a stop closes the stream from the
+//! connect on, so it also ends the wait for the head of the reply. It
+//! cannot end the resolve of the admin address or a connect: the thread of
+//! a stopped tail then ends after at most 10 seconds for each address.
 //!
 //! A start tid that a pack removed gets 410 `packed`. The tail then reads
 //! the feed from `0x00` and drops each message up to its last tid, so it
-//! still shows each commit after it that the store holds. A reply 400 or
-//! 404 stops the tail with the error, and a resume tries again.
+//! still shows each commit after it that the store holds. After a pause or
+//! a lost stream during that replay, the next stream starts after the last
+//! message of the replay, not at `0x00` again. A reply 400 or 404 stops
+//! the tail with the error, and a resume tries again.
 //!
 //! The tail also counts the writes on GET of its commits, as the report of
-//! a range counts them ([`WritesOnGet`]).
+//! a range counts them ([`WritesOnGet`]). A message whose extension is
+//! `null`, an extension that the server could not read, counts as a
+//! transaction without the mark, in [`WritesOnGet::unread`].
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write as _};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -46,6 +57,12 @@ pub const TAIL_LIMIT: usize = 10_000;
 
 /// The most objects of one commit that a tail holds, in oid order.
 pub const OBJECT_LIMIT: usize = 100;
+
+/// The most distinct classes of one commit that a tail holds, in name
+/// order. The filter of a class of the window reads them, so it sees the
+/// classes of every object of the commit, not only of the objects that the
+/// tail holds.
+pub const CLASS_LIMIT: usize = 64;
 
 /// The class that the feed gives to a record whose class pickle does not
 /// decode or names no class.
@@ -134,6 +151,9 @@ pub struct TailCommit {
     pub method: Option<String>,
     /// The objects of the transaction.
     pub count: usize,
+    /// The distinct classes of the objects of the transaction, in name
+    /// order: at most [`CLASS_LIMIT`]. A deletion adds none.
+    pub classes: Vec<String>,
     /// The first [`OBJECT_LIMIT`] objects of the transaction, in oid
     /// order.
     pub objects: Vec<TailObject>,
@@ -181,6 +201,9 @@ struct Inner {
     report: WritesOnGet,
     /// Set by a pause, and by a refusal of the server.
     paused: bool,
+    /// The pauses since the start. The follower compares it, so a pause
+    /// and a resume while it reads still count as a pause.
+    pauses: u64,
     stopped: bool,
     /// A handle of the open stream, so that a pause or a stop closes it.
     stream: Option<TcpStream>,
@@ -239,6 +262,7 @@ impl Tail {
                 commits: VecDeque::new(),
                 report: WritesOnGet::new(first, after),
                 paused: false,
+                pauses: 0,
                 stopped: false,
                 stream: None,
             }),
@@ -273,6 +297,7 @@ impl Tail {
                 return;
             }
             inner.paused = true;
+            inner.pauses += 1;
             inner.close_stream();
             inner.set(TailStatus::Paused, None);
         });
@@ -374,10 +399,11 @@ enum Outcome {
 /// Follow the feed of `shared` until the tail stops.
 fn follow(shared: &Shared) {
     let mut wait = FIRST_WAIT;
-    // After a 410, the next stream starts at 0x00.
-    let mut from_zero = false;
+    // The start of the next stream: the last tid of the tail. After a 410,
+    // the tid of the last message of the replay from 0x00.
+    let mut from = shared.after;
     loop {
-        let from = {
+        let pauses = {
             let mut inner = shared.lock();
             while inner.paused && !inner.stopped {
                 inner = shared
@@ -393,21 +419,21 @@ fn follow(shared: &Shared) {
                 inner.set(TailStatus::Connecting, error);
                 shared.changed.notify_all();
             }
-            if from_zero { Tid::ZERO } else { inner.last }
+            inner.pauses
         };
-        let outcome = read_feed(shared, from, &mut wait);
+        let outcome = read_feed(shared, &mut from, &mut wait);
         let mut inner = shared.lock();
         inner.stream = None;
         if inner.stopped {
             return;
         }
-        if inner.paused {
+        if inner.paused || inner.pauses != pauses {
             // A pause closed the stream. The resume connects at once.
             continue;
         }
         let error = match outcome {
             Outcome::Packed => {
-                from_zero = true;
+                from = Tid::ZERO;
                 inner.set(TailStatus::Connecting, None);
                 shared.changed.notify_all();
                 continue;
@@ -418,10 +444,7 @@ fn follow(shared: &Shared) {
                 shared.changed.notify_all();
                 continue;
             }
-            Outcome::Ended(error) => {
-                from_zero = false;
-                error
-            }
+            Outcome::Ended(error) => error,
             Outcome::Again(error) => Some(error),
         };
         inner.set(TailStatus::Waiting, error);
@@ -429,7 +452,7 @@ fn follow(shared: &Shared) {
         // Wait before the next connect. A pause or a stop ends the wait.
         let deadline = Instant::now() + wait;
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-            if inner.stopped || inner.paused {
+            if inner.stopped || inner.paused || inner.pauses != pauses {
                 break;
             }
             inner = shared
@@ -443,12 +466,28 @@ fn follow(shared: &Shared) {
 }
 
 /// Connect to the feed of `shared` after `from` and read its stream until
-/// it ends. Add each new commit to the tail. A commit resets `wait`.
-fn read_feed(shared: &Shared, from: Tid, wait: &mut Duration) -> Outcome {
+/// it ends. Add each new commit to the tail. Set `from` to the tid of each
+/// message that the stream gives. A commit resets `wait`.
+fn read_feed(shared: &Shared, from: &mut Tid, wait: &mut Duration) -> Outcome {
     let stream = match connect(&shared.admin) {
         Ok(stream) => stream,
         Err(error) => return Outcome::Again(error),
     };
+    let Ok(handle) = stream.try_clone() else {
+        return Outcome::Again("the stream does not open".to_owned());
+    };
+    // From here, a pause or a stop closes the stream, so it also ends the
+    // write of the request and the read of the head.
+    let registered = shared.update(|inner| {
+        if inner.paused || inner.stopped {
+            return false;
+        }
+        inner.stream = Some(handle);
+        true
+    });
+    if !registered {
+        return Outcome::Ended(None);
+    }
     let request = format!(
         "GET /feed?storage={}&from={} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
         form_encode(&shared.storage),
@@ -458,9 +497,6 @@ fn read_feed(shared: &Shared, from: Tid, wait: &mut Duration) -> Outcome {
     if let Err(error) = (&stream).write_all(request.as_bytes()) {
         return Outcome::Again(format!("the request does not go out: {error}"));
     }
-    let Ok(handle) = stream.try_clone() else {
-        return Outcome::Again("the stream does not open".to_owned());
-    };
     let mut reader = BufReader::new(stream);
     let head = match read_head(&mut reader) {
         Ok(head) => head,
@@ -478,7 +514,6 @@ fn read_feed(shared: &Shared, from: Tid, wait: &mut Duration) -> Outcome {
         if inner.paused || inner.stopped {
             return false;
         }
-        inner.stream = Some(handle);
         inner.connects += 1;
         inner.set(TailStatus::Following, None);
         true
@@ -514,25 +549,33 @@ fn read_feed(shared: &Shared, from: Tid, wait: &mut Duration) -> Outcome {
                 return Outcome::Ended(Some(format!("a line of the feed does not read: {error}")));
             }
         };
+        let tid = commit.tid;
         let taken = shared.update(|inner| {
             if inner.paused || inner.stopped {
-                return false;
+                return None;
             }
-            add(inner, commit);
-            true
+            Some(add(inner, commit))
         });
-        if !taken {
-            return Outcome::Ended(None);
+        match taken {
+            None => return Outcome::Ended(None),
+            Some(added) => {
+                *from = tid;
+                if added {
+                    *wait = FIRST_WAIT;
+                }
+            }
         }
-        *wait = FIRST_WAIT;
     }
 }
 
 /// Add `commit` to the tail, after its last commit. Drop it when its tid
-/// is not after the last tid.
-fn add(inner: &mut Inner, received: Received) {
+/// is not after the last tid. Return `true` when the tail took it.
+fn add(inner: &mut Inner, received: Received) -> bool {
     if received.tid <= inner.last {
-        return;
+        return false;
+    }
+    if received.unread {
+        inner.report.unread += 1;
     }
     if let Some(method) = received.method.as_deref().filter(|method| is_get(method)) {
         let classes = received.all.iter().map(|object| {
@@ -553,6 +596,16 @@ fn add(inner: &mut Inner, received: Received) {
     inner.report.to = received.tid;
     inner.received += 1;
     inner.last = received.tid;
+    let classes: BTreeSet<&str> = received
+        .all
+        .iter()
+        .filter_map(|object| object.class.as_deref())
+        .collect();
+    let classes = classes
+        .into_iter()
+        .take(CLASS_LIMIT)
+        .map(str::to_owned)
+        .collect();
     let mut objects = received.all;
     let count = objects.len();
     objects.truncate(OBJECT_LIMIT);
@@ -563,12 +616,14 @@ fn add(inner: &mut Inner, received: Received) {
         description: received.description,
         method: received.method,
         count,
+        classes,
         objects,
     });
     while inner.commits.len() > TAIL_LIMIT {
         inner.commits.pop_front();
     }
     inner.version += 1;
+    true
 }
 
 /// A message of the feed, as its line gives it.
@@ -587,6 +642,8 @@ struct Received {
     user: String,
     description: String,
     method: Option<String>,
+    /// True when the extension is `null`: the server could not read it.
+    unread: bool,
     /// Every object of the transaction.
     all: Vec<TailObject>,
 }
@@ -615,25 +672,33 @@ impl Message {
             user: note(self.user.as_bytes()),
             description: note(self.description.as_bytes()),
             method,
+            unread: self.extension.is_null(),
             all,
         })
     }
 }
 
-/// Connect to the admin address `admin`.
+/// Connect to the first address of the admin address `admin` that takes
+/// the connect. A name such as `localhost` can resolve to an IPv6 and an
+/// IPv4 address, and the server listens on one of them only.
 fn connect(admin: &str) -> std::result::Result<TcpStream, String> {
-    let addr = admin
+    let addresses = admin
         .to_socket_addrs()
-        .map_err(|error| format!("{admin}: the address does not resolve: {error}"))?
-        .next()
-        .ok_or_else(|| format!("{admin}: the address does not resolve"))?;
-    let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
-        .map_err(|error| format!("{admin}: the connect failed: {error}"))?;
-    stream
-        .set_read_timeout(Some(READ_TIMEOUT))
-        .and_then(|()| stream.set_write_timeout(Some(CONNECT_TIMEOUT)))
-        .map_err(|error| format!("{admin}: {error}"))?;
-    Ok(stream)
+        .map_err(|error| format!("{admin}: the address does not resolve: {error}"))?;
+    let mut failure = format!("{admin}: the address does not resolve");
+    for address in addresses {
+        match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
+            Ok(stream) => {
+                stream
+                    .set_read_timeout(Some(READ_TIMEOUT))
+                    .and_then(|()| stream.set_write_timeout(Some(CONNECT_TIMEOUT)))
+                    .map_err(|error| format!("{admin}: {error}"))?;
+                return Ok(stream);
+            }
+            Err(error) => failure = format!("{admin}: the connect to {address} failed: {error}"),
+        }
+    }
+    Err(failure)
 }
 
 /// The status line and the headers of a reply that the tail reads.
@@ -852,6 +917,7 @@ mod tests {
             commits: VecDeque::new(),
             report: WritesOnGet::new(Tid(1), Tid(0)),
             paused: false,
+            pauses: 0,
             stopped: false,
             stream: None,
         };
@@ -872,6 +938,7 @@ mod tests {
                     user: String::new(),
                     description: String::new(),
                     method: Some("GET".to_owned()),
+                    unread: false,
                     all,
                 },
             );
@@ -890,6 +957,7 @@ mod tests {
                 user: String::new(),
                 description: String::new(),
                 method: None,
+                unread: false,
                 all: Vec::new(),
             },
         );
@@ -908,13 +976,20 @@ mod tests {
             commits: VecDeque::new(),
             report: WritesOnGet::new(Tid(1), Tid(0)),
             paused: false,
+            pauses: 0,
             stopped: false,
             stream: None,
         };
+        // The first objects are deletions. The objects past them have
+        // classes, and the last one has a class of its own.
         let all = (0..OBJECT_LIMIT as u64 + 5)
             .map(|oid| TailObject {
                 oid: Oid(oid),
-                class: None,
+                class: match oid {
+                    oid if oid < OBJECT_LIMIT as u64 => None,
+                    oid if oid == OBJECT_LIMIT as u64 + 4 => Some("m.Late".to_owned()),
+                    _ => Some("m.C".to_owned()),
+                },
             })
             .collect();
         add(
@@ -924,14 +999,128 @@ mod tests {
                 user: String::new(),
                 description: String::new(),
                 method: None,
+                unread: true,
                 all,
             },
         );
         assert_eq!(inner.commits[0].count, OBJECT_LIMIT + 5);
         assert_eq!(inner.commits[0].objects.len(), OBJECT_LIMIT);
+        // The classes come from every object, in name order.
+        assert_eq!(inner.commits[0].classes, ["m.C", "m.Late"]);
+        assert_eq!(inner.report.unread, 1);
         let json = serde_json::to_value(&inner.commits[0]).unwrap();
         assert_eq!(json["tid"], "0x01");
         assert_eq!(json["objects"][1]["oid"], "0x01");
+    }
+
+    #[test]
+    fn a_commit_holds_at_most_its_first_classes_in_name_order() {
+        let mut inner = Inner {
+            status: TailStatus::Following,
+            last: Tid(0),
+            received: 0,
+            connects: 1,
+            error: None,
+            version: 0,
+            commits: VecDeque::new(),
+            report: WritesOnGet::new(Tid(1), Tid(0)),
+            paused: false,
+            pauses: 0,
+            stopped: false,
+            stream: None,
+        };
+        let all = (0..CLASS_LIMIT as u64 + 10)
+            .rev()
+            .map(|oid| TailObject {
+                oid: Oid(oid),
+                class: Some(format!("m.C{oid:03}")),
+            })
+            .collect();
+        add(
+            &mut inner,
+            Received {
+                tid: Tid(1),
+                user: String::new(),
+                description: String::new(),
+                method: None,
+                unread: false,
+                all,
+            },
+        );
+        let classes = &inner.commits[0].classes;
+        assert_eq!(classes.len(), CLASS_LIMIT);
+        assert_eq!(classes[0], "m.C000");
+        assert_eq!(
+            classes[CLASS_LIMIT - 1],
+            format!("m.C{:03}", CLASS_LIMIT - 1)
+        );
+    }
+
+    #[test]
+    fn a_tail_connects_to_each_address_of_its_admin_address() {
+        let (address, _requests) = admin(vec![stream(&line(0x10, None, ""))]);
+        // `localhost` can resolve to `::1` first, where nothing listens.
+        let port = address.rsplit_once(':').unwrap().1;
+        let tail = Tail::start(&format!("localhost:{port}"), "1", Tid(0x0f)).unwrap();
+        let state = follow(&tail, |state| state.received == 1);
+        assert_eq!(state.last, Tid(0x10));
+    }
+
+    /// Serve each reply of `replies` to one connect of the admin port, in
+    /// order, as `admin` does. Keep each stream open until the tail goes,
+    /// so only the tail ends a stream.
+    fn admin_open(replies: Vec<String>) -> (String, mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let (send, requests) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut open = Vec::new();
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let _ = send.send(first.trim_end().to_owned());
+                stream.write_all(reply.as_bytes()).unwrap();
+                open.push(stream);
+            }
+            let _ = listener.accept();
+            drop(open);
+        });
+        (address, requests)
+    }
+
+    #[test]
+    fn a_resume_after_a_pause_in_the_replay_of_a_410_reads_after_the_replay() {
+        let body = "{\"error\":\"packed\",\"message\":\"a pack removed the start tid\"}";
+        let packed = format!(
+            "HTTP/1.1 410 Gone\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        // The replay from 0x00 gives two commits up to the start, which the
+        // tail drops, then a new one.
+        let replay = stream(&format!(
+            "{}{}{}",
+            line(0x03, None, ""),
+            line(0x04, None, ""),
+            line(0x06, None, "")
+        ));
+        let (address, requests) = admin_open(vec![packed, replay, stream("")]);
+        let tail = Tail::start(&address, "1", Tid(0x05)).unwrap();
+        follow(&tail, |state| state.last == Tid(0x06));
+        tail.pause();
+        tail.resume();
+        follow(&tail, |state| state.connects == 2);
+        let lines: Vec<String> = requests.iter().take(3).collect();
+        assert_eq!(
+            lines,
+            [
+                "GET /feed?storage=1&from=0x05 HTTP/1.1",
+                "GET /feed?storage=1&from=0x00 HTTP/1.1",
+                "GET /feed?storage=1&from=0x06 HTTP/1.1",
+            ]
+        );
+        assert_eq!(tail.state().received, 1);
     }
 
     #[test]

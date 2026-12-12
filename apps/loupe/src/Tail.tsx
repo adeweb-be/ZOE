@@ -6,11 +6,14 @@
 // the commit, and a click on an object opens it as of the tid of the
 // commit.
 //
-// The filters hide commits: by user, by class, and by a path, which keeps
-// the objects that the path reaches as of the last transaction. A filter
-// of a class or a path shows only the objects that it keeps. The pause
-// closes the stream of the feed. The resume reads the commits after the
-// last one, so the pause loses no commit.
+// The filters hide commits: by user, by class, and by a path. The filter
+// of a class reads the classes of every object of a commit. The filter of
+// a path reads the objects that the path reaches as of the last
+// transaction when the operator applies it, and checks the objects that
+// the tail holds of each commit: an Enter in its field reads the objects
+// again. A filter of a class or a path shows only the objects that it
+// keeps. The pause closes the stream of the feed. The resume reads the
+// commits after the last one, so the pause loses no commit.
 
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
@@ -24,6 +27,7 @@ import {
 
 import {
   isKind,
+  OBJECT_LIMIT,
   onTailChanged,
   pathReach,
   TAIL_LIMIT,
@@ -58,9 +62,10 @@ interface Shown {
   objects: TailObject[];
 }
 
-/** The objects of the filter of a path. */
+/** The objects of the filter of a path, as of the tid `tid`. */
 interface Scope {
   path: string;
+  tid: string;
   oids: Set<string>;
   cut: boolean;
 }
@@ -161,6 +166,13 @@ export function TailScreen({ admin, onOpen, onError }: Props) {
       }
       let objects = commit.objects;
       if (byClass !== "") {
+        // The classes of the commit come from every object, also from
+        // the objects past those that the tail holds.
+        if (
+          !commit.classes.some((name) => name.toLowerCase().includes(byClass))
+        ) {
+          continue;
+        }
         objects = objects.filter(
           (object) =>
             object.class !== null &&
@@ -169,9 +181,9 @@ export function TailScreen({ admin, onOpen, onError }: Props) {
       }
       if (scope !== null) {
         objects = objects.filter((object) => scope.oids.has(object.oid));
-      }
-      if ((byClass !== "" || scope !== null) && objects.length === 0) {
-        continue;
+        if (objects.length === 0) {
+          continue;
+        }
       }
       kept.push({ commit, objects });
     }
@@ -217,8 +229,11 @@ export function TailScreen({ admin, onOpen, onError }: Props) {
     }
   };
 
-  /** Read the objects that `text` reaches, or clear the filter of a path. */
-  const applyPath = async (text: string) => {
+  /**
+   * Read the objects that `text` reaches, or clear the filter of a path.
+   * With `again`, read them again also for the path of the filter.
+   */
+  const applyPath = async (text: string, again = false) => {
     const asked = text.trim();
     if (asked === "") {
       wanted.current = null;
@@ -226,7 +241,7 @@ export function TailScreen({ admin, onOpen, onError }: Props) {
       setReading(null);
       return;
     }
-    if (wanted.current === asked) {
+    if (wanted.current === asked && !again) {
       return;
     }
     wanted.current = asked;
@@ -234,7 +249,12 @@ export function TailScreen({ admin, onOpen, onError }: Props) {
     try {
       const reach = await pathReach(asked);
       if (wanted.current === asked) {
-        setScope({ path: asked, oids: new Set(reach.oids), cut: reach.cut });
+        setScope({
+          path: asked,
+          tid: reach.tid,
+          oids: new Set(reach.oids),
+          cut: reach.cut,
+        });
         setReading(null);
       }
     } catch (failure) {
@@ -330,7 +350,7 @@ export function TailScreen({ admin, onOpen, onError }: Props) {
             }}
             onKeyDown={(event) => {
               if (event.key === "Enter") {
-                void applyPath(event.currentTarget.value);
+                void applyPath(event.currentTarget.value, true);
               }
             }}
             onBlur={(event) => void applyPath(event.currentTarget.value)}
@@ -344,6 +364,8 @@ export function TailScreen({ admin, onOpen, onError }: Props) {
             ? t(scope.cut ? "tail.scopeCut" : "tail.scope", {
                 path: scope.path,
                 count: scope.oids.size,
+                tid: scope.tid,
+                limit: OBJECT_LIMIT,
               })
             : ""}{" "}
         {t("tail.shown", { shown: shown.length, held: commits.length })}
@@ -419,6 +441,11 @@ export function TailScreen({ admin, onOpen, onError }: Props) {
                 })}
               </p>
               <p>{detail.commit.description}</p>
+              {className.trim() !== "" && detail.objects.length === 0 && (
+                <p className="status">
+                  {t("tail.classLater", { limit: detail.commit.objects.length })}
+                </p>
+              )}
               <ul className="tail-objects">
                 {detail.commit.objects.map((object) => (
                   <li key={object.oid}>

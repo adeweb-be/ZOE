@@ -91,6 +91,12 @@ export interface ServerInfo {
   lastTid: string;
   /** The admin address of the live tail, or null without a tail. */
   admin: string | null;
+  /**
+   * The number of the live tail, or null without a tail. A connect to the
+   * same admin address and storage, such as a reconnect, keeps the tail
+   * and its number.
+   */
+  tail: number | null;
 }
 
 /**
@@ -448,13 +454,18 @@ export interface TailCommit {
   method: string | null;
   /** The objects of the transaction. */
   count: number;
+  /**
+   * The distinct classes of every object of the transaction, in name
+   * order: at most `CLASS_LIMIT`. The filter of a class reads them.
+   */
+  classes: string[];
   /** The first `OBJECT_LIMIT` objects of the transaction, in oid order. */
   objects: TailObject[];
 }
 
 /** The commits of the tail after a number, and its state. */
 export interface TailPage {
-  /** The number of the open of the tail. Another number is another tail. */
+  /** The number of the tail. Another number is another tail. */
   number: number;
   state: TailState;
   commits: TailCommit[];
@@ -471,6 +482,9 @@ export const TAIL_LIMIT = 10000;
 
 /** The most objects of a commit that the tail holds: `OBJECT_LIMIT` of zoe-loupe. */
 export const OBJECT_LIMIT = 100;
+
+/** The most classes of a commit that the tail holds: `CLASS_LIMIT` of zoe-loupe. */
+export const CLASS_LIMIT = 64;
 
 /** A transaction of a GET or a HEAD request, and the records of one class that it wrote. */
 export interface Write {
@@ -498,12 +512,19 @@ export interface WritesOnGet {
   transactions: number;
   /** The records that the report counts. */
   records: number;
+  /**
+   * The transactions whose extension the source could not read. They
+   * count as transactions without the mark.
+   */
+  unread: number;
   by_class: Record<string, ClassWrites>;
 }
 
 /** The objects that a path reaches: the oids of the walk of its size. */
 export interface PathReach {
   path: string;
+  /** The tid of the view that the walk read: the last transaction then. */
+  tid: string;
   oid: string;
   oids: string[];
   /** True when the walk stopped at its limit. */

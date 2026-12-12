@@ -2,11 +2,15 @@
 //!
 //! A connect with an admin address starts the tail of the storage: the
 //! `Tail` of `zoe-loupe` reads the feed of the admin port after the last
-//! tid of the connect, on a thread of its own. The tail belongs to the
-//! open source, and the close of the source stops it. A thread sends the
-//! event `tail-changed` with the state of the tail after each change, at
-//! most once in `EVENT_INTERVAL`. The window then reads the new commits
-//! with `tail_since`.
+//! tid of the connect, on a thread of its own. The tail lives beside the
+//! open source. A connect to the same admin address and storage keeps it,
+//! with its number and its commits: so a reconnect after a lost
+//! connection, as at a restart of the server, loses no commit, because
+//! the tail connects again after its last tid by itself. Another connect,
+//! a connect without an admin address, an open of a folder and a
+//! disconnect stop it. A thread sends the event `tail-changed` with the
+//! state of the tail after each change, at most once in `EVENT_INTERVAL`.
+//! The window then reads the new commits with `tail_since`.
 //!
 //! The report of a range of tids (`writes_on_get`) is a background job of
 //! the open source: a folder or a server. `tail_report` gives the report of
@@ -15,8 +19,8 @@
 //! The filter of a path of the tail reads the objects that the path
 //! reaches with `path_reach`, a background job too.
 
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -36,10 +40,18 @@ const EVENT_INTERVAL: Duration = Duration::from_millis(100);
 /// The longest wait of the thread of the events for a change.
 const EVENT_WAIT: Duration = Duration::from_secs(60);
 
+/// The live tail of the window and its number.
+pub(crate) struct Following {
+    tail: Arc<Tail>,
+    /// The number of the tail. Another number is another tail, which the
+    /// window reads from its start.
+    number: u64,
+}
+
 /// The payload of a `tail-changed` event.
 #[derive(Clone, Serialize)]
 struct Changed {
-    /// The number of the open of the tail.
+    /// The number of the tail.
     number: u64,
     state: TailState,
 }
@@ -47,7 +59,7 @@ struct Changed {
 /// The commits of the tail after a number, as `tail_since` gives them.
 #[derive(Serialize)]
 pub(crate) struct TailPage {
-    /// The number of the open of the tail. Another number is another tail.
+    /// The number of the tail. Another number is another tail.
     number: u64,
     state: TailState,
     /// The commits after the number of the call, oldest first.
@@ -55,14 +67,6 @@ pub(crate) struct TailPage {
 }
 
 impl Open {
-    /// Return the tail of the open source, if any.
-    fn tail(&self) -> Option<Arc<Tail>> {
-        match &self.opened {
-            Opened::Server { tail, .. } => tail.clone(),
-            Opened::Folder(_) => None,
-        }
-    }
-
     /// Return the source as a source of request methods.
     fn requests(&self) -> Arc<dyn Requests> {
         match &self.opened {
@@ -73,15 +77,34 @@ impl Open {
 }
 
 impl Loupe {
-    /// Return the tail of the open source and the number of its open. A
-    /// source without a tail fails with `noTail`.
+    fn following(&self) -> MutexGuard<'_, Option<Following>> {
+        self.tail.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Return the tail and its number. Without a tail, fail with `noTail`.
     fn tail(&self) -> Result<(Arc<Tail>, u64), Failure> {
-        match &*self.open() {
-            Some(open) => match open.tail() {
-                Some(tail) => Ok((tail, open.number)),
-                None => Err(Failure::NoTail),
-            },
-            None => Err(Failure::NotOpen),
+        match &*self.following() {
+            Some(following) => Ok((Arc::clone(&following.tail), following.number)),
+            None => Err(Failure::NoTail),
+        }
+    }
+
+    /// Stop the tail, if any.
+    pub(crate) fn stop_tail(&self) {
+        if let Some(following) = self.following().take() {
+            following.tail.stop();
+        }
+    }
+
+    /// Stop the tail unless it follows the storage `storage` at the admin
+    /// address `admin`.
+    pub(crate) fn keep_tail(&self, admin: Option<&str>, storage: &str) {
+        let mut held = self.following();
+        let same = held.as_ref().is_some_and(|following| {
+            Some(following.tail.admin()) == admin && following.tail.storage() == storage
+        });
+        if !same && let Some(following) = held.take() {
+            following.tail.stop();
         }
     }
 
@@ -95,10 +118,40 @@ impl Loupe {
     }
 }
 
+/// Follow the storage `storage` at the admin address `admin`, and return
+/// the number of the tail. Keep the tail that follows them, if any: a tail
+/// that the server refused then tries again. Otherwise stop the tail, and
+/// start a new one after the tid `after`.
+pub(crate) fn follow(
+    app: AppHandle,
+    loupe: &Loupe,
+    admin: &str,
+    storage: &str,
+    after: Tid,
+) -> Result<u64, Failure> {
+    let mut held = loupe.following();
+    if let Some(following) = held.as_ref()
+        && following.tail.admin() == admin
+        && following.tail.storage() == storage
+    {
+        if following.tail.state().status == TailStatus::Failed {
+            following.tail.resume();
+        }
+        return Ok(following.number);
+    }
+    if let Some(following) = held.take() {
+        following.tail.stop();
+    }
+    let number = loupe.next_number();
+    let tail = start(app, admin, storage, after, number)?;
+    *held = Some(Following { tail, number });
+    Ok(number)
+}
+
 /// Start the tail of the storage `storage` at the admin address `admin`,
-/// after the tid `after`, for the open `number`. Start the thread of its
-/// events.
-pub(crate) fn start(
+/// after the tid `after`, with the number `number`. Start the thread of
+/// its events.
+fn start(
     app: AppHandle,
     admin: &str,
     storage: &str,
@@ -218,7 +271,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_change_event_holds_the_number_of_the_open_and_the_state() {
+    fn a_change_event_holds_the_number_of_the_tail_and_the_state() {
         let tail = Tail::start("127.0.0.1:1", "1", Tid(7)).unwrap();
         tail.stop();
         let event = Changed {

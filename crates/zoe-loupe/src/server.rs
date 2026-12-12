@@ -434,12 +434,28 @@ impl Server {
     /// then removed the iterator.
     ///
     /// The extension is the msgpack map that the server gives, and the
-    /// method is the str value of its key `zoe.request_method`.
+    /// method is the str value of its key `zoe.request_method`. When the
+    /// server cannot give the extension, it fails the call with the
+    /// `ValueError` of [`unread_extension`], after its iterator moved past
+    /// the transaction. The row of that transaction is then unread, and the
+    /// walk goes on.
     fn next_request(&self, id: &Value) -> Result<Option<RequestRow>> {
         let id = id.clone();
         self.call(move |client| async move {
             let method = "iterator_next";
-            let next = client.call(method, vec![id.clone()]).await?;
+            let next = client.call(method, vec![id.clone()]).await;
+            if let Err(ClientError::Server { class, value, .. }) = &next
+                && class == VALUE_ERROR
+                && let Some(tid) = unread_extension(value)
+            {
+                return Ok(Some(RequestRow {
+                    tid,
+                    method: None,
+                    commit: None,
+                    unread: true,
+                }));
+            }
+            let next = next?;
             if next.is_nil() {
                 return Ok(None);
             }
@@ -455,6 +471,7 @@ impl Server {
                     tid,
                     method: request,
                     commit: None,
+                    unread: false,
                 }));
             }
             let text = |value: &Value| value.as_slice().map(<[u8]>::to_vec);
@@ -484,6 +501,7 @@ impl Server {
                     description,
                     records: found,
                 }),
+                unread: false,
             }))
         })
         .map_err(|error| self.failure(error))
@@ -637,6 +655,20 @@ fn request_method(extension: &Value) -> Option<String> {
         .find(|(key, _)| key.as_str() == Some(REQUEST_METHOD))
         .and_then(|(_, value)| value.as_str())
         .map(str::to_owned)
+}
+
+/// The start of the text of the `ValueError` of `zoe serve` for an
+/// extension that msgpack cannot carry. The tid follows it, in 16 hex
+/// digits.
+const UNREAD_EXTENSION: &str = "the extension of the transaction ";
+
+/// Return the tid of the `ValueError` args `args` when they are those of
+/// an extension that `zoe serve` cannot give, as `iterator_next` fails
+/// with them.
+fn unread_extension(args: &Value) -> Option<Tid> {
+    let text = args.as_array()?.first()?.as_str()?;
+    let hex = text.strip_prefix(UNREAD_EXTENSION)?.get(..16)?;
+    u64::from_str_radix(hex, 16).ok().map(Tid)
 }
 
 /// The transaction iterator of a server. It reads each transaction with

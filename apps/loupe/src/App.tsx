@@ -110,20 +110,23 @@ export function App() {
   // only once the operator shows it, and it stays mounted afterwards, so
   // that a move between the screens keeps its results.
   const [spaceOpen, setSpaceOpen] = useState<number | null>(null);
-  // The opens that the tail screen and the report screen show. Each one
-  // starts when the operator shows it, and stays mounted afterwards.
+  // The tail that the tail screen shows, and the open that the report
+  // screen shows. Each one starts when the operator shows it, and stays
+  // mounted afterwards. A reconnect keeps the tail, so the tail screen
+  // stays mounted through it, with its commits.
   const [tailOpen, setTailOpen] = useState<number | null>(null);
   const [reportOpen, setReportOpen] = useState<number | null>(null);
+  const tailNumber = opened?.mode === "server" ? opened.server.tail : null;
 
   useEffect(() => {
     if (screen === "space") {
       setSpaceOpen(opens);
     } else if (screen === "tail") {
-      setTailOpen(opens);
+      setTailOpen(tailNumber);
     } else if (screen === "report") {
       setReportOpen(opens);
     }
-  }, [screen, opens]);
+  }, [screen, opens, tailNumber]);
 
   useEffect(() => onConnectionLost(() => setLost(true)), []);
 
@@ -645,25 +648,26 @@ export function App() {
           />
         </div>
       )}
-      {server && tailOpen === opens && (
+      {server && server.tail === null && (
+        <div className="screen" hidden={shownScreen !== "tail"}>
+          <p className="empty">{t("tail.none")}</p>
+        </div>
+      )}
+      {server && server.tail !== null && tailOpen === server.tail && (
         <div className="screen tail-screen" hidden={shownScreen !== "tail"}>
-          {server.admin ? (
-            <TailScreen
-              key={opens}
-              admin={server.admin}
-              onOpen={showAt}
-              onError={fail}
-            />
-          ) : (
-            <p className="empty">{t("tail.none")}</p>
-          )}
+          <TailScreen
+            key={server.tail}
+            admin={server.admin ?? ""}
+            onOpen={showAt}
+            onError={fail}
+          />
         </div>
       )}
       {opened && reportOpen === opens && (
         <div className="screen" hidden={shownScreen !== "report"}>
           <ReportScreen
             key={opens}
-            tail={server?.admin != null}
+            tail={server != null && server.tail !== null}
             onOpen={showAt}
             onError={fail}
           />

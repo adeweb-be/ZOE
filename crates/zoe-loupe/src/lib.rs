@@ -77,7 +77,9 @@ pub use space::{
     Growth, ITEM_LIMIT, Large, Others, PathItem, PathReach, PathSpace, Progress, REACH_LIMIT,
     Reclaim, Space, Totals, Walk,
 };
-pub use tail::{OBJECT_LIMIT, TAIL_LIMIT, Tail, TailCommit, TailObject, TailState, TailStatus};
+pub use tail::{
+    CLASS_LIMIT, OBJECT_LIMIT, TAIL_LIMIT, Tail, TailCommit, TailObject, TailState, TailStatus,
+};
 pub use undo::{UndoKind, UndoObject, UndoPreview, undo_description};
 pub use write::{Catalogued, Draft, DryRun, Editor, Upload, VERSION, commit_user};
 

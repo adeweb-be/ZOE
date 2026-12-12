@@ -8,7 +8,9 @@
 // feed. On a folder and on a server, the range section reads the
 // transactions from a tid to a tid with the iterator, as a background job.
 // A click on a class lists its newest transactions. A click on an oid
-// opens the object as of the tid of its transaction.
+// opens the object as of the tid of its transaction. A transaction whose
+// extension the source could not read counts as a transaction without the
+// mark, and the report gives their number.
 
 import { useEffect, useState } from "react";
 
@@ -68,6 +70,11 @@ function Writes({
           to: report.to,
         })}
       </p>
+      {report.unread > 0 && (
+        <p className="status" data-testid={`report-${name}-unread`}>
+          {t("report.unread", { unread: report.unread })}
+        </p>
+      )}
       {classes.length === 0 ? (
         <p className="status">{t("report.none")}</p>
       ) : (
@@ -150,11 +157,33 @@ export function ReportScreen({ tail, onOpen, onError }: Props) {
       return;
     }
     let active = true;
-    const read = () =>
-      tailReport().then(
-        (report) => active && setLive(report),
-        (failure) => active && onError(failure),
-      );
+    // One read at a time, so an older reply never replaces a newer one. A
+    // change during a read asks for one more.
+    let reading = false;
+    let again = false;
+    const read = async () => {
+      if (reading) {
+        again = true;
+        return;
+      }
+      reading = true;
+      try {
+        do {
+          again = false;
+          const report = await tailReport();
+          if (!active) {
+            return;
+          }
+          setLive(report);
+        } while (again);
+      } catch (failure) {
+        if (active) {
+          onError(failure);
+        }
+      } finally {
+        reading = false;
+      }
+    };
     const stop = onTailChanged(() => void read());
     void read();
     return () => {

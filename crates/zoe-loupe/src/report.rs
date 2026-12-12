@@ -15,6 +15,17 @@
 //! report for the same range. The live tail counts the same from the
 //! messages of the feed ([`Tail::report`](crate::Tail::report)).
 //!
+//! A transaction whose extension the source cannot read counts as a
+//! transaction without the mark, in [`WritesOnGet::unread`]. The two
+//! sources do not read the same extensions. `zoe serve` cannot give an
+//! extension that msgpack cannot carry, such as an int of more than 64
+//! bits: `iterator_next` fails with `ValueError` for it, and the feed gives
+//! the extension as `null`. A folder decodes such an extension with
+//! zoe-pickle, and counts its mark. So for a store with such extensions,
+//! the report of a server can count fewer transactions than the report of
+//! the folder. The metric counts the commits through the server only,
+//! whose extensions come as msgpack maps, so it never meets one.
+//!
 //! The report holds no pickle bytes: the class, the oid, the tid, the
 //! user, the description and the method only.
 
@@ -65,6 +76,9 @@ pub struct WritesOnGet {
     pub transactions: u64,
     /// The records that the report counts.
     pub records: u64,
+    /// The transactions in the range whose extension the source could not
+    /// read. They count as transactions without the mark.
+    pub unread: u64,
     /// The records of each class.
     pub by_class: BTreeMap<String, ClassWrites>,
 }
@@ -108,6 +122,7 @@ impl WritesOnGet {
             to,
             transactions: 0,
             records: 0,
+            unread: 0,
             by_class: BTreeMap::new(),
         }
     }
@@ -169,6 +184,9 @@ pub struct RequestRow {
     /// HEAD request. `None` otherwise: the source does not read the
     /// records then.
     pub commit: Option<Commit>,
+    /// True when the source could not read the extension of the
+    /// transaction. The row then has no method.
+    pub unread: bool,
 }
 
 /// The transactions of a source, each with the method of its request.
@@ -206,6 +224,9 @@ impl dyn Requests + '_ {
         }
         for (at, row) in self.requests(from, to)?.enumerate() {
             let row = row?;
+            if row.unread {
+                report.unread += 1;
+            }
             if let (Some(method), Some(commit)) = (row.method, row.commit) {
                 let classes = commit.records.iter().map(|record| {
                     let class = record
@@ -240,7 +261,10 @@ impl Requests for Folder {
         let transactions = self.store().iterator(Some(start), Some(stop))?;
         Ok(Box::new(transactions.map(|txn| {
             let txn = txn?;
-            let method = request_method(&txn.extension);
+            let (method, unread) = match request_method(&txn.extension) {
+                Ok(method) => (method, false),
+                Err(_) => (None, true),
+            };
             let commit = method.as_deref().is_some_and(is_get).then_some(Commit {
                 tid: txn.tid,
                 user: txn.user,
@@ -251,6 +275,7 @@ impl Requests for Folder {
                 tid: txn.tid,
                 method,
                 commit,
+                unread,
             })
         })))
     }
@@ -263,24 +288,34 @@ const NO_CLASS: &[u8] = b"\x80\x03N.";
 /// Return the method of the request of the extension pickle `extension`:
 /// the value of its key [`REQUEST_METHOD`] when it is a str. A Python 2
 /// `str` of ASCII bytes counts as a str, as the server reads it. Empty
-/// bytes, a pickle that does not decode and a value of another type give
-/// `None`.
-pub(crate) fn request_method(extension: &[u8]) -> Option<String> {
+/// bytes and a value of another type give `None`. Fail when the pickle
+/// does not decode.
+pub(crate) fn request_method(
+    extension: &[u8],
+) -> std::result::Result<Option<String>, zoe_pickle::Error> {
     if extension.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let tree = zoe_pickle::decode_record(&[NO_CLASS, extension].concat()).ok()?;
+    let tree = zoe_pickle::decode_record(&[NO_CLASS, extension].concat())?;
     let resolver = tree.resolver();
-    let state = resolver.resolve(tree.state())?;
-    let (_, value) = dict_entries(state)
+    let Some(state) = resolver.resolve(tree.state()) else {
+        return Ok(None);
+    };
+    let found = dict_entries(state)
         .into_iter()
         .rev()
-        .find(|(key, _)| text(&resolver, key).as_deref() == Some(REQUEST_METHOD))?;
-    let method = text(&resolver, value)?;
-    match resolver.resolve(value)? {
-        Node::ByteString(_) if !method.is_ascii() => None,
-        _ => Some(method),
-    }
+        .find(|(key, _)| text(&resolver, key).as_deref() == Some(REQUEST_METHOD));
+    let Some((_, value)) = found else {
+        return Ok(None);
+    };
+    let Some(method) = text(&resolver, value) else {
+        return Ok(None);
+    };
+    Ok(match resolver.resolve(value) {
+        Some(Node::ByteString(_)) if !method.is_ascii() => None,
+        Some(_) => Some(method),
+        None => None,
+    })
 }
 
 #[cfg(test)]
@@ -302,19 +337,20 @@ mod tests {
 
     #[test]
     fn the_method_comes_from_the_str_of_the_mark() {
-        assert_eq!(request_method(&marked("GET")).as_deref(), Some("GET"));
-        assert_eq!(request_method(&marked("head")).as_deref(), Some("head"));
-        assert_eq!(request_method(b""), None);
-        assert_eq!(request_method(b"not a pickle"), None);
+        let method = |extension: &[u8]| request_method(extension).unwrap();
+        assert_eq!(method(&marked("GET")).as_deref(), Some("GET"));
+        assert_eq!(method(&marked("head")).as_deref(), Some("head"));
+        assert_eq!(method(b""), None);
+        assert!(request_method(b"not a pickle").is_err());
         // The bytes `b"GET"` are not a str.
         let bytes = b"\x80\x03}q\x00X\x12\x00\x00\x00zoe.request_methodq\x01C\x03GETq\x02s.";
-        assert_eq!(request_method(bytes), None);
+        assert_eq!(method(bytes), None);
         // A Python 2 `str` of ASCII bytes is a str.
         let ascii = b"\x80\x02}q\x00U\x12zoe.request_methodq\x01U\x03GETq\x02s.";
-        assert_eq!(request_method(ascii).as_deref(), Some("GET"));
+        assert_eq!(method(ascii).as_deref(), Some("GET"));
         // Another key gives no method.
         let other = b"\x80\x03}q\x00X\x04\x00\x00\x00toolq\x01X\x03\x00\x00\x00GETq\x02s.";
-        assert_eq!(request_method(other), None);
+        assert_eq!(method(other), None);
     }
 
     #[test]
@@ -378,11 +414,12 @@ mod tests {
             let store = Store::open(&dir).unwrap();
             // Each commit: its tid, its extension and its record.
             type Row<'a> = (u64, Vec<u8>, Option<&'a [u8]>);
-            let commits: [Row<'_>; 4] = [
+            let commits: [Row<'_>; 5] = [
                 (0x10, marked("GET"), Some(record)),
                 (0x20, marked("POST"), Some(record)),
                 (0x30, Vec::new(), Some(record)),
                 (0x40, marked("HEAD"), None),
+                (0x50, b"not a pickle".to_vec(), Some(record)),
             ];
             for (tid, extension, data) in commits {
                 let mut txn = store
@@ -397,6 +434,9 @@ mod tests {
         let source: &dyn Requests = &folder;
         let report = source.writes_on_get(Tid(0x10), Tid(0x40)).unwrap();
         assert_eq!((report.transactions, report.records), (2, 1));
+        assert_eq!(report.unread, 0);
+        let unread = source.writes_on_get(Tid(0x10), Tid(0x50)).unwrap();
+        assert_eq!((unread.transactions, unread.unread), (2, 1));
         assert_eq!(report.by_class["m.C"].newest[0].tid, Tid(0x10));
         assert_eq!(report.by_class["m.C"].newest[0].user, "user");
 

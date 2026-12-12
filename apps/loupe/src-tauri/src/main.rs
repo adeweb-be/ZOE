@@ -32,8 +32,10 @@
 //! its tid.
 //!
 //! A connect with the admin address of the server also starts the live
-//! tail of the storage. The module `tail` gives its rules, and the
-//! writes-on-GET report.
+//! tail of the storage. A connect to the same admin address and storage,
+//! such as a reconnect after a lost connection, keeps the tail and its
+//! commits. The module `tail` gives its rules, and the writes-on-GET
+//! report.
 
 mod failure;
 mod inbound;
@@ -52,11 +54,12 @@ use tauri_plugin_store::StoreExt;
 use zoe_core::Tid;
 use zoe_loupe::{
     Change, Folder, Object, PathSpace, Progress, Reclaim, Revision, Server, Settings, Snapshot,
-    Source, Space, Tail, Walk,
+    Source, Space, Walk,
 };
 
 use crate::failure::Failure;
 use crate::inbound::Indexes;
+use crate::tail::Following;
 
 /// The event that carries the progress of a background job.
 const PROGRESS_EVENT: &str = "job-progress";
@@ -80,12 +83,10 @@ const CONNECTION_KEY: &str = "connection";
 enum Opened {
     /// A store folder.
     Folder(Arc<Folder>),
-    /// A connection to a server, its settings, and the live tail of the
-    /// admin address of the connect, if any.
+    /// A connection to a server and its settings.
     Server {
         server: Arc<Server>,
         settings: Settings,
-        tail: Option<Arc<Tail>>,
     },
 }
 
@@ -115,12 +116,16 @@ impl Open {
     }
 }
 
-/// The state of the app: the open source, if any.
+/// The state of the app: the open source, if any, and the live tail.
 #[derive(Default)]
 struct Loupe {
     open: Mutex<Option<Open>>,
-    /// The number of the last open.
+    /// The number of the last open or tail.
     opens: AtomicU64,
+    /// The live tail of the last connect with an admin address. It lives
+    /// beside the open source, so a reconnect to the same admin address
+    /// and storage keeps it.
+    tail: Mutex<Option<Following>>,
 }
 
 impl Loupe {
@@ -226,6 +231,10 @@ struct ServerInfo {
     last_tid: String,
     /// The admin address of the live tail, or `None` without a tail.
     admin: Option<String>,
+    /// The number of the live tail, or `None` without a tail. A connect
+    /// to the same admin address and storage keeps the tail and its
+    /// number.
+    tail: Option<u64>,
 }
 
 /// The settings of the last connect, as the store plugin keeps them: the
@@ -348,10 +357,7 @@ async fn close(open: Open) -> Result<(), Failure> {
             .await
             .map_err(Failure::other)
         }
-        Opened::Server { server, tail, .. } => {
-            if let Some(tail) = tail {
-                tail.stop();
-            }
+        Opened::Server { server, .. } => {
             server.disconnect();
             Ok(())
         }
@@ -380,6 +386,7 @@ async fn open_folder(
     path: String,
 ) -> Result<FolderInfo, Failure> {
     close_open(&loupe).await?;
+    loupe.stop_tail();
     let open = indexes.begin();
     let opening = path.clone();
     let folder = tauri::async_runtime::spawn_blocking(move || Folder::open(&opening))
@@ -434,7 +441,10 @@ async fn pick_file(app: AppHandle) -> Result<Option<String>, Failure> {
 ///
 /// With the admin address `admin`, `HOST:PORT` of the admin port of `zoe
 /// serve`, start the live tail of the storage after the last tid of the
-/// connect. An empty address starts no tail.
+/// connect. An empty address starts no tail. A tail of the same admin
+/// address and storage goes on, with its commits, also through a connect
+/// that fails. The connect stops a tail of another admin address or
+/// storage before it connects.
 ///
 /// Keep the settings and the admin address for the next connect with the
 /// store plugin. They hold the addresses, the storage and the paths of
@@ -454,6 +464,7 @@ async fn connect(
     let admin = admin
         .map(|admin| admin.trim().to_owned())
         .filter(|admin| !admin.is_empty());
+    loupe.keep_tail(admin.as_deref(), &settings.storage);
     let connecting = settings.clone();
     let (server, last) = tauri::async_runtime::spawn_blocking(move || {
         let server = Server::connect(&connecting)?;
@@ -462,11 +473,11 @@ async fn connect(
     })
     .await
     .map_err(Failure::other)??;
-    let number = loupe.next_number();
     let tail = admin
         .as_deref()
-        .map(|admin| tail::start(app.clone(), admin, &settings.storage, last, number))
+        .map(|admin| tail::follow(app.clone(), &loupe, admin, &settings.storage, last))
         .transpose()?;
+    let number = loupe.next_number();
     keep_settings(&app, &settings, admin.as_deref());
     let info = ServerInfo {
         address: settings.address.clone(),
@@ -476,14 +487,11 @@ async fn connect(
         zoe: server.is_zoe(),
         last_tid: zoe_loupe::tid_repr(last),
         admin,
+        tail,
     };
     let watched = Arc::clone(&server);
     *loupe.open() = Some(Open {
-        opened: Opened::Server {
-            server,
-            settings,
-            tail,
-        },
+        opened: Opened::Server { server, settings },
         as_of: None,
         stop: Arc::new(AtomicBool::new(false)),
         closed: Arc::new(AtomicBool::new(false)),
@@ -498,6 +506,7 @@ async fn connect(
 #[tauri::command]
 async fn disconnect(loupe: State<'_, Loupe>, indexes: State<'_, Indexes>) -> Result<(), Failure> {
     close_open(&loupe).await?;
+    loupe.stop_tail();
     indexes.begin();
     Ok(())
 }

@@ -28,7 +28,9 @@ use std::time::{Duration, Instant};
 use zoe_core::{Oid, Tid};
 use zoe_loupe::{Folder, Requests, Server, Settings, Tail, TailState, TailStatus, WritesOnGet};
 
-use common::{Conn, Server as Serve, Value, fresh_dir, new_oids, p64, s, spawn_lock, u64_of};
+use common::{
+    Conn, Server as Serve, Value, fresh_dir, new_oids, open_store, p64, s, spawn_lock, u64_of,
+};
 
 /// The longest time that a test waits for the tail.
 const WAIT: Duration = Duration::from_secs(60);
@@ -516,4 +518,55 @@ fn the_report_counts_the_records_of_get_and_head_transactions_as_the_metric_does
     let source: &dyn Requests = &folder;
     assert_eq!(source.writes_on_get(Tid(first), Tid(last)).unwrap(), report);
     assert_eq!(source.writes_on_get(Tid(0), Tid(last)).unwrap(), whole);
+}
+
+/// The extension pickle of `{"zoe.request_method": "GET"}`.
+const MARKED: &[u8] =
+    b"\x80\x03}q\x00X\x12\x00\x00\x00zoe.request_methodq\x01X\x03\x00\x00\x00GETq\x02s.";
+
+/// The extension pickle of `{"zoe.request_method": "GET", "n": 2 ** 70}`.
+/// msgpack cannot carry the int, so `zoe serve` cannot give the extension.
+const UNREAD: &[u8] = b"\x80\x03}q\x00(X\x12\x00\x00\x00zoe.request_methodq\x01X\x03\x00\x00\x00GETq\x02X\x01\x00\x00\x00nq\x03\x8a\x09\x00\x00\x00\x00\x00\x00\x00\x00\x40u.";
+
+#[test]
+fn a_transaction_whose_extension_the_server_cannot_give_counts_as_unread() {
+    let dir = fresh_dir("unread");
+    let record = instance(MAPPING, b"1");
+    {
+        let store = open_store(&dir);
+        for (tid, extension) in [(0x10, MARKED), (0x20, UNREAD), (0x30, MARKED)] {
+            let mut txn = store
+                .tpc_begin_restore(Tid(tid), b"user", b"description", extension)
+                .unwrap();
+            txn.restore(Oid(1), Some(record.as_slice())).unwrap();
+            txn.vote().unwrap();
+            txn.finish().unwrap();
+        }
+    }
+    let mut server = serve(&dir);
+
+    // The server fails `iterator_next` for 0x20 with `ValueError`, after
+    // its iterator moved past it. The walk goes on, and counts 0x20 as a
+    // transaction without the mark.
+    let report = server_report(server.addr, 0, 0x30);
+    assert_eq!((report.transactions, report.unread), (2, 1));
+    assert_eq!(counts(&report), BTreeMap::from([(class(MAPPING), 2)]));
+
+    // The feed gives the extension of 0x20 as `null`, so the tail counts
+    // the same.
+    let tail = Tail::start(&admin(&server).to_string(), "1", Tid(0)).unwrap();
+    follow_to(&tail, 0x30);
+    assert_eq!(tail.state().received, 3);
+    assert_eq!(tail.report(), server_report(server.addr, 1, 0x30));
+
+    // The folder decodes the extension of 0x20 and counts its mark.
+    server.terminate(WAIT);
+    let folder = {
+        let _spawn = spawn_lock();
+        Folder::open(&dir).unwrap()
+    };
+    let source: &dyn Requests = &folder;
+    let report = source.writes_on_get(Tid(0), Tid(0x30)).unwrap();
+    assert_eq!((report.transactions, report.unread), (3, 0));
+    assert_eq!(counts(&report), BTreeMap::from([(class(MAPPING), 3)]));
 }

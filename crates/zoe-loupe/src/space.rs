@@ -171,12 +171,16 @@ pub struct PathSpace {
 /// The objects that a path reaches: the oids of the walk of the size of
 /// the path.
 ///
-/// In JSON, the oids are ZODB-form strings.
+/// In JSON, the tid and the oids are ZODB-form strings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PathReach {
     /// The path, with one `/` before each segment, or `/` for the Zope
     /// application.
     pub path: String,
+    /// The tid of the view that the walk read. An object that a later
+    /// transaction adds under the path is not in `oids`.
+    #[serde(serialize_with = "serialize_tid")]
+    pub tid: Tid,
     /// The oid of the object at the path.
     #[serde(serialize_with = "serialize_oid")]
     pub oid: Oid,
@@ -410,6 +414,7 @@ pub(crate) fn path_reach(
     limit: usize,
     mut progress: impl FnMut(Progress) -> ControlFlow<()>,
 ) -> Result<PathReach> {
+    let tid = view.tid();
     let start = crate::path::resolve(&view, path)?;
     let mut seen = HashSet::from([start]);
     let mut queue = VecDeque::from([start]);
@@ -433,6 +438,7 @@ pub(crate) fn path_reach(
     }
     Ok(PathReach {
         path: normal_path(path),
+        tid,
         oid: start,
         oids,
         cut,
