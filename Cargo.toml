@@ -34,7 +34,7 @@ hyper = { version = "1.12", default-features = false }
 hyper-util = { version = "0.1.21", default-features = false }
 # The check of a result of zoe-bench against its JSON schema, in a test.
 # Without the features that fetch a schema over the network.
-jsonschema = { version = "0.64", default-features = false }
+jsonschema = { version = "0.65", default-features = false }
 libc = "0.2"
 # The OpenTelemetry traces of `zoe serve`. Only zoe-server uses them.
 opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
