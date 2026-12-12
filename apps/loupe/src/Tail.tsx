@@ -7,13 +7,14 @@
 // commit.
 //
 // The filters hide commits: by user, by class, and by a path. The filter
-// of a class reads the classes of every object of a commit. The filter of
-// a path reads the objects that the path reaches as of the last
-// transaction when the operator applies it, and checks the objects that
-// the tail holds of each commit: an Enter in its field reads the objects
-// again. A filter of a class or a path shows only the objects that it
-// keeps. The pause closes the stream of the feed. The resume reads the
-// commits after the last one, so the pause loses no commit.
+// of a class reads the classes of every object of a commit, and keeps a
+// commit whose list of classes the tail cuts. The filter of a path reads
+// the objects that the path reaches as of the last transaction when the
+// operator applies it, and checks the objects that the tail holds of each
+// commit: an Enter in its field reads the objects again. A filter of a
+// class or a path shows only the objects that it keeps. The pause closes
+// the stream of the feed. The resume reads the commits after the last
+// one, so the pause loses no commit.
 
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
@@ -60,6 +61,19 @@ const STATUS: Record<TailState["status"], MessageKey> = {
 interface Shown {
   commit: TailCommit;
   objects: TailObject[];
+}
+
+/**
+ * Tell if the commit holds a class whose name holds `text`. `text` is in
+ * lower case.
+ */
+function holdsClass(commit: TailCommit, text: string): boolean {
+  return commit.classes.some((name) => name.toLowerCase().includes(text));
+}
+
+/** Tell if the tail holds only the first classes of the commit. */
+function classesCut(commit: TailCommit): boolean {
+  return commit.class_count > commit.classes.length;
 }
 
 /** The objects of the filter of a path, as of the tid `tid`. */
@@ -167,10 +181,9 @@ export function TailScreen({ admin, onOpen, onError }: Props) {
       let objects = commit.objects;
       if (byClass !== "") {
         // The classes of the commit come from every object, also from
-        // the objects past those that the tail holds.
-        if (
-          !commit.classes.some((name) => name.toLowerCase().includes(byClass))
-        ) {
+        // the objects past those that the tail holds. A cut list keeps
+        // the commit, because the class can be past the list.
+        if (!classesCut(commit) && !holdsClass(commit, byClass)) {
           continue;
         }
         objects = objects.filter(
@@ -441,9 +454,21 @@ export function TailScreen({ admin, onOpen, onError }: Props) {
                 })}
               </p>
               <p>{detail.commit.description}</p>
-              {className.trim() !== "" && detail.objects.length === 0 && (
-                <p className="status">
-                  {t("tail.classLater", { limit: detail.commit.objects.length })}
+              {className.trim() !== "" &&
+                detail.objects.length === 0 &&
+                holdsClass(detail.commit, className.trim().toLowerCase()) && (
+                  <p className="status">
+                    {t("tail.classLater", {
+                      limit: detail.commit.objects.length,
+                    })}
+                  </p>
+                )}
+              {classesCut(detail.commit) && (
+                <p className="status" data-testid="tail-classes-cut">
+                  {t("tail.classesCut", {
+                    count: detail.commit.class_count,
+                    limit: detail.commit.classes.length,
+                  })}
                 </p>
               )}
               <ul className="tail-objects">

@@ -7,8 +7,9 @@
 //! description, its extension and the class of each of its objects. The
 //! tail keeps the newest [`TAIL_LIMIT`] commits in memory, and of each
 //! commit the first [`OBJECT_LIMIT`] objects, in oid order, and its first
-//! [`CLASS_LIMIT`] distinct classes, in name order. It holds no pickle
-//! bytes, because the feed carries none.
+//! [`CLASS_LIMIT`] distinct classes, in name order, with the count of its
+//! distinct classes. It holds no pickle bytes, because the feed carries
+//! none.
 //!
 //! The tail shows each commit of the feed after its start once, in tid
 //! order. It keeps the tid of the last commit that it holds. A pause
@@ -61,7 +62,8 @@ pub const OBJECT_LIMIT: usize = 100;
 /// The most distinct classes of one commit that a tail holds, in name
 /// order. The filter of a class of the window reads them, so it sees the
 /// classes of every object of the commit, not only of the objects that the
-/// tail holds.
+/// tail holds. A commit with more distinct classes has a cut list: the
+/// filter keeps it, because the class can be past the list.
 pub const CLASS_LIMIT: usize = 64;
 
 /// The class that the feed gives to a record whose class pickle does not
@@ -154,6 +156,9 @@ pub struct TailCommit {
     /// The distinct classes of the objects of the transaction, in name
     /// order: at most [`CLASS_LIMIT`]. A deletion adds none.
     pub classes: Vec<String>,
+    /// The distinct classes of the objects of the transaction. When it is
+    /// more than the length of `classes`, that list is cut.
+    pub class_count: usize,
     /// The first [`OBJECT_LIMIT`] objects of the transaction, in oid
     /// order.
     pub objects: Vec<TailObject>,
@@ -601,6 +606,7 @@ fn add(inner: &mut Inner, received: Received) -> bool {
         .iter()
         .filter_map(|object| object.class.as_deref())
         .collect();
+    let class_count = classes.len();
     let classes = classes
         .into_iter()
         .take(CLASS_LIMIT)
@@ -617,6 +623,7 @@ fn add(inner: &mut Inner, received: Received) -> bool {
         method: received.method,
         count,
         classes,
+        class_count,
         objects,
     });
     while inner.commits.len() > TAIL_LIMIT {
@@ -1007,9 +1014,11 @@ mod tests {
         assert_eq!(inner.commits[0].objects.len(), OBJECT_LIMIT);
         // The classes come from every object, in name order.
         assert_eq!(inner.commits[0].classes, ["m.C", "m.Late"]);
+        assert_eq!(inner.commits[0].class_count, 2);
         assert_eq!(inner.report.unread, 1);
         let json = serde_json::to_value(&inner.commits[0]).unwrap();
         assert_eq!(json["tid"], "0x01");
+        assert_eq!(json["class_count"], 2);
         assert_eq!(json["objects"][1]["oid"], "0x01");
     }
 
@@ -1047,6 +1056,8 @@ mod tests {
                 all,
             },
         );
+        // The count of the distinct classes tells that the list is cut.
+        assert_eq!(inner.commits[0].class_count, CLASS_LIMIT + 10);
         let classes = &inner.commits[0].classes;
         assert_eq!(classes.len(), CLASS_LIMIT);
         assert_eq!(classes[0], "m.C000");

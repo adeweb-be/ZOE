@@ -34,8 +34,8 @@
 //! A connect with the admin address of the server also starts the live
 //! tail of the storage. A connect to the same admin address and storage,
 //! such as a reconnect after a lost connection, keeps the tail and its
-//! commits. The module `tail` gives its rules, and the writes-on-GET
-//! report.
+//! commits, unless the server is before the last tid of the tail. The
+//! module `tail` gives its rules, and the writes-on-GET report.
 
 mod failure;
 mod inbound;
@@ -233,7 +233,7 @@ struct ServerInfo {
     admin: Option<String>,
     /// The number of the live tail, or `None` without a tail. A connect
     /// to the same admin address and storage keeps the tail and its
-    /// number.
+    /// number, unless the server is before the last tid of the tail.
     tail: Option<u64>,
 }
 
@@ -464,7 +464,8 @@ async fn connect(
     let admin = admin
         .map(|admin| admin.trim().to_owned())
         .filter(|admin| !admin.is_empty());
-    loupe.keep_tail(admin.as_deref(), &settings.storage);
+    // Read the last tid of a kept tail before the last tid of the server.
+    let kept = loupe.keep_tail(admin.as_deref(), &settings.storage);
     let connecting = settings.clone();
     let (server, last) = tauri::async_runtime::spawn_blocking(move || {
         let server = Server::connect(&connecting)?;
@@ -475,7 +476,7 @@ async fn connect(
     .map_err(Failure::other)??;
     let tail = admin
         .as_deref()
-        .map(|admin| tail::follow(app.clone(), &loupe, admin, &settings.storage, last))
+        .map(|admin| tail::follow(app.clone(), &loupe, admin, &settings.storage, last, kept))
         .transpose()?;
     let number = loupe.next_number();
     keep_settings(&app, &settings, admin.as_deref());

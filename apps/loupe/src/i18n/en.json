@@ -297,6 +297,7 @@
   "tail.scope": "{path} reaches {count} objects as of {tid}. The filter checks the first {limit} objects of each commit. Press Enter in the field to read the objects again, with those of later commits.",
   "tail.scopeCut": "{path} reaches more objects than the filter reads: it keeps the first {count}, as of {tid}. The filter checks the first {limit} objects of each commit. Press Enter in the field to read the objects again.",
   "tail.classLater": "The objects of the class filter come after the first {limit} objects of this commit.",
+  "tail.classesCut": "This commit has {count} classes. The tail holds the first {limit} classes, by name, so the class filter keeps this commit.",
   "tail.shown": "Commits shown: {shown} of {held}.",
   "tail.list": "Commits",
   "tail.empty": "No commit since the connect.",

@@ -4,13 +4,19 @@
 //! `Tail` of `zoe-loupe` reads the feed of the admin port after the last
 //! tid of the connect, on a thread of its own. The tail lives beside the
 //! open source. A connect to the same admin address and storage keeps it,
-//! with its number and its commits: so a reconnect after a lost
+//! with its number and its commits, when the last tid of the server is at
+//! or after the last tid of the tail: so a reconnect after a lost
 //! connection, as at a restart of the server, loses no commit, because
-//! the tail connects again after its last tid by itself. Another connect,
-//! a connect without an admin address, an open of a folder and a
-//! disconnect stop it. A thread sends the event `tail-changed` with the
-//! state of the tail after each change, at most once in `EVENT_INTERVAL`.
-//! The window then reads the new commits with `tail_since`.
+//! the tail connects again after its last tid by itself. A server whose
+//! last tid is before the last tid of the tail holds another history, as
+//! after the restore of a backup, and the connect starts a new tail. The
+//! connect reads the last tid of the tail before the last tid of the
+//! server, so a commit that the tail gets during the connect keeps the
+//! tail. Another connect, a connect without an admin address, an open of a
+//! folder and a disconnect stop it. A thread sends the event
+//! `tail-changed` with the state of the tail after each change, at most
+//! once in `EVENT_INTERVAL`. The window then reads the new commits with
+//! `tail_since`.
 //!
 //! The report of a range of tids (`writes_on_get`) is a background job of
 //! the open source: a folder or a server. `tail_report` gives the report of
@@ -46,6 +52,24 @@ pub(crate) struct Following {
     /// The number of the tail. Another number is another tail, which the
     /// window reads from its start.
     number: u64,
+}
+
+/// A tail that a connect keeps until it reads the last tid of the server:
+/// its number, and its last tid before that read.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Kept {
+    number: u64,
+    last: Tid,
+}
+
+impl Following {
+    /// Tell if a connect keeps this tail. `kept` is the tail that the
+    /// connect kept before it read the last tid `after` of the server. A
+    /// server whose last tid is before the last tid of the tail holds
+    /// another history.
+    fn keeps(&self, kept: Option<Kept>, after: Tid) -> bool {
+        kept.is_some_and(|kept| kept.number == self.number && kept.last <= after)
+    }
 }
 
 /// The payload of a `tail-changed` event.
@@ -97,15 +121,24 @@ impl Loupe {
     }
 
     /// Stop the tail unless it follows the storage `storage` at the admin
-    /// address `admin`.
-    pub(crate) fn keep_tail(&self, admin: Option<&str>, storage: &str) {
+    /// address `admin`. Return the tail that stays, with its last tid.
+    pub(crate) fn keep_tail(&self, admin: Option<&str>, storage: &str) -> Option<Kept> {
         let mut held = self.following();
-        let same = held.as_ref().is_some_and(|following| {
-            Some(following.tail.admin()) == admin && following.tail.storage() == storage
-        });
-        if !same && let Some(following) = held.take() {
+        let kept = held
+            .as_ref()
+            .filter(|following| {
+                Some(following.tail.admin()) == admin && following.tail.storage() == storage
+            })
+            .map(|following| Kept {
+                number: following.number,
+                last: following.tail.state().last,
+            });
+        if kept.is_none()
+            && let Some(following) = held.take()
+        {
             following.tail.stop();
         }
+        kept
     }
 
     /// Return the open source as a source of request methods, and the stop
@@ -119,20 +152,22 @@ impl Loupe {
 }
 
 /// Follow the storage `storage` at the admin address `admin`, and return
-/// the number of the tail. Keep the tail that follows them, if any: a tail
-/// that the server refused then tries again. Otherwise stop the tail, and
-/// start a new one after the tid `after`.
+/// the number of the tail. `after` is the last tid of the server, and
+/// `kept` the tail that `Loupe::keep_tail` kept before the read of it.
+/// Keep that tail when its last tid is at or before `after`: a tail that
+/// the server refused then tries again. Otherwise stop the tail, and start
+/// a new one after `after`.
 pub(crate) fn follow(
     app: AppHandle,
     loupe: &Loupe,
     admin: &str,
     storage: &str,
     after: Tid,
+    kept: Option<Kept>,
 ) -> Result<u64, Failure> {
     let mut held = loupe.following();
     if let Some(following) = held.as_ref()
-        && following.tail.admin() == admin
-        && following.tail.storage() == storage
+        && following.keeps(kept, after)
     {
         if following.tail.state().status == TailStatus::Failed {
             following.tail.resume();
@@ -282,5 +317,27 @@ mod tests {
         assert_eq!(json["number"], 3);
         assert_eq!(json["state"]["status"], "stopped");
         assert_eq!(json["state"]["after"], "0x07");
+    }
+
+    #[test]
+    fn a_connect_keeps_the_tail_only_for_a_server_at_or_after_its_last_tid() {
+        let tail = Arc::new(Tail::start("127.0.0.1:1", "1", Tid(7)).unwrap());
+        tail.stop();
+        let following = Following { tail, number: 3 };
+        let kept = Some(Kept {
+            number: 3,
+            last: following.tail.state().last,
+        });
+        assert!(following.keeps(kept, Tid(7)));
+        assert!(following.keeps(kept, Tid(9)));
+        // A server before the last tid of the tail holds another history.
+        assert!(!following.keeps(kept, Tid(6)));
+        // A tail that the connect did not keep is another tail.
+        assert!(!following.keeps(None, Tid(9)));
+        let other = Some(Kept {
+            number: 4,
+            last: Tid(7),
+        });
+        assert!(!following.keeps(other, Tid(9)));
     }
 }

@@ -459,6 +459,11 @@ export interface TailCommit {
    * order: at most `CLASS_LIMIT`. The filter of a class reads them.
    */
   classes: string[];
+  /**
+   * The distinct classes of the transaction. When it is more than the
+   * length of `classes`, that list is cut.
+   */
+  class_count: number;
   /** The first `OBJECT_LIMIT` objects of the transaction, in oid order. */
   objects: TailObject[];
 }
