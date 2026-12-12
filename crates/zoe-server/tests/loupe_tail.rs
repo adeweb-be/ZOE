@@ -434,7 +434,10 @@ fn the_report_counts_the_records_of_get_and_head_transactions_as_the_metric_does
     // The transactions of other requests, and without a mark, count nothing.
     commit(
         &mut conn,
-        &request(Some("POST"), vec![(oids[1], first, instance(MAPPING, b"2"))]),
+        &request(
+            Some("POST"),
+            vec![(oids[1], first, instance(MAPPING, b"2"))],
+        ),
     );
     let unmarked = commit(
         &mut conn,
@@ -443,7 +446,10 @@ fn the_report_counts_the_records_of_get_and_head_transactions_as_the_metric_does
     // A HEAD request counts, and the method has any case.
     let head = commit(
         &mut conn,
-        &request(Some("HEAD"), vec![(oids[2], first, instance(MAPPING, b"3"))]),
+        &request(
+            Some("HEAD"),
+            vec![(oids[2], first, instance(MAPPING, b"3"))],
+        ),
     );
     count(MAPPING, 1);
     commit(

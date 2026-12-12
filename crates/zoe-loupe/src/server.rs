@@ -39,6 +39,7 @@ use zoe_wire::extension::SEQUENCES;
 use zoe_wire::{p64, u64_of};
 
 use crate::model::{Revision, note};
+use crate::report::{REQUEST_METHOD, RequestRow, RequestRows, Requests, is_get};
 use crate::source::{Commit, Commits, Source, Transactions};
 use crate::space::Growth;
 use crate::{Error, Result};
@@ -427,6 +428,67 @@ impl Server {
         .map_err(|error| self.failure(error))
     }
 
+    /// Read the next transaction of the iterator `id` with the method of
+    /// its request. Read its records only when the method is a GET or a
+    /// HEAD request, in oid order. Return `None` at the end: the server
+    /// then removed the iterator.
+    ///
+    /// The extension is the msgpack map that the server gives, and the
+    /// method is the str value of its key `zoe.request_method`.
+    fn next_request(&self, id: &Value) -> Result<Option<RequestRow>> {
+        let id = id.clone();
+        self.call(move |client| async move {
+            let method = "iterator_next";
+            let next = client.call(method, vec![id.clone()]).await?;
+            if next.is_nil() {
+                return Ok(None);
+            }
+            let Some([tid, _status, user, description, extension, ..]) =
+                next.as_array().map(Vec::as_slice)
+            else {
+                return Err(bad(method, &next));
+            };
+            let tid = Tid(number(tid, method)?);
+            let request = request_method(extension);
+            if !request.as_deref().is_some_and(is_get) {
+                return Ok(Some(RequestRow {
+                    tid,
+                    method: request,
+                    commit: None,
+                }));
+            }
+            let text = |value: &Value| value.as_slice().map(<[u8]>::to_vec);
+            let (Some(user), Some(description)) = (text(user), text(description)) else {
+                return Err(bad(method, &next));
+            };
+            let records = client
+                .call("iterator_record_start", vec![id, p64(tid.0)])
+                .await?;
+            let mut found = Vec::new();
+            loop {
+                let record = client
+                    .call("iterator_record_next", vec![records.clone()])
+                    .await?;
+                if record.is_nil() {
+                    break;
+                }
+                found.push(record_info(&record)?);
+            }
+            found.sort_by_key(|record| record.oid);
+            Ok(Some(RequestRow {
+                tid,
+                method: request,
+                commit: Some(Commit {
+                    tid,
+                    user,
+                    description,
+                    records: found,
+                }),
+            }))
+        })
+        .map_err(|error| self.failure(error))
+    }
+
     /// Read the next transaction of the iterator `id`, and every record of
     /// it. Return `None` at the end: the server then removed the iterator.
     fn next_transaction(&self, id: &Value) -> Result<Option<Growth>> {
@@ -555,6 +617,26 @@ impl Source for Server {
         let walk = self.iterator(start, stop, Server::next_commit)?;
         Ok(Box::new(walk))
     }
+}
+
+impl Requests for Server {
+    fn requests(&self, start: Tid, stop: Tid) -> Result<RequestRows<'_>> {
+        let walk = self.iterator(Some(start), Some(stop), Server::next_request)?;
+        Ok(Box::new(walk))
+    }
+}
+
+/// Return the method of the request of the extension map `extension`, as
+/// `iterator_next` gives it: the value of its key `zoe.request_method` when
+/// both are str.
+fn request_method(extension: &Value) -> Option<String> {
+    extension
+        .as_map()?
+        .iter()
+        .rev()
+        .find(|(key, _)| key.as_str() == Some(REQUEST_METHOD))
+        .and_then(|(_, value)| value.as_str())
+        .map(str::to_owned)
 }
 
 /// The transaction iterator of a server. It reads each transaction with

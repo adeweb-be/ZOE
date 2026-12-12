@@ -35,6 +35,14 @@ pub(crate) fn serialize_oid<S: Serializer>(
     serializer.serialize_str(&oid_repr(*oid))
 }
 
+/// Serialize each oid of `oids` in ZODB form.
+pub(crate) fn serialize_oids<S: Serializer>(
+    oids: &[Oid],
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.collect_seq(oids.iter().map(|oid| oid_repr(*oid)))
+}
+
 /// Serialize `tid` in ZODB form.
 pub(crate) fn serialize_tid<S: Serializer>(
     tid: &Tid,

@@ -1,6 +1,6 @@
 # Loupe
 
-Loupe is a desktop window that inspects a ZOE store. It opens a store folder read-only, or connects to a running `zoe serve`. It shows each object with its class, its state and its history, the difference between two revisions, and where the space of the store goes. In expert mode, it also changes the value of an object, reverts an object to an earlier revision, creates, deletes, moves or copies an object, or undoes a transaction. The screens are the same for a folder and for a server.
+Loupe is a desktop window that inspects a ZOE store. It opens a store folder read-only, or connects to a running `zoe serve`. It shows each object with its class, its state and its history, the difference between two revisions, where the space of the store goes, and which classes the GET requests wrote. Connected to a server, it also shows the commits as they come. In expert mode, it also changes the value of an object, reverts an object to an earlier revision, creates, deletes, moves or copies an object, or undoes a transaction. The screens are the same for a folder and for a server.
 
 No package of Loupe is published yet. You build and run it from the source, on Linux.
 
@@ -28,11 +28,12 @@ Press "Server", then fill in the dialog, as the `<zoeclient>` section takes thes
 
 - "Address": `HOST:PORT`, or the path of a unix domain socket;
 - "Storage": the name of the storage, `1` by default;
+- "Admin address": `HOST:PORT` of the admin port of the server (`--admin-listen`, see [The admin port](monitoring.md#the-admin-port)), for the live tail. Leave it empty for no live tail;
 - "TLS": for a server with TLS. Then give the paths of the PEM files: the client certificate, its key when the certificate file does not hold it, and the CA certificates that the server certificate must chain to, a file or a directory. Without CA certificates, Loupe uses those of the system. "Check the server name" checks that the server certificate names the server: the "Server name", or the host of the address.
 
 Press "Connect". Loupe connects as `zoe serve` expects, and also to a classic ZEO server, which it only reads. It registers read-write first, and read-only when the server refuses: for a certificate of `--tls-read-only-client-ca`, or for a read-only store (see [TLS](server.md#tls) in "Run a server"). The badge beside the address says which: `read-only` or `read-write`. Loupe sends a transaction only for a commit in expert mode (see [Edit an object](#edit-an-object)). A `read-only` connection and a classic ZEO server have no expert mode.
 
-Loupe keeps the address, the storage and the paths of the files of the last connect that succeeded, and the dialog starts with them. It keeps no key and no password. A key with a password does not work yet.
+Loupe keeps the address, the storage, the admin address and the paths of the files of the last connect that succeeded, and the dialog starts with them. It keeps no key and no password. A key with a password does not work yet.
 
 When the server goes away, the window shows an error line with the button "Reconnect". The field "As of" and the object of the pane stay, and the reconnect reads them again. "Disconnect" closes the connection.
 
@@ -42,7 +43,7 @@ When the server goes away, the window shows an error line with the button "Recon
 - The pane shows the class, the oid, the serial, the size, the decoded state and the references of one object. The pane shows the start of a large state, and a button shows all of it.
 - The inbound references of the object are the objects whose record refers to it. They come from an index that Loupe builds in the background the first time that it opens a folder, and keeps in the directory `loupe-index` of the folder. A later open reads the index and reads again only the objects that changed since, unless a pack ran: then Loupe builds the index again. While the index builds, the pane shows its progress and no list. The list is of the last transaction, whatever the field "As of" holds. A folder that Loupe cannot write shows no inbound references. You can remove `loupe-index` when Loupe does not have the folder open: the next open builds it again.
 - The field "Path" of the pane takes a path from the Zope application, such as `/Plone/news`. Press Enter to open that object.
-- The buttons "Objects" and "Space" switch between the object browser and the space screen.
+- The buttons "Objects", "Space", "Live tail" and "Writes on GET" switch between the screens. "Live tail" is there for a server only.
 
 ## Time travel
 
@@ -131,6 +132,25 @@ The space screen measures the store as of its last transaction, at the start of 
 
 Each measure reads the whole store, so it takes time on a large store. On a server, the walk reads every current record over the connection, and downloads every blob to count its size. The screen shows the progress. The button "Stop the walks" stops them, and "Walk again" starts them again.
 
+## The live tail
+
+Connected with an admin address, the screen "Live tail" shows each commit of the storage after the connect, as the change feed of the admin port of the server gives it. Each row is one commit: its tid, its time in UTC, its first objects with their classes, the method of its request, its user and its description. A deleted object shows `deleted`. The newest commit is at the bottom, and the list follows it while you look at its end. Scroll up to stop the follow; scroll to the end to start it again.
+
+- Click a row to list every object of the commit. Click an object to open it in the object browser as of the tid of the commit. The field "As of" then holds that tid.
+- "User" hides the commits whose user does not hold the text. "Class" hides the commits without an object whose class holds the text, and shows only those objects. "Path" takes a path from the Zope application, such as `/Plone/news`: press Enter, and Loupe reads the objects that the path reaches as of the last transaction, at most 100,000. The filter then hides the commits without one of them, and shows only those objects. An object that a later commit adds under the path shows only when the commit also changes an object of the path, as its container. Clear the field to remove the filter.
+- "Pause" stops the tail. A commit during the pause does not show. "Resume" reads the commits after the last one that the tail holds, so the pause loses no commit. When the stream of the feed ends, for example at a restart of the server, the tail connects again by itself and loses no commit either. The line above the buttons says what the tail does.
+
+The tail holds the newest 10,000 commits, and the first 100 objects of each commit with the count of its objects. It does not show the lock waits, the conflicts or the size of a commit: the feed does not carry them.
+
+## Writes on GET
+
+A GET or a HEAD request of Plone should not write. With `zoe.plone`, each transaction holds the method of its request, and the screen "Writes on GET" counts the records that the transactions of GET and HEAD requests wrote, by class, as the metric `zoe_writes_on_get_total` of the server counts them (see [Metrics](monitoring.md#metrics)). A deletion and a write of a namespace count nothing.
+
+- "Since the connect" counts the commits of the live tail, from the change feed. It needs the admin address.
+- "A range of transactions" reads the transactions from the tid in "From" to the tid in "To", both included, on a store folder and on a server. An empty "From" is the first transaction, and an empty "To" the last one. "Count" starts the walk, which shows its progress, and "Stop" stops it.
+
+Click a class to list its newest 20 transactions: the tid, the time, the method, the user, the number of records and the oids. Click an oid to open the object in the object browser as of the tid of its transaction.
+
 ## Not built yet
 
-Loupe does not follow a live store. The editor does not undo several transactions in one step, does not create or copy a blob, and does not offer the classes of the store for a create. On a server, it shows no inbound references and does not run the dry run of a pack. Loupe only reads a classic ZEO server, and it is tested only for the refusal of expert mode.
+The live tail shows no lock waits, no conflicts and no sizes, and it does not keep the index of inbound references of a server. The editor does not undo several transactions in one step, does not create or copy a blob, and does not offer the classes of the store for a create. On a server, it shows no inbound references and does not run the dry run of a pack. Loupe only reads a classic ZEO server, and it is tested only for the refusal of expert mode.
