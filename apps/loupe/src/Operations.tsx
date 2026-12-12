@@ -464,9 +464,11 @@ export function PlanDialog({
                 <p className={dry.garbage?.length ? "error" : "note"} data-testid="plan-garbage">
                   {dry.garbage === null
                     ? t("plan.garbageUnknown")
-                    : dry.garbage.length === 0
-                      ? t("plan.noGarbage")
-                      : t("plan.garbage", { oids: dry.garbage.join(", ") })}
+                    : dry.garbage.length > 0
+                      ? t("plan.garbage", { oids: dry.garbage.join(", ") })
+                      : dry.rooted
+                        ? t("plan.noGarbage")
+                        : t("plan.noGarbageUnchecked")}
                 </p>
                 {dry.notes.length > 0 && (
                   <ul className="note" data-testid="plan-notes">

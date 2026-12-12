@@ -346,8 +346,13 @@ export interface PlanDryRun {
   changed: boolean;
   /** The new objects of the operation, with provisional oids. */
   created: string[];
-  /** The objects that nothing refers to after the operation, or null when the plan cannot tell. */
+  /** The objects that no path from the root reaches after the operation, or null when the plan cannot tell. */
   garbage: string[] | null;
+  /**
+   * True when the garbage comes from walks up to the root in a current
+   * index. When false, only the records of the operation count.
+   */
+  rooted: boolean;
   /** What the operator must know. */
   notes: PlanNote[];
   provisional: boolean;

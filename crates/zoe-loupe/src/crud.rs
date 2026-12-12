@@ -44,8 +44,8 @@ const PROVISIONAL: u64 = u64::MAX - 1;
 /// visits. Each step reads the index in memory only.
 const WALK_UP_BUDGET: usize = 100_000;
 
-/// The most objects that a walk down the references visits without an
-/// index. Each step reads and decodes a record.
+/// The most objects that a walk down the references from the object of a
+/// move visits. Each step reads and decodes a record.
 const WALK_DOWN_BUDGET: usize = 10_000;
 
 /// Where a container holds the reference to an object.
@@ -204,6 +204,11 @@ pub struct Plan {
     /// root reaches after it: an object that no container links, or that
     /// an unlink leaves alone. `None` when the plan cannot tell.
     pub garbage: Option<Vec<Oid>>,
+    /// True when the garbage comes from walks up to the root in a current
+    /// index. When false, only the records of the plan count, and an
+    /// object that a record of the plan refers to is not garbage, also
+    /// when no path from the root reaches that record.
+    pub rooted: bool,
     /// What the operator must know.
     pub notes: Vec<Note>,
     /// True for a plan with provisional oids, for a dry run only.
@@ -311,10 +316,13 @@ pub struct PlanDryRun {
     /// The new objects of the operation.
     #[serde(serialize_with = "serialize_oids")]
     pub created: Vec<Oid>,
-    /// The objects of the operation that nothing refers to after it, or
-    /// `None` when the plan cannot tell.
+    /// The objects of the operation that no path of references from the
+    /// root reaches after it, or `None` when the plan cannot tell.
     #[serde(serialize_with = "serialize_garbage")]
     pub garbage: Option<Vec<Oid>>,
+    /// True when the garbage comes from walks up to the root in a current
+    /// index, as [`Plan::rooted`] says.
+    pub rooted: bool,
     /// What the operator must know.
     pub notes: Vec<Note>,
     /// True for a plan with provisional oids.
@@ -736,20 +744,25 @@ impl<'e> Work<'e> {
     }
 
     /// Refuse a move of `oid` into the container `target` when the target
-    /// is the object or lies below it: the move then leaves the object
-    /// with no path from the root.
+    /// is the object or lies below it: the move then takes the object and
+    /// the objects below it out of the tree of the containers.
     ///
-    /// With an index, a path from the root must reach the target without
-    /// the object. So a target that no path from the root reaches is
-    /// refused too. Without an index, the walk goes down from the
-    /// object along the references of the records after the plan, and
-    /// must not find the target. A walk that passes its budget, and a
-    /// record whose references zoe-pickle refuses, refuse the move,
-    /// because Loupe cannot tell.
+    /// The walk goes down from the object along the references of the
+    /// records after the plan, and must not find the target. A walk that
+    /// passes [`WALK_DOWN_BUDGET`] objects, and a record whose references
+    /// zoe-pickle refuses, refuse the move, because Loupe cannot tell. A
+    /// walk up cannot tell: a path from the root to the target that does
+    /// not go through the object, such as the key references of the
+    /// `IntIds` of Plone, does not take the target out of the subtree of
+    /// the object.
+    ///
+    /// With an index, a path from the root must also reach the target
+    /// after the plan, so a target that no path from the root reaches is
+    /// refused too.
     fn check_move(&self, index: Option<&ReverseIndex>, oid: Oid, target: Oid) -> Result<()> {
         let below = || {
             refused(format!(
-                "oid {}: no path from the root reaches the target {} without the object: the target is the object or lies below it, so the move leaves the object with no path from the root",
+                "oid {}: the target {} is the object or lies below it, so the move takes the object out of the tree of its containers",
                 oid.repr(),
                 target.repr()
             ))
@@ -763,14 +776,6 @@ impl<'e> Work<'e> {
         };
         if target == oid {
             return Err(below());
-        }
-        if let Some(index) = index {
-            let plan = self.plan_references()?;
-            return match self.rooted(index, &plan, target, Some(oid)) {
-                Some(true) => Ok(()),
-                Some(false) => Err(below()),
-                None => Err(unknown()),
-            };
         }
         let mut seen = BTreeSet::from([oid]);
         let mut queue = VecDeque::from([oid]);
@@ -795,6 +800,20 @@ impl<'e> Work<'e> {
                     }
                     queue.push_back(child);
                 }
+            }
+        }
+        if let Some(index) = index {
+            let plan = self.plan_references()?;
+            match self.rooted(index, &plan, target, Some(oid)) {
+                Some(true) => {}
+                Some(false) => {
+                    return Err(refused(format!(
+                        "oid {}: no path from the root reaches the target {}, so the move leaves the object with no path from the root",
+                        oid.repr(),
+                        target.repr()
+                    )));
+                }
+                None => return Err(unknown()),
             }
         }
         Ok(())
@@ -842,7 +861,7 @@ impl<'e> Work<'e> {
     }
 
     /// Return the plan.
-    fn into_plan(self, garbage: Option<Vec<Oid>>) -> Plan {
+    fn into_plan(self, garbage: Option<Vec<Oid>>, rooted: bool) -> Plan {
         let serial = |oid: &Oid| self.serials.get(oid).copied().unwrap_or(Tid::ZERO);
         let stores = self
             .records
@@ -874,6 +893,7 @@ impl<'e> Work<'e> {
             reads,
             created: self.created,
             garbage,
+            rooted,
             notes: self.notes,
             provisional: self.oids == NewOids::Provisional,
         }
@@ -925,8 +945,8 @@ impl dyn Editor + '_ {
     /// at the last tid of the source, and refuse without it with
     /// `IndexNotCurrent`. They refuse with `Unreadable` while the index
     /// holds records whose references zoe-pickle refuses, and they never
-    /// delete the root. A move into the object or below it is refused,
-    /// with the index or with a walk down from the object. An unlink, a
+    /// delete the root. A move into the object or below it is refused
+    /// after a walk down from the object. An unlink, a
     /// create and a copy read the index only to tell the garbage. `oids`
     /// says where the plan takes its new oids.
     pub fn plan(
@@ -1033,7 +1053,7 @@ impl dyn Editor + '_ {
             }
         };
         let garbage = work.garbage(current, &subjects)?;
-        Ok(work.into_plan(garbage))
+        Ok(work.into_plan(garbage, current.is_some()))
     }
 
     /// Return what a commit of `plan` would change: the diff of each
@@ -1114,6 +1134,7 @@ impl dyn Editor + '_ {
             changed,
             created: plan.created.clone(),
             garbage: plan.garbage.clone(),
+            rooted: plan.rooted,
             notes: plan.notes.clone(),
             provisional: plan.provisional,
         })

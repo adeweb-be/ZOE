@@ -1,8 +1,10 @@
 //! Guards of the plans of the editor of Loupe, on a folder: the root is
 //! never deleted, a delete refuses an index that holds records whose
 //! references zoe-pickle refuses, a move into the object itself or below
-//! it is refused, the garbage counts only the references that a path from
-//! the root reaches, and new oids need expert mode.
+//! it is refused, also when another object refers to the target, the
+//! garbage counts only the references that a path from the root reaches,
+//! a plan that deletes the root writes nothing, and new oids need expert
+//! mode.
 
 mod common;
 
@@ -11,7 +13,7 @@ use std::path::Path;
 
 use zoe_core::{Oid, Store, Tid};
 use zoe_loupe::{
-    Editor, Error, Folder, INDEX_DIR, Link, NewOids, Operation, Place, Removal, ReverseIndex,
+    Editor, Error, Folder, INDEX_DIR, Link, NewOids, Operation, Place, Plan, Removal, ReverseIndex,
 };
 use zoe_pickle::testing::{record, reference, text};
 
@@ -181,16 +183,21 @@ fn a_delete_refuses_an_index_with_records_whose_references_zoe_pickle_refuses() 
 #[test]
 fn a_move_into_the_object_or_below_it_is_refused() {
     let dir = common::fresh_dir("crud-guard-move");
-    // The root holds 1 and 3. The object 1 holds 2. The object 4 has no
-    // source.
+    // The root holds 1, 3 and the holder 5. The object 1 holds 2. The
+    // holder refers to 1 and 2, as the key references of the `IntIds` of
+    // Plone refer to each content object. The object 4 has no source.
     let folder = prepare(
         &dir,
         &[
-            (0, root(&[("a", strong(1)), ("b", strong(3))])),
+            (
+                0,
+                root(&[("a", strong(1)), ("b", strong(3)), ("ids", strong(5))]),
+            ),
             (1, item(&[("child", strong(2))])),
             (2, item(&[])),
             (3, item(&[])),
             (4, item(&[])),
+            (5, item(&[("one", strong(1)), ("two", strong(2))])),
         ],
     );
     let editor: &dyn Editor = &folder;
@@ -202,7 +209,8 @@ fn a_move_into_the_object_or_below_it_is_refused() {
         to: attribute(&folder, to, "inner"),
     };
     for current in [Some(&index), None] {
-        // Into the object itself, and into the object 2 below it.
+        // Into the object itself, and into the object 2 below it, which
+        // the holder also refers to.
         for to in [1, 2] {
             let refused = editor.plan(&moved(to), current, NewOids::Provisional);
             assert!(refused_with(&refused, "lies below it"), "{refused:?}");
@@ -212,11 +220,55 @@ fn a_move_into_the_object_or_below_it_is_refused() {
             .plan(&moved(3), current, NewOids::Provisional)
             .unwrap();
         assert_eq!(plan.garbage, Some(Vec::new()));
+        assert_eq!(plan.rooted, current.is_some());
     }
     // With an index, a target that no path from the root reaches is
     // refused too: the move would leave the object without one.
     let refused = editor.plan(&moved(4), Some(&index), NewOids::Provisional);
-    assert!(refused_with(&refused, "lies below it"), "{refused:?}");
+    assert!(
+        refused_with(&refused, "no path from the root"),
+        "{refused:?}"
+    );
+    assert!(editor.plan(&moved(4), None, NewOids::Provisional).is_ok());
+}
+
+#[test]
+fn a_move_whose_walk_passes_its_budget_is_refused() {
+    // The walk down from the object visits at most 10,000 objects.
+    const BUDGET: u64 = 10_000;
+    for (children, allowed) in [(BUDGET - 1, true), (BUDGET, false)] {
+        let dir = common::fresh_dir(&format!("crud-guard-budget-{children}"));
+        // The object 1 refers to `children` oids without a record.
+        let mut kids = b"](".to_vec();
+        for child in 0..children {
+            kids.extend(strong(1_000 + child));
+        }
+        kids.push(b'e');
+        let folder = prepare(
+            &dir,
+            &[
+                (0, root(&[("a", strong(1)), ("b", strong(2))])),
+                (1, item(&[("kids", kids)])),
+                (2, item(&[])),
+            ],
+        );
+        let editor: &dyn Editor = &folder;
+        let index = index(&folder, &dir);
+        let operation = Operation::Move {
+            oid: Oid(1),
+            serial: serial(&folder, 1),
+            from: root_key(&folder, "a"),
+            to: attribute(&folder, 2, "inner"),
+        };
+        for current in [Some(&index), None] {
+            let plan = editor.plan(&operation, current, NewOids::Provisional);
+            if allowed {
+                assert!(plan.is_ok(), "{plan:?}");
+            } else {
+                assert!(refused_with(&plan, "passed its budget"), "{plan:?}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -245,6 +297,29 @@ fn the_garbage_counts_only_references_that_a_path_from_the_root_reaches() {
         .plan(&unlink, Some(&index), NewOids::Provisional)
         .unwrap();
     assert_eq!(plan.garbage, Some(vec![Oid(1)]));
+}
+
+#[test]
+fn a_plan_that_deletes_the_root_writes_nothing() {
+    let dir = common::fresh_dir("crud-guard-root-plan");
+    let folder = prepare(&dir, &[(0, root(&[]))]);
+    let editor: &dyn Editor = &folder;
+    let before = folder.last_tid();
+    // A plan that a caller builds by hand: `plan` never gives it.
+    let plan = Plan {
+        stores: Vec::new(),
+        deletes: vec![(Oid(0), serial(&folder, 0))],
+        reads: Vec::new(),
+        created: Vec::new(),
+        garbage: None,
+        rooted: false,
+        notes: Vec::new(),
+        provisional: false,
+    };
+    let refused = editor.commit_plan(&plan, "delete the root");
+    assert!(refused_with(&refused, "root"), "{refused:?}");
+    assert_eq!(folder.last_tid(), before);
+    assert!(folder.object(Oid(0)).is_ok());
 }
 
 #[test]

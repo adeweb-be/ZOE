@@ -20,6 +20,11 @@ their annotations, or by their `_ordering`. Loupe refuses each insert and
 each removal there, and writes in a folder whose ordering is
 `unordered`, or whose annotations hold no order.
 
+The third test writes a folder A that holds a folder B, and an
+`IOBTree` of key references that refer to A and B, as the `IntIds` of
+Plone refer to each content object. Loupe refuses to move A into B, as an
+item or as an attribute, though a path from the root reaches B without A.
+
 `cargo test` builds the binary next to the `zoe` binary of `ZOE_BINARY`,
 in `examples/`.
 """
@@ -31,6 +36,7 @@ import subprocess
 import pytest
 import ZODB
 from BTrees.check import check
+from BTrees.IOBTree import IOBTree
 from BTrees.Length import Length
 from BTrees.OIBTree import OIBTree
 from BTrees.OOBTree import OOBTree
@@ -88,6 +94,14 @@ class Item(Persistent):
     """An item of a folder."""
 
     meta_type = "Test Item"
+
+
+class KeyReference:
+    """A key reference of `five.intid`: a plain object, which the buckets
+    of the `IntIds` keep inline, and which refers to a content object."""
+
+    def __init__(self, object):
+        self.object = object
 
 
 def binary():
@@ -501,3 +515,69 @@ def test_loupe_refuses_writes_in_a_folder_that_keeps_an_order(tmp_path):
             "plain": ids,
         },
     )
+
+
+def test_loupe_refuses_a_move_below_the_object_that_other_objects_refer_to(tmp_path):
+    store = tmp_path / "store"
+
+    def call(root):
+        archive = Folder("archive")
+        other = Folder("other")
+        a = Folder("A")
+        b = Folder("B")
+        a._setOb("B", b)
+        archive._setOb("A", a)
+        root["archive"] = archive
+        root["other"] = other
+        ids = IOBTree()
+        ids[1] = KeyReference(a)
+        ids[2] = KeyReference(b)
+        root["intids"] = ids
+
+    write(store, call)
+    folders = {}
+    for name in ("archive", "other"):
+        folders.update(read(store, lambda root, db, name=name: oids_of(root[name])))
+    a = folders[("archive", "A")]
+    b = read(store, lambda root, db: u64(root["archive"]._tree["A"]._tree["B"]._p_oid))
+
+    def move(to):
+        return {
+            "op": "move",
+            "oid": oid(a),
+            "from": {
+                "container": oid(folders["archive"]),
+                "place": {"kind": "item", "id": "A", "meta_type": None},
+            },
+            "to": to,
+        }
+
+    before = last_tid(store)
+    below = [
+        {"container": oid(b), "place": {"kind": "item", "id": "a", "meta_type": None}},
+        {"container": oid(b), "place": {"kind": "attribute", "at": "/inner"}},
+    ]
+    for to in below:
+        error = run(store, [move(to)], failure=True)
+        assert "lies below it" in error, error
+    assert last_tid(store) == before
+
+    # A move into another folder goes through.
+    to = {
+        "container": oid(folders["other"]),
+        "place": {"kind": "item", "id": "A", "meta_type": None},
+    }
+    run(store, [move(to)])
+
+    def moved(root, db):
+        assert "A" not in root["archive"]._tree
+        assert u64(root["other"]._tree["A"]._p_oid) == a
+        assert root["other"]._tree["A"]._tree["B"]._p_oid == p64(b)
+        for name in ("archive", "other"):
+            check(root[name]._tree)
+            check(root[name]._mt_index)
+        assert root["archive"]._count() == 0
+        assert root["other"]._count() == 1
+        assert set(root["other"]._mt_index[Folder.meta_type].keys()) == {"A"}
+
+    read(store, moved)

@@ -93,7 +93,9 @@ Press "Review the operation". The dialog lists each object that the commit creat
 
 A delete reads the index of inbound references. While the index job runs, a delete fails: wait for the index in the pane, or unlink only. A delete fails also while an object that stays refers to the object, and the error lists these objects. A delete fails while the store holds objects whose references Loupe cannot read, such as a record too large for its decoder: such an object can refer to any object. The error lists them. A server has no index, so on a server Loupe unlinks only. Loupe never deletes the root, `0x00`.
 
-A move fails when the target container is the object itself or lies below it, because the object then has no path from the root. With the index, Loupe walks the inbound references up from the target. While the index job runs, Loupe walks the references down from the object instead, and a move fails when that walk is too long: wait for the index.
+A move fails when the target container is the object itself or lies below it, because the object and the objects below it then leave the tree of the containers. Loupe walks the references down from the object, and a move fails when that walk finds the target, or when it is longer than 10,000 objects: move a large folder with Plone. With the index, a move also fails when no path from the root reaches the target. On a server, Loupe does not lock the objects of the walk: another client can move a container of the target below the object between the dialog and the commit, as with a paste in Zope.
+
+The dialog lists the objects that no path from the root reaches after the operation when the index is ready. On a server, and while the index job runs, it checks only the records of the operation, and says so.
 
 Loupe does not create or copy a blob. In a Plone folder, Loupe refuses an insert that needs a split of the root or of an inner node of a BTree of the folder, and a removal that empties the first bucket of an inner node. Such a folder holds thousands of items: use Plone to change it.
 

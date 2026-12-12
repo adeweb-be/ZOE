@@ -673,6 +673,14 @@ impl Editor for Folder {
     fn write_plan(&self, plan: &Plan, description: &str) -> Result<Tid> {
         check_commit(self.expert(), description)?;
         check_provisional(plan)?;
+        // `plan` never deletes the root. A plan that a caller builds by
+        // hand gets the same refusal here.
+        if plan.deletes.iter().any(|&(oid, _)| oid == Oid(0)) {
+            return Err(Error::Edit {
+                at: String::new(),
+                reason: "oid 0x00 is the root of the database: Loupe does not delete it".into(),
+            });
+        }
         let mut txn = self.begin(description)?;
         // The vote checks each serial that the plan read, so the commit
         // writes the plan that the dry run showed, or nothing.

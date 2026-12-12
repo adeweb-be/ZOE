@@ -199,6 +199,7 @@
   "plan.created": "New objects: {oids}. The commit gives them new oids of the store.",
   "plan.garbageUnknown": "Loupe cannot tell if the object is garbage after the operation: the index of inbound references is not current, holds objects whose references Loupe cannot read, or is too large to walk.",
   "plan.noGarbage": "After the operation, a path of references from the root reaches each object of the operation.",
+  "plan.noGarbageUnchecked": "After the operation, a record of the operation refers to each object of the operation. Without a current index of inbound references, Loupe does not check that a path from the root reaches these records.",
   "plan.garbage": "No path of references from the root reaches these objects after the operation, so they are garbage, and pack removes them: {oids}.",
   "plan.plone": "Loupe writes no catalog, no event, no workflow and no UUID index. Reindex by hand.",
   "plan.create": "New object {oid} of {class}",
