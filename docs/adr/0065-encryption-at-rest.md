@@ -323,3 +323,29 @@ The other sections of format 5 give each new frame the flag 0, and in a store wi
 **A known-answer vector.** ZOE-337 commits one test vector, with the script that computed it, computed from the construction of this record and not by the code under test: fixed values for the wrapping key, the data key, the nonce of the row, the seed of the nonces and the salt of each blob file; and the expected bytes of the row `encryption`, of one sealed frame, and of the sealed blob files of blobs of 0 and of 65,537 bytes. ZOE-337 and ZOE-338 test bytes against it, not only round trips.
 
 The sealed dump (section 11) is not part of the format of a store: it is the version `0x01` of `ZOESDMP`, an amendment of ADR 0030. The spill files (section 9) are never durable and are not part of the format.
+
+## Amendment (ZOE-377): a restore under a new key
+
+Status: accepted. It amends sections 7 and 11, and the command of ADR 0028.
+
+After a leak of a wrapping key, the way to a new data key is a restore of the sealed dumps into a new store (section 7). Without this amendment, `zoe restore` opens the dumps with the key that sealed them and wraps the data key of the new store under that same key. So the leaked key wraps the new data key first. `zoe rekey` then wraps it under the new key, but the old row stays in the free pages of `zoe.redb` until a compaction, and a holder of the leaked key and of a copy of the folder gets the new data key.
+
+- `zoe restore` takes a second key, the key of the new store, from `--new-key-file PATH` (`ZOE_NEW_ENCRYPTION_KEY_FILE`), `--new-key-command COMMAND` (`ZOE_NEW_ENCRYPTION_KEY_COMMAND`) or the key text in `ZOE_NEW_ENCRYPTION_KEY`, as `zoe rekey` takes its new key (section 7). The key options of `cli::KeyArgs` (`--encryption-key-file`, `--encryption-key-command` and their variables) stay the key of the dumps.
+- With a new key, the new store is encrypted, and its new data key is wrapped under the new key only: the restore never wraps a key of the new store under the key of the dumps. The key of the dumps opens the dump keys and nothing else. Without a new key, the restore stays as section 11 gives it: the key seals the new store.
+- The table of the keys:
+
+  | Dumps | `--encryption-key-*` | `--new-key-*` | New store |
+  | --- | --- | --- | --- |
+  | sealed | key A | key B | encrypted under B |
+  | sealed | key A | none | encrypted under A (section 11) |
+  | sealed | none | any | fails with `KeyRequired` |
+  | plain | none | key B | encrypted under B |
+  | plain | key A | none | encrypted under A (section 11) |
+  | plain | key A | key B | refused: a key of the dumps for plain dumps |
+  | plain | none | none | plain (ADR 0030) |
+
+- The refusals come before any write, so a refused restore makes nothing at the target, as ADR 0030 says: a wrong key of the dumps is `WrongKey`, which names the key ids, and the key of plain dumps with a new key fails with 1 and a message that says that the dumps are plain. A new key equal to the key of the dumps is accepted: the restore is then the restore of section 11. Both new key options together are a usage error, as for `zoe rekey`.
+- `zoe_convert::restore_with` keeps its signature. A new function takes the key of the dumps and the key of the new store apart. The Python API has no restore, so it does not change.
+- The guide ("A new wrapping key") says to restore with the old key as the key of the dumps and the new key as `--new-key-*`, and then to destroy the old key, the old folder and its copies.
+
+Acceptance tests: a restore of sealed dumps with a dump key A and a store key B gives a store that opens with B and not with A, with the same records, blobs, marks and deltas as the dumps; a scan of the bytes of the `zoe.redb` of the new store finds no row wrapped under A (no key id of A); a wrong dump key fails with `WrongKey` and creates nothing.

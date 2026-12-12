@@ -17,7 +17,7 @@ The extension module of the wheel has no server, no MCP server, no feed, no Parq
 
 ## Rules of all subcommands
 
-- Each option has an environment twin, `ZOE_` and the name of the option in upper case, with `_` for `-`. Three options break this rule: the twin of `--structural-merge-class` is `ZOE_STRUCTURAL_MERGE_CLASSES`, which takes `CLASS=MODE` pairs separated by commas, and the twins of `--new-key-file` and `--new-key-command` of `zoe rekey` are `ZOE_NEW_ENCRYPTION_KEY_FILE` and `ZOE_NEW_ENCRYPTION_KEY_COMMAND`. The help of each option names its twin. An option on the command line wins over its twin. [Environment variables](environment.md) lists the twins.
+- Each option has an environment twin, `ZOE_` and the name of the option in upper case, with `_` for `-`. Three options break this rule: the twin of `--structural-merge-class` is `ZOE_STRUCTURAL_MERGE_CLASSES`, which takes `CLASS=MODE` pairs separated by commas, and the twins of `--new-key-file` and `--new-key-command` of `zoe rekey` and `zoe restore` are `ZOE_NEW_ENCRYPTION_KEY_FILE` and `ZOE_NEW_ENCRYPTION_KEY_COMMAND`. The help of each option names its twin. An option on the command line wins over its twin. [Environment variables](environment.md) lists the twins.
 - `zoe serve` also reads a [configuration file](config-file.md). The command line wins over the twin, and the twin wins over the file.
 - The command parses all its arguments before it opens a file. So a usage error changes nothing on disk.
 - The report of a subcommand goes to stdout. A failure goes to stderr, as `zoe <subcommand>: <message>`. A usage error goes to stderr, as `error: <message>` and the usage.
@@ -460,12 +460,32 @@ An encrypted store needs its key, as in the other commands: without it, the comm
 
 Rebuild a store from the dumps of a backup directory. The command checks every dump before it writes anything. A restore that fails leaves nothing at the target. It reads only the dumps of version 4, restores each text delta under its tid, and writes the marks and the kept revisions of the last dump. A kept revision whose record an earlier dump holds stays a record. A dump of version 2 or 3 fails the command with 1. Sealed dumps need the key that sealed them: without a key, the command fails with 1 before it reads a dump, and with another key after the check of the hashes, with a message that gives both key ids. Neither makes a store. The check of the hashes reads the trailer of a sealed dump without the key.
 
+A new key (`--new-key-file`, `--new-key-command`, or the variables of the new key of `zoe rekey`) is the key of the new store (ADR 0065, the amendment of a restore under a new key). The key options then give the key of the dumps, which opens the sealed dumps and nothing else: the new key alone wraps the data key of the new store. The command reads both keys before it reads a dump.
+
+| Dumps | Key of the dumps | New key | New store |
+| --- | --- | --- | --- |
+| sealed | A | B | encrypted under B |
+| sealed | A | none | encrypted under A |
+| sealed | none | any | fails with 1: the dumps need their key |
+| plain | none | B | encrypted under B |
+| plain | A | none | encrypted under A |
+| plain | A | B | fails with 1: the message says that the dumps are plain |
+| plain | none | none | plain |
+
+Each refusal comes before the command writes anything. A new key equal to the key of the dumps is the restore without a new key. Two variables of the new key, and a source that gives no key, fail with 1.
+
+```sh
+zoe restore --from var/dumps --path var/zoe-new --encryption-key-file old.key --new-key-file new.key
+```
+
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `--from DIR` | `ZOE_FROM` | necessary | The backup directory. |
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the new store. It must not exist, or be an empty directory. The command refuses a directory that holds a store. |
-| `--encryption-key-file PATH` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds a wrapping key (see [Keys of an encrypted store](#keys-of-an-encrypted-store)). With a key, the new store is encrypted under it: a restore of the dumps of a plain store with a key is the way to an encrypted store. Without a key, the new store is plain. |
-| `--encryption-key-command COMMAND` | `ZOE_ENCRYPTION_KEY_COMMAND` | none | A command that prints the wrapping key of the store. It does not go with `--encryption-key-file`. |
+| `--encryption-key-file PATH` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds a wrapping key (see [Keys of an encrypted store](#keys-of-an-encrypted-store)). Without a new key, the new store is encrypted under it: a restore of the dumps of a plain store with a key is the way to an encrypted store. With a new key, it is the key of the sealed dumps only. Without a key and a new key, the new store is plain. |
+| `--encryption-key-command COMMAND` | `ZOE_ENCRYPTION_KEY_COMMAND` | none | A command that prints the wrapping key. It does not go with `--encryption-key-file`. |
+| `--new-key-file PATH` | `ZOE_NEW_ENCRYPTION_KEY_FILE` | none | A file that holds the wrapping key of the new store. Without it and `--new-key-command`, the new key comes from `ZOE_NEW_ENCRYPTION_KEY_FILE`, `ZOE_NEW_ENCRYPTION_KEY_COMMAND` or the key text in `ZOE_NEW_ENCRYPTION_KEY`, with the rules of the key. |
+| `--new-key-command COMMAND` | `ZOE_NEW_ENCRYPTION_KEY_COMMAND` | none | A command that prints the wrapping key of the new store. It does not go with `--new-key-file`. |
 
 ## `zoe rekey`
 

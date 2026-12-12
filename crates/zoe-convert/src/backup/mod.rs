@@ -15,7 +15,9 @@
 //! The dump of an encrypted store is a sealed dump (ADR 0065, section 11):
 //! the plain dump in chunks sealed under a dump key, which the wrapping key
 //! of the store wraps. A chain holds one kind of dump and one key id. A
-//! restore and a check of sealed dumps need the key.
+//! restore and a check of sealed dumps need the key. A restore with a new
+//! key ([`restore_with_keys`]) opens the dumps with the key of the dumps,
+//! and wraps the data key of the new store under the new key only.
 //!
 //! A backup reads the store through its transaction iterator. It writes a
 //! dump file once, under a temporary name, syncs it and renames it into
@@ -42,7 +44,7 @@ mod tests;
 
 pub use backup::{Backup, backup};
 pub use check::{BackupCheck, verify_backup, verify_backup_with};
-pub use restore::{Restored, restore, restore_with};
+pub use restore::{Restored, restore, restore_with, restore_with_keys};
 
 /// Return the `Dump` error of the dump file `path`.
 fn damaged(path: &Path, reason: String) -> Error {

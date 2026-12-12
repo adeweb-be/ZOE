@@ -96,10 +96,44 @@ pub fn restore(dir: &Path, target: &Path) -> Result<Restored, Error> {
 /// fails with `KeyRequired` before it reads a dump. With another key, it
 /// fails with `WrongKey`, which names the full dump, after the check of
 /// the hashes. Both come before the call writes anything.
+///
+/// The call is [`restore_with_keys`] without a new key.
 pub fn restore_with(
     dir: &Path,
     target: &Path,
     key: Option<&WrappingKey>,
+) -> Result<Restored, Error> {
+    restore_with_keys(dir, target, key, None)
+}
+
+/// Restore the store in the backup directory `dir` into `target`, as
+/// [`restore`] does, with the key of the dumps `key` and the key of the
+/// new store `new_key` (ADR 0065, the amendment of a restore under a new
+/// key).
+///
+/// With `new_key`, the new store is encrypted, and only `new_key` wraps
+/// its data key. `key` then opens the sealed dumps and nothing else.
+/// Without `new_key`, the call is [`restore_with`]: `key` also seals the
+/// new store. A `new_key` equal to `key` gives the store of
+/// [`restore_with`].
+///
+/// | Dumps | `key` | `new_key` | New store |
+/// | --- | --- | --- | --- |
+/// | sealed | A | B | encrypted under B |
+/// | sealed | A | none | encrypted under A |
+/// | sealed | none | any | fails with `KeyRequired` |
+/// | plain | none | B | encrypted under B |
+/// | plain | A | none | encrypted under A |
+/// | plain | A | B | fails with `PlainDumps` |
+/// | plain | none | none | plain |
+///
+/// Every refusal comes before the call writes anything: `KeyRequired`
+/// and `PlainDumps` before the check of the hashes, `WrongKey` after it.
+pub fn restore_with_keys(
+    dir: &Path,
+    target: &Path,
+    key: Option<&WrappingKey>,
+    new_key: Option<&WrappingKey>,
 ) -> Result<Restored, Error> {
     check_target(target)?;
     let dumps = chain(dir)?;
@@ -110,6 +144,11 @@ pub fn restore_with(
     }
     // The chain holds one kind and one key id: the full dump gives them.
     let sealed = match dumps[0].kind {
+        Kind::Plain if key.is_some() && new_key.is_some() => {
+            return Err(Error::PlainDumps {
+                path: dir.to_owned(),
+            });
+        }
         Kind::Plain => None,
         Kind::Sealed(sealed) => Some((sealed, key.ok_or(ZoeError::KeyRequired)?)),
     };
@@ -124,6 +163,10 @@ pub fn restore_with(
             folder: Some(dumps[0].path.clone()),
         }));
     }
+    // The key of the dumps opens the sealed dumps only. The new key, else
+    // the key of the call, seals the new store.
+    let opener = sealed.map(|(_, key)| key);
+    let sealer = new_key.or(key);
 
     let parent = parent(target);
     create_dirs(parent).map_err(|source| io_error(parent, source))?;
@@ -139,7 +182,7 @@ pub fn restore_with(
         }
         Err(error) => return Err(io_error(&work, error)),
     }
-    let restored = build(&dumps, &work, key)
+    let restored = build(&dumps, &work, opener, sealer)
         .and_then(|report| {
             fs::rename(&work, target).map_err(|source| io_error(target, source))?;
             Ok(report)
@@ -151,11 +194,17 @@ pub fn restore_with(
     restored
 }
 
-/// Build the store in `work` from `dumps`, which the caller checked, with
-/// the wrapping key `key` of an encrypted store.
-fn build(dumps: &[DumpFile], work: &Path, key: Option<&WrappingKey>) -> Result<Restored, Error> {
+/// Build the store in `work` from `dumps`, which the caller checked. The
+/// wrapping key `opener` opens sealed dumps, and the wrapping key `sealer`
+/// makes the new store encrypted.
+fn build(
+    dumps: &[DumpFile],
+    work: &Path,
+    opener: Option<&WrappingKey>,
+    sealer: Option<&WrappingKey>,
+) -> Result<Restored, Error> {
     let options = Options {
-        encryption_key: key.cloned(),
+        encryption_key: sealer.cloned(),
         ..Options::default()
     };
     let store = Store::open_with(work, options)?;
@@ -176,7 +225,7 @@ fn build(dumps: &[DumpFile], work: &Path, key: Option<&WrappingKey>) -> Result<R
     let mut rows = Vec::new();
     for (at, dump) in dumps.iter().enumerate() {
         let last = at + 1 == dumps.len();
-        let mut reader = DumpReader::open(dump, key)?;
+        let mut reader = DumpReader::open(dump, opener)?;
         rows.clear();
         // The marks and the kept revisions of the last dump that wait for
         // their write. The kept revisions are at or before the last tid of
