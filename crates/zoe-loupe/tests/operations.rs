@@ -66,7 +66,9 @@ fn write_dangling_store(dir: &Path) -> Oid {
     write_store(dir);
     let store = Store::open(dir).unwrap();
     let oid = store.new_oid().unwrap();
-    let mut txn = store.tpc_begin(b"someone", b"a dangling reference", b"").unwrap();
+    let mut txn = store
+        .tpc_begin(b"someone", b"a dangling reference", b"")
+        .unwrap();
     txn.store(oid, Tid::ZERO, &mapping(&[MISSING.0])).unwrap();
     txn.vote().unwrap();
     txn.finish().unwrap();
@@ -205,7 +207,10 @@ fn rename_json(report: &RenameReport) -> Value {
 
 /// Open the folder `dir` for writes with `options`, with expert mode on.
 fn expert_writer(dir: &Path, options: Options) -> Folder {
-    let folder = Folder::open(dir).unwrap().into_writer_with(options).unwrap();
+    let folder = Folder::open(dir)
+        .unwrap()
+        .into_writer_with(options)
+        .unwrap();
     folder.set_expert(true).unwrap();
     folder
 }
@@ -239,10 +244,7 @@ fn the_integrity_panel_gives_the_report_of_verify() {
     let loupe = operations::integrity(&folder, &mut go_on).unwrap();
     let tool = zoe_convert::verify(folder.store(), None);
     assert_eq!(tool.problems(), 1, "{tool:?}");
-    assert_eq!(
-        loupe,
-        tool.to_json(IdForm::Zodb, operations::FINDING_LIMIT)
-    );
+    assert_eq!(loupe, tool.to_json(IdForm::Zodb, operations::FINDING_LIMIT));
     // The finding names the source object, so the window jumps to it.
     assert_eq!(
         loupe["references"],
@@ -318,8 +320,7 @@ fn the_rename_panel_gives_the_dry_run_of_rename_class() {
     let folder = Folder::open(&dir).unwrap();
     let map = ClassMap::parse(MAP).unwrap();
 
-    let loupe =
-        serde_json::to_value(operations::rename_preview(&folder, MAP).unwrap()).unwrap();
+    let loupe = serde_json::to_value(operations::rename_preview(&folder, MAP).unwrap()).unwrap();
     let tool = zoe_convert::rename_classes(folder.store(), &map, "a preview", true).unwrap();
     assert!(tool.rewritten > 0, "the fixture has documents");
     assert_eq!(loupe, rename_json(&tool));
@@ -360,7 +361,10 @@ fn a_rename_through_loupe_writes_what_its_preview_shows() {
 
 #[test]
 fn a_pack_through_loupe_leaves_the_store_that_zoe_pack_leaves() {
-    let (loupe_dir, tool_dir) = (fresh_dir("operations-pack"), fresh_dir("operations-zoe-pack"));
+    let (loupe_dir, tool_dir) = (
+        fresh_dir("operations-pack"),
+        fresh_dir("operations-zoe-pack"),
+    );
     write_store(&loupe_dir);
     write_store(&tool_dir);
 
@@ -380,7 +384,10 @@ fn a_pack_through_loupe_leaves_the_store_that_zoe_pack_leaves() {
     drop(store);
 
     assert!(report.records > 0, "the fixture has old revisions");
-    assert_eq!(serde_json::to_value(packed).unwrap(), pack_json(at, &report));
+    assert_eq!(
+        serde_json::to_value(packed).unwrap(),
+        pack_json(at, &report)
+    );
     assert_eq!(contents(&loupe_dir), contents(&tool_dir));
 }
 
@@ -433,7 +440,6 @@ fn a_fork_made_by_loupe_reads_as_the_base_at_its_tid() {
         .iter()
         .map(|oid| serde_json::to_value(view.object(*oid).unwrap()).unwrap())
         .collect();
-    drop(view);
     let options = Options::default();
     drop(folder);
     let base_files = files(&base);
@@ -528,7 +534,10 @@ fn a_writing_panel_without_expert_mode_or_its_confirmation_is_refused() {
         operations::rename(&folder, MAP, "a rename", "yes").map(|_| ()),
     ];
     for result in refused {
-        assert!(matches!(result, Err(Error::NotConfirmed { .. })), "{result:?}");
+        assert!(
+            matches!(result, Err(Error::NotConfirmed { .. })),
+            "{result:?}"
+        );
     }
     drop(folder);
     assert_eq!(contents(&dir), before, "a refused panel wrote to the store");
