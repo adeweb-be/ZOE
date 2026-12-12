@@ -77,6 +77,10 @@ pub(crate) enum Failure {
     /// so no folder is open. `message` is the text of the error of the open
     /// for writes.
     FolderClosed { path: String, message: String },
+    /// Another folder or server opened while the commit ran. The commit
+    /// goes only to the source that checked its draft, so it wrote
+    /// nothing.
+    SourceChanged,
     /// Another error. `message` is the text of the error, for a report.
     Other { message: String },
 }

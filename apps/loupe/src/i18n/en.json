@@ -228,6 +228,7 @@
   "error.fileChanged": "{path} changed after the dry run. The commit wrote nothing. Open the commit dialog again to see the new file.",
   "error.busy": "A read or a job held the folder too long, so the folder did not open for writes. The commit wrote nothing, and the folder stays open read-only. Stop the jobs, then commit again.",
   "error.folderClosed": "{path} did not open for writes ({message}), and did not open read-only again. No folder is open. Open the folder again.",
+  "error.sourceChanged": "Another folder or server opened during the commit. The commit wrote nothing.",
   "error.other": "Unexpected error: {message}",
   "error.shown": "Error: {message}"
 }

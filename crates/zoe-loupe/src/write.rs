@@ -166,22 +166,31 @@ fn file_error(path: &Path, source: std::io::Error) -> Error {
 
 /// A reader of a new blob file that counts and hashes the bytes that it
 /// reads.
+///
+/// A read that the system interrupts runs again, so `Interrupted` never
+/// fails a read. The reader keeps the error of a read that fails, with
+/// the message of the system, and gives the caller a copy of it.
 struct Hashing {
-    file: File,
+    file: Box<dyn Read + Send>,
     size: u64,
     hasher: blake3::Hasher,
-    /// The error of the last read that failed.
-    failed: Option<std::io::ErrorKind>,
+    /// The error of the read that failed.
+    failed: Option<std::io::Error>,
 }
 
 impl Hashing {
     fn open(path: &Path) -> Result<Hashing> {
-        Ok(Hashing {
-            file: File::open(path).map_err(|source| file_error(path, source))?,
+        let file = File::open(path).map_err(|source| file_error(path, source))?;
+        Ok(Hashing::new(Box::new(file)))
+    }
+
+    fn new(file: Box<dyn Read + Send>) -> Hashing {
+        Hashing {
+            file,
             size: 0,
             hasher: blake3::Hasher::new(),
             failed: None,
-        })
+        }
     }
 
     /// Fail with `FileChanged` unless the bytes read so far are the file
@@ -193,15 +202,19 @@ impl Hashing {
 
 impl Read for Hashing {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self.file.read(buf) {
-            Ok(n) => {
-                self.hasher.update(&buf[..n]);
-                self.size += n as u64;
-                Ok(n)
-            }
-            Err(error) => {
-                self.failed = Some(error.kind());
-                Err(error)
+        loop {
+            match self.file.read(buf) {
+                Ok(n) => {
+                    self.hasher.update(&buf[..n]);
+                    self.size += n as u64;
+                    return Ok(n);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => {
+                    let copy = std::io::Error::new(error.kind(), error.to_string());
+                    self.failed = Some(error);
+                    return Err(copy);
+                }
             }
         }
     }
@@ -675,8 +688,7 @@ impl Editor for Server {
                 (Some(blob), _) => txn.store_blob(oid, serial, record, blob).await?,
                 (None, Some((reader, upload))) => {
                     let stored = txn.store_blob_from(oid, serial, record, reader).await;
-                    if let Some(kind) = reader.failed {
-                        let source = std::io::Error::from(kind);
+                    if let Some(source) = reader.failed.take() {
                         return Ok(Err(file_error(&upload.path, source)));
                     }
                     stored?;
@@ -754,5 +766,67 @@ mod tests {
 
         std::fs::remove_file(&path).unwrap();
         assert!(matches!(upload.check(), Err(Error::File { .. })));
+    }
+
+    /// A file that gives its reads from a list, in order.
+    struct Script(std::collections::VecDeque<std::io::Result<Vec<u8>>>);
+
+    impl Read for Script {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.pop_front() {
+                Some(Ok(bytes)) => {
+                    buf[..bytes.len()].copy_from_slice(&bytes);
+                    Ok(bytes.len())
+                }
+                Some(Err(error)) => Err(error),
+                None => Ok(0),
+            }
+        }
+    }
+
+    #[test]
+    fn an_interrupted_read_runs_again_and_a_failed_read_keeps_its_message() {
+        use std::io::ErrorKind;
+
+        let interrupted = || std::io::Error::from(ErrorKind::Interrupted);
+        let script = Script(
+            [
+                Err(interrupted()),
+                Ok(b"abc".to_vec()),
+                Err(interrupted()),
+                Err(interrupted()),
+                Ok(b"de".to_vec()),
+            ]
+            .into(),
+        );
+        let mut reader = Hashing::new(Box::new(script));
+        let mut chunk = [0; 8];
+        // Each read gives bytes: the interruptions do not reach the caller.
+        assert_eq!(reader.read(&mut chunk).unwrap(), 3);
+        assert_eq!(reader.read(&mut chunk).unwrap(), 2);
+        assert_eq!(reader.read(&mut chunk).unwrap(), 0);
+        assert_eq!(reader.size, 5);
+        assert!(reader.failed.is_none());
+        let upload = Upload {
+            path: PathBuf::from("file"),
+            size: 5,
+            hash: blake3::hash(b"abcde").to_hex().to_string(),
+        };
+        reader.check(&upload).unwrap();
+
+        let failed = std::io::Error::other("the disk is gone");
+        let script = Script([Ok(b"ab".to_vec()), Err(failed)].into());
+        let mut reader = Hashing::new(Box::new(script));
+        assert_eq!(reader.read(&mut chunk).unwrap(), 2);
+        let copy = reader.read(&mut chunk).unwrap_err();
+        assert_eq!(copy.kind(), ErrorKind::Other);
+        assert_eq!(copy.to_string(), "the disk is gone");
+        let source = reader.failed.take().unwrap();
+        assert_eq!(source.to_string(), "the disk is gone");
+        let error = file_error(Path::new("file"), source);
+        assert_eq!(
+            error.to_string(),
+            "file: the file does not read: the disk is gone"
+        );
     }
 }

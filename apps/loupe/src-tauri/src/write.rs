@@ -26,8 +26,11 @@
 //! folder holds no lock, and another process can take it: the commit then
 //! fails with `locked`, and the command opens the folder again for reads.
 //! When that open fails too, the commit fails with `folderClosed`, and no
-//! folder is open. After each commit on a folder, the job of the
-//! reverse-reference index starts again, so that the index catches up.
+//! folder is open. During the switch, no source is open, and the operator
+//! can open another one. It wins: the folder closes, and the commit fails
+//! with `sourceChanged`. The draft goes only to the source that checked
+//! it. After each commit on a folder, the job of the reverse-reference
+//! index starts again, so that the index catches up.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -89,10 +92,10 @@ impl Open {
 }
 
 impl Loupe {
-    /// Return the open source as an editor.
-    fn editor(&self) -> Result<Arc<dyn Editor>, Failure> {
+    /// Return the open source as an editor, and the number of its open.
+    fn editor(&self) -> Result<(Arc<dyn Editor>, u64), Failure> {
         match &*self.open() {
-            Some(open) => Ok(open.editor()),
+            Some(open) => Ok((open.editor(), open.number)),
             None => Err(Failure::NotOpen),
         }
     }
@@ -150,7 +153,16 @@ async fn with_editor<T: Send + 'static>(
     loupe: &Loupe,
     call: impl FnOnce(&dyn Editor) -> Result<T, Failure> + Send + 'static,
 ) -> Result<T, Failure> {
-    let editor = loupe.editor()?;
+    let (editor, _) = loupe.editor()?;
+    with(editor, call).await
+}
+
+/// Run `call` with `editor` in a thread of the blocking pool. The thread
+/// drops `editor` at the end of the call.
+async fn with<T: Send + 'static>(
+    editor: Arc<dyn Editor>,
+    call: impl FnOnce(&dyn Editor) -> Result<T, Failure> + Send + 'static,
+) -> Result<T, Failure> {
     tauri::async_runtime::spawn_blocking(move || call(editor.as_ref()))
         .await
         .map_err(Failure::other)?
@@ -161,7 +173,7 @@ async fn with_editor<T: Send + 'static>(
 /// `classicServer`, and expert mode stays off.
 #[tauri::command]
 pub(crate) async fn set_expert(loupe: State<'_, Loupe>, on: bool) -> Result<(), Failure> {
-    Ok(loupe.editor()?.set_expert(on)?)
+    Ok(loupe.editor()?.0.set_expert(on)?)
 }
 
 /// Return what the editor can do with the value at the pointer `at` of the
@@ -213,16 +225,18 @@ pub(crate) async fn commit(
     description: String,
 ) -> Result<Committed, Failure> {
     let (oid, serial) = (parse_oid(&oid)?, parse_tid(&serial)?);
-    let editor = loupe.editor()?;
+    // The draft goes only to the source that builds and checks it: the
+    // open `number`.
+    let (editor, number) = loupe.editor()?;
     if !editor.expert() {
         return Err(Failure::NotExpert);
     }
     if description.trim().is_empty() {
         return Err(Failure::EmptyDescription);
     }
-    drop(editor);
-    // Build and check the draft before a folder opens for writes.
-    let (draft, upload) = with_editor(&loupe, move |editor| {
+    // Build and check the draft before a folder opens for writes. The
+    // thread drops this editor, so the switch can take the folder.
+    let (draft, upload) = with(editor, move |editor| {
         let (draft, upload) = draft(editor, oid, serial, request, true)?;
         let dry = review(editor, &draft, upload.as_ref(), None)?;
         if dry.changed {
@@ -238,9 +252,9 @@ pub(crate) async fn commit(
         Ok((draft, upload))
     })
     .await?;
-    let committed = match open_for_writes(&loupe).await {
-        Ok(()) => {
-            with_editor(&loupe, move |editor| {
+    let committed = match open_for_writes(&loupe, number).await {
+        Ok(editor) => {
+            with(editor, move |editor| {
                 Ok(match &upload {
                     Some(upload) => editor.commit_file(&draft, upload, &description)?,
                     None => editor.commit(&draft, &description)?,
@@ -252,33 +266,42 @@ pub(crate) async fn commit(
     };
     // The open for writes stopped the index job, and a commit makes the
     // index late. Both need the job again.
-    let writer = index_again(&app, &loupe, &indexes);
+    let writer = index_again(&app, &loupe, &indexes, number);
     Ok(Committed {
         tid: tid_repr(committed?),
         writer,
     })
 }
 
-/// Open the open folder for writes, unless it writes already. A server
-/// gives itself.
-async fn open_for_writes(loupe: &Loupe) -> Result<(), Failure> {
-    let open = {
-        let mut guard = loupe.open();
-        match &*guard {
-            Some(Open {
-                opened: Opened::Folder(folder),
-                ..
-            }) if !folder.is_writer() => guard.take(),
-            Some(_) => return Ok(()),
-            None => return Err(Failure::NotOpen),
-        }
+/// The start of the switch of the open `number` to a writer.
+enum Start {
+    /// The source writes already. The commit goes through it.
+    Writes(Arc<dyn Editor>),
+    /// The folder for reads, out of the state, with the tid of its "as
+    /// of" switch. Its jobs stop.
+    Switch(Arc<Folder>, Option<Tid>),
+}
+
+/// Start the switch of the open `number` to a writer. Fail with
+/// `sourceChanged` when another source is open, and with `notOpen` when
+/// no source is open.
+fn start_switch(loupe: &Loupe, number: u64) -> Result<Start, Failure> {
+    let mut guard = loupe.open();
+    let open = match &*guard {
+        None => return Err(Failure::NotOpen),
+        Some(open) if open.number != number => return Err(Failure::SourceChanged),
+        Some(Open {
+            opened: Opened::Folder(folder),
+            ..
+        }) if !folder.is_writer() => guard.take(),
+        Some(open) => return Ok(Start::Writes(open.editor())),
     };
     let Some(Open {
         opened: Opened::Folder(folder),
         as_of,
         stop,
         closed,
-        number,
+        ..
     }) = open
     else {
         unreachable!("the guard took a folder");
@@ -286,6 +309,52 @@ async fn open_for_writes(loupe: &Loupe) -> Result<(), Failure> {
     // The jobs stop at their next step, and the index job drops the folder.
     stop.store(true, Ordering::Relaxed);
     closed.store(true, Ordering::Relaxed);
+    Ok(Start::Switch(folder, as_of))
+}
+
+/// End the switch of the open `number` with the `outcome` and the `folder`
+/// of `reopen_for_writes`. Put the folder back as the open `number`, and
+/// return the editor of a writer.
+///
+/// No source is open during the switch, so another open can come. It
+/// wins: the folder closes, and the call fails with `sourceChanged`, also
+/// for a folder that opened neither way. So the draft of the open
+/// `number` never goes to another source, and the window does not show a
+/// closed folder while another source is open.
+fn end_switch(
+    loupe: &Loupe,
+    number: u64,
+    as_of: Option<Tid>,
+    outcome: Result<(), Failure>,
+    folder: Option<Arc<Folder>>,
+) -> Result<Arc<dyn Editor>, Failure> {
+    let mut guard = loupe.open();
+    if guard.is_some() {
+        return Err(Failure::SourceChanged);
+    }
+    let Some(folder) = folder else {
+        // `reopen_for_writes` keeps no folder only with an error.
+        return outcome.and(Err(Failure::NotOpen));
+    };
+    *guard = Some(Open {
+        opened: Opened::Folder(Arc::clone(&folder)),
+        as_of,
+        stop: Arc::new(AtomicBool::new(false)),
+        closed: Arc::new(AtomicBool::new(false)),
+        number,
+    });
+    outcome.map(|()| folder as Arc<dyn Editor>)
+}
+
+/// Open the folder of the open `number` for writes, unless it writes
+/// already. Return the editor that the commit goes through: the folder
+/// for writes, or the server. Fail with `sourceChanged` when another
+/// source is open, before or after the switch.
+async fn open_for_writes(loupe: &Loupe, number: u64) -> Result<Arc<dyn Editor>, Failure> {
+    let (folder, as_of) = match start_switch(loupe, number)? {
+        Start::Writes(editor) => return Ok(editor),
+        Start::Switch(folder, as_of) => (folder, as_of),
+    };
     let (outcome, folder) = tauri::async_runtime::spawn_blocking(move || {
         reopen_for_writes(folder, WRITER_WAIT, Folder::into_writer, |path| {
             Folder::open(path)
@@ -293,21 +362,7 @@ async fn open_for_writes(loupe: &Loupe) -> Result<(), Failure> {
     })
     .await
     .map_err(Failure::other)?;
-    if let Some(folder) = folder {
-        let mut guard = loupe.open();
-        // Another open came during the wait. It wins, and the folder
-        // closes.
-        if guard.is_none() {
-            *guard = Some(Open {
-                opened: Opened::Folder(folder),
-                as_of,
-                stop: Arc::new(AtomicBool::new(false)),
-                closed: Arc::new(AtomicBool::new(false)),
-                number,
-            });
-        }
-    }
-    outcome
+    end_switch(loupe, number, as_of, outcome, folder)
 }
 
 /// Open the folder `shared` again for writes with `writer`, and return the
@@ -360,10 +415,11 @@ fn reopen_for_writes(
 
 /// Start the job of the reverse-reference index of the open folder again,
 /// so that it catches up with a commit. Stop the job that runs. Return
-/// true when the open source is a folder open for writes.
-fn index_again(app: &AppHandle, loupe: &Loupe, indexes: &Indexes) -> bool {
+/// true when the open source is a folder open for writes. Another open
+/// than the open `number` keeps its job, and gives false.
+fn index_again(app: &AppHandle, loupe: &Loupe, indexes: &Indexes, number: u64) -> bool {
     let mut guard = loupe.open();
-    let Some(open) = guard.as_mut() else {
+    let Some(open) = guard.as_mut().filter(|open| open.number == number) else {
         return false;
     };
     let Opened::Folder(folder) = &open.opened else {
@@ -511,5 +567,113 @@ mod tests {
                 .get("kind"),
             Some(&serde_json::json!("folderClosed"))
         );
+    }
+
+    /// The open `number` of `folder`.
+    fn open_of(folder: Arc<Folder>, number: u64) -> Open {
+        Open {
+            opened: Opened::Folder(folder),
+            as_of: None,
+            stop: Arc::new(AtomicBool::new(false)),
+            closed: Arc::new(AtomicBool::new(false)),
+            number,
+        }
+    }
+
+    /// Return the number of the open source, and true when it writes.
+    fn opened(loupe: &Loupe) -> Option<(u64, bool)> {
+        loupe.open().as_ref().map(|open| match &open.opened {
+            Opened::Folder(folder) => (open.number, folder.is_writer()),
+            Opened::Server { .. } => (open.number, false),
+        })
+    }
+
+    #[test]
+    fn a_switch_with_no_other_open_gives_the_writer_to_commit_through() {
+        let loupe = Loupe::default();
+        let (_fixture, folder) = Fixture::new("switch");
+        let number = loupe.next_number();
+        *loupe.open() = Some(open_of(folder, number));
+        let Ok(Start::Switch(folder, as_of)) = start_switch(&loupe, number) else {
+            panic!("the folder reads only, so the switch starts");
+        };
+        assert_eq!(opened(&loupe), None);
+        let (outcome, folder) = reopen_for_writes(
+            folder,
+            Duration::from_secs(5),
+            Folder::into_writer,
+            |path| Folder::open(path),
+        );
+        let editor = end_switch(&loupe, number, as_of, outcome, folder);
+        assert!(editor.is_ok());
+        assert_eq!(opened(&loupe), Some((number, true)));
+        drop(editor);
+        // The folder writes now, so the next commit goes through it.
+        assert!(matches!(start_switch(&loupe, number), Ok(Start::Writes(_))));
+    }
+
+    #[test]
+    fn a_commit_goes_only_to_the_source_that_checked_its_draft() {
+        let loupe = Loupe::default();
+        let (first_fixture, first) = Fixture::new("checked");
+        let (_second_fixture, second) = Fixture::new("other");
+        let number = loupe.next_number();
+        *loupe.open() = Some(open_of(first, number));
+
+        // A draft of an earlier open does not start a switch.
+        let earlier = number - 1;
+        assert!(matches!(
+            start_switch(&loupe, earlier),
+            Err(Failure::SourceChanged)
+        ));
+        assert_eq!(opened(&loupe), Some((number, false)));
+
+        // The operator opens another folder during the switch.
+        let Ok(Start::Switch(folder, as_of)) = start_switch(&loupe, number) else {
+            panic!("the folder reads only, so the switch starts");
+        };
+        let other = loupe.next_number();
+        *loupe.open() = Some(open_of(second, other));
+        let (outcome, folder) = reopen_for_writes(
+            folder,
+            Duration::from_secs(5),
+            Folder::into_writer,
+            |path| Folder::open(path),
+        );
+        assert!(outcome.is_ok());
+        let editor = end_switch(&loupe, number, as_of, outcome, folder);
+        assert!(matches!(editor, Err(Failure::SourceChanged)));
+        // The other folder stays open, for reads, and the commit has no
+        // editor. The first folder closed, so its lock is free.
+        assert_eq!(opened(&loupe), Some((other, false)));
+        assert!(Folder::open(&first_fixture.dir).is_ok());
+        assert_eq!(
+            serde_json::to_value(Failure::SourceChanged)
+                .unwrap()
+                .get("kind"),
+            Some(&serde_json::json!("sourceChanged"))
+        );
+    }
+
+    #[test]
+    fn a_folder_that_opens_neither_way_while_another_is_open_is_not_closed() {
+        let closed = || Failure::FolderClosed {
+            path: "folder".into(),
+            message: "locked".into(),
+        };
+        let loupe = Loupe::default();
+        let (_fixture, other) = Fixture::new("open");
+        let number = loupe.next_number();
+        let second = loupe.next_number();
+        *loupe.open() = Some(open_of(other, second));
+        let editor = end_switch(&loupe, number, None, Err(closed()), None);
+        assert!(matches!(editor, Err(Failure::SourceChanged)));
+        assert_eq!(opened(&loupe), Some((second, false)));
+
+        // With no other open, the window shows the folder as closed.
+        *loupe.open() = None;
+        let editor = end_switch(&loupe, number, None, Err(closed()), None);
+        assert!(matches!(editor, Err(Failure::FolderClosed { .. })));
+        assert_eq!(opened(&loupe), None);
     }
 }
