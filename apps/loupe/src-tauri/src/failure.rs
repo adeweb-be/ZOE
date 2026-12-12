@@ -41,6 +41,9 @@ pub(crate) enum Failure {
     Server { address: String, message: String },
     /// The command needs a store folder. A server has no call for it.
     NotOnServer,
+    /// The command needs the live tail: a server that the window connected
+    /// with an admin address.
+    NoTail,
     /// The reverse-reference index cannot be written. `message` is the
     /// text of the error, with the error of the system.
     IndexNotWritten { message: String },

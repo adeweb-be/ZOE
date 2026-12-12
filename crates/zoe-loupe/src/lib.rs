@@ -44,11 +44,13 @@ mod ids;
 mod inbound;
 mod model;
 mod path;
+mod report;
 mod server;
 mod snapshot;
 mod source;
 mod space;
 mod state;
+mod tail;
 mod text;
 mod undo;
 mod write;
@@ -64,11 +66,19 @@ pub use folder::{Folder, HISTORY_LIMIT};
 pub use ids::{oid_repr, parse_oid, parse_tid, tid_repr};
 pub use inbound::{INDEX_DIR, Origin, ReverseIndex};
 pub use model::{Base, MAX_NOTE, Object, Reference, Revision, note};
+pub use report::{
+    ClassWrites, NEWEST, OID_LIMIT, REQUEST_METHOD, RequestRow, RequestRows, Requests, Write,
+    WritesOnGet, is_get,
+};
 pub use server::{Server, Settings, TlsSettings};
 pub use snapshot::Snapshot;
 pub use source::{Commit, Commits, Source, Transactions};
 pub use space::{
-    Growth, ITEM_LIMIT, Large, Others, PathItem, PathSpace, Progress, Reclaim, Space, Totals, Walk,
+    Growth, ITEM_LIMIT, Large, Others, PathItem, PathReach, PathSpace, Progress, REACH_LIMIT,
+    Reclaim, Space, Totals, Walk,
+};
+pub use tail::{
+    CLASS_LIMIT, OBJECT_LIMIT, TAIL_LIMIT, Tail, TailCommit, TailObject, TailState, TailStatus,
 };
 pub use undo::{UndoKind, UndoObject, UndoPreview, undo_description};
 pub use write::{Catalogued, Draft, DryRun, Editor, Upload, VERSION, commit_user};

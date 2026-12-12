@@ -2,6 +2,8 @@
 // of expert mode and the screens. The source is a store folder or a
 // server, and the same screens read both. The object browser shows the
 // object tree and the object pane. The space screen measures the store.
+// The report screen counts the writes on GET. A server connected with its
+// admin address also has the live tail of its commits.
 //
 // Expert mode is off at each open and each connect. A read-only
 // connection and a classic ZEO server have no switch. In expert mode, the
@@ -30,13 +32,29 @@ import {
   type Settings,
 } from "./api";
 import { Connect } from "./Connect";
-import { t } from "./i18n";
+import { type MessageKey, t } from "./i18n";
 import { ObjectPane } from "./ObjectPane";
 import { ObjectTree } from "./ObjectTree";
+import { ReportScreen } from "./Report";
 import { SpaceScreen } from "./Space";
+import { TailScreen } from "./Tail";
 
 /** A screen of the window. */
-type Screen = "browser" | "space";
+type Screen = "browser" | "space" | "tail" | "report";
+
+/** The UI string of the tab of each screen. */
+const SCREENS: Record<Screen, MessageKey> = {
+  browser: "screen.browser",
+  space: "screen.space",
+  tail: "screen.tail",
+  report: "screen.report",
+};
+
+/** The settings of a connect: the client and the admin address of the tail. */
+interface Connected {
+  settings: Settings;
+  admin: string | null;
+}
 
 /** A kind of source. */
 type Mode = "folder" | "server";
@@ -55,7 +73,7 @@ export function App() {
   const [opened, setOpened] = useState<Opened | null>(null);
   // The settings of the open connection, for a reconnect. They hold
   // paths, never key material.
-  const [connected, setConnected] = useState<Settings | null>(null);
+  const [connected, setConnected] = useState<Connected | null>(null);
   // True when the connection to the server is lost.
   const [lost, setLost] = useState(false);
   const [rootObject, setRootObject] = useState<LoupeObject | null>(null);
@@ -92,12 +110,23 @@ export function App() {
   // only once the operator shows it, and it stays mounted afterwards, so
   // that a move between the screens keeps its results.
   const [spaceOpen, setSpaceOpen] = useState<number | null>(null);
+  // The tail that the tail screen shows, and the open that the report
+  // screen shows. Each one starts when the operator shows it, and stays
+  // mounted afterwards. A reconnect keeps the tail, so the tail screen
+  // stays mounted through it, with its commits.
+  const [tailOpen, setTailOpen] = useState<number | null>(null);
+  const [reportOpen, setReportOpen] = useState<number | null>(null);
+  const tailNumber = opened?.mode === "server" ? opened.server.tail : null;
 
   useEffect(() => {
     if (screen === "space") {
       setSpaceOpen(opens);
+    } else if (screen === "tail") {
+      setTailOpen(tailNumber);
+    } else if (screen === "report") {
+      setReportOpen(opens);
     }
-  }, [screen, opens]);
+  }, [screen, opens, tailNumber]);
 
   useEffect(() => onConnectionLost(() => setLost(true)), []);
 
@@ -173,7 +202,7 @@ export function App() {
    */
   const openWith = (
     call: () => Promise<Opened>,
-    settings: Settings | null,
+    settings: Connected | null,
   ) =>
     run(async (current) => {
       setOpened(null);
@@ -213,11 +242,11 @@ export function App() {
       return { mode: "folder", lastTid: folder.lastTid, folder, writer: false };
     }, null);
 
-  const connectTo = (settings: Settings) =>
+  const connectTo = (settings: Settings, admin: string | null) =>
     openWith(async () => {
-      const server = await connect(settings);
+      const server = await connect(settings, admin);
       return { mode: "server", lastTid: server.lastTid, server };
-    }, settings);
+    }, { settings, admin });
 
   /** Close the open source. */
   const close = () =>
@@ -230,11 +259,11 @@ export function App() {
    * Connect again with the settings of the lost connection. The "as of"
    * switch keeps its tid, and the pane reads its object again.
    */
-  const reconnectTo = (settings: Settings) => {
+  const reconnectTo = ({ settings, admin }: Connected) => {
     const before = current;
     const shown = before?.oid ?? null;
     return run(async (current) => {
-      const server = await reconnect(settings, asOf);
+      const server = await reconnect(settings, admin, asOf);
       const move = ++latestMove.current;
       setOpened({ mode: "server", lastTid: server.lastTid, server });
       setLost(false);
@@ -347,11 +376,15 @@ export function App() {
 
   /**
    * Set the "as of" switch to `text`, a tid, or to the last transaction
-   * when `text` is empty. Then read the root and the shown object again.
+   * when `text` is empty. Then read the root and the shown object again,
+   * or the object `oid` when it is given.
    */
-  const travel = (text: string) => {
+  const travel = (text: string, oid: string | null = null) => {
     const before = current;
-    const shown = before?.oid ?? null;
+    const shown = oid ?? before?.oid ?? null;
+    if (oid !== null) {
+      setCurrentPath(null);
+    }
     // When a newer request stops the travel, the pane drops the object
     // from before the move. An object that a newer request put in the
     // pane stays.
@@ -403,7 +436,18 @@ export function App() {
     });
   };
 
+  /** Show the object `oid` as of the tid `tid` in the object browser. */
+  const showAt = (oid: string, tid: string) => {
+    setScreen("browser");
+    void travel(tid, oid);
+  };
+
   const server = opened?.mode === "server" ? opened.server : null;
+  const screens: Screen[] = server
+    ? ["browser", "space", "tail", "report"]
+    : ["browser", "space", "report"];
+  // A folder has no tail, so its window shows the objects in its place.
+  const shownScreen: Screen = screens.includes(screen) ? screen : "browser";
 
   return (
     <div className="app">
@@ -448,7 +492,10 @@ export function App() {
             </button>
           </form>
         ) : (
-          <Connect onConnect={(settings) => void connectTo(settings)} onError={fail} />
+          <Connect
+            onConnect={(settings, admin) => void connectTo(settings, admin)}
+            onError={fail}
+          />
         )}
         {opened?.mode === "folder" && (
           <p className="status">
@@ -556,16 +603,16 @@ export function App() {
         )}
         {opened && (
           <nav className="screens" role="tablist" aria-label={t("screen.label")}>
-            {(["browser", "space"] as const).map((name) => (
+            {screens.map((name) => (
               <button
                 key={name}
                 type="button"
                 role="tab"
                 data-testid={`screen-${name}`}
-                aria-selected={screen === name}
+                aria-selected={shownScreen === name}
                 onClick={() => setScreen(name)}
               >
-                {t(name === "browser" ? "screen.browser" : "screen.space")}
+                {t(SCREENS[name])}
               </button>
             ))}
           </nav>
@@ -591,7 +638,7 @@ export function App() {
         </p>
       )}
       {opened && spaceOpen === opens && (
-        <div className="screen" hidden={screen !== "space"}>
+        <div className="screen" hidden={shownScreen !== "space"}>
           <SpaceScreen
             key={opens}
             lastTid={opened.lastTid}
@@ -601,8 +648,33 @@ export function App() {
           />
         </div>
       )}
+      {server && server.tail === null && (
+        <div className="screen" hidden={shownScreen !== "tail"}>
+          <p className="empty">{t("tail.none")}</p>
+        </div>
+      )}
+      {server && server.tail !== null && tailOpen === server.tail && (
+        <div className="screen tail-screen" hidden={shownScreen !== "tail"}>
+          <TailScreen
+            key={server.tail}
+            admin={server.admin ?? ""}
+            onOpen={showAt}
+            onError={fail}
+          />
+        </div>
+      )}
+      {opened && reportOpen === opens && (
+        <div className="screen" hidden={shownScreen !== "report"}>
+          <ReportScreen
+            key={opens}
+            tail={server != null && server.tail !== null}
+            onOpen={showAt}
+            onError={fail}
+          />
+        </div>
+      )}
       {opened ? (
-        <main hidden={screen !== "browser"}>
+        <main hidden={shownScreen !== "browser"}>
           {rootObject ? (
             <ObjectTree
               key={views}

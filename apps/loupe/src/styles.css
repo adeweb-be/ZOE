@@ -585,3 +585,69 @@ textarea {
 .catalog {
   margin: 8px 0;
 }
+
+.tail-screen {
+  overflow: hidden;
+}
+
+.tail {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.tail-bar,
+.tail-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 8px 12px 0;
+}
+
+.tail-filters label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tail > .status {
+  padding: 4px 12px;
+}
+
+.tail-main {
+  display: grid;
+  grid-template-columns: 1fr minmax(260px, 30%);
+  flex: 1;
+  min-height: 0;
+  border-top: 1px solid var(--line);
+}
+
+.tail-list {
+  overflow: auto;
+  border-right: 1px solid var(--line);
+}
+
+.tail-list .label {
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tail-object {
+  white-space: nowrap;
+}
+
+.tail-objects,
+.report-writes {
+  margin: 0;
+  padding: 0 0 0 16px;
+}
+
+.report-writes li {
+  margin: 4px 0;
+}
+
+.report-writes .oid-link {
+  margin-right: 8px;
+}

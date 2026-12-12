@@ -19,7 +19,7 @@ use crate::diff::{self, Change};
 use crate::folder::HISTORY_LIMIT;
 use crate::model::Revision;
 use crate::snapshot::Snapshot;
-use crate::space::{self, Growth, PathSpace, Progress, Space};
+use crate::space::{self, Growth, PathReach, PathSpace, Progress, REACH_LIMIT, Space};
 use crate::{Result, state};
 
 /// The transactions of a source, each with the bytes that it wrote.
@@ -184,5 +184,19 @@ impl dyn Source + '_ {
         progress: impl FnMut(Progress) -> ControlFlow<()>,
     ) -> Result<PathSpace> {
         space::path_space(self.latest()?, path, progress)
+    }
+
+    /// Return the objects that the Plone path `path` reaches as of the last
+    /// transaction: the oids of the walk of [`path_size`](Self::path_size),
+    /// at most [`REACH_LIMIT`].
+    ///
+    /// Call `progress` after each object that the call reads. When it gives
+    /// `Break`, the call stops with `Stopped`.
+    pub fn path_reach(
+        &self,
+        path: &str,
+        progress: impl FnMut(Progress) -> ControlFlow<()>,
+    ) -> Result<PathReach> {
+        space::path_reach(self.latest()?, path, REACH_LIMIT, progress)
     }
 }

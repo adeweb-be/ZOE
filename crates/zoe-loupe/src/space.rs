@@ -17,6 +17,9 @@
 //! walk reached it from first. The object itself is the owner of the
 //! start. So the items and the object add up to the size of the path, and
 //! each object counts once.
+//!
+//! The reach of a path ([`PathReach`]) is the oids of the same walk, at
+//! most [`REACH_LIMIT`] of them. The filter of the live tail uses it.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
@@ -26,7 +29,7 @@ use serde::Serialize;
 use zoe_core::{Oid, PackReport, Store, Tid, ZoeError};
 use zoe_pickle::decode_class_key;
 
-use crate::ids::{serialize_oid, serialize_tid};
+use crate::ids::{serialize_oid, serialize_oids, serialize_tid};
 use crate::snapshot::strong_references;
 use crate::source::Source;
 use crate::{Error, Result, Snapshot};
@@ -34,6 +37,9 @@ use crate::{Error, Result, Snapshot};
 /// The most items of a path that [`PathSpace`] lists one by one. The
 /// others add up in [`PathSpace::others`].
 pub const ITEM_LIMIT: usize = 256;
+
+/// The most oids that [`PathReach`] lists.
+pub const REACH_LIMIT: usize = 100_000;
 
 /// The walk that a long call runs, for its progress.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -160,6 +166,30 @@ pub struct PathSpace {
     /// The items past [`ITEM_LIMIT`]: their number in `count`, and the
     /// objects that they reach first in `reach`.
     pub others: Others,
+}
+
+/// The objects that a path reaches: the oids of the walk of the size of
+/// the path.
+///
+/// In JSON, the tid and the oids are ZODB-form strings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PathReach {
+    /// The path, with one `/` before each segment, or `/` for the Zope
+    /// application.
+    pub path: String,
+    /// The tid of the view that the walk read. An object that a later
+    /// transaction adds under the path is not in `oids`.
+    #[serde(serialize_with = "serialize_tid")]
+    pub tid: Tid,
+    /// The oid of the object at the path.
+    #[serde(serialize_with = "serialize_oid")]
+    pub oid: Oid,
+    /// The oids that the walk reached, the object first, in the order of
+    /// the walk: at most [`REACH_LIMIT`].
+    #[serde(serialize_with = "serialize_oids")]
+    pub oids: Vec<Oid>,
+    /// Tell if the walk stopped at [`REACH_LIMIT`] before its end.
+    pub cut: bool,
 }
 
 /// The items of a path past [`ITEM_LIMIT`].
@@ -374,6 +404,45 @@ pub(crate) fn path_size(view: Snapshot<'_>, path: &str) -> Result<u64> {
     let mut totals = [Totals::default()];
     walk(&view, oid, &HashMap::new(), &mut totals, &mut || Ok(()))?;
     Ok(totals[0].bytes)
+}
+
+/// Return the objects that the path `path` reaches in the view `view`, at
+/// most `limit` of them.
+pub(crate) fn path_reach(
+    view: Snapshot<'_>,
+    path: &str,
+    limit: usize,
+    mut progress: impl FnMut(Progress) -> ControlFlow<()>,
+) -> Result<PathReach> {
+    let tid = view.tid();
+    let start = crate::path::resolve(&view, path)?;
+    let mut seen = HashSet::from([start]);
+    let mut queue = VecDeque::from([start]);
+    let mut oids = Vec::new();
+    let mut cut = false;
+    while let Some(oid) = queue.pop_front() {
+        let Some((data, _)) = view.record(oid)? else {
+            continue;
+        };
+        if oids.len() == limit {
+            cut = true;
+            break;
+        }
+        oids.push(oid);
+        for next in walk_references(&data) {
+            if seen.insert(next) {
+                queue.push_back(next);
+            }
+        }
+        report(&mut progress, Walk::Objects, oids.len() as u64)?;
+    }
+    Ok(PathReach {
+        path: normal_path(path),
+        tid,
+        oid: start,
+        oids,
+        cut,
+    })
 }
 
 /// Return the space of the path `path` and of its items in the view
@@ -688,8 +757,8 @@ mod tests {
     }
 
     /// A site at `/site` with two items in its `_tree` that share an
-    /// object, annotations, and a weak reference.
-    fn site() -> (TempDir, BTreeMap<u64, Vec<u8>>) {
+    /// object, annotations, and a weak reference, in the store `name`.
+    fn site(name: &str) -> (TempDir, BTreeMap<u64, Vec<u8>>) {
         let records = BTreeMap::from([
             (0, root()),
             (1, item(&[("site", reference(2))])),
@@ -717,12 +786,12 @@ mod tests {
             .iter()
             .map(|(oid, data)| (*oid, Some(data.clone())))
             .collect();
-        (store_with("site", &[(0x10, txn)]), records)
+        (store_with(name, &[(0x10, txn)]), records)
     }
 
     #[test]
     fn the_items_of_a_path_share_its_size_each_object_once() {
-        let (dir, records) = site();
+        let (dir, records) = site("site");
         let folder = Folder::open(&dir).unwrap();
         let bytes =
             |oids: &[u64]| -> u64 { oids.iter().map(|oid| records[oid].len() as u64).sum() };
@@ -772,6 +841,26 @@ mod tests {
             folder.path_space("/site/none", go_on),
             Err(Error::NoObject { .. })
         ));
+    }
+
+    #[test]
+    fn the_reach_of_a_path_lists_the_oids_of_its_walk() {
+        let (dir, _) = site("reach");
+        let folder = Folder::open(&dir).unwrap();
+        let source: &dyn Source = &folder;
+        let reach = source.path_reach("/site/", go_on).unwrap();
+        assert_eq!((reach.path.as_str(), reach.oid), ("/site", Oid(2)));
+        let mut oids: Vec<u64> = reach.oids.iter().map(|oid| oid.0).collect();
+        assert_eq!(oids[0], 2);
+        oids.sort_unstable();
+        // The weak reference keeps nothing, as for the size of the path.
+        assert_eq!(oids, [2, 3, 4, 5, 6, 7, 8]);
+        assert!(!reach.cut);
+        let cut = path_reach(source.latest().unwrap(), "/site", 3, go_on).unwrap();
+        assert_eq!(cut.oids.len(), 3);
+        assert!(cut.cut);
+        let json = serde_json::to_value(&cut).unwrap();
+        assert_eq!(json["oids"][0], "0x02");
     }
 
     #[test]
