@@ -441,6 +441,11 @@ export function CommitDialog({
                     {path === null ? t("commit.noPath") : t("commit.notCatalogued")}
                   </p>
                 )}
+                {dry.locks_error !== null && (
+                  <p className="note" data-testid="dry-lock-error">
+                    {t("commit.lockError", { message: dry.locks_error })}
+                  </p>
+                )}
                 {dry.locks !== null &&
                   (dry.locks.length === 0 ? (
                     <p className="note" data-testid="dry-no-lock">

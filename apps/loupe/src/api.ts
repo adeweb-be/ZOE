@@ -301,10 +301,17 @@ export interface DryRun {
   /**
    * The locks that the voted transactions of other clients hold on the
    * object, as the admin port of the server lists them. The commit waits
-   * for them. Null when the source cannot tell: a folder, or a server
-   * without its admin address.
+   * for them. Null when the source cannot tell: a folder, a server
+   * without its admin address, or a read of the lock table that failed.
    */
   locks: ServerLock[] | null;
+  /**
+   * The error of the read of the lock table, when the read failed or the
+   * admin port gave no reply within 5 seconds. The connect can wait up to
+   * 10 seconds more for each address of the admin address. Null when the
+   * read passed or did not run.
+   */
+  locks_error: string | null;
 }
 
 /** The outcome of a commit. */
@@ -1071,7 +1078,7 @@ export interface ServerLock {
   /** The connection that holds the lock, and its client. */
   connection: number;
   client: string;
-  /** The time of the vote that took the lock, in seconds since the Unix epoch. */
+  /** The time at which the vote of the holder passed, in seconds since the Unix epoch. */
   since: number;
   /** The seconds since that vote. */
   age: number;

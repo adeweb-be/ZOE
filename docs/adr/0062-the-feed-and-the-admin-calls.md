@@ -236,7 +236,7 @@ Status: proposed. The checkpoint of ZOE-357 asks the human to read it in the pul
     "since": 1700000003.9, "age": 0.01}
    ```
 
-   `mode` is `exclusive` for an oid that the transaction writes, and for an intent lock (ADR 0045) that its `tpc_begin` adopted; `shared` for an oid of `checkCurrentSerialInTransaction`. An oid that the transaction both reads current and writes is `exclusive`, once. `connection` and `client` name the holder as item 1 names it. `since` is the time at which the vote took the locks, and `age` the seconds from then to the reply. A transaction shows its locks from the end of a vote that passed, a first vote that lists conflicts included, until its end.
+   `mode` is `exclusive` for an oid that the transaction writes, and for an intent lock (ADR 0045) that its `tpc_begin` adopted; `shared` for an oid of `checkCurrentSerialInTransaction`. An oid that the transaction both reads current and writes is `exclusive`, once. `connection` and `client` name the holder as item 1 names it. `since` is the time at which the vote passed, after its checks and its merges, and `age` the seconds from then to the reply. A transaction shows its locks from the end of a vote that passed, a first vote that lists conflicts included, until its end.
 
 3. **The rule of section 12.** Both calls are `GET` and change nothing; `storage` is required, without it 400 `bad_request`, and a name that the server does not serve gives 404 `unknown_storage`; another parameter, a repeated one or a body gives 400; another method gets 405 with `Allow: GET`; before the stores open 503 `starting`, and from the stop signal on 503 `stopping`. The ids are in ZODB form. A reply holds no user, no description, no extension and no pickle bytes.
 
@@ -244,10 +244,21 @@ Status: proposed. The checkpoint of ZOE-357 asks the human to read it in the pul
 
 5. **The read.** A read runs on a blocking thread of the runtime, not on the read pool. It copies the pointers of the table under its mutex, then copies each slot under the mutex of the slot, and builds the reply after it released both. It takes no lock that a vote, a finish, the hub, the maintenance state or the lock manager of the core takes. So it never delays a commit, and it answers while a vote waits for a lock: the case of rule 8 "a read of a state under the mutex that guards it".
 
-6. **Limits.** The lock table of the core has no holder, so the reply comes from the table of the clients, not from the core: a connection that holds intent locks without an open transaction does not show them; an oid of a vote that waits for its locks is not listed until the vote passes. A vote that lists conflicts keeps its locks until its second vote, and shows them.
+6. **Limits.** The lock table of the core has no holder, so the reply comes from the table of the clients, not from the core. A vote that passes builds its list from the oids that the transaction stages after the vote (exclusive), the oids of `checkCurrentSerialInTransaction` (shared) and the intent locks that its `tpc_begin` adopted (exclusive). So:
+
+   - a connection that holds intent locks without an open transaction does not show them;
+   - an oid of a vote that waits for its locks is not listed until the vote passes;
+   - a lock that the split merge (ADR 0049) takes or keeps on an oid that the transaction does not stage after the vote is not listed. An oid that the split merge resolves without a record (the new bucket of the transaction, or a node whose merged record is its committed record) leaves the staging (`drop_resolved` of the vote of the core), and the transaction keeps its exclusive lock until it ends. The bucket of the other side that rule 3 locks shows only when the vote stages it. A list from the lock table of the core needs an accessor of the core, outside the scope fence of ZOE-357.
+
+   A vote that lists conflicts keeps its locks until its second vote, and shows them.
+
+   Consequences of the cost and the size:
+
+   - each vote that passes builds a map and a list of every oid that it locked, about 16 bytes for each oid, on the thread of the transaction, also when no one reads the admin port;
+   - a reply of `GET /admin/locks` has no size bound: a voted transaction of a million oids gives a reply of more than 100 MB, and Loupe reads at most 64 MiB of a reply, so it fails to read such a table. The reply shape stays as item 2 gives it.
 
 7. **The command line.** Rule 11 asks for a subcommand of each call. ZOE-357 adds none: `crates/zoe-server/src/cli/admin.rs` is outside its scope fence. `zoe admin clients` and `zoe admin locks`, with `--admin` and `--storage-name`, are left for a later card; until then `curl` reads both calls.
 
-8. **Loupe.** Loupe reads both calls, `/readyz` and `/metrics` for its operations screen of a server, and the lock table for the dry run of an edit. It sends the pack over ZEO, and the drain and the resume as `zoe admin` does, after its own check of a read-only connection: the server keeps its rule that a connection that registered read-only by its own choice may pack.
+8. **Loupe.** Loupe reads both calls, `/readyz` and `/metrics` for its operations screen of a server, and the lock table for the dry run of an edit, a revert and a new blob file. The dry run of a plan (a create, a move, a copy) and the preview of an undo read no lock table. A read of the lock table that fails, or that gets no reply within 5 seconds, gives the dry run no list and the error, which the commit dialog shows. It sends the pack over ZEO, and the drain and the resume as `zoe admin` does, after its own check of a read-only connection: the server keeps its rule that a connection that registered read-only by its own choice may pack.
 
 9. **The scope fence of the card.** The table needed five files outside the first fence of ZOE-357: `protocol/pipeline.rs` (the address of the peer), `session/session.rs` (`register`, the label, the drop of the registration), `session/transaction.rs` (`tpc_begin`, the read-current oids, the end of the transaction), `session/vote.rs` (voting and voted) and `protocol/status.rs` (the table). The orchestrator extended the fence to them, with their unit tests, on the card, on the conditions of items 4 and 5; the human confirms or overturns that extension with this amendment.

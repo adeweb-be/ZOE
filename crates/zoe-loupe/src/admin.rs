@@ -31,6 +31,11 @@ use crate::{Error, Result, Server, parse_oid};
 /// The longest wait for the reply of a read of the admin port.
 const READ_WAIT: Duration = Duration::from_secs(60);
 
+/// The longest wait for the reply of the lock table in the dry run of an
+/// edit. The dry run then gives the failure, and the operator can try it
+/// again.
+pub(crate) const DRY_RUN_WAIT: Duration = Duration::from_secs(5);
+
 /// The longest wait for the reply of a drain, which waits until the
 /// storage is quiet, at most the timeout of the drain on the server.
 const DRAIN_WAIT: Duration = Duration::from_secs(600);
@@ -95,8 +100,8 @@ pub struct Lock {
     pub connection: u64,
     /// The label of that client, else the address of its peer.
     pub client: String,
-    /// The time of the vote that took the lock, in seconds since the Unix
-    /// epoch.
+    /// The time at which the vote of the holder passed, in seconds since
+    /// the Unix epoch.
     pub since: f64,
     /// The seconds since that vote, at the reply.
     pub age: f64,
@@ -185,7 +190,13 @@ impl Admin {
     /// Return the locks of the voted transactions of the storage, in oid
     /// order.
     pub fn locks(&self) -> Result<Vec<Lock>> {
-        let body = self.call("GET", "/admin/locks", READ_WAIT)?;
+        self.locks_within(READ_WAIT)
+    }
+
+    /// Return the locks as `locks` does, and wait at most `wait` for the
+    /// reply.
+    pub(crate) fn locks_within(&self, wait: Duration) -> Result<Vec<Lock>> {
+        let body = self.call("GET", "/admin/locks", wait)?;
         let reply: Locks = self.parse(&body)?;
         Ok(reply.locks)
     }
@@ -358,4 +369,31 @@ pub fn resume(server: &Server, admin: &Admin, confirm: &str) -> Result<serde_jso
     check(server, Write::Resume, confirm)?;
     let body = admin.call("POST", "/admin/resume", READ_WAIT)?;
     admin.parse(&body)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::time::Instant;
+
+    use super::*;
+
+    #[test]
+    fn a_read_of_the_locks_ends_with_an_error_after_its_wait() {
+        // An admin port that takes the connect and never replies.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let admin = Admin::new(listener.local_addr().unwrap().to_string(), "1");
+        let start = Instant::now();
+        let read = admin.locks_within(Duration::from_millis(200));
+        assert!(
+            matches!(read, Err(Error::Server { .. })),
+            "the read fails: {read:?}"
+        );
+        assert!(
+            start.elapsed() < DRY_RUN_WAIT,
+            "the read keeps its own wait: {:?}",
+            start.elapsed()
+        );
+        drop(listener);
+    }
 }

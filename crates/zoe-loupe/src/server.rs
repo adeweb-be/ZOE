@@ -42,7 +42,7 @@ use zoe_wire::class::{MULTIPLE_UNDO_ERRORS, POS_KEY_ERROR, VALUE_ERROR};
 use zoe_wire::extension::SEQUENCES;
 use zoe_wire::{p64, u64_of};
 
-use crate::admin::{Admin, Lock};
+use crate::admin::{Admin, DRY_RUN_WAIT, Lock};
 use crate::model::{Revision, note};
 use crate::report::{REQUEST_METHOD, RequestRow, RequestRows, Requests, is_get};
 use crate::source::{Commit, Commits, Source, Transactions};
@@ -251,11 +251,19 @@ impl Server {
     }
 
     /// Return the locks that the voted transactions hold on `oid`, as the
-    /// admin port lists them. Without the admin address, and when the
-    /// admin port does not answer, return `None`.
-    pub(crate) fn locks_on(&self, oid: Oid) -> Option<Vec<Lock>> {
-        let locks = self.admin.as_ref()?.locks().ok()?;
-        Some(locks.into_iter().filter(|lock| lock.oid == oid).collect())
+    /// admin port lists them. Without the admin address, return `None`.
+    /// A read that fails, or that waits more than `DRY_RUN_WAIT` for its
+    /// reply, gives the text of its error.
+    pub(crate) fn locks_on(&self, oid: Oid) -> std::result::Result<Option<Vec<Lock>>, String> {
+        let Some(admin) = self.admin.as_ref() else {
+            return Ok(None);
+        };
+        let locks = admin
+            .locks_within(DRY_RUN_WAIT)
+            .map_err(|error| error.to_string())?;
+        Ok(Some(
+            locks.into_iter().filter(|lock| lock.oid == oid).collect(),
+        ))
     }
 
     /// Pack the store with the ZEO call `pack` at `time`, in seconds since

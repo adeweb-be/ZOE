@@ -177,7 +177,8 @@ pub(crate) struct Shown {
 /// The locks of a voted transaction.
 #[derive(Debug)]
 struct Locks {
-    /// The time of the vote that took them.
+    /// The time at which the vote passed, after its checks and its
+    /// merges.
     since: SystemTime,
     /// Each oid with its mode, in oid order.
     oids: Vec<(Oid, Mode)>,
@@ -372,7 +373,9 @@ impl Showing {
     /// Show that a vote passed. The transaction holds an exclusive lock of
     /// each oid of `written` and of each adopted intent lock, and a shared
     /// lock of each other oid that it read current. The first call sets the
-    /// locks, and a later vote keeps them.
+    /// locks, and a later vote keeps them. A lock that the core holds for
+    /// another oid is not in the list: an oid that the split merge resolves
+    /// without a record leaves the staging and keeps its lock.
     pub(crate) fn voted(&self, written: impl Iterator<Item = Oid>) {
         let mut modes: BTreeMap<Oid, Mode> = self
             .read_current
@@ -412,7 +415,7 @@ impl Shown {
         self.since
     }
 
-    /// Return the time of the vote that took the locks, and each locked oid
+    /// Return the time at which the vote passed, and each locked oid
     /// with its mode, in oid order. A transaction that holds no lock gives
     /// `None`.
     pub(crate) fn locks(&self) -> Option<(SystemTime, &[(Oid, Mode)])> {

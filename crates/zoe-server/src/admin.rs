@@ -24,9 +24,10 @@
 //! - `GET /admin/clients?storage=NAME` lists the registered connections
 //!   of a storage, with the state of the open transaction of each, and
 //!   `GET /admin/locks?storage=NAME` the locks of the voted transactions
-//!   with their holders (ADR 0062, amendment of ZOE-357). Both read the
-//!   table of the clients of the storage on a blocking thread, and take no
-//!   lock that a vote, a finish, the hub or the core takes.
+//!   with their holders (ADR 0062, the amendment on the clients and the
+//!   lock table). Both read the table of the clients of the storage on a
+//!   blocking thread, and take no lock that a vote, a finish, the hub or
+//!   the core takes.
 //! - The calls follow the rule of ADR 0062, section 12: the parameters in
 //!   the query, no body, a JSON object as the reply.
 //! - Each other path gives 404. A probe with a method other than `GET` or

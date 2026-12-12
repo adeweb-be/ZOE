@@ -270,9 +270,12 @@ pub struct DryRun {
     /// The locks that the voted transactions of the server hold on the
     /// object, with their holders, as the admin port lists them. A commit
     /// waits for them. `None` when the source cannot tell: a folder, a
-    /// server without its admin address, or an admin port that does not
-    /// answer.
+    /// server without its admin address, or a read of the lock table that
+    /// failed (see `locks_error`).
     pub locks: Option<Vec<Lock>>,
+    /// The error of the read of the lock table, when it failed or gave no
+    /// reply within 5 seconds. The dry run itself does not fail.
+    pub locks_error: Option<String>,
 }
 
 pub(crate) fn serialize_current<S: serde::Serializer>(
@@ -315,10 +318,11 @@ pub trait Editor: Source {
     fn expert(&self) -> bool;
 
     /// Return the locks that the voted transactions of other clients hold
-    /// on `oid`, or `None` when the source cannot tell.
-    fn locks_on(&self, oid: Oid) -> Option<Vec<Lock>> {
+    /// on `oid`, or `None` when the source has no lock table. A read of the
+    /// lock table that fails gives the text of its error.
+    fn locks_on(&self, oid: Oid) -> std::result::Result<Option<Vec<Lock>>, String> {
         let _ = oid;
-        None
+        Ok(None)
     }
 
     /// Switch expert mode on or off. A read-only server connection fails
@@ -546,6 +550,10 @@ impl dyn Editor + '_ {
             None => None,
         };
         let (blob, hash) = blob.unzip();
+        let (locks, locks_error) = match self.locks_on(draft.oid) {
+            Ok(locks) => (locks, None),
+            Err(error) => (None, Some(error)),
+        };
         Ok(DryRun {
             oid: draft.oid,
             serial: draft.serial,
@@ -557,7 +565,8 @@ impl dyn Editor + '_ {
             blob,
             hash,
             catalog,
-            locks: self.locks_on(draft.oid),
+            locks,
+            locks_error,
         })
     }
 
@@ -807,7 +816,7 @@ impl Editor for Server {
         self.expert.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    fn locks_on(&self, oid: Oid) -> Option<Vec<Lock>> {
+    fn locks_on(&self, oid: Oid) -> std::result::Result<Option<Vec<Lock>>, String> {
         Server::locks_on(self, oid)
     }
 

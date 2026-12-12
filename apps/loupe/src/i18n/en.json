@@ -160,6 +160,7 @@
   "commit.noLock": "No transaction of another client holds a lock on this object.",
   "commit.locked": "Transactions of other clients hold a lock on this object. The commit waits for them, up to the lock timeout of the server:",
   "commit.lockHolder": "{client}, connection {connection}: a {mode} lock, held for {age} s",
+  "commit.lockError": "The lock table of the server did not read, so the dry run cannot tell if a transaction of another client holds a lock on this object: {message}",
   "commit.description": "Description",
   "commit.descriptionPlaceholder": "What the change does, for the history",
   "commit.confirm": "Commit",
