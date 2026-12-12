@@ -103,14 +103,30 @@ async function serve(store: string): Promise<[ChildProcess, string, string]> {
   throw new Error("zoe serve stopped before it listened");
 }
 
-/** Wait for the line `wanted` of `lines`. */
+/**
+ * Wait for the line `wanted` of `lines`. The wait listens to the events
+ * of the interface, because a loop of `for await` that stops early closes
+ * the interface, and a later wait would then see no line.
+ */
 async function lineOf(lines: Interface, wanted: string): Promise<void> {
-  for await (const line of lines) {
-    if (line.trim() === wanted) {
-      return;
-    }
-  }
-  throw new Error(`the holder ended before the line ${wanted}`);
+  await new Promise<void>((resolve, reject) => {
+    const onLine = (line: string) => {
+      if (line.trim() === wanted) {
+        stopListening();
+        resolve();
+      }
+    };
+    const onClose = () => {
+      stopListening();
+      reject(new Error(`the holder ended before the line ${wanted}`));
+    };
+    const stopListening = () => {
+      lines.off("line", onLine);
+      lines.off("close", onClose);
+    };
+    lines.on("line", onLine);
+    lines.on("close", onClose);
+  });
 }
 
 /**
