@@ -261,3 +261,62 @@ fn the_stop_of_the_server_stops_a_pack_between_two_steps() {
     );
     assert_eq!(done(load(&mut s, 0)), Value::Binary(MAPPING.to_vec()));
 }
+
+/// A pack at the tid of a stopped pack moves the rest into the window of
+/// that tid, and the pack watermark stays. The next round of the sweep
+/// walks the windows again, so `zoe_pack_window_bytes` gives the new
+/// rows.
+#[test]
+fn the_round_after_a_pack_that_resumes_at_the_same_tid_gives_the_new_rows() {
+    let name = format!("zoe-session-pack-resumes-{}", std::process::id());
+    let dir = std::env::temp_dir().join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    let options = Options {
+        pack_retention: 1,
+        ..Options::default()
+    };
+    let store = Arc::new(Store::open_with(&dir, options).unwrap());
+    let storage = Arc::new(NamedStorage::new("1", &dir, store, Queues::DEFAULT));
+    let store = &storage.store;
+    let metrics = &storage.metrics;
+    let walked = AtomicU64::new(0);
+    let round = || crate::protocol::sweep::round("1", store, metrics, &walked, &never_stops());
+    let (stop, stopping) = Stopping::new();
+    let (sending, _frames, _closing) = Sending::new(10, 10);
+    let mut s = Client::stopping(Arc::clone(&storage), sending, stopping);
+    let register = vec![Value::from("1"), Value::Boolean(false)];
+    done(call(&mut s, "register", register));
+    // The root refers to nothing. The 1,500 other objects make 15 steps
+    // of the pack, of 100 records by default.
+    let oids: Vec<(u64, u64)> = (0..=1_500).map(|oid| (oid, 0)).collect();
+    let tid = Tid(commit_with(&mut s, 1, Value::Map(vec![]), &oids, MAPPING));
+
+    // The stop ends the pack after its first step, which opens the window
+    // of the pack tid and moves 100 records into it.
+    stop.send_replace(true);
+    let pack = vec![Value::F64(4_102_444_799.0), Value::from(1)];
+    let fault = failed(call(&mut s, "pack", pack.clone()));
+    assert_eq!(fault, Fault::storage("pack stopped: the server stops"));
+    drop(s);
+    assert_eq!(store.pack_watermark().unwrap(), tid);
+    let windows = store.pack_windows().unwrap();
+    assert_eq!(windows.len(), 1, "{windows:?}");
+    assert_eq!((windows[0].pack, windows[0].rows), (tid, 100));
+    round();
+    let first = windows[0].bytes;
+    assert_eq!(metrics.pack_window_bytes(), first);
+
+    // The pack at the same time packs at the same tid. It moves the other
+    // 1,400 records into the same window, and the watermark stays.
+    let (mut s, _frames) = connected(&storage);
+    assert_eq!(done(call(&mut s, "pack", pack)), Value::Nil);
+    assert_eq!(store.pack_watermark().unwrap(), tid);
+    let windows = store.pack_windows().unwrap();
+    assert_eq!(windows.len(), 1, "{windows:?}");
+    assert_eq!((windows[0].pack, windows[0].rows), (tid, 1_500));
+    assert!(windows[0].bytes > first, "{windows:?}");
+
+    // The next round gives the bytes of every row of the window.
+    round();
+    assert_eq!(metrics.pack_window_bytes(), windows[0].bytes);
+}
