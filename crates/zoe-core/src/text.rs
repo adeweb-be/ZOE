@@ -400,8 +400,24 @@ impl Store {
     /// it. The scan reads no frame.
     pub fn text_changed(&self, after: Tid, last: Tid) -> Result<Vec<TextChange>> {
         let mut changes = Vec::new();
+        self.text_changed_each(after, last, |change| {
+            changes.push(change);
+            true
+        })?;
+        Ok(changes)
+    }
+
+    /// Give `each` the key of each delta that `text_changed` returns, in
+    /// the same order. The scan stops when `each` returns false. So a
+    /// caller with a bound holds no more keys than its bound.
+    pub fn text_changed_each(
+        &self,
+        after: Tid,
+        last: Tid,
+        mut each: impl FnMut(TextChange) -> bool,
+    ) -> Result<()> {
         if after >= last {
-            return Ok(changes);
+            return Ok(());
         }
         let from = Tid(after.0 + 1).0.to_be_bytes().to_vec();
         let end = last.0.checked_add(1).map(|end| end.to_be_bytes().to_vec());
@@ -417,16 +433,19 @@ impl Store {
                 let (tid, prefix) =
                     text::split_txn_key(key).ok_or(ZoeError::CorruptTxn { tid: Tid::ZERO })?;
                 let parts = text::split_prefix(prefix).ok_or(ZoeError::CorruptTxn { tid })?;
-                changes.push(TextChange {
+                let change = TextChange {
                     tid,
                     catalog: parts.catalog,
                     index: parts.index.to_owned(),
                     rid: parts.rid,
-                });
+                };
+                if !each(change) {
+                    return Ok(());
+                }
             }
             match keys.last() {
                 Some(last) if full => low = Excluded(last.clone()),
-                _ => return Ok(changes),
+                _ => return Ok(()),
             }
         }
     }

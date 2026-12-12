@@ -2461,3 +2461,143 @@ fn a_query_after_a_change_of_the_mode_never_answers_in_the_old_mode() {
     let running = clause_of("Title", atom(&["running"]));
     assert_eq!(site.rids(t2 + 1, &running), BTreeSet::from([1]));
 }
+
+/// The rids of `text_query` at `tid` on the store `store` with the mirrors
+/// `mirrors`, once its text index answers.
+fn settled_rids(mirrors: &Mirrors, store: &Store, tid: u64, clause: &Wire) -> BTreeSet<i32> {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        match engine::text_query(mirrors.texts(), store, CATALOG, tid, clause, &Wire::Nil)
+            .expect("a clause of the form")
+        {
+            Ok(hits) => return hits.rids.into_iter().collect(),
+            Err(e) => {
+                assert_eq!(e.kind, TextErrorKind::Unavailable, "{e:?}");
+                assert!(Instant::now() < deadline, "{e:?}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_fork_reads_the_commit_of_the_index_of_its_base_that_it_checked() {
+    let base = Site::new("text-fork-commit", &settings(&["en"]));
+    let t1 = base.commit(&[set("Title", 1, "kalo")]);
+    base.ready_at(t1);
+    let dir = fresh_dir("text-fork-commit-fork");
+    let fork = Arc::new(
+        base.store
+            .fork_to(dir.path(), zoe_core::Options::default(), true)
+            .unwrap(),
+    );
+    // After the checks of the fork and before its first snap, the base
+    // commits a text after the fork tid, and the index of the base takes
+    // it.
+    let (reached_tx, reached) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let gate = Mutex::new((reached_tx, release_rx));
+    let store = Arc::clone(&base.store);
+    let once = AtomicUsize::new(0);
+    let hooks = Hooks {
+        before_text_cap: Some(Arc::new(move |_| {
+            if once.fetch_add(1, Ordering::SeqCst) == 0 {
+                let ops = [set("Title", 2, "ruso")];
+                let t2 = testing::commit_text(&store, CATALOG, &ops, None, false).unwrap();
+                let gate = gate.lock().unwrap();
+                gate.0.send(t2).unwrap();
+                gate.1.recv_timeout(WAIT).unwrap();
+            }
+        })),
+        ..Hooks::default()
+    };
+    let mirrors = start(&fork, dir.path(), false, Duration::from_secs(1), hooks);
+    let t2 = reached
+        .recv_timeout(WAIT)
+        .expect("the fork opens the index");
+    base.mirrors.committed(t2);
+    base.ready_at(t2);
+    release.send(()).unwrap();
+    let now = fork.last_transaction().0 + 1;
+    assert_eq!(now, t1 + 1);
+    let kalo = clause_of("Title", atom(&["kalo"]));
+    let ruso = clause_of("Title", atom(&["ruso"]));
+    assert_eq!(
+        settled_rids(&mirrors, &fork, now, &kalo),
+        BTreeSet::from([1])
+    );
+    // The text that the base committed after the fork tid is not in the
+    // view of the fork.
+    assert!(settled_rids(&mirrors, &fork, now, &ruso).is_empty());
+    assert_eq!(base.rids(base.now(), &ruso), BTreeSet::from([2]));
+    assert!(
+        !dir.path().join("text").exists(),
+        "the fork builds no index"
+    );
+    mirrors.stop();
+}
+
+#[test]
+fn a_fork_whose_base_index_lacks_deltas_builds_its_own_and_packs() {
+    let mut base = Site::new("text-fork-lag", &settings(&["en"]));
+    let t1 = base.commit(&[set("Title", 1, "kalo")]);
+    base.ready_at(t1);
+    base.mirrors.stop();
+    // The index of the base lacks this commit.
+    let t2 = base.commit_quietly(&[set("Title", 2, "ruso")]);
+    let dir = fresh_dir("text-fork-lag-fork");
+    let options = zoe_core::Options {
+        pack_gc: false,
+        ..zoe_core::Options::default()
+    };
+    let fork = Arc::new(base.store.fork_to(dir.path(), options, true).unwrap());
+    assert_eq!(fork.last_transaction().0, t2);
+    let mirrors = start(
+        &fork,
+        dir.path(),
+        false,
+        Duration::from_secs(1),
+        Hooks::default(),
+    );
+    let kalo = clause_of("Title", atom(&["kalo"]));
+    let ruso = clause_of("Title", atom(&["ruso"]));
+    assert_eq!(
+        settled_rids(&mirrors, &fork, t2 + 1, &kalo),
+        BTreeSet::from([1])
+    );
+    assert_eq!(
+        settled_rids(&mirrors, &fork, t2 + 1, &ruso),
+        BTreeSet::from([2])
+    );
+    // Two commits of the fork that write no text.
+    let a = testing::commit(&fork, &[(0x200, testing::length_record(1))], &[], &[]).unwrap();
+    mirrors.committed(a);
+    let b = testing::commit(&fork, &[(0x200, testing::length_record(2))], &[], &[]).unwrap();
+    mirrors.committed(b);
+    // The fork builds an index of its own, which follows its commits. So
+    // a pack of the fork removes the first record.
+    let texts = mirrors.texts().unwrap();
+    assert!(
+        texts.wait_for(CATALOG, WAIT, |c| c.is_some_and(|c| c.ready && c.tid >= b)),
+        "{:?}",
+        texts.counts()
+    );
+    assert!(
+        dir.path()
+            .join("text")
+            .join(format!("{CATALOG:016x}"))
+            .is_dir()
+    );
+    let report = fork.pack(Tid(b)).unwrap();
+    assert_eq!(report.records, 1, "{report:?}");
+    assert_eq!(
+        settled_rids(&mirrors, &fork, b + 1, &kalo),
+        BTreeSet::from([1])
+    );
+    assert_eq!(
+        settled_rids(&mirrors, &fork, b + 1, &ruso),
+        BTreeSet::from([2])
+    );
+    mirrors.stop();
+    base.restart(Hooks::default());
+}
