@@ -1222,8 +1222,11 @@ docs:
 # writes. The other packages and projects stay as they are. Then move each
 # named crate in each Cargo.lock that holds it, to the newest release that
 # the requirements allow. cargo update can also resolve other crates of that
-# lock again. A package given as NAME==VERSION moves to VERSION, not to its
-# newest release, in each lock.
+# lock again. Then move each named npm package in each package-lock.json
+# that holds it, to the newest release that the ranges of its package.json
+# allow. A package given as NAME==VERSION moves to VERSION, not to its
+# newest release, in each uv.lock and Cargo.lock. A package-lock.json takes
+# no VERSION: set the range in package.json.
 lock +packages:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -1252,6 +1255,20 @@ lock +packages:
                 echo "== $lock: $pkg@$version"
                 cargo update --manifest-path "$(dirname "$lock")/Cargo.toml" "$pkg@$version" "${precise[@]}"
             done
+        done
+    done
+    for lock in $(git ls-files '*package-lock.json'); do
+        for arg in {{ packages }}; do
+            pkg="${arg%%==*}"
+            if ! grep -qF "node_modules/$pkg\"" "$lock"; then
+                continue
+            fi
+            if [ "$pkg" != "$arg" ]; then
+                echo "just lock: $lock takes no VERSION. Set the range of $pkg in package.json." >&2
+                exit 2
+            fi
+            echo "== $lock: $pkg"
+            npm update --prefix "$(dirname "$lock")" --package-lock-only --no-audit --no-fund "$pkg"
         done
     done
 
