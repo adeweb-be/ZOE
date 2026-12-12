@@ -608,3 +608,185 @@ fn the_reading_panels_change_no_byte_of_the_store() {
 
     assert_eq!(files(&dir), before, "a reading panel wrote to the store");
 }
+
+#[test]
+fn a_pack_through_loupe_runs_in_the_batches_of_zoe_pack() {
+    let options = operations::pack_options(&Options::default(), 3);
+    assert_eq!(options.pack_step, operations::PACK_BATCH);
+    assert_eq!(options.pack_pause, std::time::Duration::ZERO);
+    assert!(options.pack_gc && options.pack_keep);
+    assert_eq!(options.pack_retention, 3);
+}
+
+#[test]
+fn a_revert_needs_the_window_of_the_last_pack() {
+    let dir = fresh_dir("operations-revert-window");
+    write_store(&dir);
+
+    // A store that was never packed has no window to give back.
+    let folder = Folder::open(&dir).unwrap();
+    assert!(operations::windows(&folder).unwrap().is_empty());
+    let refused = operations::revert_window(&folder);
+    assert!(matches!(refused, Err(Error::Tool { .. })), "{refused:?}");
+    drop(folder);
+
+    // A pack with a retention window: a revert gives that window back.
+    let folder = expert_writer(&dir, operations::pack_options(&Options::default(), 1));
+    let first = folder.last_tid();
+    operations::pack(&folder, first, Write::Pack.word(), &mut go_on).unwrap();
+    assert_eq!(operations::revert_window(&folder).unwrap(), first);
+    let windows = serde_json::to_value(operations::windows(&folder).unwrap()).unwrap();
+    assert_eq!(windows[0]["revert"], json!(true), "{windows}");
+
+    // A later pack without a window moves the watermark past the window.
+    let oid = folder.store().new_oid().unwrap();
+    let mut txn = folder
+        .store()
+        .tpc_begin(b"someone", b"one more", b"")
+        .unwrap();
+    txn.store(oid, Tid::ZERO, &mapping(&[])).unwrap();
+    txn.vote().unwrap();
+    txn.finish().unwrap();
+    drop(folder);
+    let folder = expert_writer(&dir, operations::pack_options(&Options::default(), 0));
+    let second = folder.last_tid();
+    operations::pack(&folder, second, Write::Pack.word(), &mut go_on).unwrap();
+    let windows = serde_json::to_value(operations::windows(&folder).unwrap()).unwrap();
+    assert_eq!(windows.as_array().unwrap().len(), 1, "{windows}");
+    assert_eq!(windows[0]["pack"], json!(tid_repr(first)));
+    assert_eq!(windows[0]["revert"], json!(false), "{windows}");
+    drop(folder);
+
+    // The revert is refused before it writes anything.
+    let before = contents(&dir);
+    let folder = expert_writer(&dir, Options::default());
+    let refused = operations::revert_window(&folder);
+    assert!(matches!(refused, Err(Error::Tool { .. })), "{refused:?}");
+    let refused = operations::revert(&folder, Write::Revert.word());
+    assert!(matches!(refused, Err(Error::Tool { .. })), "{refused:?}");
+    drop(folder);
+    assert_eq!(
+        contents(&dir),
+        before,
+        "a refused revert wrote to the store"
+    );
+}
+
+#[test]
+fn a_rename_refuses_a_map_that_does_not_parse_before_it_writes() {
+    let refused = operations::class_map("app.content.Document");
+    assert!(matches!(refused, Err(Error::Tool { .. })), "{refused:?}");
+
+    let dir = fresh_dir("operations-rename-map");
+    write_store(&dir);
+    let before = contents(&dir);
+    let folder = expert_writer(&dir, Options::default());
+    let refused = operations::rename(&folder, "no map", "a rename", Write::Rename.word());
+    assert!(matches!(refused, Err(Error::Tool { .. })), "{refused:?}");
+    drop(folder);
+    assert_eq!(
+        contents(&dir),
+        before,
+        "a refused rename wrote to the store"
+    );
+}
+
+#[test]
+fn the_integrity_panel_refuses_a_blob_directory_without_a_layout_as_zoe_verify_does() {
+    let dir = fresh_dir("operations-blob-dir");
+    write_store(&dir);
+    let store = Store::open(&dir).unwrap();
+    let oid = store.new_oid().unwrap();
+    let mut txn = store.tpc_begin(b"someone", b"a blob", b"").unwrap();
+    let mut file = store.new_blob_file().unwrap();
+    std::io::Write::write_all(&mut file, b"the bytes of a blob").unwrap();
+    txn.store_blob(
+        oid,
+        Tid::ZERO,
+        b"\x80\x03cZODB.blob\nBlob\nq\x00.\x80\x03N.",
+        file,
+    )
+    .unwrap();
+    txn.vote().unwrap();
+    txn.finish().unwrap();
+    drop(store);
+
+    // The blob directory of the store is not where the open looks.
+    let moved = fresh_dir("operations-blob-dir-moved");
+    std::fs::rename(dir.join("blobs"), moved.join("blobs")).unwrap();
+    let folder = Folder::open(&dir).unwrap();
+    let Err(ZoeError::MissingBlobDir { path }) = folder.store().check_blob_dir() else {
+        panic!("the store has a blob record and no blob directory");
+    };
+    let expected = format!(
+        "{}: {}",
+        folder.path().display(),
+        zoe_convert::missing_blob_dir(&path)
+    );
+    match operations::integrity(&folder, &mut go_on) {
+        Err(Error::Tool { message }) => assert_eq!(message, expected),
+        other => panic!("the check ran without its blob directory: {other:?}"),
+    }
+}
+
+#[test]
+fn a_panel_writes_no_file_in_the_folders_of_the_store() {
+    let root = fresh_dir("operations-targets");
+    let dir = root.join("store");
+    write_store(&dir);
+    let outside = root.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let before = files(&dir);
+    let folder = Folder::open(&dir).unwrap();
+    let attributes = ["title".to_owned()];
+
+    // A file of the store, a new file in its folder, and the same file
+    // through a symbolic link: the export refuses each one.
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&dir, &link).unwrap();
+    for target in [
+        dir.join("zoe.redb"),
+        dir.join("export.parquet"),
+        dir.join("new").join("export.parquet"),
+        link.join("zoe.redb"),
+    ] {
+        let refused =
+            operations::export(&folder, &target, "app.content.Document", &attributes, None);
+        assert!(
+            matches!(refused, Err(Error::Tool { .. })),
+            "{target:?}: {refused:?}"
+        );
+        let refused = operations::check_target(&folder, &target);
+        assert!(
+            matches!(refused, Err(Error::Tool { .. })),
+            "{target:?}: {refused:?}"
+        );
+    }
+    operations::check_target(&folder, &outside.join("export.parquet")).unwrap();
+
+    // A fork needs a missing or empty folder outside the store.
+    let file = outside.join("a file");
+    std::fs::write(&file, b"bytes").unwrap();
+    let full = root.join("full");
+    std::fs::create_dir(&full).unwrap();
+    std::fs::write(full.join("a file"), b"bytes").unwrap();
+    for target in [dir.join("fork"), file.clone(), full.clone()] {
+        let refused = operations::check_fork_target(&folder, &target);
+        assert!(
+            matches!(refused, Err(Error::Tool { .. })),
+            "{target:?}: {refused:?}"
+        );
+    }
+    operations::check_fork_target(&folder, &root.join("missing")).unwrap();
+    operations::check_fork_target(&folder, &outside).unwrap_err();
+    let empty = root.join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    operations::check_fork_target(&folder, &empty).unwrap();
+    let at = folder.last_tid();
+    drop(folder);
+
+    let refused = operations::fork(&dir, &Options::default(), &dir.join("fork"), at);
+    assert!(matches!(refused, Err(Error::Tool { .. })), "{refused:?}");
+    assert_eq!(files(&dir), before, "a refused target changed the store");
+    assert_eq!(std::fs::read(&file).unwrap(), b"bytes");
+}

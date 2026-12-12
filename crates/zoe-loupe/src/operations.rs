@@ -20,17 +20,23 @@
 //! base under a shared lock, so the caller closes the folder of the base
 //! first.
 //!
+//! A panel that writes a file or a folder, the export, the save of a
+//! report and the fork, takes no path inside the folder of the store or
+//! inside its blob directory ([`check_target`]). So a panel that reads
+//! never writes over a file of the store.
+//!
 //! A long call takes a progress function and stops where its library can:
 //! the integrity check after each transaction row and the records of each
-//! oid, the scrub after each chunk, and the pack after each step. A stop
+//! oid, the scrub after each chunk, and the pack after each batch. A stop
 //! gives `Stopped`. The dry run of pack, the revert, the dumps, the rename
 //! and the export have no steps, so they cannot stop.
 
 use std::collections::HashSet;
 use std::io;
 use std::ops::ControlFlow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -55,6 +61,15 @@ pub const FINDING_LIMIT: usize = 10_000;
 /// The names that an attribute of an export cannot take: the key columns
 /// of the file.
 const KEY_COLUMNS: [&str; 2] = ["oid", "tid"];
+
+/// The most rows of one batch of a pack: the batch of the full pack of
+/// `zoe pack`.
+pub const PACK_BATCH: usize = 1_000;
+
+/// The text of the refusal of a revert when the store has no retention
+/// window at its pack watermark.
+const NO_WINDOW: &str = "the store has no retention window at its pack watermark: a revert \
+     gives back only the window of the last pack";
 
 /// A panel of the operations screen that writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,12 +134,17 @@ fn tool_error(error: zoe_convert::Error) -> Error {
 /// JSON of `Verification::to_json`, with the ids in ZODB form and at most
 /// `FINDING_LIMIT` findings of each kind.
 ///
+/// A store with blob records whose blob directory has no layout file
+/// fails with `Tool` and the text of `zoe verify`, before the check: that
+/// directory is not the one of the store.
+///
 /// `progress` gets the transaction rows while the check reads them, then
 /// the records. When it gives `Break`, the check stops with `Stopped`.
 pub fn integrity(
     folder: &Folder,
     progress: &mut dyn FnMut(Progress) -> ControlFlow<()>,
 ) -> Result<Value> {
+    check_blob_dir(folder)?;
     let mut each = |report: &Verification| {
         let (walk, done) = match report.records {
             0 => (Walk::Transactions, report.transactions),
@@ -134,6 +154,23 @@ pub fn integrity(
     };
     let report = zoe_convert::verify_with(folder.store(), None, &mut each).ok_or(Error::Stopped)?;
     Ok(report.to_json(IdForm::Zodb, FINDING_LIMIT))
+}
+
+/// Check the blob directory of the store of `folder`, as `zoe verify`
+/// does. A store with blob records whose blob directory has no layout file
+/// fails with `Tool`, whose text names the directory.
+fn check_blob_dir(folder: &Folder) -> Result<()> {
+    match folder.store().check_blob_dir() {
+        Ok(()) => Ok(()),
+        Err(ZoeError::MissingBlobDir { path }) => Err(Error::Tool {
+            message: format!(
+                "{}: {}",
+                folder.path().display(),
+                zoe_convert::missing_blob_dir(&path)
+            ),
+        }),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// The report of a scrub, as the scrub panel shows it.
@@ -280,14 +317,17 @@ pub fn pack_dry_run(folder: &Folder, at: Tid) -> Result<Packing> {
 
 /// Return the options of a pack: `options`, with garbage collection, the
 /// marks kept, and a retention window of `retention_days` days, 0 for
-/// none. These are the defaults of `zoe pack`. The core reads them at the
-/// open of the store, so the folder opens for writes with them
-/// ([`Folder::into_writer_with`]).
+/// none. These are the defaults of `zoe pack`. The steps of the pack are
+/// the batches of `zoe pack`: [`PACK_BATCH`] rows and no pause. The core
+/// reads these options at the open of the store, so the folder opens for
+/// writes with them ([`Folder::into_writer_with`]).
 pub fn pack_options(options: &Options, retention_days: u64) -> Options {
     Options {
         pack_gc: true,
         pack_keep: true,
         pack_retention: retention_days,
+        pack_step: PACK_BATCH,
+        pack_pause: Duration::ZERO,
         ..options.clone()
     }
 }
@@ -297,10 +337,11 @@ pub fn pack_options(options: &Options, retention_days: u64) -> Options {
 /// last transaction.
 ///
 /// The call needs expert mode, the word `pack` in `confirm` and a folder
-/// open for writes. The pack runs in the steps of the core, and
-/// `progress` gets the number of steps after each one. When it gives
-/// `Break`, the pack stops after that step with `Stopped`, and a later
-/// pack at the same tid removes what it left.
+/// open for writes. The pack runs in the steps of the options of the open,
+/// the batches of [`pack_options`], and `progress` gets the number of
+/// steps after each one. When it gives `Break`, the pack stops after that
+/// step with `Stopped`, and a later pack at the same tid removes what it
+/// left.
 pub fn pack(
     folder: &Folder,
     at: Tid,
@@ -344,11 +385,15 @@ pub struct Window {
     pub rows: u64,
     /// The bytes of these rows.
     pub bytes: u64,
+    /// True for the window that a revert gives back: the window of the
+    /// last pack, at the pack watermark, with its header.
+    pub revert: bool,
 }
 
 impl Window {
-    /// Return the window `window` of the core.
-    fn new(window: &PackWindow) -> Self {
+    /// Return the window `window` of the core. `watermark` is the pack
+    /// watermark of the store.
+    fn new(window: &PackWindow, watermark: Tid) -> Self {
         let header = window.header.as_ref();
         Window {
             pack: window.pack,
@@ -360,19 +405,44 @@ impl Window {
             }),
             rows: window.rows,
             bytes: window.bytes,
+            revert: reverts(window, watermark),
         }
     }
+}
+
+/// Tell if a revert gives back `window`, on a store whose pack watermark
+/// is `watermark`. The core reverts only the window of the pack at the
+/// watermark, and only when the window has its header.
+fn reverts(window: &PackWindow, watermark: Tid) -> bool {
+    watermark != Tid::ZERO && window.pack == watermark && window.header.is_some()
 }
 
 /// Return the retention windows of the store of `folder`, in the order of
 /// their pack tids: what a revert gives back.
 pub fn windows(folder: &Folder) -> Result<Vec<Window>> {
-    Ok(folder
-        .store()
+    let store = folder.store();
+    let watermark = store.pack_watermark()?;
+    Ok(store
         .pack_windows()?
         .iter()
-        .map(Window::new)
+        .map(|window| Window::new(window, watermark))
         .collect())
+}
+
+/// Return the pack tid of the window that a revert gives back on the store
+/// of `folder`: the window of the pack at the pack watermark. A store
+/// without that window fails with `Tool`. The call reads only, so a
+/// caller can refuse a revert before it opens the folder for writes.
+pub fn revert_window(folder: &Folder) -> Result<Tid> {
+    let store = folder.store();
+    let watermark = store.pack_watermark()?;
+    let windows = store.pack_windows()?;
+    match windows.iter().find(|window| reverts(window, watermark)) {
+        Some(window) => Ok(window.pack),
+        None => Err(Error::Tool {
+            message: NO_WINDOW.to_owned(),
+        }),
+    }
 }
 
 /// What a revert gave back.
@@ -409,12 +479,20 @@ impl From<PackRevert> for Reverted {
 /// Give back the retention window of the last pack of the store of
 /// `folder` with `Store::pack_revert`, as `zoe pack --revert` does.
 ///
-/// The call needs expert mode, the word `revert` in `confirm` and a folder
-/// open for writes. The core checks every row of the window first, and
-/// writes nothing when it refuses.
+/// The call needs expert mode, the word `revert` in `confirm`, a folder
+/// open for writes and the window of [`revert_window`]. The core checks
+/// every row of the window first, and writes nothing when it refuses: its
+/// refusal is `Tool`, with the text of the core.
 pub fn revert(folder: &Folder, confirm: &str) -> Result<Reverted> {
     check_writer(folder, Write::Revert, confirm)?;
-    Ok(folder.store().pack_revert()?.into())
+    revert_window(folder)?;
+    match folder.store().pack_revert() {
+        Ok(reverted) => Ok(reverted.into()),
+        Err(error @ ZoeError::Undo { .. }) => Err(Error::Tool {
+            message: error.to_string(),
+        }),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// A dump file of a backup directory, as the backup panel shows it.
@@ -588,9 +666,11 @@ pub fn verify_backup(folder: &Folder, dir: &Path, scratch: &Path) -> Result<Back
 ///
 /// The core opens the base read-only under a shared lock, so no folder
 /// may hold the base. The call writes only `target`, which must be
-/// missing or empty, and no byte of the base.
+/// missing or an empty folder, outside the folder of the base and its blob
+/// directory ([`check_fork_target`]), and no byte of the base.
 pub fn fork(base: &Path, options: &Options, target: &Path, at: Tid) -> Result<Tid> {
     let blob_dir = options.blob_dir.as_deref();
+    fork_target(base, blob_dir, target)?;
     let key = options.encryption_key.as_ref();
     Ok(Store::create_fork_with(
         base,
@@ -703,10 +783,11 @@ impl From<RenameReport> for Renamed {
     }
 }
 
-/// Return the class map of the text `map`, one line for each old class.
-/// A map that does not parse fails with `Tool`, and its text names the
-/// line.
-fn class_map(map: &str) -> Result<ClassMap> {
+/// Return the class map of the text `map`, one line for each old class,
+/// as `zoe rename-class` reads it. A map that does not parse fails with
+/// `Tool`, and its text names the line. The call reads no store, so a
+/// caller can refuse a map before it opens the folder for writes.
+pub fn class_map(map: &str) -> Result<ClassMap> {
     ClassMap::parse(map).map_err(|message| Error::Tool { message })
 }
 
@@ -793,8 +874,9 @@ impl ExportedFile {
 /// --parquet` does.
 ///
 /// The names of the attributes follow the rules of `zoe export`: at least
-/// one, none empty, none twice, and neither `oid` nor `tid`. The call
-/// changes no byte of the store.
+/// one, none empty, none twice, and neither `oid` nor `tid`. `out` is
+/// outside the folder of the store and its blob directory
+/// ([`check_target`]). The call changes no byte of the store.
 pub fn export(
     folder: &Folder,
     out: &Path,
@@ -803,6 +885,7 @@ pub fn export(
     as_of: Option<Tid>,
 ) -> Result<ExportedFile> {
     check_attributes(attributes)?;
+    check_target(folder, out)?;
     let exported =
         zoe_convert::export_parquet(folder, out, class, attributes, as_of).map_err(tool_error)?;
     Ok(ExportedFile::new(out, class, exported))
@@ -829,6 +912,86 @@ fn check_attributes(attributes: &[String]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Check that `target`, a file or a folder that a panel writes, is outside
+/// the folder of the store of `folder` and outside its blob directory,
+/// else fail with `Tool`. The check resolves the symbolic links of the
+/// part of the path that exists.
+pub fn check_target(folder: &Folder, target: &Path) -> Result<()> {
+    outside_store(folder.path(), folder.options().blob_dir.as_deref(), target)
+}
+
+/// Check the target of a fork of the store of `folder`, as [`fork`] does:
+/// a path outside the folder of the store and its blob directory, which
+/// is missing or an empty folder. Else fail with `Tool`. A caller that
+/// closes the folder before the fork checks the target first.
+pub fn check_fork_target(folder: &Folder, target: &Path) -> Result<()> {
+    fork_target(folder.path(), folder.options().blob_dir.as_deref(), target)
+}
+
+/// Check the target `target` of a fork of the store in `base`, whose blob
+/// directory is `blob_dir`, or `blobs` in `base` for `None`.
+fn fork_target(base: &Path, blob_dir: Option<&Path>, target: &Path) -> Result<()> {
+    outside_store(base, blob_dir, target)?;
+    let refuse = |why: &str| {
+        Err(Error::Tool {
+            message: format!("{}: {why}", target.display()),
+        })
+    };
+    match std::fs::read_dir(target) {
+        Ok(mut entries) => match entries.next() {
+            Some(_) => {
+                refuse("the folder is not empty, and a fork needs a missing or empty folder")
+            }
+            None => Ok(()),
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) if target.exists() => {
+            refuse("the path is not a folder, and a fork needs a missing or empty folder")
+        }
+        Err(error) => refuse(&error.to_string()),
+    }
+}
+
+/// Check that `target` is outside the folder `store` and outside the blob
+/// directory `blob_dir`, else fail with `Tool`.
+fn outside_store(store: &Path, blob_dir: Option<&Path>, target: &Path) -> Result<()> {
+    let target = resolved(target);
+    let mut folders = vec![resolved(store)];
+    folders.extend(blob_dir.map(resolved));
+    match folders.iter().find(|folder| target.starts_with(folder)) {
+        Some(folder) => Err(Error::Tool {
+            message: format!(
+                "{}: the path is in {}, a folder of the open store; pick a path outside it",
+                target.display(),
+                folder.display()
+            ),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Return `path` as an absolute path, with the symbolic links of its
+/// longest part that exists resolved, and the rest of the path after it.
+fn resolved(path: &Path) -> PathBuf {
+    let Ok(path) = std::path::absolute(path) else {
+        return path.to_path_buf();
+    };
+    let mut rest = Vec::new();
+    let mut part = path.as_path();
+    loop {
+        if let Ok(found) = std::fs::canonicalize(part) {
+            return rest.iter().rev().fold(found, |path, name| path.join(name));
+        }
+        match (part.parent(), part.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                part = parent;
+            }
+            _ => return path.clone(),
+        }
+    }
 }
 
 impl ExportSource for Folder {

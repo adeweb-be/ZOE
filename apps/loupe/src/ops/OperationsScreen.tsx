@@ -5,6 +5,7 @@
 
 import { useState } from "react";
 
+import { folderState } from "../api";
 import { type MessageKey, t } from "../i18n";
 import { BackupPanel } from "./Backup";
 import { ExportPanel } from "./Export";
@@ -54,6 +55,17 @@ export function OperationsScreen({
 }: Props) {
   const [panel, setPanel] = useState<Panel>("integrity");
 
+  /**
+   * Read the mode and the last tid of the folder after a panel that
+   * writes, whatever its outcome, and show them. A pack that stopped, or
+   * a failure after the open for writes, can leave a folder that writes
+   * and a store that changed. A folder that is gone shows nothing.
+   */
+  const refresh = () =>
+    void folderState()
+      .then((state) => onWritten(state.lastTid, state.writer))
+      .catch(() => undefined);
+
   /** Return the content of the panel `name`. */
   const content = (name: Panel) => {
     switch (name) {
@@ -63,14 +75,14 @@ export function OperationsScreen({
         return <ScrubPanel onShow={onShow} onError={onError} />;
       case "pack":
         return (
-          <PackPanel asOf={asOf} expert={expert} onWritten={onWritten} onError={onError} />
+          <PackPanel asOf={asOf} expert={expert} onWritten={refresh} onError={onError} />
         );
       case "backup":
         return <BackupPanel expert={expert} onError={onError} />;
       case "fork":
         return <ForkPanel asOf={asOf} lastTid={lastTid} onFork={onFork} onError={onError} />;
       case "rename":
-        return <RenamePanel expert={expert} onWritten={onWritten} onError={onError} />;
+        return <RenamePanel expert={expert} onWritten={refresh} onError={onError} />;
       case "export":
         return <ExportPanel asOf={asOf} lastTid={lastTid} onError={onError} />;
     }

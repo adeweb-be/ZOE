@@ -15,8 +15,10 @@
 //!
 //! The commands of the space screen walk the whole store or a large part
 //! of it. Each one runs as a background job, and sends its progress to the
-//! window as `job-progress` events. `stop_jobs` stops the jobs that run.
-//! When the source closes, its jobs stop at their next step. The close of
+//! window as `job-progress` events. Each job has the stop flag of its
+//! name, so `stop_jobs` stops only the jobs that it names: a stop of one
+//! screen or panel stops no job of another. When the source closes, or a
+//! folder opens for writes, every job stops at its next step. The close of
 //! a folder waits for them, so that the store lock goes.
 //!
 //! The open of a folder also starts the job of the reverse-reference
@@ -39,6 +41,7 @@ mod inbound;
 mod operations;
 mod write;
 
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -86,14 +89,44 @@ enum Opened {
     },
 }
 
+/// The stop flags of the background jobs of an open source, one for each
+/// name of a job. The jobs of one name share a flag.
+#[derive(Default)]
+struct Stops(HashMap<&'static str, Arc<AtomicBool>>);
+
+impl Stops {
+    /// Return the stop flag of the jobs `name`.
+    fn of(&mut self, name: &'static str) -> Arc<AtomicBool> {
+        Arc::clone(self.0.entry(name).or_default())
+    }
+
+    /// Stop the jobs `names` that run. The next jobs of these names get a
+    /// new flag, so they run.
+    fn stop<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) {
+        for name in names {
+            if let Some(flag) = self.0.remove(name) {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Stop every job that runs.
+    fn stop_all(&self) {
+        for flag in self.0.values() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// An open source and the tid of the "as of" switch.
 struct Open {
     opened: Opened,
     /// The tid of the switch. `None` reads as of the last transaction.
     as_of: Option<Tid>,
-    /// Set to stop the jobs that run. A close sets it. `stop_jobs` sets it
-    /// and puts a new flag in its place for the next jobs.
-    stop: Arc<AtomicBool>,
+    /// The stop flags of the jobs. A close and a switch to a writer set
+    /// each one. `stop_jobs` sets the flags of the jobs that it names, and
+    /// puts new flags in their place for the next jobs.
+    stops: Stops,
     /// Set by the close only. The job of the reverse-reference index of a
     /// folder stops on it.
     closed: Arc<AtomicBool>,
@@ -138,10 +171,13 @@ impl Loupe {
         }
     }
 
-    /// Return the source and the stop flag of its jobs.
-    fn job_source(&self) -> Result<(Arc<dyn Source>, Arc<AtomicBool>), Failure> {
-        match &*self.open() {
-            Some(open) => Ok((open.source(), Arc::clone(&open.stop))),
+    /// Return the source and the stop flag of its jobs `name`.
+    fn job_source(
+        &self,
+        name: &'static str,
+    ) -> Result<(Arc<dyn Source>, Arc<AtomicBool>), Failure> {
+        match &mut *self.open() {
+            Some(open) => Ok((open.source(), open.stops.of(name))),
             None => Err(Failure::NotOpen),
         }
     }
@@ -260,8 +296,8 @@ struct JobProgress {
 /// Run `job` on the open source as a background job, in a thread of the
 /// blocking pool. Send its progress as `job-progress` events with the name
 /// `name`, at most one each `PROGRESS_INTERVAL`. Stop the job at its next
-/// step when the operator stops the jobs or the source closes: it then
-/// fails with `stopped`.
+/// step when the operator stops the jobs `name` or the source closes: it
+/// then fails with `stopped`.
 async fn run_job<T: Send + 'static>(
     app: AppHandle,
     loupe: &Loupe,
@@ -270,7 +306,7 @@ async fn run_job<T: Send + 'static>(
     + Send
     + 'static,
 ) -> Result<T, Failure> {
-    let (source, stop) = loupe.job_source()?;
+    let (source, stop) = loupe.job_source(name)?;
     let result = tauri::async_runtime::spawn_blocking(move || {
         job(source.as_ref(), &mut job_progress(app, name, stop))
     })
@@ -312,7 +348,7 @@ fn job_progress(
 /// lock is free. For a server, close the connection: the reads that wait
 /// fail at once.
 async fn close(open: Open) -> Result<(), Failure> {
-    open.stop.store(true, Ordering::Relaxed);
+    open.stops.stop_all();
     open.closed.store(true, Ordering::Relaxed);
     match open.opened {
         Opened::Folder(folder) => {
@@ -371,7 +407,7 @@ async fn open_folder(
     *loupe.open() = Some(Open {
         opened: Opened::Folder(Arc::clone(&folder)),
         as_of: None,
-        stop: Arc::new(AtomicBool::new(false)),
+        stops: Stops::default(),
         closed: Arc::clone(&closed),
         number: loupe.next_number(),
     });
@@ -443,7 +479,7 @@ async fn connect(
     *loupe.open() = Some(Open {
         opened: Opened::Server { server, settings },
         as_of: None,
-        stop: Arc::new(AtomicBool::new(false)),
+        stops: Stops::default(),
         closed: Arc::new(AtomicBool::new(false)),
         number,
     });
@@ -599,14 +635,14 @@ async fn path_space(
     .await
 }
 
-/// Stop the background jobs that run. Each one fails with `stopped` at its
-/// next step. The jobs that start later run.
+/// Stop the background jobs that run with a name of `jobs`, such as
+/// `space` or `pack`. Each one fails with `stopped` at its next step. The
+/// jobs of other names go on, and the jobs that start later run.
 #[tauri::command]
-async fn stop_jobs(loupe: State<'_, Loupe>) -> Result<(), Failure> {
+async fn stop_jobs(loupe: State<'_, Loupe>, jobs: Vec<String>) -> Result<(), Failure> {
     match &mut *loupe.open() {
         Some(open) => {
-            open.stop.store(true, Ordering::Relaxed);
-            open.stop = Arc::new(AtomicBool::new(false));
+            open.stops.stop(jobs.iter().map(String::as_str));
             Ok(())
         }
         None => Err(Failure::NotOpen),
@@ -666,6 +702,8 @@ fn main() {
             write::undo_preview,
             write::undo,
             operations::integrity,
+            operations::folder_state,
+            operations::classes,
             operations::save_report,
             operations::pick_save_file,
             operations::scrub,
@@ -700,5 +738,22 @@ mod tests {
             serde_json::to_value(event).unwrap(),
             serde_json::json!({"job": "space", "walk": "records", "done": 3})
         );
+    }
+
+    #[test]
+    fn a_stop_of_one_job_stops_no_job_of_another_name() {
+        let mut stops = Stops::default();
+        let (integrity, pack, space) = (stops.of("integrity"), stops.of("pack"), stops.of("space"));
+        stops.stop(["integrity", "classes"]);
+        assert!(integrity.load(Ordering::Relaxed));
+        assert!(!pack.load(Ordering::Relaxed));
+        assert!(!space.load(Ordering::Relaxed));
+        // The next job of a stopped name runs.
+        assert!(!stops.of("integrity").load(Ordering::Relaxed));
+
+        // A close or a switch to a writer stops every job.
+        stops.stop_all();
+        assert!(pack.load(Ordering::Relaxed));
+        assert!(space.load(Ordering::Relaxed));
     }
 }

@@ -200,7 +200,7 @@ export function SpaceScreen({ lastTid, server, onShow, onError }: Props) {
           <button
             type="button"
             data-testid="space-stop"
-            onClick={() => void stopJobs().catch(onError)}
+            onClick={() => void stopJobs(["space", "pathSpace"]).catch(onError)}
           >
             {t("space.stop")}
           </button>

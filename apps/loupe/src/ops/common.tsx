@@ -78,7 +78,7 @@ export function useCall<T>(onError: (failure: unknown) => void): Call<T> {
 
 /**
  * Show the progress of the job `job` while it runs, with a button that
- * stops the jobs.
+ * stops that job and no other.
  */
 export function Running({ job }: { job: JobProgress["job"] }) {
   const [progress, setProgress] = useState<JobProgress | null>(null);
@@ -99,7 +99,7 @@ export function Running({ job }: { job: JobProgress["job"] }) {
       <button
         type="button"
         data-testid="ops-stop"
-        onClick={() => void stopJobs().catch(() => undefined)}
+        onClick={() => void stopJobs([job]).catch(() => undefined)}
       >
         {t("ops.stop")}
       </button>

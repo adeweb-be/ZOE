@@ -10,7 +10,8 @@ import { Confirm, Failed, useCall } from "./common";
 
 interface Props {
   expert: boolean;
-  onWritten: (lastTid: string, writer: boolean) => void;
+  /** Read the folder again after a write, whatever its outcome. */
+  onWritten: () => void;
   onError: (failure: unknown) => void;
 }
 
@@ -109,8 +110,8 @@ export function RenamePanel({ expert, onWritten, onError }: Props) {
       return;
     }
     const done = await renamed.run(() => renameClasses(previewed, description, typed));
+    onWritten();
     if (done) {
-      onWritten(done.lastTid, done.writer);
       setPreviewed(null);
     }
   };

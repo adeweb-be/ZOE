@@ -403,7 +403,8 @@ export interface JobProgress {
     | "index"
     | "integrity"
     | "scrub"
-    | "pack";
+    | "pack"
+    | "classes";
   walk: "records" | "transactions" | "objects" | "frames" | "steps";
   done: number;
 }
@@ -491,8 +492,11 @@ export const space = (largest: number) =>
 export const pathSpace = (path: string) =>
   afterSwitch(() => invoke<PathSpace>("path_space", { path }));
 
-/** Stop the background jobs that run. They fail with `stopped`. */
-export const stopJobs = () => invoke<null>("stop_jobs");
+/**
+ * Stop the background jobs `jobs` that run. They fail with `stopped`. The
+ * jobs of other names go on.
+ */
+export const stopJobs = (jobs: JobProgress["job"][]) => invoke<null>("stop_jobs", { jobs });
 
 /** Return what a pack at a tid, or at the last transaction, would remove. */
 export const reclaimable = (tid: string | null) =>
@@ -647,6 +651,8 @@ export interface PackWindow {
   state: "open" | "reverting" | null;
   rows: number;
   bytes: number;
+  /** True for the window that a revert gives back: the last pack. */
+  revert: boolean;
 }
 
 /** What a revert gave back. */
@@ -736,6 +742,15 @@ export interface Written<T> {
   writer: boolean;
 }
 
+/** The mode and the last tid of the open folder. */
+export interface FolderState {
+  lastTid: string;
+  writer: boolean;
+}
+
+/** Return the mode and the last tid of the open folder. */
+export const folderState = () => afterSwitch(() => invoke<FolderState>("folder_state"));
+
 export const integrity = () => invoke<Integrity>("integrity");
 
 export const saveReport = (path: string, report: unknown) =>
@@ -749,7 +764,8 @@ export const scrub = () => invoke<Scrub>("scrub");
 export const packDryRun = (tid: string | null) =>
   invoke<Packing>("pack_dry_run", { tid });
 
-export const pack = (tid: string | null, retention: number, confirm: string) =>
+/** Pack at `tid`, the tid of the dry run that the panel shows. */
+export const pack = (tid: string, retention: number, confirm: string) =>
   invoke<Written<Packing>>("pack", { tid, retention, confirm });
 
 export const packWindows = () => invoke<PackWindow[]>("windows");
@@ -777,6 +793,9 @@ export const renamePreview = (map: string) =>
 
 export const renameClasses = (map: string, description: string, confirm: string) =>
   invoke<Written<Renamed>>("rename", { map, description, confirm });
+
+/** Return the classes of the current records, in name order. A job, `classes`. */
+export const classes = () => invoke<string[]>("classes");
 
 export const exportClass = (
   path: string,

@@ -67,7 +67,7 @@ use zoe_loupe::{
 
 use crate::failure::Failure;
 use crate::inbound::{self, Indexes};
-use crate::{CLOSE_POLL, Loupe, Open, Opened};
+use crate::{CLOSE_POLL, Loupe, Open, Opened, Stops};
 
 /// The longest time that the switch of a folder to a writer waits for the
 /// reads and the jobs that hold the folder.
@@ -536,7 +536,7 @@ fn start_switch_with(loupe: &Loupe, number: u64, again: bool) -> Result<Start, F
     let Some(Open {
         opened: Opened::Folder(folder),
         as_of,
-        stop,
+        stops,
         closed,
         ..
     }) = open
@@ -544,7 +544,7 @@ fn start_switch_with(loupe: &Loupe, number: u64, again: bool) -> Result<Start, F
         unreachable!("the guard took a folder");
     };
     // The jobs stop at their next step, and the index job drops the folder.
-    stop.store(true, Ordering::Relaxed);
+    stops.stop_all();
     closed.store(true, Ordering::Relaxed);
     Ok(Start::Switch(folder, as_of))
 }
@@ -576,7 +576,7 @@ fn end_switch(
     *guard = Some(Open {
         opened: Opened::Folder(Arc::clone(&folder)),
         as_of,
-        stop: Arc::new(AtomicBool::new(false)),
+        stops: Stops::default(),
         closed: Arc::new(AtomicBool::new(false)),
         number,
     });
@@ -973,7 +973,7 @@ mod tests {
         Open {
             opened: Opened::Folder(folder),
             as_of: None,
-            stop: Arc::new(AtomicBool::new(false)),
+            stops: Stops::default(),
             closed: Arc::new(AtomicBool::new(false)),
             number,
         }

@@ -4,22 +4,29 @@
 //! server fails with `notOnServer`.
 //!
 //! The panels that read run on the folder as it is open, and change no
-//! byte of the store. The integrity check, the scrub and the pack are
-//! background jobs: they send `job-progress` events, and `stop_jobs` stops
-//! them.
+//! byte of the store. The integrity check, the scrub, the pack and the
+//! read of the classes of the export are background jobs: they send
+//! `job-progress` events, and `stop_jobs` with the name of the job stops
+//! it and no other job.
 //!
 //! The pack, the revert of a pack and the rename of classes write. Each
-//! one checks expert mode and the word that the operator typed on the
-//! folder first. Then it opens the folder for writes, as a commit does
+//! one checks expert mode, the word that the operator typed and what the
+//! tool refuses without a write on the folder first: the tid of the dry
+//! run of a pack, the window of a revert, the map of a rename. Then it
+//! opens the folder for writes, as a commit does
 //! (`write::folder_for_writes`), and starts the job of the
 //! reverse-reference index again at its end. A pack opens the folder
 //! again with the options of the pack, also a folder that writes. A new
 //! dump needs expert mode and its word too, but it only reads the store,
-//! so it runs on the folder as it is open.
+//! so it runs on the folder as it is open. After a panel that writes, the
+//! window reads the mode and the last tid of the folder with
+//! `folder_state`, whatever the outcome.
 //!
-//! A fork closes the folder, because the core opens the base under a
-//! shared lock, and makes the fork. The window then opens the fork, or
-//! the base again when the fork fails.
+//! The export, the save of a report and the fork refuse a path in the
+//! folder of the store or in its blob directory. A fork closes the
+//! folder, because the core opens the base under a shared lock, and makes
+//! the fork. It checks its target before the close. The window then opens
+//! the fork, or the base again when the fork fails.
 
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -34,12 +41,15 @@ use zoe_core::Tid;
 use zoe_loupe::operations::{
     self, BackupState, Dump, Dumped, ExportedFile, Packing, Renamed, Reverted, Scrub, Window, Write,
 };
-use zoe_loupe::{Folder, Progress, parse_tid, tid_repr};
+use zoe_loupe::{Folder, Progress, Source, parse_tid, tid_repr};
 
 use crate::failure::Failure;
 use crate::inbound::Indexes;
 use crate::write::{folder_for_writes, index_again};
 use crate::{Loupe, Open, Opened, close_open, job_progress};
+
+/// The refusal of a pack without the tid of its dry run.
+const NO_DRY_RUN: &str = "a pack runs at the tid of its dry run: run the dry run first";
 
 /// What a panel that writes gave: the report of its tool, and the folder
 /// after it.
@@ -68,11 +78,11 @@ fn open_folder(loupe: &Loupe) -> Result<(Arc<Folder>, u64), Failure> {
     }
 }
 
-/// Return the stop flag of the jobs of the open `number`. Fail with
-/// `sourceChanged` when another source is open.
-fn stop_flag(loupe: &Loupe, number: u64) -> Result<Arc<AtomicBool>, Failure> {
-    match &*loupe.open() {
-        Some(open) if open.number == number => Ok(Arc::clone(&open.stop)),
+/// Return the stop flag of the jobs `name` of the open `number`. Fail
+/// with `sourceChanged` when another source is open.
+fn stop_flag(loupe: &Loupe, number: u64, name: &'static str) -> Result<Arc<AtomicBool>, Failure> {
+    match &mut *loupe.open() {
+        Some(open) if open.number == number => Ok(open.stops.of(name)),
         Some(_) => Err(Failure::SourceChanged),
         None => Err(Failure::NotOpen),
     }
@@ -111,7 +121,7 @@ async fn folder_job<T: Send + 'static>(
     + Send
     + 'static,
 ) -> Result<T, Failure> {
-    let stop = stop_flag(loupe, number)?;
+    let stop = stop_flag(loupe, number, name)?;
     run(folder, move |folder| {
         job(folder, &mut job_progress(app, name, stop))
     })
@@ -149,9 +159,18 @@ pub(crate) async fn integrity(app: AppHandle, loupe: State<'_, Loupe>) -> Result
     .await
 }
 
-/// Write `report`, the report of a panel, into the file `path` as JSON.
+/// Write `report`, the report of a panel, into the file `path` as JSON. A
+/// path in the folder of the open store or in its blob directory fails
+/// with `tool`.
 #[tauri::command]
-pub(crate) async fn save_report(path: String, report: Value) -> Result<(), Failure> {
+pub(crate) async fn save_report(
+    loupe: State<'_, Loupe>,
+    path: String,
+    report: Value,
+) -> Result<(), Failure> {
+    let (folder, _) = open_folder(&loupe)?;
+    operations::check_target(&folder, Path::new(&path))?;
+    drop(folder);
     tauri::async_runtime::spawn_blocking(move || {
         let text = serde_json::to_vec_pretty(&report).map_err(Failure::other)?;
         std::fs::write(&path, text).map_err(|error| Failure::Tool {
@@ -203,11 +222,12 @@ pub(crate) async fn pack_dry_run(
     .await
 }
 
-/// Pack the open folder at `tid`, or at the last transaction for null,
-/// with a retention window of `retention` days, 0 for none, as `zoe pack`
-/// does. It needs expert mode and the word `pack` in `confirm`. The folder
-/// opens again for writes with the options of the pack. A background job,
-/// `pack`: a stop ends the pack after its step.
+/// Pack the open folder at `tid`, the tid of the dry run that the window
+/// shows, with a retention window of `retention` days, 0 for none, as `zoe
+/// pack` does. It needs expert mode, the word `pack` in `confirm`, then a
+/// tid: null fails with `tool`. The folder opens again for writes with the
+/// options of the pack. A background job, `pack`: a stop ends the pack
+/// after its batch.
 #[tauri::command]
 pub(crate) async fn pack(
     app: AppHandle,
@@ -217,9 +237,11 @@ pub(crate) async fn pack(
     retention: u64,
     confirm: String,
 ) -> Result<Written<Packing>, Failure> {
-    let at = tid_of(tid)?;
     let (folder, number) = open_folder(&loupe)?;
     operations::check(&folder, Write::Pack, &confirm)?;
+    let at = tid_of(tid)?.ok_or_else(|| Failure::Tool {
+        message: NO_DRY_RUN.to_owned(),
+    })?;
     let options = operations::pack_options(folder.options(), retention);
     drop(folder);
     let packed = match folder_for_writes(&loupe, number, true, move |folder| {
@@ -235,7 +257,6 @@ pub(crate) async fn pack(
                 number,
                 "pack",
                 move |folder, progress| {
-                    let at = at.unwrap_or(folder.last_tid());
                     let report = operations::pack(folder, at, &confirm, progress)?;
                     Ok(written(report, folder))
                 },
@@ -258,8 +279,9 @@ pub(crate) async fn windows(loupe: State<'_, Loupe>) -> Result<Vec<Window>, Fail
 }
 
 /// Give back the retention window of the last pack, as `zoe pack
-/// --revert` does. It needs expert mode and the word `revert` in
-/// `confirm`. The folder opens for writes first.
+/// --revert` does. It needs expert mode, the word `revert` in `confirm`,
+/// then the window of the pack at the pack watermark: a store without it
+/// fails with `tool`. The folder opens for writes after these checks.
 #[tauri::command]
 pub(crate) async fn revert(
     app: AppHandle,
@@ -269,7 +291,7 @@ pub(crate) async fn revert(
 ) -> Result<Written<Reverted>, Failure> {
     let (folder, number) = open_folder(&loupe)?;
     operations::check(&folder, Write::Revert, &confirm)?;
-    drop(folder);
+    run(folder, operations::revert_window).await?;
     let reverted = match folder_for_writes(&loupe, number, false, Folder::into_writer).await {
         Ok(folder) => {
             run(folder, move |folder| {
@@ -325,7 +347,9 @@ pub(crate) async fn verify_backup(
 /// Close the open folder, and make a fork of it at `tid`, or at the last
 /// transaction for null, in the new folder `target`, as `zoe fork` does.
 /// Return the fork tid. No source is open after the call: the window
-/// opens the fork, or the base again.
+/// opens the fork, or the base again. A target that is not a missing or
+/// empty folder, or that is in the folder of the store or in its blob
+/// directory, fails with `tool` before the close.
 #[tauri::command]
 pub(crate) async fn fork(
     loupe: State<'_, Loupe>,
@@ -334,6 +358,7 @@ pub(crate) async fn fork(
 ) -> Result<String, Failure> {
     let at = tid_of(tid)?;
     let (folder, _) = open_folder(&loupe)?;
+    operations::check_fork_target(&folder, Path::new(&target))?;
     let (base, options) = (folder.path().to_path_buf(), folder.options().clone());
     let at = at.unwrap_or(folder.last_tid());
     drop(folder);
@@ -360,8 +385,9 @@ pub(crate) async fn rename_preview(
 }
 
 /// Rename the classes of the map `map`, as `zoe rename-class` does, with
-/// the description `description`. It needs expert mode and the word
-/// `rename` in `confirm`. The folder opens for writes first.
+/// the description `description`. It needs expert mode, the word `rename`
+/// in `confirm`, a description and a map that parses: a map that does not
+/// fails with `tool`. The folder opens for writes after these checks.
 #[tauri::command]
 pub(crate) async fn rename(
     app: AppHandle,
@@ -376,6 +402,7 @@ pub(crate) async fn rename(
     if description.trim().is_empty() {
         return Err(Failure::EmptyDescription);
     }
+    operations::class_map(&map)?;
     drop(folder);
     let renamed = match folder_for_writes(&loupe, number, false, Folder::into_writer).await {
         Ok(folder) => {
@@ -391,9 +418,57 @@ pub(crate) async fn rename(
     renamed
 }
 
+/// The mode and the last tid of the open folder.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FolderState {
+    /// The tid of the last transaction, in ZODB form.
+    last_tid: String,
+    /// True when the folder is open for writes.
+    writer: bool,
+}
+
+/// Return the mode and the last tid of the open folder. The window reads
+/// them after each panel that writes, whatever its outcome: a pack that
+/// stopped, or a failure after the open for writes, can leave a folder
+/// that writes and a store that changed.
+#[tauri::command]
+pub(crate) async fn folder_state(loupe: State<'_, Loupe>) -> Result<FolderState, Failure> {
+    let (folder, _) = open_folder(&loupe)?;
+    Ok(FolderState {
+        last_tid: tid_repr(folder.last_tid()),
+        writer: folder.is_writer(),
+    })
+}
+
+/// Return the classes of the current records of the open folder, in name
+/// order, from the walk of the space screen. A background job, `classes`,
+/// for the export panel: its stop stops no walk of the space screen.
+#[tauri::command]
+pub(crate) async fn classes(
+    app: AppHandle,
+    loupe: State<'_, Loupe>,
+) -> Result<Vec<String>, Failure> {
+    let (folder, number) = open_folder(&loupe)?;
+    folder_job(
+        app,
+        &loupe,
+        folder,
+        number,
+        "classes",
+        |folder, progress| {
+            let source: &dyn Source = folder;
+            let space = source.space_with(0, progress)?;
+            Ok(space.by_class.into_keys().collect())
+        },
+    )
+    .await
+}
+
 /// Write the current records of the class `class` as of `tid`, or as of
 /// the last transaction for null, with the attributes `attributes`, into
-/// the Parquet file `path`, as `zoe export --parquet` does.
+/// the Parquet file `path`, as `zoe export --parquet` does. A path in the
+/// folder of the store or in its blob directory fails with `tool`.
 #[tauri::command]
 pub(crate) async fn export(
     loupe: State<'_, Loupe>,

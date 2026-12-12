@@ -6,14 +6,7 @@
 
 import { useState } from "react";
 
-import {
-  exportClass,
-  type ExportedFile,
-  LARGEST,
-  pickSaveFile,
-  type Space,
-  space,
-} from "../api";
+import { classes as classNames, exportClass, type ExportedFile, pickSaveFile } from "../api";
 import { t } from "../i18n";
 import { Failed, Running, useCall } from "./common";
 
@@ -33,10 +26,10 @@ export function ExportPanel({ asOf, lastTid, onError }: Props) {
   const [className, setClassName] = useState("");
   const [attributes, setAttributes] = useState("");
   const [file, setFile] = useState("");
-  const classes = useCall<Space>(onError);
+  const classes = useCall<string[]>(onError);
   const exported = useCall<ExportedFile>(onError);
   const picked = useCall<null>(onError);
-  const listed = classes.result ? Object.keys(classes.result.by_class).sort() : [];
+  const listed = classes.result ?? [];
   const path = file.trim();
 
   const browse = () =>
@@ -57,12 +50,12 @@ export function ExportPanel({ asOf, lastTid, onError }: Props) {
           type="button"
           data-testid="export-classes"
           disabled={classes.running}
-          onClick={() => void classes.run(() => space(LARGEST))}
+          onClick={() => void classes.run(classNames)}
         >
           {t("ops.export.readClasses")}
         </button>
       </div>
-      {classes.running && <Running job="space" />}
+      {classes.running && <Running job="classes" />}
       <Failed failure={classes.failure} />
       <form
         className="edit-row"

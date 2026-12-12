@@ -1,6 +1,8 @@
 // The pack panel: the dry run of a pack as a treemap of its classes, the
 // pack with its typed confirmation, the retention windows, and the revert
-// of the last pack. The pack and the revert need expert mode.
+// of the last pack. The pack and the revert need expert mode. A pack needs
+// a dry run first, and runs at the tid of that dry run, so it removes what
+// the panel showed. A revert gives back only the window of the last pack.
 
 import { useState } from "react";
 
@@ -23,8 +25,8 @@ interface Props {
   /** The tid of the "as of" switch, or null for the last transaction. */
   asOf: string | null;
   expert: boolean;
-  /** Show the folder after a write: its last tid and its mode. */
-  onWritten: (lastTid: string, writer: boolean) => void;
+  /** Read the folder again after a write, whatever its outcome. */
+  onWritten: () => void;
   onError: (failure: unknown) => void;
 }
 
@@ -80,29 +82,39 @@ export function PackPanel({ asOf, expert, onWritten, onError }: Props) {
   const packed = useCall<Written<Packing>>(onError);
   const windows = useCall<PackWindow[]>(onError);
   const reverted = useCall<Written<Reverted>>(onError);
+  // The dry run that the panel shows. The pack runs at its tid, and a
+  // pack, a revert or another tid needs a new dry run.
+  const [shown, setShown] = useState<Packing | null>(null);
 
   const at = tid.trim() === "" ? null : tid.trim();
   const retention = /^\d+$/.test(days.trim()) ? Number(days.trim()) : null;
 
+  const runPreview = async () => {
+    setShown(null);
+    const report = await preview.run(() => packDryRun(at));
+    if (report) {
+      setShown(report);
+    }
+  };
+
   const runPack = async (typed: string) => {
     setAsking(null);
-    if (retention === null) {
+    if (retention === null || shown === null) {
       return;
     }
-    const done = await packed.run(() => pack(at, retention, typed));
-    if (done) {
-      onWritten(done.lastTid, done.writer);
-      void windows.run(packWindows);
-    }
+    const packAt = shown.tid;
+    await packed.run(() => pack(packAt, retention, typed));
+    setShown(null);
+    onWritten();
+    void windows.run(packWindows);
   };
 
   const runRevert = async (typed: string) => {
     setAsking(null);
-    const done = await reverted.run(() => revertPack(typed));
-    if (done) {
-      onWritten(done.lastTid, done.writer);
-      void windows.run(packWindows);
-    }
+    await reverted.run(() => revertPack(typed));
+    setShown(null);
+    onWritten();
+    void windows.run(packWindows);
   };
 
   return (
@@ -112,7 +124,7 @@ export function PackPanel({ asOf, expert, onWritten, onError }: Props) {
         className="edit-row"
         onSubmit={(event) => {
           event.preventDefault();
-          void preview.run(() => packDryRun(at));
+          void runPreview();
         }}
       >
         <label>
@@ -123,7 +135,10 @@ export function PackPanel({ asOf, expert, onWritten, onError }: Props) {
             value={tid}
             placeholder={t("space.packPlaceholder")}
             spellCheck={false}
-            onChange={(event) => setTid(event.target.value)}
+            onChange={(event) => {
+              setTid(event.target.value);
+              setShown(null);
+            }}
           />
         </label>
         <label>
@@ -140,7 +155,7 @@ export function PackPanel({ asOf, expert, onWritten, onError }: Props) {
         <button data-testid="pack-preview" type="submit" disabled={preview.running}>
           {t("ops.pack.preview")}
         </button>
-        {expert && (
+        {expert && shown !== null && (
           <button
             type="button"
             data-testid="pack-run"
@@ -152,16 +167,17 @@ export function PackPanel({ asOf, expert, onWritten, onError }: Props) {
         )}
       </form>
       {!expert && <p className="note">{t("ops.expertNote")}</p>}
+      {expert && shown === null && <p className="note">{t("ops.pack.needDryRun")}</p>}
       {preview.running && <p className="note">{t("ops.running")}</p>}
       <Failed failure={preview.failure} />
-      {preview.result && (
+      {shown && (
         <section>
           <h2>{t("ops.pack.dryRun")}</h2>
-          <Totals report={preview.result} testId="pack-records" />
+          <Totals report={shown} testId="pack-records" />
           <CellMap
-            cells={cells(preview.result)}
+            cells={cells(shown)}
             testId="pack-treemap"
-            label={t("ops.pack.treemapLabel", { tid: preview.result.tid })}
+            label={t("ops.pack.treemapLabel", { tid: shown.tid })}
           />
         </section>
       )}
@@ -186,16 +202,6 @@ export function PackPanel({ asOf, expert, onWritten, onError }: Props) {
           >
             {t("ops.pack.readWindows")}
           </button>
-          {expert && windows.result !== null && windows.result.length > 0 && (
-            <button
-              type="button"
-              data-testid="pack-revert"
-              disabled={reverted.running}
-              onClick={() => setAsking("revert")}
-            >
-              {t("ops.pack.revert")}
-            </button>
-          )}
         </div>
         <Failed failure={windows.failure} />
         {windows.result !== null &&
@@ -211,6 +217,7 @@ export function PackPanel({ asOf, expert, onWritten, onError }: Props) {
                   <th>{t("ops.pack.state")}</th>
                   <th className="number">{t("ops.pack.rows")}</th>
                   <th className="number">{t("space.bytes")}</th>
+                  <th />
                 </tr>
               </thead>
               <tbody>
@@ -222,6 +229,18 @@ export function PackPanel({ asOf, expert, onWritten, onError }: Props) {
                     <td>{window.state ?? t("ops.pack.noHeader")}</td>
                     <td className="number">{window.rows}</td>
                     <td className="number">{formatBytes(window.bytes)}</td>
+                    <td>
+                      {expert && window.revert && (
+                        <button
+                          type="button"
+                          data-testid="pack-revert"
+                          disabled={reverted.running}
+                          onClick={() => setAsking("revert")}
+                        >
+                          {t("ops.pack.revert")}
+                        </button>
+                      )}
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -242,7 +261,7 @@ export function PackPanel({ asOf, expert, onWritten, onError }: Props) {
         )}
       </section>
 
-      {asking === "pack" && (
+      {asking === "pack" && shown !== null && (
         <Confirm
           word="pack"
           title={t("ops.pack.confirmTitle")}
@@ -251,10 +270,11 @@ export function PackPanel({ asOf, expert, onWritten, onError }: Props) {
         >
           <p>
             {t("ops.pack.confirmText", {
-              tid: at ?? t("ops.lastTransaction"),
+              tid: shown.tid,
               days: retention ?? 0,
             })}
           </p>
+          <Totals report={shown} testId="confirm-records" />
         </Confirm>
       )}
       {asking === "revert" && (
