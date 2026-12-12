@@ -686,7 +686,10 @@ mod tests {
         assert_eq!(first, &children[0]);
         let built = tree_node(read.clone());
         let again = decode_record(&crate::encode_with_state(&tree, &built).unwrap()).unwrap();
-        assert_eq!(read_tree(&again.resolver(), again.state(), true), Some(read));
+        assert_eq!(
+            read_tree(&again.resolver(), again.state(), true),
+            Some(read)
+        );
         assert_eq!(
             read_tree(&tree.resolver(), &Node::None, true),
             Some(TreeNodes::Empty)

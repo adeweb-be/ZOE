@@ -464,7 +464,10 @@ impl<'e> Work<'e> {
     /// Return the class of the record of `oid` as the plan leaves it, for
     /// a new reference to it. `None` when its class pickle does not name
     /// one class.
-    pub(crate) fn class_of(&self, oid: Oid) -> std::result::Result<Option<(String, String)>, String> {
+    pub(crate) fn class_of(
+        &self,
+        oid: Oid,
+    ) -> std::result::Result<Option<(String, String)>, String> {
         if let Some(class) = self.new.get(&oid) {
             return Ok(class.clone());
         }
@@ -712,7 +715,9 @@ impl<'e> Work<'e> {
             .marks
             .iter()
             .filter(|oid| {
-                !self.records.contains_key(oid) && !self.deletes.contains(oid) && !self.is_new(**oid)
+                !self.records.contains_key(oid)
+                    && !self.deletes.contains(oid)
+                    && !self.is_new(**oid)
             })
             .map(|oid| (*oid, serial(oid)))
             .collect();
@@ -739,7 +744,9 @@ fn references(oid: Oid, record: &[u8]) -> Result<Vec<Oid>> {
 pub(crate) fn new_record(module: &str, name: &str, state: &Node) -> Result<Vec<u8>> {
     let class = format!("{module}.{name}");
     if module.is_empty() || name.is_empty() || class.contains(['\n', '\r']) {
-        return Err(refused(format!("{class:?} is not the dotted name of a class")));
+        return Err(refused(format!(
+            "{class:?} is not the dotted name of a class"
+        )));
     }
     let failed = |error: zoe_pickle::Error| refused(format!("{class}: {error}"));
     let stub = [
@@ -798,12 +805,12 @@ impl dyn Editor + '_ {
             } => {
                 let index = match removal {
                     Removal::Unlink => None,
-                    Removal::Delete | Removal::Cascade => Some(current.ok_or(
-                        Error::IndexNotCurrent {
+                    Removal::Delete | Removal::Cascade => {
+                        Some(current.ok_or(Error::IndexNotCurrent {
                             index: index.map(ReverseIndex::tid),
                             last,
-                        },
-                    )?),
+                        })?)
+                    }
                 };
                 work.read_at(*oid, *serial)?;
                 match link {
@@ -983,9 +990,7 @@ fn create(work: &mut Work<'_>, class: &str, state: &Typed) -> Result<Oid> {
         )));
     };
     if (module, name) == BLOB_CLASS {
-        return Err(refused(
-            "a blob needs a file: Loupe does not create blobs",
-        ));
+        return Err(refused("a blob needs a file: Loupe does not create blobs"));
     }
     let node = value::node(state, &|target| work.class_of(target), 0).map_err(refused)?;
     let record = new_record(module, name, &node)?;

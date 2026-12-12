@@ -573,7 +573,11 @@ fn mapping_data<'t>(resolver: &Resolver<'t>, state: &'t Node) -> Option<&'t Node
 
 /// Return the attribute `name` of an object state: a dict, or the pair
 /// `(dict, slots)` of an object with slots.
-pub(crate) fn attribute<'t>(resolver: &Resolver<'t>, state: &'t Node, name: &str) -> Option<&'t Node> {
+pub(crate) fn attribute<'t>(
+    resolver: &Resolver<'t>,
+    state: &'t Node,
+    name: &str,
+) -> Option<&'t Node> {
     match state {
         Node::Tuple(pair) => pair
             .items

@@ -95,11 +95,13 @@ fn plan(path: &str, description: &str, operations: &str) -> Result<String, Strin
         let operation: Operation =
             serde_json::from_value(operation).map_err(|error| error.to_string())?;
         let commit = || -> zoe_loupe::Result<Value> {
-            let (index, _) = ReverseIndex::open(&folder, &index_dir, |_| ControlFlow::Continue(()))?;
+            let (index, _) =
+                ReverseIndex::open(&folder, &index_dir, |_| ControlFlow::Continue(()))?;
             let plan = editor.plan(&operation, Some(&index), NewOids::Allocate)?;
             editor.dry_run_plan(&plan)?;
             let tid = editor.commit_plan(&plan, description)?;
-            let oids = |oids: &[zoe_core::Oid]| oids.iter().map(|oid| oid_repr(*oid)).collect::<Vec<_>>();
+            let oids =
+                |oids: &[zoe_core::Oid]| oids.iter().map(|oid| oid_repr(*oid)).collect::<Vec<_>>();
             let deleted: Vec<_> = plan.deletes.iter().map(|(oid, _)| *oid).collect();
             Ok(serde_json::json!({
                 "tid": tid_repr(tid),

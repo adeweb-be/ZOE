@@ -118,6 +118,17 @@ async function indexReady(oid: string): Promise<void> {
   );
 }
 
+/**
+ * Return the element of the operations panel with the test id `id`,
+ * scrolled to the middle of the pane. The panel is below the state and
+ * the editor, out of view.
+ */
+async function panel(id: string) {
+  const element = $(`[data-testid="${id}"]`);
+  await element.scrollIntoView({ block: "center" });
+  return element;
+}
+
 describe("create and delete", () => {
   let doc: LoupeObject;
   let note: string;
@@ -148,15 +159,15 @@ describe("create and delete", () => {
   it("creates an object that the document refers to", async () => {
     await $('[data-testid="expert"]').click();
     await expect($('[data-testid="operations"]')).toBeDisplayed();
-    await $('[data-testid="crud-class"]').setValue("app.content.Document");
-    await $('[data-testid="crud-state"]').setValue(
+    await (await panel("crud-class")).setValue("app.content.Document");
+    await (await panel("crud-state")).setValue(
       JSON.stringify({
         type: "dict",
         value: [[{ type: "str", value: "title" }, { type: "str", value: "A note" }]],
       }),
     );
-    await $('[data-testid="crud-here-text"]').setValue("/note");
-    await $('[data-testid="crud-review"]').click();
+    await (await panel("crud-here-text")).setValue("/note");
+    await (await panel("crud-review")).click();
     const dialog = $('[data-testid="plan-dialog"]');
     await expect(dialog).toBeDisplayed();
     await expect(dialog.$('[data-testid="plan-created"]')).toBeDisplayed();
@@ -224,13 +235,15 @@ describe("create and delete", () => {
 
     // Follow the reference of the document to the new object, then delete
     // it from its pane.
-    await $(".references").$("button*=/note").click();
+    const reference = $(".references").$("button*=/note");
+    await reference.scrollIntoView({ block: "center" });
+    await reference.click();
     await expect($('[data-testid="object-oid"]')).toHaveText(note);
-    await $('[data-testid="crud-kind"]').selectByAttribute("value", "delete");
-    await $('[data-testid="crud-from"]').setValue(container.oid);
-    await $('[data-testid="crud-from-place-text"]').setValue("/note");
-    await $('[data-testid="crud-removal"]').selectByAttribute("value", "delete");
-    await $('[data-testid="crud-review"]').click();
+    await (await panel("crud-kind")).selectByAttribute("value", "delete");
+    await (await panel("crud-from")).setValue(container.oid);
+    await (await panel("crud-from-place-text")).setValue("/note");
+    await (await panel("crud-removal")).selectByAttribute("value", "delete");
+    await (await panel("crud-review")).click();
     const dialog = $('[data-testid="plan-dialog"]');
     await expect(dialog).toBeDisplayed();
     await expect(dialog.$('[data-testid="plan-garbage"]')).toBeDisplayed();

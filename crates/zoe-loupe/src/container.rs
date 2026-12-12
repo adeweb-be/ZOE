@@ -142,15 +142,16 @@ pub(crate) fn insert(
         })?,
     };
     let tree = btree(work, folder.tree, ValueType::Object)?;
-    insert_key(work, &tree, id, reference_node(target, class)).map_err(|error| {
-        in_folder(error, &folder, "_tree")
-    })?;
+    insert_key(work, &tree, id, reference_node(target, class))
+        .map_err(|error| in_folder(error, &folder, "_tree"))?;
     change_count(work, folder.count, 1)?;
     let index = btree(work, folder.index, ValueType::Object)?;
     match get(work, &index, &meta_type)? {
         Some(value) => {
             let oid = reference_oid(&value).ok_or_else(|| {
-                refused(format!("the meta type {meta_type} of _mt_index is not a reference"))
+                refused(format!(
+                    "the meta type {meta_type} of _mt_index is not a reference"
+                ))
             })?;
             let ids = btree(work, oid, ValueType::Int32)?;
             insert_key(work, &ids, id, int_node(1))
@@ -196,7 +197,9 @@ pub(crate) fn remove(
     let mut found = None;
     for (meta_type, value) in walk(work, &index)? {
         let oid = reference_oid(&value).ok_or_else(|| {
-            refused(format!("the meta type {meta_type} of _mt_index is not a reference"))
+            refused(format!(
+                "the meta type {meta_type} of _mt_index is not a reference"
+            ))
         })?;
         let ids = btree(work, oid, ValueType::Int32)?;
         if get(work, &ids, id)?.is_none() {
@@ -267,7 +270,12 @@ fn btree(work: &mut Work<'_>, oid: Oid, values: ValueType) -> Result<Btree> {
     let (module, name) = zoe_pickle::decode_class_name(&record)
         .ok()
         .flatten()
-        .ok_or_else(|| refused(format!("oid {}: the class pickle names no class", oid.repr())))?;
+        .ok_or_else(|| {
+            refused(format!(
+                "oid {}: the class pickle names no class",
+                oid.repr()
+            ))
+        })?;
     let wanted = Family {
         keys: KeyType::Object,
         values,
@@ -306,7 +314,11 @@ fn in_folder(error: Error, folder: &Folder, name: &str) -> Error {
 fn change_count(work: &mut Work<'_>, oid: Oid, delta: i128) -> Result<()> {
     let record = work.read(oid)?;
     let class = zoe_pickle::decode_class_name(&record).ok().flatten();
-    if class.as_ref().map(|(module, name)| (module.as_str(), name.as_str())) != Some(LENGTH) {
+    if class
+        .as_ref()
+        .map(|(module, name)| (module.as_str(), name.as_str()))
+        != Some(LENGTH)
+    {
         return Err(refused(format!(
             "oid {}: the _count of the folder is not a BTrees.Length.Length",
             oid.repr()
@@ -318,7 +330,12 @@ fn change_count(work: &mut Work<'_>, oid: Oid, delta: i128) -> Result<()> {
         Some(Node::Int(int)) => int.to_i128(),
         _ => None,
     }
-    .ok_or_else(|| refused(format!("oid {}: the state of the Length is not an int", oid.repr())))?;
+    .ok_or_else(|| {
+        refused(format!(
+            "oid {}: the state of the Length is not an int",
+            oid.repr()
+        ))
+    })?;
     let value = value + delta;
     if value < 0 {
         return Err(refused(format!(
@@ -440,7 +457,12 @@ fn insert_key(work: &mut Work<'_>, bt: &Btree, key: &str, value: Node) -> Result
                 items: vec![key_node(key), value],
                 next: None,
             };
-            rewrite(work, bt.root, &root, &btrees::tree_node(TreeNodes::Inline(bucket)))
+            rewrite(
+                work,
+                bt.root,
+                &root,
+                &btrees::tree_node(TreeNodes::Inline(bucket)),
+            )
         }
         TreeNodes::Inline(mut bucket) => {
             put(&mut bucket, key, value)?;
@@ -455,8 +477,14 @@ fn insert_key(work: &mut Work<'_>, bt: &Btree, key: &str, value: Node) -> Result
             let right = work.new_oid(Some(bt.bucket_class()))?;
             let split = btrees::split_bucket(&mut bucket, bt.bucket_reference(right), true);
             let separator = split.items[0].clone();
-            work.write(left, new_record(&module, &name, &btrees::bucket_node(bucket))?);
-            work.write(right, new_record(&module, &name, &btrees::bucket_node(split))?);
+            work.write(
+                left,
+                new_record(&module, &name, &btrees::bucket_node(bucket))?,
+            );
+            work.write(
+                right,
+                new_record(&module, &name, &btrees::bucket_node(split))?,
+            );
             let state = btrees::tree_node(TreeNodes::Children {
                 children: vec![bt.bucket_reference(left), bt.bucket_reference(right)],
                 keys: vec![separator],
@@ -475,10 +503,15 @@ fn insert_key(work: &mut Work<'_>, bt: &Btree, key: &str, value: Node) -> Result
             let split = btrees::split_bucket(&mut bucket, bt.bucket_reference(new), true);
             let separator = split.items[0].clone();
             rewrite(work, oid, &record, &btrees::bucket_node(bucket))?;
-            work.write(new, new_record(&module, &name, &btrees::bucket_node(split))?);
+            work.write(
+                new,
+                new_record(&module, &name, &btrees::bucket_node(split))?,
+            );
             let depth = path.len();
             let parent = path.last_mut().expect("a descent has a step");
-            parent.children.insert(parent.index + 1, bt.bucket_reference(new));
+            parent
+                .children
+                .insert(parent.index + 1, bt.bucket_reference(new));
             parent.keys.insert(parent.index, separator);
             let max_internal = btrees::max_internal_size(bt.family);
             let len = parent.children.len();
@@ -764,7 +797,8 @@ fn meta_type_of_class(
 /// chain of the next buckets goes through the buckets in key order and
 /// ends, and each node names its leftmost bucket as its first bucket.
 fn walk(work: &mut Work<'_>, bt: &Btree) -> Result<Vec<(String, Node)>> {
-    let unsound = |reason: String| refused(format!("the BTree {} is unsound: {reason}", bt.root.repr()));
+    let unsound =
+        |reason: String| refused(format!("the BTree {} is unsound: {reason}", bt.root.repr()));
     let (_, state) = read_root(work, bt)?;
     let mut items = Vec::new();
     // The buckets in key order, with their next buckets.
@@ -774,9 +808,9 @@ fn walk(work: &mut Work<'_>, bt: &Btree) -> Result<Vec<(String, Node)>> {
     // The nodes to read, with the bounds of their keys.
     let mut stack: Vec<(Oid, Option<String>, Option<String>)> = Vec::new();
     let add = |bucket: &BucketNodes,
-                   low: &Option<String>,
-                   high: &Option<String>,
-                   items: &mut Vec<(String, Node)>|
+               low: &Option<String>,
+               high: &Option<String>,
+               items: &mut Vec<(String, Node)>|
      -> Result<()> {
         for pair in bucket.items.chunks(2) {
             let key = key_text(&pair[0])?;
@@ -791,24 +825,34 @@ fn walk(work: &mut Work<'_>, bt: &Btree) -> Result<Vec<(String, Node)>> {
         Ok(())
     };
     let push = |stack: &mut Vec<(Oid, Option<String>, Option<String>)>,
-                    firsts: &mut Vec<(Oid, usize)>,
-                    leaves: usize,
-                    children: &[Node],
-                    keys: &[Node],
-                    first: &Node,
-                    low: Option<String>,
-                    high: Option<String>|
+                firsts: &mut Vec<(Oid, usize)>,
+                leaves: usize,
+                children: &[Node],
+                keys: &[Node],
+                first: &Node,
+                low: Option<String>,
+                high: Option<String>|
      -> Result<()> {
         let keys = keys.iter().map(key_text).collect::<Result<Vec<_>>>()?;
         if keys.windows(2).any(|pair| pair[0] >= pair[1]) || children.len() != keys.len() + 1 {
             return Err(unsound("the keys of a node do not rise".into()));
         }
-        let first = reference_oid(first).ok_or_else(|| unsound("a first bucket is not a reference".into()))?;
+        let first = reference_oid(first)
+            .ok_or_else(|| unsound("a first bucket is not a reference".into()))?;
         firsts.push((first, leaves));
         for (i, child) in children.iter().enumerate().rev() {
-            let oid = reference_oid(child).ok_or_else(|| unsound("a child is not a reference".into()))?;
-            let low = if i == 0 { low.clone() } else { Some(keys[i - 1].clone()) };
-            let high = if i == keys.len() { high.clone() } else { Some(keys[i].clone()) };
+            let oid =
+                reference_oid(child).ok_or_else(|| unsound("a child is not a reference".into()))?;
+            let low = if i == 0 {
+                low.clone()
+            } else {
+                Some(keys[i - 1].clone())
+            };
+            let high = if i == keys.len() {
+                high.clone()
+            } else {
+                Some(keys[i].clone())
+            };
             stack.push((oid, low, high));
         }
         Ok(())
@@ -823,7 +867,16 @@ fn walk(work: &mut Work<'_>, bt: &Btree) -> Result<Vec<(String, Node)>> {
             children,
             keys,
             first,
-        } => push(&mut stack, &mut firsts, 0, &children, &keys, &first, None, None)?,
+        } => push(
+            &mut stack,
+            &mut firsts,
+            0,
+            &children,
+            &keys,
+            &first,
+            None,
+            None,
+        )?,
     }
     let mut seen = BTreeSet::new();
     while let Some((oid, low, high)) = stack.pop() {

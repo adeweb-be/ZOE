@@ -1,6 +1,6 @@
 # Loupe
 
-Loupe is a desktop window that inspects a ZOE store. It opens a store folder read-only, or connects to a running `zoe serve`. It shows each object with its class, its state and its history, the difference between two revisions, and where the space of the store goes. In expert mode, it also changes the value of an object, reverts an object to an earlier revision, or undoes a transaction. The screens are the same for a folder and for a server.
+Loupe is a desktop window that inspects a ZOE store. It opens a store folder read-only, or connects to a running `zoe serve`. It shows each object with its class, its state and its history, the difference between two revisions, and where the space of the store goes. In expert mode, it also changes the value of an object, reverts an object to an earlier revision, creates, deletes, moves or copies an object, or undoes a transaction. The screens are the same for a folder and for a server.
 
 No package of Loupe is published yet. You build and run it from the source, on Linux.
 
@@ -73,6 +73,28 @@ On a store folder, the first commit opens the store for writes. Loupe first chec
 
 A revert of a blob holds the old file in memory. On a server, Loupe downloads that file twice: once for the dialog and once for the commit.
 
+## Create, delete, move and copy
+
+Like an edit, these operations write to the store directly and do not go through Plone. Loupe does not reindex the catalog, fire events, change the workflow or the UUID index, or change the order of a `plone.folder`. Use them to repair a store, not to add content.
+
+In expert mode, the section "Create, delete, move and copy" of the pane works on the object of the pane. Pick the operation:
+
+- "Create an object in this object": type the class by its dotted name, such as `app.content.Document`, and the state as a typed value in JSON, such as `{"type": "dict", "value": [[{"type": "str", "value": "title"}, {"type": "str", "value": "A note"}]]}`. Then give the place of the new object in the object of the pane, or check "Link it from no container": nothing then refers to the new object, and pack removes it.
+- "Delete this object": give the container that refers to the object, by its oid, and the place of the reference in it. Then pick the removal. "Unlink only" removes the reference and deletes nothing. "Delete the object" also deletes the object. "Delete the object and the objects that it leaves without a reference" also deletes each object that only deleted objects refer to. A delete without a container deletes an object that nothing refers to.
+- "Move this object": give the container that refers to the object and the place of the reference, then the container and the place where it goes.
+- "Copy this object": give the container and the place of the copy. The copy is a new object with the same record: it refers to the same objects as the original, and Loupe does not copy them.
+
+A place is one of two kinds:
+
+- "Attribute or key": a path of a value in the state of the container, as the pane shows it, such as `/note` or `/data/key`. The operation adds or removes a reference there.
+- "Item of a Plone folder": the id of an item of a folder that keeps its items as `BTreeFolder2` does, in `_tree`, `_count` and `_mt_index`. Loupe changes the three as Plone does, and sets the `id` of the state of the item. Type the meta type of the item, or leave it empty: Loupe then takes the `meta_type` of the state, or the meta type of the other items of the same class in the folder.
+
+Press "Review the operation". The dialog lists each object that the commit creates, changes, deletes or only reads, with the diff of each. The new objects have provisional oids: the commit gives them new oids of the store. The dialog also lists the objects that nothing refers to after the operation, and what else to know, such as a folder order that the operation leaves stale or an empty bucket that leaves a BTree. Type a description, then press "Commit". The commit is one transaction, as for an edit. When another transaction changed an object of the dialog since Loupe read it, the commit writes nothing: make the operation again.
+
+A delete reads the index of inbound references. While the index job runs, a delete fails: wait for the index in the pane, or unlink only. A delete fails also while an object that stays refers to the object, and the error lists these objects. A server has no index, so on a server Loupe unlinks only.
+
+Loupe does not create or copy a blob. In a Plone folder, Loupe refuses an insert that needs a split of the root or of an inner node of a BTree of the folder, and a removal that empties the first bucket of an inner node. Such a folder holds thousands of items: use Plone to change it.
+
 ## Undo a transaction
 
 An undo writes the state that each object of a transaction had before it, in one new transaction. Like an edit, it does not go through Plone and does not reindex the catalog.
@@ -105,4 +127,4 @@ Each measure reads the whole store, so it takes time on a large store. On a serv
 
 ## Not built yet
 
-Loupe does not follow a live store. The editor does not create, delete, move or copy an object, and does not undo several transactions in one step. On a server, it shows no inbound references and does not run the dry run of a pack. Loupe only reads a classic ZEO server, and it is tested only for the refusal of expert mode.
+Loupe does not follow a live store. The editor does not undo several transactions in one step, does not create or copy a blob, and does not offer the classes of the store for a create. On a server, it shows no inbound references and does not run the dry run of a pack. Loupe only reads a classic ZEO server, and it is tested only for the refusal of expert mode.
