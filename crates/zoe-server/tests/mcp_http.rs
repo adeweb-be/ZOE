@@ -109,6 +109,8 @@ fn runtime() -> Runtime {
 fn connect(rt: &Runtime, serve: &Serve) -> (Http, UnboundedReceiver<String>) {
     let mcp = serve.mcp.expect("the server writes the line mcp");
     let (updates, received) = unbounded_channel();
+    // The transport starts its worker task at once, in the runtime.
+    let _runtime = rt.enter();
     let transport = StreamableHttpClientTransport::from_uri(format!("http://{mcp}/mcp"));
     let client = rt
         .block_on(Client { updates }.serve(transport))
