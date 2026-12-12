@@ -115,6 +115,11 @@ impl Folder {
         self.writer
     }
 
+    /// Return the folder of the store, as the open got it.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Return the store of the folder. Before [`Folder::into_writer`], it
     /// is open for reads only, so each write call fails with `ReadOnly`.
     pub fn store(&self) -> &Store {

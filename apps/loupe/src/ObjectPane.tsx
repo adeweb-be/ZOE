@@ -2,11 +2,16 @@
 // the size, the decoded state, the outbound and inbound references and
 // the history of one object. A server has no reverse-reference index, so
 // the pane shows the inbound references for a store folder only.
+//
+// In expert mode, the pane also shows the editor of the object, and a
+// revert button in each row of the history. The editor works only on the
+// last transaction, so the "as of" field must be empty.
 
 import { useMemo, useState } from "react";
 
-import type { LoupeObject } from "./api";
+import type { ChangeRequest, Committed, LoupeObject } from "./api";
 import { referenceClass } from "./api";
+import { CommitDialog, EditPanel } from "./Editor";
 import { formatState } from "./format";
 import { History } from "./History";
 import { Inbound } from "./Inbound";
@@ -22,11 +27,29 @@ interface Props {
   /** True when the source is a server. */
   server: boolean;
   path: string;
+  /** True when expert mode is on. */
+  expert: boolean;
+  /** True when the window shows the last transaction. */
+  latest: boolean;
+  /** The Plone path of the object, when the window reached it by its path. */
+  objectPath: string | null;
+  /** The count of the commits and conflicts. Each one gets a new history. */
+  commits: number;
   onPathChange: (path: string) => void;
   onGo: (path: string) => void;
   onSelect: (oid: string) => void;
   onAsOf: (tid: string) => void;
+  /** A commit succeeded. */
+  onCommitted: (committed: Committed) => void;
+  /** A commit met a conflict: the pane must read the object again. */
+  onConflict: () => void;
   onError: (failure: unknown) => void;
+}
+
+/** A change under review: the object as the pane read it, and the request. */
+interface Review {
+  object: LoupeObject;
+  request: ChangeRequest;
 }
 
 export function ObjectPane({
@@ -34,14 +57,22 @@ export function ObjectPane({
   store,
   server,
   path,
+  expert,
+  latest,
+  objectPath,
+  commits,
   onPathChange,
   onGo,
   onSelect,
   onAsOf,
+  onCommitted,
+  onConflict,
   onError,
 }: Props) {
   // The object whose whole state shows. Another object shows its start.
   const [shownWhole, setShownWhole] = useState<LoupeObject | null>(null);
+  const [review, setReview] = useState<Review | null>(null);
+  const editable = expert && latest && object !== null && object.error === null;
   const state = useMemo(
     () =>
       object &&
@@ -97,6 +128,17 @@ export function ObjectPane({
               </button>
             </p>
           )}
+          {editable && (
+            <EditPanel
+              // A new serial starts a new change: the operator makes the
+              // edits again on the state that the pane shows.
+              key={`${store}:${object.oid}:${object.serial}`}
+              object={object}
+              onReview={(request) => setReview({ object, request })}
+              onError={onError}
+            />
+          )}
+          {expert && !latest && <p className="note">{t("edit.notLatest")}</p>}
           <h2>{t("object.references")}</h2>
           {object.references.length === 0 ? (
             <p>{t("object.noReferences")}</p>
@@ -127,13 +169,32 @@ export function ObjectPane({
             />
           )}
           <History
-            key={`${store}:${object.oid}`}
+            key={`${store}:${object.oid}:${commits}`}
             oid={object.oid}
             serial={object.serial}
             onAsOf={onAsOf}
+            onRevert={
+              editable
+                ? (tid) =>
+                    setReview({ object, request: { kind: "revert", to: tid } })
+                : undefined
+            }
             onError={onError}
           />
         </>
+      )}
+      {review && expert && (
+        <CommitDialog
+          object={review.object}
+          request={review.request}
+          path={review.object.oid === object?.oid ? objectPath : null}
+          onCommitted={(committed) => {
+            setReview(null);
+            onCommitted(committed);
+          }}
+          onConflict={onConflict}
+          onClose={() => setReview(null)}
+        />
       )}
     </section>
   );

@@ -195,6 +195,92 @@ export type InboundReply =
   | { state: "ready"; tid: string; sources: string[] }
   | { state: "failed"; failure: unknown };
 
+/**
+ * A value of the editor, with its Python type. An int is decimal text, or
+ * hex text after `0x`. Bytes are hex digits. A date is ISO text: a date,
+ * or a date and a time for a `datetime`. A reference is an oid. A dict is
+ * a list of pairs.
+ */
+export type Typed =
+  | { type: "none" }
+  | { type: "bool"; value: boolean }
+  | { type: "int"; value: string }
+  | { type: "float"; value: number }
+  | { type: "str"; value: string }
+  | { type: "bytes"; value: string }
+  | { type: "date"; value: string }
+  | { type: "reference"; value: string }
+  | { type: "list"; value: Typed[] }
+  | { type: "tuple"; value: Typed[] }
+  | { type: "dict"; value: [Typed, Typed][] };
+
+/** The type of a value of the editor. */
+export type TypedKind = Typed["type"];
+
+/**
+ * An edit of the state, at a JSON pointer: `set` replaces the value, `add`
+ * adds an item to a list (at an index, or at the end with `-`) or a key to
+ * a dict, `remove` removes an item or a key.
+ */
+export type Edit =
+  | { op: "set"; at: string; value: Typed }
+  | { op: "add"; at: string; value: Typed }
+  | { op: "remove"; at: string };
+
+/** What the editor can do with the value at a pointer. */
+export interface Field {
+  /** The kind of the value, or `other` for a value that no editor sets. */
+  kind: TypedKind | "other";
+  /** The value, for a kind that a typed editor sets. */
+  value: Typed | null;
+  /** Why the editor refuses a set of the value, or null. */
+  refused: string | null;
+}
+
+/** A change of one object: edits, a revert, or a new blob file. */
+export type ChangeRequest =
+  | { kind: "update"; edits: Edit[] }
+  | { kind: "revert"; to: string }
+  | { kind: "blob"; file: string };
+
+/** The catalog that indexes an object. The commit does not reindex it. */
+export interface Catalogued {
+  /** The oid of the catalog tool. */
+  catalog: string;
+  /** The names of the indexes of the catalog. */
+  indexes: string[];
+  /** The oids to reindex by hand after the commit. */
+  reindex: string[];
+}
+
+/** What a commit would change. */
+export interface DryRun {
+  oid: string;
+  /** The serial that the pane read. */
+  serial: string;
+  /** The serial of the current record, or null for none. */
+  current: string | null;
+  /** True when another transaction changed the object since the pane read it. */
+  changed: boolean;
+  /** The diff of the two decoded states. */
+  changes: Change[];
+  /** The record bytes that change. */
+  bytes: number;
+  /** The size of the new record. */
+  size: number;
+  /** The size of the new blob file, for a blob. */
+  blob: number | null;
+  /** The catalog of the object, when the window has its path. */
+  catalog: Catalogued | null;
+}
+
+/** The outcome of a commit. */
+export interface Committed {
+  tid: string;
+  /** True when the source is a folder open for writes. */
+  writer: boolean;
+}
+
 /** The progress of a background job of the Rust side. */
 export interface JobProgress {
   job: "space" | "pathSpace" | "reclaimable" | "index";
@@ -298,6 +384,38 @@ export const reclaimable = (tid: string | null) =>
  */
 export const inbound = (oid: string) =>
   afterSwitch(() => invoke<InboundReply>("inbound", { oid }));
+
+// The commands of the editor. Expert mode is off at each open and each
+// connect.
+
+/** Switch expert mode on or off. A read-only connection fails with `readOnly`. */
+export const setExpert = (on: boolean) => invoke<null>("set_expert", { on });
+
+/** Return what the editor can do with the value at the pointer `at`. */
+export const field = (oid: string, serial: string, at: string) =>
+  invoke<Field>("field", { oid, serial, at });
+
+/**
+ * Return what the commit of `request` would change. With the path of the
+ * object, the reply names the catalog that indexes it.
+ */
+export const dryRun = (
+  oid: string,
+  serial: string,
+  request: ChangeRequest,
+  path: string | null,
+) => invoke<DryRun>("dry_run", { oid, serial, request, path });
+
+/**
+ * Commit `request` in one transaction with `description`. A change of the
+ * object since the pane read it fails with `conflict`.
+ */
+export const commit = (
+  oid: string,
+  serial: string,
+  request: ChangeRequest,
+  description: string,
+) => invoke<Committed>("commit", { oid, serial, request, description });
 
 /**
  * Call `handler` once the listener is in place, and then each time the
