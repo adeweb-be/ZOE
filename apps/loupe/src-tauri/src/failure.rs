@@ -81,6 +81,10 @@ pub(crate) enum Failure {
     /// goes only to the source that checked its draft, so it wrote
     /// nothing.
     SourceChanged,
+    /// The undo of a transaction is refused, so it wrote nothing. `oid` is
+    /// the object that stops it, or null, and `reason` the reason of the
+    /// store.
+    UndoRefused { oid: Option<String>, reason: String },
     /// Another error. `message` is the text of the error, for a report.
     Other { message: String },
 }
@@ -138,6 +142,10 @@ impl From<Error> for Failure {
                 message: source.to_string(),
             },
             Error::FileChanged { path } => Failure::FileChanged { path },
+            Error::Undo { oid, reason } => Failure::UndoRefused {
+                oid: oid.map(oid_repr),
+                reason,
+            },
             other => Failure::other(other),
         }
     }
@@ -274,6 +282,30 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Failure::Busy).unwrap(),
             serde_json::json!({"kind": "busy"})
+        );
+    }
+
+    #[test]
+    fn a_refused_undo_names_its_object_and_its_reason() {
+        let failure = Failure::from(Error::Undo {
+            oid: Some(Oid(3)),
+            reason: "Some data were modified by a later transaction".into(),
+        });
+        assert_eq!(
+            serde_json::to_value(failure).unwrap(),
+            serde_json::json!({
+                "kind": "undoRefused",
+                "oid": "0x03",
+                "reason": "Some data were modified by a later transaction",
+            })
+        );
+        let failure = Failure::from(Error::Undo {
+            oid: None,
+            reason: "the transaction is at or before the last pack".into(),
+        });
+        assert_eq!(
+            serde_json::to_value(failure).unwrap()["oid"],
+            serde_json::Value::Null
         );
     }
 }

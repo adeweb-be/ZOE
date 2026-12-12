@@ -4,8 +4,8 @@
 // the pane shows the inbound references for a store folder only.
 //
 // In expert mode, the pane also shows the editor of the object, and a
-// revert button in each row of the history. The editor works only on the
-// last transaction, so the "as of" field must be empty.
+// revert button and an undo button in the rows of the history. The editor
+// works only on the last transaction, so the "as of" field must be empty.
 
 import { useMemo, useState } from "react";
 
@@ -16,6 +16,7 @@ import { formatState } from "./format";
 import { History } from "./History";
 import { Inbound } from "./Inbound";
 import { t } from "./i18n";
+import { UndoDialog } from "./Undo";
 
 /** The most characters of state that the pane shows before "Show all". */
 const STATE_LIMIT = 200_000;
@@ -72,6 +73,8 @@ export function ObjectPane({
   // The object whose whole state shows. Another object shows its start.
   const [shownWhole, setShownWhole] = useState<LoupeObject | null>(null);
   const [review, setReview] = useState<Review | null>(null);
+  // The tid of the transaction whose undo the dialog shows.
+  const [undoing, setUndoing] = useState<string | null>(null);
   const editable = expert && latest && object !== null && object.error === null;
   const state = useMemo(
     () =>
@@ -179,6 +182,7 @@ export function ObjectPane({
                     setReview({ object, request: { kind: "revert", to: tid } })
                 : undefined
             }
+            onUndo={expert && latest ? setUndoing : undefined}
             onError={onError}
           />
         </>
@@ -198,6 +202,21 @@ export function ObjectPane({
             onError(failure);
           }}
           onClose={() => setReview(null)}
+        />
+      )}
+      {undoing !== null && expert && (
+        <UndoDialog
+          tid={undoing}
+          onUndone={(committed) => {
+            setUndoing(null);
+            onCommitted(committed);
+          }}
+          onConflict={onConflict}
+          onFolderClosed={(failure) => {
+            setUndoing(null);
+            onError(failure);
+          }}
+          onClose={() => setUndoing(null)}
         />
       )}
     </section>

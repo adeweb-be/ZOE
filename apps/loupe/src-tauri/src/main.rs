@@ -645,7 +645,10 @@ fn main() {
             write::set_expert,
             write::field,
             write::dry_run,
-            write::commit
+            write::commit,
+            write::undo_floor,
+            write::undo_preview,
+            write::undo
         ])
         .run(tauri::generate_context!())
         .expect("Loupe failed to start");
