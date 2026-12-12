@@ -61,7 +61,7 @@ pub use source::{Source, Transactions};
 pub use space::{
     Growth, ITEM_LIMIT, Large, Others, PathItem, PathSpace, Progress, Reclaim, Space, Totals, Walk,
 };
-pub use write::{Catalogued, Draft, DryRun, Editor, VERSION, commit_user};
+pub use write::{Catalogued, Draft, DryRun, Editor, Upload, VERSION, commit_user};
 
 /// An error of Loupe.
 #[derive(Debug, thiserror::Error)]
@@ -186,6 +186,31 @@ pub enum Error {
     /// that is not open for writes.
     #[error("the source is read-only")]
     ReadOnly,
+
+    /// The server is not `zoe serve`: Loupe only reads a classic ZEO
+    /// server, so it has no expert mode there.
+    #[error("{address}: a classic ZEO server, which Loupe only reads")]
+    ClassicServer {
+        /// The address of the settings.
+        address: String,
+    },
+
+    /// A new blob file does not read.
+    #[error("{path}: the file does not read: {source}")]
+    File {
+        /// The path of the file.
+        path: String,
+        /// The error of the system.
+        source: std::io::Error,
+    },
+
+    /// A new blob file is not the file of the dry run: its size or its
+    /// hash changed. The commit wrote nothing.
+    #[error("{path}: the file changed after the dry run")]
+    FileChanged {
+        /// The path of the file.
+        path: String,
+    },
 }
 
 /// The result type of Loupe.

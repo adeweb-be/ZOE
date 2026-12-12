@@ -122,7 +122,7 @@
   "edit.hint.float": "A number, such as 1.5",
   "edit.hint.str": "Text",
   "edit.hint.bytes": "Hex digits, two for each byte",
-  "edit.hint.date": "2024-01-31, or 2024-01-31T12:00:00 for a datetime",
+  "edit.hint.date": "2024-01-31, 2024-01-31T12:00:00 for a datetime, or 12:00:00 for a time",
   "edit.hint.reference": "An oid, such as 0x2a",
   "edit.hint.list": "JSON: a list of typed values",
   "edit.hint.tuple": "JSON: a list of typed values",
@@ -222,8 +222,12 @@
   "error.emptyDescription": "A commit needs a description.",
   "error.conflict": "Another transaction changed {oid} since the pane read it. The commit wrote nothing.",
   "error.readOnly": "The source does not accept writes.",
+  "error.classicServer": "{address} is a classic ZEO server. Loupe only reads it, so expert mode stays off.",
   "error.editRefused": "The editor refuses the change at {at}: {message}",
   "error.file": "Loupe could not read {path}: {message}",
+  "error.fileChanged": "{path} changed after the dry run. The commit wrote nothing. Open the commit dialog again to see the new file.",
+  "error.busy": "A read or a job held the folder too long, so the folder did not open for writes. The commit wrote nothing, and the folder stays open read-only. Stop the jobs, then commit again.",
+  "error.folderClosed": "{path} did not open for writes ({message}), and did not open read-only again. No folder is open. Open the folder again.",
   "error.other": "Unexpected error: {message}",
   "error.shown": "Error: {message}"
 }

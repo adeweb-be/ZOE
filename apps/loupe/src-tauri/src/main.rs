@@ -212,6 +212,9 @@ struct ServerInfo {
     tls: bool,
     /// True when the server registered the connection read-only.
     read_only: bool,
+    /// True when the server is `zoe serve`. Loupe only reads a classic ZEO
+    /// server, so the window shows no expert switch for it.
+    zoe: bool,
     /// The tid of the last transaction at the connect, in ZODB form.
     last_tid: String,
 }
@@ -385,10 +388,10 @@ async fn pick_file(app: AppHandle) -> Result<Option<String>, Failure> {
 }
 
 /// Connect to the server of `settings`. The connection writes only in
-/// expert mode. Close the source that is open first. The connection
-/// registers read-write, and
-/// read-only when the server refuses read-write. The "as of" switch holds
-/// nothing after the connect.
+/// expert mode, and only to `zoe serve`. Close the source that is open
+/// first. The connection registers read-write, and read-only when the
+/// server refuses read-write. The "as of" switch holds nothing after the
+/// connect.
 ///
 /// Keep the settings for the next connect with the store plugin. They hold
 /// the address, the storage and the paths of the TLS files: no key
@@ -418,6 +421,7 @@ async fn connect(
         storage: settings.storage.clone(),
         tls: settings.tls.is_some(),
         read_only: server.read_only(),
+        zoe: server.is_zoe(),
         last_tid: zoe_loupe::tid_repr(last),
     };
     let number = loupe.next_number();

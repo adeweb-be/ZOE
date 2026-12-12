@@ -82,6 +82,11 @@ export interface ServerInfo {
   tls: boolean;
   /** True when the server registered the connection read-only. */
   readOnly: boolean;
+  /**
+   * True when the server is `zoe serve`. Loupe only reads a classic ZEO
+   * server, so the window shows no expert switch for it.
+   */
+  zoe: boolean;
   /** The last transaction at the connect. */
   lastTid: string;
 }
@@ -198,8 +203,8 @@ export type InboundReply =
 /**
  * A value of the editor, with its Python type. An int is decimal text, or
  * hex text after `0x`. Bytes are hex digits. A date is ISO text: a date,
- * or a date and a time for a `datetime`. A reference is an oid. A dict is
- * a list of pairs.
+ * a date and a time for a `datetime`, or a time for a `time`. A reference
+ * is an oid. A dict is a list of pairs.
  */
 export type Typed =
   | { type: "none" }
@@ -237,11 +242,14 @@ export interface Field {
   refused: string | null;
 }
 
-/** A change of one object: edits, a revert, or a new blob file. */
+/**
+ * A change of one object: edits, a revert, or a new blob file. The commit
+ * of a new blob file gives the size and the hash of its dry run.
+ */
 export type ChangeRequest =
   | { kind: "update"; edits: Edit[] }
   | { kind: "revert"; to: string }
-  | { kind: "blob"; file: string };
+  | { kind: "blob"; file: string; size?: number; hash?: string };
 
 /** The catalog that indexes an object. The commit does not reindex it. */
 export interface Catalogued {
@@ -270,6 +278,8 @@ export interface DryRun {
   size: number;
   /** The size of the new blob file, for a blob. */
   blob: number | null;
+  /** The BLAKE3 hash of the new blob file in hex, for a blob. */
+  hash: string | null;
   /** The catalog of the object, when the window has its path. */
   catalog: Catalogued | null;
 }

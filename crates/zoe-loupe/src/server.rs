@@ -17,8 +17,10 @@
 //! The source reads, and writes only through the write path of
 //! [`Editor`](crate::Editor) in expert mode: one transaction for each
 //! commit. A read-only connection cannot switch expert mode on, so it
-//! sends no `tpc_begin`. A lost connection fails each later call with
-//! `Disconnected`. A new `Server::connect` opens a new connection.
+//! sends no `tpc_begin`. Neither can a connection to a classic ZEO
+//! server: [`Server::is_zoe`] tells it. A lost connection fails each later
+//! call with `Disconnected`. A new `Server::connect` opens a new
+//! connection.
 
 use std::future::Future;
 use std::net::ToSocketAddrs;
@@ -33,6 +35,7 @@ use tokio::runtime::Runtime;
 use zoe_client::{Address, Client, Endpoint, Error as ClientError, Options, Tls, TlsOptions};
 use zoe_core::{CurrentRecord, Oid, Tid, ZoeError};
 use zoe_wire::class::{POS_KEY_ERROR, VALUE_ERROR};
+use zoe_wire::extension::SEQUENCES;
 use zoe_wire::{p64, u64_of};
 
 use crate::model::{Revision, note};
@@ -230,6 +233,12 @@ impl Server {
         self.client.read_only()
     }
 
+    /// Tell if the server is `zoe serve`: it accepted the extension that
+    /// the connection declares. Loupe only reads a classic ZEO server.
+    pub fn is_zoe(&self) -> bool {
+        !self.client.extensions().is_empty()
+    }
+
     /// Tell if the connection is open.
     pub fn is_connected(&self) -> bool {
         self.client.is_connected()
@@ -276,17 +285,15 @@ impl Server {
     }
 
     /// Run the commit `call` with the client, and return its tid. The call
-    /// gives `Err(oid)` when the vote merged `oid` and the call aborted. A
-    /// conflict of the vote is `Conflict`.
+    /// gives `Err` with the error of Loupe when it aborted the transaction
+    /// itself, as for a vote that merged a record. A conflict of the vote
+    /// is `Conflict`.
     pub(crate) fn commit_with<F>(&self, call: impl FnOnce(Arc<Client>) -> F) -> Result<Tid>
     where
-        F: Future<Output = std::result::Result<std::result::Result<Tid, Oid>, ClientError>>
-            + Send
-            + 'static,
+        F: Future<Output = std::result::Result<Result<Tid>, ClientError>> + Send + 'static,
     {
         match self.call(call) {
-            Ok(Ok(tid)) => Ok(tid),
-            Ok(Err(oid)) => Err(Error::Conflict { oid, serials: None }),
+            Ok(outcome) => outcome,
             Err(
                 ClientError::Conflict { oid, serials, .. }
                 | ClientError::ReadConflict { oid, serials },
@@ -516,12 +523,14 @@ fn run<T: Send + 'static>(
 }
 
 /// Return the options of the client for `settings`. The client declares
-/// no extension.
+/// the extension `sequences` and calls none of its methods: `zoe serve`
+/// accepts it, and a classic ZEO server refuses the declaration, so the
+/// client tells them apart.
 fn client_options(settings: &Settings) -> Options {
     Options {
         read_only: settings.read_only,
         read_only_fallback: true,
-        extensions: Vec::new(),
+        extensions: vec![SEQUENCES.to_owned()],
         client_label: Some(CLIENT_LABEL.to_owned()),
     }
 }
@@ -629,7 +638,8 @@ mod tests {
         };
         assert!(client_options(&settings).read_only);
         assert_eq!(options.client_label.as_deref(), Some("loupe"));
-        assert!(options.extensions.is_empty());
+        // The declaration only tells `zoe serve` from a classic server.
+        assert_eq!(options.extensions, [SEQUENCES]);
     }
 
     #[test]

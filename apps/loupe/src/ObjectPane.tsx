@@ -193,6 +193,10 @@ export function ObjectPane({
             onCommitted(committed);
           }}
           onConflict={onConflict}
+          onFolderClosed={(failure) => {
+            setReview(null);
+            onError(failure);
+          }}
           onClose={() => setReview(null)}
         />
       )}

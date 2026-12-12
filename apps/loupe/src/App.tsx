@@ -4,8 +4,8 @@
 // object tree and the object pane. The space screen measures the store.
 //
 // Expert mode is off at each open and each connect. A read-only
-// connection has no switch. In expert mode, the object pane shows the
-// editor.
+// connection and a classic ZEO server have no switch. In expert mode, the
+// object pane shows the editor.
 
 import { useEffect, useRef, useState } from "react";
 
@@ -101,16 +101,35 @@ export function App() {
 
   useEffect(() => onConnectionLost(() => setLost(true)), []);
 
+  /** Show that no source is open. */
+  const clearSource = () => {
+    latestMove.current++;
+    setOpened(null);
+    setConnected(null);
+    setLost(false);
+    setRootObject(null);
+    setRootMissing(false);
+    setCurrent(null);
+    setCurrentPath(null);
+    setExpertOn(false);
+    setAsOfTid(null);
+    setAsOfText("");
+  };
+
   /**
    * Show the error of an IPC call. A lost connection shows as the line of
-   * the connection, with its reconnect button.
+   * the connection, with its reconnect button. A folder that a failed
+   * commit closed shows as closed, with the error.
    */
   const fail = (failure: unknown) => {
     if (isKind(failure, "disconnected")) {
       setLost(true);
-    } else {
-      setError(describe(failure));
+      return;
     }
+    if (isKind(failure, "folderClosed")) {
+      clearSource();
+    }
+    setError(describe(failure));
   };
 
   /** Run an IPC call. Show its error, unless a newer request started. */
@@ -204,17 +223,7 @@ export function App() {
   const close = () =>
     run(async () => {
       await disconnect();
-      latestMove.current++;
-      setOpened(null);
-      setConnected(null);
-      setLost(false);
-      setRootObject(null);
-      setRootMissing(false);
-      setCurrent(null);
-      setCurrentPath(null);
-      setExpertOn(false);
-      setAsOfTid(null);
-      setAsOfText("");
+      clearSource();
     });
 
   /**
@@ -527,7 +536,7 @@ export function App() {
             </span>
           </div>
         )}
-        {opened && !(server && server.readOnly) && (
+        {opened && !(server && (server.readOnly || !server.zoe)) && (
           <div className="expert">
             <label>
               <input

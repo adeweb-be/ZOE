@@ -30,7 +30,7 @@ Press "Server", then fill in the dialog, as the `<zoeclient>` section takes thes
 - "Storage": the name of the storage, `1` by default;
 - "TLS": for a server with TLS. Then give the paths of the PEM files: the client certificate, its key when the certificate file does not hold it, and the CA certificates that the server certificate must chain to, a file or a directory. Without CA certificates, Loupe uses those of the system. "Check the server name" checks that the server certificate names the server: the "Server name", or the host of the address.
 
-Press "Connect". Loupe registers read-write first, and read-only when the server refuses: for a certificate of `--tls-read-only-client-ca`, or for a read-only store (see [TLS](server.md#tls) in "Run a server"). The badge beside the address says which: `read-only` or `read-write`. Loupe sends a transaction only for a commit in expert mode (see [Edit an object](#edit-an-object)). A `read-only` connection has no expert mode.
+Press "Connect". Loupe connects as `zoe serve` expects, and also to a classic ZEO server, which it only reads. It registers read-write first, and read-only when the server refuses: for a certificate of `--tls-read-only-client-ca`, or for a read-only store (see [TLS](server.md#tls) in "Run a server"). The badge beside the address says which: `read-only` or `read-write`. Loupe sends a transaction only for a commit in expert mode (see [Edit an object](#edit-an-object)). A `read-only` connection and a classic ZEO server have no expert mode.
 
 Loupe keeps the address, the storage and the paths of the files of the last connect that succeeded, and the dialog starts with them. It keeps no key and no password. A key with a password does not work yet.
 
@@ -56,10 +56,10 @@ The user and the description of a transaction show at most 4 KiB of the record. 
 
 An edit writes to the store directly. It does not go through Plone: the catalog, the event handlers, the workflow and the `modified` date do not change. Use it to repair a value, not to edit content.
 
-1. Check the box "Expert mode". The box is off each time that you open a folder or connect. A `read-only` connection has no box.
+1. Check the box "Expert mode". The box is off each time that you open a folder or connect. A `read-only` connection and a classic ZEO server have no box.
 2. Open the object, and clear the field "As of": the editor works on the last transaction only. Open it by its path when you can, so that the commit dialog finds its catalog.
 3. In the section "Edit" of the pane, type the path of a value in the state, as the pane shows it, such as `/title` or `/subjects/0`, and press "Read". The pane fills in the type and the value. Pick the operation: "set" a value, "add" an item to a list (at an index, or at the end with `-`) or a key to a dict, or "remove" an item or a key. Type the value, then press "Add to the change". A change holds one or more edits of one object.
-4. Press "Review the change". For a blob, press "Replace the blob file" and pick a file instead.
+4. Press "Review the change". For a blob, press "Replace the blob file" and pick a file instead. Do not change the file until the commit ends: the commit reads it again, and when its size or its hash is not the one of the dialog, the commit writes nothing.
 5. The commit dialog shows the diff of the decoded states, the count of the bytes that change and the size of the new record. When another transaction changed the object since the pane read it, the dialog says so. When a catalog indexes the object, a `catalogued` badge names the catalog and its indexes, and the dialog lists the objects to reindex by hand: Loupe does not reindex.
 6. Type a description, then press "Commit".
 
@@ -69,7 +69,9 @@ The types are `none`, `bool`, `int`, `float`, `str`, `bytes` (hex digits), `date
 
 Each commit is one transaction. Its user is `loupe:` and your user name, its description is the one that you typed, and its extension is `{"tool": "loupe", "version": ...}`, so the history shows which changes came from Loupe. When another transaction changed the object since the pane read it, the commit writes nothing and the dialog says so. Close the dialog: the pane shows the new state, and you make the edit again.
 
-On a store folder, the first commit opens the store for writes. Loupe then keeps the lock of a writer until you close the folder, and the badge beside the path shows `writer`. When another process takes the lock between the two opens, the commit fails and Loupe opens the folder read-only again.
+On a store folder, the first commit opens the store for writes. Loupe first checks the change, stops the walks of the folder, and waits at most 10 seconds for the reads. When a read takes longer, the commit writes nothing and the folder stays read-only: commit again. Loupe then keeps the lock of a writer until you close the folder, and the badge beside the path shows `writer`. When another process takes the lock between the two opens, the commit fails and Loupe opens the folder read-only again. When that open fails too, the window shows that no folder is open, with the error: open the folder again.
+
+A revert of a blob holds the old file in memory. On a server, Loupe downloads that file twice: once for the dialog and once for the commit.
 
 ## The space screen
 
@@ -85,4 +87,4 @@ Each measure reads the whole store, so it takes time on a large store. On a serv
 
 ## Not built yet
 
-Loupe does not follow a live store. The editor does not create, delete, move or copy an object, and does not undo a transaction. On a server, it shows no inbound references and does not run the dry run of a pack. A classic ZEO server is not tested yet.
+Loupe does not follow a live store. The editor does not create, delete, move or copy an object, and does not undo a transaction. On a server, it shows no inbound references and does not run the dry run of a pack. Loupe only reads a classic ZEO server, and it is tested only for the refusal of expert mode.

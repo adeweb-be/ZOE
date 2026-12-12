@@ -3,33 +3,41 @@
 //!
 //! An [`Editor`] is a [`Source`] that also writes: a store folder that
 //! [`Folder::into_writer`](crate::Folder::into_writer) opened for writes,
-//! or a server connection that registered read-write. The calls run in
-//! this order:
+//! or a server connection to `zoe serve` that registered read-write. The
+//! calls run in this order:
 //!
-//! 1. `update`, `revert` or `replace_blob` gives a [`Draft`]: the new
-//!    record of one object, from the serial that the pane read.
-//! 2. `dry_run` gives the diff of the decoded states, the bytes that
-//!    change, whether another transaction changed the object since the
-//!    pane read it, and the catalog of the object.
-//! 3. `commit` writes the draft in one transaction with the user
-//!    `loupe:<user>`, the description of the operator and the extension
-//!    `{"tool": "loupe", "version": VERSION}`.
+//! 1. `update`, `revert`, `replace_blob` or `replace_blob_file` gives a
+//!    [`Draft`]: the new record of one object, from the serial that the
+//!    pane read.
+//! 2. `dry_run` or `dry_run_file` gives the diff of the decoded states,
+//!    the bytes that change, whether another transaction changed the
+//!    object since the pane read it, and the catalog of the object.
+//! 3. `commit` or `commit_file` writes the draft in one transaction with
+//!    the user `loupe:<user>`, the description of the operator and the
+//!    extension `{"tool": "loupe", "version": VERSION}`.
 //!
 //! The guards:
 //!
 //! - Expert mode is off at each open. Each call of the write path fails
-//!   with `NotExpert` while it is off. A read-only server connection
-//!   cannot switch it on.
-//! - The commit refuses an empty description before it begins a
-//!   transaction.
+//!   with `NotExpert` while it is off. A read-only server connection, and
+//!   a classic ZEO server, cannot switch it on.
+//! - Each [`Editor::write`] checks expert mode and the description itself,
+//!   before it begins a transaction: an empty description fails with
+//!   `EmptyDescription`.
 //! - The commit stores the draft over the serial that the pane read. A
 //!   change of the object since that serial fails the vote with
 //!   `Conflict`, and the commit writes nothing. A vote that merges the
 //!   record with a later change also fails with `Conflict`: the editor
 //!   never commits a record that the operator did not see. The operator
 //!   reads the new state and makes the edit again.
+//! - A new blob file from a path is an [`Upload`]: its size and its hash
+//!   are those that the dry run read. The commit reads the file again, a
+//!   chunk at a time, and fails with `FileChanged` when the size or the
+//!   hash differs, before the vote.
 
+use std::fs::File;
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use zoe_core::{Oid, Tid, ZoeError};
@@ -45,6 +53,9 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The module and the name of the class of a blob record.
 pub(crate) const BLOB_CLASS: (&str, &str) = ("ZODB.blob", "Blob");
+
+/// The bytes of a new blob file that a read takes at a time.
+const CHUNK: usize = 64 * 1024;
 
 /// Return the user of each commit of Loupe: `loupe:` and the user of the
 /// operating system, from `USER` or `USERNAME`, or `unknown`.
@@ -69,8 +80,131 @@ pub struct Draft {
     pub serial: Tid,
     /// The new record.
     pub record: Vec<u8>,
-    /// The new blob file, for a blob.
+    /// The bytes of the new blob file, for the revert of a blob or a new
+    /// blob file in memory.
     pub blob: Option<Vec<u8>>,
+}
+
+/// A new blob file that a commit reads from its path, with the size and
+/// the BLAKE3 hash that the dry run read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Upload {
+    /// The path of the file.
+    pub path: PathBuf,
+    /// The size of the file in bytes.
+    pub size: u64,
+    /// The BLAKE3 hash of the file, in hex.
+    pub hash: String,
+}
+
+impl Upload {
+    /// Read the file at `path` a chunk at a time, and return it with its
+    /// size and its hash.
+    pub fn read(path: &Path) -> Result<Upload> {
+        let mut reader = Hashing::open(path)?;
+        let mut chunk = vec![0; CHUNK];
+        while reader
+            .read(&mut chunk)
+            .map_err(|source| file_error(path, source))?
+            > 0
+        {}
+        Ok(Upload {
+            path: path.to_owned(),
+            size: reader.size,
+            hash: reader.hasher.finalize().to_hex().to_string(),
+        })
+    }
+
+    /// Read the file again, and fail with `FileChanged` when its size or
+    /// its hash is not the one of this upload.
+    pub fn check(&self) -> Result<()> {
+        let read = Upload::read(&self.path)?;
+        self.matches(read.size, &read.hash)
+    }
+
+    /// Fail with `FileChanged` unless `size` and `hash` are those of this
+    /// upload.
+    fn matches(&self, size: u64, hash: &str) -> Result<()> {
+        if size == self.size && hash == self.hash {
+            Ok(())
+        } else {
+            Err(Error::FileChanged {
+                path: self.path.display().to_string(),
+            })
+        }
+    }
+
+    /// Copy the file into `sink` a chunk at a time, and check its size and
+    /// its hash at the end. A failed write of the sink is `error`.
+    fn copy_into(
+        &self,
+        sink: &mut dyn Write,
+        error: impl Fn(std::io::Error) -> Error,
+    ) -> Result<()> {
+        let mut reader = Hashing::open(&self.path)?;
+        let mut chunk = vec![0; CHUNK];
+        loop {
+            let n = reader
+                .read(&mut chunk)
+                .map_err(|source| file_error(&self.path, source))?;
+            if n == 0 {
+                break;
+            }
+            sink.write_all(&chunk[..n]).map_err(&error)?;
+        }
+        reader.check(self)
+    }
+}
+
+/// The error of a new blob file that does not read.
+fn file_error(path: &Path, source: std::io::Error) -> Error {
+    Error::File {
+        path: path.display().to_string(),
+        source,
+    }
+}
+
+/// A reader of a new blob file that counts and hashes the bytes that it
+/// reads.
+struct Hashing {
+    file: File,
+    size: u64,
+    hasher: blake3::Hasher,
+    /// The error of the last read that failed.
+    failed: Option<std::io::ErrorKind>,
+}
+
+impl Hashing {
+    fn open(path: &Path) -> Result<Hashing> {
+        Ok(Hashing {
+            file: File::open(path).map_err(|source| file_error(path, source))?,
+            size: 0,
+            hasher: blake3::Hasher::new(),
+            failed: None,
+        })
+    }
+
+    /// Fail with `FileChanged` unless the bytes read so far are the file
+    /// of `upload`.
+    fn check(&self, upload: &Upload) -> Result<()> {
+        upload.matches(self.size, self.hasher.finalize().to_hex().as_str())
+    }
+}
+
+impl Read for Hashing {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self.file.read(buf) {
+            Ok(n) => {
+                self.hasher.update(&buf[..n]);
+                self.size += n as u64;
+                Ok(n)
+            }
+            Err(error) => {
+                self.failed = Some(error.kind());
+                Err(error)
+            }
+        }
+    }
 }
 
 /// What a commit of a draft would change.
@@ -102,6 +236,9 @@ pub struct DryRun {
     pub size: u64,
     /// The size of the new blob file, for a blob.
     pub blob: Option<u64>,
+    /// The BLAKE3 hash of the new blob file in hex, for a blob. The commit
+    /// of an [`Upload`] checks the file against it.
+    pub hash: Option<String>,
     /// The catalog that indexes the object, when the dry run has its path.
     pub catalog: Option<Catalogued>,
 }
@@ -146,18 +283,34 @@ pub trait Editor: Source {
     fn expert(&self) -> bool;
 
     /// Switch expert mode on or off. A read-only server connection fails
-    /// with `ReadOnly` and stays off.
+    /// with `ReadOnly`, and a classic ZEO server with `ClassicServer`, and
+    /// both stay off.
     fn set_expert(&self, on: bool) -> Result<()>;
 
     /// Write `draft` in one transaction with the user, the description and
-    /// the extension of Loupe. The description is not empty. A stale
-    /// serial, and a vote that merges the record, fail with `Conflict`,
-    /// and the call writes nothing.
-    fn write(&self, draft: &Draft, description: &str) -> Result<Tid>;
+    /// the extension of Loupe, with the blob file of `upload` when it is
+    /// given. The call fails with `NotExpert` while expert mode is off and
+    /// with `EmptyDescription` for an empty description, before it begins
+    /// a transaction. A stale serial, and a vote that merges the record,
+    /// fail with `Conflict`. A file of `upload` that changed fails with
+    /// `FileChanged`. A failed call writes nothing.
+    fn write(&self, draft: &Draft, upload: Option<&Upload>, description: &str) -> Result<Tid>;
 
     /// Return the bytes of the blob file that `tid` wrote for `oid`, or
     /// `None` when that record has no blob file.
     fn read_blob(&self, oid: Oid, tid: Tid) -> Result<Option<Vec<u8>>>;
+}
+
+/// Fail with `NotExpert` while expert mode is off, then with
+/// `EmptyDescription` for an empty description.
+fn check_commit(expert: bool, description: &str) -> Result<()> {
+    if !expert {
+        return Err(Error::NotExpert);
+    }
+    if description.trim().is_empty() {
+        return Err(Error::EmptyDescription);
+    }
+    Ok(())
 }
 
 impl dyn Editor + '_ {
@@ -220,6 +373,7 @@ impl dyn Editor + '_ {
 
     /// Return the draft that stores the record of the tid `to` of `oid` as
     /// a new record over the serial `from`, with its blob file for a blob.
+    /// The draft holds the bytes of that blob file in memory.
     pub fn revert(&self, oid: Oid, from: Tid, to: Tid) -> Result<Draft> {
         self.check_expert()?;
         let record = self.record(oid, to)?;
@@ -248,6 +402,16 @@ impl dyn Editor + '_ {
     /// the serial `serial`. The record stays as it is. An object that is
     /// not a blob is refused.
     pub fn replace_blob(&self, oid: Oid, serial: Tid, bytes: &[u8]) -> Result<Draft> {
+        let mut draft = self.replace_blob_file(oid, serial)?;
+        draft.blob = Some(bytes.to_vec());
+        Ok(draft)
+    }
+
+    /// Return the draft that gives the blob `oid` a new file from a path,
+    /// over the serial `serial`. The record stays as it is, and the draft
+    /// holds no bytes: `dry_run_file` and `commit_file` take the file as an
+    /// [`Upload`]. An object that is not a blob is refused.
+    pub fn replace_blob_file(&self, oid: Oid, serial: Tid) -> Result<Draft> {
         self.check_expert()?;
         let record = self.record(oid, serial)?;
         if !is_blob(&record) {
@@ -260,13 +424,39 @@ impl dyn Editor + '_ {
             oid,
             serial,
             record,
-            blob: Some(bytes.to_vec()),
+            blob: None,
         })
     }
 
     /// Return what the commit of `draft` would change. With the path of
     /// the object, also return the catalog that indexes it.
     pub fn dry_run(&self, draft: &Draft, path: Option<&str>) -> Result<DryRun> {
+        let blob = draft.blob.as_ref().map(|blob| {
+            let hash = blake3::hash(blob).to_hex().to_string();
+            (blob.len() as u64, hash)
+        });
+        self.review(draft, blob, path)
+    }
+
+    /// Return what the commit of `draft` with the blob file of `upload`
+    /// would change, as `dry_run` does.
+    pub fn dry_run_file(
+        &self,
+        draft: &Draft,
+        upload: &Upload,
+        path: Option<&str>,
+    ) -> Result<DryRun> {
+        self.review(draft, Some((upload.size, upload.hash.clone())), path)
+    }
+
+    /// Return the dry run of `draft` with the size and the hash of its new
+    /// blob file.
+    fn review(
+        &self,
+        draft: &Draft,
+        blob: Option<(u64, String)>,
+        path: Option<&str>,
+    ) -> Result<DryRun> {
         self.check_expert()?;
         let old = self.record(draft.oid, draft.serial)?;
         let refused = |source| Error::Refused {
@@ -288,6 +478,7 @@ impl dyn Editor + '_ {
             }),
             None => None,
         };
+        let (blob, hash) = blob.unzip();
         Ok(DryRun {
             oid: draft.oid,
             serial: draft.serial,
@@ -296,7 +487,8 @@ impl dyn Editor + '_ {
             changes,
             bytes: changed_bytes(&old, &draft.record),
             size: draft.record.len() as u64,
-            blob: draft.blob.as_ref().map(|blob| blob.len() as u64),
+            blob,
+            hash,
             catalog,
         })
     }
@@ -307,11 +499,16 @@ impl dyn Editor + '_ {
     /// object since the pane read it fails with `Conflict`, and the call
     /// writes nothing.
     pub fn commit(&self, draft: &Draft, description: &str) -> Result<Tid> {
-        self.check_expert()?;
-        if description.trim().is_empty() {
-            return Err(Error::EmptyDescription);
-        }
-        self.write(draft, description)
+        check_commit(self.expert(), description)?;
+        self.write(draft, None, description)
+    }
+
+    /// Commit `draft` with the blob file of `upload`, as `commit` does. The
+    /// commit reads the file a chunk at a time, and fails with
+    /// `FileChanged` when its size or its hash is not the one of `upload`.
+    pub fn commit_file(&self, draft: &Draft, upload: &Upload, description: &str) -> Result<Tid> {
+        check_commit(self.expert(), description)?;
+        self.write(draft, Some(upload), description)
     }
 }
 
@@ -374,7 +571,8 @@ impl Editor for Folder {
         Ok(())
     }
 
-    fn write(&self, draft: &Draft, description: &str) -> Result<Tid> {
+    fn write(&self, draft: &Draft, upload: Option<&Upload>, description: &str) -> Result<Tid> {
+        check_commit(self.expert(), description)?;
         if !self.is_writer() {
             return Err(Error::ReadOnly);
         }
@@ -384,13 +582,19 @@ impl Editor for Folder {
             description.as_bytes(),
             &extension_pickle(),
         )?;
-        match &draft.blob {
-            Some(blob) => {
+        match (&draft.blob, upload) {
+            (None, None) => txn.store(draft.oid, draft.serial, &draft.record)?,
+            (Some(blob), None) => {
                 let mut file = store.new_blob_file()?;
                 file.write_all(blob).map_err(ZoeError::Io)?;
                 txn.store_blob(draft.oid, draft.serial, &draft.record, file)?;
             }
-            None => txn.store(draft.oid, draft.serial, &draft.record)?,
+            (None, Some(upload)) => {
+                let mut file = store.new_blob_file()?;
+                upload.copy_into(&mut file, |error| ZoeError::Io(error).into())?;
+                txn.store_blob(draft.oid, draft.serial, &draft.record, file)?;
+            }
+            (Some(_), Some(_)) => return Err(both_blobs()),
         }
         match txn.vote() {
             Ok(()) => {}
@@ -421,6 +625,15 @@ impl Editor for Folder {
     }
 }
 
+/// The refusal of a draft that holds the bytes of a blob file and also
+/// gets an upload.
+fn both_blobs() -> Error {
+    Error::Edit {
+        at: String::new(),
+        reason: "a commit takes the bytes of a blob file or an upload, not both".into(),
+    }
+}
+
 impl Editor for Server {
     fn expert(&self) -> bool {
         self.expert.load(std::sync::atomic::Ordering::SeqCst)
@@ -430,30 +643,54 @@ impl Editor for Server {
         if on && self.read_only() {
             return Err(Error::ReadOnly);
         }
+        if on && !self.is_zoe() {
+            return Err(Error::ClassicServer {
+                address: self.address().to_owned(),
+            });
+        }
         self.expert.store(on, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
 
-    fn write(&self, draft: &Draft, description: &str) -> Result<Tid> {
+    fn write(&self, draft: &Draft, upload: Option<&Upload>, description: &str) -> Result<Tid> {
+        // A read-only connection sends nothing, whatever the other checks.
         if self.read_only() {
             return Err(Error::ReadOnly);
+        }
+        check_commit(self.expert(), description)?;
+        if draft.blob.is_some() && upload.is_some() {
+            return Err(both_blobs());
         }
         let user = commit_user().into_bytes();
         let description = description.as_bytes().to_vec();
         let draft = draft.clone();
+        let mut reader = match upload {
+            Some(upload) => Some((Hashing::open(&upload.path)?, upload.clone())),
+            None => None,
+        };
         self.commit_with(move |client| async move {
             let mut txn = client.begin(&user, &description, &extension_map()).await?;
-            match &draft.blob {
-                Some(blob) => {
-                    txn.store_blob(draft.oid, draft.serial, &draft.record, blob)
-                        .await?
+            let (oid, serial, record) = (draft.oid, draft.serial, &draft.record);
+            match (&draft.blob, &mut reader) {
+                (Some(blob), _) => txn.store_blob(oid, serial, record, blob).await?,
+                (None, Some((reader, upload))) => {
+                    let stored = txn.store_blob_from(oid, serial, record, reader).await;
+                    if let Some(kind) = reader.failed {
+                        let source = std::io::Error::from(kind);
+                        return Ok(Err(file_error(&upload.path, source)));
+                    }
+                    stored?;
+                    if let Err(changed) = reader.check(upload) {
+                        txn.abort().await?;
+                        return Ok(Err(changed));
+                    }
                 }
-                None => txn.store(draft.oid, draft.serial, &draft.record).await?,
+                (None, None) => txn.store(oid, serial, record).await?,
             }
             let resolved = txn.vote_resolved().await?;
             if let Some(&oid) = resolved.first() {
                 txn.abort().await?;
-                return Ok(Err(oid));
+                return Ok(Err(Error::Conflict { oid, serials: None }));
             }
             txn.finish().await.map(Ok)
         })
@@ -488,5 +725,34 @@ mod tests {
             ])
         );
         assert!(commit_user().starts_with("loupe:"));
+    }
+
+    #[test]
+    fn an_upload_reads_its_size_and_hash_and_finds_a_change() {
+        let dir = crate::fresh_dir("upload");
+        let path = dir.join("file");
+        // More than one chunk.
+        let bytes: Vec<u8> = (0..CHUNK * 2 + 7).map(|i| i as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let upload = Upload::read(&path).unwrap();
+        assert_eq!(upload.size, bytes.len() as u64);
+        assert_eq!(upload.hash, blake3::hash(&bytes).to_hex().to_string());
+        upload.check().unwrap();
+        let mut copy = Vec::new();
+        upload
+            .copy_into(&mut copy, |error| ZoeError::Io(error).into())
+            .unwrap();
+        assert_eq!(copy, bytes);
+
+        // One byte changes: the size stays, the hash does not.
+        let mut changed = bytes.clone();
+        changed[CHUNK] ^= 1;
+        std::fs::write(&path, &changed).unwrap();
+        assert!(matches!(upload.check(), Err(Error::FileChanged { .. })));
+        let refused = upload.copy_into(&mut Vec::new(), |error| ZoeError::Io(error).into());
+        assert!(matches!(refused, Err(Error::FileChanged { .. })));
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(upload.check(), Err(Error::File { .. })));
     }
 }

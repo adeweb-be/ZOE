@@ -8,10 +8,13 @@
 //! only:
 //!
 //! - `set` replaces the value. A value equal to the old one, with its
-//!   type, keeps the old node and its bytes. A `datetime` or a `date`
-//!   keeps its class, its memo puts and its time zone: only the bytes of
-//!   its state change. A reference to an object of the same class keeps
-//!   the class node of its persistent id.
+//!   type, keeps the old node and its bytes. A date is the one opaque node
+//!   that the editor changes: the REDUCE of a `datetime.date`,
+//!   `datetime.time` or `datetime.datetime` whose layout
+//!   `value::date_bytes` checks takes a new date in its state bytes
+//!   only, with the same length, and keeps its class, its memo puts, its
+//!   time zone and its fold bit. A reference to an object of the same
+//!   class keeps the class node of its persistent id.
 //! - `add` adds an item to a list, at an index or at the end (`-`), or a
 //!   key to a dict.
 //! - `remove` removes an item of a list or a key of a dict.
@@ -21,6 +24,9 @@
 //!
 //! - a pointer into an opaque node, a REDUCE or a persistent id, or
 //!   through a memo get: the value there is not a value of this place;
+//! - a set or a remove of a value that is an opaque node, other than the
+//!   date above, or that holds one: each other opaque node, and each node
+//!   inside one, stays as it is, byte for byte;
 //! - a value whose memo put a memo get at another place uses, and a value
 //!   inside such a value: the edit would change both places;
 //! - a pointer that names no value.
@@ -29,14 +35,14 @@ mod value;
 
 use std::collections::HashSet;
 
-use zoe_core::Oid;
 use zoe_pickle::opcode::{BINGET, GET, LONG_BINGET, argument_len, memo_index, memo_puts};
-use zoe_pickle::{Batch, Node, Tree};
+use zoe_pickle::{Batch, Node, Resolver, Tree};
 
 pub use value::Typed;
 
 use crate::{Error, text};
-use value::{Classes, Context, DateKind};
+pub(crate) use value::ClassOf;
+use value::{Classes, DateBytes};
 
 /// An edit of the state of an object.
 ///
@@ -208,6 +214,22 @@ fn locate<'t>(tree: &'t Tree, at: &str) -> Result<Located<'t>, String> {
     Ok(located)
 }
 
+/// Return the node at the end of `steps` in `node`.
+fn node_at<'n>(mut node: &'n Node, steps: &[Step]) -> &'n Node {
+    for step in steps {
+        node = match (step, node) {
+            (Step::Put, Node::Put(put)) => &put.value,
+            (Step::Pid, Node::Persistent(pid)) => pid,
+            (Step::Item(i), Node::Tuple(tuple)) => &tuple.items[*i],
+            (Step::Item(i), Node::List(list)) => list.items().nth(*i).expect("the item exists"),
+            (Step::Key(i), Node::Dict(dict)) => &dict.entries().nth(*i).expect("the entry").0,
+            (Step::Value(i), Node::Dict(dict)) => &dict.entries().nth(*i).expect("the entry").1,
+            (step, node) => unreachable!("the step {step:?} does not apply to {node:?}"),
+        };
+    }
+    node
+}
+
 /// Return the node at the end of `steps` in `state`.
 fn node_mut<'n>(mut node: &'n mut Node, steps: &[Step]) -> &'n mut Node {
     for step in steps {
@@ -317,9 +339,6 @@ fn check_shared(
     Ok(())
 }
 
-/// The classes of the records of other objects, for new references.
-pub(crate) type ClassOf<'a> = dyn Fn(Oid) -> Result<Option<(String, String)>, String> + 'a;
-
 /// Apply `edits` in order to the record `record`, and return the new
 /// record. Each edit sees the record that the edits before it give.
 pub(crate) fn apply(
@@ -367,21 +386,33 @@ fn set(
     if value::same(&resolver, located.node, value, classes, 0) {
         return Ok(());
     }
-    // A date keeps its class, its memo puts and its time zone.
-    if let Typed::Date(text) = value
-        && let Node::Opaque(opaque) = located.node.value()
+    // A date of a checked layout changes in place: only its state bytes,
+    // with the same length and its fold bit. The class, the memo puts and
+    // the time zone stay.
+    if let Node::Opaque(opaque) = located.node.value()
         && let Some(date) = value::date_bytes(opaque, classes)
     {
-        let state_bytes = value::parse_date(date.kind, text)?;
-        // The puts before the state keep their place and their value.
-        let kept = memo_puts(&opaque.bytes[..date.offset]);
-        check_shared(tree, at, located.node, &located.holders, &kept)?;
+        let Typed::Date(text) = value else {
+            return Err(format!(
+                "{at}: the value is a date, an opaque node that takes only a new date"
+            ));
+        };
+        let state_bytes = date.parse(opaque, text)?;
+        check_shared(
+            tree,
+            at,
+            located.node,
+            &located.holders,
+            &date_kept(opaque, &date),
+        )?;
         let Node::Opaque(opaque) = value_mut(node_mut(state, &located.steps)) else {
             unreachable!("the steps lead to the same node")
         };
         opaque.bytes[date.offset..date.offset + state_bytes.len()].copy_from_slice(&state_bytes);
         return Ok(());
     }
+    // Any other opaque node stays as it is.
+    check_opaque(&resolver, at, located.node)?;
     // A reference to an object of the same class keeps the class.
     if let Typed::Reference(text) = value
         && same_class(tree, state, at, &located, text, class_of)?
@@ -389,13 +420,31 @@ fn set(
         return Ok(());
     }
     // Replace the whole value, with its memo puts.
-    let context = Context {
-        class_of,
-        date: date_kind(&resolver, located.node, classes),
-    };
-    let new = value::node(value, &context, 0)?;
+    let new = value::node(value, class_of, 0)?;
     check_shared(tree, at, located.node, &located.holders, &[])?;
     *node_mut(state, &located.steps) = new;
+    Ok(())
+}
+
+/// The memo indexes that the opaque bytes of a date put on values that
+/// its new state does not change: the class and the time zone.
+fn date_kept(opaque: &zoe_pickle::Opaque, date: &DateBytes) -> Vec<u32> {
+    memo_puts(&opaque.bytes)
+        .into_iter()
+        .filter(|index| !date.changed_puts.contains(index))
+        .collect()
+}
+
+/// Refuse a change of `node` at `at` when it is an opaque node, also
+/// through a memo get, or holds one. The editor never replaces or
+/// removes an opaque node.
+fn check_opaque(resolver: &Resolver<'_>, at: &str, node: &Node) -> Result<(), String> {
+    let is_opaque = |node: &Node| matches!(node, Node::Opaque(_));
+    if resolver.resolve(node).is_some_and(is_opaque) || node.walk().any(is_opaque) {
+        return Err(format!(
+            "{at}: the value is or holds an opaque node, which Loupe does not replace"
+        ));
+    }
     Ok(())
 }
 
@@ -457,18 +506,6 @@ fn same_class(
     Ok(true)
 }
 
-/// The kind of the date that `node` holds, if any.
-fn date_kind(
-    resolver: &zoe_pickle::Resolver<'_>,
-    node: &Node,
-    classes: &Classes,
-) -> Option<DateKind> {
-    match resolver.resolve(node)? {
-        Node::Opaque(opaque) => value::date_bytes(opaque, classes).map(|date| date.kind),
-        _ => None,
-    }
-}
-
 /// Split `at` into the pointer of its parent and its last segment.
 fn parent(at: &str) -> Result<(&str, String), String> {
     let (parent, last) = at
@@ -513,11 +550,7 @@ fn add(
 ) -> Result<(), String> {
     let (parent_at, last) = parent(at)?;
     let (steps, node) = container(tree, at, parent_at)?;
-    let context = Context {
-        class_of,
-        date: None,
-    };
-    let new = value::node(value, &context, 0)?;
+    let new = value::node(value, class_of, 0)?;
     let resolver = tree.resolver();
     match node {
         Node::List(list) => {
@@ -605,7 +638,22 @@ fn remove(tree: &Tree, state: &mut Node, at: &str) -> Result<(), String> {
         Step::Item(i) | Step::Key(i) | Step::Value(i) => *i,
         _ => return Err(format!("{at}: only an item of a list or a dict can go")),
     };
-    check_shared(tree, at, located.node, &located.holders, &[])?;
+    // The item goes, or the key and the value of the entry.
+    let removed: Vec<&Node> = match node_at(tree.state(), steps) {
+        Node::List(list) => list.items().nth(index).into_iter().collect(),
+        Node::Dict(dict) => dict
+            .entries()
+            .nth(index)
+            .into_iter()
+            .flat_map(|(key, value)| [key, value])
+            .collect(),
+        _ => return Err(format!("{at}: only an item of a list or a dict can go")),
+    };
+    let resolver = tree.resolver();
+    for node in removed {
+        check_opaque(&resolver, at, node)?;
+        check_shared(tree, at, node, &located.holders, &[])?;
+    }
     match node_mut(state, steps) {
         Node::List(list) => remove_at(&mut list.initial, &mut list.batches, index),
         Node::Dict(dict) => remove_at(&mut dict.initial, &mut dict.batches, index),
@@ -648,7 +696,19 @@ pub(crate) fn field(record: &[u8], at: &str) -> crate::Result<Field> {
     let classes = Classes::scan(record);
     let located = locate(&tree, at).map_err(refused)?;
     let resolver = tree.resolver();
-    let refused = check_shared(&tree, at, located.node, &located.holders, &[]).err();
+    let date = match located.node.value() {
+        Node::Opaque(opaque) => value::date_bytes(opaque, &classes).map(|date| (opaque, date)),
+        _ => None,
+    };
+    let refused = match date {
+        Some((opaque, date)) => {
+            let kept = date_kept(opaque, &date);
+            check_shared(&tree, at, located.node, &located.holders, &kept)
+        }
+        None => check_opaque(&resolver, at, located.node)
+            .and_then(|()| check_shared(&tree, at, located.node, &located.holders, &[])),
+    }
+    .err();
     let value = value::typed(&resolver, located.node, &classes);
     let kind = match (&value, resolver.resolve(located.node)) {
         (Some(Typed::None), _) => "none",
@@ -775,5 +835,130 @@ mod tests {
         assert_eq!(field.kind, "date");
         assert_eq!(field.value, Some(Typed::Date("2025-06-07T08:09:10".into())));
         assert_eq!(field.refused, None);
+    }
+
+    #[test]
+    fn a_date_keeps_its_fold_bit_and_its_time_zone() {
+        // `{"w": <a datetime with the fold and the time zone of pytz>, "v":
+        // <a datetime that gets the class and the time zone of "w">}`.
+        let state = |w: &[u8]| {
+            [
+                &b"}q\x01(X\x01\x00\x00\x00wq\x02cdatetime\ndatetime\nq\x03C\n"[..],
+                w,
+                b"q\x04cpytz\n_UTC\nq\x05)Rq\x06\x86q\x07Rq\x08",
+                b"X\x01\x00\x00\x00vq\x09h\x03C\n\x07\xe8\x01\x02\x03\x04\x05\x00\x00\x06",
+                b"q\x0ah\x06\x86q\x0bRq\x0cu",
+            ]
+            .concat()
+        };
+        // The high bit of the month is the fold.
+        let old = record(&state(b"\x07\xe8\x81\x02\x03\x04\x05\x00\x00\x06"));
+        assert_eq!(
+            field(&old, "/w").unwrap().value,
+            Some(Typed::Date("2024-01-02T03:04:05.000006".into()))
+        );
+        // The put of the time zone is shared, and stays in its place.
+        let new = edit(
+            &old,
+            &[set("/w", Typed::Date("2025-06-07T08:09:10".into()))],
+        )
+        .unwrap();
+        assert_eq!(
+            new,
+            record(&state(b"\x07\xe9\x86\x07\x08\x09\x0a\x00\x00\x00"))
+        );
+        let field = field(&new, "/w").unwrap();
+        assert_eq!(field.value, Some(Typed::Date("2025-06-07T08:09:10".into())));
+        assert_eq!(field.refused, None);
+        // The second date changes in place too.
+        let both = edit(
+            &new,
+            &[set("/v", Typed::Date("2023-04-05T06:07:08".into()))],
+        )
+        .unwrap();
+        assert!(
+            both.windows(10)
+                .any(|w| w == b"\x07\xe7\x04\x05\x06\x07\x08\x00\x00\x00")
+        );
+        assert_eq!(both.len(), new.len());
+    }
+
+    #[test]
+    fn an_opaque_node_is_never_replaced_or_removed() {
+        // `{"o": <an opaque REDUCE>, "l": [<an opaque REDUCE>], "d": <a
+        // date>, "u": <a date whose state is also its second argument>,
+        // "n": None}`.
+        let old = record(
+            &[
+                &b"}q\x01(X\x01\x00\x00\x00ocopaque\nThing\n)R"[..],
+                b"X\x01\x00\x00\x00l]copaque\nThing\n)Ra",
+                b"X\x01\x00\x00\x00dcdatetime\ndate\nC\x04\x07\xe9\x06\x07\x85R",
+                b"X\x01\x00\x00\x00ucdatetime\ndate\nC\x04\x07\xe9\x06\x07q\x10h\x10\x86R",
+                b"X\x01\x00\x00\x00nNu",
+            ]
+            .concat(),
+        );
+        let date = || Typed::Date("2024-01-02".into());
+        for refused in [
+            set("/o", Typed::None),
+            set("/o", date()),
+            set("/l", Typed::List(Vec::new())),
+            set("/d", Typed::None),
+            set("/d", Typed::Str("2024-01-02".into())),
+            set("/u", date()),
+            Edit::Remove { at: "/o".into() },
+            Edit::Remove { at: "/l/0".into() },
+            Edit::Remove { at: "/d".into() },
+        ] {
+            let result = edit(&old, std::slice::from_ref(&refused));
+            assert!(matches!(result, Err(Error::Edit { .. })), "{refused:?}");
+        }
+        for at in ["/o", "/l", "/u"] {
+            assert!(field(&old, at).unwrap().refused.is_some(), "{at}");
+        }
+        assert_eq!(field(&old, "/d").unwrap().refused, None);
+        // A new date is a new node: no opaque node of the record changes.
+        let new = edit(
+            &old,
+            &[
+                set("/n", date()),
+                Edit::Add {
+                    at: "/t".into(),
+                    value: Typed::Date("08:09".into()),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            field(&new, "/n").unwrap().value,
+            Some(Typed::Date("2024-01-02".into()))
+        );
+        assert_eq!(
+            field(&new, "/t").unwrap().value,
+            Some(Typed::Date("08:09:00".into()))
+        );
+        assert!(new.starts_with(&old[..old.len() - 9]));
+    }
+
+    #[test]
+    fn the_diff_of_a_one_value_edit_has_one_change_at_its_pointer() {
+        // `{"a": 1, "b": [1, 2], "c": "x", "d": {"e": None}}`.
+        let old = record(
+            b"}q\x01(X\x01\x00\x00\x00aK\x01X\x01\x00\x00\x00b](K\x01K\x02eX\x01\x00\x00\x00cX\x01\x00\x00\x00xX\x01\x00\x00\x00d}X\x01\x00\x00\x00eNsu",
+        );
+        let before = zoe_pickle::decode_record(&old).unwrap();
+        for (at, value) in [
+            ("/a", Typed::Int("5".into())),
+            ("/b/1", Typed::Int("3".into())),
+            ("/b", Typed::None),
+            ("/c", Typed::Str("y".into())),
+            ("/d/e", Typed::Bool(true)),
+        ] {
+            let new = edit(&old, &[set(at, value)]).unwrap();
+            let after = zoe_pickle::decode_record(&new).unwrap();
+            let changes = crate::diff::diff(&before, &after);
+            assert_eq!(changes.len(), 1, "{at}: {changes:?}");
+            assert_eq!(changes[0].path, at);
+        }
     }
 }

@@ -58,11 +58,25 @@ pub(crate) enum Failure {
     },
     /// The source cannot write: a read-only connection.
     ReadOnly,
+    /// The server at `address` is a classic ZEO server, which Loupe only
+    /// reads, so expert mode stays off.
+    ClassicServer { address: String },
     /// The editor refuses the change at the pointer `at`. `message` gives
     /// the reason.
     EditRefused { at: String, message: String },
     /// The file of a new blob does not read.
     File { path: String, message: String },
+    /// The file of a new blob is not the file of the dry run: its size or
+    /// its hash changed. The commit wrote nothing.
+    FileChanged { path: String },
+    /// A read or a job held the folder past the wait of the open for
+    /// writes. The commit wrote nothing, and the folder stays open for
+    /// reads.
+    Busy,
+    /// The folder at `path` opened neither for writes nor for reads again,
+    /// so no folder is open. `message` is the text of the error of the open
+    /// for writes.
+    FolderClosed { path: String, message: String },
     /// Another error. `message` is the text of the error, for a report.
     Other { message: String },
 }
@@ -114,6 +128,12 @@ impl From<Error> for Failure {
                 at,
                 message: reason,
             },
+            Error::ClassicServer { address } => Failure::ClassicServer { address },
+            Error::File { path, source } => Failure::File {
+                path,
+                message: source.to_string(),
+            },
+            Error::FileChanged { path } => Failure::FileChanged { path },
             other => Failure::other(other),
         }
     }
@@ -221,5 +241,35 @@ mod tests {
                 serde_json::json!({ "kind": kind })
             );
         }
+    }
+
+    #[test]
+    fn a_failure_of_a_new_blob_file_names_its_path() {
+        let failure = Failure::from(Error::FileChanged {
+            path: "/tmp/new.bin".into(),
+        });
+        assert_eq!(
+            serde_json::to_value(failure).unwrap(),
+            serde_json::json!({"kind": "fileChanged", "path": "/tmp/new.bin"})
+        );
+        let failure = Failure::from(Error::File {
+            path: "/tmp/new.bin".into(),
+            source: std::io::Error::from_raw_os_error(2),
+        });
+        assert_eq!(
+            serde_json::to_value(failure).unwrap()["kind"],
+            serde_json::json!("file")
+        );
+        let failure = Failure::from(Error::ClassicServer {
+            address: "127.0.0.1:8100".into(),
+        });
+        assert_eq!(
+            serde_json::to_value(failure).unwrap(),
+            serde_json::json!({"kind": "classicServer", "address": "127.0.0.1:8100"})
+        );
+        assert_eq!(
+            serde_json::to_value(Failure::Busy).unwrap(),
+            serde_json::json!({"kind": "busy"})
+        );
     }
 }

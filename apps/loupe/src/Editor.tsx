@@ -316,6 +316,11 @@ interface DialogProps {
   onCommitted: (committed: Committed) => void;
   /** The commit met a conflict. The pane reads the object again. */
   onConflict: () => void;
+  /**
+   * The folder opened neither for writes nor for reads again, so no
+   * source is open. The window shows the folder as closed.
+   */
+  onFolderClosed: (failure: unknown) => void;
   onClose: () => void;
 }
 
@@ -326,6 +331,7 @@ export function CommitDialog({
   path,
   onCommitted,
   onConflict,
+  onFolderClosed,
   onClose,
 }: DialogProps) {
   const [dry, setDry] = useState<DryRun | null>(null);
@@ -350,12 +356,20 @@ export function CommitDialog({
   const confirm = async () => {
     setBusy(true);
     setFailure(null);
+    // The commit of a new blob file checks that the file is the one of
+    // the dry run: its size and its hash.
+    const change: ChangeRequest =
+      request.kind === "blob" && dry !== null
+        ? { ...request, size: dry.blob ?? undefined, hash: dry.hash ?? undefined }
+        : request;
     try {
-      onCommitted(await commit(object.oid, object.serial, request, description));
+      onCommitted(await commit(object.oid, object.serial, change, description));
     } catch (error) {
       if (isKind(error, "conflict")) {
         setConflict(true);
         onConflict();
+      } else if (isKind(error, "folderClosed")) {
+        onFolderClosed(error);
       } else {
         setFailure(describe(error));
       }
