@@ -121,6 +121,26 @@ zoe backup --path var/zoe --to backups/zoe --encryption-key-file /run/keys/zoe.k
 zoe restore --from backups/zoe --path var/zoe-encrypted --encryption-key-file /run/keys/zoe.key
 ```
 
+### A restore under a new key
+
+`zoe restore` takes a second key, the key of the new store, from `--new-key-file`, `--new-key-command` or the variables `ZOE_NEW_ENCRYPTION_KEY_FILE`, `ZOE_NEW_ENCRYPTION_KEY_COMMAND` and `ZOE_NEW_ENCRYPTION_KEY`, as `zoe rekey` takes its new key. With a new key, the key of the dumps opens the sealed dumps only, and the new key alone wraps the data key of the new store. This is the way to a new data key after a key leaked (see [A new wrapping key](encryption.md#a-new-wrapping-key)):
+
+```sh
+zoe restore --from backups/zoe --path var/zoe-new --encryption-key-file /run/keys/zoe.key --new-key-file /run/keys/new.key
+```
+
+| Dumps | Key of the dumps | New key | New store |
+| --- | --- | --- | --- |
+| sealed | A | B | encrypted under B |
+| sealed | A | none | encrypted under A |
+| sealed | none | any | the command fails with 1: the dumps need their key |
+| plain | none | B | encrypted under B |
+| plain | A | none | encrypted under A |
+| plain | A | B | the command fails with 1: plain dumps take no key of the dumps |
+| plain | none | none | plain |
+
+Every refusal comes before the command writes anything, and a refused restore makes nothing at the target. A wrong key of the dumps fails with 1, and the message gives the key id that the dumps need and the key id of the key given. A new key equal to the key of the dumps is the restore without a new key. `--new-key-file` and `--new-key-command` together are a usage error, and two variables of the new key fail with 1.
+
 ### One kind of dump and one key in a chain
 
 A backup directory holds one kind of dump, plain or sealed, and dumps under one key. A backup of an encrypted store into a directory of plain dumps fails, and so does a backup of a plain store into a directory of sealed dumps. After `zoe rekey`, the next backup into the directory of the old key fails, also when nothing is new. It writes nothing, and the message gives both key ids:

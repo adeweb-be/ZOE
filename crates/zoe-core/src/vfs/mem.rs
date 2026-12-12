@@ -805,7 +805,7 @@ struct MemReadFile {
 
 impl Read for MemReadFile {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let state = self.vfs.lock();
+        let mut state = self.vfs.lock();
         state.alive()?;
         let bytes = state
             .files
@@ -815,6 +815,7 @@ impl Read for MemReadFile {
         let n = rest.len().min(buf.len());
         buf[..n].copy_from_slice(&rest[..n]);
         self.offset += n;
+        state.bytes_read += n as u64;
         Ok(n)
     }
 }
@@ -1078,6 +1079,10 @@ mod tests {
         // A read past the end fails and counts nothing.
         assert!(file.read(4, &mut out).is_err());
         assert_eq!(vfs.bytes_read(), 4);
+        // A read of a whole file counts too.
+        let mut whole = Vec::new();
+        vfs.read_file("f").unwrap().read_to_end(&mut whole).unwrap();
+        assert_eq!(vfs.bytes_read(), 4 + 6);
         // An image starts a fresh count.
         assert_eq!(vfs.crash_images().pop().unwrap().vfs().bytes_read(), 0);
     }

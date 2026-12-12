@@ -101,7 +101,7 @@ On Kubernetes, mount the key from a secret as a file, and give its path. A secre
 | `zoe verify`, `zoe pack`, `zoe rename-class`, `zoe export`, `zoe mcp`, `zoe fork` | needed: they read the pickles |
 | `zoe convert` | with `--from-data-fs`, a key makes the new store encrypted; with `--to-data-fs`, the store needs its key and the `Data.fs` is plain |
 | `zoe backup`, `zoe verify --backup` | needed: the dumps of an encrypted store are sealed (see [Backup and restore](backup-restore.md#an-encrypted-store)) |
-| `zoe restore` | with a key, the new store is encrypted; sealed dumps need the key that made them |
+| `zoe restore` | with a key, the new store is encrypted; sealed dumps need the key that made them. With a new key (`--new-key-file` or `--new-key-command`, as for `zoe rekey`), the new key alone seals the new store, and the key opens the sealed dumps only |
 | `zoe rekey` | the current key and the new key |
 | `zoe scrub` | none: it checks the stored bytes of the frames and of the blob files, and opens no seal. Without the key, it checks the outer frame of a kept revision and of a row of a retention window, and does not read the sealed blob file of a kept revision |
 | `zoe migrate` | none: it reads the format of the store first |
@@ -132,7 +132,15 @@ zoe rekey --path var/zoe --encryption-key-file /etc/zoe/zoe.key --new-key-file /
 
 After it, the store opens with the new key only. A fork has one row in each folder: run `zoe rekey` on the fork and on each base.
 
-`zoe rekey` does not revoke a key that leaked. The data key stays the same, and the old row stays in the free pages of the database file and in each copy of the folder. A holder of the old key and of such a copy gets the data key. After a leak, make a new data key: restore the dumps of the store into a new store, with the key that made them, then give the new store a new key with `zoe rekey`. Remove the old store, its dumps and their copies. The restore wraps the new data key under the leaked key first, and `zoe rekey` leaves that row in the free pages of the new database file, until redb writes over them. So keep the new folder and its copies away from a holder of the leaked key until then.
+`zoe rekey` does not revoke a key that leaked. The data key stays the same, and the old row stays in the free pages of the database file and in each copy of the folder. A holder of the old key and of such a copy gets the data key. After a leak, make a new data key: restore the dumps of the store into a new store, with the key that made the dumps as the key of the dumps, and a new key as the key of the new store:
+
+```sh
+openssl rand -hex 32 > /etc/zoe/new.key
+zoe restore --from var/dumps --path var/zoe-new --encryption-key-file /etc/zoe/zoe.key --new-key-file /etc/zoe/new.key
+zoe verify --path var/zoe-new --encryption-key-file /etc/zoe/new.key
+```
+
+The old key opens the dumps and nothing else: the restore makes a new data key and wraps it under the new key only, so no row of the new store is under the old key. The new store opens with the new key, and not with the old one. Then destroy the old key, the old store folder, its dumps and every copy of them, and start a new chain of dumps of the new store in a new backup directory. The variables `ZOE_NEW_ENCRYPTION_KEY_FILE`, `ZOE_NEW_ENCRYPTION_KEY_COMMAND` and `ZOE_NEW_ENCRYPTION_KEY` give the new key too, as for `zoe rekey`.
 
 ## What stays plain
 
@@ -168,7 +176,7 @@ ZODB in the process needs plain files: it opens the path that `loadBlob` gives, 
 - `temporaryDirectory()` is its subdirectory `tmp`. `storeBlob` seals the file that ZODB wrote there into the store, and keeps the file as the plain copy of the blob, under the same bound.
 - The directory stays after the close of the storage: `loadBlob` of a closed storage gives a copy that the directory holds. The directory goes when Python frees the storage. A process that crashes leaves its directory, and the next open of an encrypted store in the same place removes it.
 
-Put `plain-blob-dir` on a file system in memory, as `$XDG_RUNTIME_DIR` is on most Linux systems: a directory on a disk puts plain blob bytes on that disk. macOS and most containers have no `$XDG_RUNTIME_DIR`. There, the open of an encrypted store that holds blobs raises `StorageError`, which names `plain-blob-dir`, and a store without blobs raises it at its first blob. A fork counts the blobs of its base.
+Put `plain-blob-dir` on a file system in memory, as `$XDG_RUNTIME_DIR` is on most Linux systems: a directory on a disk puts plain blob bytes on that disk. macOS and most containers have no `$XDG_RUNTIME_DIR`. There, the open of an encrypted store that holds blobs raises `StorageError`, which names `plain-blob-dir`, and a store without blobs raises it at its first blob. A fork counts the blobs of its base. `Storage.fork` gives the fork the `plain_blob_dir` of its storage, and the fork makes a plain blob directory of its own there.
 
 ```
 <zoe>

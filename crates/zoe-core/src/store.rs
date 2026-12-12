@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::backend::{Backend, BlobRecord, RecordEncoding, Walk};
-use crate::blob::{self, BlobFile, BlobReader, BlobStore, PendingBlob};
+use crate::blob::{self, BlobFile, BlobReader, BlobStore, CheckedBlob, PendingBlob};
 use crate::clock::{Clock, SystemClock};
 use crate::commit::{GroupCommit, StagingArea, Txn};
 use crate::crypt::{self, Given, WrappingKey};
@@ -1846,16 +1846,39 @@ impl Store {
     }
 
     /// Read the whole blob that `tid` wrote for `oid`, and check its size
-    /// and its BLAKE3 hash. A mismatch is `CorruptBlob`.
+    /// and its BLAKE3 hash. A mismatch is `CorruptBlob`. The call reads the
+    /// blob file once, as `check_blob` does.
     pub fn verify_blob(&self, oid: Oid, tid: Tid) -> Result<()> {
-        let mut reader = self.open_blob(oid, tid)?;
-        match io::copy(&mut reader, &mut io::sink()) {
-            Ok(_) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                Err(ZoeError::CorruptBlob { oid, tid })
-            }
-            Err(e) => Err(e.into()),
-        }
+        self.check_blob(oid, tid).map(drop)
+    }
+
+    /// Read the whole blob that `tid` wrote for `oid` once, and check its
+    /// size and its BLAKE3 hash. A mismatch is `CorruptBlob`. Give the
+    /// checked blob to `open_checked_blob` to read it.
+    ///
+    /// On an encrypted store, the same read checks the stored bytes of the
+    /// sealed file (the magic, the length and the trailer) and opens each
+    /// chunk. A file that fails is `CorruptBlob`.
+    pub fn check_blob(&self, oid: Oid, tid: Tid) -> Result<CheckedBlob> {
+        let record = self.blob_record(oid, tid)?;
+        self.backend.blob_store(tid).check(oid, tid, record)
+    }
+
+    /// Open the blob that `check_blob` checked, as `open_blob` does. So a
+    /// check and a read of the blob read its file twice.
+    ///
+    /// On an encrypted store, the open checks no trailer, because the
+    /// check did. A sealed file whose head is not the head that the check
+    /// read is `CorruptBlob`. The reader opens each chunk under the key of
+    /// the checked file before it gives its bytes, so a file that changed
+    /// after the check fails the read before it gives a changed byte.
+    ///
+    /// The open reads the blob record again, so a blob that a pack removed
+    /// after the check is `NotFound`, as for `open_blob`.
+    pub fn open_checked_blob(&self, checked: &CheckedBlob) -> Result<BlobReader> {
+        let (oid, tid) = checked.key();
+        self.blob_record(oid, tid)?;
+        self.backend.blob_store(tid).checked_reader(checked)
     }
 
     /// Return the path of the blob file that `tid` wrote for `oid`. The

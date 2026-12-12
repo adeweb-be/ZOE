@@ -53,7 +53,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::backend::{BeforeSync, BlobRecord};
-use crate::crypt::{self, OpenReader, SealWriter};
+use crate::crypt::{self, CheckReader, OpenReader, SealWriter};
 use crate::error::{Result, ZoeError};
 use crate::format::blob::{
     BLOB_DIR, LAYOUT, LAYOUT_FILE, NEW_LAYOUT_FILE, TMP_DIR, blob_name, decode_intent_in,
@@ -74,7 +74,7 @@ mod recover;
 mod tests;
 
 pub(crate) use dir::{ReadOnlyDir, Relocated};
-pub use file::{BlobFile, BlobReader};
+pub use file::{BlobFile, BlobReader, CheckedBlob};
 pub(crate) use file::{PendingBlob, Sink};
 
 /// The blob files of a store.
@@ -728,6 +728,79 @@ impl BlobStore {
         })
     }
 
+    /// Read the whole blob file of `oid` at `tid`, whose blob record is
+    /// `record`, once, and check the size and the BLAKE3 hash of the blob.
+    /// A mismatch is a corrupt blob. On an encrypted store, the same read
+    /// checks the stored bytes of the file (the magic, the length and the
+    /// trailer) and opens each chunk. The result keeps the head of the
+    /// sealed file.
+    pub(crate) fn check(&self, oid: Oid, tid: Tid, record: BlobRecord) -> Result<CheckedBlob> {
+        let corrupt = || ZoeError::CorruptBlob { oid, tid };
+        let mut checked = CheckedBlob {
+            oid,
+            tid,
+            record,
+            head: None,
+        };
+        if !self.frames.is_sealed() {
+            let mut reader = self.reader(oid, tid, record)?;
+            io::copy(&mut reader, &mut io::sink()).map_err(|e| read_error(e, oid, tid))?;
+            return Ok(checked);
+        }
+        let key = self.frames.key().ok_or(ZoeError::KeyRequired)?;
+        let mut stored = CheckReader::new(self.stored(oid, tid)?, &BLOB_MAGIC, BLOB_HEAD_LEN);
+        let mut head = [0; BLOB_HEAD_LEN];
+        stored
+            .read_exact(&mut head)
+            .map_err(|e| read_error(e, oid, tid))?;
+        let salt = sealed_salt(&head).ok_or_else(corrupt)?;
+        let len = sealed_blob_len(record.size);
+        let body = len - (BLOB_HEAD_LEN + TRAILER_LEN) as u64;
+        let mut chunks = OpenReader::new(stored, key.blob_file_key(&salt), head.to_vec(), body, 0)
+            .map_err(|e| read_error(e, oid, tid))?;
+        let mut hasher = blake3::Hasher::new();
+        let size = io::copy(&mut chunks, &mut hasher).map_err(|e| read_error(e, oid, tid))?;
+        let stored = chunks
+            .into_inner()
+            .finish()
+            .map_err(|e| read_error(e, oid, tid))?;
+        let intact = stored.sound
+            && stored.len == len
+            && size == record.size
+            && *hasher.finalize().as_bytes() == record.hash;
+        if !intact {
+            return Err(corrupt());
+        }
+        checked.head = Some(head);
+        Ok(checked)
+    }
+
+    /// Open the blob that `checked` names, as `reader` does. On an
+    /// encrypted store, the call reads the file once more and checks no
+    /// trailer: `check` did. A file whose head is not the head that
+    /// `check` read is a corrupt blob, so the reader opens each chunk under
+    /// the key of the checked file before it gives its bytes.
+    pub(crate) fn checked_reader(&self, checked: &CheckedBlob) -> Result<BlobReader> {
+        let CheckedBlob {
+            oid,
+            tid,
+            record,
+            head,
+        } = *checked;
+        let file: Box<dyn Read + Send> = match head {
+            None => self.stored(oid, tid)?,
+            Some(head) => Box::new(self.open_chunks(oid, tid, record.size, 0, Some(&head))?),
+        };
+        Ok(BlobReader {
+            file,
+            hasher: Some(blake3::Hasher::new()),
+            record,
+            read: 0,
+            oid,
+            tid,
+        })
+    }
+
     /// Return the stored bytes of the blob file of `oid` at `tid`. The
     /// waiting blobs go into their place first. A missing file is a
     /// corrupt blob.
@@ -744,9 +817,8 @@ impl BlobStore {
     /// The call reads the whole file once and checks its stored bytes
     /// before it opens a seal: the magic, the length of a sealed blob of
     /// `size` bytes and the trailer. A file that fails is a corrupt blob.
-    /// Then it reads the file again and gives the reader of its chunks,
-    /// which opens each chunk under the key of the salt of the file before
-    /// it gives its bytes.
+    /// Then it reads the file again and gives the reader of its chunks, as
+    /// `open_chunks` does.
     fn open_sealed(
         &self,
         oid: Oid,
@@ -754,18 +826,37 @@ impl BlobStore {
         size: u64,
         first: u64,
     ) -> Result<OpenReader<Box<dyn Read + Send>>> {
-        let corrupt = || ZoeError::CorruptBlob { oid, tid };
-        let key = self.frames.key().ok_or(ZoeError::KeyRequired)?;
         let checked = crypt::check_stream(self.stored(oid, tid)?, &BLOB_MAGIC, BLOB_HEAD_LEN)?;
         if !checked.sound || checked.len != sealed_blob_len(size) {
-            return Err(corrupt());
+            return Err(ZoeError::CorruptBlob { oid, tid });
         }
+        self.open_chunks(oid, tid, size, first, None)
+    }
+
+    /// Return the reader of the chunks of the sealed blob file of `oid` at
+    /// `tid`, of a blob of `size` plain bytes, from the chunk `first` on.
+    /// It opens each chunk under the key of the salt of the file before it
+    /// gives its bytes. With `expected`, a file with another head is a
+    /// corrupt blob. The call checks no trailer.
+    fn open_chunks(
+        &self,
+        oid: Oid,
+        tid: Tid,
+        size: u64,
+        first: u64,
+        expected: Option<&[u8; BLOB_HEAD_LEN]>,
+    ) -> Result<OpenReader<Box<dyn Read + Send>>> {
+        let corrupt = || ZoeError::CorruptBlob { oid, tid };
+        let key = self.frames.key().ok_or(ZoeError::KeyRequired)?;
         let mut file = self.stored(oid, tid)?;
         let mut head = [0; BLOB_HEAD_LEN];
         file.read_exact(&mut head)
             .map_err(|e| read_error(e, oid, tid))?;
+        if expected.is_some_and(|expected| *expected != head) {
+            return Err(corrupt());
+        }
         let salt = sealed_salt(&head).ok_or_else(corrupt)?;
-        let body = checked.len - (BLOB_HEAD_LEN + TRAILER_LEN) as u64;
+        let body = sealed_blob_len(size) - (BLOB_HEAD_LEN + TRAILER_LEN) as u64;
         OpenReader::new(file, key.blob_file_key(&salt), head.to_vec(), body, first)
             .map_err(|e| read_error(e, oid, tid))
     }

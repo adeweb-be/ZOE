@@ -1473,3 +1473,264 @@ fn a_sealed_dump_holds_the_marks_and_the_kept_revisions_sealed() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Commit a text delta of the catalog 9 and a durable row, as
+/// `commit_text` does, with the last tid as the snapshot of the delta. A
+/// snapshot at or before the pack watermark fails the vote.
+fn commit_text_after_pack(store: &Store, rid: i32, text: &str) {
+    let snapshot = store.last_transaction();
+    let mut txn = store.tpc_begin(b"", b"text", b"").unwrap();
+    txn.text_set(Oid(9), "Title", rid, "en", text, snapshot)
+        .unwrap();
+    txn.kv_set(Flavour::Durable, "registry", b"k", MARKER, None)
+        .unwrap();
+    txn.vote().unwrap();
+    txn.finish().unwrap();
+}
+
+/// Make an encrypted store under `key` in `dir`, with records, a
+/// deletion, blobs, marks, kept revisions, text deltas, a durable row and
+/// a sequence, and a chain of two sealed dumps of it in `dumps`. Return
+/// the store.
+fn sealed_chain(dir: &Path, dumps: &Path, key: &WrappingKey) -> Store {
+    let store = open_sealed(dir, key);
+    let (root, a1, a2) = (pickle(b"root"), pickle(MARKER), pickle(b"a2"));
+    let kept_blob = KEPT_BLOB.repeat(2_000);
+    commit(
+        &store,
+        100,
+        &[
+            W::Data(0, &root),
+            W::Data(1, &a1),
+            W::Data(2, b"two"),
+            W::Blob(3, &kept_blob),
+        ],
+    );
+    commit(
+        &store,
+        200,
+        &[W::Data(1, &a2), W::Delete(2), W::Blob(3, b"a later blob")],
+    );
+    let marked = commit_marks(
+        &store,
+        None,
+        &[(1, Some(100), SEALED_OWNER), (3, Some(100), SEALED_OWNER)],
+        &[],
+    );
+    // No reader reaches oids 1 and 3: the pack moves their marked
+    // revisions into `pack_kept`.
+    store.pack(marked).unwrap();
+    commit(
+        &store,
+        store.last_transaction().0 + 1,
+        &[W::Data(6, b"six")],
+    );
+    commit_text_after_pack(&store, 7, TEXT);
+    store.sequence("intids").next().unwrap();
+    backup(&store, dumps).unwrap();
+    commit(
+        &store,
+        store.last_transaction().0 + 1,
+        &[W::Data(4, b"four"), W::Blob(5, &[9; 70_000])],
+    );
+    commit_text_after_pack(&store, 8, "more words");
+    backup(&store, dumps).unwrap();
+    assert_eq!(dump_files(dumps).len(), 2);
+    assert_sealed_dumps(dumps);
+    store
+}
+
+/// Check that `copy` holds the records, the blobs, the marks, the kept
+/// revisions, the deltas, the durable rows and the sequences of `store`.
+fn assert_same_content(store: &Store, copy: &Store) {
+    let txns = transactions(store);
+    assert_eq!(txns, transactions(copy));
+    let mut blobs = 0;
+    for txn in &txns {
+        let deltas = store.text_deltas_at(txn.tid).unwrap();
+        assert_eq!(deltas, copy.text_deltas_at(txn.tid).unwrap());
+        for record in &txn.records {
+            if record.data.as_deref() == Some(BLOB_RECORD) {
+                let (oid, tid) = (record.oid.0, txn.tid.0);
+                assert_eq!(blob(store, oid, tid), blob(copy, oid, tid));
+                blobs += 1;
+            }
+        }
+    }
+    assert!(blobs > 0);
+    let marks = store.marks(None, 10).unwrap();
+    assert_eq!(marks.len(), 2);
+    assert_eq!(marks, copy.marks(None, 10).unwrap());
+    let kept = store.kept_revisions(None, 10).unwrap();
+    assert_eq!(kept.len(), 2);
+    assert_eq!(kept, copy.kept_revisions(None, 10).unwrap());
+    assert_eq!(blob(copy, 3, 100), KEPT_BLOB.repeat(2_000));
+    for (rid, text) in [(7, TEXT), (8, "more words")] {
+        let live = copy.text_before(Oid(9), "Title", rid, Tid::MAX).unwrap();
+        assert_eq!(live.unwrap().text, text);
+    }
+    assert_eq!(
+        copy.kv_get(Flavour::Durable, "registry", b"k").unwrap(),
+        Some(MARKER.to_vec())
+    );
+    assert!(copy.sequence("intids").next().unwrap() > 1);
+}
+
+/// Open the store in `dir` for writes with `key`.
+fn open_with_key(dir: &Path, key: &WrappingKey) -> Result<Store, ZoeError> {
+    let options = Options {
+        encryption_key: Some(key.clone()),
+        ..Options::default()
+    };
+    Store::open_with(dir, options)
+}
+
+/// Check that a restore into `target` failed before it wrote anything.
+fn assert_nothing_at(target: &Path) {
+    assert!(!target.exists(), "{}", target.display());
+    assert!(!sibling(target, WORK_SUFFIX).unwrap().exists());
+}
+
+#[test]
+fn a_restore_opens_sealed_dumps_with_one_key_and_seals_the_new_store_under_another() {
+    let dir = test_dir("backup-new-key");
+    let (source, dumps, target) = (dir.join("source"), dir.join("dumps"), dir.join("target"));
+    let (old, new) = (wrapping_key(3), wrapping_key(5));
+    let store = sealed_chain(&source, &dumps, &old);
+
+    let restored = restore_with_keys(&dumps, &target, Some(&old), Some(&new)).unwrap();
+    assert_eq!((restored.dumps, restored.deltas), (2, 2));
+    assert_eq!((restored.marks, restored.kept), (2, 2));
+
+    // The new store opens with the new key, and not with the key of the
+    // dumps.
+    match open_with_key(&target, &old) {
+        Err(ZoeError::WrongKey { store, given, .. }) => {
+            assert_eq!((store, given), (new.key_id(), old.key_id()));
+        }
+        Err(error) => panic!("{error}"),
+        Ok(_) => panic!("the key of the dumps opens the new store"),
+    }
+    let copy = open_with_key(&target, &new).unwrap();
+    assert!(copy.is_encrypted());
+    assert_same_content(&store, &copy);
+    drop(copy);
+    drop(store);
+    let found = holders(&target, MARKER);
+    assert!(found.is_empty(), "{found:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn no_file_of_a_store_restored_under_a_new_key_holds_the_key_id_of_the_dumps() {
+    let dir = test_dir("backup-new-key-scan");
+    let (source, dumps, target) = (dir.join("source"), dir.join("dumps"), dir.join("target"));
+    let (old, new) = (wrapping_key(3), wrapping_key(5));
+    drop(sealed_chain(&source, &dumps, &old));
+    // The dumps hold the key id of their key, so the scan finds a key id.
+    assert!(!holders(&dumps, &old.key_id().0).is_empty());
+
+    restore_with_keys(&dumps, &target, Some(&old), Some(&new)).unwrap();
+    let found = holders(&target, &old.key_id().0);
+    assert!(found.is_empty(), "the key id of the dumps is in {found:?}");
+    // The row `encryption` of the new store names the new key.
+    let found = holders(&target, &new.key_id().0);
+    assert_eq!(found, [target.join(DATABASE)]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_wrong_key_of_the_dumps_fails_a_restore_under_a_new_key_before_it_writes_anything() {
+    let dir = test_dir("backup-new-key-wrong");
+    let (source, dumps, target) = (dir.join("source"), dir.join("dumps"), dir.join("target"));
+    let (old, new, other) = (wrapping_key(3), wrapping_key(5), wrapping_key(7));
+    drop(sealed_chain(&source, &dumps, &old));
+
+    for key in [&new, &other] {
+        let error = restore_with_keys(&dumps, &target, Some(key), Some(&new)).unwrap_err();
+        match &error {
+            Error::Store(ZoeError::WrongKey {
+                store,
+                given,
+                folder,
+            }) => {
+                assert_eq!((*store, *given), (old.key_id(), key.key_id()));
+                assert_eq!(folder.as_deref(), Some(dump_files(&dumps)[0].as_path()));
+            }
+            error => panic!("{error}"),
+        }
+        assert_nothing_at(&target);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_keys_of_a_restore_follow_the_table_of_the_keys() {
+    let dir = test_dir("backup-new-key-table");
+    let (a, b) = (wrapping_key(3), wrapping_key(5));
+    let sealed_dumps = dir.join("sealed-dumps");
+    let sealed = sealed_sample(&dir.join("sealed"), &a);
+    backup(&sealed, &sealed_dumps).unwrap();
+    drop(sealed);
+    let plain_dumps = dir.join("plain-dumps");
+    let plain = sample(&dir.join("plain"));
+    backup(&plain, &plain_dumps).unwrap();
+    drop(plain);
+    // The key id of the key of the restored store `name`, or `None` for a
+    // plain store.
+    let key_of = |name: &str| {
+        let path = dir.join(name);
+        if let Ok(store) = Store::open(&path) {
+            assert!(!store.is_encrypted());
+            return None;
+        }
+        let key = [&a, &b]
+            .into_iter()
+            .find(|key| open_with_key(&path, key).is_ok());
+        Some(key.expect("no key opens the store").key_id())
+    };
+    let restore =
+        |dumps: &Path, name: &str, key: Option<&WrappingKey>, new: Option<&WrappingKey>| {
+            restore_with_keys(dumps, &dir.join(name), key, new).map(|_| ())
+        };
+
+    // Sealed dumps, key A and key B: encrypted under B.
+    restore(&sealed_dumps, "ab", Some(&a), Some(&b)).unwrap();
+    assert_eq!(key_of("ab"), Some(b.key_id()));
+    // Sealed dumps, key A, no new key: encrypted under A.
+    restore(&sealed_dumps, "a", Some(&a), None).unwrap();
+    assert_eq!(key_of("a"), Some(a.key_id()));
+    // A new key equal to the key of the dumps: encrypted under A.
+    restore(&sealed_dumps, "aa", Some(&a), Some(&a)).unwrap();
+    assert_eq!(key_of("aa"), Some(a.key_id()));
+    // Sealed dumps without a key of the dumps: `KeyRequired`.
+    for new in [Some(&b), None] {
+        let error = restore(&sealed_dumps, "none", None, new).unwrap_err();
+        assert!(
+            matches!(error, Error::Store(ZoeError::KeyRequired)),
+            "{error}"
+        );
+        assert_nothing_at(&dir.join("none"));
+    }
+
+    // Plain dumps, key B alone: encrypted under B.
+    restore(&plain_dumps, "plain-b", None, Some(&b)).unwrap();
+    assert_eq!(key_of("plain-b"), Some(b.key_id()));
+    // Plain dumps, key A alone: encrypted under A.
+    restore(&plain_dumps, "plain-a", Some(&a), None).unwrap();
+    assert_eq!(key_of("plain-a"), Some(a.key_id()));
+    // Plain dumps, no key: plain.
+    restore(&plain_dumps, "plain-none", None, None).unwrap();
+    assert_eq!(key_of("plain-none"), None);
+    // Plain dumps, key A and key B: refused, also when they are one key.
+    for new in [&b, &a] {
+        let error = restore(&plain_dumps, "plain-ab", Some(&a), Some(new)).unwrap_err();
+        match &error {
+            Error::PlainDumps { path } => assert_eq!(path, &plain_dumps),
+            error => panic!("{error}"),
+        }
+        assert!(error.to_string().contains("plain"), "{error}");
+        assert_nothing_at(&dir.join("plain-ab"));
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

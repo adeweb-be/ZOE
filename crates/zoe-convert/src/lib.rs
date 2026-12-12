@@ -54,7 +54,8 @@ mod walk;
 mod writer;
 
 pub use backup::{
-    Backup, BackupCheck, Restored, backup, restore, restore_with, verify_backup, verify_backup_with,
+    Backup, BackupCheck, Restored, backup, restore, restore_with, restore_with_keys, verify_backup,
+    verify_backup_with,
 };
 pub use classes::{ClassRecord, records_of_classes};
 pub use datafs::from_datafs;
@@ -194,6 +195,20 @@ pub enum Error {
     /// The backup directory holds no dump.
     #[error("{}: no dump", path.display())]
     NoDump {
+        /// The path of the backup directory.
+        path: PathBuf,
+    },
+
+    /// The dumps of a restore are plain, and the restore has a key of the
+    /// dumps and a key of the new store (the amendment of ADR 0065 for a
+    /// restore under a new key). Plain dumps take no key of the dumps, so
+    /// the restore writes nothing.
+    #[error(
+        "{}: the dumps are plain, so they take no key of the dumps: \
+         give the key of the new store alone",
+        path.display()
+    )]
+    PlainDumps {
         /// The path of the backup directory.
         path: PathBuf,
     },
