@@ -33,7 +33,7 @@ from BTrees.OIBTree import OIBTree
 from BTrees.OOBTree import OOBTree
 from persistent import Persistent
 from ZODB.POSException import POSKeyError
-from ZODB.utils import p64, u64
+from ZODB.utils import oid_repr, p64, u64
 
 import zoe
 from zoe.testing import ZoeServer
@@ -148,7 +148,8 @@ def run(path, operations, failure=False):
 
 
 def oid(n):
-    return f"0x{n:x}"
+    """Return the oid `n` in ZODB form, as Loupe gives it."""
+    return oid_repr(p64(n))
 
 
 def item_link(folder, id, meta_type=None):
