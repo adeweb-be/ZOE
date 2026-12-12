@@ -44,6 +44,43 @@ pub(crate) enum Failure {
     /// The reverse-reference index cannot be written. `message` is the
     /// text of the error, with the error of the system.
     IndexNotWritten { message: String },
+    /// Expert mode is off, so the window does not write.
+    NotExpert,
+    /// A commit needs a description.
+    EmptyDescription,
+    /// Another transaction changed the object since the pane read it, so
+    /// the commit wrote nothing. `committed` and `read` are the serials,
+    /// or null when the vote did not give them.
+    Conflict {
+        oid: String,
+        committed: Option<String>,
+        read: Option<String>,
+    },
+    /// The source cannot write: a read-only connection.
+    ReadOnly,
+    /// The server at `address` is a classic ZEO server, which Loupe only
+    /// reads, so expert mode stays off.
+    ClassicServer { address: String },
+    /// The editor refuses the change at the pointer `at`. `message` gives
+    /// the reason.
+    EditRefused { at: String, message: String },
+    /// The file of a new blob does not read.
+    File { path: String, message: String },
+    /// The file of a new blob is not the file of the dry run: its size or
+    /// its hash changed. The commit wrote nothing.
+    FileChanged { path: String },
+    /// A read or a job held the folder past the wait of the open for
+    /// writes. The commit wrote nothing, and the folder stays open for
+    /// reads.
+    Busy,
+    /// The folder at `path` opened neither for writes nor for reads again,
+    /// so no folder is open. `message` is the text of the error of the open
+    /// for writes.
+    FolderClosed { path: String, message: String },
+    /// Another folder or server opened while the commit ran. The commit
+    /// goes only to the source that checked its draft, so it wrote
+    /// nothing.
+    SourceChanged,
     /// Another error. `message` is the text of the error, for a report.
     Other { message: String },
 }
@@ -83,6 +120,24 @@ impl From<Error> for Failure {
             error @ Error::Index { .. } => Failure::IndexNotWritten {
                 message: error.to_string(),
             },
+            Error::NotExpert => Failure::NotExpert,
+            Error::EmptyDescription => Failure::EmptyDescription,
+            Error::Conflict { oid, serials } => Failure::Conflict {
+                oid: oid_repr(oid),
+                committed: serials.map(|(committed, _)| tid_repr(committed)),
+                read: serials.map(|(_, read)| tid_repr(read)),
+            },
+            Error::ReadOnly | Error::Store(ZoeError::ReadOnly) => Failure::ReadOnly,
+            Error::Edit { at, reason } => Failure::EditRefused {
+                at,
+                message: reason,
+            },
+            Error::ClassicServer { address } => Failure::ClassicServer { address },
+            Error::File { path, source } => Failure::File {
+                path,
+                message: source.to_string(),
+            },
+            Error::FileChanged { path } => Failure::FileChanged { path },
             other => Failure::other(other),
         }
     }
@@ -150,6 +205,75 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Failure::NotOnServer).unwrap(),
             serde_json::json!({"kind": "notOnServer"})
+        );
+    }
+
+    #[test]
+    fn a_failure_of_the_editor_names_the_object_or_the_pointer() {
+        let failure = Failure::from(Error::Conflict {
+            oid: Oid(3),
+            serials: Some((Tid(0x20), Tid(0x10))),
+        });
+        assert_eq!(
+            serde_json::to_value(failure).unwrap(),
+            serde_json::json!({
+                "kind": "conflict",
+                "oid": "0x03",
+                "committed": "0x20",
+                "read": "0x10",
+            })
+        );
+        let failure = Failure::from(Error::Edit {
+            at: "/title".into(),
+            reason: "/title: no such key".into(),
+        });
+        assert_eq!(
+            serde_json::to_value(failure).unwrap(),
+            serde_json::json!({
+                "kind": "editRefused",
+                "at": "/title",
+                "message": "/title: no such key",
+            })
+        );
+        for (error, kind) in [
+            (Error::NotExpert, "notExpert"),
+            (Error::EmptyDescription, "emptyDescription"),
+            (Error::ReadOnly, "readOnly"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(Failure::from(error)).unwrap(),
+                serde_json::json!({ "kind": kind })
+            );
+        }
+    }
+
+    #[test]
+    fn a_failure_of_a_new_blob_file_names_its_path() {
+        let failure = Failure::from(Error::FileChanged {
+            path: "/tmp/new.bin".into(),
+        });
+        assert_eq!(
+            serde_json::to_value(failure).unwrap(),
+            serde_json::json!({"kind": "fileChanged", "path": "/tmp/new.bin"})
+        );
+        let failure = Failure::from(Error::File {
+            path: "/tmp/new.bin".into(),
+            source: std::io::Error::from_raw_os_error(2),
+        });
+        assert_eq!(
+            serde_json::to_value(failure).unwrap()["kind"],
+            serde_json::json!("file")
+        );
+        let failure = Failure::from(Error::ClassicServer {
+            address: "127.0.0.1:8100".into(),
+        });
+        assert_eq!(
+            serde_json::to_value(failure).unwrap(),
+            serde_json::json!({"kind": "classicServer", "address": "127.0.0.1:8100"})
+        );
+        assert_eq!(
+            serde_json::to_value(Failure::Busy).unwrap(),
+            serde_json::json!({"kind": "busy"})
         );
     }
 }

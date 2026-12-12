@@ -3377,6 +3377,7 @@ dependencies = [
 name = "zoe-loupe"
 version = "0.0.0"
 dependencies = [
+ "blake3",
  "rmpv",
  "serde",
  "serde_json",

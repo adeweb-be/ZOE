@@ -1,7 +1,8 @@
 // The history of one object: its revisions, newest first, and the diff of
 // two of them. The operator picks the revision "from" and the revision
 // "to" in the rows. A button in each row sets the "as of" switch to the
-// tid of the row.
+// tid of the row. In expert mode, a button in each other row reverts the
+// object to the record of that row.
 
 import { useEffect, useState } from "react";
 
@@ -20,10 +21,12 @@ interface Props {
   /** The serial of the revision that the pane shows. */
   serial: string;
   onAsOf: (tid: string) => void;
+  /** Revert the object to the record of a tid. Absent outside expert mode. */
+  onRevert?: (tid: string) => void;
   onError: (failure: unknown) => void;
 }
 
-export function History({ oid, serial, onAsOf, onError }: Props) {
+export function History({ oid, serial, onAsOf, onRevert, onError }: Props) {
   const [revisions, setRevisions] = useState<Revision[] | null>(null);
   const [historyFailed, setHistoryFailed] = useState(false);
   const [from, setFrom] = useState<string | null>(null);
@@ -149,6 +152,18 @@ export function History({ oid, serial, onAsOf, onError }: Props) {
                       >
                         {t("history.show")}
                       </button>
+                      {onRevert && !shown && revision.size !== 0 && (
+                        <button
+                          type="button"
+                          data-testid="history-revert"
+                          aria-label={t("history.revertLabel", {
+                            tid: revision.tid,
+                          })}
+                          onClick={() => onRevert(revision.tid)}
+                        >
+                          {t("history.revert")}
+                        </button>
+                      )}
                     </td>
                   </tr>
                 );
@@ -181,35 +196,43 @@ function DiffView({ from, to, changes, failed }: DiffProps) {
         <p className="error">{t("diff.failed")}</p>
       ) : changes === null ? (
         <p>{t("diff.loading")}</p>
-      ) : changes.length === 0 ? (
-        <p>{t("diff.none")}</p>
       ) : (
-        <>
-          {changes.length > CHANGE_LIMIT && (
-            <p className="note">
-              {t("diff.limit", {
-                shown: CHANGE_LIMIT,
-                count: changes.length,
-              })}
-            </p>
-          )}
-          <table className="changes">
-            <thead>
-              <tr>
-                <th>{t("diff.path")}</th>
-                <th>{t("diff.before")}</th>
-                <th>{t("diff.after")}</th>
-              </tr>
-            </thead>
-            <tbody>
-              {changes.slice(0, CHANGE_LIMIT).map((change) => (
-                <ChangeRow key={change.path} change={change} />
-              ))}
-            </tbody>
-          </table>
-        </>
+        <ChangeTable changes={changes} />
       )}
     </section>
+  );
+}
+
+/** The changes of a diff, or a note when there is none. */
+export function ChangeTable({ changes }: { changes: Change[] }) {
+  if (changes.length === 0) {
+    return <p>{t("diff.none")}</p>;
+  }
+  return (
+    <>
+      {changes.length > CHANGE_LIMIT && (
+        <p className="note">
+          {t("diff.limit", {
+            shown: CHANGE_LIMIT,
+            count: changes.length,
+          })}
+        </p>
+      )}
+      <table className="changes">
+        <thead>
+          <tr>
+            <th>{t("diff.path")}</th>
+            <th>{t("diff.before")}</th>
+            <th>{t("diff.after")}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {changes.slice(0, CHANGE_LIMIT).map((change) => (
+            <ChangeRow key={change.path} change={change} />
+          ))}
+        </tbody>
+      </table>
+    </>
   );
 }
 

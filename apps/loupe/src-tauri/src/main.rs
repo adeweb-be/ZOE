@@ -23,12 +23,17 @@
 //! index, which `inbound` reads. The module `inbound` gives its rules.
 //! Only the close of the folder stops this job: `stop_jobs` does not.
 //!
+//! Loupe writes only in expert mode, off at each open. The module `write`
+//! gives the switch, the dry run and the commit, and the open of a folder
+//! for writes at its first commit.
+//!
 //! When the connection to a server closes and nothing closed it on
 //! purpose, the window gets the event `connection-lost`. The switch keeps
 //! its tid.
 
 mod failure;
 mod inbound;
+mod write;
 
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -207,6 +212,9 @@ struct ServerInfo {
     tls: bool,
     /// True when the server registered the connection read-only.
     read_only: bool,
+    /// True when the server is `zoe serve`. Loupe only reads a classic ZEO
+    /// server, so the window shows no expert switch for it.
+    zoe: bool,
     /// The tid of the last transaction at the connect, in ZODB form.
     last_tid: String,
 }
@@ -379,10 +387,11 @@ async fn pick_file(app: AppHandle) -> Result<Option<String>, Failure> {
     Ok(picked.map(|path| path.to_string()))
 }
 
-/// Connect to the server of `settings`, for reads only. Close the source
-/// that is open first. The connection registers read-write, and
-/// read-only when the server refuses read-write. The "as of" switch holds
-/// nothing after the connect.
+/// Connect to the server of `settings`. The connection writes only in
+/// expert mode, and only to `zoe serve`. Close the source that is open
+/// first. The connection registers read-write, and read-only when the
+/// server refuses read-write. The "as of" switch holds nothing after the
+/// connect.
 ///
 /// Keep the settings for the next connect with the store plugin. They hold
 /// the address, the storage and the paths of the TLS files: no key
@@ -412,6 +421,7 @@ async fn connect(
         storage: settings.storage.clone(),
         tls: settings.tls.is_some(),
         read_only: server.read_only(),
+        zoe: server.is_zoe(),
         last_tid: zoe_loupe::tid_repr(last),
     };
     let number = loupe.next_number();
@@ -631,7 +641,11 @@ fn main() {
             path_space,
             stop_jobs,
             reclaimable,
-            inbound::inbound
+            inbound::inbound,
+            write::set_expert,
+            write::field,
+            write::dry_run,
+            write::commit
         ])
         .run(tauri::generate_context!())
         .expect("Loupe failed to start");

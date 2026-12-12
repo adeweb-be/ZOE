@@ -49,7 +49,7 @@ mod zones;
 pub use decode::{
     Limits, NODE_BUDGET, decode_class_key, decode_class_name, decode_record, decode_record_with,
 };
-pub use encode::encode_record;
+pub use encode::{encode_record, encode_with_state};
 pub use error::Error;
 pub use references::{PersistentId, persistent_ids};
 pub use rename::{Named, Renamed, Renames, Renaming, rename_record};

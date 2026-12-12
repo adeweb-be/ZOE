@@ -14,13 +14,18 @@
 //! and a caller in any thread can make them, a thread of another runtime
 //! too.
 //!
-//! The source only reads: it sends no `tpc_begin`. A lost connection fails
-//! each later read with `Disconnected`. A new `Server::connect` opens a new
+//! The source reads, and writes only through the write path of
+//! [`Editor`](crate::Editor) in expert mode: one transaction for each
+//! commit. A read-only connection cannot switch expert mode on, so it
+//! sends no `tpc_begin`. Neither can a connection to a classic ZEO
+//! server: [`Server::is_zoe`] tells it. A lost connection fails each later
+//! call with `Disconnected`. A new `Server::connect` opens a new
 //! connection.
 
 use std::future::Future;
 use std::net::ToSocketAddrs;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -30,6 +35,7 @@ use tokio::runtime::Runtime;
 use zoe_client::{Address, Client, Endpoint, Error as ClientError, Options, Tls, TlsOptions};
 use zoe_core::{CurrentRecord, Oid, RecordInfo, Tid, ZoeError};
 use zoe_wire::class::{POS_KEY_ERROR, VALUE_ERROR};
+use zoe_wire::extension::SEQUENCES;
 use zoe_wire::{p64, u64_of};
 
 use crate::model::{Revision, note};
@@ -144,13 +150,15 @@ impl TlsSettings {
     }
 }
 
-/// A connection to a running server, open for reads only.
+/// A connection to a running server. It writes only in expert mode.
 pub struct Server {
     client: Arc<Client>,
     /// The runtime of the client. The drop shuts it down without a wait.
     runtime: Option<Runtime>,
     /// The address of the settings.
     address: String,
+    /// Expert mode. It is off at each connect.
+    pub(crate) expert: AtomicBool,
 }
 
 impl Server {
@@ -204,6 +212,7 @@ impl Server {
                 client: Arc::new(client),
                 runtime: Some(runtime),
                 address: settings.address.clone(),
+                expert: AtomicBool::new(false),
             }),
             Err(message) => {
                 runtime.shutdown_background();
@@ -222,6 +231,12 @@ impl Server {
     /// read-only store.
     pub fn read_only(&self) -> bool {
         self.client.read_only()
+    }
+
+    /// Tell if the server is `zoe serve`: it accepted the extension that
+    /// the connection declares. Loupe only reads a classic ZEO server.
+    pub fn is_zoe(&self) -> bool {
+        !self.client.extensions().is_empty()
     }
 
     /// Tell if the connection is open.
@@ -267,6 +282,38 @@ impl Server {
                 message: other.to_string(),
             },
         }
+    }
+
+    /// Run the commit `call` with the client, and return its tid. The call
+    /// gives `Err` with the error of Loupe when it aborted the transaction
+    /// itself, as for a vote that merged a record. A conflict of the vote
+    /// is `Conflict`.
+    pub(crate) fn commit_with<F>(&self, call: impl FnOnce(Arc<Client>) -> F) -> Result<Tid>
+    where
+        F: Future<Output = std::result::Result<Result<Tid>, ClientError>> + Send + 'static,
+    {
+        match self.call(call) {
+            Ok(outcome) => outcome,
+            Err(
+                ClientError::Conflict { oid, serials, .. }
+                | ClientError::ReadConflict { oid, serials },
+            ) => Err(Error::Conflict { oid, serials }),
+            Err(error) => Err(self.failure(error)),
+        }
+    }
+
+    /// Return the bytes of the blob file that `tid` wrote for `oid`, or
+    /// `None` when the server has no such file.
+    pub(crate) fn blob(&self, oid: Oid, tid: Tid) -> Result<Option<Vec<u8>>> {
+        let bytes = self.call(move |client| async move {
+            let mut bytes = Vec::new();
+            match client.send_blob(oid, tid, &mut bytes).await {
+                Ok(_) => Ok(Some(bytes)),
+                Err(ClientError::Server { class, .. }) if class == POS_KEY_ERROR => Ok(None),
+                Err(error) => Err(error),
+            }
+        });
+        bytes.map_err(|error| self.failure(error))
     }
 
     /// Return the error of Loupe for the error `error` of a read of `oid`.
@@ -545,12 +592,14 @@ fn run<T: Send + 'static>(
 }
 
 /// Return the options of the client for `settings`. The client declares
-/// no extension.
+/// the extension `sequences` and calls none of its methods: `zoe serve`
+/// accepts it, and a classic ZEO server refuses the declaration, so the
+/// client tells them apart.
 fn client_options(settings: &Settings) -> Options {
     Options {
         read_only: settings.read_only,
         read_only_fallback: true,
-        extensions: Vec::new(),
+        extensions: vec![SEQUENCES.to_owned()],
         client_label: Some(CLIENT_LABEL.to_owned()),
     }
 }
@@ -677,7 +726,8 @@ mod tests {
         };
         assert!(client_options(&settings).read_only);
         assert_eq!(options.client_label.as_deref(), Some("loupe"));
-        assert!(options.extensions.is_empty());
+        // The declaration only tells `zoe serve` from a classic server.
+        assert_eq!(options.extensions, [SEQUENCES]);
     }
 
     #[test]

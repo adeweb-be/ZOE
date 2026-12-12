@@ -66,6 +66,120 @@ fn step(view: &Snapshot<'_>, oid: Oid, name: &str) -> Result<Option<Oid>> {
     Ok(attribute(&resolver, state, name).and_then(|value| reference(&resolver, value)))
 }
 
+/// The catalog that indexes an object, as the `portal_catalog` of Plone
+/// keeps it.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Indexed {
+    /// The oid of the catalog tool.
+    pub(crate) tool: Oid,
+    /// The names of the indexes of the catalog, in order.
+    pub(crate) indexes: Vec<String>,
+}
+
+/// Return the catalog that indexes the object at `path`, or `None`.
+///
+/// The catalog is the `portal_catalog` of the nearest object on the path
+/// that has one. The object at the path does not count. The `_catalog` of
+/// the tool holds `uids`, a BTree whose keys are the paths of the objects
+/// that it indexes, and `indexes`, a dict or a mapping of the indexes by
+/// name. The object is in the catalog when `uids` holds its path. A path
+/// that does not resolve, and a catalog of another form, give `None`.
+pub(crate) fn catalog(view: &Snapshot<'_>, path: &str) -> Result<Option<Indexed>> {
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let mut chain = Vec::with_capacity(segments.len() + 1);
+    let mut oid = Oid(0);
+    for name in std::iter::once("Application").chain(segments.iter().copied()) {
+        match absent(step(view, oid, name))? {
+            Some(next) => oid = next,
+            None => return Ok(None),
+        }
+        chain.push(oid);
+    }
+    chain.pop();
+    let key = format!("/{}", segments.join("/"));
+    for &holder in chain.iter().rev() {
+        if let Some(tool) = absent(step(view, holder, "portal_catalog"))? {
+            return absent(indexed(view, tool, &key));
+        }
+    }
+    Ok(None)
+}
+
+/// Return the catalog of the catalog tool `tool` when it indexes `key`.
+fn indexed(view: &Snapshot<'_>, tool: Oid, key: &str) -> Result<Option<Indexed>> {
+    let reference_of = |oid: Oid, name: &str| -> Result<Option<Oid>> {
+        let tree = view.tree(oid)?;
+        let resolver = tree.resolver();
+        Ok(resolver
+            .resolve(tree.state())
+            .and_then(|state| attribute(&resolver, state, name))
+            .and_then(|value| reference(&resolver, value)))
+    };
+    let Some(catalog) = reference_of(tool, "_catalog")? else {
+        return Ok(None);
+    };
+    let Some(uids) = reference_of(catalog, "uids")? else {
+        return Ok(None);
+    };
+    let uids_tree = view.tree(uids)?;
+    let Some(kind) = btree_kind(&uids_tree) else {
+        return Ok(None);
+    };
+    if btree_value(view, uids, uids_tree, kind, key, |_, _| ())?.is_none() {
+        return Ok(None);
+    }
+    let tree = view.tree(catalog)?;
+    let resolver = tree.resolver();
+    let indexes = resolver
+        .resolve(tree.state())
+        .and_then(|state| attribute(&resolver, state, "indexes"))
+        .and_then(|value| resolver.resolve(value));
+    let mut names = match indexes {
+        Some(dict @ Node::Dict(_)) => keys(&resolver, dict),
+        Some(Node::Persistent(pid)) => match target(&resolver, pid) {
+            Some(found) => {
+                let mapping = view.tree(found.oid)?;
+                let resolver = mapping.resolver();
+                resolver
+                    .resolve(mapping.state())
+                    .and_then(|state| mapping_data(&resolver, state))
+                    .map(|data| keys(&resolver, data))
+                    .unwrap_or_default()
+            }
+            None => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
+    names.sort();
+    names.dedup();
+    Ok(Some(Indexed {
+        tool,
+        indexes: names,
+    }))
+}
+
+/// Return the text keys of a dict node.
+fn keys<'t>(resolver: &Resolver<'t>, dict: &'t Node) -> Vec<String> {
+    dict_entries(dict)
+        .into_iter()
+        .filter_map(|(key, _)| text(resolver, key))
+        .collect()
+}
+
+/// Read the result of a lookup. An object without a record, a record that
+/// does not decode and a path that leads nowhere give `None`.
+fn absent<T>(result: Result<Option<T>>) -> Result<Option<T>> {
+    match result {
+        Err(
+            Error::NoObject { .. }
+            | Error::NoRecordAsOf { .. }
+            | Error::Refused { .. }
+            | Error::Store(zoe_core::ZoeError::NotFound { .. }),
+        ) => Ok(None),
+        other => other,
+    }
+}
+
 /// Return the items of the object `oid` in the view `view`: each name that
 /// a path segment can take from the object, with the oid that it leads
 /// to, in the order of the records. The items follow the rules of a step:
@@ -306,15 +420,29 @@ impl Key {
 }
 
 /// Return the oid of the value of `key` in the BTree whose root is the
-/// record `oid`, decoded as `tree` of the kind `kind`. `contents` gives
-/// the forms of the state.
+/// record `oid`, decoded as `tree` of the kind `kind`.
 fn btree_get(
+    view: &Snapshot<'_>,
+    oid: Oid,
+    tree: Tree,
+    kind: (Kind, bool),
+    segment: &str,
+) -> Result<Option<Oid>> {
+    Ok(btree_value(view, oid, tree, kind, segment, reference)?.flatten())
+}
+
+/// Find the key `segment` in the BTree whose root is the record `oid`,
+/// decoded as `tree` of the kind `kind`. Return what `read` gives for its
+/// value, or `None` when the tree does not hold the key. `contents` gives
+/// the forms of the state.
+fn btree_value<T>(
     view: &Snapshot<'_>,
     oid: Oid,
     tree: Tree,
     (kind, int_keys): (Kind, bool),
     segment: &str,
-) -> Result<Option<Oid>> {
+    read: impl for<'t> Fn(&Resolver<'t>, &'t Node) -> T,
+) -> Result<Option<T>> {
     // A BTree with int keys holds a segment only if it is an int.
     let key = if int_keys {
         match segment.parse() {
@@ -347,7 +475,7 @@ fn btree_get(
                     if let [k, value] = pair
                         && Key::read(&resolver, k).as_ref() == Some(&key)
                     {
-                        return Ok(reference(&resolver, value));
+                        return Ok(Some(read(&resolver, value)));
                     }
                 }
             }
@@ -729,5 +857,64 @@ mod tests {
         let folder_oid = resolve(&view, "/folder").unwrap();
         let stopped = items(&view, folder_oid, &mut || Err(Error::Stopped));
         assert!(matches!(stopped, Err(Error::Stopped)));
+    }
+
+    #[test]
+    fn the_catalog_of_a_path_holds_the_object_and_names_its_indexes() {
+        let dir = fresh_dir("catalog");
+        let item = |oid| reference(oid, "m", "Item");
+        let uids = [&text("/plone/doc")[..], b"K\x01\x86\x85\x85\x85"].concat();
+        let records = [
+            record(
+                "persistent.mapping",
+                "PersistentMapping",
+                &dict(&[("data", dict(&[("Application", item(1))]))]),
+            ),
+            record("m", "App", &dict(&[("plone", item(2))])),
+            record(
+                "m",
+                "Site",
+                &dict(&[
+                    ("portal_catalog", item(3)),
+                    ("doc", item(6)),
+                    ("other", item(7)),
+                ]),
+            ),
+            record("m", "Tool", &dict(&[("_catalog", item(4))])),
+            record(
+                "m",
+                "Catalog",
+                &dict(&[
+                    ("uids", reference(5, "BTrees.OIBTree", "OIBTree")),
+                    ("indexes", dict(&[("path", item(8)), ("Title", item(9))])),
+                ]),
+            ),
+            record("BTrees.OIBTree", "OIBTree", &uids),
+            record("m", "Item", b"}"),
+            record("m", "Item", b"}"),
+        ];
+        let store = Store::open(&dir).unwrap();
+        let mut txn = store.tpc_begin_restore(Tid(1), b"", b"", b"").unwrap();
+        for (oid, data) in records.iter().enumerate() {
+            txn.restore(Oid(oid as u64), Some(data)).unwrap();
+        }
+        txn.vote().unwrap();
+        txn.finish().unwrap();
+        drop(store);
+
+        let folder = Folder::open(&dir).unwrap();
+        let view = folder.as_of(folder.last_tid());
+        assert_eq!(
+            catalog(&view, "/plone/doc").unwrap(),
+            Some(Indexed {
+                tool: Oid(3),
+                indexes: vec!["Title".into(), "path".into()],
+            })
+        );
+        // The catalog does not hold the path of this object.
+        assert_eq!(catalog(&view, "/plone/other").unwrap(), None);
+        // A path that leads nowhere, and an object above every catalog.
+        assert_eq!(catalog(&view, "/plone/nowhere").unwrap(), None);
+        assert_eq!(catalog(&view, "/plone").unwrap(), None);
     }
 }
