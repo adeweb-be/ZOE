@@ -24,6 +24,9 @@
 //! - A pack that moves a marked revision with a blob into `pack_kept`
 //!   leaves its sealed file as it is, and the blob of the kept revision
 //!   reads from it.
+//! - The scan for plain pieces finds each window of a blob at each offset
+//!   of a file, and finds no other file: the same files as a comparison of
+//!   each window at each offset.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -55,6 +58,17 @@ const TRAILER: usize = 32;
 
 /// The length of a window of the scans for plain bytes.
 const WINDOW: usize = 32;
+
+/// The length of a key of the scans for plain bytes.
+const KEY: usize = 8;
+
+/// The step between two keys that a scan reads in a file. A window at any
+/// offset holds the whole key at the next multiple of `STEP`, because
+/// `STEP - 1 + KEY` is `WINDOW`.
+const STEP: usize = WINDOW - KEY + 1;
+
+/// The number of bits of a hash in the filter of the keys.
+const FILTER_BITS: u32 = 20;
 
 /// Return the key of the test number `n`.
 fn key(n: u8) -> WrappingKey {
@@ -114,18 +128,81 @@ fn windows(blob: &[u8]) -> Vec<&[u8]> {
     out
 }
 
-/// Return the files of `files` that hold a window of `blob`.
+/// Return the files of `files` that hold a window of `blob` at any offset.
 fn holders(files: &BTreeMap<PathBuf, Vec<u8>>, blob: &[u8]) -> Vec<PathBuf> {
-    let windows = windows(blob);
+    let index = Index::new(blob);
     files
         .iter()
-        .filter(|(_, bytes)| {
-            windows
-                .iter()
-                .any(|window| bytes.windows(WINDOW).any(|w| w == *window))
-        })
+        .filter(|(_, bytes)| index.found_in(bytes))
         .map(|(path, _)| path.clone())
         .collect()
+}
+
+/// The windows of a blob by their keys, for the scans for plain bytes.
+///
+/// A scan reads only the key at each multiple of `STEP` of a file. A window
+/// at the offset `start` holds the key at the next multiple `at` of `STEP`,
+/// at its own offset `at - start`, which is below `STEP`. So the index
+/// holds the key of each window at each offset below `STEP`. A key that
+/// the index holds gives the offset where its window can start. The scan
+/// then compares the whole window there. So the scan finds each window at
+/// each offset, as a comparison at each offset does.
+struct Index<'a> {
+    /// One bit for the hash of each key of the index. Most keys of a file
+    /// have no bit, and the scan skips them.
+    filter: Vec<u64>,
+    /// The windows that hold each key, each with the offset of the key.
+    keys: BTreeMap<u64, Vec<(&'a [u8], usize)>>,
+}
+
+impl<'a> Index<'a> {
+    /// Return the index of the windows of `blob`.
+    fn new(blob: &'a [u8]) -> Self {
+        let mut index = Index {
+            filter: vec![0; 1 << (FILTER_BITS - 6)],
+            keys: BTreeMap::new(),
+        };
+        for window in windows(blob) {
+            for offset in 0..STEP {
+                let key = key_at(window, offset);
+                let bit = filter_bit(key);
+                index.filter[bit / 64] |= 1 << (bit % 64);
+                index.keys.entry(key).or_default().push((window, offset));
+            }
+        }
+        index
+    }
+
+    /// Tell if `bytes` hold a window of the index at any offset.
+    fn found_in(&self, bytes: &[u8]) -> bool {
+        let mut at = 0;
+        while at + KEY <= bytes.len() {
+            let key = key_at(bytes, at);
+            let bit = filter_bit(key);
+            if self.filter[bit / 64] >> (bit % 64) & 1 == 1 {
+                for &(window, offset) in self.keys.get(&key).into_iter().flatten() {
+                    let Some(start) = at.checked_sub(offset) else {
+                        continue;
+                    };
+                    if bytes.get(start..start + WINDOW) == Some(window) {
+                        return true;
+                    }
+                }
+            }
+            at += STEP;
+        }
+        false
+    }
+}
+
+/// Return the key of `bytes` at the offset `at`.
+fn key_at(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at..at + KEY].try_into().unwrap())
+}
+
+/// Return the bit of `key` in the filter of an index.
+fn filter_bit(key: u64) -> usize {
+    (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - FILTER_BITS)) as usize
 }
 
 /// Return the bytes of every file under `dir`, by path.
@@ -692,4 +769,53 @@ fn a_pack_keeps_the_sealed_file_of_a_marked_revision_and_its_blob_reads() {
         let found = holders(&files(&dir), blob);
         assert!(found.is_empty(), "plain bytes after the pack: {found:?}");
     }
+}
+
+#[test]
+fn the_scan_for_plain_bytes_finds_each_window_at_each_offset_and_nothing_else() {
+    let blob = content(9, 2 * CHUNK + 4_321);
+    let windows = windows(&blob);
+    let mut files = BTreeMap::new();
+    let mut held = Vec::new();
+    for (n, window) in windows.iter().enumerate() {
+        // A window starts at each offset below `2 * STEP`. So the scan
+        // reads a key of the window at each offset below `STEP`.
+        for start in 0..2 * STEP {
+            let seed = (n * 1_000 + start) as u64;
+            let head = content(100 + seed, start);
+            let tail = content(200_000 + seed, STEP);
+            let mut changed = window.to_vec();
+            changed[start % WINDOW] ^= 0x01;
+            for (name, bytes, holds) in [
+                ("held", [&head[..], window, &tail].concat(), true),
+                ("end", [&head[..], window].concat(), true),
+                ("changed", [&head[..], &changed, &tail].concat(), false),
+                ("cut", [&head[..], &window[..WINDOW - 1]].concat(), false),
+            ] {
+                let path = PathBuf::from(format!("{n}/{start}/{name}"));
+                if holds {
+                    held.push(path.clone());
+                }
+                files.insert(path, bytes);
+            }
+        }
+    }
+    files.insert(PathBuf::from("empty"), Vec::new());
+    files.insert(PathBuf::from("short"), windows[0][..KEY - 1].to_vec());
+    files.insert(PathBuf::from("zeros"), vec![0; 4 * CHUNK]);
+    held.sort();
+
+    // A comparison of each window at each offset of each file gives the
+    // same files.
+    let compared: Vec<PathBuf> = files
+        .iter()
+        .filter(|(_, bytes)| {
+            windows
+                .iter()
+                .any(|window| bytes.windows(WINDOW).any(|w| w == *window))
+        })
+        .map(|(path, _)| path.clone())
+        .collect();
+    assert_eq!(compared, held);
+    assert_eq!(holders(&files, &blob), held);
 }
