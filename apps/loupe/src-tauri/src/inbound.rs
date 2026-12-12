@@ -14,6 +14,9 @@
 //!
 //! The index is of the last transaction, whatever the "as of" switch
 //! holds.
+//!
+//! The index needs a store folder. On a server, `inbound` fails with
+//! `notOnServer`.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -136,7 +139,8 @@ pub(crate) fn start(
 }
 
 /// Return the inbound references of the object `oid`, an oid in ZODB
-/// form, from the index of the open folder.
+/// form, from the index of the open folder. On a server, fail with
+/// `notOnServer`.
 #[tauri::command]
 pub(crate) async fn inbound(
     loupe: State<'_, Loupe>,
@@ -144,9 +148,7 @@ pub(crate) async fn inbound(
     oid: String,
 ) -> Result<InboundReply, Failure> {
     let oid = zoe_loupe::parse_oid(&oid)?;
-    if loupe.open().is_none() {
-        return Err(Failure::NoFolder);
-    }
+    loupe.folder()?;
     Ok(reply(&indexes.current().inbound, oid))
 }
 

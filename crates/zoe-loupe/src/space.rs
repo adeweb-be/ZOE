@@ -28,6 +28,7 @@ use zoe_pickle::decode_class_key;
 
 use crate::ids::{serialize_oid, serialize_tid};
 use crate::snapshot::strong_references;
+use crate::source::Source;
 use crate::{Error, Result, Snapshot};
 
 /// The most items of a path that [`PathSpace`] lists one by one. The
@@ -237,36 +238,50 @@ fn report(
 type Kept = (Reverse<(u64, Reverse<Oid>)>, Option<String>);
 
 /// Measure the current records, the current blobs and the transactions of
-/// `store`. Keep the `largest` largest records.
+/// `source` as of its last transaction at the start of the call. Keep the
+/// `largest` largest records.
+///
+/// A record that a commit after that tid wrote counts as it was at that
+/// tid: the call reads it again with `load_before`. An object that such a
+/// commit created does not count. A store folder holds its lock, so no
+/// commit comes during the call there.
 pub(crate) fn space(
-    store: &Store,
+    source: &dyn Source,
     largest: usize,
     mut progress: impl FnMut(Progress) -> ControlFlow<()>,
 ) -> Result<Space> {
+    let view = source.latest()?;
     let mut space = Space::default();
     // The `largest` largest records so far, the smallest on top. Of two
     // records of one size, the higher oid is smaller.
     let mut kept: BinaryHeap<Kept> = BinaryHeap::new();
     let mut next = None;
     let mut done = 0;
-    while let Some(record) = store.record_iternext(next)? {
-        let size = record.data.len() as u64;
-        let class = decode_class_key(&record.data).ok().flatten();
-        let key = class.as_deref().unwrap_or(PackReport::UNKNOWN_CLASS);
-        match space.by_class.get_mut(key) {
-            Some(totals) => totals.add(size),
-            None => {
-                let mut totals = Totals::default();
-                totals.add(size);
-                space.by_class.insert(key.to_owned(), totals);
+    while let Some(record) = source.record_iternext(next)? {
+        let found = if record.tid > view.tid() {
+            view.record(record.oid)?
+        } else {
+            Some((record.data, record.tid))
+        };
+        if let Some((data, tid)) = found {
+            let size = data.len() as u64;
+            let class = decode_class_key(&data).ok().flatten();
+            let key = class.as_deref().unwrap_or(PackReport::UNKNOWN_CLASS);
+            match space.by_class.get_mut(key) {
+                Some(totals) => totals.add(size),
+                None => {
+                    let mut totals = Totals::default();
+                    totals.add(size);
+                    space.by_class.insert(key.to_owned(), totals);
+                }
             }
-        }
-        if let Some(bytes) = blob_size(store, record.oid, record.tid)? {
-            space.blobs.add(bytes);
-        }
-        kept.push((Reverse((size, Reverse(record.oid))), class));
-        if kept.len() > largest {
-            kept.pop();
+            if let Some(bytes) = source.blob_size(record.oid, tid, &data)? {
+                space.blobs.add(bytes);
+            }
+            kept.push((Reverse((size, Reverse(record.oid))), class));
+            if kept.len() > largest {
+                kept.pop();
+            }
         }
         done += 1;
         report(&mut progress, Walk::Records, done)?;
@@ -283,27 +298,18 @@ pub(crate) fn space(
         .map(|(Reverse((size, Reverse(oid))), class)| Large { oid, class, size })
         .collect();
     let mut done = 0;
-    for txn in store.iterator(None, None)? {
-        let txn = txn?;
-        let bytes = txn
-            .records
-            .iter()
-            .map(|record| record.data.as_ref().map_or(0, |data| data.len() as u64))
-            .sum();
-        space.growth.push(Growth {
-            tid: txn.tid,
-            bytes,
-        });
+    for growth in source.transactions(view.tid())? {
+        space.growth.push(growth?);
         done += 1;
         report(&mut progress, Walk::Transactions, done)?;
     }
     Ok(space)
 }
 
-/// Return the size of the blob file that `tid` wrote for `oid`, or `None`
-/// when the record has no blob. A blob record without its file is
-/// `CorruptBlob`, as for a read of the blob.
-fn blob_size(store: &Store, oid: Oid, tid: Tid) -> Result<Option<u64>> {
+/// Return the size of the blob file that `tid` wrote for `oid` in `store`,
+/// or `None` when the record has no blob. A blob record without its file
+/// is `CorruptBlob`, as for a read of the blob.
+pub(crate) fn blob_size(store: &Store, oid: Oid, tid: Tid) -> Result<Option<u64>> {
     let path = match store.blob_path(oid, tid) {
         Ok(path) => path,
         Err(ZoeError::NotFound { .. }) => return Ok(None),

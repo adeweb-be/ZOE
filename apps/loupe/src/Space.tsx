@@ -1,12 +1,14 @@
 // The space screen: what the store takes, as of its last transaction. It
 // shows the treemap of a path and its items, the classes with their
 // records and bytes, the blobs, the largest records, the timeline of the
-// growth, and what a pack would remove. The walks are background jobs of
-// the Rust side, and the screen shows their progress.
+// growth, and, for a store folder, what a pack would remove. The walks are
+// background jobs of the Rust side. The screen shows their progress, and
+// the operator can stop them.
 
 import { type FormEvent, useEffect, useState } from "react";
 
 import {
+  isKind,
   type JobProgress,
   LARGEST,
   onProgress,
@@ -16,6 +18,7 @@ import {
   reclaimable,
   type Space,
   space,
+  stopJobs,
   type Totals,
 } from "./api";
 import { type MessageKey, t } from "./i18n";
@@ -24,8 +27,10 @@ import { Timeline } from "./Timeline";
 import { Treemap } from "./Treemap";
 
 interface Props {
-  /** The tid of the last transaction of the folder. */
+  /** The tid of the last transaction at the open of the source. */
   lastTid: string;
+  /** True when the source is a server. */
+  server: boolean;
   /** Show the object `oid` in the object browser. */
   onShow: (oid: string) => void;
   onError: (failure: unknown) => void;
@@ -77,12 +82,16 @@ function Running({ progress }: { progress: JobProgress | undefined }) {
   );
 }
 
-export function SpaceScreen({ lastTid, onShow, onError }: Props) {
+export function SpaceScreen({ lastTid, server, onShow, onError }: Props) {
+  // Each "walk again" starts the walks again.
+  const [walks, setWalks] = useState(0);
   const [found, setFound] = useState<Space | null>(null);
   const [spaceFailed, setSpaceFailed] = useState(false);
+  const [spaceStopped, setSpaceStopped] = useState(false);
   const [path, setPath] = useState("/");
   const [pathFound, setPathFound] = useState<PathSpace | null>(null);
   const [pathFailed, setPathFailed] = useState(false);
+  const [pathStopped, setPathStopped] = useState(false);
   const [progress, setProgress] = useState<Partial<Record<JobProgress["job"], JobProgress>>>({});
   const [packTid, setPackTid] = useState("");
   const [reclaim, setReclaim] = useState<Reclaim | null>(null);
@@ -98,12 +107,22 @@ export function SpaceScreen({ lastTid, onShow, onError }: Props) {
 
   // Each effect drops a reply that comes after the screen goes. The parent
   // gives a new `onError` at each render, so no effect depends on it.
+  // A walk that the operator stopped shows a note, not an error.
   useEffect(() => {
     let live = true;
+    setFound(null);
+    setSpaceFailed(false);
+    setSpaceStopped(false);
+    setProgress((jobs) => ({ ...jobs, space: undefined }));
     space(LARGEST).then(
       (measured) => live && setFound(measured),
       (failure) => {
-        if (live) {
+        if (!live) {
+          return;
+        }
+        if (isKind(failure, "stopped")) {
+          setSpaceStopped(true);
+        } else {
           setSpaceFailed(true);
           onError(failure);
         }
@@ -112,17 +131,23 @@ export function SpaceScreen({ lastTid, onShow, onError }: Props) {
     return () => {
       live = false;
     };
-  }, []);
+  }, [walks]);
 
   useEffect(() => {
     let live = true;
     setPathFound(null);
     setPathFailed(false);
+    setPathStopped(false);
     setProgress((jobs) => ({ ...jobs, pathSpace: undefined }));
     pathSpace(path).then(
       (measured) => live && setPathFound(measured),
       (failure) => {
-        if (live) {
+        if (!live) {
+          return;
+        }
+        if (isKind(failure, "stopped")) {
+          setPathStopped(true);
+        } else {
           setPathFailed(true);
           onError(failure);
         }
@@ -131,7 +156,7 @@ export function SpaceScreen({ lastTid, onShow, onError }: Props) {
     return () => {
       live = false;
     };
-  }, [path]);
+  }, [path, walks]);
 
   const pack = (event: FormEvent) => {
     event.preventDefault();
@@ -159,9 +184,34 @@ export function SpaceScreen({ lastTid, onShow, onError }: Props) {
     { count: 0, bytes: 0 },
   );
 
+  const running =
+    (found === null && !spaceFailed && !spaceStopped) ||
+    (pathFound === null && !pathFailed && !pathStopped);
+
   return (
     <div className="space">
-      <p className="note">{t("space.intro", { tid: lastTid })}</p>
+      <p className="note">
+        {server ? t("space.introServer") : t("space.intro", { tid: lastTid })}
+      </p>
+      {running && (
+        <p>
+          <button
+            type="button"
+            data-testid="space-stop"
+            onClick={() => void stopJobs().catch(onError)}
+          >
+            {t("space.stop")}
+          </button>
+        </p>
+      )}
+      {!running && (spaceStopped || pathStopped) && (
+        <p className="note" role="status" data-testid="space-stopped">
+          {t("space.stopped")}{" "}
+          <button type="button" onClick={() => setWalks((count) => count + 1)}>
+            {t("space.again")}
+          </button>
+        </p>
+      )}
 
       <section>
         <h2>{t("space.paths")}</h2>
@@ -183,6 +233,8 @@ export function SpaceScreen({ lastTid, onShow, onError }: Props) {
         </nav>
         {pathFailed ? (
           <p className="error">{t("space.pathFailed")}</p>
+        ) : pathStopped ? (
+          <p className="note">{t("space.stopped")}</p>
         ) : pathFound === null ? (
           <Running progress={progress.pathSpace} />
         ) : (
@@ -208,7 +260,11 @@ export function SpaceScreen({ lastTid, onShow, onError }: Props) {
       ) : found === null ? (
         <section>
           <h2>{t("space.classes")}</h2>
-          <Running progress={progress.space} />
+          {spaceStopped ? (
+            <p className="note">{t("space.stopped")}</p>
+          ) : (
+            <Running progress={progress.space} />
+          )}
         </section>
       ) : (
         <>
@@ -311,56 +367,62 @@ export function SpaceScreen({ lastTid, onShow, onError }: Props) {
 
       <section>
         <h2>{t("space.pack")}</h2>
-        <form className="pack" onSubmit={pack}>
-          <label>
-            <span>{t("space.packAt")}</span>
-            <input
-              data-testid="space-reclaim-tid"
-              type="text"
-              value={packTid}
-              placeholder={t("space.packPlaceholder")}
-              spellCheck={false}
-              onChange={(event) => setPackTid(event.target.value)}
-            />
-          </label>
-          <button data-testid="space-reclaim" type="submit" disabled={reclaiming}>
-            {t("space.reclaim")}
-          </button>
-        </form>
-        {reclaiming && <Running progress={undefined} />}
-        {reclaim && (
+        {server ? (
+          <p className="note">{t("space.packOnServer")}</p>
+        ) : (
           <>
-            <p data-testid="space-reclaim-total">
-              {t("space.reclaimTotal", {
-                tid: reclaim.tid,
-                records: reclaim.records,
-                size: formatBytes(reclaim.bytes),
-                objects: reclaim.objects,
-                blobs: reclaim.blobs,
-                blobSize: formatBytes(reclaim.blob_bytes),
-              })}
-            </p>
-            {Object.keys(reclaim.by_class).length > 0 && (
-              <table className="sizes" data-testid="space-reclaim-classes">
-                <thead>
-                  <tr>
-                    <th>{t("space.class")}</th>
-                    <th className="number">{t("space.records")}</th>
-                    <th className="number">{t("space.bytes")}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {biggest(reclaim.by_class).map(([name, totals]) => (
-                    <tr key={name}>
-                      <td className="class-name">{name}</td>
-                      <td className="number">{totals.count}</td>
-                      <td className="number">
-                        <Bytes bytes={totals.bytes} />
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+            <form className="pack" onSubmit={pack}>
+              <label>
+                <span>{t("space.packAt")}</span>
+                <input
+                  data-testid="space-reclaim-tid"
+                  type="text"
+                  value={packTid}
+                  placeholder={t("space.packPlaceholder")}
+                  spellCheck={false}
+                  onChange={(event) => setPackTid(event.target.value)}
+                />
+              </label>
+              <button data-testid="space-reclaim" type="submit" disabled={reclaiming}>
+                {t("space.reclaim")}
+              </button>
+            </form>
+            {reclaiming && <Running progress={undefined} />}
+            {reclaim && (
+              <>
+                <p data-testid="space-reclaim-total">
+                  {t("space.reclaimTotal", {
+                    tid: reclaim.tid,
+                    records: reclaim.records,
+                    size: formatBytes(reclaim.bytes),
+                    objects: reclaim.objects,
+                    blobs: reclaim.blobs,
+                    blobSize: formatBytes(reclaim.blob_bytes),
+                  })}
+                </p>
+                {Object.keys(reclaim.by_class).length > 0 && (
+                  <table className="sizes" data-testid="space-reclaim-classes">
+                    <thead>
+                      <tr>
+                        <th>{t("space.class")}</th>
+                        <th className="number">{t("space.records")}</th>
+                        <th className="number">{t("space.bytes")}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {biggest(reclaim.by_class).map(([name, totals]) => (
+                        <tr key={name}>
+                          <td className="class-name">{name}</td>
+                          <td className="number">{totals.count}</td>
+                          <td className="number">
+                            <Bytes bytes={totals.bytes} />
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </>
             )}
           </>
         )}
