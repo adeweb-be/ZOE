@@ -33,6 +33,7 @@
 //! `Store::open_read_only_tables`, and checks them.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
 use std::path::Path;
 
 use serde_json::{Value, json};
@@ -334,12 +335,29 @@ pub fn missing_blob_dir(blobs: &Path) -> String {
 /// For an exact report, no writer changes the store during the call. A
 /// read-only open makes sure of this.
 pub fn verify(store: &Store, known: Option<&BTreeSet<String>>) -> Verification {
+    let mut go_on = |_: &Verification| ControlFlow::Continue(());
+    match verify_with(store, known, &mut go_on) {
+        Some(report) => report,
+        None => unreachable!("the progress function never stops the check"),
+    }
+}
+
+/// Check `store` as `verify` does, and call `progress` with the report so
+/// far after each transaction row and after the records of each oid. When
+/// `progress` gives `Break`, the check stops there and gives `None`.
+pub fn verify_with(
+    store: &Store,
+    known: Option<&BTreeSet<String>>,
+    progress: &mut dyn FnMut(&Verification) -> ControlFlow<()>,
+) -> Option<Verification> {
     let mut report = Verification {
         format: store.stored_format().ok().flatten(),
         fork: store.fork_info().cloned(),
         ..Verification::default()
     };
-    rows(store, &mut report);
+    if rows(store, &mut report, progress).is_break() {
+        return None;
+    }
     sequences(store, &mut report);
     namespaces(store, &mut report);
     text_deltas(store, &mut report);
@@ -348,7 +366,9 @@ pub fn verify(store: &Store, known: Option<&BTreeSet<String>>) -> Verification {
     marks(store, &mut report);
     windows(store, &mut report);
     let mut walk = Walk::default();
-    records(store, &mut report, &mut walk);
+    if records(store, &mut report, &mut walk, progress).is_break() {
+        return None;
+    }
     report.object_count = store.object_count();
     if let (Some(stored), Some(counted)) = (report.object_count, walk.oids)
         && stored != counted
@@ -364,11 +384,16 @@ pub fn verify(store: &Store, known: Option<&BTreeSet<String>>) -> Verification {
             .cloned()
             .collect();
     }
-    report
+    Some(report)
 }
 
-/// Read every transaction row.
-fn rows(store: &Store, report: &mut Verification) {
+/// Read every transaction row. Call `progress` after each row, and stop
+/// when it gives `Break`.
+fn rows(
+    store: &Store,
+    report: &mut Verification,
+    progress: &mut dyn FnMut(&Verification) -> ControlFlow<()>,
+) -> ControlFlow<()> {
     for row in store.txn_rows() {
         match row {
             Ok(_) => report.transactions += 1,
@@ -384,7 +409,9 @@ fn rows(store: &Store, report: &mut Verification) {
                 });
             }
         }
+        progress(report)?;
     }
+    ControlFlow::Continue(())
 }
 
 /// Read every sequence row.
@@ -614,8 +641,15 @@ impl Walk {
 }
 
 /// Walk every record key: check each record frame, each blob record and
-/// each blob file, and read the current record of each oid.
-fn records(store: &Store, report: &mut Verification, walk: &mut Walk) {
+/// each blob file, and read the current record of each oid. Call
+/// `progress` after the records of each oid, and stop when it gives
+/// `Break`.
+fn records(
+    store: &Store,
+    report: &mut Verification,
+    walk: &mut Walk,
+    progress: &mut dyn FnMut(&Verification) -> ControlFlow<()>,
+) -> ControlFlow<()> {
     let mut keys = OidVersions::new(store);
     let mut oids = 0;
     loop {
@@ -623,16 +657,17 @@ fn records(store: &Store, report: &mut Verification, walk: &mut Walk) {
             Ok(Some(versions)) => {
                 oids += 1;
                 oid_versions(store, versions, report, walk);
+                progress(report)?;
             }
             Ok(None) => {
                 walk.oids = Some(oids);
-                return;
+                return ControlFlow::Continue(());
             }
             Err(error) => {
                 // The walk cannot go on. `dangling` asks the store about
                 // each reference that it did not see.
                 report.checksums.push(frame_problem(None, error));
-                return;
+                return ControlFlow::Continue(());
             }
         }
     }

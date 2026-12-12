@@ -45,6 +45,10 @@ pub enum Walk {
     Transactions,
     /// The walk of the references from a path.
     Objects,
+    /// The walk of the frames of the scrub.
+    Frames,
+    /// The steps of a pack.
+    Steps,
 }
 
 /// The progress of a long call: the walk that runs and the number of items

@@ -28,7 +28,7 @@
 //!
 //! With the feature `parquet`, `export_parquet` writes the current records
 //! of one class, with the attributes that the caller names, as a Parquet
-//! file. Only the `zoe` binary turns the feature on.
+//! file. The `zoe` binary and zoe-loupe turn the feature on.
 
 use std::path::PathBuf;
 
@@ -54,13 +54,13 @@ mod walk;
 mod writer;
 
 pub use backup::{
-    Backup, BackupCheck, Restored, backup, restore, restore_with, restore_with_keys, verify_backup,
-    verify_backup_with,
+    Backup, BackupCheck, DumpInfo, Restored, backup, dumps, restore, restore_with,
+    restore_with_keys, verify_backup, verify_backup_with,
 };
 pub use classes::{ClassRecord, records_of_classes};
 pub use datafs::from_datafs;
 #[cfg(feature = "parquet")]
-pub use export::{ColumnType, Exported, export_parquet};
+pub use export::{ColumnType, ExportSource, Exported, export_parquet};
 pub use rename::{
     ClassCounts, ClassMap, RENAME_BATCH, RENAME_USER, RenameReport, UnchangedRecord,
     UnreadableRecord, rename_classes,
@@ -69,7 +69,7 @@ pub use report::{ProblemKind, Report};
 pub use to_datafs::to_datafs;
 pub use verify::{
     BlobProblem, CountProblem, Dangling, FrameProblem, IdForm, LogProblem, PickleProblem,
-    Verification, missing_blob_dir, verify,
+    Verification, missing_blob_dir, verify, verify_with,
 };
 
 /// An error that stops a conversion.
