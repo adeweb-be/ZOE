@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
 use zoe_client::{Address, Client, Endpoint, Error as ClientError, Options, Tls, TlsOptions};
 use zoe_core::{CurrentRecord, Oid, RecordInfo, Tid, ZoeError};
-use zoe_wire::class::{POS_KEY_ERROR, VALUE_ERROR};
+use zoe_wire::class::{MULTIPLE_UNDO_ERRORS, POS_KEY_ERROR, VALUE_ERROR};
 use zoe_wire::extension::SEQUENCES;
 use zoe_wire::{p64, u64_of};
 
@@ -287,7 +287,7 @@ impl Server {
     /// Run the commit `call` with the client, and return its tid. The call
     /// gives `Err` with the error of Loupe when it aborted the transaction
     /// itself, as for a vote that merged a record. A conflict of the vote
-    /// is `Conflict`.
+    /// is `Conflict`. A `MultipleUndoErrors` of the server is `Undo`.
     pub(crate) fn commit_with<F>(&self, call: impl FnOnce(Arc<Client>) -> F) -> Result<Tid>
     where
         F: Future<Output = std::result::Result<Result<Tid>, ClientError>> + Send + 'static,
@@ -298,8 +298,31 @@ impl Server {
                 ClientError::Conflict { oid, serials, .. }
                 | ClientError::ReadConflict { oid, serials },
             ) => Err(Error::Conflict { oid, serials }),
+            Err(ClientError::Server { class, value, .. }) if class == MULTIPLE_UNDO_ERRORS => {
+                Err(undo_errors(&value))
+            }
             Err(error) => Err(self.failure(error)),
         }
+    }
+
+    /// Tell if the undo log of the server holds the transaction `tid`. The
+    /// log holds the transactions after the last pack, and its entry of
+    /// `tid` has the undo id of `tid`. The server reads its log from the
+    /// newest transaction back to the entry, so the call costs more for an
+    /// older transaction.
+    pub(crate) fn in_undo_log(&self, tid: Tid) -> Result<bool> {
+        let specification = Value::Map(vec![(
+            Value::from("id"),
+            Value::Binary(zoe_core::undo_id(tid)),
+        )]);
+        let args = vec![Value::from(0), Value::from(1), specification];
+        let reply = self.call(move |client| async move {
+            match client.call("undoInfo", args).await? {
+                Value::Array(entries) => Ok(!entries.is_empty()),
+                other => Err(bad("undoInfo", &other)),
+            }
+        });
+        reply.map_err(|error| self.failure(error))
     }
 
     /// Return the bytes of the blob file that `tid` wrote for `oid`, or
@@ -635,6 +658,32 @@ fn bad(method: &str, reply: &Value) -> ClientError {
     ClientError::Protocol(format!("{method} gave {reply}"))
 }
 
+/// Return the error `Undo` for the value of a `MultipleUndoErrors` of the
+/// server: the map `{"_errs": [[oid, reason], ...]}`. Its first error
+/// gives the oid, or nil, and the reason.
+fn undo_errors(value: &Value) -> Error {
+    let first = value
+        .as_map()
+        .and_then(|items| items.iter().find(|(key, _)| key.as_str() == Some("_errs")))
+        .and_then(|(_, errors)| errors.as_array())
+        .and_then(|errors| errors.first())
+        .and_then(Value::as_array);
+    match first.map(Vec::as_slice) {
+        Some([oid, reason]) => Error::Undo {
+            oid: u64_of(oid).map(Oid),
+            reason: match reason {
+                Value::String(text) => text.as_str().unwrap_or_default().to_owned(),
+                Value::Binary(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+                other => other.to_string(),
+            },
+        },
+        _ => Error::Undo {
+            oid: None,
+            reason: format!("{MULTIPLE_UNDO_ERRORS}: {value}"),
+        },
+    }
+}
+
 /// Return the record of a reply of `iterator_record_next`: `[oid, tid,
 /// data, data_txn]`. The data of a deletion is nil.
 fn record_info(reply: &Value) -> std::result::Result<RecordInfo, ClientError> {
@@ -779,6 +828,27 @@ mod tests {
         assert!(record_info(&Value::Nil).is_err());
         let text = Value::Array(vec![p64(2), p64(0x0100), Value::from("x"), Value::Nil]);
         assert!(record_info(&text).is_err());
+    }
+
+    #[test]
+    fn a_multiple_undo_errors_gives_its_first_oid_and_reason() {
+        let errors =
+            |error: Value| Value::Map(vec![(Value::from("_errs"), Value::Array(vec![error]))]);
+        let value = errors(Value::Array(vec![p64(3), Value::from("changed")]));
+        assert!(matches!(
+            undo_errors(&value),
+            Error::Undo { oid: Some(Oid(3)), reason } if reason == "changed"
+        ));
+        let value = errors(Value::Array(vec![Value::Nil, Value::from("packed")]));
+        assert!(matches!(
+            undo_errors(&value),
+            Error::Undo { oid: None, reason } if reason == "packed"
+        ));
+        // Another form keeps the whole value in the reason.
+        assert!(matches!(
+            undo_errors(&Value::Nil),
+            Error::Undo { oid: None, reason } if reason.starts_with(MULTIPLE_UNDO_ERRORS)
+        ));
     }
 
     #[test]

@@ -13,6 +13,9 @@
 //! The editor writes, in expert mode only. [`Editor`] gives the edit of
 //! one object by a JSON pointer of its state, the revert to an earlier
 //! record, a new blob file, the dry run and the commit of one transaction.
+//! It also undoes a transaction: [`UndoPreview`] tells for each object of
+//! the transaction whether the undo is plain, goes through the merge
+//! tiers, or fails.
 //!
 //! Each object shows as an [`Object`]: the class, the oid, the serial, the
 //! size, the decoded state as JSON and the outbound references. Loupe
@@ -45,6 +48,7 @@ mod source;
 mod space;
 mod state;
 mod text;
+mod undo;
 mod write;
 
 use zoe_core::{Oid, Tid, ZoeError};
@@ -61,6 +65,7 @@ pub use source::{Commit, Commits, Source, Transactions};
 pub use space::{
     Growth, ITEM_LIMIT, Large, Others, PathItem, PathSpace, Progress, Reclaim, Space, Totals, Walk,
 };
+pub use undo::{UndoKind, UndoObject, UndoPreview, undo_description};
 pub use write::{Catalogued, Draft, DryRun, Editor, Upload, VERSION, commit_user};
 
 /// An error of Loupe.
@@ -210,6 +215,18 @@ pub enum Error {
     FileChanged {
         /// The path of the file.
         path: String,
+    },
+
+    /// The undo of a transaction is refused, so it wrote nothing. For
+    /// example, the transaction is at or before the last pack, a later
+    /// transaction changed an object that the undo cannot merge, or the
+    /// merge tiers refuse the merge of an object.
+    #[error("{}the undo is refused: {reason}", .oid.map(|oid| format!("oid {}: ", oid.repr())).unwrap_or_default())]
+    Undo {
+        /// The object that stops the undo, when one stops it.
+        oid: Option<Oid>,
+        /// Why the undo is refused.
+        reason: String,
     },
 }
 

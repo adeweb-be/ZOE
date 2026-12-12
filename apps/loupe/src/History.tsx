@@ -2,11 +2,19 @@
 // two of them. The operator picks the revision "from" and the revision
 // "to" in the rows. A button in each row sets the "as of" switch to the
 // tid of the row. In expert mode, a button in each other row reverts the
-// object to the record of that row.
+// object to the record of that row, and a button in each row after the
+// last pack undoes the transaction of that row.
 
 import { useEffect, useState } from "react";
 
-import { type Change, diff, HISTORY_LIMIT, history, type Revision } from "./api";
+import {
+  type Change,
+  diff,
+  HISTORY_LIMIT,
+  history,
+  type Revision,
+  undoFloor,
+} from "./api";
 import { formatState } from "./format";
 import { t } from "./i18n";
 
@@ -23,11 +31,16 @@ interface Props {
   onAsOf: (tid: string) => void;
   /** Revert the object to the record of a tid. Absent outside expert mode. */
   onRevert?: (tid: string) => void;
+  /** Undo the transaction of a tid. Absent outside expert mode. */
+  onUndo?: (tid: string) => void;
   onError: (failure: unknown) => void;
 }
 
-export function History({ oid, serial, onAsOf, onRevert, onError }: Props) {
+export function History({ oid, serial, onAsOf, onRevert, onUndo, onError }: Props) {
   const [revisions, setRevisions] = useState<Revision[] | null>(null);
+  // The pack watermark of a folder, or null on a server, which gives none:
+  // the preview of the undo then tells. Undefined until the reply comes.
+  const [floor, setFloor] = useState<bigint | null | undefined>(undefined);
   const [historyFailed, setHistoryFailed] = useState(false);
   const [from, setFrom] = useState<string | null>(null);
   const [to, setTo] = useState<string | null>(null);
@@ -54,6 +67,21 @@ export function History({ oid, serial, onAsOf, onRevert, onError }: Props) {
       live = false;
     };
   }, [oid]);
+
+  const undoing = onUndo !== undefined;
+  useEffect(() => {
+    let live = true;
+    setFloor(undefined);
+    if (undoing) {
+      undoFloor().then(
+        (found) => live && setFloor(found === null ? null : BigInt(found)),
+        (failure) => live && onError(failure),
+      );
+    }
+    return () => {
+      live = false;
+    };
+  }, [oid, undoing]);
 
   useEffect(() => {
     setChanges(null);
@@ -164,6 +192,20 @@ export function History({ oid, serial, onAsOf, onRevert, onError }: Props) {
                           {t("history.revert")}
                         </button>
                       )}
+                      {onUndo &&
+                        floor !== undefined &&
+                        (floor === null || BigInt(revision.tid) > floor) && (
+                          <button
+                            type="button"
+                            data-testid="history-undo"
+                            aria-label={t("history.undoLabel", {
+                              tid: revision.tid,
+                            })}
+                            onClick={() => onUndo(revision.tid)}
+                          >
+                            {t("history.undo")}
+                          </button>
+                        )}
                     </td>
                   </tr>
                 );
