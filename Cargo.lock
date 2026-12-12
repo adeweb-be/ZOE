@@ -3718,7 +3718,6 @@ dependencies = [
  "thiserror",
  "xxhash-rust",
  "zoe-core",
- "zoe-loupe",
  "zoe-pickle",
 ]
 
@@ -3751,6 +3750,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "zoe-client",
+ "zoe-convert",
  "zoe-core",
  "zoe-pickle",
  "zoe-wire",

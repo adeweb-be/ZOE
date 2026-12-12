@@ -268,7 +268,7 @@ export function ReportScreen({ tail, onOpen, onError }: Props) {
             {t("report.run")}
           </button>
           {running && (
-            <button type="button" onClick={() => void stopJobs()}>
+            <button type="button" onClick={() => void stopJobs(["writesOnGet"])}>
               {t("report.stop")}
             </button>
           )}

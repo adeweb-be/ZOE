@@ -31,6 +31,12 @@
 //! [`Folder::reclaimable`] gives what a pack would remove. A long call
 //! takes a progress function that can stop it.
 //!
+//! The module [`operations`] gives one function for each panel of the
+//! operations screen: the integrity check, the scrub, the pack and its
+//! revert, the dumps, the fork, the rename of classes and the Parquet
+//! export. Each one calls the library of its tool. A panel that writes
+//! needs expert mode and its typed confirmation.
+//!
 //! [`ReverseIndex`] gives the inbound references of each object: the
 //! objects whose current record refers to it. It reads a [`Folder`]. The
 //! window keeps it in [`INDEX_DIR`], a directory in the store folder.
@@ -43,6 +49,7 @@ mod folder;
 mod ids;
 mod inbound;
 mod model;
+pub mod operations;
 mod path;
 mod report;
 mod server;
@@ -282,6 +289,23 @@ pub enum Error {
     OrderedFolder {
         /// The folder.
         folder: Oid,
+    },
+
+    /// A panel of the operations screen that writes needs its word, typed
+    /// by the operator, as its confirmation. The call wrote nothing.
+    #[error("the operation needs the word {word:?} as its confirmation")]
+    NotConfirmed {
+        /// The word of the panel.
+        word: &'static str,
+    },
+
+    /// A tool of the operations screen refused or failed: for example, a
+    /// map of classes that does not parse, a chain of dumps that does not
+    /// hold together, or a file that does not write.
+    #[error("{message}")]
+    Tool {
+        /// The text of the error of the tool.
+        message: String,
     },
 }
 

@@ -20,6 +20,9 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 # The client of the server mode.
 zoe-client.workspace = true
+# The tools of the operations screen: verify, the dumps, the rename of
+# classes and the Parquet export.
+zoe-convert = { workspace = true, features = ["parquet"] }
 zoe-core.workspace = true
 zoe-pickle.workspace = true
 # The class names of the errors of the server, and the ids on the wire.

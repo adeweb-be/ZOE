@@ -28,9 +28,13 @@
 //! directory to the target at the end. So a restore that fails leaves
 //! nothing at the target.
 
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use zoe_core::Tid;
 
 use crate::Error;
+use crate::fsutil::io_error;
 
 // The module of the backup command has the name of its parent.
 #[allow(clippy::module_inception)]
@@ -45,6 +49,50 @@ mod tests;
 pub use backup::{Backup, backup};
 pub use check::{BackupCheck, verify_backup, verify_backup_with};
 pub use restore::{Restored, restore, restore_with, restore_with_keys};
+
+/// One dump file of a backup directory, as [`dumps`] gives it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DumpInfo {
+    /// The path of the file.
+    pub path: PathBuf,
+    /// The last tid of the dump before it, or `Tid::ZERO` for the full
+    /// dump.
+    pub after: Tid,
+    /// The last tid that the dump covers.
+    pub last: Tid,
+    /// True for a sealed dump (ADR 0065, section 11).
+    pub sealed: bool,
+    /// The size of the file, in bytes.
+    pub bytes: u64,
+    /// The text of the failed check of the BLAKE3 hash of the file, or
+    /// `None` when the hash matches.
+    pub problem: Option<String>,
+}
+
+/// Return the dump files of the backup directory `dir`, in the order of
+/// the chain, each with the check of its BLAKE3 hash. The check reads each
+/// file as a stream, as a restore does before it writes anything, and
+/// needs no key. A chain that does not hold together fails with `Dump`, as
+/// for a restore. The call writes nothing.
+pub fn dumps(dir: &Path) -> Result<Vec<DumpInfo>, Error> {
+    chain::chain(dir)?
+        .into_iter()
+        .map(|dump| {
+            let bytes = fs::metadata(&dump.path)
+                .map_err(|source| io_error(&dump.path, source))?
+                .len();
+            let problem = dump::check_hash(&dump).err().map(|e| e.to_string());
+            Ok(DumpInfo {
+                sealed: matches!(dump.kind, chain::Kind::Sealed(_)),
+                path: dump.path,
+                after: dump.after,
+                last: dump.last,
+                bytes,
+                problem,
+            })
+        })
+        .collect()
+}
 
 /// Return the `Dump` error of the dump file `path`.
 fn damaged(path: &Path, reason: String) -> Error {

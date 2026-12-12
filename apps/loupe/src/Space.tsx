@@ -41,6 +41,8 @@ const WALKS: Record<JobProgress["walk"], MessageKey> = {
   records: "space.walkRecords",
   transactions: "space.walkTransactions",
   objects: "space.walkObjects",
+  frames: "ops.walkFrames",
+  steps: "ops.walkSteps",
 };
 
 /** Return the path of the item `name` of the path `path`. */
@@ -198,7 +200,7 @@ export function SpaceScreen({ lastTid, server, onShow, onError }: Props) {
           <button
             type="button"
             data-testid="space-stop"
-            onClick={() => void stopJobs().catch(onError)}
+            onClick={() => void stopJobs(["space", "pathSpace"]).catch(onError)}
           >
             {t("space.stop")}
           </button>

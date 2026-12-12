@@ -9,7 +9,8 @@
 //! pass gives each column its type. The second pass writes the rows, a row
 //! group at a time. So the memory holds one record and one row group,
 //! whatever the size of the store. The store does not change between the
-//! passes: the folder holds its lock, and the view has one tid.
+//! passes: the source holds the lock of the store, and the view has one
+//! tid.
 //!
 //! The export reads the records with zoe-pickle. No unpickler runs. An
 //! attribute is a key of the dict state of the record. A value is one of
@@ -43,8 +44,7 @@ use parquet::file::writer::{
 };
 use parquet::schema::types::{Type, TypePtr};
 use serde_json::Value as Json;
-use zoe_core::{Oid, Tid, ZoeError};
-use zoe_loupe::Folder;
+use zoe_core::{Oid, Store, Tid, ZoeError};
 use zoe_pickle::python::{Heap, Made, Object, Value};
 use zoe_pickle::{ByteString, Float, Limits, Node, Resolver, Tree, Unicode};
 
@@ -56,6 +56,20 @@ const GROUP_ROWS: usize = 1 << 16;
 
 /// The most bytes of the text and bytes values of a row group.
 const GROUP_BYTES: usize = 64 << 20;
+
+/// What an export reads: a store, and the JSON of the state of an
+/// object as Loupe shows it.
+///
+/// `zoe_loupe::Folder` implements it. Loupe depends on this crate, so the
+/// export takes the trait and not the folder.
+pub trait ExportSource {
+    /// Return the store. It stays the same for the whole export.
+    fn store(&self) -> &Store;
+
+    /// Return the JSON of the whole state of `oid` as of `tid`, as Loupe
+    /// shows it. A failed read is a store error.
+    fn state(&self, oid: Oid, tid: Tid) -> Result<Json, ZoeError>;
+}
 
 /// The type of a column of the file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,7 +154,7 @@ pub struct Exported {
 }
 
 /// Write the current records of `class` (`module.name`) in the store of
-/// `folder`, as of `as_of` or the last tid, into the Parquet file `out`.
+/// `source`, as of `as_of` or the last tid, into the Parquet file `out`.
 /// The file has the columns `oid` and `tid`, then one column for each of
 /// `attributes`. It replaces a file that exists.
 ///
@@ -148,13 +162,13 @@ pub struct Exported {
 /// removed records of that view. A store error, and a failed write of the
 /// file, fail the export and remove the file.
 pub fn export_parquet(
-    folder: &Folder,
+    source: &dyn ExportSource,
     out: &Path,
     class: &str,
     attributes: &[String],
     as_of: Option<Tid>,
 ) -> Result<Exported, Error> {
-    let store = folder.store();
+    let store = source.store();
     let last = store.last_transaction();
     let tid = as_of.map_or(last, |tid| tid.min(last));
     let watermark = store.pack_watermark()?;
@@ -164,7 +178,7 @@ pub fn export_parquet(
 
     // The first pass: the type of each column.
     let mut types: Vec<Option<ColumnType>> = vec![None; attributes.len()];
-    each_record(folder, tid, class, |_, _, tree| {
+    each_record(source, tid, class, |_, _, tree| {
         if let Some(cells) = tree.and_then(|tree| cells(tree, attributes)) {
             for (column, cell) in types.iter_mut().zip(&cells) {
                 *column = join(*column, cell.kind());
@@ -181,7 +195,7 @@ pub fn export_parquet(
         path: out.to_path_buf(),
         source,
     })?;
-    let written = write(folder, file, tid, class, attributes, &types);
+    let written = write(source, file, tid, class, attributes, &types);
     let (rows, not_decoded) = match written {
         Ok(counts) => counts,
         Err(error) => {
@@ -227,7 +241,7 @@ impl From<ParquetError> for Failed {
 /// `types`. Return the count of the rows and the count of the records
 /// that do not decode.
 fn write(
-    folder: &Folder,
+    source: &dyn ExportSource,
     file: File,
     tid: Tid,
     class: &str,
@@ -238,8 +252,7 @@ fn write(
     let mut writer = SerializedFileWriter::new(file, schema(attributes, types)?, properties)?;
     let mut group = Group::new(types);
     let (mut rows, mut not_decoded) = (0, 0);
-    let snapshot = folder.as_of(tid);
-    each_record(folder, tid, class, |oid, serial, tree| {
+    each_record(source, tid, class, |oid, serial, tree| {
         let cells = tree.and_then(|tree| cells(tree, attributes));
         let row = match cells {
             Some(cells) => {
@@ -250,7 +263,7 @@ fn write(
                     .zip(types)
                     .any(|(cell, kind)| *kind == ColumnType::Json && *cell != Cell::Null);
                 let state = match needs_json {
-                    true => Some(snapshot.object(oid).map_err(loupe_error)?.state),
+                    true => Some(source.state(oid, tid).map_err(Error::Store)?),
                     false => None,
                 };
                 row(&cells, types, attributes, state.as_ref())
@@ -275,26 +288,18 @@ fn write(
     Ok((rows, not_decoded))
 }
 
-/// Return the error of the export for an error of Loupe.
-fn loupe_error(error: zoe_loupe::Error) -> Error {
-    match error {
-        zoe_loupe::Error::Store(error) => Error::Store(error),
-        other => Error::Store(ZoeError::Io(io::Error::other(other.to_string()))),
-    }
-}
-
 /// Give each current record of `class` as of `tid` to `each`, in oid
 /// order: its oid, its serial, and its tree, or `None` when it does not
 /// decode. A record whose class pickle does not decode comes with `None`
 /// too. A deletion and a record of another class do not come. The first
 /// error stops the walk.
 fn each_record<E: From<Error>>(
-    folder: &Folder,
+    source: &dyn ExportSource,
     tid: Tid,
     class: &str,
     mut each: impl FnMut(Oid, Tid, Option<&Tree>) -> Result<(), E>,
 ) -> Result<(), E> {
-    let store = folder.store();
+    let store = source.store();
     let mut walk = OidVersions::new(store);
     while let Some(versions) = walk.next().map_err(Error::from)? {
         // The keys of an oid come oldest first.

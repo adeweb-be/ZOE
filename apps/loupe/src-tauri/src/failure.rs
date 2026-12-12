@@ -101,6 +101,12 @@ pub(crate) enum Failure {
     /// The folder `folder` keeps an order of `plone.folder`, which Loupe
     /// does not write. The operation wrote nothing.
     OrderedFolder { folder: String },
+    /// A panel of the operations screen that writes needs the word `word`,
+    /// typed by the operator. The panel wrote nothing.
+    NotConfirmed { word: String },
+    /// A tool of the operations screen refused or failed. `message` is the
+    /// text of its error.
+    Tool { message: String },
     /// Another error. `message` is the text of the error, for a report.
     Other { message: String },
 }
@@ -176,6 +182,8 @@ impl From<Error> for Failure {
             Error::OrderedFolder { folder } => Failure::OrderedFolder {
                 folder: oid_repr(folder),
             },
+            Error::NotConfirmed { word } => Failure::NotConfirmed { word: word.into() },
+            Error::Tool { message } => Failure::Tool { message },
             other => Failure::other(other),
         }
     }
@@ -380,6 +388,22 @@ mod tests {
         assert_eq!(
             serde_json::to_value(failure).unwrap()["oid"],
             serde_json::Value::Null
+        );
+    }
+
+    #[test]
+    fn a_panel_without_its_word_names_the_word() {
+        let failure = Failure::from(Error::NotConfirmed { word: "pack" });
+        assert_eq!(
+            serde_json::to_value(failure).unwrap(),
+            serde_json::json!({ "kind": "notConfirmed", "word": "pack" })
+        );
+        let failure = Failure::from(Error::Tool {
+            message: "line 1: a class needs a module".into(),
+        });
+        assert_eq!(
+            serde_json::to_value(failure).unwrap(),
+            serde_json::json!({ "kind": "tool", "message": "line 1: a class needs a module" })
         );
     }
 }

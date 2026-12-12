@@ -92,10 +92,18 @@ impl Folder {
         if self.writer {
             return Ok(self);
         }
+        let options = self.options.clone();
+        self.into_writer_with(options)
+    }
+
+    /// Open the store of the folder for writes with `options`, as
+    /// [`Folder::into_writer`] does, and return the new folder. A folder
+    /// that writes opens again too, so that the options of a pack count.
+    /// Expert mode keeps its state.
+    pub fn into_writer_with(self, options: Options) -> Result<Self> {
         let Folder {
             store,
             path,
-            options,
             expert,
             ..
         } = self;
@@ -113,6 +121,11 @@ impl Folder {
     /// Tell if the store is open for writes.
     pub fn is_writer(&self) -> bool {
         self.writer
+    }
+
+    /// Return the options of the open of the store.
+    pub fn options(&self) -> &Options {
+        &self.options
     }
 
     /// Return the folder of the store, as the open got it.

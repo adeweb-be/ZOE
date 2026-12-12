@@ -3,7 +3,8 @@
 // server, and the same screens read both. The object browser shows the
 // object tree and the object pane. The space screen measures the store.
 // The report screen counts the writes on GET. A server connected with its
-// admin address also has the live tail of its commits.
+// admin address also has the live tail of its commits. The operations
+// screen of a store folder runs the operations tools.
 //
 // Expert mode is off at each open and each connect. A read-only
 // connection and a classic ZEO server have no switch. In expert mode, the
@@ -17,6 +18,7 @@ import {
   describe,
   disconnect,
   type FolderInfo,
+  forkFolder,
   isKind,
   type LoupeObject,
   object,
@@ -35,12 +37,13 @@ import { Connect } from "./Connect";
 import { type MessageKey, t } from "./i18n";
 import { ObjectPane } from "./ObjectPane";
 import { ObjectTree } from "./ObjectTree";
+import { OperationsScreen } from "./ops/OperationsScreen";
 import { ReportScreen } from "./Report";
 import { SpaceScreen } from "./Space";
 import { TailScreen } from "./Tail";
 
 /** A screen of the window. */
-type Screen = "browser" | "space" | "tail" | "report";
+type Screen = "browser" | "space" | "tail" | "report" | "operations";
 
 /** The UI string of the tab of each screen. */
 const SCREENS: Record<Screen, MessageKey> = {
@@ -48,6 +51,7 @@ const SCREENS: Record<Screen, MessageKey> = {
   space: "screen.space",
   tail: "screen.tail",
   report: "screen.report",
+  operations: "screen.operations",
 };
 
 /** The settings of a connect: the client and the admin address of the tail. */
@@ -365,6 +369,46 @@ export function App() {
     void show(oid);
   };
 
+  /**
+   * Show a write of the operations screen: the new last tid, a folder that
+   * writes, and the object of the pane again.
+   */
+  const written = (lastTid: string, writer: boolean) => {
+    setCommits((count) => count + 1);
+    setOpened((source) =>
+      source?.mode === "folder"
+        ? { ...source, lastTid, folder: { ...source.folder, lastTid }, writer }
+        : source,
+    );
+    if (current) {
+      void reload(current.oid);
+    }
+  };
+
+  /**
+   * Make a fork of the open folder into `target` at `tid`, then open the
+   * fork. The fork closes the folder: when it fails, the folder opens
+   * again, and the window shows the error of the fork.
+   */
+  const forkTo = async (target: string, tid: string | null) => {
+    if (opened?.mode !== "folder") {
+      return;
+    }
+    const base = opened.folder.path;
+    let failure: unknown = null;
+    try {
+      await forkFolder(target, tid);
+    } catch (forkFailure) {
+      failure = forkFailure;
+    }
+    const next = failure === null ? target : base;
+    setFolderPath(next);
+    await open(next);
+    if (failure !== null) {
+      fail(failure);
+    }
+  };
+
   const go = (path: string) =>
     run(async (current) => {
       const found = await resolve(path);
@@ -445,8 +489,9 @@ export function App() {
   const server = opened?.mode === "server" ? opened.server : null;
   const screens: Screen[] = server
     ? ["browser", "space", "tail", "report"]
-    : ["browser", "space", "report"];
-  // A folder has no tail, so its window shows the objects in its place.
+    : ["browser", "space", "report", "operations"];
+  // A folder has no tail and a server no operations screen, so the window
+  // shows the objects in their place.
   const shownScreen: Screen = screens.includes(screen) ? screen : "browser";
 
   return (
@@ -636,6 +681,20 @@ export function App() {
         <p className="error" role="alert">
           {t("error.shown", { message: error })}
         </p>
+      )}
+      {opened?.mode === "folder" && (
+        <div className="screen" hidden={shownScreen !== "operations"}>
+          <OperationsScreen
+            key={opens}
+            lastTid={opened.lastTid}
+            asOf={asOf}
+            expert={expert}
+            onShow={showInBrowser}
+            onWritten={written}
+            onFork={forkTo}
+            onError={fail}
+          />
+        </div>
       )}
       {opened && spaceOpen === opens && (
         <div className="screen" hidden={shownScreen !== "space"}>

@@ -142,10 +142,13 @@ impl Loupe {
     }
 
     /// Return the open source as a source of request methods, and the stop
-    /// flag of its jobs.
-    fn requests(&self) -> Result<(Arc<dyn Requests>, Arc<AtomicBool>), Failure> {
-        match &*self.open() {
-            Some(open) => Ok((open.requests(), Arc::clone(&open.stop))),
+    /// flag of its jobs `name`.
+    fn requests(
+        &self,
+        name: &'static str,
+    ) -> Result<(Arc<dyn Requests>, Arc<AtomicBool>), Failure> {
+        match &mut *self.open() {
+            Some(open) => Ok((open.requests(), open.stops.of(name))),
             None => Err(Failure::NotOpen),
         }
     }
@@ -274,7 +277,7 @@ pub(crate) async fn writes_on_get(
 ) -> Result<WritesOnGet, Failure> {
     let from = from.as_deref().map(zoe_loupe::parse_tid).transpose()?;
     let to = to.as_deref().map(zoe_loupe::parse_tid).transpose()?;
-    let (source, stop) = loupe.requests()?;
+    let (source, stop) = loupe.requests("writesOnGet")?;
     run_job_on(app, source, stop, "writesOnGet", move |source, progress| {
         let to = match to {
             Some(to) => to,
@@ -294,7 +297,7 @@ pub(crate) async fn path_reach(
     loupe: State<'_, Loupe>,
     path: String,
 ) -> Result<PathReach, Failure> {
-    let (source, stop) = loupe.job_source()?;
+    let (source, stop) = loupe.job_source("pathReach")?;
     run_job_on(app, source, stop, "pathReach", move |source, progress| {
         source.path_reach(&path, progress)
     })
