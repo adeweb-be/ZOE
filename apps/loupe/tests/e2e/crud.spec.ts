@@ -19,7 +19,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { $, browser, expect } from "@wdio/globals";
+import { $, $$, browser, expect } from "@wdio/globals";
 
 const REPO = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -232,9 +232,10 @@ describe("create and delete", () => {
       ]),
     );
 
-    // Follow the reference of the document to the new object, then delete
-    // it from its pane.
-    const reference = $(".references").$("button*=/note");
+    // Follow the outbound reference of the document to the new object,
+    // then delete it from its pane. The second list is of the inbound
+    // references.
+    const reference = $$(".references")[0].$("button*=/note");
     await reference.scrollIntoView({ block: "center" });
     await reference.click();
     await expect($('[data-testid="object-oid"]')).toHaveText(note);
