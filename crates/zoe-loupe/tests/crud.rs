@@ -137,10 +137,12 @@ fn prepare(dir: &Path) -> Folder {
         for (oid, data) in records() {
             txn.store(Oid(oid), Tid(0), &data).unwrap();
         }
+        // The store gives new oids after its highest oid, also after a
+        // reopen. A record at the oid 120, which nothing refers to, puts
+        // the next oids after the records.
+        txn.store(Oid(120), Tid(0), &object("Leaf", &[])).unwrap();
         txn.vote().unwrap();
         txn.finish().unwrap();
-        // The next oids that the store gives are after the records.
-        while store.new_oid().unwrap() < Oid(100) {}
     }
     let folder = Folder::open(dir).unwrap().into_writer().unwrap();
     folder.set_expert(true).unwrap();
