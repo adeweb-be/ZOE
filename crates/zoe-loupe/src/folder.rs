@@ -3,13 +3,14 @@
 use std::ops::ControlFlow;
 use std::path::Path;
 
-use zoe_core::{Oid, Options, PackReport, Store, Tid, ZoeError};
+use zoe_core::{CurrentRecord, Oid, Options, PackReport, Store, Tid, ZoeError};
 
-use crate::diff::{self, Change};
+use crate::diff::Change;
 use crate::model::{Base, Object, Revision, note};
 use crate::snapshot::Snapshot;
-use crate::space::{self, PathSpace, Progress, Space};
-use crate::{Error, Result, state};
+use crate::source::{Source, Transactions};
+use crate::space::{self, Growth, PathSpace, Progress, Space};
+use crate::{Error, Result};
 
 /// The most revisions that [`Folder::history`] gives, newest first.
 pub const HISTORY_LIMIT: usize = 1 << 12;
@@ -127,16 +128,7 @@ impl Folder {
     /// an empty user and description. A view as of its tid shows it. An
     /// oid without a record and without a kept revision is an error.
     pub fn history(&self, oid: Oid) -> Result<Vec<Revision>> {
-        let entries = self.store.history(oid, HISTORY_LIMIT)?;
-        Ok(entries
-            .into_iter()
-            .map(|entry| Revision {
-                tid: entry.tid,
-                user: note(&entry.user),
-                description: note(&entry.description),
-                size: entry.size,
-            })
-            .collect())
+        self.source().history(oid)
     }
 
     /// Return the changes from the state of `oid` as of `before` to its
@@ -151,18 +143,7 @@ impl Folder {
     /// object has no record as of one of the tids, or when zoe-pickle
     /// refuses one of the two records.
     pub fn diff(&self, oid: Oid, before: Tid, after: Tid) -> Result<Vec<Change>> {
-        let before = self.as_of(before).tree_or_deletion(oid)?;
-        let after = self.as_of(after).tree_or_deletion(oid)?;
-        let whole = |tree: &zoe_pickle::Tree| state::state(tree).0;
-        Ok(match (before, after) {
-            (Some(before), Some(after)) => diff::diff(&before, &after),
-            (None, None) => Vec::new(),
-            (before, after) => vec![Change {
-                path: String::new(),
-                before: before.as_ref().map(whole),
-                after: after.as_ref().map(whole),
-            }],
-        })
+        self.source().diff(oid, before, after)
     }
 
     /// Return the space of the store as of the last transaction: the
@@ -184,7 +165,7 @@ impl Folder {
         largest: usize,
         progress: impl FnMut(Progress) -> ControlFlow<()>,
     ) -> Result<Space> {
-        space::space(&self.store, largest, progress)
+        self.source().space_with(largest, progress)
     }
 
     /// Return the size of the Plone path `path` as of the last
@@ -224,6 +205,65 @@ impl Folder {
     /// Return the view as of the last transaction.
     fn latest(&self) -> Snapshot<'_> {
         self.as_of(self.last_tid())
+    }
+
+    /// Return the folder as a source of the screens.
+    fn source(&self) -> &dyn Source {
+        self
+    }
+}
+
+impl Source for Folder {
+    fn last_transaction(&self) -> Result<Tid> {
+        Ok(self.last_tid())
+    }
+
+    fn load_before(&self, oid: Oid, before: Tid) -> Result<Option<(Vec<u8>, Tid)>> {
+        Ok(self
+            .store
+            .load_before(oid, before)?
+            .map(|record| (record.data, record.serial)))
+    }
+
+    fn load_serial(&self, oid: Oid, serial: Tid) -> Result<Vec<u8>> {
+        Ok(self.store.load_serial(oid, serial)?)
+    }
+
+    fn revisions(&self, oid: Oid, size: usize) -> Result<Vec<Revision>> {
+        let entries = self.store.history(oid, size)?;
+        Ok(entries
+            .into_iter()
+            .map(|entry| Revision {
+                tid: entry.tid,
+                user: note(&entry.user),
+                description: note(&entry.description),
+                size: entry.size,
+            })
+            .collect())
+    }
+
+    fn record_iternext(&self, next: Option<Oid>) -> Result<Option<CurrentRecord>> {
+        Ok(self.store.record_iternext(next)?)
+    }
+
+    fn transactions(&self, stop: Tid) -> Result<Transactions<'_>> {
+        let transactions = self.store.iterator(None, Some(stop))?;
+        Ok(Box::new(transactions.map(|txn| {
+            let txn = txn?;
+            let bytes = txn
+                .records
+                .iter()
+                .map(|record| record.data.as_ref().map_or(0, |data| data.len() as u64))
+                .sum();
+            Ok(Growth {
+                tid: txn.tid,
+                bytes,
+            })
+        })))
+    }
+
+    fn blob_size(&self, oid: Oid, tid: Tid, _record: &[u8]) -> Result<Option<u64>> {
+        space::blob_size(&self.store, oid, tid)
     }
 }
 

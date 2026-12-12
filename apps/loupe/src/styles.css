@@ -270,12 +270,14 @@ main {
   overflow: auto;
 }
 
-.screens {
+.screens,
+.modes {
   display: flex;
   gap: 4px;
 }
 
-.screens button {
+.screens button,
+.modes button {
   padding: 4px 12px;
   border: 1px solid var(--line);
   border-radius: 4px;
@@ -283,9 +285,50 @@ main {
   cursor: pointer;
 }
 
-.screens button[aria-selected="true"] {
+.screens button[aria-selected="true"],
+.modes button[aria-pressed="true"] {
   border-color: var(--accent);
   background: var(--selected);
+}
+
+/* The connect dialog: one row of fields, and the TLS fields below it. */
+.connect {
+  flex-wrap: wrap;
+}
+
+.connect input[type="text"] {
+  width: 22em;
+}
+
+.connect input.short {
+  width: 6em;
+}
+
+.connect input[type="checkbox"] {
+  width: auto;
+}
+
+.connect .tls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  width: 100%;
+}
+
+/* The badge of a connection: read-only or read-write. */
+.badge {
+  padding: 1px 8px;
+  border: 1px solid currentColor;
+  border-radius: 8px;
+  font-size: 12px;
+}
+
+.badge.read-only {
+  color: var(--muted);
+}
+
+.badge.read-write {
+  color: var(--error);
 }
 
 .screen {

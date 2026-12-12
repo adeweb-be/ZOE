@@ -12,6 +12,8 @@
 //! - Each refusal of the ADR refuses whole and changes nothing.
 //! - After the close of the window, its rows and its blob files are gone,
 //!   and a revert is refused.
+//! - A stop after the first batch of rows of a close ends the close there.
+//!   The store opens and reads as packed, and the next close ends the work.
 //! - The crash simulation at each point of a pack, of a revert and of a
 //!   close leaves a store from which the same call ends.
 //! - A store without `pack-retention` packs byte for byte as before: no
@@ -891,6 +893,71 @@ fn after_the_close_the_rows_and_the_blob_files_are_gone_and_a_revert_is_refused(
     // A second close finds nothing.
     let closed = store.close_windows().unwrap();
     assert!(closed.windows.is_empty() && closed.rows == 0, "{closed:?}");
+}
+
+#[test]
+fn a_close_that_a_stop_ends_after_its_first_batch_opens_and_the_next_close_ends_it() {
+    let clock = ManualClock::new();
+    let vfs = MemVfs::new();
+    let options = Options {
+        pack_retention: 1,
+        pack_step: 10,
+        pack_pause: Duration::ZERO,
+        ..Options::default()
+    };
+    let store = Store::open_full(vfs.clone(), clock.clone(), options.clone()).unwrap();
+    // Objects that nothing refers to, before the scenario: the pack moves
+    // each of them into the window.
+    let garbage: Vec<Step> = (100..400)
+        .map(|oid| Step::Record(Oid(oid), record("garbage", &[])))
+        .collect();
+    commit(&store, &garbage);
+    let tids = scenario(&store);
+    let files = blob_files(&vfs);
+    store.pack(tids[4]).unwrap();
+    let packed = reads(&store, &tids);
+    let rows: u64 = store.pack_windows().unwrap().iter().map(|w| w.rows).sum();
+    assert!(rows > 300, "the window holds {rows} rows");
+    clock.advance(DAY);
+
+    // The stop runs after each write: the header, then each batch of 10
+    // rows. It stops the close after its first batch of rows.
+    let mut writes = 0;
+    let stopped = store.close_windows_until(|| {
+        writes += 1;
+        writes == 2
+    });
+    assert!(matches!(stopped, Err(ZoeError::Closed)), "{stopped:?}");
+    assert_eq!(writes, 2);
+    let windows = store.pack_windows().unwrap();
+    assert_eq!(windows.len(), 1, "{windows:?}");
+    assert_eq!(windows[0].header, None);
+    assert_eq!(windows[0].rows, rows - 10);
+    // What a crash right after the stop leaves.
+    let image = vfs.durable_copy();
+    drop(store);
+
+    // The store opens, and reads as packed.
+    let store = Store::open_full(image.clone(), clock.clone(), options).unwrap();
+    assert_eq!(reads(&store, &tids), packed);
+    let windows = store.pack_windows().unwrap();
+    assert_eq!(windows.len(), 1, "{windows:?}");
+    assert_eq!(windows[0].rows, rows - 10);
+    assert!(store.verify_windows().unwrap().findings.is_empty());
+
+    // The next close ends the work: no header is left to remove.
+    let closed = store.close_windows().unwrap();
+    assert!(closed.windows.is_empty(), "{closed:?}");
+    assert_eq!(closed.rows, rows - 10);
+    assert!(store.pack_windows().unwrap().is_empty());
+    assert!(testing::window_keys(&store).unwrap().is_empty());
+    assert_eq!(
+        blob_files(&image).len(),
+        files.len() - 1,
+        "the file of b at 1 goes"
+    );
+    assert_eq!(reads(&store, &tids), packed);
+    assert!(refused(store.pack_revert(), None));
 }
 
 #[test]

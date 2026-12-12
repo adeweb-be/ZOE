@@ -18,13 +18,21 @@
 //! logs nothing. The stop of the server wakes the pause, so the close ends
 //! at once. A failed close logs one WARN line. Then the runner walks
 //! the rows of the windows for `zoe_pack_window_bytes`, when the pack
-//! watermark changed or the close removed something since its last walk.
+//! watermark changed, the close removed something or a pack of a client
+//! took a step since its last walk. A pack at the tid of an open window,
+//! such as a pack that goes on after a stop, adds rows to that window and
+//! leaves the watermark as it is: `zoe_pack_steps_total` shows it.
+//!
+//! After the stop, the runner starts no round, and a round reads nothing
+//! more after its sweep steps or its close: a walk reads every row of
+//! every window, and the stop does not wait for it.
 //!
 //! The task keeps only weak references to the stores, so it never keeps a
 //! store open, and `Storages::held` does not count it. It is not a task of
 //! the stop: the stop of the runtime drops it, and a step that runs ends
 //! first.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use zoe_core::{ConsumerState, SWEEP_INTERVAL, SWEEP_LIMIT, Store, ZoeError};
@@ -32,9 +40,10 @@ use zoe_core::{ConsumerState, SWEEP_INTERVAL, SWEEP_LIMIT, Store, ZoeError};
 use super::metrics::Metrics;
 use super::{Stopping, Storages};
 
-/// A writable store of the sweep: its name, the store, and the metrics of
-/// its storage.
-pub(crate) type Swept = (String, Weak<Store>, Arc<Metrics>);
+/// A writable store of the sweep: its name, the store, the metrics of its
+/// storage, and the steps of the packs of its clients before the last
+/// walk of its retention windows.
+pub(crate) type Swept = (String, Weak<Store>, Arc<Metrics>, Arc<AtomicU64>);
 
 /// Return the writable stores of `storages`.
 pub(crate) fn stores(storages: &Storages) -> Vec<Swept> {
@@ -44,7 +53,13 @@ pub(crate) fn stores(storages: &Storages) -> Vec<Swept> {
         .filter(|storage| !storage.read_only)
         .map(|storage| {
             let store = Arc::downgrade(&storage.store);
-            (storage.name.clone(), store, Arc::clone(&storage.metrics))
+            let walked = Arc::new(AtomicU64::new(0));
+            (
+                storage.name.clone(),
+                store,
+                Arc::clone(&storage.metrics),
+                walked,
+            )
         })
         .collect()
 }
@@ -60,21 +75,47 @@ pub(crate) async fn run(stores: Vec<Swept>, stopping: Stopping) {
         if stopping.is_set() {
             return;
         }
-        for (name, store, metrics) in &stores {
+        for (name, store, metrics, walked) in &stores {
+            if stopping.is_set() {
+                return;
+            }
             let Some(store) = store.upgrade() else {
                 continue;
             };
-            let (name, stopping, metrics) = (name.clone(), stopping.clone(), Arc::clone(metrics));
+            let name = name.clone();
+            let (stopping, metrics, walked) =
+                (stopping.clone(), Arc::clone(metrics), Arc::clone(walked));
             // A step that panics ends only its thread.
             let _ = tokio::task::spawn_blocking(move || {
-                sweep(&name, &store, &stopping);
-                let closed = close(&name, &store, &stopping);
-                measure(&name, &store, &metrics);
-                measure_windows(&name, &store, &metrics, closed);
+                round(&name, &store, &metrics, &walked, &stopping);
             })
             .await;
         }
     }
+}
+
+/// Run one round of the sweep on the store `name`: the sweep steps, the
+/// close of the retention windows that are due, then the reads of the
+/// metrics. `walked` holds the steps of the packs of the clients before
+/// the last walk of the windows. The stop ends the round after the sweep
+/// steps or after the close.
+pub(super) fn round(
+    name: &str,
+    store: &Store,
+    metrics: &Metrics,
+    walked: &AtomicU64,
+    stopping: &Stopping,
+) {
+    sweep(name, store, stopping);
+    if stopping.is_set() {
+        return;
+    }
+    let closed = close(name, store, stopping);
+    if stopping.is_set() {
+        return;
+    }
+    measure(name, store, metrics);
+    measure_windows(name, store, metrics, walked, closed);
 }
 
 /// Run sweep steps on `store` while each reaches `SWEEP_LIMIT`, until the
@@ -120,19 +161,29 @@ fn close(name: &str, store: &Store, stopping: &Stopping) -> bool {
 }
 
 /// Give `metrics` the bytes of the rows of the retention windows of
-/// `store`, when the pack watermark changed or `closed` is true since the
-/// last walk.
-fn measure_windows(name: &str, store: &Store, metrics: &Metrics, closed: bool) {
+/// `store`, when `closed` is true, or when the pack watermark or the steps
+/// of the packs of the clients changed since the last walk. `walked` holds
+/// the steps before the last walk.
+///
+/// A pack counts a step after the write of the step. The walk reads the
+/// count before it reads the rows, so a step that the walk does not see
+/// makes the next round walk again.
+fn measure_windows(name: &str, store: &Store, metrics: &Metrics, walked: &AtomicU64, closed: bool) {
     let Ok(watermark) = store.pack_watermark() else {
         return;
     };
-    if !closed && metrics.pack_window_seen() == Some(watermark) {
+    let steps = metrics.pack_steps.load(Ordering::Relaxed);
+    if !closed
+        && metrics.pack_window_seen() == Some(watermark)
+        && walked.load(Ordering::Relaxed) == steps
+    {
         return;
     }
     match store.pack_windows() {
         Ok(windows) => {
             let bytes = windows.iter().map(|window| window.bytes).sum();
             metrics.set_pack_window_bytes(watermark, bytes);
+            walked.store(steps, Ordering::Relaxed);
         }
         Err(error) => {
             tracing::warn!(storage = name, error = %error, "the retention windows do not read");
@@ -175,7 +226,7 @@ fn measure(name: &str, store: &Store, metrics: &Metrics) {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use zoe_core::testing::ManualClock;
     use zoe_core::vfs::MemVfs;
@@ -197,24 +248,85 @@ mod tests {
         let report = store.pack(store.last_transaction()).unwrap();
         assert_eq!(report.window, Some(store.last_transaction()));
         let metrics = Metrics::default();
-        measure_windows("1", &store, &metrics, false);
+        let walked = AtomicU64::new(0);
+        measure_windows("1", &store, &metrics, &walked, false);
         let bytes = metrics.pack_window_bytes();
         assert!(bytes > 0);
 
         // Before its close time, the window stays.
         clock.advance(Duration::from_secs(86_399));
         assert!(!close("1", &store, &stopping));
-        measure_windows("1", &store, &metrics, false);
+        measure_windows("1", &store, &metrics, &walked, false);
         assert_eq!(metrics.pack_window_bytes(), bytes);
         assert_eq!(store.pack_windows().unwrap().len(), 1);
 
         // At its close time, the sweep removes it.
         clock.advance(Duration::from_secs(1));
         assert!(close("1", &store, &stopping));
-        measure_windows("1", &store, &metrics, true);
+        measure_windows("1", &store, &metrics, &walked, true);
         assert_eq!(metrics.pack_window_bytes(), 0);
         assert!(store.pack_windows().unwrap().is_empty());
         assert!(store.pack_revert().is_err());
+    }
+
+    /// A stop during the close of the windows ends the close between two
+    /// of its steps, and then the round. The round walks no window after
+    /// the stop: a walk reads every row of every window, and the stop of
+    /// the server does not wait for it. The next close ends the work.
+    #[test]
+    fn a_stop_during_the_close_ends_the_round_without_a_walk() {
+        let clock = ManualClock::new();
+        let options = Options {
+            pack_retention: 1,
+            pack_step: 10,
+            pack_pause: Duration::from_secs(1),
+            ..Options::default()
+        };
+        let store = Store::open_full(MemVfs::new(), clock.clone(), options).unwrap();
+        let store = Arc::new(store);
+        // Objects that nothing refers to: the pack moves each of them into
+        // its window.
+        let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+        for oid in 1..=200 {
+            txn.store(Oid(oid), Tid::ZERO, b"garbage").unwrap();
+        }
+        txn.vote().unwrap();
+        txn.finish().unwrap();
+        // The full pack takes no pause.
+        store.pack_full(store.last_transaction()).unwrap();
+        let rows =
+            |store: &Store| -> u64 { store.pack_windows().unwrap().iter().map(|w| w.rows).sum() };
+        assert_eq!(rows(&store), 200);
+        clock.advance(Duration::from_secs(86_400));
+
+        let (signal, stopping) = Stopping::new();
+        let metrics = Arc::new(Metrics::default());
+        let thread = std::thread::spawn({
+            let (store, metrics) = (Arc::clone(&store), Arc::clone(&metrics));
+            move || round("1", &store, &metrics, &AtomicU64::new(0), &stopping)
+        });
+        // The close removes the header first, then pauses 1 second. The
+        // stop comes in that pause, and wakes it, as the stop of the
+        // server does.
+        let start = Instant::now();
+        while store.pack_windows().unwrap()[0].header.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(10), "no close");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        signal.send_replace(true);
+        store.pack_waker().wake();
+        let stopped = Instant::now();
+        thread.join().unwrap();
+        let took = stopped.elapsed();
+        assert!(took < Duration::from_millis(500), "the round took {took:?}");
+        assert_eq!(metrics.pack_window_seen(), None, "the round walked");
+        assert!(rows(&store) > 0, "the close did not stop");
+
+        // The next close goes on to the end. This one takes no pause.
+        let closed = store.close_windows_in_batches(1_000).unwrap();
+        assert!(closed.windows.is_empty(), "{closed:?}");
+        assert!(closed.rows > 0, "{closed:?}");
+        assert!(store.pack_windows().unwrap().is_empty());
     }
 
     #[test]

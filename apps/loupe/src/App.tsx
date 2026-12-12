@@ -1,20 +1,29 @@
-// The window of Loupe: the folder bar with the "as of" switch and the
-// screens. The object browser shows the object tree and the object pane.
-// The space screen measures the store.
+// The window of Loupe: the source bar with the "as of" switch and the
+// screens. The source is a store folder or a server, and the same screens
+// read both. The object browser shows the object tree and the object
+// pane. The space screen measures the store.
 
 import { useEffect, useRef, useState } from "react";
 
 import {
+  connect,
   describe,
+  disconnect,
   type FolderInfo,
+  isKind,
   type LoupeObject,
   object,
+  onConnectionLost,
   openFolder,
   pickFolder,
+  reconnect,
   resolve,
   root,
+  type ServerInfo,
   setAsOf,
+  type Settings,
 } from "./api";
+import { Connect } from "./Connect";
 import { t } from "./i18n";
 import { ObjectPane } from "./ObjectPane";
 import { ObjectTree } from "./ObjectTree";
@@ -23,9 +32,23 @@ import { SpaceScreen } from "./Space";
 /** A screen of the window. */
 type Screen = "browser" | "space";
 
+/** A kind of source. */
+type Mode = "folder" | "server";
+
+/** The open source, as the window shows it. */
+type Opened =
+  | { mode: "folder"; lastTid: string; folder: FolderInfo }
+  | { mode: "server"; lastTid: string; server: ServerInfo };
+
 export function App() {
+  const [mode, setMode] = useState<Mode>("folder");
   const [folderPath, setFolderPath] = useState("");
-  const [folder, setFolder] = useState<FolderInfo | null>(null);
+  const [opened, setOpened] = useState<Opened | null>(null);
+  // The settings of the open connection, for a reconnect. They hold
+  // paths, never key material.
+  const [connected, setConnected] = useState<Settings | null>(null);
+  // True when the connection to the server is lost.
+  const [lost, setLost] = useState(false);
   const [rootObject, setRootObject] = useState<LoupeObject | null>(null);
   // True when the view of the switch has no root.
   const [rootMissing, setRootMissing] = useState(false);
@@ -36,10 +59,11 @@ export function App() {
   // the text of its field.
   const [asOf, setAsOfTid] = useState<string | null>(null);
   const [asOfText, setAsOfText] = useState("");
-  // Each open gets a new history pane.
+  // Each open, connect and reconnect gets a new history pane and a new
+  // space screen.
   const [opens, setOpens] = useState(0);
-  // Each open and each move of the switch get a new tree, with nothing
-  // loaded.
+  // Each open, connect and move of the switch get a new tree, with
+  // nothing loaded.
   const [views, setViews] = useState(0);
   // The number of the last request. A reply to an older request comes
   // too late, and the window drops it.
@@ -59,6 +83,20 @@ export function App() {
     }
   }, [screen, opens]);
 
+  useEffect(() => onConnectionLost(() => setLost(true)), []);
+
+  /**
+   * Show the error of an IPC call. A lost connection shows as the line of
+   * the connection, with its reconnect button.
+   */
+  const fail = (failure: unknown) => {
+    if (isKind(failure, "disconnected")) {
+      setLost(true);
+    } else {
+      setError(describe(failure));
+    }
+  };
+
   /** Run an IPC call. Show its error, unless a newer request started. */
   const run = async (call: (current: () => boolean) => Promise<void>) => {
     const ticket = ++latest.current;
@@ -68,7 +106,7 @@ export function App() {
       await call(current);
     } catch (failure) {
       if (current()) {
-        setError(describe(failure));
+        fail(failure);
       }
     }
   };
@@ -94,19 +132,29 @@ export function App() {
     return [found, failure];
   };
 
-  const open = (path: string) =>
+  /**
+   * Open a source with `call`, and show it with its root. The "as of"
+   * switch then holds nothing.
+   */
+  const openWith = (
+    call: () => Promise<Opened>,
+    settings: Settings | null,
+  ) =>
     run(async (current) => {
-      setFolder(null);
+      setOpened(null);
+      setConnected(null);
+      setLost(false);
       setRootObject(null);
       setRootMissing(false);
       setCurrent(null);
-      const opened = await openFolder(path);
-      // The Rust side has the folder open, with the switch on the last
+      const source = await call();
+      // The Rust side has the source open, with the switch on the last
       // transaction. The window shows this even when a newer request
       // started. A move counts only once its call succeeds, so a failed
       // call drops no root.
       const move = ++latestMove.current;
-      setFolder(opened);
+      setOpened(source);
+      setConnected(settings);
       setOpens((count) => count + 1);
       setViews((count) => count + 1);
       setAsOfTid(null);
@@ -122,6 +170,73 @@ export function App() {
       }
     });
 
+  const open = (path: string) =>
+    openWith(async () => {
+      const folder = await openFolder(path);
+      return { mode: "folder", lastTid: folder.lastTid, folder };
+    }, null);
+
+  const connectTo = (settings: Settings) =>
+    openWith(async () => {
+      const server = await connect(settings);
+      return { mode: "server", lastTid: server.lastTid, server };
+    }, settings);
+
+  /** Close the open source. */
+  const close = () =>
+    run(async () => {
+      await disconnect();
+      latestMove.current++;
+      setOpened(null);
+      setConnected(null);
+      setLost(false);
+      setRootObject(null);
+      setRootMissing(false);
+      setCurrent(null);
+      setAsOfTid(null);
+      setAsOfText("");
+    });
+
+  /**
+   * Connect again with the settings of the lost connection. The "as of"
+   * switch keeps its tid, and the pane reads its object again.
+   */
+  const reconnectTo = (settings: Settings) => {
+    const before = current;
+    const shown = before?.oid ?? null;
+    return run(async (current) => {
+      const server = await reconnect(settings, asOf);
+      const move = ++latestMove.current;
+      setOpened({ mode: "server", lastTid: server.lastTid, server });
+      setLost(false);
+      setOpens((count) => count + 1);
+      setViews((count) => count + 1);
+      setRootObject(null);
+      setRootMissing(false);
+      const [foundRoot, rootFailure] = await reloadRoot(move);
+      let failure = rootFailure;
+      if (!current()) {
+        return;
+      }
+      let found: LoupeObject | null = foundRoot;
+      try {
+        if (shown !== null) {
+          found = await object(shown);
+        }
+      } catch (objectFailure) {
+        found = null;
+        failure = objectFailure;
+      }
+      if (!current()) {
+        return;
+      }
+      setCurrent(found);
+      if (failure !== null) {
+        throw failure;
+      }
+    });
+  };
+
   const browse = async () => {
     try {
       const picked = await pickFolder();
@@ -130,7 +245,7 @@ export function App() {
         await open(picked);
       }
     } catch (failure) {
-      setError(describe(failure));
+      fail(failure);
     }
   };
 
@@ -214,50 +329,101 @@ export function App() {
     });
   };
 
+  const server = opened?.mode === "server" ? opened.server : null;
+
   return (
     <div className="app">
       <header className="folder">
         <h1>{t("app.title")}</h1>
-        <form
-          onSubmit={(event) => {
-            event.preventDefault();
-            void open(folderPath);
-          }}
-        >
-          <label>
-            <span>{t("folder.label")}</span>
-            <input
-              data-testid="folder-path"
-              type="text"
-              value={folderPath}
-              placeholder={t("folder.placeholder")}
-              spellCheck={false}
-              onChange={(event) => setFolderPath(event.target.value)}
-            />
-          </label>
-          <button data-testid="open-folder" type="submit">
-            {t("folder.open")}
-          </button>
-          <button type="button" onClick={() => void browse()}>
-            {t("folder.browse")}
-          </button>
-        </form>
-        {folder && (
+        <nav className="modes" aria-label={t("source.label")}>
+          {(["folder", "server"] as const).map((name) => (
+            <button
+              key={name}
+              type="button"
+              data-testid={`mode-${name}`}
+              aria-pressed={mode === name}
+              onClick={() => setMode(name)}
+            >
+              {t(name === "folder" ? "source.folder" : "source.server")}
+            </button>
+          ))}
+        </nav>
+        {mode === "folder" ? (
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              void open(folderPath);
+            }}
+          >
+            <label>
+              <span>{t("folder.label")}</span>
+              <input
+                data-testid="folder-path"
+                type="text"
+                value={folderPath}
+                placeholder={t("folder.placeholder")}
+                spellCheck={false}
+                onChange={(event) => setFolderPath(event.target.value)}
+              />
+            </label>
+            <button data-testid="open-folder" type="submit">
+              {t("folder.open")}
+            </button>
+            <button type="button" onClick={() => void browse()}>
+              {t("folder.browse")}
+            </button>
+          </form>
+        ) : (
+          <Connect onConnect={(settings) => void connectTo(settings)} onError={fail} />
+        )}
+        {opened?.mode === "folder" && (
           <p className="status">
-            {t("folder.opened", { path: folder.path, tid: folder.lastTid })}
+            {t("folder.opened", {
+              path: opened.folder.path,
+              tid: opened.folder.lastTid,
+            })}
           </p>
         )}
-        {folder?.base && (
+        {opened?.mode === "folder" && opened.folder.base && (
           <p className="status" data-testid="fork-base">
-            {t("folder.fork", { base: folder.base.path, tid: folder.base.tid })}
+            {t("folder.fork", {
+              base: opened.folder.base.path,
+              tid: opened.folder.base.tid,
+            })}
           </p>
         )}
-        {folder?.repaired && (
+        {opened?.mode === "folder" && opened.folder.repaired && (
           <p className="status" role="status" data-testid="repaired">
-            {t("folder.repaired", { path: folder.path })}
+            {t("folder.repaired", { path: opened.folder.path })}
           </p>
         )}
-        {folder && (
+        {server && (
+          <p className="status" data-testid="server-status">
+            {t(server.tls ? "server.connectedTls" : "server.connected", {
+              address: server.address,
+              storage: server.storage,
+              tid: server.lastTid,
+            })}{" "}
+            <span
+              className={`badge ${server.readOnly ? "read-only" : "read-write"}`}
+              data-testid="connection-badge"
+              data-read-only={String(server.readOnly)}
+              title={t(
+                server.readOnly ? "server.readOnlyNote" : "server.readWriteNote",
+              )}
+            >
+              {t(server.readOnly ? "server.readOnly" : "server.readWrite")}
+            </span>{" "}
+            <button
+              type="button"
+              data-testid="disconnect"
+              onClick={() => void close()}
+            >
+              {t("server.disconnect")}
+            </button>
+          </p>
+        )}
+        {opened && (
           <div className="as-of">
             <label>
               <span>{t("asOf.label")}</span>
@@ -289,7 +455,7 @@ export function App() {
             </span>
           </div>
         )}
-        {folder && (
+        {opened && (
           <nav className="screens" role="tablist" aria-label={t("screen.label")}>
             {(["browser", "space"] as const).map((name) => (
               <button
@@ -306,22 +472,37 @@ export function App() {
           </nav>
         )}
       </header>
+      {server && lost && (
+        <p className="error" role="alert" data-testid="connection-lost">
+          {t("server.lost", { address: server.address })}{" "}
+          {connected && (
+            <button
+              type="button"
+              data-testid="reconnect"
+              onClick={() => void reconnectTo(connected)}
+            >
+              {t("server.reconnect")}
+            </button>
+          )}
+        </p>
+      )}
       {error && (
         <p className="error" role="alert">
           {t("error.shown", { message: error })}
         </p>
       )}
-      {folder && spaceOpen === opens && (
+      {opened && spaceOpen === opens && (
         <div className="screen" hidden={screen !== "space"}>
           <SpaceScreen
             key={opens}
-            lastTid={folder.lastTid}
+            lastTid={opened.lastTid}
+            server={opened.mode === "server"}
             onShow={showInBrowser}
-            onError={(failure) => setError(describe(failure))}
+            onError={fail}
           />
         </div>
       )}
-      {folder ? (
+      {opened ? (
         <main hidden={screen !== "browser"}>
           {rootObject ? (
             <ObjectTree
@@ -329,11 +510,11 @@ export function App() {
               root={rootObject}
               selected={current?.oid ?? null}
               onSelect={(oid) => void show(oid)}
-              onError={(failure) => setError(describe(failure))}
+              onError={fail}
             />
           ) : rootMissing ? (
             <p className="tree empty">
-              {t("asOf.noRoot", { tid: asOf ?? folder.lastTid })}
+              {t("asOf.noRoot", { tid: asOf ?? opened.lastTid })}
             </p>
           ) : (
             <div className="tree" />
@@ -341,16 +522,19 @@ export function App() {
           <ObjectPane
             object={current}
             store={opens}
+            server={opened.mode === "server"}
             path={objectPath}
             onPathChange={setObjectPath}
             onGo={(path) => void go(path)}
             onSelect={(oid) => void show(oid)}
             onAsOf={(tid) => void travel(tid)}
-            onError={(failure) => setError(describe(failure))}
+            onError={fail}
           />
         </main>
       ) : (
-        <p className="empty">{t("folder.none")}</p>
+        <p className="empty">
+          {t(mode === "folder" ? "folder.none" : "server.none")}
+        </p>
       )}
     </div>
   );
