@@ -342,7 +342,7 @@ pub trait Editor: Source {
     fn write_plan(&self, plan: &Plan, description: &str) -> Result<Tid>;
 
     /// Return `n` new oids. A source that cannot write fails with
-    /// `ReadOnly`.
+    /// `ReadOnly`, and a source without expert mode with `NotExpert`.
     fn new_oids(&self, n: usize) -> Result<Vec<Oid>>;
 
     /// Tell if an undo can undo the transaction `tid`: a transaction after
@@ -692,6 +692,9 @@ impl Editor for Folder {
         if !self.is_writer() {
             return Err(Error::ReadOnly);
         }
+        if !self.expert() {
+            return Err(Error::NotExpert);
+        }
         (0..n)
             .map(|_| self.store().new_oid().map_err(Error::from))
             .collect()
@@ -868,6 +871,15 @@ impl Editor for Server {
     fn write_plan(&self, plan: &Plan, description: &str) -> Result<Tid> {
         self.check_write(description)?;
         check_provisional(plan)?;
+        // A delete needs the reverse-reference index, and a server has
+        // none. So a server writes no plan with a deletion, whatever index
+        // made the plan.
+        if !plan.deletes.is_empty() {
+            return Err(Error::Edit {
+                at: String::new(),
+                reason: "a server has no reverse-reference index: Loupe deletes no object on a server, it unlinks only".into(),
+            });
+        }
         let user = commit_user().into_bytes();
         let description = description.as_bytes().to_vec();
         let plan = plan.clone();
@@ -881,9 +893,6 @@ impl Editor for Server {
             for stored in &plan.stores {
                 txn.store(stored.oid, stored.serial, &stored.record).await?;
             }
-            for &(oid, serial) in &plan.deletes {
-                txn.delete_object(oid, serial).await?;
-            }
             let resolved = txn.vote_resolved().await?;
             if let Some(&oid) = resolved.first() {
                 txn.abort().await?;
@@ -896,6 +905,9 @@ impl Editor for Server {
     fn new_oids(&self, n: usize) -> Result<Vec<Oid>> {
         if self.read_only() {
             return Err(Error::ReadOnly);
+        }
+        if !self.expert() {
+            return Err(Error::NotExpert);
         }
         self.allocate_oids(n)
     }

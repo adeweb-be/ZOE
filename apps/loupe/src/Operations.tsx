@@ -9,7 +9,7 @@
 // of a folder with the data structures of `BTreeFolder2`, Plone-aware.
 // The plan dialog shows each object that the commit writes, deletes or
 // marks, the garbage that the operation leaves, and the notes of the
-// plan, such as an order of `plone.folder` that the write leaves stale.
+// plan, such as a bucket that a removal empties.
 
 import { useEffect, useState } from "react";
 
@@ -365,7 +365,6 @@ const ACTIONS: Record<PlanDryRun["objects"][number]["action"], MessageKey> = {
 
 /** The key of each note of a plan. */
 const NOTES: Record<PlanNote["kind"], MessageKey> = {
-  staleOrder: "plan.note.staleOrder",
   emptyBucket: "plan.note.emptyBucket",
   emptyMetaType: "plan.note.emptyMetaType",
   sharedCopy: "plan.note.sharedCopy",

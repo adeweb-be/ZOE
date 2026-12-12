@@ -92,6 +92,12 @@ pub(crate) enum Failure {
     /// Objects that stay refer to the object `oid` that the operation
     /// deletes: the oids of `sources`. The operation wrote nothing.
     Referenced { oid: String, sources: Vec<String> },
+    /// The index holds the objects `oids`, whose references Loupe cannot
+    /// read, so a delete is refused. The delete wrote nothing.
+    Unreadable { oids: Vec<String> },
+    /// The folder `folder` keeps an order of `plone.folder`, which Loupe
+    /// does not write. The operation wrote nothing.
+    OrderedFolder { folder: String },
     /// Another error. `message` is the text of the error, for a report.
     Other { message: String },
 }
@@ -160,6 +166,12 @@ impl From<Error> for Failure {
             Error::Referenced { oid, sources } => Failure::Referenced {
                 oid: oid_repr(oid),
                 sources: sources.into_iter().map(oid_repr).collect(),
+            },
+            Error::Unreadable { oids } => Failure::Unreadable {
+                oids: oids.into_iter().map(oid_repr).collect(),
+            },
+            Error::OrderedFolder { folder } => Failure::OrderedFolder {
+                folder: oid_repr(folder),
             },
             other => Failure::other(other),
         }
@@ -295,6 +307,22 @@ mod tests {
         assert_eq!(
             serde_json::to_value(failure).unwrap(),
             serde_json::json!({"kind": "referenced", "oid": "0x01", "sources": ["0x05", "0x07"]})
+        );
+        let failure = Failure::from(Error::Unreadable {
+            oids: vec![Oid(2), Oid(3)],
+        });
+        assert_eq!(
+            serde_json::to_value(failure).unwrap(),
+            serde_json::json!({"kind": "unreadable", "oids": ["0x02", "0x03"]})
+        );
+    }
+
+    #[test]
+    fn a_refused_write_in_an_ordered_folder_names_the_folder() {
+        let failure = Failure::from(Error::OrderedFolder { folder: Oid(9) });
+        assert_eq!(
+            serde_json::to_value(failure).unwrap(),
+            serde_json::json!({"kind": "orderedFolder", "folder": "0x09"})
         );
     }
 

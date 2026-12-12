@@ -22,16 +22,24 @@
 //!   BTrees writes it. A removal that empties the first bucket of a node
 //!   below the root is refused.
 //!
-//! The keys are strs. After the write, a check reads `_tree` and
-//! `_mt_index` as the plan leaves them, as `BTrees.check.check` does, and
-//! refuses the plan unless `_count` is the number of keys of `_tree` and
-//! `_mt_index` holds only ids of `_tree`, each under one meta type.
+//! The keys are strs. A key whose raw-unicode-escape holds an escape of a
+//! surrogate or of a code point out of range is refused, because Loupe
+//! cannot compare it as Python does. After the write, a check reads
+//! `_tree` and `_mt_index` as the plan leaves them, as `BTrees.check.check`
+//! does, and refuses the plan unless `_count` is the number of keys of
+//! `_tree` and `_mt_index` holds only ids of `_tree`, each under one meta
+//! type.
+//!
+//! A folder of `plone.folder` can keep the order of its items in its
+//! annotations, and Plone lists the items from that order. Loupe does not
+//! write the order, so it refuses each write in a folder that keeps one,
+//! with `OrderedFolder`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use zoe_core::Oid;
 use zoe_pickle::btrees::{self, BucketNodes, Class, Family, KeyType, Shape, TreeNodes, ValueType};
-use zoe_pickle::{Bytes, Global, Node, Tree, Tuple, Unicode};
+use zoe_pickle::{Bytes, Global, Node, Resolver, Tree, Tuple, Unicode};
 
 use crate::crud::{Link, Note, Work, new_record, refused};
 use crate::edit::value::{int_node, reference_node};
@@ -255,12 +263,58 @@ fn folder(work: &mut Work<'_>, link: &Link) -> Result<Folder> {
         count: attribute("_count")?,
         index: attribute("_mt_index")?,
     };
-    if path::attribute(&resolver, state, "__annotations__").is_some()
-        || path::attribute(&resolver, state, "_ordering").is_some()
-    {
-        work.note(Note::StaleOrder { folder: oid });
+    if keeps_order(work, &resolver, state, oid)? {
+        return Err(Error::OrderedFolder { folder: oid });
     }
     Ok(folder)
+}
+
+/// The keys of the annotations where the default ordering of
+/// `plone.folder` keeps the order of a folder: the list of the ids, and
+/// the position of each id.
+const ORDER_KEYS: [&str; 2] = ["plone.folder.ordered.order", "plone.folder.ordered.pos"];
+
+/// Tell if the folder `oid`, with the state `state`, keeps an order of
+/// `plone.folder`. Plone lists the items of such a folder from its order,
+/// and Loupe does not write the order.
+///
+/// The folder keeps an order when its `_ordering` is not `unordered`, or
+/// when its annotations hold a key of [`ORDER_KEYS`]. Annotations of a
+/// form that Loupe does not read are refused, because Loupe cannot tell.
+fn keeps_order<'t>(
+    work: &Work<'_>,
+    resolver: &Resolver<'t>,
+    state: &'t Node,
+    oid: Oid,
+) -> Result<bool> {
+    if let Some(ordering) = path::attribute(resolver, state, "_ordering") {
+        return Ok(text::text(resolver, ordering).as_deref() != Some("unordered"));
+    }
+    let Some(annotations) = path::attribute(resolver, state, "__annotations__") else {
+        return Ok(false);
+    };
+    let unknown = || {
+        refused(format!(
+            "oid {}: Loupe does not read the annotations of the folder, so it cannot tell if the folder keeps an order of plone.folder",
+            oid.repr()
+        ))
+    };
+    if let Some(annotations) = path::reference(resolver, annotations) {
+        for key in ORDER_KEYS {
+            match path::btree_has(work.view(), annotations, key)? {
+                Some(true) => return Ok(true),
+                Some(false) => {}
+                None => return Err(unknown()),
+            }
+        }
+        return Ok(false);
+    }
+    match resolver.resolve(annotations) {
+        Some(dict @ Node::Dict(_)) => Ok(ORDER_KEYS
+            .iter()
+            .any(|key| path::attribute(resolver, dict, key).is_some())),
+        _ => Err(unknown()),
+    }
 }
 
 /// Read the class of the BTree `oid`, which must be a BTree of str keys of
@@ -698,7 +752,9 @@ fn absent(key: &str) -> Error {
 /// strs only.
 fn key_text(node: &Node) -> Result<String> {
     match node {
-        Node::Unicode(text) => Ok(text::unicode(text)),
+        Node::Unicode(text) => text::exact_unicode(text).ok_or_else(|| {
+            refused("a key of the BTree has a surrogate or a code point out of range")
+        }),
         _ => Err(refused("a key of the BTree is not a str")),
     }
 }
@@ -836,6 +892,15 @@ fn walk(work: &mut Work<'_>, bt: &Btree) -> Result<Vec<(String, Node)>> {
         let keys = keys.iter().map(key_text).collect::<Result<Vec<_>>>()?;
         if keys.windows(2).any(|pair| pair[0] >= pair[1]) || children.len() != keys.len() + 1 {
             return Err(unsound("the keys of a node do not rise".into()));
+        }
+        // The keys of a node are inside the bounds that its parent gives.
+        let inside = |key: &String| {
+            low.as_ref().is_none_or(|low| low <= key) && high.as_ref().is_none_or(|high| key < high)
+        };
+        if let Some(key) = keys.iter().find(|key| !inside(key)) {
+            return Err(unsound(format!(
+                "the key {key} of a node is out of the bounds of its parent"
+            )));
         }
         let first = reference_oid(first)
             .ok_or_else(|| unsound("a first bucket is not a reference".into()))?;

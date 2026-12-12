@@ -40,6 +40,14 @@ use crate::{Error, Result, container, parse_oid, state};
 /// down from it. No commit stores them.
 const PROVISIONAL: u64 = u64::MAX - 1;
 
+/// The most objects that a walk up the inbound references of the index
+/// visits. Each step reads the index in memory only.
+const WALK_UP_BUDGET: usize = 100_000;
+
+/// The most objects that a walk down the references visits without an
+/// index. Each step reads and decodes a record.
+const WALK_DOWN_BUDGET: usize = 10_000;
+
 /// Where a container holds the reference to an object.
 ///
 /// In JSON, the container is an oid and the serial a tid, in ZODB form.
@@ -192,9 +200,9 @@ pub struct Plan {
     /// The new objects of the operation: the created object or the copy.
     /// The new records of the data structures of a folder are not in it.
     pub created: Vec<Oid>,
-    /// The objects of the operation that nothing refers to after it: an
-    /// object that no container links, or that an unlink leaves alone.
-    /// `None` when the plan cannot tell, without a current index.
+    /// The objects of the operation that no path of references from the
+    /// root reaches after it: an object that no container links, or that
+    /// an unlink leaves alone. `None` when the plan cannot tell.
     pub garbage: Option<Vec<Oid>>,
     /// What the operator must know.
     pub notes: Vec<Note>,
@@ -208,13 +216,6 @@ pub struct Plan {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Note {
-    /// The folder can keep an order of `plone.folder` in its annotations.
-    /// The write does not change it, so the order is stale.
-    StaleOrder {
-        /// The folder.
-        #[serde(serialize_with = "serialize_oid")]
-        folder: Oid,
-    },
     /// A removal empties a bucket, which leaves its BTree. Nothing refers
     /// to it after the commit, and pack removes it.
     EmptyBucket {
@@ -427,6 +428,11 @@ impl<'e> Work<'e> {
     pub(crate) fn write(&mut self, oid: Oid, record: Vec<u8>) {
         debug_assert!(self.serials.contains_key(&oid) || self.new.contains_key(&oid));
         self.records.insert(oid, record);
+    }
+
+    /// Return the view of the last tid of the source, which the plan reads.
+    pub(crate) fn view(&self) -> &Snapshot<'e> {
+        &self.view
     }
 
     /// Mark `oid`, an oid that the plan read, read-current. The plan drops
@@ -672,23 +678,164 @@ impl<'e> Work<'e> {
         Ok(())
     }
 
-    /// Return the objects of `subjects` that nothing refers to after the
-    /// plan, or `None` when it needs an index and has none.
+    /// Return the strong references of each record that the plan stores
+    /// and does not delete.
+    fn plan_references(&self) -> Result<BTreeMap<Oid, BTreeSet<Oid>>> {
+        let mut found = BTreeMap::new();
+        for (&oid, record) in &self.records {
+            if !self.deletes.contains(&oid) {
+                found.insert(oid, references(oid, record)?.into_iter().collect());
+            }
+        }
+        Ok(found)
+    }
+
+    /// Tell if a path of references leads from the root to `start` after
+    /// the plan, without `avoid`. The walk goes up from `start` along the
+    /// sources that the index and the records of the plan give, as
+    /// `sources_after` gives them, with `plan` from `plan_references`.
+    /// Return `None` when the walk passes [`WALK_UP_BUDGET`] objects.
+    fn rooted(
+        &self,
+        index: &ReverseIndex,
+        plan: &BTreeMap<Oid, BTreeSet<Oid>>,
+        start: Oid,
+        avoid: Option<Oid>,
+    ) -> Option<bool> {
+        let mut seen: BTreeSet<Oid> = [Some(start), avoid].into_iter().flatten().collect();
+        let mut queue = VecDeque::from([start]);
+        while let Some(oid) = queue.pop_front() {
+            if oid == Oid(0) {
+                return Some(true);
+            }
+            let stored = if self.is_new(oid) {
+                Vec::new()
+            } else {
+                index.inbound(oid)
+            };
+            let stored = stored.into_iter().filter(|source| {
+                !self.deletes.contains(source)
+                    && plan
+                        .get(source)
+                        .is_none_or(|targets| targets.contains(&oid))
+            });
+            let planned = plan
+                .iter()
+                .filter(|(_, targets)| targets.contains(&oid))
+                .map(|(source, _)| *source);
+            for source in stored.chain(planned) {
+                if seen.insert(source) {
+                    if seen.len() > WALK_UP_BUDGET {
+                        return None;
+                    }
+                    queue.push_back(source);
+                }
+            }
+        }
+        Some(false)
+    }
+
+    /// Refuse a move of `oid` into the container `target` when the target
+    /// is the object or lies below it: the move then leaves the object
+    /// with no path from the root.
+    ///
+    /// With an index, a path from the root must reach the target without
+    /// the object. So a target that no path from the root reaches is
+    /// refused too. Without an index, the walk goes down from the
+    /// object along the references of the records after the plan, and
+    /// must not find the target. A walk that passes its budget, and a
+    /// record whose references zoe-pickle refuses, refuse the move,
+    /// because Loupe cannot tell.
+    fn check_move(&self, index: Option<&ReverseIndex>, oid: Oid, target: Oid) -> Result<()> {
+        let below = || {
+            refused(format!(
+                "oid {}: no path from the root reaches the target {} without the object: the target is the object or lies below it, so the move leaves the object with no path from the root",
+                oid.repr(),
+                target.repr()
+            ))
+        };
+        let unknown = || {
+            refused(format!(
+                "oid {}: Loupe cannot tell if the target {} lies below the object: the walk of the references passed its budget or found a record that it cannot read",
+                oid.repr(),
+                target.repr()
+            ))
+        };
+        if target == oid {
+            return Err(below());
+        }
+        if let Some(index) = index {
+            let plan = self.plan_references()?;
+            return match self.rooted(index, &plan, target, Some(oid)) {
+                Some(true) => Ok(()),
+                Some(false) => Err(below()),
+                None => Err(unknown()),
+            };
+        }
+        let mut seen = BTreeSet::from([oid]);
+        let mut queue = VecDeque::from([oid]);
+        while let Some(next) = queue.pop_front() {
+            let record = match self.records.get(&next) {
+                Some(record) => record.clone(),
+                None => match self.view.record(next)? {
+                    Some((record, _)) => record,
+                    None => continue,
+                },
+            };
+            let Ok(targets) = strong_references(&record) else {
+                return Err(unknown());
+            };
+            for child in targets {
+                if child == target {
+                    return Err(below());
+                }
+                if !self.deletes.contains(&child) && seen.insert(child) {
+                    if seen.len() > WALK_DOWN_BUDGET {
+                        return Err(unknown());
+                    }
+                    queue.push_back(child);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Return the objects of `subjects` that no path of references from
+    /// the root reaches after the plan, or `None` when Loupe cannot tell.
+    ///
+    /// With an index, a walk up from each subject looks for the root, as
+    /// `rooted` does. The answer is `None` when a walk passes its budget,
+    /// and when the index holds records whose references zoe-pickle
+    /// refuses. Without an index, only the records of the plan count: a
+    /// new object that no record of the plan refers to is garbage, and the
+    /// answer is `None` for an object of the source that no record of the
+    /// plan refers to.
     fn garbage(&self, index: Option<&ReverseIndex>, subjects: &[Oid]) -> Result<Option<Vec<Oid>>> {
         let mut garbage = Vec::new();
+        let Some(index) = index else {
+            for &subject in subjects {
+                if self.deletes.contains(&subject) || self.plan_refers_to(subject)? {
+                    continue;
+                }
+                if !self.is_new(subject) {
+                    return Ok(None);
+                }
+                garbage.push(subject);
+            }
+            return Ok(Some(garbage));
+        };
+        if !index.unreadable_sources().is_empty() {
+            return Ok(None);
+        }
+        let plan = self.plan_references()?;
         for &subject in subjects {
-            if self.deletes.contains(&subject) || self.plan_refers_to(subject)? {
+            if self.deletes.contains(&subject) {
                 continue;
             }
-            if self.is_new(subject) {
-                garbage.push(subject);
-                continue;
-            }
-            let Some(index) = index else {
-                return Ok(None);
-            };
-            if self.sources_after(index, subject)?.is_empty() {
-                garbage.push(subject);
+            match self.rooted(index, &plan, subject, None) {
+                Some(true) => {}
+                Some(false) => garbage.push(subject),
+                None => return Ok(None),
             }
         }
         Ok(Some(garbage))
@@ -776,9 +923,12 @@ fn class_name(record: &[u8]) -> Option<String> {
 impl dyn Editor + '_ {
     /// Return the plan of `operation`. A delete and a cascade need `index`
     /// at the last tid of the source, and refuse without it with
-    /// `IndexNotCurrent`. An unlink, a create, a move and a copy read the
-    /// index only to tell the garbage. `oids` says where the plan takes
-    /// its new oids.
+    /// `IndexNotCurrent`. They refuse with `Unreadable` while the index
+    /// holds records whose references zoe-pickle refuses, and they never
+    /// delete the root. A move into the object or below it is refused,
+    /// with the index or with a walk down from the object. An unlink, a
+    /// create and a copy read the index only to tell the garbage. `oids`
+    /// says where the plan takes its new oids.
     pub fn plan(
         &self,
         operation: &Operation,
@@ -806,10 +956,20 @@ impl dyn Editor + '_ {
                 let index = match removal {
                     Removal::Unlink => None,
                     Removal::Delete | Removal::Cascade => {
-                        Some(current.ok_or(Error::IndexNotCurrent {
+                        if *oid == Oid(0) {
+                            return Err(refused(
+                                "oid 0x00 is the root of the database: Loupe does not delete it",
+                            ));
+                        }
+                        let index = current.ok_or(Error::IndexNotCurrent {
                             index: index.map(ReverseIndex::tid),
                             last,
-                        })?)
+                        })?;
+                        let unreadable = index.unreadable_sources();
+                        if !unreadable.is_empty() {
+                            return Err(Error::Unreadable { oids: unreadable });
+                        }
+                        Some(index)
                     }
                 };
                 work.read_at(*oid, *serial)?;
@@ -844,6 +1004,7 @@ impl dyn Editor + '_ {
                 let found = work.unlink(from, *oid)?;
                 work.link(to, *oid, found)?;
                 work.mark(*oid);
+                work.check_move(current, *oid, to.container)?;
                 vec![*oid]
             }
             Operation::Copy { oid, serial, to } => {

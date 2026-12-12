@@ -9,6 +9,15 @@
 //! among their outbound references. A reference to an oid without a
 //! record counts: that oid has sources too.
 //!
+//! Such a refused record can refer to any object. The index keeps it as a
+//! source of the oid `u64::MAX`, which the store gives to no object, and
+//! [`ReverseIndex::unreadable_sources`] lists these sources. A delete reads the
+//! list and refuses while it is not empty. Loupe does not read these
+//! references with a budget equal to the length of the record, as pack
+//! does: Loupe is an online reader, and a crafted record must not exhaust
+//! its memory. A record that refers to the oid `u64::MAX` also shows in
+//! the list.
+//!
 //! The index is of one tid, the last tid of the store when the index was
 //! made. It holds oids and tids, no pickle bytes. [`ReverseIndex::open`]
 //! keeps it in a file in a directory of its own: [`INDEX_DIR`] in a store
@@ -77,8 +86,13 @@ const FILE: &str = "references";
 const TEMPORARY: &str = "references.tmp";
 
 /// The first word of the file. The last byte is the version of the
-/// layout.
-const MAGIC: [u8; 8] = *b"LOUPEIX\x01";
+/// layout. Version 2 holds the pairs of [`UNREADABLE`], so a file of
+/// version 1 does not read and gives a new build.
+const MAGIC: [u8; 8] = *b"LOUPEIX\x02";
+
+/// The target of the pair of a source whose references zoe-pickle
+/// refuses. The store gives no object this oid: it refuses `u64::MAX`.
+const UNREADABLE: Oid = Oid(u64::MAX);
 
 /// The bytes of the words before the pairs: the magic, the tid, the pack
 /// watermark, the object count and the number of pairs.
@@ -168,6 +182,13 @@ impl ReverseIndex {
     /// the store as of this tid.
     pub fn tid(&self) -> Tid {
         self.tid
+    }
+
+    /// Return the oids of the objects whose current record has references
+    /// that zoe-pickle refuses, in ascending order. Such an object can
+    /// refer to any object, and no list of inbound references shows it.
+    pub fn unreadable_sources(&self) -> Vec<Oid> {
+        self.inbound(UNREADABLE)
     }
 
     /// Return the oids of the objects whose current record refers to
@@ -354,16 +375,17 @@ fn parse(file: File) -> Option<ReverseIndex> {
 }
 
 /// Return the oids of the strong references of `record`, as
-/// [`Object`](crate::Object) gives them: none when zoe-pickle refuses the
-/// record or its references.
+/// [`Object`](crate::Object) gives them. When zoe-pickle refuses the
+/// record or its references, return [`UNREADABLE`] alone: the index then
+/// holds the pair of `UNREADABLE` and the source.
 fn references(record: &[u8]) -> Vec<Oid> {
     // `persistent_ids` runs only after `decode_record` accepts the record,
     // so its own decode stays inside the default node budget. The tree of
     // the first decode is dropped at once.
     if zoe_pickle::decode_record(record).is_err() {
-        return Vec::new();
+        return vec![UNREADABLE];
     }
-    strong_references(record).unwrap_or_default()
+    strong_references(record).unwrap_or_else(|_| vec![UNREADABLE])
 }
 
 /// Call `progress` and turn a stop into the error `Stopped`.
@@ -486,6 +508,46 @@ mod tests {
         assert_eq!(words.len(), 12);
         assert!(!index_dir.join(TEMPORARY).exists());
         assert_eq!(read(&index_dir.join(FILE)).index(), Some(index));
+    }
+
+    #[test]
+    fn a_record_whose_references_zoe_pickle_refuses_is_an_unreadable_source() {
+        let dir = fresh_dir("inbound-unreadable");
+        // A state of more nodes than the node budget: a list of 2^20 ints.
+        let mut big = b"](".to_vec();
+        big.extend(b"K\x01".repeat(zoe_pickle::NODE_BUDGET));
+        big.extend(b"e");
+        big.extend(zoe_pickle::testing::reference(1, "m", "C"));
+        big.extend(b"\x86");
+        {
+            let store = Store::open(&dir).unwrap();
+            let mut txn = store.tpc_begin_restore(Tid(0x10), b"", b"", b"").unwrap();
+            txn.restore(Oid(0), Some(&record(&[1]))).unwrap();
+            txn.restore(Oid(1), Some(&record(&[]))).unwrap();
+            txn.restore(Oid(2), Some(&zoe_pickle::testing::record("m", "C", &big)))
+                .unwrap();
+            txn.restore(Oid(3), Some(b"not a pickle")).unwrap();
+            txn.vote().unwrap();
+            txn.finish().unwrap();
+        }
+        let folder = Folder::open(&dir).unwrap();
+        let index_dir = dir.join(INDEX_DIR);
+        let (index, origin) =
+            ReverseIndex::open(&folder, &index_dir, |_| ControlFlow::Continue(())).unwrap();
+        assert_eq!(origin, Origin::Built);
+        assert_eq!(index.unreadable_sources(), [Oid(2), Oid(3)]);
+        assert_eq!(index.inbound(Oid(1)), [Oid(0)]);
+
+        // A file of the first layout, without the unreadable sources, does
+        // not read, so the next open builds the index again.
+        let file = index_dir.join(FILE);
+        let mut bytes = std::fs::read(&file).unwrap();
+        bytes[7] = 1;
+        std::fs::write(&file, &bytes).unwrap();
+        let (again, origin) =
+            ReverseIndex::open(&folder, &index_dir, |_| ControlFlow::Continue(())).unwrap();
+        assert_eq!(origin, Origin::Unreadable);
+        assert_eq!(again, index);
     }
 
     #[test]

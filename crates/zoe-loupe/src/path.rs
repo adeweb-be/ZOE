@@ -419,6 +419,19 @@ impl Key {
     }
 }
 
+/// Tell if the BTree whose root is the record `oid` holds the str key
+/// `key`, whatever its value. Return `None` when the record is not a
+/// BTree with str keys.
+pub(crate) fn btree_has(view: &Snapshot<'_>, oid: Oid, key: &str) -> Result<Option<bool>> {
+    let tree = view.tree(oid)?;
+    match btree_kind(&tree) {
+        Some(kind @ (_, false)) => Ok(Some(
+            btree_value(view, oid, tree, kind, key, |_, _| ())?.is_some(),
+        )),
+        _ => Ok(None),
+    }
+}
+
 /// Return the oid of the value of `key` in the BTree whose root is the
 /// record `oid`, decoded as `tree` of the kind `kind`.
 fn btree_get(

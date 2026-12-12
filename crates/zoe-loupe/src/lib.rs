@@ -255,6 +255,24 @@ pub enum Error {
         /// The objects that refer to it and stay.
         sources: Vec<Oid>,
     },
+
+    /// The reverse-reference index holds objects whose references
+    /// zoe-pickle refuses. Such an object can refer to any object, so a
+    /// delete is refused.
+    #[error("Loupe cannot read the references of {}: a delete needs every reference", .oids.iter().map(|oid| oid.repr()).collect::<Vec<_>>().join(", "))]
+    Unreadable {
+        /// The objects whose references zoe-pickle refuses.
+        oids: Vec<Oid>,
+    },
+
+    /// The folder keeps the order of its items for `plone.folder`, and
+    /// Loupe does not write the order. Plone must add, remove or move
+    /// the item.
+    #[error("oid {}: the folder keeps an order of plone.folder: use Plone to add, remove or move its items", .folder.repr())]
+    OrderedFolder {
+        /// The folder.
+        folder: Oid,
+    },
 }
 
 /// The result type of Loupe.

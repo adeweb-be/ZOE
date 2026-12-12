@@ -75,7 +75,7 @@ A revert of a blob holds the old file in memory. On a server, Loupe downloads th
 
 ## Create, delete, move and copy
 
-Like an edit, these operations write to the store directly and do not go through Plone. Loupe does not reindex the catalog, fire events, change the workflow or the UUID index, or change the order of a `plone.folder`. Use them to repair a store, not to add content.
+Like an edit, these operations write to the store directly and do not go through Plone. Loupe does not reindex the catalog, fire events, or change the workflow or the UUID index. Use them to repair a store, not to add content.
 
 In expert mode, the section "Create, delete, move and copy" of the pane works on the object of the pane. Pick the operation:
 
@@ -89,11 +89,15 @@ A place is one of two kinds:
 - "Attribute or key": a path of a value in the state of the container, as the pane shows it, such as `/note` or `/data/key`. The operation adds or removes a reference there.
 - "Item of a Plone folder": the id of an item of a folder that keeps its items as `BTreeFolder2` does, in `_tree`, `_count` and `_mt_index`. Loupe changes the three as Plone does, and sets the `id` of the state of the item. Type the meta type of the item, or leave it empty: Loupe then takes the `meta_type` of the state, or the meta type of the other items of the same class in the folder.
 
-Press "Review the operation". The dialog lists each object that the commit creates, changes, deletes or only reads, with the diff of each. The new objects have provisional oids: the commit gives them new oids of the store. The dialog also lists the objects that nothing refers to after the operation, and what else to know, such as a folder order that the operation leaves stale or an empty bucket that leaves a BTree. Type a description, then press "Commit". The commit is one transaction, as for an edit. When another transaction changed an object of the dialog since Loupe read it, the commit writes nothing: make the operation again.
+Press "Review the operation". The dialog lists each object that the commit creates, changes, deletes or only reads, with the diff of each. The new objects have provisional oids: the commit gives them new oids of the store. The dialog also lists the objects that no path of references from the root reaches after the operation, and what else to know, such as an empty bucket that leaves a BTree. Type a description, then press "Commit". The commit is one transaction, as for an edit. When another transaction changed an object of the dialog since Loupe read it, the commit writes nothing: make the operation again.
 
-A delete reads the index of inbound references. While the index job runs, a delete fails: wait for the index in the pane, or unlink only. A delete fails also while an object that stays refers to the object, and the error lists these objects. A server has no index, so on a server Loupe unlinks only.
+A delete reads the index of inbound references. While the index job runs, a delete fails: wait for the index in the pane, or unlink only. A delete fails also while an object that stays refers to the object, and the error lists these objects. A delete fails while the store holds objects whose references Loupe cannot read, such as a record too large for its decoder: such an object can refer to any object. The error lists them. A server has no index, so on a server Loupe unlinks only. Loupe never deletes the root, `0x00`.
+
+A move fails when the target container is the object itself or lies below it, because the object then has no path from the root. With the index, Loupe walks the inbound references up from the target. While the index job runs, Loupe walks the references down from the object instead, and a move fails when that walk is too long: wait for the index.
 
 Loupe does not create or copy a blob. In a Plone folder, Loupe refuses an insert that needs a split of the root or of an inner node of a BTree of the folder, and a removal that empties the first bucket of an inner node. Such a folder holds thousands of items: use Plone to change it.
+
+A folder of `plone.folder` can keep the order of its items, and Plone lists the items in that order. Loupe does not write the order. So Loupe refuses to add, remove, move or copy an item into or out of a folder that keeps one: a folder whose `_ordering` is not `unordered`, or whose annotations hold the order of the default ordering. Use Plone for these folders. An ordered folder that has no `_ordering` and no order in its annotations yet, such as a folder to which Plone never added an item, is not found: Plone does not list an item that Loupe adds there.
 
 ## Undo a transaction
 

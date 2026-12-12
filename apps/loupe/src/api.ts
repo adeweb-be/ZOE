@@ -355,7 +355,6 @@ export interface PlanDryRun {
 
 /** A note of a plan: a kind with parameters. */
 export type PlanNote =
-  | { kind: "staleOrder"; folder: string }
   | { kind: "emptyBucket"; bucket: string; tree: string }
   | { kind: "emptyMetaType"; meta_type: string; ids: string }
   | { kind: "sharedCopy"; copy: string; original: string; references: number }
@@ -529,7 +528,10 @@ export const commit = (
 /**
  * Return what the commit of `operation` would change. The plan has
  * provisional oids. A delete fails with `indexNotCurrent` while the index
- * job runs, and with `referenced` while other objects refer to the object.
+ * job runs, with `referenced` while other objects refer to the object, and
+ * with `unreadable` while the index holds objects whose references Loupe
+ * cannot read. A write in a folder that keeps an order of `plone.folder`
+ * fails with `orderedFolder`.
  */
 export const planDryRun = (operation: Operation) =>
   invoke<PlanDryRun>("plan_dry_run", { operation });

@@ -32,6 +32,43 @@ pub(crate) fn unicode(text: &Unicode) -> String {
     unicode_start(text, usize::MAX).0
 }
 
+/// Return the text of a `str` when it is the text that Python reads, or
+/// `None`. The raw-unicode-escape of UNICODE can hold an escape of a
+/// surrogate or of a code point out of range. Python keeps such a
+/// character, and `unicode` gives U+FFFD in its place, so the two texts
+/// compare in another order.
+pub(crate) fn exact_unicode(text: &Unicode) -> Option<String> {
+    let Unicode::Text(raw) = text else {
+        return Some(unicode(text));
+    };
+    // Find the escapes as `raw_unicode` finds them: `\u` with 4 hex
+    // digits or `\U` with 8, after an odd count of backslashes.
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        let run = raw[i..].iter().take_while(|&&b| b == b'\\').count();
+        i += run;
+        let width = match raw.get(i) {
+            Some(b'u') if run % 2 == 1 => 4,
+            Some(b'U') if run % 2 == 1 => 8,
+            _ => continue,
+        };
+        let digits = raw
+            .get(i + 1..i + 1 + width)
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .filter(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()));
+        if let Some(digits) = digits {
+            let code = u32::from_str_radix(digits, 16).ok()?;
+            char::from_u32(code)?;
+            i += 1 + width;
+        }
+    }
+    Some(unicode(text))
+}
+
 /// Return the start of a `str`: at most `limit` bytes of UTF-8, cut at a
 /// character boundary. Also tell if it is all of the text. Decode no more
 /// of it than that.
@@ -251,6 +288,21 @@ mod tests {
         assert_eq!(unicode_start(&text, 2), ("a".to_owned(), false));
         assert_eq!(unicode_start(&text, 4), ("a\u{e9}b".to_owned(), true));
         assert_eq!(unicode_len(&text), 4);
+    }
+
+    #[test]
+    fn an_exact_str_has_no_escape_of_a_surrogate_or_a_code_point_out_of_range() {
+        let text = |raw: &[u8]| exact_unicode(&Unicode::Text(raw.to_vec()));
+        assert_eq!(text(b"a\\u00e9b").as_deref(), Some("a\u{e9}b"));
+        assert_eq!(text(b"\\U0001f600").as_deref(), Some("\u{1f600}"));
+        // An even count of backslashes is no escape.
+        assert_eq!(text(b"\\\\ud800").as_deref(), Some("\\\\ud800"));
+        assert_eq!(text(b"\\u12").as_deref(), Some("\\u12"));
+        assert_eq!(text(b"a\\ud800"), None);
+        assert_eq!(text(b"\\\\\\udfff"), None);
+        assert_eq!(text(b"\\U00110000"), None);
+        let binary = Unicode::Binary("\u{e9}".to_owned());
+        assert_eq!(exact_unicode(&binary).as_deref(), Some("\u{e9}"));
     }
 
     #[test]
