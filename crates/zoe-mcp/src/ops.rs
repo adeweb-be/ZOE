@@ -30,7 +30,8 @@
 //! A tool that fails gives a result with `isError` and a message. The
 //! session goes on. A lost connection to a server is such an error, and
 //! the next call connects again. Each tool runs on the blocking pool,
-//! because the reads of a source are synchronous.
+//! because the reads of a source are synchronous, through the gate of the
+//! server: at most `CALLS` tools, prompts and reads of the tail at once.
 
 use std::fmt::Display;
 use std::sync::Arc;
@@ -45,6 +46,7 @@ use zoe_convert::{IdForm, Verification};
 use zoe_core::{Store, ZoeError};
 use zoe_loupe::{Source, oid_repr, parse_oid, parse_tid, tid_repr};
 
+use crate::gate::Gate;
 use crate::target::Target;
 use crate::txn;
 
@@ -197,18 +199,23 @@ pub(crate) struct TidArgs {
 #[derive(Clone)]
 pub(crate) struct Ops {
     pub(crate) target: Arc<Target>,
+    /// The gate of the blocking work. The storages of one server share it.
+    pub(crate) gate: Arc<Gate>,
 }
 
 impl Ops {
-    /// Return the tools of the store of `target`.
-    pub(crate) fn new(target: Target) -> Self {
+    /// Return the tools of the store of `target`. Their work goes through
+    /// `gate`.
+    pub(crate) fn new(target: Target, gate: Arc<Gate>) -> Self {
         Self {
             target: Arc::new(target),
+            gate,
         }
     }
 
-    /// Run `work` on the source in the blocking pool. Return its JSON as a
-    /// result, or its error as a result with `isError`.
+    /// Run `work` on the source in the blocking pool, through the gate.
+    /// Return its JSON as a result, or its error as a result with
+    /// `isError`.
     async fn run<F>(&self, work: F) -> CallToolResult
     where
         F: FnOnce(&dyn Source) -> Result<Value, ToolError> + Send + 'static,
@@ -217,17 +224,18 @@ impl Ops {
         self.blocking(move || target.read(work)).await
     }
 
-    /// Run `work` in the blocking pool. Return its JSON as a result, or its
-    /// error as a result with `isError`.
+    /// Run `work` in the blocking pool, through the gate. Return its JSON as
+    /// a result, or its error as a result with `isError`.
     async fn blocking<F>(&self, work: F) -> CallToolResult
     where
         F: FnOnce() -> Result<Value, ToolError> + Send + 'static,
     {
-        match tokio::task::spawn_blocking(work).await {
+        match self.gate.run(work).await {
             Ok(Ok(value)) => CallToolResult::structured(value),
             Ok(Err(error)) => failure(&error),
-            // A panic stops the tool, not the session.
-            Err(error) => failure(&format!("the tool stopped: {error}")),
+            // A panic stops the tool, not the session. So does a stop of
+            // the server before the tool starts.
+            Err(refused) => failure(&format!("the tool stopped: {refused}")),
         }
     }
 }
@@ -304,7 +312,11 @@ impl Ops {
                        findings, at most 100 each; totals gives the full count of each list, \
                        and findings the sum. classes gives the count of each class. The call \
                        reads the whole store. It needs the files of the store, so through a \
-                       connection to a server (zoe mcp --server) it is an error.",
+                       connection to a server (zoe mcp --server) it is an error. Inside zoe \
+                       serve it reads the open store while clients commit: a commit or a pack \
+                       during the walk can give a false finding, a reference that dangles or \
+                       an object count that differs (it counts in findings), so call it again \
+                       before you act on such a finding.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn verify(&self, Parameters(NoArgs {}): Parameters<NoArgs>) -> CallToolResult {
@@ -489,6 +501,7 @@ mod tests {
     use zoe_pickle::testing::{record, text as text_pickle};
 
     use super::*;
+    use crate::gate::CALLS;
     use crate::service::{Service, Shared};
 
     /// A persistent reference to `oid` with the class `m.C`.
@@ -759,7 +772,10 @@ mod tests {
     #[test]
     fn a_tool_error_is_a_result_with_is_error() {
         let (dir, _, _) = store("is-error");
-        let ops = Ops::new(Target::Folder(Box::new(Folder::open(&dir).unwrap())));
+        let ops = Ops::new(
+            Target::Folder(Box::new(Folder::open(&dir).unwrap())),
+            Gate::new(CALLS),
+        );
         let missing = block_on(ops.history(Parameters(oid_args("0x99"))));
         assert_eq!(missing.is_error, Some(true));
         assert!(missing.structured_content.is_none());
@@ -819,7 +835,10 @@ mod tests {
     #[test]
     fn bad_arguments_are_tool_errors_and_the_session_goes_on() {
         let (dir, _, _) = store("session");
-        let ops = Ops::new(Target::Folder(Box::new(Folder::open(&dir).unwrap())));
+        let ops = Ops::new(
+            Target::Folder(Box::new(Folder::open(&dir).unwrap())),
+            Gate::new(CALLS),
+        );
         block_on(async move {
             let (client, server) = tokio::io::duplex(1 << 16);
             let server = tokio::spawn(async move {
@@ -898,7 +917,10 @@ mod tests {
     #[test]
     fn a_panic_in_a_tool_is_a_result_with_is_error_and_the_session_goes_on() {
         let (dir, _, _) = store("panic");
-        let ops = Ops::new(Target::Folder(Box::new(Folder::open(&dir).unwrap())));
+        let ops = Ops::new(
+            Target::Folder(Box::new(Folder::open(&dir).unwrap())),
+            Gate::new(CALLS),
+        );
         let work = |_: &dyn Source| -> Result<Value, ToolError> { panic!("a bug in a tool") };
         let panicked = block_on(ops.run(work));
         assert_eq!(panicked.is_error, Some(true));

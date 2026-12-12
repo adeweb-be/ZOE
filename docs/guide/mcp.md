@@ -69,10 +69,10 @@ zoe serve --path /var/lib/zoe --admin-listen 127.0.0.1:8101 --mcp-listen 127.0.0
 
 The command writes the line `mcp 127.0.0.1:8102` to stdout. The MCP client of the agent takes the URL `http://127.0.0.1:8102/mcp`.
 
-- The tools run beside the ZEO clients and never make a commit or a client wait. A large `space` or `verify` still reads the whole store from the disk.
+- The tools run beside the ZEO clients. They take no lock of the store, and at most 4 calls run at once, for all the sessions together, each on one thread; the others wait for their turn without a thread. So the tools never take the threads that the commits need. A large `space` or `verify` still reads the whole store from the disk, and `verify` on the open store can give a false finding while clients commit: call it again before you act on one.
 - On a server with several storages, each tool and each prompt takes the argument `storage`.
 - On a loopback address, the listener needs no certificate. The tools give decoded object state, so an address that the network reaches needs TLS with client certificates: `--tls-cert`, `--tls-key` and `--tls-client-ca`. Without them, `zoe serve` refuses to start. A certificate of `--tls-read-only-client-ca` gets the same tools, because no tool writes.
-- At most 64 sessions run at once.
+- At most 64 sessions and 256 connections run at once.
 - `zoe_mcp_sessions` and `zoe_mcp_calls_total` on `/metrics` count the sessions and the calls of each tool.
 
 ## The tools

@@ -321,8 +321,8 @@ impl ServeOptions {
     ///
     /// The listener speaks TLS with the files of [`ServeOptions::tls`].
     /// An address that is not loopback needs TLS with a client CA:
-    /// `Server::start` fails with `Error::McpListen` without it, because
-    /// the tools give decoded object state.
+    /// `Server::start` fails with `Error::McpNeedsClientCa` without it,
+    /// because the tools give decoded object state.
     #[must_use]
     pub fn mcp_listen(mut self, addr: SocketAddr) -> Self {
         self.mcp_listen = Some(addr);

@@ -48,6 +48,10 @@ required-features = ["serve"]
 name = "mcp_http"
 required-features = ["serve"]
 
+[[test]]
+name = "mcp_http_load"
+required-features = ["serve"]
+
 [dependencies]
 clap.workspace = true
 serde_json.workspace = true

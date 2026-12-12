@@ -2,13 +2,18 @@
 //! listener: the newest lines of the feed of a storage, up to the last tid
 //! that the hub published, in the form of `message`.
 //!
-//! A read walks back from the published tid in windows of tids, each twice
-//! as long as the one before, until it holds `TAIL_LINES` lines or reaches
-//! the first tid. A window reads its transactions with `Store::iterator`,
-//! as a slice of a stream does, so the tail gives the lines that a stream
-//! from tid 0 gives last. It keeps at most `TAIL_LINES` lines. The read
-//! runs on the blocking pool of the MCP session, never on the read pool,
-//! and takes no mutex of the hub: it reads the watch of the hub.
+//! A read first takes the rows of the newest `TAIL_LINES` transactions
+//! after the last pack, newest first, with `Store::undo_log`, which reads
+//! only the rows that it gives. Then it reads these transactions with
+//! `Store::iterator`, as a slice of a stream does, so the tail gives the
+//! lines that a stream from tid 0 gives last. So a read costs the size of
+//! the tail, whatever the rate of the commits. A store with fewer
+//! transactions after its last pack can keep older ones: the read then
+//! walks back from the published tid in windows of tids, each twice as
+//! long as the one before, until it holds `TAIL_LINES` lines or reaches
+//! the first tid. The read keeps at most `TAIL_LINES` lines. It runs on
+//! the blocking pool of the MCP session, never on the read pool, and
+//! takes no mutex of the hub: it reads the watch of the hub.
 
 use std::collections::VecDeque;
 use std::sync::Weak;
@@ -67,28 +72,22 @@ fn newest(store: &Weak<Store>, until: Tid, limit: usize) -> Result<VecDeque<Vec<
     let store = store
         .upgrade()
         .ok_or_else(|| "the store closed".to_owned())?;
-    let failed = |error: zoe_core::ZoeError| format!("a read of the store failed: {error}");
     let mut lines = VecDeque::with_capacity(limit);
     if limit == 0 || until == Tid::ZERO {
         return Ok(lines);
+    }
+    // The rows of the newest transactions after the last pack.
+    let rows = store
+        .undo_log(Tid(until.0.saturating_add(1)), limit)
+        .map_err(failed)?;
+    if let Some(oldest) = rows.last().filter(|_| rows.len() == limit) {
+        return lines_of(&store, oldest.tid, until, limit);
     }
     let mut stop = until;
     let mut window = FIRST_WINDOW;
     loop {
         let start = stop.0.saturating_sub(window - 1);
-        // The newest lines of the window, oldest first.
-        let room = limit - lines.len();
-        let mut part = VecDeque::with_capacity(room);
-        for transaction in store
-            .iterator(Some(Tid(start)), Some(stop))
-            .map_err(failed)?
-        {
-            let transaction = transaction.map_err(failed)?;
-            if part.len() == room {
-                part.pop_front();
-            }
-            part.push_back(message::line(&transaction));
-        }
+        let mut part = lines_of(&store, Tid(start), stop, limit - lines.len())?;
         while let Some(line) = part.pop_back() {
             lines.push_front(line);
         }
@@ -98,6 +97,30 @@ fn newest(store: &Weak<Store>, until: Tid, limit: usize) -> Result<VecDeque<Vec<
         stop = Tid(start - 1);
         window = window.saturating_mul(2);
     }
+}
+
+/// Return the lines of the newest `room` transactions of `store` from
+/// `start` to `stop`, oldest first.
+fn lines_of(
+    store: &Store,
+    start: Tid,
+    stop: Tid,
+    room: usize,
+) -> Result<VecDeque<Vec<u8>>, String> {
+    let mut part = VecDeque::with_capacity(room);
+    for transaction in store.iterator(Some(start), Some(stop)).map_err(failed)? {
+        let transaction = transaction.map_err(failed)?;
+        if part.len() == room {
+            part.pop_front();
+        }
+        part.push_back(message::line(&transaction));
+    }
+    Ok(part)
+}
+
+/// Return the message of a read of the store that failed.
+fn failed(error: zoe_core::ZoeError) -> String {
+    format!("a read of the store failed: {error}")
 }
 
 #[cfg(test)]
@@ -167,5 +190,32 @@ mod tests {
         let weak = Arc::downgrade(&store);
         assert_eq!(tids(&newest(&weak, far, 3).unwrap()), all[1..]);
         assert_eq!(tids(&newest(&weak, far, 10).unwrap()), all);
+    }
+
+    #[test]
+    fn the_tail_gives_the_rows_that_a_pack_keeps() {
+        let dir = fresh_dir("tail-pack");
+        let store = Arc::new(Store::open(&dir).unwrap());
+        let all = commits(&store, 4);
+        let last = *all.last().unwrap();
+        // The pack keeps the row of its tid, at the pack watermark.
+        store.pack(last).unwrap();
+        let weak = Arc::downgrade(&store);
+        assert_eq!(tids(&newest(&weak, last, 5).unwrap()), [last]);
+        let mut serial = last;
+        let mut after = Vec::new();
+        for _ in 0..2 {
+            let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+            txn.store(Oid(0), serial, b"\x80\x03cm\nC\n.\x80\x03}.")
+                .unwrap();
+            txn.vote().unwrap();
+            serial = txn.finish().unwrap();
+            after.push(serial);
+        }
+        assert_eq!(
+            tids(&newest(&weak, after[1], 5).unwrap()),
+            [last, after[0], after[1]]
+        );
+        assert_eq!(tids(&newest(&weak, after[1], 2).unwrap()), after);
     }
 }

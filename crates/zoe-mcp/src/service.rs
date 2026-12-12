@@ -9,10 +9,18 @@
 //! and the JSON-RPC error -32602 for a prompt.
 //!
 //! The resource `zoe://tail/NAME` gives the newest lines of the feed of
-//! the storage, oldest first, as `application/x-ndjson`. A subscription
-//! to it starts a task that sends `notifications/resources/updated` after
-//! each published commit, at most once in `NOTIFY_EVERY`. The task ends
-//! at the unsubscribe and at the end of the session.
+//! the storage, oldest first, as `application/x-ndjson`. A read goes
+//! through the gate of the storage, as a tool does. A subscription to it
+//! starts a task that sends `notifications/resources/updated` after each
+//! published commit, at most once in `NOTIFY_EVERY`. The task ends at the
+//! unsubscribe and at the end of the session.
+//!
+//! Over HTTP, the task also sends `ping` to the client once in each
+//! period of `Sessions::check`, and ends when the client does not answer
+//! within that period. rmcp ends a session after its keep-alive time
+//! without a message, but each notification is a message, and a
+//! notification to a client that went away does not fail. So without the
+//! check, a session with a subscription never ends while commits come.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,16 +35,19 @@ use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, GetPromptRequestParams, GetPromptResponse,
     Implementation, InitializeRequestParams, InitializeResult, JsonObject, ListPromptsResult,
     ListResourcesRequestMethod, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
-    Prompt, PromptArgument, ProtocolVersion, ReadResourceRequestMethod, ReadResourceRequestParams,
-    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents,
-    ResourceUpdatedNotificationParam, ResultType, ServerCapabilities, ServerConfig,
-    SubscribeRequestMethod, SubscribeRequestParams, Tool, UnsubscribeRequestMethod,
-    UnsubscribeRequestParams,
+    PingRequest, Prompt, PromptArgument, ProtocolVersion, ReadResourceRequestMethod,
+    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
+    ResourceContents, ResourceUpdatedNotificationParam, ResultType, ServerCapabilities,
+    ServerConfig, ServerRequest, SubscribeRequestMethod, SubscribeRequestParams, Tool,
+    UnsubscribeRequestMethod, UnsubscribeRequestParams,
 };
-use rmcp::service::RequestContext;
-use rmcp::{ErrorData, RoleServer, ServerHandler};
+use rmcp::service::{Peer, PeerRequestOptions, RequestContext};
+use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceError};
 use serde_json::{Value, json};
+use tokio::sync::watch;
 use tokio::task::AbortHandle;
+use tokio::time::{Instant, Interval, MissedTickBehavior};
+use zoe_core::Tid;
 
 use crate::ops::{Ops, failure};
 use crate::{Observer, Tail};
@@ -145,14 +156,11 @@ impl Shared {
             .ok_or_else(|| format!("unknown storage: {name}; the storages are {names}"))
     }
 
-    /// Return the name of the storage of the tail `uri`, or `None` when
-    /// `uri` is no tail of a storage of the target.
-    fn tail_of(&self, uri: &str) -> Option<&str> {
+    /// Return the name and the tools of the storage of the tail `uri`, or
+    /// `None` when `uri` is no tail of a storage of the target.
+    fn tail_of(&self, uri: &str) -> Option<&(String, Ops)> {
         let name = uri.strip_prefix(TAIL)?;
-        self.storages
-            .iter()
-            .map(|(known, _)| known.as_str())
-            .find(|known| *known == name)
+        self.storages.iter().find(|(known, _)| known == name)
     }
 }
 
@@ -186,20 +194,26 @@ fn with_storage(schema: &JsonObject, names: &str) -> JsonObject {
     schema
 }
 
-/// The count of the sessions and their bound.
+/// The count of the sessions over HTTP, their bound, and the check of
+/// the client of a subscription.
 pub(crate) struct Sessions {
     /// The sessions that run.
     open: AtomicUsize,
     /// The most sessions that run at once.
     bound: usize,
+    /// The time between two pings of the client of a subscription, and the
+    /// longest time that the client takes to answer one.
+    check: Duration,
 }
 
 impl Sessions {
-    /// Return the count of the sessions, with at most `bound` at once.
-    pub(crate) fn new(bound: usize) -> Self {
+    /// Return the count of the sessions, with at most `bound` at once. A
+    /// subscription pings its client once in `check`.
+    pub(crate) fn new(bound: usize, check: Duration) -> Self {
         Self {
             open: AtomicUsize::new(0),
             bound,
+            check,
         }
     }
 }
@@ -452,21 +466,21 @@ impl ServerHandler for Service {
         let Some(tail) = self.shared.tail.clone() else {
             return Err(ErrorData::method_not_found::<ReadResourceRequestMethod>());
         };
-        let Some(name) = self.shared.tail_of(&request.uri) else {
+        let Some((name, ops)) = self.shared.tail_of(&request.uri) else {
             return Err(ErrorData::resource_not_found(
                 format!("no resource {}", request.uri),
                 None,
             ));
         };
-        let name = name.to_owned();
+        let name = name.clone();
         // The read is synchronous: it reads the store or waits for the
         // feed.
-        let text = match tokio::task::spawn_blocking(move || tail.read(&name)).await {
+        let text = match ops.gate.run(move || tail.read(&name)).await {
             Ok(Ok(text)) => text,
             Ok(Err(message)) => return Err(ErrorData::internal_error(message, None)),
-            Err(error) => {
+            Err(refused) => {
                 return Err(ErrorData::internal_error(
-                    format!("the read stopped: {error}"),
+                    format!("the read stopped: {refused}"),
                     None,
                 ));
             }
@@ -484,7 +498,7 @@ impl ServerHandler for Service {
         let Some(tail) = &self.shared.tail else {
             return Err(ErrorData::method_not_found::<SubscribeRequestMethod>());
         };
-        let Some(name) = self.shared.tail_of(&request.uri) else {
+        let Some((name, _)) = self.shared.tail_of(&request.uri) else {
             return Err(ErrorData::resource_not_found(
                 format!("no resource {}", request.uri),
                 None,
@@ -502,18 +516,8 @@ impl ServerHandler for Service {
         };
         // Only the commits after the subscribe count.
         changes.borrow_and_update();
-        let peer = context.peer;
-        let uri = request.uri.clone();
-        let task = tokio::spawn(async move {
-            // A change during the pause gives one notification after it.
-            while changes.changed().await.is_ok() {
-                let updated = ResourceUpdatedNotificationParam::new(uri.clone());
-                if peer.notify_resource_updated(updated).await.is_err() {
-                    return;
-                }
-                tokio::time::sleep(NOTIFY_EVERY).await;
-            }
-        });
+        let check = self.shared.sessions.as_ref().map(|sessions| sessions.check);
+        let task = tokio::spawn(follow(changes, context.peer, request.uri.clone(), check));
         subscriptions.insert(request.uri, task.abort_handle());
         Ok(())
     }
@@ -532,4 +536,69 @@ impl ServerHandler for Service {
         }
         Ok(())
     }
+}
+
+/// Send `notifications/resources/updated` of `uri` to `peer` after each
+/// change of `changes`, at most once in `NOTIFY_EVERY`. A change during the
+/// pause gives one notification after it. With `check`, ping the client
+/// once in `check`, and end when it does not answer within `check`.
+async fn follow(
+    mut changes: watch::Receiver<Tid>,
+    peer: Peer<RoleServer>,
+    uri: String,
+    check: Option<Duration>,
+) {
+    let mut pings = check.map(|every| {
+        let mut pings = tokio::time::interval_at(Instant::now() + every, every);
+        pings.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        (pings, every)
+    });
+    loop {
+        // The ping comes first: the changes are ready after each pause
+        // while commits come, and they must not hold the ping back.
+        tokio::select! {
+            biased;
+            every = next_ping(&mut pings) => {
+                if !answers(&peer, every).await {
+                    return;
+                }
+            }
+            changed = changes.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                let updated = ResourceUpdatedNotificationParam::new(uri.clone());
+                if peer.notify_resource_updated(updated).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(NOTIFY_EVERY).await;
+            }
+        }
+    }
+}
+
+/// Wait for the next ping of `pings`. Return the longest time that the
+/// client takes to answer it. Without pings, wait for ever.
+async fn next_ping(pings: &mut Option<(Interval, Duration)>) -> Duration {
+    match pings {
+        Some((pings, every)) => {
+            pings.tick().await;
+            *every
+        }
+        None => std::future::pending().await,
+    }
+}
+
+/// Ping the client of `peer`. Return true when it answers within `wait`.
+/// An error that the client answers is an answer.
+async fn answers(peer: &Peer<RoleServer>, wait: Duration) -> bool {
+    let ping = ServerRequest::PingRequest(PingRequest::default());
+    let sent = peer
+        .send_request_with_option(ping, PeerRequestOptions::with_timeout(wait))
+        .await;
+    let answer = match sent {
+        Ok(request) => request.await_response().await,
+        Err(error) => Err(error),
+    };
+    matches!(answer, Ok(_) | Err(ServiceError::McpError(_)))
 }

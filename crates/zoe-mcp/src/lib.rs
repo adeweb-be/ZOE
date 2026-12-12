@@ -26,6 +26,7 @@
 //! An error of a tool is a tool result with `isError`. The session goes
 //! on.
 
+mod gate;
 mod http;
 mod ops;
 mod prompts;
@@ -45,10 +46,12 @@ use tokio::sync::watch;
 use zoe_core::{Options, Store, Tid};
 use zoe_loupe::Folder;
 
+use crate::gate::Gate;
 use crate::ops::Ops;
 use crate::service::{Service, Shared};
 use crate::target::{Remote, Target};
 
+pub use crate::gate::CALLS;
 pub use crate::http::{Http, HttpSettings, PATH};
 /// The settings of a connection to a server, for [`serve_server_stdio`].
 pub use zoe_loupe::{Settings, TlsSettings};
@@ -191,12 +194,14 @@ fn serve_target_stdio(
     name: String,
     tail: Option<Arc<dyn Tail>>,
 ) -> Result<(), Error> {
-    // One thread runs the session. The tools run on the blocking pool.
+    // One thread runs the session. The tools run on the blocking pool,
+    // through a gate of `CALLS` places.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| Error::Session(e.to_string()))?;
-    let shared = Shared::new(vec![(name, Ops::new(target))], tail, None, None);
+    let ops = Ops::new(target, Gate::new(CALLS));
+    let shared = Shared::new(vec![(name, ops)], tail, None, None);
     let result = runtime.block_on(serve(shared, rmcp::transport::stdio()));
     // The read of stdin cannot stop. Do not wait for it.
     runtime.shutdown_background();
@@ -336,7 +341,8 @@ mod tests {
     /// end. Return the result of the session and what the server wrote.
     fn session(folder: Folder, input: &'static [u8]) -> (Result<(), Error>, String) {
         let folder = Target::Folder(Box::new(folder));
-        let shared = Shared::new(vec![("1".to_owned(), Ops::new(folder))], None, None, None);
+        let ops = Ops::new(folder, Gate::new(CALLS));
+        let shared = Shared::new(vec![("1".to_owned(), ops)], None, None, None);
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

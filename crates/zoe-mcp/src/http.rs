@@ -6,13 +6,24 @@
 //! runs the TLS handshake and gives each stream of bytes to
 //! [`Http::serve_connection`], which speaks HTTP/1.1 on it with hyper.
 //!
+//! The tools, the prompts and the reads of the tail of all the sessions
+//! go through one gate: at most [`CALLS`](crate::CALLS) run at once, each
+//! on a thread of the blocking pool. A call past them waits for a place
+//! and holds no thread.
+//!
+//! A session ends after [`HttpSettings::keep_alive`] without a message.
+//! A subscription to the tail pings its client once in a quarter of that
+//! time, and ends when the client does not answer within it. So a session
+//! whose client went away ends, also while commits come.
+//!
 //! [`Http::stop`] ends the sessions: the session tasks of rmcp and their
 //! streams of server-sent events end, and each connection then closes
-//! after its requests.
+//! after its requests. A call that did not start fails, and a call that
+//! runs goes on: [`Http::wait`] waits for it.
 
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::combinators::BoxBody;
@@ -27,6 +38,7 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::sync::CancellationToken;
 
+use crate::gate::{CALLS, Gate};
 use crate::ops::Ops;
 use crate::service::{Service, Sessions, Shared};
 use crate::target::Target;
@@ -42,6 +54,9 @@ const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct HttpSettings {
     /// The most sessions that run at once. An `initialize` past it fails.
     pub sessions: usize,
+    /// The time without a message after which a session ends. A
+    /// subscription pings its client once in a quarter of it.
+    pub keep_alive: Duration,
     /// Take a request with any `Host` header. Without it, only the
     /// loopback names (`localhost`, `127.0.0.1`, `::1`) pass, as rmcp
     /// checks them against DNS rebinding.
@@ -54,17 +69,23 @@ pub struct HttpSettings {
 pub struct Http {
     service: StreamableHttpService<Service, LocalSessionManager>,
     stop: CancellationToken,
+    /// The gate of the work of all the storages.
+    gate: Arc<Gate>,
 }
 
 impl Http {
     /// Return the server of `storages`, with the feed of `tail`.
     /// `storages` holds one storage at least.
     pub fn new(storages: Vec<OpenStorage>, tail: Arc<dyn Tail>, settings: HttpSettings) -> Self {
+        let gate = Gate::new(CALLS);
         let storages = storages
             .into_iter()
-            .map(|storage| (storage.name, Ops::new(Target::Open(storage.store))))
+            .map(|storage| {
+                let ops = Ops::new(Target::Open(storage.store), Arc::clone(&gate));
+                (storage.name, ops)
+            })
             .collect();
-        let sessions = Sessions::new(settings.sessions);
+        let sessions = Sessions::new(settings.sessions, settings.keep_alive / 4);
         let shared = Shared::new(storages, Some(tail), settings.observer, Some(sessions));
         let stop = CancellationToken::new();
         let mut config =
@@ -72,12 +93,18 @@ impl Http {
         if settings.any_host {
             config = config.disable_allowed_hosts();
         }
+        let mut manager = LocalSessionManager::default();
+        manager.session_config.keep_alive = Some(settings.keep_alive);
         let service = StreamableHttpService::new(
             move || Ok(Service::new(Arc::clone(&shared))),
-            Arc::new(LocalSessionManager::default()),
+            Arc::new(manager),
             config,
         );
-        Self { service, stop }
+        Self {
+            service,
+            stop,
+            gate,
+        }
     }
 
     /// Serve the requests of one connection on `io` until the client
@@ -113,9 +140,18 @@ impl Http {
     }
 
     /// End the sessions and their streams. Each connection closes after
-    /// its requests.
+    /// its requests. A tool, a prompt or a read of the tail that did not
+    /// start fails. One that runs goes on.
     pub fn stop(&self) {
+        self.gate.stop();
         self.stop.cancel();
+    }
+
+    /// Wait until no tool, prompt or read of the tail runs, at most until
+    /// `deadline`. Return false when one still runs then. The call blocks:
+    /// do not call it on a thread of the runtime.
+    pub fn wait(&self, deadline: Instant) -> bool {
+        self.gate.wait(deadline)
     }
 }
 
@@ -124,4 +160,193 @@ fn not_found() -> Response<BoxBody<Bytes, Infallible>> {
     let mut response = Response::new(Full::new(Bytes::from_static(b"not found\n")).boxed());
     *response.status_mut() = StatusCode::NOT_FOUND;
     response
+}
+
+// rmcp marks `resources/subscribe` as a method of the sessions of
+// `initialize`, which `Http` serves.
+#[allow(deprecated)]
+#[cfg(test)]
+mod tests {
+    use std::sync::Weak;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use rmcp::model::{
+        ClientConfig, ProtocolVersion, ResourceUpdatedNotificationParam, SubscribeRequestParams,
+    };
+    use rmcp::service::{NotificationContext, RunningService};
+    use rmcp::transport::StreamableHttpClientTransport;
+    use rmcp::{ClientHandler, RoleClient, ServiceExt};
+    use tokio::runtime::Runtime;
+    use tokio::sync::watch;
+    use zoe_core::Tid;
+
+    use super::*;
+
+    /// The keep-alive time of the sessions of the tests.
+    const KEEP_ALIVE: Duration = Duration::from_secs(4);
+
+    /// The longest time that a test waits for a change.
+    const WAIT: Duration = Duration::from_secs(30);
+
+    /// A feed with one storage, whose last tid moves on each commit of the
+    /// test.
+    struct Feed(watch::Receiver<Tid>);
+
+    impl Tail for Feed {
+        fn read(&self, _storage: &str) -> Result<String, String> {
+            Ok(String::new())
+        }
+
+        fn watch(&self, _storage: &str) -> Option<watch::Receiver<Tid>> {
+            Some(self.0.clone())
+        }
+    }
+
+    /// The count of the sessions that started and that ended.
+    #[derive(Default)]
+    struct Count {
+        opened: AtomicUsize,
+        closed: AtomicUsize,
+    }
+
+    impl Observer for Count {
+        fn session_opened(&self) {
+            self.opened.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn session_closed(&self) {
+            self.closed.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A client of rmcp that counts its notifications.
+    #[derive(Clone)]
+    struct Client(Arc<AtomicUsize>);
+
+    impl ClientHandler for Client {
+        // A subscription needs a session, so the client starts with
+        // `initialize`.
+        fn get_info(&self) -> ClientConfig {
+            ClientConfig::default().with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE)
+        }
+
+        async fn on_resource_updated(
+            &self,
+            _params: ResourceUpdatedNotificationParam,
+            _context: NotificationContext<RoleClient>,
+        ) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A runtime with `threads` threads.
+    fn runtime(threads: usize) -> Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(threads)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// Serve `http` on a new port of the loopback address, on `rt`. Return
+    /// the address.
+    fn listen(rt: &Runtime, http: Arc<Http>) -> std::net::SocketAddr {
+        let listener = rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        rt.spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let http = Arc::clone(&http);
+                tokio::spawn(async move { http.serve_connection(stream).await });
+            }
+        });
+        addr
+    }
+
+    /// Open a session at `addr` on `rt`, and subscribe to the tail. Return
+    /// the session and the count of its notifications.
+    fn subscribe(
+        rt: &Runtime,
+        addr: std::net::SocketAddr,
+    ) -> (RunningService<RoleClient, Client>, Arc<AtomicUsize>) {
+        let updates = Arc::new(AtomicUsize::new(0));
+        // The transport starts its worker task at once, in the runtime.
+        let _runtime = rt.enter();
+        let transport = StreamableHttpClientTransport::from_uri(format!("http://{addr}{PATH}"));
+        let client = rt
+            .block_on(Client(Arc::clone(&updates)).serve(transport))
+            .unwrap();
+        rt.block_on(client.subscribe(SubscribeRequestParams::new("zoe://tail/1")))
+            .unwrap();
+        (client, updates)
+    }
+
+    /// Wait until `done` is true, at most `WAIT`.
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + WAIT;
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_session_with_a_subscription_ends_when_its_client_goes_away() {
+        let server = runtime(2);
+        let (commits, feed) = watch::channel(Tid(1));
+        let count = Arc::new(Count::default());
+        let observer: Arc<dyn Observer> = count.clone();
+        let storage = OpenStorage {
+            name: "1".to_owned(),
+            store: Weak::new(),
+        };
+        let settings = HttpSettings {
+            sessions: 8,
+            keep_alive: KEEP_ALIVE,
+            any_host: false,
+            observer: Some(observer),
+        };
+        let http = Arc::new(Http::new(vec![storage], Arc::new(Feed(feed)), settings));
+        let addr = listen(&server, Arc::clone(&http));
+        // A commit each 200 ms: each subscription gets a notification each
+        // second, and rmcp counts each one as a message of its session.
+        server.spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                commits.send_modify(|tid| tid.0 += 1);
+            }
+        });
+
+        let gone = runtime(1);
+        let (gone_client, gone_updates) = subscribe(&gone, addr);
+        let live = runtime(1);
+        let (live_client, live_updates) = subscribe(&live, addr);
+        wait_until("a notification to each client", || {
+            gone_updates.load(Ordering::SeqCst) > 0 && live_updates.load(Ordering::SeqCst) > 0
+        });
+        assert_eq!(count.opened.load(Ordering::SeqCst), 2);
+
+        // The client goes away without `DELETE`: nothing of it runs.
+        gone.shutdown_background();
+        drop(gone_client);
+        let left = Instant::now();
+        wait_until(
+            "the end of the session of the client that went away",
+            || count.closed.load(Ordering::SeqCst) == 1,
+        );
+        let took = left.elapsed();
+        assert!(
+            took < 3 * KEEP_ALIVE,
+            "the session ended {took:?} after its client went away"
+        );
+
+        // The client that stays keeps its session and its notifications.
+        let before = live_updates.load(Ordering::SeqCst);
+        std::thread::sleep(KEEP_ALIVE + KEEP_ALIVE / 2);
+        assert_eq!(count.closed.load(Ordering::SeqCst), 1);
+        assert!(live_updates.load(Ordering::SeqCst) > before);
+        live.block_on(live_client.list_resources(None)).unwrap();
+        http.stop();
+    }
 }

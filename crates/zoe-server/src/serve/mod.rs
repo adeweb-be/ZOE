@@ -158,6 +158,8 @@ pub struct Server {
     admin: Option<SocketAddr>,
     /// The address of the MCP listener, when the server has one.
     mcp: Option<SocketAddr>,
+    /// The MCP server of the listener. The stop waits for its calls.
+    mcp_server: Option<Arc<zoe_mcp::Http>>,
     /// The sender of the stop to the accept loop and to each connection.
     stop_signal: watch::Sender<bool>,
     /// The thread of the scrub, when the server has a scrub interval.
@@ -384,16 +386,19 @@ impl Server {
         }
         let exported: Vec<_> = storages.iter().map(|storage| storage.exported()).collect();
         health.measured(exported.clone());
-        let mcp = mcp_listener.map(|(listener, addr)| {
-            let http = mcp::http(exported.clone(), addr.ip().is_loopback());
-            runtime.spawn(mcp::serve(
-                listener,
-                Arc::new(http),
-                tls.clone(),
-                stopping.clone(),
-            ));
-            addr
-        });
+        let (mcp, mcp_server) = match mcp_listener {
+            Some((listener, addr)) => {
+                let http = Arc::new(mcp::http(exported.clone(), addr.ip().is_loopback()));
+                runtime.spawn(mcp::serve(
+                    listener,
+                    Arc::clone(&http),
+                    tls.clone(),
+                    stopping.clone(),
+                ));
+                (Some(addr), Some(http))
+            }
+            None => (None, None),
+        };
         let pool = Pool::new(options.pool_threads());
         health.calls(admin::Calls {
             storages: exported.clone(),
@@ -453,6 +458,7 @@ impl Server {
             socket_file,
             admin,
             mcp,
+            mcp_server,
             stop_signal,
             scrubber,
             tasks,
@@ -539,6 +545,10 @@ impl Server {
         // more calls. The sessions run the calls that wait, then end. Each
         // connection drops the bytes that arrive until it closes.
         self.stop_signal.send_replace(true);
+        // The MCP sessions end, and an MCP call that did not start fails.
+        if let Some(http) = &self.mcp_server {
+            http.stop();
+        }
         // A pack, or a close of the windows in the sweep, ends after its
         // step: the wake ends its pause.
         if let Some(storages) = &self.storages {
@@ -568,6 +578,17 @@ impl Server {
             start,
             waited: Instant::now(),
         });
+        // An MCP call holds the store that it reads while it runs, and does
+        // not stop. The stop of the runtime waited for it until the
+        // deadline.
+        if let Some(http) = self.mcp_server.take()
+            && !http.wait(deadline)
+        {
+            tracing::warn!(
+                "an MCP call still runs at the end of the shutdown timeout: \
+                 the store that it reads does not close cleanly"
+            );
+        }
         // A walk of the scrub holds its store. The stop signal ends the walk
         // after its current chunk. Wait for the thread until the deadline.
         if let Some(scrubber) = self.scrubber.take()
@@ -578,16 +599,16 @@ impl Server {
                  its store does not close cleanly"
             );
         }
-        // A session that runs holds the store of its storage. This drop
-        // closes every other store. The catalog mirrors stop first: a build
-        // holds a share of its store while it reads.
+        // A session or an MCP call that runs holds the store of its
+        // storage. This drop closes every other store. The catalog mirrors
+        // stop first: a build holds a share of its store while it reads.
         if let Some(storages) = self.storages.take() {
             storages.stop_catalogs();
             for name in Storages::held(&storages) {
                 tracing::warn!(
                     storage = name,
-                    "a session still runs at the end of the shutdown timeout: \
-                     the store of the storage does not close cleanly"
+                    "a session or an MCP call still runs at the end of the shutdown \
+                     timeout: the store of the storage does not close cleanly"
                 );
             }
             drop(storages);

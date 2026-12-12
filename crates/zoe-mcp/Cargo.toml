@@ -25,7 +25,9 @@ zoe-loupe.workspace = true
 zoe-pickle.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["io-util", "rt", "time"] }
+# The client of rmcp over streamable HTTP, for the tests of `Http`.
+rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest"] }
+tokio = { workspace = true, features = ["io-util", "net", "rt", "rt-multi-thread", "time"] }
 # The record builders of `zoe_pickle::testing`.
 zoe-pickle = { workspace = true, features = ["testing"] }
 

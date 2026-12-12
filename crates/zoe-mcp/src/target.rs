@@ -9,8 +9,10 @@
 //!
 //! An open store is a store of `zoe serve`, for its MCP listener. The
 //! target holds only a weak reference to it, and each read holds the store
-//! only while it runs. So a session never keeps a store open after the
-//! stop of the server, and a read after the close fails with `Closed`.
+//! only while it runs. So a session keeps no store open between its calls,
+//! and a read after the close fails with `Closed`. A read that runs at the
+//! stop of the server holds its store until it ends: the stop waits for it
+//! until its deadline (`Http::wait`).
 
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
