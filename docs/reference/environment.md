@@ -51,7 +51,7 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_DAYS` | `zoe pack` | pack as of this number of days ago |
 | `ZOE_DRY_RUN` | `zoe pack`, `zoe rename-class` | a boolean: report and change nothing |
 | `ZOE_CATALOG` | `zoe catalog rebuild-text` | the oid of the one catalog whose text index the command rebuilds |
-| `ZOE_STORAGE` | `zoe serve` | one store, as `NAME=PATH` |
+| `ZOE_STORAGE` | `zoe serve`, `zoe mcp` | `zoe serve`: one store, as `NAME=PATH`; `zoe mcp`: the storage name on the server of `--server` |
 | `ZOE_CONFIG` | `zoe serve` | the configuration file |
 | `ZOE_LISTEN` | `zoe serve` | the address of the ZEO port |
 | `ZOE_ADMIN_LISTEN` | `zoe serve` | the address of the admin port |
@@ -77,8 +77,10 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_SCRUB_RATE` | `zoe serve` | the most bytes that a walk of the scrub reads in a second; `16MB` when not set |
 | `ZOE_BLOCKING_THREADS` | `zoe serve` | the threads of the read pool |
 | `ZOE_SHARED_BLOB_DIR` | `zoe serve` | a boolean: accept `storeBlobShared` |
-| `ZOE_TLS_CERT` | `zoe serve` | the certificate chain of the server |
-| `ZOE_TLS_KEY` | `zoe serve` | the private key of the server |
+| `ZOE_TLS_CERT` | `zoe serve`, `zoe mcp` | `zoe serve`: the certificate chain of the server; `zoe mcp`: the certificate chain of the client |
+| `ZOE_TLS_KEY` | `zoe serve`, `zoe mcp` | the private key of the certificate of `ZOE_TLS_CERT` |
+| `ZOE_TLS_CA` | `zoe mcp` | the CA certificates that the certificate of the server must chain to |
+| `ZOE_SERVER` | `zoe mcp` | the address of the server that the command reads |
 | `ZOE_TLS_CLIENT_CA` | `zoe serve` | the CA certificates of the clients |
 | `ZOE_TLS_READ_ONLY_CLIENT_CA` | `zoe serve` | the CA certificates of the read-only clients |
 | `ZOE_FORMAT` | `zoe verify`, `zoe scrub`, `zoe rename-class` | the format of the report: `text` or `json` |

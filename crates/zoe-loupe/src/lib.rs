@@ -50,7 +50,7 @@ pub use inbound::{INDEX_DIR, Origin, ReverseIndex};
 pub use model::{Base, MAX_NOTE, Object, Reference, Revision, note};
 pub use server::{Server, Settings, TlsSettings};
 pub use snapshot::Snapshot;
-pub use source::{Source, Transactions};
+pub use source::{Commit, Commits, Source, Transactions};
 pub use space::{
     Growth, ITEM_LIMIT, Large, Others, PathItem, PathSpace, Progress, Reclaim, Space, Totals, Walk,
 };

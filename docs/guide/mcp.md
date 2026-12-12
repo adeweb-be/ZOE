@@ -26,9 +26,24 @@ Most MCP clients take the command and its arguments in their configuration, for 
 ```
 
 - `--blob-dir DIR` gives the blob directory when it is not `blobs` in the store directory. The tools `verify` and `space` read the blob files.
-- The command opens the store read-only and holds its lock while it runs. So stop the Zope instance or the server first, or give the agent a copy of the store, such as a restore of a backup.
+- The command opens the store read-only and holds its lock while it runs. So stop the Zope instance or the server first, or give the agent a copy of the store, such as a restore of a backup. To read a store while it runs, use `--server`.
 - A store that a writer left open gets a repair at the start, and the command writes one line to stderr that holds `repaired the store`.
 - The command ends when the client closes stdin.
+
+## Run it against a server
+
+With `--server`, the command reads a storage of a running server, and the site stays up:
+
+```sh
+zoe mcp --server 127.0.0.1:8100 --storage 1
+```
+
+- The server is a `zoe serve`, or a ZEO 6 server with msgpack on, so a site can be inspected before its conversion.
+- The connection registers read-only. The tools give the same results as on a store folder, but `verify`, which needs the files of the store: run `zoe verify --path` on the store folder for it.
+- `space` reads every current record over the connection, so it loads the server as a backup does.
+- For a server with TLS, give `--tls-ca` with the CA certificates of the server, and `--tls-cert` with `--tls-key` when the server asks for a client certificate. A read-only client certificate of `zoe serve` (`--tls-read-only-client-ca`) is enough.
+- A connection that does not open at the start ends the command with 1. When the server stops later, each call fails with a tool error until it runs again; the next call then connects again.
+- With `ZOE_PATH` set, `--server` is a usage error: unset it for the command.
 
 ## The tools
 
@@ -52,4 +67,4 @@ The store keeps no record of conflicts. `explain_conflict` and `why_conflict` re
 
 ## Not built yet
 
-`zoe mcp` runs on a store folder only. It does not run inside `zoe serve` or against a server, and it has no tools that change content.
+`zoe mcp` does not run inside `zoe serve`, it speaks MCP over stdio only, and it has no tools that change content.
