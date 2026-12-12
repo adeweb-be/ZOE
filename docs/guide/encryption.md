@@ -168,7 +168,7 @@ ZODB in the process needs plain files: it opens the path that `loadBlob` gives, 
 - `temporaryDirectory()` is its subdirectory `tmp`. `storeBlob` seals the file that ZODB wrote there into the store, and keeps the file as the plain copy of the blob, under the same bound.
 - The directory stays after the close of the storage: `loadBlob` of a closed storage gives a copy that the directory holds. The directory goes when Python frees the storage. A process that crashes leaves its directory, and the next open of an encrypted store in the same place removes it.
 
-Put `plain-blob-dir` on a file system in memory, as `$XDG_RUNTIME_DIR` is on most Linux systems: a directory on a disk puts plain blob bytes on that disk. macOS and most containers have no `$XDG_RUNTIME_DIR`. There, the open of an encrypted store that holds blobs raises `StorageError`, which names `plain-blob-dir`, and a store without blobs raises it at its first blob. A fork counts the blobs of its base.
+Put `plain-blob-dir` on a file system in memory, as `$XDG_RUNTIME_DIR` is on most Linux systems: a directory on a disk puts plain blob bytes on that disk. macOS and most containers have no `$XDG_RUNTIME_DIR`. There, the open of an encrypted store that holds blobs raises `StorageError`, which names `plain-blob-dir`, and a store without blobs raises it at its first blob. A fork counts the blobs of its base. `Storage.fork` gives the fork the `plain_blob_dir` of its storage, and the fork makes a plain blob directory of its own there.
 
 ```
 <zoe>

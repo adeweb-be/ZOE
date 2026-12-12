@@ -495,9 +495,13 @@ def test_an_encrypted_fork_of_a_base_with_blobs_needs_a_plain_blob_directory(
     try:
         oid = storage.new_oid()
         serial = store_blob(storage, oid, ZERO, BLOB)
-        # The fork of an open storage opens with the defaults of zoe.Storage.
-        with pytest.raises(ZODB.POSException.StorageError, match="plain-blob-dir"):
-            storage.fork(str(tmp_path / "open-fork"))
+        # The fork of an open storage takes its plain blob directory.
+        forked = storage.fork(str(tmp_path / "open-fork"))
+        try:
+            with forked.openCommittedBlobFile(oid, serial) as file:
+                assert file.read() == BLOB
+        finally:
+            forked.close()
     finally:
         storage.close()
 
@@ -510,6 +514,42 @@ def test_an_encrypted_fork_of_a_base_with_blobs_needs_a_plain_blob_directory(
     try:
         with storage.openCommittedBlobFile(oid, serial) as file:
             assert file.read() == BLOB
+    finally:
+        storage.close()
+
+
+def test_a_fork_takes_the_plain_blob_directory_of_its_storage(tmp_path, monkeypatch):
+    monkeypatch.delenv("ZOE_PLAIN_BLOB_DIR", raising=False)
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    key_file = write_key(tmp_path / "key", new_key())
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    storage = zoe.Storage(
+        str(tmp_path / "base"),
+        encryption_key_file=str(key_file),
+        plain_blob_dir=str(plain),
+    )
+    try:
+        oid = storage.new_oid()
+        serial = store_blob(storage, oid, ZERO, BLOB)
+        mine = set(os.listdir(plain))
+        forked = storage.fork(str(tmp_path / "fork"))
+        try:
+            # The fork loads the blob of its base and commits a new one.
+            with forked.openCommittedBlobFile(oid, serial) as file:
+                assert file.read() == BLOB
+            new = forked.new_oid()
+            tid = store_blob(forked, new, ZERO, BLOB[::-1])
+            path = forked.loadBlob(new, tid)
+            with open(path, "rb") as file:
+                assert file.read() == BLOB[::-1]
+            # Its plain copies live in a directory of its own there.
+            (own,) = set(os.listdir(plain)) - mine
+            assert own.startswith("zoe-plain-")
+            assert os.path.dirname(path) == str(plain / own)
+            assert os.path.dirname(forked.temporaryDirectory()) == str(plain / own)
+        finally:
+            forked.close()
     finally:
         storage.close()
 
