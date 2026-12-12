@@ -5,9 +5,10 @@
 //! transaction with the user `loupe:<operating-system user>`, a typed
 //! description and the extension of the tool. Another client gets the
 //! invalidation of the commit and loads the change. A commit over a
-//! changed record is a conflict and writes nothing. A read-only connection
-//! has no expert mode, and refuses each editor call before any
-//! `tpc_begin`.
+//! changed record is a conflict and writes nothing. The undo of a
+//! transaction goes through `undoa` and the vote, as for any ZEO client,
+//! and another client gets its invalidation. A read-only connection has no
+//! expert mode, and refuses each editor call before any `tpc_begin`.
 //!
 //! The store is the fixture of the zoe-loupe tests, a small site with the
 //! shapes of a Plone site.
@@ -20,7 +21,10 @@ use std::time::Duration;
 use rmpv::Value;
 use serde_json::Value as Json;
 use zoe_core::{Oid, Store, Tid};
-use zoe_loupe::{Edit, Editor, Error, Server, Settings, Source, Typed, VERSION, commit_user};
+use zoe_loupe::{
+    Edit, Editor, Error, Server, Settings, Source, Typed, UndoKind, VERSION, commit_user,
+    undo_description,
+};
 
 use common::{Server as Serve, bytes_of, fresh_dir, items, load, p64, spawn_lock, u64_of};
 
@@ -181,6 +185,96 @@ fn a_commit_through_the_server_reaches_another_client() {
     let reverted = editor.revert(doc.oid, tid, doc.serial).unwrap();
     let back = editor.commit(&reverted, "revert the title").unwrap();
     assert!(source.diff(doc.oid, doc.serial, back).unwrap().is_empty());
+}
+
+#[test]
+fn an_undo_through_the_server_reaches_another_client() {
+    let dir = fresh_dir("loupe-editor-undo");
+    let store = dir.join("store");
+    generate(&store);
+    let serve = Serve::path(&store);
+    let loupe = Server::connect(&Settings::new(serve.addr.to_string())).unwrap();
+    let editor: &dyn Editor = &loupe;
+    let source: &dyn Source = &loupe;
+    let doc = source
+        .latest()
+        .unwrap()
+        .resolve("/plone/folder/doc")
+        .unwrap();
+    editor.set_expert(true).unwrap();
+
+    // A commit of the editor is the transaction to undo.
+    let edits = [set("/title", Typed::Str("Doc, to undo".into()))];
+    let draft = editor.update(doc.oid, doc.serial, &edits).unwrap();
+    let edited = editor.commit(&draft, "retitle on the server").unwrap();
+
+    // Without expert mode, no preview and no undo.
+    editor.set_expert(false).unwrap();
+    assert!(matches!(editor.undo_preview(edited), Err(Error::NotExpert)));
+    editor.set_expert(true).unwrap();
+
+    // The record of the transaction is still current.
+    let preview = editor.undo_preview(edited).unwrap();
+    assert_eq!(preview.tid, edited);
+    assert!(preview.undoable);
+    assert_eq!(preview.user, commit_user());
+    assert_eq!(preview.description, "retitle on the server");
+    let kinds: Vec<_> = preview
+        .objects
+        .iter()
+        .map(|object| (object.oid, object.serial, object.kind))
+        .collect();
+    assert_eq!(kinds, [(doc.oid, edited, UndoKind::Current)]);
+    editor.set_expert(false).unwrap();
+    assert!(matches!(
+        editor.undo(&preview, "undo the retitle"),
+        Err(Error::NotExpert)
+    ));
+    assert_eq!(source.last_transaction().unwrap(), edited);
+    editor.set_expert(true).unwrap();
+
+    // Another client of the storage.
+    let mut other = serve.client("1");
+    let tid = editor.undo(&preview, "undo the retitle").unwrap();
+    assert!(tid > edited);
+
+    // The other client gets the invalidation, then loads the record of
+    // the object before the undone transaction.
+    let invalidation = other
+        .wait_for("invalidateTransaction", Duration::from_secs(10))
+        .expect("an invalidation");
+    let parts = items(&invalidation);
+    assert_eq!(u64_of(&parts[0]), tid.0);
+    let oids: Vec<u64> = items(&parts[1]).iter().map(u64_of).collect();
+    assert_eq!(oids, [doc.oid.0]);
+    let (data, serial) = load(&mut other, doc.oid.0).unwrap();
+    assert_eq!(serial, tid.0);
+    assert_eq!(data, source.load_serial(doc.oid, doc.serial).unwrap());
+    assert!(source.diff(doc.oid, doc.serial, tid).unwrap().is_empty());
+
+    // One transaction, with the user of Loupe, the description of the
+    // undo and the extension of the tool.
+    assert_eq!(source.last_transaction().unwrap(), tid);
+    let id = other
+        .call("iterator_start", vec![p64(edited.0 + 1), Value::Nil])
+        .unwrap();
+    let txn = other.call("iterator_next", vec![id.clone()]).unwrap();
+    let txn = items(&txn);
+    assert_eq!(u64_of(&txn[0]), tid.0);
+    assert_eq!(bytes_of(&txn[2]), commit_user().into_bytes());
+    assert_eq!(
+        bytes_of(&txn[3]),
+        undo_description(edited, "undo the retitle").into_bytes()
+    );
+    assert!(bytes_of(&txn[3]).starts_with(b"loupe:undo "));
+    assert_eq!(get(&txn[4], "tool").and_then(Value::as_str), Some("loupe"));
+    assert!(other.call("iterator_next", vec![id]).unwrap().is_nil());
+
+    // The undo changed the object later, so a second undo of the same
+    // transaction goes through the merge tiers.
+    let again = editor.undo_preview(edited).unwrap();
+    assert_eq!(again.objects[0].kind, UndoKind::Merge);
+    assert_eq!(again.objects[0].serial, tid);
 }
 
 #[test]
