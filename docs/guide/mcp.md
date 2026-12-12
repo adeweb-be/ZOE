@@ -45,6 +45,36 @@ zoe mcp --server 127.0.0.1:8100 --storage 1
 - A connection that does not open at the start ends the command with 1. When the server stops later, each call fails with a tool error until it runs again; the next call then connects again.
 - With `ZOE_PATH` set, `--server` is a usage error: unset it for the command.
 
+## Follow the commits
+
+The resource `zoe://tail/NAME` gives the newest 100 commits of a storage, one JSON line each, as `zoe feed` prints them. An agent that subscribes to it gets a notification after each commit, at most one per second, and reads the resource again.
+
+Against a `zoe serve`, give the address of its admin port with `--admin`:
+
+```sh
+zoe mcp --server 127.0.0.1:8100 --storage 1 --admin 127.0.0.1:8101
+```
+
+- The server needs `--admin-listen`. The command reads `GET /feed` there, as `zoe feed` does, and connects again when the stream stops.
+- The admin port stays plain HTTP, so keep it on a private address.
+- A store folder has no tail.
+
+## Run it inside the server
+
+With `--mcp-listen`, `zoe serve` serves the same tools, the prompts and the tail resource over MCP with streamable HTTP, at the path `/mcp`. An agent connects with no process of its own, and the tools read the stores that the server holds open:
+
+```sh
+zoe serve --path /var/lib/zoe --admin-listen 127.0.0.1:8101 --mcp-listen 127.0.0.1:8102
+```
+
+The command writes the line `mcp 127.0.0.1:8102` to stdout. The MCP client of the agent takes the URL `http://127.0.0.1:8102/mcp`.
+
+- The tools run beside the ZEO clients. They take no lock of the store, and at most 4 calls run at once, for all the sessions together, each on one thread; the others wait for their turn without a thread. So the tools never take the threads that the commits need. A large `space` or `verify` still reads the whole store from the disk, and `verify` on the open store can give a false finding while clients commit: call it again before you act on one.
+- On a server with several storages, each tool and each prompt takes the argument `storage`.
+- On a loopback address, the listener needs no certificate. The tools give decoded object state, so an address that the network reaches needs TLS with client certificates: `--tls-cert`, `--tls-key` and `--tls-client-ca`. Without them, `zoe serve` refuses to start. A certificate of `--tls-read-only-client-ca` gets the same tools, because no tool writes.
+- At most 64 sessions and 256 connections run at once.
+- `zoe_mcp_sessions` and `zoe_mcp_calls_total` on `/metrics` count the sessions and the calls of each tool.
+
 ## The tools
 
 | Tool | What the agent gets |
@@ -67,4 +97,4 @@ The store keeps no record of conflicts. `explain_conflict` and `why_conflict` re
 
 ## Not built yet
 
-`zoe mcp` does not run inside `zoe serve`, it speaks MCP over stdio only, and it has no tools that change content.
+`zoe mcp` has no content tools and no tools that change content.

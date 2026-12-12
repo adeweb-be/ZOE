@@ -54,22 +54,23 @@ fn message(request: &str, data: &Value) -> Vec<PromptMessage> {
 }
 
 impl Ops {
-    /// Run `work` on the source in the blocking pool. Return its JSON, or
-    /// its error as a JSON-RPC error: -32602 for a bad argument, -32603
-    /// for the other errors, a lost connection to a server too.
+    /// Run `work` on the source in the blocking pool, through the gate.
+    /// Return its JSON, or its error as a JSON-RPC error: -32602 for a bad
+    /// argument, -32603 for the other errors, a lost connection to a server
+    /// and a stop of the server too.
     async fn data<F>(&self, work: F) -> Result<Value, ErrorData>
     where
         F: FnOnce(&dyn Source) -> Result<Value, ToolError> + Send + 'static,
     {
         let target = Arc::clone(&self.target);
-        match tokio::task::spawn_blocking(move || target.read(work)).await {
+        match self.gate.run(move || target.read(work)).await {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(error)) if error.is_bad_argument() => {
                 Err(ErrorData::invalid_params(error.to_string(), None))
             }
             Ok(Err(error)) => Err(ErrorData::internal_error(error.to_string(), None)),
-            Err(error) => Err(ErrorData::internal_error(
-                format!("the prompt stopped: {error}"),
+            Err(refused) => Err(ErrorData::internal_error(
+                format!("the prompt stopped: {refused}"),
                 None,
             )),
         }
@@ -151,6 +152,7 @@ mod tests {
     use zoe_core::{Oid, Store, Tid};
     use zoe_loupe::{Folder, tid_repr};
 
+    use crate::gate::{CALLS, Gate};
     use crate::target::Target;
 
     use super::*;
@@ -173,7 +175,8 @@ mod tests {
         let second = txn.finish().unwrap();
         drop(store);
         let folder = Folder::open(&dir).unwrap();
-        (Ops::new(Target::Folder(Box::new(folder))), first, second)
+        let ops = Ops::new(Target::Folder(Box::new(folder)), Gate::new(CALLS));
+        (ops, first, second)
     }
 
     fn block_on<F: std::future::Future>(future: F) -> F::Output {
@@ -212,7 +215,10 @@ mod tests {
     fn each_prompt_carries_the_data_of_its_tool() {
         let (ops, first, second) = ops("data");
         let target = Arc::clone(&ops.target);
-        let folder = target.folder().unwrap();
+        let Target::Folder(folder) = &*target else {
+            unreachable!("the store is a folder")
+        };
+        let folder: &Folder = folder;
         let tid = TidArgs {
             tid: tid_repr(second),
         };

@@ -128,6 +128,7 @@ An unknown key, a bad boolean, a storage without a path and a storage name that 
 | `encryption-key-command` | `--encryption-key-command` | The command that prints the wrapping key of the store of `path`. |
 | `listen` | `--listen` | The address of the ZEO port, `HOST:PORT` or the path of a unix domain socket. The default is `127.0.0.1:8100`. |
 | `admin-listen` | `--admin-listen` | The address of the admin port. Without it, the server opens no admin port. |
+| `mcp-listen` | `--mcp-listen` | The address of the MCP listener: the read-only ops tools over MCP with streamable HTTP. Without it, the server opens no MCP listener. An address that is not loopback needs `tls-cert`, `tls-key` and `tls-client-ca`. |
 | `feed-connections` | `--feed-connections` | The most streams of the feed at once, 1 or more. The default is 32. |
 | `invalidation-queue-size` | `--invalidation-queue-size` | The most transactions that `getInvalidations` covers. |
 | `invalidation-age` | `--invalidation-age` | The age under which `getInvalidations` covers every transaction, in whole seconds. 0, the default, turns it off. |

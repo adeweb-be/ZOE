@@ -53,6 +53,7 @@ KEYS = (
     "encryption-key-command",
     "listen",
     "admin-listen",
+    "mcp-listen",
     "feed-connections",
     "invalidation-queue-size",
     "invalidation-age",

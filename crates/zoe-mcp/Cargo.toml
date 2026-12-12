@@ -9,18 +9,25 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+bytes.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["service", "tokio"] }
 rmcp.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio-util.workspace = true
 zoe-convert.workspace = true
 zoe-core.workspace = true
 zoe-loupe.workspace = true
 zoe-pickle.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["io-util", "rt", "time"] }
+# The client of rmcp over streamable HTTP, for the tests of `Http`.
+rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest"] }
+tokio = { workspace = true, features = ["io-util", "net", "rt", "rt-multi-thread", "time"] }
 # The record builders of `zoe_pickle::testing`.
 zoe-pickle = { workspace = true, features = ["testing"] }
 

@@ -35,6 +35,7 @@
 //! it.
 
 pub(crate) mod message;
+pub(crate) mod tail;
 
 use std::num::NonZeroUsize;
 use std::sync::atomic::Ordering;
