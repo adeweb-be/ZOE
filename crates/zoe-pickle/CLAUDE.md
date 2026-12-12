@@ -8,6 +8,7 @@ Decode and encode ZODB records (the class pickle and the state pickle) as a gene
 - A construct that the tree does not model becomes an opaque node that re-emits its original bytes. An edit inside an opaque node is refused.
 - Class names come from reading the class pickle, never from unpickling state.
 - The encoder writes the opcode form that each node keeps, also the protocol-0 and protocol-1 forms of Python 2 stores. It never picks another form. Nodes for new values use protocol 3 with ZODB's `persistent_id` convention.
+- `encode_with_state` encodes a record with a new root for its state pickle, for the editor of Loupe. The class pickle and the PROTO opcodes stay those of the tree. With the root of the tree unchanged, it gives the bytes of `encode`.
 - Decode, encode, drop, clone, comparison and debug never call themselves once per nesting level. They use explicit stacks in the heap. Any new operation on a tree does the same.
 - The decoder copies the bytes of each opaque span once: it records spans while it runs and copies the spans that remain at the end.
 - A record has a node budget. `decode_record` uses `NODE_BUDGET` (2²⁰ nodes), for online readers such as Loupe. `decode_record_with` takes the budget as a parameter, in `Limits`. The decoder refuses a record that needs more nodes with `Error::Budget`, which is not `Error::Decode`: the bytes can be valid.
