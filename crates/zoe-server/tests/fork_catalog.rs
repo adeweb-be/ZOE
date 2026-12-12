@@ -468,3 +468,356 @@ fn a_fork_answers_as_its_base_at_the_fork_tid_then_as_a_mirror_of_the_fork() {
 
     assert_eq!(files(&base), before);
 }
+
+// The read of the text index of the base (ADR 0063, section 8): a fork
+// whose base holds an index at or before the fork tid answers from that
+// index, with the texts of the fork as staged texts. The fork builds an
+// index of its own only after its first text write, or when the index of
+// the base is after the fork tid.
+
+use zoe_catalog::text::index::directory;
+
+/// The plan `portal_type == kind` with the text clause `Title: text`,
+/// without sort and without rows.
+fn of_type_with(kind: &str, text: &str) -> Value {
+    let Value::Map(mut clause) = word(text) else {
+        unreachable!()
+    };
+    clause.insert(0, (s("k"), s("t")));
+    let Value::Map(mut plan) = of_type(kind) else {
+        unreachable!()
+    };
+    let (_, clauses) = plan
+        .iter_mut()
+        .find(|(k, _)| k.as_str() == Some("c"))
+        .expect("a plan has clauses");
+    let Value::Array(clauses) = clauses else {
+        unreachable!()
+    };
+    clauses.push(Value::Map(clause));
+    Value::Map(plan)
+}
+
+/// The answers of `answers` at `tid`, then the rids of each type whose
+/// text holds `mite`, from a plan of `catalog_query` with a text clause,
+/// each sorted.
+fn all_answers(conn: &mut Conn, catalog: u64, tid: u64) -> Vec<Vec<i32>> {
+    let mut out = answers(conn, catalog, tid);
+    for kind in TYPES {
+        let args = vec![
+            p64(catalog),
+            p64(tid),
+            of_type_with(kind, "mite"),
+            Value::Nil,
+        ];
+        let mut rids = settled(conn, "catalog_query", args).unwrap();
+        rids.sort_unstable();
+        out.push(rids);
+    }
+    out
+}
+
+/// The answers of `all_answers` that the model of `catalog` gives.
+fn all_expected(catalog: &Catalog) -> Vec<Vec<i32>> {
+    let mut out = expected(catalog);
+    let mite = catalog.with_word("mite");
+    for kind in TYPES {
+        out.push(
+            catalog
+                .rids(kind)
+                .into_iter()
+                .filter(|rid| mite.contains(rid))
+                .collect(),
+        );
+    }
+    out
+}
+
+/// The call `text_set` of the text `text` of `rid` in `Title`, read before
+/// `before`.
+fn text_set_call(catalog: u64, rid: i32, text: &str, before: u64) -> (&'static str, Vec<Value>) {
+    (
+        "text_set",
+        vec![
+            p64(catalog),
+            s("Title"),
+            Value::from(rid),
+            s("en"),
+            s(text),
+            p64(before),
+        ],
+    )
+}
+
+/// The call `text_unindex` of `rid` in `Title`, read before `before`.
+fn text_unindex_call(catalog: u64, rid: i32, before: u64) -> (&'static str, Vec<Value>) {
+    (
+        "text_unindex",
+        vec![p64(catalog), s("Title"), Value::from(rid), p64(before)],
+    )
+}
+
+/// Tell if `test` holds within `WAIT`.
+fn eventually(test: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + WAIT;
+    while !test() {
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+/// Write the catalog of `at_fork` into a new store in `base`, then start
+/// and stop a server on it, which builds its text index at the last tid.
+/// Return the tid of the records, the last tid and the answers of the
+/// server at the last tid.
+fn base_with_index(base: &Path, at_fork: &mut Catalog) -> (u64, u64, Vec<Vec<i32>>) {
+    let (records_tid, fork_tid) = {
+        let store = open_store(base);
+        prepare(&store, at_fork)
+    };
+    let catalog = at_fork.oid();
+    let server = start(options(base));
+    let mut conn = client(server.addr());
+    let of_base = all_answers(&mut conn, catalog, fork_tid + 1);
+    assert_eq!(of_base, all_expected(at_fork));
+    drop(conn);
+    server.stop();
+    assert!(
+        directory(base, catalog).is_dir(),
+        "the base holds its index"
+    );
+    (records_tid, fork_tid, of_base)
+}
+
+/// Commit, with no server, the changes of the base after the fork tid:
+/// three new entries with their texts, and the word `mite` for the entry
+/// 1. Return the model of the base after them.
+fn base_goes_on(base: &Path, catalog: u64) -> Catalog {
+    let mut later = Catalog::new();
+    later.model.records();
+    for i in ENTRIES..ENTRIES + 3 {
+        later.add(i);
+    }
+    later.texts.insert(Catalog::rid(1), "kalo mite".to_owned());
+    let store = open_store(base);
+    testing::commit(&store, &later.model.records(), &[], &[]).unwrap();
+    let rids: Vec<i32> = (ENTRIES..ENTRIES + 3)
+        .map(Catalog::rid)
+        .chain([Catalog::rid(1)])
+        .collect();
+    testing::commit_text(&store, catalog, &later.text_ops(&rids), None, false).unwrap();
+    later
+}
+
+#[test]
+fn a_fork_reads_the_text_index_of_its_base_until_its_first_text_write() {
+    let dir = fresh_dir("fork-catalog-base-index");
+    let (base, fork) = (dir.join("base"), dir.join("fork"));
+
+    // The base holds its text index at the fork tid. It goes on after the
+    // fork tid with no server, so its index stays at the fork tid.
+    let mut at_fork = Catalog::new();
+    let (records_tid, fork_tid, of_base) = base_with_index(&base, &mut at_fork);
+    let catalog = at_fork.oid();
+    let later = base_goes_on(&base, catalog);
+    assert_ne!(all_expected(&later), of_base);
+    assert_eq!(
+        Store::create_fork(&base, &fork, Some(Tid(fork_tid)), None).unwrap(),
+        Tid(fork_tid)
+    );
+    let before = files(&base);
+
+    // The first text query and the first catalog query give the answers of
+    // the base at the fork tid, from the index of the base: the fork folder
+    // holds no index.
+    let server = start(options(&fork));
+    let mut conn = client(server.addr());
+    assert_eq!(last_tid(&mut conn), fork_tid);
+    assert_eq!(all_answers(&mut conn, catalog, fork_tid + 1), of_base);
+    assert!(
+        !directory(&fork, catalog).exists(),
+        "the fork reads the index of its base and builds none"
+    );
+
+    // A commit of the fork without a text: a new entry with no text. It
+    // needs no index of the fork.
+    let mut mine = Catalog::new();
+    let mut serials: HashMap<u64, u64> = mine
+        .model
+        .records()
+        .iter()
+        .map(|(oid, _)| (*oid, records_tid))
+        .collect();
+    let new = Catalog::rid(ENTRIES);
+    mine.add(ENTRIES);
+    mine.texts.remove(&new);
+    let first = commit(&mut conn, &mut serials, &mine.model.records(), vec![]);
+    assert!(first > fork_tid);
+    let at_first = all_expected(&mine);
+    assert_eq!(all_answers(&mut conn, catalog, first + 1), at_first);
+    assert!(
+        !directory(&fork, catalog).exists(),
+        "a commit without a text needs no index of the fork"
+    );
+
+    // The first text write of the fork: the text of the new entry, a
+    // changed text and an unindex.
+    mine.texts.insert(new, "kalo mite".to_owned());
+    mine.texts.insert(Catalog::rid(2), "kalo mite".to_owned());
+    mine.texts.remove(&Catalog::rid(3));
+    let second = commit(
+        &mut conn,
+        &mut serials,
+        &[],
+        vec![
+            text_set_call(catalog, new, "kalo mite", first + 1),
+            text_set_call(catalog, Catalog::rid(2), "kalo mite", first + 1),
+            text_unindex_call(catalog, Catalog::rid(3), first + 1),
+        ],
+    );
+    let of_fork = all_answers(&mut conn, catalog, second + 1);
+    assert_eq!(of_fork, all_expected(&mine));
+    assert_ne!(of_fork, of_base);
+    // The earlier snapshots keep their answers.
+    assert_eq!(all_answers(&mut conn, catalog, first + 1), at_first);
+    assert_eq!(all_answers(&mut conn, catalog, fork_tid + 1), of_base);
+    // The first text write makes the fork build an index of its own.
+    assert!(
+        eventually(|| directory(&fork, catalog).is_dir()),
+        "the fork builds its own index after its first text write"
+    );
+    assert_eq!(all_answers(&mut conn, catalog, second + 1), of_fork);
+    drop(conn);
+    server.stop();
+
+    // A server on the fork with its own index, then a server that builds
+    // the mirror and the text index of the fork from scratch, give the
+    // same answers.
+    let server = start(options(&fork));
+    let mut conn = client(server.addr());
+    assert_eq!(all_answers(&mut conn, catalog, second + 1), of_fork);
+    drop(conn);
+    server.stop();
+    std::fs::remove_dir_all(fork.join("text")).unwrap();
+    let server = start(options(&fork));
+    let mut conn = client(server.addr());
+    assert_eq!(all_answers(&mut conn, catalog, second + 1), of_fork);
+    assert_eq!(all_answers(&mut conn, catalog, fork_tid + 1), of_base);
+    drop(conn);
+    server.stop();
+
+    assert_eq!(files(&base), before);
+}
+
+#[test]
+fn a_fork_whose_base_holds_an_index_after_the_fork_tid_builds_its_own() {
+    let dir = fresh_dir("fork-catalog-index-after");
+    let (base, fork) = (dir.join("base"), dir.join("fork"));
+
+    // The base goes on after the fork tid, then a server on it builds its
+    // text index at its last tid, after the fork tid.
+    let mut at_fork = Catalog::new();
+    let fork_tid = {
+        let store = open_store(&base);
+        prepare(&store, &mut at_fork).1
+    };
+    let catalog = at_fork.oid();
+    let later = base_goes_on(&base, catalog);
+    let last = {
+        let store = open_store(&base);
+        store.last_transaction().0
+    };
+    assert!(last > fork_tid);
+    let server = start(options(&base));
+    let mut conn = client(server.addr());
+    assert_eq!(
+        all_answers(&mut conn, catalog, last + 1),
+        all_expected(&later)
+    );
+    drop(conn);
+    server.stop();
+    assert!(
+        directory(&base, catalog).is_dir(),
+        "the base holds its index"
+    );
+    assert_eq!(
+        Store::create_fork(&base, &fork, Some(Tid(fork_tid)), None).unwrap(),
+        Tid(fork_tid)
+    );
+    let before = files(&base);
+
+    // The fork builds an index of its own, and answers as the base at the
+    // fork tid.
+    let server = start(options(&fork));
+    let mut conn = client(server.addr());
+    assert_eq!(
+        all_answers(&mut conn, catalog, fork_tid + 1),
+        all_expected(&at_fork)
+    );
+    assert!(
+        directory(&fork, catalog).is_dir(),
+        "the fork builds its own index"
+    );
+    drop(conn);
+    server.stop();
+
+    assert_eq!(files(&base), before);
+}
+
+#[test]
+fn a_fork_of_a_fork_reads_the_text_index_of_the_level_that_holds_one() {
+    let dir = fresh_dir("fork-catalog-two-levels");
+    let (base, middle, fork) = (dir.join("base"), dir.join("middle"), dir.join("fork"));
+
+    // The base holds its text index at the fork tid of the middle fork.
+    let mut at_fork = Catalog::new();
+    let (_, fork_tid, of_base) = base_with_index(&base, &mut at_fork);
+    let catalog = at_fork.oid();
+    base_goes_on(&base, catalog);
+    Store::create_fork(&base, &middle, Some(Tid(fork_tid)), None).unwrap();
+
+    // The middle fork commits a new entry with no text, with no server: it
+    // holds no index. The top fork forks it at that commit.
+    let mut mine = Catalog::new();
+    mine.model.records();
+    mine.add(ENTRIES);
+    mine.texts.remove(&Catalog::rid(ENTRIES));
+    let middle_tid = {
+        let store = open_store(&middle);
+        testing::commit(&store, &mine.model.records(), &[], &[]).unwrap()
+    };
+    assert!(middle_tid > fork_tid);
+    assert_eq!(
+        Store::create_fork(&middle, &fork, None, None).unwrap(),
+        Tid(middle_tid)
+    );
+    let base_files = files(&base);
+    let middle_files = files(&middle);
+
+    // The top fork answers from the index of the base, and no fork folder
+    // holds an index. Its mirror starts at the tid of the middle fork, so
+    // only the text queries, which need no mirror, read the fork tid of
+    // the middle fork.
+    let server = start(options(&fork));
+    let mut conn = client(server.addr());
+    assert_eq!(
+        all_answers(&mut conn, catalog, middle_tid + 1),
+        all_expected(&mine)
+    );
+    for (n, text) in ["kalo", "mite"].into_iter().enumerate() {
+        let args = vec![p64(catalog), p64(fork_tid + 1), word(text), Value::Nil];
+        let mut rids = settled(&mut conn, "text_query", args).unwrap();
+        rids.sort_unstable();
+        assert_eq!(rids, of_base[TYPES.len() + n]);
+    }
+    assert!(!directory(&fork, catalog).exists());
+    assert!(!directory(&middle, catalog).exists());
+    drop(conn);
+    server.stop();
+
+    assert_eq!(files(&base), base_files);
+    assert_eq!(files(&middle), middle_files);
+}
