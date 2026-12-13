@@ -491,8 +491,16 @@ The embedding of one passage by one model: a row of `vectors` (tag 6), keyed by 
 _Avoid_: embedding row, derivation (that is a row of `derivations`)
 
 **Follower of the vectors**:
-The thread of the process that holds the lock of a store that embeds the live texts of the text deltas after its position and puts their vectors. Its position for each catalog and model is a named consumer of the feed, `zoe.vectors/` with the oid of the catalog and the model.
+A thread of the process that holds the lock of the store. It embeds the live texts of the indexes that the policy of a catalog names, and puts their vectors. It keeps one position for each catalog, model and fingerprint of the policy: a named consumer of the feed (ADR 0071).
 _Avoid_: follower (alone: the follower of deployment tier 2), worker, indexer (that is the indexer of queued indexing)
+
+**Pass**:
+A run of the follower of the vectors over every live text of a policy at one tid, for one catalog, one model and one fingerprint. It skips a text whose vectors match the policy. Its consumer gets a row only when the pass ends, so a crash during a pass makes the next start run it again.
+_Avoid_: rebuild (that is `zoe catalog rebuild-vectors`), backfill, reindex
+
+**Pending text**:
+A text that is live at a tid in an index of the policy of its catalog, whose cut gives at least one passage, and whose text delta has no vector of the model. A read computes the pending texts; no row marks them.
+_Avoid_: missing vector, backlog (that is the backlog of the log)
 
 ## Way of working
 
