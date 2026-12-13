@@ -206,6 +206,7 @@ pub struct ServeOptions {
     pub(super) listen: Address,
     pub(super) admin_listen: Option<SocketAddr>,
     pub(super) mcp_listen: Option<SocketAddr>,
+    pub(super) mcp_principal: Option<zoe_mcp::Principal>,
     pub(super) feed_connections: NonZeroUsize,
     pub(super) scrub_interval: Duration,
     pub(super) scrub_rate: NonZeroU64,
@@ -261,6 +262,7 @@ impl ServeOptions {
             listen: Address::Tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
             admin_listen: None,
             mcp_listen: None,
+            mcp_principal: None,
             feed_connections: defaults::FEED_CONNECTIONS,
             scrub_interval: Duration::ZERO,
             scrub_rate: defaults::SCRUB_RATE,
@@ -326,6 +328,15 @@ impl ServeOptions {
     #[must_use]
     pub fn mcp_listen(mut self, addr: SocketAddr) -> Self {
         self.mcp_listen = Some(addr);
+        self
+    }
+
+    /// Run each session of the MCP listener as `principal`: the content
+    /// tools and the answer cache only, filtered by its tokens. Without
+    /// this call, each session is the ops role.
+    #[must_use]
+    pub fn mcp_principal(mut self, principal: zoe_mcp::Principal) -> Self {
+        self.mcp_principal = Some(principal);
         self
     }
 

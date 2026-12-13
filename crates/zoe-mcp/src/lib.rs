@@ -26,6 +26,8 @@
 //! An error of a tool is a tool result with `isError`. The session goes
 //! on.
 
+mod answers;
+mod content;
 mod gate;
 mod http;
 mod ops;
@@ -51,6 +53,8 @@ use crate::ops::Ops;
 use crate::service::{Service, Shared};
 use crate::target::{Remote, Target};
 
+pub use crate::answers::Answers;
+pub use crate::content::{Catalog, Principal, TEXT_INDEX};
 pub use crate::gate::CALLS;
 pub use crate::http::{Http, HttpSettings, PATH};
 /// The settings of a connection to a server, for [`serve_server_stdio`].
@@ -95,6 +99,9 @@ pub struct OpenStorage {
     pub name: String,
     /// The store. The tools hold it only while they read.
     pub store: Weak<Store>,
+    /// The catalog of the content tools, or `None`: then the sessions
+    /// have no content tool for this storage.
+    pub catalog: Option<Arc<dyn Catalog>>,
 }
 
 /// An error of the server.
@@ -201,7 +208,7 @@ fn serve_target_stdio(
         .build()
         .map_err(|e| Error::Session(e.to_string()))?;
     let ops = Ops::new(target, Gate::new(CALLS));
-    let shared = Shared::new(vec![(name, ops)], tail, None, None);
+    let shared = Shared::new(vec![(name, ops)], tail, None, None, None, vec![None]);
     let result = runtime.block_on(serve(shared, rmcp::transport::stdio()));
     // The read of stdin cannot stop. Do not wait for it.
     runtime.shutdown_background();
@@ -342,7 +349,14 @@ mod tests {
     fn session(folder: Folder, input: &'static [u8]) -> (Result<(), Error>, String) {
         let folder = Target::Folder(Box::new(folder));
         let ops = Ops::new(folder, Gate::new(CALLS));
-        let shared = Shared::new(vec![("1".to_owned(), ops)], None, None, None);
+        let shared = Shared::new(
+            vec![("1".to_owned(), ops)],
+            None,
+            None,
+            None,
+            None,
+            vec![None],
+        );
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

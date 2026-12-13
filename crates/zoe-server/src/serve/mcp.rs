@@ -36,9 +36,12 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use rmpv::Value;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use zoe_mcp::{Http, HttpSettings, Observer, OpenStorage};
+use zoe_catalog::{NAMESPACE, PlanError, Wire, decode_ordered, encode_reply, split_text};
+use zoe_core::{Flavour, Oid, Store, Tid};
+use zoe_mcp::{Http, HttpSettings, Observer, OpenStorage, Principal};
 
 use super::Error;
 use crate::feed::tail::Tails;
@@ -92,15 +95,99 @@ impl Observer for Counts {
     }
 }
 
+/// The catalog of an open store for the content tools: the mirrors that
+/// follow the hub of the store, and its text deltas.
+struct Mirrored {
+    storage: Exported,
+}
+
+impl Mirrored {
+    fn store(&self) -> Result<Arc<Store>, String> {
+        self.storage
+            .store
+            .upgrade()
+            .ok_or_else(|| "the store is closed".to_owned())
+    }
+}
+
+impl zoe_mcp::Catalog for Mirrored {
+    fn published(&self) -> Tid {
+        self.storage.hub.published()
+    }
+
+    fn catalog(&self) -> Result<Option<Oid>, String> {
+        let store = self.store()?;
+        let keys = store
+            .kv_scan(Flavour::Durable, NAMESPACE, None, None, 2)
+            .map_err(|e| e.to_string())?;
+        match keys.as_slice() {
+            [] => Ok(None),
+            [(key, _)] => Ok(<[u8; 8]>::try_from(key.as_slice())
+                .ok()
+                .map(|key| Oid(u64::from_be_bytes(key)))),
+            _ => Err("the store registers several catalogs: name the site".to_owned()),
+        }
+    }
+
+    /// Answer the plan as `catalog_query` answers it, with no overlay.
+    fn query(&self, catalog: Oid, before: Tid, plan: Value) -> Result<Value, String> {
+        let plan = Wire::from_value(&plan)?;
+        let (rest, text) = split_text(&plan).map_err(|e| match e {
+            PlanError::Malformed(why) | PlanError::Unknown(why) => why,
+        })?;
+        if text.is_some() && self.store()?.is_encrypted() {
+            return Err("an encrypted store has no text index".to_owned());
+        }
+        let (plan, columns, kinds, order) = decode_ordered(&rest).map_err(|e| match e {
+            PlanError::Malformed(why) | PlanError::Unknown(why) => why,
+        })?;
+        let mirrors = self
+            .storage
+            .hub
+            .follower()
+            .ok_or_else(|| "the store has no catalog mirror".to_owned())?;
+        let answer = mirrors.query_with_text(
+            catalog.0,
+            before.0,
+            &plan,
+            &columns,
+            &kinds,
+            None,
+            text.as_ref(),
+            order.as_ref(),
+        );
+        crate::protocol::catalog::log(mirrors);
+        Ok(encode_reply(before.0, &answer).into_value())
+    }
+
+    fn text(
+        &self,
+        catalog: Oid,
+        index: &str,
+        rid: i32,
+        before: Tid,
+    ) -> Result<Option<String>, String> {
+        let store = self.store()?;
+        let text = store
+            .text_before(catalog, index, rid, before)
+            .map_err(|e| e.to_string())?;
+        Ok(text.map(|live| live.text))
+    }
+}
+
 /// Return the MCP server of the storages of `exported`, in their order.
 /// Take any `Host` header when `loopback` is false: the client CA then
-/// guards the listener.
-pub(super) fn http(exported: Vec<Exported>, loopback: bool) -> Http {
+/// guards the listener. With `principal`, each session runs as it and
+/// gets the content tools only.
+pub(super) fn http(exported: Vec<Exported>, loopback: bool, principal: Option<Principal>) -> Http {
     let open = exported
         .iter()
         .map(|storage| OpenStorage {
             name: storage.name.clone(),
             store: storage.store.clone(),
+            catalog: Some(Arc::new(Mirrored {
+                storage: storage.clone(),
+            }) as Arc<dyn zoe_mcp::Catalog>),
         })
         .collect();
     let counts = Counts {
@@ -117,6 +204,7 @@ pub(super) fn http(exported: Vec<Exported>, loopback: bool) -> Http {
             keep_alive: KEEP_ALIVE,
             any_host: !loopback,
             observer: Some(Arc::new(counts)),
+            principal,
         },
     )
 }
@@ -131,6 +219,9 @@ pub(super) async fn serve(
     tls: Option<Arc<Tls>>,
     mut stopping: Stopping,
 ) {
+    // The follower of the answer caches ends with the stop of `http`.
+    let follower = Arc::clone(&http);
+    tokio::spawn(async move { follower.follow_answers().await });
     let places = Arc::new(Semaphore::new(CONNECTIONS));
     loop {
         let place = tokio::select! {

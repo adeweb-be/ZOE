@@ -40,6 +40,8 @@
 mod listener;
 mod mask;
 mod mcp;
+#[cfg(test)]
+mod mcp_content;
 mod options;
 
 use std::fmt;
@@ -388,7 +390,11 @@ impl Server {
         health.measured(exported.clone());
         let (mcp, mcp_server) = match mcp_listener {
             Some((listener, addr)) => {
-                let http = Arc::new(mcp::http(exported.clone(), addr.ip().is_loopback()));
+                let http = Arc::new(mcp::http(
+                    exported.clone(),
+                    addr.ip().is_loopback(),
+                    options.mcp_principal.clone(),
+                ));
                 runtime.spawn(mcp::serve(
                     listener,
                     Arc::clone(&http),

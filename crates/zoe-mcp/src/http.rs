@@ -38,6 +38,8 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::sync::CancellationToken;
 
+use crate::answers::Answers;
+use crate::content::{Content, Principal};
 use crate::gate::{CALLS, Gate};
 use crate::ops::Ops;
 use crate::service::{Service, Sessions, Shared};
@@ -63,6 +65,10 @@ pub struct HttpSettings {
     pub any_host: bool,
     /// The observer of the sessions and the calls, or `None`.
     pub observer: Option<Arc<dyn Observer>>,
+    /// The principal of every session, or `None` for the ops role. A
+    /// session with a principal gets the content tools and the answer
+    /// cache only.
+    pub principal: Option<Principal>,
 }
 
 /// The MCP server over streamable HTTP of the open stores of a server.
@@ -71,6 +77,10 @@ pub struct Http {
     stop: CancellationToken,
     /// The gate of the work of all the storages.
     gate: Arc<Gate>,
+    /// What the sessions share, for the follower of the answer caches.
+    shared: Arc<Shared>,
+    /// The feed of the storages.
+    tail: Arc<dyn Tail>,
 }
 
 impl Http {
@@ -78,6 +88,16 @@ impl Http {
     /// `storages` holds one storage at least.
     pub fn new(storages: Vec<OpenStorage>, tail: Arc<dyn Tail>, settings: HttpSettings) -> Self {
         let gate = Gate::new(CALLS);
+        let with_principal = settings.principal.is_some();
+        let contents = storages
+            .iter()
+            .map(|storage| {
+                storage.catalog.clone().map(|catalog| Content {
+                    catalog,
+                    answers: with_principal.then(|| Arc::new(Answers::default())),
+                })
+            })
+            .collect();
         let storages = storages
             .into_iter()
             .map(|storage| {
@@ -86,7 +106,15 @@ impl Http {
             })
             .collect();
         let sessions = Sessions::new(settings.sessions, settings.keep_alive / 4);
-        let shared = Shared::new(storages, Some(tail), settings.observer, Some(sessions));
+        let shared = Shared::new(
+            storages,
+            Some(Arc::clone(&tail)),
+            settings.observer,
+            Some(sessions),
+            settings.principal,
+            contents,
+        );
+        let follow = Arc::clone(&shared);
         let stop = CancellationToken::new();
         let mut config =
             StreamableHttpServerConfig::default().with_cancellation_token(stop.clone());
@@ -104,6 +132,47 @@ impl Http {
             service,
             stop,
             gate,
+            shared: follow,
+            tail,
+        }
+    }
+
+    /// Return the answer cache of each storage that has one, by name.
+    pub fn answers(&self) -> Vec<(String, Arc<Answers>)> {
+        self.shared
+            .storages()
+            .iter()
+            .zip(&self.shared.contents)
+            .filter_map(|((name, _), content)| {
+                let answers = content.as_ref()?.answers.clone()?;
+                Some((name.clone(), answers))
+            })
+            .collect()
+    }
+
+    /// Drop the entries of each answer cache that cite an oid of a commit
+    /// of the feed, until the stop. The entries need no drop to stay
+    /// true: a lookup checks each citation. The drops keep the dead
+    /// entries out of the bound.
+    pub async fn follow_answers(&self) {
+        let mut tasks = Vec::new();
+        for ((name, ops), content) in self.shared.storages().iter().zip(&self.shared.contents) {
+            let Some(answers) = content.as_ref().and_then(|c| c.answers.clone()) else {
+                continue;
+            };
+            let Some(changes) = self.tail.watch(name) else {
+                continue;
+            };
+            let target = Arc::clone(&ops.target);
+            tasks.push(tokio::spawn(follow(
+                changes,
+                target,
+                answers,
+                self.stop.clone(),
+            )));
+        }
+        for task in tasks {
+            let _ = task.await;
         }
     }
 
@@ -160,6 +229,51 @@ fn not_found() -> Response<BoxBody<Bytes, Infallible>> {
     let mut response = Response::new(Full::new(Bytes::from_static(b"not found\n")).boxed());
     *response.status_mut() = StatusCode::NOT_FOUND;
     response
+}
+
+/// The most transactions that one read of the follower of an answer cache
+/// takes. Past it, the follower empties the cache.
+const FOLLOW_LIMIT: usize = 10_000;
+
+/// Drop the entries of `answers` that cite an oid of each commit after the
+/// last tid that `changes` gave, until `stop`.
+async fn follow(
+    mut changes: tokio::sync::watch::Receiver<zoe_core::Tid>,
+    target: Arc<Target>,
+    answers: Arc<Answers>,
+    stop: CancellationToken,
+) {
+    let mut seen = *changes.borrow_and_update();
+    loop {
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => return,
+            changed = changes.changed() => if changed.is_err() { return },
+        }
+        let now = *changes.borrow_and_update();
+        if now <= seen {
+            continue;
+        }
+        let from = zoe_core::Tid(seen.0 + 1);
+        let target = Arc::clone(&target);
+        let read = tokio::task::spawn_blocking(move || {
+            target.with_store(|store| {
+                store
+                    .written_oids(from, now, FOLLOW_LIMIT)
+                    .map_err(zoe_loupe::Error::Store)
+            })
+        })
+        .await;
+        match read {
+            Ok(Some(Ok(Some(oids)))) => {
+                answers.drop_oids(&oids);
+            }
+            // Too many commits, or a read that fails: the follower does not
+            // know the oids, so it drops every entry.
+            _ => answers.clear(),
+        }
+        seen = now;
+    }
 }
 
 // rmcp marks `resources/subscribe` as a method of the sessions of
@@ -300,12 +414,14 @@ mod tests {
         let storage = OpenStorage {
             name: "1".to_owned(),
             store: Weak::new(),
+            catalog: None,
         };
         let settings = HttpSettings {
             sessions: 8,
             keep_alive: KEEP_ALIVE,
             any_host: false,
             observer: Some(observer),
+            principal: None,
         };
         let http = Arc::new(Http::new(vec![storage], Arc::new(Feed(feed)), settings));
         let addr = listen(&server, Arc::clone(&http));

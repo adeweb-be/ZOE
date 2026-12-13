@@ -3398,6 +3398,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rmcp",
+ "rmpv",
  "serde",
  "serde_json",
  "thiserror",
