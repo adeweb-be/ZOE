@@ -376,7 +376,11 @@ class LockingConnection(Connection):
         if oid in intents.committed:
             # The transaction committed the object, and the commit released
             # its lock. The stock load reads the snapshot of the connection.
-            return _replaced["setstate"](self, obj)
+            _replaced["setstate"](self, obj)
+            # The end of the transaction makes a ghost of the object, so the
+            # next transaction loads it again with the lock.
+            intents.cached.add(oid)
+            return None
         serial = intents.lock(self, oid)
         savepoint = self._savepoint_storage
         if savepoint is not None and oid in savepoint.index:
@@ -799,9 +803,9 @@ def _read_commit(connection, store):
     # A blob that loaded in the commit holds its file from before the
     # transaction, with the serial of the commit. It loads again.
     cache.invalidate([oid for oid in store.index if isinstance(cache.get(oid), Blob)])
-    # This is the body of the stock `newTransaction`, without its patches.
-    # The early locks and the read sets end the transaction at its end, as
-    # without the fix.
+    # This is the poll of the stock `newTransaction` and the drop of its
+    # invalidations, without the call. The early locks and the read sets end
+    # the transaction at its end, as without the fix.
     invalidated = connection._storage.poll_invalidations()
     if invalidated is None:
         invalidated = cache.cache_data.copy()
@@ -811,8 +815,8 @@ def _read_commit(connection, store):
 # The methods of `Connection` that `_install_commit_reads` replaced, from
 # the time of the install. Until then, the methods of ZODB, or None for a
 # method that the installed ZODB does not have. `_commit_savepoint` keeps
-# the savepoint storage, and the others release it, so the install puts it
-# last.
+# the savepoint storage, and `tpc_finish`, `tpc_abort` and `abort` release
+# it, so the install puts `_commit_savepoint` last.
 _COMMIT_NAMES = (
     "setstate",
     "get",

@@ -89,11 +89,19 @@ class Reader:
 
 
 class Failing(Reader):
-    """A data manager that raises in one step of the two-phase commit."""
+    """A data manager that raises in one step of the two-phase commit. Its
+    `abort` and its `tpc_abort` call `read`, and keep the step and the
+    result."""
 
     def _run(self, step):
         if step == self.step:
             raise RuntimeError(f"the {step} fails")
+
+    def abort(self, txn):
+        self.seen.append(("abort", self.read()))
+
+    def tpc_abort(self, txn):
+        self.seen.append(("tpc_abort", self.read()))
 
 
 class LockingDB(ZODB.DB):
@@ -403,6 +411,39 @@ def test_a_hot_object_that_the_commit_wrote_loads_without_a_lock_after_it(
         db.close()
 
 
+def test_a_new_hot_object_that_loads_after_the_commit_loads_again_with_a_lock(
+    tmp_path,
+):
+    storage = zoe.Storage(
+        str(tmp_path / "store"), early_locks=True, early_lock_classes=[HOT]
+    )
+    db = ZODB.DB(storage)
+    try:
+        manager, conn, x = opened(db)
+        x["child"] = PersistentMapping(a=1)
+        manager.savepoint()
+        oid = x["child"]._p_oid
+        # The cache keeps a ghost only while another object refers to it.
+        x._p_deactivate()
+        conn.cacheMinimize()
+        gc.collect()
+        assert conn._cache.get(oid) is None
+        reader = Reader(lambda: conn.get(oid)["a"], "tpc_finish", AFTER)
+        manager.get().join(reader)
+        manager.commit()
+        assert reader.seen == [1]
+        # The end of the transaction makes a ghost of the child, so the next
+        # transaction loads it again, with its lock.
+        calls = counted(storage)
+        manager.begin()
+        assert conn.get(oid)["a"] == 1
+        assert calls == [[oid]]
+        manager.abort()
+        conn.close()
+    finally:
+        db.close()
+
+
 def test_a_database_with_the_locking_connection_class_gets_the_fix(tmp_path, unpatched):
     # A ZOE storage puts the fix on `Connection` before the early locks. So
     # the methods of `LockingConnection` run the fix.
@@ -489,9 +530,18 @@ def test_an_object_that_the_vote_resolved_loads_its_commit_after_it(db):
 
 # The end of a commit, and the step in which a data manager after the
 # connection fails to give it, or None. A failed `commit` makes the
-# transaction call `abort` of the connection, which did not vote. A failed
-# vote makes it call `tpc_abort`.
+# transaction call `abort` of each data manager that did not vote, the
+# connection too, and then `tpc_abort` of each. A failed vote makes it call
+# `abort` of the failing data manager only, and then `tpc_abort` of each.
 ENDS = [("tpc_finish", None), ("abort", "commit"), ("tpc_abort", "tpc_vote")]
+
+# For a failed commit, the steps of the failing data manager after the
+# connection, each with True when the connection still keeps its savepoint
+# storage then.
+KEPT = {
+    "abort": [("abort", False), ("tpc_abort", False)],
+    "tpc_abort": [("abort", True), ("tpc_abort", False)],
+}
 
 
 @pytest.mark.parametrize(("end", "failing"), ENDS, ids=[end for end, _ in ENDS])
@@ -509,9 +559,13 @@ def test_each_end_of_a_commit_closes_the_savepoint_storage(tmp_path, end, failin
         if failing is None:
             manager.commit()
         else:
-            manager.get().join(Failing(None, failing, AFTER + AFTER))
+            failer = Failing(
+                lambda: zodb._SAVEPOINT in conn.__dict__, failing, AFTER + AFTER
+            )
+            manager.get().join(failer)
             with pytest.raises(RuntimeError, match=f"the {failing} fails"):
                 manager.commit()
+            assert failer.seen == KEPT[end]
             manager.abort()
         [store] = stores
         assert store is not None
