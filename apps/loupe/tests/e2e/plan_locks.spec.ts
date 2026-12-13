@@ -18,7 +18,7 @@ import path from "node:path";
 import { createInterface, type Interface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
-import { $, browser, expect } from "@wdio/globals";
+import { $, $$, browser, expect } from "@wdio/globals";
 
 const REPO = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -254,7 +254,7 @@ describe("the locks of other clients in the plan dialog and the undo", () => {
   it("names the holder of a lock on the document in the preview of an undo", async () => {
     // The newest row of the history is the last transaction that wrote
     // the document.
-    const undo = $('[data-testid="history-undo"]');
+    const undo = $$('[data-testid="history-undo"]')[0];
     await undo.scrollIntoView({ block: "center" });
     await undo.click();
     const dialog = $('[data-testid="undo-dialog"]');
