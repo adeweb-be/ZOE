@@ -15,7 +15,10 @@
 //! record, a new blob file, the dry run and the commit of one transaction.
 //! It also undoes a transaction: [`UndoPreview`] tells for each object of
 //! the transaction whether the undo is plain, goes through the merge
-//! tiers, or fails.
+//! tiers, or fails. While the store holds the marker of the reindex queue
+//! of `zoe.plone` ([`ReindexQueue`]), each commit of the editor stages the
+//! keys of the objects that it writes in the queue, and Plone reindexes
+//! them.
 //!
 //! Each object shows as an [`Object`]: the class, the oid, the serial, the
 //! size, the decoded state as JSON and the outbound references. Loupe
@@ -57,6 +60,7 @@ mod inbound;
 mod model;
 pub mod operations;
 mod path;
+mod reindex;
 mod report;
 mod server;
 mod snapshot;
@@ -79,6 +83,7 @@ pub use folder::{Folder, HISTORY_LIMIT};
 pub use ids::{oid_repr, parse_oid, parse_tid, tid_repr};
 pub use inbound::{INDEX_DIR, Origin, ReverseIndex};
 pub use model::{Base, MAX_NOTE, Object, Reference, Revision, note};
+pub use reindex::{REINDEX_MARKER, REINDEX_NAMESPACE, ReindexQueue};
 pub use report::{
     ClassWrites, NEWEST, OID_LIMIT, REQUEST_METHOD, RequestRow, RequestRows, Requests, Write,
     WritesOnGet, is_get,

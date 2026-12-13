@@ -592,9 +592,12 @@ plone scenario="zoe" command="start" *args:
             # of zoe.plone, with the tests of zoe.plone: the layer of
             # zoe.plone.testing installs the backends that
             # ZOE_PLONE_BACKENDS names. The tests that start `zoe serve`
-            # run the `zoe` binary of this build.
+            # run the `zoe` binary of this build. The test of the reindex
+            # queue runs the test binary `loupe_edit` of zoe-loupe, which
+            # cargo puts in `examples/` next to that binary.
             set -- "${args[@]}"
             zoe="$(just _zoe debug)"
+            cargo build --locked -p zoe-loupe --example loupe_edit
             ZOE_BINARY="$zoe" ZOE_PLONE_BACKENDS=locking "$target/{{ scenario }}/bin/test" \
                 -s plone.locking -s zoe.plone "$@"
             ;;
