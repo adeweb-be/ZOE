@@ -319,6 +319,32 @@ pub fn quality(args: &[String]) {
     for (i, (d, _, _, _)) in passages.iter().enumerate() {
         texts[*d].vectors.push(pv[i * dim..(i + 1) * dim].to_vec());
     }
+    // The same vectors after a round trip through float16 and through int8
+    // with a scale, as the store keeps them with these encodings.
+    let stored = |f: fn(&[f32]) -> Vec<f32>| {
+        let index = Builtin::new(Settings::new(dim));
+        let mut copy = texts.iter().map(|t| Text {
+            rid: t.rid,
+            tid: t.tid,
+            vectors: t.vectors.iter().map(|v| f(v)).collect(),
+        });
+        index.rebuild(&mut copy, 1).unwrap();
+        index
+    };
+    let f16 = stored(|v| v.iter().map(|x| half(*x)).collect());
+    let i8 = stored(|v| {
+        let s = v.iter().fold(0f32, |m, x| m.max(x.abs()));
+        v.iter()
+            .map(|x| {
+                let q = if s > 0.0 {
+                    (x * 127.0 / s).round()
+                } else {
+                    0.0
+                };
+                q * s / 127.0
+            })
+            .collect()
+    });
     let index = Builtin::new(Settings::new(dim));
     index.rebuild(&mut texts.into_iter(), 1).unwrap();
     let depth = arg(args, "--depth").map_or(100, |v| v.parse().unwrap());
@@ -335,6 +361,8 @@ pub fn quality(args: &[String]) {
         "hybrid-or-c10",
         "hybrid-and-d20",
         "hybrid-andor",
+        "vector-f16",
+        "vector-i8",
     ];
     let mut sums = vec![(0.0, 0.0); modes.len()];
     let mut per: Vec<Vec<f64>> = vec![Vec::new(); modes.len()];
@@ -371,6 +399,16 @@ pub fn quality(args: &[String]) {
             .iter()
             .map(|h| h.rid as usize)
             .collect();
+        let exact_of = |index: &Builtin| -> Vec<usize> {
+            let mut visits = 0;
+            index
+                .search_with(v, want, Prefilter::All, Some(Way::Exact), &mut visits)
+                .unwrap()
+                .0
+                .iter()
+                .map(|h| h.rid as usize)
+                .collect()
+        };
         let as_i32 = |l: &[usize]| l.iter().map(|d| *d as i32).collect::<Vec<i32>>();
         let hybrid = |a: &[usize], rrf: Rrf| -> Vec<usize> {
             fuse(&[&as_i32(a), &as_i32(&exact)], rrf)
@@ -389,6 +427,8 @@ pub fn quality(args: &[String]) {
             hybrid(&or, Rrf { c: 10.0, depth }),
             hybrid(&and, Rrf { c, depth: 20 }),
             hybrid(&andor, Rrf { c, depth }),
+            exact_of(&f16),
+            exact_of(&i8),
         ];
         for (m, l) in lists.iter().enumerate() {
             per[m].push(ndcg(l, &set.relevant[qi], 10));
@@ -413,7 +453,17 @@ pub fn quality(args: &[String]) {
     }
     // A paired bootstrap of the difference of nDCG at 10 over the
     // queries: its mean and its 95 % interval.
-    let pairs = [(5, 2), (5, 0), (5, 1), (4, 2), (4, 0), (2, 0), (9, 2)];
+    let pairs = [
+        (5, 2),
+        (5, 0),
+        (5, 1),
+        (4, 2),
+        (4, 0),
+        (2, 0),
+        (9, 2),
+        (10, 2),
+        (11, 2),
+    ];
     for (a, b) in pairs {
         let d: Vec<f64> = per[a].iter().zip(&per[b]).map(|(x, y)| x - y).collect();
         let mean = d.iter().sum::<f64>() / n;
@@ -443,4 +493,19 @@ pub fn quality(args: &[String]) {
         bm25_ms[bm25_ms.len() / 2],
         bm25_ms[bm25_ms.len() * 99 / 100]
     );
+}
+
+/// `x` after a round trip through IEEE 754 binary16, rounded to the
+/// nearest value (ties away from zero). The values of a unit vector stay
+/// far below the largest binary16 value.
+fn half(x: f32) -> f32 {
+    let a = x.abs();
+    let q = if a < 6.103_515_6e-5 {
+        // The subnormals of binary16: a step of 2^-24.
+        (a * 16_777_216.0).round() / 16_777_216.0
+    } else {
+        // Keep 10 bits of the 23 bits of the mantissa.
+        f32::from_bits((a.to_bits() + 0x1000) & !0x1fff)
+    };
+    q.copysign(x)
 }
