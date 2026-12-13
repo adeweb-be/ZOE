@@ -181,7 +181,8 @@ enum Command {
     /// ones.
     Feed(feed::FeedArgs),
     /// Call the admin port of zoe serve: drain a storage into maintenance
-    /// mode or resume it, and manage the named consumers of its feed.
+    /// mode or resume it, manage the named consumers of its feed, and list
+    /// its clients and the locks of their voted transactions.
     Admin(admin::AdminArgs),
     /// Check the checksums, the blob files, the references and the classes
     /// of a store, or compare the dumps of a backup directory with it, and

@@ -14,10 +14,17 @@
 //! that a test hook holds in the middle of its walk of the table delays
 //! no commit. The tests run the server in the process, so the hook can
 //! hold the read. They wait on conditions, never on a guessed time.
+//!
+//! `zoe admin clients|locks --admin HOST:PORT [--storage-name NAME]`
+//! calls the port and prints the JSON reply on stdout, as it comes. The
+//! storage name is 1 by default. An error reply of the port, and a port
+//! that does not answer, end the command with 1 and the message that the
+//! other admin commands give.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
+use std::process::Output;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -27,7 +34,7 @@ use zoe_server::serve::{ServeOptions, Server, StorageOptions};
 
 mod common;
 
-use common::{Conn, Value, fresh_dir, new_oids, p64, record, u64_of};
+use common::{Conn, Value, assert_exit, fresh_dir, new_oids, p64, record, spawn_lock, u64_of, zoe};
 
 /// The longest wait of a test for the server.
 const WAIT: Duration = Duration::from_secs(60);
@@ -40,11 +47,13 @@ const EXTENSION: &str = "extension-of-the-admin-test";
 const PICKLE: &[u8] = b"pickle-of-the-admin-test";
 
 /// Start a server in the process with the storage `name` in `path`, an
-/// admin port and a lock timeout that no test reaches.
+/// admin port and a lock timeout that no test reaches. The start opens a
+/// store, so it holds the mutex of the spawns.
 fn start(name: &str, path: &Path) -> Server {
     let options = ServeOptions::with_storages([StorageOptions::new(name, path)])
         .admin_listen(SocketAddr::from(([127, 0, 0, 1], 0)))
         .lock_timeout(Duration::from_secs(600));
+    let _spawn = spawn_lock();
     Server::start(options).unwrap()
 }
 
@@ -468,4 +477,192 @@ fn a_read_held_in_the_middle_of_its_walk_delays_no_commit() {
     );
     drop(writer);
     server.stop();
+}
+
+/// Return the text of a stream of a command.
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Return the JSON object that `zoe admin` printed on stdout, after a
+/// check of its text: no user, description, extension or pickle bytes.
+fn printed(output: &Output) -> Json {
+    let stdout = text(&output.stdout);
+    assert_private(&stdout);
+    serde_json::from_str(&stdout).unwrap_or_else(|error| panic!("{error}: {stdout:?}"))
+}
+
+#[test]
+fn zoe_admin_clients_and_zoe_admin_locks_print_the_replies_of_the_port() {
+    let dir = fresh_dir("admin-calls-command");
+    let server = start("1", &dir.join("store"));
+    let admin = server.admin_addr().unwrap();
+    let address = admin.to_string();
+
+    // Two connected clients: one without a transaction, and one with a
+    // voted transaction that writes two oids and reads one oid current.
+    let mut idle = connect(server.addr(), "1", "idle");
+    let (current, serial) = create(&mut idle, 1);
+    let mut voted = connect(server.addr(), "1", "voted");
+    let written = new_oids(&mut voted, 2);
+    begin(&mut voted, 1);
+    for &oid in &written {
+        store(&mut voted, 1, oid, 0);
+    }
+    voted.send_async(
+        "checkCurrentSerialInTransaction",
+        vec![p64(current), p64(serial), Value::from(1)],
+    );
+    voted.call("vote", vec![Value::from(1)]).unwrap();
+
+    // `zoe admin clients` prints both connections. The storage name is 1
+    // by default, and the twins give the options.
+    let twins = [("ZOE_ADMIN", address.as_str()), ("ZOE_STORAGE_NAME", "1")];
+    let mut holders = Vec::new();
+    for (args, env) in [
+        (
+            vec![
+                "admin",
+                "clients",
+                "--admin",
+                &address,
+                "--storage-name",
+                "1",
+            ],
+            &[][..],
+        ),
+        (vec!["admin", "clients", "--admin", &address], &[][..]),
+        (vec!["admin", "clients"], &twins[..]),
+    ] {
+        let what = args.join(" ");
+        let output = zoe(&args, env);
+        assert_exit(&output, 0, &what);
+        assert!(output.stderr.is_empty(), "{what}: {}", text(&output.stderr));
+        let reply = printed(&output);
+        let listed = reply["clients"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{what}: {reply}"));
+        assert_eq!(listed.len(), 2, "{what}: {reply}");
+        assert_eq!(state(client(listed, "idle")), None, "{what}");
+        let holder = client(listed, "voted");
+        assert_eq!(state(holder), Some("voted"), "{what}");
+        holders.push(holder["connection"].clone());
+    }
+    assert!(holders.iter().all(|holder| *holder == holders[0]));
+
+    // `zoe admin locks` prints the locks of the voted transaction: an
+    // exclusive lock on each oid that it wrote, and a shared lock on the
+    // oid that it read current, in oid order, each with its holder.
+    let mut expected: Vec<(String, &str)> = written
+        .iter()
+        .map(|&oid| (repr(oid), "exclusive"))
+        .chain([(repr(current), "shared")])
+        .collect();
+    expected.sort_by_key(|(oid, _)| u64::from_str_radix(&oid[2..], 16).unwrap());
+    for (args, env) in [
+        (
+            vec!["admin", "locks", "--admin", &address, "--storage-name", "1"],
+            &[][..],
+        ),
+        (vec!["admin", "locks"], &twins[..]),
+    ] {
+        let what = args.join(" ");
+        let output = zoe(&args, env);
+        assert_exit(&output, 0, &what);
+        assert!(output.stderr.is_empty(), "{what}: {}", text(&output.stderr));
+        let reply = printed(&output);
+        let held = reply["locks"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{what}: {reply}"));
+        let got: Vec<(String, &str)> = held
+            .iter()
+            .map(|lock| {
+                (
+                    lock["oid"].as_str().unwrap().to_owned(),
+                    lock["mode"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(got, expected, "{what}: {reply}");
+        for lock in held {
+            assert_eq!(lock["client"], "voted", "{what}: {lock}");
+            assert_eq!(lock["connection"], holders[0], "{what}: {lock}");
+        }
+    }
+
+    // After the finish, the reply of the port holds no time, and the
+    // command prints it byte for byte.
+    voted.call("tpc_finish", vec![Value::from(1)]).unwrap();
+    let (status, _, body) = get(admin, "/admin/locks?storage=1");
+    assert_eq!(status, 200, "{body}");
+    let output = zoe(&["admin", "locks", "--admin", &address], &[]);
+    assert_exit(&output, 0, "zoe admin locks after the finish");
+    assert_eq!(text(&output.stdout), body);
+    drop((idle, voted));
+    server.stop();
+}
+
+#[test]
+fn zoe_admin_clients_and_zoe_admin_locks_fail_as_the_other_admin_commands() {
+    let dir = fresh_dir("admin-calls-command-errors");
+    let server = start("1", &dir.join("store"));
+    let admin = server.admin_addr().unwrap();
+    let address = admin.to_string();
+
+    // An unknown storage name ends the command with 1, and the message
+    // names the status, the error and the message of the 404 of the port.
+    for call in ["clients", "locks"] {
+        let (status, _, body) = get(admin, &format!("/admin/{call}?storage=nothing"));
+        assert_eq!(status, 404, "{body}");
+        let reply: Json = serde_json::from_str(&body).unwrap();
+        let output = zoe(
+            &[
+                "admin",
+                call,
+                "--admin",
+                &address,
+                "--storage-name",
+                "nothing",
+            ],
+            &[],
+        );
+        assert_exit(
+            &output,
+            1,
+            &format!("zoe admin {call} of an unknown storage"),
+        );
+        assert!(output.stdout.is_empty(), "{}", text(&output.stdout));
+        assert_eq!(
+            text(&output.stderr),
+            format!(
+                "zoe admin: the server refused the call with 404 unknown_storage: {}\n",
+                reply["message"].as_str().unwrap()
+            )
+        );
+    }
+
+    // A port that does not answer ends the command with 1, and with the
+    // message of a failed connect, as it ends `zoe admin resume`.
+    server.stop();
+    let resume = zoe(&["admin", "resume", "--admin", &address], &[]);
+    assert_exit(
+        &resume,
+        1,
+        "zoe admin resume on a port that does not answer",
+    );
+    let failed = text(&resume.stderr);
+    assert!(
+        failed.starts_with(&format!("zoe admin: the admin port {address}: ")),
+        "{failed}"
+    );
+    for call in ["clients", "locks"] {
+        let output = zoe(&["admin", call, "--admin", &address], &[]);
+        assert_exit(
+            &output,
+            1,
+            &format!("zoe admin {call} on a port that does not answer"),
+        );
+        assert!(output.stdout.is_empty(), "{}", text(&output.stdout));
+        assert_eq!(text(&output.stderr), failed);
+    }
 }

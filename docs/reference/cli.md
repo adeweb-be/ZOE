@@ -222,7 +222,7 @@ zoe feed --admin 127.0.0.1:8101 --after 0x00 | jq -c '[.tid, .objects]'
 
 ## `zoe admin`
 
-Call the admin port of `zoe serve` (ADR 0062, section 12). `zoe admin drain` puts a storage, or every storage, into maintenance mode, and `zoe admin resume` ends the mode (F27). `zoe admin subscribe`, `acknowledge`, `unsubscribe` and `consumers` manage the named consumers of the feed (ADR 0064). The command sends the call of [Protocol](protocol.md#the-admin-calls) to the admin port, and prints the JSON object of the reply on stdout, byte for byte as the server sent it. A reply other than 200 ends the command with 1, and its message names the error of the reply, such as `unknown_storage` or `conflict`.
+Call the admin port of `zoe serve` (ADR 0062, section 12). `zoe admin drain` puts a storage, or every storage, into maintenance mode, and `zoe admin resume` ends the mode (F27). `zoe admin subscribe`, `acknowledge`, `unsubscribe` and `consumers` manage the named consumers of the feed (ADR 0064). `zoe admin clients` and `zoe admin locks` read the table of the clients of a storage (ADR 0062, amendment of the clients and the lock table). The command sends the call of [Protocol](protocol.md#the-admin-calls) to the admin port, and prints the JSON object of the reply on stdout, byte for byte as the server sent it. A reply other than 200 ends the command with 1, and its message names the status and the error of the reply, such as `404 unknown_storage` or `409 conflict`, then its message. An admin port that does not answer ends the command with 1 too, and the message names the address and the failed connect.
 
 - `zoe admin drain` returns when each storage is quiet: the server refuses new clients and new transactions, lets each transaction whose vote passed finish until the timeout, closes each connection of the storage as at a stop, and checks the store. The reply gives, for each storage, `connections_closed`, `transactions_finished`, `transactions_aborted` and `last_tid`. A drained storage keeps its store open, so no other process opens it. The process and its probes stay up; `/readyz` gives 503 with the line `NAME: drained`.
 - `zoe admin resume` lets the storage serve again. It fails with 1 while a drain of the storage runs (`conflict`).
@@ -232,18 +232,24 @@ Call the admin port of `zoe serve` (ADR 0062, section 12). `zoe admin drain` put
 - `zoe admin acknowledge --consumer NAME --tid TID` moves the position of the consumer to `TID`, never back, and prints it. `zoe admin unsubscribe --consumer NAME` removes the consumer.
 - `zoe admin consumers` lists each consumer of the outbox of a storage, the named consumers of the feed and the consumers of each topic, with their positions, their states and how far behind they are.
 
+- `zoe admin clients` lists the registered connections of a storage: for each, its number, its label or its address, whether it is read-only, the time of its `register`, and its open transaction with its state (`open`, `voting` or `voted`) and its age.
+- `zoe admin locks` lists the locks of the voted transactions of a storage, in oid order: for each, the oid, the mode (`exclusive` or `shared`), the connection that holds it and its age. A transaction that did not vote holds no lock in the list.
+- Both read and change nothing, and never delay a commit. [Protocol](protocol.md#the-admin-calls) gives the keys of each reply and the limits of the list of the locks.
+
 ```text
 zoe admin drain --admin 127.0.0.1:8101 --storage-name 1 --timeout 60
 zoe admin resume --admin 127.0.0.1:8101 --storage-name 1
 zoe admin subscribe --admin 127.0.0.1:8101 --consumer mirror --after 0x00
 zoe feed --admin 127.0.0.1:8101 --consumer mirror
 zoe admin consumers --admin 127.0.0.1:8101
+zoe admin clients --admin 127.0.0.1:8101 --storage-name 1
+zoe admin locks --admin 127.0.0.1:8101 --storage-name 1
 ```
 
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `--admin HOST:PORT` | `ZOE_ADMIN` | necessary | The address of the admin port of the server, the `--admin-listen` of `zoe serve`. |
-| `--storage-name NAME` | `ZOE_STORAGE_NAME` | none: every storage; `1` for the calls of the consumers | The storage name, as a client gives it to `register`. Without it, a drain and a resume act on every storage of the server, and the calls of the consumers act on the storage `1`, the store of `zoe serve --path`. |
+| `--storage-name NAME` | `ZOE_STORAGE_NAME` | none: every storage; `1` for the calls of the consumers, `clients` and `locks` | The storage name, as a client gives it to `register`. Without it, a drain and a resume act on every storage of the server, and the calls of the consumers, `zoe admin clients` and `zoe admin locks` act on the storage `1`, the store of `zoe serve --path`. |
 | `--timeout SECONDS` | `ZOE_TIMEOUT` | the `--shutdown-timeout` of the server | `zoe admin drain` only: the time that the transactions whose vote passed have to finish. Then they abort. |
 | `--consumer NAME` | `ZOE_CONSUMER` | necessary | `subscribe`, `acknowledge` and `unsubscribe` only: the name of the named consumer of the feed. |
 | `--after TID` | `ZOE_AFTER` | the last published tid | `zoe admin subscribe` only: the position of a new consumer, in ZODB form. `0x00` gives every transaction that the store holds. |
