@@ -358,6 +358,9 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
         self._init_intents()
         if self.early_lock_classes:
             zodb.install()
+        # The commit of a connection reads the states that its transaction
+        # wrote (ADR 0070).
+        zodb._install_commit_reads()
 
     # The owners of the intent locks of `zodb._IntentOwners`.
 

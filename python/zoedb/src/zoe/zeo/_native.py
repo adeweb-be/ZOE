@@ -637,6 +637,9 @@ class _NativeClientStorage(zodb._IntentOwners, ClientStorage):
             zodb.install()
         if self.read_sets > 0:
             zodb.install_read_sets()
+        # The commit of a connection reads the states that its transaction
+        # wrote (ADR 0070).
+        zodb._install_commit_reads()
         try:
             if wait:
                 # The connect and the verification of a cache file share one
