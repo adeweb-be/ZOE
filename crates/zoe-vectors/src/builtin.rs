@@ -248,6 +248,11 @@ impl Builtin {
         s.graphed = n;
     }
 
+    /// Set the least candidates of a search of the graph.
+    pub fn set_ef(&mut self, ef: usize) {
+        self.settings.ef = ef;
+    }
+
     /// The way that a search inside `prefilter` takes.
     pub fn way(&self, prefilter: Prefilter<'_>) -> Way {
         let s = self.state.read().unwrap();

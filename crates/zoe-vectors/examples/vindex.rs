@@ -3,7 +3,7 @@
 //! Qdrant, and the agreement of the top 10.
 //!
 //! ```text
-//! vindex VECTORS --size N [--queries Q] [--threads T] [--qdrant URL] [--ef E]
+//! vindex VECTORS --size N [--queries Q] [--threads T] [--qdrant URL] [--ef E] [--efs E,E...]
 //!        [--skip-builtin] [--rid-list-max R]
 //! ```
 //!
@@ -175,7 +175,7 @@ fn main() {
     settings.threads = threads;
     settings.ef = ef;
     settings.exact_below = 0;
-    let builtin = Builtin::new(settings);
+    let mut builtin = Builtin::new(settings);
     let started = Instant::now();
     builtin
         .rebuild(&mut texts.clone().into_iter(), 1)
@@ -207,6 +207,10 @@ fn main() {
                 .collect(),
         );
     }
+    // The candidates of each measure of the graph.
+    let efs: Vec<usize> = arg(&args, "--efs").map_or(vec![ef], |v| {
+        v.split(',').map(|e| e.parse().unwrap()).collect()
+    });
     if arg(&args, "--skip-builtin").is_none() {
         for (fi, (name, f)) in filters.iter().enumerate() {
             let pf = f.as_ref().map_or(Prefilter::All, Prefilter::Rids);
@@ -215,7 +219,19 @@ fn main() {
             } else {
                 &[Way::Exact, Way::Graph]
             };
-            for &way in ways {
+            let runs: Vec<(Way, usize)> = ways
+                .iter()
+                .flat_map(|w| {
+                    let efs = if *w == Way::Graph {
+                        efs.clone()
+                    } else {
+                        vec![ef]
+                    };
+                    efs.into_iter().map(move |e| (*w, e))
+                })
+                .collect();
+            for (way, ef) in runs {
+                builtin.set_ef(ef);
                 for round in 0..2 {
                     let mut lat = Lat { ms: Vec::new() };
                     let mut visits = 0;
