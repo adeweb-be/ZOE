@@ -7,6 +7,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
+use zoe_core::crypt::WrappingKey;
 use zoe_core::testing::commit;
 use zoe_core::vfs::{DirLock, MemFile, MemVfs, Vfs, WriteFile};
 use zoe_core::{
@@ -333,6 +334,26 @@ fn the_size_of_an_entry_is_the_length_of_the_record_of_filestorage() {
     txn.vote().unwrap();
     let third = txn.finish().unwrap();
     assert_eq!(undo_size(&store, third), 23 + 2);
+}
+
+#[test]
+fn the_size_of_an_entry_of_an_encrypted_store_counts_the_plain_pickles() {
+    let options = Options {
+        encryption_key: Some(WrappingKey::from_bytes([7; 32])),
+        compression: Compression::Zstd { level: 3 },
+        ..Options::default()
+    };
+    let store = Store::open_full(MemVfs::new(), SystemClock, options).unwrap();
+    let oid = store.new_oid().unwrap();
+    let mut txn = store.tpc_begin(b"user", b"sealed", b"").unwrap();
+    txn.store(oid, Tid::ZERO, &[b'x'; 1000]).unwrap();
+    txn.vote().unwrap();
+    let tid = txn.finish().unwrap();
+    let expected = 23 + 4 + 6 + 42 + 1000;
+    // The read gives the same size before and after the fold.
+    assert_eq!(undo_size(&store, tid), expected);
+    store.fold().unwrap();
+    assert_eq!(undo_size(&store, tid), expected);
 }
 
 fn commit_blob(store: &Store, oid: Oid, serial: Tid, bytes: &[u8]) -> Tid {
