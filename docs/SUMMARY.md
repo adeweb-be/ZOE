@@ -98,6 +98,7 @@
   - [0067. ZOE format 5: every row, table, tag, flag and stored form of phase 7](adr/0067-zoe-format-5.md)
   - [0068. Replay: the read set of a transaction, the record of a conflict, and `zoe replay`](adr/0068-replay.md)
   - [0069. Versioning from history: a version is a record of the object, marked for pack](adr/0069-versioning-from-history.md)
+  - [0071. Passages and vectors: the passages of a text delta, their vectors in the key space `vectors`, the follower of the vectors, and ZOE format 6](adr/0071-passages-and-vectors.md)
     - [0051. The version of an edit in a transaction of its own](adr/0051-the-version-of-an-edit-in-a-transaction-of-its-own.md)
     - [0053. The lock of an edit](adr/0053-the-lock-of-an-edit.md)
 
@@ -135,6 +136,7 @@
   - [Pack safety: the retention window, the marked revisions and incremental pack](spikes/pack-safety.md)
   - [Replay: the read set of a transaction and the record of a conflict](spikes/replay.md)
   - [Versioning from history, and the concurrent saves of one versioned object](spikes/versioning-from-history.md)
+  - [The passages of a text and the stored form of their vectors](spikes/passages-and-vectors.md)
 - [Known upstream issues]()
   - [persistent loses the state of an object on CPython 3.14t](findings/persistent-inline-values.md)
   - [zodbpickle turns the GIL on at `import ZODB` on CPython 3.14t](findings/zodbpickle-free-threading.md)
