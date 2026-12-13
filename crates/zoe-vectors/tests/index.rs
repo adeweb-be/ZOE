@@ -105,11 +105,7 @@ fn a_rid_outside_the_prefilter_never_comes_back() {
     assert!(index.sizes().1 > 0, "the graph covers the rows");
     for round in 0..200 {
         let share = [0.001, 0.01, 0.1, 0.3, 0.9][round % 5];
-        let filter = keys(
-            all.iter()
-                .filter(|_| rng.unit() < share)
-                .map(|t| t.rid),
-        );
+        let filter = keys(all.iter().filter(|_| rng.unit() < share).map(|t| t.rid));
         let query = space.vector(&mut rng);
         for way in [Way::Exact, Way::ExactFilter, Way::Graph] {
             let mut visits = 0;
@@ -123,7 +119,11 @@ fn a_rid_outside_the_prefilter_never_comes_back() {
                 )
                 .expect("a search");
             for h in &hits {
-                assert!(filter.contains(key(h.rid)), "{way:?}: rid {} is outside", h.rid);
+                assert!(
+                    filter.contains(key(h.rid)),
+                    "{way:?}: rid {} is outside",
+                    h.rid
+                );
             }
             let want = truth(&all, &query, 10, Some(&filter));
             if way != Way::Graph {
@@ -133,7 +133,11 @@ fn a_rid_outside_the_prefilter_never_comes_back() {
                 // place: each hit scores as the truth scores it.
                 for h in &hits {
                     let t = all.iter().find(|t| t.rid == h.rid).unwrap();
-                    let best = t.vectors.iter().map(|v| dot(&query, v)).fold(f32::MIN, f32::max);
+                    let best = t
+                        .vectors
+                        .iter()
+                        .map(|v| dot(&query, v))
+                        .fold(f32::MIN, f32::max);
                     assert_eq!(h.score, best);
                 }
                 assert_eq!(hits.len(), want.len(), "the graph gives k rids");
@@ -181,7 +185,11 @@ fn the_graph_finds_most_of_the_truth() {
 fn history(rng: &mut Rng, space: &Space, rids: i32, commits: u64) -> Memory {
     let mut m = Memory::default();
     for tid in 1..=commits {
-        let changes = if tid == 1 { rids as u64 } else { 1 + rng.below(8) };
+        let changes = if tid == 1 {
+            rids as u64
+        } else {
+            1 + rng.below(8)
+        };
         for _ in 0..changes {
             let rid = if tid == 1 {
                 m.history.len() as i32
@@ -194,7 +202,10 @@ fn history(rng: &mut Rng, space: &Space, rids: i32, commits: u64) -> Memory {
                 1 => Some(None),
                 _ => Some(Some(space.text(rng))),
             };
-            if m.history.get(&rid).is_some_and(|h| h.last().is_some_and(|l| l.0 == tid)) {
+            if m.history
+                .get(&rid)
+                .is_some_and(|h| h.last().is_some_and(|l| l.0 == tid))
+            {
                 continue;
             }
             m.put(rid, tid, value);
@@ -212,19 +223,13 @@ fn a_query_sees_the_live_texts_at_its_tid_with_the_index_behind_or_ahead() {
     for graph_from in [usize::MAX, 500] {
         for index_at in [1, 30, 60, 90, commits] {
             let index = Builtin::new(settings(graph_from));
-            index
-                .rebuild(&mut store.live_at(1).into_iter(), 1)
-                .unwrap();
+            index.rebuild(&mut store.live_at(1).into_iter(), 1).unwrap();
             asof::step(&index, &store, 1, index_at).unwrap();
             for _ in 0..60 {
                 let before = 2 + rng.below(commits);
                 let live = store.live_at(before - 1);
                 let share = [0.02, 0.3, 1.0][rng.below(3) as usize];
-                let filter = keys(
-                    (0..1_500)
-                        .filter(|_| rng.unit() < share)
-                        .map(|r| r as i32),
-                );
+                let filter = keys((0..1_500).filter(|_| rng.unit() < share));
                 let query = space.vector(&mut rng);
                 let want = Want { k: 10, passages: 3 };
                 let answer = asof::search(

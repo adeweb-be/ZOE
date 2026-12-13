@@ -133,7 +133,13 @@ fn main() {
     let ef: usize = arg(&args, "--ef").map_or(64, |v| v.parse().unwrap());
     let real = set::vectors(&format!("{dir}/passages.f32"), DIM);
     let queries = set::vectors(&format!("{dir}/queries.f32"), DIM);
-    let queries: Vec<&[f32]> = queries.chunks_exact(DIM).take(nq).collect();
+    let queries: Vec<&[f32]> = queries
+        .as_chunks::<DIM>()
+        .0
+        .iter()
+        .take(nq)
+        .map(|q| &q[..])
+        .collect();
     let started = Instant::now();
     let texts = synthetic(&real, size, 0x2545_f491_4f6c_dd1d);
     let rids = texts.len();
@@ -183,13 +189,20 @@ fn main() {
     let mut truth: Vec<Vec<Vec<Hit>>> = Vec::new();
     for (_, f) in &filters {
         let pf = f.as_ref().map_or(Prefilter::All, Prefilter::Rids);
-        let way = if f.is_some() { Way::ExactFilter } else { Way::Exact };
+        let way = if f.is_some() {
+            Way::ExactFilter
+        } else {
+            Way::Exact
+        };
         truth.push(
             queries
                 .iter()
                 .map(|q| {
                     let mut v = 0;
-                    builtin.search_with(q, want, pf, Some(way), &mut v).unwrap().0
+                    builtin
+                        .search_with(q, want, pf, Some(way), &mut v)
+                        .unwrap()
+                        .0
                 })
                 .collect(),
         );
@@ -210,7 +223,9 @@ fn main() {
                     let mut total = 0;
                     for (qi, q) in queries.iter().enumerate() {
                         let t = Instant::now();
-                        let (hits, _) = builtin.search_with(q, want, pf, Some(way), &mut visits).unwrap();
+                        let (hits, _) = builtin
+                            .search_with(q, want, pf, Some(way), &mut visits)
+                            .unwrap();
                         lat.ms.push(t.elapsed().as_secs_f64() * 1e3);
                         agree += overlap(&truth[fi][qi], &hits);
                         total += truth[fi][qi].len();

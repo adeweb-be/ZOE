@@ -693,6 +693,15 @@ pub fn encode_reply(tid: u64, answer: &Result<Reply, Fallback>) -> Wire {
             (Wire::Str("e".into()), Wire::Str(error.kind.name().into())),
             (Wire::Str("why".into()), Wire::Str(error.why.clone())),
         ]),
+        #[cfg(feature = "vectors")]
+        Ok(Reply {
+            vector_error: Some(error),
+            ..
+        }) => Wire::Map(vec![
+            tid,
+            (Wire::Str("e".into()), Wire::Str(error.name().into())),
+            (Wire::Str("why".into()), Wire::Str(error.why().into())),
+        ]),
         Ok(reply) => {
             let mut items = vec![
                 tid,
@@ -720,6 +729,21 @@ pub fn encode_reply(tid: u64, answer: &Result<Reply, Fallback>) -> Wire {
                     .collect();
                 items.push((Wire::Str("rows".into()), Wire::Array(rows)));
                 items.push((Wire::Str("paths".into()), Wire::Array(paths)));
+            }
+            #[cfg(feature = "vectors")]
+            {
+                if let Some(passages) = &reply.passages {
+                    items.push((
+                        Wire::Str("ps".into()),
+                        crate::vector::encode_passages(passages),
+                    ));
+                }
+                if let Some(pending) = reply.pending {
+                    items.push((Wire::Str("pd".into()), Wire::Int(pending as i64)));
+                }
+                if let Some(f) = &reply.degraded {
+                    items.push((Wire::Str("vx".into()), Wire::Str(f.name().into())));
+                }
             }
             Wire::Map(items)
         }

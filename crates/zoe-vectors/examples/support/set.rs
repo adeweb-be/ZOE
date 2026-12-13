@@ -95,7 +95,11 @@ pub fn ndcg(ranked: &[usize], relevant: &HashMap<usize, u32>, k: usize) -> f64 {
         .iter()
         .take(k)
         .enumerate()
-        .map(|(i, d)| relevant.get(d).map_or(0.0, |g| gain(*g) / ((i + 2) as f64).log2()))
+        .map(|(i, d)| {
+            relevant
+                .get(d)
+                .map_or(0.0, |g| gain(*g) / ((i + 2) as f64).log2())
+        })
         .sum();
     let mut ideal: Vec<u32> = relevant.values().copied().collect();
     ideal.sort_unstable_by(|a, b| b.cmp(a));
@@ -113,7 +117,11 @@ pub fn recall(ranked: &[usize], relevant: &HashMap<usize, u32>, k: usize) -> f64
     if relevant.is_empty() {
         return 0.0;
     }
-    let found = ranked.iter().take(k).filter(|d| relevant.contains_key(d)).count();
+    let found = ranked
+        .iter()
+        .take(k)
+        .filter(|d| relevant.contains_key(d))
+        .count();
     found as f64 / relevant.len() as f64
 }
 
@@ -122,8 +130,10 @@ pub fn vectors(path: &str, dim: usize) -> Vec<f32> {
     let bytes = fs::read(path).expect("a file of vectors");
     assert_eq!(bytes.len() % (dim * 4), 0);
     bytes
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
         .collect()
 }
 
@@ -323,8 +333,11 @@ pub fn quality(args: &[String]) {
         "hybrid-and",
         "hybrid-or-d20",
         "hybrid-or-c10",
+        "hybrid-and-d20",
+        "hybrid-andor",
     ];
     let mut sums = vec![(0.0, 0.0); modes.len()];
+    let mut per: Vec<Vec<f64>> = vec![Vec::new(); modes.len()];
     let mut bm25_ms = Vec::new();
     let mut empty_and = 0;
     for (qi, q) in set.queries.iter().enumerate() {
@@ -335,6 +348,9 @@ pub fn quality(args: &[String]) {
         if and.is_empty() {
             empty_and += 1;
         }
+        // The hits of AND first, then the other hits of OR.
+        let mut andor = and.clone();
+        andor.extend(or.iter().filter(|d| !and.contains(d)));
         let v = &qv[qi * dim..(qi + 1) * dim];
         let want = Want {
             k: depth.max(100),
@@ -371,8 +387,11 @@ pub fn quality(args: &[String]) {
             hybrid(&and, Rrf { c, depth }),
             hybrid(&or, Rrf { c, depth: 20 }),
             hybrid(&or, Rrf { c: 10.0, depth }),
+            hybrid(&and, Rrf { c, depth: 20 }),
+            hybrid(&andor, Rrf { c, depth }),
         ];
         for (m, l) in lists.iter().enumerate() {
+            per[m].push(ndcg(l, &set.relevant[qi], 10));
             sums[m].0 += ndcg(l, &set.relevant[qi], 10);
             sums[m].1 += recall(l, &set.relevant[qi], 100);
         }
@@ -390,6 +409,32 @@ pub fn quality(args: &[String]) {
             "{name:16} nDCG@10 {:.4}  recall@100 {:.4}",
             sums[m].0 / n,
             sums[m].1 / n
+        );
+    }
+    // A paired bootstrap of the difference of nDCG at 10 over the
+    // queries: its mean and its 95 % interval.
+    let pairs = [(5, 2), (5, 0), (5, 1), (4, 2), (4, 0), (2, 0), (9, 2)];
+    for (a, b) in pairs {
+        let d: Vec<f64> = per[a].iter().zip(&per[b]).map(|(x, y)| x - y).collect();
+        let mean = d.iter().sum::<f64>() / n;
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut means = Vec::with_capacity(2_000);
+        for _ in 0..2_000 {
+            let mut s = 0.0;
+            for _ in 0..d.len() {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                s += d[(x % d.len() as u64) as usize];
+            }
+            means.push(s / n);
+        }
+        means.sort_by(f64::total_cmp);
+        let wins = d.iter().filter(|v| **v > 0.0).count();
+        let losses = d.iter().filter(|v| **v < 0.0).count();
+        println!(
+            "{} - {}: {mean:+.4} (95 % {:+.4} to {:+.4}), better on {wins}, worse on {losses}",
+            modes[a], modes[b], means[50], means[1_949]
         );
     }
     bm25_ms.sort_by(f64::total_cmp);

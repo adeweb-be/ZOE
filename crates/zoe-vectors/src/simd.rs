@@ -33,7 +33,12 @@ pub fn portable(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     let body = n / 16 * 16;
     let mut acc = [0f32; 16];
-    for (x, y) in a[..body].chunks_exact(16).zip(b[..body].chunks_exact(16)) {
+    for (x, y) in a[..body]
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .zip(b[..body].as_chunks::<16>().0)
+    {
         for i in 0..16 {
             acc[i] += x[i] * y[i];
         }
@@ -50,7 +55,9 @@ pub fn portable(a: &[f32], b: &[f32]) -> f32 {
 
 #[cfg(target_arch = "aarch64")]
 mod neon {
-    use std::arch::aarch64::{float32x4_t, vaddq_f32, vaddvq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32};
+    use std::arch::aarch64::{
+        float32x4_t, vaddq_f32, vaddvq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32,
+    };
 
     /// The dot product with four fused sums of four lanes.
     #[inline]
@@ -86,8 +93,8 @@ mod neon {
 #[cfg(target_arch = "x86_64")]
 mod avx {
     use std::arch::x86_64::{
-        __m256, _mm256_add_ps, _mm256_castps256_ps128, _mm256_extractf128_ps, _mm256_fmadd_ps,
-        _mm256_loadu_ps, _mm256_setzero_ps, _mm_add_ps, _mm_cvtss_f32, _mm_hadd_ps,
+        __m256, _mm_add_ps, _mm_cvtss_f32, _mm_hadd_ps, _mm256_add_ps, _mm256_castps256_ps128,
+        _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_setzero_ps,
     };
     use std::sync::OnceLock;
 
@@ -150,7 +157,11 @@ mod tests {
         for n in [1, 7, 16, 33, 384, 1024] {
             let a: Vec<f32> = (0..n).map(|i| ((i * 7 % 13) as f32 - 6.0) / 10.0).collect();
             let b: Vec<f32> = (0..n).map(|i| ((i * 5 % 11) as f32 - 5.0) / 10.0).collect();
-            let want: f64 = a.iter().zip(&b).map(|(x, y)| f64::from(*x) * f64::from(*y)).sum();
+            let want: f64 = a
+                .iter()
+                .zip(&b)
+                .map(|(x, y)| f64::from(*x) * f64::from(*y))
+                .sum();
             assert!((f64::from(portable(&a, &b)) - want).abs() < 1e-3);
             assert!((f64::from(dot(&a, &b)) - want).abs() < 1e-3);
         }

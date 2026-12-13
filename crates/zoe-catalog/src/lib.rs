@@ -53,6 +53,8 @@ pub mod testing;
 #[cfg(feature = "text")]
 pub mod text;
 pub mod value;
+#[cfg(feature = "vectors")]
+pub mod vector;
 
 pub use mirrors::{Config, Hooks, Mirrors, Opener, Status};
 pub use order::{Order, OrderList};

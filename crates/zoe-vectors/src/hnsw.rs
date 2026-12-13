@@ -181,7 +181,11 @@ impl Graph {
             .map(|&l| {
                 (0..=l as usize)
                     .map(|lv| {
-                        Mutex::new(Vec::with_capacity(if lv == 0 { params.m0 } else { params.m }))
+                        Mutex::new(Vec::with_capacity(if lv == 0 {
+                            params.m0
+                        } else {
+                            params.m
+                        }))
                     })
                     .collect()
             })
@@ -218,7 +222,10 @@ impl Graph {
         let mut upper_at = vec![u32::MAX; n];
         for (i, node) in b.links.into_iter().enumerate() {
             let mut it = node.into_iter();
-            let l0 = it.next().map(|m| m.into_inner().unwrap()).unwrap_or_default();
+            let l0 = it
+                .next()
+                .map(|m| m.into_inner().unwrap())
+                .unwrap_or_default();
             let at = i * (params.m0 + 1);
             level0[at] = l0.len() as u32;
             level0[at + 1..at + 1 + l0.len()].copy_from_slice(&l0);

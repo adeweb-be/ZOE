@@ -107,6 +107,21 @@ pub struct Reply {
     /// answer.
     #[cfg(feature = "text")]
     pub error: Option<crate::text::TextError>,
+    /// The passages of each rid of the page, for a vector clause that asks
+    /// for them.
+    #[cfg(feature = "vectors")]
+    pub passages: Option<Vec<Vec<crate::vector::Passage>>>,
+    /// The rids of the filter whose live text has no vector yet.
+    #[cfg(feature = "vectors")]
+    pub pending: Option<u64>,
+    /// In the mode `hybrid`, the failure of the vector side: the reply
+    /// holds the text side alone.
+    #[cfg(feature = "vectors")]
+    pub degraded: Option<crate::vector::Failure>,
+    /// The failure of the vector side in the mode `vector`, which the reply
+    /// gives in place of the answer.
+    #[cfg(feature = "vectors")]
+    pub vector_error: Option<crate::vector::Failure>,
 }
 
 /// How the range clauses of a query ran.
@@ -593,6 +608,151 @@ impl<'a> View<'a> {
                 ..Reply::default()
             });
         }
+        Ok(reply)
+    }
+
+    /// Answers `plan` with a vector clause (feature `vectors`). The clauses
+    /// of `plan` run first; their rows are the prefilter of `vector` and,
+    /// in the mode `hybrid`, the filter of `text`. With no sort, the result
+    /// is the hits by score (the cosine, or the fused score), then rid
+    /// descending. With a sort, the hits are a set in the order of the
+    /// sort. `vector` gets the keys of the rids of the prefilter.
+    #[cfg(feature = "vectors")]
+    pub fn query_vector(
+        &self,
+        plan: &Plan,
+        columns: &Columns,
+        clause: &crate::vector::VectorClause,
+        text: Option<&mut crate::text::TextSearch<'_>>,
+        vector: &mut dyn FnMut(
+            &RoaringBitmap,
+        ) -> Result<crate::vector::Answer, crate::vector::Failure>,
+    ) -> Result<Reply, Fallback> {
+        use crate::text::{Failure, Filter, Want};
+        use crate::vector::{Mode, fuse, fused_score, vector_score};
+        let mut trace = Trace::default();
+        let rows = match self.result_set(plan, &mut trace)? {
+            Some(rs) => rs,
+            None => self.all_rows(),
+        };
+        if rows.is_empty() {
+            return Ok(Reply {
+                trace,
+                scores: plan.sort.is_empty().then(Vec::new),
+                pending: Some(0),
+                ..Reply::default()
+            });
+        }
+        // The prefilter: the keys of the rids of the rows.
+        let keys: RoaringBitmap = rows
+            .iter()
+            .map(|row| (self.rid_of(row) as u32) ^ 0x8000_0000)
+            .collect();
+        // A hit outside the prefilter never enters the reply, also from a
+        // backend that does not keep to it.
+        let found = vector(&keys).map(|mut a| {
+            a.found
+                .retain(|f| keys.contains((f.rid as u32) ^ 0x8000_0000));
+            a
+        });
+        let mut reply = Reply {
+            trace,
+            ..Reply::default()
+        };
+        // The ranked rids and their integer scores.
+        let ranked: Vec<(i32, i32)> = match clause.mode {
+            Mode::Vector => match found {
+                Ok(a) => {
+                    reply.pending = Some(a.pending);
+                    a.found
+                        .iter()
+                        .take(clause.n)
+                        .map(|f| (f.rid, vector_score(f.score)))
+                        .collect()
+                }
+                Err(f) => {
+                    reply.vector_error = Some(f);
+                    return Ok(reply);
+                }
+            },
+            Mode::Hybrid => {
+                let Some(text) = text else {
+                    return fallback(Reason::Plan, "a hybrid clause with no text clause");
+                };
+                let n = self.base.rows.len() as u32;
+                let mut more: Vec<(i32, u32)> = self
+                    .base
+                    .rows
+                    .later()
+                    .iter()
+                    .filter(|(_, row)| rows.contains(*row))
+                    .copied()
+                    .collect();
+                more.extend(
+                    rows.range(n..)
+                        .map(|row| (self.extra[(row - n) as usize], row)),
+                );
+                more.sort_unstable();
+                let filter = Filter::Rows {
+                    rows: &rows,
+                    rids: self.base.rows.sorted_rids(),
+                    more: &more,
+                };
+                let hits = match text(filter, Want::Top(Some(clause.n))) {
+                    Ok(found) => found.hits,
+                    Err(Failure::Text(e)) => {
+                        reply.error = Some(e);
+                        return Ok(reply);
+                    }
+                    Err(Failure::Unsupported(why)) => return fallback(Reason::Unsupported, why),
+                };
+                let vector_hits = match found {
+                    Ok(a) => {
+                        reply.pending = Some(a.pending);
+                        a.found
+                    }
+                    Err(f) => {
+                        reply.degraded = Some(f);
+                        Vec::new()
+                    }
+                };
+                fuse(&hits, &vector_hits, clause.n, clause.c)
+                    .into_iter()
+                    .map(|(rid, s)| (rid, fused_score(s)))
+                    .collect()
+            }
+        };
+        if plan.sort.is_empty() {
+            let b_start = plan.b_start.max(0) as usize;
+            let mut b_size = plan.b_size;
+            if b_size.is_none() && plan.limit.is_some_and(|l| l != 0) {
+                b_size = plan.limit;
+            }
+            let page: Vec<(i32, i32)> = match b_size {
+                Some(size) => ranked
+                    .iter()
+                    .skip(b_start)
+                    .take(size.max(0) as usize)
+                    .copied()
+                    .collect(),
+                None => ranked.clone(),
+            };
+            reply.len = if b_size.is_some() {
+                page.len() as i64
+            } else {
+                ranked.len() as i64
+            };
+            reply.actual = ranked.len() as i64;
+            reply.rids = page.iter().map(|p| p.0).collect();
+            reply.scores = Some(page.iter().map(|p| p.1).collect());
+        } else {
+            let set: RoaringBitmap = ranked.iter().map(|(rid, _)| self.row_of(*rid)).collect();
+            let sorted = self.sort(plan, set)?;
+            reply.rids = sorted.rids;
+            reply.len = sorted.len;
+            reply.actual = sorted.actual;
+        }
+        self.fill_rows(&mut reply, columns);
         Ok(reply)
     }
 

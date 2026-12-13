@@ -60,7 +60,10 @@ fn embed(args: &[String]) {
 
     let mut spans = Vec::new();
     for (d, doc) in set.docs.iter().enumerate() {
-        for (n, s) in passages(&doc.text, Chunking::default()).into_iter().enumerate() {
+        for (n, s) in passages(&doc.text, Chunking::default())
+            .into_iter()
+            .enumerate()
+        {
             spans.push((d, n, s.start, s.end));
         }
     }
@@ -85,10 +88,7 @@ fn embed(args: &[String]) {
         }
     }
     fs::write(out.join("queries.f32"), &qbin).unwrap();
-    eprintln!(
-        "queries: {:.1} s",
-        started.elapsed().as_secs_f64()
-    );
+    eprintln!("queries: {:.1} s", started.elapsed().as_secs_f64());
     let started = Instant::now();
     let mut pbin = fs::File::create(out.join("passages.f32")).unwrap();
     let mut done = 0;

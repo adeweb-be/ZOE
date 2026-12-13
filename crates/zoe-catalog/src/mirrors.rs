@@ -106,6 +106,11 @@ pub struct Config {
     /// no directory has no text index.
     #[cfg(feature = "text")]
     pub text: crate::text::TextConfig,
+    /// What answers the vector clause of a plan: the provider and the
+    /// vector index of the store. `None` refuses each vector clause with
+    /// `unavailable`.
+    #[cfg(feature = "vectors")]
+    pub vectors: Option<Arc<dyn crate::vector::Engine>>,
 }
 
 impl Default for Config {
@@ -120,6 +125,8 @@ impl Default for Config {
             hooks: Hooks::default(),
             #[cfg(feature = "text")]
             text: crate::text::TextConfig::default(),
+            #[cfg(feature = "vectors")]
+            vectors: None,
         }
     }
 }
@@ -372,6 +379,13 @@ type TextPart = crate::text::TextClause;
 #[cfg(not(feature = "text"))]
 type TextPart = ();
 
+/// The vector clause of a plan, with the feature `vectors`.
+#[cfg(feature = "vectors")]
+type VectorPart = crate::vector::VectorClause;
+/// No vector clause without the feature `vectors`.
+#[cfg(not(feature = "vectors"))]
+type VectorPart = ();
+
 /// The mirrors of one store, and the text indexes of its catalogs.
 pub struct Mirrors {
     shared: Arc<Shared>,
@@ -525,7 +539,9 @@ impl Mirrors {
         kinds: &[ClauseKind],
         overlay: Option<&[(u64, Vec<u8>)]>,
     ) -> Result<Reply, Fallback> {
-        self.query_full(catalog, tid, plan, columns, kinds, overlay, None, None)
+        self.query_full(
+            catalog, tid, plan, columns, kinds, overlay, None, None, None,
+        )
     }
 
     /// Answers a plan as `query_typed` does, with the order clause `order`
@@ -541,7 +557,9 @@ impl Mirrors {
         overlay: Option<&[(u64, Vec<u8>)]>,
         order: Option<&Order>,
     ) -> Result<Reply, Fallback> {
-        self.query_full(catalog, tid, plan, columns, kinds, overlay, None, order)
+        self.query_full(
+            catalog, tid, plan, columns, kinds, overlay, None, order, None,
+        )
     }
 
     /// Answers a plan as `query_ordered` does, with the text clause `text`
@@ -559,7 +577,9 @@ impl Mirrors {
         text: Option<&crate::text::TextClause>,
         order: Option<&Order>,
     ) -> Result<Reply, Fallback> {
-        self.query_full(catalog, tid, plan, columns, kinds, overlay, text, order)
+        self.query_full(
+            catalog, tid, plan, columns, kinds, overlay, text, order, None,
+        )
     }
 
     /// Answers a plan as `query_typed` does, with its text clause `text`
@@ -575,13 +595,16 @@ impl Mirrors {
         overlay: Option<&[(u64, Vec<u8>)]>,
         text: Option<&TextPart>,
         order: Option<&Order>,
+        vector: Option<&VectorPart>,
     ) -> Result<Reply, Fallback> {
         let started = Instant::now();
         if let Some(records) = overlay {
             self.shared.counters.overlay(records.len());
         }
         let overlay = overlay.filter(|records| !records.is_empty());
-        let answer = self.answer(catalog, tid, plan, columns, kinds, overlay, text, order);
+        let answer = self.answer(
+            catalog, tid, plan, columns, kinds, overlay, text, order, vector,
+        );
         match &answer {
             Ok(_) => self.shared.counters.native(started.elapsed()),
             Err(f) => self.shared.counters.python(f.reason, started.elapsed()),
@@ -621,6 +644,15 @@ impl Mirrors {
         let plan = &rest;
         #[cfg(not(feature = "text"))]
         let text: Option<TextPart> = None;
+        #[cfg(feature = "vectors")]
+        let (rest, vector) = match crate::vector::split_vector(plan) {
+            Ok(split) => split,
+            Err(PlanError::Malformed(why) | PlanError::Unknown(why)) => return Err(why),
+        };
+        #[cfg(feature = "vectors")]
+        let plan = &rest;
+        #[cfg(not(feature = "vectors"))]
+        let vector: Option<VectorPart> = None;
         match decode_ordered(plan) {
             Ok((plan, columns, kinds, order)) => Ok(self.query_full(
                 catalog,
@@ -631,6 +663,7 @@ impl Mirrors {
                 overlay,
                 text.as_ref(),
                 order.as_ref(),
+                vector.as_ref(),
             )),
             Err(PlanError::Malformed(why)) => Err(why),
             Err(PlanError::Unknown(why)) => {
@@ -651,9 +684,12 @@ impl Mirrors {
         overlay: Option<&[(u64, Vec<u8>)]>,
         text: Option<&TextPart>,
         order: Option<&Order>,
+        vector: Option<&VectorPart>,
     ) -> Result<Reply, Fallback> {
         #[cfg(not(feature = "text"))]
         let _ = text;
+        #[cfg(not(feature = "vectors"))]
+        let _ = vector;
         let shared = &self.shared;
         let v = tid.saturating_sub(1);
         let Some(store) = (shared.open)() else {
@@ -801,6 +837,10 @@ impl Mirrors {
             if let Some(list) = &list {
                 view = view.ordered(list);
             }
+            #[cfg(feature = "vectors")]
+            if let Some(clause) = vector {
+                return self.answer_vector(&view, catalog, tid, plan, text, clause, columns);
+            }
             #[cfg(feature = "text")]
             if let Some(clause) = text {
                 return self.answer_text(&view, catalog, tid, plan, clause, columns);
@@ -809,6 +849,97 @@ impl Mirrors {
         }));
         drop(held);
         answer.unwrap_or_else(|_| Err(Fallback::new(Reason::Refused, "the query panicked")))
+    }
+
+    /// Answers `plan` with its vector clause `clause`, and in the mode
+    /// `hybrid` its text clause `text`, on `view`. The engine of the store
+    /// answers the vector side inside the rows of the other clauses. The
+    /// passages of the page come from its answer, cut to `ps`.
+    #[cfg(feature = "vectors")]
+    #[allow(clippy::too_many_arguments)]
+    fn answer_vector(
+        &self,
+        view: &View<'_>,
+        catalog: u64,
+        tid: u64,
+        plan: &Plan,
+        text: Option<&crate::text::TextClause>,
+        clause: &crate::vector::VectorClause,
+        columns: &Columns,
+    ) -> Result<Reply, Fallback> {
+        use crate::vector::{Failure, Mode};
+        match (clause.mode, text) {
+            (Mode::Hybrid, None) => {
+                return Err(Fallback::new(
+                    Reason::Plan,
+                    "a hybrid clause with no text clause",
+                ));
+            }
+            (Mode::Vector, Some(_)) => {
+                return Err(Fallback::new(
+                    Reason::Plan,
+                    "a vector clause with a text clause",
+                ));
+            }
+            _ => {}
+        }
+        let Some(reads) = (self.shared.open)() else {
+            return Err(Fallback::new(Reason::NotReady, "the store is closed"));
+        };
+        let Some(store) = reads.store() else {
+            return Err(Fallback::new(Reason::NotReady, "the store gives no deltas"));
+        };
+        let engine = self.shared.config.vectors.clone();
+        let mut kept: Option<crate::vector::Answer> = None;
+        let mut vector = |keys: &roaring::RoaringBitmap| {
+            let Some(engine) = &engine else {
+                return Err(Failure::Unavailable(
+                    "the store has no vector index".to_owned(),
+                ));
+            };
+            let answer = engine.search(catalog, tid, clause, keys);
+            if let Ok(a) = &answer {
+                kept = Some(a.clone());
+            }
+            answer
+        };
+        let mut reply = match text {
+            Some(text) => {
+                let mut search = |filter: crate::text::Filter<'_>, want: crate::text::Want| {
+                    let query = crate::text::Query {
+                        catalog,
+                        tid,
+                        clause: text,
+                        filter: None,
+                        want,
+                        forced: None,
+                    };
+                    crate::text::engine::run_in(self.texts.as_ref(), store, &query, Some(filter))
+                        .map(|a| a.found)
+                };
+                view.query_vector(plan, columns, clause, Some(&mut search), &mut vector)?
+            }
+            None => view.query_vector(plan, columns, clause, None, &mut vector)?,
+        };
+        if clause.ps > 0 {
+            let by_rid: std::collections::HashMap<i32, &crate::vector::Found> = kept
+                .iter()
+                .flat_map(|a| a.found.iter())
+                .map(|f| (f.rid, f))
+                .collect();
+            reply.passages = Some(
+                reply
+                    .rids
+                    .iter()
+                    .map(|rid| {
+                        by_rid.get(rid).map_or_else(Vec::new, |f| {
+                            f.passages.iter().take(clause.ps).cloned().collect()
+                        })
+                    })
+                    .collect(),
+            );
+        }
+        Ok(reply)
     }
 
     /// Answers `plan` with its text clause `clause` on `view`.

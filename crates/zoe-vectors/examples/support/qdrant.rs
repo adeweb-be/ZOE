@@ -29,10 +29,10 @@ use std::time::Instant;
 
 use qdrant_client::Qdrant;
 use qdrant_client::qdrant::{
-    Condition, CreateCollectionBuilder, CreateFieldIndexCollectionBuilder,
-    DeletePointsBuilder, Distance, FieldType, Filter, HnswConfigDiffBuilder, PointStruct,
-    QueryPointGroupsBuilder, SearchParamsBuilder, UpdateCollectionBuilder, UpsertPointsBuilder,
-    VectorParamsBuilder, group_id, point_id, value,
+    Condition, CreateCollectionBuilder, CreateFieldIndexCollectionBuilder, DeletePointsBuilder,
+    Distance, FieldType, Filter, HnswConfigDiffBuilder, PointStruct, QueryPointGroupsBuilder,
+    SearchParamsBuilder, UpdateCollectionBuilder, UpsertPointsBuilder, VectorParamsBuilder,
+    group_id, point_id, value,
 };
 use roaring::RoaringBitmap;
 use zoe_vectors::index::{
@@ -118,7 +118,12 @@ impl QdrantIndex {
             last_way: Mutex::new(None),
         };
         me.rt.block_on(async {
-            if me.client.collection_exists(collection).await.map_err(unavailable)? {
+            if me
+                .client
+                .collection_exists(collection)
+                .await
+                .map_err(unavailable)?
+            {
                 me.client
                     .delete_collection(collection)
                     .await
@@ -263,9 +268,9 @@ impl QdrantIndex {
                 (QWay::Parts, Prefilter::Rids(r)) => self.parts(vector, want, r).await,
                 (QWay::Tokens | QWay::Check, Prefilter::Rids(r)) => {
                     let filter = match way {
-                        QWay::Tokens => tokens.as_ref().map(|t| {
-                            Filter::must([Condition::matches("tokens", t.clone())])
-                        }),
+                        QWay::Tokens => tokens
+                            .as_ref()
+                            .map(|t| Filter::must([Condition::matches("tokens", t.clone())])),
                         _ => None,
                     };
                     let mut limit = k * self.overfetch;
@@ -274,10 +279,8 @@ impl QdrantIndex {
                             .groups(vector, limit, want.passages, filter.clone())
                             .await?;
                         let exhausted = got.len() < limit;
-                        let kept: Vec<Hit> = got
-                            .into_iter()
-                            .filter(|h| r.contains(key(h.rid)))
-                            .collect();
+                        let kept: Vec<Hit> =
+                            got.into_iter().filter(|h| r.contains(key(h.rid))).collect();
                         if kept.len() >= k || exhausted {
                             if round > 0 {
                                 self.stats.lock().unwrap().rounds_over_one += 1;
@@ -387,18 +390,26 @@ impl QdrantIndex {
                     payload.insert(
                         "tokens",
                         qdrant_client::qdrant::Value::from(
-                            ts.iter().map(|s| qdrant_client::qdrant::Value::from(s.clone())).collect::<Vec<_>>(),
+                            ts.iter()
+                                .map(|s| qdrant_client::qdrant::Value::from(s.clone()))
+                                .collect::<Vec<_>>(),
                         ),
                     );
                 }
-                points.push(PointStruct::new(point_id_of(t.rid, n as u32), v.clone(), payload));
+                points.push(PointStruct::new(
+                    point_id_of(t.rid, n as u32),
+                    v.clone(),
+                    payload,
+                ));
             }
         }
         drop(tokens);
         self.rt.block_on(async {
             for chunk in points.chunks(1_024) {
                 self.client
-                    .upsert_points(UpsertPointsBuilder::new(&self.collection, chunk.to_vec()).wait(true))
+                    .upsert_points(
+                        UpsertPointsBuilder::new(&self.collection, chunk.to_vec()).wait(true),
+                    )
                     .await
                     .map_err(unavailable)?;
             }

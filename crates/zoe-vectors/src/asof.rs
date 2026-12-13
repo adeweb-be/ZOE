@@ -196,18 +196,21 @@ pub fn step(
     Ok(pending)
 }
 
+/// A delta of a rid in `Memory`: its vectors, `None` for an unindex,
+/// `Some(None)` for a pending text.
+pub type Delta = Option<Option<Vec<Vec<f32>>>>;
+
 /// A store of texts and vectors in memory, for the tests and the measures:
 /// the history of each rid, by tid.
 #[derive(Clone, Debug, Default)]
 pub struct Memory {
-    /// For each rid, its deltas in tid order: the tid, and its vectors,
-    /// `None` for an unindex, `Some(None)` for a pending text.
-    pub history: std::collections::BTreeMap<i32, Vec<(u64, Option<Option<Vec<Vec<f32>>>>)>>,
+    /// For each rid, its deltas in tid order, with their tids.
+    pub history: std::collections::BTreeMap<i32, Vec<(u64, Delta)>>,
 }
 
 impl Memory {
     /// Record a delta of `rid` at `tid`.
-    pub fn put(&mut self, rid: i32, tid: u64, value: Option<Option<Vec<Vec<f32>>>>) {
+    pub fn put(&mut self, rid: i32, tid: u64, value: Delta) {
         self.history.entry(rid).or_default().push((tid, value));
     }
 

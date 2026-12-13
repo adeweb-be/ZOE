@@ -17,7 +17,10 @@ pub struct Rrf {
 
 impl Default for Rrf {
     fn default() -> Self {
-        Self { c: 60.0, depth: 100 }
+        Self {
+            c: 60.0,
+            depth: 100,
+        }
     }
 }
 
@@ -39,7 +42,9 @@ pub fn fuse(lists: &[&[i32]], rrf: Rrf) -> Vec<(i32, f64)> {
 
 /// The integer score of a fused score in a reply.
 pub fn integer(score: f64) -> i32 {
-    (score * SCALE).round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+    (score * SCALE)
+        .round()
+        .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
 }
 
 #[cfg(test)]

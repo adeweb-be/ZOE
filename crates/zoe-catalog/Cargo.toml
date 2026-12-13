@@ -41,6 +41,9 @@ text = [
     "dep:regex",
     "dep:unicode-normalization",
 ]
+# The vector clause of a plan and its fusion with the text clause. The
+# engine that answers it comes from the host of the mirrors.
+vectors = ["text"]
 
 [dev-dependencies]
 serde_json.workspace = true
@@ -48,7 +51,7 @@ serde_json.workspace = true
 zoe-core = { workspace = true, features = ["testing"] }
 # This crate with the module `testing`. Cargo builds dev-dependencies only
 # for tests, examples and benchmarks.
-zoe-catalog = { path = ".", features = ["testing", "text"] }
+zoe-catalog = { path = ".", features = ["testing", "text", "vectors"] }
 
 [lints]
 workspace = true
