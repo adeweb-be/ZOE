@@ -21,6 +21,13 @@
 //!   `POST /admin/unsubscribe?storage=NAME&consumer=NAME` and
 //!   `GET /admin/consumers?storage=NAME` act on the named consumers of the
 //!   feed, and list every consumer of the outbox (ADR 0064, section 5).
+//! - `GET /admin/clients?storage=NAME` lists the registered connections
+//!   of a storage, with the state of the open transaction of each, and
+//!   `GET /admin/locks?storage=NAME` the locks of the voted transactions
+//!   with their holders (ADR 0062, the amendment on the clients and the
+//!   lock table). Both read the table of the clients of the storage on a
+//!   blocking thread, and take no lock that a vote, a finish, the hub or
+//!   the core takes.
 //! - The calls follow the rule of ADR 0062, section 12: the parameters in
 //!   the query, no body, a JSON object as the reply.
 //! - Each other path gives 404. A probe with a method other than `GET` or
@@ -41,7 +48,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde_json::{Value as Json, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -320,6 +327,17 @@ enum Call {
     /// A call on the consumers of the storage `storage` (ADR 0064, section
     /// 5).
     Consumers { storage: String, act: Act },
+    /// A read of the table of the clients of the storage `storage`.
+    Table { storage: String, list: List },
+}
+
+/// What a read of the table of the clients lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum List {
+    /// `GET /admin/clients`: the registered connections.
+    Clients,
+    /// `GET /admin/locks`: the locks of the voted transactions.
+    Locks,
 }
 
 /// What a call on the consumers does.
@@ -395,6 +413,7 @@ fn call(method: &str, target: &str, head: &[u8], more: bool) -> Result<Call, Rep
         "acknowledge" => (&["storage", "consumer", "tid"], "POST", "Allow: POST\r\n"),
         "unsubscribe" => (&["storage", "consumer"], "POST", "Allow: POST\r\n"),
         "consumers" => (&["storage"], "GET", "Allow: GET\r\n"),
+        "clients" | "locks" => (&["storage"], "GET", "Allow: GET\r\n"),
         _ => return Err(Reply::text(Status::NotFound, "not found\n")),
     };
     if method != own {
@@ -422,6 +441,16 @@ fn call(method: &str, target: &str, head: &[u8], more: bool) -> Result<Call, Rep
     }
     if name == "resume" {
         return Ok(Call::Resume { storage });
+    }
+    if name == "clients" || name == "locks" {
+        let storage =
+            storage.ok_or_else(|| bad("the parameter storage is necessary".to_owned()))?;
+        let list = if name == "clients" {
+            List::Clients
+        } else {
+            List::Locks
+        };
+        return Ok(Call::Table { storage, list });
     }
     if name != "drain" {
         let storage =
@@ -511,7 +540,7 @@ fn stopping() -> Reply {
 /// A drain first puts each storage that it names into maintenance mode,
 /// then waits until each one is quiet, in turn. A resume refuses a storage
 /// that drains with 409, and then changes no storage. From the stop
-/// signal on, both get 503 `stopping`.
+/// signal on, each call gets 503 `stopping`.
 async fn run(health: &Health, call: Call, runtime: &dyn Runtime) -> Reply {
     let Some(calls) = health.calls.get() else {
         return feed::starting();
@@ -530,6 +559,13 @@ async fn run(health: &Health, call: Call, runtime: &dyn Runtime) -> Reply {
                 return feed::refusal(Status::NotFound, "unknown_storage", &message, Json::Null);
             };
             return consumers(exported, act, calls, runtime).await;
+        }
+        Call::Table { storage, list } => {
+            let Some(exported) = calls.storages.iter().find(|s| s.name == storage) else {
+                let message = format!("the server serves no storage {storage:?}");
+                return feed::refusal(Status::NotFound, "unknown_storage", &message, Json::Null);
+            };
+            return table(exported, list, runtime).await;
         }
     };
     let storages: Vec<&Exported> = match &storage {
@@ -672,6 +708,139 @@ async fn consumers(storage: &Exported, act: Act, calls: &Calls, runtime: &dyn Ru
             Json::Null,
         ),
     }
+}
+
+/// A test hook that runs in each read of the table of the clients of a
+/// storage, with the name of the storage, while the read holds the mutex
+/// of the table.
+#[cfg(feature = "sim")]
+pub type TableHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// The test hook of the reads of the table of the clients.
+#[cfg(feature = "sim")]
+static TABLE_HOOK: std::sync::Mutex<Option<TableHook>> = std::sync::Mutex::new(None);
+
+/// Run `hook` in each later read of the table of the clients, or no hook
+/// for `None`. A test holds a read in the middle of its walk with it.
+#[cfg(feature = "sim")]
+pub fn table_hook(hook: Option<TableHook>) {
+    *TABLE_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+}
+
+/// Run the test hook of the reads of the table of the storage `name`, if
+/// any. A build without the feature `sim` has no hook.
+fn table_held(name: &str) {
+    #[cfg(feature = "sim")]
+    {
+        let hook = TABLE_HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook(name);
+        }
+    }
+    #[cfg(not(feature = "sim"))]
+    let _ = name;
+}
+
+/// Read the table of the clients of `storage` on a blocking thread, and
+/// return the reply of `list`. The read takes the mutex of the table and
+/// of each slot for a copy, and no lock of a vote, a finish, the hub or
+/// the core.
+async fn table(storage: &Exported, list: List, runtime: &dyn Runtime) -> Reply {
+    let storage = storage.clone();
+    let body = blocking(runtime, move || match list {
+        List::Clients => clients_body(&storage),
+        List::Locks => locks_body(&storage),
+    })
+    .await;
+    match body {
+        Some(body) => Reply {
+            content_type: "application/json",
+            ..Reply::text(Status::Ok, format!("{body}\n"))
+        },
+        None => feed::refusal(
+            Status::Unavailable,
+            "unavailable",
+            "the call ended before its reply",
+            Json::Null,
+        ),
+    }
+}
+
+/// Return the seconds from the Unix epoch to `time`.
+fn epoch_seconds(time: SystemTime) -> f64 {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_secs_f64()
+}
+
+/// Return the seconds from `time` to `now`, or 0 when `time` is later.
+fn age(time: SystemTime, now: SystemTime) -> f64 {
+    now.duration_since(time)
+        .unwrap_or(Duration::ZERO)
+        .as_secs_f64()
+}
+
+/// Return the JSON body of `/admin/clients` for `storage`: each registered
+/// connection, in the order of `register`, with its open transaction or
+/// null.
+fn clients_body(storage: &Exported) -> Json {
+    let now = SystemTime::now();
+    let clients: Vec<Json> = storage
+        .stats
+        .clients
+        .read(|| table_held(&storage.name))
+        .iter()
+        .map(|client| {
+            let transaction = client.transaction().map(|shown| {
+                json!({
+                    "state": shown.state(),
+                    "since": epoch_seconds(shown.since()),
+                    "age": age(shown.since(), now),
+                })
+            });
+            json!({
+                "connection": client.connection,
+                "client": client.client,
+                "address": client.address,
+                "read_only": client.read_only,
+                "connected": epoch_seconds(client.connected),
+                "transaction": transaction,
+            })
+        })
+        .collect();
+    json!({ "clients": clients })
+}
+
+/// Return the JSON body of `/admin/locks` for `storage`: each lock of a
+/// voted transaction, in oid order, with the connection that holds it.
+fn locks_body(storage: &Exported) -> Json {
+    let now = SystemTime::now();
+    let clients = storage.stats.clients.read(|| table_held(&storage.name));
+    let mut locks = Vec::new();
+    for client in &clients {
+        let Some((since, oids)) = client.transaction().and_then(|shown| shown.locks()) else {
+            continue;
+        };
+        for &(oid, mode) in oids {
+            let lock = json!({
+                "oid": oid.repr(),
+                "mode": mode.name(),
+                "connection": client.connection,
+                "client": client.client,
+                "since": epoch_seconds(since),
+                "age": age(since, now),
+            });
+            locks.push((oid, client.connection, lock));
+        }
+    }
+    locks.sort_by_key(|(oid, connection, _)| (*oid, *connection));
+    let locks: Vec<Json> = locks.into_iter().map(|(_, _, lock)| lock).collect();
+    json!({ "locks": locks })
 }
 
 /// Run `work` on a blocking thread of `runtime`. Return `None` when `work`

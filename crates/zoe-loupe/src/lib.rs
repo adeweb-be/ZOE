@@ -37,10 +37,16 @@
 //! export. Each one calls the library of its tool. A panel that writes
 //! needs expert mode and its typed confirmation.
 //!
+//! The module [`admin`] gives the operations screen of a server: the
+//! connected clients, the lock table, the maintenance mode and the gauges
+//! of the store from the admin port, and the pack, the drain and the
+//! resume, in expert mode with a typed confirmation.
+//!
 //! [`ReverseIndex`] gives the inbound references of each object: the
 //! objects whose current record refers to it. It reads a [`Folder`]. The
 //! window keeps it in [`INDEX_DIR`], a directory in the store folder.
 
+pub mod admin;
 mod container;
 mod crud;
 mod diff;

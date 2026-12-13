@@ -22,7 +22,7 @@ So a port of 0 gives a free port, and a supervisor reads the address. With a uni
 - The request head must arrive within 2 seconds, with at most 8 KiB. A longer head gets 431. A slower client gets no reply.
 - It serves at most 64 connections at once. So put it on a private address, never on a public one.
 - A stream of `GET /feed` reads its head in one of these 64 places, then moves to a place of the feed, at most `--feed-connections` at once (see [Protocol](protocol.md#the-feed)). The feed gives the user and the description of each transaction: one more reason for a private address.
-- An admin call (`POST /admin/drain`, `POST /admin/resume`) holds its place until its reply. A drain replies when its storages are quiet.
+- An admin call (`POST /admin/drain`, `GET /admin/locks` and the others) holds its place until its reply. A drain replies when its storages are quiet.
 - It answers until the end of a stop.
 
 | Path | 200 | 503 | Body |
@@ -31,7 +31,7 @@ So a port of 0 gives a free port, and a supervisor reads the address. With a uni
 | `/readyz` | when every store is open, its open loaded its last tid, its lock table held no entry after the open, and every storage serves | before; from the stop signal on; when the lock table of a store held entries at the open; and while a storage drains or is drained | one line for each storage, `NAME: ready`, `NAME: draining`, `NAME: drained` or `NAME: not ready: the lock table held entries at the open`, or `starting`, or `stopping` |
 | `/metrics` | once every store is open | before every store is open | with 200, the metrics in the Prometheus text format, with the content type `text/plain; version=0.0.4; charset=utf-8`; with 503, `starting` |
 
-`/feed` is a stream of JSON lines, and its errors are JSON objects (see [Protocol](protocol.md#the-feed)). The admin calls `/admin/drain` and `/admin/resume` take `POST` only, their parameters in the query and no body, and reply with a JSON object (see [Protocol](protocol.md#the-admin-calls)). A known path with a method other than `GET` or `HEAD` gets 405, `/feed` takes `GET` only, and an admin call `POST` only. Another path gets 404. A request head that does not parse gets 400. A reply to `HEAD` has no body.
+`/feed` is a stream of JSON lines, and its errors are JSON objects (see [Protocol](protocol.md#the-feed)). The admin calls take their parameters in the query and no body, and reply with a JSON object (see [Protocol](protocol.md#the-admin-calls)): `POST` for a call that changes the state of the server, such as `/admin/drain` and `/admin/resume`, and `GET` for a call that reads, such as `/admin/clients` and `/admin/locks`. A known path with a method other than `GET` or `HEAD` gets 405, `/feed` takes `GET` only, and an admin call its one method. Another path gets 404. A request head that does not parse gets 400. A reply to `HEAD` has no body.
 
 ## Metrics
 

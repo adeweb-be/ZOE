@@ -298,6 +298,20 @@ export interface DryRun {
   hash: string | null;
   /** The catalog of the object, when the window has its path. */
   catalog: Catalogued | null;
+  /**
+   * The locks that the voted transactions of other clients hold on the
+   * object, as the admin port of the server lists them. The commit waits
+   * for them. Null when the source cannot tell: a folder, a server
+   * without its admin address, or a read of the lock table that failed.
+   */
+  locks: ServerLock[] | null;
+  /**
+   * The error of the read of the lock table, when the read failed or the
+   * admin port gave no reply within 5 seconds. The connect can wait up to
+   * 10 seconds more for each address of the admin address. Null when the
+   * read passed or did not run.
+   */
+  locks_error: string | null;
 }
 
 /** The outcome of a commit. */
@@ -1026,6 +1040,86 @@ export function onProgress(handler: (progress: JobProgress) => void): () => void
     void stop.then((unlisten) => unlisten());
   };
 }
+
+// The commands of the operations screen of a server. The reads go to the
+// admin port of the server, for the storage of the connection. The pack,
+// the drain and the resume need a connection that is not read-only,
+// expert mode, and the word of the panel in `confirm`.
+
+/** The open transaction of a connected client. */
+export interface ServerTransaction {
+  /**
+   * `open`, `voting` (the vote waits for its locks or takes them) or
+   * `voted` (the transaction holds its locks).
+   */
+  state: "open" | "voting" | "voted";
+  /** The time of `tpc_begin`, in seconds since the Unix epoch. */
+  since: number;
+  /** The seconds since `tpc_begin`. */
+  age: number;
+}
+
+/** A registered connection of the storage, as `GET /admin/clients` gives it. */
+export interface ServerClient {
+  connection: number;
+  /** The label of the client, else the address of its peer. */
+  client: string;
+  address: string | null;
+  readOnly: boolean;
+  /** The time of the register, in seconds since the Unix epoch. */
+  connected: number;
+  transaction: ServerTransaction | null;
+}
+
+/** A lock of a voted transaction, as `GET /admin/locks` gives it. */
+export interface ServerLock {
+  oid: string;
+  mode: "exclusive" | "shared";
+  /** The connection that holds the lock, and its client. */
+  connection: number;
+  client: string;
+  /** The time at which the vote of the holder passed, in seconds since the Unix epoch. */
+  since: number;
+  /** The seconds since that vote. */
+  age: number;
+}
+
+/** The maintenance mode of the storage, as `/readyz` shows it. */
+export type Maintenance = "serving" | "draining" | "drained";
+
+/** The gauges of the store in `/metrics`. A gauge that it lacks is null. */
+export interface StoreMetrics {
+  storeBytes: number | null;
+  /** The quota of the store, 0 without a quota. */
+  quotaBytes: number | null;
+  /** The faults of the last whole walk of the scrub. */
+  scrubFaults: number | null;
+  /** The end of the last whole walk of the scrub, in seconds since the Unix epoch, 0 before the first one. */
+  scrubLastEnd: number | null;
+}
+
+/** The maintenance mode and the gauges of the store. */
+export interface ServerState {
+  maintenance: Maintenance;
+  metrics: StoreMetrics;
+}
+
+export const serverClients = () => invoke<ServerClient[]>("server_clients");
+
+export const serverLocks = () => invoke<ServerLock[]>("server_locks");
+
+export const serverState = () => invoke<ServerState>("server_state");
+
+/** Pack the store at `days` days before now, with the ZEO call `pack`. */
+export const serverPack = (confirm: string, days: number) =>
+  invoke<null>("server_pack", { confirm, days });
+
+/** Drain the storage. The drain closes the connection of Loupe. */
+export const serverDrain = (confirm: string) =>
+  invoke<unknown>("server_drain", { confirm });
+
+export const serverResume = (confirm: string) =>
+  invoke<unknown>("server_resume", { confirm });
 
 /**
  * Call `handler` when the connection to the server closes and nothing

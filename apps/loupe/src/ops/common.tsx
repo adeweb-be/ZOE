@@ -1,6 +1,7 @@
-// The parts that the panels of the operations screen share: the state of
-// a call, the progress of a job with its stop, the error of a panel, the
-// dialog of a typed confirmation and the link to an object.
+// The parts that the panels of the operations screens share: the tabs of
+// the panels, the state of a call, the progress of a job with its stop,
+// the error of a panel, the dialog of a typed confirmation and the link
+// to an object.
 
 import { type ReactNode, useEffect, useRef, useState } from "react";
 
@@ -21,6 +22,53 @@ const WALKS: Record<JobProgress["walk"], MessageKey> = {
   frames: "ops.walkFrames",
   steps: "ops.walkSteps",
 };
+
+interface PanelsProps<P extends string> {
+  /** The panels, in the order of their tabs, with their titles. */
+  panels: readonly (readonly [P, MessageKey])[];
+  /** Return the content of the panel `name`. */
+  content: (name: P) => ReactNode;
+}
+
+/**
+ * The tabs of the panels of an operations screen, and the panels. The
+ * first panel shows first. Each panel stays mounted, so a move between
+ * the tabs keeps its reports.
+ */
+export function Panels<P extends string>({ panels, content }: PanelsProps<P>) {
+  const [panel, setPanel] = useState<P>(panels[0][0]);
+  return (
+    <div className="space ops">
+      <nav className="screens" role="tablist" aria-label={t("ops.label")}>
+        {panels.map(([name, title]) => (
+          <button
+            key={name}
+            type="button"
+            role="tab"
+            data-testid="ops-tab"
+            data-panel={name}
+            aria-selected={panel === name}
+            onClick={() => setPanel(name)}
+          >
+            {t(title)}
+          </button>
+        ))}
+      </nav>
+      {panels.map(([name, title]) => (
+        <section
+          key={name}
+          role="tabpanel"
+          aria-label={t(title)}
+          data-testid="ops-panel"
+          data-panel={name}
+          hidden={panel !== name}
+        >
+          {content(name)}
+        </section>
+      ))}
+    </div>
+  );
+}
 
 /** The state of a call of a panel. */
 export interface Call<T> {

@@ -20,7 +20,7 @@ use crate::protocol::compress::{Compressor, Job};
 use crate::protocol::extension;
 use crate::protocol::message::{self, Call};
 use crate::protocol::method::{self, Op};
-use crate::protocol::status::Stats;
+use crate::protocol::status::{Showing, Stats};
 use crate::runtime::Runtime;
 
 /// The key of the transaction extension that names the method of the
@@ -97,6 +97,9 @@ pub(super) struct Open {
     /// What the transaction keeps for the record of a conflict, when the
     /// storage has a conflict log (ADR 0068).
     pub(super) notes: Option<Box<Notes>>,
+    /// The transaction in the table of the clients of the storage, which
+    /// the admin calls read. Its drop shows the end of the transaction.
+    pub(super) showing: Option<Showing>,
 }
 
 impl Open {
@@ -366,6 +369,11 @@ impl Transaction {
                 }
             }
             // The transaction adopts the intent locks of the session.
+            let adopted = self
+                .intents
+                .as_ref()
+                .map(IntentLocks::oids)
+                .unwrap_or_default();
             if let (Ok(begun), Some(intents)) = (&mut txn, self.intents.as_mut())
                 && let Err(error) = begun.adopt_intents(intents)
             {
@@ -377,6 +385,10 @@ impl Transaction {
                 && let Some(intents) = self.intents.as_mut()
             {
                 intents.release();
+            }
+            let mut showing = self.session.show_transaction();
+            if let (Ok(_), Some(showing)) = (&txn, showing.as_mut()) {
+                showing.adopted(adopted);
             }
             let storage = &self.session.storage;
             let notes = match (&storage.conflict_log, &txn) {
@@ -397,6 +409,7 @@ impl Transaction {
                 voted: false,
                 mark,
                 notes,
+                showing,
             });
         }
         Ok(Value::Nil)
@@ -595,6 +608,9 @@ impl Transaction {
         if let (Some((oid, serial)), Some(notes)) = (noted, open.notes.as_deref_mut()) {
             notes.read_current(oid, serial);
         }
+        if let (Some((oid, _)), Some(showing)) = (noted, open.showing.as_mut()) {
+            showing.read_current(oid);
+        }
         Ok(Value::Nil)
     }
 
@@ -781,8 +797,14 @@ impl Transaction {
         if !self.open.as_ref().is_some_and(|open| &open.id == id) {
             return Ok(None);
         }
+        // The transaction shows as open until the end of the call, after
+        // the commit.
         let Open {
-            txn, of_get, mark, ..
+            txn,
+            of_get,
+            mark,
+            showing: _showing,
+            ..
         } = self.open.take().expect("the open transaction");
         let Ok(txn) = txn else {
             return Err(Fault::transaction(format!("{} before vote", args.method)));
