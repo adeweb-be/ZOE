@@ -100,6 +100,7 @@
   - [0069. Versioning from history: a version is a record of the object, marked for pack](adr/0069-versioning-from-history.md)
     - [0051. The version of an edit in a transaction of its own](adr/0051-the-version-of-an-edit-in-a-transaction-of-its-own.md)
     - [0053. The lock of an edit](adr/0053-the-lock-of-an-edit.md)
+  - [0074. The content tools and the answer cache](adr/0074-the-content-tools-and-the-answer-cache.md)
 
 # Reference
 
@@ -135,6 +136,7 @@
   - [Pack safety: the retention window, the marked revisions and incremental pack](spikes/pack-safety.md)
   - [Replay: the read set of a transaction and the record of a conflict](spikes/replay.md)
   - [Versioning from history, and the concurrent saves of one versioned object](spikes/versioning-from-history.md)
+  - [The content tools of the MCP server, the principal and the answer cache](spikes/content-tools-and-answer-cache.md)
 - [Known upstream issues]()
   - [persistent loses the state of an object on CPython 3.14t](findings/persistent-inline-values.md)
   - [zodbpickle turns the GIL on at `import ZODB` on CPython 3.14t](findings/zodbpickle-free-threading.md)
