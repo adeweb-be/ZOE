@@ -251,6 +251,11 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
     `cleanup` closes the storage and removes the store directory and the
     blob directory, as `cleanup` of FileStorage removes its files.
 
+    Each open, read-only too, puts the methods of `zoe.zodb` that fix the
+    reads of a commit on the `Connection` of ZODB, once per process (ADR
+    0070). So the commit of each connection of the process reads the
+    states that its transaction wrote.
+
     `early_locks=True` turns on the early write-intent locks of ADR 0045 for
     the classes of `early_lock_classes`, each as `module.name`, which must
     be leaf records: `early_lock_classes` is then the frozenset of these hot
@@ -356,11 +361,12 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
         classes = zodb.hot_classes(early_locks, early_lock_classes)
         self.early_lock_classes = None if self.isReadOnly() else classes
         self._init_intents()
+        # The commit of a connection reads the states that its transaction
+        # wrote (ADR 0070). The early locks go on `Connection` after this
+        # fix, so the methods of `LockingConnection` run it.
+        zodb._install_commit_reads()
         if self.early_lock_classes:
             zodb.install()
-        # The commit of a connection reads the states that its transaction
-        # wrote (ADR 0070).
-        zodb._install_commit_reads()
 
     # The owners of the intent locks of `zodb._IntentOwners`.
 

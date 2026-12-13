@@ -12,6 +12,8 @@ change. A ZOE storage puts the methods of `zoe.zodb` on `Connection` when it
 opens. Each test of a read fails without them.
 """
 
+import builtins
+import gc
 import logging
 
 import pytest
@@ -25,6 +27,7 @@ from ZODB.Connection import Connection
 from ZODB.MappingStorage import MappingStorage
 
 import zoe
+import zoe.reader
 import zoe.zeo
 from zoe import zodb
 
@@ -86,10 +89,31 @@ class Reader:
 
 
 class Failing(Reader):
-    """A data manager that raises in its `tpc_vote`."""
+    """A data manager that raises in one step of the two-phase commit."""
 
-    def tpc_vote(self, txn):
-        raise RuntimeError("the vote fails")
+    def _run(self, step):
+        if step == self.step:
+            raise RuntimeError(f"the {step} fails")
+
+
+class LockingDB(ZODB.DB):
+    """A database whose connections are `zoe.zodb.LockingConnection`."""
+
+    klass = zodb.LockingConnection
+
+
+def counted(storage):
+    """Count the requests of intent locks of storage. Return the list of the
+    oids of each request."""
+    calls = []
+    lock_intent = storage.lock_intent
+
+    def counting(oids, owner=None):
+        calls.append(list(oids))
+        return lock_intent(oids, owner)
+
+    storage.lock_intent = counting
+    return calls
 
 
 def contents(blob):
@@ -176,6 +200,28 @@ def test_a_changed_object_loads_its_change_and_keeps_it(db, step, key):
     assert committed(db) == {"a": 2, "b": 2}
 
 
+@pytest.mark.parametrize(
+    "get",
+    [lambda conn, oid: conn.get(oid), lambda conn, oid: conn[oid]],
+    ids=["get", "item"],
+)
+def test_a_new_object_that_left_the_cache_loads_by_its_oid_in_the_commit(db, get):
+    manager, conn, x = opened(db)
+    x["child"] = PersistentMapping(a=1)
+    manager.savepoint()
+    oid = x["child"]._p_oid
+    # The cache keeps a ghost only while another object refers to it.
+    x._p_deactivate()
+    conn.cacheMinimize()
+    gc.collect()
+    assert conn._cache.get(oid) is None
+    reader = Reader(lambda: get(conn, oid)["a"], "tpc_vote", AFTER)
+    manager.get().join(reader)
+    manager.commit()
+    assert reader.seen == [1]
+    conn.close()
+
+
 def test_the_garbage_collection_of_the_commit_makes_no_stale_read(tmp_path):
     db = ZODB.DB(zoe.Storage(str(tmp_path / "store")), cache_size=1)
     try:
@@ -220,6 +266,30 @@ def test_a_connection_of_another_storage_gets_the_fix(tmp_path):
         db.close()
 
 
+def test_a_connection_with_the_reader_of_zoe_gets_the_fix(tmp_path):
+    db = ZODB.DB(zoe.Storage(str(tmp_path / "store")))
+    zoe.reader.install(db)
+    # The pool holds the connection of the open of the database, of the
+    # class of ZODB. The next open makes a connection of the reader.
+    first = db.open()
+    try:
+        manager, conn, x = opened(db)
+        assert type(conn) is zoe.reader.Connection
+        x["child"] = new = PersistentMapping(a=1)
+        x["a"] = 2
+        manager.savepoint()
+        new._p_deactivate()
+        x._p_deactivate()
+        reader = Reader(lambda: (new["a"], x["a"]), "tpc_vote", AFTER)
+        manager.get().join(reader)
+        manager.commit()
+        assert reader.seen == [(1, 2)]
+        conn.close()
+        first.close()
+    finally:
+        db.close()
+
+
 def test_a_blob_loads_its_commit_after_the_commit_of_its_connection(tmp_path):
     storage = zoe.Storage(str(tmp_path / "store"), blob_dir=str(tmp_path / "blobs"))
     db = ZODB.DB(storage)
@@ -248,6 +318,39 @@ def test_a_blob_loads_its_commit_after_the_commit_of_its_connection(tmp_path):
         db.close()
 
 
+def test_a_blob_that_loads_in_the_vote_loads_the_commit_after_it(tmp_path):
+    storage = zoe.Storage(str(tmp_path / "store"), blob_dir=str(tmp_path / "blobs"))
+    db = ZODB.DB(storage)
+    try:
+        manager, conn, x = opened(db)
+        x["blob"] = blob = Blob(b"one")
+        manager.commit()
+        manager.begin()
+        with blob.open("w") as file:
+            file.write(b"two")
+        manager.savepoint()
+        # The commit of the savepoints gives the new file of the blob to the
+        # storage. So the vote loads the blob at the snapshot from before the
+        # transaction.
+        vote = Reader(lambda: contents(blob), "tpc_vote", AFTER)
+        finish = Reader(lambda: contents(blob), "tpc_finish", AFTER)
+        manager.get().join(vote)
+        manager.get().join(finish)
+        manager.commit()
+        assert finish.seen == [b"two"]
+        # The next transaction of the connection appends to the file of the
+        # commit.
+        manager.begin()
+        with blob.open("a") as file:
+            file.write(b"+three")
+        manager.commit()
+        conn.close()
+        with db.transaction() as other:
+            assert contents(other.root()["x"]["blob"]) == b"two+three"
+    finally:
+        db.close()
+
+
 def test_a_hot_object_loads_its_change_in_the_commit(tmp_path):
     storage = zoe.Storage(
         str(tmp_path / "store"), early_locks=True, early_lock_classes=[HOT]
@@ -264,6 +367,94 @@ def test_a_hot_object_loads_its_change_in_the_commit(tmp_path):
         assert reader.seen == [2]
         conn.close()
         assert committed(db) == {"a": 2}
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("ghost", [False, True], ids=["loaded", "ghost"])
+def test_a_hot_object_that_the_commit_wrote_loads_without_a_lock_after_it(
+    tmp_path, ghost
+):
+    storage = zoe.Storage(
+        str(tmp_path / "store"), early_locks=True, early_lock_classes=[HOT]
+    )
+    db = ZODB.DB(storage)
+    try:
+        manager, conn, x = opened(db)
+        x["a"] = 2
+        manager.savepoint()
+        if ghost:
+            x._p_deactivate()
+        calls = counted(storage)
+        # The commit releases the lock of x. Another transaction can then
+        # hold it, so a request of a data manager after the connection can
+        # wait.
+        reader = Reader(lambda: (x["a"], len(calls)), "tpc_finish", AFTER)
+        manager.get().join(reader)
+        manager.commit()
+        assert reader.seen == [(2, 0)]
+        # The next transaction loads x again, with its lock.
+        manager.begin()
+        assert x["a"] == 2
+        assert calls == [[x._p_oid]]
+        manager.abort()
+        conn.close()
+    finally:
+        db.close()
+
+
+def test_a_database_with_the_locking_connection_class_gets_the_fix(tmp_path, unpatched):
+    # A ZOE storage puts the fix on `Connection` before the early locks. So
+    # the methods of `LockingConnection` run the fix.
+    storage = zoe.Storage(
+        str(tmp_path / "store"), early_locks=True, early_lock_classes=[HOT]
+    )
+    db = LockingDB(storage)
+    try:
+        manager, conn, x = opened(db)
+        assert type(conn) is zodb.LockingConnection
+        x["child"] = new = PersistentMapping(a=1)
+        x["a"] = 2
+        manager.savepoint()
+        new._p_deactivate()
+        x._p_deactivate()
+        reader = Reader(lambda: (new["a"], x["a"]), "tpc_vote", AFTER)
+        manager.get().join(reader)
+        manager.commit()
+        assert reader.seen == [(1, 2)]
+        assert zodb._SAVEPOINT not in conn.__dict__
+        conn.close()
+        assert committed(db)["a"] == 2
+    finally:
+        db.close()
+
+
+def test_a_connection_class_that_skips_the_fix_keeps_no_savepoint_storage(
+    tmp_path, unpatched
+):
+    # A call of `install` before a ZOE storage opens puts the early locks on
+    # `Connection` first. The methods of `LockingConnection` then skip the
+    # fix, so its commit keeps the stock reads.
+    zodb.install()
+    storage = zoe.Storage(
+        str(tmp_path / "store"), early_locks=True, early_lock_classes=[HOT]
+    )
+    db = LockingDB(storage)
+    try:
+        manager, conn, x = opened(db)
+        x["a"] = 2
+        manager.savepoint()
+        reader = Reader(lambda: zodb._SAVEPOINT in conn.__dict__, "tpc_vote", AFTER)
+        manager.get().join(reader)
+        manager.commit()
+        assert reader.seen == [False]
+        # The next transaction loads x from the storage, with its lock.
+        calls = counted(storage)
+        manager.begin()
+        assert x["a"] == 2
+        assert calls == [[x._p_oid]]
+        manager.abort()
+        conn.close()
     finally:
         db.close()
 
@@ -296,42 +487,43 @@ def test_an_object_that_the_vote_resolved_loads_its_commit_after_it(db):
         assert other.root()["length"]() == 12
 
 
-def test_the_end_of_a_commit_closes_the_savepoint_storage(tmp_path):
+# The end of a commit, and the step in which a data manager after the
+# connection fails to give it, or None. A failed `commit` makes the
+# transaction call `abort` of the connection, which did not vote. A failed
+# vote makes it call `tpc_abort`.
+ENDS = [("tpc_finish", None), ("abort", "commit"), ("tpc_abort", "tpc_vote")]
+
+
+@pytest.mark.parametrize(("end", "failing"), ENDS, ids=[end for end, _ in ENDS])
+def test_each_end_of_a_commit_closes_the_savepoint_storage(tmp_path, end, failing):
     db = ZODB.DB(zoe.Storage(str(tmp_path / "store")))
     try:
         manager, conn, x = opened(db)
         stores = []
-
-        def kept():
-            store = conn.__dict__.get(zodb._SAVEPOINT)
-            stores.append(store)
-            return x["a"]
-
-        # A commit that passes.
         x["a"] = 2
         manager.savepoint()
-        x._p_deactivate()
-        manager.get().join(Reader(kept, "tpc_vote", AFTER))
-        manager.commit()
-        # A commit that fails in the vote.
-        manager.begin()
-        x["a"] = 3
-        manager.savepoint()
-        x._p_deactivate()
-        manager.get().join(Reader(kept, "tpc_vote", BEFORE))
-        manager.get().join(Failing(None, None, AFTER))
-        with pytest.raises(RuntimeError, match="the vote fails"):
+        reader = Reader(
+            lambda: stores.append(conn.__dict__.get(zodb._SAVEPOINT)), "commit", AFTER
+        )
+        manager.get().join(reader)
+        if failing is None:
             manager.commit()
-        manager.abort()
-        assert len(stores) == 2
-        assert all(store is not None and store._file.closed for store in stores)
+        else:
+            manager.get().join(Failing(None, failing, AFTER + AFTER))
+            with pytest.raises(RuntimeError, match=f"the {failing} fails"):
+                manager.commit()
+            manager.abort()
+        [store] = stores
+        assert store is not None
+        assert store._file.closed
         assert zodb._SAVEPOINT not in conn.__dict__
-        # The failed transaction left nothing in the cache.
+        # A failed transaction leaves nothing in the cache.
+        state = {"a": 2} if failing is None else {"a": 1}
         manager.begin()
-        assert x["a"] == 2
+        assert dict(x) == state
         manager.abort()
         conn.close()
-        assert committed(db) == {"a": 2}
+        assert committed(db) == state
     finally:
         db.close()
 
@@ -344,41 +536,67 @@ def test_only_a_commit_with_a_savepoint_moves_the_snapshot(tmp_path):
         manager = transaction.TransactionManager(explicit=True)
         conn = db.open(transaction_manager=manager)
         calls = []
-        stock = conn.newTransaction
+        new_transaction = conn.newTransaction
+        poll = conn._normal_storage.poll_invalidations
 
-        def counted(txn, sync=True):
-            calls.append(sync)
-            return stock(txn, sync)
+        def counted_new_transaction(txn, sync=True):
+            calls.append("newTransaction")
+            return new_transaction(txn, sync)
 
-        conn.newTransaction = counted
+        def counted_poll():
+            calls.append("poll")
+            return poll()
+
+        conn.newTransaction = counted_new_transaction
+        conn._normal_storage.poll_invalidations = counted_poll
         manager.begin()
         conn.root()["x"] = x = PersistentMapping(a=1)
         manager.commit()
-        assert calls == [True]
+        assert calls == ["newTransaction", "poll"]
+        # The commit with a savepoint polls the storage once more. It calls
+        # no `newTransaction`, so the early locks and the read sets do not
+        # end the transaction in its commit.
         manager.begin()
         x["a"] = 2
         manager.savepoint()
         manager.commit()
-        assert calls == [True, True, False]
+        assert calls == ["newTransaction", "poll"] * 2 + ["poll"]
         conn.close()
     finally:
         db.close()
 
 
+# Each patch of `Connection` in `zoe.zodb`: its class, its names, the name of
+# the dictionary of the methods that it replaced and the name of its flag.
+PATCHES = [
+    (
+        zodb._CommitConnection,
+        zodb._COMMIT_NAMES,
+        "_commit_replaced",
+        "_commit_installed",
+    ),
+    (zodb.LockingConnection, zodb._NAMES, "_replaced", "_installed"),
+    (zodb.ReadSetConnection, zodb._READ_NAMES, "_read_replaced", "_read_installed"),
+]
+
+
 @pytest.fixture
-def stock_connection(monkeypatch):
-    """Put the methods that the first install found back on `Connection`,
-    and mark the fix as not installed. The monkeypatch restores both at the
-    end of the test."""
-    for name in zodb._COMMIT_NAMES:
-        found = (
-            zodb._commit_replaced[name]
-            if zodb._commit_installed
-            else getattr(Connection, name)
-        )
-        monkeypatch.setattr(Connection, name, found)
-    monkeypatch.setattr(zodb, "_commit_installed", False)
-    monkeypatch.setattr(zodb, "_commit_replaced", dict(zodb._commit_replaced))
+def unpatched(monkeypatch):
+    """Put the methods of ZODB back on `Connection`, and mark each patch of
+    `zoe.zodb` as not installed. Return the methods of ZODB that the fix
+    replaces. The monkeypatch restores all at the end of the test."""
+    replaced = {}
+    for klass, names, saved, _ in PATCHES:
+        for name in names:
+            replaced[klass.__dict__[name]] = getattr(zodb, saved)[name]
+    for name in {name for _, names, _, _ in PATCHES for name in names}:
+        method = getattr(Connection, name)
+        while method in replaced:
+            method = replaced[method]
+        monkeypatch.setattr(Connection, name, method)
+    for _, _, saved, flag in PATCHES:
+        monkeypatch.setattr(zodb, saved, dict(getattr(zodb, saved)))
+        monkeypatch.setattr(zodb, flag, False)
     return {name: getattr(Connection, name) for name in zodb._COMMIT_NAMES}
 
 
@@ -388,9 +606,7 @@ def patched():
 
 
 @pytest.mark.parametrize("kind", ["process", "native", "asyncio"])
-def test_a_zoe_storage_installs_the_fix_once_when_it_opens(
-    tmp_path, stock_connection, kind
-):
+def test_a_zoe_storage_installs_the_fix_once_when_it_opens(tmp_path, unpatched, kind):
     path = tmp_path / "store"
     if kind == "process":
         zoe.Storage(str(path)).close()
@@ -403,20 +619,39 @@ def test_a_zoe_storage_installs_the_fix_once_when_it_opens(
                 ).close()
     assert {n: getattr(Connection, n) for n in zodb._COMMIT_NAMES} == patched()
     # The second open does not wrap the methods again.
-    assert zodb._commit_replaced == stock_connection
+    assert zodb._commit_replaced == unpatched
 
 
 def test_an_unknown_zodb_keeps_the_stock_connection_and_logs_one_warning(
-    tmp_path, stock_connection, monkeypatch, caplog
+    tmp_path, unpatched, monkeypatch, caplog
 ):
     monkeypatch.setattr(zodb, "_zodb_version", lambda: "7.0")
     with caplog.at_level(logging.WARNING, logger="zoe.zodb"):
         zoe.Storage(str(tmp_path / "store")).close()
         zoe.Storage(str(tmp_path / "store")).close()
-    assert {n: getattr(Connection, n) for n in zodb._COMMIT_NAMES} == stock_connection
+    assert {n: getattr(Connection, n) for n in zodb._COMMIT_NAMES} == unpatched
     warnings = [r for r in caplog.records if "ADR 0070" in r.getMessage()]
     assert len(warnings) == 1
     assert "ZODB 7.0" in warnings[0].getMessage()
+
+
+def test_the_install_puts_the_keep_of_the_savepoint_storage_last(
+    unpatched, monkeypatch
+):
+    # A commit on another thread can run while the install changes
+    # `Connection`. When it keeps its savepoint storage, it runs the methods
+    # that release it.
+    names = []
+
+    def recorded(obj, name, value):
+        if obj is Connection:
+            names.append(name)
+        builtins.setattr(obj, name, value)
+
+    monkeypatch.setattr(zodb, "setattr", recorded, raising=False)
+    zodb._install_commit_reads()
+    assert sorted(names) == sorted(zodb._COMMIT_NAMES)
+    assert names[-1] == "_commit_savepoint"
 
 
 @pytest.mark.parametrize(
@@ -425,15 +660,20 @@ def test_an_unknown_zodb_keeps_the_stock_connection_and_logs_one_warning(
         ("5.8.1", False),
         ("6.0", True),
         ("6.0.1", True),
+        ("6.0.2", False),
+        ("6.1", True),
+        ("6.2", True),
+        ("6.3", True),
         ("6.4", True),
-        ("6.4.dev0", True),
+        ("6.4.dev0", False),
+        ("6.4.1", False),
         ("6.5", False),
         ("7.0", False),
         (None, False),
         ("unknown", False),
     ],
 )
-def test_the_fix_knows_the_releases_from_6_0_to_6_4(version, known):
+def test_the_fix_knows_only_the_releases_whose_code_it_read(version, known):
     assert zodb._known_zodb(version) is known
 
 

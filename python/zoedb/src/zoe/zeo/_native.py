@@ -633,13 +633,14 @@ class _NativeClientStorage(zodb._IntentOwners, ClientStorage):
         self._cache = _NativeCache(self._native, cache_size, cache_path)
         self._native_ready.set()
         self._init_intents()
+        # The commit of a connection reads the states that its transaction
+        # wrote (ADR 0070). The early locks go on `Connection` after this
+        # fix, so the methods of `LockingConnection` run it.
+        zodb._install_commit_reads()
         if self._early_lock_classes:
             zodb.install()
         if self.read_sets > 0:
             zodb.install_read_sets()
-        # The commit of a connection reads the states that its transaction
-        # wrote (ADR 0070).
-        zodb._install_commit_reads()
         try:
             if wait:
                 # The connect and the verification of a cache file share one
