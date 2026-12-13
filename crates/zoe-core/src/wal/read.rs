@@ -48,6 +48,22 @@ fn record(oid: Oid, tid: Tid, bytes: &[u8], frames: &Frames) -> Result<Record> {
     })
 }
 
+/// Verify the record frame `bytes` that `tid` wrote for `oid` and return
+/// the length of its data, without a decode of its payload.
+fn data_len(oid: Oid, tid: Tid, bytes: &[u8], frames: &Frames) -> Result<u64> {
+    let key = format::record_key(oid, tid);
+    let len = frames
+        .data_len(KeySpace::Records, &key, bytes)
+        .map_err(|e| {
+            refused(
+                e,
+                &format!("record of oid {oid:?}, tid {tid:?}"),
+                ZoeError::CorruptRecord { oid, tid },
+            )
+        })?;
+    Ok(len as u64)
+}
+
 /// Return the error for a frame that `Frames::decode` refused: a frame of
 /// a newer format is a format error, a sealed frame of a store opened
 /// without its key is `KeyRequired`, any other refusal is `corrupt`.
@@ -594,6 +610,26 @@ impl Backend for Logged {
             return Ok(Some((row, records)));
         }
         core.redb.txn_records(tid)
+    }
+
+    fn txn_data_lens(&self, tid: Tid) -> Result<Vec<(Oid, u64)>> {
+        let core = &self.core;
+        // A whole commit comes from one source: the unfolded table, else
+        // the tables.
+        if let Some((p, table)) = core.view()
+            && let Some((entry, commit)) = table.commit(tid, p)
+        {
+            let mut lens = Vec::with_capacity(commit.records);
+            for op in &entry.ops[commit.ops.clone()] {
+                if op.kind == OpKind::Record {
+                    let len = data_len(op.oid, tid, entry.frame(op), self.frames())?;
+                    lens.push((op.oid, len));
+                }
+            }
+            lens.sort_unstable_by_key(|&(oid, _)| oid);
+            return Ok(lens);
+        }
+        core.redb.txn_data_lens(tid)
     }
 
     fn sync(&self) -> Result<()> {
