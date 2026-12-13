@@ -152,7 +152,7 @@ ZOE-344 builds sections 1 to 11. The amendment of `history` (section 6) is a cha
 - the tests of the repository of CMFEditions against the backend, as a suite of its API;
 - `test_versioning.py` on `zoe.Storage` and through `zoe serve` with the native client, and the refusal of the asyncio client by the import step.
 
-Its harness runs them with `versioning` in `ZOE_PLONE_BACKENDS`: `just plone zoe backends` sets `locking` only.
+Its harness runs them with `versioning` in `ZOE_PLONE_BACKENDS`: `just plone zoe backends` sets `locking` only. `test_versioned_saves.py` gives the site of each of its tests the tools of the backend itself, with `install_site`, and its assertions stay unchanged. So it passes in `just plone zoe backends` too.
 
 ## Consequences
 
