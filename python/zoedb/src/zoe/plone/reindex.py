@@ -14,7 +14,9 @@ When a database opens with the backend installed, each process starts one
 thread, `zoe.plone.reindex`: the drain. It takes each database of the root
 database whose storage has KV namespaces and takes writes. Every
 `SITES_EVERY` seconds, and at its start, it finds the sites and writes the
-marker of each store whose marker does not hold them. Every `POLL` seconds,
+marker of each store whose marker does not hold them. When the object of a
+key is in no site that it knows, it finds the sites again at once, at most
+once a pass, and tries the key again. Every `POLL` seconds,
 it reads at most `BATCH` keys of each queue. It opens a connection only
 when a key waits. For each key, in a transaction of its own on the thread,
 it loads the object by its oid. It finds the site whose catalog holds the
@@ -271,6 +273,10 @@ class _Skip(Exception):
     """The object of a key cannot be reindexed: the key goes."""
 
 
+class _NoSite(_Skip):
+    """The object of a key is in no site that the drain knows."""
+
+
 def _content(app, sites, jar, key):
     """Return the object of `key` in the connection `jar`, wrapped from
     `app`, and its site. Raise `_Skip` when the object is gone, is not at
@@ -301,7 +307,7 @@ def _content(app, sites, jar, key):
                 return found, site
     if moved:
         raise _Skip("is not at its path in the catalog")
-    raise _Skip("is no content of a site")
+    raise _NoSite("is no content of a site")
 
 
 class _Drain(threading.Thread):
@@ -316,6 +322,8 @@ class _Drain(threading.Thread):
         # `time.monotonic()`, or None before the first search.
         self._paths = []
         self._found = None
+        # Tell if the pass searched the sites.
+        self._searched = False
         # The failures of the keys, by the name of the database and the key:
         # the count and the time of the next try from `time.monotonic()`.
         self._failures = {}
@@ -353,9 +361,11 @@ class _Drain(threading.Thread):
         stores = _stores(self.root)
         if not stores:
             return
+        self._searched = False
         if self._found is None or time.monotonic() - self._found > SITES_EVERY:
             self._paths = self._mark(stores)
             self._found = time.monotonic()
+            self._searched = True
         work = [(db, keys) for db in stores if (keys := self._scan(db))]
         if not work:
             return
@@ -436,6 +446,29 @@ class _Drain(threading.Thread):
                     del self._failures[each]
         return keys
 
+    def _content(self, app, sites, jar, key):
+        """Return the object of `key` and its site, as `_content` does.
+        When the object is in no site of `sites`, search the sites again,
+        once a pass, and try again: a site can be new since the last
+        search. The search updates `sites`."""
+        try:
+            return _content(app, sites, jar, key)
+        except _NoSite:
+            if self._searched:
+                raise
+        self._searched = True
+        found = _sites(app)
+        sites.clear()
+        sites.update(found)
+        paths = sorted(found)
+        if paths == self._paths:
+            self._found = time.monotonic()
+        else:
+            # The next pass writes the paths in the markers.
+            self._paths = paths
+            self._found = None
+        return _content(app, sites, jar, key)
+
     def _one(self, app, context, sites, name, jar, key):
         """Reindex the object of `key` of the database `name`, and delete
         the key, in a transaction of its own."""
@@ -447,7 +480,7 @@ class _Drain(threading.Thread):
         queue = zoe.kv.Namespace(jar, "durable", NAMESPACE)
         try:
             try:
-                obj, site = _content(app, sites, jar, key)
+                obj, site = self._content(app, sites, jar, key)
             except _Skip as skip:
                 queue.delete(key)
                 transaction.commit()

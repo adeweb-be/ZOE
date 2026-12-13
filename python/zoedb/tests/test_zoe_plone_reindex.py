@@ -22,6 +22,9 @@ The test checks:
   the catalog, and goes;
 - the key of a missing oid goes, with a log line;
 - the key of an object that is no content of a site goes, with a log line;
+- the key of an object of a site that is new since the last search of the
+  sites is reindexed, not dropped: the drain searches the sites again, once
+  for a pass with many such keys;
 - the key of an object that traversal finds by acquisition at the old
   path of its catalog entry goes, with a log line, and the object gets no
   entry at another path;
@@ -513,3 +516,57 @@ def test_an_edit_during_the_reindex_keeps_its_key_in_another_database(two):
     wait_for(lambda: not queued(other), "empty the queue")
     assert TITLES == ["first", "second"]
     assert oid not in queued(other)
+
+
+def test_the_key_of_an_object_of_a_new_site_is_reindexed(db, caplog):
+    caplog.set_level(logging.WARNING, logger="zoe.plone.reindex")
+    start(db)
+    wait_for(lambda: marker(db) is not None, "write the marker")
+    assert json.loads(marker(db)) == {"sites": ["/site"]}
+    # A site comes after the search of the drain, with a content object.
+    with db.transaction() as conn:
+        app = conn.root()["Application"]
+        app._setObject("other", Site("other"), set_owner=False)
+        other = app["other"]
+        other._setObject("portal_catalog", Catalog("portal_catalog"), set_owner=False)
+        other._setObject("doc-9", Content("doc-9", "uid-9"), set_owner=False)
+        other.portal_catalog.uids["uid-9"] = "/other/doc-9"
+    (new,) = stage(db, "other/doc-9")
+    wait_for(lambda: not queued(db), "empty the queue")
+    assert CALLS == [("/other/doc-9", ("Title", "UID"))]
+    assert not logged(caplog, oid_repr(new)), caplog.records
+    # The next pass writes the new site in the marker.
+    wait_for(
+        lambda: json.loads(marker(db)) == {"sites": ["/other", "/site"]},
+        "write the new site in the marker",
+    )
+
+
+def test_a_pass_with_many_keys_outside_the_sites_searches_the_sites_once(
+    db, caplog, monkeypatch
+):
+    caplog.set_level(logging.WARNING, logger="zoe.plone.reindex")
+    searches = []
+    search = reindex._sites
+
+    def counted(app):
+        searches.append(time.monotonic())
+        return search(app)
+
+    monkeypatch.setattr(reindex, "_sites", counted)
+    start(db)
+    wait_for(lambda: marker(db) is not None, "write the marker")
+    assert len(searches) == 1
+    # Three objects with no site, in one commit, so in one pass.
+    staged = stage(db, "loose", "site", "site/portal_catalog")
+    wait_for(lambda: not queued(db), "empty the queue")
+    for oid in staged:
+        wait_for(
+            lambda oid=oid: logged(caplog, oid_repr(oid), "no content of a site"),
+            "log the key",
+        )
+    assert CALLS == []
+    # The pass searched the sites once more, and the sites did not change.
+    assert len(searches) == 2
+    time.sleep(0.3)
+    assert len(searches) == 2
