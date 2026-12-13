@@ -347,13 +347,28 @@ fn an_anonymous_principal_never_receives_a_restricted_passage() {
     );
     assert_eq!(miss["hit"], false, "{miss}");
 
-    // A citation that the principal may not see is refused.
-    let mut forged = citation.clone();
-    forged["path"] = json!("/site/private");
-    forged["uid"] = json!("uid-private");
-    forged["oid"] = json!("0x04");
-    forged["rid"] = json!(2);
-    assert!(store(&forged)["error"].is_string());
+    // A citation of a row that the principal may not see is refused, and
+    // so is a visible path with the rid of a hidden row. Each refusal has
+    // the same text.
+    let mut hidden = citation.clone();
+    hidden["path"] = json!("/site/private");
+    hidden["uid"] = json!("uid-private");
+    hidden["oid"] = json!("0x04");
+    hidden["rid"] = json!(2);
+    let mut borrowed = citation.clone();
+    borrowed["rid"] = json!(2);
+    let mut moved = citation.clone();
+    moved["oid"] = json!("0x05");
+    let refusals: Vec<Value> = [hidden, borrowed, moved]
+        .iter()
+        .map(|forged| store(forged)["error"].clone())
+        .collect();
+    assert!(
+        refusals[0]
+            .as_str()
+            .is_some_and(|t| t.starts_with("citation 0 does not hold"))
+    );
+    assert!(refusals.iter().all(|r| *r == refusals[0]), "{refusals:?}");
 
     // A commit of the cited object: no hit after it.
     let serial = u64::from_str_radix(
@@ -410,6 +425,7 @@ fn an_anonymous_principal_never_receives_a_restricted_passage() {
     let before = json!({"query": "budget", "as_of": citation["tid"]});
     let none = call(&rt, &session, "search", before);
     assert_eq!(none["results"], json!([]), "{none}");
+    assert_eq!(none["count"], Value::Null, "{none}");
 
     drop(session);
     server.stop();

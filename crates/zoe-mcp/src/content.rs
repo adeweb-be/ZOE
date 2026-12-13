@@ -321,16 +321,19 @@ impl Call<'_> {
                 && !row
                     .uid
                     .as_ref()
-                    .is_some_and(|uid| now.contains(&(uid.clone(), row.path.clone())))
+                    .is_some_and(|uid| now.contains(&(uid.clone(), row.path.clone(), row.rid)))
             {
                 continue;
             }
             results.push(self.result(catalog, tid, row)?);
         }
+        // The count of an older tid holds rows that the principal no
+        // longer sees, so the result gives none.
+        let count = now.is_none().then_some(hits.count);
         Ok(json!({
             "tid": tid_repr(tid),
             "mode": "bm25",
-            "count": hits.count,
+            "count": count,
             "results": results,
         }))
     }
@@ -394,14 +397,14 @@ impl Call<'_> {
         clauses
     }
 
-    /// Return the pairs of a UID and a path of the rows of `uids` that the
+    /// Return the UID, the path and the rid of each row of `uids` that the
     /// principal sees at `tid`.
     fn visible(
         &self,
         catalog: Oid,
         tid: Tid,
         uids: &[String],
-    ) -> Result<BTreeSet<(String, String)>, String> {
+    ) -> Result<BTreeSet<(String, String, i32)>, String> {
         if uids.is_empty() {
             return Ok(BTreeSet::new());
         }
@@ -422,38 +425,45 @@ impl Call<'_> {
         Ok(hits
             .rows
             .into_iter()
-            .filter_map(|row| row.uid.map(|uid| (uid, row.path)))
+            .filter_map(|row| row.uid.map(|uid| (uid, row.path, row.rid)))
             .collect())
     }
 
-    /// Check the citations of `cited` at the last published tid: each
-    /// cited row is visible with its path, each oid has the cited serial,
-    /// and each passage is the same slice of the live text. Return the
-    /// tid, or the reason of the first failure.
-    fn check(&self, cited: &[Cited]) -> Result<Tid, String> {
-        let catalog = self.catalog()?;
+    /// Check the citations of `cited` at the last published tid: the
+    /// principal sees each cited row with its UID, its path and its rid,
+    /// each oid has the cited serial, and each passage is the same slice
+    /// of the live text. Return the tid, or the number of the first
+    /// citation that does not hold. The check of the rows comes first, so
+    /// no read of a row that the principal does not see takes place.
+    fn check(&self, cited: &[Cited]) -> Result<Tid, usize> {
         let tid = self.content.catalog.published();
+        let catalog = self.catalog().map_err(|_| 0usize)?;
         let uids: Vec<String> = cited.iter().map(|c| c.uid.clone()).collect();
-        let visible = self.visible(catalog, tid, &uids)?;
-        for c in cited {
-            if !visible.contains(&(c.uid.clone(), c.path.clone())) {
-                return Err(format!("{} is not visible at {}", c.path, tid_repr(tid)));
+        let visible = self.visible(catalog, tid, &uids).map_err(|_| 0usize)?;
+        for (n, c) in cited.iter().enumerate() {
+            if !visible.contains(&(c.uid.clone(), c.path.clone(), c.rid)) {
+                return Err(n);
             }
+        }
+        for (n, c) in cited.iter().enumerate() {
             let serial = self
                 .target
                 .read(|source| source.load_before(c.oid, next(tid)))
-                .map_err(|e| e.to_string())?
+                .ok()
+                .flatten()
                 .map(|(_, serial)| serial);
             if serial != Some(c.serial) {
-                return Err(format!("{} changed after the citation", oid_repr(c.oid)));
+                return Err(n);
             }
             let text = self
                 .content
                 .catalog
-                .text(catalog, TEXT_INDEX, c.rid, next(tid))?
+                .text(catalog, TEXT_INDEX, c.rid, next(tid))
+                .ok()
+                .flatten()
                 .unwrap_or_default();
             if text.get(c.start..c.end) != Some(c.text.as_str()) {
-                return Err(format!("the passage of {} changed", c.path));
+                return Err(n);
             }
         }
         Ok(tid)
@@ -480,10 +490,12 @@ impl Call<'_> {
                     "citations": found.citations.iter().map(Cited::json).collect::<Vec<_>>(),
                 }))
             }
-            Err(reason) => {
+            // A stale entry is a miss for the agent: the reply does not
+            // tell which citation no longer holds.
+            Err(_) => {
                 answers.counts.stale();
                 answers.remove(found.id);
-                Ok(json!({"hit": false, "dropped": reason}))
+                Ok(json!({"hit": false}))
             }
         }
     }
@@ -509,47 +521,58 @@ impl Call<'_> {
             let Value::Object(item) = item else {
                 return Err("a citation is an object".to_owned());
             };
-            let path = string(item, "path")?.ok_or("a citation has a path")?;
-            let uid = string(item, "uid")?.ok_or("a citation has a uid")?;
             let oid = parse_oid(&string(item, "oid")?.ok_or("a citation has an oid")?)
                 .map_err(|e| e.to_string())?;
             let serial = parse_tid(&string(item, "serial")?.ok_or("a citation has a serial")?)
                 .map_err(|e| e.to_string())?;
-            let rid = integer(item, "rid")?;
-            let rid = i32::try_from(rid).map_err(|_| "rid is a signed 32-bit int")?;
-            let start = usize::try_from(integer(item, "start")?).map_err(|_| "a bad start")?;
-            let end = usize::try_from(integer(item, "end")?).map_err(|_| "a bad end")?;
-            // The path leads to the cited oid at the last published tid.
+            let rid = i32::try_from(integer(item, "rid")?).map_err(|_| "rid is an i32")?;
+            cited.push(Cited {
+                path: string(item, "path")?.ok_or("a citation has a path")?,
+                uid: string(item, "uid")?.ok_or("a citation has a uid")?,
+                oid,
+                serial,
+                rid,
+                start: usize::try_from(integer(item, "start")?).map_err(|_| "a bad start")?,
+                end: usize::try_from(integer(item, "end")?).map_err(|_| "a bad end")?,
+                text: String::new(),
+            });
+        }
+        // Each refusal has one text, whatever the cause, so a refusal
+        // tells nothing of a row or an object that the principal does not
+        // see.
+        let refuse = |n: usize| {
+            answers.counts.refused();
+            format!("citation {n} does not hold at {}", tid_repr(tid))
+        };
+        let uids: Vec<String> = cited.iter().map(|c| c.uid.clone()).collect();
+        let visible = self.visible(catalog, tid, &uids)?;
+        for (n, c) in cited.iter().enumerate() {
+            if !visible.contains(&(c.uid.clone(), c.path.clone(), c.rid)) {
+                return Err(refuse(n));
+            }
+        }
+        // Only now, for rows that the principal sees: the path leads to
+        // the cited oid, and the offsets give the passage.
+        for (n, c) in cited.iter_mut().enumerate() {
             let object = self
                 .target
-                .read(|source| source.as_of(tid).resolve(&path))
-                .map_err(|e| e.to_string())?;
-            if object.oid != oid {
-                return Err(format!("{path} does not lead to {}", oid_repr(oid)));
+                .read(|source| source.as_of(tid).resolve(&c.path))
+                .map_err(|_| refuse(n))?;
+            if object.oid != c.oid {
+                return Err(refuse(n));
             }
             let text = self
                 .content
                 .catalog
-                .text(catalog, TEXT_INDEX, rid, next(tid))?
+                .text(catalog, TEXT_INDEX, c.rid, next(tid))?
                 .unwrap_or_default();
             let passage = text
-                .get(start..end)
-                .filter(|_| start < end)
-                .ok_or_else(|| format!("the offsets of the passage of {path} are not valid"))?;
-            cited.push(Cited {
-                path,
-                uid,
-                oid,
-                serial,
-                rid,
-                start,
-                end,
-                text: passage.to_owned(),
-            });
+                .get(c.start..c.end)
+                .filter(|_| c.start < c.end)
+                .ok_or_else(|| refuse(n))?;
+            c.text = passage.to_owned();
         }
-        let tid = self
-            .check(&cited)
-            .inspect_err(|_| answers.counts.refused())?;
+        let tid = self.check(&cited).map_err(refuse)?;
         answers.store(self.principal, &question, answer, tid, cited);
         Ok(json!({"stored": true, "tid": tid_repr(tid)}))
     }
