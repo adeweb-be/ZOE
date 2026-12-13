@@ -152,6 +152,17 @@ pub(crate) fn decode(codec: Codec, stored: &[u8]) -> Result<Cow<'_, [u8]>, Frame
     }
 }
 
+/// Return the length of the data that `decode` gives for the payload
+/// `stored` of the codec `codec`, without a decode. A payload of
+/// `Codec::None` is the data. A zstd payload states the data length in the
+/// header of its frame, and the checks of `decode` on that header apply.
+pub(crate) fn data_len(codec: Codec, stored: &[u8]) -> Result<usize, FrameError> {
+    match codec {
+        Codec::None => Ok(stored.len()),
+        Codec::Zstd => zstd_data_len(stored),
+    }
+}
+
 #[cfg(feature = "testing")]
 thread_local! {
     /// The number of zstd compressions of this thread.
@@ -339,6 +350,18 @@ mod tests {
         let (codec, payload) = encode(&data, Compression::None);
         assert_eq!(codec, Codec::None);
         assert!(matches!(payload, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn data_len_gives_the_length_of_the_decoded_data() {
+        for data in [repetitive(1 << 16), noise(4096), b"x".to_vec(), Vec::new()] {
+            for compression in [Compression::None, Compression::Zstd { level: 3 }] {
+                let (codec, stored) = encode(&data, compression);
+                assert_eq!(data_len(codec, &stored), Ok(data.len()));
+            }
+        }
+        // A zstd payload that states no length is refused, as by `decode`.
+        assert_eq!(data_len(Codec::Zstd, b"not zstd"), Err(FrameError::Payload));
     }
 
     #[test]

@@ -92,6 +92,6 @@ def test_an_extension_that_does_not_unpickle_adds_no_key(tmp_path):
         storage.tpc_finish(txn)
         (entry,) = storage.undoLog(0, 5)
         assert entry["description"] == b"odd"
-        assert sorted(entry) == ["description", "id", "time", "user_name"]
+        assert sorted(entry) == ["description", "id", "size", "time", "user_name"]
     finally:
         storage.close()

@@ -491,6 +491,30 @@ impl Frames {
         self.check(space, key, bytes).map(drop)
     }
 
+    /// Verify the frame of the row `key` of `space` as `decode` does, and
+    /// return the length of the data that `decode` gives, without a decode
+    /// of the payload. A zstd payload states that length in the header of
+    /// its zstd frame. A sealed payload opens first, because the seal
+    /// authenticates it, and gives that length after the open. The call
+    /// reads no field that the format does not have.
+    pub(crate) fn data_len(
+        &self,
+        space: KeySpace,
+        key: &[u8],
+        bytes: &[u8],
+    ) -> Result<usize, FrameError> {
+        let (frame, payload) = self.check(space, key, bytes)?;
+        match &self.seal {
+            Seal::Plain => codec::data_len(frame.codec, payload),
+            Seal::Key(frames) => {
+                let aad = seal::frame_associated_data(space, key, bytes[..24].try_into().unwrap());
+                let opened = frames.open(&aad, payload).ok_or(FrameError::Seal)?;
+                codec::data_len(frame.codec, &opened)
+            }
+            Seal::Locked => Err(FrameError::KeyRequired),
+        }
+    }
+
     /// Check the header and the checksum of a frame, its flag against the
     /// seal of the frames, and its branch id. Return the frame with the
     /// stored payload in `data`, and the stored payload.
@@ -1107,6 +1131,27 @@ mod tests {
         assert_eq!(read.stored_len, frame.len() - HEADER_LEN);
         assert!(read.stored_len * 10 < pickle().len(), "{}", read.stored_len);
         assert_eq!(&read.data[..], &pickle()[..]);
+    }
+
+    #[test]
+    fn the_data_length_of_a_frame_is_the_length_of_its_decoded_data() {
+        let frames = Frames::plain(MAIN_BRANCH);
+        let plain = encode_frame(KeySpace::Records, &key(), MAIN_BRANCH, Tid(7), b"pickle");
+        let deletion = encode_frame(KeySpace::Records, &key(), MAIN_BRANCH, Tid(7), b"");
+        for frame in [plain, deletion, compressed()] {
+            let read = decode_frame(KeySpace::Records, &key(), &frame).unwrap();
+            assert_eq!(
+                frames.data_len(KeySpace::Records, &key(), &frame),
+                Ok(read.data.len())
+            );
+            // The checks of `decode` apply: a flipped bit fails the checksum.
+            let mut bad = frame.clone();
+            *bad.last_mut().unwrap() ^= 1;
+            assert_eq!(
+                frames.data_len(KeySpace::Records, &key(), &bad),
+                Err(FrameError::Checksum)
+            );
+        }
     }
 
     #[test]
