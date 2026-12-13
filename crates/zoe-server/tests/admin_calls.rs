@@ -34,9 +34,7 @@ use zoe_server::serve::{ServeOptions, Server, StorageOptions};
 
 mod common;
 
-use common::{
-    Conn, Value, assert_exit, fresh_dir, new_oids, p64, record, spawn_lock, u64_of, zoe,
-};
+use common::{Conn, Value, assert_exit, fresh_dir, new_oids, p64, record, spawn_lock, u64_of, zoe};
 
 /// The longest wait of a test for the server.
 const WAIT: Duration = Duration::from_secs(60);
@@ -523,7 +521,14 @@ fn zoe_admin_clients_and_zoe_admin_locks_print_the_replies_of_the_port() {
     let mut holders = Vec::new();
     for (args, env) in [
         (
-            vec!["admin", "clients", "--admin", &address, "--storage-name", "1"],
+            vec![
+                "admin",
+                "clients",
+                "--admin",
+                &address,
+                "--storage-name",
+                "1",
+            ],
             &[][..],
         ),
         (vec!["admin", "clients", "--admin", &address], &[][..]),
@@ -611,10 +616,21 @@ fn zoe_admin_clients_and_zoe_admin_locks_fail_as_the_other_admin_commands() {
         assert_eq!(status, 404, "{body}");
         let reply: Json = serde_json::from_str(&body).unwrap();
         let output = zoe(
-            &["admin", call, "--admin", &address, "--storage-name", "nothing"],
+            &[
+                "admin",
+                call,
+                "--admin",
+                &address,
+                "--storage-name",
+                "nothing",
+            ],
             &[],
         );
-        assert_exit(&output, 1, &format!("zoe admin {call} of an unknown storage"));
+        assert_exit(
+            &output,
+            1,
+            &format!("zoe admin {call} of an unknown storage"),
+        );
         assert!(output.stdout.is_empty(), "{}", text(&output.stdout));
         assert_eq!(
             text(&output.stderr),
@@ -629,7 +645,11 @@ fn zoe_admin_clients_and_zoe_admin_locks_fail_as_the_other_admin_commands() {
     // message of a failed connect, as it ends `zoe admin resume`.
     server.stop();
     let resume = zoe(&["admin", "resume", "--admin", &address], &[]);
-    assert_exit(&resume, 1, "zoe admin resume on a port that does not answer");
+    assert_exit(
+        &resume,
+        1,
+        "zoe admin resume on a port that does not answer",
+    );
     let failed = text(&resume.stderr);
     assert!(
         failed.starts_with(&format!("zoe admin: the admin port {address}: ")),
