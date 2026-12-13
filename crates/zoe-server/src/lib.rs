@@ -18,6 +18,9 @@
 
 #[cfg(feature = "serve")]
 mod admin;
+// The hook of the tests that holds a read of the table of the clients.
+#[cfg(feature = "sim")]
+pub use admin::{TableHook, table_hook};
 pub mod cli;
 pub mod conflicts;
 mod defaults;

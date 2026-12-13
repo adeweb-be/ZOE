@@ -71,7 +71,8 @@ pub const PACK_BATCH: usize = 1_000;
 const NO_WINDOW: &str = "the store has no retention window at its pack watermark: a revert \
      gives back only the window of the last pack";
 
-/// A panel of the operations screen that writes.
+/// A panel of the operations screen that writes, on a folder or on a
+/// server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Write {
     /// A pack of the store.
@@ -82,6 +83,10 @@ pub enum Write {
     Dump,
     /// The rename of classes.
     Rename,
+    /// The drain of a storage of a server ([`crate::admin::drain`]).
+    Drain,
+    /// The resume of a storage of a server ([`crate::admin::resume`]).
+    Resume,
 }
 
 impl Write {
@@ -92,6 +97,8 @@ impl Write {
             Write::Revert => "revert",
             Write::Dump => "dump",
             Write::Rename => "rename",
+            Write::Drain => "drain",
+            Write::Resume => "resume",
         }
     }
 }

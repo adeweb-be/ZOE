@@ -25,7 +25,7 @@ use crate::protocol::message::{self, Call};
 use crate::protocol::method::{self, Op};
 use crate::protocol::negotiation;
 use crate::protocol::sending::{Parts, Sending};
-use crate::protocol::status::Stats;
+use crate::protocol::status::{Clients, Listed, Showing, Stats};
 use crate::protocol::{NamedStorage, Stopping};
 
 /// The longest client label that a log line takes, in characters.
@@ -83,6 +83,9 @@ struct Registration {
     /// The place of the connection in the maintenance state of the
     /// storage. A drain closes the connection through it.
     _joined: Joined,
+    /// The place of the connection in the table of the clients of the
+    /// storage, which the admin calls read.
+    listed: Listed,
 }
 
 /// The state of one connection that all its calls share. The calls that
@@ -109,6 +112,8 @@ pub(crate) struct Session {
     /// True when the client may register read-only only, as the holder of
     /// a certificate of the read-only client CA.
     pub(super) read_only_client: bool,
+    /// The address of the peer, for the table of the clients, or `None`.
+    peer: Option<String>,
 }
 
 impl Session {
@@ -126,7 +131,24 @@ impl Session {
             stopping,
             lock_cancel: LockCancel::new(),
             read_only_client: false,
+            peer: None,
         }
+    }
+
+    /// Show `peer` as the address of the connection in the table of the
+    /// clients of the storage.
+    pub(crate) fn peer(mut self, peer: &str) -> Self {
+        self.peer = Some(peer.to_owned());
+        self
+    }
+
+    /// Show a new transaction of the connection in the table of the
+    /// clients, open from now. A session that did not register shows
+    /// none. The drop of the returned value ends the transaction.
+    pub(super) fn show_transaction(&self) -> Option<Showing> {
+        self.registration
+            .get()
+            .map(|registration| registration.listed.begin())
     }
 
     /// End the lock wait of the vote of the session, and each later one.
@@ -285,6 +307,9 @@ impl Session {
                 // An empty label gives the address of the peer back.
                 *self.label.lock().unwrap_or_else(PoisonError::into_inner) =
                     Some(client_label(label)).filter(|label| !label.trim().is_empty());
+                if let Some(registration) = self.registration.get() {
+                    registration.listed.label(self.label());
+                }
                 Value::Nil
             }),
             Op::GetTid => self.get_tid(args),
@@ -486,11 +511,19 @@ impl Session {
             .ok_or_else(|| Fault::maintenance(&self.storage.name))?;
         // The client gets the invalidation of each commit after this tid.
         let (client, published) = self.storage.invalidations.subscribe(self.sending.clone());
+        // The admin calls list the connection from now on.
+        let listed = Clients::add(
+            &self.storage.stats,
+            self.peer.as_deref(),
+            read_only,
+            self.label(),
+        );
         let registration = Registration {
             client,
             read_only,
             extensions,
             _joined: joined,
+            listed,
         };
         if self.registration.set(registration).is_err() {
             self.storage.invalidations.unsubscribe(client);

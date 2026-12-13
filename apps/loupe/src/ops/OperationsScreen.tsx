@@ -3,11 +3,10 @@
 // and shows its report. A panel that writes needs expert mode and a typed
 // confirmation. A panel that reads changes no byte of the store.
 
-import { useState } from "react";
-
 import { folderState } from "../api";
-import { type MessageKey, t } from "../i18n";
+import type { MessageKey } from "../i18n";
 import { BackupPanel } from "./Backup";
+import { Panels } from "./common";
 import { ExportPanel } from "./Export";
 import { ForkPanel } from "./Fork";
 import { IntegrityPanel } from "./Integrity";
@@ -53,8 +52,6 @@ export function OperationsScreen({
   onFork,
   onError,
 }: Props) {
-  const [panel, setPanel] = useState<Panel>("integrity");
-
   /**
    * Read the mode and the last tid of the folder after a panel that
    * writes, whatever its outcome, and show them. A pack that stopped, or
@@ -88,37 +85,5 @@ export function OperationsScreen({
     }
   };
 
-  return (
-    <div className="space ops">
-      <nav className="screens" role="tablist" aria-label={t("ops.label")}>
-        {PANELS.map(([name, title]) => (
-          <button
-            key={name}
-            type="button"
-            role="tab"
-            data-testid="ops-tab"
-            data-panel={name}
-            aria-selected={panel === name}
-            onClick={() => setPanel(name)}
-          >
-            {t(title)}
-          </button>
-        ))}
-      </nav>
-      {/* Each panel stays mounted, so a move between the tabs keeps its
-          reports. */}
-      {PANELS.map(([name, title]) => (
-        <section
-          key={name}
-          role="tabpanel"
-          aria-label={t(title)}
-          data-testid="ops-panel"
-          data-panel={name}
-          hidden={panel !== name}
-        >
-          {content(name)}
-        </section>
-      ))}
-    </div>
-  );
+  return <Panels panels={PANELS} content={content} />;
 }

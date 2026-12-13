@@ -763,7 +763,8 @@ impl Calls {
                 let (outcome, session) = match session::select(&storages, &call) {
                     Ok(storage) => {
                         let session = Session::new(storage, sending.clone(), stopping)
-                            .read_only_client(read_only);
+                            .read_only_client(read_only)
+                            .peer(&peer);
                         let _request = session.request(&call).entered();
                         let outcome = session.call(&call, &mut reply);
                         (outcome, Some(session).filter(Session::is_registered))
