@@ -336,6 +336,35 @@ def test_the_end_of_a_commit_closes_the_savepoint_storage(tmp_path):
         db.close()
 
 
+def test_only_a_commit_with_a_savepoint_moves_the_snapshot(tmp_path):
+    db = ZODB.DB(zoe.Storage(str(tmp_path / "store")))
+    try:
+        # An explicit transaction manager calls `newTransaction` at `begin`
+        # only, not at the end of a transaction.
+        manager = transaction.TransactionManager(explicit=True)
+        conn = db.open(transaction_manager=manager)
+        calls = []
+        stock = conn.newTransaction
+
+        def counted(txn, sync=True):
+            calls.append(sync)
+            return stock(txn, sync)
+
+        conn.newTransaction = counted
+        manager.begin()
+        conn.root()["x"] = x = PersistentMapping(a=1)
+        manager.commit()
+        assert calls == [True]
+        manager.begin()
+        x["a"] = 2
+        manager.savepoint()
+        manager.commit()
+        assert calls == [True, True, False]
+        conn.close()
+    finally:
+        db.close()
+
+
 @pytest.fixture
 def stock_connection(monkeypatch):
     """Put the methods that the first install found back on `Connection`,

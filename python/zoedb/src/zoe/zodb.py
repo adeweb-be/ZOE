@@ -678,9 +678,10 @@ def install_read_sets():
 # The fix keeps the savepoint storage open until the end of the commit, and
 # loads from it each object that it holds, but a blob. At the end of
 # `tpc_finish`, it closes the savepoint storage and moves the connection to
-# the snapshot of its own commit, as `afterCompletion` does later. Each part
-# applies only to a connection on ZODB's `MVCCAdapter`: a storage that is an
-# `IMVCCStorage` itself keeps the stock methods.
+# the snapshot of its own commit, as `afterCompletion` does later. It applies
+# only to a connection on ZODB's `MVCCAdapter`: a storage that is an
+# `IMVCCStorage` itself keeps the stock behaviour. A commit without a
+# savepoint also keeps it.
 
 # The key of the savepoint storage that a commit keeps, in the `__dict__` of
 # the connection.
@@ -727,11 +728,14 @@ def _keep_open():
 
 
 def _release(connection):
-    """Close the savepoint storage that the commit of connection keeps."""
+    """Close the savepoint storage that the commit of connection keeps.
+    Return True when the commit kept one."""
     store = connection.__dict__.pop(_SAVEPOINT, None)
-    if store is not None:
-        del store.close
-        store.close()
+    if store is None:
+        return False
+    del store.close
+    store.close()
+    return True
 
 
 def _adapted(connection):
@@ -777,8 +781,8 @@ class _CommitConnection(Connection):
         try:
             result = _commit_replaced["tpc_finish"](self, transaction)
         finally:
-            _release(self)
-        if _adapted(self):
+            kept = _release(self)
+        if kept:
             # A data manager after the connection reads the commit.
             self.newTransaction(transaction, False)
         return result

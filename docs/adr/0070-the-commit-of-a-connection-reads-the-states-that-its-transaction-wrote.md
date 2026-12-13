@@ -15,7 +15,7 @@ So a data manager that reads a persistent object of the connection in its `commi
 - for a new object, `ReadConflictError ... object deleted`, or `POSKeyError` before the `tpc_finish` of the storage. After the `tpc_finish` of the storage, the commit is durable, but `transaction.commit()` raises a `ConflictError`. A caller that retries on it, as the Zope publisher does, runs the work a second time.
 - for a changed object, its state from before the transaction, with no error. When the read comes before `Connection.tpc_finish`, `tpc_finish` gives that stale state the serial of the commit, and the next commit of the connection writes the stale state with no conflict: the change is lost. When the read comes after it, the stale state stays in the cache until a write of the object raises `ConflictError`.
 
-The commit also makes a ghost of each blob that it stores, with or without a savepoint, so a read of that blob after the commit of the connection meets the same snapshot.
+The commit also makes a ghost of each blob that it stores, so a read of that blob after the commit of the connection meets the same snapshot.
 
 The reproducer, in short: a database on `MappingStorage` with a cache of one object. A transaction adds a new object and changes an object `x` from `a = 1` to `a = 2`, takes a savepoint, makes the cache drop both, and joins a data manager that reads them in its `tpc_finish`. The new object raises `ReadConflictError` after the commit is durable. The changed object gives `a = 1`, and the next commit of the connection stores `a = 1`. The tests of `python/zoedb/tests/test_zoe_commit_reads.py` hold the cases of the reproducer.
 
@@ -33,7 +33,7 @@ ZOE carries the fix so that the processes of ZOE are correct now, without a chan
 
 - `_commit_savepoint` keeps the savepoint storage open. It gives the savepoint storage a close that does nothing, then runs the stock method, which stores the changes into the storage. The connection keeps the savepoint storage until the end of the commit.
 - `setstate` loads each object whose oid the kept savepoint storage holds from that storage, but a blob. It runs the stock method with the savepoint storage as the storage of the connection. A blob loads as before: the commit gave its file to the storage, so the savepoint storage holds its pickle without its file.
-- `tpc_finish` runs the stock method, closes the kept savepoint storage, then calls `newTransaction(transaction, False)`, as `afterCompletion` does later. The snapshot of the connection then holds its own commit, so a data manager after the connection reads the committed states, also of a blob and of an object that the vote resolved.
+- `tpc_finish` runs the stock method and closes the kept savepoint storage. When the commit kept one, it then calls `newTransaction(transaction, False)`, as `afterCompletion` does later. The snapshot of the connection then holds its own commit, so a data manager after the connection reads the committed states, also of a blob and of an object that the vote resolved. A commit without a savepoint keeps the stock behaviour: the defect needs a savepoint, and such a commit polls no more than before.
 - `tpc_abort` and `abort` close the kept savepoint storage, then run the stock method. The stock method can load an object again, a persistent class, and must not read the savepoint storage of a commit that failed.
 
 The load of a hot object of the early locks (ADR 0044, section B2) whose state the kept savepoint storage holds takes no intent lock: that state is the write of the transaction, not a record of the store.
@@ -44,7 +44,7 @@ A read in the commit, before `Connection.tpc_finish`, of an object that the vote
 
 `zoe.Storage`, at each open, read-only too, and so each fork, and `zoe.zeo.ClientStorage`, in both modes, call `zoe.zodb._install_commit_reads()` when they open. It puts the methods on `Connection` once per process, under the lock of the other installs of `zoe.zodb`. It keeps the methods that it finds on `Connection`, so a patch that another package made before stays in the chain, as `install()` and `install_read_sets()` do. From then on, each connection of the process has the fix, also a connection of another storage: the defect is in ZODB, and a process that opens a ZOE storage gets the fix for all its databases.
 
-Each part of the fix applies only to a connection on ZODB's `MVCCAdapter`, whose normal storage is an `MVCCAdapterInstance`: each storage that does not implement `IMVCCStorage` itself, as `zoe.Storage`, `zoe.zeo.ClientStorage`, `ZEO.ClientStorage`, `FileStorage`, `MappingStorage` and `DemoStorage`. A storage that implements `IMVCCStorage` keeps the stock methods: its snapshot is its own, and ZOE does not test it. A historical connection does not commit.
+The fix applies only to a connection on ZODB's `MVCCAdapter`, whose normal storage is an `MVCCAdapterInstance`: each storage that does not implement `IMVCCStorage` itself, as `zoe.Storage`, `zoe.zeo.ClientStorage`, `ZEO.ClientStorage`, `FileStorage`, `MappingStorage` and `DemoStorage`. A storage that implements `IMVCCStorage` keeps the stock methods: its snapshot is its own, and ZOE does not test it. A historical connection does not commit.
 
 Why the fix is safe:
 
@@ -79,8 +79,8 @@ When a lock file moves to a new release of ZODB, the test of section 3 fails. Th
 - With `ZOE_PLONE_BACKENDS=locking,versioning`, the 24 tests of `test_security` of `zoe.plone` pass, with `test_security_index.py` unchanged and the default cache.
 - A process that opens a ZOE storage commits differently from stock ZODB in the window of the context, for all its databases.
 - The fix depends on private parts of ZODB: `_commit_savepoint`, `_savepoint_storage`, `_normal_storage` and `_storage` of `Connection`, the stock `setstate`, which loads through `_storage`, and `index` and `close` of `TmpStore`. The check of section 3 bounds that.
-- Each `tpc_finish` of a connection on `MVCCAdapter` polls the invalidations once more.
-- What the fix leaves as stock ZODB does: before `Connection.tpc_finish`, a read of a blob that the transaction wrote gives the state from before the transaction, and a read of an object that the vote resolved gives the state that the transaction wrote, not the resolved state.
+- Each commit with a savepoint, on `MVCCAdapter`, polls the invalidations once more. A commit without a savepoint does not.
+- What the fix leaves as stock ZODB does: before `Connection.tpc_finish`, a read of a blob that the transaction wrote gives the state from before the transaction, and a read of an object that the vote resolved gives the state that the transaction wrote, not the resolved state. After a commit without a savepoint, the snapshot moves at `afterCompletion`, as in stock ZODB, so a data manager after the connection that reads a blob of that commit, or an object that its vote resolved, gives the state from before the transaction.
 
 ## Alternatives
 
