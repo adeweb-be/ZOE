@@ -23,9 +23,11 @@
 //! connection.
 //!
 //! With the admin address of the server ([`Server::with_admin`]), the dry
-//! run of an edit also reads the lock table of the admin port, and names
-//! each transaction that holds a lock on the object.
+//! run of an edit or of a plan and the preview of an undo also read the
+//! lock table of the admin port, once, and name each transaction that
+//! holds a lock on an object that the commit writes.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::net::ToSocketAddrs;
 use std::path::PathBuf;
@@ -251,19 +253,25 @@ impl Server {
         self.admin.as_ref()
     }
 
-    /// Return the locks that the voted transactions hold on `oid`, as the
-    /// admin port lists them. Without the admin address, return `None`.
-    /// A read that fails, or that waits more than `DRY_RUN_WAIT` for its
-    /// reply, gives the text of its error.
-    pub(crate) fn locks_on(&self, oid: Oid) -> std::result::Result<Option<Vec<Lock>>, String> {
+    /// Return the locks that the voted transactions hold on the objects
+    /// `oids`, as the admin port lists them: in oid order, then in the
+    /// order of the connections. The call reads the lock table once.
+    /// Without the admin address, return `None`. A read that fails, or that
+    /// waits more than `DRY_RUN_WAIT` for its reply, gives the text of its
+    /// error.
+    pub(crate) fn locks_on(&self, oids: &[Oid]) -> std::result::Result<Option<Vec<Lock>>, String> {
         let Some(admin) = self.admin.as_ref() else {
             return Ok(None);
         };
         let locks = admin
             .locks_within(DRY_RUN_WAIT)
             .map_err(|error| error.to_string())?;
+        let oids: BTreeSet<Oid> = oids.iter().copied().collect();
         Ok(Some(
-            locks.into_iter().filter(|lock| lock.oid == oid).collect(),
+            locks
+                .into_iter()
+                .filter(|lock| oids.contains(&lock.oid))
+                .collect(),
         ))
     }
 

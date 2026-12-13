@@ -337,10 +337,11 @@ pub trait Editor: Source {
     fn expert(&self) -> bool;
 
     /// Return the locks that the voted transactions of other clients hold
-    /// on `oid`, or `None` when the source has no lock table. A read of the
+    /// on the objects `oids`, or `None` when the source has no lock table.
+    /// The call reads the lock table once for all of `oids`. A read of the
     /// lock table that fails gives the text of its error.
-    fn locks_on(&self, oid: Oid) -> std::result::Result<Option<Vec<Lock>>, String> {
-        let _ = oid;
+    fn locks_on(&self, oids: &[Oid]) -> std::result::Result<Option<Vec<Lock>>, String> {
+        let _ = oids;
         Ok(None)
     }
 
@@ -575,10 +576,7 @@ impl dyn Editor + '_ {
             None => None,
         };
         let (blob, hash) = blob.unzip();
-        let (locks, locks_error) = match self.locks_on(draft.oid) {
-            Ok(locks) => (locks, None),
-            Err(error) => (None, Some(error)),
-        };
+        let (locks, locks_error) = read_locks(self, &[draft.oid]);
         let (reindex, reindex_error) = read_queue(self);
         Ok(DryRun {
             oid: draft.oid,
@@ -816,6 +814,16 @@ impl Folder {
     }
 }
 
+/// Return the locks of other clients on the objects `oids` and the error
+/// of the read of the lock table, so a dry run does not fail for the lock
+/// table.
+pub(crate) fn read_locks(editor: &dyn Editor, oids: &[Oid]) -> (Option<Vec<Lock>>, Option<String>) {
+    match editor.locks_on(oids) {
+        Ok(locks) => (locks, None),
+        Err(error) => (None, Some(error)),
+    }
+}
+
 /// Return the reindex queue of `editor` and the error of the read of its
 /// marker, so a dry run does not fail for the marker.
 pub(crate) fn read_queue(editor: &dyn Editor) -> (Option<ReindexQueue>, Option<String>) {
@@ -935,8 +943,8 @@ impl Editor for Server {
         self.expert.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    fn locks_on(&self, oid: Oid) -> std::result::Result<Option<Vec<Lock>>, String> {
-        Server::locks_on(self, oid)
+    fn locks_on(&self, oids: &[Oid]) -> std::result::Result<Option<Vec<Lock>>, String> {
+        Server::locks_on(self, oids)
     }
 
     fn set_expert(&self, on: bool) -> Result<()> {
