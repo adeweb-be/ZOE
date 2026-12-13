@@ -136,15 +136,17 @@ impl Store {
     /// `tid`, whose row holds `user`, `description` and `extension`: the
     /// length of the record that FileStorage writes for the same
     /// transaction, without its last 8 bytes. That is 23 bytes, the user,
-    /// the description and the extension, then for each record of the
-    /// transaction 42 bytes and its pickle, or 42 and 8 bytes for a
-    /// deletion. A blob file, a text delta, a namespace write, a message
-    /// and a mark add nothing.
+    /// the description and the extension as the row holds it, then for
+    /// each record of the transaction 42 bytes and its pickle, or 42 and 8
+    /// bytes for a deletion. A blob file, a text delta, a namespace write,
+    /// a message and a mark add nothing.
     ///
-    /// The call reads the index keys of the transaction, then each of its
-    /// records, one at a time, and decodes it. So its cost is the size of
-    /// the transaction. A record that a pack removed after the read of the
-    /// index adds nothing.
+    /// The call reads the index keys of the transaction and each of its
+    /// records in one snapshot (`Backend::txn_data_lens`). It verifies the
+    /// checksum of each record and decodes no payload, but it opens each
+    /// seal of an encrypted store. So its cost is one read of each record
+    /// of the transaction. A record that fails its checksum fails the call.
+    /// A record that a pack removed before the read adds nothing.
     pub fn undo_size(
         &self,
         tid: Tid,
@@ -156,19 +158,12 @@ impl Store {
             + user.len() as u64
             + description.len() as u64
             + extension.len() as u64;
-        let oids = self
-            .backend
-            .txn_oids(tid, tid)?
-            .remove(&tid)
-            .unwrap_or_default();
-        for oid in oids {
-            if let Some(record) = self.backend.record_info(oid, tid)? {
-                let data = match record.data_len {
-                    0 => FILESTORAGE_BACK_POINTER,
-                    len => len,
-                };
-                size += FILESTORAGE_DATA_HEADER + data;
-            }
+        for (_, len) in self.backend.txn_data_lens(tid)? {
+            let data = match len {
+                0 => FILESTORAGE_BACK_POINTER,
+                len => len,
+            };
+            size += FILESTORAGE_DATA_HEADER + data;
         }
         Ok(size)
     }

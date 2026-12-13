@@ -347,6 +347,28 @@ pub trait Backend: Send + Sync {
     /// The caller compares the records with the oid count of the row.
     fn txn_records(&self, tid: Tid) -> Result<Option<TxnRecords>>;
 
+    /// Return the oid and the data length of each record that the
+    /// transaction index gives for `tid`, in oid order. A deletion has the
+    /// length 0. The call verifies each record frame and decodes no
+    /// payload (`Frames::data_len`): a zstd payload states its data length,
+    /// and only a sealed payload opens.
+    ///
+    /// A backend reads the index keys and the records in one snapshot, as
+    /// `txn_records` does, so an index key without its record is
+    /// `CorruptTxn`. This default reads the index with `txn_oids` and each
+    /// record with `record_info`, which decodes it, each in a snapshot of
+    /// its own: a record that is gone at its read adds nothing.
+    fn txn_data_lens(&self, tid: Tid) -> Result<Vec<(Oid, u64)>> {
+        let oids = self.txn_oids(tid, tid)?.remove(&tid).unwrap_or_default();
+        let mut lens = Vec::with_capacity(oids.len());
+        for oid in oids {
+            if let Some(record) = self.record_info(oid, tid)? {
+                lens.push((oid, record.data_len));
+            }
+        }
+        Ok(lens)
+    }
+
     /// Make all committed writes durable, the commits of
     /// `WriteTxn::commit_deferred` included. `Store::sync` calls this
     /// barrier under the commit sequencer. A read-only backend has nothing

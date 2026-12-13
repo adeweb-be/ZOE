@@ -412,6 +412,34 @@ impl Backend for RedbBackend {
         Ok(Some((row, found)))
     }
 
+    fn txn_data_lens(&self, tid: Tid) -> Result<Vec<(Oid, u64)>> {
+        let txn = self.db.begin_read().map_err(backend)?;
+        let index = txn.open_table(TXN_OIDS).map_err(backend)?;
+        let start = format::txn_oid_key(tid, Oid(0));
+        let end = format::txn_oid_key(tid, Oid(u64::MAX));
+        // Each key has the tid `tid` and comes after the key before it, as
+        // in `txn_records`.
+        let mut oids = Vec::new();
+        let mut bounds = Bounds::new(Included(start), Included(end));
+        for entry in index.range::<&[u8; 16]>(&start..=&end).map_err(backend)? {
+            let (key, _) = entry.map_err(backend)?;
+            bounds.next(key.value(), corrupt_index)?;
+            oids.push(format::split_txn_oid_key(key.value()).1);
+        }
+        let records = txn.open_table(RECORDS).map_err(backend)?;
+        let mut lens = Vec::with_capacity(oids.len());
+        for oid in oids {
+            let key = format::record_key(oid, tid);
+            // A pack removes a record and its index key in one write.
+            let value = records
+                .get(&key)
+                .map_err(backend)?
+                .ok_or(ZoeError::CorruptTxn { tid })?;
+            lens.push((oid, self.data_len(oid, &key, value.value())?));
+        }
+        Ok(lens)
+    }
+
     fn sync(&self) -> Result<()> {
         let Db::ReadWrite(db) = &self.db else {
             return Ok(());
