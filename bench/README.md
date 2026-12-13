@@ -203,6 +203,8 @@ just bench plone serve --stack zeo             # a stack on a copy of the fixtur
 just bench plone test                          # the tests of the harness
 ```
 
+**The calls of `zoe`.** The scripts of the harness that run inside Zope call functions of `zoe`, also private functions of `zoe.plone`, and the environment of `bench/plone` cannot import them. `just bench plone test bench/plone/tests/test_zoe_calls.py` reads the sources of `plonebench` and of `zoe` with `ast`, and checks that each name that the harness reads from a module of `zoe` is in that module, and that each call of a function of `zoe` binds to its signature. It needs no build.
+
 **The stacks.** Every setting but the storage section is the same: the runner writes `zope.conf` and `wsgi.ini` of each instance from one template (`plonebench/stack/templates.py`), with the eggs of the buildout scenarios of `plone/`.
 
 | Stack | Server | Client | What differs from `zeo` |

@@ -59,6 +59,9 @@ ZOE = "zoe_{}"
 SITE = "Plone"
 LEXICON = "plone_lexicon"
 BATCH = 500
+# The name of the build in the log lines of the objects that the indexing
+# of the site skips.
+STEP = "plonebench:text-replay"
 
 # inzope/run.py gives the application as `app`.
 db = app._p_jar.db()  # noqa: F821
@@ -119,7 +122,7 @@ def build(corpus_path, out_path):
         pc._catalog.addIndex(ZOE.format(name), index)
     # The entries of the site go into the new indexes too, so both indexes
     # of each id hold the same documents.
-    textindex._reindex(pc, [ZOE.format(name) for name in INDEXES])
+    textindex._reindex(pc, [ZOE.format(name) for name in INDEXES], STEP)
     transaction.commit()
     documents = 0
     for name in INDEXES:
