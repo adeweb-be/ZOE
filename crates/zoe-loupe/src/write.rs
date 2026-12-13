@@ -286,8 +286,14 @@ pub struct DryRun {
     pub locks_error: Option<String>,
     /// The reindex queue of `zoe.plone`, when the store holds its marker.
     /// The commit then stages the key of the object in the queue, and
-    /// Plone reindexes the object. `None` when the store holds no marker.
+    /// Plone reindexes the object when the catalog of a site indexes it at
+    /// its path. `None` when the store holds no marker, or when the read of
+    /// the marker failed.
     pub reindex: Option<ReindexQueue>,
+    /// The error of the read of the marker of the reindex queue, when it
+    /// failed. The dry run itself does not fail, and the commit reads the
+    /// marker again.
+    pub reindex_error: Option<String>,
 }
 
 pub(crate) fn serialize_current<S: serde::Serializer>(
@@ -573,7 +579,7 @@ impl dyn Editor + '_ {
             Ok(locks) => (locks, None),
             Err(error) => (None, Some(error)),
         };
-        let reindex = self.reindex_queue()?;
+        let (reindex, reindex_error) = read_queue(self);
         Ok(DryRun {
             oid: draft.oid,
             serial: draft.serial,
@@ -588,6 +594,7 @@ impl dyn Editor + '_ {
             locks,
             locks_error,
             reindex,
+            reindex_error,
         })
     }
 
@@ -806,6 +813,15 @@ impl Folder {
     /// the commit.
     fn queued(&self) -> Result<bool> {
         Ok(self.reindex_queue()?.is_some())
+    }
+}
+
+/// Return the reindex queue of `editor` and the error of the read of its
+/// marker, so a dry run does not fail for the marker.
+pub(crate) fn read_queue(editor: &dyn Editor) -> (Option<ReindexQueue>, Option<String>) {
+    match editor.reindex_queue() {
+        Ok(queue) => (queue, None),
+        Err(error) => (None, Some(error.to_string())),
     }
 }
 

@@ -444,9 +444,13 @@ export function CommitDialog({
                   </p>
                 )}
                 <p className="note" data-testid="dry-reindex">
-                  {dry.reindex === null
-                    ? t("commit.noQueue")
-                    : t("commit.queue", { sites: dry.reindex.sites.join(", ") })}
+                  {dry.reindex_error !== null
+                    ? t("commit.queueError", { message: dry.reindex_error })
+                    : dry.reindex === null
+                      ? t("commit.noQueue")
+                      : t(dry.catalog ? "commit.queue" : "commit.queueUncatalogued", {
+                          sites: dry.reindex.sites.join(", "),
+                        })}
                 </p>
                 {dry.locks_error !== null && (
                   <p className="note" data-testid="dry-lock-error">

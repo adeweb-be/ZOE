@@ -482,6 +482,11 @@ export function PlanDialog({
                     ? t("plan.plone")
                     : t("plan.queue", { sites: dry.reindex.sites.join(", ") })}
                 </p>
+                {dry.reindex_error !== null && (
+                  <p className="note" data-testid="plan-reindex-error">
+                    {t("plan.queueError", { message: dry.reindex_error })}
+                  </p>
+                )}
                 <div data-testid="plan-objects">
                   {dry.objects.map((planned) => (
                     <details key={`${planned.action}:${planned.oid}`}>

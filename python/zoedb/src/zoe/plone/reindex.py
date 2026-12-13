@@ -11,29 +11,38 @@ namespace: a JSON object, `{"sites": [...]}`, with the path of each site
 of the process.
 
 When a database opens with the backend installed, each process starts one
-thread, `zoe.plone.reindex`: the drain. Every `POLL` seconds, for each
-database of the root database whose storage has KV namespaces and takes
-writes, the drain writes the marker when its sites changed, then reads at
-most `BATCH` keys of the queue. For each key, in a transaction of its own
-on the thread, it loads the object by its oid, finds the site whose catalog
-holds the UID of the object at the path of the object, and calls
-`reindexObject` with every index of that catalog, so the modification date
-of the object does not change. With `ZOE_PLONE_REINDEX_EVENT=1` (`EVENT`),
-it sends `ObjectModifiedEvent` for the object first. Then it deletes the
-key and commits. The transaction marks the object read-current: when a
-later edit changed it, the commit fails with a conflict, and the key stays
-for the next pass.
+thread, `zoe.plone.reindex`: the drain. It takes each database of the root
+database whose storage has KV namespaces and takes writes. Every
+`SITES_EVERY` seconds, and at its start, it finds the sites and writes the
+marker of each store whose marker does not hold them. Every `POLL` seconds,
+it reads at most `BATCH` keys of each queue. It opens a connection only
+when a key waits. For each key, in a transaction of its own on the thread,
+it loads the object by its oid. It finds the site whose catalog holds the
+UID of the object at the physical path of the object. It marks the object
+read-current and joins its connection to the transaction, so a later edit
+of the object fails the commit with a conflict and its key stays, also
+when the transaction writes nothing in the database of the object. With
+`ZOE_PLONE_REINDEX_EVENT=1` (`EVENT`), it sends `ObjectModifiedEvent` for
+the object: its subscribers run as for a save, and in Plone,
+`reindexOnModify` of plone.dexterity reindexes every index and sets the
+modification date. A retry after a conflict sends the event again. Then
+it calls `reindexObject` with every index of the catalog, so it does not
+set the modification date itself, deletes the key and commits.
 
-A key whose object is gone, or is no content of a site, goes with a log
-line. A reindex that fails leaves its key for the next pass. Two instances
-that take one key reindex the object twice at worst. The drain never runs
-in the transaction of a request.
+A key whose object is gone, is not at its path in the catalog, or is no
+content of a site, goes with a WARNING event. A reindex that fails leaves
+its key: the drain skips the key for a pause that doubles at each failure,
+up to `KEY_BACKOFF` seconds, so the keys after it do not wait. It logs the
+traceback of the first failure, then the count. Two instances that take
+one key reindex the object twice at worst. The drain never runs in the
+transaction of a request.
 
 `install()` registers the subscriber of the open of a database and starts
 the drain of the database that opened before; `reindex.zcml` and
 `ZOE_PLONE_BACKENDS=reindex` call it when the ZCML loads. `uninstall()`
-stops the drain and removes the marker from the stores, so Loupe stages no
-more keys.
+stops the drain of this process and removes the marker from the stores of
+the root database, also in a process without the backend, so Loupe stages
+no more keys.
 
 The module imports no Plone. It finds a site as a local site of
 zope.component with a `portal_catalog` of its own, at the top of the Zope
@@ -56,12 +65,8 @@ from ZODB.utils import oid_repr
 import zoe.kv
 
 __all__ = [
-    "BATCH",
-    "EVENT",
     "MARKER",
     "NAMESPACE",
-    "POLL",
-    "database_opened",
     "install",
     "installed",
     "uninstall",
@@ -74,20 +79,28 @@ NAMESPACE = "zoe.plone.reindex"
 #: The key of the marker of the queue. It is not 8 bytes long, so it is
 #: never the key of an object.
 MARKER = b"marker"
-#: The variable of the setting of the event: `1` sends
-#: `ObjectModifiedEvent` before each reindex, `0` or nothing sends none.
+# The variable of the setting of the event: `1` sends `ObjectModifiedEvent`
+# before each reindex, `0` or nothing sends none.
 EVENT = "ZOE_PLONE_REINDEX_EVENT"
-#: The time between two passes of the drain, in seconds.
+# The time between two passes of the drain, in seconds.
 POLL = 2.0
-#: The most keys of a pass.
+# The time between two searches of the sites, in seconds.
+SITES_EVERY = 60.0
+# The most keys of a queue in a pass.
 BATCH = 1000
-#: The longest wait of a pass for the commit of its keys, in seconds.
+# The longest wait of a pass for the commit of its keys, in seconds.
 VIEW_WAIT = 10.0
-#: The longest pause after a pass that failed, in seconds.
+# The longest pause after a pass that failed, in seconds.
 BACKOFF = 30.0
-#: The longest wait for the end of the drain, in seconds.
+# The longest pause before the next try of a key whose reindex failed, in
+# seconds.
+KEY_BACKOFF = 300.0
+# The longest wait for the end of the drain, in seconds.
 STOP_WAIT = 10.0
-#: The attribute of the UID of a content object, as plone.uuid names it.
+# The note and the user of the transactions of the drain.
+NOTE = "zoe.plone: reindex queue"
+USER = "System Processes"
+# The attribute of the UID of a content object, as plone.uuid names it.
 UID_ATTRIBUTE = "_plone.uuid"
 
 _install_lock = threading.Lock()
@@ -146,6 +159,22 @@ def _start(root):
     drain.start()
 
 
+def _root_database():
+    """Return the open root database of the process: the database of the
+    last `IDatabaseOpenedWithRoot`, else the database of Zope. Return None
+    without one."""
+    root = _root.get("db")
+    if root is None:
+        try:
+            import Zope2
+        except ImportError:
+            return None
+        root = getattr(Zope2, "DB", None)
+    if root is None or not hasattr(root, "storage"):
+        return None
+    return root
+
+
 def _stores(root):
     """Return the databases of the root database `root` whose storage has KV
     namespaces and takes writes."""
@@ -160,9 +189,9 @@ def _stores(root):
 
 
 def _sites(app):
-    """Return the sites of the Zope root `app`: each local site with a
-    `portal_catalog` of its own, at the top of the root, and at or just
-    below each mount point."""
+    """Return the sites of the Zope root `app` by their paths: each local
+    site with a `portal_catalog` of its own, at the top of the root, and at
+    or just below each mount point."""
     from Acquisition import aq_base
     from zope.component.interfaces import ISite
 
@@ -187,6 +216,20 @@ def _sites(app):
     return sites
 
 
+def _sites_at(app, paths):
+    """Return the sites at the paths `paths` of the Zope root `app`, by
+    their paths. A path without a site gives none."""
+    from Acquisition import aq_base
+
+    sites = {}
+    for path in paths:
+        site = app.unrestrictedTraverse(path, None)
+        if site is None or getattr(aq_base(site), "portal_catalog", None) is None:
+            continue
+        sites[path] = site
+    return sites
+
+
 def _marker(paths):
     """Return the value of the marker for the site paths `paths`."""
     return json.dumps({"sites": paths}, separators=(",", ":")).encode()
@@ -207,6 +250,13 @@ def _connection(db):
         connection.close()
 
 
+def _begin():
+    """Begin a transaction of the drain, with its note and its user."""
+    txn = transaction.begin()
+    txn.note(NOTE)
+    txn.setUser(USER, "")
+
+
 def _wait_for(storage, generation):
     """Wait until `storage` saw the commit `generation`, so the next
     transaction sees the objects of the keys that the pass read."""
@@ -223,8 +273,8 @@ class _Skip(Exception):
 
 def _content(app, sites, jar, key):
     """Return the object of `key` in the connection `jar`, wrapped from
-    `app`, and its site. Raise `_Skip` when the object is gone or is no
-    content of a site."""
+    `app`, and its site. Raise `_Skip` when the object is gone, is not at
+    its path in the catalog, or is no content of a site."""
     from Acquisition import aq_base
 
     if len(key) != 8:
@@ -235,13 +285,22 @@ def _content(app, sites, jar, key):
     except POSKeyError:
         raise _Skip("is gone") from None
     uid = getattr(obj, UID_ATTRIBUTE, None)
+    moved = False
     if isinstance(uid, str) and getattr(obj, "reindexObject", None) is not None:
         for site in sites.values():
-            catalog = site.portal_catalog
-            for brain in catalog.unrestrictedSearchResults(UID=uid):
-                found = app.unrestrictedTraverse(brain.getPath(), None)
-                if found is not None and aq_base(found) is obj:
-                    return found, site
+            for brain in site.portal_catalog.unrestrictedSearchResults(UID=uid):
+                path = brain.getPath()
+                found = app.unrestrictedTraverse(path, None)
+                if found is None or aq_base(found) is not obj:
+                    continue
+                # Traversal finds an object by acquisition at a path that it
+                # left. The physical path tells.
+                if "/".join(found.getPhysicalPath()) != path:
+                    moved = True
+                    continue
+                return found, site
+    if moved:
+        raise _Skip("is not at its path in the catalog")
     raise _Skip("is no content of a site")
 
 
@@ -253,6 +312,13 @@ class _Drain(threading.Thread):
         self.root = root
         self._event = event
         self._stopping = threading.Event()
+        # The paths of the sites, and the time of their search from
+        # `time.monotonic()`, or None before the first search.
+        self._paths = []
+        self._found = None
+        # The failures of the keys, by the name of the database and the key:
+        # the count and the time of the next try from `time.monotonic()`.
+        self._failures = {}
         atexit.register(self.stop)
 
     def stop(self):
@@ -282,73 +348,102 @@ class _Drain(threading.Thread):
             self._stopping.wait(POLL)
 
     def _pass(self):
-        """Write the marker of each store, and reindex the objects of at
-        most `BATCH` keys of each queue."""
-        from zoe.plone.indexing import _Context
-
+        """Find the sites and write the markers when their time came, then
+        reindex the objects of at most `BATCH` keys of each queue."""
         stores = _stores(self.root)
         if not stores:
             return
+        if self._found is None or time.monotonic() - self._found > SITES_EVERY:
+            self._paths = self._mark(stores)
+            self._found = time.monotonic()
+        work = [(db, keys) for db in stores if (keys := self._scan(db))]
+        if not work:
+            return
+        from zoe.plone.indexing import _Context
+
         with _connection(self.root) as connection:
             context = _Context()
             app = context.enter(connection)
             try:
-                sites = _sites(app)
-                for db in stores:
-                    if self._stopping.is_set():
-                        return
+                sites = _sites_at(app, self._paths)
+                for db, keys in work:
+                    _wait_for(db.storage, db.storage.kv_generation(NAMESPACE))
                     jar = connection.get_connection(db.database_name)
-                    self._mark(db.storage, jar, sorted(sites))
-                    self._drain(app, context, sites, db.storage, jar)
+                    for key in keys:
+                        if self._stopping.is_set():
+                            return
+                        self._one(app, context, sites, db.database_name, jar, key)
             finally:
                 context.exit()
 
-    def _mark(self, storage, jar, paths):
-        """Write the marker of the site paths `paths` in the queue of
-        `storage`, or remove it when there is no site. Write nothing when
-        the marker holds them."""
-        value = _marker(paths) if paths else None
-        current = storage.kv_get("durable", NAMESPACE, MARKER)
-        if (None if current is None else bytes(current)) == value:
-            return
-        transaction.begin()
-        queue = zoe.kv.Namespace(jar, "durable", NAMESPACE)
-        if value is None:
-            queue.delete(MARKER)
-        else:
-            queue.set(MARKER, value)
-        transaction.commit()
+    def _mark(self, stores):
+        """Find the sites, and write their paths in the marker of each store
+        of `stores` whose marker does not hold them. A store gets no marker
+        when there is no site. Return the paths."""
+        from zoe.plone.indexing import _Context
 
-    def _drain(self, app, context, sites, storage, jar):
-        """Reindex the objects of at most `BATCH` keys of the queue of
-        `storage`, whose objects the connection `jar` loads."""
+        with _connection(self.root) as connection:
+            context = _Context()
+            try:
+                paths = sorted(_sites(context.enter(connection)))
+            finally:
+                context.exit()
+            value = _marker(paths) if paths else None
+            for db in stores:
+                current = db.storage.kv_get("durable", NAMESPACE, MARKER)
+                if (None if current is None else bytes(current)) == value:
+                    continue
+                _begin()
+                jar = connection.get_connection(db.database_name)
+                queue = zoe.kv.Namespace(jar, "durable", NAMESPACE)
+                if value is None:
+                    queue.delete(MARKER)
+                else:
+                    queue.set(MARKER, value)
+                transaction.commit()
+        return paths
+
+    def _scan(self, db):
+        """Return at most `BATCH` keys of the queue of `db`, without the
+        marker and without the keys that wait after a failure."""
+        storage = db.storage
+        name = db.database_name
 
         def scan(start, stop, limit):
             return storage.kv_scan("durable", NAMESPACE, start, stop, limit)
 
+        now = time.monotonic()
         keys = []
+        failing = set()
+        whole = True
         for key, _value in zoe.kv.scan_all(scan):
+            key = bytes(key)
             if key == MARKER:
                 continue
-            keys.append(bytes(key))
+            failed = self._failures.get((name, key))
+            if failed is not None:
+                failing.add(key)
+                if now < failed[1]:
+                    continue
+            keys.append(key)
             if len(keys) >= BATCH:
+                whole = False
                 break
-        if not keys:
-            return
-        _wait_for(storage, storage.kv_generation(NAMESPACE))
-        for key in keys:
-            if self._stopping.is_set():
-                return
-            self._one(app, context, sites, jar, key)
+        if whole:
+            # Forget the failures of the keys that left the queue.
+            for each in [k for k in self._failures if k[0] == name]:
+                if each[1] not in failing:
+                    del self._failures[each]
+        return keys
 
-    def _one(self, app, context, sites, jar, key):
-        """Reindex the object of `key` and delete the key, in a transaction
-        of its own."""
+    def _one(self, app, context, sites, name, jar, key):
+        """Reindex the object of `key` of the database `name`, and delete
+        the key, in a transaction of its own."""
         from Acquisition import aq_base
         from zope.event import notify
         from zope.lifecycleevent import ObjectModifiedEvent
 
-        transaction.begin()
+        _begin()
         queue = zoe.kv.Namespace(jar, "durable", NAMESPACE)
         try:
             try:
@@ -359,11 +454,15 @@ class _Drain(threading.Thread):
                 logger.warning(
                     "reindex: the key %s goes: the object %s", oid_repr(key), skip
                 )
+                self._failures.pop((name, key), None)
                 return
             context.site(site)
-            # A later edit of the object fails the commit, so the key of
-            # that edit stays.
+            # The mark makes a later edit of the object fail the commit, so
+            # the key of that edit stays. The connection checks its marks
+            # only when it joins the transaction, so join it: the reindex
+            # can write nothing in its database.
             jar.readCurrent(aq_base(obj))
+            jar._register()
             if self._event:
                 notify(ObjectModifiedEvent(obj))
             # A list of every index keeps the modification date.
@@ -377,11 +476,32 @@ class _Drain(threading.Thread):
                 " next pass",
                 oid_repr(key),
             )
+            return
         except Exception:
             transaction.abort()
+            self._failed(name, key)
+            return
+        self._failures.pop((name, key), None)
+
+    def _failed(self, name, key):
+        """Count a failure of the reindex of `key` of the database `name`,
+        and give the key its pause. Call it in the handler of the error."""
+        count = self._failures.get((name, key), (0, 0.0))[0] + 1
+        pause = min(POLL * 2 ** min(count, 16), KEY_BACKOFF)
+        self._failures[(name, key)] = (count, time.monotonic() + pause)
+        if count == 1:
             logger.exception(
-                "reindex: the reindex of %s failed; its key stays for the next pass",
+                "reindex: the reindex of %s failed; its key stays, and the next"
+                " try is in %.1f s",
                 oid_repr(key),
+                pause,
+            )
+        else:
+            logger.warning(
+                "reindex: the reindex of %s failed %d times; the next try is in %.1f s",
+                oid_repr(key),
+                count,
+                pause,
             )
 
 
@@ -405,26 +525,35 @@ def install():
 
 
 def uninstall():
-    """Remove the subscriber, stop the drain, and remove the marker from the
-    stores of the root database, so Loupe stages no more keys. The keys
-    that wait stay. A second call does nothing."""
+    """Remove the subscriber and stop the drain of this process, when the
+    backend is installed. Then remove the marker from each store of the
+    root database of the process, also when the backend is not installed in
+    this process, so Loupe stages no more keys. The keys that wait stay.
+    The root database is the one of the last `IDatabaseOpenedWithRoot`, else
+    the database of Zope. An instance that runs the backend writes the
+    marker again: take the backend out of every instance, restart them,
+    then call this function once."""
     with _install_lock:
-        if not _installed:
-            return
-        for handler, required in _handlers():
-            _installed["registry"].unregisterHandler(handler, required)
-        _installed.clear()
+        if _installed:
+            for handler, required in _handlers():
+                _installed["registry"].unregisterHandler(handler, required)
+            _installed.clear()
         drain = _drains.pop("drain", None)
     if drain is not None:
         drain.stop()
-    root = _root.get("db")
-    if root is None or not hasattr(root, "storage"):
+    root = _root_database()
+    if root is None:
         return
     for db in _stores(root):
+        if db.storage.kv_get("durable", NAMESPACE, MARKER) is None:
+            continue
         try:
             manager = transaction.TransactionManager()
             connection = db.open(transaction_manager=manager)
             try:
+                txn = manager.begin()
+                txn.note(NOTE)
+                txn.setUser(USER, "")
                 zoe.kv.Namespace(connection, "durable", NAMESPACE).delete(MARKER)
                 manager.commit()
             finally:

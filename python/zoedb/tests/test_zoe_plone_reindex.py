@@ -12,7 +12,8 @@ application of the store holds a site: an OFS folder that is a local site
 of zope.component and holds a `portal_catalog`. The catalog of the test
 maps the UID of each content object to its path, and answers
 `unrestrictedSearchResults(UID=...)` as the catalog tool of CMFCore does.
-Each content object records the calls of `reindexObject`.
+Each content object records the calls of `reindexObject`, and adds one to
+a counter of its catalog, as the catalog tool writes its catalog.
 
 The test checks:
 
@@ -21,11 +22,20 @@ The test checks:
   the catalog, and goes;
 - the key of a missing oid goes, with a log line;
 - the key of an object that is no content of a site goes, with a log line;
+- the key of an object that traversal finds by acquisition at the old
+  path of its catalog entry goes, with a log line, and the object gets no
+  entry at another path;
 - a reindex that fails leaves its key for a later pass, which reindexes
   the object and deletes the key;
+- a key whose reindex fails waits for a pause that grows, so the keys
+  after it pass; the log gives the traceback once, then the count;
+- an edit of an object that commits during its reindex keeps its key, also
+  when the object is in another database than its catalog, so a later pass
+  reindexes the edit;
 - with `ZOE_PLONE_REINDEX_EVENT=1`, the drain sends `ObjectModifiedEvent`
   for the object before the reindex, and without it, it sends none;
-- `uninstall()` removes the marker and stops the thread.
+- `uninstall()` removes the marker and stops the thread, also in a process
+  where the backend is not installed.
 """
 
 import collections
@@ -65,6 +75,11 @@ ATTEMPTS = collections.Counter()
 # The events that the drain sent: the type of the event and the path of
 # its object.
 EVENTS = []
+# The titles of the objects that `reindexObject` read.
+TITLES = []
+# The gates of `reindexObject`, by the id of the object: the next call
+# sets the first event, then waits for the second.
+GATES = {}
 
 
 @implementer(ISite)
@@ -94,6 +109,7 @@ class Catalog(SimpleItem):
     def __init__(self, id):
         self.id = id
         self.uids = PersistentMapping()
+        self.count = 0
 
     def indexes(self):
         return ["Title", "UID"]
@@ -113,9 +129,16 @@ class Content(SimpleItem):
 
     def reindexObject(self, idxs=()):
         ATTEMPTS[self.getId()] += 1
+        gate = GATES.pop(self.getId(), None)
+        if gate is not None:
+            entered, release = gate
+            entered.set()
+            release.wait(WAIT)
         if self.getId() in FAILING:
             raise RuntimeError(f"the reindex of {self.getId()} fails")
+        self.portal_catalog.count += 1
         CALLS.append(("/".join(self.getPhysicalPath()), tuple(idxs)))
+        TITLES.append(self.title)
 
 
 def wait_for(condition, what):
@@ -127,6 +150,14 @@ def wait_for(condition, what):
         time.sleep(0.02)
 
 
+def logged(caplog, *parts):
+    """Tell if a log record holds each text of `parts`. The drain logs
+    after its commit, so a test waits for the record."""
+    return any(
+        all(part in record.getMessage() for part in parts) for record in caplog.records
+    )
+
+
 def drains():
     """Return the threads of the drain that run."""
     return [
@@ -136,17 +167,26 @@ def drains():
     ]
 
 
-@pytest.fixture
-def db(tmp_path, monkeypatch):
-    """A store with a Zope application, a site `site` with its catalog and
-    the contents `doc-1`, `doc-2` and `doc-3`, and an object `loose` with a
-    UID outside the site. The drain scans the queue every 0.05 s."""
+@pytest.fixture(autouse=True)
+def fresh(monkeypatch):
+    """Clear the records of the fakes. The drain scans the queue every
+    0.05 s, and the pause of a key that fails is at most 0.4 s."""
     monkeypatch.setattr(reindex, "POLL", 0.05)
+    monkeypatch.setattr(reindex, "KEY_BACKOFF", 0.4)
     monkeypatch.delenv(reindex.EVENT, raising=False)
     CALLS.clear()
     FAILING.clear()
     ATTEMPTS.clear()
     EVENTS.clear()
+    TITLES.clear()
+    GATES.clear()
+
+
+@pytest.fixture
+def db(tmp_path):
+    """A store with a Zope application, a site `site` with its catalog and
+    the contents `doc-1`, `doc-2` and `doc-3`, and an object `loose` with a
+    UID outside the site."""
     db = ZODB.DB(zoe.Storage(str(tmp_path / "store")))
     with db.transaction() as conn:
         app = Application()
@@ -185,17 +225,20 @@ def queued(db):
     }
 
 
-def stage(db, *names, oids=()):
+def stage(db, *names, oids=(), store=None, title=None):
     """Change the title of the objects `names` of the application and stage
     their keys in one transaction, as a commit of Loupe does, with the keys
-    of `oids` too. Return the oid of each object."""
+    of `oids` too. The keys go to the queue of the database `store` of the
+    group of `db`, else to the queue of `db`. The new title is `title`, else
+    the id of the object with ", edited". Return the oid of each object."""
     with db.transaction() as conn:
         app = conn.root()["Application"]
-        queue = zoe.kv.Namespace(conn, "durable", reindex.NAMESPACE)
+        jar = conn if store is None else conn.get_connection(store)
+        queue = zoe.kv.Namespace(jar, "durable", reindex.NAMESPACE)
         found = []
         for name in names:
             obj = app.unrestrictedTraverse(name)
-            obj.title = f"{obj.getId()}, edited"
+            obj.title = title or f"{obj.getId()}, edited"
             found.append(obj._p_oid)
         for oid in [*found, *oids]:
             queue.set(oid, time.time_ns().to_bytes(8, "big"))
@@ -242,8 +285,7 @@ def test_the_key_of_a_missing_oid_goes_with_a_log_line(db, caplog):
     stage(db, "site/doc-3", oids=[missing])
     wait_for(lambda: not queued(db), "empty the queue")
     assert CALLS == [("/site/doc-3", ("Title", "UID"))]
-    lines = [record.getMessage() for record in caplog.records]
-    assert any(oid_repr(missing) in line and "gone" in line for line in lines), lines
+    wait_for(lambda: logged(caplog, oid_repr(missing), "gone"), "log the key")
 
 
 def test_the_key_of_an_object_outside_the_sites_goes_with_a_log_line(db, caplog):
@@ -253,10 +295,9 @@ def test_the_key_of_an_object_outside_the_sites_goes_with_a_log_line(db, caplog)
     (loose,) = stage(db, "loose")
     wait_for(lambda: not queued(db), "empty the queue")
     assert CALLS == []
-    lines = [record.getMessage() for record in caplog.records]
-    assert any(
-        oid_repr(loose) in line and "no content of a site" in line for line in lines
-    ), lines
+    wait_for(
+        lambda: logged(caplog, oid_repr(loose), "no content of a site"), "log the key"
+    )
 
 
 def test_a_reindex_that_fails_leaves_its_key_for_a_later_pass(db, caplog):
@@ -337,3 +378,138 @@ def test_uninstall_removes_the_marker_and_stops_the_thread(db):
     wait_for(lambda: not queued(db), "empty the queue")
     assert CALLS == [("/site/doc-1", ("Title", "UID"))]
     assert marker(db) is not None
+
+
+def test_uninstall_removes_the_marker_in_a_process_without_the_backend(db, monkeypatch):
+    import Zope2
+
+    # An instance with the backend wrote the marker, and Loupe staged a
+    # key.
+    with db.transaction() as conn:
+        queue = zoe.kv.Namespace(conn, "durable", reindex.NAMESPACE)
+        queue.set(reindex.MARKER, b'{"sites":["/site"]}')
+    (first,) = stage(db, "site/doc-1")
+    # This process has no backend, and saw the open of no database through
+    # it: the database of Zope is its root database.
+    monkeypatch.setattr(reindex, "_root", {})
+    monkeypatch.setattr(Zope2, "DB", db, raising=False)
+    assert not reindex.installed()
+    reindex.uninstall()
+    assert marker(db) is None
+    assert not reindex.installed()
+    assert drains() == []
+    # The keys that wait stay, and nothing reindexes them.
+    assert queued(db) == {first}
+    assert CALLS == []
+    # A call with no marker in the store writes nothing.
+    last = db.storage.lastTransaction()
+    reindex.uninstall()
+    assert db.storage.lastTransaction() == last
+
+
+def test_the_key_of_an_object_that_left_its_catalog_path_goes_with_a_log_line(
+    db, caplog
+):
+    caplog.set_level(logging.WARNING, logger="zoe.plone.reindex")
+    # The catalog holds `doc-3` at its old path in `folder`. The traversal
+    # of that path finds `doc-3` by acquisition from the site.
+    with db.transaction() as conn:
+        site = conn.root()["Application"]["site"]
+        site._setObject("folder", Folder("folder"), set_owner=False)
+        site.portal_catalog.uids["uid-3"] = "/site/folder/doc-3"
+    start(db)
+    wait_for(lambda: marker(db) is not None, "write the marker")
+    (moved,) = stage(db, "site/doc-3")
+    wait_for(lambda: not queued(db), "empty the queue")
+    # The drain gives the object no entry at its new path.
+    assert CALLS == []
+    wait_for(
+        lambda: logged(caplog, oid_repr(moved), "not at its path in the catalog"),
+        "log the key",
+    )
+
+
+def test_a_key_whose_reindex_fails_waits_and_lets_the_other_keys_pass(
+    db, caplog, monkeypatch
+):
+    caplog.set_level(logging.INFO, logger="zoe.plone.reindex")
+    # A pass takes two keys, and the first two keys always fail.
+    monkeypatch.setattr(reindex, "BATCH", 2)
+    FAILING.update({"doc-1", "doc-2"})
+    start(db)
+    wait_for(lambda: marker(db) is not None, "write the marker")
+    first, second, third = stage(db, "site/doc-1", "site/doc-2", "site/doc-3")
+    assert first < second < third
+    # The keys that fail wait, so a later pass takes the third key.
+    wait_for(lambda: CALLS == [("/site/doc-3", ("Title", "UID"))], "pass them")
+    wait_for(
+        lambda: logged(caplog, oid_repr(first), "failed 3 times"),
+        "try the first key three times",
+    )
+    assert queued(db) == {first, second}
+    # The log gives the traceback of the first failure, then the count.
+    records = [r for r in caplog.records if oid_repr(first) in r.getMessage()]
+    assert len([r for r in records if r.exc_info]) == 1, records
+    # The pause grows: a pass every 0.05 s does not try the key each time.
+    before = ATTEMPTS["doc-1"]
+    time.sleep(1.0)
+    assert ATTEMPTS["doc-1"] - before <= 6
+    # The reindex works again: the keys go after their pause.
+    FAILING.clear()
+    wait_for(lambda: not queued(db), "empty the queue")
+    assert sorted(CALLS)[:2] == [
+        ("/site/doc-1", ("Title", "UID")),
+        ("/site/doc-2", ("Title", "UID")),
+    ]
+
+
+@pytest.fixture
+def two(tmp_path):
+    """A root database `main` with the Zope application, the site and its
+    catalog, and a database `other` of its group that holds the content
+    `doc-1` of the site. Each store has KV namespaces."""
+    databases = {}
+    main = ZODB.DB(
+        zoe.Storage(str(tmp_path / "main")), databases=databases, database_name="main"
+    )
+    other = ZODB.DB(
+        zoe.Storage(str(tmp_path / "other")),
+        databases=databases,
+        database_name="other",
+    )
+    with main.transaction() as conn:
+        app = Application()
+        conn.root()["Application"] = app
+        app._setObject("site", Site("site"), set_owner=False)
+        site = app["site"]
+        site._setObject("portal_catalog", Catalog("portal_catalog"), set_owner=False)
+        doc = Content("doc-1", "uid-1")
+        conn.get_connection("other").add(doc)
+        site._setObject("doc-1", doc, set_owner=False)
+        site.portal_catalog.uids["uid-1"] = "/site/doc-1"
+    yield main, other
+    reindex.uninstall()
+    main.close()
+    other.close()
+
+
+def test_an_edit_during_the_reindex_keeps_its_key_in_another_database(two):
+    main, other = two
+    start(main)
+    wait_for(lambda: marker(other) is not None, "write the marker of `other`")
+    assert json.loads(marker(other)) == {"sites": ["/site"]}
+    # The drain enters the reindex of the first edit, and waits there.
+    entered, release = threading.Event(), threading.Event()
+    GATES["doc-1"] = (entered, release)
+    (oid,) = stage(main, "site/doc-1", store="other", title="first")
+    assert entered.wait(WAIT)
+    # A second edit commits during the reindex, and stages the same key.
+    stage(main, "site/doc-1", store="other", title="second")
+    release.set()
+    # The commit of the first reindex fails: the object changed after the
+    # drain read it. The key stays, and a later pass reindexes the second
+    # edit.
+    wait_for(lambda: TITLES[-1:] == ["second"], "reindex the second edit")
+    wait_for(lambda: not queued(other), "empty the queue")
+    assert TITLES == ["first", "second"]
+    assert oid not in queued(other)

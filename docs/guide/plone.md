@@ -153,13 +153,31 @@ The import step of `zoe.plone:uninstall` gives the stock tools back. The version
 
 Loupe writes records, not the catalog (see [Loupe](loupe.md)). With `reindex`, each instance writes a marker in the durable namespace `zoe.plone.reindex` of the store, with the paths of its sites. While the store holds the marker, each commit of Loupe, an undo and a create, delete, move or copy included, puts the oid of each object that it writes in that namespace, in the transaction of the commit. The commit dialog of Loupe says whether the store holds the marker.
 
-- Each instance runs the thread `zoe.plone.reindex`. Every 2 seconds, it reads the queue. For each object, in a transaction of its own, it finds the site whose catalog holds the UID of the object at the path of the object, calls `reindexObject` with every index of that catalog, removes the oid from the queue, and commits. A Loupe edit shows in the searches of the site within seconds, and no request does the work.
-- The reindex keeps the modification date of the object. Set `ZOE_PLONE_REINDEX_EVENT=1` in the environment of the instances to also send `ObjectModifiedEvent` before each reindex, so the subscribers of the site run.
-- The queue reindexes an object at its path. It does not catalog a new object, uncatalog a deleted or moved object, or reindex the content object of a changed sub-object, such as a bucket of its annotations: the thread removes these oids and logs a WARNING on the logger `zoe.plone.reindex`. Reindex these objects by hand.
-- A reindex that fails stays in the queue, and the thread tries it again at each pass. The log gives the error at the level ERROR. Two instances can reindex an object twice; the result is the same.
+- Each instance runs the thread `zoe.plone.reindex`. Every 2 seconds, it reads the queue. For each object, in a transaction of its own, it finds the site whose catalog holds the UID of the object at the path of the object, calls `reindexObject` with every index of that catalog, removes the oid from the queue, and commits. A Loupe edit shows in the searches of the site within seconds, and no request does the work. The transactions of the thread have the note `zoe.plone: reindex queue`.
+- The thread looks for the sites, and writes the marker again when they changed, at its start and then every 60 seconds.
+- The reindex keeps the modification date of the object. Set `ZOE_PLONE_REINDEX_EVENT=1` in the environment of the instances to also send `ObjectModifiedEvent` before each reindex, so the subscribers of the site run as for a save. In Plone, `reindexOnModify` of plone.dexterity then reindexes every index and sets the modification date of the object. When a commit of the thread meets a conflict, the next pass sends the event again, so a subscriber that sends mail or writes a log entry runs twice.
+- The queue reindexes an object at its path. It does not catalog a new object, uncatalog a deleted or moved object, or reindex the content object of a changed sub-object, such as a bucket of its annotations: the thread removes these oids and logs a WARNING on the logger `zoe.plone.reindex`. A moved object that a traversal of its old path still finds, through acquisition, goes the same way. Reindex these objects by hand.
+- An edit of the object that commits during its reindex makes the commit of the thread fail with a conflict, also when the object is in another database than its catalog. The oid stays in the queue, and the next pass reindexes the edit.
+- A reindex that fails stays in the queue. The thread tries it again after a pause that doubles at each failure, up to 5 minutes, and reads the other oids in the meantime. The log gives the error with its traceback once, at the level ERROR, then the count of failures at the level WARNING. The pauses do not survive a restart. Two instances can reindex an object twice; the result is the same.
 - A store with no site gets no marker, and a `DemoStorage` has no namespaces. There, Loupe puts nothing in a queue.
 
-`zoe.plone.reindex.uninstall()` stops the thread and removes the marker, so Loupe stops putting oids in the queue. The oids in the queue wait: another instance with the backend writes the marker again and reindexes them.
+`zoe.plone.reindex.uninstall()` stops the thread of the process and removes the marker from the stores of the root database, so Loupe stops putting oids in the queue. It also removes the marker in a process where the backend is not installed. The oids in the queue wait: an instance with the backend writes the marker again at its next look for the sites, and reindexes them. So, to turn the queue off:
+
+1. Take `reindex` out of `ZOE_PLONE_BACKENDS`, and the ZCML file `reindex.zcml` out of the add-ons, in the configuration of every instance.
+2. Restart every instance.
+3. Call `uninstall()` once, for example in a script that an instance runs:
+
+   ```console
+   $ bin/instance run remove_marker.py
+   ```
+
+   where `remove_marker.py` holds:
+
+   ```python
+   from zoe.plone import reindex
+
+   reindex.uninstall()
+   ```
 
 ### The text index
 

@@ -332,6 +332,11 @@ export interface DryRun {
    * store holds no marker.
    */
   reindex: ReindexQueue | null;
+  /**
+   * The error of the read of the marker of the reindex queue, when the read
+   * failed. The commit reads the marker again. Null when the read passed.
+   */
+  reindex_error: string | null;
 }
 
 /** The outcome of a commit. */
@@ -412,6 +417,8 @@ export interface PlanDryRun {
    * them. Null when the store holds no marker.
    */
   reindex: ReindexQueue | null;
+  /** The error of the read of the marker of the reindex queue, or null. */
+  reindex_error: string | null;
 }
 
 /** A note of a plan: a kind with parameters. */
