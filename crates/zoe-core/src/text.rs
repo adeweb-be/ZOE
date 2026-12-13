@@ -279,7 +279,12 @@ impl Clears {
 
     /// Return the tid of the newest clear delta of `prefix`, the key of a
     /// clear delta without its tid, before `before`.
-    fn newest_before(&self, store: &Store, prefix: &[u8], before: Tid) -> Result<Option<Tid>> {
+    pub(crate) fn newest_before(
+        &self,
+        store: &Store,
+        prefix: &[u8],
+        before: Tid,
+    ) -> Result<Option<Tid>> {
         let generation = {
             let inner = crate::lock(&self.inner);
             if let Some(list) = inner.lists.get(prefix) {
@@ -544,6 +549,20 @@ impl Store {
         rid: i32,
         snapshot: Tid,
     ) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .live_delta(catalog, index, rid, snapshot)?
+            .map(|(_, payload)| payload))
+    }
+
+    /// Return the tid and the payload of the live text of `rid` in `index`
+    /// of `catalog` before `snapshot`, or `None`.
+    pub(crate) fn live_delta(
+        &self,
+        catalog: Oid,
+        index: &str,
+        rid: i32,
+        snapshot: Tid,
+    ) -> Result<Option<(Tid, Vec<u8>)>> {
         let clear =
             self.text_clears
                 .newest_before(self, &text::clear_prefix(catalog, index), snapshot)?;
@@ -559,7 +578,7 @@ impl Store {
         if clear.is_some_and(|clear| tid < clear) || payload.is_empty() {
             return Ok(None);
         }
-        Ok(Some(payload))
+        Ok(Some((tid, payload)))
     }
 
     /// Return the payload of the live text of the key `prefix` now, at the

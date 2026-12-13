@@ -631,6 +631,23 @@ impl Backend for RedbBackend {
         self.write_derivations_with(write, &derivation::NoBacklog)
     }
 
+    fn write_vectors(&self, write: &crate::backend::VectorWrite<'_>) -> Result<u64> {
+        self.write_vectors_with(write, &super::vectors::NoTextBacklog)
+    }
+
+    fn table_stats(&self, name: &str) -> Result<Option<[u64; 5]>> {
+        self.table_stats_of(name)
+    }
+
+    fn vector_rows(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(crate::backend::Bytes, crate::backend::Bytes)>> {
+        self.vector_rows_of(from, to, limit)
+    }
+
     fn derivation_rows(
         &self,
         from: Bound<&[u8]>,

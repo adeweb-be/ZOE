@@ -585,6 +585,34 @@ pub trait Backend: Send + Sync {
         Err(ZoeError::Backend("no derivations in this backend".into()))
     }
 
+    /// Run `write`, a write of the vectors, in one backend write of its
+    /// own, outside the commit sequencer, with no sync, as a write of the
+    /// derivations. Return the number of rows that it removed. The default
+    /// fails: the backend keeps no vector.
+    fn write_vectors(&self, _write: &VectorWrite<'_>) -> Result<u64> {
+        Err(ZoeError::Backend("no vectors in this backend".into()))
+    }
+
+    /// Return the rows of `vectors` from `from` to `to`, at most `limit`,
+    /// from one snapshot: each key with its frame as stored. A store
+    /// without the table gives none, and so does the default.
+    fn vector_rows(
+        &self,
+        _from: Bound<&[u8]>,
+        _to: Bound<&[u8]>,
+        _limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        Ok(Vec::new())
+    }
+
+    /// Return the statistics of the table `vectors` or `text_deltas`: the
+    /// leaf pages, the branch pages, the stored bytes, the metadata bytes
+    /// and the fragmented bytes, or `None` without the table. The default
+    /// gives `None`.
+    fn table_stats(&self, _name: &str) -> Result<Option<[u64; 5]>> {
+        Ok(None)
+    }
+
     /// Return the parts of the derivations from `from` to `to`, at most
     /// `limit`, from one snapshot: each key with its frame as stored. With
     /// `reverse`, the scan starts at `to`. The call checks no key: the
@@ -811,6 +839,23 @@ pub enum DerivationWrite<'a> {
     /// Remove every part of at most `limit` values of `kind`, in key
     /// order.
     Drop { kind: &'a str, limit: usize },
+}
+
+/// A write of the vectors, in one backend write of its own.
+pub enum VectorWrite<'a> {
+    /// Put the passages of one model of one text delta. The write checks
+    /// that the delta `delta` (its key in `text_deltas`) exists and is a
+    /// text delta, in the tables or in the backlog of the log, else it
+    /// fails with `NoDelta`. It checks that each passage is inside the
+    /// text. It removes the rows of the model of the delta, then writes
+    /// `rows`: the key, the frame, the start and the end of each passage.
+    Put {
+        delta: &'a [u8],
+        model: &'a str,
+        rows: &'a [(Vec<u8>, Vec<u8>, u32, u32)],
+    },
+    /// Remove at most `limit` rows of `model`, in key order.
+    Drop { model: &'a str, limit: usize },
 }
 
 /// A version that a commit writes: the oid, the serial of the previous

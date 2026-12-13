@@ -69,6 +69,7 @@ mod scrub;
 #[cfg(test)]
 mod tests;
 pub(crate) mod text;
+pub(crate) mod vectors;
 mod window;
 mod write;
 
@@ -662,6 +663,56 @@ impl RedbBackend {
         let removed = write_txn.stage_derivations(write, backlog)?;
         write_txn.finish(write::Mode::Lazy)?;
         Ok(removed)
+    }
+
+    /// Run `write`, a write of the vectors, in one redb write of its own
+    /// with no sync, and read the deltas of `backlog` beside the tables.
+    /// Return the number of rows that it removed.
+    pub(crate) fn write_vectors_with(
+        &self,
+        write: &crate::backend::VectorWrite<'_>,
+        backlog: &dyn vectors::TextBacklog,
+    ) -> Result<u64> {
+        let Db::ReadWrite(db) = &self.db else {
+            return Err(ZoeError::ReadOnly);
+        };
+        let txn = db.begin_write().map_err(backend)?;
+        let mut write_txn = Box::new(write::RedbWrite::new(txn, self));
+        let removed = write_txn.stage_vectors(write, backlog)?;
+        write_txn.finish(write::Mode::Lazy)?;
+        Ok(removed)
+    }
+
+    /// Return the statistics of the table `vectors` or `text_deltas`.
+    pub(crate) fn table_stats_of(&self, name: &str) -> Result<Option<[u64; 5]>> {
+        use redb::ReadableTableMetadata;
+        let txn = self.db.begin_read().map_err(backend)?;
+        let definition = match name {
+            "vectors" => vectors::VECTORS,
+            "text_deltas" => text::TEXT_DELTAS,
+            _ => return Ok(None),
+        };
+        let Some(table) = open_optional(&txn, definition)? else {
+            return Ok(None);
+        };
+        let stats = table.stats().map_err(backend)?;
+        Ok(Some([
+            stats.leaf_pages(),
+            stats.branch_pages(),
+            stats.stored_bytes(),
+            stats.metadata_bytes(),
+            stats.fragmented_bytes(),
+        ]))
+    }
+
+    /// Return the rows of `vectors` from `from` to `to`, at most `limit`.
+    pub(crate) fn vector_rows_of(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(crate::backend::Bytes, crate::backend::Bytes)>> {
+        vectors::rows(&self.db, from, to, limit)
     }
 
     /// Return the compression of the records that the backend writes.

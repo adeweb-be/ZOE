@@ -171,6 +171,26 @@ pub enum ZoeError {
     #[error("invalid derivation call: {0}")]
     InvalidDerivation(&'static str),
 
+    /// A call of the vectors has a bad argument: a model id of 0 or of
+    /// more than 255 bytes, an empty vector, vectors of two dimensions in
+    /// one put, a passage outside its text, a put into an encrypted store,
+    /// or a delta that is an unindex. The call writes nothing.
+    #[error("invalid vector call: {0}")]
+    InvalidVector(&'static str),
+
+    /// A put of vectors names a text delta that the store does not hold.
+    /// The put writes nothing: a lost put is a miss.
+    #[error("no text delta for a put of vectors")]
+    NoDelta,
+
+    /// A row of `vectors` does not pass its checksum or does not decode.
+    /// The error names the xxh3-64 hash of the key, never the vector.
+    #[error("corrupt vector: key hash {key:#018x}")]
+    CorruptVector {
+        /// The xxh3-64 hash of the key of the row.
+        key: u64,
+    },
+
     /// A call of the outbox has a bad argument: a topic of 0 or of more
     /// than 255 bytes, a consumer name of 0 or of more than 255 bytes, a
     /// payload of more than 1 MiB, a read limit of 0, or the tid of an

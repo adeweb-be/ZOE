@@ -33,6 +33,7 @@ pub mod testing;
 mod text;
 mod types;
 mod undo;
+mod vectors;
 pub mod vfs;
 mod wal;
 
@@ -69,6 +70,7 @@ pub use store::{Migrated, Options, Store, WriteLog};
 pub use text::{LiveText, TextChange, TextCheck, TextDelta, TextFinding, check_rid};
 pub use types::{Oid, Tid};
 pub use undo::{UndoConflict, Undone, undo_id, undo_tid};
+pub use vectors::{AsOf, PassageVector, StoredPassage};
 
 /// Lock `mutex`. A thread that panicked while it held the mutex does not
 /// stop the others: they take the data as that thread left it.

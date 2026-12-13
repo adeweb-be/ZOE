@@ -97,6 +97,7 @@ pub mod fork;
 pub mod outbox;
 pub mod seal;
 pub(crate) mod text;
+pub mod vectors;
 pub(crate) mod wal;
 pub mod window;
 
@@ -165,6 +166,8 @@ pub enum KeySpace {
     Intents = 4,
     /// The sequence rows, in `sequences`.
     Sequences = 5,
+    /// The vectors of the passages of the text deltas, in `vectors`.
+    Vectors = 6,
     /// The rows of the ephemeral KV namespaces, in `kv_ephemeral`.
     KvEphemeral = 7,
     /// The rows of the durable KV namespaces, in `kv_durable`.
@@ -1007,12 +1010,13 @@ mod tests {
     }
 
     /// Every key space of this build.
-    const SPACES: [KeySpace; 14] = [
+    const SPACES: [KeySpace; 15] = [
         KeySpace::Records,
         KeySpace::Blobs,
         KeySpace::Txns,
         KeySpace::Intents,
         KeySpace::Sequences,
+        KeySpace::Vectors,
         KeySpace::KvEphemeral,
         KeySpace::KvDurable,
         KeySpace::TextDeltas,
@@ -1027,7 +1031,7 @@ mod tests {
     #[test]
     fn the_tags_of_the_key_spaces_never_change() {
         let tags = SPACES.map(KeySpace::tag);
-        assert_eq!(tags, [1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+        assert_eq!(tags, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
     }
 
     #[test]

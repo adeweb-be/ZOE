@@ -259,6 +259,18 @@ impl<'a> RedbWrite<'a> {
         Ok(removed)
     }
 
+    /// Stage `write`, a write of the vectors. Return the number of rows
+    /// that it removed.
+    pub(super) fn stage_vectors(
+        &mut self,
+        write: &crate::backend::VectorWrite<'_>,
+        backlog: &dyn super::vectors::TextBacklog,
+    ) -> Result<u64> {
+        let (removed, change) = super::vectors::stage(&self.txn, write, backlog, self.frames)?;
+        self.change += change;
+        Ok(removed)
+    }
+
     /// Commit the staged writes as `mode` says.
     pub(super) fn finish(mut self: Box<Self>, mode: Mode) -> Result<()> {
         if mode != Mode::Durable {
@@ -631,6 +643,10 @@ impl WriteTxn for RedbWrite<'_> {
 
     fn remove_text(&mut self, key: &[u8]) -> Result<()> {
         self.change += text::remove(&self.txn, key)?;
+        // A vector goes with its delta: the rows of a delta start with its
+        // key.
+        let (_, change) = super::vectors::remove_prefixed(&self.txn, key)?;
+        self.change += change;
         Ok(())
     }
 

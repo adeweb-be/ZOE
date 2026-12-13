@@ -3835,6 +3835,12 @@ dependencies = [
 [[package]]
 name = "zoe-vectors"
 version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "xxhash-rust",
+ "zoe-core",
+]
 
 [[package]]
 name = "zoe-wire"

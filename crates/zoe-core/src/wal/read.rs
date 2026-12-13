@@ -167,6 +167,18 @@ impl Backlog for LogBacklog<'_> {
     }
 }
 
+/// The text deltas of the backlog of the log, as a put of vectors reads
+/// them beside the tables.
+struct LogTextBacklog<'a>(&'a Core);
+
+impl crate::redb::vectors::TextBacklog for LogTextBacklog<'_> {
+    fn delta(&self, key: &[u8]) -> Option<Vec<u8>> {
+        let (p, table) = self.0.view()?;
+        let at = Bound::Included(key);
+        table.text_rows(at, at, p, 1).pop().map(|(_, frame)| frame)
+    }
+}
+
 impl Backend for Logged {
     fn load_before(&self, oid: Oid, tid: Tid) -> Result<Option<Record>> {
         let core = &self.core;
@@ -311,6 +323,25 @@ impl Backend for Logged {
         limit: usize,
     ) -> Result<Vec<(Bytes, Bytes)>> {
         self.core.redb.derivation_rows(from, to, reverse, limit)
+    }
+
+    fn table_stats(&self, name: &str) -> Result<Option<[u64; 5]>> {
+        self.core.redb.table_stats_of(name)
+    }
+
+    fn write_vectors(&self, write: &crate::backend::VectorWrite<'_>) -> Result<u64> {
+        self.core
+            .redb
+            .write_vectors_with(write, &LogTextBacklog(&self.core))
+    }
+
+    fn vector_rows(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        self.core.redb.vector_rows_of(from, to, limit)
     }
 
     fn has_derivations(&self) -> Result<bool> {
