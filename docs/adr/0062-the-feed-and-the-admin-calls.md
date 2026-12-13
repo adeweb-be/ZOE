@@ -4,7 +4,7 @@ Status: accepted. The checkpoint of step 1 of ZOE-328; the human accepted it wit
 
 Amended by ADR 0068: the feed leaves out the key `zoe.read_set`.
 
-Amended by ZOE-357: the calls `GET /admin/clients` and `GET /admin/locks`, which the table of the clients of each storage answers ("Amendment (ZOE-357)" below). It waits for the human, who reads it in the pull request of the card.
+Amended by ZOE-357: the calls `GET /admin/clients` and `GET /admin/locks`, which the table of the clients of each storage answers ("Amendment (ZOE-357)" below). The human accepted it in the pull request of the card.
 
 ## Context
 
@@ -217,7 +217,7 @@ Step 5 of ZOE-328 writes these changes:
 
 ## Amendment (ZOE-357): the clients and the lock table
 
-Status: proposed. The checkpoint of ZOE-357 asks the human to read it in the pull request of the card. It adds two calls that read to the admin port, by the rule of section 12, and a table of the clients of each storage in `zoe serve` that answers them. It changes no message of the ZEO port, no message of the feed, no on-disk format and no public Python API.
+Status: accepted. The human accepted it at the checkpoint of ZOE-357, in the pull request of the card, with the limits of items 6 and 7 as later cards. It adds two calls that read to the admin port, by the rule of section 12, and a table of the clients of each storage in `zoe serve` that answers them. It changes no message of the ZEO port, no message of the feed, no on-disk format and no public Python API.
 
 1. **`GET /admin/clients?storage=NAME`.** The reply is `{"clients": [...]}`: each registered connection of the storage, in the order of its `register`, as one object:
 
@@ -261,4 +261,4 @@ Status: proposed. The checkpoint of ZOE-357 asks the human to read it in the pul
 
 8. **Loupe.** Loupe reads both calls, `/readyz` and `/metrics` for its operations screen of a server, and the lock table for the dry run of an edit, a revert and a new blob file. The dry run of a plan (a create, a move, a copy) and the preview of an undo read no lock table. A read of the lock table that fails, or that gets no reply within 5 seconds, gives the dry run no list and the error, which the commit dialog shows. It sends the pack over ZEO, and the drain and the resume as `zoe admin` does, after its own check of a read-only connection: the server keeps its rule that a connection that registered read-only by its own choice may pack.
 
-9. **The scope fence of the card.** The table needed five files outside the first fence of ZOE-357: `protocol/pipeline.rs` (the address of the peer), `session/session.rs` (`register`, the label, the drop of the registration), `session/transaction.rs` (`tpc_begin`, the read-current oids, the end of the transaction), `session/vote.rs` (voting and voted) and `protocol/status.rs` (the table). The orchestrator extended the fence to them, with their unit tests, on the card, on the conditions of items 4 and 5; the human confirms or overturns that extension with this amendment.
+9. **The scope fence of the card.** The table needed five files outside the first fence of ZOE-357: `protocol/pipeline.rs` (the address of the peer), `session/session.rs` (`register`, the label, the drop of the registration), `session/transaction.rs` (`tpc_begin`, the read-current oids, the end of the transaction), `session/vote.rs` (voting and voted) and `protocol/status.rs` (the table). The orchestrator extended the fence to them, with their unit tests, on the card, on the conditions of items 4 and 5. The human confirmed that extension, and the re-export of `lib.rs` for the acceptance test, with this amendment.
