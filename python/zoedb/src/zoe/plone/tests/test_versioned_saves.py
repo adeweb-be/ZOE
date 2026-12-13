@@ -39,10 +39,21 @@ a profile with overrides gets it (ADR 0046, section 9): the derived
 entries, with `{"tier2": "on"}` as the overrides of one profile. So a
 change of the derived policy reaches the test.
 
+The versioning backend. The saves merge only on a site with the tools of
+the versioning backend of `zoe.plone` (ADR 0069): on the stock tools of
+CMFEditions, both saves write a version into one tree of
+`portal_historiesstorage`, and the vote refuses them. So `setUp` gives the
+site of each test the tools of the backend with `install_site`, as the
+import step of `zoe.plone:versioning` does. The functional layer drops the
+site of each test at its end, so the other tests keep the stock tools.
+When `ZOE_PLONE_BACKENDS` names `versioning`, the site has the tools of
+the backend already, and `install_site` changes nothing.
+
 The layers of plone.app.testing need the interpreter of a Plone instance.
 So this module is in the package, with the other tests of `zoe.plone` that
-need a Plone site: `just plone zoe backends -t test_versioned_saves` runs
-only this module.
+need a Plone site. `just plone zoe backends -t test_versioned_saves` and
+`just plone zoe versioning -s zoe.plone -t test_versioned_saves` run only
+this module.
 """
 
 import shutil
@@ -68,6 +79,7 @@ from zope.event import notify
 from zope.globalrequest import clearRequest, getRequest, setRequest
 from zope.lifecycleevent import Attributes, ObjectModifiedEvent
 
+from zoe.plone import versioning
 from zoe.plone.tests.test_concurrent_creations import copy_records, describe
 from zoe.plone.tests.test_queued_indexing import drain, switch_on
 
@@ -109,6 +121,9 @@ class TestVersionedSaves(unittest.TestCase):
         portal = self.layer["portal"]
         setRoles(portal, TEST_USER_ID, ["Manager"])
         switch_on(self)
+        # The site of the test gets the tools of the versioning backend.
+        # The layer drops the site at the end of the test.
+        versioning.install_site(portal)
         # The creation saves the first version of the Document.
         portal.invokeFactory(
             "Document",
