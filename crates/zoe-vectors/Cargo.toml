@@ -18,6 +18,9 @@ onnx-rten = ["dep:rten", "dep:rten-tensor", "dep:tokenizers"]
 onnx-ort = ["dep:ort", "dep:tokenizers"]
 
 [dependencies]
+# The prefilter of a search: the keys of the rids that the other clauses
+# of a plan allow.
+roaring.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
 serde.workspace = true
@@ -35,6 +38,16 @@ rten-tensor = { version = "0.28", optional = true }
 ort = { version = "=2.0.0-rc.15", optional = true }
 # The tokenizer of the model directory, with no C or C++ code.
 tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"], optional = true }
+
+[dev-dependencies]
+# The Qdrant backend of the prototype, over gRPC, in the examples only:
+# the library stays synchronous.
+qdrant-client = "1.20"
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+serde_json.workspace = true
+# The text index of ZOE for the mode `bm25` of the measures of quality.
+zoe-catalog = { workspace = true, features = ["testing", "text"] }
+zoe-core = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true
