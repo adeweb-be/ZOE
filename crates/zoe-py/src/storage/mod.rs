@@ -2148,6 +2148,26 @@ impl Storage {
             .collect())
     }
 
+    /// Return the `size` of the entry of the undo log of the transaction
+    /// `tid`, whose row of `_undo_log` holds `user`, `description` and
+    /// `extension`: the length of the record that FileStorage writes for
+    /// the same transaction (`zoe_core::Store::undo_size`). The call reads
+    /// each record of the transaction, with the GIL released.
+    #[pyo3(name = "_undo_size")]
+    fn undo_size(
+        &self,
+        py: Python<'_>,
+        tid: &Bound<'_, PyAny>,
+        user: &[u8],
+        description: &[u8],
+        extension: &[u8],
+    ) -> PyResult<u64> {
+        let tid = Tid(u64_of(tid)?);
+        let store = self.opened(py)?;
+        py.detach(move || store.undo_size(tid, user, description, extension))
+            .map_err(|e| core(py, e))
+    }
+
     /// Stage a new pickle of `oid` with the blob in the file `blobfilename`.
     /// `serial` is the serial that the transaction read, or `None` for a
     /// new object.

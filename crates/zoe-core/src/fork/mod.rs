@@ -883,6 +883,14 @@ impl Backend for ForkBackend {
         }
     }
 
+    fn txn_data_lens(&self, tid: Tid) -> Result<Vec<(Oid, u64)>> {
+        if tid <= self.tid {
+            self.base().txn_data_lens(tid)
+        } else {
+            self.overlay.txn_data_lens(tid)
+        }
+    }
+
     fn sync(&self) -> Result<()> {
         self.overlay.sync()
     }

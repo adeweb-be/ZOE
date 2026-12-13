@@ -7,9 +7,12 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
-use zoe_core::testing::commit;
+use zoe_core::crypt::WrappingKey;
+use zoe_core::testing::{self, Key, commit};
 use zoe_core::vfs::{DirLock, MemFile, MemVfs, Vfs, WriteFile};
-use zoe_core::{Oid, Options, Store, SystemClock, Tid, ZoeError, undo_id, undo_tid};
+use zoe_core::{
+    Compression, Flavour, Oid, Options, Store, SystemClock, Tid, ZoeError, undo_id, undo_tid,
+};
 use zoe_pickle::python::{Heap, Pickler, Value};
 
 const PICKLE: &[u8] = b"\x80\x03cZODB.blob\nBlob\nq\x00.\x80\x03N.";
@@ -276,6 +279,132 @@ fn the_undo_log_is_newest_first_with_the_rows_of_the_transactions() {
     assert_eq!(rest.len(), 2);
     // An undo id is the base64 text of the tid.
     assert_eq!(undo_tid(&undo_id(tids[0])), Some(tids[0]));
+}
+
+/// Return the `size` of the entry of the undo log of `tid`.
+fn undo_size(store: &Store, tid: Tid) -> u64 {
+    let row = store
+        .undo_log(Tid(tid.0 + 1), 1)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(row.tid, tid);
+    store
+        .undo_size(tid, &row.user, &row.description, &row.extension)
+        .unwrap()
+}
+
+#[test]
+fn the_size_of_an_entry_is_the_length_of_the_record_of_filestorage() {
+    // The records compress, so the size counts the pickles and not the
+    // stored payloads.
+    let options = Options {
+        compression: Compression::Zstd { level: 3 },
+        ..Options::default()
+    };
+    let store = Store::open_full(MemVfs::new(), SystemClock, options).unwrap();
+    let (a, b) = (store.new_oid().unwrap(), store.new_oid().unwrap());
+    let large = vec![b'x'; 10_000];
+    let mut txn = store.tpc_begin(b"user", b"two records", b"ext").unwrap();
+    txn.store(a, Tid::ZERO, b"one").unwrap();
+    txn.store(b, Tid::ZERO, &large).unwrap();
+    // A namespace write adds nothing.
+    txn.kv_set(Flavour::Durable, "name", b"key", &[0; 100], None)
+        .unwrap();
+    txn.vote().unwrap();
+    let first = txn.finish().unwrap();
+    assert!(store.record_info(b, first).unwrap().stored_len < 10_000);
+    // 23 bytes, the user, the description and the extension, then 42
+    // bytes and the pickle of each record.
+    assert_eq!(
+        undo_size(&store, first),
+        23 + 4 + 11 + 3 + (42 + 3) + (42 + 10_000)
+    );
+    // A deletion is 42 bytes and a back pointer of 8 bytes.
+    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+    txn.delete(a, first).unwrap();
+    txn.vote().unwrap();
+    let second = txn.finish().unwrap();
+    assert_eq!(undo_size(&store, second), 23 + 42 + 8);
+    // A transaction without a record is the header alone.
+    let mut txn = store.tpc_begin(b"", b"kv", b"").unwrap();
+    txn.kv_set(Flavour::Durable, "name", b"key", b"value", None)
+        .unwrap();
+    txn.vote().unwrap();
+    let third = txn.finish().unwrap();
+    assert_eq!(undo_size(&store, third), 23 + 2);
+}
+
+#[test]
+fn a_record_that_fails_its_checksum_fails_the_size() {
+    let store = store();
+    let oid = store.new_oid().unwrap();
+    let mut txn = store.tpc_begin(b"user", b"damaged", b"").unwrap();
+    txn.store(oid, Tid::ZERO, b"pickle").unwrap();
+    txn.vote().unwrap();
+    let tid = txn.finish().unwrap();
+    let mut bytes = testing::read_frame(&store, Key::Record(oid, tid)).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    testing::write_frame(&store, Key::Record(oid, tid), &bytes).unwrap();
+    let row = store.undo_log(Tid(tid.0 + 1), 1).unwrap().remove(0);
+    let size = store.undo_size(tid, &row.user, &row.description, &row.extension);
+    assert!(
+        matches!(size, Err(ZoeError::CorruptRecord { oid: o, tid: t }) if o == oid && t == tid),
+        "{size:?}"
+    );
+}
+
+#[test]
+fn a_pack_past_a_listed_tid_can_make_its_size_smaller() {
+    let options = Options {
+        pack_gc: false,
+        ..Options::default()
+    };
+    let store = Store::open_full(MemVfs::new(), SystemClock, options).unwrap();
+    let (a, b) = (store.new_oid().unwrap(), store.new_oid().unwrap());
+    let mut txn = store.tpc_begin(b"user", b"first", b"").unwrap();
+    txn.store(a, Tid::ZERO, b"a1").unwrap();
+    txn.store(b, Tid::ZERO, b"b1").unwrap();
+    txn.vote().unwrap();
+    let first = txn.finish().unwrap();
+    let mut txn = store.tpc_begin(b"user", b"second", b"").unwrap();
+    txn.store(a, first, b"a22").unwrap();
+    txn.vote().unwrap();
+    let second = txn.finish().unwrap();
+    // The listing reads the row of `first` before the pack.
+    let row = store.undo_log(Tid(second.0), 1).unwrap().remove(0);
+    assert_eq!(row.tid, first);
+    let size = |store: &Store| {
+        store
+            .undo_size(first, &row.user, &row.description, &row.extension)
+            .unwrap()
+    };
+    assert_eq!(size(&store), 23 + 4 + 5 + (42 + 2) + (42 + 2));
+    // The pack removes the record of `a` at `first` and keeps the record
+    // of `b`, which is the newest record of `b`.
+    store.pack(second).unwrap();
+    assert_eq!(size(&store), 23 + 4 + 5 + (42 + 2));
+}
+
+#[test]
+fn the_size_of_an_entry_of_an_encrypted_store_counts_the_plain_pickles() {
+    let options = Options {
+        encryption_key: Some(WrappingKey::from_bytes([7; 32])),
+        compression: Compression::Zstd { level: 3 },
+        ..Options::default()
+    };
+    let store = Store::open_full(MemVfs::new(), SystemClock, options).unwrap();
+    let oid = store.new_oid().unwrap();
+    let mut txn = store.tpc_begin(b"user", b"sealed", b"").unwrap();
+    txn.store(oid, Tid::ZERO, &[b'x'; 1000]).unwrap();
+    txn.vote().unwrap();
+    let tid = txn.finish().unwrap();
+    let expected = 23 + 4 + 6 + 42 + 1000;
+    // The read gives the same size before and after the fold.
+    assert_eq!(undo_size(&store, tid), expected);
+    store.fold().unwrap();
+    assert_eq!(undo_size(&store, tid), expected);
 }
 
 fn commit_blob(store: &Store, oid: Oid, serial: Tid, bytes: &[u8]) -> Tid {
