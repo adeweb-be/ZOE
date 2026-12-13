@@ -432,15 +432,22 @@ export function CommitDialog({
                       catalog: dry.catalog.catalog,
                       indexes: dry.catalog.indexes.join(", "),
                     })}
-                    <p className="note">
-                      {t("commit.reindex", { oids: dry.catalog.reindex.join(", ") })}
-                    </p>
+                    {dry.reindex === null && (
+                      <p className="note">
+                        {t("commit.reindex", { oids: dry.catalog.reindex.join(", ") })}
+                      </p>
+                    )}
                   </div>
                 ) : (
                   <p className="note">
                     {path === null ? t("commit.noPath") : t("commit.notCatalogued")}
                   </p>
                 )}
+                <p className="note" data-testid="dry-reindex">
+                  {dry.reindex === null
+                    ? t("commit.noQueue")
+                    : t("commit.queue", { sites: dry.reindex.sites.join(", ") })}
+                </p>
                 {dry.locks_error !== null && (
                   <p className="note" data-testid="dry-lock-error">
                     {t("commit.lockError", { message: dry.locks_error })}

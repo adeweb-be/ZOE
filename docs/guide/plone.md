@@ -12,6 +12,7 @@ A Plone 6.1 site runs on ZOE with no change: on `<zoe>` in-process, or as a clie
 | queued indexing | the backend `indexing` | `<zoe>` or `<zoeclient>` |
 | the registry in the store | the backend `registry`, then a move | `<zoe>` or `<zoeclient>` |
 | the scales of images in the store | the backend `scales` | `<zoe>` or `<zoeclient>` with `native on` |
+| a reindex of each object that Loupe changed | the backend `reindex` | `<zoe>` or `<zoeclient>` |
 
 A feature that needs `<zoe>` or `<zoeclient>` uses the sequences, the KV namespaces, the outbox or the derivations of the store. A stock `<zeoclient>` has neither, and there the feature keeps the stock behaviour of Plone.
 
@@ -79,7 +80,7 @@ Turn a backend on in each instance, with the variable `ZOE_PLONE_BACKENDS` in `z
 </environment>
 ```
 
-With plone.recipe.zope2instance, set `environment-vars = ZOE_PLONE_BACKENDS locking,indexing`. You can also include the ZCML file of a backend in your add-on: `zoe.plone:locking.zcml`, `zoe.plone:indexing.zcml`, `zoe.plone:registry.zcml`, `zoe.plone:scales.zcml` or `zoe.plone:versioning.zcml`. An unknown name stops the start with `ValueError`.
+With plone.recipe.zope2instance, set `environment-vars = ZOE_PLONE_BACKENDS locking,indexing`. You can also include the ZCML file of a backend in your add-on: `zoe.plone:locking.zcml`, `zoe.plone:indexing.zcml`, `zoe.plone:registry.zcml`, `zoe.plone:scales.zcml`, `zoe.plone:versioning.zcml` or `zoe.plone:reindex.zcml`. An unknown name stops the start with `ValueError`.
 
 | Backend | What it does |
 | --- | --- |
@@ -88,6 +89,7 @@ With plone.recipe.zope2instance, set `environment-vars = ZOE_PLONE_BACKENDS lock
 | `registry` | `zoe.plone.registry.move(site.portal_registry)` moves the records of the registry to a namespace of the store. A write of the registry then writes only the records that change. |
 | `scales` | The scales of images are derivations of the store, beside the records of their objects. A page with images and a GET of a scale then write no object. |
 | `versioning` | With the profile `zoe.plone:versioning` on a site, the versions of an object are records of the object in the store, in place of the copies of CMFEditions. A save of a version then writes no record of its own. |
+| `reindex` | A commit of Loupe puts each object that it writes in a queue of the store. A thread of each instance reindexes the objects in the catalog of their site within seconds. |
 
 ### Queued indexing
 
@@ -146,6 +148,18 @@ With `versioning` in each instance, import the profile `zoe.plone:versioning`, "
 - The import refuses a storage that cannot keep the records of the versions through a pack: a `<zeoclient>` of ZEO and `zoe.zeo.ClientStorage` with `native false`. Use `zoe.Storage` or `zoe.zeo.ClientStorage` with the native client. A `DemoStorage` and a fork are accepted with a warning: their writes never reach the base.
 
 The import step of `zoe.plone:uninstall` gives the stock tools back. The versions of the backend then do not show in the history. Their records stay in the store until `zoe pack --keep=false`.
+
+### The reindex backend
+
+Loupe writes records, not the catalog (see [Loupe](loupe.md)). With `reindex`, each instance writes a marker in the durable namespace `zoe.plone.reindex` of the store, with the paths of its sites. While the store holds the marker, each commit of Loupe, an undo and a create, delete, move or copy included, puts the oid of each object that it writes in that namespace, in the transaction of the commit. The commit dialog of Loupe says whether the store holds the marker.
+
+- Each instance runs the thread `zoe.plone.reindex`. Every 2 seconds, it reads the queue. For each object, in a transaction of its own, it finds the site whose catalog holds the UID of the object at the path of the object, calls `reindexObject` with every index of that catalog, removes the oid from the queue, and commits. A Loupe edit shows in the searches of the site within seconds, and no request does the work.
+- The reindex keeps the modification date of the object. Set `ZOE_PLONE_REINDEX_EVENT=1` in the environment of the instances to also send `ObjectModifiedEvent` before each reindex, so the subscribers of the site run.
+- The queue reindexes an object at its path. It does not catalog a new object, uncatalog a deleted or moved object, or reindex the content object of a changed sub-object, such as a bucket of its annotations: the thread removes these oids and logs a WARNING on the logger `zoe.plone.reindex`. Reindex these objects by hand.
+- A reindex that fails stays in the queue, and the thread tries it again at each pass. The log gives the error at the level ERROR. Two instances can reindex an object twice; the result is the same.
+- A store with no site gets no marker, and a `DemoStorage` has no namespaces. There, Loupe puts nothing in a queue.
+
+`zoe.plone.reindex.uninstall()` stops the thread and removes the marker, so Loupe stops putting oids in the queue. The oids in the queue wait: another instance with the backend writes the marker again and reindexes them.
 
 ### The text index
 

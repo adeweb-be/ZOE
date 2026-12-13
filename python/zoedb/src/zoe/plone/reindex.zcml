@@ -1,0 +1,16 @@
+<configure
+    xmlns="http://namespaces.zope.org/zope"
+    xmlns:zcml="http://namespaces.zope.org/zcml"
+    >
+
+  <!-- Opt in: a thread reindexes in the catalog of its site each object
+       that a commit of Loupe wrote, from the reindex queue of the store.
+       Include this file in the ZCML of the site, in every instance of the
+       site. The backend installs when the ZCML loads. -->
+  <include
+      package="z3c.zcmlhook"
+      file="meta.zcml"
+      />
+  <zcml:customAction handler=".reindex.install" />
+
+</configure>

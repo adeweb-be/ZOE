@@ -31,6 +31,7 @@ use crate::edit::value::{self, Typed};
 use crate::edit::{self, Edit};
 use crate::ids::{deserialize_oid, deserialize_tid, serialize_oid, serialize_tid};
 use crate::inbound::ReverseIndex;
+use crate::reindex::ReindexQueue;
 use crate::snapshot::{Snapshot, strong_references};
 use crate::source::Source;
 use crate::write::{BLOB_CLASS, Editor, check_commit, is_blob, serialize_current, serialize_oids};
@@ -215,6 +216,15 @@ pub struct Plan {
     pub provisional: bool,
 }
 
+impl Plan {
+    /// Return the oids that the commit of the plan writes: the stores,
+    /// then the deletions.
+    pub(crate) fn written(&self) -> impl Iterator<Item = Oid> + '_ {
+        let stores = self.stores.iter().map(|stored| stored.oid);
+        stores.chain(self.deletes.iter().map(|&(oid, _)| oid))
+    }
+}
+
 /// What the operator must know about a plan.
 ///
 /// In JSON, `kind` names the note, and the oids are in ZODB form.
@@ -327,6 +337,11 @@ pub struct PlanDryRun {
     pub notes: Vec<Note>,
     /// True for a plan with provisional oids.
     pub provisional: bool,
+    /// The reindex queue of `zoe.plone`, when the store holds its marker.
+    /// The commit then stages the key of each object of the plan that it
+    /// writes, and Plone reindexes them. `None` when the store holds no
+    /// marker.
+    pub reindex: Option<ReindexQueue>,
 }
 
 fn serialize_garbage<S: Serializer>(
@@ -1137,6 +1152,7 @@ impl dyn Editor + '_ {
             rooted: plan.rooted,
             notes: plan.notes.clone(),
             provisional: plan.provisional,
+            reindex: self.reindex_queue()?,
         })
     }
 

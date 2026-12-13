@@ -477,7 +477,11 @@ export function PlanDialog({
                     ))}
                   </ul>
                 )}
-                <p className="note">{t("plan.plone")}</p>
+                <p className="note" data-testid="plan-reindex">
+                  {dry.reindex === null
+                    ? t("plan.plone")
+                    : t("plan.queue", { sites: dry.reindex.sites.join(", ") })}
+                </p>
                 <div data-testid="plan-objects">
                   {dry.objects.map((planned) => (
                     <details key={`${planned.action}:${planned.oid}`}>

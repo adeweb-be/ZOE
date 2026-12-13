@@ -35,19 +35,19 @@ import threading
 import time
 
 import pytest
+import ZODB
 import zope.component.event  # noqa: F401  (zope.event dispatches to the registry)
 import zope.event
-import ZODB
 from OFS.Application import Application
 from OFS.Folder import Folder
 from OFS.SimpleItem import SimpleItem
 from persistent.mapping import PersistentMapping
+from ZODB.utils import oid_repr
 from zope.component import getGlobalSiteManager
 from zope.component.interfaces import ISite
 from zope.interface import implementer
 from zope.lifecycleevent.interfaces import IObjectModifiedEvent
 from zope.processlifetime import DatabaseOpenedWithRoot
-from ZODB.utils import oid_repr
 
 import zoe
 import zoe.kv
@@ -297,7 +297,9 @@ def events():
     zope.event.subscribers.remove(record)
 
 
-def test_with_the_setting_the_drain_sends_object_modified_event(db, events, monkeypatch):
+def test_with_the_setting_the_drain_sends_object_modified_event(
+    db, events, monkeypatch
+):
     monkeypatch.setenv(reindex.EVENT, "1")
     start(db)
     wait_for(lambda: marker(db) is not None, "write the marker")

@@ -57,11 +57,13 @@ The user and the description of a transaction show at most 4 KiB of the record. 
 
 An edit writes to the store directly. It does not go through Plone: the catalog, the event handlers, the workflow and the `modified` date do not change. Use it to repair a value, not to edit content.
 
+When the instances of the site run the backend `reindex` of `zoe.plone` (see [Plone](plone.md#the-reindex-backend)), the store holds the marker of its reindex queue. Each commit of Loupe then puts each object that it writes in the queue, in the same transaction, and Plone reindexes the object in the catalog of its site within seconds. Without the backend, Loupe puts nothing in a queue, and you reindex by hand.
+
 1. Check the box "Expert mode". The box is off each time that you open a folder or connect. A `read-only` connection and a classic ZEO server have no box.
 2. Open the object, and clear the field "As of": the editor works on the last transaction only. Open it by its path when you can, so that the commit dialog finds its catalog.
 3. In the section "Edit" of the pane, type the path of a value in the state, as the pane shows it, such as `/title` or `/subjects/0`, and press "Read". The pane fills in the type and the value. Pick the operation: "set" a value, "add" an item to a list (at an index, or at the end with `-`) or a key to a dict, or "remove" an item or a key. Type the value, then press "Add to the change". A change holds one or more edits of one object.
 4. Press "Review the change". For a blob, press "Replace the blob file" and pick a file instead. Do not change the file until the commit ends: the commit reads it again, and when its size or its hash is not the one of the dialog, the commit writes nothing.
-5. The commit dialog shows the diff of the decoded states, the count of the bytes that change and the size of the new record. When another transaction changed the object since the pane read it, the dialog says so. On a server connected with its admin address, the dialog lists the transactions of other clients that voted and hold a lock on the object, each with its client, its connection and the age of its lock: the commit waits for them, up to the lock timeout of the server. When the read of the lock table fails, or the admin port gives no reply within 5 seconds, the dialog says so with the error, and the commit stays possible; the connect to the admin port can add up to 10 seconds for each of its addresses. When a catalog indexes the object, a `catalogued` badge names the catalog and its indexes, and the dialog lists the objects to reindex by hand: Loupe does not reindex.
+5. The commit dialog shows the diff of the decoded states, the count of the bytes that change and the size of the new record. When another transaction changed the object since the pane read it, the dialog says so. On a server connected with its admin address, the dialog lists the transactions of other clients that voted and hold a lock on the object, each with its client, its connection and the age of its lock: the commit waits for them, up to the lock timeout of the server. When the read of the lock table fails, or the admin port gives no reply within 5 seconds, the dialog says so with the error, and the commit stays possible; the connect to the admin port can add up to 10 seconds for each of its addresses. When a catalog indexes the object, a `catalogued` badge names the catalog and its indexes. A line says whether the store holds the reindex queue of `zoe.plone`, with its sites: then Plone reindexes the object after the commit. Without the queue, the dialog lists the objects to reindex by hand: Loupe does not reindex.
 6. Type a description, then press "Commit".
 
 To revert an object, press "Revert" in a row of its history. The commit dialog shows the change back to the record of that row. The commit stores that record as a new revision: the history keeps the revisions between.
@@ -76,7 +78,7 @@ A revert of a blob holds the old file in memory. On a server, Loupe downloads th
 
 ## Create, delete, move and copy
 
-Like an edit, these operations write to the store directly and do not go through Plone. Loupe does not reindex the catalog, fire events, or change the workflow or the UUID index. Use them to repair a store, not to add content.
+Like an edit, these operations write to the store directly and do not go through Plone. Loupe does not reindex the catalog, fire events, or change the workflow or the UUID index. Use them to repair a store, not to add content. With the reindex queue of `zoe.plone`, the commit puts each object that it writes in the queue, and the plan dialog says so; Plone reindexes an object at its path in the catalog only, so it does not catalog a new object and does not uncatalog a deleted or moved object.
 
 In expert mode, the section "Create, delete, move and copy" of the pane works on the object of the pane. Pick the operation:
 
@@ -104,7 +106,7 @@ A folder of `plone.folder` can keep the order of its items, and Plone lists the 
 
 ## Undo a transaction
 
-An undo writes the state that each object of a transaction had before it, in one new transaction. Like an edit, it does not go through Plone and does not reindex the catalog.
+An undo writes the state that each object of a transaction had before it, in one new transaction. Like an edit, it does not go through Plone and does not reindex the catalog. With the reindex queue of `zoe.plone`, the undo puts each object that it writes in the queue, as a commit does.
 
 1. Check the box "Expert mode", open an object, and clear the field "As of".
 2. Press "Undo" in a row of the history of the object. The undo is of the whole transaction of that row, not only of this object. On a store folder, a row at or before the last pack has no "Undo" button: the pack removed the states that the undo needs.
