@@ -94,8 +94,12 @@ pub(crate) struct Shared {
     pub(crate) contents: Vec<Option<Content>>,
     tools: ToolRouter<Ops>,
     prompts: PromptRouter<Ops>,
-    /// The tools as `tools/list` gives them.
+    /// The tools as `tools/list` gives them, without the content tools of
+    /// the ops role.
     listed_tools: Vec<Tool>,
+    /// The content tools of the ops role, which it lists while a storage
+    /// has a registered catalog.
+    content_tools: Vec<Tool>,
     /// The prompts as `prompts/list` gives them.
     listed_prompts: Vec<Prompt>,
 }
@@ -119,17 +123,15 @@ impl Shared {
         // tool decodes any object. A session without one is the ops role.
         let (mut listed_tools, mut listed_prompts) = match &principal {
             Some(_) => (content::tools(has_answers), vec![]),
-            None => {
-                let mut listed = tools.list_all();
-                if has_content {
-                    listed.extend(content::tools(false));
-                }
-                (listed, prompts.list_all())
-            }
+            None => (tools.list_all(), prompts.list_all()),
+        };
+        let mut content_tools = match &principal {
+            None if has_content => content::tools(false),
+            _ => vec![],
         };
         if storages.len() > 1 {
             let names = names(&storages);
-            for tool in &mut listed_tools {
+            for tool in listed_tools.iter_mut().chain(&mut content_tools) {
                 tool.input_schema = Arc::new(with_storage(&tool.input_schema, &names));
             }
             for prompt in &mut listed_prompts {
@@ -149,8 +151,25 @@ impl Shared {
             tools,
             prompts,
             listed_tools,
+            content_tools,
             listed_prompts,
         })
+    }
+
+    /// Return the tools of a session: the content tools of the ops role
+    /// only while a storage has a registered catalog, so a store without
+    /// one lists the tools of stdio.
+    fn listed(&self) -> Vec<Tool> {
+        let registered = self
+            .contents
+            .iter()
+            .flatten()
+            .any(|content| content.catalog.registered());
+        let mut tools = self.listed_tools.clone();
+        if registered {
+            tools.extend(self.content_tools.iter().cloned());
+        }
+        tools
     }
 
     /// The name and the tools of each storage.
@@ -478,7 +497,7 @@ impl ServerHandler for Service {
         let hints = cache_hints(&context);
         Ok(ListToolsResult {
             result_type: Some(ResultType::COMPLETE),
-            tools: self.shared.listed_tools.clone(),
+            tools: self.shared.listed(),
             meta: None,
             next_cursor: None,
             ttl_ms: hints.then_some(0),
@@ -488,10 +507,9 @@ impl ServerHandler for Service {
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
         self.shared
-            .listed_tools
-            .iter()
+            .listed()
+            .into_iter()
             .find(|tool| tool.name == name)
-            .cloned()
     }
 
     async fn get_prompt(

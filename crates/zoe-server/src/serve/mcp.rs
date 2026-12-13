@@ -115,6 +115,10 @@ impl zoe_mcp::Catalog for Mirrored {
         self.storage.hub.published()
     }
 
+    fn registered(&self) -> bool {
+        self.storage.hub.follower().is_some()
+    }
+
     fn catalog(&self) -> Result<Option<Oid>, String> {
         let store = self.store()?;
         let keys = store

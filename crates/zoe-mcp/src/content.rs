@@ -117,6 +117,10 @@ pub trait Catalog: Send + Sync + 'static {
     /// Return the last published tid.
     fn published(&self) -> Tid;
 
+    /// Tell if the store has a registered catalog whose mirrors run. It
+    /// reads no store.
+    fn registered(&self) -> bool;
+
     /// Return the oid of the `Catalog` object of the content tools: the
     /// one registered catalog of the store, or `None`.
     fn catalog(&self) -> Result<Option<Oid>, String>;
