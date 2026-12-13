@@ -9,15 +9,25 @@
 //! of the tool. A commit over a changed record is a conflict and writes
 //! nothing. A revert stores the record of an earlier tid as a new record.
 //! Without expert mode, each editor call is refused.
+//!
+//! The reindex queue of `zoe.plone` ("Application invariants", guard 3):
+//! while the store holds the marker of the queue, a commit, a plan and an
+//! undo of the editor stage one key in the durable namespace of the queue
+//! for each object that they write, in their own transaction. Without the
+//! marker, they stage none. A commit that fails stages none either.
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 
 use serde_json::Value as Json;
-use zoe_core::{Oid, Store, Tid};
-use zoe_loupe::{Draft, Edit, Editor, Error, Folder, Typed, VERSION, commit_user};
+use zoe_core::{Flavour, Oid, Store, Tid};
+use zoe_loupe::{
+    Draft, Edit, Editor, Error, Folder, Link, NewOids, Operation, Place, REINDEX_MARKER,
+    REINDEX_NAMESPACE, ReindexQueue, Typed, VERSION, commit_user,
+};
 
 /// The records of the round-trip corpus of zoe-pickle, by file name.
 fn corpus() -> Vec<(String, Vec<u8>)> {
@@ -487,4 +497,175 @@ fn without_expert_mode_every_write_call_is_refused() {
     folder.set_expert(false).unwrap();
     check(&folder);
     assert_eq!(folder.last_tid(), before);
+}
+
+/// The marker of the reindex queue, as the backend `reindex` of
+/// `zoe.plone` writes it: the paths of the sites of the store, as JSON.
+const MARKER: &[u8] = br#"{"sites":["/plone"]}"#;
+
+/// Write the marker of the reindex queue into the store of `folder`, in a
+/// transaction of its own.
+fn mark(folder: &Folder) {
+    let store = folder.store();
+    let mut txn = store.tpc_begin(b"System Processes", b"", b"").unwrap();
+    txn.kv_set(
+        Flavour::Durable,
+        REINDEX_NAMESPACE,
+        REINDEX_MARKER,
+        MARKER,
+        None,
+    )
+    .unwrap();
+    txn.vote().unwrap();
+    txn.finish().unwrap();
+}
+
+/// The oids of the keys of the reindex queue of the store of `folder`. The
+/// marker is not the key of an object.
+fn queued(folder: &Folder) -> BTreeSet<Oid> {
+    let pairs = folder
+        .store()
+        .kv_scan(Flavour::Durable, REINDEX_NAMESPACE, None, None, 1000)
+        .unwrap();
+    pairs
+        .into_iter()
+        .filter(|(key, _)| key != REINDEX_MARKER)
+        .map(|(key, value)| {
+            // The value is the time of the commit in microseconds, 8 bytes.
+            assert_eq!(value.len(), 8, "{value:?}");
+            Oid(u64::from_be_bytes(key.try_into().unwrap()))
+        })
+        .collect()
+}
+
+/// The tid of the last commit that wrote the reindex queue.
+fn generation(folder: &Folder) -> Tid {
+    folder.store().kv_generation(REINDEX_NAMESPACE).unwrap()
+}
+
+/// A create of an item that the attribute `note` of `doc` links.
+fn create_under(folder: &Folder, doc: Oid) -> Operation {
+    Operation::Create {
+        class: "m.Item".into(),
+        state: Typed::Dict(vec![(
+            Typed::Str("title".into()),
+            Typed::Str("item".into()),
+        )]),
+        link: Some(Link {
+            container: doc,
+            serial: serial(folder, doc),
+            place: Place::Attribute { at: "/note".into() },
+        }),
+    }
+}
+
+#[test]
+fn with_the_marker_each_commit_of_the_editor_stages_one_key_for_each_object_it_writes() {
+    let (_dir, folder, doc) = writer("editor-reindex-queue");
+    let editor: &dyn Editor = &folder;
+    mark(&folder);
+    let queue = ReindexQueue {
+        sites: vec!["/plone".into()],
+    };
+    assert_eq!(editor.reindex_queue().unwrap(), Some(queue.clone()));
+
+    // An edit: one key, for the object, in the transaction of the edit.
+    let draft = editor
+        .update(
+            doc,
+            serial(&folder, doc),
+            &[set("/title", Typed::Str("queued".into()))],
+        )
+        .unwrap();
+    let dry = editor.dry_run(&draft, None).unwrap();
+    assert_eq!(dry.reindex, Some(queue.clone()));
+    let edited = editor.commit(&draft, "retitle the document").unwrap();
+    assert_eq!(queued(&folder), BTreeSet::from([doc]));
+    assert_eq!(generation(&folder), edited);
+
+    // A plan: one key for each record of the plan, the new object and the
+    // container that links it.
+    let plan = editor
+        .plan(&create_under(&folder, doc), None, NewOids::Allocate)
+        .unwrap();
+    assert_eq!(plan.created.len(), 1);
+    let item = plan.created[0];
+    assert_eq!(editor.dry_run_plan(&plan).unwrap().reindex, Some(queue));
+    let created = editor.commit_plan(&plan, "create an item").unwrap();
+    assert_eq!(queued(&folder), BTreeSet::from([doc, item]));
+    assert_eq!(generation(&folder), created);
+
+    // The drain of the backend deletes the keys.
+    let store = folder.store();
+    let mut txn = store.tpc_begin(b"System Processes", b"", b"").unwrap();
+    for oid in [doc, item] {
+        txn.kv_delete(Flavour::Durable, REINDEX_NAMESPACE, &oid.0.to_be_bytes())
+            .unwrap();
+    }
+    txn.vote().unwrap();
+    txn.finish().unwrap();
+    assert!(queued(&folder).is_empty());
+
+    // An undo of the plan: one key for each object that it writes back.
+    let preview = editor.undo_preview(created).unwrap();
+    let undone = editor.undo(&preview, "take the item back").unwrap();
+    let objects: BTreeSet<Oid> = preview.objects.iter().map(|object| object.oid).collect();
+    assert_eq!(objects, BTreeSet::from([doc, item]));
+    assert_eq!(queued(&folder), objects);
+    assert_eq!(generation(&folder), undone);
+}
+
+#[test]
+fn without_the_marker_no_commit_of_the_editor_stages_a_key() {
+    let (_dir, folder, doc) = writer("editor-no-reindex-queue");
+    let editor: &dyn Editor = &folder;
+    assert_eq!(editor.reindex_queue().unwrap(), None);
+
+    let draft = editor
+        .update(
+            doc,
+            serial(&folder, doc),
+            &[set("/title", Typed::Str("not queued".into()))],
+        )
+        .unwrap();
+    assert_eq!(editor.dry_run(&draft, None).unwrap().reindex, None);
+    editor.commit(&draft, "retitle the document").unwrap();
+    let plan = editor
+        .plan(&create_under(&folder, doc), None, NewOids::Allocate)
+        .unwrap();
+    assert_eq!(editor.dry_run_plan(&plan).unwrap().reindex, None);
+    let created = editor.commit_plan(&plan, "create an item").unwrap();
+    let preview = editor.undo_preview(created).unwrap();
+    editor.undo(&preview, "take the item back").unwrap();
+
+    assert!(queued(&folder).is_empty());
+    // No commit wrote the namespace.
+    assert_eq!(generation(&folder), Tid(0));
+}
+
+#[test]
+fn a_commit_that_fails_stages_no_key() {
+    let (_dir, folder, doc) = writer("editor-reindex-conflict");
+    let editor: &dyn Editor = &folder;
+    mark(&folder);
+    let marked = generation(&folder);
+    let read = serial(&folder, doc);
+    let draft = editor
+        .update(doc, read, &[set("/title", Typed::Str("mine".into()))])
+        .unwrap();
+
+    // Another writer changes the document after the pane read it.
+    let theirs = editor
+        .update(doc, read, &[set("/title", Typed::Str("theirs".into()))])
+        .unwrap();
+    let store = folder.store();
+    let mut txn = store.tpc_begin(b"other", b"another edit", b"").unwrap();
+    txn.store(doc, read, &theirs.record).unwrap();
+    txn.vote().unwrap();
+    txn.finish().unwrap();
+
+    let failed = editor.commit(&draft, "retitle");
+    assert!(matches!(failed, Err(Error::Conflict { .. })), "{failed:?}");
+    assert!(queued(&folder).is_empty());
+    assert_eq!(generation(&folder), marked);
 }

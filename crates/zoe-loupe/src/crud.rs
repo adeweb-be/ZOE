@@ -31,9 +31,12 @@ use crate::edit::value::{self, Typed};
 use crate::edit::{self, Edit};
 use crate::ids::{deserialize_oid, deserialize_tid, serialize_oid, serialize_tid};
 use crate::inbound::ReverseIndex;
+use crate::reindex::ReindexQueue;
 use crate::snapshot::{Snapshot, strong_references};
 use crate::source::Source;
-use crate::write::{BLOB_CLASS, Editor, check_commit, is_blob, serialize_current, serialize_oids};
+use crate::write::{
+    BLOB_CLASS, Editor, check_commit, is_blob, read_queue, serialize_current, serialize_oids,
+};
 use crate::{Error, Result, container, parse_oid, state};
 
 /// The first provisional oid of a plan for a dry run. The next ones count
@@ -215,6 +218,15 @@ pub struct Plan {
     pub provisional: bool,
 }
 
+impl Plan {
+    /// Return the oids that the commit of the plan writes: the stores,
+    /// then the deletions.
+    pub(crate) fn written(&self) -> impl Iterator<Item = Oid> + '_ {
+        let stores = self.stores.iter().map(|stored| stored.oid);
+        stores.chain(self.deletes.iter().map(|&(oid, _)| oid))
+    }
+}
+
 /// What the operator must know about a plan.
 ///
 /// In JSON, `kind` names the note, and the oids are in ZODB form.
@@ -327,6 +339,15 @@ pub struct PlanDryRun {
     pub notes: Vec<Note>,
     /// True for a plan with provisional oids.
     pub provisional: bool,
+    /// The reindex queue of `zoe.plone`, when the store holds its marker.
+    /// The commit then stages the key of each object of the plan that it
+    /// writes, and Plone reindexes those that the catalog of a site indexes
+    /// at their paths. `None` when the store holds no marker, or when the
+    /// read of the marker failed.
+    pub reindex: Option<ReindexQueue>,
+    /// The error of the read of the marker of the reindex queue, when it
+    /// failed. The dry run itself does not fail.
+    pub reindex_error: Option<String>,
 }
 
 fn serialize_garbage<S: Serializer>(
@@ -1129,6 +1150,7 @@ impl dyn Editor + '_ {
                 size: 0,
             });
         }
+        let (reindex, reindex_error) = read_queue(self);
         Ok(PlanDryRun {
             objects,
             changed,
@@ -1137,6 +1159,8 @@ impl dyn Editor + '_ {
             rooted: plan.rooted,
             notes: plan.notes.clone(),
             provisional: plan.provisional,
+            reindex,
+            reindex_error,
         })
     }
 
