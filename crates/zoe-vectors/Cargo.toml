@@ -8,7 +8,33 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# The local ONNX provider. The prototype measures three runtimes; each
+# feature below turns on one of them with the tokenizer.
+onnx = ["onnx-tract"]
+onnx-tract = ["dep:tract-onnx", "dep:tokenizers"]
+onnx-rten = ["dep:rten", "dep:rten-tensor", "dep:tokenizers"]
+onnx-ort = ["dep:ort", "dep:tokenizers"]
+
 [dependencies]
+rustls.workspace = true
+rustls-native-certs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# The blocking HTTP client of the endpoint. It needs no async runtime.
+# rustls gets the ring provider from the code, not from a feature. 3.6
+# needs rustls 0.23.48, which deprecates the ring provider of the workspace.
+ureq = { version = "~3.5.1", default-features = false, features = ["rustls-no-provider"] }
+xxhash-rust.workspace = true
+
+# The runtimes of the ONNX provider.
+tract-onnx = { version = "0.23.11", optional = true }
+rten = { version = "0.28", optional = true }
+rten-tensor = { version = "0.28", optional = true }
+ort = { version = "=2.0.0-rc.15", optional = true }
+# The tokenizer of the model directory, with no C or C++ code.
+tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"], optional = true }
 
 [lints]
 workspace = true

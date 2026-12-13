@@ -153,6 +153,14 @@ in
     '';
   };
 
+  # A local inference server for the endpoint provider: llama-server of
+  # llama.cpp speaks the common JSON embeddings API. Enter the profile with
+  # `devenv --profile embeddings shell`. The default shell and CI do not
+  # fetch it.
+  profiles.embeddings.module = {
+    packages = [ pkgs.llama-cpp ];
+  };
+
   # Heap and CPU profiles for the spikes. Enter the profile with
   # `devenv --profile profiling shell`. The default shell and CI do not
   # fetch it, because heaptrack brings Qt. perf needs a
