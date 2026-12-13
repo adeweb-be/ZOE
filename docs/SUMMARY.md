@@ -100,6 +100,7 @@
   - [0069. Versioning from history: a version is a record of the object, marked for pack](adr/0069-versioning-from-history.md)
     - [0051. The version of an edit in a transaction of its own](adr/0051-the-version-of-an-edit-in-a-transaction-of-its-own.md)
     - [0053. The lock of an edit](adr/0053-the-lock-of-an-edit.md)
+  - [0073. The vector index and hybrid search: the trait `VectorIndex`, the backends `builtin` and `qdrant`, the vector clause of `catalog_query`, the fusion by reciprocal rank, and `@search`](adr/0073-the-vector-index-and-hybrid-search.md)
 
 # Reference
 
@@ -135,6 +136,7 @@
   - [Pack safety: the retention window, the marked revisions and incremental pack](spikes/pack-safety.md)
   - [Replay: the read set of a transaction and the record of a conflict](spikes/replay.md)
   - [Versioning from history, and the concurrent saves of one versioned object](spikes/versioning-from-history.md)
+  - [The vector index and hybrid search](spikes/vector-index-and-hybrid-search.md)
 - [Known upstream issues]()
   - [persistent loses the state of an object on CPython 3.14t](findings/persistent-inline-values.md)
   - [zodbpickle turns the GIL on at `import ZODB` on CPython 3.14t](findings/zodbpickle-free-threading.md)
