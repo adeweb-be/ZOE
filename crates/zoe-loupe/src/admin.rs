@@ -36,6 +36,10 @@ const READ_WAIT: Duration = Duration::from_secs(60);
 /// failure, and the operator can try it again.
 pub(crate) const DRY_RUN_WAIT: Duration = Duration::from_secs(5);
 
+/// The mode of a lock on an object that the transaction writes, as
+/// `GET /admin/locks` gives it.
+pub(crate) const EXCLUSIVE: &str = "exclusive";
+
 /// The longest wait for the reply of a drain, which waits until the
 /// storage is quiet, at most the timeout of the drain on the server.
 const DRAIN_WAIT: Duration = Duration::from_secs(600);

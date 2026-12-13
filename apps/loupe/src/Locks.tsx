@@ -1,5 +1,5 @@
-// The locks of other clients on the objects that a commit writes, in the
-// plan dialog and in the preview of an undo. On a server connected with
+// The locks of other clients that a commit waits for, in the plan dialog
+// and in the preview of an undo. On a server connected with
 // its admin address, the dialog lists each lock with its object and its
 // holder: the commit waits for them. A read of the lock table that failed
 // shows its error, and the commit stays possible.

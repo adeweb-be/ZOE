@@ -10,7 +10,7 @@
 // The plan dialog shows each object that the commit writes, deletes or
 // marks, the garbage that the operation leaves, the notes of the plan,
 // such as a bucket that a removal empties, and on a server the locks of
-// other clients on the objects that the commit writes.
+// other clients that the commit waits for.
 
 import { useEffect, useState } from "react";
 

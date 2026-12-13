@@ -25,7 +25,7 @@
 //! With the admin address of the server ([`Server::with_admin`]), the dry
 //! run of an edit or of a plan and the preview of an undo also read the
 //! lock table of the admin port, once, and name each transaction that
-//! holds a lock on an object that the commit writes.
+//! holds a lock that the commit waits for.
 
 use std::collections::BTreeSet;
 use std::future::Future;

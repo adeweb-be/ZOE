@@ -413,7 +413,8 @@ export interface PlanDryRun {
   provisional: boolean;
   /**
    * The locks that the voted transactions of other clients hold on the
-   * objects that the commit stores or deletes, as the admin port of the
+   * objects that the commit stores or deletes, and their exclusive locks
+   * on the objects that it marks read-current, as the admin port of the
    * server lists them. The commit waits for them. Null when the source
    * cannot tell: a folder, a server without its admin address, or a read
    * of the lock table that failed.

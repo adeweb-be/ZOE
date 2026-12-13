@@ -109,10 +109,9 @@ fn loupe(server: &Serve, admin: &str) -> Server {
     loupe
 }
 
-/// Open a connection with the label `label`, and vote a transaction that
-/// stores the current record of `oid` again, so it holds the lock of
-/// `oid` until it ends.
-fn hold(addr: SocketAddr, label: &str, oid: Oid) -> Conn {
+/// Open a connection with the label `label`, and begin the transaction 1.
+/// Return the connection and the current record of `oid` with its serial.
+fn begin(addr: SocketAddr, label: &str, oid: Oid) -> (Conn, Vec<u8>, u64) {
     let mut conn = Conn::open(addr);
     conn.register("1", false).unwrap();
     conn.send_async("set_client_label", vec![Value::from(label)]);
@@ -128,9 +127,30 @@ fn hold(addr: SocketAddr, label: &str, oid: Oid) -> Conn {
             Value::from(" "),
         ],
     );
+    (conn, data, serial)
+}
+
+/// Open a connection with the label `label`, and vote a transaction that
+/// stores the current record of `oid` again, so it holds the exclusive
+/// lock of `oid` until it ends.
+fn hold(addr: SocketAddr, label: &str, oid: Oid) -> Conn {
+    let (mut conn, data, serial) = begin(addr, label, oid);
     conn.send_async(
         "storea",
         vec![p64(oid.0), p64(serial), Value::Binary(data), Value::from(1)],
+    );
+    conn.call("vote", vec![Value::from(1)]).unwrap();
+    conn
+}
+
+/// Open a connection with the label `label`, and vote a transaction that
+/// marks `oid` read-current, so it holds the shared lock of `oid` until it
+/// ends.
+fn hold_current(addr: SocketAddr, label: &str, oid: Oid) -> Conn {
+    let (mut conn, _, serial) = begin(addr, label, oid);
+    conn.send_async(
+        "checkCurrentSerialInTransaction",
+        vec![p64(oid.0), p64(serial), Value::from(1)],
     );
     conn.call("vote", vec![Value::from(1)]).unwrap();
     conn
@@ -153,8 +173,9 @@ fn attribute(object: &Object, name: &str) -> Oid {
 }
 
 /// Give the folder at `FOLDER` an empty `_mt_index`, as `BTreeFolder2`
-/// has, and an item in the attribute `note` of the document at `DOC`.
-/// Return the tid of the transaction of the note and the oid of the note.
+/// has, and an item with the id `note` in the attribute `note` of the
+/// document at `DOC`. Return the tid of the transaction of the note and the
+/// oid of the note.
 fn prepare(editor: &dyn Editor) -> (Tid, Oid) {
     let source: &dyn Source = editor;
     let folder = at(source, FOLDER);
@@ -177,10 +198,10 @@ fn prepare(editor: &dyn Editor) -> (Tid, Oid) {
     let doc = at(source, DOC);
     let note = Operation::Create {
         class: "app.content.Document".into(),
-        state: Typed::Dict(vec![(
-            Typed::Str("title".into()),
-            Typed::Str("Note".into()),
-        )]),
+        state: Typed::Dict(vec![
+            (Typed::Str("id".into()), Typed::Str("note".into())),
+            (Typed::Str("title".into()), Typed::Str("Note".into())),
+        ]),
         link: Some(Link {
             container: doc.oid,
             serial: doc.serial,
@@ -229,9 +250,9 @@ fn the_dry_run_of_a_move_and_the_preview_of_an_undo_list_the_locks_of_other_clie
     let tree = attribute(&folder, "_tree");
     let doc = at(source, DOC).oid;
 
-    // The move writes the `_tree` of the folder, a child of the folder,
-    // and only reads the folder. No other transaction holds a lock: the
-    // list is empty.
+    // The move writes the `_tree` of the folder, a child of the folder.
+    // It only reads the folder, and the note, which keeps its id. No other
+    // transaction holds a lock: the list is empty.
     let moved = move_note(source, note);
     let plan = editor.plan(&moved, None, NewOids::Provisional).unwrap();
     let dry = editor.dry_run_plan(&plan).unwrap();
@@ -246,6 +267,13 @@ fn the_dry_run_of_a_move_and_the_preview_of_an_undo_list_the_locks_of_other_clie
         dry.objects
             .iter()
             .any(|object| object.oid == folder.oid && object.action == Action::Read),
+        "{:?}",
+        dry.objects
+    );
+    assert!(
+        dry.objects
+            .iter()
+            .any(|object| object.oid == note && object.action == Action::Read),
         "{:?}",
         dry.objects
     );
@@ -265,6 +293,26 @@ fn the_dry_run_of_a_move_and_the_preview_of_an_undo_list_the_locks_of_other_clie
     holder.call("tpc_abort", vec![Value::from(1)]).unwrap();
     let dry = editor.dry_run_plan(&plan).unwrap();
     assert_eq!(dry.locks, Some(Vec::new()));
+
+    // Another client votes a change of the note. The vote of the move
+    // marks the note read-current, so it waits for that exclusive lock:
+    // the dry run names the transaction.
+    let mut holder = hold(server.addr, "writer", note);
+    let dry = editor.dry_run_plan(&plan).unwrap();
+    let locks = dry.locks.expect("the dry run reads the lock table");
+    assert_eq!(locks.len(), 1, "{locks:?}");
+    assert_eq!(locks[0].oid, note);
+    assert_eq!(locks[0].client, "writer");
+    assert_eq!(locks[0].mode, "exclusive");
+    holder.call("tpc_abort", vec![Value::from(1)]).unwrap();
+
+    // Another client marks the folder read-current. Its shared lock does
+    // not stop the vote of the move, which only reads the folder: the dry
+    // run lists no lock.
+    let mut holder = hold_current(server.addr, "reader", folder.oid);
+    let dry = editor.dry_run_plan(&plan).unwrap();
+    assert_eq!(dry.locks, Some(Vec::new()));
+    holder.call("tpc_abort", vec![Value::from(1)]).unwrap();
 
     // The undo of the note writes the document and the note. Another
     // client votes a change of the document: the preview names its
