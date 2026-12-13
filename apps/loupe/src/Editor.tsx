@@ -5,7 +5,9 @@
 // and adds a set, an add or a remove to the change. The typed editor of
 // the value follows its kind. The commit dialog shows the diff of the
 // decoded states, the bytes that change, a change of the object since the
-// pane read it, and the catalog of the object. The commit needs a
+// pane read it, the catalog of the object, and on a server connected with
+// its admin address the transactions of other clients that hold a lock on
+// the object. The commit needs a
 // description. A conflict shows: the pane then reads the new state, and
 // the operator makes the edit again.
 
@@ -439,6 +441,37 @@ export function CommitDialog({
                     {path === null ? t("commit.noPath") : t("commit.notCatalogued")}
                   </p>
                 )}
+                {dry.locks_error !== null && (
+                  <p className="note" data-testid="dry-lock-error">
+                    {t("commit.lockError", { message: dry.locks_error })}
+                  </p>
+                )}
+                {dry.locks !== null &&
+                  (dry.locks.length === 0 ? (
+                    <p className="note" data-testid="dry-no-lock">
+                      {t("commit.noLock")}
+                    </p>
+                  ) : (
+                    <div className="error" data-testid="dry-locks">
+                      <p>{t("commit.locked")}</p>
+                      <ul>
+                        {dry.locks.map((lock) => (
+                          <li key={`${lock.connection} ${lock.mode}`} data-testid="dry-lock">
+                            {t("commit.lockHolder", {
+                              client: lock.client,
+                              connection: lock.connection,
+                              mode: t(
+                                lock.mode === "shared"
+                                  ? "ops.server.shared"
+                                  : "ops.server.exclusive",
+                              ),
+                              age: lock.age.toFixed(1),
+                            })}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ))}
                 <div data-testid="dry-changes">
                   <ChangeTable changes={dry.changes} />
                 </div>

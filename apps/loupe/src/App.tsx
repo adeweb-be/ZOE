@@ -4,7 +4,11 @@
 // object tree and the object pane. The space screen measures the store.
 // The report screen counts the writes on GET. A server connected with its
 // admin address also has the live tail of its commits. The operations
-// screen of a store folder runs the operations tools.
+// screen of a store folder runs the operations tools. The operations
+// screen of a server shows its clients, its locks and its maintenance
+// mode from the admin port, and packs, drains and resumes in expert mode.
+// After a resume of a storage that a drain closed, the window connects
+// again.
 //
 // Expert mode is off at each open and each connect. A read-only
 // connection and a classic ZEO server have no switch. In expert mode, the
@@ -15,6 +19,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   type Committed,
   connect,
+  connection,
   describe,
   disconnect,
   type FolderInfo,
@@ -38,6 +43,7 @@ import { type MessageKey, t } from "./i18n";
 import { ObjectPane } from "./ObjectPane";
 import { ObjectTree } from "./ObjectTree";
 import { OperationsScreen } from "./ops/OperationsScreen";
+import { ServerScreen } from "./ops/ServerScreen";
 import { ReportScreen } from "./Report";
 import { SpaceScreen } from "./Space";
 import { TailScreen } from "./Tail";
@@ -480,6 +486,19 @@ export function App() {
     });
   };
 
+  /**
+   * Connect again after a resume, when the drain closed the connection.
+   * The new connection starts with expert mode off.
+   */
+  const resumed = () =>
+    void connection()
+      .then((state) => {
+        if (state !== null && !state.connected && connected) {
+          return reconnectTo(connected);
+        }
+      })
+      .catch(fail);
+
   /** Show the object `oid` as of the tid `tid` in the object browser. */
   const showAt = (oid: string, tid: string) => {
     setScreen("browser");
@@ -488,10 +507,9 @@ export function App() {
 
   const server = opened?.mode === "server" ? opened.server : null;
   const screens: Screen[] = server
-    ? ["browser", "space", "tail", "report"]
+    ? ["browser", "space", "tail", "report", "operations"]
     : ["browser", "space", "report", "operations"];
-  // A folder has no tail and a server no operations screen, so the window
-  // shows the objects in their place.
+  // A folder has no tail, so the window shows the objects in its place.
   const shownScreen: Screen = screens.includes(screen) ? screen : "browser";
 
   return (
@@ -692,6 +710,20 @@ export function App() {
             onShow={showInBrowser}
             onWritten={written}
             onFork={forkTo}
+            onError={fail}
+          />
+        </div>
+      )}
+      {server && (
+        <div className="screen" hidden={shownScreen !== "operations"}>
+          <ServerScreen
+            key={opens}
+            admin={server.admin !== null}
+            readOnly={server.readOnly}
+            expert={expert}
+            onShow={showInBrowser}
+            onPacked={() => written(server.lastTid, false)}
+            onResumed={resumed}
             onError={fail}
           />
         </div>

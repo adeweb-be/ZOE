@@ -52,6 +52,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use zoe_core::{Oid, Store, Tid, Txn, ZoeError};
 
+use crate::admin::Lock;
 use crate::crud::{Plan, check_provisional};
 use crate::diff::{self, Change};
 use crate::edit::{self, Edit, Field};
@@ -266,6 +267,15 @@ pub struct DryRun {
     pub hash: Option<String>,
     /// The catalog that indexes the object, when the dry run has its path.
     pub catalog: Option<Catalogued>,
+    /// The locks that the voted transactions of the server hold on the
+    /// object, with their holders, as the admin port lists them. A commit
+    /// waits for them. `None` when the source cannot tell: a folder, a
+    /// server without its admin address, or a read of the lock table that
+    /// failed (see `locks_error`).
+    pub locks: Option<Vec<Lock>>,
+    /// The error of the read of the lock table, when it failed or gave no
+    /// reply within 5 seconds. The dry run itself does not fail.
+    pub locks_error: Option<String>,
 }
 
 pub(crate) fn serialize_current<S: serde::Serializer>(
@@ -306,6 +316,14 @@ pub(crate) fn serialize_oids<S: serde::Serializer>(
 pub trait Editor: Source {
     /// Tell if expert mode is on.
     fn expert(&self) -> bool;
+
+    /// Return the locks that the voted transactions of other clients hold
+    /// on `oid`, or `None` when the source has no lock table. A read of the
+    /// lock table that fails gives the text of its error.
+    fn locks_on(&self, oid: Oid) -> std::result::Result<Option<Vec<Lock>>, String> {
+        let _ = oid;
+        Ok(None)
+    }
 
     /// Switch expert mode on or off. A read-only server connection fails
     /// with `ReadOnly`, and a classic ZEO server with `ClassicServer`, and
@@ -532,6 +550,10 @@ impl dyn Editor + '_ {
             None => None,
         };
         let (blob, hash) = blob.unzip();
+        let (locks, locks_error) = match self.locks_on(draft.oid) {
+            Ok(locks) => (locks, None),
+            Err(error) => (None, Some(error)),
+        };
         Ok(DryRun {
             oid: draft.oid,
             serial: draft.serial,
@@ -543,6 +565,8 @@ impl dyn Editor + '_ {
             blob,
             hash,
             catalog,
+            locks,
+            locks_error,
         })
     }
 
@@ -790,6 +814,10 @@ fn both_blobs() -> Error {
 impl Editor for Server {
     fn expert(&self) -> bool {
         self.expert.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn locks_on(&self, oid: Oid) -> std::result::Result<Option<Vec<Lock>>, String> {
+        Server::locks_on(self, oid)
     }
 
     fn set_expert(&self, on: bool) -> Result<()> {

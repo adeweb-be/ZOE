@@ -44,6 +44,11 @@ pub(crate) enum Failure {
     /// The command needs the live tail: a server that the window connected
     /// with an admin address.
     NoTail,
+    /// The command needs a server. A store folder has no call for it.
+    NotOnFolder,
+    /// The command needs the admin port: a server that the window
+    /// connected with its admin address.
+    NoAdmin,
     /// The reverse-reference index cannot be written. `message` is the
     /// text of the error, with the error of the system.
     IndexNotWritten { message: String },
@@ -251,6 +256,14 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Failure::NotOnServer).unwrap(),
             serde_json::json!({"kind": "notOnServer"})
+        );
+        assert_eq!(
+            serde_json::to_value(Failure::NotOnFolder).unwrap(),
+            serde_json::json!({"kind": "notOnFolder"})
+        );
+        assert_eq!(
+            serde_json::to_value(Failure::NoAdmin).unwrap(),
+            serde_json::json!({"kind": "noAdmin"})
         );
     }
 

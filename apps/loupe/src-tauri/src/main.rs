@@ -30,7 +30,9 @@
 //! for writes at its first commit.
 //!
 //! The module `operations` gives the commands of the operations screen:
-//! one for each panel, on a store folder.
+//! one for each panel, on a store folder. The module `server_ops` gives
+//! the commands of the operations screen of a server: the reads of its
+//! admin port, the pack, the drain and the resume.
 //!
 //! When the connection to a server closes and nothing closed it on
 //! purpose, the window gets the event `connection-lost`. The switch keeps
@@ -45,6 +47,7 @@
 mod failure;
 mod inbound;
 mod operations;
+mod server_ops;
 mod tail;
 mod write;
 
@@ -59,6 +62,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_store::StoreExt;
 use zoe_core::Tid;
+use zoe_loupe::admin::Admin;
 use zoe_loupe::{
     Change, Folder, Object, PathSpace, Progress, Reclaim, Revision, Server, Settings, Snapshot,
     Source, Space, Walk,
@@ -494,7 +498,9 @@ async fn pick_file(app: AppHandle) -> Result<Option<String>, Failure> {
 /// connect. An empty address starts no tail. A tail of the same admin
 /// address and storage goes on, with its commits, also through a connect
 /// that fails. The connect stops a tail of another admin address or
-/// storage before it connects.
+/// storage before it connects. The connection also reads the lock table
+/// of the admin port in the dry run of an edit, and the operations screen
+/// of the server reads the admin port.
 ///
 /// Keep the settings and the admin address for the next connect with the
 /// store plugin. They hold the addresses, the storage and the paths of
@@ -517,8 +523,14 @@ async fn connect(
     // Read the last tid of a kept tail before the last tid of the server.
     let kept = loupe.keep_tail(admin.as_deref(), &settings.storage);
     let connecting = settings.clone();
+    let admin_port = admin
+        .as_deref()
+        .map(|admin| Admin::new(admin, connecting.storage.as_str()));
     let (server, last) = tauri::async_runtime::spawn_blocking(move || {
-        let server = Server::connect(&connecting)?;
+        let mut server = Server::connect(&connecting)?;
+        if let Some(admin_port) = admin_port {
+            server = server.with_admin(admin_port);
+        }
         let last = server.last_transaction()?;
         Ok::<_, zoe_loupe::Error>((Arc::new(server), last))
     })
@@ -797,7 +809,13 @@ fn main() {
             operations::fork,
             operations::rename_preview,
             operations::rename,
-            operations::export
+            operations::export,
+            server_ops::server_clients,
+            server_ops::server_locks,
+            server_ops::server_state,
+            server_ops::server_pack,
+            server_ops::server_drain,
+            server_ops::server_resume
         ])
         .run(tauri::generate_context!())
         .expect("Loupe failed to start");

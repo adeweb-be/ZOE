@@ -2,6 +2,7 @@
 //! they share.
 
 mod blob;
+mod clients;
 mod commit;
 mod compression;
 mod conflict;
