@@ -105,6 +105,18 @@ pub(crate) const CLEARS_INDEX: &str = "the transaction clears a text index";
 /// the transaction empties.
 pub(crate) const CLEARED_LATER: &str = "a later transaction clears the text index";
 
+/// The length of the header of a transaction record of FileStorage: the
+/// tid, the length, the status and the lengths of the user, the
+/// description and the extension.
+const FILESTORAGE_TXN_HEADER: u64 = 23;
+
+/// The length of the header of a data record of FileStorage.
+const FILESTORAGE_DATA_HEADER: u64 = 42;
+
+/// The length of the back pointer that FileStorage writes in the place of
+/// the pickle of a deletion.
+const FILESTORAGE_BACK_POINTER: u64 = 8;
+
 impl Store {
     /// Return the rows of at most `limit` transactions before `before`
     /// that an undo can undo, newest first: the transactions after the
@@ -118,6 +130,42 @@ impl Store {
         let mut rows = self.backend.txns_before(before, limit)?;
         rows.retain(|row| row.tid > watermark);
         Ok(rows)
+    }
+
+    /// Return the `size` of the entry of the undo log of the transaction
+    /// `tid`, whose row holds `user`, `description` and `extension`: the
+    /// length of the record that FileStorage writes for the same
+    /// transaction, without its last 8 bytes. That is 23 bytes, the user,
+    /// the description and the extension as the row holds it, then for
+    /// each record of the transaction 42 bytes and its pickle, or 42 and 8
+    /// bytes for a deletion. A blob file, a text delta, a namespace write,
+    /// a message and a mark add nothing.
+    ///
+    /// The call reads the index keys of the transaction and each of its
+    /// records in one snapshot (`Backend::txn_data_lens`). It verifies the
+    /// checksum of each record and decodes no payload, but it opens each
+    /// seal of an encrypted store. So its cost is one read of each record
+    /// of the transaction. A record that fails its checksum fails the call.
+    /// A record that a pack removed before the read adds nothing.
+    pub fn undo_size(
+        &self,
+        tid: Tid,
+        user: &[u8],
+        description: &[u8],
+        extension: &[u8],
+    ) -> Result<u64> {
+        let mut size = FILESTORAGE_TXN_HEADER
+            + user.len() as u64
+            + description.len() as u64
+            + extension.len() as u64;
+        for (_, len) in self.backend.txn_data_lens(tid)? {
+            let data = match len {
+                0 => FILESTORAGE_BACK_POINTER,
+                len => len,
+            };
+            size += FILESTORAGE_DATA_HEADER + data;
+        }
+        Ok(size)
     }
 }
 

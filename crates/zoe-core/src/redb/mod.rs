@@ -766,6 +766,20 @@ impl RedbBackend {
         Ok((tid, frame))
     }
 
+    /// Verify the record frame stored under `key` for `oid` and return the
+    /// length of its data, without a decode of its payload.
+    fn data_len(&self, oid: Oid, key: &[u8; 16], bytes: &[u8]) -> Result<u64> {
+        let (_, tid) = format::split_record_key(key);
+        let len = self
+            .frames
+            .data_len(KeySpace::Records, key, bytes)
+            .map_err(|e| {
+                let row = format!("record of oid {oid:?}, tid {tid:?}");
+                refused(e, &row, ZoeError::CorruptRecord { oid, tid })
+            })?;
+        Ok(len as u64)
+    }
+
     /// Remove `key` from `table` in a write transaction of its own. Fail
     /// with `NotFound` for `oid` when the key does not exist.
     #[cfg(feature = "testing")]
