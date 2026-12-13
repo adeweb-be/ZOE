@@ -1,10 +1,10 @@
 //! The measures of the vector index: the build, the latency of the exact
 //! search and of the graph, with and without a prefilter, the same through
-//! Qdrant, and the agreement of the top 10.
+//! Qdrant, and the agreement of the top k.
 //!
 //! ```text
 //! vindex VECTORS --size N [--queries Q] [--threads T] [--qdrant URL] [--ef E] [--efs E,E...]
-//!        [--skip-builtin] [--rid-list-max R]
+//!        [--skip-builtin] [--rid-list-max R] [--k K]
 //! ```
 //!
 //! VECTORS holds `passages.f32` and `queries.f32` of `standin embed`: the
@@ -103,6 +103,17 @@ fn pct(sorted: &[f64], p: f64) -> f64 {
     sorted[i]
 }
 
+/// The worst recall of one query, and the recall that 5 % of the queries
+/// fall under.
+fn floor(per: &mut [f64]) -> String {
+    per.sort_by(f64::total_cmp);
+    format!(
+        "\"recall_min\": {:.2}, \"recall_p05\": {:.2}",
+        per.first().copied().unwrap_or(1.0),
+        pct(per, 0.05)
+    )
+}
+
 fn overlap(a: &[Hit], b: &[Hit]) -> usize {
     let sa: HashSet<i32> = a.iter().map(|h| h.rid).collect();
     b.iter().filter(|h| sa.contains(&h.rid)).count()
@@ -170,7 +181,8 @@ fn main() {
             ),
         ),
     ];
-    let want = Want { k: 10, passages: 3 };
+    let k: usize = arg(&args, "--k").map_or(10, |v| v.parse().unwrap());
+    let want = Want { k, passages: 3 };
     let mut settings = Settings::new(DIM);
     settings.threads = threads;
     settings.ef = ef;
@@ -207,6 +219,17 @@ fn main() {
                 .collect(),
         );
     }
+    // The hits of `builtin` by the way that it picks, for the overlap with Qdrant.
+    let picked: Vec<Vec<Vec<Hit>>> = filters
+        .iter()
+        .map(|(_, f)| {
+            let pf = f.as_ref().map_or(Prefilter::All, Prefilter::Rids);
+            queries
+                .iter()
+                .map(|q| builtin.search(q, want, pf).unwrap())
+                .collect()
+        })
+        .collect();
     // The candidates of each measure of the graph.
     let efs: Vec<usize> = arg(&args, "--efs").map_or(vec![ef], |v| {
         v.split(',').map(|e| e.parse().unwrap()).collect()
@@ -237,19 +260,23 @@ fn main() {
                     let mut visits = 0;
                     let mut agree = 0;
                     let mut total = 0;
+                    let mut per = Vec::new();
                     for (qi, q) in queries.iter().enumerate() {
                         let t = Instant::now();
                         let (hits, _) = builtin
                             .search_with(q, want, pf, Some(way), &mut visits)
                             .unwrap();
                         lat.ms.push(t.elapsed().as_secs_f64() * 1e3);
-                        agree += overlap(&truth[fi][qi], &hits);
+                        let o = overlap(&truth[fi][qi], &hits);
+                        per.push(o as f64 / truth[fi][qi].len().max(1) as f64);
+                        agree += o;
                         total += truth[fi][qi].len();
                     }
                     println!(
-                        "{{\"what\": \"search\", \"backend\": \"builtin\", \"passages\": {size}, \"filter\": \"{name}\", \"way\": \"{way:?}\", \"round\": {round}, {}, \"recall10\": {:.4}, \"visits\": {}, \"ef\": {ef}, \"picked\": \"{:?}\"}}",
+                        "{{\"what\": \"search\", \"backend\": \"builtin\", \"passages\": {size}, \"filter\": \"{name}\", \"way\": \"{way:?}\", \"round\": {round}, {}, \"k\": {k}, \"recall\": {:.4}, {}, \"visits\": {}, \"ef\": {ef}, \"picked\": \"{:?}\"}}",
                         lat.json(),
                         agree as f64 / total.max(1) as f64,
+                        floor(&mut per),
                         visits / queries.len(),
                         builtin.way(pf)
                     );
@@ -263,19 +290,21 @@ fn main() {
         if let Some(r) = arg(&args, "--rid-list-max") {
             let mut q2 = q;
             q2.rid_list_max = r.parse().unwrap();
-            run_qdrant(&q2, &texts, &filters, &queries, &truth, want, size);
+            run_qdrant(&q2, &texts, &filters, &queries, &truth, &picked, want, size);
         } else {
-            run_qdrant(&q, &texts, &filters, &queries, &truth, want, size);
+            run_qdrant(&q, &texts, &filters, &queries, &truth, &picked, want, size);
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_qdrant(
     q: &qdrant::QdrantIndex,
     texts: &[Text],
     filters: &[(&str, Option<RoaringBitmap>)],
     queries: &[&[f32]],
     truth: &[Vec<Vec<Hit>>],
+    picked: &[Vec<Vec<Hit>>],
     want: Want,
     size: usize,
 ) {
@@ -315,6 +344,7 @@ fn run_qdrant(
             _ => vec![
                 (qdrant::QWay::Rids, None),
                 (qdrant::QWay::Tokens, Some("share1")),
+                (qdrant::QWay::Tokens, Some("share30")),
                 (qdrant::QWay::Check, None),
             ],
         };
@@ -325,6 +355,8 @@ fn run_qdrant(
                 let mut lat = Lat { ms: Vec::new() };
                 let mut agree = 0;
                 let mut total = 0;
+                let mut cross = 0;
+                let mut per = Vec::new();
                 for (qi, v) in queries.iter().enumerate() {
                     let t = Instant::now();
                     let (hits, _) = q.search_way(v, want, pf, Some(way)).expect("a search");
@@ -332,14 +364,21 @@ fn run_qdrant(
                     for h in &hits {
                         assert!(pf.allows(h.rid), "a refused rid came back");
                     }
-                    agree += overlap(&truth[fi][qi], &hits);
+                    let o = overlap(&truth[fi][qi], &hits);
+                    per.push(o as f64 / truth[fi][qi].len().max(1) as f64);
+                    agree += o;
+                    cross += overlap(&picked[fi][qi], &hits);
                     total += truth[fi][qi].len();
                 }
                 let stats = q.stats.lock().unwrap().clone();
                 println!(
-                    "{{\"what\": \"search\", \"backend\": \"qdrant\", \"passages\": {size}, \"filter\": \"{name}\", \"way\": \"{way:?}\", \"round\": {round}, {}, \"recall10\": {:.4}, \"requests\": {}, \"rounds_over_one\": {}, \"parts\": {}}}",
+                    "{{\"what\": \"search\", \"backend\": \"qdrant\", \"passages\": {size}, \"filter\": \"{name}\", \"way\": \"{way:?}\", \"token\": \"{}\", \"round\": {round}, {}, \"k\": {}, \"recall\": {:.4}, {}, \"overlap\": {:.4}, \"requests\": {}, \"rounds_over_one\": {}, \"parts\": {}}}",
+                    token.unwrap_or("-"),
                     lat.json(),
+                    want.k,
                     agree as f64 / total.max(1) as f64,
+                    floor(&mut per),
+                    cross as f64 / total.max(1) as f64,
                     stats.requests,
                     stats.rounds_over_one,
                     stats.parts
