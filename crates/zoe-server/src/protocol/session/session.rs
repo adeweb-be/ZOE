@@ -811,21 +811,25 @@ impl Session {
             let Some(oldest) = rows.last() else { break };
             before = oldest.tid;
             for row in &rows {
-                let entry = undo_entry(row);
-                let Value::Map(items) = &entry else {
-                    unreachable!("an entry of the undo log is a map")
-                };
+                let mut entry = UndoEntry::new(row);
+                // The read of `size` reads each record of the transaction,
+                // so it comes before the match only when the
+                // specification checks `size`.
+                if specification.iter().any(|(key, _)| *key == size_key()) {
+                    entry.read_size(&self.store, row)?;
+                }
                 // A key that the map does not hold matches None, as in
                 // ZODB: `desc.get(k, None) != v`.
                 let matches = specification.iter().all(|(key, value)| {
-                    let found = items.iter().find(|item| item.0 == *key);
+                    let found = entry.items.iter().find(|item| item.0 == *key);
                     python_eq(found.map_or(&Value::Nil, |item| &item.1), value)
                 });
                 if !matches {
                     continue;
                 }
                 if index >= first {
-                    found.push(entry);
+                    entry.read_size(&self.store, row)?;
+                    found.push(Value::Map(entry.items));
                 }
                 index += 1;
                 if index >= last {
@@ -1165,29 +1169,62 @@ impl Drop for Session {
     }
 }
 
-/// Return the map of the undo log of the transaction row `row`: the keys
-/// `id`, `time`, `user_name` and `description` of FileStorage, then the
-/// keys of the extension, which replace a key of the same name, as in
-/// FileStorage. An extension that gives no msgpack map adds no key.
-pub(super) fn undo_entry(row: &TxnMeta) -> Value {
-    let mut items = vec![
-        (Value::from("id"), Value::Binary(undo_id(row.tid))),
-        (Value::from("time"), Value::F64(clock::tid_time(row.tid))),
-        (Value::from("user_name"), Value::Binary(row.user.clone())),
-        (
-            Value::from("description"),
-            Value::Binary(row.description.clone()),
-        ),
-    ];
-    if let Ok(Value::Map(extension)) = extension::unpickle(&row.extension) {
-        for (key, value) in extension {
-            match items.iter_mut().find(|item| item.0 == key) {
-                Some(item) => item.1 = value,
-                None => items.push((key, value)),
+/// Return the key `size` of a map of the undo log.
+fn size_key() -> Value {
+    Value::from("size")
+}
+
+/// The map of the undo log of a transaction row, whose `size` the store
+/// reads only when a caller needs it.
+struct UndoEntry {
+    /// The items of the map, in the order of FileStorage.
+    items: Vec<(Value, Value)>,
+    /// The place of the item `size` while it waits for its value. `None`
+    /// after the read, or when a key of the extension replaced it.
+    size: Option<usize>,
+}
+
+impl UndoEntry {
+    /// Return the map of the undo log of the transaction row `row`: the
+    /// keys `id`, `time`, `user_name`, `size` and `description` of
+    /// FileStorage, then the keys of the extension, which replace a key of
+    /// the same name, as in FileStorage. An extension that gives no
+    /// msgpack map adds no key. `size` is nil until `read_size`.
+    fn new(row: &TxnMeta) -> Self {
+        let mut items = vec![
+            (Value::from("id"), Value::Binary(undo_id(row.tid))),
+            (Value::from("time"), Value::F64(clock::tid_time(row.tid))),
+            (Value::from("user_name"), Value::Binary(row.user.clone())),
+            (size_key(), Value::Nil),
+            (
+                Value::from("description"),
+                Value::Binary(row.description.clone()),
+            ),
+        ];
+        let mut size = Some(3);
+        if let Ok(Value::Map(extension)) = extension::unpickle(&row.extension) {
+            for (key, value) in extension {
+                if key == size_key() {
+                    size = None;
+                }
+                match items.iter_mut().find(|item| item.0 == key) {
+                    Some(item) => item.1 = value,
+                    None => items.push((key, value)),
+                }
             }
         }
+        Self { items, size }
     }
-    Value::Map(items)
+
+    /// Give the item `size` its value from `store`
+    /// (`zoe_core::Store::undo_size`), when it waits for it.
+    fn read_size(&mut self, store: &Store, row: &TxnMeta) -> Result<(), ZoeError> {
+        if let Some(at) = self.size.take() {
+            let size = store.undo_size(row.tid, &row.user, &row.description, &row.extension)?;
+            self.items[at].1 = Value::from(size);
+        }
+        Ok(())
+    }
 }
 
 /// Tell if Python finds `a` and `b` equal, where the msgpack values allow

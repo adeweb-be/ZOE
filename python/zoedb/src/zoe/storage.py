@@ -97,6 +97,10 @@ class WrongThread(StorageTransactionError):
 # The most transactions that one read of the undo log takes.
 _UNDO_LOG_CHUNK = 256
 
+# The value of the key `size` of a description of the undo log until the
+# store gives it.
+_NO_SIZE = object()
+
 # The reason of an undo that a later transaction stops, as in FileStorage.
 _CHANGED_LATER = "Some data were modified by a later transaction"
 
@@ -741,9 +745,33 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
         descriptions for which it returns true.
 
         A description has the keys of FileStorage: `id`, `time`,
-        `user_name` and `description`, with the keys of the extension of the
-        transaction. The transactions at or before the last pack are not in
-        the log.
+        `user_name`, `size` and `description`, with the keys of the
+        extension of the transaction, which replace a key of the same name.
+        `size` is the length of the record that FileStorage writes for the
+        same transaction. The transactions at or before the last pack are
+        not in the log.
+        """
+        return self._undo_entries(first, last, filter, filter is not None)
+
+    def undoInfo(self, first=0, last=-20, specification=None):
+        """Return the transactions of `undoLog(first, last)` whose
+        description holds each key of `specification` with its value."""
+        if not specification:
+            return self._undo_entries(first, last, None, False)
+        items = list(specification.items())
+
+        def matches(info):
+            return all(info.get(key) == value for key, value in items)
+
+        return self._undo_entries(first, last, matches, "size" in specification)
+
+    def _undo_entries(self, first, last, filter, sized):
+        """Return the descriptions of `undoLog(first, last, filter)`.
+
+        The read of `size` reads each record of the transaction. So it
+        comes before `filter` only when `sized` is true. Else it comes
+        only for a description that the list keeps, and `filter` must not
+        read `size`.
         """
         if last < 0:
             last = first - last
@@ -754,11 +782,13 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
             rows = self._undo_log(before, _UNDO_LOG_CHUNK)
             if not rows:
                 break
-            for tid, user, description, extension in rows:
+            for row in rows:
+                tid, user, description, extension = row
                 info = {
                     "id": undo_id(tid),
                     "time": TimeStamp(tid).timeTime(),
                     "user_name": user,
+                    "size": _NO_SIZE,
                     "description": description,
                 }
                 # An extension that does not unpickle adds no key.
@@ -766,8 +796,11 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
                     info.update(TransactionMetaData(extension=extension).extension)
                 except Exception:
                     pass
+                if sized:
+                    self._undo_size_of(info, row)
                 if filter is None or filter(info):
                     if index >= first:
+                        self._undo_size_of(info, row)
                         found.append(info)
                     index += 1
                     if index >= last:
@@ -775,17 +808,12 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
             before = rows[-1][0]
         return found
 
-    def undoInfo(self, first=0, last=-20, specification=None):
-        """Return the transactions of `undoLog(first, last)` whose
-        description holds each key of `specification` with its value."""
-        if not specification:
-            return self.undoLog(first, last)
-        items = list(specification.items())
-
-        def matches(info):
-            return all(info.get(key) == value for key, value in items)
-
-        return self.undoLog(first, last, matches)
+    def _undo_size_of(self, info, row):
+        """Give the description `info` of the row `row` of `_undo_log` its
+        size, when it does not have it yet. A key `size` of the extension
+        replaces the size, as in FileStorage, so it stays."""
+        if info.get("size") is _NO_SIZE:
+            info["size"] = self._undo_size(*row)
 
 
 def undo_id(tid):

@@ -9,7 +9,9 @@ use std::path::PathBuf;
 
 use zoe_core::testing::commit;
 use zoe_core::vfs::{DirLock, MemFile, MemVfs, Vfs, WriteFile};
-use zoe_core::{Oid, Options, Store, SystemClock, Tid, ZoeError, undo_id, undo_tid};
+use zoe_core::{
+    Compression, Flavour, Oid, Options, Store, SystemClock, Tid, ZoeError, undo_id, undo_tid,
+};
 use zoe_pickle::python::{Heap, Pickler, Value};
 
 const PICKLE: &[u8] = b"\x80\x03cZODB.blob\nBlob\nq\x00.\x80\x03N.";
@@ -276,6 +278,61 @@ fn the_undo_log_is_newest_first_with_the_rows_of_the_transactions() {
     assert_eq!(rest.len(), 2);
     // An undo id is the base64 text of the tid.
     assert_eq!(undo_tid(&undo_id(tids[0])), Some(tids[0]));
+}
+
+/// Return the `size` of the entry of the undo log of `tid`.
+fn undo_size(store: &Store, tid: Tid) -> u64 {
+    let row = store
+        .undo_log(Tid(tid.0 + 1), 1)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(row.tid, tid);
+    store
+        .undo_size(tid, &row.user, &row.description, &row.extension)
+        .unwrap()
+}
+
+#[test]
+fn the_size_of_an_entry_is_the_length_of_the_record_of_filestorage() {
+    // The records compress, so the size counts the pickles and not the
+    // stored payloads.
+    let options = Options {
+        compression: Compression::Zstd { level: 3 },
+        ..Options::default()
+    };
+    let store = Store::open_full(MemVfs::new(), SystemClock, options).unwrap();
+    let (a, b) = (store.new_oid().unwrap(), store.new_oid().unwrap());
+    let large = vec![b'x'; 10_000];
+    let mut txn = store.tpc_begin(b"user", b"two records", b"ext").unwrap();
+    txn.store(a, Tid::ZERO, b"one").unwrap();
+    txn.store(b, Tid::ZERO, &large).unwrap();
+    // A namespace write adds nothing.
+    txn.kv_set(Flavour::Durable, "name", b"key", &[0; 100], None)
+        .unwrap();
+    txn.vote().unwrap();
+    let first = txn.finish().unwrap();
+    assert!(store.record_info(b, first).unwrap().stored_len < 10_000);
+    // 23 bytes, the user, the description and the extension, then 42
+    // bytes and the pickle of each record.
+    assert_eq!(
+        undo_size(&store, first),
+        23 + 4 + 11 + 3 + (42 + 3) + (42 + 10_000)
+    );
+    // A deletion is 42 bytes and a back pointer of 8 bytes.
+    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+    txn.delete(a, first).unwrap();
+    txn.vote().unwrap();
+    let second = txn.finish().unwrap();
+    assert_eq!(undo_size(&store, second), 23 + 42 + 8);
+    // A transaction without a record is the header alone.
+    let mut txn = store.tpc_begin(b"", b"kv", b"").unwrap();
+    txn.kv_set(Flavour::Durable, "name", b"key", b"value", None)
+        .unwrap();
+    txn.vote().unwrap();
+    let third = txn.finish().unwrap();
+    assert_eq!(undo_size(&store, third), 23 + 2);
 }
 
 fn commit_blob(store: &Store, oid: Oid, serial: Tid, bytes: &[u8]) -> Tid {

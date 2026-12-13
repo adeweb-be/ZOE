@@ -82,6 +82,50 @@ fn undo_info_keeps_the_entries_of_its_specification() {
 }
 
 #[test]
+fn each_entry_holds_the_size_of_filestorage() {
+    let mut s = registered("undo-size");
+    let first = commit(&mut s, 1, 7, 0, b"one").unwrap();
+    commit(&mut s, 2, 8, 0, &[b'x'; 1000]).unwrap();
+    // A key `size` of the extension replaces the size.
+    let extension = Value::Map(vec![(Value::from("size"), Value::from("own"))]);
+    let begin = vec![Value::from(3), Value::Nil, Value::Nil, extension];
+    done(call(&mut s, "tpc_begin", begin));
+    store(&mut s, 3, 9, 0, b"three");
+    vote_and_finish(&mut s, 3).unwrap();
+    // 23 bytes, the user, the description and the extension, then 42
+    // bytes and the pickle of each record.
+    let small = 23 + 6 + 11 + 42 + 3;
+    let large = 23 + 6 + 11 + 42 + 1000;
+    let log = done(call(
+        &mut s,
+        "undoLog",
+        vec![Value::from(0), Value::from(-20)],
+    ));
+    let sizes: Vec<&Value> = log
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| get(entry, "size"))
+        .collect();
+    assert_eq!(
+        sizes,
+        [
+            &Value::from("own"),
+            &Value::from(large as u64),
+            &Value::from(small as u64)
+        ]
+    );
+    // A specification with the key `size` matches it.
+    let specification = Value::Map(vec![(Value::from("size"), Value::from(small as u64))]);
+    let args = vec![Value::from(0), Value::from(-20), specification];
+    let info = done(call(&mut s, "undoInfo", args));
+    let [entry] = info.as_array().unwrap().as_slice() else {
+        panic!("one entry: {info:?}");
+    };
+    assert_eq!(get(entry, "id"), &Value::Binary(undo_id(Tid(first))));
+}
+
+#[test]
 fn undo_info_matches_a_missing_key_with_none_and_numbers_as_python() {
     let mut s = registered("undo-info-python");
     let first = commit(&mut s, 1, 7, 0, b"one").unwrap();
