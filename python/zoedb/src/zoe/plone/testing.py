@@ -25,9 +25,10 @@ back. `ZOE_PLONE_FORKS=1 just plone zoe suites` runs the suites on forks.
 
 `ZOE_PLONE_BACKENDS` names the backends of `zoe.plone` that the suites run
 on, separated by commas: `locking`, `indexing`, `registry`, `security`,
-`scales` or `versioning`. `install` installs them, the guard of a stock registry (ADR
-0050) and the patch of the mutable property sheet of PlonePAS (ADR 0046,
-section 9), which an instance installs through `configure.zcml`.
+`scales`, `versioning` or `reindex`. `install` installs them, the guard of
+a stock registry (ADR 0050) and the patch of the mutable property sheet of
+PlonePAS (ADR 0046, section 9), which an instance installs through
+`configure.zcml`.
 The suites of Plone run without `indexing`: they search the catalog right
 after a change, in the same transaction. The tests of queued indexing
 install it themselves.
@@ -55,6 +56,10 @@ no marks, so the site passes with a warning. A site whose storage keeps
 no marks and is no `DemoStorage`, such as a site of the asyncio client,
 keeps the stock tools of CMFEditions, and a warning says so.
 `just plone zoe versioning` runs the tests of the backend.
+With `reindex`, the layer registers the subscriber of the backend. A
+`DemoStorage` has no KV namespaces, so no drain runs on the layers of
+plone.app.testing. `zoe.plone.tests.test_reindex` installs the backend on
+the site of `ZOE_SERVE_SITE` and edits a Document with Loupe.
 
 `ZOE_PLONE_TEXT=compat` (or `install(text="compat")`) replaces the
 ZCTextIndex indexes `SearchableText`, `Title` and `Description` of each
@@ -134,8 +139,8 @@ class BaseStorage(Layer):
 
     The layer comes after `LAYER_CLEANUP` of plone.testing, which clears
     the global registry. So `setUp` registers the handlers of the security,
-    scales and versioning backends again when `install` installed them, and
-    `tearDown` removes them.
+    scales, versioning and reindex backends again when `install` installed
+    them, and `tearDown` removes them.
     """
 
     defaultBases = (zca.LAYER_CLEANUP,)
@@ -150,10 +155,10 @@ class BaseStorage(Layer):
     def setUp(self):
         from zope.component import getGlobalSiteManager
 
-        from zoe.plone import scales, security, versioning
+        from zoe.plone import reindex, scales, security, versioning
 
         self._handlers = []
-        for backend in (security, scales, versioning):
+        for backend in (security, scales, versioning, reindex):
             if backend.installed():
                 self._handlers.extend(backend._handlers())
         registry = getGlobalSiteManager()

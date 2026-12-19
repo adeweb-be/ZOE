@@ -55,6 +55,7 @@ Outside the profile, the recipe stops and prints this command. The recipes run `
 | `src/Editor.tsx` | the editor of expert mode and the commit dialog: the dry run, the description and the commit |
 | `src/Operations.tsx` | the create, delete, move and copy of expert mode, and the plan dialog: the dry run of the plan, the description and the commit |
 | `src/Undo.tsx` | the undo dialog of expert mode: the preview of each object, the description and the undo |
+| `src/Locks.tsx` | the list of the locks of other clients on the objects of a plan or of an undo, on a server with its admin address |
 | `src/Inbound.tsx` | the inbound references of one object, from the reverse-reference index |
 | `src/Space.tsx` | the space screen: paths, classes, blobs, largest objects, growth and the pack dry run |
 | `src/Tail.tsx` | the live tail: the virtualised list of the commits, the filters, the pause and the objects of a commit |
@@ -109,7 +110,7 @@ Oids and tids are strings in ZODB form, as `ZODB.utils.oid_repr` writes them: `0
 | `plan_dry_run` | `operation` | the dry run of the plan of a create, a delete, a move or a copy. |
 | `plan_commit` | `operation`, `description` | `{ tid, writer }`, as `commit`. |
 | `undo_floor` | none | the pack watermark of the open folder: a transaction at or before it has no undo. A server gives null. |
-| `undo_preview` | `tid` | `{ tid, user, description, undoable, objects }`: the preview of the undo of the transaction. Each object is `{ oid, class, serial, kind, reason }`, `serial` the serial of its current record, `kind` `current`, `merge` or `fails`, and `reason` the reason of `fails`. |
+| `undo_preview` | `tid` | `{ tid, user, description, undoable, objects, locks, locks_error }`: the preview of the undo of the transaction. Each object is `{ oid, class, serial, kind, reason }`, `serial` the serial of its current record, `kind` `current`, `merge` or `fails`, and `reason` the reason of `fails`. `locks` lists the locks of other clients on the objects, as the dry run of a change gives them, and `locks_error` the error of a read of the lock table that failed. |
 | `undo` | `tid`, `shown`, `description` | `{ tid, writer }`, as `commit`. `shown` lists the `{ oid, serial }` of the objects of the preview that the window showed: the command reads the preview again, and a serial that changed fails with `conflict`. |
 | `integrity` | none | the report of `zoe verify --format json`, with the ids in ZODB form and at most 10,000 findings of each kind. A background job. |
 | `save_report` | `path`, `report` | null. It writes the report into the file as JSON. A path in the folder of the store or in its blob directory fails with `tool`. |

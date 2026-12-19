@@ -5,8 +5,14 @@
 //! writes, applies `EDITS`, a JSON list of edits, to the current record of
 //! the object `OID` (ZODB form), and commits the draft with the
 //! description `DESCRIPTION`. It prints one JSON object on stdout: the tid
-//! of the commit and the changes of the dry run. An error goes to stderr,
-//! and the exit code is 1.
+//! of the commit, the changes of the dry run, and `queued`, true when the
+//! store holds the marker of the reindex queue of `zoe.plone`, so the
+//! commit staged the key of the object. An error goes to stderr, and the
+//! exit code is 1.
+//!
+//! `loupe_edit --server ADDRESS STORAGE OID DESCRIPTION EDITS` does the
+//! same through the server at `ADDRESS` (`HOST:PORT`), on its storage
+//! `STORAGE`.
 //!
 //! `loupe_edit --plan STORE DESCRIPTION OPERATIONS` commits each operation
 //! of `OPERATIONS`, a JSON list of create, delete, move and copy
@@ -20,9 +26,10 @@
 //! error goes to stderr, and the exit code is 1.
 //!
 //! `python/zoedb/tests/test_loupe_edits.py` runs the first form, and
-//! checks that ZODB loads the edits. `python/zoedb/tests/
-//! test_loupe_containers.py` runs the second form on folders with the data
-//! structures of `BTreeFolder2`.
+//! checks that ZODB loads the edits. `python/zoedb/src/zoe/plone/tests/
+//! test_reindex.py` runs the server form on a Plone site. `python/zoedb/
+//! tests/test_loupe_containers.py` runs the plan form on folders with the
+//! data structures of `BTreeFolder2`.
 
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -30,8 +37,8 @@ use std::process::ExitCode;
 
 use serde_json::Value;
 use zoe_loupe::{
-    Edit, Editor, Folder, INDEX_DIR, NewOids, Operation, ReverseIndex, oid_repr, parse_oid,
-    tid_repr,
+    Edit, Editor, Folder, INDEX_DIR, NewOids, Operation, ReverseIndex, Server, Settings, Source,
+    oid_repr, parse_oid, tid_repr,
 };
 
 fn main() -> ExitCode {
@@ -54,25 +61,45 @@ fn run() -> Result<String, String> {
     {
         return plan(path, description, operations);
     }
+    if let [flag, address, storage, oid, description, edits] = &args[..]
+        && flag == "--server"
+    {
+        let settings = Settings {
+            storage: storage.clone(),
+            ..Settings::new(address.as_str())
+        };
+        let server = Server::connect(&settings).map_err(|error| error.to_string())?;
+        return edit(&server, oid, description, edits);
+    }
     let [path, oid, description, edits] = &args[..] else {
         return Err(
-            "usage: loupe_edit STORE OID DESCRIPTION EDITS, or loupe_edit --plan STORE DESCRIPTION OPERATIONS"
+            "usage: loupe_edit STORE OID DESCRIPTION EDITS, loupe_edit --server ADDRESS STORAGE OID DESCRIPTION EDITS, or loupe_edit --plan STORE DESCRIPTION OPERATIONS"
                 .into(),
         );
     };
-    let oid = parse_oid(oid).map_err(|error| error.to_string())?;
-    let edits: Vec<Edit> = serde_json::from_str(edits).map_err(|error| error.to_string())?;
     let folder = Folder::open(path)
         .and_then(Folder::into_writer)
         .map_err(|error| error.to_string())?;
-    let editor: &dyn Editor = &folder;
+    edit(&folder, oid, description, edits)
+}
+
+/// Apply `edits` to the current record of the object `oid` of `editor`,
+/// and commit the draft in one transaction.
+fn edit(editor: &dyn Editor, oid: &str, description: &str, edits: &str) -> Result<String, String> {
+    let oid = parse_oid(oid).map_err(|error| error.to_string())?;
+    let edits: Vec<Edit> = serde_json::from_str(edits).map_err(|error| error.to_string())?;
     let commit = || -> zoe_loupe::Result<serde_json::Value> {
         editor.set_expert(true)?;
-        let serial = folder.object(oid)?.serial;
+        let source: &dyn Source = editor;
+        let serial = source.latest()?.object(oid)?.serial;
         let draft = editor.update(oid, serial, &edits)?;
         let dry = editor.dry_run(&draft, None)?;
         let tid = editor.commit(&draft, description)?;
-        Ok(serde_json::json!({ "tid": tid_repr(tid), "changes": dry.changes }))
+        Ok(serde_json::json!({
+            "tid": tid_repr(tid),
+            "changes": dry.changes,
+            "queued": dry.reindex.is_some(),
+        }))
     };
     commit()
         .map(|report| report.to_string())

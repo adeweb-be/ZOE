@@ -8,8 +8,9 @@
 // container (an attribute or the key of a mapping), or the id of an item
 // of a folder with the data structures of `BTreeFolder2`, Plone-aware.
 // The plan dialog shows each object that the commit writes, deletes or
-// marks, the garbage that the operation leaves, and the notes of the
-// plan, such as a bucket that a removal empties.
+// marks, the garbage that the operation leaves, the notes of the plan,
+// such as a bucket that a removal empties, and on a server the locks of
+// other clients that the commit waits for.
 
 import { useEffect, useState } from "react";
 
@@ -31,6 +32,7 @@ import {
 } from "./api";
 import { ChangeTable } from "./History";
 import { type MessageKey, t } from "./i18n";
+import { LockList } from "./Locks";
 
 /** The operations of the panel. */
 type Kind = "create" | "delete" | "move" | "copy";
@@ -477,7 +479,26 @@ export function PlanDialog({
                     ))}
                   </ul>
                 )}
-                <p className="note">{t("plan.plone")}</p>
+                <p className="note" data-testid="plan-reindex">
+                  {dry.reindex === null
+                    ? t("plan.plone")
+                    : t("plan.queue", { sites: dry.reindex.sites.join(", ") })}
+                </p>
+                {dry.reindex_error !== null && (
+                  <p className="note" data-testid="plan-reindex-error">
+                    {t("plan.queueError", { message: dry.reindex_error })}
+                  </p>
+                )}
+                <LockList
+                  locks={dry.locks}
+                  error={dry.locks_error}
+                  prefix="plan"
+                  messages={{
+                    none: "plan.noLock",
+                    locked: "plan.locked",
+                    error: "plan.lockError",
+                  }}
+                />
                 <div data-testid="plan-objects">
                   {dry.objects.map((planned) => (
                     <details key={`${planned.action}:${planned.oid}`}>
