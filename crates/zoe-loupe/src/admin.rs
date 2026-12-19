@@ -31,10 +31,14 @@ use crate::{Error, Result, Server, parse_oid};
 /// The longest wait for the reply of a read of the admin port.
 const READ_WAIT: Duration = Duration::from_secs(60);
 
-/// The longest wait for the reply of the lock table in the dry run of an
-/// edit. The dry run then gives the failure, and the operator can try it
-/// again.
+/// The longest wait for the reply of the lock table in a dry run and in
+/// the preview of an undo. The dry run or the preview then gives the
+/// failure, and the operator can try it again.
 pub(crate) const DRY_RUN_WAIT: Duration = Duration::from_secs(5);
+
+/// The mode of a lock on an object that the transaction writes, as
+/// `GET /admin/locks` gives it.
+pub(crate) const EXCLUSIVE: &str = "exclusive";
 
 /// The longest wait for the reply of a drain, which waits until the
 /// storage is quiet, at most the timeout of the drain on the server.

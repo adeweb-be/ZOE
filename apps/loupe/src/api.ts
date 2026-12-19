@@ -267,14 +267,28 @@ export type ChangeRequest =
   | { kind: "revert"; to: string }
   | { kind: "blob"; file: string; size?: number; hash?: string };
 
-/** The catalog that indexes an object. The commit does not reindex it. */
+/**
+ * The catalog that indexes an object. The commit writes no catalog. Without
+ * the reindex queue of `zoe.plone`, the operator reindexes by hand.
+ */
 export interface Catalogued {
   /** The oid of the catalog tool. */
   catalog: string;
   /** The names of the indexes of the catalog. */
   indexes: string[];
-  /** The oids to reindex by hand after the commit. */
+  /** The oids to reindex after the commit. */
   reindex: string[];
+}
+
+/**
+ * The reindex queue of `zoe.plone` in a store, as its marker gives it.
+ * While the store holds the marker, a commit stages the oid of each object
+ * that it writes, and Plone reindexes the object in the catalog of its
+ * site.
+ */
+export interface ReindexQueue {
+  /** The paths of the sites that the marker lists. */
+  sites: string[];
 }
 
 /** What a commit would change. */
@@ -312,6 +326,17 @@ export interface DryRun {
    * read passed or did not run.
    */
   locks_error: string | null;
+  /**
+   * The reindex queue of `zoe.plone`, when the store holds its marker: the
+   * commit then stages the object, and Plone reindexes it. Null when the
+   * store holds no marker.
+   */
+  reindex: ReindexQueue | null;
+  /**
+   * The error of the read of the marker of the reindex queue, when the read
+   * failed. The commit reads the marker again. Null when the read passed.
+   */
+  reindex_error: string | null;
 }
 
 /** The outcome of a commit. */
@@ -386,6 +411,29 @@ export interface PlanDryRun {
   /** What the operator must know. */
   notes: PlanNote[];
   provisional: boolean;
+  /**
+   * The locks that the voted transactions of other clients hold on the
+   * objects that the commit stores or deletes, and their exclusive locks
+   * on the objects that it marks read-current, as the admin port of the
+   * server lists them. The commit waits for them. Null when the source
+   * cannot tell: a folder, a server without its admin address, or a read
+   * of the lock table that failed.
+   */
+  locks: ServerLock[] | null;
+  /**
+   * The error of the read of the lock table, when the read failed or the
+   * admin port gave no reply within 5 seconds. Null when the read passed
+   * or did not run.
+   */
+  locks_error: string | null;
+  /**
+   * The reindex queue of `zoe.plone`, when the store holds its marker: the
+   * commit then stages each object that it writes, and Plone reindexes
+   * them. Null when the store holds no marker.
+   */
+  reindex: ReindexQueue | null;
+  /** The error of the read of the marker of the reindex queue, or null. */
+  reindex_error: string | null;
 }
 
 /** A note of a plan: a kind with parameters. */
@@ -422,6 +470,20 @@ export interface UndoPreview {
   /** False for a transaction at or before the last pack. */
   undoable: boolean;
   objects: UndoObject[];
+  /**
+   * The locks that the voted transactions of other clients hold on the
+   * objects of the preview, as the admin port of the server lists them.
+   * The undo waits for them. Null when the source cannot tell: a folder, a
+   * server without its admin address, a transaction without an undo, or a
+   * read of the lock table that failed.
+   */
+  locks: ServerLock[] | null;
+  /**
+   * The error of the read of the lock table, when the read failed or the
+   * admin port gave no reply within 5 seconds. Null when the read passed
+   * or did not run.
+   */
+  locks_error: string | null;
 }
 
 /** What the live tail does now. */

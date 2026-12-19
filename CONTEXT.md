@@ -434,6 +434,26 @@ _Avoid_: reset, truncate
 The texts that one query of the text index scores beside the tantivy index, in place of the documents that it takes out of the result: their texts at the snapshot of the query, and the texts that its transaction or a `DemoStorage` staged.
 _Avoid_: overlay (alone: the overlay of `zoe.kv` and the transaction overlay of the mirror are other things), segment
 
+**Vector clause**:
+The clause of a plan of `catalog_query` that ranks the rows of the other clauses by the vectors of their texts, alone (the mode `vector`) or fused with the text clause (the mode `hybrid`), or that asks for the passages of the hits of the text clause (the mode `bm25`), as ADR 0073 gives it. It carries the text of the query or a seed, never a vector.
+_Avoid_: semantic query, vector query (the query is the whole plan)
+
+**Prefilter**:
+The rows that the other clauses of a plan give at the snapshot of the query, the security clause and `effectiveRange` among them: the only rows that the vector side of the query can rank. It is not the pre-filter of Qdrant: the tokens and types that a search gives Qdrant before the check.
+_Avoid_: filter (alone: that is the filter of the text clause), mask
+
+**Seed**:
+The rid whose stored vectors make the query vector of a vector clause, for the content tool `similar`. The seed is never a hit, and the caller checks that its principal sees the seed.
+_Avoid_: anchor, example
+
+**Index holder**:
+The part of the process that holds the lock of a store that keeps a vector index for each catalog, text index and model in step with the commits, and answers the vector side of a query as of its tid.
+_Avoid_: follower (the follower of the vectors embeds the texts and puts their vectors; the holder indexes them), indexer (that applies the queue of queued indexing)
+
+**Pending key**:
+The key of a rid whose live text at the tid of a vector index is pending: it has passages and no vector of the model yet (ADR 0071, section 5). The index holder keeps these keys, so a query counts the pending texts of its prefilter.
+_Avoid_: backlog, missing vector
+
 **Projection**:
 The catalog kept only as delta records and snapshots, with no index buckets in the store.
 _Avoid_: materialised view
@@ -471,7 +491,7 @@ A catalog entry of `ZoeSecurityIndex` whose object or container has an input tha
 _Avoid_: opaque node, stale entry
 
 **Derivation**:
-A value computed from one record and keyed by oid, tid, kind and name, such as an image scale or an embedding; the name tells apart the values of one kind of one record, such as the uid of a scale.
+A value computed from one record and keyed by oid, tid, kind and name, such as an image scale; the name tells apart the values of one kind of one record, such as the uid of a scale. A vector is not a derivation of this kind (ADR 0071).
 _Avoid_: artefact, cache entry
 
 **Kind**:
@@ -480,7 +500,27 @@ _Avoid_: type, category
 
 **Part**:
 One frame of the value of a derivation, under its own key: part 0 starts with the length of the value, and every part but the last holds 32,000 bytes of it.
-_Avoid_: chunk (a chunk is a piece of a text that one embedding covers), page (that is a page of redb)
+_Avoid_: chunk (the piece of a text that one vector covers is a passage), page (that is a page of redb)
+
+**Passage**:
+The piece of the text of one text delta that one vector covers: two byte offsets into that text, the start and the end. The store keeps no copy of its text: a slice of the text of the delta gives it (ADR 0071).
+_Avoid_: chunk, snippet, part (that is a frame of the value of a derivation)
+
+**Vector**:
+The embedding of one passage by one model: a row of `vectors` (tag 6), keyed by the key of its text delta, the model and the number of the passage. The follower of the vectors computes it outside the transaction and computes it again after a loss, as F34 says of a derivation, but it is not a row of `derivations`.
+_Avoid_: embedding row, derivation (that is a row of `derivations`)
+
+**Follower of the vectors**:
+A thread of the process that holds the lock of the store. It embeds the live texts of the indexes that the policy of a catalog names, and puts their vectors. It keeps one position for each catalog, model and fingerprint of the policy: a named consumer of the feed (ADR 0071).
+_Avoid_: follower (alone: the follower of deployment tier 2), worker, indexer (that is the indexer of queued indexing)
+
+**Pass**:
+A run of the follower of the vectors over every live text of a policy at one tid, for one catalog, one model and one fingerprint. It skips a text whose vectors match the policy. Its consumer gets a row only when the pass ends, so a crash during a pass makes the next start run it again.
+_Avoid_: rebuild (that is `zoe catalog rebuild-vectors`), backfill, reindex
+
+**Pending text**:
+A text that is live at a tid in an index of the policy of its catalog, whose cut gives at least one passage, and whose text delta has no vector of the model. A read computes the pending texts; no row marks them.
+_Avoid_: missing vector, backlog (that is the backlog of the log)
 
 **Principal**:
 The set of tokens of `allowedRolesAndUsers` that the content tools of an MCP server run as, with a flag that says whether it sees inactive content and a flag that says whether it reads older tids. The operator gives it to a listener of `zoe serve` or to `zoe mcp`; a session with a principal gets the content tools and no ops tool, and a session without one is the ops role, whose content tools run as Anonymous (ADR 0074).

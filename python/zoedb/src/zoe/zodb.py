@@ -1,5 +1,5 @@
-"""ZODB integration: early write-intent locks (ADR 0045) and the read sets
-(ADR 0068).
+"""ZODB integration: early write-intent locks (ADR 0045), the read sets (ADR
+0068) and the reads of a commit (ADR 0070).
 
 With `early-locks on`, an object of a hot class, a class that
 `early-lock-classes` names, takes its intent lock when its state loads,
@@ -52,8 +52,26 @@ writable storage with `read_sets` above 0 calls it when it opens. A
 connection of a storage with `read_sets` at 0, a historical connection and
 a connection of a read-only storage sample nothing, and their transactions
 send nothing more.
+
+The commit of a connection reads the states that its transaction wrote (ADR
+0070). With a savepoint, the commit of a transaction stores its changes from
+the savepoint storage. The stock `Connection` of ZODB closes that storage
+before the vote, and then loads a ghost at the snapshot from before the
+transaction until `afterCompletion`. So a data manager that reads in the
+commit can get the old state of an object that the transaction changed, or
+`ReadConflictError` for an object that it created. The commit also makes a
+ghost of each blob that it stores, with or without a savepoint. A blob that
+loads after that in the commit holds its file from before the transaction,
+and the stock `tpc_finish` gives it the serial of the commit, so the next
+transaction can append to the old file. `_install_commit_reads()`
+puts the methods of `_CommitConnection` on `ZODB.Connection.Connection`, once
+per process; each ZOE storage calls it when it opens, before `install()`. So
+the methods of `LockingConnection` run the fix too. A connection whose class
+replaces a method of the fix keeps the stock reads. On a release of ZODB that
+the fix does not know, it changes nothing and logs one warning.
 """
 
+import importlib.metadata
 import logging
 import random
 import re
@@ -63,6 +81,7 @@ from persistent import Persistent
 from ZODB._compat import _protocol, dumps
 from ZODB.blob import Blob
 from ZODB.Connection import Connection
+from ZODB.mvccadapter import MVCCAdapterInstance
 from ZODB.POSException import ConflictError, StorageTransactionError
 
 __all__ = [
@@ -168,6 +187,9 @@ class _Intents:
         # The hot oids that the cache holds up to date: the transaction
         # loaded them or committed them.
         self.cached = set()
+        # The oids that the transaction committed. The commit released their
+        # locks, so until the end they load without a lock.
+        self.committed = set()
         # True when the owner asked for a lock since the last end. A failed
         # request can keep a connection of a pool for the owner.
         self.asked = False
@@ -224,6 +246,7 @@ class _Intents:
         of connection, releases the locks.
         """
         self.held.clear()
+        self.committed.clear()
         if self.cached:
             connection._cache.invalidate(list(self.cached))
             self.cached.clear()
@@ -347,8 +370,21 @@ class LockingConnection(Connection):
         )
         if not classes or obj._p_oid is None or not _is_hot(obj, classes):
             return _replaced["setstate"](self, obj)
+        if _savepoint_of(self, obj) is not None:
+            # The commit of the transaction runs, and its savepoint storage
+            # holds the state of the object. That state does not come from
+            # the store, so the load takes no lock.
+            return _replaced["setstate"](self, obj)
         oid = obj._p_oid
         intents = _intents(self, storage)
+        if oid in intents.committed:
+            # The transaction committed the object, and the commit released
+            # its lock. The stock load reads the snapshot of the connection.
+            _replaced["setstate"](self, obj)
+            # The end of the transaction makes a ghost of the object, so the
+            # next transaction loads it again with the lock.
+            intents.cached.add(oid)
+            return None
         serial = intents.lock(self, oid)
         savepoint = self._savepoint_storage
         if savepoint is not None and oid in savepoint.index:
@@ -406,12 +442,18 @@ class LockingConnection(Connection):
             return _replaced["tpc_finish"](self, transaction)
         oids = [*self._modified, *self._creating]
         result = _replaced["tpc_finish"](self, transaction)
+        intents = _intents(self, storage)
+        # A data manager after the connection can load a committed object.
+        # The load takes no lock: another transaction can hold the lock now,
+        # and the serial of the grant is older than the commit.
+        intents.committed.update(oids)
         # The cache holds the committed hot objects up to date, without a
         # lock: the next transaction loads them again with the lock.
         for oid in oids:
+            intents.held.pop(oid, None)
             obj = self._cache.get(oid)
             if obj is not None and _is_hot(obj, classes):
-                _intents(self, storage).cached.add(oid)
+                intents.cached.add(oid)
         return result
 
     def close(self, primary=True):
@@ -646,3 +688,242 @@ def install_read_sets():
             _read_replaced[name] = getattr(Connection, name)
             setattr(Connection, name, ReadSetConnection.__dict__[name])
         _read_installed = True
+
+
+# The reads of a commit (ADR 0070).
+#
+# `commit` of a connection with a savepoint takes one more savepoint, whose
+# garbage collection of the cache can make ghosts of objects that the
+# transaction wrote. Their state is then only in the savepoint storage.
+# `_commit_savepoint` stores the changes from it into the storage, and the
+# stock method closes it at its end. Until `afterCompletion`, the connection
+# loads a ghost at the snapshot from before the transaction.
+#
+# The fix keeps the savepoint storage open until the end of the commit. In
+# the commit, `setstate` loads from it each object that it holds, but a
+# blob, and `get` reads from it the oids that it holds. At the end of
+# `tpc_finish`, the fix makes a ghost of each blob that the commit stored,
+# with or without a savepoint. When the commit kept a savepoint storage, the
+# fix then closes it and moves the connection to the snapshot of its own
+# commit, as `newTransaction` does at `afterCompletion`. A commit without a
+# savepoint does not move the snapshot. The fix applies only to a connection
+# on ZODB's `MVCCAdapter` whose class takes the methods of the fix from
+# `Connection`: a storage that is an `IMVCCStorage` itself, and a class that
+# replaces a method of the fix, keep the stock behaviour.
+
+# The key of the savepoint storage that a commit keeps, in the `__dict__` of
+# the connection.
+_SAVEPOINT = "_zoe_savepoint"
+
+# The releases of ZODB whose `Connection` and `MVCCAdapterInstance` the fix
+# read.
+_ZODB_RELEASES = ("6.0", "6.0.1", "6.1", "6.2", "6.3", "6.4")
+
+
+def _zodb_version():
+    """Return the version of the installed ZODB, or None when the metadata
+    does not give it."""
+    try:
+        return importlib.metadata.version("ZODB")
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def _known_zodb(version):
+    """Tell if `version` is a release of ZODB that the fix read."""
+    return version in _ZODB_RELEASES
+
+
+def _kept_store(connection, oid):
+    """Return the savepoint storage that the commit of connection keeps,
+    when it holds oid, or None.
+
+    The kept storage serves only while the connection is in a transaction.
+    """
+    store = connection.__dict__.get(_SAVEPOINT)
+    if store is None or connection._needs_to_join or oid not in store.index:
+        return None
+    return store
+
+
+def _savepoint_of(connection, obj):
+    """Return the savepoint storage that the commit of connection keeps,
+    when it holds the state of obj, or None.
+
+    A blob loads from the storage: the commit gave the file of the blob to
+    the storage, so the savepoint storage does not have it.
+    """
+    if isinstance(obj, Blob):
+        return None
+    return _kept_store(connection, obj._p_oid)
+
+
+def _from_store(connection, store, method, *args):
+    """Call method on connection with args. When store is not None, the
+    method reads store as the storage of the connection: the stock methods
+    load through `_storage`."""
+    if store is None:
+        return method(connection, *args)
+    storage = connection._storage
+    connection._storage = store
+    try:
+        return method(connection, *args)
+    finally:
+        connection._storage = storage
+
+
+def _keep_open():
+    """Do nothing: the close of a savepoint storage that a commit keeps."""
+
+
+def _release(connection):
+    """Close the savepoint storage that the commit of connection keeps, and
+    return it, or None when the commit kept none."""
+    store = connection.__dict__.pop(_SAVEPOINT, None)
+    if store is not None:
+        del store.close
+        store.close()
+    return store
+
+
+def _adapted(connection):
+    """Tell if connection reads through ZODB's `MVCCAdapter`."""
+    return isinstance(connection._normal_storage, MVCCAdapterInstance)
+
+
+def _runs_fix(connection):
+    """Tell if the class of connection takes each method of the fix from
+    `Connection`. A class that replaces one can skip the fix in it, and then
+    never closes a savepoint storage that its commit keeps."""
+    klass = type(connection)
+    return all(
+        getattr(klass, name) is getattr(Connection, name) for name in _COMMIT_NAMES
+    )
+
+
+def _stored_blobs(connection):
+    """Return the oids of the blobs in the cache of connection that its
+    commit stores. Return none when connection does not run the fix."""
+    if not (_adapted(connection) and _runs_fix(connection)):
+        return []
+    cache = connection._cache
+    return [
+        oid
+        for oids in (connection._modified, connection._creating)
+        for oid in oids
+        if isinstance(cache.get(oid), Blob)
+    ]
+
+
+def _read_commit(connection):
+    """Move connection to the snapshot of its own commit, in the commit."""
+    cache = connection._cache
+    # This is the poll of the stock `newTransaction` and the drop of its
+    # invalidations, without the call. The early locks and the read sets end
+    # the transaction at its end, as without the fix.
+    invalidated = connection._storage.poll_invalidations()
+    if invalidated is None:
+        invalidated = cache.cache_data.copy()
+    cache.invalidate(invalidated)
+
+
+# The methods of `Connection` that `_install_commit_reads` replaced, from
+# the time of the install. Until then, the methods of ZODB, or None for a
+# method that the installed ZODB does not have. `_commit_savepoint` keeps
+# the savepoint storage, and `tpc_finish`, `tpc_abort` and `abort` release
+# it, so the install puts `_commit_savepoint` last.
+_COMMIT_NAMES = (
+    "setstate",
+    "get",
+    "__getitem__",
+    "tpc_finish",
+    "tpc_abort",
+    "abort",
+    "_commit_savepoint",
+)
+_commit_replaced = {name: getattr(Connection, name, None) for name in _COMMIT_NAMES}
+
+
+class _CommitConnection(Connection):
+    """A ZODB `Connection` whose commit reads the states that its
+    transaction wrote."""
+
+    def _commit_savepoint(self, transaction):
+        if _adapted(self) and _runs_fix(self):
+            _release(self)
+            store = self._savepoint_storage
+            # The stock method closes the savepoint storage at its end. This
+            # close does nothing, so the storage stays open until the end of
+            # the commit.
+            store.close = _keep_open
+            self.__dict__[_SAVEPOINT] = store
+        return _commit_replaced["_commit_savepoint"](self, transaction)
+
+    def setstate(self, obj):
+        store = _savepoint_of(self, obj)
+        return _from_store(self, store, _commit_replaced["setstate"], obj)
+
+    def get(self, oid):
+        store = _kept_store(self, oid)
+        return _from_store(self, store, _commit_replaced["get"], oid)
+
+    def __getitem__(self, oid):
+        store = _kept_store(self, oid)
+        return _from_store(self, store, _commit_replaced["__getitem__"], oid)
+
+    def tpc_finish(self, transaction):
+        # The commit makes a ghost of each blob that it stores. A blob that
+        # loads after that, in the commit, holds its file from before the
+        # transaction, and the stock method gives it the serial of the
+        # commit. So each of these blobs becomes a ghost again.
+        blobs = _stored_blobs(self)
+        try:
+            result = _commit_replaced["tpc_finish"](self, transaction)
+        finally:
+            store = _release(self)
+        self._cache.invalidate(blobs)
+        if store is not None:
+            # A data manager after the connection reads the commit.
+            _read_commit(self)
+        return result
+
+    def tpc_abort(self, transaction):
+        # The stock method can load an object again: it must not read the
+        # savepoint storage.
+        _release(self)
+        return _commit_replaced["tpc_abort"](self, transaction)
+
+    def abort(self, transaction):
+        _release(self)
+        return _commit_replaced["abort"](self, transaction)
+
+
+_commit_installed = False
+
+
+def _install_commit_reads():
+    """Put the methods of `_CommitConnection` on `ZODB.Connection.Connection`,
+    once per process. The methods that it replaces are those that
+    `Connection` has at this call.
+
+    On a release of ZODB that the fix did not read, change nothing and log
+    one warning.
+    """
+    global _commit_installed
+    with _install_lock:
+        if _commit_installed:
+            return
+        _commit_installed = True
+        version = _zodb_version()
+        if not _known_zodb(version):
+            logger.warning(
+                "ZODB %s is not a release that zoe.zodb read (%s): it leaves the"
+                " Connection of ZODB as it is, so a data manager that reads in a"
+                " commit can read the state from before the transaction (ADR 0070)",
+                version or "of an unknown version",
+                ", ".join(_ZODB_RELEASES),
+            )
+            return
+        for name in _COMMIT_NAMES:
+            _commit_replaced[name] = getattr(Connection, name)
+            setattr(Connection, name, _CommitConnection.__dict__[name])

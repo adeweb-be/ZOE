@@ -12,10 +12,12 @@
 //!   creation of an object that a later transaction changed.
 //!
 //! The rules are those of `Txn::undo` of the core. The preview reads only
-//! the source. `undo` writes through [`Editor::write_undo`], which checks
-//! at the vote that the current serial of each object is still the serial
-//! of the preview. So what the preview marks current is undone plainly, or
-//! the undo fails with `Conflict` and writes nothing.
+//! the source, and on a server with its admin address the lock table, for
+//! the locks of other clients on the objects of the preview. `undo` writes
+//! through [`Editor::write_undo`], which checks at the vote that the
+//! current serial of each object is still the serial of the preview. So
+//! what the preview marks current is undone plainly, or the undo fails
+//! with `Conflict` and writes nothing.
 //!
 //! The preview lists the records of the transaction only, not its text
 //! deltas. The undo of the core also stages, for each text delta of the
@@ -34,10 +36,11 @@
 use serde::Serialize;
 use zoe_core::{Oid, Tid, ZoeError};
 
+use crate::admin::Lock;
 use crate::ids::{serialize_oid, serialize_tid};
 use crate::model::note;
 use crate::source::{Commit, Source};
-use crate::write::{Editor, check_commit, is_blob};
+use crate::write::{Editor, check_commit, is_blob, read_locks};
 use crate::{Error, Result};
 
 /// The reason of an undo of a transaction at or before the last pack, as
@@ -88,7 +91,7 @@ pub struct UndoObject {
 }
 
 /// The preview of the undo of one transaction.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct UndoPreview {
     /// The tid of the transaction to undo.
     #[serde(serialize_with = "serialize_tid")]
@@ -104,6 +107,16 @@ pub struct UndoPreview {
     /// The objects that the transaction wrote, in oid order. Empty when
     /// the transaction has no undo.
     pub objects: Vec<UndoObject>,
+    /// The locks that the voted transactions of the server hold on the
+    /// objects of the preview, with their holders, as the admin port lists
+    /// them: in oid order. The undo writes each object, so it waits for
+    /// them. `None` when the source cannot tell: a folder, a server without
+    /// its admin address, a transaction without an undo, or a read of the
+    /// lock table that failed (see `locks_error`).
+    pub locks: Option<Vec<Lock>>,
+    /// The error of the read of the lock table, when it failed or gave no
+    /// reply within 5 seconds. The preview itself does not fail.
+    pub locks_error: Option<String>,
 }
 
 impl UndoPreview {
@@ -146,7 +159,8 @@ impl dyn Editor + '_ {
     /// Return the preview of the undo of the transaction `tid`. A
     /// transaction at or before the last pack gives a preview without
     /// objects and with `undoable` false. A transaction after it that the
-    /// source does not have fails with `Undo`.
+    /// source does not have fails with `Undo`. On a server, the preview
+    /// also gives the locks of other clients on its objects.
     pub fn undo_preview(&self, tid: Tid) -> Result<UndoPreview> {
         self.check_expert()?;
         let undoable = self.undoable(tid)?;
@@ -164,6 +178,8 @@ impl dyn Editor + '_ {
             description,
             undoable,
             objects: Vec::new(),
+            locks: None,
+            locks_error: None,
         };
         if !undoable {
             return Ok(preview);
@@ -175,6 +191,8 @@ impl dyn Editor + '_ {
             });
         };
         preview.objects = objects(source, &commit)?;
+        let oids: Vec<Oid> = preview.objects.iter().map(|object| object.oid).collect();
+        (preview.locks, preview.locks_error) = read_locks(self, &oids);
         Ok(preview)
     }
 

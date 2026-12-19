@@ -100,6 +100,10 @@
   - [0069. Versioning from history: a version is a record of the object, marked for pack](adr/0069-versioning-from-history.md)
     - [0051. The version of an edit in a transaction of its own](adr/0051-the-version-of-an-edit-in-a-transaction-of-its-own.md)
     - [0053. The lock of an edit](adr/0053-the-lock-of-an-edit.md)
+  - [0070. The commit of a connection reads the states that its transaction wrote](adr/0070-the-commit-of-a-connection-reads-the-states-that-its-transaction-wrote.md)
+  - [0071. Passages and vectors: the passages of a text delta, their vectors in the key space `vectors`, the follower of the vectors, and ZOE format 6](adr/0071-passages-and-vectors.md)
+  - [0072. The embedding providers: the trait, the endpoint and the opt-in of a remote host, the local ONNX provider behind the flag `onnx`, and the model of the runs](adr/0072-the-embedding-providers.md)
+  - [0073. The vector index and hybrid search: the trait `VectorIndex`, the backends `builtin` and `qdrant`, the vector clause of `catalog_query`, the fusion by reciprocal rank, and `@search`](adr/0073-the-vector-index-and-hybrid-search.md)
   - [0074. The content tools and the answer cache](adr/0074-the-content-tools-and-the-answer-cache.md)
 
 # Reference
@@ -136,6 +140,9 @@
   - [Pack safety: the retention window, the marked revisions and incremental pack](spikes/pack-safety.md)
   - [Replay: the read set of a transaction and the record of a conflict](spikes/replay.md)
   - [Versioning from history, and the concurrent saves of one versioned object](spikes/versioning-from-history.md)
+  - [The passages of a text and the stored form of their vectors](spikes/passages-and-vectors.md)
+  - [The embedding providers, the endpoint and the local ONNX provider](spikes/embedding-providers.md)
+  - [The vector index and hybrid search](spikes/vector-index-and-hybrid-search.md)
   - [The content tools of the MCP server, the principal and the answer cache](spikes/content-tools-and-answer-cache.md)
 - [Known upstream issues]()
   - [persistent loses the state of an object on CPython 3.14t](findings/persistent-inline-values.md)

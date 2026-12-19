@@ -152,6 +152,17 @@ zoe serve --path var/zoe --listen 10.0.0.5:8100 \
 
 TLS needs a `HOST:PORT` address, not a socket. [Connect clients](clients.md#tls) gives the side of the clients.
 
+## Clients and locks
+
+The admin port tells which clients a storage has, and which locks their transactions hold. Both commands print one JSON object, and neither delays a commit:
+
+```sh
+zoe admin clients --admin 127.0.0.1:8101 --storage-name 1
+zoe admin locks --admin 127.0.0.1:8101 --storage-name 1
+```
+
+`zoe admin clients` gives each registered connection: its label or its address, whether it is read-only, and its open transaction with its state (`open`, `voting` or `voted`) and its age. `zoe admin locks` gives each lock of a voted transaction: the oid, the mode and the connection that holds it. A vote that waits for a lock shows as `voting` in the clients, and the holder of the lock shows in the locks. Use them before a drain, to see which transactions it waits for. [The admin calls](../reference/protocol.md#the-admin-calls) gives the keys of each reply.
+
 ## Maintenance mode
 
 A drain empties one storage of its clients while the server and its other storages keep running. Use it before a pack with a full stop, a migration or a restore of that store.
