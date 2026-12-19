@@ -15,7 +15,7 @@ Card ZOE-390; requirement F21 ("versioned passages", "rebuild without Plone", "a
 
 ## Question
 
-The card asks seven questions: the passage; where a vector lives; the read as of a tid; the write; the follower; the rules of the key space in the tools; and the declaration of format 6 with the step of `zoe migrate`. Sections 1 to 7 answer them in that order. Section 2 gives the bytes and the sizes of step 2, sections 3 and 4 its times. The section "The options and the recommendation" gives what the human decides in ADR 0071.
+The card asks seven questions: the passage; where a vector lives; the read as of a tid; the write; the follower; the rules of the key space in the tools; and the declaration of format 6 with the step of `zoe migrate`. Sections 1 to 7 answer them in that order. Section 2 gives the bytes and the sizes of step 2, sections 3 and 4 its times. The section "The options and the recommendation" gives what the human decided in ADR 0071.
 
 ## Method
 

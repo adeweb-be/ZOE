@@ -192,7 +192,7 @@ The way that `builtin` picks is the fastest of each row: the graph with no filte
 
 ## The decisions
 
-ADR 0073, proposed, records them, with six open points: the candidates of the graph, the bound of G2, the query vector of a seed, the passages of the mode `bm25`, the text side of the mode `hybrid`, and float32 in the memory of `builtin`, which decides what the default bound holds.
+ADR 0073, accepted, records them, with six open points: the candidates of the graph, the bound of G2, the query vector of a seed, the passages of the mode `bm25`, the text side of the mode `hybrid`, and float32 in the memory of `builtin`, which decides what the default bound holds.
 
 ## What did not run
 
