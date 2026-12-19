@@ -59,7 +59,11 @@ the savepoint storage. The stock `Connection` of ZODB closes that storage
 before the vote, and then loads a ghost at the snapshot from before the
 transaction until `afterCompletion`. So a data manager that reads in the
 commit can get the old state of an object that the transaction changed, or
-`ReadConflictError` for an object that it created. `_install_commit_reads()`
+`ReadConflictError` for an object that it created. The commit also makes a
+ghost of each blob that it stores, with or without a savepoint. A blob that
+loads after that in the commit holds its file from before the transaction,
+and the stock `tpc_finish` gives it the serial of the commit, so the next
+transaction can append to the old file. `_install_commit_reads()`
 puts the methods of `_CommitConnection` on `ZODB.Connection.Connection`, once
 per process; each ZOE storage calls it when it opens, before `install()`. So
 the methods of `LockingConnection` run the fix too. A connection whose class
@@ -698,13 +702,14 @@ def install_read_sets():
 # The fix keeps the savepoint storage open until the end of the commit. In
 # the commit, `setstate` loads from it each object that it holds, but a
 # blob, and `get` reads from it the oids that it holds. At the end of
-# `tpc_finish`, the fix closes the savepoint storage, makes a ghost of each
-# blob that it held, and moves the connection to the snapshot of its own
-# commit, as `newTransaction` does at `afterCompletion`. It applies only to a
-# connection on ZODB's `MVCCAdapter` whose class takes the methods of the fix
-# from `Connection`: a storage that is an `IMVCCStorage` itself, and a class
-# that replaces a method of the fix, keep the stock behaviour. A commit
-# without a savepoint also keeps it.
+# `tpc_finish`, the fix makes a ghost of each blob that the commit stored,
+# with or without a savepoint. When the commit kept a savepoint storage, the
+# fix then closes it and moves the connection to the snapshot of its own
+# commit, as `newTransaction` does at `afterCompletion`. A commit without a
+# savepoint does not move the snapshot. The fix applies only to a connection
+# on ZODB's `MVCCAdapter` whose class takes the methods of the fix from
+# `Connection`: a storage that is an `IMVCCStorage` itself, and a class that
+# replaces a method of the fix, keep the stock behaviour.
 
 # The key of the savepoint storage that a commit keeps, in the `__dict__` of
 # the connection.
@@ -796,13 +801,23 @@ def _runs_fix(connection):
     )
 
 
-def _read_commit(connection, store):
-    """Move connection to the snapshot of its own commit, after the commit
-    of store, in the commit."""
+def _stored_blobs(connection):
+    """Return the oids of the blobs in the cache of connection that its
+    commit stores. Return none when connection does not run the fix."""
+    if not (_adapted(connection) and _runs_fix(connection)):
+        return []
     cache = connection._cache
-    # A blob that loaded in the commit holds its file from before the
-    # transaction, with the serial of the commit. It loads again.
-    cache.invalidate([oid for oid in store.index if isinstance(cache.get(oid), Blob)])
+    return [
+        oid
+        for oids in (connection._modified, connection._creating)
+        for oid in oids
+        if isinstance(cache.get(oid), Blob)
+    ]
+
+
+def _read_commit(connection):
+    """Move connection to the snapshot of its own commit, in the commit."""
+    cache = connection._cache
     # This is the poll of the stock `newTransaction` and the drop of its
     # invalidations, without the call. The early locks and the read sets end
     # the transaction at its end, as without the fix.
@@ -857,13 +872,19 @@ class _CommitConnection(Connection):
         return _from_store(self, store, _commit_replaced["__getitem__"], oid)
 
     def tpc_finish(self, transaction):
+        # The commit makes a ghost of each blob that it stores. A blob that
+        # loads after that, in the commit, holds its file from before the
+        # transaction, and the stock method gives it the serial of the
+        # commit. So each of these blobs becomes a ghost again.
+        blobs = _stored_blobs(self)
         try:
             result = _commit_replaced["tpc_finish"](self, transaction)
         finally:
             store = _release(self)
+        self._cache.invalidate(blobs)
         if store is not None:
             # A data manager after the connection reads the commit.
-            _read_commit(self, store)
+            _read_commit(self)
         return result
 
     def tpc_abort(self, transaction):

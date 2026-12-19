@@ -8,8 +8,10 @@ cache made a ghost of an object that the transaction wrote, the stock
 `Connection` of ZODB loads it at the snapshot from before the transaction.
 A new object then raises `ReadConflictError` after the commit is durable. A
 changed object gives its old state, and the next commit can lose the
-change. A ZOE storage puts the methods of `zoe.zodb` on `Connection` when it
-opens. Each test of a read fails without them.
+change. A commit makes a ghost of each blob that it stores, also without a
+savepoint, so a blob that loads in the commit gives its old file. A ZOE
+storage puts the methods of `zoe.zodb` on `Connection` when it opens. Each
+test of a read fails without them.
 """
 
 import builtins
@@ -24,7 +26,9 @@ from persistent.mapping import PersistentMapping
 from support import TIMEOUT, serving
 from ZODB.blob import Blob
 from ZODB.Connection import Connection
+from ZODB.FileStorage import FileStorage
 from ZODB.MappingStorage import MappingStorage
+from ZODB.POSException import ConflictError
 
 import zoe
 import zoe.reader
@@ -357,6 +361,68 @@ def test_a_blob_that_loads_in_the_vote_loads_the_commit_after_it(tmp_path):
             assert contents(other.root()["x"]["blob"]) == b"two+three"
     finally:
         db.close()
+
+
+@pytest.fixture(params=["process", "native", "filestorage"])
+def blob_db(request, tmp_path):
+    """A database with blobs on `zoe.Storage` in the process, on
+    `zoe.zeo.ClientStorage` through `zoe serve` with the native client, or
+    on FileStorage after a ZOE storage installed the fix."""
+    path, blobs = tmp_path / "store", str(tmp_path / "blobs")
+    if request.param == "native":
+        with serving(path) as address:
+            storage = zoe.zeo.ClientStorage(
+                address, native=True, wait_timeout=TIMEOUT, blob_dir=blobs
+            )
+            database = ZODB.DB(storage)
+            try:
+                yield database
+            finally:
+                database.close()
+        return
+    if request.param == "process":
+        storage = zoe.Storage(str(path), blob_dir=blobs)
+    else:
+        zoe.Storage(str(path)).close()
+        storage = FileStorage(str(tmp_path / "Data.fs"), blob_dir=blobs)
+    database = ZODB.DB(storage)
+    yield database
+    database.close()
+
+
+@pytest.mark.parametrize("step", ["commit", "tpc_vote", "tpc_finish"])
+def test_a_blob_that_a_commit_without_a_savepoint_stored_keeps_its_change(
+    blob_db, step
+):
+    manager, conn, x = opened(blob_db)
+    x["blob"] = blob = Blob(b"one")
+    manager.commit()
+    manager.begin()
+    with blob.open("w") as file:
+        file.write(b"two")
+    # The commit stores the blob with no savepoint and makes a ghost of it.
+    # A data manager after the connection loads it at the snapshot from
+    # before the transaction.
+    reader = Reader(lambda: contents(blob), step, AFTER)
+    manager.get().join(reader)
+    manager.commit()
+    assert reader.seen == [b"one"]
+    # The next transaction appends to the file of the commit, or its commit
+    # raises ConflictError: the read gave the old file with its old serial.
+    manager.begin()
+    with blob.open("a") as file:
+        file.write(b"+three")
+    try:
+        manager.commit()
+    except ConflictError:
+        manager.abort()
+        appended = False
+    else:
+        appended = True
+    conn.close()
+    with blob_db.transaction() as other:
+        stored = contents(other.root()["x"]["blob"])
+    assert stored == (b"two+three" if appended else b"two")
 
 
 def test_a_hot_object_loads_its_change_in_the_commit(tmp_path):
