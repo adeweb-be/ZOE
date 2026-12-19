@@ -479,8 +479,8 @@ pub fn write_previous_format(store: &Store) -> Result<()> {
 /// Create the table `name` that `ZOE format 5` or `ZOE format 6`
 /// declares, empty, in `store`: `vectors`, `outbox`, `outbox_consumers`,
 /// `derivations`, `pack_window`, `pack_marks` or `pack_kept`. The hook
-/// checks nothing and changes no row. The open store keeps the state that it read at its open, so the
-/// change counts from the next open.
+/// checks nothing and changes no row. The open store keeps the state that
+/// it read at its open, so the change counts from the next open.
 pub fn create_table(store: &Store, name: &str) -> Result<()> {
     store.fold()?;
     store.backend.create_table_for_test(name)
