@@ -1120,40 +1120,63 @@ impl Store {
 
     /// Move the store in the directory `dir` to the format of this build:
     /// the work of `zoe migrate` (ADR 0060, section 2; ADR 0067, section
-    /// 2). The call takes the lock of the store, so a store that another
-    /// process holds fails with `Locked`, and a directory without a store
-    /// fails and gets nothing.
+    /// 2; ADR 0071, section "What format 6 declares"). The call takes the
+    /// lock of the store, so a store that another process holds fails with
+    /// `Locked`, and a directory without a store fails and gets nothing.
     ///
     /// The call reads the row `format` first, from a read-only database. A
     /// store of this format gives `Migrated::Current`, whatever it holds:
     /// the call reads no other row and writes nothing. A store that a crash
-    /// left open is repaired first, as by a writer open. A store of format
-    /// 4 or of format 3 opens with the rules of its format. The call folds
-    /// its write-ahead log, then writes the row `format`, and for format 3
-    /// creates the tables of the text deltas, in one backend write with a
-    /// sync. A crash before that write leaves the store in its format, and
-    /// a crash after it a store of this format. Any other format, and a
-    /// store of format 4 or 3 that holds a declaration of format 5, fail
-    /// with `Format` and get no write.
+    /// left open is repaired first, as by a writer open.
     ///
-    /// A fork is of this format, so the call writes nothing in it. Then it
-    /// reads the format of the base, and fails with `Fork` that names the
-    /// base when the base has another format: the call never writes the
-    /// base (ADR 0063, section 10).
+    /// A store of format 5, encrypted or not, has the log of this format:
+    /// the call folds nothing, reads no frame and needs no key. It checks
+    /// that the store holds no table `vectors`, then writes the row
+    /// `format` in one backend write with a sync. The next writer open
+    /// replays the log.
+    ///
+    /// A store of format 4 or of format 3 opens with the rules of its
+    /// format. The call folds its write-ahead log, then writes the row
+    /// `format`, and for format 3 creates the tables of the text deltas, in
+    /// one backend write with a sync.
+    ///
+    /// A crash before the write of the row leaves the store in its format,
+    /// and a crash after it a store of this format. Any other format, a
+    /// store of format 5 that holds the table `vectors`, and a store of
+    /// format 4 or 3 that holds a declaration of format 5 or of format 6,
+    /// fail with `Format` and get no write.
+    ///
+    /// A fork moves after its base. Before any write to a fork of format 5,
+    /// the call reads the format of the base with the read-only database of
+    /// redb, and fails with `Fork` that names the base when the base has
+    /// another format than this build. After the move, or for a fork of
+    /// this format, it reads the format of the base again and fails the
+    /// same way. The call never writes the base (ADR 0063, section 10).
     pub fn migrate(dir: impl AsRef<Path>) -> Result<Migrated> {
         let dir = dir.as_ref();
         if !Self::exists(dir) {
             let text = format!("no store in {}", dir.display());
             return Err(ZoeError::Io(io::Error::new(io::ErrorKind::NotFound, text)));
         }
-        let migrated = Self::migrate_in(OsVfs::new(dir)?, SystemClock)?;
+        let migrated = Self::migrate_at(OsVfs::new(dir)?, SystemClock, Some(dir))?;
         crate::fork::check_base_format(dir)?;
         Ok(migrated)
     }
 
     /// Move the store in `vfs` to the format of this build, as `migrate`
-    /// does, with the clock `clock`.
+    /// does, with the clock `clock`. The call moves no fork of format 5:
+    /// it cannot read the base of a fork outside a folder.
     pub fn migrate_in<V: Vfs>(vfs: V, clock: impl Clock + 'static) -> Result<Migrated> {
+        Self::migrate_at(vfs, clock, None)
+    }
+
+    /// Move the store in `vfs`, in the folder `dir` when it has one, to the
+    /// format of this build, as `migrate` does.
+    fn migrate_at<V: Vfs>(
+        vfs: V,
+        clock: impl Clock + 'static,
+        dir: Option<&Path>,
+    ) -> Result<Migrated> {
         if !vfs.exists(DATABASE)? {
             let text = "no store in the directory";
             return Err(ZoeError::Io(io::Error::new(io::ErrorKind::NotFound, text)));
@@ -1161,16 +1184,32 @@ impl Store {
         // A read-only database reads the name and writes nothing. It fails
         // on a store that a crash left open: the open for writes below
         // repairs such a store, then reads the name again.
-        if let Ok(db) = redb::Builder::new().open_read_only_with_backend(vfs.open(DATABASE)?)
-            && RedbBackend::read_format(&db)? == crate::format::FORMAT_NAME
-        {
-            return Ok(Migrated::Current);
+        if let Ok(db) = redb::Builder::new().open_read_only_with_backend(vfs.open(DATABASE)?) {
+            let name = RedbBackend::read_format(&db)?;
+            if name == crate::format::FORMAT_NAME {
+                return Ok(Migrated::Current);
+            }
+            // A fork of format 5 moves after its base. The check comes
+            // before the open for writes, so a refused fork gets no write.
+            if name == crate::format::FORMAT_5_NAME
+                && let Some(rows) = RedbBackend::read_fork_rows(&db)?
+            {
+                crate::fork::check_base_to_move(dir, &rows)?;
+            }
         }
         let db = redb::Builder::new()
             .create_with_backend(vfs.open(DATABASE)?)
             .map_err(|e| ZoeError::Backend(Box::new(e)))?;
-        if RedbBackend::read_format(&db)? == crate::format::FORMAT_NAME {
+        let name = RedbBackend::read_format(&db)?;
+        if name == crate::format::FORMAT_NAME {
             return Ok(Migrated::Current);
+        }
+        if name == crate::format::FORMAT_5_NAME {
+            if let Some(rows) = RedbBackend::read_fork_rows(&db)? {
+                crate::fork::check_base_to_move(dir, &rows)?;
+            }
+            RedbBackend::migrate_format_5(&db)?;
+            return Ok(Migrated::Moved);
         }
         let backend = RedbBackend::open_migrating(db)?;
         let clock: Arc<dyn Clock> = Arc::new(clock);

@@ -471,6 +471,46 @@ impl RedbBackend {
         Ok(name.map(|v| v.value().to_vec()).unwrap_or_default())
     }
 
+    /// Move the store of format 5 in `db` to this format, for `zoe migrate`
+    /// (ADR 0071, section "What format 6 declares"): check that the store
+    /// holds no table `vectors`, then write the row `format`, in one write
+    /// with a sync. The log of format 5 is the log of this format, so the
+    /// call folds nothing. It reads no frame and needs no key, so an
+    /// encrypted store moves too. A store of another format fails with
+    /// `Format`. A store that holds the table `vectors` fails with `Format`
+    /// that names the vectors: format 5 does not declare it. Neither gets a
+    /// write.
+    pub(crate) fn migrate_format_5(db: &Database) -> Result<()> {
+        use redb::TableHandle;
+
+        let txn = db.begin_write().map_err(backend)?;
+        let vectors = txn
+            .list_tables()
+            .map_err(backend)?
+            .any(|table| table.name() == format::vectors::VECTORS);
+        {
+            let mut meta = txn.open_table(META).map_err(backend)?;
+            let name = meta.get(META_FORMAT).map_err(backend)?;
+            let name = name.map(|v| v.value().to_vec()).unwrap_or_default();
+            if name != format::FORMAT_5_NAME {
+                return Err(ZoeError::Format(
+                    String::from_utf8_lossy(&name).into_owned(),
+                ));
+            }
+            if vectors {
+                return Err(ZoeError::Format(format!(
+                    "the store of {} holds the table `{}`, and that format does not declare \
+                     the vectors",
+                    String::from_utf8_lossy(&name),
+                    format::vectors::VECTORS
+                )));
+            }
+            meta.insert(META_FORMAT, format::FORMAT_NAME)
+                .map_err(backend)?;
+        }
+        txn.commit().map_err(backend)
+    }
+
     /// Return the fork rows of the store in `db`, or `None` for a store
     /// that is not a fork. The call reads no other row.
     pub(crate) fn read_fork_rows(db: &impl ReadableDatabase) -> Result<Option<ForkInfo>> {
