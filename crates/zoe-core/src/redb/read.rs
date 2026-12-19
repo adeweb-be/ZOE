@@ -14,11 +14,11 @@ use super::write::RedbWrite;
 use super::{
     BLOBS, Bounds, Db, META, META_PACK_WATERMARK, RECORDS, RedbBackend, SEQUENCES, TXN_OIDS, TXNS,
     backend, corrupt_index, corrupt_record, corrupt_txn, derivation, inside, kv, marks, newest,
-    open_optional, outbox, refused, text, window,
+    open_optional, outbox, refused, text, vectors, window,
 };
 use crate::backend::{
     Backend, BeforeSync, BlobRecord, Bytes, DerivationWrite, Record, RecordEncoding, RecordMeta,
-    TxnIter, TxnMeta, TxnRecords, Walk, WriteTxn,
+    Rows, TxnIter, TxnMeta, TxnRecords, VectorWrite, Walk, WriteTxn,
 };
 use crate::clock::Clock;
 use crate::error::{Result, ZoeError};
@@ -671,6 +671,27 @@ impl Backend for RedbBackend {
 
     fn has_derivations(&self) -> Result<bool> {
         derivation::has(&self.db)
+    }
+
+    fn write_vectors(&self, write: &VectorWrite<'_>) -> Result<(u64, Option<Bytes>)> {
+        self.write_vectors_with(write, &derivation::NoBacklog)
+    }
+
+    fn vector_rows(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        vectors::rows_of(&self.db, from, to, limit)
+    }
+
+    fn text_and_vector_rows(&self, from: Bound<&[u8]>, to: Bound<&[u8]>) -> Result<(Rows, Rows)> {
+        vectors::deltas_and_rows(&self.db, from, to)
+    }
+
+    fn has_vectors(&self) -> Result<bool> {
+        vectors::has(&self.db)
     }
 
     #[cfg(feature = "testing")]

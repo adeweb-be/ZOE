@@ -186,6 +186,8 @@ A dump keeps the key id of its time: a restore of an older dump needs the key th
 
 An encrypted store has no text index: its `text/` would hold the plain words of the documents. The refusal is at four places (ZOE-338): the open of the native text index (`zoe-catalog`) starts none and makes no `text/`; the profile step of `ZoeTextIndex` (`zoe.plone.textindex`) raises `Unsupported`, so the site keeps ZCTextIndex; a text clause of `catalog_query` raises `Unsupported`; `zoe catalog rebuild-text` fails with 1 on an encrypted store, with a key or without one, and writes nothing. The core does not refuse a text delta: a text delta is a sealed frame. The catalog mirror lives in memory and stays. Amendment (ZOE-338): in the process, a text clause of `catalog_query` on an encrypted store gives the reason `unsupported`, and the search takes the Python path; through `zoe serve`, it fails with `Unsupported`.
 
+Note (ADR 0071, section 9; ZOE-397): an encrypted store has no vector either, for the same reason: a vector is the meaning of its passage in plain bytes. The core refuses a put of vectors with `Unsupported` before any read and creates no table `vectors`, and every open of an encrypted store that holds the table fails with `Format`, whose message names the vectors and encryption at rest. The follower of the vectors does not start on an encrypted store.
+
 ### 11. The dumps (an amendment of ADR 0030)
 
 `zoe backup` of an encrypted store writes sealed dumps, and only sealed dumps. The plain dump of ADR 0030, with its version (`0x04` today, with the marks and the kept revisions of ADR 0066), is the content of a sealed dump; it never reaches a file in plain bytes.

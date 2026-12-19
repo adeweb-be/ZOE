@@ -5,7 +5,8 @@
 //! frame passes its checksum or gives a finding. It reads and hashes each
 //! blob file. It reads each transaction row, each sequence row, each row
 //! of the KV namespaces (`Store::verify_kv`), each text delta
-//! (`Store::verify_text`), each part of each derivation
+//! (`Store::verify_text`), each row of the vectors
+//! (`Store::verify_vectors`), each part of each derivation
 //! (`Store::verify_derivations`), each message and each consumer of the
 //! outbox (`Store::verify_outbox`), each mark and each kept revision
 //! (`Store::verify_marks`), and each row of the retention windows
@@ -39,7 +40,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 use zoe_core::{
     Consumer, ForkInfo, Held, KindTotals, Oid, PackReport, PackWindow, Store, StoredFormat, Tid,
-    ZoeError,
+    VectorTotals, ZoeError,
 };
 use zoe_pickle::{decode_class_key, persistent_ids};
 
@@ -148,6 +149,10 @@ pub struct Verification {
     pub text_deltas: u64,
     /// The clear deltas.
     pub clear_deltas: u64,
+    /// The vectors that read whole and have their delta, by catalog and
+    /// model: the texts, the passages, the bytes, the dimension and the
+    /// encodings (ADR 0071, section 9).
+    pub vectors: BTreeMap<(Oid, String), VectorTotals>,
     /// The derivations that read whole and have their record, by kind:
     /// their number and their bytes.
     pub derivations: BTreeMap<String, KindTotals>,
@@ -202,9 +207,8 @@ pub struct Verification {
     /// format 5` and `ZOE format 6` that it holds (ADR 0067, ADR 0071). An
     /// open refuses a store with a declaration whose mechanism the build
     /// does not have, so the list holds only declarations of mechanisms
-    /// that the build has: never the table `vectors`. A store
-    /// whose format does not read gives `None`: that is no finding,
-    /// because the open read it.
+    /// that the build has. A store whose format does not read gives
+    /// `None`: that is no finding, because the open read it.
     pub format: Option<StoredFormat>,
     /// The fork rows of a store that is a fork (ADR 0063): the base, the
     /// fork tid and the branch id of the overlay. A store that is not a
@@ -362,6 +366,7 @@ pub fn verify_with(
     sequences(store, &mut report);
     namespaces(store, &mut report);
     text_deltas(store, &mut report);
+    vectors(store, &mut report);
     derivations(store, &mut report);
     outbox(store, &mut report);
     marks(store, &mut report);
@@ -503,6 +508,47 @@ fn text_deltas(store: &Store, report: &mut Verification) {
         }
         if let Some(tid) = finding.tid {
             what = format!("{what} at tid {}", tid.repr());
+        }
+        report.checksums.push(FrameProblem {
+            oid: None,
+            tid: finding.tid,
+            error: format!("{what}: {}", finding.problem),
+        });
+    }
+}
+
+/// Read every row of `vectors`. Each problem is a finding in the
+/// checksums, with the tid of the delta. Its text names the catalog, the
+/// index, the rid, the model and the number of the passage, never the text
+/// or a component.
+fn vectors(store: &Store, report: &mut Verification) {
+    let check = match store.verify_vectors() {
+        Ok(check) => check,
+        Err(error) => {
+            report.checksums.push(frame_problem(None, error));
+            return;
+        }
+    };
+    report.vectors = check.totals;
+    for finding in check.findings {
+        let mut what = match finding.rid {
+            Some(rid) => format!("vector of rid {rid}"),
+            None => "row of the vectors".to_owned(),
+        };
+        if let Some(index) = &finding.index {
+            what = format!("{what} in index {index:?}");
+        }
+        if let Some(catalog) = finding.catalog {
+            what = format!("{what} of catalog {}", catalog.repr());
+        }
+        if let Some(tid) = finding.tid {
+            what = format!("{what} at tid {}", tid.repr());
+        }
+        if let Some(model) = &finding.model {
+            what = format!("{what}, model {model:?}");
+        }
+        if let Some(number) = finding.number {
+            what = format!("{what}, passage {number}");
         }
         report.checksums.push(FrameProblem {
             oid: None,

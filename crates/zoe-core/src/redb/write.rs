@@ -12,11 +12,11 @@ use super::rows::{self, Rows};
 use super::{
     BLOBS, META, META_LAST_TID, META_NEXT_OID, META_OBJECT_COUNT, META_PACK_WATERMARK, RECORDS,
     RedbBackend, SEQUENCES, TXN_OIDS, TXNS, backend, blob_size, decode_object_count, has_records,
-    has_records_from, kv, marks, outbox, refused, text, window,
+    has_records_from, kv, marks, outbox, refused, text, vectors, window,
 };
 use crate::backend::{
     Back, BeforeSync, BlobRecord, DerivationWrite, Framed, NewPayload, NewRecord, Payload, TxnMeta,
-    TxnStatus, Windowed, WriteTxn,
+    TxnStatus, VectorWrite, Windowed, WriteTxn,
 };
 use crate::error::{Result, ZoeError};
 use crate::format::{self, Compression, Frames, KeySpace};
@@ -257,6 +257,23 @@ impl<'a> RedbWrite<'a> {
         let (removed, change) = derivation::stage(&self.txn, write, backlog, writer)?;
         self.change += change;
         Ok(removed)
+    }
+
+    /// Stage `write`, a write of the vectors, and read the deltas of
+    /// `backlog` beside the tables. Return the rows that it removed and,
+    /// for a drop, the key of the last row that it read.
+    pub(super) fn stage_vectors(
+        &mut self,
+        write: &VectorWrite<'_>,
+        backlog: &dyn Backlog,
+    ) -> Result<(u64, Option<Vec<u8>>)> {
+        let writer = derivation::Writer {
+            frames: self.frames,
+            fork_tid: self.fork_tid,
+        };
+        let (removed, last, change) = vectors::stage(&self.txn, write, backlog, writer)?;
+        self.change += change;
+        Ok((removed, last))
     }
 
     /// Commit the staged writes as `mode` says.
@@ -631,6 +648,8 @@ impl WriteTxn for RedbWrite<'_> {
 
     fn remove_text(&mut self, key: &[u8]) -> Result<()> {
         self.change += text::remove(&self.txn, key)?;
+        let (_, _, change) = vectors::remove_of_delta(&self.txn, key)?;
+        self.change += change;
         Ok(())
     }
 

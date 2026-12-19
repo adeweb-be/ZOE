@@ -2,7 +2,7 @@
 
 Status: accepted. Card ZOE-324, a spike (finding: `docs/spikes/outbox-and-derivations.md`; prototype: branch `spike/ZOE-324` at `ccb73517`). This record gives the design of the transactional outbox and of the derivations of F34, with plone.scale as the first consumer, and the section of ZOE format 5 that they need. It changes the data model (three tables, one op of the log) and pack, two red zones. It adds two extensions of the wire protocol (`outbox`, `derivations`), four admin calls and a parameter of `GET /feed`, an option of the store, and a public Python API: the calls of `zoe.Storage` and of `zoe.zeo.ClientStorage`, the modules `zoe.outbox` and `zoe.derivations`, and the backend `scales` of `zoe.plone`.
 
-Amended by ADR 0067: the number of parts and the fixed part size.
+Amended by ADR 0067: the number of parts and the fixed part size. Amended by ADR 0071, section 3: an embedding is a vector in `vectors`, not a value of `derivations` (section 13).
 
 ## Context
 
@@ -169,6 +169,8 @@ The core keeps one invariant for each: a message commits or aborts with its tran
 ### 13. Phase 8
 
 An embedding is a derivation of the kind `zoe.vectors.<model>`, one value for each chunk, named by the number of the chunk, with `keep=None`. The code of phase 8 that computes the embeddings reads the feed, or a topic that the save of `zoe.plone` stages, as a named consumer, and needs nothing more of this record: a value of a few kilobytes is one part, a search as of a tid reads the value of the record of that tid, `derivation_drop` removes the vectors of a model that a site gives up, and the store keeps its position. The `vectors` key space of the specification (`builtin`, tag 6) stays the index; this record does not use tag 6.
+
+**Amendment (ADR 0071, section 3; ZOE-397).** An embedding is not a value of `derivations`. It is a vector in `vectors` (tag 6), one row for each passage of a text delta and a model, keyed by the key of the delta, the model and the number of the passage, so a read as of a tid reads only under the live delta, and pack removes the vectors with their delta. It stays a derivation in the sense of F34: a follower computes it outside the transaction, and computes it again after a loss. The kind `zoe.vectors.<model>` is not used, and `derivation_drop` does not remove vectors: `vector_drop` does. The rest of this record does not change: `derivations` keeps the scales of plone.scale and the kinds of later cards.
 
 ### 14. The cards
 

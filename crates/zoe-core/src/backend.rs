@@ -26,6 +26,9 @@ pub type Bytes = Vec<u8>;
 /// for.
 const KEPT_HISTORY_CHUNK: usize = 256;
 
+/// Rows of a table, each key with its frame as stored, in key order.
+pub(crate) type Rows = Vec<(Bytes, Bytes)>;
+
 /// An iterator over the transaction log, in tid order.
 pub type TxnIter<'a> = Box<dyn Iterator<Item = Result<TxnMeta>> + 'a>;
 
@@ -814,6 +817,85 @@ pub trait Backend: Send + Sync {
     fn write_vector_stored(&self, _key: &[u8], _bytes: Option<&[u8]>) -> Result<()> {
         Err(ZoeError::Backend("no test hook for the vectors".into()))
     }
+
+    /// Run `write` in one backend write of its own, outside the commit
+    /// sequencer, with no sync (ADR 0071, sections 4 and 7). The next
+    /// durable commit of the store makes it durable. The write does not
+    /// mark the tables unsynced. Return the rows that it removed and, for
+    /// a drop, the key of the last row that it read. The default fails:
+    /// the backend keeps no vector.
+    fn write_vectors(&self, _write: &VectorWrite<'_>) -> Result<(u64, Option<Bytes>)> {
+        Err(ZoeError::Backend("no vectors in this backend".into()))
+    }
+
+    /// Return the rows of `vectors` from `from` to `to`, at most `limit`,
+    /// in key order, from one snapshot: each key with its frame as stored.
+    /// The call checks no key: the caller checks that each key is inside
+    /// the scan and in its order. A store without the table gives none,
+    /// and so does the default.
+    fn vector_rows(
+        &self,
+        _from: Bound<&[u8]>,
+        _to: Bound<&[u8]>,
+        _limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        Ok(Vec::new())
+    }
+
+    /// Return the rows of `text_deltas` and the rows of `vectors` from
+    /// `from` to `to`, in key order, each key with its frame as stored. A
+    /// backend that can reads both in one snapshot. The default reads them
+    /// with `text_rows` and `vector_rows`.
+    fn text_and_vector_rows(&self, from: Bound<&[u8]>, to: Bound<&[u8]>) -> Result<(Rows, Rows)> {
+        let deltas = self.text_rows(from, to, usize::MAX)?;
+        let vectors = self.vector_rows(from, to, usize::MAX)?;
+        Ok((deltas, vectors))
+    }
+
+    /// Tell if the store has the table `vectors`: a put wrote it once. The
+    /// default gives false.
+    fn has_vectors(&self) -> Result<bool> {
+        Ok(false)
+    }
+}
+
+/// A write of the vectors: one backend write of its own, outside the
+/// commit sequencer (ADR 0071, sections 4 and 7).
+pub enum VectorWrite<'a> {
+    /// Put the vectors of one text delta for one model. The write checks
+    /// that the delta `delta`, a key of `text_deltas`, exists in the
+    /// tables or in the backlog of the log, else it fails with `NoDelta`.
+    /// Its frame passes its checksum, else the write fails with
+    /// `CorruptText`. It is a text, not an unindex, else the write fails
+    /// with `InvalidVector`. Each pair of `offsets` falls inside the text,
+    /// on characters, else the write fails with `InvalidVector`. Then the
+    /// write removes every row whose key starts with `prefix`, and writes
+    /// `rows`.
+    Put {
+        /// The key of the delta in `text_deltas`.
+        delta: &'a [u8],
+        /// The key of the delta, the length of the model id and the model
+        /// id: the first bytes of each key of `rows`.
+        prefix: &'a [u8],
+        /// The start and the end of each passage, in order.
+        offsets: &'a [(u32, u32)],
+        /// The key and the frame of each row, from the number 0.
+        rows: &'a [(Vec<u8>, Vec<u8>)],
+        /// A test hook that runs in the write, before its commit.
+        before_commit: Option<&'a (dyn Fn() + Send + Sync)>,
+    },
+    /// Remove at most `limit` rows of the catalog `catalog` after the key
+    /// `after` whose model is not in `models` or whose index is not in
+    /// `indexes`. The write reads at most `read` rows. A key that does not
+    /// parse stays, as evidence.
+    Drop {
+        catalog: Oid,
+        models: &'a [&'a str],
+        indexes: &'a [&'a str],
+        after: Option<&'a [u8]>,
+        limit: usize,
+        read: usize,
+    },
 }
 
 /// A write of the derivations: one backend write of its own, outside the
@@ -896,7 +978,7 @@ pub enum Windowed<'a> {
     /// The transaction row of a tid, as `remove_txn` removes it.
     Txn(Tid),
     /// A delta, under its key in `text_deltas`, as `remove_text` removes
-    /// it.
+    /// it. Its rows of `vectors` go for good: the window holds none.
     Text(&'a [u8]),
     /// A mark, under its key in `pack_marks`, as `remove_mark` removes it.
     Mark(&'a [u8]),
@@ -1095,10 +1177,11 @@ pub trait WriteTxn {
         Err(ZoeError::Backend("no text deltas in this backend".into()))
     }
 
-    /// Stage the removal of the delta `key`, a key of `text_deltas`, and of
-    /// its key in `text_txn`. Pack uses this. A missing row or index key
-    /// is `CorruptText`, so the write does not erase the evidence of a
-    /// damaged store. The default fails: the backend keeps no delta.
+    /// Stage the removal of the delta `key`, a key of `text_deltas`, of
+    /// its key in `text_txn`, and of its rows in `vectors` (ADR 0071,
+    /// section 8). Pack uses this. A missing row or index key is
+    /// `CorruptText`, so the write does not erase the evidence of a damaged
+    /// store. The default fails: the backend keeps no delta.
     fn remove_text(&mut self, _key: &[u8]) -> Result<()> {
         Err(ZoeError::Backend("no text deltas in this backend".into()))
     }

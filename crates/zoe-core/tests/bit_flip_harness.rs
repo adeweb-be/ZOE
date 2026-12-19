@@ -91,10 +91,11 @@
 //!
 //! The cases of the vectors flip every bit of a frame of `vectors`, the tag
 //! 6 of `ZOE format 6` (ADR 0071): the read of the frame under the tag 6
-//! fails, so it never gives another vector. This build does not have the
-//! vectors: a store whose table holds the frame, sound or with a seeded
-//! flip, written by the test hook, fails every open with `Format` and
-//! names the vectors.
+//! fails, so it never gives another vector. A store whose table holds the
+//! frame, sound or with a seeded flip, written by the test hook, opens: the
+//! sound frame reads back, and each flip is `CorruptVector` with the key of
+//! the row, never an absent vector. `zoe verify` and the scrub find each
+//! flip.
 //!
 //! The cases of encryption at rest (ADR 0065) build the same store with a
 //! wrapping key, without its blobs: an encrypted store takes no blob. A
@@ -3540,24 +3541,19 @@ fn with_rows(fixture: &Fixture, group: &Group, damage: RowFlip) -> Option<MemVfs
     Some(vfs)
 }
 
-/// Tell if `error` is a refusal of `ZOE format 5` that names `mechanism`,
-/// or of `ZOE format 6` for the vectors. This build has forks (ADR 0063): a
-/// store with the fork rows opens as a fork, and the open fails with `Fork`
-/// on a row that is missing or does not decode, and on a base that is
-/// missing or is not the base. This build has encryption at rest (ADR
-/// 0065): a store with the row `encryption` is encrypted, and an open
-/// without its key fails with `KeyRequired`.
+/// Tell if `error` is a refusal of `ZOE format 5` that names `mechanism`.
+/// This build has forks (ADR 0063): a store with the fork rows opens as a
+/// fork, and the open fails with `Fork` on a row that is missing or does
+/// not decode, and on a base that is missing or is not the base. This
+/// build has encryption at rest (ADR 0065): a store with the row
+/// `encryption` is encrypted, and an open without its key fails with
+/// `KeyRequired`.
 fn refuses_for(error: &ZoeError, mechanism: &str) -> bool {
-    let format = if mechanism == "the vectors" {
-        "ZOE format 6"
-    } else {
-        "ZOE format 5"
-    };
     match error {
         ZoeError::Fork(_) => mechanism == "forks",
         ZoeError::KeyRequired => mechanism == "encryption at rest",
         ZoeError::Format(text) => {
-            text.contains(&format!("a declaration of {format}")) && text.contains(mechanism)
+            text.contains("a declaration of ZOE format 5") && text.contains(mechanism)
         }
         _ => false,
     }
@@ -3687,10 +3683,11 @@ fn flips_in_the_declared_rows_of_meta_refuse_the_store_or_hide_nothing() {
 /// A flip in a frame of `vectors`, the tag 6 (ADR 0071), never gives a
 /// vector. Each flip of each bit of the frame fails the read of the frame
 /// under the tag 6, so the frame never gives another vector or a vector of
-/// another key. This build does not have the vectors: a store whose table
-/// holds the frame, sound or with a seeded flip, written by the test hook,
-/// fails every open with `Format` and names the vectors, and the read-only
-/// opens and `zoe migrate` change no byte.
+/// another key. A store whose table holds the frame, sound or with a
+/// seeded flip, written by the test hook, opens. The sound frame reads
+/// back. Each flip is `CorruptVector` with the key of the row, for the read
+/// of the delta and for the read of the index, never an absent vector, and
+/// `zoe verify` and the scrub find it.
 #[test]
 fn flips_in_a_frame_of_vectors_never_give_a_vector() {
     let seed = seed();
@@ -3715,7 +3712,7 @@ fn flips_in_a_frame_of_vectors_never_give_a_vector() {
     let payload = vectors::encode_payload(&vector).unwrap();
     let frame = encode_frame(KeySpace::Vectors, &key, MAIN_BRANCH, Tid::ZERO, &payload);
     let read = decode_frame(KeySpace::Vectors, &key, &frame).unwrap();
-    assert_eq!(vectors::decode_payload(&read.data), Ok(vector));
+    assert_eq!(vectors::decode_payload(&read.data), Ok(vector.clone()));
     let what = |bit: Option<usize>| {
         format!(
             "bit {bit:?} of a frame of vectors, seed {seed:#x}, {} build",
@@ -3731,22 +3728,51 @@ fn flips_in_a_frame_of_vectors_never_give_a_vector() {
         assert!(read.is_err(), "{}: {read:?}", what(Some(bit)));
     }
 
-    // The sound frame and seeded flips, in the table of a store: every
-    // open refuses the store.
-    let dir = support::fresh_dir("vector-flips");
+    // The sound frame and seeded flips, in the table of a store: the store
+    // opens, and each flip is the corrupt error of the key.
+    let corrupt = |error: &ZoeError| {
+        matches!(error, ZoeError::CorruptVector { catalog, index, rid, tid: at, model, number }
+            if *catalog == Oid(1) && index == "Title" && *rid == 1 && *at == tid
+                && model == "model" && *number == 0)
+    };
     let mut runs = vec![None];
     runs.extend((0..flips()).map(|_| Some(rng.below(bits))));
     for bit in runs {
+        let what = what(bit);
         let bytes = bit.map_or_else(|| frame.clone(), |bit| flip(&frame, bit / 8, bit % 8));
         let vfs = filesystem(&stored, &stored["zoe.redb"]);
         let store = open_vfs(vfs.clone()).unwrap();
         testing::write_vector_frame(&store, &key, Some(&bytes)).unwrap();
         drop(store);
-        every_open_refuses(&vfs, &dir, "the vectors", &what(bit));
+        let store = open_vfs(vfs).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let read = store.vectors(Oid(1), "Title", 1, tid, "model");
+        let mut live = Vec::new();
+        let whole =
+            store.vectors_as_of(Oid(1), "Title", "model", Tid::MAX, |l| live.push(l.vectors));
+        let check = store.verify_vectors().unwrap();
+        let Scrubbed::Done(scrub) = store.scrub(&mut |_| ControlFlow::Continue(())) else {
+            panic!("{what}: the scrub stopped");
+        };
+        match bit {
+            None => {
+                assert_eq!(read.unwrap(), std::slice::from_ref(&vector), "{what}");
+                assert!(whole.is_ok(), "{what}: {whole:?}");
+                assert_eq!(live, [vec![vector.clone()]], "{what}");
+                assert!(check.findings.is_empty(), "{what}: {:?}", check.findings);
+                assert!(scrub.faults.is_empty(), "{what}: {:?}", scrub.faults);
+            }
+            Some(_) => {
+                assert!(matches!(&read, Err(e) if corrupt(e)), "{what}: {read:?}");
+                assert!(matches!(&whole, Err(e) if corrupt(e)), "{what}: {whole:?}");
+                assert!(live.is_empty(), "{what}");
+                assert_eq!(check.findings.len(), 1, "{what}: {:?}", check.findings);
+                assert_eq!(scrub.faults.len(), 1, "{what}: {:?}", scrub.faults);
+            }
+        }
     }
     eprintln!(
         "flips in a frame of vectors, seed {seed:#x}, {} build: {bits} bits read, {} stores \
-         refused",
+         read",
         profile(),
         flips() + 1
     );

@@ -25,11 +25,14 @@
 //! store. References come from zoe-pickle, never from an unpickler. A store
 //! that holds a declaration of a mechanism that the build does not have
 //! fails the open, and the command exits with 1 and names the mechanism.
-//! This build has every mechanism of format 5 and not the vectors of
-//! format 6: a store that holds the table `vectors` fails the open, and
-//! the command exits with 1 and names the table and the vectors. A store
-//! whose revert of a pack did not end fails the open too, and the command
-//! exits with 1 and names `zoe pack --revert`.
+//! This build has every mechanism of format 5 and the vectors of format 6.
+//! The key `vectors` gives, for each catalog and model, the texts, the
+//! passages, the bytes, the dimension and the encoding of its vectors: `[{
+//! "catalog", "model", "texts", "passages", "bytes", "dimension",
+//! "encoding"}]`. A row of `vectors` that does not read, and a row without
+//! its delta, is a finding of `checksums`, named by its key, never by the
+//! vector. A store whose revert of a pack did not end fails the open, and
+//! the command exits with 1 and names `zoe pack --revert`.
 
 use std::path::Path;
 
@@ -324,15 +327,22 @@ fn the_report_names_the_format_and_a_stopped_revert_fails_the_check() {
 }
 
 #[test]
-fn the_report_names_format_6_and_the_table_vectors_fails_the_check() {
+fn the_report_gives_the_vectors_and_a_damaged_row_or_a_row_without_its_delta_is_a_finding() {
+    use zoe_core::testing::format::{self, KeySpace, vectors};
+    use zoe_core::{Passage, VectorEncoding};
+
     let dir = fresh_dir("format-6");
-    {
+    let tid = {
         let store = open_store(&dir);
         let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
         txn.store(Oid(0), Tid(0), &mapping(&[])).unwrap();
+        txn.text_set(Oid(7), "SearchableText", 1, "en", "one two three", Tid(1))
+            .unwrap();
+        txn.text_set(Oid(7), "SearchableText", 2, "en", "four five", Tid(1))
+            .unwrap();
         txn.vote().unwrap();
-        txn.finish().unwrap();
-    }
+        txn.finish().unwrap()
+    };
     let (code, json) = report(&dir, &[]);
     assert_eq!(code, 0, "{json}");
     assert_eq!(
@@ -340,25 +350,128 @@ fn the_report_names_format_6_and_the_table_vectors_fails_the_check() {
         serde_json::json!({"name": "ZOE format 6", "held": []}),
         "{json}"
     );
+    assert_eq!(json["vectors"], serde_json::json!([]), "{json}");
 
-    // The table `vectors` of format 6: this build does not have the
-    // vectors, so the open refuses the store and names the table.
+    // The vectors of two texts for one model, and of one text for another.
     {
         let store = open_store(&dir);
-        zoe_core::testing::create_table(&store, "vectors").unwrap();
+        let vector = [0.25f32, -0.5, 1.0];
+        let passage = |start, end| Passage {
+            start,
+            end,
+            vector: &vector,
+        };
+        let puts = [
+            (
+                1,
+                "model-a",
+                vec![passage(0, 3), passage(4, 7)],
+                VectorEncoding::Float16,
+            ),
+            (2, "model-a", vec![passage(0, 4)], VectorEncoding::Float16),
+            (1, "model-b", vec![passage(8, 13)], VectorEncoding::Int8),
+        ];
+        for (rid, model, passages, encoding) in puts {
+            store
+                .vector_put(
+                    Oid(7),
+                    "SearchableText",
+                    rid,
+                    tid,
+                    model,
+                    &passages,
+                    encoding,
+                )
+                .unwrap();
+        }
+        store.sync().unwrap();
     }
     let before = digest(&dir);
-    for format in ["json", "text"] {
-        let output = zoe(&["verify", "--path", s(&dir), "--format", format], &[]);
-        assert_eq!(output.status.code(), Some(1), "{format}");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains("the table `vectors`")
-                && stderr.contains("ZOE format 6")
-                && stderr.contains("the vectors"),
-            "{format}: {stderr}"
-        );
-        assert!(output.stdout.is_empty(), "{format}");
+    let (code, json) = report(&dir, &[]);
+    assert_eq!(code, 0, "{json}");
+    assert_eq!(
+        json["format"],
+        serde_json::json!({"name": "ZOE format 6", "held": [
+            {"name": "vectors", "kind": "table", "mechanism": "the vectors"}
+        ]}),
+        "{json}"
+    );
+    let totals = json["vectors"].as_array().unwrap();
+    assert_eq!(totals.len(), 2, "{json}");
+    for (total, model, texts, passages, encoding) in [
+        (&totals[0], "model-a", 2, 3, "f16"),
+        (&totals[1], "model-b", 1, 1, "i8"),
+    ] {
+        assert_eq!(total["catalog"], 7, "{json}");
+        assert_eq!(total["model"], model, "{json}");
+        assert_eq!(total["texts"], texts, "{json}");
+        assert_eq!(total["passages"], passages, "{json}");
+        assert_eq!(total["dimension"], 3, "{json}");
+        assert_eq!(total["encoding"], encoding, "{json}");
+        assert!(total["bytes"].as_u64().unwrap() > 0, "{json}");
     }
+    let output = zoe(&["verify", "--path", s(&dir), "--format", "text"], &[]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("vectors of catalog"), "{stdout}");
+    assert!(
+        stdout.contains("\"model-a\": 2 texts, 3 passages"),
+        "{stdout}"
+    );
+    assert_eq!(digest(&dir), before);
+
+    // A flipped bit in a row, and a row without its delta.
+    let delta = vectors::delta_key(Oid(7), "SearchableText", 1, tid).unwrap();
+    let damaged = vectors::vector_key(&delta, "model-a", 1).unwrap();
+    let missing = vectors::delta_key(Oid(7), "SearchableText", 3, tid).unwrap();
+    let orphan = vectors::vector_key(&missing, "model-a", 0).unwrap();
+    {
+        let store = open_store(&dir);
+        let mut frame = zoe_core::testing::read_vector_frame(&store, &damaged).unwrap();
+        let at = frame.len() - 1;
+        frame[at] ^= 0x10;
+        zoe_core::testing::write_vector_frame(&store, &damaged, Some(&frame)).unwrap();
+        let payload = vectors::encode_payload(&vectors::Vector {
+            start: 0,
+            end: 3,
+            components: vectors::Components::Float32(vec![0.25, -0.5, 1.0]),
+        })
+        .unwrap();
+        let frame = format::encode_frame(
+            KeySpace::Vectors,
+            &orphan,
+            format::MAIN_BRANCH,
+            Tid::ZERO,
+            &payload,
+        );
+        zoe_core::testing::write_vector_frame(&store, &orphan, Some(&frame)).unwrap();
+    }
+    let before = digest(&dir);
+    let (code, json) = report(&dir, &[]);
+    assert_eq!(code, 1, "{json}");
+    let checksums = json["checksums"].as_array().unwrap();
+    assert_eq!(checksums.len(), 2, "{json}");
+    for finding in checksums {
+        assert_eq!(finding["oid"], serde_json::Value::Null, "{json}");
+        assert_eq!(finding["tid"], tid.0, "{json}");
+    }
+    let errors: Vec<&str> = checksums
+        .iter()
+        .map(|finding| finding["error"].as_str().unwrap())
+        .collect();
+    assert!(
+        errors[0].contains("vector of rid 1")
+            && errors[0].contains("\"model-a\"")
+            && errors[0].contains("passage 1"),
+        "{errors:?}"
+    );
+    assert!(
+        errors[1].contains("vector of rid 3") && errors[1].contains("without its delta"),
+        "{errors:?}"
+    );
+    // The damaged text leaves the totals; the others stay.
+    let totals = json["vectors"].as_array().unwrap();
+    assert_eq!(totals[0]["texts"], 1, "{json}");
+    assert_eq!(totals[1]["texts"], 1, "{json}");
     assert_eq!(digest(&dir), before);
 }

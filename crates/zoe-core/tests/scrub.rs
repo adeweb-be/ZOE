@@ -21,7 +21,10 @@
 //! its tid. Random flips in the headers and the rows of a retention
 //! window, beside a flip in another key space, give each damaged row once:
 //! a header with its pack tid, a row with its pack tid, its key space and
-//! its key there.
+//! its key there. Random flips in the rows of the vectors, beside a flip in
+//! another key space, give each damaged row once, with the key of its
+//! delta, its model and its number. A row of the vectors without its delta
+//! is a fault.
 
 mod support;
 
@@ -36,12 +39,13 @@ use std::time::Duration;
 use redb::StorageBackend;
 use support::Rng;
 use xxhash_rust::xxh3::xxh3_64;
-use zoe_core::testing::format::{KeySpace, window};
+use zoe_core::testing::format::vectors::{self, Components, Vector};
+use zoe_core::testing::format::{KeySpace, MAIN_BRANCH, encode_frame, window};
 use zoe_core::testing::{self, Key};
 use zoe_core::vfs::MemVfs;
 use zoe_core::{
-    Compression, Flavour, Oid, Options, Progress, Row, Scrubbed, Space, Store, SystemClock, Tid,
-    WriteLog,
+    Compression, Flavour, Oid, Options, Passage, Progress, Row, Scrubbed, Space, Store,
+    SystemClock, Tid, VectorEncoding, WriteLog,
 };
 
 /// The seed of the flips.
@@ -100,6 +104,8 @@ enum Target {
     /// A header or a row of a retention window: its key and the row of
     /// its fault.
     Window(Vec<u8>, Row),
+    /// A row of the vectors: its key and the row of its fault.
+    Vector(Vec<u8>, Row),
     /// A blob file of the filesystem: its name, the oid and the tid.
     BlobFile(String, Oid, Tid),
 }
@@ -173,6 +179,7 @@ impl Target {
                 },
             ),
             Target::Window(_, row) => (Space::PackWindow, row.clone()),
+            Target::Vector(_, row) => (Space::Vectors, row.clone()),
             Target::BlobFile(_, oid, tid) => (
                 Space::BlobFiles,
                 Row::Record {
@@ -200,6 +207,7 @@ impl Target {
             Target::Mark(..) => "pack_marks",
             Target::Kept(..) => "pack_kept",
             Target::Window(..) => "pack_window",
+            Target::Vector(..) => "vectors",
             Target::BlobFile(..) => "blob files",
         }
     }
@@ -220,6 +228,7 @@ impl Target {
                 testing::read_mark_frame(store, true, &key).unwrap()
             }
             Target::Window(key, _) => testing::read_window_frame(store, key).unwrap(),
+            Target::Vector(key, _) => testing::read_vector_frame(store, key).unwrap(),
             Target::BlobFile(name, ..) => {
                 let file = vfs.file(name);
                 let mut bytes = vec![0; file.len().unwrap() as usize];
@@ -252,6 +261,9 @@ impl Target {
             }
             Target::Window(key, _) => {
                 testing::write_window_frame(store, key, Some(bytes)).unwrap();
+            }
+            Target::Vector(key, _) => {
+                testing::write_vector_frame(store, key, Some(bytes)).unwrap();
             }
             Target::BlobFile(name, ..) => {
                 let file = vfs.file(name);
@@ -384,6 +396,66 @@ fn derive(store: &Store) -> Vec<Target> {
                     part,
                 };
                 targets.push(Target::Derivation(key, row));
+            }
+        }
+    }
+    store.fold().unwrap();
+    targets
+}
+
+/// The catalog and the index of the texts of the vectors.
+const EMBEDDED: (Oid, &str) = (Oid(70), "Title");
+
+/// Commit 6 texts in `store`, and put the vectors of each for two models,
+/// in each encoding, with one to three passages. Return each row as a
+/// place of a flip.
+fn embed(store: &Store) -> Vec<Target> {
+    let (catalog, index) = EMBEDDED;
+    let before = Tid(store.last_transaction().0 + 1);
+    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+    for rid in -3..3 {
+        txn.text_set(catalog, index, rid, "en", "one two three four", before)
+            .unwrap();
+    }
+    txn.vote().unwrap();
+    let tid = txn.finish().unwrap();
+    let mut targets = Vec::new();
+    let encodings = [
+        VectorEncoding::Float32,
+        VectorEncoding::Float16,
+        VectorEncoding::Int8,
+    ];
+    for rid in -3..3 {
+        for (at, model) in ["model-a", "model-b"].into_iter().enumerate() {
+            let count = 1 + (rid + 3) as u32 % 3;
+            let vectors: Vec<Vec<f32>> = (0..count)
+                .map(|n| (0..8).map(|i| (i + n) as f32 / 8.0 - 0.5).collect())
+                .collect();
+            let passages: Vec<Passage<'_>> = vectors
+                .iter()
+                .enumerate()
+                .map(|(n, vector)| Passage {
+                    start: n as u32 * 4,
+                    end: n as u32 * 4 + 3,
+                    vector,
+                })
+                .collect();
+            let encoding = encodings[((rid + 3) as usize + at) % 3];
+            store
+                .vector_put(catalog, index, rid, tid, model, &passages, encoding)
+                .unwrap();
+            let delta = vectors::delta_key(catalog, index, rid, tid).unwrap();
+            for number in 0..count {
+                let key = vectors::vector_key(&delta, model, number).unwrap();
+                let row = Row::Vector {
+                    catalog,
+                    index: index.to_owned(),
+                    rid,
+                    tid,
+                    model: model.to_owned(),
+                    number,
+                };
+                targets.push(Target::Vector(key, row));
             }
         }
     }
@@ -699,6 +771,87 @@ fn random_flips_in_the_parts_of_the_derivations_give_exactly_that_set() {
             target.write(&store, &vfs, &bytes);
         }
     }
+    assert!(scrub(&store).faults.is_empty());
+}
+
+#[test]
+fn random_flips_in_the_rows_of_the_vectors_give_exactly_that_set() {
+    let vfs = MemVfs::new();
+    let store = open(&vfs);
+    let others = build(&store);
+    let rows = embed(&store);
+    let report = scrub(&store);
+    assert!(report.faults.is_empty(), "{:#?}", report.faults);
+
+    let mut rng = Rng::new(SEED ^ 0x0ec7_0a5e);
+    for round in 0..ROUNDS {
+        // One to four rows, each once, and a frame of another key space.
+        let mut chosen: Vec<&Target> = Vec::new();
+        for _ in 0..1 + rng.below(4) {
+            let target = &rows[rng.below(rows.len())];
+            if !chosen.iter().any(|c| c.fault() == target.fault()) {
+                chosen.push(target);
+            }
+        }
+        chosen.push(&others[rng.below(others.len())]);
+
+        let mut saved = Vec::new();
+        for target in &chosen {
+            let bytes = target.read(&store, &vfs);
+            let (byte, bit) = (rng.below(bytes.len()), rng.below(8));
+            target.write(&store, &vfs, &flip(&bytes, byte, bit));
+            saved.push((*target, bytes));
+        }
+        let expected: BTreeSet<(Space, Row)> = chosen.iter().map(|t| t.fault()).collect();
+        let report = scrub(&store);
+        assert_eq!(
+            faults(&report),
+            expected,
+            "round {round}, seed {SEED:#x}: {:#?}",
+            report.faults
+        );
+        for (target, bytes) in saved {
+            target.write(&store, &vfs, &bytes);
+        }
+    }
+    assert!(scrub(&store).faults.is_empty());
+}
+
+#[test]
+fn a_row_of_the_vectors_without_its_delta_is_a_fault() {
+    let vfs = MemVfs::new();
+    let store = open(&vfs);
+    build(&store);
+    embed(&store);
+    // A sound frame under the key of a delta that the store does not hold.
+    let (catalog, index) = EMBEDDED;
+    let tid = store.last_transaction();
+    let delta = vectors::delta_key(catalog, index, 9, tid).unwrap();
+    let key = vectors::vector_key(&delta, "model-a", 0).unwrap();
+    let payload = vectors::encode_payload(&Vector {
+        start: 0,
+        end: 3,
+        components: Components::Float32(vec![0.25, -0.5]),
+    })
+    .unwrap();
+    let frame = encode_frame(KeySpace::Vectors, &key, MAIN_BRANCH, Tid::ZERO, &payload);
+    testing::write_vector_frame(&store, &key, Some(&frame)).unwrap();
+    let report = scrub(&store);
+    let row = Row::Vector {
+        catalog,
+        index: index.to_owned(),
+        rid: 9,
+        tid,
+        model: "model-a".to_owned(),
+        number: 0,
+    };
+    assert_eq!(
+        faults(&report),
+        BTreeSet::from([(Space::Vectors, row)]),
+        "{:#?}",
+        report.faults
+    );
+    testing::write_vector_frame(&store, &key, None).unwrap();
     assert!(scrub(&store).faults.is_empty());
 }
 

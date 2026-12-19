@@ -70,6 +70,7 @@ mod scrub;
 #[cfg(test)]
 mod tests;
 pub(crate) mod text;
+mod vectors;
 mod window;
 mod write;
 
@@ -548,8 +549,8 @@ impl RedbBackend {
     /// or 3 opens. Any other format name fails the open with `Format`. Then
     /// the open refuses a store that holds a declaration whose mechanism
     /// this build does not have (`declared`), with `Format` that names the
-    /// mechanism, before it reads any other row. So every open refuses a
-    /// store that holds the table `vectors`.
+    /// mechanism, before it reads any other row. Every open refuses an
+    /// encrypted store that holds the table `vectors`.
     ///
     /// The open reads the header of each retention window (ADR 0066,
     /// section 3). A header that does not read fails it with `Format`,
@@ -602,6 +603,7 @@ impl RedbBackend {
                 ));
             }
             declared::refuse_held(&txn)?;
+            declared::refuse_sealed_vectors(&txn)?;
             let fork = ForkInfo::read(read)?;
             let branch = fork
                 .as_ref()
@@ -707,6 +709,25 @@ impl RedbBackend {
         let removed = write_txn.stage_derivations(write, backlog)?;
         write_txn.finish(write::Mode::Lazy)?;
         Ok(removed)
+    }
+
+    /// Run `write`, a write of the vectors, in one redb write of its own
+    /// with no sync, and read the deltas of `backlog` beside the tables.
+    /// Return the rows that it removed and, for a drop, the key of the last
+    /// row that it read.
+    pub(crate) fn write_vectors_with(
+        &self,
+        write: &crate::backend::VectorWrite<'_>,
+        backlog: &dyn derivation::Backlog,
+    ) -> Result<(u64, Option<Vec<u8>>)> {
+        let Db::ReadWrite(db) = &self.db else {
+            return Err(ZoeError::ReadOnly);
+        };
+        let txn = db.begin_write().map_err(backend)?;
+        let mut write_txn = Box::new(write::RedbWrite::new(txn, self));
+        let done = write_txn.stage_vectors(write, backlog)?;
+        write_txn.finish(write::Mode::Lazy)?;
+        Ok(done)
     }
 
     /// Return the compression of the records that the backend writes.

@@ -37,8 +37,8 @@ use std::sync::Arc;
 
 use crate::backend::{
     Back, Backend, BatchPlan, BeforeSync, BlobRecord, Bytes, DerivationWrite, Framed, NewPayload,
-    NewRecord, Record, RecordEncoding, RecordMeta, TxnIter, TxnMeta, TxnRecords, Walk, Windowed,
-    WriteTxn,
+    NewRecord, Record, RecordEncoding, RecordMeta, TxnIter, TxnMeta, TxnRecords, VectorWrite, Walk,
+    Windowed, WriteTxn,
 };
 use crate::clock::Clock;
 use crate::commit::Observer;
@@ -341,6 +341,35 @@ impl ForkBackend {
             .derivation_rows(Included(&start), Included(&end), false, 1)?
             .is_empty();
         held.insert(value.to_vec(), found);
+        Ok(!found)
+    }
+
+    /// Tell if the row of `vectors` of the base under `key` falls through
+    /// the fork: its delta is at or before F, and the overlay holds no row
+    /// of its delta and its model. `held` keeps the answer for each delta
+    /// and model. A key that does not parse falls through, so the reader
+    /// reports it.
+    fn vector_falls_through(&self, key: &[u8], held: &mut HashMap<Bytes, bool>) -> Result<bool> {
+        let Some(parsed) = format::vectors::split_key(key) else {
+            return Ok(true);
+        };
+        if parsed.tid > self.tid {
+            return Ok(false);
+        }
+        let prefix = &key[..key.len() - 4];
+        if let Some(&found) = held.get(prefix) {
+            return Ok(!found);
+        }
+        let end = crate::vectors::after(prefix);
+        let found = !self
+            .overlay
+            .vector_rows(
+                Included(prefix),
+                end.as_deref().map_or(Unbounded, Excluded),
+                1,
+            )?
+            .is_empty();
+        held.insert(prefix.to_vec(), found);
         Ok(!found)
     }
 
@@ -1298,6 +1327,69 @@ impl Backend for ForkBackend {
     #[cfg(feature = "testing")]
     fn write_derivation_stored(&self, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
         self.overlay.write_derivation_stored(key, bytes)
+    }
+
+    /// A put of vectors of a delta at or before F checks the delta in the
+    /// base, then writes into the overlay. A drop acts on the overlay only.
+    fn write_vectors(&self, write: &VectorWrite<'_>) -> Result<(u64, Option<Bytes>)> {
+        if let VectorWrite::Put { delta, offsets, .. } = *write
+            && format::text::key_tid(delta).is_some_and(|tid| tid <= self.tid)
+        {
+            let rows = self.base().text_rows(Included(delta), Included(delta), 1)?;
+            let Some((_, frame)) = rows.first() else {
+                return Err(crate::vectors::no_delta(delta));
+            };
+            let text = crate::vectors::delta_text(delta, frame, self.base.frames())?;
+            crate::vectors::check_offsets(&text, offsets)?;
+        }
+        self.overlay.write_vectors(write)
+    }
+
+    /// The rows of the overlay, and the rows of the base of the deltas at
+    /// or before F whose delta and model the overlay does not hold, with
+    /// the branch id of the overlay.
+    fn vector_rows(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut rows: Vec<(Bytes, Bytes)> = Vec::new();
+        let mut held: HashMap<Bytes, bool> = HashMap::new();
+        let mut at = to_owned(from);
+        while rows.len() < limit {
+            let page = self.base().vector_rows(as_slice(&at), to, limit)?;
+            let full = page.len() == limit;
+            let Some((last, _)) = page.last() else {
+                break;
+            };
+            at = Excluded(last.clone());
+            for (key, frame) in page {
+                if self.vector_falls_through(&key, &mut held)? {
+                    let frame = self.relabel(KeySpace::Vectors, &key, frame);
+                    rows.push((key, frame));
+                }
+            }
+            if !full {
+                break;
+            }
+        }
+        rows.extend(self.overlay.vector_rows(from, to, limit)?);
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows.truncate(limit);
+        Ok(rows)
+    }
+
+    fn has_vectors(&self) -> Result<bool> {
+        self.overlay.has_vectors()
+    }
+
+    #[cfg(feature = "testing")]
+    fn write_vector_stored(&self, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
+        self.overlay.write_vector_stored(key, bytes)
     }
 
     /// The messages of the overlay alone: a read of the outbox never falls

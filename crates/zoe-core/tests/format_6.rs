@@ -3,7 +3,7 @@
 //!
 //! Format 6 is format 5 with the table `vectors`, tag 6: the vector of one
 //! passage of one text delta for one model. This build has the declaration
-//! and not the mechanism of the vectors.
+//! and the mechanism of the vectors.
 //!
 //! - The key and the payload of a row of `vectors` encode, then decode
 //!   back to their value, byte for byte as ADR 0071 gives them. The byte
@@ -14,10 +14,10 @@
 //!   a frame under every other tag fails it under the tag 6. No two key
 //!   spaces share a tag.
 //! - A store that holds the table `vectors`, empty or with a row, written
-//!   by the test hook, fails every kind of open (writer, read-only,
-//!   repairing, tables only) with `Format`, and the message names the
-//!   vectors. The refused opens change no byte, and `zoe migrate` reports
-//!   the store as current and changes no byte.
+//!   by the test hook, opens with every kind of open (writer, read-only,
+//!   repairing, tables only), and its format names the table. The
+//!   read-only opens change no byte, and `zoe migrate` reports the store
+//!   as current and changes no byte.
 //! - A new store of format 6 holds no table `vectors`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,7 +36,7 @@ use zoe_core::testing::format::{
 };
 use zoe_core::testing::{self, commit, new_oid};
 use zoe_core::vfs::MemVfs;
-use zoe_core::{Flavour, Mechanism, Migrated, Oid, Options, Store, StoredFormat, Tid, ZoeError};
+use zoe_core::{Flavour, Mechanism, Migrated, Oid, Options, Store, StoredFormat, Tid};
 
 const PICKLE: &[u8] =
     b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.\x80\x03}q\x01X\x04\x00\x00\x00datag\x01s.";
@@ -567,16 +567,7 @@ fn no_two_key_spaces_share_a_tag() {
     assert_eq!(declared::VECTORS.0.name, vectors::VECTORS);
     assert_eq!(declared::VECTORS.1, KeySpace::Vectors);
     assert_eq!(Mechanism::Vectors.format(), FORMAT_NAME);
-    assert!(!Mechanism::Vectors.built());
-}
-
-/// Tell if `error` is the refusal of a store that holds the table
-/// `vectors`.
-fn refused(error: &ZoeError) -> bool {
-    matches!(error, ZoeError::Format(text)
-        if text.contains("the table `vectors`")
-            && text.contains("the vectors")
-            && text.contains("ZOE format 6"))
+    assert!(Mechanism::Vectors.built());
 }
 
 /// An open of the store in a directory.
@@ -596,17 +587,30 @@ const READ_ONLY: [(&str, Open); 4] = [
     }),
 ];
 
-/// Check that every kind of open of the store in `dir` fails with the
-/// refusal of the vectors, that the read-only opens and `zoe migrate`
-/// change no byte, that `zoe migrate` reports the store as current, and
-/// that the refused writer open writes no row.
-fn every_open_refuses(dir: &Path, what: &str) {
+/// Tell if `format` names the table `vectors`.
+fn holds_vectors(format: &Option<StoredFormat>) -> bool {
+    format.as_ref().is_some_and(|format| {
+        format.name.as_bytes() == FORMAT_NAME
+            && format
+                .held
+                .iter()
+                .any(|held| held.name == vectors::VECTORS && held.mechanism == Mechanism::Vectors)
+    })
+}
+
+/// Check that every kind of open of the store in `dir` opens it, that its
+/// format names the table `vectors`, that the read-only opens and `zoe
+/// migrate` change no byte, and that `zoe migrate` reports the store as
+/// current. Return the store of the writer open.
+fn every_open_opens(dir: &Path, what: &str) -> Store {
     let before = tree(dir);
     for (kind, open) in READ_ONLY {
-        match open(dir) {
-            Err(error) => assert!(refused(&error), "{what}, {kind}: {error}"),
-            Ok(_) => panic!("{what}: the {kind} open opened"),
-        }
+        let store = open(dir).unwrap_or_else(|e| panic!("{what}, {kind}: {e}"));
+        assert!(
+            holds_vectors(&store.stored_format().unwrap()),
+            "{what}, {kind}"
+        );
+        drop(store);
         assert!(
             tree(dir) == before,
             "{what}: the {kind} open changed a byte"
@@ -614,15 +618,12 @@ fn every_open_refuses(dir: &Path, what: &str) {
     }
     assert_eq!(Store::migrate(dir).unwrap(), Migrated::Current, "{what}");
     assert!(tree(dir) == before, "{what}: zoe migrate changed a byte");
-    match Store::open(dir) {
-        Err(error) => assert!(refused(&error), "{what}, writer: {error}"),
-        Ok(_) => panic!("{what}: the writer open opened"),
-    }
-    assert!(table_names(dir).contains(vectors::VECTORS), "{what}");
-    match Store::open_read_only_repairing(dir, Options::default()) {
-        Err(error) => assert!(refused(&error), "{what}, again: {error}"),
-        Ok(_) => panic!("{what}: the store opened after a refused open"),
-    }
+    let store = Store::open(dir).unwrap_or_else(|e| panic!("{what}, writer: {e}"));
+    assert!(
+        holds_vectors(&store.stored_format().unwrap()),
+        "{what}, writer"
+    );
+    store
 }
 
 /// Return the frame of a row of `vectors` under `key`.
@@ -637,28 +638,40 @@ fn vector_frame(key: &[u8], start: u32, end: u32) -> Vec<u8> {
 }
 
 #[test]
-fn a_store_that_holds_the_table_vectors_fails_every_kind_of_open() {
+fn a_store_that_holds_the_table_vectors_opens_with_every_kind_of_open() {
     // The table, empty.
     let dir = testing::fresh_dir("format-6-empty-table");
     let store = Store::open(&dir).unwrap();
     fill(&store);
     testing::create_table(&store, vectors::VECTORS).unwrap();
     drop(store);
-    every_open_refuses(&dir, "an empty table");
+    let store = every_open_opens(&dir, "an empty table");
+    assert!(store.has_vectors().unwrap());
+    drop(store);
 
-    // The table with the rows of one delta and one model.
+    // The table with the rows of one delta and one model: they read back.
     let dir = testing::fresh_dir("format-6-rows");
     let store = Store::open(&dir).unwrap();
     let delta = fill(&store);
+    let tid = Tid(u64::from_be_bytes(
+        delta[delta.len() - 8..].try_into().unwrap(),
+    ));
     for (number, (start, end)) in [(0, 6), (2, 17)].into_iter().enumerate() {
         let key = vectors::vector_key(&delta, "model", number as u32).unwrap();
         testing::write_vector_frame(&store, &key, Some(&vector_frame(&key, start, end))).unwrap();
     }
     drop(store);
-    every_open_refuses(&dir, "the rows of a delta");
+    let store = every_open_opens(&dir, "the rows of a delta");
+    let read = store.vectors(Oid(1), "Title", 1, tid, "model").unwrap();
+    let offsets: Vec<(u32, u32)> = read.iter().map(|v| (v.start, v.end)).collect();
+    assert_eq!(offsets, [(0, 6), (2, 17)]);
+    assert_eq!(
+        read[1].components,
+        Components::Float32(vec![0.25, -0.5, 1.0])
+    );
+    drop(store);
 
-    // The table beside every table of format 5: the vectors come first in
-    // the order of the refusals.
+    // The table beside every table of format 5.
     let dir = testing::fresh_dir("format-6-every-table");
     let store = Store::open(&dir).unwrap();
     fill(&store);
@@ -667,7 +680,7 @@ fn a_store_that_holds_the_table_vectors_fails_every_kind_of_open() {
     }
     testing::create_table(&store, vectors::VECTORS).unwrap();
     drop(store);
-    every_open_refuses(&dir, "every table");
+    drop(every_open_opens(&dir, "every table"));
 
     // A store in memory.
     let vfs = MemVfs::new();
@@ -676,13 +689,12 @@ fn a_store_that_holds_the_table_vectors_fails_every_kind_of_open() {
     let key = vectors::vector_key(&delta, "model", 0).unwrap();
     testing::write_vector_frame(&store, &key, Some(&vector_frame(&key, 0, 6))).unwrap();
     drop(store);
-    match Store::open_vfs(vfs.clone()) {
-        Err(error) => assert!(refused(&error), "{error}"),
-        Ok(_) => panic!("a store in memory with the table vectors opened"),
-    }
+    let store = Store::open_vfs(vfs.clone()).unwrap();
+    assert!(holds_vectors(&store.stored_format().unwrap()));
+    drop(store);
     assert_eq!(
         Store::migrate_in(vfs.clone(), zoe_core::SystemClock).unwrap(),
         Migrated::Current
     );
-    assert!(matches!(Store::open_vfs(vfs), Err(error) if refused(&error)));
+    Store::open_vfs(vfs).unwrap();
 }

@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
 use zoe_convert::{BackupCheck, IdForm, LogProblem, Verification};
-use zoe_core::{Options, Store, WindowState, civil_from_days};
+use zoe_core::{Options, Store, VectorTotals, WindowState, civil_from_days, encoding_name};
 
 use super::{
     Failure, KeyArgs, blob_dir_failure, closed_by_reader, open_repairing, open_with_blobs,
@@ -290,6 +290,18 @@ fn read_classes(path: &Path) -> Result<BTreeSet<String>, Failure> {
         .collect())
 }
 
+/// Return the names of the encodings of `totals`, in the order of their
+/// bytes, joined by `+`: `f16`, or `f16+f32` while a pass of the follower
+/// moves the texts of a model to another encoding.
+fn encodings(totals: &VectorTotals) -> String {
+    totals
+        .encodings
+        .iter()
+        .map(|&encoding| encoding_name(encoding))
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
 /// Return the report as one JSON value, with the oids and the tids as
 /// numbers and every finding.
 fn to_json(report: &Verification) -> Value {
@@ -300,6 +312,21 @@ fn to_json(report: &Verification) -> Value {
         "durable_keys": report.durable_keys,
         "expired_keys": report.expired_keys,
     });
+    value["vectors"] = json!(
+        report
+            .vectors
+            .iter()
+            .map(|((catalog, model), totals)| json!({
+                "catalog": catalog.0,
+                "model": model,
+                "texts": totals.texts,
+                "passages": totals.passages,
+                "bytes": totals.bytes,
+                "dimension": totals.dimension,
+                "encoding": encodings(totals),
+            }))
+            .collect::<Vec<Value>>()
+    );
     value["derivations"] = json!(
         report
             .derivations
@@ -395,6 +422,19 @@ fn write_text(out: &mut dyn Write, path: &Path, report: &Verification) -> io::Re
             ("blobs", &report.blobs),
         ],
     )?;
+    for ((catalog, model), totals) in &report.vectors {
+        writeln!(
+            out,
+            "  vectors of catalog {} for {model:?}: {} texts, {} passages, {} bytes, \
+             dimension {}, encoding {}",
+            catalog.hex(),
+            totals.texts,
+            totals.passages,
+            totals.bytes,
+            totals.dimension,
+            encodings(totals)
+        )?;
+    }
     for (kind, totals) in &report.derivations {
         writeln!(
             out,

@@ -283,7 +283,7 @@ fn table_rows(store: &Store, table: crate::scrub::Table) -> Result<Vec<(Vec<u8>,
 
 /// Return every frame that the tables of `store` hold, after a fold of
 /// the whole log: `records`, `blobs`, `txns`, `sequences`, the two tables
-/// of the namespaces, `text_deltas`, `outbox`, `outbox_consumers`,
+/// of the namespaces, `text_deltas`, `vectors`, `outbox`, `outbox_consumers`,
 /// `derivations`, `pack_window`, `pack_marks` and `pack_kept`, in this
 /// order, each in key order.
 pub fn stored_frames(store: &Store) -> Result<Vec<StoredFrame>> {
@@ -298,6 +298,7 @@ pub fn stored_frames(store: &Store) -> Result<Vec<StoredFrame>> {
         (Table::Kv(Flavour::Ephemeral), KeySpace::KvEphemeral),
         (Table::Kv(Flavour::Durable), KeySpace::KvDurable),
         (Table::TextDeltas, KeySpace::TextDeltas),
+        (Table::Vectors, KeySpace::Vectors),
         (Table::Outbox, KeySpace::Outbox),
         (Table::OutboxConsumers, KeySpace::OutboxConsumers),
         (Table::Derivations, KeySpace::Derivations),
@@ -367,12 +368,25 @@ pub fn write_window_frame(store: &Store, key: &[u8], bytes: Option<&[u8]>) -> Re
 
 /// Store `bytes` for the row `key` of `vectors` in place of the row, or
 /// remove the row for `None`. The write creates the table when the store
-/// has none, so the next open refuses the store: this build does not have
-/// the vectors. The hook first folds the whole write-ahead log. It checks
+/// has none. The hook first folds the whole write-ahead log. It checks
 /// nothing and changes no other row.
 pub fn write_vector_frame(store: &Store, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
     store.fold()?;
     store.own_rows().write_vector_stored(key, bytes)
+}
+
+/// Return the stored frame of the row `key` of `vectors`, as the store
+/// holds it: of a fork, the row of its overlay. Fail with `Backend` when
+/// the row does not exist.
+pub fn read_vector_frame(store: &Store, key: &[u8]) -> Result<Vec<u8>> {
+    use std::ops::Bound::Included;
+    let mut rows = store
+        .own_rows()
+        .vector_rows(Included(key), Included(key), 1)?;
+    match rows.pop() {
+        Some((_, bytes)) => Ok(bytes),
+        None => Err(ZoeError::Backend("no such row of vectors".into())),
+    }
 }
 
 /// Return the key of the message `index` of `topic` in the commit `tid`,
