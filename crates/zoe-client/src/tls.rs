@@ -132,6 +132,9 @@ impl Tls {
     /// directory or a system store without a CA certificate fails the load
     /// too.
     pub fn load(options: &TlsOptions) -> Result<Self, String> {
+        // rustls marks the ring provider as deprecated, because ring has no
+        // post-quantum key exchange. The static musl build needs ring.
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let client = match &options.certificate {
             Some(certificate) => {
@@ -477,6 +480,7 @@ mod tests {
         assert!(error.contains("empty.pem"), "{error}");
     }
 
+    #[allow(deprecated)]
     fn chain_only() -> ChainOnly {
         ChainOnly {
             roots: Arc::new(RootCertStore::empty()),
@@ -585,6 +589,7 @@ mod tests {
 
     #[test]
     fn the_verifier_without_the_name_check_keeps_the_schemes_of_the_provider() {
+        #[allow(deprecated)]
         let provider = rustls::crypto::ring::default_provider();
         assert_eq!(
             chain_only().supported_verify_schemes(),
