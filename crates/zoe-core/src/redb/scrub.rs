@@ -5,7 +5,7 @@
 use std::ops::Bound::{Excluded, Unbounded};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use redb::{ReadTransaction, TableDefinition};
+use redb::{ReadTransaction, ReadableTable, TableDefinition};
 
 use super::declared::tables::{
     DERIVATIONS, OUTBOX, OUTBOX_CONSUMERS, PACK_KEPT, PACK_MARKS, PACK_WINDOW,
@@ -158,10 +158,8 @@ where
     let mut rows: Vec<ScanRow> = Vec::new();
     let scanned = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
         let range = match bounds.after {
-            Some(after) => {
-                table.range::<K::SelfType<'_>>((Excluded(K::from_bytes(after)), Unbounded))
-            }
-            None => table.range::<K::SelfType<'_>>(..),
+            Some(after) => table.range((Excluded(K::from_bytes(after)), Unbounded)),
+            None => table.range(..),
         }
         .map_err(backend)?;
         let mut taken = 0;

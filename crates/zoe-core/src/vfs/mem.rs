@@ -675,13 +675,13 @@ pub struct MemFile {
 }
 
 impl redb::StorageBackend for MemFile {
-    fn len(&self) -> io::Result<u64> {
+    fn len(&self) -> Result<u64, redb::BackendError> {
         let state = self.vfs.lock();
         state.alive()?;
         Ok(state.files.get(&self.name).map_or(0, |f| f.len() as u64))
     }
 
-    fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), redb::BackendError> {
         let mut state = self.vfs.lock();
         state.alive()?;
         let empty = Vec::new();
@@ -692,14 +692,15 @@ impl redb::StorageBackend for MemFile {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 format!("read past the end of {}", self.name),
-            ));
+            )
+            .into());
         }
         out.copy_from_slice(&bytes[start..end]);
         state.bytes_read += out.len() as u64;
         Ok(())
     }
 
-    fn set_len(&self, len: u64) -> io::Result<()> {
+    fn set_len(&self, len: u64) -> Result<(), redb::BackendError> {
         let mut state = self.vfs.lock();
         state.alive()?;
         state
@@ -714,7 +715,7 @@ impl redb::StorageBackend for MemFile {
         Ok(())
     }
 
-    fn sync_data(&self) -> io::Result<()> {
+    fn sync_data(&self) -> Result<(), redb::BackendError> {
         let mut state = self.vfs.lock();
         state.alive()?;
         state.log.push(Op::Sync {
@@ -723,7 +724,7 @@ impl redb::StorageBackend for MemFile {
         Ok(())
     }
 
-    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), redb::BackendError> {
         let mut state = self.vfs.lock();
         state.alive()?;
         write_at(
@@ -907,7 +908,7 @@ impl fmt::Debug for CrashImage {
 
 #[cfg(test)]
 mod tests {
-    use redb::{ReadableDatabase, StorageBackend, TableDefinition};
+    use redb::{ReadableDatabase, ReadableTable, StorageBackend, TableDefinition};
 
     use super::*;
 

@@ -152,7 +152,7 @@ impl Backend for RedbBackend {
             .begin_read()
             .map_err(backend)
             .and_then(|txn| txn.open_table(TXNS).map_err(backend))
-            .and_then(|txns| txns.range::<&[u8; 8]>(&start..=&end).map_err(backend));
+            .and_then(|txns| txns.range_owned(&start..=&end).map_err(backend));
         let mut range = match range {
             Ok(range) => range,
             Err(e) => return Box::new(std::iter::once(Err(e))),
@@ -191,7 +191,7 @@ impl Backend for RedbBackend {
         // Each key is before the key before it.
         let mut bounds = Bounds::new(Included(start), Included(end));
         for entry in txns
-            .range::<&[u8; 8]>(&start..=&end)
+            .range(&start..=&end)
             .map_err(backend)?
             .rev()
             .take(limit)
@@ -212,7 +212,7 @@ impl Backend for RedbBackend {
         // Each key is before the key before it.
         let mut bounds = Bounds::new(Included(start), Included(end));
         for entry in records
-            .range::<&[u8; 16]>(&start..=&end)
+            .range(&start..=&end)
             .map_err(backend)?
             .rev()
             .take(limit)
@@ -240,11 +240,7 @@ impl Backend for RedbBackend {
         })?;
         // The key of the next record gives its serial. Its frame is
         // verified and not decoded: the load returns no byte of it.
-        let next = match records
-            .range::<&[u8; 16]>(&split..=&end)
-            .map_err(backend)?
-            .next()
-        {
+        let next = match records.range(&split..=&end).map_err(backend)?.next() {
             Some(entry) => {
                 let (key, value) = entry.map_err(backend)?;
                 inside(key.value(), split..=end, corrupt_record(oid))?;
@@ -268,7 +264,7 @@ impl Backend for RedbBackend {
         let start = format::txn_oid_key(from, Oid(0));
         let end = format::txn_oid_key(to, Oid(u64::MAX));
         let mut bounds = Bounds::new(Included(start), Included(end));
-        for entry in index.range::<&[u8; 16]>(&start..=&end).map_err(backend)? {
+        for entry in index.range(&start..=&end).map_err(backend)? {
             let (key, _) = entry.map_err(backend)?;
             bounds.next(key.value(), corrupt_index)?;
             let (tid, oid) = format::split_txn_oid_key(key.value());
@@ -289,7 +285,7 @@ impl Backend for RedbBackend {
         let start = format::txn_oid_key(from, Oid(0));
         let end = format::txn_oid_key(to, Oid(u64::MAX));
         let mut bounds = Bounds::new(Included(start), Included(end));
-        for entry in index.range::<&[u8; 16]>(&start..=&end).map_err(backend)? {
+        for entry in index.range(&start..=&end).map_err(backend)? {
             let (key, _) = entry.map_err(backend)?;
             bounds.next(key.value(), corrupt_index)?;
             let (tid, _) = format::split_txn_oid_key(key.value());
@@ -307,11 +303,7 @@ impl Backend for RedbBackend {
         let txn = self.db.begin_read().map_err(backend)?;
         let records = txn.open_table(RECORDS).map_err(backend)?;
         let start = format::record_key(from, Tid::ZERO);
-        let oid = match records
-            .range::<&[u8; 16]>(&start..)
-            .map_err(backend)?
-            .next()
-        {
+        let oid = match records.range(&start..).map_err(backend)?.next() {
             Some(entry) => {
                 let key = *entry.map_err(backend)?.0.value();
                 inside(&key, start.., corrupt_record(from))?;
@@ -364,7 +356,7 @@ impl Backend for RedbBackend {
         let mut keys: Vec<(Oid, Tid)> = Vec::new();
         // Each key is at or after the start, and after the key before it.
         let mut bounds = Bounds::new(Included(start), Unbounded);
-        for entry in records.range::<&[u8; 16]>(&start..).map_err(backend)? {
+        for entry in records.range(&start..).map_err(backend)? {
             let (key, _) = entry.map_err(backend)?;
             let (oid, tid) = format::split_record_key(key.value());
             bounds.next(key.value(), corrupt_record(oid))?;
@@ -385,7 +377,7 @@ impl Backend for RedbBackend {
         // no oid of another transaction comes in, and no oid comes twice.
         let mut oids = Vec::new();
         let mut bounds = Bounds::new(Included(start), Included(end));
-        for entry in index.range::<&[u8; 16]>(&start..=&end).map_err(backend)? {
+        for entry in index.range(&start..=&end).map_err(backend)? {
             let (key, _) = entry.map_err(backend)?;
             bounds.next(key.value(), corrupt_index)?;
             oids.push(format::split_txn_oid_key(key.value()).1);
@@ -421,7 +413,7 @@ impl Backend for RedbBackend {
         // in `txn_records`.
         let mut oids = Vec::new();
         let mut bounds = Bounds::new(Included(start), Included(end));
-        for entry in index.range::<&[u8; 16]>(&start..=&end).map_err(backend)? {
+        for entry in index.range(&start..=&end).map_err(backend)? {
             let (key, _) = entry.map_err(backend)?;
             bounds.next(key.value(), corrupt_index)?;
             oids.push(format::split_txn_oid_key(key.value()).1);
