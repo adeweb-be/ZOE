@@ -1,6 +1,6 @@
 # 0072. The embedding providers: the trait, the endpoint and the opt-in of a remote host, the local ONNX provider behind the flag `onnx`, and the model of the runs
 
-Status: accepted. The human took the recommendation of each open point on #850. Card ZOE-391, a spike (finding: `docs/spikes/embedding-providers.md`; prototype: branch `spike/ZOE-391` at `a1ccf092`). This record gives the trait of an embedding provider, the endpoint provider and its protocol, the rule of a remote endpoint, the local ONNX provider and its build flag, the stub of the tests, the keys of all of them in `<zoe>`, `zoe://`, `zoe.Storage` and `zoe serve`, what the follower of ADR 0071 does with a provider and its errors, and the model of the runs of phase 8. It records the decisions Q3 (a), Q6 (a), Q9 (a) and Q13 (a) of the plan of phase 8 (#850). It adds public keys and a build flag, so it waits for the human. It changes no byte of the store and no message of the wire. The section "Open points" lists what the human decides at the acceptance; three of them change the text of a card.
+Status: accepted. The human took the recommendation of each open point on #850. Card ZOE-391, a spike (finding: `docs/spikes/embedding-providers.md`; prototype: branch `spike/ZOE-391` at `a1ccf092`). This record gives the trait of an embedding provider, the endpoint provider and its protocol, the rule of a remote endpoint, the local ONNX provider and its build flag, the stub of the tests, the keys of all of them in `<zoe>`, `zoe://`, `zoe.Storage` and `zoe serve`, what the follower of ADR 0071 does with a provider and its errors, and the model of the runs of phase 8. It records the decisions Q3 (a), Q6 (a), Q9 (a) and Q13 (a) of the plan of phase 8 (#850). It adds public keys and a build flag, so it waits for the human. It changes no byte of the store and no message of the wire. The section "Open points" lists what the human decided at the acceptance; three of them change the text of a card.
 
 ## Context
 
@@ -13,7 +13,7 @@ The decisions of the human:
 - Q9 (a): one open multilingual model, chosen here, with an open licence, is the model of the runs of G2, G3, G4 and G6 on the reference machine, with the ONNX provider.
 - Q13 (a): the keys of a provider are keys of `<zoe>`, `zoe://`, `zoe.Storage` and `zoe serve`; no new Python module.
 
-ADR 0071 (proposed) gives what the providers feed: a passage of at most 1,000 characters, cut from a text delta; the ids of the models in the policy of a catalog (`zoe.vectors`), 1 to 4 of them; the follower, which embeds the passages of each changed text and puts them; a refusal of one text, which leaves that text pending; and any other error, which ends a step with no acknowledgement.
+ADR 0071 (accepted) gives what the providers feed: a passage of at most 1,000 characters, cut from a text delta; the ids of the models in the policy of a catalog (`zoe.vectors`), 1 to 4 of them; the follower, which embeds the passages of each changed text and puts them; a refusal of one text, which leaves that text pending; and any other error, which ends a step with no acknowledgement.
 
 ## Decision
 
