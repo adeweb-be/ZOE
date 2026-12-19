@@ -1,8 +1,8 @@
 # 0074. The content tools and the answer cache: a principal of tokens, the security clauses first, and answers that a lookup checks
 
-Status: proposed. Card ZOE-393, a spike (finding: `docs/spikes/content-tools-and-answer-cache.md`; prototype: branch `spike/ZOE-393` at `ca40ca16`). This record gives the design of the content half of F20, the tools `search`, `get_document`, `list_children` and `similar` of the MCP server, with the principal that they run as, and of F37, the answer cache, with its tools `answer_lookup` and `answer_store`. It amends ADR 0028 with the options of the principal of `zoe serve` and `zoe mcp`, and the option of the bound of the cache. It declares nothing in ZOE format 6: the cache lives in memory. It adds no Python module (Q13).
+Status: accepted. The human took the recommendation of each open point on #850. Card ZOE-393, a spike (finding: `docs/spikes/content-tools-and-answer-cache.md`; prototype: branch `spike/ZOE-393` at `ca40ca16`). This record gives the design of the content half of F20, the tools `search`, `get_document`, `list_children` and `similar` of the MCP server, with the principal that they run as, and of F37, the answer cache, with its tools `answer_lookup` and `answer_store`. It amends ADR 0028 with the options of the principal of `zoe serve` and `zoe mcp`, and the option of the bound of the cache. It declares nothing in ZOE format 6: the cache lives in memory. It adds no Python module (Q13).
 
-What it takes from the wire. `search` in the mode `bm25`, `get_document`, `list_children` and the answer cache use calls that exist: `catalog_query` with the clauses of ADR 0059, `text_info` (ADR 0060) for the live text of a row, and `kv_scan` and `kv_get` (ADR 0043) for the registration, the policy of the passages and the indexing queue. Their passages are the cut of ADR 0071 (proposed), version 1, which the tool makes from the live text. The modes `vector` and `hybrid` of `search` use the vector clause of Q12, with the text of the query, and the passages of its reply. `similar` needs one more form of that clause: a seed rid. ADR 0073, which ZOE-392 writes, gives the vector clause; this record changes no message itself, and section 9 lists what it needs from ADR 0073.
+What it takes from the wire. `search` in the mode `bm25`, `get_document`, `list_children` and the answer cache use calls that exist: `catalog_query` with the clauses of ADR 0059, `text_info` (ADR 0060) for the live text of a row, and `kv_scan` and `kv_get` (ADR 0043) for the registration, the policy of the passages and the indexing queue. Their passages are the cut of ADR 0071 (accepted), version 1, which the tool makes from the live text. The modes `vector` and `hybrid` of `search` use the vector clause of Q12, with the text of the query, and the passages of its reply. `similar` needs one more form of that clause: a seed rid. ADR 0073, which ZOE-392 writes, gives the vector clause; this record changes no message itself, and section 9 lists what it needs from ADR 0073.
 
 ## Context
 
@@ -104,7 +104,7 @@ The result: `tid`, `mode`, `count` (the rows that the principal sees and that ma
 
 ### 8. `similar(path, k, filters, as_of)`
 
-The tool checks the seed row as `get_document` does, with the same error and the rule of section 4, then sends a plan with the vector clause seeded by the rid of that row (section 9). The seed row is not in the result. The result is that of `search`, with `mode` `vector`. Until ADR 0073 gives the seeded form, `similar` is not listed.
+The tool checks the seed row as `get_document` does, with the same error and the rule of section 4, then sends a plan with the vector clause seeded by the rid of that row (section 9). The seed row is not in the result. The result is that of `search`, with `mode` `vector`. ADR 0073 gives the seeded form (the key `seed` of the vector clause).
 
 ### 9. What this record needs from ADR 0073
 
@@ -197,7 +197,7 @@ ZOE-405 builds sections 1 to 10, 13 and 14 but the cache, with `crates/zoe-serve
 
 ## Open points
 
-Each point gives the options and the recommendation; this draft is written with the recommendations.
+Each point gives the options and the recommendation. The human took the recommendation of each point at the acceptance, and this record is written with them.
 
 - **O1. One principal for each server.** (a) One principal for the listener of `zoe serve` and one for each `zoe mcp` process; (b) a principal for each client certificate, from a table of the operator; (c) a principal for each session, from a header that the client sends. Recommendation: (a). (b) can come later without a change of the tools; (c) trusts what the client says.
 - **O2. An older tid.** A search as of an older tid gives the old text of a row, and Plone keeps the old versions of an object behind the permission "Access previous versions". (a) Any principal, with the rights of now; (b) any principal, with the rights of the tid; (c) only a principal with the history flag, with the rights of now; the others read at `L` only. Recommendation: (c). (a) gives every principal the old texts; (b) also gives a passage whose rights were withdrawn.
