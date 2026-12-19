@@ -1015,6 +1015,11 @@ impl Backend for Logged {
         self.core.redb.write_window_stored(key, bytes)
     }
 
+    #[cfg(feature = "testing")]
+    fn write_vector_stored(&self, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
+        self.core.redb.write_vector_stored(key, bytes)
+    }
+
     fn has_kv(&self, flavour: Flavour) -> Result<bool> {
         let core = &self.core;
         let index = match flavour {
