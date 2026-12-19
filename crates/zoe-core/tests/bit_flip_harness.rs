@@ -89,6 +89,13 @@
 //! the mechanism, or the store opens and each read gives the exact answer
 //! or an error.
 //!
+//! The cases of the vectors flip every bit of a frame of `vectors`, the tag
+//! 6 of `ZOE format 6` (ADR 0071): the read of the frame under the tag 6
+//! fails, so it never gives another vector. This build does not have the
+//! vectors: a store whose table holds the frame, sound or with a seeded
+//! flip, written by the test hook, fails every open with `Format` and
+//! names the vectors.
+//!
 //! The cases of encryption at rest (ADR 0065) build the same store with a
 //! wrapping key, without its blobs: an encrypted store takes no blob. A
 //! flip in a sealed frame gives no wrong, no stale and no hidden read. A
@@ -122,7 +129,10 @@ use redb::StorageBackend;
 use support::Rng;
 use xxhash_rust::xxh3::{Xxh3, xxh3_64};
 use zoe_core::crypt::WrappingKey;
-use zoe_core::testing::format::{FLAG_SEALED, KeySpace, declared, fork, seal, window};
+use zoe_core::testing::format::vectors::{self, Components, Vector};
+use zoe_core::testing::format::{
+    FLAG_SEALED, KeySpace, MAIN_BRANCH, declared, decode_frame, encode_frame, fork, seal, window,
+};
 use zoe_core::testing::{self, Key};
 use zoe_core::vfs::MemVfs;
 use zoe_core::{
@@ -3530,19 +3540,24 @@ fn with_rows(fixture: &Fixture, group: &Group, damage: RowFlip) -> Option<MemVfs
     Some(vfs)
 }
 
-/// Tell if `error` is a refusal of `ZOE format 5` that names `mechanism`.
-/// This build has forks (ADR 0063): a store with the fork rows opens as a
-/// fork, and the open fails with `Fork` on a row that is missing or does
-/// not decode, and on a base that is missing or is not the base. This
-/// build has encryption at rest (ADR 0065): a store with the row
-/// `encryption` is encrypted, and an open without its key fails with
-/// `KeyRequired`.
+/// Tell if `error` is a refusal of `ZOE format 5` that names `mechanism`,
+/// or of `ZOE format 6` for the vectors. This build has forks (ADR 0063): a
+/// store with the fork rows opens as a fork, and the open fails with `Fork`
+/// on a row that is missing or does not decode, and on a base that is
+/// missing or is not the base. This build has encryption at rest (ADR
+/// 0065): a store with the row `encryption` is encrypted, and an open
+/// without its key fails with `KeyRequired`.
 fn refuses_for(error: &ZoeError, mechanism: &str) -> bool {
+    let format = if mechanism == "the vectors" {
+        "ZOE format 6"
+    } else {
+        "ZOE format 5"
+    };
     match error {
         ZoeError::Fork(_) => mechanism == "forks",
         ZoeError::KeyRequired => mechanism == "encryption at rest",
         ZoeError::Format(text) => {
-            text.contains("a declaration of ZOE format 5") && text.contains(mechanism)
+            text.contains(&format!("a declaration of {format}")) && text.contains(mechanism)
         }
         _ => false,
     }
@@ -3667,4 +3682,72 @@ fn flips_in_the_declared_rows_of_meta_refuse_the_store_or_hide_nothing() {
         flips.len()
     );
     assert!(refused > 0, "no flip refused the store");
+}
+
+/// A flip in a frame of `vectors`, the tag 6 (ADR 0071), never gives a
+/// vector. Each flip of each bit of the frame fails the read of the frame
+/// under the tag 6, so the frame never gives another vector or a vector of
+/// another key. This build does not have the vectors: a store whose table
+/// holds the frame, sound or with a seeded flip, written by the test hook,
+/// fails every open with `Format` and names the vectors, and the read-only
+/// opens and `zoe migrate` change no byte.
+#[test]
+fn flips_in_a_frame_of_vectors_never_give_a_vector() {
+    let seed = seed();
+    let mut rng = Rng::new(seed);
+    let vfs = MemVfs::new();
+    let store = open_vfs(vfs.clone()).unwrap();
+    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+    let before = Tid(store.last_transaction().0 + 1);
+    txn.text_set(Oid(1), "Title", 1, "en", "a title of a page", before)
+        .unwrap();
+    txn.vote().unwrap();
+    let tid = txn.finish().unwrap();
+    drop(store);
+    let stored = files(&vfs);
+    let delta = vectors::delta_key(Oid(1), "Title", 1, tid).unwrap();
+    let key = vectors::vector_key(&delta, "model", 0).unwrap();
+    let vector = Vector {
+        start: 0,
+        end: 7,
+        components: Components::Float32(vec![0.25, -0.5, 1.0]),
+    };
+    let payload = vectors::encode_payload(&vector).unwrap();
+    let frame = encode_frame(KeySpace::Vectors, &key, MAIN_BRANCH, Tid::ZERO, &payload);
+    let read = decode_frame(KeySpace::Vectors, &key, &frame).unwrap();
+    assert_eq!(vectors::decode_payload(&read.data), Ok(vector));
+    let what = |bit: Option<usize>| {
+        format!(
+            "bit {bit:?} of a frame of vectors, seed {seed:#x}, {} build",
+            profile()
+        )
+    };
+
+    // Every bit of the frame: the read under the tag 6 fails.
+    let bits = frame.len() * 8;
+    for bit in 0..bits {
+        let damaged = flip(&frame, bit / 8, bit % 8);
+        let read = decode_frame(KeySpace::Vectors, &key, &damaged);
+        assert!(read.is_err(), "{}: {read:?}", what(Some(bit)));
+    }
+
+    // The sound frame and seeded flips, in the table of a store: every
+    // open refuses the store.
+    let dir = support::fresh_dir("vector-flips");
+    let mut runs = vec![None];
+    runs.extend((0..flips()).map(|_| Some(rng.below(bits))));
+    for bit in runs {
+        let bytes = bit.map_or_else(|| frame.clone(), |bit| flip(&frame, bit / 8, bit % 8));
+        let vfs = filesystem(&stored, &stored["zoe.redb"]);
+        let store = open_vfs(vfs.clone()).unwrap();
+        testing::write_vector_frame(&store, &key, Some(&bytes)).unwrap();
+        drop(store);
+        every_open_refuses(&vfs, &dir, "the vectors", &what(bit));
+    }
+    eprintln!(
+        "flips in a frame of vectors, seed {seed:#x}, {} build: {bits} bits read, {} stores \
+         refused",
+        profile(),
+        flips() + 1
+    );
 }
