@@ -273,7 +273,7 @@ On a fork (ADR 0063), the check reads the overlay and the base as of the fork ti
 | --- | --- | --- | --- |
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. |
 | `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store. A store with blobs whose blob directory has no layout file fails the command before the check. |
-| `--format FORMAT` | `ZOE_FORMAT` | `text` | The format of the report: `text`, lines for a person, or `json`, one JSON document for a program, with oids and tids as integers. The key `format` gives the format name of the store and each declaration of `ZOE format 5` that it holds, `{name, held: [{name, kind, mechanism}]}` (ADR 0067). |
+| `--format FORMAT` | `ZOE_FORMAT` | `text` | The format of the report: `text`, lines for a person, or `json`, one JSON document for a program, with oids and tids as integers. The key `format` gives the format name of the store, `ZOE format 6`, and each declaration of `ZOE format 5` that it holds, `{name, held: [{name, kind, mechanism}]}` (ADR 0067). This build does not have the vectors of format 6 (ADR 0071): a store that holds the table `vectors` fails the open, and the command exits with 1 and names the table and the vectors. |
 | `--classes FILE` | `ZOE_CLASSES` | none | A file of the classes that the application provides, one `module.name` on each line. A class of the store that the file does not name is a finding. It does not go with `--backup`. |
 | `--backup DIR` | `ZOE_BACKUP` | none | Compare the dumps of this backup directory with the store, in place of the check of the store. The command restores the dumps into a copy, opens the store read-only, compares the copy with the store up to the last tid of the dumps, and removes the copy. A difference is a finding. The comparison covers the text deltas and the live text of each document at the last tid of the dumps; a delta that a pack removed at or before the pack watermark is no difference, and a difference of a delta names the catalog, the index, the rid and the tid, never the text. |
 | `--scratch SCRATCH` | `ZOE_SCRATCH` | the temporary directory, `TMPDIR` | The directory of the copy of `--backup`, on a filesystem with room for the whole store. It needs `--backup`. The command removes the copy at the end, also when the check fails. |
@@ -372,20 +372,22 @@ Columns:
 
 ## `zoe migrate`
 
-Move a store to the format of this build: `ZOE format 4` or `ZOE format 3` to `ZOE format 5` (ADR 0060, ADR 0067). The command runs on a store folder that no process holds: it takes the lock of the store, so a store that `zoe serve` or another process holds fails with 1. It reads the format name first, from a read-only open of the database. A store of format 5 that was closed cleanly gets no write: the command exits with 0 and changes no byte, whatever the store holds. A store that a crash left open gets its repair first.
+Move a store to the format of this build: `ZOE format 5`, `ZOE format 4` or `ZOE format 3` to `ZOE format 6` (ADR 0060, ADR 0067, ADR 0071). The command runs on a store folder that no process holds: it takes the lock of the store, so a store that `zoe serve` or another process holds fails with 1. It reads the format name first, from a read-only open of the database. A store of format 6 that was closed cleanly gets no write: the command exits with 0 and changes no byte, whatever the store holds. A store that a crash left open gets its repair first.
 
-- A store of format 4: the command opens it with the rules of format 4, folds its write-ahead log, then writes the format name in one backend write with a sync. A crash during the command leaves a store of format 4, which the command moves on its next run, or a store of format 5.
-- A store of format 3: the command opens it with the rules of format 3, folds its write-ahead log, then writes the format name and creates the tables of the text deltas in one backend write with a sync. A crash leaves a store of format 3 or of format 5.
-- An entry of the log with an op of format 5, or a row or a table that format 5 declares, in a store of format 4 or 3 fails with 1 before any write.
+- A store of format 5, encrypted or not: the log of format 6 is the log of format 5, so the command folds nothing and reads no frame. It opens the database for writes, checks that the store holds no table `vectors`, then writes the format name, and no other row, in one backend write with a sync. The next open replays the log. A crash during the command leaves a store of format 5, which the command moves on its next run, or a store of format 6. A store of format 5 that holds the table `vectors` fails with 1, and the message names the vectors.
+- A store of format 4: the command opens it with the rules of format 4, folds its write-ahead log, then writes the format name in one backend write with a sync. A crash during the command leaves a store of format 4 or a store of format 6.
+- A store of format 3: the command opens it with the rules of format 3, folds its write-ahead log, then writes the format name and creates the tables of the text deltas in one backend write with a sync. A crash leaves a store of format 3 or of format 6.
+- An entry of the log with an op of format 5, or a row or a table that format 5 or format 6 declares, in a store of format 4 or 3 fails with 1 before any write.
+- A fork moves after its base: the command reads the format of the base first, and fails with 1, naming the base, when the base is not of format 6. It never writes the base: the owner of the base migrates it first.
 - Any other format fails with 1 and gets no write. A directory without a store fails with 1 and gets nothing.
 
-An open of a store of `ZOE format 4` or `ZOE format 3` by this build fails, and the message names `zoe migrate`. This build has every mechanism of format 5. A store whose revert of a pack stopped fails every open but the one of `zoe pack --revert`, and the message names `zoe pack --revert`. The rows of a fork open the store as a fork (see `zoe fork`).
+An open of a store of `ZOE format 5`, `ZOE format 4` or `ZOE format 3` by this build fails, and the message names `zoe migrate`. This build has every mechanism of format 5, and not the vectors of format 6: an open of a store that holds the table `vectors` fails, and the message names the vectors. A store whose revert of a pack stopped fails every open but the one of `zoe pack --revert`, and the message names `zoe pack --revert`. The rows of a fork open the store as a fork (see `zoe fork`).
 
 | Argument | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `STORE` | `ZOE_PATH` | necessary | The directory of the store. |
 
-The command takes no key. It reads the row `format` first, so a store of format 5, encrypted or not, is current.
+The command takes no key. It reads the row `format` first, so a store of format 6, encrypted or not, is current, and it moves an encrypted store of format 5 without its key.
 
 ## `zoe fork`
 
