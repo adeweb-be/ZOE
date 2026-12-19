@@ -238,6 +238,7 @@ impl Client {
     /// the server refuses the client.
     fn connect(addr: SocketAddr, cert: &str, key: &str) -> io::Result<Client> {
         let certs = certs();
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut roots = RootCertStore::empty();
         roots
