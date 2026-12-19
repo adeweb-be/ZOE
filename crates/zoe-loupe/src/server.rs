@@ -23,9 +23,11 @@
 //! connection.
 //!
 //! With the admin address of the server ([`Server::with_admin`]), the dry
-//! run of an edit also reads the lock table of the admin port, and names
-//! each transaction that holds a lock on the object.
+//! run of an edit or of a plan and the preview of an undo also read the
+//! lock table of the admin port, once, and name each transaction that
+//! holds a lock that the commit waits for.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::net::ToSocketAddrs;
 use std::path::PathBuf;
@@ -37,13 +39,14 @@ use rmpv::Value;
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
 use zoe_client::{Address, Client, Endpoint, Error as ClientError, Options, Tls, TlsOptions};
-use zoe_core::{CurrentRecord, Oid, RecordInfo, Tid, ZoeError};
+use zoe_core::{CurrentRecord, Flavour, Oid, RecordInfo, Tid, ZoeError};
 use zoe_wire::class::{MULTIPLE_UNDO_ERRORS, POS_KEY_ERROR, VALUE_ERROR};
-use zoe_wire::extension::SEQUENCES;
+use zoe_wire::extension::{KV, SEQUENCES};
 use zoe_wire::{p64, u64_of};
 
 use crate::admin::{Admin, DRY_RUN_WAIT, Lock};
 use crate::model::{Revision, note};
+use crate::reindex::{REINDEX_MARKER, REINDEX_NAMESPACE, ReindexQueue};
 use crate::report::{REQUEST_METHOD, RequestRow, RequestRows, Requests, is_get};
 use crate::source::{Commit, Commits, Source, Transactions};
 use crate::space::Growth;
@@ -250,20 +253,43 @@ impl Server {
         self.admin.as_ref()
     }
 
-    /// Return the locks that the voted transactions hold on `oid`, as the
-    /// admin port lists them. Without the admin address, return `None`.
-    /// A read that fails, or that waits more than `DRY_RUN_WAIT` for its
-    /// reply, gives the text of its error.
-    pub(crate) fn locks_on(&self, oid: Oid) -> std::result::Result<Option<Vec<Lock>>, String> {
+    /// Return the locks that the voted transactions hold on the objects
+    /// `oids`, as the admin port lists them: in oid order, then in the
+    /// order of the connections. The call reads the lock table once.
+    /// Without the admin address, return `None`. A read that fails, or that
+    /// waits more than `DRY_RUN_WAIT` for its reply, gives the text of its
+    /// error.
+    pub(crate) fn locks_on(&self, oids: &[Oid]) -> std::result::Result<Option<Vec<Lock>>, String> {
         let Some(admin) = self.admin.as_ref() else {
             return Ok(None);
         };
         let locks = admin
             .locks_within(DRY_RUN_WAIT)
             .map_err(|error| error.to_string())?;
+        let oids: BTreeSet<Oid> = oids.iter().copied().collect();
         Ok(Some(
-            locks.into_iter().filter(|lock| lock.oid == oid).collect(),
+            locks
+                .into_iter()
+                .filter(|lock| oids.contains(&lock.oid))
+                .collect(),
         ))
+    }
+
+    /// Return the reindex queue of `zoe.plone` of the store: `kv_get` of
+    /// its marker. A server that did not accept the extension `kv` has no
+    /// queue, and gets no call.
+    pub(crate) fn reindex_queue(&self) -> Result<Option<ReindexQueue>> {
+        if !self.client.extensions().iter().any(|name| name == KV) {
+            return Ok(None);
+        }
+        let marker = self
+            .call(move |client| async move {
+                client
+                    .kv_get(Flavour::Durable, REINDEX_NAMESPACE, REINDEX_MARKER)
+                    .await
+            })
+            .map_err(|error| self.failure(error))?;
+        Ok(marker.map(|value| ReindexQueue::from_marker(&value)))
     }
 
     /// Pack the store with the ZEO call `pack` at `time`, in seconds since
@@ -783,14 +809,16 @@ fn run<T: Send + 'static>(
 }
 
 /// Return the options of the client for `settings`. The client declares
-/// the extension `sequences` and calls none of its methods: `zoe serve`
-/// accepts it, and a classic ZEO server refuses the declaration, so the
-/// client tells them apart.
+/// the extensions `sequences` and `kv`: `zoe serve` accepts them, and a
+/// classic ZEO server refuses the declaration, so the client tells them
+/// apart. It calls no method of `sequences`. It calls `kv_get` for the
+/// marker of the reindex queue of `zoe.plone`, and `kv_set` for the keys
+/// of the queue in a commit of the editor.
 fn client_options(settings: &Settings) -> Options {
     Options {
         read_only: settings.read_only,
         read_only_fallback: true,
-        extensions: vec![SEQUENCES.to_owned()],
+        extensions: vec![SEQUENCES.to_owned(), KV.to_owned()],
         client_label: Some(CLIENT_LABEL.to_owned()),
     }
 }
@@ -943,8 +971,9 @@ mod tests {
         };
         assert!(client_options(&settings).read_only);
         assert_eq!(options.client_label.as_deref(), Some("loupe"));
-        // The declaration only tells `zoe serve` from a classic server.
-        assert_eq!(options.extensions, [SEQUENCES]);
+        // The declaration tells `zoe serve` from a classic server, and
+        // gives the calls of the reindex queue.
+        assert_eq!(options.extensions, [SEQUENCES, KV]);
     }
 
     #[test]

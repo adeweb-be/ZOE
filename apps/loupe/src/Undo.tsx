@@ -1,7 +1,7 @@
 // The undo of a transaction in expert mode: the preview of each object of
-// the transaction, the description and the undo. A transaction at or
-// before the last pack, and a transaction with an object that fails, show
-// why and have no undo button.
+// the transaction, the locks of other clients on them, the description and
+// the undo. A transaction at or before the last pack, and a transaction
+// with an object that fails, show why and have no undo button.
 
 import { useEffect, useState } from "react";
 
@@ -15,6 +15,7 @@ import {
   type UndoPreview,
 } from "./api";
 import { t } from "./i18n";
+import { LockList } from "./Locks";
 
 interface Props {
   /** The tid of the transaction to undo. */
@@ -168,6 +169,16 @@ export function UndoDialog({
                         ))}
                       </tbody>
                     </table>
+                    <LockList
+                      locks={preview.locks}
+                      error={preview.locks_error}
+                      prefix="undo"
+                      messages={{
+                        none: "undo.noLock",
+                        locked: "undo.locked",
+                        error: "undo.lockError",
+                      }}
+                    />
                     {fails ? (
                       <p className="error" data-testid="undo-fails">
                         {t("undo.failsNote")}

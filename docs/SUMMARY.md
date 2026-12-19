@@ -100,6 +100,7 @@
   - [0069. Versioning from history: a version is a record of the object, marked for pack](adr/0069-versioning-from-history.md)
     - [0051. The version of an edit in a transaction of its own](adr/0051-the-version-of-an-edit-in-a-transaction-of-its-own.md)
     - [0053. The lock of an edit](adr/0053-the-lock-of-an-edit.md)
+  - [0070. The commit of a connection reads the states that its transaction wrote](adr/0070-the-commit-of-a-connection-reads-the-states-that-its-transaction-wrote.md)
   - [0071. Passages and vectors: the passages of a text delta, their vectors in the key space `vectors`, the follower of the vectors, and ZOE format 6](adr/0071-passages-and-vectors.md)
 
 # Reference

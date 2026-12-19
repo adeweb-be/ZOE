@@ -1,6 +1,6 @@
 # 0071. Passages and vectors: the passages of a text delta, their vectors in the key space `vectors`, the follower of the vectors, and ZOE format 6
 
-Status: proposed. Card ZOE-390, a spike (finding: `docs/spikes/passages-and-vectors.md`; prototype: branch `spike/ZOE-390` at `b0d09190`). This record gives the data model of the passages and of their vectors (F21, "Retrieval, `zoe-vectors`", items 1, 2 and 5, and the row `builtin` of its table of backends), the follower that puts the vectors, and the section of `ZOE format 6`. It records the decisions Q1 (b), Q2 (a), Q6 (a) and Q8 (a) of the plan of phase 8 (#850). It changes the data model (the key space `vectors`, tag 6, and a format name) and pack, two red zones. It amends:
+Status: accepted. The human took the recommendation of each open point on #850. Card ZOE-390, a spike (finding: `docs/spikes/passages-and-vectors.md`; prototype: branch `spike/ZOE-390` at `b0d09190`). This record gives the data model of the passages and of their vectors (F21, "Retrieval, `zoe-vectors`", items 1, 2 and 5, and the row `builtin` of its table of backends), the follower that puts the vectors, and the section of `ZOE format 6`. It records the decisions Q1 (b), Q2 (a), Q6 (a) and Q8 (a) of the plan of phase 8 (#850). It changes the data model (the key space `vectors`, tag 6, and a format name) and pack, two red zones. It amends:
 
 - ADR 0030: the version 5 of a dump (section 10);
 - ADR 0063: the reads of a fork, its scrub and its verify, and the move of a fork by `zoe migrate` (section 9, "What format 6 declares");
@@ -9,7 +9,7 @@ Status: proposed. Card ZOE-390, a spike (finding: `docs/spikes/passages-and-vect
 - ADR 0066, sections 1 and 8: the vectors do not go into a retention window, and their rows count toward `pack-step` (section 8);
 - ADR 0067, section 3: the order of the refusals only ("What format 6 declares").
 
-It adds a public Python API: the settings of the durable namespace `zoe.vectors`. It changes no wire message: the calls that read vectors are ZOE-392 and ZOE-402. The section "Open points" lists what the human decides at the acceptance.
+It adds a public Python API: the settings of the durable namespace `zoe.vectors`. It changes no wire message: the calls that read vectors are ZOE-392 and ZOE-402. The section "Open points" lists what the human decided at the acceptance.
 
 ## Context
 
@@ -256,7 +256,7 @@ So the operator takes a new full dump, in a new directory, after each pass that 
 
 ## Open points
 
-The human decides these at the acceptance. Each has a recommendation; the declaration below follows the recommendations.
+The human took the recommendation of each point at the acceptance. The declaration below follows them.
 
 1. **The encodings that format 6 declares.** (a) float32 only. (b) float32 and float16. (c) float32, float16 and int8 with a scale. Recommended: (c). The cost is not the same both ways: an encoding that format 6 declares costs a decoder and its tests in ZOE-397; an encoding that it leaves out costs another format name, a step of `zoe migrate` and a move of the fixtures when a site wants it. float16 halves the table at every dimension; int8 takes a third of float16 at 1,024 components (1,414 bytes of pages for each passage, against 4,242). The builtin backend and a Qdrant collection read the same stored values, so their agreement (G2) does not depend on the encoding. The stub of the spike cannot measure the quality of a model with float16 or int8: ZOE-391 and ZOE-392 do, with the model of the runs, before a site sets `i8`. With (b), the declaration loses the encoding 3; with (a), also the encoding 2.
 2. **The default encoding of the policy.** float16 (recommended) or float32. A setting, not a format choice.
