@@ -738,6 +738,7 @@ fn a_stop_of_the_server_ends_the_sessions_within_the_shutdown_timeout() {
 /// with the client certificate `client` of `certs`, or none. Return what
 /// the listener answered, up to the first answer that holds `serverInfo`.
 fn initialize_over_tls(addr: SocketAddr, certs: &Path, client: Option<&str>) -> io::Result<String> {
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut roots = rustls::RootCertStore::empty();
     for cert in CertificateDer::pem_file_iter(certs.join("server-ca.pem")).unwrap() {
