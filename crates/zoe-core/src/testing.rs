@@ -365,6 +365,16 @@ pub fn write_window_frame(store: &Store, key: &[u8], bytes: Option<&[u8]>) -> Re
     store.own_rows().write_window_stored(key, bytes)
 }
 
+/// Store `bytes` for the row `key` of `vectors` in place of the row, or
+/// remove the row for `None`. The write creates the table when the store
+/// has none, so the next open refuses the store: this build does not have
+/// the vectors. The hook first folds the whole write-ahead log. It checks
+/// nothing and changes no other row.
+pub fn write_vector_frame(store: &Store, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
+    store.fold()?;
+    store.own_rows().write_vector_stored(key, bytes)
+}
+
 /// Return the key of the message `index` of `topic` in the commit `tid`,
 /// in `outbox`.
 pub fn message_key(topic: &str, tid: Tid, index: u32) -> Vec<u8> {
@@ -466,10 +476,10 @@ pub fn write_previous_format(store: &Store) -> Result<()> {
     store.backend.write_previous_format_for_test()
 }
 
-/// Create the table `name` that `ZOE format 5` declares, empty, in
-/// `store`: `outbox`, `outbox_consumers`, `derivations`, `pack_window`,
-/// `pack_marks` or `pack_kept`. The hook checks nothing and changes no
-/// row. The open store keeps the state that it read at its open, so the
+/// Create the table `name` that `ZOE format 5` or `ZOE format 6`
+/// declares, empty, in `store`: `vectors`, `outbox`, `outbox_consumers`,
+/// `derivations`, `pack_window`, `pack_marks` or `pack_kept`. The hook
+/// checks nothing and changes no row. The open store keeps the state that it read at its open, so the
 /// change counts from the next open.
 pub fn create_table(store: &Store, name: &str) -> Result<()> {
     store.fold()?;
@@ -521,14 +531,14 @@ pub fn add_log_op(vfs: &MemVfs, op: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// The declarations of `ZOE format 5` and the codec of the frames, for the
-/// tests of the format (ADR 0067).
+/// The declarations of `ZOE format 5` and `ZOE format 6` and the codec of
+/// the frames, for the tests of the format (ADR 0067, ADR 0071).
 pub mod format {
     pub use crate::format::declared::{self, Declared, Held, Mechanism};
     pub use crate::format::{
-        FLAG_SEALED, FORMAT_3_NAME, FORMAT_4_NAME, FORMAT_NAME, Frame, FrameError, HEADER_LEN,
-        KeySpace, MAIN_BRANCH, decode_frame, encode_frame, encode_kv_ephemeral, fork, kv_key,
-        outbox, record_key, seal, txn_key, window,
+        FLAG_SEALED, FORMAT_3_NAME, FORMAT_4_NAME, FORMAT_5_NAME, FORMAT_NAME, Frame, FrameError,
+        HEADER_LEN, KeySpace, MAIN_BRANCH, decode_frame, encode_frame, encode_kv_ephemeral, fork,
+        kv_key, outbox, record_key, seal, txn_key, vectors, window,
     };
 }
 

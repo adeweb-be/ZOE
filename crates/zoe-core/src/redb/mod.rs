@@ -25,9 +25,10 @@
 //! creates an overlay (`initialise_fork`, ADR 0063), the table
 //! `derivations` at the first put of a derivation (`derivation`), `outbox`
 //! at the first message and `outbox_consumers` at the first subscribe
-//! (`outbox`). An open refuses a store that holds a declaration of another
-//! mechanism, after the row `format` and before any other read
-//! (`declared`). An open of an overlay reads its fork rows, and checks
+//! (`outbox`). `ZOE format 6` declares the table `vectors` (ADR 0071),
+//! which this backend never writes. An open refuses a store that holds a
+//! declaration of a mechanism that the build does not have, after the row
+//! `format` and before any other read (`declared`). An open of an overlay reads its fork rows, and checks
 //! each frame against the branch id of `fork_branch`. The row `encryption`
 //! (ADR 0065) holds the data key of an encrypted store: `initialise`
 //! writes it with the row `format`, and each open reads it before any
@@ -501,13 +502,14 @@ impl RedbBackend {
 
     /// Open the store in `db` and check its format.
     ///
-    /// The open reads the row `format` first. A store of `FORMAT_4_NAME` or
-    /// of `FORMAT_3_NAME` fails with `Format`, and the message names `zoe
-    /// migrate`. With `migrating`, such a store opens. Any other format name
-    /// fails the open with `Format`. Then the open refuses a store that
-    /// holds a declaration of format 5 whose mechanism this build does not
-    /// have (`declared`), with `Format` that names the mechanism, before it
-    /// reads any other row.
+    /// The open reads the row `format` first. A store of `FORMAT_5_NAME`,
+    /// `FORMAT_4_NAME` or `FORMAT_3_NAME` fails with `Format`, and the
+    /// message names `zoe migrate`. With `migrating`, a store of format 4
+    /// or 3 opens. Any other format name fails the open with `Format`. Then
+    /// the open refuses a store that holds a declaration whose mechanism
+    /// this build does not have (`declared`), with `Format` that names the
+    /// mechanism, before it reads any other row. So every open refuses a
+    /// store that holds the table `vectors`.
     ///
     /// The open reads the header of each retention window (ADR 0066,
     /// section 3). A header that does not read fails it with `Format`,
@@ -543,8 +545,11 @@ impl RedbBackend {
                 Ok(meta.get(key).map_err(backend)?.map(|v| v.value().to_vec()))
             };
             let format_name = read(META_FORMAT)?.unwrap_or_default();
-            let older = [format::FORMAT_4_NAME, format::FORMAT_3_NAME].contains(&&format_name[..]);
-            if older && !migrating {
+            // The step from format 5 opens no store: `Store::migrate_in`
+            // writes the name alone.
+            let folded = [format::FORMAT_4_NAME, format::FORMAT_3_NAME].contains(&&format_name[..]);
+            let older = folded || format_name == format::FORMAT_5_NAME;
+            if older && !(migrating && folded) {
                 return Err(ZoeError::Format(format!(
                     "{}: run `zoe migrate STORE` to move the store to {}",
                     String::from_utf8_lossy(&format_name),

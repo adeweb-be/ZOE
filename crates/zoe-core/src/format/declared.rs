@@ -1,9 +1,11 @@
-//! The declarations of `ZOE format 5` that make an open refuse a store
-//! (ADR 0067, section 3). This module is a red zone.
+//! The declarations of `ZOE format 5` and of `ZOE format 6` that make an
+//! open refuse a store (ADR 0067, section 3; ADR 0071, section "What
+//! format 6 declares"). This module is a red zone.
 //!
 //! A build without a mechanism never gives data from a row, a table, a
 //! frame or an op of that mechanism. This build has every mechanism of
-//! phase 7 (`Mechanism::built`). The open of a fork reads the fork rows
+//! phase 7, and not the vectors (`Mechanism::built`). The open of a fork
+//! reads the fork rows
 //! (`crate::fork::ForkInfo`), and every open reads the headers of the
 //! retention windows (`crate::redb`). A build that lacks a mechanism
 //! refuses every open of a store that holds a declared `meta` row, the
@@ -16,14 +18,14 @@
 //! Each declaration refuses the open by itself.
 //!
 //! The open reads the row `format` first. Then it checks `ROWS` in their
-//! order, then `MARKER`, then `TABLES` in the order of their tags. The
-//! first declaration of a mechanism that the build does not have gives
-//! the refusal.
+//! order, then `MARKER`, then the tables in the order of their tags:
+//! `VECTORS`, then `TABLES` (`tables`). The first declaration of a
+//! mechanism that the build does not have gives the refusal.
 
-use super::{FORMAT_NAME, KeySpace, fork, outbox, seal, window};
+use super::{FORMAT_5_NAME, FORMAT_NAME, KeySpace, fork, outbox, seal, vectors, window};
 
-/// A mechanism of phase 7. The card of each mechanism removes its
-/// refusal.
+/// A mechanism of phase 7 or of phase 8. The card of each mechanism
+/// removes its refusal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mechanism {
     /// Encryption at rest (ADR 0065).
@@ -40,6 +42,8 @@ pub enum Mechanism {
     Marks,
     /// The kept revisions (ADR 0066).
     KeptRevisions,
+    /// The vectors (ADR 0071).
+    Vectors,
 }
 
 impl Mechanism {
@@ -53,6 +57,16 @@ impl Mechanism {
             Mechanism::RetentionWindow => "the retention window",
             Mechanism::Marks => "the marks",
             Mechanism::KeptRevisions => "the kept revisions",
+            Mechanism::Vectors => "the vectors",
+        }
+    }
+
+    /// Return the name of the format that declares the mechanism: format 6
+    /// for the vectors, format 5 for each mechanism of phase 7.
+    pub const fn format(self) -> &'static [u8] {
+        match self {
+            Mechanism::Vectors => FORMAT_NAME,
+            _ => FORMAT_5_NAME,
         }
     }
 
@@ -122,7 +136,7 @@ impl Declared {
         };
         format!(
             "the store holds {what}, a declaration of {}, and this build does not have {}",
-            String::from_utf8_lossy(FORMAT_NAME),
+            String::from_utf8_lossy(self.mechanism.format()),
             self.mechanism.name()
         )
     }
@@ -147,8 +161,15 @@ pub const MARKER: Declared = Declared {
     mechanism: Mechanism::Forks,
 };
 
-/// The declared tables, with the key space of their frames, in the order
-/// of their tags.
+/// The table that format 6 declares, with the key space of its frames.
+/// Its tag comes before the tags of `TABLES`, so the open checks it first.
+pub const VECTORS: (Declared, KeySpace) = (
+    Declared::table(vectors::VECTORS, Mechanism::Vectors),
+    KeySpace::Vectors,
+);
+
+/// The tables that format 5 declares, with the key space of their frames,
+/// in the order of their tags.
 pub const TABLES: [(Declared, KeySpace); 6] = [
     (
         Declared::table(outbox::MESSAGES, Mechanism::Outbox),
@@ -175,6 +196,12 @@ pub const TABLES: [(Declared, KeySpace); 6] = [
         KeySpace::PackKept,
     ),
 ];
+
+/// Return every declared table, with the key space of its frames, in the
+/// order of the refusals: the order of their tags, `VECTORS` first.
+pub fn tables() -> impl Iterator<Item = (Declared, KeySpace)> {
+    std::iter::once(VECTORS).chain(TABLES)
+}
 
 /// Return the mechanism of the op `kind` of an entry of the log that
 /// format 5 declares: 10 a message, 11 a mark, 12 the removal of a mark.
