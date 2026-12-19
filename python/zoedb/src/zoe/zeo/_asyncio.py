@@ -333,6 +333,9 @@ class ClientStorage(ZEOClientStorage):
         self.read_sets_limit = limit
         if self.read_sets > 0:
             zodb.install_read_sets()
+        # The commit of a connection reads the states that its transaction
+        # wrote (ADR 0070).
+        zodb._install_commit_reads()
         super().__init__(*args, _client_factory=_client_factory, **kw)
 
     def notify_connected(self, conn, info):

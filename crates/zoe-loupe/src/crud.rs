@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use zoe_core::{Oid, Tid};
 use zoe_pickle::Node;
 
+use crate::admin::{EXCLUSIVE, Lock};
 use crate::diff::{self, Change};
 use crate::edit::value::{self, Typed};
 use crate::edit::{self, Edit};
@@ -35,7 +36,8 @@ use crate::reindex::ReindexQueue;
 use crate::snapshot::{Snapshot, strong_references};
 use crate::source::Source;
 use crate::write::{
-    BLOB_CLASS, Editor, check_commit, is_blob, read_queue, serialize_current, serialize_oids,
+    BLOB_CLASS, Editor, check_commit, is_blob, read_locks, read_queue, serialize_current,
+    serialize_oids,
 };
 use crate::{Error, Result, container, parse_oid, state};
 
@@ -339,6 +341,17 @@ pub struct PlanDryRun {
     pub notes: Vec<Note>,
     /// True for a plan with provisional oids.
     pub provisional: bool,
+    /// The locks that the voted transactions of the server hold on the
+    /// objects that the commit stores or deletes, and their exclusive
+    /// locks on the objects that it marks read-current, with their
+    /// holders, as the admin port lists them: in oid order. A commit waits
+    /// for them. `None` when the source cannot tell: a folder, a server
+    /// without its admin address, or a read of the lock table that failed
+    /// (see `locks_error`).
+    pub locks: Option<Vec<Lock>>,
+    /// The error of the read of the lock table, when it failed or gave no
+    /// reply within 5 seconds. The dry run itself does not fail.
+    pub locks_error: Option<String>,
     /// The reindex queue of `zoe.plone`, when the store holds its marker.
     /// The commit then stages the key of each object of the plan that it
     /// writes, and Plone reindexes those that the catalog of a site indexes
@@ -1078,9 +1091,9 @@ impl dyn Editor + '_ {
     }
 
     /// Return what a commit of `plan` would change: the diff of each
-    /// record that it stores, each deletion and each mark, and whether
-    /// another transaction changed an object of the plan since the plan
-    /// read it.
+    /// record that it stores, each deletion and each mark, whether another
+    /// transaction changed an object of the plan since the plan read it,
+    /// and on a server the locks of other clients that its vote waits for.
     pub fn dry_run_plan(&self, plan: &Plan) -> Result<PlanDryRun> {
         self.check_expert()?;
         let source: &dyn Source = self;
@@ -1150,6 +1163,7 @@ impl dyn Editor + '_ {
                 size: 0,
             });
         }
+        let (locks, locks_error) = plan_locks(self, plan);
         let (reindex, reindex_error) = read_queue(self);
         Ok(PlanDryRun {
             objects,
@@ -1159,6 +1173,8 @@ impl dyn Editor + '_ {
             rooted: plan.rooted,
             notes: plan.notes.clone(),
             provisional: plan.provisional,
+            locks,
+            locks_error,
             reindex,
             reindex_error,
         })
@@ -1175,6 +1191,27 @@ impl dyn Editor + '_ {
         check_provisional(plan)?;
         self.write_plan(plan, description)
     }
+}
+
+/// Return the locks of other clients that the vote of `plan` waits for,
+/// and the error of the read of the lock table. The call reads the lock
+/// table once, for the objects that the plan stores or deletes and the
+/// objects that it marks read-current. The vote takes an exclusive lock on
+/// each object that it writes, so each lock on it counts. It takes a
+/// shared lock on each object that it only marks, so only an exclusive
+/// lock on it counts.
+fn plan_locks(editor: &dyn Editor, plan: &Plan) -> (Option<Vec<Lock>>, Option<String>) {
+    let written: BTreeSet<Oid> = plan.written().collect();
+    let marked = plan.reads.iter().map(|&(oid, _)| oid);
+    let oids: Vec<Oid> = written.iter().copied().chain(marked).collect();
+    let (locks, error) = read_locks(editor, &oids);
+    let locks = locks.map(|locks| {
+        locks
+            .into_iter()
+            .filter(|lock| written.contains(&lock.oid) || lock.mode == EXCLUSIVE)
+            .collect()
+    });
+    (locks, error)
 }
 
 /// Refuse a plan with provisional oids.

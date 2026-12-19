@@ -4,13 +4,16 @@
 //! resume` ends the mode. `zoe admin subscribe`, `acknowledge` and
 //! `unsubscribe` act on a named consumer of the feed, and `zoe admin
 //! consumers` lists every consumer of the outbox of a storage (ADR 0064,
-//! section 5).
+//! section 5). `zoe admin clients` lists the registered connections of a
+//! storage, and `zoe admin locks` the locks of its voted transactions
+//! (ADR 0062, amendment of the clients and the lock table).
 //!
-//! The command sends `POST /admin/NAME`, or `GET /admin/consumers`, to the
-//! admin port, and prints the JSON object of the reply on stdout, byte for
-//! byte as the server sent it. A drain waits for its reply without a bound of time: the server
-//! bounds the drain. A reply other than 200 ends the command with 1, and
-//! its message names the error of the reply.
+//! The command sends `POST /admin/NAME`, or `GET /admin/NAME` for a read,
+//! to the admin port, and prints the JSON object of the reply on stdout,
+//! byte for byte as the server sent it. A drain waits for its reply
+//! without a bound of time: the server bounds the drain. A reply other
+//! than 200 ends the command with 1, and its message names the error of
+//! the reply.
 //!
 //! The console script of the wheel has no admin calls: its extension is
 //! built without the feature `serve`. There, the command fails with 1 and
@@ -55,6 +58,12 @@ enum AdminCommand {
     /// List every consumer of the outbox of a storage: the named consumers
     /// of the feed and the consumers of each topic, with their positions.
     Consumers(StorageTarget),
+    /// List the registered connections of a storage, each with its open
+    /// transaction and the state of that transaction.
+    Clients(StorageTarget),
+    /// List the locks of the voted transactions of a storage, in oid
+    /// order, each with its mode and its holder.
+    Locks(StorageTarget),
 }
 
 /// The server and the storage of a call.
@@ -70,7 +79,8 @@ struct Target {
     storage_name: Option<String>,
 }
 
-/// The server and the storage of a call on the consumers.
+/// The server and the storage of a call on one storage: a read, or a call
+/// on the consumers.
 #[derive(Debug, Args)]
 struct StorageTarget {
     /// The address of the admin port of the server, as HOST:PORT.
@@ -153,10 +163,9 @@ fn target(command: &AdminCommand) -> (String, &str) {
             return consumer_call("acknowledge", &args.target, tid);
         }
         AdminCommand::Unsubscribe(target) => return consumer_call("unsubscribe", target, None),
-        AdminCommand::Consumers(target) => {
-            let storage = super::feed::client::encode(&target.storage_name);
-            return (format!("/admin/consumers?storage={storage}"), &target.admin);
-        }
+        AdminCommand::Consumers(target) => return read("consumers", target),
+        AdminCommand::Clients(target) => return read("clients", target),
+        AdminCommand::Locks(target) => return read("locks", target),
     };
     let mut parameters = Vec::new();
     if let Some(storage) = &target.storage_name {
@@ -171,6 +180,14 @@ fn target(command: &AdminCommand) -> (String, &str) {
         path.push_str(&parameters.join("&"));
     }
     (path, &target.admin)
+}
+
+/// Return the path and the query of the read `name` of the storage of
+/// `target`, and the address of the admin port.
+#[cfg(feature = "serve")]
+fn read<'a>(name: &str, target: &'a StorageTarget) -> (String, &'a str) {
+    let storage = super::feed::client::encode(&target.storage_name);
+    (format!("/admin/{name}?storage={storage}"), &target.admin)
 }
 
 /// Return the path and the query of the call `name` on the consumer of
@@ -198,8 +215,12 @@ fn consumer_call<'a>(
 #[cfg(feature = "serve")]
 fn method(command: &AdminCommand) -> &'static str {
     match command {
-        AdminCommand::Consumers(_) => "GET",
-        _ => "POST",
+        AdminCommand::Consumers(_) | AdminCommand::Clients(_) | AdminCommand::Locks(_) => "GET",
+        AdminCommand::Drain(_)
+        | AdminCommand::Resume(_)
+        | AdminCommand::Subscribe(_)
+        | AdminCommand::Acknowledge(_)
+        | AdminCommand::Unsubscribe(_) => "POST",
     }
 }
 
@@ -438,5 +459,25 @@ mod tests {
             .is_err()
         );
         assert!(path(&["consumers", "--admin", "host:1", "--consumer", "m"]).is_err());
+    }
+
+    #[test]
+    fn a_read_of_the_table_of_the_clients_names_one_storage() {
+        for call in ["clients", "locks"] {
+            assert_eq!(
+                parsed(&[call, "--admin", "host:1"]).unwrap(),
+                (format!("/admin/{call}?storage=1"), "host:1".to_owned())
+            );
+            assert_eq!(
+                parsed(&[call, "--admin", "host:1", "--storage-name", "a b"])
+                    .unwrap()
+                    .0,
+                format!("/admin/{call}?storage=a%20b")
+            );
+            let command = Command::try_parse_from(["admin", call, "--admin", "host:1"]).unwrap();
+            assert_eq!(method(&command.command), "GET");
+            assert!(parsed(&[call, "--admin", "host:1", "--timeout", "5"]).is_err());
+            assert!(parsed(&[call, "--admin", "host:1", "--consumer", "m"]).is_err());
+        }
     }
 }

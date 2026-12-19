@@ -74,4 +74,7 @@ The records merge by theme. In a theme, one record holds the current decision, a
 | [0067](0067-zoe-format-5.md) | ZOE format 5: every row, table, tag, flag and stored form of phase 7, declared at once | accepted | |
 | [0068](0068-replay.md) | Replay: the read set of a transaction, the record of a conflict, and `zoe replay` | accepted | |
 | [0069](0069-versioning-from-history.md) | Versioning from history: a version is a record of the object, marked for pack | accepted | Versioned saves |
-| [0073](0073-the-vector-index-and-hybrid-search.md) | The vector index and hybrid search: the trait `VectorIndex`, the backends `builtin` and `qdrant`, the vector clause of `catalog_query`, the fusion by reciprocal rank, and `@search` | proposed | |
+| [0070](0070-the-commit-of-a-connection-reads-the-states-that-its-transaction-wrote.md) | The commit of a connection reads the states that its transaction wrote | accepted | |
+| [0071](0071-passages-and-vectors.md) | Passages and vectors: the passages of a text delta, their vectors in the key space `vectors`, the follower of the vectors, and ZOE format 6 | accepted | |
+| [0072](0072-the-embedding-providers.md) | The embedding providers: the trait, the endpoint and the opt-in of a remote host, the local ONNX provider behind the flag `onnx`, and the model of the runs | accepted | |
+| [0073](0073-the-vector-index-and-hybrid-search.md) | The vector index and hybrid search: the trait `VectorIndex`, the backends `builtin` and `qdrant`, the vector clause of `catalog_query`, the fusion by reciprocal rank, and `@search` | accepted | |

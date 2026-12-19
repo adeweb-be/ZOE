@@ -746,6 +746,8 @@ mod tests {
                     reason: None,
                 })
                 .collect(),
+            locks: None,
+            locks_error: None,
         }
     }
 
