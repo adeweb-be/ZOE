@@ -2,6 +2,13 @@
 //! tools, the prompts and the tail of each storage over MCP with
 //! streamable HTTP, through `zoe_mcp::Http`.
 //!
+//! The content tools (ADR 0074) answer their plans on the mirrors of the
+//! hub of each storage, as `catalog_query` does, without the wire, within
+//! `catalog-wait`. They read the live text of a row with
+//! `Store::text_before`, and the keys of a namespace with `Store::kv_get`
+//! and `Store::kv_scan`. With `--mcp-principal`, each session runs as that
+//! principal and gets only the content tools.
+//!
 //! The tools read the stores that the server holds open, through weak
 //! references, on the blocking pool of the runtime, never in the hub. The
 //! tail reads the watch of the hub and the store (`feed::tail`). The ZEO
@@ -36,9 +43,12 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use rmpv::Value;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use zoe_mcp::{Http, HttpSettings, Observer, OpenStorage};
+use zoe_catalog::{Wire, encode_reply, split_text, split_vector};
+use zoe_core::{Flavour, Oid, Store, Tid};
+use zoe_mcp::{Catalogs, Http, HttpSettings, Observer, OpenStorage, Pairs, Principal};
 
 use super::Error;
 use crate::feed::tail::Tails;
@@ -90,17 +100,90 @@ impl Observer for Counts {
             metrics.add_mcp_call(tool);
         }
     }
+
+    fn denied(&self, storage: &str, reason: &str) {
+        if let Some((_, metrics)) = self.storages.iter().find(|(name, _)| name == storage) {
+            metrics.add_mcp_denied(reason);
+        }
+    }
+}
+
+/// The catalog of a storage of the server, for the content tools: the
+/// mirrors of its hub and its store. It holds the store only while a call
+/// runs.
+struct Hosted(Exported);
+
+impl Hosted {
+    /// Return the store, or the text of an error when it closed.
+    fn store(&self) -> Result<Arc<Store>, String> {
+        self.0
+            .store
+            .upgrade()
+            .ok_or_else(|| "the store closed".to_owned())
+    }
+}
+
+impl Catalogs for Hosted {
+    fn published(&self) -> Result<Tid, String> {
+        Ok(self.0.hub.published())
+    }
+
+    fn query(&self, catalog: Oid, before: Tid, plan: Value) -> Result<Value, String> {
+        let plan = Wire::from_value(&plan)?;
+        if self.store()?.is_encrypted() {
+            // An encrypted store has no text index and no vector index.
+            let (rest, text) = split_text(&plan).map_err(|e| format!("{e:?}"))?;
+            let (_, vector) = split_vector(&rest, text.is_some());
+            if text.is_some() || vector.is_some() {
+                return Err("an encrypted store has no text index and no vector index".to_owned());
+            }
+        }
+        let Some(mirrors) = self.0.hub.follower() else {
+            return Err("the store has no registration key".to_owned());
+        };
+        let answer = mirrors.query_wire(catalog.0, before.0, &plan)?;
+        crate::protocol::catalog::log(mirrors);
+        Ok(encode_reply(before.0, &answer).into_value())
+    }
+
+    fn text(
+        &self,
+        catalog: Oid,
+        index: &str,
+        rid: i32,
+        before: Tid,
+    ) -> Result<Option<String>, String> {
+        let text = self
+            .store()?
+            .text_before(catalog, index, rid, before)
+            .map_err(|e| e.to_string())?;
+        Ok(text.map(|live| live.text))
+    }
+
+    fn kv_get(&self, name: &str, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        self.store()?
+            .kv_get(Flavour::Durable, name, key)
+            .map_err(|e| e.to_string())
+    }
+
+    fn kv_scan(&self, name: &str, start: Option<&[u8]>, limit: u64) -> Result<Pairs, String> {
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        self.store()?
+            .kv_scan(Flavour::Durable, name, start, None, limit)
+            .map_err(|e| e.to_string())
+    }
 }
 
 /// Return the MCP server of the storages of `exported`, in their order.
 /// Take any `Host` header when `loopback` is false: the client CA then
-/// guards the listener.
-pub(super) fn http(exported: Vec<Exported>, loopback: bool) -> Http {
+/// guards the listener. With `principal`, each session runs as it.
+pub(super) fn http(exported: Vec<Exported>, loopback: bool, principal: Option<Principal>) -> Http {
     let open = exported
         .iter()
         .map(|storage| OpenStorage {
             name: storage.name.clone(),
             store: storage.store.clone(),
+            catalogs: Some(Arc::new(Hosted(storage.clone())) as Arc<dyn Catalogs>),
         })
         .collect();
     let counts = Counts {
@@ -117,6 +200,7 @@ pub(super) fn http(exported: Vec<Exported>, loopback: bool) -> Http {
             keep_alive: KEEP_ALIVE,
             any_host: !loopback,
             observer: Some(Arc::new(counts)),
+            principal,
         },
     )
 }

@@ -80,7 +80,11 @@
 //!   to a storage. The listener counts them in the metrics of its first
 //!   storage, and the gauge gives the sum of all the storages.
 //! - `zoe_mcp_calls_total{tool}`: the calls of each tool of the MCP
-//!   listener on the storage.
+//!   listener on the storage, the content tools included.
+//! - `zoe_mcp_denied_total{reason}`: the refusals of the MCP listener on
+//!   the storage (ADR 0074, section 13): `ops_tool`, an ops tool, a prompt
+//!   or the tail in a session with a principal; `filter`, a filter outside
+//!   the list; `not_visible`, a path whose row the principal does not see.
 //! - `zoe_vector_search_latency_seconds{backend, way}`: the time of the
 //!   vector side of each query, by backend and by the way that it took
 //!   (ADR 0073, section 10).
@@ -277,6 +281,8 @@ pub(crate) struct Metrics {
     pub(crate) mcp_sessions: AtomicU64,
     /// The calls of the tools of the MCP listener on the storage, by tool.
     mcp_calls: Mutex<BTreeMap<String, u64>>,
+    /// The refusals of the MCP listener on the storage, by reason.
+    mcp_denied: Mutex<BTreeMap<String, u64>>,
     /// The time of the vector side of each query, by way of `builtin`.
     vector_latency: [Histogram; 3],
     /// The vector searches that failed, by reason.
@@ -330,6 +336,28 @@ impl Metrics {
     /// Return the calls of each tool of the MCP listener.
     fn mcp_calls(&self) -> BTreeMap<String, u64> {
         self.mcp_calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Count a refusal of the reason `reason` of the MCP listener.
+    pub(crate) fn add_mcp_denied(&self, reason: &str) {
+        let mut counts = self
+            .mcp_denied
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match counts.get_mut(reason) {
+            Some(count) => *count += 1,
+            None => {
+                counts.insert(reason.to_owned(), 1);
+            }
+        }
+    }
+
+    /// Return the refusals of each reason of the MCP listener.
+    fn mcp_denied(&self) -> BTreeMap<String, u64> {
+        self.mcp_denied
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -468,6 +496,7 @@ impl Default for Metrics {
             pack_steps: AtomicU64::new(0),
             mcp_sessions: AtomicU64::new(0),
             mcp_calls: Mutex::new(BTreeMap::new()),
+            mcp_denied: Mutex::new(BTreeMap::new()),
             vector_latency: BUILTIN_WAYS.map(|_| Histogram::new(SECONDS)),
             vector_failures: Default::default(),
         }
@@ -1042,6 +1071,19 @@ pub(crate) fn render(storages: &[Exported]) -> String {
             let _ = writeln!(out, "{name}{{{labels},tool=\"{tool}\"}} {n}");
         }
     }
+    let name = "zoe_mcp_denied_total";
+    head(
+        &mut out,
+        name,
+        "counter",
+        "The number of refusals of the MCP listener on the storage, by reason.",
+    );
+    for (storage, labels) in &storages {
+        for (reason, n) in storage.metrics.mcp_denied() {
+            let reason = escape(&reason);
+            let _ = writeln!(out, "{name}{{{labels},reason=\"{reason}\"}} {n}");
+        }
+    }
     vectors(&mut out, &storages);
     out
 }
@@ -1199,14 +1241,19 @@ mod tests {
         one.metrics.mcp_sessions.fetch_add(2, Ordering::Relaxed);
         one.metrics.add_mcp_call("history");
         one.metrics.add_mcp_call("history");
+        one.metrics.add_mcp_denied("filter");
         one.metrics
             .observe_vector(Observation::Answered(Way::Graph, 0.002));
         one.metrics.observe_vector(Observation::Failed("lag"));
         let text = render(&[one, exported("a\"b")]);
-        assert_eq!(text.matches("# TYPE ").count(), 47);
+        assert_eq!(text.matches("# TYPE ").count(), 48);
         assert!(text.contains("zoe_mcp_sessions 2\n"), "{text}");
         assert!(
             text.contains("zoe_mcp_calls_total{storage=\"1\",tool=\"history\"} 2\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("zoe_mcp_denied_total{storage=\"1\",reason=\"filter\"} 1\n"),
             "{text}"
         );
         assert!(

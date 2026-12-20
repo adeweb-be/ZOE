@@ -1048,6 +1048,25 @@
         tls-cert and tls-client-ca.
       </description>
     </key>
+    <key name="mcp-principal" datatype="string">
+      <description>
+        The tokens of allowedRolesAndUsers of the principal of each session
+        of the MCP listener, separated by commas, such as Anonymous. Each
+        session then gets only the content tools. It needs mcp-listen.
+      </description>
+    </key>
+    <key name="mcp-principal-inactive" datatype="string">
+      <description>
+        If true, the principal of the MCP listener sees inactive content.
+        The default is false. It needs mcp-principal.
+      </description>
+    </key>
+    <key name="mcp-principal-history" datatype="string">
+      <description>
+        If true, the principal of the MCP listener reads a tid before the
+        last published tid. The default is false. It needs mcp-principal.
+      </description>
+    </key>
     <key name="feed-connections" datatype="string">
       <description>
         The most streams of the feed that the admin port serves at once,

@@ -149,6 +149,9 @@ Serve stores with the ZEO 6 msgpack protocol until SIGTERM or SIGINT, each store
 | `--listen ADDRESS` | `ZOE_LISTEN` | `127.0.0.1:8100` | The address of the ZEO port: `HOST:PORT` with an IP address, or the path of a unix domain socket. A value with a `/` is a path, such as `./zeo.sock`. A port of 0 takes a free port. The server binds a relative path as it is, so the path must be shorter than 108 bytes. At its start, the server removes a socket file on which no process accepts connections, and fails when a process accepts there. At its stop, it removes its socket file. TLS needs `HOST:PORT`. |
 | `--admin-listen HOST:PORT` | `ZOE_ADMIN_LISTEN` | none: no admin port | The address of the admin port, an HTTP port with `/healthz`, `/readyz`, `/metrics` and `/feed` (see [Admin port, metrics and logs](metrics.md)). A port of 0 takes a free port. |
 | `--mcp-listen HOST:PORT` | `ZOE_MCP_LISTEN` | none: no MCP listener | The address of the MCP listener: the read-only ops tools, the prompts and the tail resource of `zoe mcp` for each storage, over MCP with streamable HTTP at the path `/mcp` (see [MCP tools](mcp.md#inside-zoe-serve)). A port of 0 takes a free port. The listener speaks TLS with `--tls-cert`, and checks the client certificates as the ZEO port does. An address that is not loopback needs `--tls-cert` and `--tls-client-ca`: without them, the command exits with 2 and creates no store. |
+| `--mcp-principal TOKENS` | `ZOE_MCP_PRINCIPAL` | none: the ops role | The principal of each session of the MCP listener: the tokens of `allowedRolesAndUsers` of one user of the sites, separated by commas, such as `Anonymous` or `user:ID,Member,Authenticated` (see [The principal](mcp.md#the-principal)). Each token is 1 to 256 bytes of UTF-8 with no control character. Each session then gets only the content tools. It needs `--mcp-listen`. |
+| `--mcp-principal-inactive[=BOOL]` | `ZOE_MCP_PRINCIPAL_INACTIVE` | `false` | The principal of the listener sees inactive content. It needs `--mcp-principal`. |
+| `--mcp-principal-history[=BOOL]` | `ZOE_MCP_PRINCIPAL_HISTORY` | `false` | The principal of the listener reads a tid before the last published tid, with the argument `as_of` of the content tools. It needs `--mcp-principal`. |
 | `--feed-connections STREAMS` | `ZOE_FEED_CONNECTIONS` | `32` | The most streams of `GET /feed` that the admin port serves at once, for all the storages together, 1 or more. A request past it gets 503 `busy`. A stream does not take one of the 64 connections of the probes. |
 | `--invalidation-queue-size TRANSACTIONS` | `ZOE_INVALIDATION_QUEUE_SIZE` | `100000` | The most transactions that `getInvalidations` covers. A client that reconnects further behind gets nil and verifies its cache. |
 | `--invalidation-age SECONDS` | `ZOE_INVALIDATION_AGE` | `0`, off | Past `--invalidation-queue-size`, `getInvalidations` also covers every transaction after the tid of a client when the time of that tid is less than this before the clock of the server, as the key `invalidation-age` of ZEO's `<zeo>` section. |
@@ -194,13 +197,15 @@ Serve stores with the ZEO 6 msgpack protocol until SIGTERM or SIGINT, each store
 
 ## `zoe mcp`
 
-Serve the read-only ops tools of a store to an agent, over MCP on stdin and stdout. stdout carries only MCP messages. The command ends with 0 when the client closes stdin. [MCP tools](mcp.md) lists the tools and the prompts.
+Serve the read-only ops tools of a store to an agent, over MCP on stdin and stdout. stdout carries only MCP messages. The command ends with 0 when the client closes stdin. [MCP tools](mcp.md) lists the tools and the prompts. Against a server, the session also gives the [content tools](mcp.md#the-content-tools) of the catalog of the storage, and `--principal` gives it only those.
 
 The command reads a store folder (`--path`) or a storage of a running server (`--server`), never both. The twins count: with `ZOE_PATH` set, `--server` is a usage error, so unset `ZOE_PATH` first.
 
 - With `--path`, the command opens the store for reads only and holds its lock. A store that does not open ends it with 1.
 - With `--server`, the command connects to a `zoe serve` or to a ZEO 6 server with msgpack, and registers read-only. It connects before the session: a connection that does not open, within 30 seconds, ends it with 1 and a message that names the address. The tool `verify` is a tool error there. When the connection closes later, the call that finds it closed is a tool error, and the next call connects again with the same options.
 - With `--server` and `--admin`, the session also gives the [tail resource](mcp.md#the-tail-resource) `zoe://tail/NAME` of the storage, from `GET /feed` on the admin port of the `zoe serve`.
+- With `--server`, the content tools read the catalog through a second connection that registers read-only and declares the extensions `catalog_query`, `text` and `kv`. A server that does not accept them, as a ZEO server, gives no content tool. Without `--principal`, the session lists them as Anonymous when the storage has a registered catalog at `initialize`.
+- With `--principal`, the session gets only the content tools, as that principal: no ops tool, no prompt and no tail.
 
 ```text
 zoe mcp --server 127.0.0.1:8100 --storage 1
@@ -218,6 +223,9 @@ zoe mcp --server 127.0.0.1:8100 --storage 1
 | `--tls-key FILE` | `ZOE_TLS_KEY` | in `--tls-cert` | The private key of `--tls-cert`, PEM, when the file of `--tls-cert` does not hold it. It needs `--tls-cert`. |
 | `--tls-ca FILE` | `ZOE_TLS_CA` | the CA certificates of the system | The CA certificates that the certificate of the server must chain to, PEM: a file or a directory, as the key `authenticate` of the `<ssl>` section of ZEO. It does not go with `--path`. |
 | `--admin HOST:PORT` | `ZOE_ADMIN` | none: no tail | The address of the admin port of the server, the `--admin-listen` of `zoe serve`. The session then gives the resource `zoe://tail/NAME` of the storage of `--storage`: the newest 100 messages of `GET /feed`, and a notification after each commit, at most one per second. The admin port stays plain HTTP. It needs `--server`. |
+| `--principal TOKENS` | `ZOE_PRINCIPAL` | none: the ops role | The principal of the session: the tokens of `allowedRolesAndUsers` of one user of the sites, separated by commas, such as `Anonymous` or `user:ID,Member,Authenticated` (see [The principal](mcp.md#the-principal)). Each token is 1 to 256 bytes of UTF-8 with no control character; an empty list or an empty token is a usage error. The session then gets only the content tools. It needs `--server`, and with `--path` it is a usage error. |
+| `--principal-inactive[=BOOL]` | `ZOE_PRINCIPAL_INACTIVE` | `false` | The principal sees inactive content: the rows whose effective range does not hold the time of the call. It needs `--principal`. |
+| `--principal-history[=BOOL]` | `ZOE_PRINCIPAL_HISTORY` | `false` | The principal reads a tid before the last published tid, with the argument `as_of` of the content tools. The rights stay those of the last published tid. It needs `--principal`. |
 
 `ZOE_STORAGE`, `ZOE_TLS_CERT` and `ZOE_TLS_KEY` are twins of `zoe serve` too, with another meaning there: give them to one command only.
 

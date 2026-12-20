@@ -14,15 +14,25 @@ http-body-util.workspace = true
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["service", "tokio"] }
 rmcp.workspace = true
+# The plans and the replies of the catalog mirrors (ADR 0059).
+rmpv.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-util.workspace = true
+tracing.workspace = true
+# The connection of the content tools to a server: `catalog_query`,
+# `text_info`, `kv_get` and `kv_scan`.
+zoe-client.workspace = true
 zoe-convert.workspace = true
 zoe-core.workspace = true
 zoe-loupe.workspace = true
 zoe-pickle.workspace = true
+# The policy of the vectors of a catalog and the cut of its passages
+# (ADR 0071).
+zoe-vectors.workspace = true
+zoe-wire.workspace = true
 
 [dev-dependencies]
 # The client of rmcp over streamable HTTP, for the tests of `Http`.

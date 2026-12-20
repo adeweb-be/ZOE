@@ -30,8 +30,10 @@
 //! stores close.
 //!
 //! With [`ServeOptions::mcp_listen`], the server also serves the read-only
-//! ops tools of `zoe mcp` over MCP with streamable HTTP, on the stores that
-//! it holds open.
+//! ops tools of `zoe mcp` and the content tools over MCP with streamable
+//! HTTP, on the stores that it holds open. With
+//! [`ServeOptions::mcp_principal`], each session gets only the content
+//! tools, as that principal.
 //!
 //! `options` holds the settings of a server, `listener` the ZEO port: its
 //! socket, the accept loop and the count of the connections, and `mcp` the
@@ -66,6 +68,8 @@ pub use options::{
     Address, DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_FRAME_SIZE, DEFAULT_SHUTDOWN_TIMEOUT, ServeOptions,
     StorageOptions,
 };
+/// The principal of the sessions of the MCP listener.
+pub use zoe_mcp::Principal;
 
 /// The last part of the shutdown timeout, in which a stop closes the
 /// connections that did not end and waits for their sessions. When the
@@ -423,7 +427,11 @@ impl Server {
         health.measured(exported.clone());
         let (mcp, mcp_server) = match mcp_listener {
             Some((listener, addr)) => {
-                let http = Arc::new(mcp::http(exported.clone(), addr.ip().is_loopback()));
+                let http = Arc::new(mcp::http(
+                    exported.clone(),
+                    addr.ip().is_loopback(),
+                    options.mcp_principal.clone(),
+                ));
                 runtime.spawn(mcp::serve(
                     listener,
                     Arc::clone(&http),

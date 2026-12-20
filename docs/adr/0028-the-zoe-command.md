@@ -108,3 +108,12 @@ Status: accepted. ADR 0065 decides it (sections 6, 7 and 12). It adds one subcom
 ## Amendment (ZOE-338): the key options of `zoe backup`
 
 Status: accepted. ADR 0065, sections 11 and 12, decides it. `zoe backup` writes the sealed dumps of an encrypted store, so it needs the key. It takes `--encryption-key-file PATH` and `--encryption-key-command COMMAND`, with the rules and the twins of items 2 and 3 of the amendment above. Without a key, a backup of an encrypted store fails with 1 and writes nothing. `zoe scrub`, `zoe migrate` and `zoe catalog rebuild-text` still take none; `zoe catalog rebuild-text` fails with 1 on an encrypted store, which has no text index.
+
+## Amendment (ZOE-405): the principal of `zoe mcp` and of the MCP listener
+
+Status: accepted. ADR 0074, sections 1, 2 and 14, decides it. It adds options, their twins and keys of the configuration file and of `<zoe-server>`. It changes no exit code, no report and no other option.
+
+1. **`zoe mcp`.** `--principal TOKENS` (`ZOE_PRINCIPAL`) gives the tokens of `allowedRolesAndUsers` of the principal of the session, separated by commas. It needs `--server`, and with `--path` it is a usage error. `--principal-inactive` (`ZOE_PRINCIPAL_INACTIVE`) and `--principal-history` (`ZOE_PRINCIPAL_HISTORY`) are booleans, false by default, and each needs `--principal`. An empty list, an empty token, a token of more than 256 bytes and a token with a control character are usage errors.
+2. **`zoe serve`.** `--mcp-principal TOKENS` (`ZOE_MCP_PRINCIPAL`, the key `mcp-principal`) gives the principal of each session of the MCP listener, and needs `--mcp-listen`. `--mcp-principal-inactive` (`ZOE_MCP_PRINCIPAL_INACTIVE`, `mcp-principal-inactive`) and `--mcp-principal-history` (`ZOE_MCP_PRINCIPAL_HISTORY`, `mcp-principal-history`) are booleans, false by default, and each needs `--mcp-principal`. The rule of a listener that is not on the loopback stays: TLS with a client CA.
+3. **The roles.** A session with a principal gets only the content tools `search`, `get_document`, `list_children` and `similar`. A session without one keeps the ops tools, the prompts and the tail, and gets the content tools as Anonymous when a storage has a registered catalog. `zoe mcp --path` gives no content tool.
+4. **The invariant.** "Every tool is read-only" of `zoe-mcp` becomes "no tool writes the store".
