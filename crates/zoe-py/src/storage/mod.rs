@@ -694,8 +694,10 @@ impl Storage {
     /// logger `zoe.storage` before it opens the store; it sends no request.
     /// Keys that do not agree raise `ValueError`, which names the key. A
     /// host that is not a loopback address without `embed_remote`, a key
-    /// file that does not read and an `https` endpoint without certificates
-    /// raise `StorageError`. `embed_timeout` is in seconds.
+    /// file that does not read, a model directory that does not read and an
+    /// `https` endpoint without certificates raise `StorageError`.
+    /// `embed_timeout` is in seconds. `embed_provider="onnx"` needs a build
+    /// of the extension with the feature `onnx`.
     ///
     /// The `vector_*` arguments give the vector indexes of the store (ADR
     /// 0073, section 5), as the `vector-*` keys of `<zoe>` do:
@@ -729,8 +731,9 @@ impl Storage {
         embed_model = None, embed_endpoint = None, embed_request_model = None,
         embed_token_file = None, embed_remote = None, embed_tls_ca = None, embed_batch = None,
         embed_request_bytes = None, embed_concurrency = None, embed_timeout = None,
-        embed_retries = None, embed_query_prefix = None, embed_passage_prefix = None,
-        embed_dimension = None, vector_backend = None, vector_memory = None,
+        embed_retries = None, embed_model_dir = None, embed_threads = None,
+        embed_pooling = None, embed_query_prefix = None, embed_passage_prefix = None,
+        embed_max_tokens = None, embed_dimension = None, vector_backend = None, vector_memory = None,
         vector_graph_rows = None, _fork_of = None, _durable = true
     ))]
     #[allow(clippy::too_many_arguments)]
@@ -779,8 +782,12 @@ impl Storage {
         embed_concurrency: Option<Bound<'_, PyInt>>,
         embed_timeout: Option<f64>,
         embed_retries: Option<Bound<'_, PyInt>>,
+        embed_model_dir: Option<PathBuf>,
+        embed_threads: Option<Bound<'_, PyInt>>,
+        embed_pooling: Option<String>,
         embed_query_prefix: Option<String>,
         embed_passage_prefix: Option<String>,
+        embed_max_tokens: Option<Bound<'_, PyInt>>,
         embed_dimension: Option<Bound<'_, PyInt>>,
         vector_backend: Option<String>,
         vector_memory: Option<Bound<'_, PyInt>>,
@@ -915,8 +922,12 @@ impl Storage {
             concurrency: embed_concurrency,
             timeout: embed_timeout,
             retries: embed_retries,
+            model_dir: embed_model_dir,
+            threads: embed_threads,
+            pooling: embed_pooling,
             query_prefix: embed_query_prefix,
             passage_prefix: embed_passage_prefix,
+            max_tokens: embed_max_tokens,
             dimension: embed_dimension,
         }
         .open(py)?

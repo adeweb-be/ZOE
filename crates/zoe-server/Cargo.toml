@@ -30,6 +30,9 @@ serve = [
     "dep:tracing-opentelemetry",
     "dep:zoe-wire",
 ]
+# The local ONNX provider of `embed-provider onnx` (ADR 0072, section 4).
+# The default build and the release binary do not turn it on.
+onnx = ["zoe-vectors/onnx"]
 # The module `fuzz`: the entry of the fuzz targets in `fuzz/`.
 fuzz = ["serve"]
 # The deterministic simulator `zoe_server::sim`. Only the dev-dependency

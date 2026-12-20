@@ -109,7 +109,7 @@ First usable release: the server gate; the in-process storage is usable from the
 | Retention rules | Should | phase 7b | a pack keeps marked revisions in `pack_kept`, where `loadSerial` and `loadBlob` still read them, until the mark is cleared (ADR 0066, section 7); `zoe pack --keep=false` drops every mark; versioning's prerequisite |
 | Versioning from history | Should | phase 7b | `zoe.plone` behaviour replacing CMFEditions storage; CMFEditions stays available |
 | RAG answer cache | Should | phase 8 | tid-stamped, cited oids, invalidated by the feed |
-| In-process embeddings | Should | phase 8 | the ONNX provider behind a build flag; default build calls an endpoint |
+| In-process embeddings | Should | phase 8 | the ONNX provider (tract) behind the build flag `onnx`, which `just release binary` and `just release wheel` take as an argument; default build calls an endpoint |
 | Shared host cache | Should | phase 3 | one mmap per node for the native client |
 | Signed blob URLs | Should | phase 9 | `blob_url(oid, ttl)`; `zoe.plone` redirects downloads on the S3 store |
 | Time travel: open at a tid, object diff | Could |  | retention stays in phase 7 |

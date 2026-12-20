@@ -8,6 +8,12 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# The local ONNX provider (ADR 0072, section 4): tract runs the graph, and
+# tokenizers reads the tokenizer of the model directory. The default build
+# links neither.
+onnx = ["dep:ring", "dep:tokenizers", "dep:tract-onnx"]
+
 [dependencies]
 # The `retry-after` of an answer in the form of an HTTP date.
 httpdate = "1"
@@ -34,10 +40,23 @@ xxhash-rust.workspace = true
 # and that an index follows.
 zoe-core.workspace = true
 
+# The ONNX provider, with the feature `onnx`. ring gives the sha256 of the
+# model files. tokenizers has no C or C++ code without its default
+# features. tract-onnx without its default feature `transformers` has no
+# operator that runs on the global pool of rayon; tract starts no thread.
+ring = { workspace = true, optional = true }
+tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"], optional = true }
+tract-onnx = { version = "0.23.12", default-features = false, optional = true }
+
 [dev-dependencies]
 log = "0.4"
 serde_json.workspace = true
 zoe-core = { workspace = true, features = ["testing"] }
+
+# The tests of the ONNX provider need the feature.
+[[test]]
+name = "onnx"
+required-features = ["onnx"]
 
 [lints]
 workspace = true

@@ -1,0 +1,5 @@
+{
+ "model_type": "xlm-roberta",
+ "max_position_embeddings": 514,
+ "hidden_size": 16
+}

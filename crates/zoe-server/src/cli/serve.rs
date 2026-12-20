@@ -736,8 +736,8 @@ pub(super) struct EmbedArgs {
     embed_provider: Option<String>,
 
     /// The model id that the provider answers for, as the policy of
-    /// zoe.vectors lists it, 1 to 200 bytes. Necessary with endpoint. The
-    /// stub refuses it: its model id is stub-<dimension>.
+    /// zoe.vectors lists it, 1 to 200 bytes. Necessary with endpoint and
+    /// onnx. The stub refuses it: its model id is stub-<dimension>.
     #[arg(long, env = "ZOE_EMBED_MODEL", value_name = "MODEL", value_parser = embed_key("embed-model"))]
     embed_model: Option<String>,
 
@@ -778,8 +778,9 @@ pub(super) struct EmbedArgs {
     #[arg(long, env = "ZOE_EMBED_TLS_CA", value_name = "FILE", value_parser = embed_key("embed-tls-ca"))]
     embed_tls_ca: Option<String>,
 
-    /// The most texts of one request to the endpoint, 1 or more. The
-    /// default is 32.
+    /// The most texts of one request to the endpoint, or of one run of the
+    /// graph of the onnx provider, 1 or more. The default is 32 for the
+    /// endpoint and 1 for onnx.
     #[arg(long, env = "ZOE_EMBED_BATCH", value_name = "TEXTS", value_parser = embed_key("embed-batch"))]
     embed_batch: Option<String>,
 
@@ -802,6 +803,22 @@ pub(super) struct EmbedArgs {
     #[arg(long, env = "ZOE_EMBED_RETRIES", value_name = "RETRIES", value_parser = embed_key("embed-retries"))]
     embed_retries: Option<String>,
 
+    /// The model directory of the onnx provider: model.onnx and
+    /// tokenizer.json, as sentence-transformers writes them. Necessary with
+    /// onnx. The provider reads only this directory and fetches nothing.
+    #[arg(long, env = "ZOE_EMBED_MODEL_DIR", value_name = "DIR", value_parser = embed_key("embed-model-dir"))]
+    embed_model_dir: Option<String>,
+
+    /// The most threads of one call of the onnx provider, 1 or more. The
+    /// default is 4, at most the cores of the machine.
+    #[arg(long, env = "ZOE_EMBED_THREADS", value_name = "THREADS", value_parser = embed_key("embed-threads"))]
+    embed_threads: Option<String>,
+
+    /// The pooling of the onnx provider: cls or mean. The default comes
+    /// from 1_Pooling/config.json of the model directory, else mean.
+    #[arg(long, env = "ZOE_EMBED_POOLING", value_name = "POOLING", value_parser = embed_key("embed-pooling"))]
+    embed_pooling: Option<String>,
+
     /// The text before each query. Empty by default.
     #[arg(long, env = "ZOE_EMBED_QUERY_PREFIX", value_name = "TEXT", value_parser = embed_key("embed-query-prefix"))]
     embed_query_prefix: Option<String>,
@@ -809,6 +826,12 @@ pub(super) struct EmbedArgs {
     /// The text before each passage. Empty by default.
     #[arg(long, env = "ZOE_EMBED_PASSAGE_PREFIX", value_name = "TEXT", value_parser = embed_key("embed-passage-prefix"))]
     embed_passage_prefix: Option<String>,
+
+    /// The most tokens of one text for the onnx provider, at most the
+    /// positions of the model. The tokenizer cuts the rest. The default is
+    /// 512.
+    #[arg(long, env = "ZOE_EMBED_MAX_TOKENS", value_name = "TOKENS", value_parser = embed_key("embed-max-tokens"))]
+    embed_max_tokens: Option<String>,
 
     /// The dimension of the vectors, 1 to 65535. Necessary with stub. With
     /// another provider, an answer of another dimension is not valid.
@@ -836,8 +859,12 @@ impl EmbedArgs {
             ("embed-concurrency", &self.embed_concurrency),
             ("embed-timeout", &self.embed_timeout),
             ("embed-retries", &self.embed_retries),
+            ("embed-model-dir", &self.embed_model_dir),
+            ("embed-threads", &self.embed_threads),
+            ("embed-pooling", &self.embed_pooling),
             ("embed-query-prefix", &self.embed_query_prefix),
             ("embed-passage-prefix", &self.embed_passage_prefix),
+            ("embed-max-tokens", &self.embed_max_tokens),
             ("embed-dimension", &self.embed_dimension),
         ];
         for (key, text) in texts {

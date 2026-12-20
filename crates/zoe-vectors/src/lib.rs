@@ -5,7 +5,11 @@
 //! endpoint (`endpoint`), the stub (`stub`), their counters (`metrics`),
 //! and the keys that make the provider of a store (`settings`). A provider
 //! is blocking: the crate has no async runtime, and a provider starts no
-//! thread.
+//! thread outside a call.
+//!
+//! The local ONNX provider (`onnx`), in a build with the feature `onnx`:
+//! a model directory, its tokenizer and its graph on tract, in the
+//! process. Its threads exist only during a call.
 //!
 //! The passages and their vectors (ADR 0071): the cut of a text
 //! (`chunk`), the policy of the vectors of a catalog (`policy`), and the
@@ -29,6 +33,8 @@ pub mod policy;
 pub mod provider;
 pub mod settings;
 pub mod stub;
+
+pub mod onnx;
 
 pub use provider::{EmbedError, Outcome, Provider, Refusal, Role, Stop};
 pub use settings::{Embedder, Kind, Refused, Settings};

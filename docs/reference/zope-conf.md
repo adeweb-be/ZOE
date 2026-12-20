@@ -64,27 +64,31 @@ Each key has an environment twin: `ZOE_` and the key in upper case, with `_` for
 | `plain-blob-dir` | `ZOE_PLAIN_BLOB_DIR` | `XDG_RUNTIME_DIR` | The directory in which an encrypted store makes its plain blob directory (ADR 0065, section 8): a new directory of mode `0700` for the plain copies of its blobs that ZODB opens and for the `temporaryDirectory()` of ZODB. It stays after the close of the storage, and goes when Python frees the storage. Put it on a file system in memory: it holds plain blob bytes. A leading `~` is the home directory. A directory in the store folder or in the blob directory raises `StorageError`. Without a place, an encrypted store with blobs raises `StorageError`. See [Blobs in the process](../guide/encryption.md#blobs-in-the-process). |
 | `plain-blob-cache-size` | `ZOE_PLAIN_BLOB_CACHE_SIZE` | `256MB` | The bound of the plain copies of the blobs of an encrypted store, as a byte size such as `256MB`. The oldest copies go first, but not a copy that `loadBlob` gave in the last minute. |
 | `embed-provider` | `ZOE_EMBED_PROVIDER` | `endpoint` | The embedding provider of the store (ADR 0072): `endpoint`, `onnx` in a build with the feature `onnx` only, or `stub`, whose vectors come from the words of a text and carry no meaning. Without an `embed-*` key, the store has no provider, and nothing is embedded. |
-| `embed-model` | `ZOE_EMBED_MODEL` | none | The model id that the provider answers for, 1 to 200 bytes. Necessary with `endpoint`. The stub refuses it: its model id is `stub-DIMENSION`. |
+| `embed-model` | `ZOE_EMBED_MODEL` | none | The model id that the provider answers for, 1 to 200 bytes. Necessary with `endpoint` and `onnx`. The stub refuses it: its model id is `stub-DIMENSION`. |
 | `embed-endpoint` | `ZOE_EMBED_ENDPOINT` | none: no built-in address | The URL of the embeddings route of the endpoint, `http` or `https`, such as `http://127.0.0.1:8080/v1/embeddings`. A host that is not a loopback address (`localhost`, `127.0.0.0/8`, `::1`) is remote: it needs `https` and `embed-remote`. A URL with a user or a password is refused. |
 | `embed-request-model` | `ZOE_EMBED_REQUEST_MODEL` | `embed-model` | The value of `model` in each request to the endpoint. |
 | `embed-token-file` | `ZOE_EMBED_TOKEN_FILE` | none: no `authorization` header | A file of one line: the bearer token of the endpoint. A leading `~` is the home directory. The token goes to no log line, error or metric. |
 | `embed-remote` | `ZOE_EMBED_REMOTE` | `false` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If true, the provider can send texts to an `https` endpoint whose host is not a loopback address. |
 | `embed-tls-ca` | `ZOE_EMBED_TLS_CA` | the certificates of the system | A PEM file of the certificates that sign the certificate of an `https` endpoint. A leading `~` is the home directory. |
-| `embed-batch` | `ZOE_EMBED_BATCH` | `32` | The most texts of one request to the endpoint, 1 or more. |
+| `embed-batch` | `ZOE_EMBED_BATCH` | `32` for `endpoint`, `1` for `onnx` | The most texts of one request to the endpoint, or of one run of the graph of the `onnx` provider, 1 or more. |
 | `embed-request-bytes` | `ZOE_EMBED_REQUEST_BYTES` | `1MB` | The most bytes of the body of one request, as a byte size, 1 or more. |
 | `embed-concurrency` | `ZOE_EMBED_CONCURRENCY` | `4` | The most requests to the endpoint at once, 1 or more. |
 | `embed-timeout` | `ZOE_EMBED_TIMEOUT` | `30s` | The longest time of one request, in whole seconds, more than 0. |
 | `embed-retries` | `ZOE_EMBED_RETRIES` | `3` | The retries of a request of passages, 0 or more. A query gets no retry. |
+| `embed-model-dir` | `ZOE_EMBED_MODEL_DIR` | none | The model directory of the `onnx` provider: `model.onnx` and `tokenizer.json`, and optionally `config.json` and `1_Pooling/config.json`, as sentence-transformers writes them. Necessary with `onnx`. A leading `~` is the home directory. The provider reads only this directory and fetches nothing. |
+| `embed-threads` | `ZOE_EMBED_THREADS` | `4`, at most the cores of the machine | The most threads of one call of the `onnx` provider, 1 or more. The threads exist only during a call. |
+| `embed-pooling` | `ZOE_EMBED_POOLING` | from `1_Pooling/config.json`, else `mean` | The pooling of the `onnx` provider: `cls` or `mean`. |
 | `embed-query-prefix` | `ZOE_EMBED_QUERY_PREFIX` | empty | The text before each query. |
 | `embed-passage-prefix` | `ZOE_EMBED_PASSAGE_PREFIX` | empty | The text before each passage. |
-| `embed-dimension` | `ZOE_EMBED_DIMENSION` | none | The dimension of the vectors, 1 to 65535. Necessary with `stub`. With an endpoint, an answer of another dimension is an error. |
+| `embed-max-tokens` | `ZOE_EMBED_MAX_TOKENS` | `512` | The most tokens of one text for the `onnx` provider, 1 or more and at most the positions of the model. The tokenizer cuts the rest. |
+| `embed-dimension` | `ZOE_EMBED_DIMENSION` | none | The dimension of the vectors, 1 to 65535. Necessary with `stub`. With an endpoint or `onnx`, a vector of another dimension is an error. |
 | `vector-backend` | `ZOE_VECTOR_BACKEND` | `builtin` | The backend of the vector indexes of the store (ADR 0073). `qdrant` is a backend of `zoe serve` only: the open raises `ValueError`, which names `zoe serve`. |
 | `vector-memory` | `ZOE_VECTOR_MEMORY` | `2GB` | The most memory of the vector indexes of the store, as a byte size, more than 0. An index that does not fit does not load, and its searches fail with `unavailable`. |
 | `vector-graph-rows` | `ZOE_VECTOR_GRAPH_ROWS` | `20000` | The rows below which a vector index has no graph, so that each search is exact. `0` gives each index a graph. |
 
 The store reads the twins of the two key sources itself, and the key text in `ZOE_ENCRYPTION_KEY`, when the section names no source. It reads `ZOE_PLAIN_BLOB_DIR` itself too, when the section names no `plain-blob-dir`. So they apply to the URI too. Two sources raise `zoe.EncryptionKeyError`.
 
-The `embed-*` keys give the embedding provider of the store (ADR 0072). `zoe.Storage` checks them before it opens the store, and sends no request: a value out of its range and keys that do not agree raise `ValueError`, which names the key; an endpoint off the loopback without `embed-remote` or without `https`, a key file that does not read and an `https` endpoint with no certificate raise `StorageError`. The open logs one line under the logger `zoe.storage`: the provider, the model id, and for an endpoint its host and port and `loopback` or `remote (embed-remote)`, with no path, query or token; at WARNING for the stub. ZConfig strips the spaces at the end of a value, so a prefix that ends with a space comes only through the URI, as `embed-query-prefix=query%3A%20`.
+The `embed-*` keys give the embedding provider of the store (ADR 0072). `zoe.Storage` checks them before it opens the store, and sends no request: a value out of its range and keys that do not agree raise `ValueError`, which names the key; an endpoint off the loopback without `embed-remote` or without `https`, a key file or a model directory that does not read and an `https` endpoint with no certificate raise `StorageError`. `embed-provider onnx` needs a build of the extension with the feature `onnx`; the default wheel refuses it with `ValueError`, which names the feature. The open logs one line under the logger `zoe.storage`: the provider, the model id, and for an endpoint its host and port and `loopback` or `remote (embed-remote)`, with no path, query or token; at WARNING for the stub. ZConfig strips the spaces at the end of a value, so a prefix that ends with a space comes only through the URI, as `embed-query-prefix=query%3A%20`.
 
 ## `<zoeclient>`
 
@@ -147,20 +151,24 @@ An unknown key, a bad boolean, a storage without a path and a storage name that 
 | `encryption-key-file` | `--encryption-key-file` | The file of the wrapping key of the store of `path`. A leading `~` is the home directory. |
 | `encryption-key-command` | `--encryption-key-command` | The command that prints the wrapping key of the store of `path`. |
 | `embed-provider` | `--embed-provider` | The embedding provider of the store of `path` (ADR 0072): `endpoint`, `onnx` in a build with the feature `onnx` only, or `stub`, whose vectors come from the words of a text and carry no meaning. Without an `embed-*` key, the store of `path` has no provider, and nothing is embedded. The default is `endpoint`. |
-| `embed-model` | `--embed-model` | The model id that the provider answers for, 1 to 200 bytes. Necessary with `endpoint`. The stub refuses it: its model id is `stub-DIMENSION`. The default is none. |
+| `embed-model` | `--embed-model` | The model id that the provider answers for, 1 to 200 bytes. Necessary with `endpoint` and `onnx`. The stub refuses it: its model id is `stub-DIMENSION`. The default is none. |
 | `embed-endpoint` | `--embed-endpoint` | The URL of the embeddings route of the endpoint, `http` or `https`, such as `http://127.0.0.1:8080/v1/embeddings`. A host that is not a loopback address (`localhost`, `127.0.0.0/8`, `::1`) is remote: it needs `https` and `embed-remote`. A URL with a user or a password is refused. The default is none: no built-in address. |
 | `embed-request-model` | `--embed-request-model` | The value of `model` in each request to the endpoint. The default is `embed-model`. |
 | `embed-token-file` | `--embed-token-file` | A file of one line: the bearer token of the endpoint. A leading `~` is the home directory. The token goes to no log line, error or metric. The default is none: no `authorization` header. |
 | `embed-remote` | `--embed-remote` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If true, the provider can send texts to an `https` endpoint whose host is not a loopback address. The default is `false`. |
 | `embed-tls-ca` | `--embed-tls-ca` | A PEM file of the certificates that sign the certificate of an `https` endpoint. A leading `~` is the home directory. The default is the certificates of the system. |
-| `embed-batch` | `--embed-batch` | The most texts of one request to the endpoint, 1 or more. The default is `32`. |
+| `embed-batch` | `--embed-batch` | The most texts of one request to the endpoint, or of one run of the graph of the `onnx` provider, 1 or more. The default is `32` for `endpoint` and `1` for `onnx`. |
 | `embed-request-bytes` | `--embed-request-bytes` | The most bytes of the body of one request, as a byte size, 1 or more. The default is `1MB`. |
 | `embed-concurrency` | `--embed-concurrency` | The most requests to the endpoint at once, 1 or more. The default is `4`. |
 | `embed-timeout` | `--embed-timeout` | The longest time of one request, in whole seconds, more than 0. The default is `30s`. |
 | `embed-retries` | `--embed-retries` | The retries of a request of passages, 0 or more. A query gets no retry. The default is `3`. |
+| `embed-model-dir` | `--embed-model-dir` | The model directory of the `onnx` provider: `model.onnx` and `tokenizer.json`. Necessary with `onnx`. A leading `~` is the home directory. The default is none. |
+| `embed-threads` | `--embed-threads` | The most threads of one call of the `onnx` provider, 1 or more. The default is `4`, at most the cores of the machine. |
+| `embed-pooling` | `--embed-pooling` | The pooling of the `onnx` provider: `cls` or `mean`. The default comes from `1_Pooling/config.json`, else `mean`. |
 | `embed-query-prefix` | `--embed-query-prefix` | The text before each query. The default is empty. |
 | `embed-passage-prefix` | `--embed-passage-prefix` | The text before each passage. The default is empty. |
-| `embed-dimension` | `--embed-dimension` | The dimension of the vectors, 1 to 65535. Necessary with `stub`. With an endpoint, an answer of another dimension is an error. The default is none. |
+| `embed-max-tokens` | `--embed-max-tokens` | The most tokens of one text for the `onnx` provider, at most the positions of the model. The default is `512`. |
+| `embed-dimension` | `--embed-dimension` | The dimension of the vectors, 1 to 65535. Necessary with `stub`. With an endpoint or `onnx`, a vector of another dimension is an error. The default is none. |
 | `vector-backend` | `--vector-backend` | The backend of the vector indexes of the store of `path`: `builtin`. This build has no backend `qdrant`. The default is `builtin`. |
 | `vector-memory` | `--vector-memory` | The most memory of the vector indexes of the store of `path`, as a byte size, 1 or more. The default is `2GB`. |
 | `vector-graph-rows` | `--vector-graph-rows` | The rows below which a vector index of the store of `path` has no graph. `0` gives each index a graph. The default is `20000`. |
@@ -228,20 +236,24 @@ A store that `zoe serve` serves under the storage name `NAME`, the name of the s
 | `encryption-key-file` | none: the key of the variables | The file of the wrapping key of this store. A leading `~` is the home directory. |
 | `encryption-key-command` | none: the key of the variables | The command that prints the wrapping key of this store. It does not go with `encryption-key-file`. |
 | `embed-provider` | `endpoint` | The embedding provider of this store (ADR 0072): `endpoint`, `onnx` in a build with the feature `onnx` only, or `stub`, whose vectors come from the words of a text and carry no meaning. Without an `embed-*` key, this store has no provider, and nothing is embedded. The section gives none of its `embed-*` keys to this store. |
-| `embed-model` | none | The model id that the provider answers for, 1 to 200 bytes. Necessary with `endpoint`. The stub refuses it: its model id is `stub-DIMENSION`. |
+| `embed-model` | none | The model id that the provider answers for, 1 to 200 bytes. Necessary with `endpoint` and `onnx`. The stub refuses it: its model id is `stub-DIMENSION`. |
 | `embed-endpoint` | none: no built-in address | The URL of the embeddings route of the endpoint, `http` or `https`, such as `http://127.0.0.1:8080/v1/embeddings`. A host that is not a loopback address (`localhost`, `127.0.0.0/8`, `::1`) is remote: it needs `https` and `embed-remote`. A URL with a user or a password is refused. |
 | `embed-request-model` | `embed-model` | The value of `model` in each request to the endpoint. |
 | `embed-token-file` | none: no `authorization` header | A file of one line: the bearer token of the endpoint. A leading `~` is the home directory. The token goes to no log line, error or metric. |
 | `embed-remote` | `false` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If true, the provider can send texts to an `https` endpoint whose host is not a loopback address. |
 | `embed-tls-ca` | the certificates of the system | A PEM file of the certificates that sign the certificate of an `https` endpoint. A leading `~` is the home directory. |
-| `embed-batch` | `32` | The most texts of one request to the endpoint, 1 or more. |
+| `embed-batch` | `32` for `endpoint`, `1` for `onnx` | The most texts of one request to the endpoint, or of one run of the graph of the `onnx` provider, 1 or more. |
 | `embed-request-bytes` | `1MB` | The most bytes of the body of one request, as a byte size, 1 or more. |
 | `embed-concurrency` | `4` | The most requests to the endpoint at once, 1 or more. |
 | `embed-timeout` | `30s` | The longest time of one request, in whole seconds, more than 0. |
 | `embed-retries` | `3` | The retries of a request of passages, 0 or more. A query gets no retry. |
+| `embed-model-dir` | none | The model directory of the `onnx` provider: `model.onnx` and `tokenizer.json`. Necessary with `onnx`. A leading `~` is the home directory. |
+| `embed-threads` | `4`, at most the cores of the machine | The most threads of one call of the `onnx` provider, 1 or more. |
+| `embed-pooling` | from `1_Pooling/config.json`, else `mean` | The pooling of the `onnx` provider: `cls` or `mean`. |
 | `embed-query-prefix` | empty | The text before each query. |
 | `embed-passage-prefix` | empty | The text before each passage. |
-| `embed-dimension` | none | The dimension of the vectors, 1 to 65535. Necessary with `stub`. With an endpoint, an answer of another dimension is an error. |
+| `embed-max-tokens` | `512` | The most tokens of one text for the `onnx` provider, at most the positions of the model. |
+| `embed-dimension` | none | The dimension of the vectors, 1 to 65535. Necessary with `stub`. With an endpoint or `onnx`, a vector of another dimension is an error. |
 | `vector-backend` | `builtin` | The backend of the vector indexes of the store. This build has no backend `qdrant`. |
 | `vector-memory` | `2GB` | The most memory of the vector indexes of the store, as a byte size, 1 or more. |
 | `vector-graph-rows` | `20000` | The rows below which a vector index of the store has no graph. `0` gives each index a graph. |

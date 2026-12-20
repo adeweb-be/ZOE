@@ -26,8 +26,12 @@ pub(super) struct Args<'py> {
     pub(super) concurrency: Option<Bound<'py, PyInt>>,
     pub(super) timeout: Option<f64>,
     pub(super) retries: Option<Bound<'py, PyInt>>,
+    pub(super) model_dir: Option<PathBuf>,
+    pub(super) threads: Option<Bound<'py, PyInt>>,
+    pub(super) pooling: Option<String>,
     pub(super) query_prefix: Option<String>,
     pub(super) passage_prefix: Option<String>,
+    pub(super) max_tokens: Option<Bound<'py, PyInt>>,
     pub(super) dimension: Option<Bound<'py, PyInt>>,
 }
 
@@ -48,6 +52,10 @@ impl Args<'_> {
     /// of its key raises `ValueError`, which names the key.
     fn settings(self) -> PyResult<Settings> {
         let provider = match self.provider {
+            Some(text) => Some(text.parse().map_err(PyValueError::new_err)?),
+            None => None,
+        };
+        let pooling = match self.pooling {
             Some(text) => Some(text.parse().map_err(PyValueError::new_err)?),
             None => None,
         };
@@ -76,8 +84,12 @@ impl Args<'_> {
                         .map_err(|_| PyValueError::new_err("embed-retries: too many retries"))
                 })
                 .transpose()?,
+            model_dir: self.model_dir,
+            threads: whole("embed-threads", self.threads)?,
+            pooling,
             query_prefix: self.query_prefix,
             passage_prefix: self.passage_prefix,
+            max_tokens: whole("embed-max-tokens", self.max_tokens)?,
             dimension: whole("embed-dimension", self.dimension)?,
         })
     }
@@ -85,8 +97,9 @@ impl Args<'_> {
     /// Check the keys, read their files, make the provider and log its
     /// start line under the logger `zoe.storage`, at WARN for the stub. It
     /// sends no request. Keys that do not agree raise `ValueError`; a
-    /// remote host without `embed-remote`, a key file that does not read
-    /// and an `https` endpoint without certificates raise `StorageError`.
+    /// remote host without `embed-remote`, a key file or a model directory
+    /// that does not read and an `https` endpoint without certificates
+    /// raise `StorageError`.
     /// Without a key, return `None`.
     pub(super) fn open(self, py: Python<'_>) -> PyResult<Option<Embedder>> {
         let settings = self.settings()?;

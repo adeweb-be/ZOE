@@ -12,6 +12,11 @@ publish.workspace = true
 name = "_zoe"
 crate-type = ["cdylib"]
 
+[features]
+# The local ONNX provider of `embed_provider="onnx"` (ADR 0072, section 4).
+# The default wheel does not turn it on.
+onnx = ["zoe-vectors/onnx"]
+
 [dependencies]
 pyo3.workspace = true
 # The values of `get_info` and of the transaction extension of the native
