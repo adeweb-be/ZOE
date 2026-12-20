@@ -308,9 +308,17 @@ fn an_agent_gets_only_what_its_principal_may_see() {
     // A session with a principal: the four content tools, no ops tool, no
     // prompt and no resource.
     let http = Agent::http(&rt, server.mcp_addr().unwrap());
+    // The listener has the answer cache by default (ADR 0074).
     assert_eq!(
         http.tool_names(),
-        ["get_document", "list_children", "search", "similar"]
+        [
+            "answer_lookup",
+            "answer_store",
+            "get_document",
+            "list_children",
+            "search",
+            "similar"
+        ]
     );
     let capabilities = http.info().capabilities;
     assert!(capabilities.prompts.is_none(), "{capabilities:?}");
