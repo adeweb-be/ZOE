@@ -502,7 +502,7 @@ mod tests {
 
     use super::*;
     use crate::gate::CALLS;
-    use crate::service::{Service, Shared};
+    use crate::service::{Content, Service, Shared};
 
     /// A persistent reference to `oid` with the class `m.C`.
     fn reference(oid: u64) -> Vec<u8> {
@@ -842,7 +842,13 @@ mod tests {
         block_on(async move {
             let (client, server) = tokio::io::duplex(1 << 16);
             let server = tokio::spawn(async move {
-                let shared = Shared::new(vec![("1".to_owned(), ops)], None, None, None);
+                let shared = Shared::new(
+                    vec![("1".to_owned(), ops)],
+                    Content::default(),
+                    None,
+                    None,
+                    None,
+                );
                 let service = Service::new(shared).serve(server).await.unwrap();
                 service.waiting().await.unwrap();
             });

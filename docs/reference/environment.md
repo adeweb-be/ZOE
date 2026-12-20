@@ -56,6 +56,9 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_LISTEN` | `zoe serve` | the address of the ZEO port |
 | `ZOE_ADMIN_LISTEN` | `zoe serve` | the address of the admin port |
 | `ZOE_MCP_LISTEN` | `zoe serve` | the address of the MCP listener |
+| `ZOE_MCP_PRINCIPAL` | `zoe serve` | the tokens of the principal of the MCP listener |
+| `ZOE_MCP_PRINCIPAL_INACTIVE` | `zoe serve` | the principal of the MCP listener sees inactive content |
+| `ZOE_MCP_PRINCIPAL_HISTORY` | `zoe serve` | the principal of the MCP listener reads older tids |
 | `ZOE_FEED_CONNECTIONS` | `zoe serve` | the most streams of the feed at once |
 | `ZOE_INVALIDATION_QUEUE_SIZE` | `zoe serve` | the most transactions that `getInvalidations` covers |
 | `ZOE_INVALIDATION_AGE` | `zoe serve` | the age under which `getInvalidations` covers every transaction |
@@ -82,6 +85,9 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_TLS_KEY` | `zoe serve`, `zoe mcp` | the private key of the certificate of `ZOE_TLS_CERT` |
 | `ZOE_TLS_CA` | `zoe mcp` | the CA certificates that the certificate of the server must chain to |
 | `ZOE_SERVER` | `zoe mcp` | the address of the server that the command reads |
+| `ZOE_PRINCIPAL` | `zoe mcp` | the tokens of the principal of the session |
+| `ZOE_PRINCIPAL_INACTIVE` | `zoe mcp` | the principal of the session sees inactive content |
+| `ZOE_PRINCIPAL_HISTORY` | `zoe mcp` | the principal of the session reads older tids |
 | `ZOE_TLS_CLIENT_CA` | `zoe serve` | the CA certificates of the clients |
 | `ZOE_TLS_READ_ONLY_CLIENT_CA` | `zoe serve` | the CA certificates of the read-only clients |
 | `ZOE_FORMAT` | `zoe verify`, `zoe scrub`, `zoe rename-class` | the format of the report: `text` or `json` |

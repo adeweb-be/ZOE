@@ -6,6 +6,10 @@
 //! runs the TLS handshake and gives each stream of bytes to
 //! [`Http::serve_connection`], which speaks HTTP/1.1 on it with hyper.
 //!
+//! With [`HttpSettings::principal`], each session runs as that principal
+//! and gets only the content tools. Without it, each session is the ops
+//! role.
+//!
 //! The tools, the prompts and the reads of the tail of all the sessions
 //! go through one gate: at most [`CALLS`](crate::CALLS) run at once, each
 //! on a thread of the blocking pool. A call past them waits for a place
@@ -40,7 +44,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::gate::{CALLS, Gate};
 use crate::ops::Ops;
-use crate::service::{Service, Sessions, Shared};
+use crate::principal::Principal;
+use crate::service::{Content, Service, Sessions, Shared};
 use crate::target::Target;
 use crate::{Observer, OpenStorage, Tail};
 
@@ -63,6 +68,8 @@ pub struct HttpSettings {
     pub any_host: bool,
     /// The observer of the sessions and the calls, or `None`.
     pub observer: Option<Arc<dyn Observer>>,
+    /// The principal of every session, or `None` for the ops role.
+    pub principal: Option<Principal>,
 }
 
 /// The MCP server over streamable HTTP of the open stores of a server.
@@ -78,15 +85,27 @@ impl Http {
     /// `storages` holds one storage at least.
     pub fn new(storages: Vec<OpenStorage>, tail: Arc<dyn Tail>, settings: HttpSettings) -> Self {
         let gate = Gate::new(CALLS);
+        let mut catalogs = Vec::with_capacity(storages.len());
         let storages = storages
             .into_iter()
             .map(|storage| {
                 let ops = Ops::new(Target::Open(storage.store), Arc::clone(&gate));
+                catalogs.push(storage.catalogs);
                 (storage.name, ops)
             })
             .collect();
+        let content = Content {
+            catalogs,
+            principal: settings.principal,
+        };
         let sessions = Sessions::new(settings.sessions, settings.keep_alive / 4);
-        let shared = Shared::new(storages, Some(tail), settings.observer, Some(sessions));
+        let shared = Shared::new(
+            storages,
+            content,
+            Some(tail),
+            settings.observer,
+            Some(sessions),
+        );
         let stop = CancellationToken::new();
         let mut config =
             StreamableHttpServerConfig::default().with_cancellation_token(stop.clone());
@@ -300,12 +319,14 @@ mod tests {
         let storage = OpenStorage {
             name: "1".to_owned(),
             store: Weak::new(),
+            catalogs: None,
         };
         let settings = HttpSettings {
             sessions: 8,
             keep_alive: KEEP_ALIVE,
             any_host: false,
             observer: Some(observer),
+            principal: None,
         };
         let http = Arc::new(Http::new(vec![storage], Arc::new(Feed(feed)), settings));
         let addr = listen(&server, Arc::clone(&http));

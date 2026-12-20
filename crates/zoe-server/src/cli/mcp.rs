@@ -9,6 +9,12 @@
 //! ends with 0 when the client closes stdin, also before the `initialize`
 //! request. A first connection to the server that fails ends it with 1.
 //!
+//! The session against a server also gives the content tools of the
+//! catalog of the storage, through a second connection (ADR 0074). With
+//! `--principal`, the session gets only the content tools, as that
+//! principal. Without it, it gets the ops tools and the content tools as
+//! Anonymous.
+//!
 //! With `--admin`, the session against a server also gives the resource
 //! `zoe://tail/NAME`: the newest lines of the feed of the admin port of
 //! the server, which a thread follows (`tail`). On a store folder there is
@@ -22,7 +28,7 @@ use std::path::PathBuf;
 
 use clap::Args;
 
-use super::{Failure, KeyArgs};
+use super::{Boolish, Failure, KeyArgs};
 
 /// The options of `zoe mcp`.
 #[derive(Debug, Args)]
@@ -131,6 +137,62 @@ pub(super) struct McpArgs {
         conflicts_with = "path"
     )]
     admin: Option<String>,
+
+    /// The principal of the session: the tokens of allowedRolesAndUsers of
+    /// one user of the sites, separated by commas, such as Anonymous or
+    /// user:ID,Member,Authenticated. Each token is 1 to 256 bytes of UTF-8
+    /// with no control character. Needs --server.
+    ///
+    /// With it, the session gets only the content tools search,
+    /// get_document, list_children and similar, and each result holds only
+    /// the rows that the principal may see. It gets no ops tool, no prompt
+    /// and no tail. Without it, the session gets the ops tools, and the
+    /// content tools as Anonymous when the storage has a registered
+    /// catalog.
+    #[arg(
+        long,
+        env = "ZOE_PRINCIPAL",
+        value_name = "TOKENS",
+        value_parser = principal,
+        requires = "server",
+        conflicts_with = "path"
+    )]
+    principal: Option<String>,
+
+    /// Let the principal of --principal see inactive content: the rows
+    /// whose effective range does not hold the time of the call. False by
+    /// default. Needs --principal.
+    #[arg(
+        long,
+        env = "ZOE_PRINCIPAL_INACTIVE",
+        boolish = false,
+        requires = "principal"
+    )]
+    principal_inactive: bool,
+
+    /// Let the principal of --principal read a tid before the last
+    /// published tid, with the argument as_of of the content tools. The
+    /// rights stay those of the last published tid. False by default.
+    /// Needs --principal.
+    #[arg(
+        long,
+        env = "ZOE_PRINCIPAL_HISTORY",
+        boolish = false,
+        requires = "principal"
+    )]
+    principal_history: bool,
+}
+
+/// Check the tokens of a principal, separated by commas.
+#[cfg(feature = "serve")]
+pub(super) fn principal(text: &str) -> Result<String, String> {
+    zoe_mcp::Principal::parse(text, false, false).map(|_| text.to_owned())
+}
+
+/// Take the tokens of a principal: this build has no MCP server.
+#[cfg(not(feature = "serve"))]
+pub(super) fn principal(text: &str) -> Result<String, String> {
+    Ok(text.to_owned())
 }
 
 #[cfg(feature = "serve")]
@@ -153,6 +215,17 @@ impl McpArgs {
             ..zoe_mcp::Settings::new(address)
         })
     }
+
+    /// Return the principal of `--principal`, or `None` without it.
+    fn principal(&self) -> Result<Option<zoe_mcp::Principal>, Failure> {
+        self.principal
+            .as_deref()
+            .map(|tokens| {
+                zoe_mcp::Principal::parse(tokens, self.principal_inactive, self.principal_history)
+                    .map_err(|error| Failure::Message(format!("--principal: {error}")))
+            })
+            .transpose()
+    }
 }
 
 /// Run `zoe mcp` until the client closes stdin.
@@ -160,11 +233,14 @@ impl McpArgs {
 pub(super) fn run(args: &McpArgs) -> Result<(), Failure> {
     let failed = |error: zoe_mcp::Error| Failure::Message(error.to_string());
     if let Some(settings) = args.settings() {
-        let Some(admin) = &args.admin else {
-            return zoe_mcp::serve_server_stdio(settings).map_err(failed);
+        let principal = args.principal()?;
+        // A session with a principal gives no tail.
+        let admin = args.admin.as_ref().filter(|_| principal.is_none());
+        let Some(admin) = admin else {
+            return zoe_mcp::serve_server_stdio(settings, principal).map_err(failed);
         };
         let tail = super::tail::Follower::start(admin.clone(), settings.storage.clone())?;
-        return zoe_mcp::serve_server_stdio_with_tail(settings, tail).map_err(failed);
+        return zoe_mcp::serve_server_stdio_with_tail(settings, tail, principal).map_err(failed);
     }
     // clap requires --path without --server.
     let path = args.path.as_deref().unwrap_or_else(|| ".".as_ref());
@@ -281,6 +357,39 @@ mod tests {
         let tls = parse(&args).unwrap().settings().unwrap().tls.unwrap();
         assert_eq!(tls.certificate, None);
         assert_eq!(tls.authenticate, Some(PathBuf::from("ca.pem")));
+    }
+
+    #[test]
+    fn the_options_of_a_principal_need_their_context() {
+        let server = ["--server", "127.0.0.1:8100"];
+        let with = |more: &[&str]| parse(&[&server[..], more].concat());
+        assert!(with(&["--principal", "Anonymous"]).is_ok());
+        assert!(parse(&["--path", "store", "--principal", "Anonymous"]).is_err());
+        assert!(with(&["--principal-inactive"]).is_err());
+        assert!(with(&["--principal-history"]).is_err());
+        #[cfg(feature = "serve")]
+        for bad in ["", "a,,b"] {
+            assert!(with(&["--principal", bad]).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "serve")]
+    fn the_principal_takes_its_flags() {
+        let args = parse(&[
+            "--server",
+            "127.0.0.1:8100",
+            "--principal",
+            "Member, Anonymous",
+            "--principal-history",
+        ])
+        .unwrap();
+        let principal = args.principal().ok().flatten().unwrap();
+        assert_eq!(principal.tokens(), ["Anonymous", "Member"]);
+        assert!(principal.reads_history());
+        assert!(!principal.sees_inactive());
+        let args = parse(&["--server", "127.0.0.1:8100"]).unwrap();
+        assert!(args.principal().ok().flatten().is_none());
     }
 
     #[test]
