@@ -10,6 +10,11 @@
 //! it reads at the target of the step (`External::stepping`). A search
 //! filters on them in the backend, then the holder checks each hit against
 //! the prefilter. So a stale label costs recall, never a refused row.
+//!
+//! The host gives the tokens from its mirror (`TokensOf`), and the rows
+//! whose tokens changed between two tids (`Relabelled`). After each pass,
+//! the holder writes again the labels of these rows (`External::relabel`),
+//! and of the rows whose tokens the mirror did not give at their write.
 
 use std::sync::Arc;
 
@@ -47,12 +52,16 @@ pub struct Labels {
 pub type LabelsOf = Arc<dyn Fn(u64, i32, u64) -> Labels + Send + Sync>;
 
 /// Gives the tokens of `allowedRolesAndUsers` of a rid of a catalog at a
-/// tid, from the mirror of the catalog: `(catalog, rid, tid)`.
+/// tid, from the mirror of the catalog: `(catalog, rid, tid)`. An empty
+/// list for a rid with no tokens. `None` when the mirror does not hold the
+/// tid: the holder writes the labels of the rid again later.
 pub type TokensOf = Arc<dyn Fn(u64, i32, u64) -> Option<Vec<String>> + Send + Sync>;
 
 /// Gives the rids of a catalog whose resolved `allowedRolesAndUsers`
 /// changed after a tid and up to another, from the mirror of the catalog:
-/// `(catalog, after, last)`. `None` when the mirror cannot tell.
+/// `(catalog, after, last)`. Each rid at `last` when the mirror no longer
+/// holds `after`. `None` when the mirror does not hold `last`: the holder
+/// asks again from the same `after` later.
 pub type Relabelled = Arc<dyn Fn(u64, u64, u64) -> Option<Vec<i32>> + Send + Sync>;
 
 /// Makes the backend of an index, with the labels of its rows.
