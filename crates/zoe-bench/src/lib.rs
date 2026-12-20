@@ -10,6 +10,8 @@
 //! - `pack` measures the reads and the commits of a store in the process
 //!   while a full pack and a pack in steps run: `zoe-bench pack`.
 //! - `schedule` gives each client its transactions from a seed.
+//! - `vectors` runs the retrieval benchmark of the vectors against
+//!   `zoe serve`: `zoe-bench vectors agree`, `lag` and `asof`.
 //! - `machine` describes the machine and the run, with no host name, user
 //!   name or path.
 
@@ -20,6 +22,7 @@ pub mod load;
 pub mod machine;
 pub mod pack;
 pub mod schedule;
+pub mod vectors;
 
 use zoe_client::Error as ClientError;
 use zoe_core::Oid;
