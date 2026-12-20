@@ -1070,7 +1070,7 @@ mod tests {
         one.metrics.add_mcp_call("history");
         one.metrics.add_mcp_call("history");
         let text = render(&[one, exported("a\"b")]);
-        assert_eq!(text.matches("# TYPE ").count(), 40);
+        assert_eq!(text.matches("# TYPE ").count(), 43);
         assert!(text.contains("zoe_mcp_sessions 2\n"), "{text}");
         assert!(
             text.contains("zoe_mcp_calls_total{storage=\"1\",tool=\"history\"} 2\n"),
