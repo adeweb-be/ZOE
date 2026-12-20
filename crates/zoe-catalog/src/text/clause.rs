@@ -98,11 +98,12 @@ pub struct TextClause {
     pub settings: Option<IndexSettings>,
 }
 
-/// The errors of a text clause on the wire (`e`).
+/// The errors of a text clause or of a vector clause on the wire (`e`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextErrorKind {
     /// The catalog has no index, or its open or a rebuild runs past
-    /// `catalog-wait`.
+    /// `catalog-wait`. For a vector clause also: no policy, no provider, a
+    /// provider that fails, a backend that does not answer.
     Unavailable,
     /// The snapshot is at or before `pack_watermark`.
     Packed,
@@ -112,6 +113,14 @@ pub enum TextErrorKind {
     Corrupt,
     /// The reply passes the cap of a reply.
     TooLarge,
+    /// More than 10,000 replaced rids inside the prefilter of a vector
+    /// clause (ADR 0073, section 2).
+    Lag,
+    /// The seed of a vector clause has no live text with vectors of the
+    /// model at the snapshot.
+    NoVector,
+    /// A vector clause on an encrypted store, in the process.
+    Unsupported,
 }
 
 impl TextErrorKind {
@@ -123,6 +132,9 @@ impl TextErrorKind {
             TextErrorKind::Cleared => "cleared",
             TextErrorKind::Corrupt => "corrupt",
             TextErrorKind::TooLarge => "too_large",
+            TextErrorKind::Lag => "lag",
+            TextErrorKind::NoVector => "no_vector",
+            TextErrorKind::Unsupported => "unsupported",
         }
     }
 
@@ -134,6 +146,9 @@ impl TextErrorKind {
             TextErrorKind::Cleared,
             TextErrorKind::Corrupt,
             TextErrorKind::TooLarge,
+            TextErrorKind::Lag,
+            TextErrorKind::NoVector,
+            TextErrorKind::Unsupported,
         ]
         .into_iter()
         .find(|k| k.name() == name)
@@ -357,7 +372,8 @@ fn decode_node(wire: &Wire, depth: usize) -> Result<Node, String> {
     }
 }
 
-fn decode_staged(wire: &Wire) -> Result<Staged, String> {
+/// Read a staged text: `[index, rid, language, text | nil]`.
+pub(crate) fn decode_staged(wire: &Wire) -> Result<Staged, String> {
     match array_of(wire, "a staged text")? {
         [index, rid, language, text] => {
             let index = str_of(index, "the index of a staged text")?;

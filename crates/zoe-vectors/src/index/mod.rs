@@ -26,6 +26,7 @@ use roaring::RoaringBitmap;
 pub mod external;
 pub mod holder;
 pub mod keys;
+pub mod live;
 
 pub use external::{External, Externals, Head, Labels, LabelsOf, Relabelled, TokensOf};
 pub use holder::{

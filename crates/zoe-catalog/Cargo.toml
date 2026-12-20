@@ -46,8 +46,10 @@ text = [
 ]
 # The follower of the vectors (ADR 0071) and the vector index (ADR 0073)
 # of each catalog with a policy in `zoe.vectors`. The mirrors start them
-# and hand them each commit.
-vectors = ["dep:zoe-vectors"]
+# and hand them each commit. The vector clause of a plan needs the text
+# index: its modes `hybrid` and `bm25` fuse or cut the hits of the text
+# clause.
+vectors = ["dep:zoe-vectors", "text"]
 
 [dev-dependencies]
 serde_json.workspace = true
@@ -55,7 +57,7 @@ serde_json.workspace = true
 zoe-core = { workspace = true, features = ["testing"] }
 # This crate with the module `testing`. Cargo builds dev-dependencies only
 # for tests, examples and benchmarks.
-zoe-catalog = { path = ".", features = ["testing", "text"] }
+zoe-catalog = { path = ".", features = ["testing", "text", "vectors"] }
 
 [lints]
 workspace = true

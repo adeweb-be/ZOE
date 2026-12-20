@@ -20,6 +20,7 @@ use std::fmt;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -332,6 +333,27 @@ impl Places {
     }
 }
 
+/// A query in a call. Its drop ends it.
+struct Query<'a>(&'a AtomicUsize);
+
+impl<'a> Query<'a> {
+    /// Enter a call, or return `None` when `most` queries are in a call.
+    fn enter(count: &'a AtomicUsize, most: usize) -> Option<Query<'a>> {
+        count
+            .try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |n| {
+                (n < most).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Query(count))
+    }
+}
+
+impl Drop for Query<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, AtomicOrdering::AcqRel);
+    }
+}
+
 /// A place in flight. Its drop gives it back.
 struct Place<'a>(&'a Places);
 
@@ -384,6 +406,9 @@ pub struct Endpoint {
     token: Option<Token>,
     agent: Agent,
     places: Places,
+    /// The queries in a call: at most `embed-concurrency` (ADR 0072,
+    /// section 10).
+    queries: AtomicUsize,
     /// The JSON of the model of the requests.
     model_json: String,
     /// The bytes of a body with no text.
@@ -433,6 +458,7 @@ impl Endpoint {
                 free: Mutex::new(config.concurrency.max(1)),
                 freed: Condvar::new(),
             },
+            queries: AtomicUsize::new(0),
             config,
             target,
             token,
@@ -778,6 +804,19 @@ impl Provider for Endpoint {
     }
 
     fn embed(&self, role: Role, texts: &[&str], stop: &Stop) -> Result<Vec<Outcome>, EmbedError> {
+        // A query past `embed-concurrency` queries in a call fails at once:
+        // it does not wait for a place.
+        let _query = match role {
+            Role::Query => Some(
+                Query::enter(&self.queries, self.config.concurrency.max(1)).ok_or_else(|| {
+                    EmbedError::Unavailable(format!(
+                        "busy: {} queries wait for the endpoint",
+                        self.config.concurrency.max(1)
+                    ))
+                })?,
+            ),
+            Role::Passage => None,
+        };
         let start = Instant::now();
         let outcomes = self.embed_all(role, texts, stop);
         self.counters.observe(role, start.elapsed());

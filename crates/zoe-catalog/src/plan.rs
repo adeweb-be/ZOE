@@ -48,6 +48,14 @@
 //! against the class of the index of the clause: a clause of another kind
 //! gives the reason `plan`.
 //!
+//! With the feature `vectors`, `split_vector` takes the vector clause of
+//! ADR 0073, section 6 (`"k": "e"`, `vector`) out of a plan: at most one.
+//! A vector clause of a bad form gives the reason `plan`. The reply then
+//! gets `ps`, the passages of each of its first `rn` rids when the clause
+//! asks for them, `pd`, the pending count in the modes `vector` and
+//! `hybrid`, and `vx`, the reason of a failure of the vector side in the
+//! mode `hybrid`. Without the feature, a vector clause is an unknown kind.
+//!
 //! `decode_ordered` also reads the order clause of the amendment of
 //! ADR 0059 (`order`): the key `o`, whose sort `s` is `[[i, reverse]]` with
 //! a bool. `decode_typed`, `decode_request` and `decode_plan` give
@@ -677,8 +685,48 @@ pub fn split_text(wire: &Wire) -> Result<(Wire, Option<crate::text::TextClause>)
     Ok((Wire::Map(out), text))
 }
 
+/// Takes the vector clauses out of the plan `wire` (ADR 0073, section 6):
+/// the plan without them, and the clause or the reason of its bad form. A
+/// plan holds at most one vector clause; `has_text` tells if it holds a
+/// text clause. A clause of a bad form, and two vector clauses, give the
+/// reply `f: plan`, as a server that does not know the clause gives. A
+/// plan of another form comes back as it is, for `decode_typed` to refuse.
+#[cfg(feature = "vectors")]
+pub fn split_vector(
+    wire: &Wire,
+    has_text: bool,
+) -> (Wire, Option<Result<crate::vector::VectorClause, String>>) {
+    let Wire::Map(items) = wire else {
+        return (wire.clone(), None);
+    };
+    let mut vector = None;
+    let mut out = Vec::with_capacity(items.len());
+    for (k, v) in items {
+        match (k, v) {
+            (Wire::Str(name), Wire::Array(clauses)) if name == "c" => {
+                let mut kept = Vec::with_capacity(clauses.len());
+                for c in clauses {
+                    if crate::vector::is_vector(c) {
+                        vector = Some(match vector {
+                            None => crate::vector::decode_clause(c, has_text),
+                            Some(_) => Err("a plan with two vector clauses".to_owned()),
+                        });
+                    } else {
+                        kept.push(c.clone());
+                    }
+                }
+                out.push((k.clone(), Wire::Array(kept)));
+            }
+            _ => out.push((k.clone(), v.clone())),
+        }
+    }
+    (Wire::Map(out), vector)
+}
+
 /// The reply to a query at `tid`, as section 8 gives it on the wire, with
-/// the scores `sc` and the error form `e` of ADR 0060, section 12.
+/// the scores `sc` and the error form `e` of ADR 0060, section 12, and the
+/// passages `ps`, the pending count `pd` and the reason `vx` of a vector
+/// clause (ADR 0073, section 6).
 pub fn encode_reply(tid: u64, answer: &Result<Reply, Fallback>) -> Wire {
     let tid = (
         Wire::Str("tid".into()),
@@ -720,6 +768,24 @@ pub fn encode_reply(tid: u64, answer: &Result<Reply, Fallback>) -> Wire {
                     .collect();
                 items.push((Wire::Str("rows".into()), Wire::Array(rows)));
                 items.push((Wire::Str("paths".into()), Wire::Array(paths)));
+            }
+            #[cfg(feature = "vectors")]
+            {
+                if let Some(passages) = &reply.passages {
+                    items.push((
+                        Wire::Str("ps".into()),
+                        crate::vector::encode_passages(passages),
+                    ));
+                }
+                if let Some(pending) = reply.pending {
+                    items.push((
+                        Wire::Str("pd".into()),
+                        Wire::Int(i64::try_from(pending).unwrap_or(i64::MAX)),
+                    ));
+                }
+                if let Some(vx) = &reply.vx {
+                    items.push((Wire::Str("vx".into()), Wire::Str(vx.clone())));
+                }
             }
             Wire::Map(items)
         }

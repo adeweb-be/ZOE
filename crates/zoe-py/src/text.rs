@@ -43,9 +43,11 @@ pub(crate) fn filter(value: Option<&Bound<'_, PyAny>>) -> PyResult<Wire> {
 /// The exception of the error `error` of a text clause.
 pub(crate) fn error(py: Python<'_>, error: &TextError) -> PyErr {
     match error.kind {
-        TextErrorKind::Unavailable | TextErrorKind::TooLarge => {
-            errors::unavailable_failure(py, error.why.clone())
-        }
+        TextErrorKind::Unavailable
+        | TextErrorKind::TooLarge
+        | TextErrorKind::Lag
+        | TextErrorKind::NoVector => errors::unavailable_failure(py, error.why.clone()),
+        TextErrorKind::Unsupported => errors::unsupported_failure(py, error.why.clone()),
         TextErrorKind::Packed | TextErrorKind::Cleared => {
             errors::read_conflict_failure(py, error.why.clone())
         }
