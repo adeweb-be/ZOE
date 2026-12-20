@@ -579,6 +579,75 @@ fn embedding(out: &mut String, storages: &[(&Exported, String)]) {
     }
 }
 
+/// Write the metrics of the followers of the vectors of `storages` (ADR
+/// 0071, section 11). A storage with no follower gives no sample.
+fn vectors(out: &mut String, storages: &[(&Exported, String)]) {
+    let followers: Vec<_> = storages
+        .iter()
+        .filter_map(|(storage, labels)| {
+            let mirrors = storage.hub.follower()?;
+            let counts = mirrors.follower()?.counts();
+            Some((counts, labels))
+        })
+        .collect();
+    let lanes = || {
+        followers.iter().flat_map(|(counts, labels)| {
+            counts.catalogs.iter().flat_map(move |c| {
+                c.models.iter().map(move |m| {
+                    let labels = format!(
+                        "{labels},catalog=\"{:016x}\",model=\"{}\"",
+                        c.catalog,
+                        escape(&m.model)
+                    );
+                    (labels, m)
+                })
+            })
+        })
+    };
+    let name = "zoe_vectors_lag_tids";
+    head(
+        out,
+        name,
+        "gauge",
+        "The published transactions after the position of the follower of the vectors of the catalog and the model, up to 10000; 10000 during a pass.",
+    );
+    for (labels, m) in lanes() {
+        let _ = writeln!(out, "{name}{{{labels}}} {}", m.lag_tids);
+    }
+    let name = "zoe_vectors_lag_seconds";
+    head(
+        out,
+        name,
+        "gauge",
+        "The age of the oldest published transaction after the position of the follower of the vectors of the catalog and the model, in seconds; 0 when it follows each one.",
+    );
+    for (labels, m) in lanes() {
+        let _ = writeln!(out, "{name}{{{labels}}} {}", m.lag_seconds);
+    }
+    let name = "zoe_vectors_puts_total";
+    head(
+        out,
+        name,
+        "counter",
+        "The texts that the follower of the vectors put, by model and outcome: put, miss (a pack removed the delta) or refused.",
+    );
+    for (counts, labels) in &followers {
+        for (model, puts) in &counts.puts {
+            let model = escape(model);
+            for (outcome, n) in [
+                ("put", puts.put),
+                ("miss", puts.miss),
+                ("refused", puts.refused),
+            ] {
+                let _ = writeln!(
+                    out,
+                    "{name}{{{labels},model=\"{model}\",outcome=\"{outcome}\"}} {n}"
+                );
+            }
+        }
+    }
+}
+
 /// Return the metrics of `storages` in the Prometheus text format.
 pub(crate) fn render(storages: &[Exported]) -> String {
     let mut out = String::new();
@@ -789,6 +858,7 @@ pub(crate) fn render(storages: &[Exported]) -> String {
         }
     }
     embedding(&mut out, &storages);
+    vectors(&mut out, &storages);
     scalar(
         &mut out,
         "zoe_clients_connected",

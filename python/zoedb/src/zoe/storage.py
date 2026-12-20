@@ -322,6 +322,13 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
     agree raise `ValueError`; an endpoint off the loopback without
     `embed_remote` or without `https` raises `StorageError`.
     `_catalog_counts()["embedding"]` gives the counts of the provider.
+
+    The follower of the vectors (ADR 0071, section 6): a writable, plain
+    store with a provider starts it with the catalog mirrors, never at
+    import. It puts the vectors of the passages of the texts of each
+    catalog whose policy is in the namespace `zoe.vectors`, and logs under
+    the logger `zoe.vectors`. `_catalog_counts()["vectors"]` gives its
+    state and its counts, or the reason why it does not run.
     """
 
     def __new__(

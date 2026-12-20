@@ -341,6 +341,18 @@ impl Storages {
         }
     }
 
+    /// Tell the follower of the vectors of each store to stop. Do not wait
+    /// for it: the stop of the catalog mirrors waits.
+    pub(crate) fn signal_followers(&self) {
+        for storage in &self.storages {
+            if let Some(mirrors) = storage.invalidations.follower()
+                && let Some(follower) = mirrors.follower()
+            {
+                follower.signal_stop();
+            }
+        }
+    }
+
     /// Return the reply to `ruok`: the status of each storage. It reads the
     /// stores.
     pub(super) fn ruok(&self) -> String {

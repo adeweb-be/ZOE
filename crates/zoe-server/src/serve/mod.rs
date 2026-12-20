@@ -381,6 +381,16 @@ impl Server {
                     name: storage.name.clone(),
                     no_stale_locks: store.lock_table_is_empty(),
                 });
+                // The follower of the vectors calls the provider of the
+                // store (ADR 0071, section 6).
+                let mut catalog = options.catalog_config();
+                catalog.vectors = embedder
+                    .as_ref()
+                    .map(|embedder| zoe_vectors::follower::Config {
+                        models: vec![zoe_vectors::follower::Model::of(embedder)],
+                        read_only,
+                        ..zoe_vectors::follower::Config::default()
+                    });
                 let named = NamedStorage::new(&storage.name, &storage.path, store, options.queues);
                 let named = named
                     .read_only(read_only)
@@ -394,7 +404,7 @@ impl Server {
                         (!options.transaction_timeout.is_zero())
                             .then_some(options.transaction_timeout),
                     )
-                    .catalog(options.catalog_config())
+                    .catalog(catalog)
                     .embedder(embedder);
                 // The catalog mirrors of a registered catalog build in the
                 // background, so the start does not wait for them.
@@ -576,6 +586,9 @@ impl Server {
         // step: the wake ends its pause.
         if let Some(storages) = &self.storages {
             storages.wake_packs();
+            // The follower of the vectors ends its step, and a call of its
+            // provider ends at its next check.
+            storages.signal_followers();
         }
         // A walk of the scrub ends after its current chunk.
         if let Some(scrubber) = &self.scrubber {

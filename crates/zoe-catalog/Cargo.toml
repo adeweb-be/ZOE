@@ -26,6 +26,8 @@ tracing = { workspace = true, optional = true }
 unicode-normalization = { version = "0.1", optional = true }
 zoe-core.workspace = true
 zoe-pickle.workspace = true
+# The follower of the vectors of the catalogs (feature `vectors`, ADR 0071).
+zoe-vectors = { workspace = true, optional = true }
 
 [features]
 # The module `testing`, which writes the records of a catalog for the tests
@@ -41,6 +43,9 @@ text = [
     "dep:regex",
     "dep:unicode-normalization",
 ]
+# The follower of the vectors of each catalog with a policy in
+# `zoe.vectors` (ADR 0071). The mirrors start it and hand it each commit.
+vectors = ["dep:zoe-vectors"]
 
 [dev-dependencies]
 serde_json.workspace = true

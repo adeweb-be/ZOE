@@ -37,6 +37,7 @@ mod pool;
 mod rng;
 mod server;
 mod tree;
+mod vectors;
 mod world;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -59,6 +60,7 @@ use drain::SimDrain;
 use feed::SimFeed;
 use pool::SimPoolClient;
 use rng::Rng;
+pub use vectors::{VectorReport, VectorRun};
 pub(crate) use world::handed_off;
 use world::{
     Baton, NetFault, Owner, PlannedCrash, Resume, Shared, Task, TaskWaker, Timer, Wait, Why, phase,

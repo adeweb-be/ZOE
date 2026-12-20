@@ -44,6 +44,11 @@
 //! The thread holds a share of the store only while it works, so the store
 //! can close between two passes, and a build takes a share for each read.
 //! `stop` stops the thread and the builds, and waits for them.
+//!
+//! With the feature `vectors` and a provider in `Config::vectors`, the
+//! mirrors also start the follower of the vectors of the store (ADR 0071,
+//! section 6), and hand it each commit. The follower reads the
+//! `portal_type` of a rid in the mirror of its catalog.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -106,6 +111,10 @@ pub struct Config {
     /// no directory has no text index.
     #[cfg(feature = "text")]
     pub text: crate::text::TextConfig,
+    /// The follower of the vectors of the store (ADR 0071, section 6): its
+    /// providers. `None` starts no follower.
+    #[cfg(feature = "vectors")]
+    pub vectors: Option<zoe_vectors::follower::Config>,
 }
 
 impl Default for Config {
@@ -120,6 +129,8 @@ impl Default for Config {
             hooks: Hooks::default(),
             #[cfg(feature = "text")]
             text: crate::text::TextConfig::default(),
+            #[cfg(feature = "vectors")]
+            vectors: None,
         }
     }
 }
@@ -380,6 +391,10 @@ pub struct Mirrors {
     /// encrypted (ADR 0060, ADR 0065).
     #[cfg(feature = "text")]
     texts: Option<crate::text::Texts>,
+    /// The follower of the vectors, when `Config::vectors` names a
+    /// provider.
+    #[cfg(feature = "vectors")]
+    follower: Option<zoe_vectors::follower::Follower>,
 }
 
 impl Mirrors {
@@ -447,12 +462,22 @@ impl Mirrors {
                 .events
                 .push("the thread of the catalog mirrors did not start".into());
         }
+        #[cfg(feature = "vectors")]
+        let follower = vectors::start(&shared, published);
         Mirrors {
             shared,
             thread: Mutex::new(thread),
             #[cfg(feature = "text")]
             texts,
+            #[cfg(feature = "vectors")]
+            follower,
         }
+    }
+
+    /// The follower of the vectors of the store, when a provider starts it.
+    #[cfg(feature = "vectors")]
+    pub fn follower(&self) -> Option<&zoe_vectors::follower::Follower> {
+        self.follower.as_ref()
     }
 
     /// The text indexes of the store, when it has a directory and is not
@@ -477,6 +502,10 @@ impl Mirrors {
         #[cfg(feature = "text")]
         if let Some(texts) = &self.texts {
             texts.committed(tid);
+        }
+        #[cfg(feature = "vectors")]
+        if let Some(follower) = &self.follower {
+            follower.committed(tid);
         }
     }
 
@@ -934,14 +963,27 @@ impl Mirrors {
         if let Some(texts) = &self.texts {
             texts.signal_stop();
         }
+        #[cfg(feature = "vectors")]
+        if let Some(follower) = &self.follower {
+            follower.signal_stop();
+        }
     }
 
     /// Stops the thread and the builds, and waits for them.
     pub fn stop(&self) {
         self.shared.signal_stop();
+        // The call of a provider in flight ends at its next check.
+        #[cfg(feature = "vectors")]
+        if let Some(follower) = &self.follower {
+            follower.signal_stop();
+        }
         #[cfg(feature = "text")]
         if let Some(texts) = &self.texts {
             texts.stop();
+        }
+        #[cfg(feature = "vectors")]
+        if let Some(follower) = &self.follower {
+            follower.stop();
         }
         let thread = self
             .thread
@@ -1975,5 +2017,113 @@ fn fall_back(shared: &Shared, inner: &mut Inner, catalog: u64, why: &str) {
     if let Some(tid) = rebuilding_since(inner, catalog) {
         let why = format!("its shadow rebuild failed: {why}");
         make_stale(shared, inner, catalog, tid, &why);
+    }
+}
+
+/// The start of the follower of the vectors, and its read of the type of
+/// a rid in a mirror.
+#[cfg(feature = "vectors")]
+mod vectors {
+    use std::sync::{Arc, Weak};
+
+    use zoe_core::Store;
+    use zoe_vectors::follower::{self, Follower, StoreRef, Unready};
+
+    use super::{Opener, Shared, State};
+    use crate::change::{self, Slot};
+    use crate::read::Reads;
+    use crate::value::Val;
+
+    /// The index that gives the type of a rid.
+    const TYPE_INDEX: &str = "portal_type";
+
+    /// A share of the store, for the follower.
+    struct FollowerStore(Arc<dyn Reads>);
+
+    impl StoreRef for FollowerStore {
+        fn store(&self) -> &Store {
+            // The opener gives a share only when the store is there.
+            self.0.store().expect("the opener checked the store")
+        }
+    }
+
+    /// Start the follower of the store of `shared`, when its config names
+    /// a provider. The store published each commit up to `published`.
+    pub(super) fn start(shared: &Arc<Shared>, published: u64) -> Option<Follower> {
+        let mut config = shared.config.vectors.clone()?;
+        let weak: Weak<Shared> = Arc::downgrade(shared);
+        config.types = Some(Arc::new(move |catalog, rids: &[i32], tid| {
+            match weak.upgrade() {
+                Some(shared) => types(&shared, catalog, rids, tid),
+                None => Err(Unready::Later),
+            }
+        }));
+        Some(Follower::start(opener(&shared.open), published, config))
+    }
+
+    /// The opener of the follower: a share of the store of `open`.
+    fn opener(open: &Opener) -> follower::Opener {
+        let open = Arc::clone(open);
+        Arc::new(move || {
+            let reads = open()?;
+            reads.store()?;
+            Some(Arc::new(FollowerStore(reads)) as Arc<dyn StoreRef>)
+        })
+    }
+
+    /// The `portal_type` of each rid of `rids` in the mirror of `catalog`,
+    /// as of the snapshot before `tid`: the value of the index
+    /// `portal_type`. A rid with no value, and a catalog with no such
+    /// index, give `None`.
+    fn types(
+        shared: &Shared,
+        catalog: u64,
+        rids: &[i32],
+        tid: u64,
+    ) -> Result<Vec<Option<String>>, Unready> {
+        let v = tid.saturating_sub(1);
+        let snapshot = {
+            let inner = shared.lock();
+            let Some(entry) = inner.entries.get(&catalog) else {
+                return Err(Unready::NoMirror(format!(
+                    "the store has no registration key for {catalog:#x}"
+                )));
+            };
+            let versions = match &entry.state {
+                State::Pending | State::Building => return Err(Unready::Later),
+                State::Refused(why) => return Err(Unready::NoMirror(why.clone())),
+                State::Dropped => {
+                    return Err(Unready::NoMirror(
+                        "the memory bound dropped the mirror".to_owned(),
+                    ));
+                }
+                State::Ready(versions) => versions,
+            };
+            if versions.applied < v {
+                return Err(Unready::Later);
+            }
+            // The base does not hold a change of the rows or of the index
+            // before the end of a rebuild.
+            let touched = |c: &crate::shadow::Changed| c.rows || c.indexes.contains(TYPE_INDEX);
+            if entry.marks.iter().any(|(at, c)| v >= *at && touched(c))
+                || entry.fresh.iter().any(|(at, c)| v < *at && touched(c))
+            {
+                return Err(Unready::Later);
+            }
+            versions.snapshot(v).ok_or(Unready::Later)?
+        };
+        let (base, over) = snapshot.resolve();
+        let Some(&index) = base.by_name.get(TYPE_INDEX) else {
+            return Ok(vec![None; rids.len()]);
+        };
+        Ok(rids
+            .iter()
+            .map(
+                |rid| match change::value(&base, &over, Slot::Index(index), *rid) {
+                    Some(Val::Str(name)) => Some(name.into()),
+                    _ => None,
+                },
+            )
+            .collect())
     }
 }

@@ -57,10 +57,11 @@ clap.workspace = true
 serde_json.workspace = true
 zoe-convert.workspace = true
 zoe-core.workspace = true
-# The catalog mirrors of `zoe serve` (ADR 0059), and the text index of each
-# catalog (ADR 0060): `zoe serve` and `zoe catalog rebuild-text`, in the
-# binary and in the console script.
-zoe-catalog = { workspace = true, features = ["text"] }
+# The catalog mirrors of `zoe serve` (ADR 0059), the text index of each
+# catalog (ADR 0060) and the follower of its vectors (ADR 0071): `zoe
+# serve` and `zoe catalog rebuild-text`, in the binary and in the console
+# script.
+zoe-catalog = { workspace = true, features = ["text", "vectors"] }
 # The transaction extension, a pickle in the store and a msgpack map on the
 # wire: `zoe serve`, and the read set that `zoe replay` reads in every
 # build (ADR 0068).
