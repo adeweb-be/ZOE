@@ -83,7 +83,9 @@ macro_rules! with_types {
             "sequences" | "meta" => $f::<&str, &[u8]>($($arg),*),
             "kv_expiry" | "text_txn" => $f::<&[u8], ()>($($arg),*),
             "kv_ephemeral" | "kv_durable" | "text_deltas" | "outbox" | "outbox_consumers"
-            | "derivations" | "pack_window" | "pack_marks" => $f::<&[u8], &[u8]>($($arg),*),
+            | "derivations" | "pack_window" | "pack_marks" | "vectors" => {
+                $f::<&[u8], &[u8]>($($arg),*)
+            }
             name => panic!("the test does not know the types of the table {name}"),
         }
     };
