@@ -717,7 +717,7 @@ _SAVEPOINT = "_zoe_savepoint"
 
 # The releases of ZODB whose `Connection` and `MVCCAdapterInstance` the fix
 # read.
-_ZODB_RELEASES = ("6.0", "6.0.1", "6.1", "6.2", "6.3", "6.4")
+_ZODB_RELEASES = ("6.0", "6.0.1", "6.1", "6.2", "6.3", "6.4", "6.5", "6.5.1")
 
 
 def _zodb_version():
