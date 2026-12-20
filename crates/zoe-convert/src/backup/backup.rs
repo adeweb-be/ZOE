@@ -45,6 +45,8 @@ pub struct Backup {
     /// The kept revisions of the dump. `blobs` and `blob_bytes` count
     /// their blobs too.
     pub kept: u64,
+    /// The rows of `vectors` of the dump: the vectors of its text deltas.
+    pub vectors: u64,
 }
 
 /// Write a dump of `store` into the backup directory `dir`, and return
@@ -69,6 +71,12 @@ pub struct Backup {
 ///
 /// For an exact dump, no writer changes the store during the call. A
 /// read-only open makes sure of this.
+///
+/// A dump holds the vectors of the text deltas of each of its
+/// transactions, as the store holds them when the call reads that
+/// transaction (ADR 0071, section 10). The call reads the rows of each
+/// delta in one snapshot. A vector that a put writes later for a delta of
+/// an earlier dump is in no dump.
 ///
 /// A fork fails with `Fork` before the call creates or reads anything in
 /// `dir` (ADR 0063, section 10): a dump of the overlay alone does not
@@ -114,6 +122,7 @@ pub fn backup(store: &Store, dir: &Path) -> Result<Backup, Error> {
         deltas: 0,
         marks: 0,
         kept: 0,
+        vectors: 0,
     };
     if let Some(dump) = dumps.last() {
         same_kind(store, dir, dump)?;

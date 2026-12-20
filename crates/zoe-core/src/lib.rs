@@ -72,7 +72,8 @@ pub use text::{LiveText, TextChange, TextCheck, TextDelta, TextFinding, check_ri
 pub use types::{Oid, Tid};
 pub use undo::{UndoConflict, Undone, undo_id, undo_tid};
 pub use vectors::{
-    LiveVectors, Passage, VectorCheck, VectorFinding, VectorTotals, VectorsDropped, encoding_name,
+    DeltaVectors, LiveVectors, Passage, StoredVector, VectorCheck, VectorFinding, VectorTotals,
+    VectorsDropped, encoding_name,
 };
 
 /// Lock `mutex`. A thread that panicked while it held the mutex does not

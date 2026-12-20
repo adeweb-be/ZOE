@@ -51,6 +51,10 @@ pub struct Report {
     /// `Data.fs` left out: a `Data.fs` holds no window (ADR 0066, section
     /// 10). A conversion from a `Data.fs` has none.
     pub windows: u64,
+    /// The rows of `vectors` of the text deltas of a store, which the
+    /// conversion into a `Data.fs` left out: a `Data.fs` holds no vector
+    /// (ADR 0071, section 9). A conversion from a `Data.fs` has none.
+    pub vectors: u64,
     /// What the verification found, one problem per line. The lines about
     /// the whole source or the whole file come first: where a read of a
     /// `Data.fs` stopped before the end of the file, and the blob records
@@ -78,6 +82,7 @@ impl Report {
             marks: 0,
             kept: 0,
             windows: 0,
+            vectors: 0,
             problems: Vec::new(),
             counts: BTreeMap::new(),
         }
