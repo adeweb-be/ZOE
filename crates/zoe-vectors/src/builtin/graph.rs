@@ -424,7 +424,8 @@ impl Graph {
                 continue;
             }
             let mut all = Vec::with_capacity(usize::from(level));
-            for _ in 0..level {
+            // A link of a level goes to a node of that level or above.
+            for at in 1..=level {
                 let count = reader.u32()? as usize;
                 if count > params.m {
                     return None;
@@ -432,7 +433,7 @@ impl Graph {
                 let mut links = Vec::with_capacity(count);
                 for _ in 0..count {
                     let v = reader.u32()?;
-                    if v as usize >= nodes || levels[v as usize] < level {
+                    if v as usize >= nodes || levels[v as usize] < at {
                         return None;
                     }
                     links.push(v);
@@ -609,5 +610,40 @@ fn insert(building: &Building, rows: Rows<'_>, params: Params, node: u32) {
         if level > entry.1 {
             *entry = (node, level);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builtin::matrix::{Held, Matrix};
+
+    #[test]
+    fn a_graph_decodes_to_the_graph_that_it_encodes() {
+        let (rows, dim) = (3_000, 8);
+        let mut seed = 7u64;
+        let mut matrix = Matrix::new(dim);
+        for _ in 0..rows {
+            let row: Vec<f32> = (0..dim)
+                .map(|_| {
+                    seed = seed
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    (seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+                })
+                .collect();
+            matrix.push(&row);
+        }
+        let held = Held::of(&matrix, rows);
+        let graph = Graph::build(held.rows(), 2, &AtomicBool::new(false)).unwrap();
+        assert!(graph.top >= 2, "the graph has links above level 1");
+        let mut bytes = Vec::new();
+        graph.encode(&mut bytes);
+        let decoded = Graph::decode(&bytes, rows).expect("the graph decodes");
+        let mut again = Vec::new();
+        decoded.encode(&mut again);
+        assert_eq!(again, bytes);
+        assert!(Graph::decode(&bytes, rows + 1).is_none());
+        assert!(Graph::decode(&bytes[..bytes.len() - 1], rows).is_none());
     }
 }
