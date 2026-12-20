@@ -46,7 +46,7 @@ An encrypted store opens only with its wrapping key (ADR 0065). The subcommands 
 - The command runs with no shell: the store splits it on white space into a program and its arguments. It runs with the standard input closed, and prints the key on its standard output. An exit status other than 0, a run of more than 30 seconds, or an output that is not a key text fails the command with 1.
 - A missing key, a wrong key, a key for a plain store and a source that gives no key fail the command with 1. The message gives the key id of the store and of the key given, never a key or the text of a source.
 - A store that a subcommand creates with a key is encrypted, and a store created without a key is plain. No subcommand encrypts or decrypts a store in place.
-- `zoe scrub`, `zoe migrate` and `zoe catalog rebuild-text` take no key. `zoe catalog rebuild-text` refuses an encrypted store, which has no text index (ADR 0065, section 10). `zoe feed` and `zoe admin` open no store.
+- `zoe scrub`, `zoe migrate`, `zoe catalog rebuild-text` and `zoe catalog rebuild-vectors` take no key. `zoe catalog rebuild-text` refuses an encrypted store, which has no text index (ADR 0065, section 10), and `zoe catalog rebuild-vectors` refuses it too, since an encrypted store has no vector (ADR 0071, section 9). `zoe feed` and `zoe admin` open no store.
 
 ## Values
 
@@ -501,6 +501,38 @@ The text indexes of the store var/zoe at tid 0x03f6db4f22222222:
 | --- | --- | --- | --- |
 | `STORE` | `ZOE_PATH` | necessary | The directory of the store. No process may hold it. |
 | `--catalog OID` | `ZOE_CATALOG` | every catalog with a text index | Rebuild the text index of this catalog only: the oid of its `Catalog` object, as `0x` and 1 to 16 hexadecimal digits. The other directories of `text/` stay as they are. A catalog that is not registered, or has no text index in the enhanced mode, fails the command with 1. An oid of another form is a usage error. |
+
+### `zoe catalog rebuild-vectors`
+
+Embed the live texts of each catalog with retrieval of a store again, with the provider of the `embed-*` options, and put their vectors, with no Plone and no server (ADR 0071). With `--index-only`, make the vector indexes again from the vectors of the store, with no call to a provider (ADR 0073, section 3). Run it after a change of the model: list the new model in the policy of the catalog in `zoe.vectors`, then embed the texts with the provider of that model. A change of backend needs no new embedding: run it with `--index-only` and the `vector-*` options of the new backend.
+
+The command runs on a store folder that no process holds: a read-only open without a key takes the lock of the store first, so a store that `zoe serve` or another process holds fails with 1 and nothing changes, and an encrypted store fails with 1 before any write. Then the command opens the store as its writer. A catalog has retrieval when it is registered in `zoe.catalog` and has a policy in `zoe.vectors`. A policy that does not parse, and a `--catalog` that names no such catalog, fail the command with 1 before it writes anything. A policy with types needs the `portal_type` of each row: the command builds the catalog mirror of that catalog at the last tid to read it.
+
+Without `--index-only`, the `vector-*` and `qdrant-*` options do not apply, and the command needs a provider: no `embed-*` option is a usage error. For each catalog whose policy lists the model of the provider, the command removes the files of the catalog in `vectors/`, so the next open of the store loads its indexes from the store. Then it reads the live text of each key of the text indexes of the policy at the last tid, cuts it with the policy, embeds every passage again in calls of at most `embed-batch` texts, with no copy of a stored vector, and puts the vectors. It syncs the store, then drops the vectors of the models and of the text indexes that the policy does not list. So the vectors of the old model stay until the new ones are durable. At the end, the consumer of the follower of the vectors for the policy and the provider stands at the last tid, and the consumers of the other providers of the model and of the models that the policy does not list go: the follower of the next open steps from there. A catalog whose policy does not list the model stays as it is, and its line says `skipped`; `--catalog` that names such a catalog fails with 1 before any write. A provider that fails stops the command with 1; the catalogs before it keep their new vectors. A Qdrant collection keeps its points: run the command with `--index-only` and the backend `qdrant` to make it again.
+
+With `--index-only`, the `embed-*` options do not apply, and the command calls no provider. With the backend `builtin`, it removes the files of the catalog in `vectors/`, then loads each index of the policy, one at a time, from the vectors of the store at the last tid, builds its graph when its rows pass `--vector-graph-rows` and the graph fits in `--vector-memory`, and writes its file. An index that does not fit in `--vector-memory` fails the command with 1. The index takes the fingerprint of the policy only when the follower has its consumer for it, as at an open of the store; else the next open loads the index from the store again. With the backend `qdrant`, the command deletes the collection of each index and writes it again from the vectors of the store, with the portal type of each row and no tokens: the first open of `zoe serve` refreshes the labels of every row. Only the binary `zoe` has the client of Qdrant: the console script of the wheel fails with 1 on `--vector-backend qdrant`.
+
+The report gives the tid and the model or the backend, then one line for each catalog: for an embed, its documents, its passages, the bytes that the provider sent and the time; with `--index-only`, its indexes and the time, then one line for each index with its documents and passages, and `graph` or `no graph` for `builtin`. It never holds a text or a vector. A store with no catalog with retrieval exits with 0 and changes nothing.
+
+```text
+The vectors of the store var/zoe at tid 0x03f6db4f22222222, with the model stub-8:
+  catalog 0x0000000000000010  embedded  25 documents  61 passages  0 bytes sent  0.05 s
+```
+
+```text
+The vector indexes of the store var/zoe at tid 0x03f6db4f22222222, in the backend builtin:
+  catalog 0x0000000000000010  rebuilt  1 index  0.01 s
+    SearchableText  stub-8  25 documents  61 passages  no graph
+```
+
+| Argument or option | Twin | Default | Value |
+| --- | --- | --- | --- |
+| `STORE` | `ZOE_PATH` | necessary | The directory of the store. No process may hold it. |
+| `--catalog OID` | `ZOE_CATALOG` | every catalog with retrieval | Rebuild the vectors or the vector indexes of this catalog only: the oid of its `Catalog` object, as `0x` and 1 to 16 hexadecimal digits. An oid of another form is a usage error. |
+| `--index-only[=BOOL]` | `ZOE_INDEX_ONLY` | `false` | Make the vector indexes of the backend of `--vector-backend` again from the vectors of the store, and call no provider. |
+| `--embed-*` | the twins of `zoe serve` | as in `zoe serve` | The provider of the embed, with the options, the values and the checks of [`zoe serve`](#zoe-serve): `--embed-provider`, `--embed-model`, `--embed-endpoint` and the others. A value out of its range, or keys that do not agree, are a usage error that names the key. A key file that does not read fails the command with 1. |
+| `--vector-backend`, `--vector-memory`, `--vector-graph-rows` | the twins of `zoe serve` | as in `zoe serve` | With `--index-only`: the backend, `builtin` or `qdrant`, the bound of the memory of one index and the rows below which an index has no graph, as in [`zoe serve`](#zoe-serve). |
+| `--qdrant-url`, `--qdrant-api-key-file`, `--qdrant-prefix` | the twins of `zoe serve` | as in `zoe serve` | With `--index-only --vector-backend qdrant`: the Qdrant of the collections and their prefix, as in [`zoe serve`](#zoe-serve). A `qdrant-*` option without the backend `qdrant`, and the backend `qdrant` without `--qdrant-url` or `--qdrant-prefix`, are usage errors. |
 
 ## `zoe backup`
 
