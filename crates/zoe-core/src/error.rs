@@ -542,6 +542,13 @@ pub enum ZoeError {
     Io(#[from] std::io::Error),
 }
 
+/// A redb storage backend failed. Its I/O error becomes `Io`.
+impl From<redb::BackendError> for ZoeError {
+    fn from(error: redb::BackendError) -> Self {
+        ZoeError::Io(error.into())
+    }
+}
+
 /// Return the message of `WrongKey`.
 fn wrong_key(
     store: crate::crypt::KeyId,

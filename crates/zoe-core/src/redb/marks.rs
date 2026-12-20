@@ -141,7 +141,7 @@ pub(super) fn marks(
         return Ok(Vec::new());
     };
     let mut rows = Vec::new();
-    for entry in table.range::<&[u8]>((from, to)).map_err(backend)? {
+    for entry in table.range((from, to)).map_err(backend)? {
         let (key, value) = entry.map_err(backend)?;
         rows.push((key.value().to_vec(), value.value().to_vec()));
         if rows.len() == limit {
@@ -173,7 +173,7 @@ pub(super) fn kept(
         return Ok(Vec::new());
     };
     let mut rows = Vec::new();
-    for entry in table.range::<&[u8; 16]>((from, to)).map_err(backend)? {
+    for entry in table.range((from, to)).map_err(backend)? {
         let (key, value) = entry.map_err(backend)?;
         rows.push((*key.value(), value.value().to_vec()));
         if rows.len() == limit {

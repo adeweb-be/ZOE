@@ -143,19 +143,19 @@ fn count(nanos: &AtomicU64, count: &AtomicU64, start: Instant) {
 }
 
 impl StorageBackend for TimedFile {
-    fn len(&self) -> io::Result<u64> {
+    fn len(&self) -> Result<u64, redb::BackendError> {
         self.file.len()
     }
 
-    fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), redb::BackendError> {
         self.file.read(offset, out)
     }
 
-    fn set_len(&self, len: u64) -> io::Result<()> {
+    fn set_len(&self, len: u64) -> Result<(), redb::BackendError> {
         self.file.set_len(len)
     }
 
-    fn sync_data(&self) -> io::Result<()> {
+    fn sync_data(&self) -> Result<(), redb::BackendError> {
         let start = Instant::now();
         let result = self.file.sync_data();
         if let Some(io) = self.io() {
@@ -164,7 +164,7 @@ impl StorageBackend for TimedFile {
         result
     }
 
-    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), redb::BackendError> {
         let start = Instant::now();
         let result = self.file.write(offset, data);
         if let Some(io) = self.io() {
@@ -174,7 +174,7 @@ impl StorageBackend for TimedFile {
         result
     }
 
-    fn close(&self) -> io::Result<()> {
+    fn close(&self) -> Result<(), redb::BackendError> {
         self.file.close()
     }
 }

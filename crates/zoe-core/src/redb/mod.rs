@@ -49,7 +49,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use redb::{
-    Database, ReadOnlyDatabase, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition,
+    Database, KeyRange, ReadOnlyDatabase, ReadTransaction, ReadableDatabase, ReadableTable,
+    TableDefinition,
 };
 
 use crate::backend::{BeforeSync, Record, TxnMeta};
@@ -196,13 +197,13 @@ impl<const N: usize> Bounds<N> {
 /// `records`. Give its key and its stored bytes to `read`, and return what
 /// `read` returns. Return `None` when the scan gives no key. A key outside
 /// `range` raises `CorruptRecord` with `oid` and the tid of the key.
-fn newest<'k, T>(
+fn newest<T>(
     records: &impl ReadableTable<&'static [u8; 16], &'static [u8]>,
     oid: Oid,
-    range: impl RangeBounds<&'k [u8; 16]> + RangeBounds<[u8; 16]> + Clone + 'k,
+    range: impl KeyRange<&'static [u8; 16]> + RangeBounds<[u8; 16]> + Clone,
     read: impl FnOnce(&[u8; 16], &[u8]) -> Result<T>,
 ) -> Result<Option<T>> {
-    let mut scan = records.range::<&[u8; 16]>(range.clone()).map_err(backend)?;
+    let mut scan = records.range(range.clone()).map_err(backend)?;
     let Some(entry) = scan.next_back() else {
         return Ok(None);
     };
@@ -251,7 +252,7 @@ fn has_records(
 ) -> Result<bool> {
     let start = format::record_key(oid, Tid::ZERO);
     let end = format::record_key(oid, Tid::MAX);
-    let mut scan = records.range::<&[u8; 16]>(&start..=&end).map_err(backend)?;
+    let mut scan = records.range(&start..=&end).map_err(backend)?;
     match scan.next() {
         None => Ok(false),
         Some(entry) => {

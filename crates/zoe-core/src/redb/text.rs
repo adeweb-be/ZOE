@@ -6,7 +6,7 @@
 
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
 
-use redb::{TableDefinition, WriteTransaction};
+use redb::{ReadableTable, TableDefinition, WriteTransaction};
 
 use super::{Db, backend, open_optional};
 use crate::backend::Bytes;
@@ -80,7 +80,7 @@ fn newest_with<T>(
     let start = text::delta_key(prefix, Tid::ZERO);
     let end = text::delta_key(prefix, before);
     let mut scan = table
-        .range::<&[u8]>(start.as_slice()..end.as_slice())
+        .range(start.as_slice()..end.as_slice())
         .map_err(backend)?;
     let Some(entry) = scan.next_back() else {
         return Ok(None);
@@ -112,7 +112,7 @@ pub(super) fn rows(
         return Ok(Vec::new());
     };
     let mut rows: Vec<(Bytes, Bytes)> = Vec::new();
-    for entry in table.range::<&[u8]>((from, to)).map_err(backend)? {
+    for entry in table.range((from, to)).map_err(backend)? {
         let (key, value) = entry.map_err(backend)?;
         let key = key.value();
         let ordered = rows.last().is_none_or(|(last, _)| key > last.as_slice());
@@ -144,7 +144,7 @@ pub(super) fn txn_keys(
         return Ok(Vec::new());
     };
     let mut keys: Vec<Bytes> = Vec::new();
-    for entry in table.range::<&[u8]>((from, to)).map_err(backend)? {
+    for entry in table.range((from, to)).map_err(backend)? {
         let (key, _) = entry.map_err(backend)?;
         let key = key.value();
         let ordered = keys.last().is_none_or(|last| key > last.as_slice());

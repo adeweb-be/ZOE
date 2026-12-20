@@ -248,7 +248,9 @@ fn deferred_restores_take_one_sync_of_the_database_file() {
     let store = Store::open_in(vfs, SystemClock).unwrap();
 
     // The counter works: each durable restore syncs the database file.
-    let before = counter.syncs();
+    // redb also syncs the file when it makes the file longer. The count
+    // leaves out these growth syncs.
+    let before = counter.syncs_without_growths();
     for n in 1..=20 {
         let mut txn = store
             .tpc_begin_restore(Tid(n), b"", b"durable", b"")
@@ -257,14 +259,14 @@ fn deferred_restores_take_one_sync_of_the_database_file() {
         txn.vote().unwrap();
         txn.finish().unwrap();
     }
-    assert!(counter.syncs() - before >= 20);
+    assert!(counter.syncs_without_growths() - before >= 20);
 
-    let before = counter.syncs();
+    let before = counter.syncs_without_growths();
     for n in 21..=220 {
         restore_deferred(&store, Tid(n), Oid(n));
     }
     store.sync().unwrap();
-    let taken = counter.syncs() - before;
+    let taken = counter.syncs_without_growths() - before;
     assert!(
         taken <= 2,
         "200 deferred restores and one sync took {taken} syncs of the database file"

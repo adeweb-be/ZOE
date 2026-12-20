@@ -146,7 +146,7 @@ pub(super) fn rows(
         return Ok(Vec::new());
     };
     let mut rows = Vec::new();
-    for entry in table.range::<&[u8]>((from, to)).map_err(backend)? {
+    for entry in table.range((from, to)).map_err(backend)? {
         let (key, value) = entry.map_err(backend)?;
         rows.push((key.value().to_vec(), value.value().to_vec()));
         if rows.len() == limit {
@@ -177,9 +177,7 @@ pub(super) fn check_headers(
     };
     // The keys of the headers start with the byte 0, and no key of a row
     // does.
-    let headers = table
-        .range::<&[u8]>(&[0u8][..]..&[1u8][..])
-        .map_err(backend)?;
+    let headers = table.range(&[0u8][..]..&[1u8][..]).map_err(backend)?;
     for entry in headers {
         let (key, value) = entry.map_err(backend)?;
         let key = key.value();

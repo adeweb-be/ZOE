@@ -61,7 +61,7 @@ impl Seg {
 
     /// Read `out.len()` bytes of the file at `offset`.
     pub(super) fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
-        self.file.read(offset, out)
+        Ok(self.file.read(offset, out)?)
     }
 
     fn name(&self) -> String {

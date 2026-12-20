@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -886,11 +886,56 @@ pub fn events() -> Vec<Captured> {
 const DATABASE: &str = "zoe.redb";
 
 /// A `MemVfs` that counts the syncs of the database file and of the files
-/// of the write-ahead log. Its clones share the files and the count.
+/// of the write-ahead log. It also counts the growth syncs apart.
+/// Its clones share the files and the counts.
+///
+/// A growth sync is the first sync of the database file after the file
+/// becomes longer. redb syncs the database file each time it makes the
+/// file longer, also in a commit that does not sync. The store does not
+/// ask for these syncs.
 #[derive(Clone, Default)]
 pub struct CountingVfs {
     vfs: MemVfs,
     syncs: Arc<AtomicU64>,
+    growth: Arc<Growth>,
+}
+
+/// The growths of a database file and the syncs that follow them.
+#[derive(Debug, Default)]
+pub struct Growth {
+    /// True when the file became longer after its last sync.
+    grown: AtomicBool,
+    /// The number of growth syncs.
+    syncs: AtomicU64,
+}
+
+impl Growth {
+    /// Note a change of the length of the file from `old` to `new`.
+    pub fn set_len(&self, old: u64, new: u64) {
+        if new > old {
+            self.grown.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Note a sync of the file. Return true for a growth sync.
+    pub fn sync(&self) -> bool {
+        let grown = self.grown.swap(false, Ordering::SeqCst);
+        if grown {
+            self.syncs.fetch_add(1, Ordering::SeqCst);
+        }
+        grown
+    }
+
+    /// Return the number of growth syncs.
+    pub fn syncs(&self) -> u64 {
+        self.syncs.load(Ordering::SeqCst)
+    }
+
+    /// Set the number of growth syncs to 0. A growth that waits for its
+    /// sync stays.
+    pub fn reset(&self) {
+        self.syncs.store(0, Ordering::SeqCst);
+    }
 }
 
 /// A file of `CountingVfs`.
@@ -900,6 +945,8 @@ pub struct CountedFile {
     /// The count of the database file and of the files of the log, `None`
     /// for another file.
     syncs: Option<Arc<AtomicU64>>,
+    /// The growths of the database file, `None` for another file.
+    growth: Option<Arc<Growth>>,
 }
 
 impl CountingVfs {
@@ -909,34 +956,56 @@ impl CountingVfs {
         self.syncs.load(Ordering::SeqCst)
     }
 
+    /// Return the number of growth syncs of the database file.
+    pub fn growth_syncs(&self) -> u64 {
+        self.growth.syncs()
+    }
+
+    /// Return the number of syncs that the store asks for: `syncs` less the
+    /// growth syncs.
+    pub fn syncs_without_growths(&self) -> u64 {
+        self.syncs() - self.growth_syncs()
+    }
+
     fn counted(&self, name: &str, file: MemFile) -> CountedFile {
         let counted = name == DATABASE || name.starts_with("wal/");
         let syncs = counted.then(|| Arc::clone(&self.syncs));
-        CountedFile { file, syncs }
+        let growth = (name == DATABASE).then(|| Arc::clone(&self.growth));
+        CountedFile {
+            file,
+            syncs,
+            growth,
+        }
     }
 }
 
 impl redb::StorageBackend for CountedFile {
-    fn len(&self) -> io::Result<u64> {
+    fn len(&self) -> std::result::Result<u64, redb::BackendError> {
         self.file.len()
     }
 
-    fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> std::result::Result<(), redb::BackendError> {
         self.file.read(offset, out)
     }
 
-    fn set_len(&self, len: u64) -> io::Result<()> {
+    fn set_len(&self, len: u64) -> std::result::Result<(), redb::BackendError> {
+        if let Some(growth) = &self.growth {
+            growth.set_len(self.file.len()?, len);
+        }
         self.file.set_len(len)
     }
 
-    fn sync_data(&self) -> io::Result<()> {
+    fn sync_data(&self) -> std::result::Result<(), redb::BackendError> {
         if let Some(syncs) = &self.syncs {
             syncs.fetch_add(1, Ordering::SeqCst);
+        }
+        if let Some(growth) = &self.growth {
+            growth.sync();
         }
         self.file.sync_data()
     }
 
-    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+    fn write(&self, offset: u64, data: &[u8]) -> std::result::Result<(), redb::BackendError> {
         self.file.write(offset, data)
     }
 }

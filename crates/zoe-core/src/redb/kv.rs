@@ -76,7 +76,7 @@ pub(super) fn rows(
         return Ok(Vec::new());
     };
     let mut rows: Vec<(Bytes, Bytes)> = Vec::new();
-    for entry in table.range::<&[u8]>((from, to)).map_err(backend)? {
+    for entry in table.range((from, to)).map_err(backend)? {
         let (key, value) = entry.map_err(backend)?;
         let key = key.value();
         // redb checks one bound of a scan only, so a damaged branch
@@ -177,7 +177,7 @@ pub(super) fn sweep(
         None => Unbounded,
     };
     let mut keys: Vec<Bytes> = Vec::new();
-    for entry in index.range::<&[u8]>((Unbounded, to)).map_err(backend)? {
+    for entry in index.range((Unbounded, to)).map_err(backend)? {
         let (key, _) = entry.map_err(backend)?;
         let key = key.value();
         let ordered = keys.last().is_none_or(|last| key > last.as_slice());
