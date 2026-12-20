@@ -22,6 +22,9 @@
 //! (`builtin`), and the index holder of a store and its search as of a tid
 //! (`index::holder`). The holder starts its threads when a host starts it,
 //! never at import.
+//!
+//! The rebuild of the vectors and of the vector indexes of a store that
+//! no process holds (`rebuild`), for `zoe catalog rebuild-vectors`.
 
 pub mod builtin;
 pub mod chunk;
@@ -31,6 +34,7 @@ pub mod index;
 pub mod metrics;
 pub mod policy;
 pub mod provider;
+pub mod rebuild;
 pub mod settings;
 pub mod stub;
 

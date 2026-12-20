@@ -50,7 +50,8 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_FORCE` | `zoe convert` | a boolean: convert a store with the data of `zoe.plone` into a `Data.fs` |
 | `ZOE_DAYS` | `zoe pack` | pack as of this number of days ago |
 | `ZOE_DRY_RUN` | `zoe pack`, `zoe rename-class` | a boolean: report and change nothing |
-| `ZOE_CATALOG` | `zoe catalog rebuild-text` | the oid of the one catalog whose text index the command rebuilds |
+| `ZOE_CATALOG` | `zoe catalog rebuild-text`, `zoe catalog rebuild-vectors` | the oid of the one catalog whose text index, vectors or vector indexes the command rebuilds |
+| `ZOE_INDEX_ONLY` | `zoe catalog rebuild-vectors` | a boolean: make the vector indexes again from the vectors of the store, with no provider |
 | `ZOE_STORAGE` | `zoe serve`, `zoe mcp` | `zoe serve`: one store, as `NAME=PATH`; `zoe mcp`: the storage name on the server of `--server` |
 | `ZOE_CONFIG` | `zoe serve` | the configuration file |
 | `ZOE_LISTEN` | `zoe serve` | the address of the ZEO port |
@@ -124,31 +125,31 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_NEW_ENCRYPTION_KEY_COMMAND` | `zoe rekey`, `zoe restore` | the command that prints the new wrapping key |
 | `ZOE_PLAIN_BLOB_DIR` | `<zoe>`, `zoe://`, `zoe.Storage` | the directory in which an encrypted `zoe.Storage` makes its plain blob directory, when no argument, key or parameter names one; `zoe.Storage` reads it itself (see [Blobs in the process](../guide/encryption.md#blobs-in-the-process)) |
 | `ZOE_PLAIN_BLOB_CACHE_SIZE` | `<zoe>` | the bound of the plain copies of the blobs of an encrypted store |
-| `ZOE_EMBED_PROVIDER` | `zoe serve`, `<zoe>` | the embedding provider of the store: `endpoint`, `onnx` or `stub` (ADR 0072) |
-| `ZOE_EMBED_MODEL` | `zoe serve`, `<zoe>` | the model id of the provider |
-| `ZOE_EMBED_ENDPOINT` | `zoe serve`, `<zoe>` | the URL of the embeddings route of the endpoint |
-| `ZOE_EMBED_REQUEST_MODEL` | `zoe serve`, `<zoe>` | the value of `model` in each request to the endpoint |
-| `ZOE_EMBED_TOKEN_FILE` | `zoe serve`, `<zoe>` | the file of the bearer token of the endpoint |
-| `ZOE_EMBED_REMOTE` | `zoe serve`, `<zoe>` | a boolean: the provider can send texts to an `https` endpoint off the loopback |
-| `ZOE_EMBED_TLS_CA` | `zoe serve`, `<zoe>` | the PEM file of the certificates of an `https` endpoint |
-| `ZOE_EMBED_BATCH` | `zoe serve`, `<zoe>` | the most texts of one request or of one run of the graph, 1 or more; 32 for `endpoint` and 1 for `onnx` when not set |
-| `ZOE_EMBED_REQUEST_BYTES` | `zoe serve`, `<zoe>` | the most bytes of the body of one request, as a byte size; `1MB` when not set |
-| `ZOE_EMBED_CONCURRENCY` | `zoe serve`, `<zoe>` | the most requests at once, 1 or more; 4 when not set |
-| `ZOE_EMBED_TIMEOUT` | `zoe serve`, `<zoe>` | the longest time of one request, in whole seconds; `30s` when not set |
-| `ZOE_EMBED_RETRIES` | `zoe serve`, `<zoe>` | the retries of a request of passages, 0 or more; 3 when not set |
-| `ZOE_EMBED_MODEL_DIR` | `zoe serve`, `<zoe>` | the model directory of the `onnx` provider |
-| `ZOE_EMBED_THREADS` | `zoe serve`, `<zoe>` | the most threads of one call of the `onnx` provider, 1 or more; 4, at most the cores, when not set |
-| `ZOE_EMBED_POOLING` | `zoe serve`, `<zoe>` | the pooling of the `onnx` provider, `cls` or `mean` |
-| `ZOE_EMBED_QUERY_PREFIX` | `zoe serve`, `<zoe>` | the text before each query |
-| `ZOE_EMBED_PASSAGE_PREFIX` | `zoe serve`, `<zoe>` | the text before each passage |
-| `ZOE_EMBED_MAX_TOKENS` | `zoe serve`, `<zoe>` | the most tokens of one text for the `onnx` provider; 512 when not set |
-| `ZOE_EMBED_DIMENSION` | `zoe serve`, `<zoe>` | the dimension of the vectors, 1 to 65535 |
-| `ZOE_VECTOR_BACKEND` | `zoe serve`, `<zoe>` | the backend of the vector indexes, `builtin` |
-| `ZOE_VECTOR_MEMORY` | `zoe serve`, `<zoe>` | the most memory of the vector indexes, as a byte size |
-| `ZOE_VECTOR_GRAPH_ROWS` | `zoe serve`, `<zoe>` | the rows below which a vector index has no graph |
-| `ZOE_QDRANT_URL` | `zoe serve` | the gRPC address of the Qdrant of the vector indexes, with `vector-backend qdrant` |
-| `ZOE_QDRANT_API_KEY_FILE` | `zoe serve` | the file of the API key of that Qdrant |
-| `ZOE_QDRANT_PREFIX` | `zoe serve` | the prefix of the names of the collections of the store in Qdrant |
+| `ZOE_EMBED_PROVIDER` | `zoe serve`, `zoe catalog rebuild-vectors`, `<zoe>` | the embedding provider of the store: `endpoint`, `onnx` or `stub` (ADR 0072) |
+| `ZOE_EMBED_MODEL` | `zoe serve`, `zoe catalog rebuild-vectors`, `<zoe>` | the model id of the provider |
+| `ZOE_EMBED_ENDPOINT` | `zoe serve`, `zoe catalog rebuild-vectors`, `<zoe>` | the URL of the embeddings route of the endpoint |
+| `ZOE_EMBED_REQUEST_MODEL` | `zoe serve`, `zoe catalog rebuild-vectors`, `<zoe>` | the value of `model` in each request to the endpoint |
+| `ZOE_EMBED_TOKEN_FILE` | `zoe serve`, `zoe catalog rebuild-vectors`, `<zoe>` | the file of the bearer token of the endpoint |
+| `ZOE_EMBED_REMOTE` | `zoe serve`, `zoe catalog rebuild-vectors`, `<zoe>` | a boolean: the provider can send texts to an `https` endpoint off the loopback |
+| `ZOE_EMBED_TLS_CA` | `zoe serve`, `zoe catalog rebuild-vectors`, `<zoe>` | the PEM file of the certificates of an `https` endpoint |
+| `ZOE_EMBED_BATCH` | `zoe serve`, `zoe catalog rebuild-vectors`, `<zoe>` | the most texts of one request or of one run of the graph, 1 or more; 32 for `endpoint` and 1 for `onnx` when not set |
+| `ZOE_EMBED_REQUEST_BYTES` | `zoe serve`, `zoe catalog rebuild-vectors`, `<zoe>` | the most bytes of the body of one request, as a byte size; `1MB` when not set |
+| `ZOE_EMBED_CONCURRENCY` | `zoe serve`, `zoe catalog rebuild-vectors`, `<zoe>` | the most requests at once, 1 or more; 4 when not set |
+| `ZOE_EMBED_TIMEOUT` | `zoe serve`, `zoe catalog rebuild-vectors`, `<zoe>` | the longest time of one request, in whole seconds; `30s` when not set |
+| `ZOE_EMBED_RETRIES` | `zoe serve`, `zoe catalog rebuild-vectors`, `<zoe>` | the retries of a request of passages, 0 or more; 3 when not set |
+| `ZOE_EMBED_MODEL_DIR` | `zoe serve`, `zoe catalog rebuild-vectors`, `<zoe>` | the model directory of the `onnx` provider |
+| `ZOE_EMBED_THREADS` | `zoe serve`, `zoe catalog rebuild-vectors`, `<zoe>` | the most threads of one call of the `onnx` provider, 1 or more; 4, at most the cores, when not set |
+| `ZOE_EMBED_POOLING` | `zoe serve`, `zoe catalog rebuild-vectors`, `<zoe>` | the pooling of the `onnx` provider, `cls` or `mean` |
+| `ZOE_EMBED_QUERY_PREFIX` | `zoe serve`, `zoe catalog rebuild-vectors`, `<zoe>` | the text before each query |
+| `ZOE_EMBED_PASSAGE_PREFIX` | `zoe serve`, `zoe catalog rebuild-vectors`, `<zoe>` | the text before each passage |
+| `ZOE_EMBED_MAX_TOKENS` | `zoe serve`, `zoe catalog rebuild-vectors`, `<zoe>` | the most tokens of one text for the `onnx` provider; 512 when not set |
+| `ZOE_EMBED_DIMENSION` | `zoe serve`, `zoe catalog rebuild-vectors`, `<zoe>` | the dimension of the vectors, 1 to 65535 |
+| `ZOE_VECTOR_BACKEND` | `zoe serve`, `zoe catalog rebuild-vectors --index-only`, `<zoe>` | the backend of the vector indexes, `builtin` |
+| `ZOE_VECTOR_MEMORY` | `zoe serve`, `zoe catalog rebuild-vectors --index-only`, `<zoe>` | the most memory of the vector indexes, as a byte size |
+| `ZOE_VECTOR_GRAPH_ROWS` | `zoe serve`, `zoe catalog rebuild-vectors --index-only`, `<zoe>` | the rows below which a vector index has no graph |
+| `ZOE_QDRANT_URL` | `zoe serve`, `zoe catalog rebuild-vectors --index-only` | the gRPC address of the Qdrant of the vector indexes, with `vector-backend qdrant` |
+| `ZOE_QDRANT_API_KEY_FILE` | `zoe serve`, `zoe catalog rebuild-vectors --index-only` | the file of the API key of that Qdrant |
+| `ZOE_QDRANT_PREFIX` | `zoe serve`, `zoe catalog rebuild-vectors --index-only` | the prefix of the names of the collections of the store in Qdrant |
 
 ## Other variables
 
