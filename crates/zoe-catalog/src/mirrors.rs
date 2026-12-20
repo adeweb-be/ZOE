@@ -111,10 +111,15 @@ pub struct Config {
     /// no directory has no text index.
     #[cfg(feature = "text")]
     pub text: crate::text::TextConfig,
+    /// The settings of the vector indexes of the store (ADR 0073), or
+    /// `None` for no vector index. The mirrors give it `wait` and the
+    /// one-build lock of the process.
+    #[cfg(feature = "vectors")]
+    pub vectors: Option<zoe_vectors::index::HolderConfig>,
     /// The follower of the vectors of the store (ADR 0071, section 6): its
     /// providers. `None` starts no follower.
     #[cfg(feature = "vectors")]
-    pub vectors: Option<zoe_vectors::follower::Config>,
+    pub follower: Option<zoe_vectors::follower::Config>,
 }
 
 impl Default for Config {
@@ -131,6 +136,8 @@ impl Default for Config {
             text: crate::text::TextConfig::default(),
             #[cfg(feature = "vectors")]
             vectors: None,
+            #[cfg(feature = "vectors")]
+            follower: None,
         }
     }
 }
@@ -391,7 +398,10 @@ pub struct Mirrors {
     /// encrypted (ADR 0060, ADR 0065).
     #[cfg(feature = "text")]
     texts: Option<crate::text::Texts>,
-    /// The follower of the vectors, when `Config::vectors` names a
+    /// The vector indexes, when the config gives their settings.
+    #[cfg(feature = "vectors")]
+    vectors: Option<Arc<zoe_vectors::index::Holder>>,
+    /// The follower of the vectors, when `Config::follower` names a
     /// provider.
     #[cfg(feature = "vectors")]
     follower: Option<zoe_vectors::follower::Follower>,
@@ -463,15 +473,26 @@ impl Mirrors {
                 .push("the thread of the catalog mirrors did not start".into());
         }
         #[cfg(feature = "vectors")]
-        let follower = vectors::start(&shared, published);
+        let vectors = vectors::holder(&shared, published);
+        #[cfg(feature = "vectors")]
+        let follower = vectors::start(&shared, published, vectors.as_ref());
         Mirrors {
             shared,
             thread: Mutex::new(thread),
             #[cfg(feature = "text")]
             texts,
             #[cfg(feature = "vectors")]
+            vectors,
+            #[cfg(feature = "vectors")]
             follower,
         }
+    }
+
+    /// The vector indexes of the store, when the config gives their
+    /// settings.
+    #[cfg(feature = "vectors")]
+    pub fn vectors(&self) -> Option<&zoe_vectors::index::Holder> {
+        self.vectors.as_deref()
     }
 
     /// The follower of the vectors of the store, when a provider starts it.
@@ -502,6 +523,10 @@ impl Mirrors {
         #[cfg(feature = "text")]
         if let Some(texts) = &self.texts {
             texts.committed(tid);
+        }
+        #[cfg(feature = "vectors")]
+        if let Some(vectors) = &self.vectors {
+            vectors.committed(tid);
         }
         #[cfg(feature = "vectors")]
         if let Some(follower) = &self.follower {
@@ -967,6 +992,10 @@ impl Mirrors {
         if let Some(follower) = &self.follower {
             follower.signal_stop();
         }
+        #[cfg(feature = "vectors")]
+        if let Some(vectors) = &self.vectors {
+            vectors.signal_stop();
+        }
     }
 
     /// Stops the thread and the builds, and waits for them.
@@ -984,6 +1013,10 @@ impl Mirrors {
         #[cfg(feature = "vectors")]
         if let Some(follower) = &self.follower {
             follower.stop();
+        }
+        #[cfg(feature = "vectors")]
+        if let Some(vectors) = &self.vectors {
+            vectors.stop();
         }
         let thread = self
             .thread
@@ -1118,6 +1151,30 @@ impl Weakly<'_> {
 #[cfg(feature = "text")]
 fn encrypted(open: &Opener) -> bool {
     open().is_some_and(|reads| reads.store().is_some_and(zoe_core::Store::is_encrypted))
+}
+
+/// The store of a share that `Reads` gives, for the vector indexes.
+#[cfg(feature = "vectors")]
+struct VectorStore(Arc<dyn Reads>);
+
+#[cfg(feature = "vectors")]
+impl zoe_vectors::index::StoreRef for VectorStore {
+    fn store(&self) -> &zoe_core::Store {
+        // `vector_opener` gives only a share that holds a store.
+        self.0.store().expect("a share with a store")
+    }
+}
+
+/// The opener of the vector indexes: the store of `open`, while `open`
+/// gives a share that holds one.
+#[cfg(feature = "vectors")]
+fn vector_opener(open: &Opener) -> zoe_vectors::index::Opener {
+    let open = Arc::clone(open);
+    Arc::new(move || {
+        open()
+            .filter(|reads| reads.store().is_some())
+            .map(|reads| Arc::new(VectorStore(reads)) as Arc<dyn zoe_vectors::index::StoreRef>)
+    })
 }
 
 impl Reads for Weakly<'_> {
@@ -2026,31 +2083,47 @@ fn fall_back(shared: &Shared, inner: &mut Inner, catalog: u64, why: &str) {
 mod vectors {
     use std::sync::{Arc, Weak};
 
-    use zoe_core::Store;
-    use zoe_vectors::follower::{self, Follower, StoreRef, Unready};
+    use zoe_vectors::follower::{Follower, Unready};
+    use zoe_vectors::index::Holder;
 
-    use super::{Opener, Shared, State};
+    use super::{BUILDS, Shared, State, vector_opener};
     use crate::change::{self, Slot};
-    use crate::read::Reads;
     use crate::value::Val;
 
     /// The index that gives the type of a rid.
     const TYPE_INDEX: &str = "portal_type";
 
-    /// A share of the store, for the follower.
-    struct FollowerStore(Arc<dyn Reads>);
-
-    impl StoreRef for FollowerStore {
-        fn store(&self) -> &Store {
-            // The opener gives a share only when the store is there.
-            self.0.store().expect("the opener checked the store")
-        }
+    /// Start the index holder of the store of `shared` (ADR 0073), when its
+    /// config gives its settings. The store published each commit up to
+    /// `published`.
+    pub(super) fn holder(shared: &Arc<Shared>, published: u64) -> Option<Arc<Holder>> {
+        let mut settings = shared.config.vectors.clone()?;
+        settings.wait = shared.config.wait;
+        settings.builds = Some(&BUILDS);
+        let weak: Weak<Shared> = Arc::downgrade(shared);
+        // The holder asks for the type at a tid that it holds: the
+        // snapshot that ends after it. A mirror that does not hold it yet
+        // gives no type.
+        settings.type_of = Some(Arc::new(move |catalog, rid, tid| {
+            let shared = weak.upgrade()?;
+            types(&shared, catalog, &[rid], tid.saturating_add(1))
+                .ok()?
+                .pop()
+                .flatten()
+        }));
+        let open = vector_opener(&shared.open);
+        Some(Arc::new(Holder::start(open, published, settings)))
     }
 
     /// Start the follower of the store of `shared`, when its config names
-    /// a provider. The store published each commit up to `published`.
-    pub(super) fn start(shared: &Arc<Shared>, published: u64) -> Option<Follower> {
-        let mut config = shared.config.vectors.clone()?;
+    /// a provider. The store published each commit up to `published`. The
+    /// follower hands each put to the holder `holder` (ADR 0073, section 3).
+    pub(super) fn start(
+        shared: &Arc<Shared>,
+        published: u64,
+        holder: Option<&Arc<Holder>>,
+    ) -> Option<Follower> {
+        let mut config = shared.config.follower.clone()?;
         let weak: Weak<Shared> = Arc::downgrade(shared);
         config.types = Some(Arc::new(move |catalog, rids: &[i32], tid| {
             match weak.upgrade() {
@@ -2058,17 +2131,19 @@ mod vectors {
                 None => Err(Unready::Later),
             }
         }));
-        Some(Follower::start(opener(&shared.open), published, config))
-    }
-
-    /// The opener of the follower: a share of the store of `open`.
-    fn opener(open: &Opener) -> follower::Opener {
-        let open = Arc::clone(open);
-        Arc::new(move || {
-            let reads = open()?;
-            reads.store()?;
-            Some(Arc::new(FollowerStore(reads)) as Arc<dyn StoreRef>)
-        })
+        if let Some(holder) = holder {
+            let holder: Weak<Holder> = Arc::downgrade(holder);
+            config.handed = Some(Arc::new(move |put| {
+                if let Some(holder) = holder.upgrade() {
+                    holder.handed(put.clone());
+                }
+            }));
+        }
+        Some(Follower::start(
+            vector_opener(&shared.open),
+            published,
+            config,
+        ))
     }
 
     /// The `portal_type` of each rid of `rids` in the mirror of `catalog`,

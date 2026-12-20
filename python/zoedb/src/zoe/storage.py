@@ -323,6 +323,15 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
     `embed_remote` or without `https` raises `StorageError`.
     `_catalog_counts()["embedding"]` gives the counts of the provider.
 
+    The vector indexes (ADR 0073): `vector_backend` is `"builtin"`, the
+    default; `"qdrant"` is a backend of `zoe serve` only and raises
+    `ValueError`, which names `zoe serve`. `vector_memory` bounds the
+    memory of the indexes, in bytes, 2 GiB by default. `vector_graph_rows`
+    is the count of rows below which an index has no graph and each search
+    is exact, 20,000 by default; 0 gives each index a graph. The indexes
+    live in `vectors/` of the store directory, and a read-only storage
+    writes nothing there.
+
     The follower of the vectors (ADR 0071, section 6): a writable, plain
     store with a provider starts it with the catalog mirrors, never at
     import. It puts the vectors of the passages of the texts of each

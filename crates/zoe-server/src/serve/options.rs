@@ -91,6 +91,7 @@ pub struct StorageOptions {
     pub(super) pack_step: Option<u64>,
     pub(super) pack_pause: Option<Duration>,
     pub(super) embedding: zoe_vectors::Settings,
+    pub(super) vectors: zoe_vectors::index::IndexKeys,
 }
 
 impl StorageOptions {
@@ -110,6 +111,7 @@ impl StorageOptions {
             pack_step: None,
             pack_pause: None,
             embedding: zoe_vectors::Settings::default(),
+            vectors: zoe_vectors::index::IndexKeys::default(),
         }
     }
 
@@ -120,6 +122,16 @@ impl StorageOptions {
     #[must_use]
     pub fn embedding(mut self, settings: zoe_vectors::Settings) -> Self {
         self.embedding = settings;
+        self
+    }
+
+    /// Give the vector indexes of the store the keys `keys` (ADR 0073,
+    /// section 5): their memory and the rows below which an index has no
+    /// graph. The command line checks the keys. Without this call, the
+    /// keys take their defaults.
+    #[must_use]
+    pub fn vectors(mut self, keys: zoe_vectors::index::IndexKeys) -> Self {
+        self.vectors = keys;
         self
     }
 

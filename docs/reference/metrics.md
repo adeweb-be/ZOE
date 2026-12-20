@@ -92,6 +92,10 @@ Each metric but `zoe_mcp_sessions` has the label `storage`, the storage name. A 
 | `zoe_vectors_lag_tids` | gauge | `storage`, `catalog`, `model` | The published transactions after the position of the consumer of the follower of the vectors of the catalog (its oid in 16 hexadecimal digits) for the model, as `zoe_outbox_behind` counts them, up to 10,000. During a pass, and while the consumer has no row, it shows 10,000 (ADR 0071, section 11). A store without a provider has no sample. |
 | `zoe_vectors_lag_seconds` | gauge | `storage`, `catalog`, `model` | The age of the oldest published transaction behind that consumer. During a pass, or while the follower waits after a failed step, the seconds since it started to wait. 0 when the consumer is at the last tid. |
 | `zoe_vectors_puts_total` | counter | `storage`, `model`, `outcome` | The texts that the follower of the vectors handled: `put` (it put their vectors), `miss` (their delta was gone, pack removed it) or `refused` (the provider or the store refused one of their passages). |
+| `zoe_vector_search_latency_seconds` | histogram | `storage`, `backend`, `way` | The time of the vector side of each query in the server, its wait for the load of the index included (ADR 0073). `backend` is `builtin`; `way` is `exact` (a scan of every row), `filter` (a scan of the rows of the prefilter) or `graph` (a walk of the graph and a scan of the rows after it). |
+| `zoe_vector_search_failures_total` | counter | `storage`, `reason` | The vector searches that failed, by reason: `unavailable` (no index, an index that loads past `--catalog-wait` or does not fit in `vector-memory`), `lag` (more than 10,000 rids of the prefilter changed between the tid of the index and the snapshot), `packed`, `cleared`, `no_vector` or `unsupported` (an encrypted store). |
+| `zoe_vector_index_bytes` | gauge | `storage`, `catalog` | The memory of the vector indexes of the catalog, their builds in the background included, in bytes: a term of `vector-memory`. A store whose mirrors did not start has no sample. |
+| `zoe_vector_index_tid_lag` | gauge | `storage`, `catalog` | The published commits after the tid of the vector index of the catalog that lags most. |
 
 The buckets of a histogram in seconds have the upper bounds 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10 and `+Inf`. The buckets of `zoe_fsync_batch_size` have the upper bounds 1, 2, 4, 8, 16, 32, 64, 128 and `+Inf`. The buckets of `zoe_catalog_query_latency_seconds` have the upper bounds 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 1 and `+Inf`. The buckets of `zoe_embed_latency_seconds` have the upper bounds 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30 and `+Inf`.
 
@@ -129,6 +133,11 @@ Some lines that an operator looks for:
 | WARN | `the shutdown timeout ends: closing the connections that remain` | none |
 | INFO | `embedding provider endpoint for the model MODEL: host HOST:PORT, loopback` or `remote (embed-remote)`, once at the start for each store with an endpoint; never a path, a query or a token | `storage` |
 | WARN | `embedding provider stub for the model stub-DIMENSION: its vectors carry no meaning`, once at the start for each store with the stub | `storage` |
+| WARN | `the vector index does not load:` and the reason, such as the bytes that it needs past `vector-memory`; its queries fail with `unavailable` | `catalog`, `index`, `model` |
+| WARN | `the graph of the vector index needs BYTES bytes, past vector-memory`, once for each index | `catalog`, `index`, `model` |
+| WARN | `the vector index stops at its tid:` and the reason: an upsert past `vector-memory`, or a read of the store that failed | `catalog`, `index`, `model` |
+| WARN | `a pack passed the vector index: it loads again from the store` | `catalog`, `index`, `model` |
+| INFO | `the graph of the vector index is built`; never a text, a vector or a token | `catalog`, `index`, `model`, `rows`, `graph_rows`, `seconds` |
 
 ## Traces
 

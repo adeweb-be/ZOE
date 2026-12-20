@@ -16,17 +16,22 @@ httpdate = "1"
 # TRACE. These features remove every call of the `log` macros below DEBUG
 # from each build that links this crate, whatever the filter of a logger.
 log = { version = "0.4", features = ["max_level_debug", "release_max_level_debug"] }
+# The prefilter of a search and the pending keys of an index: bitmaps of
+# the keys of the rids.
+roaring.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-# The WARN and INFO lines of the follower of the vectors.
+# The WARN and INFO lines of the follower of the vectors and of the index
+# holder.
 tracing.workspace = true
 # The blocking HTTP client of the endpoint. It needs no async runtime, and
 # the code gives it the ring provider of rustls and a resolver.
 ureq = { version = "~3.5.2", default-features = false, features = ["rustls-no-provider"] }
 xxhash-rust.workspace = true
-# The texts and the vectors of the store that the follower reads and puts.
+# The texts and the vectors of the store that the follower reads and puts,
+# and that an index follows.
 zoe-core.workspace = true
 
 [dev-dependencies]

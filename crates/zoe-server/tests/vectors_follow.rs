@@ -137,6 +137,11 @@ fn start(path: &Path, embedding: Settings, key: Option<&WrappingKey>) -> Server 
     if let Some(key) = key {
         storage = storage.encryption_key(key.clone());
     }
+    start_storage(storage)
+}
+
+/// Start the server of the storage `storage`.
+fn start_storage(storage: StorageOptions) -> Server {
     let options =
         ServeOptions::with_storages([storage]).admin_listen(SocketAddr::from(([127, 0, 0, 1], 0)));
     let _spawn = spawn_lock();
@@ -673,7 +678,13 @@ fn a_pack_during_the_follow_removes_no_delta_that_the_follower_did_not_pass() {
     let path = dir.join("store");
     let catalog = prepare(&path, &policy(GATE), None);
     let gate = Gate::start();
-    let server = start(&path, gate.settings(), None);
+    // No root refers to the catalog of the test: a pack with garbage
+    // collection would remove its deltas. So the pack collects no garbage,
+    // and removes only the deltas that later deltas replace.
+    let storage = StorageOptions::new("1", &path)
+        .embedding(gate.settings())
+        .pack_gc(false);
+    let server = start_storage(storage);
     let mut conn = client(&server);
     let tid = u64_of(&conn.call("lastTransaction", vec![]).unwrap());
     followed(&server, catalog, GATE, tid, None);

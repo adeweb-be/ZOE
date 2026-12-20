@@ -32,7 +32,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use zoe_core::{ConsumerState, Store, Tid};
+use zoe_core::{ConsumerState, Tid};
 
 pub use engine::Engine;
 
@@ -49,21 +49,9 @@ pub const PREFIX: &str = "zoe.vectors/";
 /// row, as during a pass: the cap of `zoe_outbox_behind`.
 pub const LAG_CAP: u64 = zoe_core::BEHIND_LIMIT;
 
-/// The store of the follower.
-pub trait StoreRef: Send + Sync {
-    /// The store.
-    fn store(&self) -> &Store;
-}
-
-impl StoreRef for Store {
-    fn store(&self) -> &Store {
-        self
-    }
-}
-
-/// Gives a share of the store while it is open, or `None` after it
-/// closed.
-pub type Opener = Arc<dyn Fn() -> Option<Arc<dyn StoreRef>> + Send + Sync>;
+/// The store of the follower and its opener, and a put that it hands
+/// over: those of the index holder.
+pub use crate::index::{Opener, Put, StoreRef};
 
 /// Gives the `portal_type` of each rid of a catalog from its mirror, as of
 /// the snapshot before a tid: `(catalog, rids, before)`.
@@ -96,22 +84,6 @@ pub enum Level {
     Warn,
     /// ERROR.
     Error,
-}
-
-/// One put of the follower: the vectors of the delta of `rid` at `tid` in
-/// `index` of `catalog`, for `model`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Put {
-    /// The oid of the catalog.
-    pub catalog: u64,
-    /// The text index.
-    pub index: String,
-    /// The rid.
-    pub rid: i32,
-    /// The tid of the delta.
-    pub tid: u64,
-    /// The model.
-    pub model: String,
 }
 
 /// A provider of the store, with the identity of the model behind its
@@ -351,7 +323,7 @@ impl Follower {
         });
         let worker = Arc::clone(&shared);
         let thread = thread::Builder::new()
-            .name("zoe-vectors".to_owned())
+            .name("zoe-embed".to_owned())
             .spawn(move || run(&worker))
             .ok();
         let off = thread
@@ -496,10 +468,7 @@ impl Name {
     /// the policy in 16 hexadecimal digits, `/`, and the fingerprint of the
     /// provider in 8 hexadecimal digits: at most 255 bytes.
     pub fn text(&self) -> String {
-        format!(
-            "{PREFIX}{:016x}/{}/{:016x}/{:08x}",
-            self.catalog, self.model, self.policy, self.provider
-        )
+        crate::policy::consumer_of(self.catalog, &self.model, self.policy, self.provider)
     }
 
     /// The parts of the name `name`, or `None` for a name that the follower

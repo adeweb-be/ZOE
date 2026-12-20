@@ -3855,6 +3855,7 @@ dependencies = [
  "redb 5.0.1",
  "rmcp",
  "rmpv",
+ "roaring",
  "rustls",
  "serde",
  "serde_json",
@@ -3882,6 +3883,7 @@ version = "0.0.0"
 dependencies = [
  "httpdate",
  "log",
+ "roaring",
  "rustls",
  "rustls-native-certs",
  "serde",

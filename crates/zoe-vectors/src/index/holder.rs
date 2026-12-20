@@ -1,0 +1,1878 @@
+//! The index holder of a store (ADR 0073, sections 2 to 4): the vector
+//! indexes of its catalogs, their thread, and the search as of a tid.
+//!
+//! The holder runs in the process that holds the lock of the store, in a
+//! thread of its own (`zoe-vectors`). Only that thread changes an index.
+//! The thread reads the policies of `zoe.vectors` at its start and after
+//! each commit that writes the namespace. It keeps one index of `builtin`
+//! for each catalog with a valid policy, each text index of the policy and
+//! each model, and loads them in the order of the models. A load reads the
+//! file of the index, or the vectors of the store (`Store::vectors_as_of`)
+//! when the file does not serve. Then the index has a tid, and its exact
+//! search answers. A graph builds in the background and swaps in at one
+//! step.
+//!
+//! **The steps.** The store hands each commit to the thread after its
+//! publication (`committed`). At most every 500 ms, the thread steps each
+//! index from its tid I to the last published tid L: it sets L as the
+//! target, reads the live text at L of each rid with a delta after I and
+//! its vectors, upserts or deletes it, then advances the index to L. A
+//! step reads at most the deltas of 10,000 rids; the next step goes on.
+//! The pending keys are the rids whose live text at I has no vectors and
+//! is cut into passages by the policy.
+//!
+//! **The hand-over.** The follower of the vectors hands each put to the
+//! holder (`handed`). After each step, the thread drains the puts: a put
+//! of the live delta of a pending key upserts its vectors. While the
+//! fingerprint of an index is not that of its policy, each put of a live
+//! delta upserts. The index takes the fingerprint of the policy at its
+//! next advance, once the consumer of the follower for that fingerprint
+//! has its row.
+//!
+//! **The cap of pack.** A writer holds a cap of pack at the tid of each
+//! index while it steps. An index that cannot step drops its cap. After
+//! each step, a pack watermark above the tid of the cap reloads the index
+//! from the store.
+//!
+//! **The memory.** The indexes of a store hold at most `vector-memory`
+//! bytes, the builds in the background included. A load or a build that
+//! would pass it does not start and logs one WARN line: the queries of an
+//! index that does not load fail with `unavailable`. An upsert that would
+//! pass it stops the index at its tid: it drops its cap, and its queries
+//! take the texts after its tid from the store.
+//!
+//! **The file.** A writer writes the file of an index after each build of
+//! a graph and at a clean close, never at each step. A read-only open
+//! reads a file that serves and loads in memory otherwise, with no write.
+//! A fork with no file of its own reads the file of its nearest base whose
+//! tid is at or before the fork tid, and writes only its own folder.
+//!
+//! **The search as of a tid.** A query at the exclusive tid T, of the
+//! snapshot S, fails with `packed` at or before the pack watermark, and
+//! with `cleared` before a clear delta that the index holds. The replaced
+//! rids are the rids with a delta after the lower of I and S and up to the
+//! higher of L and S; a clear delta there replaces every rid. More than
+//! 10,000 replaced rids in the prefilter fail with `lag`. The index
+//! searches the prefilter less the replaced rids; the holder scores the
+//! live vectors at S of each replaced rid of the prefilter from the store.
+//! So each hit is a passage of a text that is live at S.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use roaring::RoaringBitmap;
+use zoe_core::{Flavour, Oid, PackCap, Store, TextChange, Tid};
+
+use super::{Hints, Hit, IndexError, PassageHit, Prefilter, Text, VectorIndex, Want};
+use super::{key, normalize, order};
+use crate::builtin::file::{self, Refused};
+use crate::builtin::simd::dot;
+use crate::builtin::{self, Builtin, Way};
+use crate::policy::{self, Policy};
+
+/// The longest time between two steps.
+const STEP_EVERY: Duration = Duration::from_millis(500);
+
+/// The most rids that one step reads.
+const STEP_RIDS: usize = 10_000;
+
+/// The most replaced rids that a query scores. Past it, `lag`.
+pub const MAX_REPLACED: usize = 10_000;
+
+/// The longest sleep of the thread.
+const TICK: Duration = Duration::from_secs(1);
+
+/// The keys of one scan of the deltas.
+const SCAN: usize = 1_024;
+
+/// The default of `vector-memory`: 2 GiB.
+pub const MEMORY: usize = 2 << 30;
+
+/// The store of the holder.
+pub trait StoreRef: Send + Sync {
+    /// The store.
+    fn store(&self) -> &Store;
+}
+
+impl StoreRef for Store {
+    fn store(&self) -> &Store {
+        self
+    }
+}
+
+/// Gives a share of the store while it is open, or `None` after it
+/// closed.
+pub type Opener = Arc<dyn Fn() -> Option<Arc<dyn StoreRef>> + Send + Sync>;
+
+/// Gives the `portal_type` of a rid of a catalog at a tid, from the mirror
+/// of the catalog: `(catalog, rid, tid)`.
+pub type TypeOf = Arc<dyn Fn(u64, i32, u64) -> Option<String> + Send + Sync>;
+
+/// A hook of the tests, called with the id of an index.
+pub type Hook = Arc<dyn Fn(&IndexId) + Send + Sync>;
+
+/// What a search reports: its way and its time, or its failure.
+pub type Observe = Arc<dyn Fn(Observation) + Send + Sync>;
+
+/// One search, as the metrics count it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Observation {
+    /// A search that answered: its way and its time in seconds.
+    Answered(Way, f64),
+    /// A search that failed: the reason.
+    Failed(&'static str),
+}
+
+/// The hooks of the tests.
+#[derive(Clone, Default)]
+pub struct HolderHooks {
+    /// Before a build of a graph, after it took the one-build lock.
+    pub before_graph: Option<Hook>,
+}
+
+/// The settings of a holder: the keys `vector-memory`, `vector-graph-rows`
+/// and `catalog-wait`, and where the files live.
+#[derive(Clone)]
+pub struct HolderConfig {
+    /// The store directory: the files are in its `vectors/`. `None` for a
+    /// store with no directory, whose indexes live in memory only.
+    pub dir: Option<PathBuf>,
+    /// True for a read-only open: no write beside the store, no cap.
+    pub read_only: bool,
+    /// `vector-memory`: the bound of the memory of the indexes.
+    pub memory: usize,
+    /// `vector-graph-rows` and the threads of a build.
+    pub settings: builtin::Settings,
+    /// `catalog-wait`: the longest wait of a query for a load.
+    pub wait: Duration,
+    /// The one-build lock of the process, which the builds of the mirrors
+    /// and of the text indexes take too.
+    pub builds: Option<&'static Mutex<()>>,
+    /// The `portal_type` of a rid, for the policies with `types`.
+    pub type_of: Option<TypeOf>,
+    /// The metrics of the searches.
+    pub observe: Option<Observe>,
+    /// The hooks of the tests.
+    pub hooks: HolderHooks,
+}
+
+impl Default for HolderConfig {
+    fn default() -> HolderConfig {
+        HolderConfig {
+            dir: None,
+            read_only: false,
+            memory: MEMORY,
+            settings: builtin::Settings::default(),
+            wait: Duration::from_secs(1),
+            builds: None,
+            type_of: None,
+            observe: None,
+            hooks: HolderHooks::default(),
+        }
+    }
+}
+
+/// The index of one catalog, one text index and one model.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct IndexId {
+    /// The oid of the catalog.
+    pub catalog: u64,
+    /// The text index.
+    pub index: String,
+    /// The model.
+    pub model: String,
+}
+
+/// The state of an index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IndexState {
+    /// The thread loads it: a query waits.
+    Loading,
+    /// It answers.
+    Ready,
+    /// It cannot answer: the reason.
+    Unavailable(String),
+}
+
+/// A put of the follower of the vectors: the vectors of the delta of `rid`
+/// at `tid` in `index` of `catalog`, for `model`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Put {
+    /// The oid of the catalog.
+    pub catalog: u64,
+    /// The text index.
+    pub index: String,
+    /// The rid.
+    pub rid: i32,
+    /// The tid of the delta.
+    pub tid: u64,
+    /// The model.
+    pub model: String,
+}
+
+/// A query of the vector side.
+#[derive(Clone, Copy, Debug)]
+pub struct Query<'a> {
+    /// The oid of the catalog.
+    pub catalog: u64,
+    /// The text index, `None` for the first index of the policy.
+    pub index: Option<&'a str>,
+    /// The model, `None` for the first model of the policy.
+    pub model: Option<&'a str>,
+    /// The query vector. The holder makes it unit length.
+    pub vector: &'a [f32],
+    /// What the query wants.
+    pub want: Want,
+    /// The rows that the query allows.
+    pub prefilter: Prefilter<'a>,
+    /// What a backend can filter on before its check.
+    pub hints: Hints<'a>,
+    /// The exclusive tid of the snapshot, as the tid of `loadBefore`.
+    pub before: u64,
+}
+
+/// What a search as of a tid gives.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Answer {
+    /// The hits, best first.
+    pub hits: Vec<Hit>,
+    /// The texts of the prefilter that are pending at the snapshot.
+    pub pending: u64,
+    /// The way that the index took.
+    pub way: Way,
+}
+
+/// Why a search gives no answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SearchError {
+    /// No index, an index that loads past `catalog-wait`, an index that
+    /// does not fit in `vector-memory`.
+    Unavailable(String),
+    /// A snapshot at or before the pack watermark.
+    Packed(String),
+    /// A snapshot before a clear delta that the index holds.
+    Cleared(String),
+    /// More than 10,000 replaced rids inside the prefilter.
+    Lag(String),
+    /// A query vector of another dimension, or of length 0.
+    Invalid(String),
+    /// An encrypted store, which has no vector index.
+    Unsupported(String),
+}
+
+impl SearchError {
+    /// The reason, as the error form of a reply names it.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            SearchError::Unavailable(_) | SearchError::Invalid(_) => "unavailable",
+            SearchError::Packed(_) => "packed",
+            SearchError::Cleared(_) => "cleared",
+            SearchError::Lag(_) => "lag",
+            SearchError::Unsupported(_) => "unsupported",
+        }
+    }
+
+    /// The text of the failure.
+    pub fn why(&self) -> &str {
+        match self {
+            SearchError::Unavailable(why)
+            | SearchError::Packed(why)
+            | SearchError::Cleared(why)
+            | SearchError::Lag(why)
+            | SearchError::Invalid(why)
+            | SearchError::Unsupported(why) => why,
+        }
+    }
+}
+
+impl std::fmt::Display for SearchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.reason(), self.why())
+    }
+}
+
+impl std::error::Error for SearchError {}
+
+/// The counts of one index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexCounts {
+    /// The index.
+    pub id: IndexId,
+    /// `loading`, `ready`, `stopped` or `unavailable`.
+    pub state: &'static str,
+    /// The tid of the index, 0 before its load.
+    pub tid: u64,
+    /// The published tids after the tid of the index.
+    pub lag_tids: u64,
+    /// The bytes that it takes, its build in the background included.
+    pub bytes: usize,
+    /// The rids that it holds.
+    pub rids: usize,
+    /// The rows of its matrix and of its graph.
+    pub rows: usize,
+    /// The rows of its graph.
+    pub graph_rows: usize,
+    /// Its pending keys.
+    pub pending: u64,
+}
+
+/// The tid of an index, and the target of the step that runs.
+#[derive(Clone, Copy, Debug, Default)]
+struct Pair {
+    at: u64,
+    target: u64,
+}
+
+struct Life {
+    state: IndexState,
+    /// Why the index stopped at its tid: an upsert past the memory.
+    stopped: Option<String>,
+    policy: Policy,
+    pending: RoaringBitmap,
+    /// The tid of the newest clear delta that the index holds, 0 for none.
+    cleared: u64,
+    cap: Option<PackCap>,
+    save_due: bool,
+    /// The bytes of a build in the background.
+    reserved: usize,
+    /// True after the WARN line of a build that does not fit.
+    warned: bool,
+}
+
+struct Entry {
+    id: IndexId,
+    index: Builtin,
+    pair: RwLock<Pair>,
+    life: Mutex<Life>,
+    building: AtomicBool,
+}
+
+impl Entry {
+    fn life(&self) -> MutexGuard<'_, Life> {
+        self.life.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn pair(&self) -> Pair {
+        *self.pair.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_pair(&self, pair: Pair) {
+        *self.pair.write().unwrap_or_else(PoisonError::into_inner) = pair;
+    }
+}
+
+struct Inner {
+    target: u64,
+    stop: bool,
+    dirty: bool,
+    /// True after the first read of the policies.
+    loaded: bool,
+    generation: Option<u64>,
+    policies: BTreeMap<u64, Policy>,
+    entries: BTreeMap<IndexId, Arc<Entry>>,
+    handed: VecDeque<Put>,
+    /// The recent published tids, for the lag.
+    published: VecDeque<u64>,
+    builds: Vec<JoinHandle<()>>,
+}
+
+struct Shared {
+    inner: Mutex<Inner>,
+    changed: Condvar,
+    open: Opener,
+    config: HolderConfig,
+    cancel: AtomicBool,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn notify(&self) {
+        self.changed.notify_all();
+    }
+}
+
+/// The vector indexes of one store, and their thread.
+pub struct Holder {
+    shared: Arc<Shared>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Holder {
+    /// Start the thread of the indexes of the store that `open` gives. The
+    /// store published each commit up to `published`. An encrypted store
+    /// has no index: its holder starts no thread and refuses each search.
+    pub fn start(open: Opener, published: u64, config: HolderConfig) -> Holder {
+        let encrypted = open().is_some_and(|s| s.store().is_encrypted());
+        let shared = Arc::new(Shared {
+            inner: Mutex::new(Inner {
+                target: published,
+                stop: false,
+                dirty: true,
+                loaded: encrypted,
+                generation: None,
+                policies: BTreeMap::new(),
+                entries: BTreeMap::new(),
+                handed: VecDeque::new(),
+                published: VecDeque::new(),
+                builds: Vec::new(),
+            }),
+            changed: Condvar::new(),
+            open,
+            config,
+            cancel: AtomicBool::new(false),
+        });
+        let thread = if encrypted {
+            None
+        } else {
+            let worker = Arc::clone(&shared);
+            let thread = thread::Builder::new()
+                .name("zoe-vectors".to_owned())
+                .spawn(move || run(&worker))
+                .ok();
+            if thread.is_none() {
+                tracing::warn!("the thread of the vector indexes did not start");
+                shared.lock().loaded = true;
+            }
+            thread
+        };
+        Holder {
+            shared,
+            thread: Mutex::new(thread),
+        }
+    }
+
+    /// Hand the commit `tid` to the thread, after its publication. It
+    /// never waits for an index.
+    pub fn committed(&self, tid: u64) {
+        let mut inner = self.shared.lock();
+        inner.target = inner.target.max(tid);
+        inner.published.push_back(tid);
+        if inner.published.len() > 100_000 {
+            inner.published.pop_front();
+        }
+        inner.dirty = true;
+        drop(inner);
+        self.shared.notify();
+    }
+
+    /// Hand a put of the follower of the vectors to the thread. It never
+    /// waits.
+    pub fn handed(&self, put: Put) {
+        let mut inner = self.shared.lock();
+        inner.handed.push_back(put);
+        if inner.handed.len() > 1_000_000 {
+            inner.handed.pop_front();
+        }
+        inner.dirty = true;
+        drop(inner);
+        self.shared.notify();
+    }
+
+    /// The state of the index `id`, or `None` when the holder has none.
+    pub fn state(&self, id: &IndexId) -> Option<IndexState> {
+        let entry = self.shared.lock().entries.get(id).cloned()?;
+        let state = entry.life().state.clone();
+        Some(state)
+    }
+
+    /// Tell if the index `id` has a graph. A hook for the tests.
+    pub fn has_graph(&self, id: &IndexId) -> bool {
+        let entry = self.shared.lock().entries.get(id).cloned();
+        entry.is_some_and(|e| e.index.has_graph())
+    }
+
+    /// The counts of the indexes.
+    pub fn counts(&self) -> Vec<IndexCounts> {
+        let (entries, published) = {
+            let inner = self.shared.lock();
+            let entries: Vec<Arc<Entry>> = inner.entries.values().cloned().collect();
+            (entries, inner.published.clone())
+        };
+        entries
+            .iter()
+            .map(|entry| {
+                // The pair first: a query takes the life of an index while
+                // it holds the pair.
+                let pair = entry.pair();
+                let life = entry.life();
+                let loaded = life.state == IndexState::Ready;
+                let tid = if loaded { pair.at } else { 0 };
+                let (rows, graph_rows, _) = entry.index.rows();
+                IndexCounts {
+                    id: entry.id.clone(),
+                    state: match (&life.state, &life.stopped) {
+                        (IndexState::Loading, _) => "loading",
+                        (IndexState::Ready, None) => "ready",
+                        (IndexState::Ready, Some(_)) => "stopped",
+                        (IndexState::Unavailable(_), _) => "unavailable",
+                    },
+                    tid,
+                    lag_tids: published.iter().filter(|t| **t > tid).count() as u64,
+                    bytes: entry.index.bytes() + life.reserved,
+                    rids: entry.index.len(),
+                    rows,
+                    graph_rows,
+                    pending: life.pending.len(),
+                }
+            })
+            .collect()
+    }
+
+    /// Wait at most `timeout` until `test` holds for the counts. Tell if it
+    /// held.
+    pub fn wait_for(&self, timeout: Duration, test: impl Fn(&[IndexCounts]) -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if test(&self.counts()) {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let inner = self.shared.lock();
+            let _ = self
+                .shared
+                .changed
+                .wait_timeout(inner, (deadline - now).min(Duration::from_millis(20)));
+        }
+    }
+
+    /// Search the vectors as of a tid (ADR 0073, section 2).
+    pub fn search(&self, query: &Query<'_>) -> Result<Answer, SearchError> {
+        let start = Instant::now();
+        let answer = self.search_in(query);
+        if let Some(observe) = &self.shared.config.observe {
+            match &answer {
+                Ok(a) => observe(Observation::Answered(a.way, start.elapsed().as_secs_f64())),
+                Err(e) => observe(Observation::Failed(e.reason())),
+            }
+        }
+        answer
+    }
+
+    fn search_in(&self, q: &Query<'_>) -> Result<Answer, SearchError> {
+        let shared = &self.shared;
+        let held = (shared.open)()
+            .ok_or_else(|| SearchError::Unavailable("the store is closed".to_owned()))?;
+        let store = held.store();
+        if store.is_encrypted() {
+            return Err(SearchError::Unsupported(
+                "an encrypted store has no vector index".to_owned(),
+            ));
+        }
+        let mut vector = q.vector.to_vec();
+        if !normalize(&mut vector) {
+            return Err(SearchError::Invalid(
+                "a query vector of length 0 or not finite".to_owned(),
+            ));
+        }
+        let entry = self.entry_for(q)?;
+        let watermark = store.pack_watermark().map_err(unavailable)?.0;
+        if watermark > 0 && q.before <= watermark {
+            return Err(SearchError::Packed(format!(
+                "the snapshot {:#018x} is at or before the pack watermark {watermark:#018x}",
+                q.before
+            )));
+        }
+        let last = store.last_transaction().0;
+        let snapshot = q.before.saturating_sub(1).min(last);
+        let id = &entry.id;
+        let pair_guard = entry.pair.read().unwrap_or_else(PoisonError::into_inner);
+        let pair = *pair_guard;
+        let (cleared, policy, pending_keys) = {
+            let life = entry.life();
+            (life.cleared, life.policy.clone(), life.pending.clone())
+        };
+        if cleared > 0 && q.before <= cleared {
+            return Err(SearchError::Cleared(format!(
+                "the snapshot {:#018x} is before the clear delta {cleared:#018x} that the index holds",
+                q.before
+            )));
+        }
+        let low = pair.at.min(snapshot);
+        let high = pair.target.max(snapshot);
+        let changed = changed_rids(store, id, low, high).map_err(unavailable)?;
+        let replaced: RoaringBitmap = match &changed {
+            Changed::Rids(rids) => rids.iter().map(|r| key(*r)).collect(),
+            Changed::All(rids) => {
+                let mut all: RoaringBitmap = rids.iter().map(|r| key(*r)).collect();
+                match q.prefilter {
+                    Prefilter::Rids(keys) => all |= keys,
+                    Prefilter::All => all |= entry_keys(&entry.index),
+                }
+                all
+            }
+        };
+        let inside = match q.prefilter {
+            Prefilter::All => replaced.clone(),
+            Prefilter::Rids(keys) => &replaced & keys,
+        };
+        if inside.len() as usize > MAX_REPLACED {
+            return Err(SearchError::Lag(format!(
+                "{} replaced rids inside the prefilter, more than {MAX_REPLACED}",
+                inside.len()
+            )));
+        }
+        let (mut hits, way) = match q.prefilter {
+            Prefilter::Rids(keys) => {
+                let narrowed = keys - &replaced;
+                entry
+                    .index
+                    .search_way(&vector, q.want, Prefilter::Rids(&narrowed))
+            }
+            Prefilter::All if replaced.is_empty() => {
+                entry.index.search_way(&vector, q.want, Prefilter::All)
+            }
+            Prefilter::All => {
+                // The index takes no complement: ask for more, then drop the
+                // replaced rids.
+                let more = Want {
+                    k: q.want.k + replaced.len() as usize,
+                    passages: q.want.passages,
+                };
+                entry
+                    .index
+                    .search_way(&vector, more, Prefilter::All)
+                    .map(|(mut hits, way)| {
+                        hits.retain(|h| !replaced.contains(key(h.rid)));
+                        (hits, way)
+                    })
+            }
+        }
+        .map_err(|e| match e {
+            IndexError::Invalid(why) => SearchError::Invalid(why),
+            IndexError::Unavailable(why) => SearchError::Unavailable(why),
+        })?;
+        drop(pair_guard);
+        let mut pending = match q.prefilter {
+            Prefilter::All => (&pending_keys - &replaced).len(),
+            Prefilter::Rids(keys) => (&(&pending_keys & keys) - &replaced).len(),
+        };
+        for k in &inside {
+            let rid = super::rid(k);
+            match live_vectors(store, id, rid, q.before).map_err(unavailable)? {
+                Live::None => {}
+                Live::Text(text) => {
+                    if self.cuts(&policy, id.catalog, rid, snapshot, &text) {
+                        pending += 1;
+                    }
+                }
+                Live::Vectors(tid, vectors) => {
+                    if let Some(hit) = score(rid, tid, &vectors, &vector, q.want.passages) {
+                        hits.push(hit);
+                    }
+                }
+            }
+        }
+        order(&mut hits);
+        hits.truncate(q.want.k);
+        Ok(Answer { hits, pending, way })
+    }
+
+    fn cuts(&self, policy: &Policy, catalog: u64, rid: i32, tid: u64, text: &str) -> bool {
+        cuts(&self.shared.config, policy, catalog, rid, tid, text)
+    }
+
+    /// The index of a query, after a wait of at most `catalog-wait` for its
+    /// load.
+    fn entry_for(&self, q: &Query<'_>) -> Result<Arc<Entry>, SearchError> {
+        let deadline = Instant::now() + self.shared.config.wait;
+        let mut inner = self.shared.lock();
+        loop {
+            if inner.loaded {
+                let Some(policy) = inner.policies.get(&q.catalog) else {
+                    return Err(SearchError::Unavailable(format!(
+                        "the catalog {:#x} has no policy of vectors",
+                        q.catalog
+                    )));
+                };
+                let id = IndexId {
+                    catalog: q.catalog,
+                    index: q
+                        .index
+                        .or(policy.indexes.first().map(String::as_str))
+                        .unwrap_or_default()
+                        .to_owned(),
+                    model: q.model.unwrap_or(&policy.models[0]).to_owned(),
+                };
+                let Some(entry) = inner.entries.get(&id).cloned() else {
+                    return Err(SearchError::Unavailable(format!(
+                        "no vector index of {} for the model {}",
+                        id.index, id.model
+                    )));
+                };
+                let state = entry.life().state.clone();
+                match state {
+                    IndexState::Ready => return Ok(entry),
+                    IndexState::Unavailable(why) => return Err(SearchError::Unavailable(why)),
+                    IndexState::Loading => {}
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(SearchError::Unavailable(
+                    "the vector index loads past catalog-wait".to_owned(),
+                ));
+            }
+            inner = self
+                .shared
+                .changed
+                .wait_timeout(inner, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// Tell the thread and the builds to stop, and do not wait for them.
+    pub fn signal_stop(&self) {
+        let mut inner = self.shared.lock();
+        inner.stop = true;
+        drop(inner);
+        self.shared.cancel.store(true, Ordering::Relaxed);
+        self.shared.notify();
+    }
+
+    /// Stop the thread and the builds and wait for them. The thread writes
+    /// the file of each index first.
+    pub fn stop(&self) {
+        {
+            let mut inner = self.shared.lock();
+            inner.stop = true;
+        }
+        self.shared.notify();
+        let thread = self
+            .thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(thread) = thread {
+            let _ = thread.join();
+        }
+        self.shared.cancel.store(true, Ordering::Relaxed);
+        let builds = std::mem::take(&mut self.shared.lock().builds);
+        for build in builds {
+            let _ = build.join();
+        }
+    }
+}
+
+impl Drop for Holder {
+    fn drop(&mut self) {
+        self.signal_stop();
+    }
+}
+
+fn unavailable(e: zoe_core::ZoeError) -> SearchError {
+    SearchError::Unavailable(e.to_string())
+}
+
+/// The keys of the rids of an index.
+fn entry_keys(index: &Builtin) -> RoaringBitmap {
+    index.rids().into_iter().map(key).collect()
+}
+
+/// Tell if the live text `text` of `rid` is cut into passages by `policy`,
+/// with the `portal_type` of the rid at `tid`.
+fn cuts(
+    config: &HolderConfig,
+    policy: &Policy,
+    catalog: u64,
+    rid: i32,
+    tid: u64,
+    text: &str,
+) -> bool {
+    let portal_type = if policy.has_types() {
+        config.type_of.as_ref().and_then(|f| f(catalog, rid, tid))
+    } else {
+        None
+    };
+    policy.cuts(portal_type.as_deref(), text)
+}
+
+/// The rids of an index with a delta in a range of tids.
+enum Changed {
+    /// The rids.
+    Rids(BTreeSet<i32>),
+    /// A clear delta is in the range: every rid, and the rids of the range.
+    All(BTreeSet<i32>),
+}
+
+/// The rids of the index `id` with a delta after `after` and up to `last`.
+fn changed_rids(store: &Store, id: &IndexId, after: u64, last: u64) -> zoe_core::Result<Changed> {
+    let mut rids = BTreeSet::new();
+    let mut clear = false;
+    if after < last {
+        store.text_changed_each(Tid(after), Tid(last), |change| {
+            if change.catalog.0 == id.catalog && change.index == id.index {
+                match change.rid {
+                    Some(rid) => {
+                        rids.insert(rid);
+                    }
+                    None => clear = true,
+                }
+            }
+            true
+        })?;
+    }
+    Ok(if clear {
+        Changed::All(rids)
+    } else {
+        Changed::Rids(rids)
+    })
+}
+
+/// The live text of a rid at a snapshot.
+enum Live {
+    /// No live text.
+    None,
+    /// A live text with no vectors of the model: its text.
+    Text(String),
+    /// A live text with vectors: the tid of its delta, and for each passage
+    /// its offsets and its unit vector.
+    Vectors(u64, Vec<(u32, u32, Vec<f32>)>),
+}
+
+/// The live text of `rid` in the index `id` before `before`, and its
+/// vectors.
+fn live_vectors(store: &Store, id: &IndexId, rid: i32, before: u64) -> zoe_core::Result<Live> {
+    let catalog = Oid(id.catalog);
+    let Some((tid, text)) = store.text_delta_before(catalog, &id.index, rid, Tid(before))? else {
+        return Ok(Live::None);
+    };
+    let rows = store.vectors(catalog, &id.index, rid, tid, &id.model)?;
+    if rows.is_empty() {
+        return Ok(Live::Text(text.text));
+    }
+    let mut vectors = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut v = row.components.to_f32();
+        if !normalize(&mut v) {
+            v.iter_mut().for_each(|x| *x = 0.0);
+        }
+        vectors.push((row.start, row.end, v));
+    }
+    Ok(Live::Vectors(tid.0, vectors))
+}
+
+/// The hit of one text whose passages `vectors` scores exactly.
+fn score(
+    rid: i32,
+    tid: u64,
+    vectors: &[(u32, u32, Vec<f32>)],
+    query: &[f32],
+    keep: usize,
+) -> Option<Hit> {
+    if vectors.iter().any(|(_, _, v)| v.len() != query.len()) {
+        return None;
+    }
+    let mut passages: Vec<PassageHit> = (0u32..)
+        .zip(vectors)
+        .map(|(n, (start, end, v))| PassageHit {
+            n,
+            start: *start,
+            end: *end,
+            score: dot(query, v),
+        })
+        .collect();
+    passages.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.n.cmp(&b.n)));
+    let score = passages.first()?.score;
+    passages.truncate(keep);
+    Some(Hit {
+        rid,
+        tid,
+        score,
+        passages,
+    })
+}
+
+/// The text of `live` as an upsert takes it.
+fn text_of(rid: i32, tid: u64, vectors: Vec<(u32, u32, Vec<f32>)>) -> Text {
+    let mut spans = Vec::with_capacity(vectors.len());
+    let mut rows = Vec::with_capacity(vectors.len());
+    for (start, end, v) in vectors {
+        spans.push((start, end));
+        rows.push(v);
+    }
+    Text {
+        rid,
+        tid,
+        spans,
+        vectors: rows,
+    }
+}
+
+fn run(shared: &Arc<Shared>) {
+    let mut last_step: Option<Instant> = None;
+    loop {
+        let (target, stop) = {
+            let mut inner = shared.lock();
+            if !inner.dirty && !inner.stop {
+                inner = shared
+                    .changed
+                    .wait_timeout(inner, TICK)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+            inner.dirty = false;
+            (inner.target, inner.stop)
+        };
+        let Some(held) = (shared.open)() else {
+            if stop {
+                break;
+            }
+            continue;
+        };
+        let store = held.store();
+        if stop {
+            save_all(shared, store, true);
+            break;
+        }
+        read_policies(shared, store);
+        load_entries(shared, store, target);
+        if let Some(at) = last_step
+            && at.elapsed() < STEP_EVERY
+        {
+            let rest = STEP_EVERY - at.elapsed();
+            let inner = shared.lock();
+            if !inner.stop {
+                let _ = shared.changed.wait_timeout(inner, rest);
+            }
+            shared.lock().dirty = true;
+            continue;
+        }
+        let entries: Vec<Arc<Entry>> = shared.lock().entries.values().cloned().collect();
+        let mut more = false;
+        for entry in &entries {
+            more |= step(shared, store, entry, target);
+        }
+        last_step = Some(Instant::now());
+        drain(shared, store);
+        for entry in &entries {
+            check_cap(shared, store, entry, target);
+            plan_build(shared, entry);
+        }
+        save_all(shared, store, false);
+        shared.lock().loaded = true;
+        if more {
+            shared.lock().dirty = true;
+        }
+        shared.notify();
+    }
+    shared.notify();
+}
+
+/// Read the policies when a commit wrote `zoe.vectors` since the last read,
+/// and keep the entries of their indexes.
+fn read_policies(shared: &Arc<Shared>, store: &Store) {
+    let generation = store.kv_generation(policy::NAMESPACE).map_or(0, |t| t.0);
+    if shared.lock().generation == Some(generation) {
+        return;
+    }
+    let mut policies = BTreeMap::new();
+    let mut start: Option<Vec<u8>> = None;
+    loop {
+        let page = match store.kv_scan(
+            Flavour::Durable,
+            policy::NAMESPACE,
+            start.as_deref(),
+            None,
+            1000,
+        ) {
+            Ok(page) => page,
+            Err(e) => {
+                tracing::warn!("the policies of the vectors do not read: {e}");
+                return;
+            }
+        };
+        let Some((last, _)) = page.last() else {
+            break;
+        };
+        let mut next = last.clone();
+        next.push(0);
+        for (k, value) in page {
+            let Ok(oid) = <[u8; 8]>::try_from(k.as_slice()) else {
+                continue;
+            };
+            let catalog = u64::from_be_bytes(oid);
+            match Policy::parse(&value) {
+                Ok(p) => {
+                    policies.insert(catalog, p);
+                }
+                Err(why) => {
+                    tracing::warn!(
+                        catalog = format!("{catalog:#x}"),
+                        "the policy of the vectors is not valid: {why}"
+                    );
+                }
+            }
+        }
+        start = Some(next);
+    }
+    let mut inner = shared.lock();
+    inner.generation = Some(generation);
+    let mut wanted: BTreeMap<IndexId, Policy> = BTreeMap::new();
+    for (catalog, p) in &policies {
+        for index in p.distinct_indexes() {
+            for model in p.distinct_models() {
+                let id = IndexId {
+                    catalog: *catalog,
+                    index: index.to_owned(),
+                    model: model.to_owned(),
+                };
+                wanted.insert(id, p.clone());
+            }
+        }
+    }
+    let gone: Vec<IndexId> = inner
+        .entries
+        .keys()
+        .filter(|id| !wanted.contains_key(*id))
+        .cloned()
+        .collect();
+    for id in gone {
+        inner.entries.remove(&id);
+    }
+    for (id, p) in wanted {
+        match inner.entries.get(&id) {
+            Some(entry) => {
+                let mut life = entry.life();
+                let order_changed = life.policy.models != p.models;
+                life.policy = p;
+                // A model that moved first gets another chance to load.
+                if order_changed && matches!(life.state, IndexState::Unavailable(_)) {
+                    life.state = IndexState::Loading;
+                }
+            }
+            None => {
+                let entry = Entry {
+                    id: id.clone(),
+                    index: Builtin::new(shared.config.settings),
+                    pair: RwLock::new(Pair::default()),
+                    life: Mutex::new(Life {
+                        state: IndexState::Loading,
+                        stopped: None,
+                        policy: p,
+                        pending: RoaringBitmap::new(),
+                        cleared: 0,
+                        cap: None,
+                        save_due: false,
+                        reserved: 0,
+                        warned: false,
+                    }),
+                    building: AtomicBool::new(false),
+                };
+                inner.entries.insert(id, Arc::new(entry));
+            }
+        }
+    }
+    inner.policies = policies;
+}
+
+/// Why an index does not load.
+enum Failed {
+    /// It does not fit in `vector-memory`: the reason.
+    Memory(String),
+    /// Another reason.
+    Other(String),
+}
+
+impl Failed {
+    fn why(self) -> String {
+        match self {
+            Failed::Memory(why) | Failed::Other(why) => why,
+        }
+    }
+}
+
+impl From<zoe_core::ZoeError> for Failed {
+    fn from(e: zoe_core::ZoeError) -> Failed {
+        Failed::Other(e.to_string())
+    }
+}
+
+impl From<String> for Failed {
+    fn from(why: String) -> Failed {
+        Failed::Other(why)
+    }
+}
+
+/// The rank of an index in the order of the loads: the place of its model
+/// in its policy, then its id.
+fn rank(entry: &Entry) -> (usize, IndexId) {
+    let life = entry.life();
+    let place = life
+        .policy
+        .models
+        .iter()
+        .position(|m| *m == entry.id.model)
+        .unwrap_or(usize::MAX);
+    (place, entry.id.clone())
+}
+
+/// The bytes that the indexes of the holder take, and the builds that run.
+fn used(shared: &Shared) -> usize {
+    let entries: Vec<Arc<Entry>> = shared.lock().entries.values().cloned().collect();
+    entries
+        .iter()
+        .map(|e| e.index.bytes() + e.life().reserved)
+        .sum()
+}
+
+/// Load each index that waits for its load, in the order of the models.
+fn load_entries(shared: &Arc<Shared>, store: &Store, target: u64) {
+    let mut waiting: Vec<Arc<Entry>> = shared
+        .lock()
+        .entries
+        .values()
+        .filter(|e| e.life().state == IndexState::Loading)
+        .cloned()
+        .collect();
+    waiting.sort_by_key(|e| rank(e));
+    for entry in waiting {
+        if shared.cancel.load(Ordering::Relaxed) || shared.lock().stop {
+            return;
+        }
+        let mut opened = open(shared, store, &entry, target);
+        if matches!(opened, Err(Failed::Memory(_))) && rank(&entry).0 == 0 && evict(shared, &entry)
+        {
+            opened = open(shared, store, &entry, target);
+        }
+        let state = match opened.map_err(Failed::why) {
+            Ok(()) => IndexState::Ready,
+            Err(why) => {
+                tracing::warn!(
+                    catalog = format!("{:#x}", entry.id.catalog),
+                    index = entry.id.index.as_str(),
+                    model = entry.id.model.as_str(),
+                    "the vector index does not load: {why}"
+                );
+                IndexState::Unavailable(why)
+            }
+        };
+        entry.life().state = state;
+        shared.notify();
+    }
+}
+
+/// Drop the indexes of the other models of the catalog of `entry`, whose
+/// model answers the queries, to free their memory. Tell if it dropped
+/// one.
+fn evict(shared: &Shared, entry: &Entry) -> bool {
+    let others: Vec<Arc<Entry>> = shared
+        .lock()
+        .entries
+        .values()
+        .filter(|e| e.id.catalog == entry.id.catalog && e.id.model != entry.id.model)
+        .cloned()
+        .collect();
+    let mut dropped = false;
+    for other in others {
+        if rank(&other).0 == 0 || other.index.bytes() == 0 {
+            continue;
+        }
+        let _ = other.index.rebuild(&mut std::iter::empty(), 0, 0);
+        let mut life = other.life();
+        life.state = IndexState::Unavailable(
+            "vector-memory holds the index of the model that answers the queries".to_owned(),
+        );
+        life.cap = None;
+        life.pending.clear();
+        dropped = true;
+    }
+    dropped
+}
+
+/// The path of the file of `id` in the store directory of the holder.
+fn own_path(config: &HolderConfig, id: &IndexId) -> Option<PathBuf> {
+    config
+        .dir
+        .as_ref()
+        .map(|dir| file::path(dir, id.catalog, &id.index, &id.model))
+}
+
+/// The fingerprint that an index takes: that of `policy` when a live
+/// consumer of the follower for it has its row, else `held`.
+fn fingerprint(store: &Store, id: &IndexId, policy: &Policy, held: u64) -> u64 {
+    let followed = store.outbox_consumers().is_ok_and(|consumers| {
+        consumers.iter().any(|c| {
+            c.topic.is_empty()
+                && c.state == zoe_core::ConsumerState::Live
+                && policy::is_consumer(&c.name, id.catalog, &id.model, policy.fingerprint)
+        })
+    });
+    if followed { policy.fingerprint } else { held }
+}
+
+/// Open the index of `entry`: from its file, or from the store at
+/// `target`. Then read the vectors of its pending keys, and take a cap of
+/// pack.
+fn open(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> Result<(), Failed> {
+    let config = &shared.config;
+    let id = &entry.id;
+    let policy = entry.life().policy.clone();
+    let watermark = store.pack_watermark()?.0;
+    let last = store.last_transaction().0;
+    let others = used(shared).saturating_sub(entry.index.bytes());
+    let room = config.memory.saturating_sub(others);
+    let accept = |bound: u64| {
+        move |head: &file::Head| -> Result<(), String> {
+            if head.fingerprint != policy.fingerprint {
+                return Err("another fingerprint than the policy".to_owned());
+            }
+            if head.tid > last || head.tid > bound {
+                return Err(format!("its tid {:#x} is after the store", head.tid));
+            }
+            if watermark > 0 && head.tid <= watermark {
+                return Err(format!(
+                    "its tid {:#x} is at or before the pack watermark",
+                    head.tid
+                ));
+            }
+            let bytes = builtin::matrix::Matrix::bytes_of(head.rows, head.dim);
+            if bytes > room {
+                return Err(format!(
+                    "{bytes} bytes do not fit in the {room} bytes that vector-memory leaves"
+                ));
+            }
+            Ok(())
+        }
+    };
+    let mut loaded = None;
+    if let Some(path) = own_path(config, id) {
+        match file::load(&path, accept(u64::MAX)) {
+            Ok(found) => loaded = Some(found),
+            Err(Refused::Missing) => {}
+            Err(why) => tracing::info!(
+                path = %path.display(),
+                "the file of the vector index does not serve: {why}"
+            ),
+        }
+    }
+    if loaded.is_none()
+        && store.fork_info().is_some()
+        && let Some(dir) = &config.dir
+    {
+        for (folder, bound) in store.fork_bases() {
+            let path = file::path(&dir.join(folder), id.catalog, &id.index, &id.model);
+            if let Ok(found) = file::load(&path, accept(bound.0)) {
+                loaded = Some(found);
+                break;
+            }
+        }
+    }
+    if let Some(found) = loaded.as_ref()
+        && !dimension_holds(store, id, found)
+    {
+        loaded = None;
+    }
+    match loaded {
+        Some(found) => {
+            if let Some(why) = &found.graph_refused {
+                tracing::info!("the graph of the vector index does not serve: {why}");
+            }
+            let (tid, _) = found.state.state.unwrap_or((0, 0));
+            let dead = found.state.dead > 0;
+            let mut state = found.state;
+            if dead {
+                state = live_only(state);
+            }
+            {
+                let mut held = entry.index.write_state();
+                state.layout = held.layout + 1;
+                *held = state;
+            }
+            let cleared = newest_clear(store, id, tid)?;
+            {
+                let mut life = entry.life();
+                life.pending = found.pending;
+                life.cleared = cleared;
+                life.stopped = None;
+            }
+            entry.set_pair(Pair {
+                at: tid,
+                target: tid,
+            });
+        }
+        None => load_from_store(shared, store, entry, target, room)?,
+    }
+    take_cap(shared, store, entry, target, room)?;
+    // A put that a crash kept from the hand-over is not lost.
+    read_pending(shared, store, entry)?;
+    Ok(())
+}
+
+/// Tell if the vectors of the store for one rid of `found` have the
+/// dimension of the file.
+fn dimension_holds(store: &Store, id: &IndexId, found: &file::Loaded) -> bool {
+    let Some(group) = found.state.groups.iter().find(|g| g.live) else {
+        return true;
+    };
+    match store.vectors(
+        Oid(id.catalog),
+        &id.index,
+        group.rid,
+        Tid(group.tid),
+        &id.model,
+    ) {
+        Ok(rows) => rows
+            .first()
+            .is_none_or(|r| r.components.dimension() == found.state.matrix.dim()),
+        Err(_) => false,
+    }
+}
+
+/// The index `state` with its live rows only, and no graph.
+fn live_only(state: builtin::State) -> builtin::State {
+    let index = Builtin::of(builtin::Settings::default(), builtin::State::default());
+    let texts: Vec<Text> = state
+        .groups
+        .iter()
+        .filter(|g| g.live)
+        .map(|g| Text {
+            rid: g.rid,
+            tid: g.tid,
+            spans: (g.first..g.first + g.count)
+                .map(|r| {
+                    let info = state.rows[r as usize];
+                    (info.start, info.end)
+                })
+                .collect(),
+            vectors: (g.first..g.first + g.count)
+                .map(|r| state.matrix.row(r as usize).to_vec())
+                .collect(),
+        })
+        .collect();
+    let (tid, fp) = state.state.unwrap_or((0, 0));
+    let _ = index.rebuild(&mut texts.into_iter(), tid, fp);
+    index.image()
+}
+
+/// Load the index of `entry` from the vectors of the store at `target`.
+fn load_from_store(
+    shared: &Arc<Shared>,
+    store: &Store,
+    entry: &Entry,
+    target: u64,
+    room: usize,
+) -> Result<(), Failed> {
+    let id = &entry.id;
+    let policy = entry.life().policy.clone();
+    let mut texts = Vec::new();
+    let mut bytes = 0usize;
+    let mut over = false;
+    let mut dim = 0usize;
+    store.vectors_as_of(
+        Oid(id.catalog),
+        &id.index,
+        &id.model,
+        Tid(target.saturating_add(1)),
+        |live| {
+            if over {
+                return;
+            }
+            let mut spans = Vec::with_capacity(live.vectors.len());
+            let mut vectors = Vec::with_capacity(live.vectors.len());
+            for row in &live.vectors {
+                let mut v = row.components.to_f32();
+                dim = v.len();
+                if !normalize(&mut v) {
+                    v.iter_mut().for_each(|x| *x = 0.0);
+                }
+                spans.push((row.start, row.end));
+                vectors.push(v);
+            }
+            bytes += vectors.len() * dim * 4;
+            if bytes > room {
+                over = true;
+                return;
+            }
+            texts.push(Text {
+                rid: live.rid,
+                tid: live.tid.0,
+                spans,
+                vectors,
+            });
+        },
+    )?;
+    if over {
+        return Err(Failed::Memory(format!(
+            "it needs more than {bytes} bytes, past the {room} bytes that vector-memory leaves"
+        )));
+    }
+    let held = fingerprint(store, id, &policy, 0);
+    entry
+        .index
+        .rebuild(&mut texts.into_iter(), target, held)
+        .map_err(|e| e.to_string())?;
+    let pending = pending_at(shared, store, entry, &policy, target)?;
+    let cleared = newest_clear(store, id, target)?;
+    {
+        let mut life = entry.life();
+        life.pending = pending;
+        life.cleared = cleared;
+        life.stopped = None;
+    }
+    entry.set_pair(Pair { at: target, target });
+    Ok(())
+}
+
+/// The keys of the rids of the index of `entry` whose live text at `at`
+/// has no vectors and is cut into passages: a scan of the keys of the
+/// deltas of the index, and a read of the live text of each rid that the
+/// index does not hold.
+fn pending_at(
+    shared: &Shared,
+    store: &Store,
+    entry: &Entry,
+    policy: &Policy,
+    at: u64,
+) -> zoe_core::Result<RoaringBitmap> {
+    let id = &entry.id;
+    let mut pending = RoaringBitmap::new();
+    let mut rids: Vec<i32> = Vec::new();
+    let mut after = TextChange {
+        tid: Tid::ZERO,
+        catalog: Oid(id.catalog),
+        index: id.index.clone(),
+        rid: Some(i32::MIN),
+    };
+    'scan: loop {
+        let keys = store.text_keys(Some(&after), SCAN)?;
+        for k in &keys {
+            let Some(rid) = k.rid else {
+                break 'scan;
+            };
+            if k.catalog.0 != id.catalog || k.index != id.index {
+                break 'scan;
+            }
+            if k.tid.0 <= at && rids.last() != Some(&rid) {
+                rids.push(rid);
+            }
+        }
+        match keys.last() {
+            Some(last) if keys.len() == SCAN => after = last.clone(),
+            _ => break,
+        }
+    }
+    for rid in rids {
+        if entry.index.tid_of(rid).is_some() {
+            continue;
+        }
+        if let Live::Text(text) = live_vectors(store, id, rid, at.saturating_add(1))?
+            && cuts(&shared.config, policy, id.catalog, rid, at, &text)
+        {
+            pending.insert(key(rid));
+        }
+    }
+    Ok(pending)
+}
+
+/// The tid of the newest clear delta of the index `id` at or before `at`,
+/// 0 for none.
+fn newest_clear(store: &Store, id: &IndexId, at: u64) -> zoe_core::Result<u64> {
+    let mut newest = 0;
+    let mut after = TextChange {
+        tid: Tid::ZERO,
+        catalog: Oid(id.catalog),
+        index: id.index.clone(),
+        rid: None,
+    };
+    loop {
+        let keys = store.text_keys(Some(&after), SCAN)?;
+        for k in &keys {
+            if k.catalog.0 != id.catalog || k.rid.is_some() || k.index != id.index {
+                return Ok(newest);
+            }
+            if k.tid.0 <= at {
+                newest = newest.max(k.tid.0);
+            }
+        }
+        match keys.last() {
+            Some(last) if keys.len() == SCAN => after = last.clone(),
+            _ => return Ok(newest),
+        }
+    }
+}
+
+/// Take the cap of pack of a writer at the tid of the index. A pack
+/// watermark above that tid reloads the index from the store.
+fn take_cap(
+    shared: &Arc<Shared>,
+    store: &Store,
+    entry: &Entry,
+    target: u64,
+    room: usize,
+) -> Result<(), Failed> {
+    if shared.config.read_only {
+        return Ok(());
+    }
+    let at = entry.pair().at;
+    let cap = store.pack_cap(Tid(at));
+    let watermark = store.pack_watermark()?.0;
+    if watermark > at {
+        drop(cap);
+        load_from_store(shared, store, entry, target.max(watermark), room)?;
+        let at = entry.pair().at;
+        entry.life().cap = Some(store.pack_cap(Tid(at)));
+        return Ok(());
+    }
+    entry.life().cap = Some(cap);
+    Ok(())
+}
+
+/// Read the vectors of the live delta of each pending key of the index of
+/// `entry` at its tid, and upsert those that exist.
+fn read_pending(shared: &Shared, store: &Store, entry: &Entry) -> zoe_core::Result<()> {
+    let at = entry.pair().at;
+    let keys: Vec<u32> = entry.life().pending.iter().collect();
+    for k in keys {
+        let rid = super::rid(k);
+        if let Live::Vectors(tid, vectors) = live_vectors(store, &entry.id, rid, at + 1)? {
+            if upsert(shared, entry, text_of(rid, tid, vectors)) {
+                entry.life().pending.remove(k);
+            } else {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Upsert `text` in the index of `entry`, unless it passes the memory.
+/// Tell if it did. An upsert past the memory stops the index at its tid.
+fn upsert(shared: &Shared, entry: &Entry, text: Text) -> bool {
+    let grows: usize = text.vectors.iter().map(|v| v.len() * 4).sum();
+    if used(shared) + grows > shared.config.memory {
+        stop_index(entry, "an upsert would pass vector-memory");
+        return false;
+    }
+    match entry.index.upsert(std::slice::from_ref(&text)) {
+        Ok(()) => true,
+        Err(e) => {
+            stop_index(entry, &e.to_string());
+            false
+        }
+    }
+}
+
+/// Stop the index of `entry` at its tid: it steps no more and drops its
+/// cap of pack.
+fn stop_index(entry: &Entry, why: &str) {
+    let mut life = entry.life();
+    if life.stopped.is_none() {
+        tracing::warn!(
+            catalog = format!("{:#x}", entry.id.catalog),
+            index = entry.id.index.as_str(),
+            model = entry.id.model.as_str(),
+            "the vector index stops at its tid: {why}"
+        );
+    }
+    life.stopped = Some(why.to_owned());
+    life.cap = None;
+}
+
+/// Step the index of `entry` from its tid to `target`, at most
+/// `STEP_RIDS` rids. Tell if deltas remain after the step.
+fn step(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> bool {
+    {
+        let life = entry.life();
+        if life.state != IndexState::Ready || life.stopped.is_some() {
+            return false;
+        }
+    }
+    let at = entry.pair().at;
+    if target <= at {
+        return false;
+    }
+    let id = &entry.id;
+    // The rids of the step, up to the end of the tid of the last one.
+    let mut rids: BTreeSet<i32> = BTreeSet::new();
+    let mut clear: Option<u64> = None;
+    let mut until = target;
+    let mut full_at: Option<u64> = None;
+    let scanned = store.text_changed_each(Tid(at), Tid(target), |change| {
+        if let Some(full) = full_at
+            && change.tid.0 > full
+        {
+            until = full;
+            return false;
+        }
+        if change.catalog.0 == id.catalog && change.index == id.index {
+            match change.rid {
+                Some(rid) => {
+                    rids.insert(rid);
+                }
+                None => clear = Some(clear.unwrap_or(0).max(change.tid.0)),
+            }
+            if rids.len() >= STEP_RIDS && full_at.is_none() {
+                full_at = Some(change.tid.0);
+            }
+        }
+        true
+    });
+    if let Err(e) = scanned {
+        stop_index(entry, &format!("the deltas do not read: {e}"));
+        return false;
+    }
+    entry.set_pair(Pair { at, target: until });
+    let policy = entry.life().policy.clone();
+    if clear.is_some() {
+        let all = entry.index.rids();
+        let _ = entry.index.delete(&all);
+        entry.life().pending.clear();
+    }
+    for rid in rids {
+        // A step that stops keeps its target: the index holds some texts
+        // at the target and the others at its tid, and each query replaces
+        // the rids of both.
+        let live = match live_vectors(store, id, rid, until + 1) {
+            Ok(live) => live,
+            Err(e) => {
+                stop_index(entry, &format!("a text does not read: {e}"));
+                return false;
+            }
+        };
+        let k = key(rid);
+        match live {
+            Live::None => {
+                let _ = entry.index.delete(&[rid]);
+                entry.life().pending.remove(k);
+            }
+            Live::Text(text) => {
+                let _ = entry.index.delete(&[rid]);
+                let pending = cuts(&shared.config, &policy, id.catalog, rid, until, &text);
+                let mut life = entry.life();
+                if pending {
+                    life.pending.insert(k);
+                } else {
+                    life.pending.remove(k);
+                }
+            }
+            Live::Vectors(tid, vectors) => {
+                if !upsert(shared, entry, text_of(rid, tid, vectors)) {
+                    return false;
+                }
+                entry.life().pending.remove(k);
+            }
+        }
+    }
+    let held = entry.index.state().map_or(0, |(_, fp)| fp);
+    let fp = if held == policy.fingerprint {
+        held
+    } else {
+        fingerprint(store, id, &policy, held)
+    };
+    let _ = entry.index.advance(until, fp);
+    {
+        let mut life = entry.life();
+        if let Some(c) = clear {
+            life.cleared = life.cleared.max(c);
+        }
+        if let Some(cap) = &life.cap {
+            cap.advance(Tid(until));
+        }
+    }
+    entry.set_pair(Pair {
+        at: until,
+        target: until,
+    });
+    until < target
+}
+
+/// Drain the puts of the follower.
+fn drain(shared: &Arc<Shared>, store: &Store) {
+    let puts: Vec<Put> = shared.lock().handed.drain(..).collect();
+    for put in puts {
+        let id = IndexId {
+            catalog: put.catalog,
+            index: put.index.clone(),
+            model: put.model.clone(),
+        };
+        let Some(entry) = shared.lock().entries.get(&id).cloned() else {
+            continue;
+        };
+        let (ready, policy) = {
+            let life = entry.life();
+            (
+                life.state == IndexState::Ready && life.stopped.is_none(),
+                life.policy.clone(),
+            )
+        };
+        if !ready {
+            continue;
+        }
+        let at = entry.pair().at;
+        if put.tid > at {
+            continue;
+        }
+        let k = key(put.rid);
+        let held = entry.index.state().map_or(0, |(_, fp)| fp);
+        if held == policy.fingerprint && !entry.life().pending.contains(k) {
+            continue;
+        }
+        match live_vectors(store, &id, put.rid, at + 1) {
+            Ok(Live::Vectors(tid, vectors)) if tid == put.tid => {
+                if upsert(shared, &entry, text_of(put.rid, tid, vectors)) {
+                    entry.life().pending.remove(k);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => stop_index(&entry, &format!("a text does not read: {e}")),
+        }
+    }
+}
+
+/// Reload an index whose cap a pack passed.
+fn check_cap(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) {
+    if shared.config.read_only {
+        return;
+    }
+    let at = entry.pair().at;
+    let cap_tid = {
+        let life = entry.life();
+        if life.state != IndexState::Ready {
+            return;
+        }
+        match (&life.cap, &life.stopped) {
+            (Some(cap), None) => Some(cap.tid().0),
+            // A stopped index loads again when a pack passes its tid.
+            (None, Some(_)) => Some(at),
+            _ => None,
+        }
+    };
+    let Some(cap_tid) = cap_tid else {
+        return;
+    };
+    let Ok(watermark) = store.pack_watermark() else {
+        return;
+    };
+    if watermark.0 <= cap_tid {
+        return;
+    }
+    tracing::warn!(
+        catalog = format!("{:#x}", entry.id.catalog),
+        index = entry.id.index.as_str(),
+        model = entry.id.model.as_str(),
+        "a pack passed the vector index: it loads again from the store"
+    );
+    entry.life().state = IndexState::Loading;
+    let others = used(shared).saturating_sub(entry.index.bytes());
+    let room = shared.config.memory.saturating_sub(others);
+    let result = load_from_store(shared, store, entry, target, room)
+        .and_then(|()| take_cap(shared, store, entry, target, room));
+    entry.life().state = match result {
+        Ok(()) => IndexState::Ready,
+        Err(failed) => IndexState::Unavailable(failed.why()),
+    };
+}
+
+/// Start the build of a graph of `entry` in the background, when one is
+/// due and fits in the memory.
+fn plan_build(shared: &Arc<Shared>, entry: &Arc<Entry>) {
+    if entry.building.load(Ordering::Relaxed) || entry.life().state != IndexState::Ready {
+        return;
+    }
+    let copy = entry.index.bytes() <= shared.config.memory / 2;
+    let Some(job) = entry.index.plan(copy) else {
+        return;
+    };
+    let bytes = job.bytes();
+    if used(shared) + bytes > shared.config.memory {
+        let mut life = entry.life();
+        if !life.warned {
+            life.warned = true;
+            tracing::warn!(
+                catalog = format!("{:#x}", entry.id.catalog),
+                index = entry.id.index.as_str(),
+                model = entry.id.model.as_str(),
+                "the graph of the vector index needs {bytes} bytes, past vector-memory"
+            );
+        }
+        return;
+    }
+    entry.life().reserved = bytes;
+    entry.building.store(true, Ordering::Relaxed);
+    let worker = Arc::clone(shared);
+    let built_entry = Arc::clone(entry);
+    let spawned = thread::Builder::new()
+        .name("zoe-vectors-graph".to_owned())
+        .spawn(move || {
+            let shared = worker;
+            let entry = built_entry;
+            let _one = shared
+                .config
+                .builds
+                .map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner));
+            if let Some(hook) = &shared.config.hooks.before_graph {
+                hook(&entry.id);
+            }
+            let started = Instant::now();
+            let built = job.run(&shared.cancel);
+            if let Some(built) = built
+                && entry.index.swap(built)
+            {
+                let (rows, graph_rows, _) = entry.index.rows();
+                tracing::info!(
+                    catalog = format!("{:#x}", entry.id.catalog),
+                    index = entry.id.index.as_str(),
+                    model = entry.id.model.as_str(),
+                    rows,
+                    graph_rows,
+                    seconds = started.elapsed().as_secs_f64(),
+                    "the graph of the vector index is built"
+                );
+                entry.life().save_due = true;
+            }
+            entry.life().reserved = 0;
+            entry.building.store(false, Ordering::Relaxed);
+            shared.lock().dirty = true;
+            shared.notify();
+        });
+    match spawned {
+        Ok(handle) => {
+            let mut inner = shared.lock();
+            inner.builds.retain(|b| !b.is_finished());
+            inner.builds.push(handle);
+        }
+        Err(_) => {
+            entry.life().reserved = 0;
+            entry.building.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Write the file of each index whose build ended, or of every ready index
+/// at a clean close. A read-only holder and a holder with no directory
+/// write nothing.
+fn save_all(shared: &Arc<Shared>, store: &Store, closing: bool) {
+    let config = &shared.config;
+    if config.read_only || store.is_encrypted() {
+        return;
+    }
+    let entries: Vec<Arc<Entry>> = shared.lock().entries.values().cloned().collect();
+    for entry in entries {
+        let Some(path) = own_path(config, &entry.id) else {
+            continue;
+        };
+        let pending = {
+            let mut life = entry.life();
+            if life.state != IndexState::Ready || (!closing && !life.save_due) {
+                continue;
+            }
+            life.save_due = false;
+            life.pending.clone()
+        };
+        let image = entry.index.image();
+        if let Err(e) = file::save(&path, &image, &pending) {
+            tracing::warn!(path = %path.display(), "the file of the vector index does not write: {e}");
+        }
+    }
+}

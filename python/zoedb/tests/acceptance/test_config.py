@@ -82,6 +82,9 @@ KEYS = {
     "embed-query-prefix",
     "embed-passage-prefix",
     "embed-dimension",
+    "vector-backend",
+    "vector-memory",
+    "vector-graph-rows",
 }
 # The ways to give a value to a key.
 SOURCES = ["stanza", "environment", "uri"]

@@ -212,9 +212,29 @@ impl Policy {
 }
 
 /// The name of the consumer of the feed of the follower of `model` for
-/// `catalog` and the fingerprint `fingerprint` (ADR 0071, section 6).
+/// `catalog` and the fingerprint `fingerprint` (ADR 0071, section 6). The
+/// follower adds the fingerprint of its provider to it (`consumer_of`).
 pub fn consumer(catalog: u64, model: &str, fingerprint: u64) -> String {
     format!("zoe.vectors/{catalog:016x}/{model}/{fingerprint:016x}")
+}
+
+/// The name of the consumer of the follower, with the fingerprint
+/// `provider` of the provider of the model in 8 hexadecimal digits (ADR
+/// 0072, open point 5): at most 255 bytes.
+pub fn consumer_of(catalog: u64, model: &str, fingerprint: u64, provider: u32) -> String {
+    format!("{}/{provider:08x}", consumer(catalog, model, fingerprint))
+}
+
+/// Tell if `name` is a consumer of the follower for `catalog`, `model`
+/// and `fingerprint`, with any provider.
+pub fn is_consumer(name: &str, catalog: u64, model: &str, fingerprint: u64) -> bool {
+    let Some(rest) = name.strip_prefix(&consumer(catalog, model, fingerprint)) else {
+        return false;
+    };
+    match rest.strip_prefix('/') {
+        Some(provider) => provider.len() == 8 && provider.bytes().all(|b| b.is_ascii_hexdigit()),
+        None => rest.is_empty(),
+    }
 }
 
 fn strings(value: &Json, key: &str, most: usize) -> Result<Vec<String>, String> {

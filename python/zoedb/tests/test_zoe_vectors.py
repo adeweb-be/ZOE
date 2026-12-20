@@ -196,11 +196,12 @@ def vector(text):
 
 
 @contextlib.contextmanager
-def gated(path):
-    """A storage in `path` whose provider is a `Gate`, and the gate."""
+def gated(path, **options):
+    """A storage in `path` whose provider is a `Gate`, with the other
+    arguments `options`, and the gate."""
     gate = Gate()
     try:
-        storage = zoe.Storage(path, **gate.options())
+        storage = zoe.Storage(path, **gate.options(), **options)
         try:
             yield storage, gate
         finally:
@@ -319,7 +320,10 @@ def test_the_lag_rises_under_the_commits_and_returns_to_0(tmp_path):
 def test_a_pack_during_the_follow_removes_no_delta_that_the_follower_did_not_pass(
     tmp_path,
 ):
-    with gated(str(tmp_path / "store")) as (storage, gate):
+    # No object refers to the catalog of the test: a pack with garbage
+    # collection would remove its deltas. So the pack collects no garbage,
+    # and removes only the deltas that later deltas replace.
+    with gated(str(tmp_path / "store"), pack_gc=False) as (storage, gate):
         setup(storage, policy(GATE, size=60, overlap=10))
         tid = commit_texts(storage, [(rid, text(rid)) for rid in (1, 2)])
         assert followed(storage, tid, model=GATE)["put"] == 2
@@ -413,15 +417,15 @@ def threads():
 def test_the_thread_starts_with_a_registered_catalog_and_stops_at_the_close(
     tmp_path,
 ):
-    before = threads().count("zoe-vectors")
+    before = threads().count("zoe-embed")
     storage = zoe.Storage(str(tmp_path / "store"), **STUB)
     try:
         # No catalog is registered: no mirror and no follower.
-        assert threads().count("zoe-vectors") == before
+        assert threads().count("zoe-embed") == before
         assert counts(storage)["off"] == "no catalog is registered in zoe.catalog"
         tid = setup(storage, policy())
         followed(storage, tid)
-        assert threads().count("zoe-vectors") == before + 1
+        assert threads().count("zoe-embed") == before + 1
     finally:
         storage.close()
-    assert threads().count("zoe-vectors") == before
+    assert threads().count("zoe-embed") == before
