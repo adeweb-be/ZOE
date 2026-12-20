@@ -15,9 +15,7 @@
 //! - An encrypted store opens no graph.
 
 use std::collections::{BTreeMap, HashSet};
-use std::io::Write as _;
 use std::path::Path;
-use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -33,54 +31,15 @@ use zoe_vectors::index::{
 };
 use zoe_vectors::policy::{self, NAMESPACE, Policy};
 
+mod watch;
+
+use watch::watchdog;
+
 const CATALOG: u64 = 0x100;
 const INDEX: &str = "SearchableText";
 const MODEL: &str = "model-a";
 const POLICY: &str = r#"{"models": ["model-a"]}"#;
 const WAIT: Duration = Duration::from_secs(120);
-
-/// The bound of a test that starts a holder.
-const BOUND: Duration = Duration::from_secs(600);
-
-/// The watch of one test. It ends when the test ends. A test that runs
-/// past `BOUND` ends the process with the names of its threads, so a hang
-/// fails.
-struct Watchdog {
-    _done: mpsc::Sender<()>,
-}
-
-/// Watch the test of the calling thread.
-fn watchdog() -> Watchdog {
-    let test = std::thread::current().name().unwrap_or("a test").to_owned();
-    let (done, ended) = mpsc::channel::<()>();
-    std::thread::Builder::new()
-        .name("watchdog".to_owned())
-        .spawn(move || {
-            if ended.recv_timeout(BOUND) == Err(RecvTimeoutError::Timeout) {
-                // A direct write passes the capture of the test output.
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "{test} runs past {BOUND:?}. Its process has these threads: {}",
-                    threads().join(", ")
-                );
-                std::process::exit(101);
-            }
-        })
-        .unwrap();
-    Watchdog { _done: done }
-}
-
-/// The names of the threads of this process, where `/proc` gives them.
-fn threads() -> Vec<String> {
-    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
-        return vec!["(no /proc)".to_owned()];
-    };
-    tasks
-        .filter_map(Result::ok)
-        .filter_map(|task| std::fs::read_to_string(task.path().join("comm")).ok())
-        .map(|name| name.trim().to_owned())
-        .collect()
-}
 
 /// A generator with a fixed seed: splitmix64.
 struct Rng(u64);

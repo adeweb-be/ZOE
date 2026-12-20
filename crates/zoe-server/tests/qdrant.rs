@@ -47,6 +47,13 @@ use zoe_vectors::index::{
 };
 use zoe_vectors::policy::{self, NAMESPACE, Policy};
 
+// The watch of the tests of `zoe-vectors`: a test past its bound ends the
+// process with the names of its threads.
+#[path = "../../zoe-vectors/tests/watch/mod.rs"]
+mod watch;
+
+use watch::watchdog;
+
 const VARIABLE: &str = "ZOE_TEST_QDRANT_URL";
 const CATALOG: u64 = 0x100;
 const INDEX: &str = "SearchableText";
@@ -877,6 +884,7 @@ fn check(holder: &Holder, queries: &[Vec<f32>], snapshots: &[(u64, &Live, u64)],
 
 #[test]
 fn a_search_as_of_an_older_tid_gives_only_the_vectors_live_then() {
+    let _watch = watchdog();
     let fixture = Fixture::new("asof");
     let dir = fresh_dir("qdrant-as-of");
     let mut corpus = Corpus::new(dir.path(), 4);
@@ -997,6 +1005,7 @@ fn pipe(mut from: TcpStream, mut to: TcpStream) {
 
 #[test]
 fn qdrant_stopped_gives_unavailable_and_the_index_steps_when_it_is_back() {
+    let _watch = watchdog();
     let fixture = Fixture::new("down");
     let dir = fresh_dir("qdrant-down");
     let mut corpus = Corpus::new(dir.path(), 5);
@@ -1046,6 +1055,7 @@ fn qdrant_stopped_gives_unavailable_and_the_index_steps_when_it_is_back() {
 
 #[test]
 fn a_rebuild_from_the_store_gives_the_same_answers() {
+    let _watch = watchdog();
     let fixture = Fixture::new("rebuild");
     let dir = fresh_dir("qdrant-rebuild");
     let mut corpus = Corpus::new(dir.path(), 6);
