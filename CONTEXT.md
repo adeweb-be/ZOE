@@ -434,6 +434,26 @@ _Avoid_: reset, truncate
 The texts that one query of the text index scores beside the tantivy index, in place of the documents that it takes out of the result: their texts at the snapshot of the query, and the texts that its transaction or a `DemoStorage` staged.
 _Avoid_: overlay (alone: the overlay of `zoe.kv` and the transaction overlay of the mirror are other things), segment
 
+**Vector clause**:
+The clause of a plan of `catalog_query` that ranks the rows of the other clauses by the vectors of their texts, alone (the mode `vector`) or fused with the text clause (the mode `hybrid`), or that asks for the passages of the hits of the text clause (the mode `bm25`), as ADR 0073 gives it. It carries the text of the query or a seed, never a vector.
+_Avoid_: semantic query, vector query (the query is the whole plan)
+
+**Prefilter**:
+The rows that the other clauses of a plan give at the snapshot of the query, the security clause and `effectiveRange` among them: the only rows that the vector side of the query can rank. It is not the pre-filter of Qdrant: the tokens and types that a search gives Qdrant before the check.
+_Avoid_: filter (alone: that is the filter of the text clause), mask
+
+**Seed**:
+The rid whose stored vectors make the query vector of a vector clause, for the content tool `similar`. The seed is never a hit, and the caller checks that its principal sees the seed.
+_Avoid_: anchor, example
+
+**Index holder**:
+The part of the process that holds the lock of a store that keeps a vector index for each catalog, text index and model in step with the commits, and answers the vector side of a query as of its tid.
+_Avoid_: follower (the follower of the vectors embeds the texts and puts their vectors; the holder indexes them), indexer (that applies the queue of queued indexing)
+
+**Pending key**:
+The key of a rid whose live text at the tid of a vector index is pending: it has passages and no vector of the model yet (ADR 0071, section 5). The index holder keeps these keys, so a query counts the pending texts of its prefilter.
+_Avoid_: backlog, missing vector
+
 **Projection**:
 The catalog kept only as delta records and snapshots, with no index buckets in the store.
 _Avoid_: materialised view
