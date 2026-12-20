@@ -414,6 +414,27 @@
         error.
       </description>
     </key>
+    <key name="vector-backend" datatype="string">
+      <description>
+        The backend of the vector indexes of the store: builtin, the
+        default. The backend qdrant is a backend of zoe serve only, and
+        the open refuses it with an error that names zoe serve.
+      </description>
+    </key>
+    <key name="vector-memory" datatype="string">
+      <description>
+        The most memory of the vector indexes of the store, as a size
+        such as 2GB, more than 0. An index that does not fit does not
+        load, and its searches fail. The default is 2 GiB.
+      </description>
+    </key>
+    <key name="vector-graph-rows" datatype="string">
+      <description>
+        The rows below which a vector index has no graph, so that each
+        search is exact. 0 gives each index a graph. The default is
+        20000.
+      </description>
+    </key>
   </sectiontype>
 
   <sectiontype name="ssl">
@@ -724,6 +745,27 @@
         error.
       </description>
     </key>
+    <key name="vector-backend" datatype="string">
+      <description>
+        The backend of the vector indexes of the store: builtin, the
+        default, or qdrant. This build has no backend qdrant: it is a
+        usage error.
+      </description>
+    </key>
+    <key name="vector-memory" datatype="string">
+      <description>
+        The most memory of the vector indexes of the store, as a size
+        such as 2GB, more than 0. An index that does not fit does not
+        load, and its searches fail. The default is 2 GiB.
+      </description>
+    </key>
+    <key name="vector-graph-rows" datatype="string">
+      <description>
+        The rows below which a vector index has no graph, so that each
+        search is exact. 0 gives each index a graph. The default is
+        20000.
+      </description>
+    </key>
   </sectiontype>
 
   <sectiontype name="zoe-server">
@@ -877,6 +919,27 @@
         The dimension of the vectors, 1 to 65535. Necessary with stub.
         With another provider, an answer of another dimension is an
         error.
+      </description>
+    </key>
+    <key name="vector-backend" datatype="string">
+      <description>
+        The backend of the vector indexes of the store: builtin, the
+        default, or qdrant. This build has no backend qdrant: it is a
+        usage error.
+      </description>
+    </key>
+    <key name="vector-memory" datatype="string">
+      <description>
+        The most memory of the vector indexes of the store, as a size
+        such as 2GB, more than 0. An index that does not fit does not
+        load, and its searches fail. The default is 2 GiB.
+      </description>
+    </key>
+    <key name="vector-graph-rows" datatype="string">
+      <description>
+        The rows below which a vector index has no graph, so that each
+        search is exact. 0 gives each index a graph. The default is
+        20000.
       </description>
     </key>
     <key name="listen" datatype="string">

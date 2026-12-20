@@ -78,6 +78,9 @@ Each key has an environment twin: `ZOE_` and the key in upper case, with `_` for
 | `embed-query-prefix` | `ZOE_EMBED_QUERY_PREFIX` | empty | The text before each query. |
 | `embed-passage-prefix` | `ZOE_EMBED_PASSAGE_PREFIX` | empty | The text before each passage. |
 | `embed-dimension` | `ZOE_EMBED_DIMENSION` | none | The dimension of the vectors, 1 to 65535. Necessary with `stub`. With an endpoint, an answer of another dimension is an error. |
+| `vector-backend` | `ZOE_VECTOR_BACKEND` | `builtin` | The backend of the vector indexes of the store (ADR 0073). `qdrant` is a backend of `zoe serve` only: the open raises `ValueError`, which names `zoe serve`. |
+| `vector-memory` | `ZOE_VECTOR_MEMORY` | `2GB` | The most memory of the vector indexes of the store, as a byte size, more than 0. An index that does not fit does not load, and its searches fail with `unavailable`. |
+| `vector-graph-rows` | `ZOE_VECTOR_GRAPH_ROWS` | `20000` | The rows below which a vector index has no graph, so that each search is exact. `0` gives each index a graph. |
 
 The store reads the twins of the two key sources itself, and the key text in `ZOE_ENCRYPTION_KEY`, when the section names no source. It reads `ZOE_PLAIN_BLOB_DIR` itself too, when the section names no `plain-blob-dir`. So they apply to the URI too. Two sources raise `zoe.EncryptionKeyError`.
 
@@ -158,6 +161,9 @@ An unknown key, a bad boolean, a storage without a path and a storage name that 
 | `embed-query-prefix` | `--embed-query-prefix` | The text before each query. The default is empty. |
 | `embed-passage-prefix` | `--embed-passage-prefix` | The text before each passage. The default is empty. |
 | `embed-dimension` | `--embed-dimension` | The dimension of the vectors, 1 to 65535. Necessary with `stub`. With an endpoint, an answer of another dimension is an error. The default is none. |
+| `vector-backend` | `--vector-backend` | The backend of the vector indexes of the store of `path`: `builtin`. This build has no backend `qdrant`. The default is `builtin`. |
+| `vector-memory` | `--vector-memory` | The most memory of the vector indexes of the store of `path`, as a byte size, 1 or more. The default is `2GB`. |
+| `vector-graph-rows` | `--vector-graph-rows` | The rows below which a vector index of the store of `path` has no graph. `0` gives each index a graph. The default is `20000`. |
 | `listen` | `--listen` | The address of the ZEO port, `HOST:PORT` or the path of a unix domain socket. The default is `127.0.0.1:8100`. |
 | `admin-listen` | `--admin-listen` | The address of the admin port. Without it, the server opens no admin port. |
 | `mcp-listen` | `--mcp-listen` | The address of the MCP listener: the read-only ops tools over MCP with streamable HTTP. Without it, the server opens no MCP listener. An address that is not loopback needs `tls-cert`, `tls-key` and `tls-client-ca`. |
@@ -236,6 +242,9 @@ A store that `zoe serve` serves under the storage name `NAME`, the name of the s
 | `embed-query-prefix` | empty | The text before each query. |
 | `embed-passage-prefix` | empty | The text before each passage. |
 | `embed-dimension` | none | The dimension of the vectors, 1 to 65535. Necessary with `stub`. With an endpoint, an answer of another dimension is an error. |
+| `vector-backend` | `builtin` | The backend of the vector indexes of the store. This build has no backend `qdrant`. |
+| `vector-memory` | `2GB` | The most memory of the vector indexes of the store, as a byte size, 1 or more. |
+| `vector-graph-rows` | `20000` | The rows below which a vector index of the store has no graph. `0` gives each index a graph. |
 
 ## The `zoe://` URI
 

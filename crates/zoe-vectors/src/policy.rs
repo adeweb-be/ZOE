@@ -70,8 +70,7 @@ pub struct Policy {
 impl Policy {
     /// The policy of the JSON text `bytes`, or why it is invalid.
     pub fn parse(bytes: &[u8]) -> Result<Policy, String> {
-        let value: Json =
-            serde_json::from_slice(bytes).map_err(|e| format!("not JSON: {e}"))?;
+        let value: Json = serde_json::from_slice(bytes).map_err(|e| format!("not JSON: {e}"))?;
         let Json::Object(object) = value else {
             return Err("not a JSON object".to_owned());
         };
@@ -226,7 +225,9 @@ fn strings(value: &Json, key: &str, most: usize) -> Result<Vec<String>, String> 
         .iter()
         .map(|item| match item.as_str() {
             Some(s) if !s.is_empty() && s.len() <= most => Ok(s.to_owned()),
-            _ => Err(format!("{key}: an id that is not 1 to {most} bytes of text")),
+            _ => Err(format!(
+                "{key}: an id that is not 1 to {most} bytes of text"
+            )),
         })
         .collect()
 }
@@ -277,7 +278,11 @@ mod tests {
             br#"{"indexes": ["SearchableText"]}"#,
             b"not json",
         ] {
-            assert!(Policy::parse(bad).is_err(), "{}", String::from_utf8_lossy(bad));
+            assert!(
+                Policy::parse(bad).is_err(),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
         }
     }
 

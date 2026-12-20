@@ -150,10 +150,7 @@ fn builtin_agrees_with_the_exact_search_on_the_top_k() {
     assert!(graph.has_graph(), "the graph builds at vector-graph-rows 0");
     assert!(!exact.has_graph(), "no graph at 20,000 rows by default");
 
-    let want = Want {
-        k: K,
-        passages: 1,
-    };
+    let want = Want { k: K, passages: 1 };
     for (what, filter) in &filters {
         let prefilter = filter.as_ref().map_or(Prefilter::All, Prefilter::Rids);
         let mut recalls = Vec::with_capacity(QUERIES);

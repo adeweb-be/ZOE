@@ -382,6 +382,8 @@ impl Server {
                     no_stale_locks: store.lock_table_is_empty(),
                 });
                 let named = NamedStorage::new(&storage.name, &storage.path, store, options.queues);
+                let mut catalog = options.catalog_config();
+                catalog.vectors = Some(storage.vectors.holder());
                 let named = named
                     .read_only(read_only)
                     .resolution_log(resolution_log.clone())
@@ -394,7 +396,7 @@ impl Server {
                         (!options.transaction_timeout.is_zero())
                             .then_some(options.transaction_timeout),
                     )
-                    .catalog(options.catalog_config())
+                    .catalog(catalog)
                     .embedder(embedder);
                 // The catalog mirrors of a registered catalog build in the
                 // background, so the start does not wait for them.

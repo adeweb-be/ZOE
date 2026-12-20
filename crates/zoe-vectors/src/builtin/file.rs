@@ -173,7 +173,10 @@ pub(crate) fn save(path: &Path, state: &State, pending: &RoaringBitmap) -> io::R
             out.sized_block(&bytes)?;
         }
         let written = out.finish()?;
-        written.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        written
+            .into_inner()
+            .map_err(|e| e.into_error())?
+            .sync_all()?;
     }
     fs::rename(&temporary, path)
 }
@@ -194,8 +197,12 @@ pub(crate) fn load(
         hasher: Xxh3::new(),
     };
     let damaged = |why: &str| Refused::Damaged(why.to_owned());
-    let head_bytes = input.read(8 + 4 + 8 * 5 + 1).map_err(|_| damaged("no head"))?;
-    input.check().map_err(|_| damaged("the head fails its checksum"))?;
+    let head_bytes = input
+        .read(8 + 4 + 8 * 5 + 1)
+        .map_err(|_| damaged("no head"))?;
+    input
+        .check()
+        .map_err(|_| damaged("the head fails its checksum"))?;
     if &head_bytes[..8] != MAGIC {
         return Err(damaged("not a file of an index"));
     }
@@ -214,9 +221,15 @@ pub(crate) fn load(
     }
     accept(&head).map_err(Refused::Stale)?;
     let group_bytes = input
-        .read(head.groups.checked_mul(21).ok_or_else(|| damaged("too many groups"))?)
+        .read(
+            head.groups
+                .checked_mul(21)
+                .ok_or_else(|| damaged("too many groups"))?,
+        )
         .map_err(|_| damaged("the groups are short"))?;
-    input.check().map_err(|_| damaged("the groups fail their checksum"))?;
+    input
+        .check()
+        .map_err(|_| damaged("the groups fail their checksum"))?;
     let mut groups = Vec::with_capacity(head.groups);
     let mut at = 0;
     let mut next = 0u64;
@@ -244,9 +257,15 @@ pub(crate) fn load(
         return Err(damaged("the groups do not tile the rows"));
     }
     let row_bytes = input
-        .read(head.rows.checked_mul(8).ok_or_else(|| damaged("too many rows"))?)
+        .read(
+            head.rows
+                .checked_mul(8)
+                .ok_or_else(|| damaged("too many rows"))?,
+        )
         .map_err(|_| damaged("the offsets are short"))?;
-    input.check().map_err(|_| damaged("the offsets fail their checksum"))?;
+    input
+        .check()
+        .map_err(|_| damaged("the offsets fail their checksum"))?;
     let mut rows = Vec::with_capacity(head.rows);
     let mut at = 0;
     for (place, group) in groups.iter().enumerate() {
@@ -274,11 +293,19 @@ pub(crate) fn load(
         }
         matrix.push(&row);
     }
-    input.check().map_err(|_| damaged("the matrix fails its checksum"))?;
+    input
+        .check()
+        .map_err(|_| damaged("the matrix fails its checksum"))?;
     let key_bytes = input
-        .read(head.pending.checked_mul(4).ok_or_else(|| damaged("too many keys"))?)
+        .read(
+            head.pending
+                .checked_mul(4)
+                .ok_or_else(|| damaged("too many keys"))?,
+        )
         .map_err(|_| damaged("the pending keys are short"))?;
-    input.check().map_err(|_| damaged("the pending keys fail their checksum"))?;
+    input
+        .check()
+        .map_err(|_| damaged("the pending keys fail their checksum"))?;
     let pending: RoaringBitmap = key_bytes
         .as_chunks::<4>()
         .0
@@ -317,9 +344,7 @@ pub(crate) fn load(
 
 /// Read the graph block of a file over `rows` rows.
 fn read_graph<R: Read>(input: &mut Input<R>, rows: usize) -> Result<Graph, String> {
-    let sized = input
-        .read(8)
-        .map_err(|_| "the graph is short".to_owned())?;
+    let sized = input.read(8).map_err(|_| "the graph is short".to_owned())?;
     let len = u64::from_le_bytes(sized[..8].try_into().expect("8 bytes"));
     let len = usize::try_from(len).map_err(|_| "the graph is too long".to_owned())?;
     let bytes = input
@@ -417,7 +442,9 @@ impl<R: Read> Input<R> {
     /// Read `len` bytes of the block that runs.
     fn read(&mut self, len: usize) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
-        (&mut self.reader).take(len as u64).read_to_end(&mut bytes)?;
+        (&mut self.reader)
+            .take(len as u64)
+            .read_to_end(&mut bytes)?;
         if bytes.len() != len {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
         }

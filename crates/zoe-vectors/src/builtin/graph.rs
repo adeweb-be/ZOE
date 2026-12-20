@@ -406,7 +406,11 @@ impl Graph {
         for node in 0..nodes {
             let at = node * (params.m0 + 1);
             let count = level0[at] as usize;
-            if count > params.m0 || level0[at + 1..at + 1 + count].iter().any(|v| *v as usize >= nodes) {
+            if count > params.m0
+                || level0[at + 1..at + 1 + count]
+                    .iter()
+                    .any(|v| *v as usize >= nodes)
+            {
                 return None;
             }
         }

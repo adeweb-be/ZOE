@@ -33,6 +33,7 @@ zoe.Storage(
     embed_request_model=None, embed_token_file=None, embed_remote=None, embed_tls_ca=None,
     embed_batch=None, embed_request_bytes=None, embed_concurrency=None, embed_timeout=None,
     embed_retries=None, embed_query_prefix=None, embed_passage_prefix=None, embed_dimension=None,
+    vector_backend=None, vector_memory=None, vector_graph_rows=None,
 )
 ```
 
@@ -72,6 +73,9 @@ A ZODB storage in the directory `path`, in this process. The open creates the di
 | `plain_blob_dir` | `None` | The directory in which an encrypted store makes its plain blob directory (ADR 0065, section 8), else `ZOE_PLAIN_BLOB_DIR`, else `XDG_RUNTIME_DIR`: a new directory of mode `0700` for the read-only plain copies that `loadBlob` gives and for `temporaryDirectory()`. It stays after `close`, and goes when Python frees the storage. It holds plain blob bytes: put it on a file system in memory. A directory in the store folder or in the blob directory raises `StorageError`. Without a place, the open of an encrypted store with blobs, or of a fork whose base has blobs, raises `StorageError`, which names `plain-blob-dir`. |
 | `plain_blob_cache_size` | `None` | The bound of the plain copies, in bytes; `None` is 256 MiB. The oldest copies go first, but not a copy that `loadBlob` gave in the last minute. |
 | `embed_provider`, `embed_model`, `embed_endpoint`, `embed_request_model`, `embed_token_file`, `embed_remote`, `embed_tls_ca`, `embed_batch`, `embed_request_bytes`, `embed_concurrency`, `embed_timeout`, `embed_retries`, `embed_query_prefix`, `embed_passage_prefix`, `embed_dimension` | `None` each: no provider | The embedding provider of the store (ADR 0072), as the `embed-*` keys of `<zoe>` give it (see [zope.conf sections](zope-conf.md)); `embed_timeout` is in seconds, `embed_request_bytes` in bytes. The open checks them, reads their files and logs the start line of the provider under the logger `zoe.storage`, before it opens the store; it sends no request. A value out of its range and arguments that do not agree raise `ValueError`, which names the key. An endpoint off the loopback without `embed_remote` or without `https`, a key file that does not read and an `https` endpoint with no certificate raise `StorageError`. |
+| `vector_backend` | `None`: `"builtin"` | The backend of the vector indexes of the store (ADR 0073). `"qdrant"` is a backend of `zoe serve` only: it raises `ValueError`, which names `zoe serve`. |
+| `vector_memory` | `None`: 2 GiB | The most memory of the vector indexes of the store, in bytes, more than 0. An index that does not fit does not load, and its searches fail with `unavailable`. |
+| `vector_graph_rows` | `None`: 20,000 | The rows below which a vector index has no graph, so that each search is exact. `0` gives each index a graph. |
 
 It implements `IBlobStorageRestoreable`, `IStorageCurrentRecordIteration`, `IStorageIteration`, `IStorageUndoable` and `IExternalGC`, and the interfaces that they extend: `IStorage`, `IBlobStorage` and `IStorageRestoreable`. Its methods beyond these interfaces:
 

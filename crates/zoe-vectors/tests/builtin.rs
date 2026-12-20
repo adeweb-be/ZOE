@@ -26,8 +26,8 @@ use zoe_core::{Flavour, Oid, Options, Passage, Store, Tid, VectorEncoding, ZoeEr
 use zoe_vectors::builtin::simd::dot;
 use zoe_vectors::builtin::{Builtin, GRAPH_ROWS, Settings, Way, file};
 use zoe_vectors::index::{
-    Answer, Hints, Hit, Holder, HolderConfig, HolderHooks, Hook, IndexId, Opener, Prefilter,
-    Query, SearchError, StoreRef, Text, VectorIndex, Want, key, normalize,
+    Answer, Hints, Hit, Holder, HolderConfig, HolderHooks, Hook, IndexId, Opener, Prefilter, Query,
+    SearchError, StoreRef, Text, VectorIndex, Want, key, normalize,
 };
 use zoe_vectors::policy::{self, NAMESPACE, Policy};
 
@@ -162,7 +162,9 @@ fn assert_order(got: &[Hit], want: &[(i32, f32)], what: &str) {
             hit.score,
             hit.rid
         );
-        let tied = want.iter().any(|(r, s)| *r == hit.rid && (s - score).abs() < 1e-6);
+        let tied = want
+            .iter()
+            .any(|(r, s)| *r == hit.rid && (s - score).abs() < 1e-6);
         assert!(
             hit.rid == *rid || tied,
             "{what}: place {place}: rid {} for rid {rid}",
@@ -280,7 +282,9 @@ fn the_exact_search_gives_the_order_of_a_sorted_scan() {
 fn the_recall_at_10_of_the_graph_is_at_least_the_bound_of_adr_0073() {
     let mut rng = Rng(2);
     let space = Space::new(&mut rng, 48, 40);
-    let texts: Vec<Text> = (0..10_000).map(|rid| space.text(&mut rng, rid, 1)).collect();
+    let texts: Vec<Text> = (0..10_000)
+        .map(|rid| space.text(&mut rng, rid, 1))
+        .collect();
     let rids: Vec<i32> = texts.iter().map(|t| t.rid).collect();
     let graph = Builtin::new(Settings {
         graph_rows: 0,
@@ -290,15 +294,16 @@ fn the_recall_at_10_of_the_graph_is_at_least_the_bound_of_adr_0073() {
     graph.build_graph();
     assert!(graph.has_graph());
     let queries: Vec<Vec<f32>> = (0..200).map(|_| space.vector(&mut rng)).collect();
-    for (what, share) in [("no prefilter", None), ("30 %", Some(0.3)), ("1 %", Some(0.01))] {
+    for (what, share) in [
+        ("no prefilter", None),
+        ("30 %", Some(0.3)),
+        ("1 %", Some(0.01)),
+    ] {
         let filter = share.map(|s| sample(&mut rng, &rids, s));
         let mut recalls = Vec::new();
         for query in &queries {
             let prefilter = filter.as_ref().map_or(Prefilter::All, Prefilter::Rids);
-            let want = Want {
-                k: 10,
-                passages: 1,
-            };
+            let want = Want { k: 10, passages: 1 };
             let (hits, way) = graph.search_way(query, want, prefilter).unwrap();
             assert_eq!(way, Way::Graph, "{what}");
             let allowed = |rid| filter.as_ref().is_none_or(|f| f.contains(key(rid)));
@@ -367,7 +372,9 @@ fn a_row_outside_the_prefilter_never_appears_and_never_takes_the_place_of_an_all
         ];
         filters.push(("every rid", bitmap(live.iter().copied())));
         for (what, filter) in &filters {
-            let allowed = filter.iter().filter(|k| held.contains(&zoe_vectors::index::rid(*k)));
+            let allowed = filter
+                .iter()
+                .filter(|k| held.contains(&zoe_vectors::index::rid(*k)));
             let allowed = allowed.count();
             for k in [10, 50] {
                 let want = Want { k, passages: 1 };
@@ -379,8 +386,16 @@ fn a_row_outside_the_prefilter_never_appears_and_never_takes_the_place_of_an_all
                     let rids: HashSet<i32> = hits.iter().map(|h| h.rid).collect();
                     assert_eq!(rids.len(), hits.len(), "{label}: a rid comes back twice");
                     for hit in &hits {
-                        assert!(filter.contains(key(hit.rid)), "{label}: rid {} is outside", hit.rid);
-                        assert!(held.contains(&hit.rid), "{label}: rid {} is deleted", hit.rid);
+                        assert!(
+                            filter.contains(key(hit.rid)),
+                            "{label}: rid {} is outside",
+                            hit.rid
+                        );
+                        assert!(
+                            held.contains(&hit.rid),
+                            "{label}: rid {} is deleted",
+                            hit.rid
+                        );
                     }
                     assert_eq!(hits.len(), k.min(allowed), "{label}: the allowed hits");
                     if way != Way::Graph {
@@ -486,7 +501,11 @@ fn truth_at(live: &Live, query: &[f32], k: usize, allow: impl Fn(i32) -> bool) -
 /// Check that an answer gives the truth of its snapshot: the same rids, in
 /// the same order up to ties, each with the tid of its live delta.
 fn assert_live(answer: &Answer, want: &[Hit], what: &str) {
-    assert_eq!(answer.hits.len(), want.len(), "{what}: the count of the hits");
+    assert_eq!(
+        answer.hits.len(),
+        want.len(),
+        "{what}: the count of the hits"
+    );
     for (place, (hit, truth)) in answer.hits.iter().zip(want).enumerate() {
         assert!(
             (hit.score - truth.score).abs() < 1e-5,
@@ -501,12 +520,22 @@ fn assert_live(answer: &Answer, want: &[Hit], what: &str) {
             .find(|w| w.rid == hit.rid)
             .unwrap_or_else(|| panic!("{what}: rid {} is not in the truth", hit.rid));
         assert_eq!(hit.tid, same.tid, "{what}: the tid of rid {}", hit.rid);
-        assert!((hit.score - same.score).abs() < 1e-5, "{what}: rid {}", hit.rid);
+        assert!(
+            (hit.score - same.score).abs() < 1e-5,
+            "{what}: rid {}",
+            hit.rid
+        );
     }
 }
 
 /// Start a holder on `store`.
-fn start(store: &Arc<Store>, dir: &Path, read_only: bool, graph_rows: usize, hooks: HolderHooks) -> Holder {
+fn start(
+    store: &Arc<Store>,
+    dir: &Path,
+    read_only: bool,
+    graph_rows: usize,
+    hooks: HolderHooks,
+) -> Holder {
     let weak = Arc::downgrade(store);
     let open: Opener = Arc::new(move || weak.upgrade().map(|s| s as Arc<dyn StoreRef>));
     let config = HolderConfig {
@@ -567,7 +596,9 @@ fn a_search_as_of_an_older_tid_gives_the_vectors_that_were_live_then() {
     commit(&store, &[Write::Policy(POLICY)]);
     follower_done(&store, POLICY);
     let mut live = Live::new();
-    let texts: Vec<Write> = (1..=40).map(|rid| Write::Text(rid, words(rid, 1))).collect();
+    let texts: Vec<Write> = (1..=40)
+        .map(|rid| Write::Text(rid, words(rid, 1)))
+        .collect();
     let t1 = commit(&store, &texts);
     for rid in 1..=40 {
         let vectors = space.passages(&mut rng);
@@ -575,12 +606,20 @@ fn a_search_as_of_an_older_tid_gives_the_vectors_that_were_live_then() {
         live.insert(rid, (t1, vectors));
     }
     let at_t1 = live.clone();
-    let holder = start(&store, dir.path(), false, GRAPH_ROWS, HolderHooks::default());
+    let holder = start(
+        &store,
+        dir.path(),
+        false,
+        GRAPH_ROWS,
+        HolderHooks::default(),
+    );
     assert!(ready(&holder, t1), "the index loads");
 
     // New texts of rids 1 to 10, an unindex of rids 11 to 15, new rids 41
     // to 45, and the rid 46, whose vectors the follower has not put yet.
-    let mut writes: Vec<Write> = (1..=10).map(|rid| Write::Text(rid, words(rid, 2))).collect();
+    let mut writes: Vec<Write> = (1..=10)
+        .map(|rid| Write::Text(rid, words(rid, 2)))
+        .collect();
     writes.extend((11..=15).map(Write::Unindex));
     writes.extend((41..=46).map(|rid| Write::Text(rid, words(rid, 1))));
     let t2 = commit(&store, &writes);
@@ -658,7 +697,9 @@ fn a_missing_damaged_or_stale_graph_is_rebuilt_and_the_queries_meanwhile_give_th
     let space = Space::new(&mut rng, 16, 8);
     commit(&store, &[Write::Policy(POLICY)]);
     follower_done(&store, POLICY);
-    let texts: Vec<Write> = (0..600).map(|rid| Write::Text(rid, words(rid, 1))).collect();
+    let texts: Vec<Write> = (0..600)
+        .map(|rid| Write::Text(rid, words(rid, 1)))
+        .collect();
     let t1 = commit(&store, &texts);
     let mut live = Live::new();
     for rid in 0..600 {
@@ -673,7 +714,10 @@ fn a_missing_damaged_or_stale_graph_is_rebuilt_and_the_queries_meanwhile_give_th
         let gate = Arc::new(Gate::default());
         let holder = start(&store, dir.path(), false, 100, gate.hooks());
         assert!(ready(&holder, t1), "{what}: the index loads");
-        assert!(holder.counts().iter().all(|c| c.graph_rows == 0), "{what}: no graph yet");
+        assert!(
+            holder.counts().iter().all(|c| c.graph_rows == 0),
+            "{what}: no graph yet"
+        );
         let now = store.last_transaction().0 + 1;
         for query in &queries {
             let answer = search(&holder, query, 10, Prefilter::All, now).unwrap();
@@ -707,7 +751,10 @@ fn a_missing_damaged_or_stale_graph_is_rebuilt_and_the_queries_meanwhile_give_th
     {
         let holder = start(&store, dir.path(), false, 100, HolderHooks::default());
         assert!(ready(&holder, t1));
-        assert!(holder.counts().iter().all(|c| c.graph_rows > 0), "the graph loads");
+        assert!(
+            holder.counts().iter().all(|c| c.graph_rows > 0),
+            "the graph loads"
+        );
         holder.stop();
     }
 
@@ -718,7 +765,10 @@ fn a_missing_damaged_or_stale_graph_is_rebuilt_and_the_queries_meanwhile_give_th
     rebuilt("a damaged file");
 
     // Another policy: the file is of another fingerprint.
-    commit(&store, &[Write::Policy(r#"{"models": ["model-a"], "size": 500}"#)]);
+    commit(
+        &store,
+        &[Write::Policy(r#"{"models": ["model-a"], "size": 500}"#)],
+    );
     rebuilt("a stale file");
 }
 
@@ -749,7 +799,9 @@ fn a_read_only_open_writes_nothing_beside_the_store() {
         let store = Arc::new(Store::open(dir.path()).unwrap());
         commit(&store, &[Write::Policy(POLICY)]);
         follower_done(&store, POLICY);
-        let texts: Vec<Write> = (0..300).map(|rid| Write::Text(rid, words(rid, 1))).collect();
+        let texts: Vec<Write> = (0..300)
+            .map(|rid| Write::Text(rid, words(rid, 1)))
+            .collect();
         let t1 = commit(&store, &texts);
         for rid in 0..300 {
             let vectors = space.passages(&mut rng);
@@ -778,7 +830,9 @@ fn a_read_only_open_writes_nothing_beside_the_store() {
             assert_eq!(answer.hits.len(), 10, "{what}");
         }
         // A graph in memory may build: the holder writes it nowhere.
-        let _ = holder.wait_for(Duration::from_secs(5), |c| c.iter().any(|c| c.graph_rows > 0));
+        let _ = holder.wait_for(Duration::from_secs(5), |c| {
+            c.iter().any(|c| c.graph_rows > 0)
+        });
         holder.stop();
         drop(holder);
         drop(store);
@@ -823,7 +877,10 @@ fn an_encrypted_store_opens_no_graph() {
         &passages,
         VectorEncoding::Float32,
     );
-    assert!(matches!(refused, Err(ZoeError::Unsupported(_))), "{refused:?}");
+    assert!(
+        matches!(refused, Err(ZoeError::Unsupported(_))),
+        "{refused:?}"
+    );
 
     let holder = start(&store, dir.path(), false, 0, HolderHooks::default());
     let answer = search(&holder, &[1.0, 0.0], 10, Prefilter::All, t1 + 1);

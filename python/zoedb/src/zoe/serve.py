@@ -6,9 +6,10 @@ options of `zoe serve` without `--`, as in its TOML configuration file.
 Each `<storage NAME>` subsection is a `[storages.NAME]` table, with the
 keys `path`, `blob-dir`, `read-only`, `pack-gc`, `pack-retention`,
 `pack-step`, `pack-pause`, `quota`, `outbox-max-age`, `encryption-key-file`,
-`encryption-key-command` and the `embed-*` keys of the embedding provider of
-its store (ADR 0072). The `embed-*` keys of the section give the provider
-of the store of `path` only. The key
+`encryption-key-command`, the `embed-*` keys of the embedding provider of
+its store (ADR 0072) and the `vector-*` keys of its vector index (ADR 0073).
+The `embed-*` and `vector-*` keys of the section give the provider and the
+vector index of the store of `path` only. The key
 `structural-merge-class`, once for each class, is the table
 `[structural-merge-classes]`.
 
@@ -40,7 +41,7 @@ import tempfile
 import ZConfig
 from ZConfig.datatypes import stock_datatypes
 
-from zoe.config import EMBED_KEYS, EMBED_PATHS, KEY_SOURCES, twin
+from zoe.config import EMBED_KEYS, EMBED_PATHS, KEY_SOURCES, VECTOR_KEYS, twin
 
 # The exit code of a failure, and of a usage error, as for `zoe`.
 FAILURE = 1
@@ -100,6 +101,7 @@ KEYS = (
     "conflict-log",
     "conflict-log-size",
     *EMBED_KEYS,
+    *VECTOR_KEYS,
 )
 
 # The keys that come once for each value. They go to tables of the file.
@@ -244,16 +246,17 @@ def toml(section):
         if storage.encryption_key_command:
             command = storage.encryption_key_command
             lines.append(f"encryption-key-command = {toml_string(command)}")
-        lines.extend(embedding(storage))
+        lines.extend(retrieval(storage))
     return "\n".join(lines) + "\n"
 
 
-def embedding(storage):
-    """Return the lines of the `embed-*` keys of the `<storage NAME>`
-    subsection `storage`, for its table. An empty value counts as not set."""
+def retrieval(storage):
+    """Return the lines of the `embed-*` and `vector-*` keys of the
+    `<storage NAME>` subsection `storage`, for its table. An empty value
+    counts as not set."""
     lines = []
     name = storage.getSectionName()
-    for key in EMBED_KEYS:
+    for key in (*EMBED_KEYS, *VECTOR_KEYS):
         text = getattr(storage, key.replace("-", "_"))
         if not text:
             continue

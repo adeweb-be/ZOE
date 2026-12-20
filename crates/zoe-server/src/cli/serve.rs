@@ -32,6 +32,7 @@ use std::time::Duration;
 
 use clap::Args;
 use zoe_core::{Compression, Mode};
+use zoe_vectors::index::IndexKeys;
 
 use super::{Boolish, Failure};
 use crate::defaults;
@@ -95,6 +96,10 @@ pub(super) struct ServeArgs {
     #[command(flatten)]
     embed: EmbedArgs,
 
+    /// The vector index of the store of --path (ADR 0073).
+    #[command(flatten)]
+    vector: VectorArgs,
+
     /// A store that the server serves under the storage name NAME, which a
     /// client gives to register. Repeat the option to serve more stores.
     /// The twin gives one store. The server creates a store that does not
@@ -112,9 +117,9 @@ pub(super) struct ServeArgs {
     /// "127.0.0.1:8100". Each [storages.NAME] table adds a store, with the
     /// keys path, blob-dir, read-only, pack-gc, quota, outbox-max-age,
     /// pack-retention, pack-step, pack-pause, encryption-key-file,
-    /// encryption-key-command and the embed-* keys of its provider. An
-    /// option on the command line or in its twin wins over the file. An
-    /// unknown key is an error.
+    /// encryption-key-command, the embed-* keys of its provider and the
+    /// vector-* keys of its vector index. An option on the command line or
+    /// in its twin wins over the file. An unknown key is an error.
     #[arg(long, env = "ZOE_CONFIG", value_name = "FILE")]
     config: Option<PathBuf>,
 
@@ -857,6 +862,63 @@ fn embed_key(
     }
 }
 
+/// The keys of the vector index of the store of `--path` (ADR 0073,
+/// section 5). The top-level keys of the configuration file give them too,
+/// for that store only. A `[storages.NAME]` table gives the keys of its
+/// store, and inherits none.
+#[derive(Debug, Args)]
+pub(super) struct VectorArgs {
+    /// The backend of the vector index of the store of --path: builtin,
+    /// the default, or qdrant. This build has no backend qdrant: it is a
+    /// usage error.
+    #[arg(long, env = "ZOE_VECTOR_BACKEND", value_name = "BACKEND", value_parser = vector_key("vector-backend"))]
+    vector_backend: Option<String>,
+
+    /// The most memory of the vector indexes of the store of --path, 1 or
+    /// more, with the units of --cache-size. An index that does not fit
+    /// does not load, and its searches fail. The default is 2GB.
+    #[arg(long, env = "ZOE_VECTOR_MEMORY", value_name = "BYTES", value_parser = vector_key("vector-memory"))]
+    vector_memory: Option<String>,
+
+    /// The rows below which a vector index of the store of --path has no
+    /// graph, so that each search is exact. 0 gives each index a graph. The
+    /// default is 20000.
+    #[arg(long, env = "ZOE_VECTOR_GRAPH_ROWS", value_name = "ROWS", value_parser = vector_key("vector-graph-rows"))]
+    vector_graph_rows: Option<String>,
+}
+
+impl VectorArgs {
+    /// The keys that the options and their twins give.
+    #[cfg_attr(not(feature = "serve"), allow(dead_code))]
+    fn keys(&self) -> IndexKeys {
+        let mut keys = IndexKeys::default();
+        let texts = [
+            ("vector-backend", &self.vector_backend),
+            ("vector-memory", &self.vector_memory),
+            ("vector-graph-rows", &self.vector_graph_rows),
+        ];
+        for (key, text) in texts {
+            if let Some(text) = text {
+                // The parser of the option read the text already.
+                let _ = keys.set(key, text);
+            }
+        }
+        keys
+    }
+}
+
+/// The parser of the option of the key `key` of a vector index: it reads
+/// the value with the syntax of the key, and keeps its text.
+fn vector_key(
+    key: &'static str,
+) -> impl Fn(&str) -> Result<String, String> + Clone + Send + Sync + 'static {
+    move |text: &str| {
+        IndexKeys::default()
+            .set(key, text)
+            .map(|()| text.to_owned())
+    }
+}
+
 /// The value of `--listen`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Listen {
@@ -921,6 +983,8 @@ pub(super) struct Storage {
     /// The keys of the embedding provider of the store. Without a key, the
     /// store has no provider.
     pub(super) embedding: zoe_vectors::Settings,
+    /// The keys of the vector index of the store.
+    pub(super) vectors: IndexKeys,
 }
 
 impl Storage {
@@ -941,6 +1005,7 @@ impl Storage {
             pack_step: None,
             pack_pause: None,
             embedding: zoe_vectors::Settings::default(),
+            vectors: IndexKeys::default(),
         }
     }
 }
@@ -1096,12 +1161,19 @@ pub(super) fn configure(
         }
         serve.storages = storages(serve, config.storages).map_err(usage_error)?;
         // The keys of a provider and the rule of a remote host fail the
-        // start before anything is on disk.
+        // start before anything is on disk. So do the keys of a vector
+        // index.
         for storage in &serve.storages {
+            let named =
+                |error: String| usage_error(format!("the storage {}: {error}", storage.name));
             storage
                 .embedding
                 .check()
-                .map_err(|error| usage_error(format!("the storage {}: {error}", storage.name)))?;
+                .map_err(|error| named(error.to_string()))?;
+            storage
+                .vectors
+                .check(zoe_vectors::index::Face::Server)
+                .map_err(named)?;
         }
         if serve.shared_blob_dir {
             check_unshared(&serve.storages).map_err(usage_error)?;
@@ -1232,8 +1304,16 @@ fn storages(args: &ServeArgs, file: Vec<Storage>) -> Result<Vec<Storage>, String
              or the keys of a [storages.NAME] table"
         ));
     }
+    let vectors = args.vector.keys();
+    if let (None, Some(key)) = (&args.path, vectors.given().first()) {
+        return Err(format!(
+            "--{key} is a key of the vector index of the store of --path: give --path too, \
+             or the keys of a [storages.NAME] table"
+        ));
+    }
     let path = args.path.iter().map(|path| Storage {
         embedding: embedding.clone(),
+        vectors: vectors.clone(),
         blob_dir: args.blob_dir.clone(),
         quota: args.quota,
         encryption_key_file: args.encryption_key_file.clone(),
@@ -1309,6 +1389,7 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
             options = options.encryption_key(key);
         }
         options = options.embedding(storage.embedding.clone());
+        options = options.vectors(storage.vectors.clone());
         match &storage.blob_dir {
             Some(dir) => options.blob_dir(dir),
             None => options,

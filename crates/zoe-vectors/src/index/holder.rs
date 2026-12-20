@@ -781,7 +781,14 @@ fn entry_keys(index: &Builtin) -> RoaringBitmap {
 
 /// Tell if the live text `text` of `rid` is cut into passages by `policy`,
 /// with the `portal_type` of the rid at `tid`.
-fn cuts(config: &HolderConfig, policy: &Policy, catalog: u64, rid: i32, tid: u64, text: &str) -> bool {
+fn cuts(
+    config: &HolderConfig,
+    policy: &Policy,
+    catalog: u64,
+    rid: i32,
+    tid: u64,
+    text: &str,
+) -> bool {
     let portal_type = if policy.has_types() {
         config.type_of.as_ref().and_then(|f| f(catalog, rid, tid))
     } else {
@@ -1134,7 +1141,8 @@ fn load_entries(shared: &Arc<Shared>, store: &Store, target: u64) {
             return;
         }
         let mut opened = open(shared, store, &entry, target);
-        if matches!(opened, Err(Failed::Memory(_))) && rank(&entry).0 == 0 && evict(shared, &entry) {
+        if matches!(opened, Err(Failed::Memory(_))) && rank(&entry).0 == 0 && evict(shared, &entry)
+        {
             opened = open(shared, store, &entry, target);
         }
         let state = match opened.map_err(Failed::why) {
@@ -1305,7 +1313,13 @@ fn dimension_holds(store: &Store, id: &IndexId, found: &file::Loaded) -> bool {
     let Some(group) = found.state.groups.iter().find(|g| g.live) else {
         return true;
     };
-    match store.vectors(Oid(id.catalog), &id.index, group.rid, Tid(group.tid), &id.model) {
+    match store.vectors(
+        Oid(id.catalog),
+        &id.index,
+        group.rid,
+        Tid(group.tid),
+        &id.model,
+    ) {
         Ok(rows) => rows
             .first()
             .is_none_or(|r| r.components.dimension() == found.state.matrix.dim()),
@@ -1353,40 +1367,39 @@ fn load_from_store(
     let mut bytes = 0usize;
     let mut over = false;
     let mut dim = 0usize;
-    store
-        .vectors_as_of(
-            Oid(id.catalog),
-            &id.index,
-            &id.model,
-            Tid(target.saturating_add(1)),
-            |live| {
-                if over {
-                    return;
+    store.vectors_as_of(
+        Oid(id.catalog),
+        &id.index,
+        &id.model,
+        Tid(target.saturating_add(1)),
+        |live| {
+            if over {
+                return;
+            }
+            let mut spans = Vec::with_capacity(live.vectors.len());
+            let mut vectors = Vec::with_capacity(live.vectors.len());
+            for row in &live.vectors {
+                let mut v = row.components.to_f32();
+                dim = v.len();
+                if !normalize(&mut v) {
+                    v.iter_mut().for_each(|x| *x = 0.0);
                 }
-                let mut spans = Vec::with_capacity(live.vectors.len());
-                let mut vectors = Vec::with_capacity(live.vectors.len());
-                for row in &live.vectors {
-                    let mut v = row.components.to_f32();
-                    dim = v.len();
-                    if !normalize(&mut v) {
-                        v.iter_mut().for_each(|x| *x = 0.0);
-                    }
-                    spans.push((row.start, row.end));
-                    vectors.push(v);
-                }
-                bytes += vectors.len() * dim * 4;
-                if bytes > room {
-                    over = true;
-                    return;
-                }
-                texts.push(Text {
-                    rid: live.rid,
-                    tid: live.tid.0,
-                    spans,
-                    vectors,
-                });
-            },
-        )?;
+                spans.push((row.start, row.end));
+                vectors.push(v);
+            }
+            bytes += vectors.len() * dim * 4;
+            if bytes > room {
+                over = true;
+                return;
+            }
+            texts.push(Text {
+                rid: live.rid,
+                tid: live.tid.0,
+                spans,
+                vectors,
+            });
+        },
+    )?;
     if over {
         return Err(Failed::Memory(format!(
             "it needs more than {bytes} bytes, past the {room} bytes that vector-memory leaves"
@@ -1405,10 +1418,7 @@ fn load_from_store(
         life.cleared = cleared;
         life.stopped = None;
     }
-    entry.set_pair(Pair {
-        at: target,
-        target,
-    });
+    entry.set_pair(Pair { at: target, target });
     Ok(())
 }
 

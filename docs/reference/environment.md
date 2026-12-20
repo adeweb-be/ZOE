@@ -132,6 +132,9 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_EMBED_QUERY_PREFIX` | `zoe serve`, `<zoe>` | the text before each query |
 | `ZOE_EMBED_PASSAGE_PREFIX` | `zoe serve`, `<zoe>` | the text before each passage |
 | `ZOE_EMBED_DIMENSION` | `zoe serve`, `<zoe>` | the dimension of the vectors, 1 to 65535 |
+| `ZOE_VECTOR_BACKEND` | `zoe serve`, `<zoe>` | the backend of the vector indexes, `builtin` |
+| `ZOE_VECTOR_MEMORY` | `zoe serve`, `<zoe>` | the most memory of the vector indexes, as a byte size |
+| `ZOE_VECTOR_GRAPH_ROWS` | `zoe serve`, `<zoe>` | the rows below which a vector index has no graph |
 
 ## Other variables
 

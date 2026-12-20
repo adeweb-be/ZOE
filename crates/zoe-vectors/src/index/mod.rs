@@ -20,11 +20,13 @@ use std::fmt;
 use roaring::RoaringBitmap;
 
 pub mod holder;
+pub mod keys;
 
 pub use holder::{
-    Answer, Holder, HolderConfig, HolderHooks, Hook, IndexCounts, IndexId, IndexState,
-    Observation, Observe, Opener, Put, Query, SearchError, StoreRef, TypeOf,
+    Answer, Holder, HolderConfig, HolderHooks, Hook, IndexCounts, IndexId, IndexState, Observation,
+    Observe, Opener, Put, Query, SearchError, StoreRef, TypeOf,
 };
+pub use keys::{Backend, Face, IndexKeys};
 
 /// The key of a rid: the rid with its sign bit flipped, so keys sort as
 /// rids sort, as in the keys of `text_deltas` and `vectors`.

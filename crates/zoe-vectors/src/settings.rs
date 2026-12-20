@@ -432,7 +432,7 @@ fn boolean(text: &str) -> Option<bool> {
 
 /// Read a size in bytes, as ZConfig's `byte-size` does: a whole number
 /// with the suffix `KB`, `MB` or `GB` in any case, or none for bytes.
-fn byte_size(text: &str) -> Option<usize> {
+pub(crate) fn byte_size(text: &str) -> Option<usize> {
     let text = text.trim().to_ascii_lowercase();
     let (number, unit) = match text.len().checked_sub(2).map(|n| text.split_at(n)) {
         Some((number, "kb")) => (number, 1 << 10),
