@@ -370,6 +370,50 @@ struct Queue {
     failed: Option<Failed>,
 }
 
+/// The hold of a thread of the walk on one record. Its drop gives the
+/// record back to the queue with its result and wakes the other threads.
+/// A drop with no result, as at a panic of the thread, fails the walk. So
+/// no thread waits for a record that a panicked thread held.
+struct Held<'a> {
+    queue: &'a Mutex<Queue>,
+    ready: &'a Condvar,
+    oid: u64,
+    result: Option<Result<Vec<u64>, String>>,
+}
+
+impl Held<'_> {
+    /// Gives the record back with `result`: the children to walk, or why
+    /// the record failed.
+    fn done(mut self, result: Result<Vec<u64>, String>) {
+        self.result = Some(result);
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let oid = self.oid;
+        let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        q.busy -= 1;
+        match self.result.take() {
+            Some(Ok(children)) => q.todo.extend(children),
+            Some(Err(e)) => {
+                q.failed.get_or_insert(Failed {
+                    oid: Some(oid),
+                    why: format!("oid {oid:#x}: {e}"),
+                });
+            }
+            None => {
+                q.failed.get_or_insert(Failed {
+                    oid: Some(oid),
+                    why: format!("oid {oid:#x}: a thread of the walk panicked"),
+                });
+            }
+        }
+        drop(q);
+        self.ready.notify_all();
+    }
+}
+
 /// Walks the tree at `root` as of before `tid` with `threads` threads, as
 /// `walk_tree_with` does, with the reader `KEYS`.
 pub fn walk_tree<W, M, F>(
@@ -393,7 +437,8 @@ where
 /// for the items of each bucket that it reads. `reader` decodes the
 /// records and reads the values. Returns the shape of the tree, the state
 /// of each thread and what the walk read. A record that does not decode,
-/// or that `each` refuses, fails the walk, with the oid of the record.
+/// or that `each` refuses, fails the walk, with the oid of the record. A
+/// panic of a thread fails the walk, and the other threads stop.
 pub fn walk_tree_with<W, M, F>(
     reads: &dyn Reads,
     tid: u64,
@@ -425,7 +470,7 @@ where
                 scope.spawn(move || {
                     let mut state = make();
                     loop {
-                        let oid = {
+                        let held = {
                             let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
                             loop {
                                 if q.failed.is_some() {
@@ -433,7 +478,12 @@ where
                                 }
                                 if let Some(oid) = q.todo.pop() {
                                     q.busy += 1;
-                                    break oid;
+                                    break Held {
+                                        queue,
+                                        ready,
+                                        oid,
+                                        result: None,
+                                    };
                                 }
                                 if q.busy == 0 {
                                     ready.notify_all();
@@ -442,6 +492,7 @@ where
                                 q = ready.wait(q).unwrap_or_else(PoisonError::into_inner);
                             }
                         };
+                        let oid = held.oid;
                         let result = reads.load_before(oid, tid).and_then(|data| {
                             let data = data.ok_or_else(|| format!("no record {oid:#x}"))?;
                             records.fetch_add(1, AtomicOrdering::Relaxed);
@@ -472,18 +523,7 @@ where
                             }
                             Err(e) => Err(e),
                         };
-                        let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
-                        q.busy -= 1;
-                        match result {
-                            Ok(children) => q.todo.extend(children),
-                            Err(e) => {
-                                q.failed.get_or_insert(Failed {
-                                    oid: Some(oid),
-                                    why: format!("oid {oid:#x}: {e}"),
-                                });
-                            }
-                        }
-                        ready.notify_all();
+                        held.done(result);
                     }
                 })
             })

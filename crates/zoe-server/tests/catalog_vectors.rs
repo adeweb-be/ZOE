@@ -36,7 +36,13 @@ use zoe_vectors::index::HolderConfig;
 
 mod common;
 
+// The watch of the tests of `zoe-vectors`: a test past its bound ends the
+// process with the names of its threads.
+#[path = "../../zoe-vectors/tests/watch/mod.rs"]
+mod watch;
+
 use common::{Conn, Value, fresh_dir, open_store, p64, spawn_lock, u64_of};
+use watch::watchdog;
 
 /// The longest wait of a test for the server.
 const WAIT: Duration = Duration::from_secs(60);
@@ -477,6 +483,7 @@ fn query_until(
 
 #[test]
 fn zoe_serve_and_zoe_client_give_the_replies_of_the_process() {
+    let _watch = watchdog();
     let dir = fresh_dir("vectors-catalog-same");
     let path = dir.join("store");
     let catalog = prepare(&path, None);
@@ -602,6 +609,7 @@ fn key() -> WrappingKey {
 
 #[test]
 fn a_vector_clause_on_an_encrypted_store_raises_unsupported() {
+    let _watch = watchdog();
     let dir = fresh_dir("vectors-catalog-encrypted");
     let path = dir.join("store");
     let key = key();

@@ -34,6 +34,10 @@
 mod common;
 #[path = "mcp_content/site.rs"]
 mod site;
+// The watch of the tests of `zoe-vectors`: a test past its bound ends the
+// process with the names of its threads.
+#[path = "../../zoe-vectors/tests/watch/mod.rs"]
+mod watch;
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
@@ -47,6 +51,7 @@ use site::{
     Agent, ENTRIES, MARKERS, MEMBER, WAIT, commit, entry, holds_key, paths, prepare, runtime,
     sample, settle, stub, writer,
 };
+use watch::watchdog;
 
 /// A path with no row.
 const MISSING: &str = "/site/nothing-here";
@@ -288,6 +293,7 @@ fn operation(path: &str) -> Vec<u8> {
 
 #[test]
 fn an_agent_gets_only_what_its_principal_may_see() {
+    let _watch = watchdog();
     let dir = fresh_dir("security");
     let path = dir.join("store");
     let mut site = prepare(&path);

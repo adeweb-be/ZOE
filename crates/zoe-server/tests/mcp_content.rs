@@ -27,6 +27,10 @@
 mod common;
 #[path = "mcp_content/site.rs"]
 mod site;
+// The watch of the tests of `zoe-vectors`: a test past its bound ends the
+// process with the names of its threads.
+#[path = "../../zoe-vectors/tests/watch/mod.rs"]
+mod watch;
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
@@ -37,6 +41,7 @@ use zoe_server::serve::{ServeOptions, Server, StorageOptions};
 
 use common::{assert_exit, fresh_dir, s, spawn_lock, zoe};
 use site::{Agent, ORDER, entry, keys, paths, prepare, runtime, settle, stub};
+use watch::watchdog;
 
 /// The content tools, sorted.
 const CONTENT: [&str; 4] = ["get_document", "list_children", "search", "similar"];
@@ -94,6 +99,7 @@ fn check_citation(ops: &Agent, storage: &str, value: &Json, path: &str, catalog:
 
 #[test]
 fn the_content_tools_answer_inside_zoe_serve_and_through_zoe_mcp() {
+    let _watch = watchdog();
     let dir = fresh_dir("tools");
     let one = prepare(&dir.join("one"));
     let two = prepare(&dir.join("two"));

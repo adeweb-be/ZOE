@@ -33,6 +33,13 @@ use zoe_vectors::follower::{self, Model};
 use zoe_vectors::index::HolderConfig;
 use zoe_vectors::stub::Stub;
 
+// The watch of the tests of `zoe-vectors`: a test past its bound ends the
+// process with the names of its threads.
+#[path = "../../zoe-vectors/tests/watch/mod.rs"]
+mod watch;
+
+use watch::watchdog;
+
 const WAIT: Duration = Duration::from_secs(60);
 
 const INDEX: &str = "SearchableText";
@@ -440,6 +447,7 @@ fn the_fusion_of_known_lists_gives_the_order_of_the_record() {
 
 #[test]
 fn a_refused_row_never_comes_in_the_reply_and_takes_no_rank() {
+    let _watch = watchdog();
     let site = Site::new("hybrid-security");
     let now = site.now();
     let refused: BTreeSet<i32> = RIDS.filter(|r| !allowed(*r)).collect();
@@ -546,6 +554,7 @@ fn a_refused_row_never_comes_in_the_reply_and_takes_no_rank() {
 
 #[test]
 fn a_passage_is_a_slice_of_the_live_text_at_the_tid_of_the_query() {
+    let _watch = watchdog();
     let mut site = Site::new("hybrid-as-of");
     let before = site.now();
     let old = site.texts.clone();

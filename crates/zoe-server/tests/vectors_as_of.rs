@@ -31,7 +31,13 @@ use zoe_vectors::Settings;
 
 mod common;
 
+// The watch of the tests of `zoe-vectors`: a test past its bound ends the
+// process with the names of its threads.
+#[path = "../../zoe-vectors/tests/watch/mod.rs"]
+mod watch;
+
 use common::{Conn, Value, fresh_dir, open_store, p64, spawn_lock, u64_of};
+use watch::watchdog;
 
 /// The longest wait of a test for the server.
 const WAIT: Duration = Duration::from_secs(60);
@@ -381,6 +387,7 @@ fn check(reply: &Value, tid: u64, mode: &str, at: &Snapshot, counts: &mut Counts
 
 #[test]
 fn readers_at_old_and_new_tids_see_only_the_texts_and_rids_of_their_snapshot() {
+    let _watch = watchdog();
     let dir = fresh_dir("vectors-as-of");
     let path = dir.join("store");
     let (mut writer, first) = Writer::prepare(&path);

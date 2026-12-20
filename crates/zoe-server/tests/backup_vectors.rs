@@ -24,7 +24,13 @@ use zoe_core::{DeltaVectors, Oid, Options, Passage, Store, Tid, VectorEncoding};
 
 mod common;
 
+// The watch of the tests of `zoe-vectors`: a test past its bound ends the
+// process with the names of its threads.
+#[path = "../../zoe-vectors/tests/watch/mod.rs"]
+mod watch;
+
 use common::{assert_exit, fresh_dir, open_store, s, spawn_lock, zoe};
+use watch::watchdog;
 
 const ROOT: Oid = Oid(0);
 const CATALOG: Oid = Oid(1);
@@ -227,6 +233,7 @@ fn deltas(store: &Store) -> Vec<(Tid, Vec<zoe_core::TextDelta>)> {
 
 #[test]
 fn a_restore_gives_each_vector_of_the_dumps_byte_for_byte() {
+    let _watch = watchdog();
     let dir = fresh_dir("restore");
     let (source, dumps, target) = (dir.join("source"), dir.join("dumps"), dir.join("target"));
     let first = {
@@ -293,6 +300,7 @@ fn a_restore_gives_each_vector_of_the_dumps_byte_for_byte() {
 
 #[test]
 fn a_restore_into_an_encrypted_store_leaves_the_vectors_out_and_counts_them() {
+    let _watch = watchdog();
     let dir = fresh_dir("encrypted-target");
     let (source, dumps, target) = (dir.join("source"), dir.join("dumps"), dir.join("target"));
     let key = dir.join("key");
@@ -325,6 +333,7 @@ fn a_restore_into_an_encrypted_store_leaves_the_vectors_out_and_counts_them() {
 
 #[test]
 fn a_sealed_dump_keeps_its_form_around_a_plain_dump_of_version_5() {
+    let _watch = watchdog();
     let dir = fresh_dir("sealed");
     let (source, dumps, target) = (dir.join("source"), dir.join("dumps"), dir.join("target"));
     let key = dir.join("key");
@@ -389,6 +398,7 @@ fn a_sealed_dump_keeps_its_form_around_a_plain_dump_of_version_5() {
 
 #[test]
 fn verify_finds_a_vector_that_differs_and_names_it_without_its_content() {
+    let _watch = watchdog();
     let dir = fresh_dir("differs");
     let (source, dumps) = (dir.join("source"), dir.join("dumps"));
     let tid = {
@@ -453,6 +463,7 @@ fn verify_finds_a_vector_that_differs_and_names_it_without_its_content() {
 
 #[test]
 fn verify_finds_no_difference_for_a_vector_that_a_pack_removed() {
+    let _watch = watchdog();
     let dir = fresh_dir("packed");
     let (source, dumps, target) = (dir.join("source"), dir.join("dumps"), dir.join("target"));
     let (first, last) = {
@@ -493,6 +504,7 @@ fn make_version_4(path: &Path) {
 
 #[test]
 fn a_dump_of_version_4_is_refused_by_backup_and_by_restore() {
+    let _watch = watchdog();
     let dir = fresh_dir("version-4");
     let (source, dumps, target) = (dir.join("source"), dir.join("dumps"), dir.join("target"));
     {
