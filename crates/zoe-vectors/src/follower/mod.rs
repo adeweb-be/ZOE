@@ -37,7 +37,7 @@ use zoe_core::{ConsumerState, Tid};
 pub use engine::Engine;
 
 use crate::provider::Provider;
-use crate::settings::Embedder;
+use crate::settings::{Embedder, ReadIdentity};
 
 /// The longest sleep of the thread between two rounds.
 const TICK: Duration = Duration::from_secs(1);
@@ -95,6 +95,10 @@ pub struct Model {
     /// The keys that change a stored vector, as text. Its fingerprint is
     /// in the name of the consumers of the model.
     pub identity: String,
+    /// Reads the identity from the files of the model, when it needs them.
+    /// The thread of the follower calls it before its first check, and
+    /// puts the result in `identity`.
+    pub read_identity: Option<ReadIdentity>,
 }
 
 impl Model {
@@ -103,6 +107,7 @@ impl Model {
         Model {
             provider: Arc::clone(embedder) as Arc<dyn Provider>,
             identity: embedder.identity().to_owned(),
+            read_identity: embedder.read_identity(),
         }
     }
 

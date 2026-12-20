@@ -166,6 +166,9 @@ impl Engine {
 
     /// Run one round on `store`, up to `last`, a published tid.
     pub fn round(&mut self, store: &Store, last: Tid) {
+        if !self.read_identities() {
+            return;
+        }
         let policies = match self.policies(store) {
             Ok(policies) => policies,
             Err(error) => {
@@ -264,6 +267,40 @@ impl Engine {
                         .is_ok_and(|p| p.models.iter().any(|m| m == model))
             })
         });
+    }
+
+    /// Read the identity of each model that needs its files. The names of
+    /// the consumers need them, so the round waits for them. Tell if each
+    /// identity is known. A failed read waits as a failed step of the
+    /// provider.
+    fn read_identities(&mut self) -> bool {
+        let now = Instant::now();
+        for at in 0..self.config.models.len() {
+            let Some(read) = self.config.models[at].read_identity.clone() else {
+                continue;
+            };
+            let model = self.config.models[at].provider.model().to_owned();
+            let backoff = self.providers.entry(model.clone()).or_default();
+            if backoff.until.is_some_and(|until| until > now) {
+                return false;
+            }
+            match read() {
+                Ok(identity) => {
+                    let known = &mut self.config.models[at];
+                    known.identity = identity;
+                    known.read_identity = None;
+                }
+                Err(why) => {
+                    let what = format!(
+                        "the files of the model {model} do not read: {why}; the follower of \
+                         the vectors waits"
+                    );
+                    fail(&self.config, backoff, Level::Warn, &what);
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// The provider of `model`, if the store has one.

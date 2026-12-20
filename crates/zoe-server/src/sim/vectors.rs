@@ -250,6 +250,7 @@ fn follower(hand: &Arc<Mutex<Hand>>) -> Engine {
         models: vec![Model {
             provider: Arc::new(Stub::new(DIMENSION)),
             identity: String::new(),
+            read_identity: None,
         }],
         handed: Some(Arc::new(move |_| {
             let mut hand = lock(&shared);

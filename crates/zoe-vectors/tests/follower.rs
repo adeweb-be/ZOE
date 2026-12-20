@@ -11,6 +11,8 @@
 //!   1 s, doubled at each failed step. A new tid does not end the wait.
 //! - A change of the model behind a model id starts a pass that embeds
 //!   every text again.
+//! - An identity that reads the files of a model names the consumer only
+//!   after its read. A failed read waits as a failed step.
 //! - A text that the provider refuses stays pending, and the step goes on.
 //! - An invalid policy logs one WARN line and puts nothing.
 
@@ -107,6 +109,7 @@ fn engine(
         models: vec![Model {
             provider: Arc::clone(provider) as Arc<dyn Provider>,
             identity: identity.to_owned(),
+            read_identity: None,
         }],
         handed: Some(Arc::new(move |put| {
             puts.lock().unwrap().push(format!("put {}", put.rid));
@@ -462,6 +465,84 @@ fn a_change_of_the_model_behind_its_id_starts_a_pass() {
             .iter()
             .any(|(l, t)| *l == Level::Warn && t.contains("2 texts put"))
     );
+}
+
+#[test]
+fn an_identity_from_the_files_of_a_model_names_the_consumer_after_its_read() {
+    let store = Store::open_vfs(MemVfs::new()).unwrap();
+    let events = Arc::default();
+    let provider = Recording::new(256, &events);
+    commit(
+        &store,
+        &[
+            Write::Policy(r#"{"models": ["stub-8"]}"#),
+            Write::Text(1, "one text"),
+        ],
+    );
+    // The first read fails, the next ones give the identity.
+    let reads = Arc::new(Mutex::new(0));
+    let counted = Arc::clone(&reads);
+    let lines: Lines = Arc::default();
+    let log = Arc::clone(&lines);
+    let retry = Duration::from_millis(50);
+    let config = Config {
+        models: vec![Model {
+            provider: Arc::clone(&provider) as Arc<dyn Provider>,
+            identity: "{}".to_owned(),
+            read_identity: Some(Arc::new(move || {
+                let mut reads = counted.lock().unwrap();
+                *reads += 1;
+                if *reads == 1 {
+                    Err("model.onnx: not found".to_owned())
+                } else {
+                    Ok(r#"{"model-sha256":"aa"}"#.to_owned())
+                }
+            })),
+        }],
+        log: Some(Arc::new(move |level, text| {
+            log.lock().unwrap().push((level, text.to_owned()));
+        })),
+        retry,
+        retry_most: retry * 8,
+        ..Config::default()
+    };
+    let mut engine = Engine::new(config, Arc::default());
+
+    // A failed read writes one line, embeds nothing and waits.
+    round(&mut engine, &store);
+    round(&mut engine, &store);
+    assert_eq!(*reads.lock().unwrap(), 1);
+    assert!(provider.embedded().is_empty());
+    assert!(store.outbox_consumers().unwrap().is_empty());
+    {
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].0, Level::Warn);
+        assert!(lines[0].1.contains("do not read"), "{lines:?}");
+    }
+
+    // After the wait, the read gives the identity, and its fingerprint
+    // names the consumer of the pass.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while provider.embedded().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(retry);
+        round(&mut engine, &store);
+    }
+    assert_eq!(*reads.lock().unwrap(), 2);
+    assert_eq!(provider.embedded().len(), 1);
+    let read = Model {
+        provider: Arc::clone(&provider) as Arc<dyn Provider>,
+        identity: r#"{"model-sha256":"aa"}"#.to_owned(),
+        read_identity: None,
+    };
+    let names: Vec<Name> = store
+        .outbox_consumers()
+        .unwrap()
+        .into_iter()
+        .filter_map(|c| Name::parse(&c.name))
+        .collect();
+    assert_eq!(names.len(), 1);
+    assert_eq!(names[0].provider, read.fingerprint());
 }
 
 #[test]
