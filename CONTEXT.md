@@ -522,6 +522,14 @@ _Avoid_: rebuild (that is `zoe catalog rebuild-vectors`), backfill, reindex
 A text that is live at a tid in an index of the policy of its catalog, whose cut gives at least one passage, and whose text delta has no vector of the model. A read computes the pending texts; no row marks them.
 _Avoid_: missing vector, backlog (that is the backlog of the log)
 
+**Principal**:
+The set of tokens of `allowedRolesAndUsers` that the content tools of an MCP server run as, with a flag that says whether it sees inactive content and a flag that says whether it reads older tids. The operator gives it to a listener of `zoe serve` or to `zoe mcp`; a session with a principal gets the content tools and no ops tool, and a session without one is the ops role, whose content tools run as Anonymous (ADR 0074).
+_Avoid_: user, role (a role is one kind of token), identity
+
+**Answer cache**:
+The answers that agents store through `answer_store`, each with its question, the tid at which its citations held and the citations, kept in the memory of `zoe serve` for the same principal, catalog and model. A lookup gives an answer only when each cited row is still visible to the principal, each cited oid keeps its cited serial and each cited passage is still the same, at the last published tid. The server checks the citations, not the text of the answer (ADR 0074).
+_Avoid_: RAG cache, response cache, memo
+
 ## Way of working
 
 **Card**:
