@@ -28,7 +28,8 @@ signal-hook.workspace = true
 # opens. ADR 0035 records the decision.
 tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 # The catalog mirrors of `zoe.Storage` (ADR 0059), the text index of each
-# catalog (ADR 0060) and its vector index (ADR 0073).
+# catalog (ADR 0060), the follower of its vectors (ADR 0071) and its
+# vector index (ADR 0073).
 zoe-catalog = { workspace = true, features = ["text", "vectors"] }
 # The native client of `zoe.zeo.ClientStorage`.
 zoe-client.workspace = true

@@ -11,15 +11,22 @@
 //! a model directory, its tokenizer and its graph on tract, in the
 //! process. Its threads exist only during a call.
 //!
+//! The passages and their vectors (ADR 0071): the cut of a text
+//! (`chunk`), the policy of the vectors of a catalog (`policy`), and the
+//! follower that embeds the live texts and puts their vectors
+//! (`follower`). The follower starts its thread when a host starts it,
+//! never at import.
+//!
 //! The vector index (ADR 0073): the trait and its types (`index`), the
 //! backend `builtin` with its exact search, its graph and its file
-//! (`builtin`), the index holder of a store and its search as of a tid
-//! (`index::holder`), and the policy of the vectors of a catalog
-//! (`policy`). The holder starts its threads when a host starts it, never
-//! at import.
+//! (`builtin`), and the index holder of a store and its search as of a tid
+//! (`index::holder`). The holder starts its threads when a host starts it,
+//! never at import.
 
 pub mod builtin;
+pub mod chunk;
 pub mod endpoint;
+pub mod follower;
 pub mod index;
 pub mod metrics;
 pub mod policy;

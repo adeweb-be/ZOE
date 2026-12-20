@@ -389,13 +389,16 @@ impl Settings {
     /// nothing.
     #[cfg(feature = "onnx")]
     fn open_onnx(&self) -> Result<Embedder, Refused> {
-        let onnx = onnx::Onnx::new(self.onnx_config())?;
+        let onnx = Arc::new(onnx::Onnx::new(self.onnx_config())?);
+        let files = Arc::clone(&onnx);
         Ok(Embedder {
             line: onnx.start_line(),
             counters: Arc::clone(onnx.counters()),
             kind: Kind::Onnx,
             remote: false,
-            provider: Arc::new(onnx),
+            identity: self.identity(),
+            read_identity: Some(Arc::new(move || files.identity())),
+            provider: onnx,
         })
     }
 
@@ -423,6 +426,8 @@ impl Settings {
                     counters: Arc::clone(stub.counters()),
                     kind,
                     remote: false,
+                    identity: self.identity(),
+                    read_identity: None,
                     provider: Arc::new(stub),
                 }
             }
@@ -434,11 +439,37 @@ impl Settings {
                     counters: Arc::clone(endpoint.counters()),
                     kind,
                     remote: endpoint.is_remote(),
+                    identity: self.identity(),
+                    read_identity: None,
                     provider: Arc::new(endpoint),
                 }
             }
         };
         Ok(Some(embedder))
+    }
+
+    /// The identity of the model behind the model id (ADR 0072, section 5,
+    /// and its open point 5): the keys that change a stored vector, as a
+    /// compact JSON object with sorted keys. For an endpoint, they are the
+    /// model of each request and the prefix of a passage. The stub has
+    /// none: its model id names its dimension. The address of an endpoint
+    /// and the prefix of a query change no stored vector, so they are not
+    /// in it. The ONNX provider has none here: it reads its identity from
+    /// its files (`Embedder::read_identity`).
+    pub fn identity(&self) -> String {
+        let mut keys = std::collections::BTreeMap::new();
+        if self.provider.unwrap_or(Kind::Endpoint) == Kind::Endpoint {
+            let model = self.model.as_deref().unwrap_or_default();
+            keys.insert(
+                "passage-prefix",
+                self.passage_prefix.as_deref().unwrap_or(""),
+            );
+            keys.insert(
+                "request-model",
+                self.request_model.as_deref().unwrap_or(model),
+            );
+        }
+        serde_json::to_string(&keys).unwrap_or_default()
     }
 }
 
@@ -449,7 +480,12 @@ pub struct Embedder {
     remote: bool,
     line: String,
     counters: Arc<Counters>,
+    identity: String,
+    read_identity: Option<ReadIdentity>,
 }
+
+/// Reads the identity of a model from its files.
+pub type ReadIdentity = Arc<dyn Fn() -> Result<String, String> + Send + Sync>;
 
 impl fmt::Debug for Embedder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -489,6 +525,21 @@ impl Embedder {
     /// The counters of the provider.
     pub fn counters(&self) -> &Counters {
         &self.counters
+    }
+
+    /// The identity of the model behind the model id: `Settings::identity`.
+    /// The follower of the vectors puts its fingerprint in the name of its
+    /// consumers.
+    pub fn identity(&self) -> &str {
+        &self.identity
+    }
+
+    /// Reads the identity of the model from its files, when the identity
+    /// needs them: the ONNX provider gives the sha256 of `model.onnx` and
+    /// of `tokenizer.json` with its keys. The open reads no such file
+    /// (ADR 0072, section 4).
+    pub fn read_identity(&self) -> Option<ReadIdentity> {
+        self.read_identity.clone()
     }
 }
 

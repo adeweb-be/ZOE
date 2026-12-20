@@ -331,6 +331,13 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
     is exact, 20,000 by default; 0 gives each index a graph. The indexes
     live in `vectors/` of the store directory, and a read-only storage
     writes nothing there.
+
+    The follower of the vectors (ADR 0071, section 6): a writable, plain
+    store with a provider starts it with the catalog mirrors, never at
+    import. It puts the vectors of the passages of the texts of each
+    catalog whose policy is in the namespace `zoe.vectors`, and logs under
+    the logger `zoe.vectors`. `_catalog_counts()["vectors"]` gives its
+    state and its counts, or the reason why it does not run.
     """
 
     def __new__(
