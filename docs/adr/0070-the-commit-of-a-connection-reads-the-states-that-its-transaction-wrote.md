@@ -4,7 +4,7 @@ Status: accepted. The human chose this fix on #845 (option B of the findings). C
 
 ## Context
 
-The defect is in ZODB: in `Connection` together with `MVCCAdapterInstance`. ZOE plays no part in it. ZODB 6.0 to 6.4 and the main branch of ZODB have it, on each storage under ZODB's `MVCCAdapter`: `MappingStorage`, `FileStorage` and `zoe.Storage` give the same results.
+The defect is in ZODB: in `Connection` together with `MVCCAdapterInstance`. ZOE plays no part in it. ZODB 6.0 to 6.5.1 and the main branch of ZODB have it, on each storage under ZODB's `MVCCAdapter`: `MappingStorage`, `FileStorage` and `zoe.Storage` give the same results.
 
 1. With a savepoint in the transaction, `Connection.commit` takes one more savepoint, and `savepoint()` ends with `cacheGC()`. Each object that a savepoint stores becomes up to date in the cache, so the garbage collection of the cache can make a ghost of an object that the transaction wrote. The state of that ghost is then only in the savepoint storage, a `TmpStore`.
 2. `_commit_savepoint` stores the changes from the savepoint storage into the storage, switches the connection back to the normal storage, and closes the savepoint storage at its end.
@@ -68,11 +68,11 @@ Why the fix is safe:
 
 ### 3. The versions of ZODB
 
-The fix knows the releases of ZODB whose code it read: 6.0, 6.0.1, 6.1, 6.2, 6.3 and 6.4. Their `Connection.py` and `mvccadapter.py` are the same in the parts that the fix replaces and reads: 6.0 and 6.0.1 differ from the others only in the format of two strings. The main branch of ZODB is the same as 6.4 there.
+The fix knows the releases of ZODB whose code it read: 6.0, 6.0.1, 6.1, 6.2, 6.3, 6.4, 6.5 and 6.5.1. Their `Connection.py` and `mvccadapter.py` are the same in the parts that the fix replaces and reads: 6.0 and 6.0.1 differ from the others only in the format of two strings, and 6.4, 6.5 and 6.5.1 hold the same two files byte for byte. The main branch of ZODB is the same as 6.4 there.
 
 `_install_commit_reads()` reads the version of ZODB from its metadata, with `importlib.metadata`, and compares it with these releases as text. For another version, a new patch release or a pre-release too, or when the metadata does not give the version, it changes nothing and logs one warning on the logger `zoe.zodb`, which names the version, the known releases and this record. So an unknown ZODB behaves as stock ZODB, with the defect, and the fix never runs on code that it did not read.
 
-The tests of `zoe.zodb` run on the ZODB of `python/uv.lock` (6.4), and the Plone suites on the ZODB of the Plone instance (6.2). A test fails when the installed ZODB is not a release that the fix knows, so a lock file that moves to a new release of ZODB fails until a card reads that release (section 5).
+The tests of `zoe.zodb` run on the ZODB of `python/uv.lock` (6.5.1), and the Plone suites on the ZODB of the Plone instance (6.2). A test fails when the installed ZODB is not a release that the fix knows, so a lock file that moves to a new release of ZODB fails until a card reads that release (section 5).
 
 ### 4. No public name
 

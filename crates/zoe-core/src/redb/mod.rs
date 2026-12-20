@@ -26,13 +26,15 @@
 //! `derivations` at the first put of a derivation (`derivation`), `outbox`
 //! at the first message and `outbox_consumers` at the first subscribe
 //! (`outbox`). `ZOE format 6` declares the table `vectors` (ADR 0071),
-//! which this backend never writes. An open refuses a store that holds a
-//! declaration of a mechanism that the build does not have, after the row
-//! `format` and before any other read (`declared`). An open of an overlay reads its fork rows, and checks
-//! each frame against the branch id of `fork_branch`. The row `encryption`
-//! (ADR 0065) holds the data key of an encrypted store: `initialise`
-//! writes it with the row `format`, and each open reads it before any
-//! frame (`crypt::frames`).
+//! which this backend writes at the first put of vectors with a passage
+//! (`vectors`). An open refuses a store that holds a declaration of a
+//! mechanism that the build does not have, after the row `format` and
+//! before any other read (`declared`), and an encrypted store that holds
+//! the table `vectors`. An open of an overlay
+//! reads its fork rows, and checks each frame against the branch id of
+//! `fork_branch`. The row `encryption` (ADR 0065) holds the data key of an
+//! encrypted store: `initialise` writes it with the row `format`, and each
+//! open reads it before any frame (`crypt::frames`).
 //!
 //! `read` holds the `Backend` trait of the backend, `write` its write
 //! transaction, `kv` the tables of the KV namespaces, `text` the tables

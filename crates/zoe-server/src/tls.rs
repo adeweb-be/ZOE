@@ -99,6 +99,9 @@ impl Tls {
     /// file that does not read, holds no PEM item or does not fit. The
     /// message of an error of the ring provider names the provider.
     pub(crate) fn load(options: &TlsOptions) -> Result<Self, String> {
+        // rustls marks the ring provider as deprecated, because ring has no
+        // post-quantum key exchange. The static musl build needs ring.
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let certs = certificates(&options.cert)?;
         let key = PrivateKeyDer::from_pem_file(&options.key)

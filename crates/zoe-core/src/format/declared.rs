@@ -8,10 +8,10 @@
 //! the fork rows (`crate::fork::ForkInfo`), and every open reads the
 //! headers of the retention windows (`crate::redb`). An encrypted store
 //! that holds the table `vectors` fails every open with `Format`: an
-//! encrypted store takes no vector (ADR 0071). A build that lacks a mechanism
-//! refuses every open of a store that holds a declared `meta` row, the
-//! ephemeral marker or a declared table of that mechanism, with `Format`,
-//! and the message names the mechanism. A store holds a `meta` row when
+//! encrypted store takes no vector (ADR 0071). A build that lacks a
+//! mechanism refuses every open of a store that holds a declared `meta`
+//! row, the ephemeral marker or a declared table of that mechanism, with
+//! `Format`, and the message names the mechanism. A store holds a `meta` row when
 //! its key is in `meta`, whatever its value. It holds a table when the
 //! table exists, also when the table holds no row. It holds the ephemeral
 //! marker when `kv_ephemeral` has a row with the empty key

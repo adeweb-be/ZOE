@@ -468,7 +468,10 @@ mod tests {
             let payload = encode_payload(&vector).unwrap();
             assert_eq!(
                 payload.len(),
-                vector.components.encoding().payload_len(3),
+                vector
+                    .components
+                    .encoding()
+                    .payload_len(vector.components.dimension()),
                 "{vector:?}"
             );
             assert_eq!(decode_payload(&payload), Ok(vector));
