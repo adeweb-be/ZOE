@@ -31,6 +31,10 @@ use zoe_vectors::index::{
 };
 use zoe_vectors::policy::{self, NAMESPACE, Policy};
 
+mod watch;
+
+use watch::watchdog;
+
 const CATALOG: u64 = 0x100;
 const INDEX: &str = "SearchableText";
 const MODEL: &str = "model-a";
@@ -589,6 +593,7 @@ fn follower_done(store: &Store, json: &str) {
 
 #[test]
 fn a_search_as_of_an_older_tid_gives_the_vectors_that_were_live_then() {
+    let _watch = watchdog();
     let dir = fresh_dir("vectors-as-of");
     let store = Arc::new(Store::open(dir.path()).unwrap());
     let mut rng = Rng(4);
@@ -691,6 +696,7 @@ impl Gate {
 
 #[test]
 fn a_missing_damaged_or_stale_graph_is_rebuilt_and_the_queries_meanwhile_give_the_exact_answer() {
+    let _watch = watchdog();
     let dir = fresh_dir("vectors-graph-rebuilt");
     let store = Arc::new(Store::open(dir.path()).unwrap());
     let mut rng = Rng(5);
@@ -791,6 +797,7 @@ fn listing(dir: &Path) -> BTreeMap<String, (u64, SystemTime)> {
 
 #[test]
 fn a_read_only_open_writes_nothing_beside_the_store() {
+    let _watch = watchdog();
     let dir = fresh_dir("vectors-read-only");
     let mut rng = Rng(6);
     let space = Space::new(&mut rng, 16, 8);
@@ -852,6 +859,7 @@ fn a_read_only_open_writes_nothing_beside_the_store() {
 
 #[test]
 fn an_encrypted_store_opens_no_graph() {
+    let _watch = watchdog();
     let dir = fresh_dir("vectors-encrypted");
     let key = WrappingKey::parse("ab".repeat(32).as_bytes()).unwrap();
     let options = Options {

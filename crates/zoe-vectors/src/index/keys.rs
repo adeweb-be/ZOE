@@ -104,22 +104,19 @@ impl IndexKeys {
     }
 
     /// Check the values for the face `face`. `qdrant` is a backend of `zoe
-    /// serve` only, and this build has no client of Qdrant. The error
+    /// serve` only: `zoe serve` checks the keys of its client. The error
     /// names the key.
     pub fn check(&self, face: Face) -> Result<(), String> {
         if self.memory == Some(0) {
             return Err("vector-memory: 1 byte or more".to_owned());
         }
         match (self.backend.unwrap_or_default(), face) {
-            (Backend::Builtin, _) => Ok(()),
+            (Backend::Builtin, _) | (Backend::Qdrant, Face::Server) => Ok(()),
             (Backend::Qdrant, Face::InProcess) => Err(
                 "vector-backend qdrant is a backend of zoe serve only: serve the store with \
                  zoe serve, or give vector-backend builtin"
                     .to_owned(),
             ),
-            (Backend::Qdrant, Face::Server) => {
-                Err("vector-backend qdrant: this build has no backend qdrant".to_owned())
-            }
         }
     }
 
@@ -179,6 +176,6 @@ mod tests {
         keys.set("vector-backend", "qdrant").unwrap();
         let refused = keys.check(Face::InProcess).unwrap_err();
         assert!(refused.contains("zoe serve"), "{refused}");
-        assert!(keys.check(Face::Server).is_err());
+        assert_eq!(keys.check(Face::Server), Ok(()));
     }
 }

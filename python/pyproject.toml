@@ -59,9 +59,11 @@ members = ["zoedb"]
 
 # `just test` runs pytest in this directory, so pytest reads this table.
 # A test that runs longer than 600 seconds dumps the stack of each Python
-# thread into the log.
+# thread into the log, then pytest exits with a failure. So a test that
+# hangs fails the run.
 [tool.pytest.ini_options]
 faulthandler_timeout = 600
+faulthandler_exit_on_timeout = true
 
 [tool.ruff]
 target-version = "py312"

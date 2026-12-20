@@ -103,7 +103,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
@@ -124,9 +124,16 @@ const SECONDS: &[f64] = &[
     5.0, 10.0,
 ];
 
-/// The ways of the backend `builtin`, the label `way` of the latency of a
-/// vector search.
-const BUILTIN_WAYS: [Way; 3] = [Way::Exact, Way::Filter, Way::Graph];
+/// The ways of the backends, the label `way` of the latency of a vector
+/// search.
+const WAYS: [Way; 6] = [
+    Way::Exact,
+    Way::Filter,
+    Way::Graph,
+    Way::Rids,
+    Way::Tokens,
+    Way::Parts,
+];
 
 /// The reasons of a vector search that failed (ADR 0073, section 10).
 const VECTOR_FAILURES: [&str; 6] = [
@@ -283,19 +290,27 @@ pub(crate) struct Metrics {
     mcp_calls: Mutex<BTreeMap<String, u64>>,
     /// The refusals of the MCP listener on the storage, by reason.
     mcp_denied: Mutex<BTreeMap<String, u64>>,
-    /// The time of the vector side of each query, by way of `builtin`.
-    vector_latency: [Histogram; 3],
+    /// The time of the vector side of each query, by way.
+    vector_latency: [Histogram; 6],
+    /// The vector indexes of the store are in Qdrant.
+    vector_qdrant: AtomicBool,
     /// The vector searches that failed, by reason.
     vector_failures: [AtomicU64; 6],
 }
 
 impl Metrics {
+    /// Give the ways of the backend `qdrant` to the latency of the vector
+    /// searches of the store, in the place of the ways of `builtin`.
+    pub(crate) fn vectors_in_qdrant(&self) {
+        self.vector_qdrant.store(true, Ordering::Relaxed);
+    }
+
     /// Count one vector search of the store: its way and its time, or the
     /// reason of its failure.
     pub(crate) fn observe_vector(&self, observation: Observation) {
         match observation {
             Observation::Answered(way, seconds) => {
-                if let Some(at) = BUILTIN_WAYS.iter().position(|w| *w == way) {
+                if let Some(at) = WAYS.iter().position(|w| *w == way) {
                     self.vector_latency[at].observe(seconds);
                 }
             }
@@ -497,7 +512,8 @@ impl Default for Metrics {
             mcp_sessions: AtomicU64::new(0),
             mcp_calls: Mutex::new(BTreeMap::new()),
             mcp_denied: Mutex::new(BTreeMap::new()),
-            vector_latency: BUILTIN_WAYS.map(|_| Histogram::new(SECONDS)),
+            vector_latency: WAYS.map(|_| Histogram::new(SECONDS)),
+            vector_qdrant: AtomicBool::new(false),
             vector_failures: Default::default(),
         }
     }
@@ -1100,8 +1116,13 @@ fn vectors(out: &mut String, storages: &[(&Exported, String)]) {
         "The time of the vector side of each query, by backend and by way, in seconds.",
     );
     for (storage, labels) in storages {
-        for (way, histogram) in BUILTIN_WAYS.iter().zip(&storage.metrics.vector_latency) {
-            let labels = format!("{labels},backend=\"builtin\",way=\"{}\"", way.name());
+        let backend = match storage.metrics.vector_qdrant.load(Ordering::Relaxed) {
+            true => "qdrant",
+            false => "builtin",
+        };
+        let ways = WAYS.iter().zip(&storage.metrics.vector_latency);
+        for (way, histogram) in ways.filter(|(way, _)| way.backend() == backend) {
+            let labels = format!("{labels},backend=\"{backend}\",way=\"{}\"", way.name());
             histogram.write(out, name, &labels);
         }
     }
