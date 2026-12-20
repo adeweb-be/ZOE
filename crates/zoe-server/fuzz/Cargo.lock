@@ -3356,6 +3356,7 @@ dependencies = [
  "unicode-normalization",
  "zoe-core",
  "zoe-pickle",
+ "zoe-vectors",
 ]
 
 [[package]]
@@ -3497,8 +3498,10 @@ dependencies = [
  "rustls-native-certs",
  "serde",
  "serde_json",
+ "tracing",
  "ureq",
  "xxhash-rust",
+ "zoe-core",
 ]
 
 [[package]]
