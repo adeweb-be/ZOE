@@ -771,10 +771,11 @@ pub(super) struct ServeArgs {
 /// section 8). The top-level keys of the configuration file give them too,
 /// for that store only. A `[storages.NAME]` table gives the keys of its
 /// store, and inherits none. A store without any key has no provider, so
-/// nothing is embedded.
+/// nothing is embedded. `zoe catalog rebuild-vectors` takes them for its
+/// store.
 #[derive(Debug, Args)]
 pub(super) struct EmbedArgs {
-    /// The provider of the store of --path: endpoint (the default), onnx
+    /// The embedding provider of the store: endpoint (the default), onnx
     /// in a build with the feature onnx only, or stub, whose vectors come
     /// from the words of a text and carry no meaning.
     #[arg(long, env = "ZOE_EMBED_PROVIDER", value_name = "PROVIDER", value_parser = embed_key("embed-provider"))]
@@ -886,8 +887,7 @@ pub(super) struct EmbedArgs {
 
 impl EmbedArgs {
     /// The keys that the options and their twins give.
-    #[cfg_attr(not(feature = "serve"), allow(dead_code))]
-    fn settings(&self) -> zoe_vectors::Settings {
+    pub(super) fn settings(&self) -> zoe_vectors::Settings {
         let mut settings = zoe_vectors::Settings {
             remote: self.embed_remote,
             ..zoe_vectors::Settings::default()
@@ -937,49 +937,49 @@ fn embed_key(
 /// The keys of the vector index of the store of `--path` (ADR 0073,
 /// section 5). The top-level keys of the configuration file give them too,
 /// for that store only. A `[storages.NAME]` table gives the keys of its
-/// store, and inherits none.
+/// store, and inherits none. `zoe catalog rebuild-vectors` takes them for
+/// its store.
 #[derive(Debug, Args)]
 pub(super) struct VectorArgs {
-    /// The backend of the vector index of the store of --path: builtin,
-    /// the default, or qdrant, a collection of a Qdrant server for each
+    /// The backend of the vector indexes of the store: builtin, the
+    /// default, or qdrant, a collection of a Qdrant server for each
     /// catalog, which needs --qdrant-url and --qdrant-prefix.
     #[arg(long, env = "ZOE_VECTOR_BACKEND", value_name = "BACKEND", value_parser = vector_key("vector-backend"))]
     vector_backend: Option<String>,
 
-    /// The most memory of the vector indexes of the store of --path, 1 or
-    /// more, with the units of --cache-size. An index that does not fit
-    /// does not load, and its searches fail. The default is 2GB.
+    /// The most memory of the vector indexes of the store, 1 or more, with
+    /// the units of --cache-size. An index that does not fit does not
+    /// load, and its searches fail. The default is 2GB.
     #[arg(long, env = "ZOE_VECTOR_MEMORY", value_name = "BYTES", value_parser = vector_key("vector-memory"))]
     vector_memory: Option<String>,
 
-    /// The rows below which a vector index of the store of --path has no
-    /// graph, so that each search is exact. 0 gives each index a graph. The
-    /// default is 20000.
+    /// The rows below which a vector index of the store has no graph, so
+    /// that each search is exact. 0 gives each index a graph. The default
+    /// is 20000.
     #[arg(long, env = "ZOE_VECTOR_GRAPH_ROWS", value_name = "ROWS", value_parser = vector_key("vector-graph-rows"))]
     vector_graph_rows: Option<String>,
 
-    /// The gRPC address of the Qdrant of the store of --path, http:// or
-    /// https://, with vector-backend qdrant. No default.
+    /// The gRPC address of the Qdrant of the store, http:// or https://,
+    /// with vector-backend qdrant. No default.
     #[arg(long, env = "ZOE_QDRANT_URL", value_name = "URL", value_parser = qdrant_key("qdrant-url"))]
     qdrant_url: Option<String>,
 
-    /// The file that holds the API key of the Qdrant of the store of
-    /// --path, on one line. The key goes to Qdrant only, never into a log.
-    /// Without it, no key.
+    /// The file that holds the API key of the Qdrant of the store, on one
+    /// line. The key goes to Qdrant only, never into a log. Without it, no
+    /// key.
     #[arg(long, env = "ZOE_QDRANT_API_KEY_FILE", value_name = "FILE", value_parser = qdrant_key("qdrant-api-key-file"))]
     qdrant_api_key_file: Option<String>,
 
-    /// The prefix of the names of the collections of the store of --path
-    /// in Qdrant: 1 to 64 ASCII letters, digits, _ or -. No default: each
-    /// store that shares one Qdrant needs a prefix of its own.
+    /// The prefix of the names of the collections of the store in Qdrant:
+    /// 1 to 64 ASCII letters, digits, _ or -. No default: each store that
+    /// shares one Qdrant needs a prefix of its own.
     #[arg(long, env = "ZOE_QDRANT_PREFIX", value_name = "PREFIX", value_parser = qdrant_key("qdrant-prefix"))]
     qdrant_prefix: Option<String>,
 }
 
 impl VectorArgs {
     /// The keys that the options and their twins give.
-    #[cfg_attr(not(feature = "serve"), allow(dead_code))]
-    fn keys(&self) -> IndexKeys {
+    pub(super) fn keys(&self) -> IndexKeys {
         let mut keys = IndexKeys::default();
         let texts = [
             ("vector-backend", &self.vector_backend),
@@ -999,8 +999,7 @@ impl VectorArgs {
 impl VectorArgs {
     /// The keys of the backend `qdrant` that the options and their twins
     /// give.
-    #[cfg_attr(not(feature = "serve"), allow(dead_code))]
-    fn qdrant(&self) -> QdrantKeys {
+    pub(super) fn qdrant(&self) -> QdrantKeys {
         let mut keys = QdrantKeys::default();
         let texts = [
             ("qdrant-url", &self.qdrant_url),

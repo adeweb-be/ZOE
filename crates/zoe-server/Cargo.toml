@@ -54,6 +54,10 @@ name = "qdrant"
 required-features = ["serve"]
 
 [[test]]
+name = "catalog_rebuild_vectors"
+required-features = ["serve"]
+
+[[test]]
 name = "backends_agree"
 required-features = ["serve"]
 

@@ -210,7 +210,9 @@ enum Command {
     /// as it is.
     Migrate(migrate::MigrateArgs),
     /// The tools of the catalogs of a store: rebuild-text rebuilds the
-    /// text index of each registered catalog from the deltas.
+    /// text index of each registered catalog from the deltas,
+    /// rebuild-vectors embeds the live texts of each catalog with retrieval
+    /// again, or makes its vector indexes again.
     Catalog(catalog::CatalogArgs),
     /// Rename classes in the current records of a store, from a map of old
     /// and new class names, without Python. Exit with 1 when the rename
@@ -385,6 +387,9 @@ fn parse(args: Vec<OsString>) -> Result<Cli, clap::Error> {
     let matches = command.try_get_matches_from_mut(&args)?;
     let cli = Cli::from_arg_matches(&matches).map_err(|error| error.format(&mut command))?;
     let checked = match &cli.command {
+        Command::Catalog(options) => {
+            catalog::check(options).map_err(|message| ("catalog", message))
+        }
         Command::Export(options) => export::check(options).map_err(|message| ("export", message)),
         Command::Pack(options) => pack::check(options).map_err(|message| ("pack", message)),
         _ => Ok(()),

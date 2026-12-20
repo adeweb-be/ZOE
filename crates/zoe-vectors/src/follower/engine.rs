@@ -34,7 +34,7 @@ use crate::policy::{NAMESPACE, Policy};
 use crate::provider::{EmbedError, Role, Stop};
 
 /// The namespace of the registration keys of the catalogs.
-const CATALOGS: &str = "zoe.catalog";
+pub(crate) const CATALOGS: &str = "zoe.catalog";
 
 /// The keys of the texts that one chunk reads.
 const CHUNK: usize = 256;
@@ -68,6 +68,22 @@ enum Halt {
 impl From<ZoeError> for Halt {
     fn from(error: ZoeError) -> Halt {
         Halt::Store(error)
+    }
+}
+
+impl Halt {
+    /// Why the work of the model `model` stopped, as text.
+    fn why(&self, model: &str) -> String {
+        match self {
+            Halt::Stopped => "the work stopped".to_owned(),
+            Halt::Later => "the mirror or the pack watermark is not at the last tid".to_owned(),
+            Halt::Invalid(why) => format!("the policy is invalid: {why}"),
+            Halt::Provider(error) => {
+                format!("the embedding provider of the model {model} fails: {error}")
+            }
+            Halt::Store(error) => error.to_string(),
+            Halt::Changed => "the policy changed during the work".to_owned(),
+        }
     }
 }
 
@@ -429,7 +445,7 @@ impl Engine {
                 self.step(store, catalog, policy, model, &text, position, last)
             }
             Err(ZoeError::UnknownConsumer { .. }) => {
-                self.pass(store, catalog, policy, model, &name, last)
+                self.pass(store, catalog, policy, model, &name, last, false)
             }
             Err(ZoeError::ConsumerDropped { .. }) => {
                 self.config.line(
@@ -440,7 +456,7 @@ impl Engine {
                     ),
                 );
                 match store.feed_unsubscribe(&text) {
-                    Ok(_) => self.pass(store, catalog, policy, model, &name, last),
+                    Ok(_) => self.pass(store, catalog, policy, model, &name, last, false),
                     Err(e) => Err(Halt::Store(e)),
                 }
             }
@@ -613,7 +629,10 @@ impl Engine {
     /// Run a pass of the lane: embed every live text of the policy at
     /// `last`, drop the vectors that the policy does not list, subscribe
     /// the consumer `name` at `last`, and unsubscribe the consumers of the
-    /// other fingerprints of the catalog and the model.
+    /// other fingerprints of the catalog and the model. With `fresh`, embed
+    /// each text again, with no skip and no copy, and make the new vectors
+    /// durable before the drop.
+    #[allow(clippy::too_many_arguments)]
     fn pass(
         &mut self,
         store: &Store,
@@ -622,6 +641,7 @@ impl Engine {
         model: &str,
         name: &Name,
         last: Tid,
+        fresh: bool,
     ) -> Result<(), Halt> {
         let key = (catalog, model.to_owned());
         let text = name.text();
@@ -643,9 +663,10 @@ impl Engine {
         // model: the pass embeds every text again, with no skip and no
         // copy.
         let others = consumers(store)?;
-        let reuse = !others
-            .iter()
-            .any(|(n, _)| n.catalog == catalog && n.model == model && n.provider != name.provider);
+        let reuse = !fresh
+            && !others.iter().any(|(n, _)| {
+                n.catalog == catalog && n.model == model && n.provider != name.provider
+            });
         let indexes = policy.distinct_indexes();
         let at = Tid(last.0.saturating_add(1));
         let before = self.texts(&key);
@@ -692,6 +713,11 @@ impl Engine {
             }
         }
         let models = policy.distinct_models();
+        if fresh {
+            // The vectors of the other models stay until the new ones are
+            // durable.
+            store.sync()?;
+        }
         drop_catalog(store, catalog, &models, &indexes)?;
         match store.feed_subscribe(&text, Some(last)) {
             Ok(_) => {}
@@ -718,6 +744,61 @@ impl Engine {
             lane.waiting = None;
         });
         Ok(())
+    }
+
+    /// Embed every live text of the policy of `catalog` at `last` again
+    /// for `model`, with no skip and no copy: `zoe catalog
+    /// rebuild-vectors` (ADR 0071; ADR 0073, section 3). The caller holds
+    /// the lock of the store, and the policy lists the model.
+    ///
+    /// The work ends as a pass ends. The new vectors are durable before
+    /// the drop of the vectors of the models and of the indexes that the
+    /// policy does not list. Then the consumer of the current fingerprints
+    /// stands at `last`, and the other consumers of the catalog for the
+    /// model, and those of the models that the policy does not list, go.
+    /// So the follower of the store steps from `last`. Return the counts of
+    /// the lane, or why the work stopped.
+    pub fn rebuild(
+        &mut self,
+        store: &Store,
+        catalog: u64,
+        policy: &Policy,
+        model: &str,
+        last: Tid,
+    ) -> Result<super::ModelCounts, String> {
+        for known in &mut self.config.models {
+            if let Some(read) = known.read_identity.take() {
+                let id = known.provider.model().to_owned();
+                known.identity = read()
+                    .map_err(|why| format!("the files of the model {id} do not read: {why}"))?;
+            }
+        }
+        let Some(name) = self.name(catalog, policy, model) else {
+            return Err(format!("the store has no provider of the model {model}"));
+        };
+        let text = name.text();
+        self.pass(store, catalog, policy, model, &name, last, true)
+            .map_err(|halt| halt.why(model))?;
+        // A live consumer kept its position at the subscribe of the pass.
+        store
+            .feed_acknowledge(&text, last)
+            .map_err(|e| e.to_string())?;
+        let gone = consumers(store).map_err(|e| e.to_string())?;
+        for (other, _) in gone
+            .iter()
+            .filter(|(n, _)| n.catalog == catalog && !policy.models.contains(&n.model))
+        {
+            store
+                .feed_unsubscribe(&other.text())
+                .map_err(|e| e.to_string())?;
+        }
+        let key = (catalog, model.to_owned());
+        let status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(status
+            .lanes
+            .get(&key)
+            .map(|lane| lane.counts.clone())
+            .unwrap_or_default())
     }
 
     /// The texts that the lane `key` put so far.
@@ -1023,7 +1104,7 @@ fn encoding_of(name: &str) -> VectorEncoding {
 type Pair = (Vec<u8>, Vec<u8>);
 
 /// Every pair of the durable namespace `name`.
-fn scan(store: &Store, name: &str) -> Result<Vec<Pair>, ZoeError> {
+pub(crate) fn scan(store: &Store, name: &str) -> Result<Vec<Pair>, ZoeError> {
     let mut out = Vec::new();
     let mut start: Option<Vec<u8>> = None;
     loop {
