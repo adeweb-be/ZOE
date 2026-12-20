@@ -81,6 +81,15 @@
 //!   storage, and the gauge gives the sum of all the storages.
 //! - `zoe_mcp_calls_total{tool}`: the calls of each tool of the MCP
 //!   listener on the storage.
+//! - `zoe_vector_search_latency_seconds{backend, way}`: the time of the
+//!   vector side of each query, by backend and by the way that it took
+//!   (ADR 0073, section 10).
+//! - `zoe_vector_search_failures_total{reason}`: the vector searches that
+//!   failed, by reason.
+//! - `zoe_vector_index_bytes{catalog}`, `zoe_vector_index_tid_lag{catalog}`:
+//!   the memory of the vector indexes of each catalog, their builds
+//!   included, and the published commits after the tid of its index that
+//!   lags most.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -89,6 +98,8 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use zoe_core::{Store, Tid};
+use zoe_vectors::builtin::Way;
+use zoe_vectors::index::Observation;
 
 use super::invalidation::Invalidations;
 use super::session::maintenance::Maintenance;
@@ -101,6 +112,20 @@ pub(crate) const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8"
 const SECONDS: &[f64] = &[
     0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5,
     5.0, 10.0,
+];
+
+/// The ways of the backend `builtin`, the label `way` of the latency of a
+/// vector search.
+const BUILTIN_WAYS: [Way; 3] = [Way::Exact, Way::Filter, Way::Graph];
+
+/// The reasons of a vector search that failed (ADR 0073, section 10).
+const VECTOR_FAILURES: [&str; 6] = [
+    "unavailable",
+    "lag",
+    "packed",
+    "cleared",
+    "no_vector",
+    "unsupported",
 ];
 
 /// The upper bounds of the buckets of a sync batch, in commits.
@@ -246,9 +271,30 @@ pub(crate) struct Metrics {
     pub(crate) mcp_sessions: AtomicU64,
     /// The calls of the tools of the MCP listener on the storage, by tool.
     mcp_calls: Mutex<BTreeMap<String, u64>>,
+    /// The time of the vector side of each query, by way of `builtin`.
+    vector_latency: [Histogram; 3],
+    /// The vector searches that failed, by reason.
+    vector_failures: [AtomicU64; 6],
 }
 
 impl Metrics {
+    /// Count one vector search of the store: its way and its time, or the
+    /// reason of its failure.
+    pub(crate) fn observe_vector(&self, observation: Observation) {
+        match observation {
+            Observation::Answered(way, seconds) => {
+                if let Some(at) = BUILTIN_WAYS.iter().position(|w| *w == way) {
+                    self.vector_latency[at].observe(seconds);
+                }
+            }
+            Observation::Failed(reason) => {
+                if let Some(at) = VECTOR_FAILURES.iter().position(|r| *r == reason) {
+                    self.vector_failures[at].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
     /// Add `classes`, the records of a commit of a GET or a HEAD request by
     /// class, to the counts of the report.
     pub(crate) fn add_writes_on_get(&self, classes: BTreeMap<String, u64>) {
@@ -416,6 +462,8 @@ impl Default for Metrics {
             pack_steps: AtomicU64::new(0),
             mcp_sessions: AtomicU64::new(0),
             mcp_calls: Mutex::new(BTreeMap::new()),
+            vector_latency: BUILTIN_WAYS.map(|_| Histogram::new(SECONDS)),
+            vector_failures: Default::default(),
         }
     }
 }
@@ -860,7 +908,83 @@ pub(crate) fn render(storages: &[Exported]) -> String {
             let _ = writeln!(out, "{name}{{{labels},tool=\"{tool}\"}} {n}");
         }
     }
+    vectors(&mut out, &storages);
     out
+}
+
+/// Write the metrics of the vector indexes of `storages` (ADR 0073,
+/// section 10). A storage whose mirrors did not start gives no gauge of an
+/// index.
+fn vectors(out: &mut String, storages: &[(&Exported, String)]) {
+    let name = "zoe_vector_search_latency_seconds";
+    head(
+        out,
+        name,
+        "histogram",
+        "The time of the vector side of each query, by backend and by way, in seconds.",
+    );
+    for (storage, labels) in storages {
+        for (way, histogram) in BUILTIN_WAYS.iter().zip(&storage.metrics.vector_latency) {
+            let labels = format!("{labels},backend=\"builtin\",way=\"{}\"", way.name());
+            histogram.write(out, name, &labels);
+        }
+    }
+    let name = "zoe_vector_search_failures_total";
+    head(
+        out,
+        name,
+        "counter",
+        "The number of vector searches that failed, by reason.",
+    );
+    for (storage, labels) in storages {
+        for (reason, count) in VECTOR_FAILURES.iter().zip(&storage.metrics.vector_failures) {
+            let _ = writeln!(out, "{name}{{{labels},reason=\"{reason}\"}} {}", get(count));
+        }
+    }
+    // The bytes and the lag of each catalog: the sum of the bytes of its
+    // indexes, and the lag of the index that lags most.
+    type Catalogs = BTreeMap<u64, (usize, u64)>;
+    let catalogs: Vec<(&String, Catalogs)> = storages
+        .iter()
+        .map(|(storage, labels)| {
+            let mut catalogs = BTreeMap::new();
+            let counts = storage
+                .hub
+                .follower()
+                .and_then(|mirrors| mirrors.vectors().map(|holder| holder.counts()));
+            for index in counts.unwrap_or_default() {
+                let entry: &mut (usize, u64) = catalogs.entry(index.id.catalog).or_default();
+                entry.0 += index.bytes;
+                entry.1 = entry.1.max(index.lag_tids);
+            }
+            (labels, catalogs)
+        })
+        .collect();
+    type Gauge = fn(&(usize, u64)) -> u64;
+    let gauges: [(&str, &str, Gauge); 2] = [
+        (
+            "zoe_vector_index_bytes",
+            "The memory of the vector indexes of the catalog, their builds in the background included, in bytes.",
+            |c| c.0 as u64,
+        ),
+        (
+            "zoe_vector_index_tid_lag",
+            "The published commits after the tid of the vector index of the catalog that lags most.",
+            |c| c.1,
+        ),
+    ];
+    for (name, help, value) in gauges {
+        head(out, name, "gauge", help);
+        for (labels, catalogs) in &catalogs {
+            for (catalog, counts) in catalogs {
+                let _ = writeln!(
+                    out,
+                    "{name}{{{labels},catalog=\"{catalog:016x}\"}} {}",
+                    value(counts)
+                );
+            }
+        }
+    }
 }
 
 /// Escape `value` for a label value: a backslash, a double quote and a
@@ -940,11 +1064,24 @@ mod tests {
         one.metrics.mcp_sessions.fetch_add(2, Ordering::Relaxed);
         one.metrics.add_mcp_call("history");
         one.metrics.add_mcp_call("history");
+        one.metrics
+            .observe_vector(Observation::Answered(Way::Graph, 0.002));
+        one.metrics.observe_vector(Observation::Failed("lag"));
         let text = render(&[one, exported("a\"b")]);
-        assert_eq!(text.matches("# TYPE ").count(), 38);
+        assert_eq!(text.matches("# TYPE ").count(), 42);
         assert!(text.contains("zoe_mcp_sessions 2\n"), "{text}");
         assert!(
             text.contains("zoe_mcp_calls_total{storage=\"1\",tool=\"history\"} 2\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "zoe_vector_search_latency_seconds_count{storage=\"1\",backend=\"builtin\",way=\"graph\"} 1\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("zoe_vector_search_failures_total{storage=\"1\",reason=\"lag\"} 1\n"),
             "{text}"
         );
         assert!(

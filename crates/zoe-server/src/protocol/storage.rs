@@ -185,17 +185,26 @@ impl NamedStorage {
     }
 
     /// Keep the catalog mirrors of the store with `config`. The text
-    /// indexes of its catalogs live in `text/` of the store directory; a
-    /// read-only storage writes nothing there (ADR 0060, section 10).
+    /// indexes of its catalogs live in `text/` of the store directory, and
+    /// their vector indexes in `vectors/`; a read-only storage writes
+    /// nothing there (ADR 0060, section 10; ADR 0073, section 4). The
+    /// metrics of the storage count the vector searches.
     pub(crate) fn catalog(mut self, mut config: zoe_catalog::Config) -> Self {
         config.text = zoe_catalog::text::TextConfig {
             dir: Some(self.path.clone()),
             read_only: self.read_only,
         };
+        let mut vectors = config.vectors.take().unwrap_or_default();
+        vectors.dir = Some(self.path.clone());
+        vectors.read_only = self.read_only;
+        let metrics = Arc::clone(&self.metrics);
+        vectors.observe = Some(Arc::new(move |seen| metrics.observe_vector(seen)));
         #[cfg(feature = "sim")]
         if self.in_memory {
             config.text.dir = None;
+            vectors.dir = None;
         }
+        config.vectors = Some(vectors);
         self.catalog = Catalog::new(&self.store, config);
         self
     }

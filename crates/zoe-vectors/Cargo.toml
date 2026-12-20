@@ -9,6 +9,21 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+# The prefilter of a search and the pending keys of an index: bitmaps of
+# the keys of the rids.
+roaring.workspace = true
+# The policy of the vectors of a catalog in `zoe.vectors`.
+serde_json.workspace = true
+# The WARN and INFO lines of the index holder.
+tracing.workspace = true
+# The name and the checksums of the file of an index, and the fingerprint
+# of a policy.
+xxhash-rust.workspace = true
+# The vectors and the texts of the store that an index follows.
+zoe-core.workspace = true
+
+[dev-dependencies]
+zoe-core = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

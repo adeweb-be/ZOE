@@ -959,6 +959,13 @@ impl Storage {
             dir: Some(path.clone()),
             read_only,
         };
+        // The vector indexes of the catalogs live in `vectors/` of the
+        // store directory (ADR 0073, section 4). A read-only storage writes
+        // nothing there.
+        let mut vectors = catalog_config.vectors.take().unwrap_or_default();
+        vectors.dir = Some(path.clone());
+        vectors.read_only = read_only;
+        catalog_config.vectors = Some(vectors);
         let storage = Self {
             shared,
             path: path.to_string_lossy().into_owned(),

@@ -384,18 +384,35 @@ impl Store {
         rid: i32,
         tid: Tid,
     ) -> Result<Option<LiveText>> {
+        Ok(self
+            .text_delta_before(catalog, index, rid, tid)?
+            .map(|(_, live)| live))
+    }
+
+    /// Return the tid of the live delta of `rid` in the text index `index`
+    /// of the catalog `catalog` before `tid`, with its language and its
+    /// text, as `text_before` reads them. The vectors of the text are under
+    /// the key of that delta (ADR 0071, section 5).
+    pub fn text_delta_before(
+        &self,
+        catalog: Oid,
+        index: &str,
+        rid: i32,
+        tid: Tid,
+    ) -> Result<Option<(Tid, LiveText)>> {
         check_index(index)?;
         let snapshot = self.text_snapshot(tid);
-        let payload = self.live_payload(catalog, index, rid, snapshot)?;
-        Ok(payload.map(|payload| {
+        let live = self.live_delta(catalog, index, rid, snapshot)?;
+        Ok(live.map(|(tid, payload)| {
             let (language, text) = text::decode_payload(&payload)
                 .ok()
                 .flatten()
                 .expect("a live payload decodes");
-            LiveText {
+            let live = LiveText {
                 language: language.to_owned(),
                 text: text.to_owned(),
-            }
+            };
+            (tid, live)
         }))
     }
 
@@ -549,6 +566,20 @@ impl Store {
         rid: i32,
         snapshot: Tid,
     ) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .live_delta(catalog, index, rid, snapshot)?
+            .map(|(_, payload)| payload))
+    }
+
+    /// Return the tid and the payload of the live text of `rid` in `index`
+    /// of `catalog` before `snapshot`, as `live_payload` reads it.
+    fn live_delta(
+        &self,
+        catalog: Oid,
+        index: &str,
+        rid: i32,
+        snapshot: Tid,
+    ) -> Result<Option<(Tid, Vec<u8>)>> {
         let clear =
             self.text_clears
                 .newest_before(self, &text::clear_prefix(catalog, index), snapshot)?;
@@ -564,7 +595,7 @@ impl Store {
         if clear.is_some_and(|clear| tid < clear) || payload.is_empty() {
             return Ok(None);
         }
-        Ok(Some(payload))
+        Ok(Some((tid, payload)))
     }
 
     /// Return the payload of the live text of the key `prefix` now, at the

@@ -3691,6 +3691,7 @@ dependencies = [
  "zoe-catalog",
  "zoe-core",
  "zoe-pickle",
+ "zoe-vectors",
 ]
 
 [[package]]
@@ -3819,6 +3820,7 @@ dependencies = [
  "redb 5.0.1",
  "rmcp",
  "rmpv",
+ "roaring",
  "rustls",
  "serde",
  "serde_json",
@@ -3836,12 +3838,20 @@ dependencies = [
  "zoe-mcp",
  "zoe-pickle",
  "zoe-server",
+ "zoe-vectors",
  "zoe-wire",
 ]
 
 [[package]]
 name = "zoe-vectors"
 version = "0.0.0"
+dependencies = [
+ "roaring",
+ "serde_json",
+ "tracing",
+ "xxhash-rust",
+ "zoe-core",
+]
 
 [[package]]
 name = "zoe-wire"
