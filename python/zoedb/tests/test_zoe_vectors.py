@@ -23,7 +23,10 @@ import, and `_catalog_counts()["vectors"]` gives its counts:
 - the thread of the follower starts with a registered catalog, and stops
   at the close;
 - `zoe.Storage` refuses the backend `qdrant` at its open, and the message
-  names `zoe serve`.
+  names `zoe serve`;
+- the console script runs `zoe catalog rebuild-vectors` with the backend
+  `builtin`, and refuses the backend `qdrant` with 1: it has no client of
+  Qdrant.
 
 A provider whose answer the test holds is an endpoint on the loopback: a
 small server of the embeddings API in a thread of the test.
@@ -462,3 +465,53 @@ def test_the_storage_refuses_the_backend_qdrant_and_names_zoe_serve(tmp_path):
     with pytest.raises(ValueError, match="zoe serve"):
         zoe.Storage(str(tmp_path / "store"), vector_backend="qdrant")
     assert not (tmp_path / "store").exists()
+
+
+def test_the_console_script_rebuilds_the_vectors_and_refuses_the_backend_qdrant(
+    tmp_path,
+):
+    path = str(tmp_path / "store")
+    # A storage with no provider runs no follower.
+    storage = zoe.Storage(path)
+    try:
+        setup(storage, policy())
+        tid = commit_texts(storage, [(rid, text(rid)) for rid in (1, 2, 3)])
+    finally:
+        storage.close()
+
+    stub = ("--embed-provider", "stub", "--embed-dimension", "8")
+    done = zoe_command("catalog", "rebuild-vectors", path, *stub)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "3 documents" in done.stdout, done.stdout
+    assert "line of words" not in done.stdout + done.stderr
+
+    # The follower of the storage finds its consumer at the last tid, so
+    # it embeds nothing.
+    storage = zoe.Storage(path, **STUB)
+    try:
+        found = followed(storage, tid)
+        assert found["put"] == 0
+        assert found["embedded"] == 0
+    finally:
+        storage.close()
+
+    done = zoe_command("catalog", "rebuild-vectors", path, "--index-only")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "in the backend builtin" in done.stdout, done.stdout
+    folder = tmp_path / "store" / "vectors" / OID.hex()
+    assert len(list(folder.iterdir())) == 1
+
+    refused = zoe_command(
+        "catalog",
+        "rebuild-vectors",
+        path,
+        "--index-only",
+        "--vector-backend",
+        "qdrant",
+        "--qdrant-url",
+        "http://127.0.0.1:6334",
+        "--qdrant-prefix",
+        "test",
+    )
+    assert refused.returncode == 1, refused.stdout + refused.stderr
+    assert "zoe binary" in refused.stderr, refused.stderr

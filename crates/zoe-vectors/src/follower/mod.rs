@@ -35,6 +35,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zoe_core::{ConsumerState, Tid};
 
 pub use engine::Engine;
+pub(crate) use engine::{CATALOGS, scan};
 
 use crate::provider::Provider;
 use crate::settings::{Embedder, ReadIdentity};

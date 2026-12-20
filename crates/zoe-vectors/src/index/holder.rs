@@ -1200,7 +1200,7 @@ fn read_policies(shared: &Arc<Shared>, store: &Store) {
 /// `portal_type` and the tokens that the host gives. A rid whose tokens the
 /// host does not give goes into `missed`, so a later refresh writes its
 /// labels again.
-fn labels_of(config: &HolderConfig, missed: Arc<Mutex<RoaringBitmap>>) -> LabelsOf {
+pub(crate) fn labels_of(config: &HolderConfig, missed: Arc<Mutex<RoaringBitmap>>) -> LabelsOf {
     let type_of = config.type_of.clone();
     let tokens_of = config.tokens_of.clone();
     Arc::new(move |catalog, rid, tid| {
@@ -1219,7 +1219,7 @@ fn labels_of(config: &HolderConfig, missed: Arc<Mutex<RoaringBitmap>>) -> Labels
 }
 
 /// Why an index does not load.
-enum Failed {
+pub(crate) enum Failed {
     /// It does not fit in `vector-memory`: the reason.
     Memory(String),
     /// Another reason.
@@ -1227,7 +1227,7 @@ enum Failed {
 }
 
 impl Failed {
-    fn why(self) -> String {
+    pub(crate) fn why(self) -> String {
         match self {
             Failed::Memory(why) | Failed::Other(why) => why,
         }
@@ -1380,7 +1380,7 @@ fn own_path(config: &HolderConfig, id: &IndexId) -> Option<PathBuf> {
 
 /// The fingerprint that an index takes: that of `policy` when a live
 /// consumer of the follower for it has its row, else `held`.
-fn fingerprint(store: &Store, id: &IndexId, policy: &Policy, held: u64) -> u64 {
+pub(crate) fn fingerprint(store: &Store, id: &IndexId, policy: &Policy, held: u64) -> u64 {
     let followed = store.outbox_consumers().is_ok_and(|consumers| {
         consumers.iter().any(|c| {
             c.topic.is_empty()
@@ -1684,20 +1684,22 @@ const BATCH: usize = 256;
 /// Load the backend outside the process `index` from the vectors of the
 /// store at `target`, in batches, so the texts are never all in memory.
 /// The index takes its head at the end: a load that stops leaves no head,
-/// and the next open loads again.
-fn load_external(
+/// and the next open loads again. Return the texts and the passages of
+/// the load.
+pub(crate) fn load_external(
     store: &Store,
     id: &IndexId,
     index: &dyn External,
     target: u64,
     fingerprint: u64,
-) -> Result<(), Failed> {
+) -> Result<(usize, usize), Failed> {
     index
         .rebuild(&mut std::iter::empty(), 0, 0)
         .map_err(|e| e.to_string())?;
     index.stepping(target).map_err(|e| e.to_string())?;
     let mut batch: Vec<Text> = Vec::with_capacity(BATCH);
     let mut failed: Option<IndexError> = None;
+    let (mut texts, mut passages) = (0, 0);
     store.vectors_as_of(
         Oid(id.catalog),
         &id.index,
@@ -1707,6 +1709,8 @@ fn load_external(
             if failed.is_some() {
                 return;
             }
+            texts += 1;
+            passages += live.vectors.len();
             batch.push(text_of_live(&live));
             if batch.len() >= BATCH {
                 if let Err(e) = index.upsert(&batch) {
@@ -1725,7 +1729,7 @@ fn load_external(
     index
         .advance(target, fingerprint)
         .map_err(|e| e.to_string())?;
-    Ok(())
+    Ok((texts, passages))
 }
 
 /// The text of the live vectors `live` of the store, each vector unit
@@ -1751,7 +1755,7 @@ fn text_of_live(live: &zoe_core::LiveVectors) -> Text {
 
 /// Load the index `index` of `builtin` from the vectors of the store at
 /// `target`, unless they pass `room` bytes.
-fn load_builtin(
+pub(crate) fn load_builtin(
     store: &Store,
     id: &IndexId,
     index: &Builtin,
@@ -1808,9 +1812,7 @@ fn load_builtin(
 }
 
 /// The keys of the rids of the index of `entry` whose live text at `at`
-/// has no vectors and is cut into passages: a scan of the keys of the
-/// deltas of the index, and a read of the live text of each rid that the
-/// index does not hold.
+/// has no vectors and is cut into passages.
 fn pending_at(
     shared: &Shared,
     store: &Store,
@@ -1818,7 +1820,22 @@ fn pending_at(
     policy: &Policy,
     at: u64,
 ) -> zoe_core::Result<RoaringBitmap> {
-    let id = &entry.id;
+    let holds = |rid| entry.index.tid_of(rid).is_some();
+    pending_keys(&shared.config, store, &entry.id, &holds, policy, at)
+}
+
+/// The keys of the rids of the index `id` whose live text at `at` has no
+/// vectors and is cut into passages: a scan of the keys of the deltas of
+/// the index, and a read of the live text of each rid that the index does
+/// not hold (`holds`).
+pub(crate) fn pending_keys(
+    config: &HolderConfig,
+    store: &Store,
+    id: &IndexId,
+    holds: &dyn Fn(i32) -> bool,
+    policy: &Policy,
+    at: u64,
+) -> zoe_core::Result<RoaringBitmap> {
     let mut pending = RoaringBitmap::new();
     let mut rids: Vec<i32> = Vec::new();
     let mut after = TextChange {
@@ -1846,11 +1863,11 @@ fn pending_at(
         }
     }
     for rid in rids {
-        if entry.index.tid_of(rid).is_some() {
+        if holds(rid) {
             continue;
         }
         if let Live::Text(text) = live_vectors(store, id, rid, at.saturating_add(1))?
-            && cuts(&shared.config, policy, id.catalog, rid, at, &text)
+            && cuts(config, policy, id.catalog, rid, at, &text)
         {
             pending.insert(key(rid));
         }
