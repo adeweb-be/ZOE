@@ -25,6 +25,9 @@
 //! - `reason` and `counts`: the reasons of a fallback and the counts.
 //! - `text`, with the feature `text`: the native text index of each
 //!   registered catalog, on tantivy (ADR 0060).
+//! - `vector`, with the feature `vectors`: the vector clause of a plan,
+//!   the fusion by reciprocal rank and the passages of a reply (ADR 0073,
+//!   sections 6 and 7).
 //! - `testing`, with the feature `testing`: the records of a catalog as
 //!   Products.ZCatalog writes them, and the deltas and the settings of its
 //!   text indexes, for tests.
@@ -53,11 +56,15 @@ pub mod testing;
 #[cfg(feature = "text")]
 pub mod text;
 pub mod value;
+#[cfg(feature = "vectors")]
+pub mod vector;
 
 pub use mirrors::{Config, Hooks, Mirrors, Opener, Status};
 pub use order::{Order, OrderList};
 #[cfg(feature = "text")]
 pub use plan::split_text;
+#[cfg(feature = "vectors")]
+pub use plan::split_vector;
 pub use plan::{
     ClauseKind, PlanError, Wire, decode_ordered, decode_plan, decode_request, decode_typed,
     encode_reply,

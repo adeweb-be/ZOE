@@ -8,7 +8,8 @@ environment of the Python tests:
 A seed is the argument `plan` of a `catalog_query` call, one msgpack value
 in the form of ADR 0059, section 8: plans of each kind of clause, with a
 sort, a batch and columns, plans with a text clause of ADR 0060, section 12,
-and plans that the server refuses. A seed whose name starts with `overlay`
+plans with a vector clause of ADR 0073, section 6, in each mode, and plans
+that the server refuses. A seed whose name starts with `overlay`
 also holds the argument `overlay` after the plan: a second msgpack value,
 `[[oid, pickle]...]`, with records of BTrees buckets and of the metadata
 `data`, one with a provisional oid, written as ZODB writes a record (a
@@ -74,6 +75,21 @@ def text(index, query, languages=None, cleared=(), staged=(), settings=None):
         "cl": list(cleared),
         "st": [list(s) for s in staged],
         "set": settings,
+    }
+
+
+def vector(mode, query=None, seed=None, index=None, depth=None, passages=None,
+           constant=None, staged=None):
+    return {
+        "k": "e",
+        "i": index,
+        "q": query,
+        "seed": seed,
+        "m": mode,
+        "n": depth,
+        "ps": passages,
+        "c": constant,
+        "st": staged,
     }
 
 
@@ -148,6 +164,51 @@ SEEDS = {
             )
         ]
     ),
+    "vector": plan(
+        [
+            keys("allowedRolesAndUsers", ["Anonymous"]),
+            {"k": "d", "i": "effectiveRange", "t": 29000000},
+            vector("vector", query="alpha beta", passages=2),
+        ],
+        b_size=10,
+        cols=["Title"],
+        rn=3,
+    ),
+    "vector-seed": plan(
+        [
+            keys("portal_type", ["Document"]),
+            vector(
+                "vector",
+                seed=-7,
+                index="SearchableText",
+                depth=1000,
+                staged=[["SearchableText", 7, "en", "alpha"], ["SearchableText", 9, "", None]],
+            ),
+        ],
+        sort=[["sortable_title", False]],
+    ),
+    "vector-hybrid": plan(
+        [
+            text("SearchableText", node("atom", w=["alpha"])),
+            vector("hybrid", query="alpha", depth=50, passages=16, constant=1),
+        ],
+        rn=5,
+    ),
+    "vector-bm25": plan(
+        [
+            text("SearchableText", node("phrase", w=["alpha", "beta"])),
+            vector("bm25", passages=3),
+        ],
+        rn=2,
+    ),
+    "vector-two": plan(
+        [vector("vector", query="alpha"), vector("vector", query="beta")]
+    ),
+    "vector-bad-mode": plan(
+        [text("Title", node("atom", w=["alpha"])), vector("vector", query="alpha")]
+    ),
+    "vector-out-of-range": plan([vector("vector", query="alpha", depth=1001, passages=17)]),
+    "vector-seed-and-query": plan([vector("vector", query="alpha", seed=3)]),
     "unknown-kind": plan([{"k": "x-unknown", "i": "getObjPositionInParent", "q": [1]}]),
     "unknown-key": {**plan([keys("getId", ["a"])]), "o": [["getId", 1]]},
     "malformed": {"c": "not a list"},

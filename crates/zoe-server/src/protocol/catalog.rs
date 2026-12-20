@@ -27,6 +27,12 @@
 //! the staged texts of an index in `cl`, or give `unavailable`. An
 //! encrypted store has no text index (ADR 0065, section 10): a text clause
 //! of `catalog_query`, `text_query` and `text_info` give `Unsupported`.
+//!
+//! A plan can also hold a vector clause (ADR 0073, section 6): the mirrors
+//! give the rows of its other clauses to the index holder of the store,
+//! and embed the text of its query with the provider of the store, on the
+//! thread of the read pool of the call. An encrypted store has no vector
+//! index: a vector clause gives `Unsupported`.
 
 use std::fmt::{self, Write as _};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -38,12 +44,16 @@ use zoe_catalog::counts::{Counters, LATENCY_BUCKETS};
 use zoe_catalog::text::{CallError, clause, engine};
 use zoe_catalog::{
     Config, Fallback, Mirrors, NAMESPACE, Opener, PlanError, Reads, Reason, Wire, decode_ordered,
-    encode_reply, overlay, split_text,
+    encode_reply, overlay, split_text, split_vector,
 };
 use zoe_core::{Flavour, Store};
 
 use super::invalidation::Invalidations;
 use super::metrics::Exported;
+
+/// The text of the refusal of a vector clause on an encrypted store, which
+/// has no vector index (ADR 0073, section 4).
+const VECTORS_ENCRYPTED: &str = "an encrypted store has no vector index";
 
 /// The settings of the mirrors of each store: the five keys of `zoe serve`
 /// and the hooks of the tests.
@@ -149,7 +159,9 @@ impl Catalog {
     /// tid `tid`, with the plan `plan` and the overlay `overlay`, on the
     /// mirrors that follow `hub`. A plan or an overlay that does not have
     /// the form of section 8 is `Malformed`, with its text. A text clause
-    /// on an encrypted store is `Unsupported`. The plan is decoded once.
+    /// or a vector clause on an encrypted store is `Unsupported`. A vector
+    /// clause of a bad form gives the reason `plan` (ADR 0073, section 6).
+    /// The plan is decoded once.
     pub(crate) fn query(
         &self,
         hub: &Invalidations,
@@ -166,6 +178,11 @@ impl Catalog {
         if text.is_some() && self.encrypted {
             return Err(CallError::Unsupported(engine::ENCRYPTED.to_owned()));
         }
+        // The vector clause comes apart from the plan too.
+        let (rest, vector) = split_vector(&rest, text.is_some());
+        if matches!(vector, Some(Ok(_))) && self.encrypted {
+            return Err(CallError::Unsupported(VECTORS_ENCRYPTED.to_owned()));
+        }
         let decoded = decode_ordered(&rest);
         let records = match decoded {
             Err(PlanError::Malformed(why)) => return Err(CallError::Malformed(why)),
@@ -178,6 +195,14 @@ impl Catalog {
                     .fallback()
                     .unwrap_or_else(|| Fallback::new(Reason::Plan, "")))
             }
+            (Ok(_), _) if matches!(vector, Some(Err(_))) => {
+                self.counters.python(Reason::Plan, Duration::ZERO);
+                let why = match vector {
+                    Some(Err(why)) => why,
+                    _ => String::new(),
+                };
+                Err(Fallback::new(Reason::Plan, why))
+            }
             (Ok(_), None) => {
                 if let Some(records) = &records {
                     self.counters.overlay(records.len());
@@ -189,7 +214,8 @@ impl Catalog {
                 ))
             }
             (Ok((plan, columns, kinds, order)), Some(mirrors)) => {
-                let answer = mirrors.query_with_text(
+                let vector = vector.and_then(Result::ok);
+                let answer = mirrors.query_with_clauses(
                     catalog,
                     tid,
                     &plan,
@@ -197,6 +223,7 @@ impl Catalog {
                     &kinds,
                     records.as_deref(),
                     text.as_ref(),
+                    vector.as_ref(),
                     order.as_ref(),
                 );
                 log(mirrors);

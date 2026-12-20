@@ -103,10 +103,21 @@ pub struct Reply {
     /// The integer score of each rid, for a plan with a text clause and no
     /// sort.
     pub scores: Option<Vec<i32>>,
-    /// The error of the text clause, which the reply gives in place of the
-    /// answer.
+    /// The error of the text clause or of the vector clause, which the
+    /// reply gives in place of the answer.
     #[cfg(feature = "text")]
     pub error: Option<crate::text::TextError>,
+    /// The passages of each of the first rids, for a plan whose vector
+    /// clause asks for them (ADR 0073, section 6).
+    #[cfg(feature = "vectors")]
+    pub passages: Option<Vec<Vec<crate::vector::Passage>>>,
+    /// The pending count of a vector clause in the modes `vector` and
+    /// `hybrid`.
+    #[cfg(feature = "vectors")]
+    pub pending: Option<u64>,
+    /// The reason of a failure of the vector side in the mode `hybrid`.
+    #[cfg(feature = "vectors")]
+    pub vx: Option<String>,
 }
 
 /// How the range clauses of a query ran.
@@ -164,7 +175,7 @@ impl<'a> View<'a> {
         self
     }
 
-    fn row_of(&self, rid: i32) -> u32 {
+    pub(crate) fn row_of(&self, rid: i32) -> u32 {
         match self.base.rows.row(rid) {
             Some(row) => row,
             None => {
@@ -174,7 +185,7 @@ impl<'a> View<'a> {
         }
     }
 
-    fn rid_of(&self, row: u32) -> i32 {
+    pub(crate) fn rid_of(&self, row: u32) -> i32 {
         let n = self.base.rows.len();
         if (row as usize) < n {
             self.base.rows.rid(row)
@@ -454,6 +465,57 @@ impl<'a> View<'a> {
         Ok(rs)
     }
 
+    /// The rows of the clauses of `plan`, and every row of the version for a
+    /// plan with no clause: the rows that a text clause and a vector clause
+    /// search.
+    #[cfg(feature = "text")]
+    pub(crate) fn rows_of(&self, plan: &Plan, trace: &mut Trace) -> Result<RoaringBitmap, Fallback> {
+        Ok(match self.result_set(plan, trace)? {
+            Some(rs) => rs,
+            None => self.all_rows(),
+        })
+    }
+
+    /// The rows of `rows` that do not ascend with the rids of the base, each
+    /// with its rid, in rid order: the other rows of a filter of a text
+    /// clause (`Filter::Rows`). The first rows of the base ascend with their
+    /// rids.
+    #[cfg(feature = "text")]
+    pub(crate) fn later_rows(&self, rows: &RoaringBitmap) -> Vec<(i32, u32)> {
+        let n = self.base.rows.len() as u32;
+        let mut more: Vec<(i32, u32)> = self
+            .base
+            .rows
+            .later()
+            .iter()
+            .filter(|(_, row)| rows.contains(*row))
+            .copied()
+            .collect();
+        more.extend(
+            rows.range(n..)
+                .map(|row| (self.extra[(row - n) as usize], row)),
+        );
+        more.sort_unstable();
+        more
+    }
+
+    /// The rid of each first row of the base, in ascending order.
+    #[cfg(feature = "text")]
+    pub(crate) fn sorted_rids(&self) -> &[i32] {
+        self.base.rows.sorted_rids()
+    }
+
+    /// The value of the index `index` of the row of `rid` in this version,
+    /// when it is a str: the `portal_type` of a row for the cut of a policy.
+    #[cfg(feature = "vectors")]
+    pub(crate) fn str_value(&self, index: &str, rid: i32) -> Option<String> {
+        let &i = self.base.by_name.get(index)?;
+        match value(self.base, self.over, Slot::Index(i), rid) {
+            Some(Val::Str(name)) => Some(name.to_string()),
+            _ => None,
+        }
+    }
+
     /// Answers `plan` with a text clause, and the rows of `columns` (ADR
     /// 0060, section 12). The clauses of `plan` run first; `text` answers
     /// the text clause inside the rids of their result.
@@ -473,10 +535,7 @@ impl<'a> View<'a> {
     ) -> Result<Reply, Fallback> {
         use crate::text::{Failure, Filter, TextError, TextErrorKind, Want};
         let mut trace = Trace::default();
-        let rows = match self.result_set(plan, &mut trace)? {
-            Some(rs) => rs,
-            None => self.all_rows(),
-        };
+        let rows = self.rows_of(plan, &mut trace)?;
         let empty = |scored: bool| Reply {
             trace,
             scores: scored.then(Vec::new),
@@ -488,23 +547,10 @@ impl<'a> View<'a> {
         // The filter of the text clause: the rows of the result. The first
         // rows of the base ascend with their rids; the other rows come
         // apart, in rid order.
-        let n = self.base.rows.len() as u32;
-        let mut more: Vec<(i32, u32)> = self
-            .base
-            .rows
-            .later()
-            .iter()
-            .filter(|(_, row)| rows.contains(*row))
-            .copied()
-            .collect();
-        more.extend(
-            rows.range(n..)
-                .map(|row| (self.extra[(row - n) as usize], row)),
-        );
-        more.sort_unstable();
+        let more = self.later_rows(&rows);
         let filter = Filter::Rows {
             rows: &rows,
-            rids: self.base.rows.sorted_rids(),
+            rids: self.sorted_rids(),
             more: &more,
         };
         let failed = |f: Failure| -> Result<Reply, Fallback> {
@@ -1181,7 +1227,7 @@ impl<'a> View<'a> {
             .collect()
     }
 
-    fn sort(&self, plan: &Plan, rs: RoaringBitmap) -> Result<Reply, Fallback> {
+    pub(crate) fn sort(&self, plan: &Plan, rs: RoaringBitmap) -> Result<Reply, Fallback> {
         let rlen = rs.len() as i64;
         // `_sort_limit_arguments`.
         let mut b_start = plan.b_start;

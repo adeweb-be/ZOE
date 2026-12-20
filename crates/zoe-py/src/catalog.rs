@@ -369,7 +369,10 @@ impl Rows {
 /// `a`, `rows` and `paths`, or `f` and `why`. `rows` is a sequence of the
 /// tuple of the cells of each of the first rids, or `None` for a rid whose
 /// brain comes from `data`, made when it is read; `paths` holds the path of
-/// each. Both are `None` when the plan names no columns.
+/// each. Both are `None` when the plan names no columns. A plan with a
+/// vector clause also gets `ps`, `pd` and `vx` when the reply gives them:
+/// `ps` is a list of the passages of each of the first rids, each passage
+/// the tuple `(index, number, start, end, score or None, text)`.
 pub(crate) fn reply<'py>(
     py: Python<'py>,
     tid: &[u8],
@@ -404,6 +407,30 @@ pub(crate) fn reply<'py>(
                     out.set_item("rows", py.None())?;
                     out.set_item("paths", py.None())?;
                 }
+            }
+            if let Some(passages) = &reply.passages {
+                let list = PyList::empty(py);
+                for found in passages {
+                    let items = PyList::empty(py);
+                    for p in found {
+                        items.append((
+                            p.index.as_str(),
+                            p.number,
+                            p.start,
+                            p.end,
+                            p.score,
+                            p.text.as_str(),
+                        ))?;
+                    }
+                    list.append(items)?;
+                }
+                out.set_item("ps", list)?;
+            }
+            if let Some(pending) = reply.pending {
+                out.set_item("pd", pending)?;
+            }
+            if let Some(vx) = &reply.vx {
+                out.set_item("vx", vx)?;
             }
         }
         Err(fallback) => {
@@ -551,13 +578,17 @@ pub(crate) fn reply_of_value<'py>(
                 paths = list.into_any();
             }
             ("rows" | "paths", Value::Nil) => {}
-            ("f" | "why", Value::String(s)) => {
+            ("f" | "why" | "vx", Value::String(s)) => {
                 out.set_item(
                     key,
                     s.as_str().ok_or_else(|| bad("a text that is not UTF-8"))?,
                 )?;
             }
-            ("tid" | "r" | "n" | "a" | "rows" | "paths" | "f" | "why", _) => {
+            ("pd", Value::Integer(n)) => {
+                out.set_item(key, n.as_u64().ok_or_else(|| bad("a pending count that is not a u64"))?)?;
+            }
+            ("ps", Value::Array(items)) => out.set_item("ps", passages_of_value(py, items)?)?,
+            ("tid" | "r" | "n" | "a" | "rows" | "paths" | "f" | "why" | "vx" | "pd" | "ps", _) => {
                 return Err(bad(&format!("the key {key:?} of another form")));
             }
             // A newer server can add a key: an older client reads past it.
@@ -572,6 +603,47 @@ pub(crate) fn reply_of_value<'py>(
         }
     }
     Ok(out)
+}
+
+/// The passages `items` of a reply over the wire: a list for each rid, of
+/// the tuple `(index, number, start, end, score or None, text)` of each
+/// passage, as `reply` gives them.
+fn passages_of_value<'py>(
+    py: Python<'py>,
+    items: Vec<rmpv::Value>,
+) -> PyResult<Bound<'py, PyList>> {
+    use rmpv::Value;
+    let bad = || PyValueError::new_err("a catalog reply with a passage of another form");
+    let int = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(bad);
+    let list = PyList::empty(py);
+    for found in items {
+        let Value::Array(found) = found else {
+            return Err(bad());
+        };
+        let out = PyList::empty(py);
+        for p in found {
+            let Value::Array(p) = p else {
+                return Err(bad());
+            };
+            let [index, number, start, end, score, text] = p.as_slice() else {
+                return Err(bad());
+            };
+            let score = match score {
+                Value::Nil => None,
+                v => Some(v.as_i64().and_then(|n| i32::try_from(n).ok()).ok_or_else(bad)?),
+            };
+            out.append((
+                index.as_str().ok_or_else(bad)?,
+                int(number)?,
+                int(start)?,
+                int(end)?,
+                score,
+                text.as_str().ok_or_else(bad)?,
+            ))?;
+        }
+        list.append(out)?;
+    }
+    Ok(list)
 }
 
 /// The state of a mirror as a dict, or `None`.

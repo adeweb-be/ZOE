@@ -36,5 +36,5 @@ pub mod stub;
 
 pub mod onnx;
 
-pub use provider::{EmbedError, Outcome, Provider, Refusal, Role, Stop};
+pub use provider::{EmbedError, Outcome, Provider, Refusal, Role, Stop, embed_query};
 pub use settings::{Embedder, Kind, Refused, Settings};

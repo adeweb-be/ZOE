@@ -67,10 +67,9 @@ use std::time::{Duration, Instant};
 use roaring::RoaringBitmap;
 use zoe_core::{Flavour, Oid, PackCap, Store, TextChange, Tid};
 
-use super::{Hints, Hit, IndexError, PassageHit, Prefilter, Text, VectorIndex, Want};
-use super::{key, normalize, order};
+use super::{Hints, Hit, IndexError, Prefilter, Text, VectorIndex, Want};
+use super::{key, live, normalize, order};
 use crate::builtin::file::{self, Refused};
-use crate::builtin::simd::dot;
 use crate::builtin::{self, Builtin, Way};
 use crate::policy::{self, Policy};
 
@@ -666,7 +665,7 @@ impl Holder {
                     }
                 }
                 Live::Vectors(tid, vectors) => {
-                    if let Some(hit) = score(rid, tid, &vectors, &vector, q.want.passages) {
+                    if let Some(hit) = live::score(rid, tid, &vectors, &vector, q.want.passages) {
                         hits.push(hit);
                     }
                 }
@@ -843,54 +842,13 @@ enum Live {
 /// The live text of `rid` in the index `id` before `before`, and its
 /// vectors.
 fn live_vectors(store: &Store, id: &IndexId, rid: i32, before: u64) -> zoe_core::Result<Live> {
-    let catalog = Oid(id.catalog);
-    let Some((tid, text)) = store.text_delta_before(catalog, &id.index, rid, Tid(before))? else {
-        return Ok(Live::None);
-    };
-    let rows = store.vectors(catalog, &id.index, rid, tid, &id.model)?;
-    if rows.is_empty() {
-        return Ok(Live::Text(text.text));
-    }
-    let mut vectors = Vec::with_capacity(rows.len());
-    for row in rows {
-        let mut v = row.components.to_f32();
-        if !normalize(&mut v) {
-            v.iter_mut().for_each(|x| *x = 0.0);
-        }
-        vectors.push((row.start, row.end, v));
-    }
-    Ok(Live::Vectors(tid.0, vectors))
-}
-
-/// The hit of one text whose passages `vectors` scores exactly.
-fn score(
-    rid: i32,
-    tid: u64,
-    vectors: &[(u32, u32, Vec<f32>)],
-    query: &[f32],
-    keep: usize,
-) -> Option<Hit> {
-    if vectors.iter().any(|(_, _, v)| v.len() != query.len()) {
-        return None;
-    }
-    let mut passages: Vec<PassageHit> = (0u32..)
-        .zip(vectors)
-        .map(|(n, (start, end, v))| PassageHit {
-            n,
-            start: *start,
-            end: *end,
-            score: dot(query, v),
-        })
-        .collect();
-    passages.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.n.cmp(&b.n)));
-    let score = passages.first()?.score;
-    passages.truncate(keep);
-    Some(Hit {
-        rid,
-        tid,
-        score,
-        passages,
-    })
+    Ok(
+        match live::read(store, id.catalog, &id.index, &id.model, rid, before)? {
+            live::Live::None => Live::None,
+            live::Live::Text { text, .. } => Live::Text(text),
+            live::Live::Vectors { tid, rows, .. } => Live::Vectors(tid, rows),
+        },
+    )
 }
 
 /// The text of `live` as an upsert takes it.
