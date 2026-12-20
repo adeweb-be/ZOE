@@ -452,6 +452,32 @@ fn feed(admin: SocketAddr, storage: &str, from: u64) -> Feed {
         .unwrap_or_else(|refusal| panic!("the feed was refused: {refusal:?}"))
 }
 
+/// Wait until the hub of `storage` has published `tid`. The client that
+/// commits gets the reply of `tpc_finish` before the hub publishes the tid
+/// (ADR 0062). So a stream that opens just after a commit can start before
+/// that tid. Each probe is a stream from `tid`. Its `Zoe-Last-Tid` is the
+/// last published tid. Then wait until the server ends the probes, so the
+/// gauge of the clients counts only the streams of the test.
+fn published(admin: SocketAddr, storage: &str, tid: u64) {
+    let clients = || metric(admin, "zoe_feed_clients", storage).unwrap_or(0.0);
+    let before = clients();
+    let deadline = Instant::now() + WAIT;
+    while feed(admin, storage, tid).last_tid < tid {
+        assert!(
+            Instant::now() < deadline,
+            "the hub did not publish {tid:#x} within {WAIT:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    while clients() != before {
+        assert!(
+            Instant::now() < deadline,
+            "the probes of the feed did not end within {WAIT:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Return the refusal of `GET /feed?QUERY`.
 fn refusal(admin: SocketAddr, query: &str) -> Refusal {
     match Feed::open(admin, query) {
@@ -507,6 +533,7 @@ fn a_feed_from_tid_zero_gives_each_transaction_once_in_tid_order_with_its_fields
         },
     );
 
+    published(admin(&server), "1", third);
     let mut stream = feed(admin(&server), "1", 0);
     assert_eq!(stream.last_tid, third);
     let messages = stream.messages(3);
@@ -556,6 +583,7 @@ fn a_feed_from_a_tid_in_the_middle_starts_just_after_it() {
     let mut conn = client(&server, "1");
     let oid = new_oids(&mut conn, 1)[0];
     let tids = commits(&mut conn, oid, 0, 5);
+    published(admin(&server), "1", tids[4]);
 
     let mut stream = feed(admin(&server), "1", tids[1]);
     assert_eq!(stream.tids(3), tids[2..]);
@@ -579,6 +607,7 @@ fn a_commit_made_while_the_stream_is_open_comes_after_the_replay_once() {
     let mut conn = client(&server, "1");
     let oid = new_oids(&mut conn, 1)[0];
     let replayed = commits(&mut conn, oid, 0, 3);
+    published(admin(&server), "1", replayed[2]);
 
     let mut stream = feed(admin(&server), "1", 0);
     assert_eq!(stream.last_tid, replayed[2]);
