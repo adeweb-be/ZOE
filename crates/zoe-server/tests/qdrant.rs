@@ -19,6 +19,11 @@
 //!   k inside the prefilter.
 //! - A row whose tokens changed after its upsert is still filtered by the
 //!   bitmap at the tid of the query; a relabel gives Qdrant the new tokens.
+//! - In the mirrors of a store, a point carries the tokens of its rid. A
+//!   commit that changes the local roles of a container reaches the
+//!   payload of each row below it at the next step. A principal who lost
+//!   the role never gets the row, before and after the refresh; a
+//!   principal who gained it finds the row after it.
 //! - A search as of an older tid gives only the vectors live then, with the
 //!   index behind the tid and ahead of it.
 //! - Qdrant stopped gives `unavailable`; when it is back, the index steps
@@ -31,19 +36,25 @@ use std::io::{ErrorKind, copy};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use qdrant_client::qdrant::{PointId, ScrollPointsBuilder, Value};
 use roaring::RoaringBitmap;
+use zoe_catalog::testing::{self, CatalogModel, IndexKind, TextOp};
+use zoe_catalog::text::{CatalogSettings, IndexSettings};
+use zoe_catalog::value::Val;
+use zoe_catalog::{Config, Hooks, Mirrors, Reads, Wire};
 use zoe_core::testing::fresh_dir;
 use zoe_core::{Flavour, Oid, Passage, Store, Tid, VectorEncoding};
 use zoe_server::qdrant::{Client, Qdrant};
 use zoe_vectors::builtin::Way;
 use zoe_vectors::builtin::simd::dot;
 use zoe_vectors::index::{
-    Answer, External, Head, Hints, Hit, Holder, HolderConfig, IndexId, Labels, LabelsOf, Opener,
-    Prefilter, Query, SearchError, StoreRef, Text, VectorIndex, Want, key, normalize, order,
+    Answer, External, Head, Hints, Hit, Holder, HolderConfig, IndexId, Labels, LabelsOf,
+    Observation, Observe, Opener, Prefilter, Query, SearchError, StoreRef, Text, VectorIndex, Want,
+    key, normalize, order,
 };
 use zoe_vectors::policy::{self, NAMESPACE, Policy};
 
@@ -1097,4 +1108,445 @@ fn a_rebuild_from_the_store_gives_the_same_answers() {
     }
     holder.stop();
     assert_eq!(fixture.collections().len(), 1, "the collection is back");
+}
+
+/// The index of the tokens of a row: a `ZoeSecurityIndex`.
+const SECURITY: &str = "allowedRolesAndUsers";
+/// The public rows of the catalog: rids 1 to 5,000. With the rows of the
+/// folder, the rows of a plan pass 4,096, so a search takes the way of the
+/// hints and the check.
+const PUBLIC: i32 = 5_000;
+/// The public rows with a text, the twin among them.
+const PUBLIC_TEXTS: std::ops::RangeInclusive<i32> = 1..=TWIN;
+/// The folder whose local roles change. It has no text.
+const FOLDER: i32 = 9_000;
+/// The documents in the folder, each with a text.
+const PRIVATE: std::ops::RangeInclusive<i32> = 9_001..=9_020;
+/// The first document in the folder.
+const DOC: i32 = 9_001;
+/// A public row with the vectors of `DOC`: the seed of the queries.
+const TWIN: i32 = 21;
+
+fn val(text: &str) -> Val {
+    Val::Str(text.into())
+}
+
+fn tuple(items: Vec<Val>) -> Val {
+    Val::Tuple(items.into())
+}
+
+/// The inputs of one object, as `zoe.plone.security` writes them: the
+/// kind of its permission setting ("" acquires, "t" a tuple), its roles,
+/// its local roles and no block.
+fn node(kind: &str, roles: &[&str], local: &[(&str, &str)]) -> Vec<Val> {
+    vec![
+        val(kind),
+        tuple(roles.iter().map(|r| val(r)).collect()),
+        tuple(
+            local
+                .iter()
+                .map(|(principal, role)| tuple(vec![val(principal), tuple(vec![val(role)])]))
+                .collect(),
+        ),
+        Val::Bool(false),
+    ]
+}
+
+/// The inputs of an entry: its own, then the chain of its containers
+/// outside the catalog.
+fn inputs(own: Vec<Val>, chain: Vec<(&str, Vec<Val>)>) -> Val {
+    let mut items = own;
+    items.push(tuple(
+        chain
+            .into_iter()
+            .map(|(path, node)| {
+                let mut item = vec![val(path)];
+                item.extend(node);
+                tuple(item)
+            })
+            .collect(),
+    ));
+    tuple(items)
+}
+
+/// The containers of an entry in `/site`: the site, which acquires, and
+/// the root, where Anonymous may view.
+fn site_chain() -> Vec<(&'static str, Vec<Val>)> {
+    vec![
+        ("/site", node("", &[], &[])),
+        ("", node("t", &["Anonymous", "Manager"], &[])),
+    ]
+}
+
+/// The inputs of the folder, where `principal` has the local role Reader.
+fn folder(principal: &str) -> Val {
+    inputs(
+        node(
+            "t",
+            &["Editor", "Manager", "Reader"],
+            &[(principal, "Reader")],
+        ),
+        site_chain(),
+    )
+}
+
+/// The tokens of a public row.
+fn public() -> Vec<String> {
+    vec!["Anonymous".to_owned()]
+}
+
+/// The tokens of a row in the folder, where `principal` is a Reader.
+fn private(principal: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = ["Editor", "Manager", "Reader"]
+        .iter()
+        .map(|t| (*t).to_owned())
+        .collect();
+    tokens.push(format!("user:{principal}"));
+    tokens.sort();
+    tokens
+}
+
+/// A gate in the hook before the refresh of the labels. Once armed, the
+/// thread of the holder waits in it until the test opens it, or `WAIT`
+/// passes.
+#[derive(Default)]
+struct Gate {
+    /// Armed, and reached since the arm.
+    state: Mutex<(bool, bool)>,
+    changed: Condvar,
+}
+
+impl Gate {
+    fn pass(&self) {
+        let deadline = Instant::now() + WAIT;
+        let mut state = self.state.lock().unwrap();
+        if !state.0 {
+            return;
+        }
+        state.1 = true;
+        self.changed.notify_all();
+        while state.0 && Instant::now() < deadline {
+            state = self.changed.wait_timeout(state, WAIT).unwrap().0;
+        }
+    }
+
+    fn arm(&self) {
+        *self.state.lock().unwrap() = (true, false);
+    }
+
+    /// Wait until the thread of the holder is in the gate.
+    fn reached(&self) -> bool {
+        let deadline = Instant::now() + WAIT;
+        let mut state = self.state.lock().unwrap();
+        while !state.1 && Instant::now() < deadline {
+            state = self.changed.wait_timeout(state, WAIT).unwrap().0;
+        }
+        state.1
+    }
+
+    fn open(&self) {
+        self.state.lock().unwrap().0 = false;
+        self.changed.notify_all();
+    }
+}
+
+/// Opens the gate at its drop, so a failed test does not keep the thread
+/// of the holder in it.
+struct Opens(Arc<Gate>);
+
+impl Drop for Opens {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
+
+/// Start the mirrors of `store`, with the index holder, whose indexes are
+/// in the Qdrant of `client`. The holder passes `gate` before each refresh
+/// of the labels, and records the way of each search in `ways`.
+fn start_mirrors(
+    store: &Arc<Store>,
+    dir: &Path,
+    client: &Client,
+    gate: &Arc<Gate>,
+    ways: &Arc<Mutex<Vec<Way>>>,
+) -> Mirrors {
+    let weak = Arc::downgrade(store);
+    let open: zoe_catalog::Opener = Arc::new(move || weak.upgrade().map(|s| s as Arc<dyn Reads>));
+    let observe: Observe = {
+        let ways = Arc::clone(ways);
+        Arc::new(move |observed| {
+            if let Observation::Answered(way, _) = observed {
+                ways.lock().unwrap().push(way);
+            }
+        })
+    };
+    let gate = Arc::clone(gate);
+    let config = Config {
+        wait: WAIT,
+        hooks: Hooks {
+            before_relabel: Some(Arc::new(move |_| gate.pass())),
+            ..Hooks::default()
+        },
+        vectors: Some(HolderConfig {
+            dir: Some(dir.to_owned()),
+            external: Some(client.externals()),
+            observe: Some(observe),
+            ..HolderConfig::default()
+        }),
+        ..Config::default()
+    };
+    Mirrors::start(open, store.last_transaction().0, config)
+}
+
+/// The tokens of each point of the collection of the index, with its rid.
+fn payload_tokens(fixture: &Fixture) -> Vec<(i32, Vec<String>)> {
+    let collection = fixture.client().collection(&id());
+    let mut out = Vec::new();
+    let mut offset: Option<PointId> = None;
+    loop {
+        let mut request = ScrollPointsBuilder::new(collection.clone())
+            .limit(1_000)
+            .with_payload(true)
+            .with_vectors(false);
+        if let Some(offset) = offset.take() {
+            request = request.offset(offset);
+        }
+        let page = fixture.raw(move |c| async move { c.scroll(request).await });
+        for point in &page.result {
+            let Some(rid) = point.payload.get("rid").and_then(Value::as_integer) else {
+                continue;
+            };
+            let tokens = point
+                .payload
+                .get("tokens")
+                .and_then(Value::as_list)
+                .map(|list| list.iter().filter_map(Value::as_str).cloned().collect())
+                .unwrap_or_default();
+            out.push((rid as i32, tokens));
+        }
+        match page.next_page_offset {
+            Some(next) => offset = Some(next),
+            None => break,
+        }
+    }
+    out
+}
+
+/// Wait until the collection holds `rids` rids, and each point carries the
+/// tokens that `want` gives to its rid.
+fn wait_payload(fixture: &Fixture, rids: usize, want: impl Fn(i32) -> Vec<String>, what: &str) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let points = payload_tokens(fixture);
+        let held: HashSet<i32> = points.iter().map(|(rid, _)| *rid).collect();
+        let wrong = points.iter().find(|(rid, tokens)| *tokens != want(*rid));
+        if held.len() == rids && wrong.is_none() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: {} rids of {rids}, the point {wrong:?}",
+            held.len()
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The plan of a page of `principal`: the security clause with the tokens
+/// of the principal, and the vector clause with the seed `TWIN`.
+fn principal_plan(principal: &str) -> Wire {
+    let s = |v: &str| Wire::Str(v.into());
+    let map =
+        |items: Vec<(&str, Wire)>| Wire::Map(items.into_iter().map(|(k, v)| (s(k), v)).collect());
+    let security = map(vec![
+        ("k", s("v")),
+        ("i", s(SECURITY)),
+        (
+            "q",
+            Wire::Array(vec![s("Anonymous"), s(&format!("user:{principal}"))]),
+        ),
+        ("and", Wire::Bool(false)),
+        ("r", Wire::Nil),
+        ("not", Wire::Array(vec![])),
+    ]);
+    let vector = map(vec![
+        ("k", s("e")),
+        ("i", s(INDEX)),
+        ("q", Wire::Nil),
+        ("seed", Wire::Int(i64::from(TWIN))),
+        ("m", s("vector")),
+        ("n", Wire::Int(10)),
+        ("ps", Wire::Int(0)),
+        ("c", Wire::Nil),
+        ("st", Wire::Nil),
+    ]);
+    map(vec![
+        ("c", Wire::Array(vec![security, vector])),
+        ("s", Wire::Array(vec![])),
+        ("l", Wire::Nil),
+        ("bs", Wire::Int(0)),
+        ("bz", Wire::Nil),
+        ("cols", Wire::Nil),
+        ("rn", Wire::Int(10)),
+    ])
+}
+
+/// The rids of the page of `principal` at `tid`. The search takes the way
+/// of the hints and the check.
+fn page_of(mirrors: &Mirrors, ways: &Mutex<Vec<Way>>, tid: u64, principal: &str) -> Vec<i32> {
+    ways.lock().unwrap().clear();
+    let reply = mirrors
+        .query_wire(CATALOG, tid + 1, &principal_plan(principal))
+        .expect("a plan of the right form")
+        .expect("an answer, not a fallback");
+    assert_eq!(reply.error, None, "{principal}: no error");
+    assert_eq!(
+        *ways.lock().unwrap(),
+        vec![Way::Tokens],
+        "{principal}: the way of the hints and the check"
+    );
+    reply.rids
+}
+
+#[test]
+fn a_point_carries_the_tokens_of_its_row_and_a_change_of_security_reaches_it_at_the_next_step() {
+    let _watch = watchdog();
+    let fixture = Fixture::new("security");
+    let dir = fresh_dir("qdrant-security");
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    let mut rng = Rng(7);
+    let space = Space::new(&mut rng, 16, 4);
+
+    // The catalog: the public rows in the site, and the folder, where
+    // alice is a Reader, with its documents.
+    let mut model = CatalogModel::new(CATALOG, &[(SECURITY, IndexKind::Security)], &[]);
+    for rid in 1..=PUBLIC {
+        let entry = inputs(node("", &[], &[]), site_chain());
+        model.catalog(rid, &format!("/site/item-{rid}"), &[(SECURITY, entry)]);
+    }
+    model.catalog(FOLDER, "/site/folder", &[(SECURITY, folder("alice"))]);
+    for rid in PRIVATE {
+        let entry = inputs(node("", &[], &[]), Vec::new());
+        model.catalog(
+            rid,
+            &format!("/site/folder/doc-{rid}"),
+            &[(SECURITY, entry)],
+        );
+    }
+    testing::commit(&store, &model.records(), &[model.key()], &[]).unwrap();
+    commit(&store, &[Write::Policy(POLICY)]);
+    follower_done(&store, POLICY);
+    let rids: Vec<i32> = PRIVATE.chain(PUBLIC_TEXTS).collect();
+    let texts: Vec<String> = rids.iter().map(|rid| words(*rid, 1)).collect();
+    let ops: Vec<TextOp<'_>> = rids
+        .iter()
+        .zip(&texts)
+        .map(|(rid, text)| TextOp::Set {
+            index: INDEX,
+            rid: *rid,
+            language: "en",
+            text,
+        })
+        .collect();
+    let mut settings = CatalogSettings::default();
+    settings
+        .indexes
+        .insert(INDEX.into(), IndexSettings::enhanced(&["en"]));
+    let t1 = testing::commit_text(&store, CATALOG, &ops, Some(&settings), false).unwrap();
+    let doc = vec![space.vector(&mut rng)];
+    for rid in &rids {
+        let vectors = match *rid {
+            DOC | TWIN => doc.clone(),
+            _ => space.passages(&mut rng),
+        };
+        put(&store, *rid, t1, &vectors);
+    }
+
+    let gate = Arc::new(Gate::default());
+    let ways: Arc<Mutex<Vec<Way>>> = Arc::default();
+    let mirrors = start_mirrors(&store, dir.path(), &fixture.client(), &gate, &ways);
+    let opens = Opens(Arc::clone(&gate));
+    let applied = |tid: u64| {
+        mirrors.wait_for(CATALOG, WAIT, |s| {
+            s.is_some_and(|s| s.state == "ready" && s.applied.is_some_and(|a| a >= tid))
+        })
+    };
+    assert!(applied(t1), "the mirror holds {t1:#x}");
+    let holder = mirrors.vectors().expect("the index holder");
+    assert!(
+        holder.wait_for(WAIT, |counts| counts
+            .iter()
+            .any(|c| c.state == "ready" && c.tid >= t1 && c.rids == rids.len())),
+        "the index loads: {:?}",
+        holder.counts()
+    );
+
+    // A point carries the tokens of its rid.
+    let at_t1 = |rid: i32| {
+        if PRIVATE.contains(&rid) {
+            private("alice")
+        } else {
+            public()
+        }
+    };
+    wait_payload(&fixture, rids.len(), at_t1, "the tokens of the load");
+    let page = page_of(&mirrors, &ways, t1, "alice");
+    assert_eq!(page.first(), Some(&DOC), "alice may view the document");
+    let page = page_of(&mirrors, &ways, t1, "bob");
+    assert!(
+        page.iter().all(|rid| !PRIVATE.contains(rid)),
+        "bob may not view the folder: {page:?}"
+    );
+
+    // A commit gives the local role of alice in the folder to bob. Only
+    // the record of the folder changes: the documents in it take their
+    // tokens from it.
+    gate.arm();
+    model.catalog(FOLDER, "/site/folder", &[(SECURITY, folder("bob"))]);
+    let t2 = testing::commit(&store, &model.records(), &[], &[]).unwrap();
+    mirrors.committed(t2);
+    assert!(
+        gate.reached(),
+        "the holder refreshes the labels after its step"
+    );
+    assert!(applied(t2), "the mirror holds {t2:#x}");
+
+    // Before the refresh, the payload still gives the documents to alice.
+    // The check against the rows of the plan keeps them out of her page.
+    for (rid, tokens) in payload_tokens(&fixture) {
+        assert_eq!(tokens, at_t1(rid), "rid {rid} before the refresh");
+    }
+    let page = page_of(&mirrors, &ways, t2, "alice");
+    assert!(
+        page.iter().all(|rid| !PRIVATE.contains(rid)),
+        "alice lost the role, before the refresh: {page:?}"
+    );
+
+    // The refresh writes the new tokens of each document in the folder.
+    gate.open();
+    let at_t2 = |rid: i32| {
+        if PRIVATE.contains(&rid) {
+            private("bob")
+        } else {
+            public()
+        }
+    };
+    wait_payload(&fixture, rids.len(), at_t2, "the tokens of the refresh");
+    let page = page_of(&mirrors, &ways, t2, "alice");
+    assert!(
+        page.iter().all(|rid| !PRIVATE.contains(rid)),
+        "alice lost the role, after the refresh: {page:?}"
+    );
+    let page = page_of(&mirrors, &ways, t2, "bob");
+    assert_eq!(page.first(), Some(&DOC), "bob gained the role");
+    assert!(
+        holder
+            .counts()
+            .iter()
+            .all(|c| c.state == "ready" && c.tid == t2),
+        "the index stays at {t2:#x}: {:?}",
+        holder.counts()
+    );
+    drop(opens);
+    mirrors.stop();
 }
