@@ -9,6 +9,25 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+# The `retry-after` of an answer in the form of an HTTP date.
+httpdate = "1"
+# The guard of the logs of the HTTP client (ADR 0072, section 2): ureq and
+# ureq-proto log the head of a request, its authorization header too, at
+# TRACE. These features remove every call of the `log` macros below DEBUG
+# from each build that links this crate, whatever the filter of a logger.
+log = { version = "0.4", features = ["max_level_debug", "release_max_level_debug"] }
+rustls.workspace = true
+rustls-native-certs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# The blocking HTTP client of the endpoint. It needs no async runtime, and
+# the code gives it the ring provider of rustls and a resolver.
+ureq = { version = "~3.5.2", default-features = false, features = ["rustls-no-provider"] }
+xxhash-rust.workspace = true
+
+[dev-dependencies]
+log = "0.4"
+serde_json.workspace = true
 
 [lints]
 workspace = true

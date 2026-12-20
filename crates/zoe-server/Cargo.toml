@@ -66,6 +66,9 @@ zoe-catalog = { workspace = true, features = ["text"] }
 # build (ADR 0068).
 rmpv.workspace = true
 zoe-pickle.workspace = true
+# The embedding provider of each store of `zoe serve` (ADR 0072). It has
+# no async runtime.
+zoe-vectors.workspace = true
 libc = { workspace = true, optional = true }
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-otlp = { workspace = true, optional = true }
