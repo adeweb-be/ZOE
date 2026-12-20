@@ -25,12 +25,12 @@ use crate::fsutil::{CHUNK, io_error};
 use crate::walk::{each_durable_row, each_kept, each_mark};
 
 /// The first 8 bytes of a dump file: the name of the format, then its
-/// version, 4. A restore refuses a file with other bytes there.
-pub(super) const MAGIC: &[u8; 8] = b"ZOEDUMP\x04";
+/// version, 5. A restore refuses a file with other bytes there.
+pub(super) const MAGIC: &[u8; 8] = b"ZOEDUMP\x05";
 
-/// The versions before 4 that a reader names when it refuses them: 2 and
-/// 3. A dump of version 1 is a file that is not a dump.
-const OLD_VERSIONS: [u8; 2] = [2, 3];
+/// The versions before 5 that a reader names when it refuses them: 2, 3
+/// and 4. A dump of version 1 is a file that is not a dump.
+const OLD_VERSIONS: [u8; 3] = [2, 3, 4];
 
 /// The length of the header: the magic, then two tids.
 pub(super) const HEADER: usize = 24;
@@ -62,6 +62,8 @@ const TEXT: u8 = b'X';
 const UNINDEX: u8 = b'Y';
 /// The tag of a clear delta.
 const CLEAR: u8 = b'C';
+/// The tag of a vector of a passage of a text delta.
+const VECTOR: u8 = b'V';
 /// The tag of the end of the file. The hash follows it.
 const END: u8 = b'E';
 
@@ -294,9 +296,30 @@ pub(super) fn write_dump(
             }
             report.records += 1;
         }
-        for delta in store.text_deltas_at(txn.tid)? {
-            out.delta(&delta)?;
+        let deltas = store.text_deltas_at(txn.tid)?;
+        for delta in &deltas {
+            out.delta(delta)?;
             report.deltas += 1;
+        }
+        // The vectors of the text deltas come after the deltas, in the key
+        // order of `vectors`: the deltas are in the key order of
+        // `text_deltas`, and the rows of each delta in their key order.
+        for delta in &deltas {
+            let (Some(rid), Some(_)) = (delta.rid, &delta.text) else {
+                continue;
+            };
+            for model in store.delta_vectors(delta.catalog, &delta.index, rid, txn.tid)? {
+                for (number, row) in (0u32..).zip(&model.rows) {
+                    out.put(&[VECTOR])?;
+                    out.put(&delta.catalog.0.to_be_bytes())?;
+                    out.bytes(delta.index.as_bytes())?;
+                    out.put(&rid.to_be_bytes())?;
+                    out.bytes(model.model.as_bytes())?;
+                    out.put(&number.to_be_bytes())?;
+                    out.bytes(&row.payload)?;
+                    report.vectors += 1;
+                }
+            }
         }
         report.transactions += 1;
     }
@@ -468,6 +491,8 @@ pub(super) enum Entry {
     },
     /// A delta of the transaction before it.
     Delta(TextDelta),
+    /// A vector of a text delta of the transaction before it.
+    Vector(DumpedVector),
     /// The end of the file. The hash matches.
     End,
 }
@@ -481,6 +506,19 @@ pub(super) struct Head {
     pub(super) records: u64,
 }
 
+/// The entry of one vector in a dump file: one row of `vectors` of a text
+/// delta of its transaction.
+pub(super) struct DumpedVector {
+    pub(super) catalog: Oid,
+    pub(super) index: String,
+    pub(super) rid: i32,
+    pub(super) model: String,
+    /// The payload of the row, byte for byte. The reader checks that the
+    /// rows of one delta and one model follow each other with the
+    /// numbers 0 to n − 1.
+    pub(super) payload: Vec<u8>,
+}
+
 /// Where a reader is in a dump file.
 #[derive(Clone, Copy)]
 enum State {
@@ -489,8 +527,8 @@ enum State {
     Sequences,
     /// Inside a transaction: `left` records follow, after the oid `oid`.
     Records { left: u64, oid: Option<Oid> },
-    /// After the records of a transaction: its deltas, or the next
-    /// transaction.
+    /// After the records of a transaction: its deltas, its vectors, or
+    /// the next transaction.
     Transactions,
     /// After the end.
     Ended,
@@ -534,6 +572,15 @@ pub(super) struct DumpReader {
     /// The key without its tid of the last delta of the transaction, in
     /// `text_deltas`.
     delta_key: Option<Vec<u8>>,
+    /// The keys without their tid of the text deltas of the transaction,
+    /// in their order: the delta of each vector is one of them.
+    texts: Vec<Vec<u8>>,
+    /// The place in `texts` of the delta of the last vector.
+    text_at: usize,
+    /// The key without its tid and its number of the last vector of the
+    /// transaction, and its number. After the first vector, no delta
+    /// comes.
+    vector_key: Option<(Vec<u8>, u32)>,
 }
 
 impl DumpReader {
@@ -573,6 +620,9 @@ impl DumpReader {
             mark: None,
             kept: None,
             delta_key: None,
+            texts: Vec::new(),
+            text_at: 0,
+            vector_key: None,
         };
         let mut header = [0; HEADER];
         reader.exact(&mut header, "the header")?;
@@ -619,7 +669,10 @@ impl DumpReader {
             (MARK, State::Sequences) => self.mark(at),
             (KEPT | KEPT_BLOB, State::Sequences) => self.kept(tag, at),
             (TRANSACTION, State::Sequences | State::Transactions) => self.transaction(at),
-            (TEXT | UNINDEX | CLEAR, State::Transactions) => self.delta(tag, at),
+            (TEXT | UNINDEX | CLEAR, State::Transactions) if self.vector_key.is_none() => {
+                self.delta(tag, at)
+            }
+            (VECTOR, State::Transactions) => self.vector(at),
             (END, State::Sequences | State::Transactions) => self.end(),
             _ => Err(self.damaged(format!("an unexpected tag {tag:#04x} at offset {at}"))),
         }
@@ -639,6 +692,9 @@ impl DumpReader {
         }
         self.tid = tid;
         self.delta_key = None;
+        self.texts.clear();
+        self.text_at = 0;
+        self.vector_key = None;
         let user = self.field("a user")?;
         let description = self.field("a description")?;
         let extension = self.field("an extension")?;
@@ -837,12 +893,75 @@ impl DumpReader {
             let reason = format!("the deltas are not in key order at offset {at}");
             return Err(self.damaged(reason));
         }
+        if tag == TEXT {
+            self.texts.push(key.clone());
+        }
         self.delta_key = Some(key);
         Ok(Entry::Delta(TextDelta {
             catalog,
             index,
             rid,
             text,
+        }))
+    }
+
+    /// Read a vector, after its tag at offset `at`. The vectors of a
+    /// transaction come after its deltas, in the key order of `vectors`.
+    /// The delta of each vector is a text delta of the transaction, and
+    /// the rows of one delta and one model have the numbers 0 to n − 1.
+    fn vector(&mut self, at: u64) -> Result<Entry, Error> {
+        let catalog = Oid(self.u64("a vector")?);
+        let index = self.text_field("the index id of a vector", at)?;
+        let mut rid = [0; 4];
+        self.exact(&mut rid, "a vector")?;
+        let rid = i32::from_be_bytes(rid);
+        let model = self.text_field("the model id of a vector", at)?;
+        let number = self.u32("a vector")?;
+        let payload = self.field("the payload of a vector")?;
+        if index.is_empty() || index.len() > 255 || model.is_empty() || model.len() > 255 {
+            let reason = format!("the vector at offset {at} has an id of a bad length");
+            return Err(self.damaged(reason));
+        }
+        // The key of the delta in `text_deltas`, without its tid, as for a
+        // delta. All the vectors of a transaction have its tid, so the key
+        // order of `vectors` is the order of this key, then of the model.
+        let mut delta = catalog.0.to_be_bytes().to_vec();
+        delta.push(index.len() as u8);
+        delta.extend_from_slice(index.as_bytes());
+        delta.extend_from_slice(&((rid as u32) ^ 0x8000_0000).to_be_bytes());
+        while self
+            .texts
+            .get(self.text_at)
+            .is_some_and(|text| *text < delta)
+        {
+            self.text_at += 1;
+        }
+        if self.texts.get(self.text_at) != Some(&delta) {
+            let reason = format!(
+                "the vector at offset {at} is not of a text delta of its transaction, \
+                 or not in key order"
+            );
+            return Err(self.damaged(reason));
+        }
+        let mut key = delta;
+        key.push(model.len() as u8);
+        key.extend_from_slice(model.as_bytes());
+        let next = match &self.vector_key {
+            Some((last, n)) if *last == key => n.checked_add(1),
+            Some((last, _)) if *last > key => None,
+            _ => Some(0),
+        };
+        if next != Some(number) {
+            let reason = format!("the vectors are not in key order at offset {at}");
+            return Err(self.damaged(reason));
+        }
+        self.vector_key = Some((key, number));
+        Ok(Entry::Vector(DumpedVector {
+            catalog,
+            index,
+            rid,
+            model,
+            payload,
         }))
     }
 
@@ -922,6 +1041,12 @@ impl DumpReader {
         let mut buf = [0; 1];
         self.exact(&mut buf, what)?;
         Ok(buf[0])
+    }
+
+    fn u32(&mut self, what: &str) -> Result<u32, Error> {
+        let mut buf = [0; 4];
+        self.exact(&mut buf, what)?;
+        Ok(u32::from_be_bytes(buf))
     }
 
     fn u64(&mut self, what: &str) -> Result<u64, Error> {

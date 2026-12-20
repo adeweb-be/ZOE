@@ -340,6 +340,9 @@ fn to_data_fs(
     if report.windows > 0 {
         eprintln!("{}", windows_warning(report.windows));
     }
+    if report.vectors > 0 {
+        eprintln!("{}", vectors_warning(report.vectors));
+    }
     if !moved.is_empty() {
         eprintln!("{}", forced_warning(&moved));
     }
@@ -493,6 +496,15 @@ fn windows_warning(windows: u64) -> String {
 }
 
 /// Return the warning of a conversion into a `Data.fs` that leaves out
+/// `vectors` vectors of the passages of the text deltas.
+fn vectors_warning(vectors: u64) -> String {
+    format!(
+        "warning: the Data.fs leaves out {vectors} vectors of the passages of the texts: \
+         a Data.fs holds no vector."
+    )
+}
+
+/// Return the warning of a conversion into a `Data.fs` that leaves out
 /// `messages` messages of the outbox that a live consumer did not pass.
 fn messages_warning(messages: u64) -> String {
     format!(
@@ -579,6 +591,14 @@ fn write_report(
             report.windows
         )?;
         writeln!(out, "  {}", windows_warning(report.windows))?;
+    }
+    if report.vectors > 0 {
+        writeln!(
+            out,
+            "  left out      {} vectors: a Data.fs holds no vector",
+            report.vectors
+        )?;
+        writeln!(out, "  {}", vectors_warning(report.vectors))?;
     }
     if !moved.is_empty() {
         writeln!(

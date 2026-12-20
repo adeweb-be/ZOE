@@ -7,10 +7,10 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use zoe_core::crypt::WrappingKey;
-use zoe_core::{Mark, Options, RestoredKept, Store, TextDelta, Tid, Txn, ZoeError};
+use zoe_core::{Mark, Oid, Options, RestoredKept, Store, TextDelta, Tid, Txn, ZoeError};
 
 use super::chain::{DumpFile, Kind, chain};
-use super::dump::{DumpReader, Entry, Head, check_hash};
+use super::dump::{DumpReader, DumpedVector, Entry, Head, check_hash};
 use crate::Error;
 use crate::fsutil::{create_dirs, exists, io_error, parent, sibling, sync_dir};
 
@@ -56,6 +56,11 @@ pub struct Restored {
     /// The kept revisions of the last dump that the restore wrote. A kept
     /// revision whose record an earlier dump holds is that record.
     pub kept: u64,
+    /// The rows of `vectors` that the restore wrote.
+    pub vectors: u64,
+    /// The rows of `vectors` of the dumps that a restore into an encrypted
+    /// store left out: an encrypted store holds no vector.
+    pub vectors_left_out: u64,
     /// The last tid of the last dump.
     pub last_tid: Tid,
 }
@@ -67,7 +72,11 @@ pub struct Restored {
 /// under its own tid, with its records and its blobs. It checks the BLAKE3
 /// hash of each blob. Each sequence restarts at or above its end in the
 /// dumps. It writes the durable rows, the marks and the kept revisions of
-/// the last dump, which holds each of them as the store held it.
+/// the last dump, which holds each of them as the store held it. It puts
+/// the vectors of the text deltas of each transaction after the commit of
+/// that transaction, byte for byte, with `Store::vector_restore`: one put
+/// for each delta and model. A restore into an encrypted store leaves the
+/// vectors out and counts them.
 ///
 /// `target` must not exist, or be an empty directory on the filesystem of
 /// its parent: a directory that holds a store or other files, or a mount
@@ -218,6 +227,8 @@ fn build(
         deltas: 0,
         marks: 0,
         kept: 0,
+        vectors: 0,
+        vectors_left_out: 0,
         last_tid: Tid::ZERO,
     };
     let mut names = BTreeSet::new();
@@ -234,6 +245,10 @@ fn build(
         let mut marks = Marks::default();
         // The restore transaction whose deltas the reader can still give.
         let mut open: Option<Txn<&Store>> = None;
+        // The tid of the last transaction, and the rows of the vectors of
+        // one of its deltas and one model that wait for their put.
+        let mut tid = Tid::ZERO;
+        let mut vectors = Vectors::default();
         loop {
             match reader.next()? {
                 Entry::Sequence { name, end } => {
@@ -273,6 +288,8 @@ fn build(
                 Entry::Transaction(head) => {
                     marks.write(&store, &mut report)?;
                     commit(open.take(), &mut report)?;
+                    vectors.put(&store, tid, &mut report)?;
+                    tid = head.tid;
                     open = Some(restore_txn(&store, &mut reader, &head, &mut report)?);
                 }
                 Entry::Delta(delta) => match open.as_mut() {
@@ -284,12 +301,20 @@ fn build(
                         return Err(reader.damaged("a delta outside a transaction".to_owned()));
                     }
                 },
+                // The vectors come after the deltas of their transaction.
+                // The put of a vector checks its delta in the store, so the
+                // transaction commits at its first vector.
+                Entry::Vector(vector) => {
+                    commit(open.take(), &mut report)?;
+                    vectors.add(&store, tid, vector, &mut report)?;
+                }
                 Entry::Record { .. } => {
                     return Err(reader.damaged("a record outside a transaction".to_owned()));
                 }
                 Entry::End => {
                     marks.write(&store, &mut report)?;
                     commit(open.take(), &mut report)?;
+                    vectors.put(&store, tid, &mut report)?;
                     break;
                 }
             }
@@ -302,6 +327,53 @@ fn build(
     store.kv_restore_durable(&rows)?;
     report.durable_rows = rows.len() as u64;
     Ok(report)
+}
+
+/// The rows of the vectors of one text delta and one model that wait for
+/// their put. The reader checks that the rows of one delta and one model
+/// follow each other, with the numbers 0 to n − 1.
+#[derive(Default)]
+struct Vectors {
+    /// The catalog, the index id, the rid and the model of the rows.
+    key: Option<(Oid, String, i32, String)>,
+    payloads: Vec<Vec<u8>>,
+}
+
+impl Vectors {
+    /// Add the row `vector` of the transaction `tid`. Put the rows of the
+    /// delta and the model before it first, when it starts another one.
+    fn add(
+        &mut self,
+        store: &Store,
+        tid: Tid,
+        vector: DumpedVector,
+        report: &mut Restored,
+    ) -> Result<(), Error> {
+        let key = (vector.catalog, vector.index, vector.rid, vector.model);
+        if self.key.as_ref() != Some(&key) {
+            self.put(store, tid, report)?;
+            self.key = Some(key);
+        }
+        self.payloads.push(vector.payload);
+        Ok(())
+    }
+
+    /// Put the rows that wait, in one put of the transaction `tid`. An
+    /// encrypted store takes no vector: the rows are left out and counted.
+    fn put(&mut self, store: &Store, tid: Tid, report: &mut Restored) -> Result<(), Error> {
+        let Some((catalog, index, rid, model)) = self.key.take() else {
+            return Ok(());
+        };
+        let rows = self.payloads.len() as u64;
+        if store.is_encrypted() {
+            report.vectors_left_out += rows;
+        } else {
+            store.vector_restore(catalog, &index, rid, tid, &model, &self.payloads)?;
+            report.vectors += rows;
+        }
+        self.payloads.clear();
+        Ok(())
+    }
 }
 
 /// The marks and the kept revisions that wait for their write.

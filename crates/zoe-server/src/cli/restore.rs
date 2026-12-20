@@ -120,8 +120,21 @@ fn write_report(
             ("deltas", &report.deltas),
             ("marks", &report.marks),
             ("kept", &report.kept),
+            ("vectors", &vectors(report)),
         ],
     )
+}
+
+/// Return the count of the vectors of a restore, with the vectors that a
+/// restore into an encrypted store left out.
+fn vectors(report: &Restored) -> String {
+    match report.vectors_left_out {
+        0 => report.vectors.to_string(),
+        left => format!(
+            "{} ({left} left out: an encrypted store holds no vector)",
+            report.vectors
+        ),
+    }
 }
 
 /// Return the time of `tid` in UTC, as `YYYY-MM-DD HH:MM:SS.mmm UTC`.
@@ -225,6 +238,8 @@ mod tests {
             deltas: 1,
             marks: 0,
             kept: 0,
+            vectors: 0,
+            vectors_left_out: 4,
             last_tid: Tid(0x10),
         };
         let mut out = Vec::new();
@@ -239,5 +254,9 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("  records       12\n"), "{text}");
+        assert!(
+            text.contains("  vectors       0 (4 left out: an encrypted store holds no vector)\n"),
+            "{text}"
+        );
     }
 }

@@ -90,6 +90,30 @@ pub struct LiveVectors {
     pub vectors: Vec<Vector>,
 }
 
+/// One row of `vectors` as the store holds it: the offsets and the
+/// encoding of its passage, and its payload byte for byte.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredVector {
+    /// The byte offset of the start of the passage.
+    pub start: u32,
+    /// The byte offset of the end of the passage.
+    pub end: u32,
+    /// The encoding of the components.
+    pub encoding: Encoding,
+    /// The payload of the row, as the row stores it.
+    pub payload: Vec<u8>,
+}
+
+/// The rows of one text delta for one model that `Store::delta_vectors`
+/// gives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeltaVectors {
+    /// The model id.
+    pub model: String,
+    /// The rows, in the order of their numbers from 0.
+    pub rows: Vec<StoredVector>,
+}
+
 /// What one call of `Store::vector_drop` did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VectorsDropped {
@@ -673,6 +697,167 @@ impl Store {
     /// fork tells it of its overlay.
     pub fn has_vectors(&self) -> Result<bool> {
         self.backend.has_vectors()
+    }
+
+    /// Return the rows of the text delta of `rid` in `index` of `catalog`
+    /// at `tid` for each model, in the key order of `vectors`: by model,
+    /// then by number (ADR 0071, section 10). Each row gives its payload
+    /// byte for byte. A dump reads the vectors of a delta with it.
+    ///
+    /// The call reads every row of the delta in one snapshot, so the rows
+    /// of one model always come from one put. A delta after the last tid
+    /// has none. It checks each row as `vectors` does: a frame that fails
+    /// its checksum, a payload that does not decode, a value that is not
+    /// finite, a missing number and a key out of its range raise
+    /// `CorruptVector`. An encoding that format 6 does not declare is
+    /// `Format`. A bad index id is `InvalidVector`.
+    pub fn delta_vectors(
+        &self,
+        catalog: Oid,
+        index: &str,
+        rid: i32,
+        tid: Tid,
+    ) -> Result<Vec<DeltaVectors>> {
+        check_index(index)?;
+        let delta = stored::delta_key(catalog, index, rid, tid)
+            .ok_or(ZoeError::InvalidVector("a key does not encode"))?;
+        if tid > self.last_transaction() {
+            return Ok(Vec::new());
+        }
+        let to = after(&delta).map_or(Unbounded, Excluded);
+        let rows = self.backend.vector_rows(
+            Included(&delta),
+            to.as_ref().map(Vec::as_slice),
+            usize::MAX,
+        )?;
+        let frames = self.backend.frames();
+        let mut models: Vec<DeltaVectors> = Vec::new();
+        for (key, bytes) in &rows {
+            let Some(parsed) = stored::split_key(key).filter(|parsed| parsed.delta == delta) else {
+                // A key outside the scan, which a damaged page gives.
+                let (model, number) = models.last().map_or(("", 0), |last| {
+                    (last.model.as_str(), last.rows.len() as u32)
+                });
+                return Err(corrupt(&delta, model, number));
+            };
+            let model = parsed.model;
+            if models.last().is_none_or(|last| last.model != model) {
+                models.push(DeltaVectors {
+                    model: model.to_owned(),
+                    rows: Vec::new(),
+                });
+            }
+            let group = models.last_mut().expect("a model is open");
+            let number = group.rows.len() as u32;
+            // A missing row is not the key of the next number.
+            if parsed.number != number {
+                return Err(corrupt(&delta, model, number));
+            }
+            let frame = frames
+                .decode(KeySpace::Vectors, key, bytes)
+                .map_err(|e| e.or_damaged("a vector", corrupt(&delta, model, number)))?;
+            let vector = match stored::decode_payload(&frame.data) {
+                Ok(vector) => vector,
+                Err(PayloadError::Encoding(byte)) => {
+                    return Err(ZoeError::Format(format!(
+                        "a vector: the encoding {byte} is one that this build cannot read"
+                    )));
+                }
+                Err(PayloadError::Corrupt(_)) => return Err(corrupt(&delta, model, number)),
+            };
+            group.rows.push(StoredVector {
+                start: vector.start,
+                end: vector.end,
+                encoding: vector.components.encoding(),
+                payload: frame.data.into_owned(),
+            });
+        }
+        Ok(models)
+    }
+
+    /// Put the stored payloads `payloads` as the rows of the text delta of
+    /// `rid` in `index` of `catalog` at `tid` for `model`, in place of its
+    /// rows of the delta and the model (ADR 0071, section 10). `zoe
+    /// restore` gives back the rows of a dump with it.
+    ///
+    /// The call is the put of `vector_put` with stored payloads: it writes
+    /// each payload byte for byte as the row with the next number from 0,
+    /// and encodes no component again. It checks each payload as a read
+    /// does: a payload that does not decode, a value that is not finite and
+    /// an encoding that format 6 does not declare are `InvalidVector`. The
+    /// rows must have one encoding, one dimension and starts that
+    /// increase, else the call fails with `InvalidVector`. Then the write
+    /// checks the delta and the offsets as a put does. Every other rule of
+    /// `vector_put` holds: one backend write with no sync, `ReadOnly`,
+    /// `Unsupported` on an encrypted store and `QuotaExceeded` before any
+    /// read, `NoDelta`, `CorruptText`, and a model id of 1 to 255 bytes.
+    pub fn vector_restore(
+        &self,
+        catalog: Oid,
+        index: &str,
+        rid: i32,
+        tid: Tid,
+        model: &str,
+        payloads: &[Vec<u8>],
+    ) -> Result<()> {
+        self.writable()?;
+        if self.is_encrypted() {
+            return Err(ZoeError::Unsupported("an encrypted store takes no vector"));
+        }
+        self.check_quota()?;
+        let (delta, prefix) = keys_of(catalog, index, rid, tid, model)?;
+        let mut offsets = Vec::with_capacity(payloads.len());
+        let mut shape = None;
+        for payload in payloads {
+            let vector = stored::decode_payload(payload).map_err(|error| match error {
+                PayloadError::Encoding(_) => ZoeError::InvalidVector(
+                    "a payload has an encoding that format 6 does not declare",
+                ),
+                PayloadError::Corrupt(_) => {
+                    ZoeError::InvalidVector("a payload breaks a rule of format 6")
+                }
+            })?;
+            let this = (vector.components.encoding(), vector.components.dimension());
+            if *shape.get_or_insert(this) != this {
+                return Err(ZoeError::InvalidVector(
+                    "the rows of a put have different encodings or dimensions",
+                ));
+            }
+            if offsets
+                .last()
+                .is_some_and(|&(start, _)| vector.start <= start)
+            {
+                return Err(ZoeError::InvalidVector(
+                    "the starts of the passages do not increase",
+                ));
+            }
+            offsets.push((vector.start, vector.end));
+        }
+        let frames = self.backend.frames();
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = payloads
+            .iter()
+            .zip(0u32..)
+            .map(|(payload, number)| {
+                let key = with_number(&prefix, number);
+                let frame = frames.encode(
+                    KeySpace::Vectors,
+                    &key,
+                    Tid::ZERO,
+                    payload,
+                    Compression::None,
+                );
+                (key, frame)
+            })
+            .collect();
+        self.backend.write_vectors(&VectorWrite::Put {
+            delta: &delta,
+            prefix: &prefix,
+            offsets: &offsets,
+            rows: &rows,
+            before_commit: None,
+        })?;
+        self.derivations.mark();
+        Ok(())
     }
 
     /// Check every row of `vectors`, for `zoe verify` (ADR 0071, section
