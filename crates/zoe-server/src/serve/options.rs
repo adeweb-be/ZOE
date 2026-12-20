@@ -244,6 +244,7 @@ pub struct ServeOptions {
     pub(super) admin_listen: Option<SocketAddr>,
     pub(super) mcp_listen: Option<SocketAddr>,
     pub(super) mcp_principal: Option<zoe_mcp::Principal>,
+    pub(super) mcp_answers_memory: usize,
     pub(super) feed_connections: NonZeroUsize,
     pub(super) scrub_interval: Duration,
     pub(super) scrub_rate: NonZeroU64,
@@ -300,6 +301,7 @@ impl ServeOptions {
             admin_listen: None,
             mcp_listen: None,
             mcp_principal: None,
+            mcp_answers_memory: defaults::MCP_ANSWERS_MEMORY,
             feed_connections: defaults::FEED_CONNECTIONS,
             scrub_interval: Duration::ZERO,
             scrub_rate: defaults::SCRUB_RATE,
@@ -375,6 +377,16 @@ impl ServeOptions {
     #[must_use]
     pub fn mcp_principal(mut self, principal: zoe_mcp::Principal) -> Self {
         self.mcp_principal = Some(principal);
+        self
+    }
+
+    /// Bound each answer cache of the MCP listener to `bytes` (ADR 0074,
+    /// section 11). A listener with a principal has one cache for each
+    /// storage with a catalog. 0 turns the caches and their tools off.
+    /// Without this call, the bound is 64 MiB.
+    #[must_use]
+    pub fn mcp_answers_memory(mut self, bytes: usize) -> Self {
+        self.mcp_answers_memory = bytes;
         self
     }
 

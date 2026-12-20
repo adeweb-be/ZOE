@@ -10,6 +10,13 @@
 //! and gets only the content tools. Without it, each session is the ops
 //! role.
 //!
+//! With a principal and [`HttpSettings::answers_memory`] above 0, each
+//! storage with a catalog gets an answer cache in memory, and the sessions
+//! get its tools `answer_lookup` and `answer_store`. [`Http::follow`]
+//! starts the follower of each cache: it follows the watch of the last
+//! published tid of the storage and drops the entries that cite an object
+//! that a commit wrote, through the gate.
+//!
 //! The tools, the prompts and the reads of the tail of all the sessions
 //! go through one gate: at most [`CALLS`](crate::CALLS) run at once, each
 //! on a thread of the blocking pool. A call past them waits for a place
@@ -42,6 +49,7 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::sync::CancellationToken;
 
+use crate::answers::{Answers, Follower};
 use crate::gate::{CALLS, Gate};
 use crate::ops::Ops;
 use crate::principal::Principal;
@@ -70,6 +78,10 @@ pub struct HttpSettings {
     pub observer: Option<Arc<dyn Observer>>,
     /// The principal of every session, or `None` for the ops role.
     pub principal: Option<Principal>,
+    /// The most bytes of the entries of each answer cache. With a
+    /// principal and a bound above 0, each storage with a catalog has a
+    /// cache, and the sessions get its tools. 0 turns the caches off.
+    pub answers_memory: usize,
 }
 
 /// The MCP server over streamable HTTP of the open stores of a server.
@@ -78,6 +90,11 @@ pub struct Http {
     stop: CancellationToken,
     /// The gate of the work of all the storages.
     gate: Arc<Gate>,
+    /// The feed of the storages.
+    tail: Arc<dyn Tail>,
+    /// The follower of the answer cache of each storage that has one, with
+    /// the storage name.
+    followers: Vec<(String, Follower)>,
 }
 
 impl Http {
@@ -85,24 +102,47 @@ impl Http {
     /// `storages` holds one storage at least.
     pub fn new(storages: Vec<OpenStorage>, tail: Arc<dyn Tail>, settings: HttpSettings) -> Self {
         let gate = Gate::new(CALLS);
+        let cached = settings.principal.is_some() && settings.answers_memory > 0;
         let mut catalogs = Vec::with_capacity(storages.len());
+        let mut answers = Vec::with_capacity(storages.len());
+        let mut followers = Vec::new();
         let storages = storages
             .into_iter()
             .map(|storage| {
                 let ops = Ops::new(Target::Open(storage.store), Arc::clone(&gate));
+                let cache = match &storage.catalogs {
+                    Some(found) if cached => {
+                        let cache = Arc::new(Answers::new(
+                            storage.name.clone(),
+                            settings.answers_memory,
+                            settings.observer.clone(),
+                        ));
+                        let follower = Follower {
+                            cache: Arc::clone(&cache),
+                            target: Arc::clone(&ops.target),
+                            catalogs: Arc::clone(found),
+                            gate: Arc::clone(&gate),
+                        };
+                        followers.push((storage.name.clone(), follower));
+                        Some(cache)
+                    }
+                    _ => None,
+                };
                 catalogs.push(storage.catalogs);
+                answers.push(cache);
                 (storage.name, ops)
             })
             .collect();
         let content = Content {
             catalogs,
             principal: settings.principal,
+            answers,
         };
         let sessions = Sessions::new(settings.sessions, settings.keep_alive / 4);
         let shared = Shared::new(
             storages,
             content,
-            Some(tail),
+            Some(Arc::clone(&tail)),
             settings.observer,
             Some(sessions),
         );
@@ -123,6 +163,22 @@ impl Http {
             service,
             stop,
             gate,
+            tail,
+            followers,
+        }
+    }
+
+    /// Start the follower of each answer cache, as a task of the runtime
+    /// of the caller, which runs until the stop. Call it once, inside the
+    /// runtime. Without a cache, it starts nothing.
+    pub fn follow(&self) {
+        for (name, follower) in &self.followers {
+            // A storage whose feed does not run keeps its entries until
+            // the bound or a check drops them.
+            let Some(changes) = self.tail.watch(name) else {
+                continue;
+            };
+            tokio::spawn(follower.clone().run(changes, self.stop.clone()));
         }
     }
 
@@ -327,6 +383,7 @@ mod tests {
             any_host: false,
             observer: Some(observer),
             principal: None,
+            answers_memory: 0,
         };
         let http = Arc::new(Http::new(vec![storage], Arc::new(Feed(feed)), settings));
         let addr = listen(&server, Arc::clone(&http));

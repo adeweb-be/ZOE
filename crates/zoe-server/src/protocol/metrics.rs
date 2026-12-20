@@ -84,7 +84,15 @@
 //! - `zoe_mcp_denied_total{reason}`: the refusals of the MCP listener on
 //!   the storage (ADR 0074, section 13): `ops_tool`, an ops tool, a prompt
 //!   or the tail in a session with a principal; `filter`, a filter outside
-//!   the list; `not_visible`, a path whose row the principal does not see.
+//!   the list; `not_visible`, a path whose row the principal does not see;
+//!   `citation`, a citation of `answer_store` that does not hold.
+//! - `zoe_mcp_answers_total{outcome}`: the calls of the tools of the answer
+//!   cache of the storage, by outcome: `hit`, `miss`, `stale`,
+//!   `unavailable`, `stored`, `kept` and `refused`.
+//! - `zoe_mcp_answers_dropped_total`: the entries of the answer cache that
+//!   the follower or the bound dropped.
+//! - `zoe_mcp_answers_entries` and `zoe_mcp_answers_bytes`: the entries of
+//!   the answer cache and their bytes.
 //! - `zoe_vector_search_latency_seconds{backend, way}`: the time of the
 //!   vector side of each query, by backend and by the way that it took
 //!   (ADR 0073, section 10).
@@ -290,6 +298,15 @@ pub(crate) struct Metrics {
     mcp_calls: Mutex<BTreeMap<String, u64>>,
     /// The refusals of the MCP listener on the storage, by reason.
     mcp_denied: Mutex<BTreeMap<String, u64>>,
+    /// The calls of the tools of the answer cache, by outcome.
+    mcp_answers: Mutex<BTreeMap<String, u64>>,
+    /// The entries of the answer cache that the follower or the bound
+    /// dropped.
+    pub(crate) mcp_answers_dropped: AtomicU64,
+    /// The entries of the answer cache.
+    pub(crate) mcp_answers_entries: AtomicU64,
+    /// The bytes of the entries of the answer cache.
+    pub(crate) mcp_answers_bytes: AtomicU64,
     /// The time of the vector side of each query, by way.
     vector_latency: [Histogram; 6],
     /// The vector indexes of the store are in Qdrant.
@@ -373,6 +390,29 @@ impl Metrics {
     /// Return the refusals of each reason of the MCP listener.
     fn mcp_denied(&self) -> BTreeMap<String, u64> {
         self.mcp_denied
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Count a call of a tool of the answer cache with the outcome
+    /// `outcome`.
+    pub(crate) fn add_mcp_answer(&self, outcome: &str) {
+        let mut counts = self
+            .mcp_answers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match counts.get_mut(outcome) {
+            Some(count) => *count += 1,
+            None => {
+                counts.insert(outcome.to_owned(), 1);
+            }
+        }
+    }
+
+    /// Return the calls of the tools of the answer cache by outcome.
+    fn mcp_answers(&self) -> BTreeMap<String, u64> {
+        self.mcp_answers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -512,6 +552,10 @@ impl Default for Metrics {
             mcp_sessions: AtomicU64::new(0),
             mcp_calls: Mutex::new(BTreeMap::new()),
             mcp_denied: Mutex::new(BTreeMap::new()),
+            mcp_answers: Mutex::new(BTreeMap::new()),
+            mcp_answers_dropped: AtomicU64::new(0),
+            mcp_answers_entries: AtomicU64::new(0),
+            mcp_answers_bytes: AtomicU64::new(0),
             vector_latency: WAYS.map(|_| Histogram::new(SECONDS)),
             vector_qdrant: AtomicBool::new(false),
             vector_failures: Default::default(),
@@ -1100,6 +1144,40 @@ pub(crate) fn render(storages: &[Exported]) -> String {
             let _ = writeln!(out, "{name}{{{labels},reason=\"{reason}\"}} {n}");
         }
     }
+    let name = "zoe_mcp_answers_total";
+    head(
+        &mut out,
+        name,
+        "counter",
+        "The number of calls of the tools of the answer cache of the MCP listener on the storage, by outcome.",
+    );
+    for (storage, labels) in &storages {
+        for (outcome, n) in storage.metrics.mcp_answers() {
+            let outcome = escape(&outcome);
+            let _ = writeln!(out, "{name}{{{labels},outcome=\"{outcome}\"}} {n}");
+        }
+    }
+    scalar(
+        &mut out,
+        "zoe_mcp_answers_dropped_total",
+        "counter",
+        "The number of entries of the answer cache of the MCP listener on the storage that the follower or the bound dropped.",
+        &|s| get(&s.metrics.mcp_answers_dropped),
+    );
+    scalar(
+        &mut out,
+        "zoe_mcp_answers_entries",
+        "gauge",
+        "The number of entries of the answer cache of the MCP listener on the storage.",
+        &|s| get(&s.metrics.mcp_answers_entries),
+    );
+    scalar(
+        &mut out,
+        "zoe_mcp_answers_bytes",
+        "gauge",
+        "The bytes of the entries of the answer cache of the MCP listener on the storage.",
+        &|s| get(&s.metrics.mcp_answers_bytes),
+    );
     vectors(&mut out, &storages);
     out
 }
@@ -1263,11 +1341,21 @@ mod tests {
         one.metrics.add_mcp_call("history");
         one.metrics.add_mcp_call("history");
         one.metrics.add_mcp_denied("filter");
+        one.metrics.add_mcp_answer("hit");
+        one.metrics.add_mcp_answer("hit");
+        one.metrics.add_mcp_answer("stale");
+        one.metrics
+            .mcp_answers_dropped
+            .fetch_add(4, Ordering::Relaxed);
+        one.metrics.mcp_answers_entries.store(3, Ordering::Relaxed);
+        one.metrics
+            .mcp_answers_bytes
+            .store(9_000, Ordering::Relaxed);
         one.metrics
             .observe_vector(Observation::Answered(Way::Graph, 0.002));
         one.metrics.observe_vector(Observation::Failed("lag"));
         let text = render(&[one, exported("a\"b")]);
-        assert_eq!(text.matches("# TYPE ").count(), 48);
+        assert_eq!(text.matches("# TYPE ").count(), 52);
         assert!(text.contains("zoe_mcp_sessions 2\n"), "{text}");
         assert!(
             text.contains("zoe_mcp_calls_total{storage=\"1\",tool=\"history\"} 2\n"),
@@ -1277,6 +1365,16 @@ mod tests {
             text.contains("zoe_mcp_denied_total{storage=\"1\",reason=\"filter\"} 1\n"),
             "{text}"
         );
+        for line in [
+            "zoe_mcp_answers_total{storage=\"1\",outcome=\"hit\"} 2\n",
+            "zoe_mcp_answers_total{storage=\"1\",outcome=\"stale\"} 1\n",
+            "zoe_mcp_answers_dropped_total{storage=\"1\"} 4\n",
+            "zoe_mcp_answers_entries{storage=\"1\"} 3\n",
+            "zoe_mcp_answers_bytes{storage=\"1\"} 9000\n",
+            "zoe_mcp_answers_entries{storage=\"a\\\"b\"} 0\n",
+        ] {
+            assert!(text.contains(line), "{line}: {text}");
+        }
         assert!(
             text.contains(
                 "zoe_vector_search_latency_seconds_count{storage=\"1\",backend=\"builtin\",way=\"graph\"} 1\n"

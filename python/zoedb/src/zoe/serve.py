@@ -65,6 +65,7 @@ KEYS = (
     "mcp-principal",
     "mcp-principal-inactive",
     "mcp-principal-history",
+    "mcp-answers-memory",
     "feed-connections",
     "invalidation-queue-size",
     "invalidation-age",

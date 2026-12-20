@@ -117,3 +117,10 @@ Status: accepted. ADR 0074, sections 1, 2 and 14, decides it. It adds options, t
 2. **`zoe serve`.** `--mcp-principal TOKENS` (`ZOE_MCP_PRINCIPAL`, the key `mcp-principal`) gives the principal of each session of the MCP listener, and needs `--mcp-listen`. `--mcp-principal-inactive` (`ZOE_MCP_PRINCIPAL_INACTIVE`, `mcp-principal-inactive`) and `--mcp-principal-history` (`ZOE_MCP_PRINCIPAL_HISTORY`, `mcp-principal-history`) are booleans, false by default, and each needs `--mcp-principal`. The rule of a listener that is not on the loopback stays: TLS with a client CA.
 3. **The roles.** A session with a principal gets only the content tools `search`, `get_document`, `list_children` and `similar`. A session without one keeps the ops tools, the prompts and the tail, and gets the content tools as Anonymous when a storage has a registered catalog. `zoe mcp --path` gives no content tool.
 4. **The invariant.** "Every tool is read-only" of `zoe-mcp` becomes "no tool writes the store".
+
+## Amendment (ZOE-407): the bound of the answer cache
+
+Status: accepted. ADR 0074, sections 11 and 14, decides it. It adds one option of `zoe serve`, its twin and its key of the configuration file and of `<zoe-server>`. It changes no exit code, no report and no other option.
+
+1. **`zoe serve`.** `--mcp-answers-memory BYTES` (`ZOE_MCP_ANSWERS_MEMORY`, the key `mcp-answers-memory`) bounds each answer cache of the MCP listener, with the units of `--cache-size`, 64 MiB by default. A listener with `--mcp-principal` has one cache for each storage with a catalog, and its sessions get the tools `answer_lookup` and `answer_store`. 0 turns the caches and their tools off. A value that is not a byte size is a usage error.
+2. **The roles.** The ops role and `zoe mcp --server` have no cache, so their sessions list no tool of the cache.

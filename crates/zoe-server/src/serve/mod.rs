@@ -449,6 +449,7 @@ impl Server {
                     exported.clone(),
                     addr.ip().is_loopback(),
                     options.mcp_principal.clone(),
+                    options.mcp_answers_memory,
                 ));
                 runtime.spawn(mcp::serve(
                     listener,

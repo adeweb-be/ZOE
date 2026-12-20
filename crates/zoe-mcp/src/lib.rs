@@ -30,12 +30,20 @@
 //! Anonymous when a storage has a registered catalog. `--path` gives no
 //! content tool.
 //!
-//! The server runs as the user who starts the process. It offers no tool
-//! that writes, and it does not offer `pack` or `backup`.
+//! Inside `zoe serve`, a listener with a principal also gets the answer
+//! cache of each storage, in memory, with the tools `answer_lookup` and
+//! `answer_store` ([`HttpSettings::answers_memory`]). A lookup gives an
+//! answer only while each cited row, object and passage still holds at the
+//! last published tid.
+//!
+//! The server runs as the user who starts the process. No tool writes the
+//! store, and it does not offer `pack` or `backup`. `answer_store` writes
+//! the memory of the process only.
 //!
 //! An error of a tool is a tool result with `isError`. The session goes
 //! on.
 
+mod answers;
 mod content;
 mod gate;
 mod http;
@@ -63,6 +71,8 @@ use crate::ops::Ops;
 use crate::service::{Content, Service, Shared};
 use crate::target::{Link, Remote, Target};
 
+/// The lowest cosine of two questions for a hit of the answer cache.
+pub use crate::answers::THRESHOLD as ANSWER_THRESHOLD;
 pub use crate::content::{Catalogs, Pairs};
 pub use crate::gate::CALLS;
 pub use crate::http::{Http, HttpSettings, PATH};
@@ -103,9 +113,28 @@ pub trait Observer: Send + Sync + 'static {
     }
 
     /// A session got a refusal of the reason `reason` on the storage
-    /// `storage`: `ops_tool`, `filter` or `not_visible`.
+    /// `storage`: `ops_tool`, `filter`, `not_visible` or `citation`.
     fn denied(&self, storage: &str, reason: &str) {
         let _ = (storage, reason);
+    }
+
+    /// A tool of the answer cache of the storage `storage` gave the outcome
+    /// `outcome`: `hit`, `miss`, `stale`, `unavailable`, `stored`, `kept`
+    /// or `refused`.
+    fn answered(&self, storage: &str, outcome: &str) {
+        let _ = (storage, outcome);
+    }
+
+    /// The follower or the bound dropped `entries` entries of the answer
+    /// cache of the storage `storage`.
+    fn answers_dropped(&self, storage: &str, entries: u64) {
+        let _ = (storage, entries);
+    }
+
+    /// The answer cache of the storage `storage` now holds `entries`
+    /// entries of `bytes` bytes in all.
+    fn answers_held(&self, storage: &str, entries: u64, bytes: u64) {
+        let _ = (storage, entries, bytes);
     }
 }
 
@@ -232,6 +261,8 @@ fn serve_server(
     let content = Content {
         catalogs: vec![link.map(|link| Arc::new(link) as Arc<dyn Catalogs>)],
         principal,
+        // `zoe mcp --server` has no answer cache.
+        answers: Vec::new(),
     };
     serve_target_stdio(Target::Server(remote), name, content, tail)
 }
