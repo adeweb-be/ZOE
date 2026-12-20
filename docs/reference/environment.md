@@ -60,6 +60,7 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_MCP_PRINCIPAL` | `zoe serve` | the tokens of the principal of the MCP listener |
 | `ZOE_MCP_PRINCIPAL_INACTIVE` | `zoe serve` | the principal of the MCP listener sees inactive content |
 | `ZOE_MCP_PRINCIPAL_HISTORY` | `zoe serve` | the principal of the MCP listener reads older tids |
+| `ZOE_MCP_ANSWERS_MEMORY` | `zoe serve` | the most bytes of each answer cache of the MCP listener |
 | `ZOE_FEED_CONNECTIONS` | `zoe serve` | the most streams of the feed at once |
 | `ZOE_INVALIDATION_QUEUE_SIZE` | `zoe serve` | the most transactions that `getInvalidations` covers |
 | `ZOE_INVALIDATION_AGE` | `zoe serve` | the age under which `getInvalidations` covers every transaction |

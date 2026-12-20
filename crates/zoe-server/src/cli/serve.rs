@@ -160,7 +160,7 @@ pub(super) struct ServeArgs {
     /// certificates as the ZEO port does. An address that is not loopback
     /// needs --tls-cert and --tls-client-ca, because the tools give decoded
     /// object state. A certificate of --tls-read-only-client-ca gets the
-    /// same tools: every tool is read-only.
+    /// same tools: no tool writes the store.
     #[arg(long, env = "ZOE_MCP_LISTEN", value_name = "HOST:PORT")]
     mcp_listen: Option<SocketAddr>,
 
@@ -171,10 +171,11 @@ pub(super) struct ServeArgs {
     /// user and no group of a site. Needs --mcp-listen.
     ///
     /// With it, each session gets only the content tools search,
-    /// get_document, list_children and similar, and each result holds only
-    /// the rows that the principal may see. A call of an ops tool gets the
-    /// error of an unknown tool. Without it, each session gets the ops
-    /// tools, the prompts and the tail, and the content tools as Anonymous.
+    /// get_document, list_children and similar, and the tools of the answer
+    /// cache (--mcp-answers-memory), and each result holds only the rows
+    /// that the principal may see. A call of an ops tool gets the error of
+    /// an unknown tool. Without it, each session gets the ops tools, the
+    /// prompts and the tail, and the content tools as Anonymous.
     #[arg(
         long,
         env = "ZOE_MCP_PRINCIPAL",
@@ -206,6 +207,23 @@ pub(super) struct ServeArgs {
         requires = "mcp_principal"
     )]
     mcp_principal_history: bool,
+
+    /// The most bytes of each answer cache of the MCP listener, with a
+    /// suffix KB, MB or GB as --cache-size. With --mcp-principal, each
+    /// storage with a catalog has one cache in memory, and the sessions get
+    /// the tools answer_lookup and answer_store. A lookup gives an answer
+    /// only while its cited rows, objects and passages hold. Past the
+    /// bound, the entries used least recently go. A restart empties the
+    /// caches. 0 turns the caches and their tools off. The default is
+    /// 64MB (67108864 bytes).
+    #[arg(
+        long,
+        env = "ZOE_MCP_ANSWERS_MEMORY",
+        value_name = "BYTES",
+        value_parser = byte_size,
+        default_value_t = defaults::MCP_ANSWERS_MEMORY
+    )]
+    mcp_answers_memory: usize,
 
     /// The most streams of GET /feed that the admin port serves at once,
     /// for all the storages together, 1 or more. A request past it gets
@@ -1620,6 +1638,7 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
         .map_err(|error| Failure::Message(format!("--mcp-principal: {error}")))?;
         options = options.mcp_principal(principal);
     }
+    options = options.mcp_answers_memory(args.mcp_answers_memory);
     options = options
         .feed_connections(args.feed_connections)
         .scrub_interval(args.scrub_interval)
@@ -1747,6 +1766,15 @@ mod tests {
         for bad in ["", "a,,b"] {
             assert!(with(&["--mcp-principal", bad]).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_bound_of_the_answer_caches_takes_a_byte_size() {
+        assert_eq!(serve(&[]).unwrap().mcp_answers_memory, 64 << 20);
+        let bound = |value: &str| serve(&["--mcp-answers-memory", value]);
+        assert_eq!(bound("0").unwrap().mcp_answers_memory, 0);
+        assert_eq!(bound("16MB").unwrap().mcp_answers_memory, 16 << 20);
+        assert!(bound("many").is_err());
     }
 
     #[cfg(feature = "serve")]

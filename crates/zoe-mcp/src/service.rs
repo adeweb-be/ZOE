@@ -23,6 +23,11 @@
 //! tools when a storage has a registered catalog at `initialize`. The list
 //! of a session stays as it was at `initialize`.
 //!
+//! A session with a principal also lists the tools of the answer cache,
+//! `answer_lookup` and `answer_store`, when the storages have a cache:
+//! inside `zoe serve`, with a bound above 0. A call of one of them in
+//! another session gets the error of an unknown tool.
+//!
 //! Over HTTP, the task also sends `ping` to the client once in each
 //! period of `Sessions::check`, and ends when the client does not answer
 //! within that period. rmcp ends a session after its keep-alive time
@@ -58,6 +63,7 @@ use tokio::task::AbortHandle;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 use zoe_core::Tid;
 
+use crate::answers::{self, Answers, Ask};
 use crate::content::{self, Call, Catalogs};
 use crate::ops::{Ops, failure};
 use crate::principal::Principal;
@@ -94,7 +100,8 @@ const NDJSON: &str = "application/x-ndjson";
 const NOTIFY_EVERY: Duration = Duration::from_secs(1);
 
 /// The content side of the sessions of a target: the catalog of each
-/// storage, and the principal of the sessions.
+/// storage, the principal of the sessions and the answer cache of each
+/// storage.
 #[derive(Default)]
 pub(crate) struct Content {
     /// The catalog of each storage, in the order of the storages, `None`
@@ -102,6 +109,9 @@ pub(crate) struct Content {
     pub(crate) catalogs: Vec<Option<Arc<dyn Catalogs>>>,
     /// The principal of each session, or `None` for the ops role.
     pub(crate) principal: Option<Principal>,
+    /// The answer cache of each storage, in the order of the storages,
+    /// `None` for a storage without one. A missing item is `None`.
+    pub(crate) answers: Vec<Option<Arc<Answers>>>,
 }
 
 /// What the sessions of a target share: the tools of each storage, the
@@ -224,6 +234,17 @@ impl Shared {
         self.content.catalogs.iter().any(Option::is_some)
     }
 
+    /// Return the answer cache of the storage `name`, or `None`.
+    fn answers(&self, name: &str) -> Option<Arc<Answers>> {
+        let i = self.storages.iter().position(|(known, _)| known == name)?;
+        self.content.answers.get(i).cloned().flatten()
+    }
+
+    /// Tell if a storage has an answer cache.
+    fn has_answers(&self) -> bool {
+        self.content.answers.iter().any(Option::is_some)
+    }
+
     /// Count a refusal of the reason `reason` on the storage `storage`.
     fn denied(&self, storage: &str, reason: &str) {
         if let Some(observer) = &self.observer {
@@ -231,10 +252,14 @@ impl Shared {
         }
     }
 
-    /// Return the content tools as a session lists them. `site` is `None`
-    /// when no storage has several catalogs, else `Some(required)`.
+    /// Return the content tools as a session lists them, and the tools of
+    /// the answer cache when a storage has one. `site` is `None` when no
+    /// storage has several catalogs, else `Some(required)`.
     fn content_tools(&self, site: Option<bool>) -> Vec<Tool> {
         let mut tools = content::tools(site);
+        if self.has_answers() {
+            tools.extend(answers::tools(site));
+        }
         if self.storages.len() > 1 {
             let names = names(&self.storages);
             for tool in &mut tools {
@@ -430,6 +455,14 @@ impl Service {
         let Some(catalogs) = shared.catalogs(name) else {
             return Err(ErrorData::invalid_params("tool not found", None));
         };
+        let cache = if answers::is_answer_tool(&request.name) {
+            let Some(cache) = shared.answers(name) else {
+                return Err(ErrorData::invalid_params("tool not found", None));
+            };
+            Some(cache)
+        } else {
+            None
+        };
         if let Some(observer) = &shared.observer {
             observer.tool_called(name, &request.name);
         }
@@ -450,7 +483,14 @@ impl Service {
                     principal: &principal,
                     tool: &tool,
                 };
-                call.run(&arguments)
+                match &cache {
+                    Some(cache) => Ask {
+                        call,
+                        cache: cache.as_ref(),
+                    }
+                    .run(&arguments),
+                    None => call.run(&arguments),
+                }
             })
             .await;
         let answer = match answer {
@@ -556,7 +596,9 @@ impl ServerHandler for Service {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let shared = &self.shared;
-        if content::is_content_tool(&request.name) {
+        if content::is_content_tool(&request.name)
+            || (answers::is_answer_tool(&request.name) && shared.has_answers())
+        {
             return self.content(request).await;
         }
         if self.principal() {
