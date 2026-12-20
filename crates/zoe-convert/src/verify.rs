@@ -199,9 +199,10 @@ pub struct Verification {
     /// does not set it: the caller that opened the store does.
     pub log: Option<LogProblem>,
     /// The format of the store: its name, and the declarations of `ZOE
-    /// format 5` that it holds (ADR 0067). An open refuses a store with a
-    /// declaration whose mechanism the build does not have, so the list
-    /// holds only declarations of mechanisms that the build has. A store
+    /// format 5` and `ZOE format 6` that it holds (ADR 0067, ADR 0071). An
+    /// open refuses a store with a declaration whose mechanism the build
+    /// does not have, so the list holds only declarations of mechanisms
+    /// that the build has: never the table `vectors`. A store
     /// whose format does not read gives `None`: that is no finding,
     /// because the open read it.
     pub format: Option<StoredFormat>,

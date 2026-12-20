@@ -758,6 +758,25 @@ impl Backend for RedbBackend {
     }
 
     #[cfg(feature = "testing")]
+    fn write_vector_stored(&self, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
+        let Db::ReadWrite(db) = &self.db else {
+            return Err(ZoeError::ReadOnly);
+        };
+        let txn = db.begin_write().map_err(backend)?;
+        {
+            let mut table = txn
+                .open_table(super::declared::tables::VECTORS)
+                .map_err(backend)?;
+            match bytes {
+                Some(bytes) => table.insert(key, bytes).map(drop),
+                None => table.remove(key).map(drop),
+            }
+            .map_err(backend)?;
+        }
+        txn.commit().map_err(backend)
+    }
+
+    #[cfg(feature = "testing")]
     fn write_outbox_stored(&self, consumers: bool, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
         let Db::ReadWrite(db) = &self.db else {
             return Err(ZoeError::ReadOnly);
@@ -840,12 +859,13 @@ impl Backend for RedbBackend {
     #[cfg(feature = "testing")]
     fn create_table_for_test(&self, name: &str) -> Result<()> {
         use super::declared::tables;
-        use crate::format::{outbox, window};
+        use crate::format::{outbox, vectors, window};
         let Db::ReadWrite(db) = &self.db else {
             return Err(ZoeError::ReadOnly);
         };
         let txn = db.begin_write().map_err(backend)?;
         match name {
+            vectors::VECTORS => txn.open_table(tables::VECTORS).map(drop),
             outbox::MESSAGES => txn.open_table(tables::OUTBOX).map(drop),
             outbox::CONSUMERS => txn.open_table(tables::OUTBOX_CONSUMERS).map(drop),
             outbox::DERIVATIONS => txn.open_table(tables::DERIVATIONS).map(drop),
@@ -854,7 +874,7 @@ impl Backend for RedbBackend {
             window::KEPT => txn.open_table(tables::PACK_KEPT).map(drop),
             _ => {
                 return Err(ZoeError::Backend(
-                    format!("format 5 declares no table {name}").into(),
+                    format!("no format declares the table {name}").into(),
                 ));
             }
         }

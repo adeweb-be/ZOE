@@ -27,8 +27,9 @@
 //!   frame of its key space. An intent file whose branch id is not 0 is
 //!   `Format`. An op 10, 11 or 12 of the log that breaks a rule of ADR
 //!   0067 fails the open that reads it with `Format`.
-//! - A new store of format 5 holds none of the declared tables and none of
-//!   the declared rows.
+//! - A new store holds none of the declared tables and none of the
+//!   declared rows. Its name is `ZOE format 6`: format 5 with the table
+//!   `vectors` (ADR 0071), which `tests/format_6.rs` tests.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -186,17 +187,18 @@ fn fill(store: &Store) {
     store.sequence("intids").next().unwrap();
 }
 
-/// The format of a store that holds no declaration.
+/// The format of a store that holds no declaration: the name of this
+/// build, `ZOE format 6`.
 fn plain() -> Option<StoredFormat> {
     Some(StoredFormat {
-        name: "ZOE format 5".to_owned(),
+        name: "ZOE format 6".to_owned(),
         held: Vec::new(),
     })
 }
 
 #[test]
 fn a_new_store_of_format_5_holds_no_declaration() {
-    assert_eq!(FORMAT_NAME, b"ZOE format 5");
+    assert_eq!(FORMAT_NAME, b"ZOE format 6");
     let vfs = MemVfs::new();
     let store = Store::open_vfs(vfs.clone()).unwrap();
     assert_eq!(store.stored_format().unwrap(), plain());

@@ -588,9 +588,10 @@ pub trait Backend: Send + Sync {
         Ok(None)
     }
 
-    /// Create the declared table `name` of format 5, empty, in a write
-    /// transaction of its own. A name that format 5 does not declare is a
-    /// `Backend` error. Only the test hook calls it. The default fails.
+    /// Create the declared table `name` of format 5 or of format 6, empty,
+    /// in a write transaction of its own. A name that neither format
+    /// declares is a `Backend` error. Only the test hook calls it. The
+    /// default fails.
     #[cfg(feature = "testing")]
     fn create_table_for_test(&self, name: &str) -> Result<()> {
         Err(ZoeError::Backend(
@@ -803,6 +804,15 @@ pub trait Backend: Send + Sync {
     #[cfg(feature = "testing")]
     fn write_window_stored(&self, _key: &[u8], _bytes: Option<&[u8]>) -> Result<()> {
         Err(ZoeError::Backend("no test hook for the window".into()))
+    }
+
+    /// Write `bytes` as the stored frame of `key` in `vectors`, or remove
+    /// the row when `bytes` is `None`, in a write transaction of its own.
+    /// The write creates the table when the store has none. Only the test
+    /// hook calls it. The default fails.
+    #[cfg(feature = "testing")]
+    fn write_vector_stored(&self, _key: &[u8], _bytes: Option<&[u8]>) -> Result<()> {
+        Err(ZoeError::Backend("no test hook for the vectors".into()))
     }
 }
 

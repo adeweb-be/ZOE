@@ -17,17 +17,19 @@
 //! "error"}], "references": [{"oid", "tid", "missing"}], "classes":
 //! {"module.name": count}, "unknown_classes": ["module.name"], "format":
 //! {"name", "held": [{"name", "kind", "mechanism"}]}}`, with oids and tids
-//! as integers. The key `format` gives the format name of the store and
-//! the declarations of `ZOE format 5` that it holds (ADR 0067). The text
-//! format says the same for a person. The command exits with 0 when it
-//! finds nothing, with 1 when it finds something, and with 2 on a usage
-//! error. It changes no byte of the store. References come from
-//! zoe-pickle, never from an unpickler. A store that holds a declaration
-//! of a mechanism that the build does not have fails the open, and the
-//! command exits with 1 and names the mechanism. This build has every
-//! mechanism of format 5, so a store whose revert of a pack did not end
-//! stands for such a store: it fails the open, and the command exits with
-//! 1 and names `zoe pack --revert`.
+//! as integers. The key `format` gives the format name of the store,
+//! `ZOE format 6`, and the declarations of `ZOE format 5` and `ZOE format
+//! 6` that it holds (ADR 0067, ADR 0071). The text format says the same for
+//! a person. The command exits with 0 when it finds nothing, with 1 when it
+//! finds something, and with 2 on a usage error. It changes no byte of the
+//! store. References come from zoe-pickle, never from an unpickler. A store
+//! that holds a declaration of a mechanism that the build does not have
+//! fails the open, and the command exits with 1 and names the mechanism.
+//! This build has every mechanism of format 5 and not the vectors of
+//! format 6: a store that holds the table `vectors` fails the open, and
+//! the command exits with 1 and names the table and the vectors. A store
+//! whose revert of a pack did not end fails the open too, and the command
+//! exits with 1 and names `zoe pack --revert`.
 
 use std::path::Path;
 
@@ -272,7 +274,7 @@ fn the_report_names_the_format_and_a_stopped_revert_fails_the_check() {
     assert_eq!(code, 0, "{json}");
     assert_eq!(
         json["format"],
-        serde_json::json!({"name": "ZOE format 5", "held": []}),
+        serde_json::json!({"name": "ZOE format 6", "held": []}),
         "{json}"
     );
 
@@ -286,7 +288,7 @@ fn the_report_names_the_format_and_a_stopped_revert_fails_the_check() {
     assert_eq!(code, 0, "{json}");
     assert_eq!(
         json["format"],
-        serde_json::json!({"name": "ZOE format 5", "held": [
+        serde_json::json!({"name": "ZOE format 6", "held": [
             {"name": "pack_window", "kind": "table", "mechanism": "the retention window"}
         ]}),
         "{json}"
@@ -318,5 +320,45 @@ fn the_report_names_the_format_and_a_stopped_revert_fails_the_check() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("zoe pack --revert"), "{stderr}");
     assert!(output.stdout.is_empty());
+    assert_eq!(digest(&dir), before);
+}
+
+#[test]
+fn the_report_names_format_6_and_the_table_vectors_fails_the_check() {
+    let dir = fresh_dir("format-6");
+    {
+        let store = open_store(&dir);
+        let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+        txn.store(Oid(0), Tid(0), &mapping(&[])).unwrap();
+        txn.vote().unwrap();
+        txn.finish().unwrap();
+    }
+    let (code, json) = report(&dir, &[]);
+    assert_eq!(code, 0, "{json}");
+    assert_eq!(
+        json["format"],
+        serde_json::json!({"name": "ZOE format 6", "held": []}),
+        "{json}"
+    );
+
+    // The table `vectors` of format 6: this build does not have the
+    // vectors, so the open refuses the store and names the table.
+    {
+        let store = open_store(&dir);
+        zoe_core::testing::create_table(&store, "vectors").unwrap();
+    }
+    let before = digest(&dir);
+    for format in ["json", "text"] {
+        let output = zoe(&["verify", "--path", s(&dir), "--format", format], &[]);
+        assert_eq!(output.status.code(), Some(1), "{format}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("the table `vectors`")
+                && stderr.contains("ZOE format 6")
+                && stderr.contains("the vectors"),
+            "{format}: {stderr}"
+        );
+        assert!(output.stdout.is_empty(), "{format}");
+    }
     assert_eq!(digest(&dir), before);
 }
