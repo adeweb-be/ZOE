@@ -66,6 +66,7 @@ def test_the_keys_are_the_options_of_zoe_serve():
         "encryption-key-file",
         "encryption-key-command",
         *config.EMBED_KEYS,
+        *config.VECTOR_KEYS,
     }
 
 

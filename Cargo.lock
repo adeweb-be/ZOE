@@ -3725,6 +3725,7 @@ dependencies = [
  "zoe-catalog",
  "zoe-core",
  "zoe-pickle",
+ "zoe-vectors",
 ]
 
 [[package]]
@@ -3854,6 +3855,7 @@ dependencies = [
  "redb 5.0.1",
  "rmcp",
  "rmpv",
+ "roaring",
  "rustls",
  "serde",
  "serde_json",
@@ -3881,12 +3883,15 @@ version = "0.0.0"
 dependencies = [
  "httpdate",
  "log",
+ "roaring",
  "rustls",
  "rustls-native-certs",
  "serde",
  "serde_json",
+ "tracing",
  "ureq",
  "xxhash-rust",
+ "zoe-core",
 ]
 
 [[package]]

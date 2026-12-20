@@ -38,6 +38,10 @@ embedded. `zoe.Storage` checks them before the open of the store: keys that
 do not agree raise `ValueError`, and an endpoint off the loopback without
 `embed-remote` raises `StorageError`. ZConfig strips the spaces at the end
 of a value, so a prefix that ends with a space comes through the URI only.
+
+The `vector-*` keys give the vector index of the store (ADR 0073, section
+5). `zoe.Storage` refuses `vector-backend qdrant` with `ValueError`, which
+names `zoe serve`: the backend qdrant is a backend of `zoe serve` only.
 """
 
 import os
@@ -266,6 +270,24 @@ EMBED_KEYS = {
     "embed-dimension": count,
 }
 
+
+def vector_memory(value):
+    """Return the bound of the vector indexes of the store, in bytes, as
+    ZConfig's byte-size gives it, such as 2GB. Refuse 0 and less."""
+    size = stock_datatypes["byte-size"](value)
+    if size <= 0:
+        raise ValueError("the vector memory is more than 0 bytes")
+    return size
+
+
+# The keys of the vector index of a store (ADR 0073, section 5), and the
+# converters of their values. `zoe.Storage` checks the backend.
+VECTOR_KEYS = {
+    "vector-backend": stock_datatypes["string"],
+    "vector-memory": vector_memory,
+    "vector-graph-rows": count,
+}
+
 # The keys and the converters of their values.
 KEYS = {
     "path": stock_datatypes["string"],
@@ -306,6 +328,7 @@ KEYS = {
     "plain-blob-dir": stock_datatypes["string"],
     "plain-blob-cache-size": cache_size,
     **EMBED_KEYS,
+    **VECTOR_KEYS,
 }
 
 # The keys of the embedding provider whose leading ~ is the home directory.
@@ -443,6 +466,9 @@ def open_storage(settings):
         encryption_key_command=settings.get("encryption-key-command"),
         plain_blob_dir=os.path.expanduser(plain_blob_dir) if plain_blob_dir else None,
         plain_blob_cache_size=settings.get("plain-blob-cache-size"),
+        vector_backend=settings.get("vector-backend"),
+        vector_memory=settings.get("vector-memory"),
+        vector_graph_rows=settings.get("vector-graph-rows"),
         **embedding,
     )
 

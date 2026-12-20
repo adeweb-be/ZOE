@@ -57,10 +57,10 @@ clap.workspace = true
 serde_json.workspace = true
 zoe-convert.workspace = true
 zoe-core.workspace = true
-# The catalog mirrors of `zoe serve` (ADR 0059), and the text index of each
-# catalog (ADR 0060): `zoe serve` and `zoe catalog rebuild-text`, in the
-# binary and in the console script.
-zoe-catalog = { workspace = true, features = ["text"] }
+# The catalog mirrors of `zoe serve` (ADR 0059), the text index of each
+# catalog (ADR 0060) and its vector index (ADR 0073): `zoe serve` and
+# `zoe catalog rebuild-text`, in the binary and in the console script.
+zoe-catalog = { workspace = true, features = ["text", "vectors"] }
 # The transaction extension, a pickle in the store and a msgpack map on the
 # wire: `zoe serve`, and the read set that `zoe replay` reads in every
 # build (ADR 0068).
@@ -90,6 +90,8 @@ zoe-wire = { workspace = true, optional = true }
 [dev-dependencies]
 # The reader of the files of `zoe export --parquet`.
 parquet.workspace = true
+# The prefilters of `tests/backends_agree.rs`.
+roaring.workspace = true
 rmpv.workspace = true
 # The client of rmcp over streamable HTTP, the reference client of
 # `tests/mcp_http.rs`.

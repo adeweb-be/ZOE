@@ -106,6 +106,11 @@ pub struct Config {
     /// no directory has no text index.
     #[cfg(feature = "text")]
     pub text: crate::text::TextConfig,
+    /// The settings of the vector indexes of the store (ADR 0073), or
+    /// `None` for no vector index. The mirrors give it `wait` and the
+    /// one-build lock of the process.
+    #[cfg(feature = "vectors")]
+    pub vectors: Option<zoe_vectors::index::HolderConfig>,
 }
 
 impl Default for Config {
@@ -120,6 +125,8 @@ impl Default for Config {
             hooks: Hooks::default(),
             #[cfg(feature = "text")]
             text: crate::text::TextConfig::default(),
+            #[cfg(feature = "vectors")]
+            vectors: None,
         }
     }
 }
@@ -380,6 +387,9 @@ pub struct Mirrors {
     /// encrypted (ADR 0060, ADR 0065).
     #[cfg(feature = "text")]
     texts: Option<crate::text::Texts>,
+    /// The vector indexes, when the config gives their settings.
+    #[cfg(feature = "vectors")]
+    vectors: Option<zoe_vectors::index::Holder>,
 }
 
 impl Mirrors {
@@ -412,6 +422,12 @@ impl Mirrors {
                     before_follow: config.hooks.before_text_follow.clone(),
                 },
             )
+        });
+        #[cfg(feature = "vectors")]
+        let vectors = config.vectors.clone().map(|mut settings| {
+            settings.wait = config.wait;
+            settings.builds = Some(&BUILDS);
+            zoe_vectors::index::Holder::start(vector_opener(&open), published, settings)
         });
         let shared = Arc::new(Shared {
             inner: Mutex::new(Inner {
@@ -452,7 +468,16 @@ impl Mirrors {
             thread: Mutex::new(thread),
             #[cfg(feature = "text")]
             texts,
+            #[cfg(feature = "vectors")]
+            vectors,
         }
+    }
+
+    /// The vector indexes of the store, when the config gives their
+    /// settings.
+    #[cfg(feature = "vectors")]
+    pub fn vectors(&self) -> Option<&zoe_vectors::index::Holder> {
+        self.vectors.as_ref()
     }
 
     /// The text indexes of the store, when it has a directory and is not
@@ -477,6 +502,10 @@ impl Mirrors {
         #[cfg(feature = "text")]
         if let Some(texts) = &self.texts {
             texts.committed(tid);
+        }
+        #[cfg(feature = "vectors")]
+        if let Some(vectors) = &self.vectors {
+            vectors.committed(tid);
         }
     }
 
@@ -934,6 +963,10 @@ impl Mirrors {
         if let Some(texts) = &self.texts {
             texts.signal_stop();
         }
+        #[cfg(feature = "vectors")]
+        if let Some(vectors) = &self.vectors {
+            vectors.signal_stop();
+        }
     }
 
     /// Stops the thread and the builds, and waits for them.
@@ -942,6 +975,10 @@ impl Mirrors {
         #[cfg(feature = "text")]
         if let Some(texts) = &self.texts {
             texts.stop();
+        }
+        #[cfg(feature = "vectors")]
+        if let Some(vectors) = &self.vectors {
+            vectors.stop();
         }
         let thread = self
             .thread
@@ -1076,6 +1113,30 @@ impl Weakly<'_> {
 #[cfg(feature = "text")]
 fn encrypted(open: &Opener) -> bool {
     open().is_some_and(|reads| reads.store().is_some_and(zoe_core::Store::is_encrypted))
+}
+
+/// The store of a share that `Reads` gives, for the vector indexes.
+#[cfg(feature = "vectors")]
+struct VectorStore(Arc<dyn Reads>);
+
+#[cfg(feature = "vectors")]
+impl zoe_vectors::index::StoreRef for VectorStore {
+    fn store(&self) -> &zoe_core::Store {
+        // `vector_opener` gives only a share that holds a store.
+        self.0.store().expect("a share with a store")
+    }
+}
+
+/// The opener of the vector indexes: the store of `open`, while `open`
+/// gives a share that holds one.
+#[cfg(feature = "vectors")]
+fn vector_opener(open: &Opener) -> zoe_vectors::index::Opener {
+    let open = Arc::clone(open);
+    Arc::new(move || {
+        open()
+            .filter(|reads| reads.store().is_some())
+            .map(|reads| Arc::new(VectorStore(reads)) as Arc<dyn zoe_vectors::index::StoreRef>)
+    })
 }
 
 impl Reads for Weakly<'_> {

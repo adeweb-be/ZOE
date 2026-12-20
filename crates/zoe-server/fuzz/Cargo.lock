@@ -3356,6 +3356,7 @@ dependencies = [
  "unicode-normalization",
  "zoe-core",
  "zoe-pickle",
+ "zoe-vectors",
 ]
 
 [[package]]
@@ -3493,12 +3494,15 @@ version = "0.0.0"
 dependencies = [
  "httpdate",
  "log",
+ "roaring",
  "rustls",
  "rustls-native-certs",
  "serde",
  "serde_json",
+ "tracing",
  "ureq",
  "xxhash-rust",
+ "zoe-core",
 ]
 
 [[package]]

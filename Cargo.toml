@@ -100,3 +100,8 @@ all = { level = "warn", priority = -1 }
 # open. The tests then start a large store slowly, as no release build does.
 [profile.dev.package.redb]
 debug-assertions = false
+
+# The tests of the vector index build graphs of 20,000 rows and score them
+# exactly. Without optimization, a build takes minutes.
+[profile.dev.package.zoe-vectors]
+opt-level = 3

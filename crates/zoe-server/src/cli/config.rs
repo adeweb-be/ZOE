@@ -7,7 +7,8 @@
 //! that the server serves under the storage name NAME. Its keys are `path`,
 //! which is necessary, `blob-dir`, `read-only`, `pack-gc`, `quota`,
 //! `outbox-max-age`, `pack-retention`, `pack-step`, `pack-pause`,
-//! `encryption-key-file`, `encryption-key-command` and the `embed-*` keys.
+//! `encryption-key-file`, `encryption-key-command`, the `embed-*` keys
+//! and the `vector-*` keys.
 //! The key `quota` takes a string or an integer with the syntax of `--quota`, the key
 //! `outbox-max-age` with the syntax of `--outbox-max-age`, the key
 //! `pack-retention` an integer of days of 0 or more, the key `pack-step` an
@@ -16,7 +17,8 @@
 //! store at most. The `embed-*` keys of a table give the embedding provider
 //! of its store, with the syntax of their options; a table inherits none of
 //! the top-level `embed-*` keys, which give the provider of the store of
-//! `--path` only.
+//! `--path` only. The `vector-*` keys of a table give the vector index of
+//! its store, with the same rule.
 //! The table
 //! `[structural-merge-classes]` gives the mode of classes of tier 1, as
 //! `"BTrees.IOBTree.IOBucket" = "shadow"`.
@@ -163,6 +165,7 @@ fn storage(name: &str, value: &Value) -> Result<Storage, String> {
     let mut pack_step = None;
     let mut pack_pause = None;
     let mut embedding = zoe_vectors::Settings::default();
+    let mut vectors = zoe_vectors::index::IndexKeys::default();
     for (key, value) in table {
         let boolean = || {
             value
@@ -226,6 +229,20 @@ fn storage(name: &str, value: &Value) -> Result<Storage, String> {
                     .set(key, &text)
                     .map_err(|error| format!("{STORAGES}.{name}.{error}"))?;
             }
+            key if zoe_vectors::index::keys::KEYS.contains(&key) => {
+                let text = match value {
+                    Value::String(text) => text.clone(),
+                    Value::Integer(n) => n.to_string(),
+                    _ => {
+                        return Err(format!(
+                            "{STORAGES}.{name}.{key} takes a string or an integer"
+                        ));
+                    }
+                };
+                vectors
+                    .set(key, &text)
+                    .map_err(|error| format!("{STORAGES}.{name}.{error}"))?;
+            }
             _ => return Err(format!("{key} is not a key of {STORAGES}.{name}")),
         }
     }
@@ -248,6 +265,7 @@ fn storage(name: &str, value: &Value) -> Result<Storage, String> {
         pack_step,
         pack_pause,
         embedding,
+        vectors,
         ..defaults
     })
 }
@@ -381,6 +399,7 @@ mod tests {
                     pack_step: None,
                     pack_pause: None,
                     embedding: zoe_vectors::Settings::default(),
+                    vectors: zoe_vectors::index::IndexKeys::default(),
                 },
                 Storage {
                     name: "main".into(),
@@ -396,6 +415,7 @@ mod tests {
                     pack_step: None,
                     pack_pause: None,
                     embedding: zoe_vectors::Settings::default(),
+                    vectors: zoe_vectors::index::IndexKeys::default(),
                 },
             ]
         );

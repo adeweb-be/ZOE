@@ -101,6 +101,7 @@ use zoe_core::{
 use zoe_server::conflicts::{
     ConflictLog, DEFAULT_SIZE as CONFLICT_LOG_SIZE, Listed, READ_SET, Raised,
 };
+use zoe_vectors::index::{Face, IndexKeys};
 
 use crate::catalog;
 use crate::derivation;
@@ -692,6 +693,13 @@ impl Storage {
     /// file that does not read and an `https` endpoint without certificates
     /// raise `StorageError`. `embed_timeout` is in seconds.
     ///
+    /// The `vector_*` arguments give the vector indexes of the store (ADR
+    /// 0073, section 5), as the `vector-*` keys of `<zoe>` do:
+    /// `vector_backend` (`"builtin"`, the default), `vector_memory` in
+    /// bytes (2 GiB by default) and `vector_graph_rows` (20,000 by
+    /// default). A value out of its range raises `ValueError`, and so does
+    /// `vector_backend="qdrant"`, a backend of `zoe serve` only.
+    ///
     /// A folder that holds a fork (ADR 0063) opens as a fork: the store
     /// reads its base as of the fork tid and writes into the folder only.
     /// `_fork_of` is the private argument of `zoe.Storage.fork`: an open
@@ -718,7 +726,8 @@ impl Storage {
         embed_token_file = None, embed_remote = None, embed_tls_ca = None, embed_batch = None,
         embed_request_bytes = None, embed_concurrency = None, embed_timeout = None,
         embed_retries = None, embed_query_prefix = None, embed_passage_prefix = None,
-        embed_dimension = None, _fork_of = None, _durable = true
+        embed_dimension = None, vector_backend = None, vector_memory = None,
+        vector_graph_rows = None, _fork_of = None, _durable = true
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -769,6 +778,9 @@ impl Storage {
         embed_query_prefix: Option<String>,
         embed_passage_prefix: Option<String>,
         embed_dimension: Option<Bound<'_, PyInt>>,
+        vector_backend: Option<String>,
+        vector_memory: Option<Bound<'_, PyInt>>,
+        vector_graph_rows: Option<Bound<'_, PyInt>>,
         _fork_of: Option<Py<Storage>>,
         _durable: bool,
     ) -> PyResult<Self> {
@@ -904,6 +916,7 @@ impl Storage {
             dimension: embed_dimension,
         }
         .open(py)?;
+        let vector_keys = vector_keys(vector_backend, vector_memory, vector_graph_rows)?;
         let conflict_modes = options.structural_merges.clone();
         let conflict_staging = options.staging_memory;
         let base = match &_fork_of {
@@ -1013,6 +1026,13 @@ impl Storage {
             dir: Some(path.clone()),
             read_only,
         };
+        // The vector indexes of the catalogs live in `vectors/` of the
+        // store directory (ADR 0073, section 4). A read-only storage writes
+        // nothing there.
+        let mut vectors = vector_keys.holder();
+        vectors.dir = Some(path.clone());
+        vectors.read_only = read_only;
+        catalog_config.vectors = Some(vectors);
         let storage = Self {
             shared,
             path: path.to_string_lossy().into_owned(),
@@ -3076,6 +3096,35 @@ fn text(value: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
         Ok(string) => Ok(string.to_str()?.as_bytes().to_vec()),
         Err(_) => Ok(value.cast::<PyBytes>()?.as_bytes().to_vec()),
     }
+}
+
+/// Return the keys of the vector indexes of the arguments `vector_*` (ADR
+/// 0073, section 5). A value that has not the type of its key, a value out
+/// of its range and the backend `qdrant` raise `ValueError`, which names the
+/// key.
+fn vector_keys(
+    backend: Option<String>,
+    memory: Option<Bound<'_, PyInt>>,
+    graph_rows: Option<Bound<'_, PyInt>>,
+) -> PyResult<IndexKeys> {
+    let whole = |key: &str, value: Option<Bound<'_, PyInt>>| {
+        value
+            .map(|value| {
+                value.extract::<usize>().map_err(|_| {
+                    PyValueError::new_err(format!("{key}: {value} is not a whole number"))
+                })
+            })
+            .transpose()
+    };
+    let mut keys = IndexKeys::default();
+    if let Some(text) = backend {
+        keys.set("vector-backend", &text)
+            .map_err(PyValueError::new_err)?;
+    }
+    keys.memory = whole("vector-memory", memory)?;
+    keys.graph_rows = whole("vector-graph-rows", graph_rows)?;
+    keys.check(Face::InProcess).map_err(PyValueError::new_err)?;
+    Ok(keys)
 }
 
 /// The settings of the catalog mirrors from the arguments of the storage:
