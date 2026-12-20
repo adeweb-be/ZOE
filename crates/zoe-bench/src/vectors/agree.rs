@@ -25,28 +25,30 @@ use super::{
     vector_clause,
 };
 
-/// A prefilter: no clause, or the rows whose keyword index holds a value.
+/// A prefilter: no clause, or the rows whose field or keyword index holds
+/// one of some values.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Prefilter {
     /// The name of the prefilter in the result, such as `none` or `30%`.
     pub name: String,
-    /// The keyword index and its value, or `None` for every row.
-    pub clause: Option<(String, String)>,
+    /// The index and its values, or `None` for every row.
+    pub clause: Option<(String, Vec<String>)>,
 }
 
 impl Prefilter {
-    /// Parse `NAME` (no clause) or `NAME=INDEX:VALUE`.
+    /// Parse `NAME` (no clause) or `NAME=INDEX:VALUE[,VALUE...]`.
     pub fn parse(text: &str) -> Result<Prefilter, String> {
         let (name, clause) = match text.split_once('=') {
             None => (text, None),
             Some((name, rest)) => {
-                let Some((index, value)) = rest.split_once(':') else {
-                    return Err(format!("{text}: not NAME or NAME=INDEX:VALUE"));
+                let Some((index, values)) = rest.split_once(':') else {
+                    return Err(format!("{text}: not NAME or NAME=INDEX:VALUE[,VALUE...]"));
                 };
-                if index.is_empty() || value.is_empty() {
+                let values: Vec<String> = values.split(',').map(str::to_owned).collect();
+                if index.is_empty() || values.iter().any(String::is_empty) {
                     return Err(format!("{text}: an empty index or value"));
                 }
-                (name, Some((index.to_owned(), value.to_owned())))
+                (name, Some((index.to_owned(), values)))
             }
         };
         if name.is_empty() {
@@ -148,8 +150,8 @@ pub async fn agree(settings: AgreeSettings) -> Result<Json, Error> {
 /// The plan of the query `text` inside `prefilter`, with the depth `k`.
 fn plan_of(prefilter: &Prefilter, text: &str, k: usize) -> rmpv::Value {
     let mut clauses = Vec::new();
-    if let Some((index, value)) = &prefilter.clause {
-        clauses.push(keyword_clause(index, value));
+    if let Some((index, values)) = &prefilter.clause {
+        clauses.push(keyword_clause(index, values));
     }
     clauses.push(vector_clause(text, "vector", k, 0));
     plan(clauses, 0)
@@ -197,8 +199,8 @@ async fn wait_ready(
 /// documents of the text index with no clause.
 async fn rows(backend: &Backend, policy: &Policy, prefilter: &Prefilter) -> Result<u64, Error> {
     let reply = match &prefilter.clause {
-        Some((index, value)) => {
-            let plan = plan(vec![keyword_clause(index, value)], 0);
+        Some((index, values)) => {
+            let plan = plan(vec![keyword_clause(index, values)], 0);
             query(&backend.client, policy, backend.tid, plan).await?
         }
         None => {
@@ -333,12 +335,13 @@ mod tests {
             })
         );
         assert_eq!(
-            Prefilter::parse("30%=Subject:share-30"),
+            Prefilter::parse("30%=Creator:c30,c1"),
             Ok(Prefilter {
                 name: "30%".into(),
-                clause: Some(("Subject".into(), "share-30".into()))
+                clause: Some(("Creator".into(), vec!["c30".into(), "c1".into()]))
             })
         );
+        assert!(Prefilter::parse("30%=Creator:c30,").is_err());
         assert!(Prefilter::parse("30%=Subject").is_err());
         assert!(Prefilter::parse("=Subject:x").is_err());
     }

@@ -114,8 +114,9 @@ struct AgreeArgs {
     /// The file of the queries, one query on each line.
     #[arg(long, value_name = "FILE")]
     queries: PathBuf,
-    /// A prefilter: NAME for every row, or NAME=INDEX:VALUE for the rows
-    /// whose keyword index INDEX holds VALUE. Repeat it for each prefilter.
+    /// A prefilter: NAME for every row, or NAME=INDEX:VALUE[,VALUE...] for
+    /// the rows whose field or keyword index INDEX holds one of the values.
+    /// Repeat it for each prefilter.
     #[arg(long, value_name = "PREFILTER", default_value = "none", value_parser = Prefilter::parse)]
     prefilter: Vec<Prefilter>,
     /// The k of the recall.

@@ -146,13 +146,13 @@ pub fn vector_clause(query: &str, mode: &str, depth: usize, passages: usize) -> 
     ])
 }
 
-/// The keyword clause that keeps the rows whose index `index` holds
-/// `value`.
-pub fn keyword_clause(index: &str, value: &str) -> Value {
+/// The clause that keeps the rows whose field or keyword index `index`
+/// holds one of `values`.
+pub fn keyword_clause(index: &str, values: &[String]) -> Value {
     map(vec![
         ("k", s("v")),
         ("i", s(index)),
-        ("q", Value::Array(vec![s(value)])),
+        ("q", Value::Array(values.iter().map(|v| s(v)).collect())),
         ("and", Value::Boolean(false)),
         ("r", Value::Nil),
         ("not", Value::Array(vec![])),
