@@ -26,7 +26,7 @@ use std::time::{Duration, SystemTime};
 
 use super::observer::Stopwatch;
 use crate::error::{Result, ZoeError};
-use crate::lock::{Held, LockCancel, Mode, Refused};
+use crate::lock::{Held, LockCancel, LockHolder, Mode, Refused};
 use crate::store::Store;
 use crate::types::{Oid, Tid};
 
@@ -36,6 +36,8 @@ use crate::types::{Oid, Tid};
 /// owner releases its locks.
 pub struct IntentLocks<S: Deref<Target = Store>> {
     store: S,
+    /// The holder of the locks of the owner in the lock table.
+    holder: LockHolder,
     /// The locks that the owner holds, in ascending oid order.
     held: Vec<Held>,
     /// The handle that ends a wait from another thread.
@@ -45,8 +47,10 @@ pub struct IntentLocks<S: Deref<Target = Store>> {
 impl<S: Deref<Target = Store>> IntentLocks<S> {
     /// Return an owner of `store` that holds no lock.
     pub fn new(store: S) -> Self {
+        let holder = store.locks.holder();
         Self {
             store,
+            holder,
             held: Vec::new(),
             lock_cancel: None,
         }
@@ -81,6 +85,7 @@ impl<S: Deref<Target = Store>> IntentLocks<S> {
         let requests: Vec<(Oid, Mode)> = oids.iter().map(|&oid| (oid, Mode::Intent)).collect();
         let watch = Stopwatch::start(store);
         let acquired = store.locks.acquire_cancellable(
+            self.holder,
             &requests,
             store.lock_timeout,
             &*store.clock,
@@ -103,7 +108,7 @@ impl<S: Deref<Target = Store>> IntentLocks<S> {
         let serials = match store.backend.current_serials(&mut oids.iter().copied()) {
             Ok(serials) => serials,
             Err(error) => {
-                store.release_locks(&locks);
+                store.release_locks(self.holder, &locks);
                 if let (Some(observer), Some(wait)) = (store.observer(), wait) {
                     observer.intent_locks_acquired(0, wait);
                 }
@@ -126,12 +131,18 @@ impl<S: Deref<Target = Store>> IntentLocks<S> {
             return;
         }
         let held = std::mem::take(&mut self.held);
-        self.store.release_locks(&held);
+        self.store.release_locks(self.holder, &held);
     }
 
     /// Return the oids that the owner holds, in ascending order.
     pub fn oids(&self) -> Vec<Oid> {
         self.held.iter().map(|lock| lock.oid).collect()
+    }
+
+    /// Return the holder of the locks of the owner in the lock table of its
+    /// store. A transaction that adopts the locks becomes their holder.
+    pub fn lock_holder(&self) -> LockHolder {
+        self.holder
     }
 
     /// Tell if the owner holds no lock.

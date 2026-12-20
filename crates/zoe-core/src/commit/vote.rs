@@ -205,9 +205,10 @@ impl<S: Deref<Target = Store>> Txn<S> {
             && let Err(error) = self.store.check_quota()
         {
             let adopted = std::mem::take(&mut self.intents);
-            self.store.release_locks(&adopted);
+            self.store.release_locks(self.holder, &adopted);
             return Err(error);
         }
+        let holder = self.holder;
         let store: &Store = &self.store;
         let mut requests = self.lock_requests();
         let watch = Stopwatch::start(store);
@@ -225,10 +226,13 @@ impl<S: Deref<Target = Store>> Txn<S> {
             // waits in oid order, and takes them again with the others. The
             // serial check catches a commit that came in between.
             let begun = store.clock.monotonic();
-            let tried =
-                store
-                    .locks
-                    .acquire_cancellable(&requests, Duration::ZERO, &*store.clock, cancel);
+            let tried = store.locks.acquire_cancellable(
+                holder,
+                &requests,
+                Duration::ZERO,
+                &*store.clock,
+                cancel,
+            );
             match tried {
                 Ok(locks) => {
                     deadline = Some(begun.saturating_add(store.lock_timeout));
@@ -238,16 +242,20 @@ impl<S: Deref<Target = Store>> Txn<S> {
                     store.log_released(&released);
                     let above = self.intents.partition_point(|lock| lock.oid < lowest);
                     let given: Vec<Held> = self.intents.split_off(above);
-                    store.release_locks(&given);
+                    store.release_locks(holder, &given);
                     requests.extend(given.iter().map(|lock| (lock.oid, Mode::Exclusive)));
                     requests.sort_by_key(|&(oid, _)| oid);
                 }
             }
         }
         let acquired = acquired.unwrap_or_else(|| {
-            store
-                .locks
-                .acquire_cancellable(&requests, store.lock_timeout, &*store.clock, cancel)
+            store.locks.acquire_cancellable(
+                holder,
+                &requests,
+                store.lock_timeout,
+                &*store.clock,
+                cancel,
+            )
         });
         let waited = watch.elapsed();
         match acquired {

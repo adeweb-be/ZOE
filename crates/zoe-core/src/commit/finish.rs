@@ -63,6 +63,7 @@ impl<S: Deref<Target = Store>> Txn<S> {
             onto: std::mem::take(&mut self.onto),
             undone: self.undone,
         };
+        let holder = self.holder;
         let store: &Store = &self.store;
         let held = &mut self.locks;
         let mut handed = Vec::new();
@@ -108,7 +109,7 @@ impl<S: Deref<Target = Store>> Txn<S> {
             .release(&std::mem::take(&mut self.reserved));
         let mut own = self.locks.take().unwrap_or_default();
         own.append(&mut self.intents);
-        store.locks.release(&own);
+        store.locks.release(holder, &own);
         if let Some(commit) = &commit {
             commit.end(finished.is_ok());
         }
@@ -193,7 +194,7 @@ impl<S: Deref<Target = Store>> Txn<S> {
         let mut held = self.locks.take().unwrap_or_default();
         held.append(&mut self.intents);
         if !held.is_empty() {
-            self.store.release_locks(&held);
+            self.store.release_locks(self.holder, &held);
         }
     }
 }
