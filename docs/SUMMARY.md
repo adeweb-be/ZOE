@@ -104,6 +104,7 @@
   - [0071. Passages and vectors: the passages of a text delta, their vectors in the key space `vectors`, the follower of the vectors, and ZOE format 6](adr/0071-passages-and-vectors.md)
   - [0072. The embedding providers: the trait, the endpoint and the opt-in of a remote host, the local ONNX provider behind the flag `onnx`, and the model of the runs](adr/0072-the-embedding-providers.md)
   - [0073. The vector index and hybrid search: the trait `VectorIndex`, the backends `builtin` and `qdrant`, the vector clause of `catalog_query`, the fusion by reciprocal rank, and `@search`](adr/0073-the-vector-index-and-hybrid-search.md)
+  - [0074. The content tools and the answer cache](adr/0074-the-content-tools-and-the-answer-cache.md)
 
 # Reference
 
@@ -142,6 +143,7 @@
   - [The passages of a text and the stored form of their vectors](spikes/passages-and-vectors.md)
   - [The embedding providers, the endpoint and the local ONNX provider](spikes/embedding-providers.md)
   - [The vector index and hybrid search](spikes/vector-index-and-hybrid-search.md)
+  - [The content tools of the MCP server, the principal and the answer cache](spikes/content-tools-and-answer-cache.md)
 - [Known upstream issues]()
   - [persistent loses the state of an object on CPython 3.14t](findings/persistent-inline-values.md)
   - [zodbpickle turns the GIL on at `import ZODB` on CPython 3.14t](findings/zodbpickle-free-threading.md)
