@@ -47,6 +47,37 @@ let
     mkdir -p $out/bin
     ln -s ${pkgs.lib.getExe' pkgs.util-linuxMinimal "setpriv"} $out/bin/setpriv
   '';
+
+  # The Qdrant of the tests of the backend qdrant (ADR 0073, section 5):
+  # the binary of the release that the Dagger function test runs as a
+  # service. nixpkgs builds Qdrant from its source, so the shell takes the
+  # binary of the release.
+  qdrant =
+    let
+      version = "1.20.4";
+      asset = {
+        x86_64-linux = {
+          name = "x86_64-unknown-linux-musl";
+          hash = "sha256-/t7Pr9aZk0QZEvd5MjuKAWFFwF7AD+r8E8pxmEwJ/jg=";
+        };
+        aarch64-darwin = {
+          name = "aarch64-apple-darwin";
+          hash = "sha256-Nd2c47ItT1tkBJlwMrf64Pwg/M5SLYHsqvuaCEZYvqg=";
+        };
+      }.${pkgs.stdenv.hostPlatform.system};
+    in
+    pkgs.stdenvNoCC.mkDerivation {
+      pname = "qdrant";
+      inherit version;
+      src = pkgs.fetchurl {
+        url = "https://github.com/qdrant/qdrant/releases/download/v${version}/qdrant-${asset.name}.tar.gz";
+        inherit (asset) hash;
+      };
+      sourceRoot = ".";
+      installPhase = ''
+        install -Dm755 qdrant $out/bin/qdrant
+      '';
+    };
 in
 {
   languages.rust = {
@@ -165,6 +196,16 @@ in
       pkgs.perf
       pkgs.py-spy
     ];
+  };
+
+  # The Qdrant of the tests of the backend qdrant, for the inner loop.
+  # `devenv --profile qdrant up` runs it as a process, and
+  # `devenv --profile qdrant shell -- just qdrant` in the foreground. The
+  # default shell and CI do not fetch it: CI runs the same release as a
+  # service of the Dagger function test.
+  profiles.qdrant.module = {
+    packages = [ qdrant ];
+    processes.qdrant.exec = "just qdrant";
   };
 
   # Loupe, the Tauri app, and its end-to-end tests. Enter the profile with

@@ -8,6 +8,10 @@
 //! a row: the caller gives the rows that the other clauses of the plan
 //! allow, as the prefilter. A rid outside the prefilter never comes back.
 //!
+//! The backend `builtin` lives in this crate. A backend outside the
+//! process, as `qdrant` in `zoe serve`, implements `External`, and its host
+//! gives the holder the way to make it (`HolderConfig::external`).
+//!
 //! The score of a passage is the dot product of the query vector and the
 //! vector of the passage. The holder makes each vector unit length before
 //! an upsert, and the query vector before a search, so the score is the
@@ -19,9 +23,11 @@ use std::fmt;
 
 use roaring::RoaringBitmap;
 
+pub mod external;
 pub mod holder;
 pub mod keys;
 
+pub use external::{External, Externals, Head, Labels, LabelsOf, Relabelled, TokensOf};
 pub use holder::{
     Answer, Holder, HolderConfig, HolderHooks, Hook, IndexCounts, IndexId, IndexState, Observation,
     Observe, Opener, Put, Query, SearchError, StoreRef, TypeOf,

@@ -208,6 +208,9 @@ impl NamedStorage {
         let mut vectors = config.vectors.take().unwrap_or_default();
         vectors.dir = Some(self.path.clone());
         vectors.read_only = self.read_only;
+        if vectors.external.is_some() {
+            self.metrics.vectors_in_qdrant();
+        }
         let metrics = Arc::clone(&self.metrics);
         vectors.observe = Some(Arc::new(move |seen| metrics.observe_vector(seen)));
         #[cfg(feature = "sim")]

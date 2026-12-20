@@ -139,6 +139,9 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_VECTOR_BACKEND` | `zoe serve`, `<zoe>` | the backend of the vector indexes, `builtin` |
 | `ZOE_VECTOR_MEMORY` | `zoe serve`, `<zoe>` | the most memory of the vector indexes, as a byte size |
 | `ZOE_VECTOR_GRAPH_ROWS` | `zoe serve`, `<zoe>` | the rows below which a vector index has no graph |
+| `ZOE_QDRANT_URL` | `zoe serve` | the gRPC address of the Qdrant of the vector indexes, with `vector-backend qdrant` |
+| `ZOE_QDRANT_API_KEY_FILE` | `zoe serve` | the file of the API key of that Qdrant |
+| `ZOE_QDRANT_PREFIX` | `zoe serve` | the prefix of the names of the collections of the store in Qdrant |
 
 ## Other variables
 
