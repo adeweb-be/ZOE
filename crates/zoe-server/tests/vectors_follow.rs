@@ -239,6 +239,14 @@ fn sample(server: &Server, name: &str, catalog: u64, model: &str) -> Option<f64>
         .find_map(|line| line.strip_prefix(&head)?.parse().ok())
 }
 
+/// The value of `zoe_vector_index_tid_lag` of `catalog`.
+fn index_lag(server: &Server, catalog: u64) -> Option<f64> {
+    let head = format!("zoe_vector_index_tid_lag{{storage=\"1\",catalog=\"{catalog:016x}\"}} ");
+    admin(server.admin_addr().unwrap(), "/metrics")
+        .lines()
+        .find_map(|line| line.strip_prefix(&head)?.parse().ok())
+}
+
 /// The value of `zoe_vectors_puts_total` for `model` and `outcome`.
 fn puts(server: &Server, model: &str, outcome: &str) -> u64 {
     let head =
@@ -697,6 +705,17 @@ fn a_pack_during_the_follow_removes_no_delta_that_the_follower_did_not_pass() {
     gate.holds();
     let second = text(1000, 2);
     let last = commit(&mut conn, catalog, &[Op::Text(1000, &second)]);
+    // The index holder caps the pack at the tid of its index (ADR 0073,
+    // section 3). When its index holds the last tid, the pack can remove
+    // the replaced delta.
+    let deadline = Instant::now() + WAIT;
+    while index_lag(&server, catalog) != Some(0.0) {
+        assert!(
+            Instant::now() < deadline,
+            "the vector index does not reach the last tid"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()

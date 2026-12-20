@@ -15,8 +15,9 @@ import, and `_catalog_counts()["vectors"]` gives its counts:
 - a change of the policy runs a pass with a new consumer;
 - `zoe_vectors_lag_tids` and `zoe_vectors_lag_seconds` rise while the
   provider holds its answer, and come back to 0;
-- a pack during the follow removes the delta of a replaced text before
-  the follower puts it: one miss, and the live text gets its vectors;
+- a pack during the follow: a delta that the pack removed before its put
+  counts as a miss, the live text gets its put, and no vector of a
+  removed delta stays;
 - an invalid policy logs one WARN line under `zoe.vectors`;
 - an encrypted store and a read-only storage start no follower;
 - the thread of the follower starts with a registered catalog, and stops
@@ -33,6 +34,7 @@ import json
 import logging
 import os
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -323,7 +325,8 @@ def test_a_pack_during_the_follow_removes_no_delta_that_the_follower_did_not_pas
     # No object refers to the catalog of the test: a pack with garbage
     # collection would remove its deltas. So the pack collects no garbage,
     # and removes only the deltas that later deltas replace.
-    with gated(str(tmp_path / "store"), pack_gc=False) as (storage, gate):
+    path = str(tmp_path / "store")
+    with gated(path, pack_gc=False) as (storage, gate):
         setup(storage, policy(GATE, size=60, overlap=10))
         tid = commit_texts(storage, [(rid, text(rid)) for rid in (1, 2)])
         assert followed(storage, tid, model=GATE)["put"] == 2
@@ -338,14 +341,36 @@ def test_a_pack_during_the_follow_removes_no_delta_that_the_follower_did_not_pas
         gate.set(False)
 
         found = followed(storage, last, model=GATE)
-        assert found["miss"] == 1
-        # The live text of rid 1 at the last tid gets its vectors.
-        assert found["put"] == 3
-        assert counts(storage)["zoe_vectors_puts_total"][GATE] == {
-            "put": 3,
-            "miss": 1,
-            "refused": 0,
-        }
+        # The index holder can cap the pack at the tid of its index, and
+        # then the pack keeps the replaced delta. The Rust test checks the
+        # exact miss.
+        assert found["miss"] <= 1
+        # Each edit gives one put or one miss: the live text of rid 1 at
+        # the last tid gets its put.
+        assert found["put"] + found["miss"] == 4
+        totals = counts(storage)["zoe_vectors_puts_total"][GATE]
+        assert totals["put"] + totals["miss"] == 4
+        assert totals["refused"] == 0
+
+    # No vector of a removed delta reads back: `zoe verify` finds no vector
+    # without its delta.
+    verify = zoe_command("verify", "--path", path)
+    assert verify.returncode == 0, verify.stdout + verify.stderr
+
+
+def zoe_command(*args):
+    """Run the `zoe` command of the extension without the `ZOE_*`
+    variables of the test process."""
+    env = {
+        name: value for name, value in os.environ.items() if not name.startswith("ZOE_")
+    }
+    return subprocess.run(
+        [sys.executable, "-m", "zoe", *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=TIMEOUT,
+    )
 
 
 def test_an_invalid_policy_logs_one_warning(tmp_path, caplog):
