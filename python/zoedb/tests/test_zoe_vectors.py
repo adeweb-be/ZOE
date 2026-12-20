@@ -124,8 +124,8 @@ def followed(storage, tid, other=None, model=MODEL):
 
 class Gate:
     """An endpoint of the embeddings API on the loopback, whose answers
-    wait while the gate is closed. A vector comes from the hash of its
-    text."""
+    wait while the gate is closed, at most twice the timeout of the tests.
+    A vector comes from the hash of its text."""
 
     def __init__(self):
         self.changed = threading.Condition()
@@ -142,7 +142,7 @@ class Gate:
                 with gate.changed:
                     gate.waiting += 1
                     gate.changed.notify_all()
-                    gate.changed.wait_for(lambda: not gate.closed)
+                    gate.changed.wait_for(lambda: not gate.closed, timeout=2 * TIMEOUT)
                     gate.waiting -= 1
                 data = [
                     {"index": i, "embedding": vector(text)}
