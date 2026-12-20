@@ -117,6 +117,21 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_NEW_ENCRYPTION_KEY_COMMAND` | `zoe rekey`, `zoe restore` | the command that prints the new wrapping key |
 | `ZOE_PLAIN_BLOB_DIR` | `<zoe>`, `zoe://`, `zoe.Storage` | the directory in which an encrypted `zoe.Storage` makes its plain blob directory, when no argument, key or parameter names one; `zoe.Storage` reads it itself (see [Blobs in the process](../guide/encryption.md#blobs-in-the-process)) |
 | `ZOE_PLAIN_BLOB_CACHE_SIZE` | `<zoe>` | the bound of the plain copies of the blobs of an encrypted store |
+| `ZOE_EMBED_PROVIDER` | `zoe serve`, `<zoe>` | the embedding provider of the store: `endpoint`, `onnx` or `stub` (ADR 0072) |
+| `ZOE_EMBED_MODEL` | `zoe serve`, `<zoe>` | the model id of the provider |
+| `ZOE_EMBED_ENDPOINT` | `zoe serve`, `<zoe>` | the URL of the embeddings route of the endpoint |
+| `ZOE_EMBED_REQUEST_MODEL` | `zoe serve`, `<zoe>` | the value of `model` in each request to the endpoint |
+| `ZOE_EMBED_TOKEN_FILE` | `zoe serve`, `<zoe>` | the file of the bearer token of the endpoint |
+| `ZOE_EMBED_REMOTE` | `zoe serve`, `<zoe>` | a boolean: the provider can send texts to an `https` endpoint off the loopback |
+| `ZOE_EMBED_TLS_CA` | `zoe serve`, `<zoe>` | the PEM file of the certificates of an `https` endpoint |
+| `ZOE_EMBED_BATCH` | `zoe serve`, `<zoe>` | the most texts of one request, 1 or more; 32 when not set |
+| `ZOE_EMBED_REQUEST_BYTES` | `zoe serve`, `<zoe>` | the most bytes of the body of one request, as a byte size; `1MB` when not set |
+| `ZOE_EMBED_CONCURRENCY` | `zoe serve`, `<zoe>` | the most requests at once, 1 or more; 4 when not set |
+| `ZOE_EMBED_TIMEOUT` | `zoe serve`, `<zoe>` | the longest time of one request, in whole seconds; `30s` when not set |
+| `ZOE_EMBED_RETRIES` | `zoe serve`, `<zoe>` | the retries of a request of passages, 0 or more; 3 when not set |
+| `ZOE_EMBED_QUERY_PREFIX` | `zoe serve`, `<zoe>` | the text before each query |
+| `ZOE_EMBED_PASSAGE_PREFIX` | `zoe serve`, `<zoe>` | the text before each passage |
+| `ZOE_EMBED_DIMENSION` | `zoe serve`, `<zoe>` | the dimension of the vectors, 1 to 65535 |
 
 ## Other variables
 

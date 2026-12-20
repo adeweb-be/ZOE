@@ -524,6 +524,9 @@ pub(crate) struct Exported {
     pub(crate) catalog: Arc<zoe_catalog::counts::Counters>,
     /// The maintenance mode of the storage. It holds no store.
     pub(crate) maintenance: Arc<Maintenance>,
+    /// The embedding provider of the store, when its keys give one (ADR
+    /// 0072).
+    pub(crate) embedder: Option<Arc<zoe_vectors::Embedder>>,
 }
 
 impl Exported {
@@ -568,6 +571,60 @@ fn head(out: &mut String, name: &str, kind: &str, help: &str) {
 /// Return the value of `counter`.
 fn get(counter: &AtomicU64) -> u64 {
     counter.load(Ordering::Relaxed)
+}
+
+/// Write the metrics of the embedding providers of `storages` (ADR 0072,
+/// section 9). A storage without a provider gives no sample.
+fn embedding(out: &mut String, storages: &[(&Exported, String)]) {
+    use zoe_vectors::{Provider, Role};
+
+    let providers: Vec<_> = storages
+        .iter()
+        .filter_map(|(storage, labels)| {
+            let embedder = storage.embedder.as_deref()?;
+            let labels = format!(
+                "{labels},provider=\"{}\",model=\"{}\"",
+                embedder.kind().name(),
+                escape(embedder.model())
+            );
+            Some((embedder, labels))
+        })
+        .collect();
+    let name = "zoe_embed_latency_seconds";
+    head(
+        out,
+        name,
+        "histogram",
+        "The time of each call of the embedding provider of the storage, by role, in seconds.",
+    );
+    for (embedder, labels) in &providers {
+        for role in Role::ALL {
+            let latency = embedder.counters().latency(role);
+            let labels = format!("{labels},role=\"{}\"", role.name());
+            for (bound, count) in &latency.buckets {
+                let _ = writeln!(out, "{name}_bucket{{{labels},le=\"{bound}\"}} {count}");
+            }
+            let count = latency.count;
+            let _ = writeln!(out, "{name}_bucket{{{labels},le=\"+Inf\"}} {count}");
+            let _ = writeln!(out, "{name}_sum{{{labels}}} {}", latency.sum);
+            let _ = writeln!(out, "{name}_count{{{labels}}} {count}");
+        }
+    }
+    let name = "zoe_vectors_remote_bytes_total";
+    head(
+        out,
+        name,
+        "counter",
+        "The bytes of the bodies of the requests that the embedding provider of the storage sent to its endpoint, retries and probes included; remote is true for a host off the loopback.",
+    );
+    for (embedder, labels) in &providers {
+        let _ = writeln!(
+            out,
+            "{name}{{{labels},remote=\"{}\"}} {}",
+            embedder.is_remote(),
+            embedder.counters().sent_bytes()
+        );
+    }
 }
 
 /// Return the metrics of `storages` in the Prometheus text format.
@@ -779,6 +836,7 @@ pub(crate) fn render(storages: &[Exported]) -> String {
             );
         }
     }
+    embedding(&mut out, &storages);
     scalar(
         &mut out,
         "zoe_clients_connected",
@@ -1013,6 +1071,7 @@ mod tests {
             store: Weak::new(),
             catalog: Arc::default(),
             maintenance: Arc::default(),
+            embedder: None,
         }
     }
 
@@ -1068,7 +1127,7 @@ mod tests {
             .observe_vector(Observation::Answered(Way::Graph, 0.002));
         one.metrics.observe_vector(Observation::Failed("lag"));
         let text = render(&[one, exported("a\"b")]);
-        assert_eq!(text.matches("# TYPE ").count(), 42);
+        assert_eq!(text.matches("# TYPE ").count(), 44);
         assert!(text.contains("zoe_mcp_sessions 2\n"), "{text}");
         assert!(
             text.contains("zoe_mcp_calls_total{storage=\"1\",tool=\"history\"} 2\n"),

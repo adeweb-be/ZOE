@@ -21,7 +21,7 @@ import ZConfig
 from support import TIMEOUT
 
 import zoe.testing
-from zoe import serve
+from zoe import config, serve
 from zoe.testing import ZoeServer
 
 pytestmark = pytest.mark.usefixtures("no_zoe_environment")
@@ -65,6 +65,7 @@ def test_the_keys_are_the_options_of_zoe_serve():
         "outbox-max-age",
         "encryption-key-file",
         "encryption-key-command",
+        *config.EMBED_KEYS,
     }
 
 
@@ -211,6 +212,55 @@ def test_quota_goes_to_the_file_and_to_its_table(tmp_path):
     assert config["storages"]["full"]["quota"] == "64KB"
     # A store without the key has no quota.
     assert "quota" not in config["storages"]["main"]
+
+
+def test_the_embed_keys_go_to_the_file_and_to_their_table(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    found = section(
+        tmp_path,
+        "path /var/zoe/one",
+        "embed-endpoint http://127.0.0.1:8080/v1/embeddings",
+        "embed-model model-a",
+        "embed-token-file ~/token",
+        "embed-remote off",
+        "embed-batch 8",
+        "<storage stub>",
+        "  path /var/zoe/stub",
+        "  embed-provider stub",
+        "  embed-dimension 16",
+        "  embed-remote yes",
+        "  embed-tls-ca ~/ca.pem",
+        "</storage>",
+        "<storage main>",
+        "  path /var/zoe/main",
+        "</storage>",
+    )
+    file = tomllib.loads(serve.toml(found))
+    assert file["embed-endpoint"] == "http://127.0.0.1:8080/v1/embeddings"
+    assert file["embed-model"] == "model-a"
+    assert file["embed-token-file"] == str(tmp_path / "token")
+    assert file["embed-remote"] is False
+    assert file["embed-batch"] == "8"
+    assert file["storages"]["stub"] == {
+        "path": "/var/zoe/stub",
+        "read-only": False,
+        "embed-provider": "stub",
+        "embed-dimension": "16",
+        "embed-remote": True,
+        "embed-tls-ca": str(tmp_path / "ca.pem"),
+    }
+    # A table inherits no embed key of the section.
+    assert not [key for key in file["storages"]["main"] if key.startswith("embed-")]
+    with pytest.raises(serve.UsageError, match="embed-remote"):
+        serve.toml(
+            section(
+                tmp_path,
+                "<storage bad>",
+                "  path /var/zoe/bad",
+                "  embed-remote maybe",
+                "</storage>",
+            )
+        )
 
 
 def test_outbox_max_age_goes_to_the_file_and_to_its_table(tmp_path):

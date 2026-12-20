@@ -313,6 +313,15 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
     default. An encrypted store, or a key source, refuses `conflict_log`
     with `ValueError` before the open: a record holds pickles in plain
     bytes.
+
+    The embedding provider (ADR 0072): the `embed_*` arguments, as the
+    `embed-*` keys of `<zoe>` give them, make the provider of the store.
+    Without any of them, the store has no provider. The open checks them,
+    reads their files and logs one line under the logger `zoe.storage`
+    before it opens the store, and sends no request. Arguments that do not
+    agree raise `ValueError`; an endpoint off the loopback without
+    `embed_remote` or without `https` raises `StorageError`.
+    `_catalog_counts()["embedding"]` gives the counts of the provider.
     """
 
     def __new__(

@@ -34,6 +34,9 @@ zoe-pickle.workspace = true
 zoe-wire.workspace = true
 # The `zoe` command, without `serve`: the extension never links rmcp.
 zoe-server.workspace = true
+# The embedding provider of `zoe.Storage` (ADR 0072). It starts no thread
+# and has no async runtime.
+zoe-vectors.workspace = true
 
 [lints]
 workspace = true

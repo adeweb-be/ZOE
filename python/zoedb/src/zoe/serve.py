@@ -5,8 +5,10 @@ The file is a ZConfig file with one `<zoe-server>` section, which
 options of `zoe serve` without `--`, as in its TOML configuration file.
 Each `<storage NAME>` subsection is a `[storages.NAME]` table, with the
 keys `path`, `blob-dir`, `read-only`, `pack-gc`, `pack-retention`,
-`pack-step`, `pack-pause`, `quota`, `outbox-max-age`, `encryption-key-file`
-and `encryption-key-command`. The key
+`pack-step`, `pack-pause`, `quota`, `outbox-max-age`, `encryption-key-file`,
+`encryption-key-command` and the `embed-*` keys of the embedding provider of
+its store (ADR 0072). The `embed-*` keys of the section give the provider
+of the store of `path` only. The key
 `structural-merge-class`, once for each class, is the table
 `[structural-merge-classes]`.
 
@@ -38,7 +40,7 @@ import tempfile
 import ZConfig
 from ZConfig.datatypes import stock_datatypes
 
-from zoe.config import KEY_SOURCES, twin
+from zoe.config import EMBED_KEYS, EMBED_PATHS, KEY_SOURCES, twin
 
 # The exit code of a failure, and of a usage error, as for `zoe`.
 FAILURE = 1
@@ -97,13 +99,14 @@ KEYS = (
     "resolution-log",
     "conflict-log",
     "conflict-log-size",
+    *EMBED_KEYS,
 )
 
 # The keys that come once for each value. They go to tables of the file.
 MULTIKEYS = ("structural-merge-class",)
 
 # The keys whose value is a boolean.
-BOOLEANS = ("read-only", "pack-gc", "shared-blob-dir")
+BOOLEANS = ("read-only", "pack-gc", "shared-blob-dir", "embed-remote")
 
 # The keys whose leading ~ is the home directory.
 PATHS = (
@@ -116,6 +119,7 @@ PATHS = (
     "tls-read-only-client-ca",
     "resolution-log",
     "conflict-log",
+    *EMBED_PATHS,
 )
 
 SCHEMA = """
@@ -157,9 +161,9 @@ def toml_string(text):
 def settings(section):
     """Return the keys of `zoe serve` that the section sets.
 
-    An empty value counts as not set. `read-only`, `pack-gc` and
-    `shared-blob-dir` become booleans, and the other values stay text, which
-    `zoe serve` checks.
+    An empty value counts as not set. `read-only`, `pack-gc`,
+    `shared-blob-dir` and `embed-remote` become booleans, and the other
+    values stay text, which `zoe serve` checks.
     """
     values = {}
     for key in KEYS:
@@ -240,7 +244,29 @@ def toml(section):
         if storage.encryption_key_command:
             command = storage.encryption_key_command
             lines.append(f"encryption-key-command = {toml_string(command)}")
+        lines.extend(embedding(storage))
     return "\n".join(lines) + "\n"
+
+
+def embedding(storage):
+    """Return the lines of the `embed-*` keys of the `<storage NAME>`
+    subsection `storage`, for its table. An empty value counts as not set."""
+    lines = []
+    name = storage.getSectionName()
+    for key in EMBED_KEYS:
+        text = getattr(storage, key.replace("-", "_"))
+        if not text:
+            continue
+        if key in BOOLEANS:
+            try:
+                flag = stock_datatypes["boolean"](text)
+            except ValueError as error:
+                raise UsageError(f"<storage {name}> {key}: {error}") from None
+            lines.append(f"{key} = {str(flag).lower()}")
+        else:
+            value = os.path.expanduser(text) if key in EMBED_PATHS else text
+            lines.append(f"{key} = {toml_string(value)}")
+    return lines
 
 
 def environment(section, environ):

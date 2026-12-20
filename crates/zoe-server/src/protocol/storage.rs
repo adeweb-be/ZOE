@@ -89,6 +89,9 @@ pub(crate) struct NamedStorage {
     pub(super) catalog: Catalog,
     /// The maintenance mode of the storage: a drain and a resume (F27).
     pub(super) maintenance: Arc<Maintenance>,
+    /// The embedding provider of the store, when its keys give one (ADR
+    /// 0072).
+    pub(super) embedder: Option<Arc<zoe_vectors::Embedder>>,
     /// True when the store is on a `MemVfs` of the simulator, so it has no
     /// directory to measure.
     #[cfg(feature = "sim")]
@@ -125,6 +128,7 @@ impl NamedStorage {
             intent_hold: session::INTENT_HOLD,
             transaction_timeout: None,
             maintenance: Arc::new(maintenance),
+            embedder: None,
             #[cfg(feature = "sim")]
             in_memory: false,
         }
@@ -165,6 +169,13 @@ impl NamedStorage {
     /// create the directory of an oid there.
     pub(crate) fn shared_blob_dir(mut self, shared: bool) -> Self {
         self.shared_blob_dir = shared;
+        self
+    }
+
+    /// Give the store the embedding provider `embedder`. The admin port
+    /// gives its metrics.
+    pub(crate) fn embedder(mut self, embedder: Option<Arc<zoe_vectors::Embedder>>) -> Self {
+        self.embedder = embedder;
         self
     }
 
@@ -237,6 +248,7 @@ impl NamedStorage {
             store: Arc::downgrade(&self.store),
             catalog: self.catalog.counters(),
             maintenance: Arc::clone(&self.maintenance),
+            embedder: self.embedder.clone(),
         }
     }
 
