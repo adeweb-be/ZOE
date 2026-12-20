@@ -20,6 +20,9 @@ check:
     cargo fmt --manifest-path crates/zoe-server/fuzz/Cargo.toml --check
     cargo check --locked --bins --manifest-path crates/zoe-server/fuzz/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}/fuzz-check"
     cargo clippy --workspace --all-targets --locked -- -D warnings
+    # The local ONNX provider builds only with the feature onnx, which the
+    # workspace build leaves off.
+    cargo clippy -p zoe-vectors --all-targets --locked --features onnx -- -D warnings
     ruff check python ci/src deploy plone bench
     ruff format --check python ci/src deploy plone bench
     PYTHONPATH=bench/common/src python3.13 -m benchcommon.pins
@@ -38,6 +41,10 @@ fmt:
 # checks of the deployment files.
 test:
     cargo test --workspace --locked
+    # The tests of the local ONNX provider need the feature onnx. The build
+    # of the workspace leaves it off, so the zoe binary of the tests has no
+    # ONNX provider.
+    cargo test --locked -p zoe-vectors --features onnx --lib --test onnx
     # The bit-flip harness runs in release too. The debug assertions of redb
     # change what a damaged database file does. The harness prints its
     # counts.
@@ -1314,9 +1321,10 @@ why package:
 # Show the normal dependencies of the crate CRATE, as the Cargo.lock of the
 # workspace resolves them for a build of that crate alone. It changes
 # nothing. `just tree zoe-py` shows what the extension module links: no
-# rmcp (ADR 0035).
-tree crate:
-    cargo tree --locked -p {{ crate }} -e normal
+# rmcp (ADR 0035). The arguments that follow go to cargo tree: `just tree
+# zoe-py --features onnx` shows the build with the ONNX provider.
+tree crate *args:
+    cargo tree --locked -p {{ crate }} -e normal {{ args }}
 
 # Run CI functions locally through Dagger. The default is check, test and docs.
 # The run stops at the first function that fails. `just ci loupe-e2e` runs
@@ -1338,11 +1346,25 @@ ci *functions="check test docs":
 # binary in the shell and copies it to DIR; the Dagger function zoe-binary
 # runs it. `just release wheel DIR VERSION...` builds the zoedb wheel in the
 # shell into DIR, one wheel for each CPython version, 3.13 by default, as
-# `just plone` builds it. `just release test` runs the tests of the Dagger
-# functions against the Dagger engine.
+# `just plone` builds it. The word onnx after DIR builds the binary or the
+# wheels with the local ONNX provider (ADR 0072): `just release binary DIR
+# onnx`, `just release wheel DIR 3.13 onnx`. Without it, they have no ONNX
+# runtime. `just release test` runs the tests of the Dagger functions
+# against the Dagger engine.
 release command="dist" dir="target/dist" *versions="3.13":
     #!/usr/bin/env bash
     set -euo pipefail
+    # The word onnx turns on the feature onnx. The other words are the
+    # CPython versions of the wheels.
+    onnx=false
+    versions=()
+    for word in {{ versions }}; do
+        case "$word" in
+            onnx) onnx=true ;;
+            *) versions+=("$word") ;;
+        esac
+    done
+    if [ "${#versions[@]}" -eq 0 ]; then versions=(3.13); fi
     case "{{ command }}" in
         dist)
             dagger call --mod ci release export --path "{{ dir }}"
@@ -1351,8 +1373,10 @@ release command="dist" dir="target/dist" *versions="3.13":
             # musl links the binary statically, so it needs no C library
             # and no dynamic loader on the host.
             target=x86_64-unknown-linux-musl
+            features=serve
+            if [ "$onnx" = true ]; then features=serve,onnx; fi
             cargo build --release --locked --target "$target" \
-                -p zoe-server --features serve --bin zoe
+                -p zoe-server --features "$features" --bin zoe
             mkdir -p "{{ dir }}"
             cp "${CARGO_TARGET_DIR:-target}/$target/release/zoe" "{{ dir }}/zoe"
             ;;
@@ -1362,9 +1386,13 @@ release command="dist" dir="target/dist" *versions="3.13":
             # build in python/, so the output directory is absolute.
             mkdir -p "{{ dir }}"
             out="$(cd "{{ dir }}" && pwd)"
-            for py in {{ versions }}; do
+            # maturin takes the features of the extension module from the
+            # setting build-args.
+            settings=()
+            if [ "$onnx" = true ]; then settings=(--config-setting "build-args=--features onnx"); fi
+            for py in "${versions[@]}"; do
                 uv build --directory python --package zoedb --wheel --python "$py" \
-                    --out-dir "$out"
+                    --out-dir "$out" "${settings[@]}"
             done
             ;;
         test)

@@ -823,6 +823,41 @@ def test_the_embed_keys_take_their_keys_their_twins_and_the_uri(tmp_path, monkey
     assert options["embed_remote"] is True
 
 
+def test_the_keys_of_the_onnx_provider_reach_the_storage(tmp_path, monkeypatch):
+    captured(monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    options = open_stanza(
+        f"path {tmp_path}",
+        "embed-provider onnx",
+        "embed-model model-a",
+        "embed-model-dir ~/models/model-a",
+        "embed-threads 2",
+        "embed-pooling cls",
+        "embed-max-tokens 256",
+    )
+    assert {
+        key: value for key, value in options.items() if key.startswith("embed_")
+    } == {
+        "embed_provider": "onnx",
+        "embed_model": "model-a",
+        "embed_model_dir": str(tmp_path / "models" / "model-a"),
+        "embed_threads": 2,
+        "embed_pooling": "cls",
+        "embed_max_tokens": 256,
+    }
+    monkeypatch.setenv("ZOE_EMBED_MODEL_DIR", str(tmp_path / "twin"))
+    options = open_stanza(f"path {tmp_path}", "embed-provider onnx")
+    assert options["embed_model_dir"] == str(tmp_path / "twin")
+    factory, _ = config.resolve_uri(
+        f"zoe://{tmp_path}?embed-provider=onnx&embed-model=m"
+        "&embed-model-dir=/models/m&embed-threads=1&embed-max-tokens=128"
+    )
+    options = factory()
+    assert options["embed_model_dir"] == "/models/m"
+    assert options["embed_threads"] == 1
+    assert options["embed_max_tokens"] == 128
+
+
 @pytest.mark.parametrize(
     "line",
     [
@@ -831,6 +866,8 @@ def test_the_embed_keys_take_their_keys_their_twins_and_the_uri(tmp_path, monkey
         "embed-request-bytes 0",
         "embed-timeout 0",
         "embed-dimension many",
+        "embed-threads -1",
+        "embed-max-tokens many",
     ],
 )
 def test_a_bad_value_of_an_embed_key_names_the_key(tmp_path, line):
@@ -853,6 +890,14 @@ def test_a_bad_value_of_an_embed_key_names_the_key(tmp_path, line):
             "embed-batch",
         ),
         (["embed-provider stub", "embed-dimension 70000"], "embed-dimension"),
+        (
+            [f"embed-endpoint {ENDPOINT}", "embed-model m", "embed-model-dir /m"],
+            "embed-model-dir",
+        ),
+        (
+            [f"embed-endpoint {ENDPOINT}", "embed-model m", "embed-pooling max"],
+            "embed-pooling",
+        ),
         (["embed-endpoint ftp://127.0.0.1/", "embed-model m"], "embed-endpoint"),
     ],
 )

@@ -124,13 +124,17 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_EMBED_TOKEN_FILE` | `zoe serve`, `<zoe>` | the file of the bearer token of the endpoint |
 | `ZOE_EMBED_REMOTE` | `zoe serve`, `<zoe>` | a boolean: the provider can send texts to an `https` endpoint off the loopback |
 | `ZOE_EMBED_TLS_CA` | `zoe serve`, `<zoe>` | the PEM file of the certificates of an `https` endpoint |
-| `ZOE_EMBED_BATCH` | `zoe serve`, `<zoe>` | the most texts of one request, 1 or more; 32 when not set |
+| `ZOE_EMBED_BATCH` | `zoe serve`, `<zoe>` | the most texts of one request or of one run of the graph, 1 or more; 32 for `endpoint` and 1 for `onnx` when not set |
 | `ZOE_EMBED_REQUEST_BYTES` | `zoe serve`, `<zoe>` | the most bytes of the body of one request, as a byte size; `1MB` when not set |
 | `ZOE_EMBED_CONCURRENCY` | `zoe serve`, `<zoe>` | the most requests at once, 1 or more; 4 when not set |
 | `ZOE_EMBED_TIMEOUT` | `zoe serve`, `<zoe>` | the longest time of one request, in whole seconds; `30s` when not set |
 | `ZOE_EMBED_RETRIES` | `zoe serve`, `<zoe>` | the retries of a request of passages, 0 or more; 3 when not set |
+| `ZOE_EMBED_MODEL_DIR` | `zoe serve`, `<zoe>` | the model directory of the `onnx` provider |
+| `ZOE_EMBED_THREADS` | `zoe serve`, `<zoe>` | the most threads of one call of the `onnx` provider, 1 or more; 4, at most the cores, when not set |
+| `ZOE_EMBED_POOLING` | `zoe serve`, `<zoe>` | the pooling of the `onnx` provider, `cls` or `mean` |
 | `ZOE_EMBED_QUERY_PREFIX` | `zoe serve`, `<zoe>` | the text before each query |
 | `ZOE_EMBED_PASSAGE_PREFIX` | `zoe serve`, `<zoe>` | the text before each passage |
+| `ZOE_EMBED_MAX_TOKENS` | `zoe serve`, `<zoe>` | the most tokens of one text for the `onnx` provider; 512 when not set |
 | `ZOE_EMBED_DIMENSION` | `zoe serve`, `<zoe>` | the dimension of the vectors, 1 to 65535 |
 | `ZOE_VECTOR_BACKEND` | `zoe serve`, `<zoe>` | the backend of the vector indexes, `builtin` |
 | `ZOE_VECTOR_MEMORY` | `zoe serve`, `<zoe>` | the most memory of the vector indexes, as a byte size |

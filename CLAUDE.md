@@ -16,9 +16,9 @@ Enter the environment with `devenv shell`, then run `just <recipe>`. Use recipes
 
 | Recipe | Does |
 | --- | --- |
-| `just check` | `cargo fmt` check, a type check of the fuzz targets with their `Cargo.lock`, clippy with warnings as errors, ruff lint and format check of the Python of `python/`, `ci/`, `deploy/`, `plone/` and `bench/` |
+| `just check` | `cargo fmt` check, a type check of the fuzz targets with their `Cargo.lock`, clippy with warnings as errors, on the workspace and on `zoe-vectors` with the feature `onnx`, ruff lint and format check of the Python of `python/`, `ci/`, `deploy/`, `plone/` and `bench/` |
 | `just fmt` | formats the Rust code, and the Python code of the paths that `just check` checks, in place |
-| `just test` | Rust tests, then the Python tests on CPython 3.12, 3.13, 3.14 and 3.14t, then `just deploy check` |
+| `just test` | Rust tests, the tests of `zoe-vectors` with the feature `onnx` among them, then the Python tests on CPython 3.12, 3.13, 3.14 and 3.14t, then `just deploy check` |
 | `just test-crate CRATE [ARGS...]` | the Rust tests of one crate, for the edit-test loop; the arguments go to `cargo test`: `just test-crate zoe-core --test guardrails` |
 | `just tsan` | `zoe-core` tests under ThreadSanitizer, then the canary test, which passes only when ThreadSanitizer reports its deliberate race; builds into `target/tsan`; `just tsan zoe-server FILTER` runs the library tests of `zoe-server` whose name holds FILTER instead |
 | `just fuzz` | builds the fuzz targets of `zoe serve` (`crates/zoe-server/fuzz`) with libFuzzer and AddressSanitizer into `target/fuzz`, then runs them for 60 seconds in all; `just fuzz 3600` runs them for an hour, `just fuzz 600 frame` runs only `frame` |
@@ -31,9 +31,9 @@ Enter the environment with `devenv shell`, then run `just <recipe>`. Use recipes
 | `just docs` | checks the links of the book, then builds the documentation site into `target/book`; a link to a missing file or to a page of `docs/` that `SUMMARY.md` does not list fails it |
 | `just lock PACKAGE...` | moves each named package to its newest release in the `uv.lock` of each uv project that locks it, and changes nothing else; a project whose `pyproject.toml` names the package and whose lock does not hold it yet gets it at its newest release; another project stays as it is; then it moves each named crate in each `Cargo.lock` that holds it, to the newest release that the requirements allow, and cargo can resolve other crates of that lock again; then it moves each named npm package in each `package-lock.json` that holds it, to the newest release that the ranges of its `package.json` allow; `just lock NAME==VERSION` moves the package to VERSION in each `uv.lock` and `Cargo.lock` in the place of its newest release, and stops on a `package-lock.json` that holds the package |
 | `just why PACKAGE` | shows the chain of packages that require PACKAGE, up to the project, in each lock file that holds it: the `uv.lock` files, the `Cargo.lock` files and the `package-lock.json` of Loupe; it changes nothing |
-| `just tree CRATE` | shows the normal dependencies of one crate, as a build of that crate alone resolves them; it changes nothing: `just tree zoe-py` lists tokio and no rmcp |
+| `just tree CRATE [ARGS...]` | shows the normal dependencies of one crate, as a build of that crate alone resolves them; the arguments go to `cargo tree`; it changes nothing: `just tree zoe-py` lists tokio and no rmcp, `just tree zoe-py --features onnx` the build with the ONNX provider |
 | `just ci` | runs the Dagger functions `check`, `test` and `docs` locally; `just ci <function>` runs one; `just ci loupe-e2e` runs the end-to-end tests of Loupe in a Linux container, so they also run on macOS |
-| `just release` | builds the static `zoe` binary and the server image into `target/dist` through Dagger; `just release binary DIR` builds the binary in the shell; `just release wheel DIR VERSION...` builds the `zoedb` wheel in the shell, one for each CPython version, 3.13 by default; `just release test` runs the tests of `ci/`. Publishing is not built yet |
+| `just release` | builds the static `zoe` binary and the server image into `target/dist` through Dagger; `just release binary DIR` builds the binary in the shell; `just release wheel DIR VERSION...` builds the `zoedb` wheel in the shell, one for each CPython version, 3.13 by default; the word `onnx` after `DIR` builds the binary or the wheels with the local ONNX provider (`just release binary DIR onnx`), which the default builds leave out; `just release test` runs the tests of `ci/`. Publishing is not built yet |
 
 `just ci` reproduces a CI result. Do not use it for the edit-test loop.
 
