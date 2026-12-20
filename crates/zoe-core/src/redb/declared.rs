@@ -1,8 +1,10 @@
-//! The tables that `ZOE format 5` declares, and the check of the
-//! declarations that a store holds (ADR 0067, sections 3 and 5).
+//! The tables that `ZOE format 5` and `ZOE format 6` declare, and the
+//! check of the declarations that a store holds (ADR 0067, sections 3 and
+//! 5; ADR 0071, section "What format 6 declares").
 //!
 //! The card of each mechanism writes its tables with the definitions of
-//! `tables`. Until then, only the test hook creates them. The derivations
+//! `tables`. Until then, only the test hook creates them: this build
+//! writes no row of `vectors`. The derivations
 //! write `derivations` (`crate::derivation`), and the outbox writes
 //! `outbox` and `outbox_consumers` (`crate::outbox`). The make of a fork
 //! writes the fork rows (`super::RedbBackend::initialise_fork`). An open
@@ -20,15 +22,18 @@ use crate::error::{Result, ZoeError};
 use crate::format::declared::{self, Declared};
 use crate::format::fork;
 
-/// The definitions of the tables of format 5. A key of `pack_kept` is the
-/// key of a record, 16 bytes. Every other key is bytes of any length.
-/// Every value is a frame.
+/// The definitions of the tables of format 5 and of format 6. A key of
+/// `pack_kept` is the key of a record, 16 bytes. Every other key is bytes
+/// of any length. Every value is a frame.
 #[cfg_attr(not(feature = "testing"), allow(dead_code))]
 pub(crate) mod tables {
     use redb::TableDefinition;
 
-    use crate::format::{outbox, window};
+    use crate::format::{outbox, vectors, window};
 
+    /// The vectors of the passages of the text deltas (tag 6).
+    pub(crate) const VECTORS: TableDefinition<&[u8], &[u8]> =
+        TableDefinition::new(vectors::VECTORS);
     /// The messages of the outbox (tag 10).
     pub(crate) const OUTBOX: TableDefinition<&[u8], &[u8]> = TableDefinition::new(outbox::MESSAGES);
     /// The consumers of the outbox (tag 11).
@@ -48,10 +53,10 @@ pub(crate) mod tables {
         TableDefinition::new(window::KEPT);
 }
 
-/// Return the declarations of format 5 that the store of `txn` holds, in
-/// the order of the refusals: the rows of `declared::ROWS`, the ephemeral
-/// marker, then the tables of `declared::TABLES`. With `first`, stop at the
-/// first one of a mechanism that the build does not have.
+/// Return the declarations that the store of `txn` holds, in the order of
+/// the refusals: the rows of `declared::ROWS`, the ephemeral marker, then
+/// the tables of `declared::tables`. With `first`, stop at the first one
+/// of a mechanism that the build does not have.
 pub(super) fn held(txn: &ReadTransaction, first: bool) -> Result<Vec<Declared>> {
     let mut held = Vec::new();
     let stops = |declared: &Declared| first && !declared.mechanism.built();
@@ -75,7 +80,7 @@ pub(super) fn held(txn: &ReadTransaction, first: bool) -> Result<Vec<Declared>> 
         .map_err(backend)?
         .map(|table| table.name().to_owned())
         .collect();
-    for (table, _) in declared::TABLES {
+    for (table, _) in declared::tables() {
         if names.contains(table.name) {
             held.push(table);
             if stops(&table) {

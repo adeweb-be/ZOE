@@ -647,7 +647,8 @@ impl Store {
     }
 
     /// Return the format of the store: the name in the row `format`, and
-    /// the declarations of `ZOE format 5` that the store holds (ADR 0067).
+    /// the declarations of `ZOE format 5` and `ZOE format 6` that the store
+    /// holds (ADR 0067, ADR 0071).
     /// An open refuses a store that holds a declaration whose mechanism
     /// this build does not have, so the list of an open store holds only
     /// declarations of mechanisms that the build has. A backend without
