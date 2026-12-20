@@ -20,15 +20,27 @@
 //! prompts and resources over streamable HTTP, for the listener of
 //! `zoe serve`, on the stores that the server holds open.
 //!
+//! The content tools `search`, `get_document`, `list_children` and
+//! `similar` read the catalog of a store as a [`Principal`] (ADR 0074).
+//! Inside `zoe serve` they read it through [`Catalogs`], which the server
+//! implements on its mirrors. Over `--server` they read it through a
+//! second connection to the server. A session with a principal gets only
+//! the content tools. A session without one is the ops role: it gets the
+//! ops tools, the prompts and the tail, and the content tools as
+//! Anonymous when a storage has a registered catalog. `--path` gives no
+//! content tool.
+//!
 //! The server runs as the user who starts the process. It offers no tool
 //! that writes, and it does not offer `pack` or `backup`.
 //!
 //! An error of a tool is a tool result with `isError`. The session goes
 //! on.
 
+mod content;
 mod gate;
 mod http;
 mod ops;
+mod principal;
 mod prompts;
 mod service;
 mod target;
@@ -48,11 +60,13 @@ use zoe_loupe::Folder;
 
 use crate::gate::Gate;
 use crate::ops::Ops;
-use crate::service::{Service, Shared};
-use crate::target::{Remote, Target};
+use crate::service::{Content, Service, Shared};
+use crate::target::{Link, Remote, Target};
 
+pub use crate::content::{Catalogs, Pairs};
 pub use crate::gate::CALLS;
 pub use crate::http::{Http, HttpSettings, PATH};
+pub use crate::principal::{Principal, TOKEN_BYTES};
 /// The settings of a connection to a server, for [`serve_server_stdio`].
 pub use zoe_loupe::{Settings, TlsSettings};
 
@@ -87,6 +101,12 @@ pub trait Observer: Send + Sync + 'static {
     fn tool_called(&self, storage: &str, tool: &str) {
         let _ = (storage, tool);
     }
+
+    /// A session got a refusal of the reason `reason` on the storage
+    /// `storage`: `ops_tool`, `filter` or `not_visible`.
+    fn denied(&self, storage: &str, reason: &str) {
+        let _ = (storage, reason);
+    }
 }
 
 /// A store that the process holds open, under its storage name.
@@ -95,6 +115,8 @@ pub struct OpenStorage {
     pub name: String,
     /// The store. The tools hold it only while they read.
     pub store: Weak<Store>,
+    /// The catalog of the store for the content tools, or `None`.
+    pub catalogs: Option<Arc<dyn Catalogs>>,
 }
 
 /// An error of the server.
@@ -160,38 +182,67 @@ pub fn serve_stdio(path: &Path, options: Options) -> Result<(), Error> {
             Store::repair_message(path)
         );
     }
-    serve_target_stdio(Target::Folder(Box::new(folder)), "1".to_owned(), None)
+    serve_target_stdio(
+        Target::Folder(Box::new(folder)),
+        "1".to_owned(),
+        Content::default(),
+        None,
+    )
 }
 
-/// Connect to the server of `settings`, and serve the read-only ops tools
-/// of its storage over MCP on stdin and stdout. Return when the client
-/// closes stdin, also before the `initialize` request.
+/// Connect to the server of `settings`, and serve the read-only tools of
+/// its storage over MCP on stdin and stdout. Return when the client closes
+/// stdin, also before the `initialize` request.
 ///
-/// The connection registers read-only, whatever `Settings::read_only`
-/// says. The first connect happens before the session: when it fails, the
-/// call returns `Connect` and writes nothing to stdout. When the
-/// connection closes later, the read that finds it closed is a tool error,
-/// and the next read connects again with the same settings.
-pub fn serve_server_stdio(settings: Settings) -> Result<(), Error> {
-    let name = settings.storage.clone();
-    let remote = Remote::connect(settings).map_err(Error::Connect)?;
-    serve_target_stdio(Target::Server(remote), name, None)
+/// With `principal`, the session gets only the content tools, as that
+/// principal. Without it, the session is the ops role. The content tools
+/// read the catalog through a second connection that declares the
+/// extensions `catalog_query`, `text` and `kv`. A server that does not
+/// accept them gets no content tool.
+///
+/// The connections register read-only, whatever `Settings::read_only`
+/// says. The first connects happen before the session: when one fails, the
+/// call returns `Connect` and writes nothing to stdout. When a connection
+/// closes later, the read that finds it closed is a tool error, and the
+/// next read connects again with the same settings.
+pub fn serve_server_stdio(settings: Settings, principal: Option<Principal>) -> Result<(), Error> {
+    serve_server(settings, None, principal)
 }
 
 /// Serve as [`serve_server_stdio`] does, with the resource
 /// `zoe://tail/NAME` of the storage of `settings` from `tail`, and its
-/// notifications.
-pub fn serve_server_stdio_with_tail(settings: Settings, tail: Arc<dyn Tail>) -> Result<(), Error> {
-    let name = settings.storage.clone();
-    let remote = Remote::connect(settings).map_err(Error::Connect)?;
-    serve_target_stdio(Target::Server(remote), name, Some(tail))
+/// notifications. A session with a principal does not give the tail.
+pub fn serve_server_stdio_with_tail(
+    settings: Settings,
+    tail: Arc<dyn Tail>,
+    principal: Option<Principal>,
+) -> Result<(), Error> {
+    serve_server(settings, Some(tail), principal)
 }
 
-/// Serve the read-only ops tools of `target`, the storage `name`, over MCP
-/// on stdin and stdout, with the tail of `tail`.
+/// Connect to the server of `settings`, and serve its storage.
+fn serve_server(
+    settings: Settings,
+    tail: Option<Arc<dyn Tail>>,
+    principal: Option<Principal>,
+) -> Result<(), Error> {
+    let name = settings.storage.clone();
+    let link = Link::connect(&settings).map_err(Error::Connect)?;
+    let remote = Remote::connect(settings).map_err(Error::Connect)?;
+    let content = Content {
+        catalogs: vec![link.map(|link| Arc::new(link) as Arc<dyn Catalogs>)],
+        principal,
+    };
+    serve_target_stdio(Target::Server(remote), name, content, tail)
+}
+
+/// Serve the read-only tools of `target`, the storage `name`, over MCP on
+/// stdin and stdout, with the content side `content` and the tail of
+/// `tail`.
 fn serve_target_stdio(
     target: Target,
     name: String,
+    content: Content,
     tail: Option<Arc<dyn Tail>>,
 ) -> Result<(), Error> {
     // One thread runs the session. The tools run on the blocking pool,
@@ -201,7 +252,7 @@ fn serve_target_stdio(
         .build()
         .map_err(|e| Error::Session(e.to_string()))?;
     let ops = Ops::new(target, Gate::new(CALLS));
-    let shared = Shared::new(vec![(name, ops)], tail, None, None);
+    let shared = Shared::new(vec![(name, ops)], content, tail, None, None);
     let result = runtime.block_on(serve(shared, rmcp::transport::stdio()));
     // The read of stdin cannot stop. Do not wait for it.
     runtime.shutdown_background();
@@ -310,7 +361,7 @@ mod tests {
             .unwrap()
             .port();
         let address = format!("127.0.0.1:{port}");
-        let error = serve_server_stdio(Settings::new(address.clone())).err();
+        let error = serve_server_stdio(Settings::new(address.clone()), None).err();
         assert!(
             matches!(
                 &error,
@@ -342,7 +393,13 @@ mod tests {
     fn session(folder: Folder, input: &'static [u8]) -> (Result<(), Error>, String) {
         let folder = Target::Folder(Box::new(folder));
         let ops = Ops::new(folder, Gate::new(CALLS));
-        let shared = Shared::new(vec![("1".to_owned(), ops)], None, None, None);
+        let shared = Shared::new(
+            vec![("1".to_owned(), ops)],
+            Content::default(),
+            None,
+            None,
+            None,
+        );
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

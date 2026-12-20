@@ -164,6 +164,49 @@ pub(super) struct ServeArgs {
     #[arg(long, env = "ZOE_MCP_LISTEN", value_name = "HOST:PORT")]
     mcp_listen: Option<SocketAddr>,
 
+    /// The principal of each session of the MCP listener: the tokens of
+    /// allowedRolesAndUsers of one user of the sites, separated by commas,
+    /// such as Anonymous or user:ID,Member,Authenticated. Each token is 1
+    /// to 256 bytes of UTF-8 with no control character. The server reads no
+    /// user and no group of a site. Needs --mcp-listen.
+    ///
+    /// With it, each session gets only the content tools search,
+    /// get_document, list_children and similar, and each result holds only
+    /// the rows that the principal may see. A call of an ops tool gets the
+    /// error of an unknown tool. Without it, each session gets the ops
+    /// tools, the prompts and the tail, and the content tools as Anonymous.
+    #[arg(
+        long,
+        env = "ZOE_MCP_PRINCIPAL",
+        value_name = "TOKENS",
+        value_parser = super::mcp::principal,
+        requires = "mcp_listen"
+    )]
+    mcp_principal: Option<String>,
+
+    /// Let the principal of --mcp-principal see inactive content: the
+    /// rows whose effective range does not hold the time of the call.
+    /// False by default. Needs --mcp-principal.
+    #[arg(
+        long,
+        env = "ZOE_MCP_PRINCIPAL_INACTIVE",
+        boolish = false,
+        requires = "mcp_principal"
+    )]
+    mcp_principal_inactive: bool,
+
+    /// Let the principal of --mcp-principal read a tid before the last
+    /// published tid, with the argument as_of of the content tools. The
+    /// rights stay those of the last published tid. False by default.
+    /// Needs --mcp-principal.
+    #[arg(
+        long,
+        env = "ZOE_MCP_PRINCIPAL_HISTORY",
+        boolish = false,
+        requires = "mcp_principal"
+    )]
+    mcp_principal_history: bool,
+
     /// The most streams of GET /feed that the admin port serves at once,
     /// for all the storages together, 1 or more. A request past it gets
     /// 503. A stream does not take a place of the probes.
@@ -1569,6 +1612,15 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
     if let Some(addr) = args.mcp_listen {
         options = options.mcp_listen(addr);
     }
+    if let Some(tokens) = &args.mcp_principal {
+        let principal = zoe_mcp::Principal::parse(
+            tokens,
+            args.mcp_principal_inactive,
+            args.mcp_principal_history,
+        )
+        .map_err(|error| Failure::Message(format!("--mcp-principal: {error}")))?;
+        options = options.mcp_principal(principal);
+    }
     options = options
         .feed_connections(args.feed_connections)
         .scrub_interval(args.scrub_interval)
@@ -1678,6 +1730,23 @@ mod tests {
                 clap::error::ErrorKind::ValueValidation,
                 "{value}"
             );
+        }
+    }
+
+    #[test]
+    fn the_options_of_the_principal_need_their_context() {
+        let mcp = ["--mcp-listen", "127.0.0.1:0"];
+        let with = |more: &[&str]| serve(&[&mcp[..], more].concat());
+        let args = with(&["--mcp-principal", "Anonymous", "--mcp-principal-history"]).unwrap();
+        assert_eq!(args.mcp_principal.as_deref(), Some("Anonymous"));
+        assert!(args.mcp_principal_history);
+        assert!(!args.mcp_principal_inactive);
+        assert!(serve(&["--mcp-principal", "Anonymous"]).is_err());
+        assert!(with(&["--mcp-principal-inactive"]).is_err());
+        assert!(with(&["--mcp-principal-history"]).is_err());
+        #[cfg(feature = "serve")]
+        for bad in ["", "a,,b"] {
+            assert!(with(&["--mcp-principal", bad]).is_err(), "{bad:?}");
         }
     }
 

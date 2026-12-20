@@ -62,6 +62,9 @@ KEYS = (
     "listen",
     "admin-listen",
     "mcp-listen",
+    "mcp-principal",
+    "mcp-principal-inactive",
+    "mcp-principal-history",
     "feed-connections",
     "invalidation-queue-size",
     "invalidation-age",
@@ -114,7 +117,14 @@ KEYS = (
 MULTIKEYS = ("structural-merge-class",)
 
 # The keys whose value is a boolean.
-BOOLEANS = ("read-only", "pack-gc", "shared-blob-dir", "embed-remote")
+BOOLEANS = (
+    "read-only",
+    "pack-gc",
+    "shared-blob-dir",
+    "embed-remote",
+    "mcp-principal-inactive",
+    "mcp-principal-history",
+)
 
 # The keys whose leading ~ is the home directory.
 PATHS = (
@@ -171,8 +181,9 @@ def settings(section):
     """Return the keys of `zoe serve` that the section sets.
 
     An empty value counts as not set. `read-only`, `pack-gc`,
-    `shared-blob-dir` and `embed-remote` become booleans, and the other
-    values stay text, which `zoe serve` checks.
+    `shared-blob-dir`, `embed-remote`, `mcp-principal-inactive` and
+    `mcp-principal-history` become booleans, and the other values stay
+    text, which `zoe serve` checks.
     """
     values = {}
     for key in KEYS:

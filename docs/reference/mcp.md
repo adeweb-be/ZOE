@@ -1,8 +1,8 @@
 # MCP tools
 
-`zoe mcp --path STORE` serves the read-only ops tools and prompts of one store to an agent, over MCP on stdin and stdout (see [The zoe command](cli.md#zoe-mcp)). `zoe mcp --server ADDRESS --storage NAME` serves them on a storage of a running server: a `zoe serve`, or a ZEO 6 server with msgpack. `zoe serve --mcp-listen HOST:PORT` serves them inside the server, over MCP with streamable HTTP, for each storage that it serves (see [Inside zoe serve](#inside-zoe-serve)). The server is named `zoe`. ADR 0028 records the command.
+`zoe mcp --path STORE` serves the read-only ops tools and prompts of one store to an agent, over MCP on stdin and stdout (see [The zoe command](cli.md#zoe-mcp)). `zoe mcp --server ADDRESS --storage NAME` serves them on a storage of a running server: a `zoe serve`, or a ZEO 6 server with msgpack. `zoe serve --mcp-listen HOST:PORT` serves them inside the server, over MCP with streamable HTTP, for each storage that it serves (see [Inside zoe serve](#inside-zoe-serve)). The server is named `zoe`. ADR 0028 records the command. `zoe mcp --server` and `zoe serve --mcp-listen` also serve the [content tools](#the-content-tools) of the catalog of each storage, as a [principal](#the-principal) (ADR 0074).
 
-- Every tool is read-only. No tool writes to the store, and the server offers no pack and no backup.
+- No tool writes to the store, and the server offers no pack and no backup.
 - With `--path`, the command opens the store read-only and holds its lock while it runs. It repairs a store that a writer left open, and writes one line to stderr that holds `repaired the store`.
 - With `--server`, the connection registers read-only and sends no call that writes. A tool gives the same JSON as on a folder of the same store, at the same tid. `verify` reads the files of a store, so it is a tool error there. A lost connection is a tool error, and the next call connects again.
 - Oids and tids are strings in ZODB form, such as `0x00` or `0x03f0b0c0d0e0f000`.
@@ -23,6 +23,32 @@
 | `space` | `largest`, optional: 20 by default, at most 1000 | The measure of the store as of its last transaction: for each class the current records and their bytes, the blob files, the largest current records, and the bytes that each of the newest 100 transactions wrote. The call reads every current record; against a server, over the connection. |
 | `verify` | none | The check of `zoe verify`: the keys of `zoe verify --format json` (`checksums`, `blobs`, `references`, `pickles`, `classes`, `unknown_classes`), with oids and tids in ZODB form, and `findings`, `totals` and `walked`. Each list holds at most 100 findings. The call reads the whole store. Through `zoe mcp --server`, it is a tool error: run `zoe verify --path` on the store folder. Inside `zoe serve`, it reads the open store while the clients commit, so its walk does not read one snapshot: a commit or a pack during the walk can give a false finding, a reference that dangles or an object count that differs (it counts in `findings`). Call it again before you act on such a finding, or run `zoe verify --path` on the stopped store. |
 | `explain_conflict` | `tid` | The transaction of `tid`: its user and description, and each object that it wrote, at most 100, with its class and size. For each object, `before` and `after` are the revisions just before and just after the transaction. The store keeps no record of conflicts: this is the history only. |
+
+## The principal
+
+A principal is a set of tokens of `allowedRolesAndUsers`, as `_listAllowedRolesAndUsers` of CMFPlone gives them for one user: `user:ID`, the global roles, `user:GROUP` for each group, `Anonymous`. The operator writes them: the server reads no user and no group of a site. Two flags go with them: the principal sees inactive content (`--principal-inactive`), and it reads older tids (`--principal-history`). Anonymous is `Anonymous` with neither flag.
+
+- A session with a principal (`zoe mcp --principal`, `zoe serve --mcp-principal`) gets only the content tools. A call of an ops tool gets the JSON-RPC error -32602 of an unknown tool. The session announces no prompt and no resource, and `prompts/list` and the resources are the JSON-RPC error -32601.
+- A session without a principal is the ops role: the ops tools, the prompts and the tail, and the content tools as Anonymous. It lists the content tools only when a storage of the session has a registered catalog at `initialize`. The list stays as it was at `initialize`.
+- `zoe mcp --path` and a ZEO server give no content tool.
+
+## The content tools
+
+The content tools read the catalog of a store as the principal of the session. Each plan starts with the clauses of the principal: its tokens on `allowedRolesAndUsers`, and `effectiveRange` at the time of the call unless it sees inactive content. The mirror runs them before the filters and the ranking, so a hidden row takes no part in the ranking. No result holds a score, or a path, a title, a column, a passage, a child, a count or a citation of a row that the principal does not see at the tid of the call, no longer sees at the last published tid, or whose path is at or below an operation of the indexing queue of the catalog. A path whose row the principal does not see gives the same error as a path with no row: `no document at PATH`.
+
+| Tool | Arguments | Result |
+| --- | --- | --- |
+| `search` | `query`, 1 to 4,096 bytes; `mode`, `bm25`, `vector` or `hybrid`; `filters`; `as_of`; `k`, 1 to 50, 10 by default | `tid`, `mode`, `count`, `pending` in the modes `vector` and `hybrid`, `degraded` when the vector side of `hybrid` did not answer, and `results`: for each, `path`, `title`, `portal_type`, `modified` and `citation`. The default mode is `hybrid` on a catalog with a policy of vectors, else `bm25`. |
+| `get_document` | `path`; `as_of` | `tid`, `path`, the columns `title`, `description`, `portal_type`, `review_state`, `modified`, `effective`, `subject`, `language` and `uid` (null for a column that the catalog does not have), `passages`, the first 32 passages of the live text, each with `start`, `end` and `passage`, `truncated` when there are more, and `citation`. It never gives the decoded state of the object. |
+| `list_children` | `path`; `as_of`; `start`, 0 or more; `k`, 1 to 100, 50 by default | `tid`, `count`, and `children`: for each, `path`, `title`, `portal_type`, `review_state` and `modified`, in the order of the folder when the folder is a row that the principal sees and has the order of plone.folder, else by path. |
+| `similar` | `path`; `k`, 1 to 50, 10 by default; `filters`; `as_of` | The result of `search` in the mode `vector`, near the text of the row at `path`, without that row. It needs a policy of vectors. |
+
+- `filters` is an object with the keys `portal_type`, `review_state`, `Subject` and `Language`, each a string or a list of strings, any of them, and `path`, a path of the catalog and its subtree. Another key is a tool error. A catalog without the index of a filter gives a tool error that names the filter.
+- `as_of` is a tid at or before the last published tid, which is the default. A tid before it needs the history flag of the principal. The rows of such a call then pass a check at the last published tid: a row stays only when the principal still sees it there with the same UID, path and rid. The result then has `count` null and no `pending`.
+- A citation holds `path`, `uid`, `oid`, `serial`, `tid`, `catalog`, `index`, `rid`, `start`, `end` and `passage`. `start` and `end` are byte offsets in the live text of the row at the tid of the call. A passage is a passage of the cut of the policy of vectors of the catalog, 1,000 bytes with an overlap of 200 without a policy.
+- A store with several catalogs takes the argument `site`, the path of the site, in each content tool. A store with one catalog takes none.
+- An indexing queue of more than 10,000 keys is the tool error `the indexing queue is behind`.
+- Inside `zoe serve`, the content tools answer their plans on the mirrors of the store, within `--catalog-wait`. Through `zoe mcp --server`, they read the catalog through a second connection that declares `catalog_query`, `text` and `kv`.
 
 ## Prompts
 
@@ -58,7 +84,8 @@ A client that subscribes to the resource gets `notifications/resources/updated` 
 - At most 64 sessions run at once. An `initialize` past them fails. A session with no request and no message for 5 minutes ends, and its client opens a new one. A subscription to the tail pings its client every 75 seconds, and ends when the client does not answer within 75 seconds, so the session of a client that went away ends too.
 - At most 256 connections are open at once. A client past them waits until a connection closes. A client of MCP 2026-07-28 or later sends its requests without a session, so it takes a connection but no session.
 - A stop ends the sessions. A call that did not start fails. The stop waits for the calls that run until the end of `--shutdown-timeout`, and the server logs a warning when one still runs then: the store that it reads does not close cleanly.
-- The metrics `zoe_mcp_sessions` and `zoe_mcp_calls_total{storage, tool}` count the sessions and the calls (see [Metrics](metrics.md)).
+- With `--mcp-principal`, each session runs as that principal and gets only the content tools. The principal holds for every session of the listener.
+- The metrics `zoe_mcp_sessions`, `zoe_mcp_calls_total{storage, tool}` and `zoe_mcp_denied_total{storage, reason}` count the sessions, the calls and the refusals (see [Metrics](metrics.md)).
 
 ## The user and the description of a transaction
 

@@ -15,6 +15,14 @@
 //! published commit, at most once in `NOTIFY_EVERY`. The task ends at the
 //! unsubscribe and at the end of the session.
 //!
+//! The content tools run as the principal of the session, or as
+//! Anonymous in the ops role, on the storages that have a catalog. A
+//! session with a principal lists only the content tools: a call of an
+//! ops tool gets the error of an unknown tool, and the session announces
+//! no prompt and no resource. A session of the ops role lists the content
+//! tools when a storage has a registered catalog at `initialize`. The list
+//! of a session stays as it was at `initialize`.
+//!
 //! Over HTTP, the task also sends `ping` to the client once in each
 //! period of `Sessions::check`, and ends when the client does not answer
 //! within that period. rmcp ends a session after its keep-alive time
@@ -32,8 +40,9 @@ use rmcp::handler::server::router::prompt::PromptRouter;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::model::{
-    CacheScope, CallToolRequestParams, CallToolResponse, GetPromptRequestParams, GetPromptResponse,
-    Implementation, InitializeRequestParams, InitializeResult, JsonObject, ListPromptsResult,
+    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, GetPromptRequestMethod,
+    GetPromptRequestParams, GetPromptResponse, Implementation, InitializeRequestParams,
+    InitializeResult, JsonObject, ListPromptsRequestMethod, ListPromptsResult,
     ListResourcesRequestMethod, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
     PingRequest, Prompt, PromptArgument, ProtocolVersion, ReadResourceRequestMethod,
     ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
@@ -49,7 +58,9 @@ use tokio::task::AbortHandle;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 use zoe_core::Tid;
 
+use crate::content::{self, Call, Catalogs};
 use crate::ops::{Ops, failure};
+use crate::principal::Principal;
 use crate::{Observer, Tail};
 
 /// The instructions of the server.
@@ -57,6 +68,17 @@ const INSTRUCTIONS: &str = "The read-only ops tools and prompts of one ZOE store
                             are ZODB-form strings, for example 0x00. A path starts at \
                             root[\"Application\"], for example /plone/folder. No tool writes \
                             to the store.";
+
+/// The instructions of a session with a principal.
+const CONTENT: &str = "The read-only content tools of the catalog of one ZOE store. Each \
+                       tool runs as the principal of the server: it gives only the rows that \
+                       the principal may see. Tids are ZODB-form strings, for example 0x03. \
+                       A path is a path of the catalog, for example /plone/folder. No tool \
+                       writes to the store.";
+
+/// The reason of `zoe_mcp_denied_total` of an ops tool, a prompt or the
+/// tail in a session with a principal.
+const DENIED_OPS: &str = "ops_tool";
 
 /// The instructions that a server with several storages adds.
 const SEVERAL: &str = " This server has several storages: each tool and each prompt takes the \
@@ -71,11 +93,24 @@ const NDJSON: &str = "application/x-ndjson";
 /// The shortest time between two notifications of one subscription.
 const NOTIFY_EVERY: Duration = Duration::from_secs(1);
 
+/// The content side of the sessions of a target: the catalog of each
+/// storage, and the principal of the sessions.
+#[derive(Default)]
+pub(crate) struct Content {
+    /// The catalog of each storage, in the order of the storages, `None`
+    /// for a storage without one. A missing item is `None`.
+    pub(crate) catalogs: Vec<Option<Arc<dyn Catalogs>>>,
+    /// The principal of each session, or `None` for the ops role.
+    pub(crate) principal: Option<Principal>,
+}
+
 /// What the sessions of a target share: the tools of each storage, the
 /// routers, the lists that the sessions give, the feed and the observer.
 pub(crate) struct Shared {
     /// The name and the tools of each storage, in their order.
     storages: Vec<(String, Ops)>,
+    /// The catalogs of the storages and the principal.
+    content: Content,
     /// The feed of the storages, or `None` when the target has none.
     tail: Option<Arc<dyn Tail>>,
     /// The observer of the sessions and the calls, or `None`.
@@ -96,6 +131,7 @@ impl Shared {
     /// and the tools of its store. `storages` holds one storage at least.
     pub(crate) fn new(
         storages: Vec<(String, Ops)>,
+        content: Content,
         tail: Option<Arc<dyn Tail>>,
         observer: Option<Arc<dyn Observer>>,
         sessions: Option<Sessions>,
@@ -118,6 +154,7 @@ impl Shared {
         }
         Arc::new(Self {
             storages,
+            content,
             tail,
             observer,
             sessions,
@@ -154,6 +191,99 @@ impl Shared {
             .iter()
             .find(|(known, _)| *known == name)
             .ok_or_else(|| format!("unknown storage: {name}; the storages are {names}"))
+    }
+
+    /// Return the name of the storage that `arguments` name, without a
+    /// change of `arguments`: the first storage when they name none.
+    fn storage_name(&self, arguments: Option<&JsonObject>) -> &str {
+        let named = arguments
+            .and_then(|arguments| arguments.get("storage"))
+            .and_then(Value::as_str);
+        self.storages
+            .iter()
+            .find(|(known, _)| Some(known.as_str()) == named)
+            .unwrap_or(&self.storages[0])
+            .0
+            .as_str()
+    }
+
+    /// Return the name of the storage of the tail `uri`: the first storage
+    /// when `uri` names none.
+    fn tail_name(&self, uri: &str) -> &str {
+        self.tail_of(uri).unwrap_or(&self.storages[0]).0.as_str()
+    }
+
+    /// Return the catalog of the storage `name`, or `None`.
+    fn catalogs(&self, name: &str) -> Option<Arc<dyn Catalogs>> {
+        let i = self.storages.iter().position(|(known, _)| known == name)?;
+        self.content.catalogs.get(i).cloned().flatten()
+    }
+
+    /// Tell if a storage has a catalog.
+    fn has_catalogs(&self) -> bool {
+        self.content.catalogs.iter().any(Option::is_some)
+    }
+
+    /// Count a refusal of the reason `reason` on the storage `storage`.
+    fn denied(&self, storage: &str, reason: &str) {
+        if let Some(observer) = &self.observer {
+            observer.denied(storage, reason);
+        }
+    }
+
+    /// Return the content tools as a session lists them. `site` is `None`
+    /// when no storage has several catalogs, else `Some(required)`.
+    fn content_tools(&self, site: Option<bool>) -> Vec<Tool> {
+        let mut tools = content::tools(site);
+        if self.storages.len() > 1 {
+            let names = names(&self.storages);
+            for tool in &mut tools {
+                tool.input_schema = Arc::new(with_storage(&tool.input_schema, &names));
+            }
+        }
+        tools
+    }
+
+    /// Return the tools that a session can list, for `get_tool` before the
+    /// list of the session is known.
+    fn any_tools(&self) -> Vec<Tool> {
+        let mut tools = match self.content.principal {
+            Some(_) => Vec::new(),
+            None => self.listed_tools.clone(),
+        };
+        if self.has_catalogs() {
+            tools.extend(self.content_tools(Some(false)));
+        }
+        tools
+    }
+
+    /// Return the tools of a session that starts now. The call reads the
+    /// registered catalogs of each storage, on the blocking pool.
+    async fn session_tools(self: &Arc<Self>) -> Vec<Tool> {
+        let catalogs: Vec<Arc<dyn Catalogs>> =
+            self.content.catalogs.iter().flatten().cloned().collect();
+        // The most catalogs of a storage: 0, 1 or 2 and more.
+        let most = tokio::task::spawn_blocking(move || {
+            catalogs
+                .iter()
+                .map(|catalogs| content::registered(&**catalogs, 2).map_or(0, |found| found.len()))
+                .max()
+                .unwrap_or(0)
+        })
+        .await
+        .unwrap_or(0);
+        let site = (most > 1).then_some(self.storages.len() == 1);
+        match self.content.principal {
+            Some(_) if self.has_catalogs() => self.content_tools(site),
+            Some(_) => Vec::new(),
+            None => {
+                let mut tools = self.listed_tools.clone();
+                if most > 0 {
+                    tools.extend(self.content_tools(site));
+                }
+                tools
+            }
+        }
     }
 
     /// Return the name and the tools of the storage of the tail `uri`, or
@@ -259,6 +389,9 @@ pub(crate) struct Service {
     shared: Arc<Shared>,
     /// The place of the session in the count, from its `initialize` on.
     place: OnceLock<Place>,
+    /// The tools that the session lists, from its `initialize` or its
+    /// first list on.
+    tools: tokio::sync::OnceCell<Vec<Tool>>,
     /// The task of each subscription, by the uri of its resource.
     subscriptions: Mutex<HashMap<String, AbortHandle>>,
 }
@@ -269,8 +402,69 @@ impl Service {
         Self {
             shared,
             place: OnceLock::new(),
+            tools: tokio::sync::OnceCell::new(),
             subscriptions: Mutex::default(),
         }
+    }
+
+    /// Return the tools that the session lists.
+    async fn tools(&self) -> &Vec<Tool> {
+        self.tools.get_or_init(|| self.shared.session_tools()).await
+    }
+
+    /// Tell if the session runs as a principal.
+    fn principal(&self) -> bool {
+        self.shared.content.principal.is_some()
+    }
+
+    /// Run the content tool of `request` on the storage that it names.
+    async fn content(
+        &self,
+        mut request: CallToolRequestParams,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let shared = &self.shared;
+        let (name, ops) = match shared.storage(request.arguments.as_mut()) {
+            Ok(storage) => storage,
+            Err(message) => return Ok(failure(&message).into()),
+        };
+        let Some(catalogs) = shared.catalogs(name) else {
+            return Err(ErrorData::invalid_params("tool not found", None));
+        };
+        if let Some(observer) = &shared.observer {
+            observer.tool_called(name, &request.name);
+        }
+        let principal = shared
+            .content
+            .principal
+            .clone()
+            .unwrap_or_else(Principal::anonymous);
+        let target = Arc::clone(&ops.target);
+        let tool = request.name.to_string();
+        let arguments = request.arguments.unwrap_or_default();
+        let answer = ops
+            .gate
+            .run(move || {
+                let call = Call {
+                    catalogs: &*catalogs,
+                    target: &target,
+                    principal: &principal,
+                    tool: &tool,
+                };
+                call.run(&arguments)
+            })
+            .await;
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(refused) => return Ok(failure(&format!("the call stopped: {refused}")).into()),
+        };
+        if let Some(reason) = answer.denied {
+            shared.denied(name, reason);
+        }
+        Ok(match answer.result {
+            Ok(value) => CallToolResult::structured(value),
+            Err(text) => failure(&text),
+        }
+        .into())
     }
 
     /// Return the tasks of the subscriptions.
@@ -300,6 +494,15 @@ fn cache_hints(context: &RequestContext<RoleServer>) -> bool {
 
 impl ServerHandler for Service {
     fn get_info(&self) -> ServerConfig {
+        if self.principal() {
+            let mut instructions = CONTENT.to_owned();
+            if self.shared.storages.len() > 1 {
+                instructions.push_str(SEVERAL);
+            }
+            return ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+                .with_server_info(Implementation::new("zoe", env!("CARGO_PKG_VERSION")))
+                .with_instructions(instructions);
+        }
         let builder = ServerCapabilities::builder()
             .enable_tools()
             .enable_prompts();
@@ -342,6 +545,8 @@ impl ServerHandler for Service {
             let _ = self.place.set(place);
         }
         context.peer.set_peer_info(request.clone());
+        // The list of the tools is that of the start of the session.
+        self.tools().await;
         self.negotiate_initialize(&request)
     }
 
@@ -351,6 +556,15 @@ impl ServerHandler for Service {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let shared = &self.shared;
+        if content::is_content_tool(&request.name) {
+            return self.content(request).await;
+        }
+        if self.principal() {
+            if shared.tools.has_route(&request.name) {
+                shared.denied(shared.storage_name(request.arguments.as_ref()), DENIED_OPS);
+            }
+            return Err(ErrorData::invalid_params("tool not found", None));
+        }
         // An unknown tool gets the error of rmcp, whatever its arguments.
         if !shared.tools.has_route(&request.name) {
             let (_, ops) = &shared.storages[0];
@@ -380,7 +594,7 @@ impl ServerHandler for Service {
         let hints = cache_hints(&context);
         Ok(ListToolsResult {
             result_type: Some(ResultType::COMPLETE),
-            tools: self.shared.listed_tools.clone(),
+            tools: self.tools().await.clone(),
             meta: None,
             next_cursor: None,
             ttl_ms: hints.then_some(0),
@@ -389,11 +603,14 @@ impl ServerHandler for Service {
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        self.shared
-            .listed_tools
-            .iter()
-            .find(|tool| tool.name == name)
-            .cloned()
+        match self.tools.get() {
+            Some(tools) => tools.iter().find(|tool| tool.name == name).cloned(),
+            None => self
+                .shared
+                .any_tools()
+                .into_iter()
+                .find(|tool| tool.name == name),
+        }
     }
 
     async fn get_prompt(
@@ -402,6 +619,10 @@ impl ServerHandler for Service {
         context: RequestContext<RoleServer>,
     ) -> Result<GetPromptResponse, ErrorData> {
         let shared = &self.shared;
+        if self.principal() {
+            shared.denied(shared.storage_name(request.arguments.as_ref()), DENIED_OPS);
+            return Err(ErrorData::method_not_found::<GetPromptRequestMethod>());
+        }
         let ops = if shared.prompts.has_route(&request.name) {
             let (_, ops) = shared
                 .storage(request.arguments.as_mut())
@@ -420,6 +641,9 @@ impl ServerHandler for Service {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, ErrorData> {
+        if self.principal() {
+            return Err(ErrorData::method_not_found::<ListPromptsRequestMethod>());
+        }
         let hints = cache_hints(&context);
         Ok(ListPromptsResult {
             result_type: Some(ResultType::COMPLETE),
@@ -436,7 +660,7 @@ impl ServerHandler for Service {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
-        if self.shared.tail.is_none() {
+        if self.shared.tail.is_none() || self.principal() {
             return Err(ErrorData::method_not_found::<ListResourcesRequestMethod>());
         }
         let resources = self
@@ -463,6 +687,11 @@ impl ServerHandler for Service {
         request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
+        if self.principal() {
+            self.shared
+                .denied(self.shared.tail_name(&request.uri), DENIED_OPS);
+            return Err(ErrorData::method_not_found::<ReadResourceRequestMethod>());
+        }
         let Some(tail) = self.shared.tail.clone() else {
             return Err(ErrorData::method_not_found::<ReadResourceRequestMethod>());
         };
@@ -495,6 +724,11 @@ impl ServerHandler for Service {
         request: SubscribeRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<(), ErrorData> {
+        if self.principal() {
+            self.shared
+                .denied(self.shared.tail_name(&request.uri), DENIED_OPS);
+            return Err(ErrorData::method_not_found::<SubscribeRequestMethod>());
+        }
         let Some(tail) = &self.shared.tail else {
             return Err(ErrorData::method_not_found::<SubscribeRequestMethod>());
         };
@@ -528,7 +762,7 @@ impl ServerHandler for Service {
         request: UnsubscribeRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<(), ErrorData> {
-        if self.shared.tail.is_none() {
+        if self.shared.tail.is_none() || self.principal() {
             return Err(ErrorData::method_not_found::<UnsubscribeRequestMethod>());
         }
         if let Some(task) = self.subscriptions().remove(&request.uri) {
