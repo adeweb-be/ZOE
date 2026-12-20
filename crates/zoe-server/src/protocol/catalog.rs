@@ -181,6 +181,9 @@ impl Catalog {
         // The vector clause comes apart from the plan too.
         let (rest, vector) = split_vector(&rest, text.is_some());
         if matches!(vector, Some(Ok(_))) && self.encrypted {
+            if let Some(holder) = hub.follower().and_then(|m| m.vectors()) {
+                holder.failed("unsupported");
+            }
             return Err(CallError::Unsupported(VECTORS_ENCRYPTED.to_owned()));
         }
         let decoded = decode_ordered(&rest);

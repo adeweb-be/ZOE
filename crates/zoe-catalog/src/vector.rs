@@ -910,6 +910,31 @@ fn vector_side(
     keys: &RoaringBitmap,
     staged: &StagedTexts<'_>,
 ) -> Result<Side, SideError> {
+    match vector_query(view, plan, clause, sides, policy, index, keys, staged) {
+        Err(e) if e.query.is_none() => {
+            // The holder counts the failures of its own searches.
+            if let Some(holder) = sides.holder {
+                holder.failed(e.error.kind.name());
+            }
+            Err(e)
+        }
+        other => other,
+    }
+}
+
+/// The vector side, as `vector_side` gives it, with no count of a
+/// failure before the search.
+#[allow(clippy::too_many_arguments)]
+fn vector_query(
+    view: &View<'_>,
+    plan: &Plan,
+    clause: &VectorClause,
+    sides: &Sides<'_>,
+    policy: &Result<Option<Policy>, String>,
+    index: &str,
+    keys: &RoaringBitmap,
+    staged: &StagedTexts<'_>,
+) -> Result<Side, SideError> {
     use TextErrorKind::{NoVector, Unavailable};
     let store = sides.store;
     let policy = match policy {

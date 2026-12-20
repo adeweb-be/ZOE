@@ -544,6 +544,15 @@ impl Holder {
         }
     }
 
+    /// Count a failure of the vector side of a query that came before its
+    /// search: a query with no vector, or a clause that an encrypted store
+    /// refuses. `reason` is a reason of `zoe_vector_search_failures_total`.
+    pub fn failed(&self, reason: &'static str) {
+        if let Some(observe) = &self.shared.config.observe {
+            observe(Observation::Failed(reason));
+        }
+    }
+
     /// Search the vectors as of a tid (ADR 0073, section 2).
     pub fn search(&self, query: &Query<'_>) -> Result<Answer, SearchError> {
         let start = Instant::now();
