@@ -820,18 +820,20 @@ mod tests {
         let store = Store::open_in(vfs.clone(), crate::clock::SystemClock).unwrap();
         let batches = Arc::new(Batches::default());
         assert!(store.set_observer(batches.clone()));
-        let before = vfs.syncs();
+        // redb syncs the database file when it makes the file longer. The
+        // count leaves out these growth syncs.
+        let before = vfs.syncs_without_growths();
         for n in 1..=10 {
             deferred(&store, Tid(n), Oid(n), b"pickle")
                 .finish()
                 .unwrap();
         }
-        assert_eq!(vfs.syncs(), before);
+        assert_eq!(vfs.syncs_without_growths(), before);
         assert_eq!(store.last_transaction(), Tid(10));
         assert_eq!(store.load(Oid(10)).unwrap(), (b"pickle".to_vec(), Tid(10)));
         // A batch without a sync and `Store::sync` call no observer method.
         store.sync().unwrap();
-        assert!(vfs.syncs() > before);
+        assert!(vfs.syncs_without_growths() > before);
         assert!(batches.0.lock().unwrap().is_empty());
         assert_eq!(store.last_transaction(), Tid(10));
     }

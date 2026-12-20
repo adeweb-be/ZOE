@@ -15,7 +15,7 @@
 use std::collections::BTreeSet;
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
 
-use redb::{ReadTransaction, TableHandle};
+use redb::{ReadTransaction, ReadableTable, TableHandle};
 
 use super::{KV_EPHEMERAL, META, backend};
 use crate::error::{Result, ZoeError};
@@ -117,7 +117,7 @@ fn holds_marker(txn: &ReadTransaction) -> Result<bool> {
     loop {
         let key = {
             let start = from.as_ref().map(Vec::as_slice);
-            let mut scan = table.range::<&[u8]>((start, Unbounded)).map_err(backend)?;
+            let mut scan = table.range((start, Unbounded)).map_err(backend)?;
             match scan.next() {
                 Some(entry) => entry.map_err(backend)?.0.value().to_vec(),
                 None => return Ok(false),

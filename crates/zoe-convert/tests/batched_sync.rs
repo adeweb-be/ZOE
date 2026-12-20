@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use redb::StorageBackend;
 use zoe_convert::{ProblemKind, from_datafs};
+use zoe_core::testing::Growth;
 use zoe_core::vfs::{DirLock, MemVfs, OsFile, OsVfs, Vfs, WriteFile};
 use zoe_core::{Oid, Store, SystemClock, Tid};
 
@@ -102,10 +103,14 @@ fn write_data_fs(dir: &Path, count: u64, blobs: &[u64]) -> (PathBuf, PathBuf, Ve
     (data_fs, blob_dir, tids)
 }
 
-/// The directory of a store that counts the syncs of its database file.
+/// The directory of a store that counts the syncs of its database file,
+/// and its growth syncs apart. A growth sync is the first sync of the
+/// database file after the file becomes longer. redb makes it, not the
+/// store.
 struct Counting {
     vfs: OsVfs,
     syncs: Arc<AtomicU64>,
+    growth: Arc<Growth>,
 }
 
 /// A file of `Counting`.
@@ -114,40 +119,52 @@ struct CountedFile {
     file: OsFile,
     /// The counter of the database file, `None` for another file.
     syncs: Option<Arc<AtomicU64>>,
+    /// The growths of the database file, `None` for another file.
+    growth: Option<Arc<Growth>>,
 }
 
 impl Counting {
     fn counted(&self, name: &str, file: OsFile) -> CountedFile {
-        let syncs = (name == DATABASE).then(|| self.syncs.clone());
-        CountedFile { file, syncs }
+        let database = name == DATABASE;
+        CountedFile {
+            file,
+            syncs: database.then(|| self.syncs.clone()),
+            growth: database.then(|| self.growth.clone()),
+        }
     }
 }
 
 impl StorageBackend for CountedFile {
-    fn len(&self) -> io::Result<u64> {
+    fn len(&self) -> Result<u64, redb::BackendError> {
         self.file.len()
     }
 
-    fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), redb::BackendError> {
         self.file.read(offset, out)
     }
 
-    fn set_len(&self, len: u64) -> io::Result<()> {
+    fn set_len(&self, len: u64) -> Result<(), redb::BackendError> {
+        if let Some(growth) = &self.growth {
+            growth.set_len(self.file.len()?, len);
+        }
         self.file.set_len(len)
     }
 
-    fn sync_data(&self) -> io::Result<()> {
+    fn sync_data(&self) -> Result<(), redb::BackendError> {
         if let Some(syncs) = &self.syncs {
             syncs.fetch_add(1, Ordering::SeqCst);
+        }
+        if let Some(growth) = &self.growth {
+            growth.sync();
         }
         self.file.sync_data()
     }
 
-    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), redb::BackendError> {
         self.file.write(offset, data)
     }
 
-    fn close(&self) -> io::Result<()> {
+    fn close(&self) -> Result<(), redb::BackendError> {
         self.file.close()
     }
 }
@@ -230,15 +247,19 @@ fn a_conversion_syncs_once_per_batch() {
     let dir = fresh_dir("count");
     let (data_fs, blob_dir, tids) = write_data_fs(&dir, COUNT, &[]);
     let syncs = Arc::new(AtomicU64::new(0));
+    let growth = Arc::new(Growth::default());
     let vfs = Counting {
         vfs: OsVfs::new(&dir.join("target")).unwrap(),
         syncs: syncs.clone(),
+        growth: growth.clone(),
     };
     let store = Store::open_in(vfs, SystemClock).unwrap();
 
-    let before = syncs.load(Ordering::SeqCst);
+    // The count leaves out the growth syncs.
+    let own = || syncs.load(Ordering::SeqCst) - growth.syncs();
+    let before = own();
     let report = from_datafs(&data_fs, Some(&blob_dir), &store).unwrap();
-    let taken = syncs.load(Ordering::SeqCst) - before;
+    let taken = own() - before;
 
     assert!(report.problems.is_empty(), "{report:?}");
     assert_eq!((report.transactions, report.copied), (COUNT, COUNT));

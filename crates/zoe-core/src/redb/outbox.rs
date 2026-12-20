@@ -70,7 +70,7 @@ pub(super) fn keys(
     }
     let table = txn.open_table(OUTBOX).map_err(backend)?;
     let mut keys = Vec::new();
-    for entry in table.range::<&[u8]>((from, to)).map_err(backend)? {
+    for entry in table.range((from, to)).map_err(backend)? {
         let (key, _) = entry.map_err(backend)?;
         keys.push(key.value().to_vec());
         if keys.len() == limit {
@@ -171,7 +171,7 @@ fn rows_of(
         return Ok(Vec::new());
     };
     let mut rows = Vec::new();
-    for entry in table.range::<&[u8]>((from, to)).map_err(backend)? {
+    for entry in table.range((from, to)).map_err(backend)? {
         let (key, value) = entry.map_err(backend)?;
         let frame = if frames {
             value.value().to_vec()

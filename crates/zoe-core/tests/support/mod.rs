@@ -88,6 +88,12 @@ impl Rng {
 /// each write of the database file, and fail each read of the log. The
 /// clones share the files, the counts and the switches.
 ///
+/// It counts the growth syncs of the database file apart, and its gate
+/// does not hold them. A growth sync is the first sync of the database
+/// file after the file becomes longer. redb makes this sync inside a
+/// write, under a lock that each read also takes. So a held growth sync
+/// would also hold every read.
+///
 /// A file is the database file (`zoe.redb`), a file of the write-ahead log
 /// (a name under `wal/`), or another file. Only the first two count.
 #[derive(Clone, Default)]
@@ -132,7 +138,10 @@ impl Gate {
 #[derive(Default)]
 pub struct Meter {
     pub database_bytes: std::sync::atomic::AtomicU64,
+    /// The syncs of the database file, the growth syncs included.
     pub database_syncs: std::sync::atomic::AtomicU64,
+    /// The growths of the database file and their syncs.
+    pub database_growth: zoe_core::testing::Growth,
     pub log_bytes: std::sync::atomic::AtomicU64,
     pub log_syncs: std::sync::atomic::AtomicU64,
     /// The gate of the syncs of the database file.
@@ -162,6 +171,7 @@ impl Meter {
         ] {
             count.store(0, Ordering::SeqCst);
         }
+        self.database_growth.reset();
     }
 
     pub fn database_bytes(&self) -> u64 {
@@ -170,6 +180,12 @@ impl Meter {
 
     pub fn database_syncs(&self) -> u64 {
         self.database_syncs.load(Ordering::SeqCst)
+    }
+
+    /// Return the number of syncs of the database file that the store asks
+    /// for: `database_syncs` less the growth syncs.
+    pub fn database_syncs_without_growths(&self) -> u64 {
+        self.database_syncs() - self.database_growth.syncs()
     }
 
     pub fn log_bytes(&self) -> u64 {
@@ -231,25 +247,30 @@ pub struct MeteredFile {
 }
 
 impl redb::StorageBackend for MeteredFile {
-    fn len(&self) -> std::io::Result<u64> {
+    fn len(&self) -> Result<u64, redb::BackendError> {
         self.file.len()
     }
 
-    fn read(&self, offset: u64, out: &mut [u8]) -> std::io::Result<()> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), redb::BackendError> {
         if self.kind == FileKind::Log && self.meter.fail_log_reads.load(Ordering::SeqCst) {
-            return Err(std::io::Error::other("an injected read failure"));
+            return Err(std::io::Error::other("an injected read failure").into());
         }
         self.file.read(offset, out)
     }
 
-    fn set_len(&self, len: u64) -> std::io::Result<()> {
+    fn set_len(&self, len: u64) -> Result<(), redb::BackendError> {
+        if self.kind == FileKind::Database {
+            self.meter.database_growth.set_len(self.file.len()?, len);
+        }
         self.file.set_len(len)
     }
 
-    fn sync_data(&self) -> std::io::Result<()> {
+    fn sync_data(&self) -> Result<(), redb::BackendError> {
         match self.kind {
             FileKind::Database => {
-                self.meter.database_gate.pass();
+                if !self.meter.database_growth.sync() {
+                    self.meter.database_gate.pass();
+                }
                 self.meter.database_syncs.fetch_add(1, Ordering::SeqCst);
             }
             FileKind::Log => {
@@ -261,11 +282,11 @@ impl redb::StorageBackend for MeteredFile {
         self.file.sync_data()
     }
 
-    fn write(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), redb::BackendError> {
         match self.kind {
             FileKind::Database => {
                 if self.meter.fail_database_writes.load(Ordering::SeqCst) {
-                    return Err(std::io::Error::other("an injected write failure"));
+                    return Err(std::io::Error::other("an injected write failure").into());
                 }
                 let bytes = data.len() as u64;
                 self.meter.database_bytes.fetch_add(bytes, Ordering::SeqCst);
@@ -279,7 +300,7 @@ impl redb::StorageBackend for MeteredFile {
         self.file.write(offset, data)
     }
 
-    fn close(&self) -> std::io::Result<()> {
+    fn close(&self) -> Result<(), redb::BackendError> {
         self.file.close()
     }
 }

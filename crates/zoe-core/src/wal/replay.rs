@@ -34,11 +34,11 @@ pub(super) trait LogFile {
 
 impl LogFile for Box<dyn StorageBackend> {
     fn len(&self) -> io::Result<u64> {
-        StorageBackend::len(&**self)
+        Ok(StorageBackend::len(&**self)?)
     }
 
     fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
-        StorageBackend::read(&**self, offset, out)
+        Ok(StorageBackend::read(&**self, offset, out)?)
     }
 }
 

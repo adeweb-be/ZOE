@@ -164,7 +164,7 @@ impl Cache {
                 Cached::SetLen(len) => file.set_len(len)?,
             }
         }
-        file.sync_data()
+        Ok(file.sync_data()?)
     }
 
     /// Apply to the file `name` of `disk` what a crash keeps of the cached
@@ -300,7 +300,7 @@ fn cached_len(mut len: u64, cached: &[Cached]) -> u64 {
 }
 
 impl StorageBackend for SimFile {
-    fn len(&self) -> io::Result<u64> {
+    fn len(&self) -> Result<u64, redb::BackendError> {
         let base = self.inner.len()?;
         match &self.cache {
             Some(cache) => Ok(cached_len(base, &cache.lock())),
@@ -309,7 +309,7 @@ impl StorageBackend for SimFile {
     }
 
     /// Read the bytes of the file as the cached writes leave them.
-    fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), redb::BackendError> {
         let Some(cache) = &self.cache else {
             return self.inner.read(offset, out);
         };
@@ -323,7 +323,8 @@ impl StorageBackend for SimFile {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "read past the end of the file",
-            ));
+            )
+            .into());
         }
         out.fill(0);
         if offset < base {
@@ -353,7 +354,7 @@ impl StorageBackend for SimFile {
         Ok(())
     }
 
-    fn set_len(&self, len: u64) -> io::Result<()> {
+    fn set_len(&self, len: u64) -> Result<(), redb::BackendError> {
         match &self.cache {
             Some(cache) => {
                 cache.lock().push(Cached::SetLen(len));
@@ -367,7 +368,7 @@ impl StorageBackend for SimFile {
     /// the server is a point where the driver can crash the server. With
     /// the deliberate bug, the sync does not happen now: the driver syncs
     /// later.
-    fn sync_data(&self) -> io::Result<()> {
+    fn sync_data(&self) -> Result<(), redb::BackendError> {
         let Some(cache) = &self.cache else {
             return self.inner.sync_data();
         };
@@ -376,13 +377,13 @@ impl StorageBackend for SimFile {
             match world::give_back(Why::Sync { grows }) {
                 Resume::Go => {}
                 Resume::Defer => return Ok(()),
-                Resume::Killed => return Err(io::Error::other("the process was killed")),
+                Resume::Killed => return Err(io::Error::other("the process was killed").into()),
             }
         }
-        cache.flush(&self.inner)
+        Ok(cache.flush(&self.inner)?)
     }
 
-    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), redb::BackendError> {
         match &self.cache {
             Some(cache) => {
                 cache.lock().push(Cached::Write {

@@ -493,7 +493,7 @@ struct Pending {
 impl OsFile {
     fn new(file: File, mode: Mode, synced: bool) -> io::Result<Self> {
         let clone = file.try_clone()?;
-        let backend = redb::backends::FileBackend::new(file).map_err(io::Error::other)?;
+        let backend = redb::backends::FileBackend::new(file);
         Ok(Self {
             backend,
             file: clone,
@@ -563,12 +563,12 @@ impl OsFile {
 }
 
 impl redb::StorageBackend for OsFile {
-    fn len(&self) -> io::Result<u64> {
+    fn len(&self) -> std::result::Result<u64, redb::BackendError> {
         self.make_pending()?;
         self.backend.len()
     }
 
-    fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+    fn read(&self, offset: u64, out: &mut [u8]) -> std::result::Result<(), redb::BackendError> {
         self.make_pending()?;
         self.backend.read(offset, out)
     }
@@ -584,7 +584,7 @@ impl redb::StorageBackend for OsFile {
     /// space its blocks. A later commit into it syncs only its data. The
     /// bound keeps the time of one growth short. A larger growth stays
     /// sparse.
-    fn set_len(&self, len: u64) -> io::Result<()> {
+    fn set_len(&self, len: u64) -> std::result::Result<(), redb::BackendError> {
         // The mutex stays held, so no held write runs past the new end.
         let mut pending = self.lock();
         self.make(&mut pending)?;
@@ -607,22 +607,22 @@ impl redb::StorageBackend for OsFile {
         Ok(())
     }
 
-    fn sync_data(&self) -> io::Result<()> {
+    fn sync_data(&self) -> std::result::Result<(), redb::BackendError> {
         if !self.synced {
-            return self.make(&mut self.lock());
+            return Ok(self.make(&mut self.lock())?);
         }
         // A segment of the log and a spill file hold no write, so their sync
         // does not wait for a growth that another thread makes.
         if self.mode != Mode::Database {
-            return sync_data(&self.file);
+            return Ok(sync_data(&self.file)?);
         }
         // The mutex makes this sync wait for a `make` that another thread
         // runs: its writes can be writes of the commit that syncs.
         self.make(&mut self.lock())?;
-        sync_data(&self.file)
+        Ok(sync_data(&self.file)?)
     }
 
-    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+    fn write(&self, offset: u64, data: &[u8]) -> std::result::Result<(), redb::BackendError> {
         if self.mode != Mode::Database {
             return self.backend.write(offset, data);
         }
@@ -658,7 +658,7 @@ impl redb::StorageBackend for OsFile {
         Ok(())
     }
 
-    fn close(&self) -> io::Result<()> {
+    fn close(&self) -> std::result::Result<(), redb::BackendError> {
         self.make(&mut self.lock())?;
         self.backend.close()
     }

@@ -37,6 +37,9 @@ zoe-pickle = { path = "../zoe-pickle", features = ["testing"] }
 # The reader of the known-answer vector of encryption at rest,
 # `tests/data/encryption.json`.
 serde_json.workspace = true
+# redb 4.5, which writes the database file of `tests/redb_upgrade.rs`: a
+# store of the redb that ZOE used before redb 5.
+redb4 = { package = "redb", version = "=4.5.0" }
 
 [lints]
 workspace = true

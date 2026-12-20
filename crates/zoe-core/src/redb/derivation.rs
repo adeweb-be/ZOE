@@ -79,7 +79,7 @@ fn keys(
         from.as_ref().map(Vec::as_slice),
         to.as_ref().map(Vec::as_slice),
     );
-    for entry in table.range::<&[u8]>(range).map_err(backend)? {
+    for entry in table.range(range).map_err(backend)? {
         let (key, _) = entry.map_err(backend)?;
         if keep(key.value()) {
             found.push(key.value().to_vec());
@@ -190,7 +190,7 @@ fn next_record(
     let start = format::record_key(oid, Tid(tid.0 + 1));
     let end = format::record_key(oid, Tid::MAX);
     let records = txn.open_table(RECORDS).map_err(backend)?;
-    let mut scan = records.range::<&[u8; 16]>(&start..=&end).map_err(backend)?;
+    let mut scan = records.range(&start..=&end).map_err(backend)?;
     let from_tables = match scan.next() {
         Some(entry) => {
             let (key, _) = entry.map_err(backend)?;
@@ -358,7 +358,7 @@ pub(super) fn rows_of(
     let Some(table) = open_optional(&txn, DERIVATIONS)? else {
         return Ok(Vec::new());
     };
-    let range = table.range::<&[u8]>((from, to)).map_err(backend)?;
+    let range = table.range((from, to)).map_err(backend)?;
     let scan: Box<dyn Iterator<Item = _>> = if reverse {
         Box::new(range.rev())
     } else {

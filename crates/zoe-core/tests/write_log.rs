@@ -702,14 +702,16 @@ fn deferred_restores_go_into_the_tables_without_the_log() {
     }
     assert_eq!(metered.meter.log_bytes(), 0);
     assert_eq!(metered.meter.log_syncs(), 0);
-    assert_eq!(metered.meter.database_syncs(), 0);
+    // redb syncs the database file when it makes the file longer. The
+    // count leaves out these growth syncs.
+    assert_eq!(metered.meter.database_syncs_without_growths(), 0);
 
     // The next normal finish goes into the tables with a sync, which makes
     // the deferred restores durable, as without the log.
     let oid = new_oid(&store);
     let tid = commit(&store, oid, Tid::ZERO, b"normal");
     assert_eq!(metered.meter.log_bytes(), 0);
-    assert!(metered.meter.database_syncs() >= 1);
+    assert!(metered.meter.database_syncs_without_growths() >= 1);
 
     // The finish after it goes to the log.
     commit(&store, oid, tid, b"logged");
