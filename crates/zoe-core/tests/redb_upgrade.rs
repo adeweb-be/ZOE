@@ -24,7 +24,7 @@ use std::time::Duration;
 use redb::{ReadableDatabase, ReadableTable, TableHandle};
 use support::fresh_dir;
 use zoe_core::testing::{self, commit, new_oid};
-use zoe_core::{Flavour, LiveText, Oid, Options, Store, Tid};
+use zoe_core::{Flavour, LiveText, Oid, Options, Passage, Store, Tid, VectorEncoding};
 
 /// The catalog of the text deltas.
 const CATALOG: Oid = Oid(0x7a7a);
@@ -34,6 +34,9 @@ const INDEX: &str = "SearchableText";
 
 /// The kind of the derivations.
 const KIND: &str = "summary";
+
+/// The model of the vectors.
+const MODEL: &str = "model";
 
 /// The topic of the outbox.
 const TOPIC: &str = "events";
@@ -51,7 +54,7 @@ const DATABASE: &str = "zoe.redb";
 const BLOB_PICKLE: &[u8] = b"\x80\x03cZODB.blob\nBlob\nq\x00.\x80\x03N.";
 
 /// The tables of a store of this build. The workload puts a row into each.
-const TABLES: [&str; 17] = [
+const TABLES: [&str; 18] = [
     "records",
     "txn_oids",
     "blobs",
@@ -69,6 +72,7 @@ const TABLES: [&str; 17] = [
     "pack_window",
     "pack_marks",
     "pack_kept",
+    "vectors",
 ];
 
 /// Call `$f::<K, V>($args)` with the key type `K` and the value type `V`
@@ -185,6 +189,9 @@ struct Expected {
     texts: BTreeMap<i32, String>,
     /// The derivation of each record.
     derived: BTreeMap<(Oid, Tid), Vec<u8>>,
+    /// The components of the vector of each text delta, by its rid and
+    /// its tid.
+    vectors: BTreeMap<(i32, Tid), Vec<f32>>,
     /// The message of the outbox of each transaction.
     messages: BTreeMap<Tid, Vec<u8>>,
     /// The values that the sequence gave.
@@ -200,7 +207,8 @@ struct Expected {
 /// Commit `count` transactions on `store`, each with a record, a blob, a
 /// durable and an ephemeral namespace value, a text delta, a message of
 /// the outbox, a user and a description, and a mark of its record. Then
-/// put a derivation of each record and take a few sequence values. The
+/// put a derivation of each record and the vector of a passage of each
+/// text delta, and take a few sequence values. The
 /// consumer of the topic subscribes first, so the messages stay.
 fn workload(store: &Store, expected: &mut Expected, count: usize) {
     store.outbox_subscribe(TOPIC, CONSUMER).unwrap();
@@ -257,6 +265,24 @@ fn workload(store: &Store, expected: &mut Expected, count: usize) {
             .derivation_put(oid, tid, KIND, "", &derived, None)
             .unwrap();
         expected.derived.insert((oid, tid), derived);
+        let vector = vec![0.25, -0.5, i as f32];
+        let passage = Passage {
+            start: 0,
+            end: 4,
+            vector: &vector,
+        };
+        store
+            .vector_put(
+                CATALOG,
+                INDEX,
+                rid,
+                tid,
+                MODEL,
+                &[passage],
+                VectorEncoding::Float32,
+            )
+            .unwrap();
+        expected.vectors.insert((rid, tid), vector);
     }
     for _ in 0..3 {
         expected
@@ -349,6 +375,20 @@ fn check_reads(store: &Store, expected: &Expected) {
         let got = store.derivation_get(oid, tid, KIND, "").unwrap();
         assert_eq!(got.as_ref(), Some(value));
     }
+    for (&(rid, tid), components) in &expected.vectors {
+        let got = store.vectors(CATALOG, INDEX, rid, tid, MODEL).unwrap();
+        assert_eq!(got.len(), 1, "{rid}");
+        assert_eq!((got[0].start, got[0].end), (0, 4), "{rid}");
+        assert_eq!(&got[0].components.to_f32(), components, "{rid}");
+    }
+    let mut live = BTreeMap::new();
+    store
+        .vectors_as_of(CATALOG, INDEX, MODEL, Tid::MAX, |text| {
+            let components = text.vectors[0].components.to_f32();
+            live.insert((text.rid, text.tid), components);
+        })
+        .unwrap();
+    assert_eq!(live, expected.vectors);
     let last = expected.sequence.last().unwrap();
     assert!(store.sequence_end("ids").unwrap().unwrap() > *last);
     let read = store

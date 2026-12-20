@@ -182,6 +182,8 @@ impl Failure {
             | ZoeError::InvalidText(_)
             | ZoeError::InvalidDerivation(_)
             | ZoeError::NoRecord { .. }
+            | ZoeError::InvalidVector(_)
+            | ZoeError::NoDelta { .. }
             | ZoeError::InvalidOutbox(_)
             | ZoeError::InvalidMark(_)
             | ZoeError::UnknownConsumer { .. } => PyValueError::new_err(self.error.to_string()),
@@ -214,6 +216,7 @@ impl Failure {
             | ZoeError::CorruptSequence { .. }
             | ZoeError::CorruptKv { .. }
             | ZoeError::CorruptText { .. }
+            | ZoeError::CorruptVector { .. }
             | ZoeError::CorruptMessage { .. }
             | ZoeError::CorruptMark { .. }
             | ZoeError::CorruptConsumer { .. }

@@ -278,14 +278,15 @@ pub struct Options {
     /// the configuration.
     pub pack_retention: u64,
     /// The most rows of one step of a pack (ADR 0066, section 8): the
-    /// records, the text deltas, the kept revisions or the empty
-    /// transaction rows that one backend write under the commit sequencer
-    /// removes, and the rows of a window that one step of the close
-    /// removes. A commit waits for at most one step. 0 is a step of 1. No
-    /// size makes the pack reserve memory for that size. The default is
-    /// 100. `Store::pack`, `Store::pack_until` and `Store::close_windows`
-    /// take it; `Store::pack_full` does not. The store does not record
-    /// it. This is `pack-step` in the configuration, 1 or more.
+    /// records, the text deltas and their vectors, the kept revisions or
+    /// the empty transaction rows that one backend write under the commit
+    /// sequencer removes, and the rows of a window that one step of the
+    /// close removes. A commit waits for at most one step. 0 is a step
+    /// of 1. No size makes the pack reserve memory for that size. The
+    /// default is 100. `Store::pack`, `Store::pack_until` and
+    /// `Store::close_windows` take it; `Store::pack_full` does not. The
+    /// store does not record it. This is `pack-step` in the
+    /// configuration, 1 or more.
     pub pack_step: usize,
     /// The pause after each step of a pack and of the close, with no lock
     /// and no backend transaction held, so the commits that waited run.

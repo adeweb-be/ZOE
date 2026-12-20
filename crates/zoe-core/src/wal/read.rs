@@ -15,7 +15,7 @@ use std::sync::{Arc, RwLockReadGuard};
 
 use crate::backend::{
     Backend, BatchPlan, BeforeSync, BlobRecord, Bytes, DerivationWrite, Record, RecordEncoding,
-    RecordMeta, TxnIter, TxnMeta, TxnRecords, Walk, WriteTxn,
+    RecordMeta, Rows, TxnIter, TxnMeta, TxnRecords, VectorWrite, Walk, WriteTxn,
 };
 use crate::clock::Clock;
 use crate::commit::Observer;
@@ -160,8 +160,8 @@ impl Iterator for Merged<'_> {
     }
 }
 
-/// The backlog of the log, as a put of a derivation reads it beside the
-/// tables.
+/// The backlog of the log, as a put of a derivation or of vectors reads it
+/// beside the tables.
 struct LogBacklog<'a>(&'a Core);
 
 impl Backlog for LogBacklog<'_> {
@@ -180,6 +180,12 @@ impl Backlog for LogBacklog<'_> {
         let (p, table) = self.0.view()?;
         let after = Tid(tid.0.checked_add(1)?);
         table.first_from(oid, after, p)
+    }
+
+    fn text(&self, key: &[u8]) -> Option<Bytes> {
+        let (p, table) = self.0.view()?;
+        let mut rows = table.text_rows(Included(key), Included(key), p, 1);
+        rows.pop().map(|(_, frame)| frame)
     }
 }
 
@@ -336,6 +342,44 @@ impl Backend for Logged {
     #[cfg(feature = "testing")]
     fn write_derivation_stored(&self, key: &[u8], bytes: Option<&[u8]>) -> Result<()> {
         self.core.redb.write_derivation_stored(key, bytes)
+    }
+
+    fn write_vectors(&self, write: &VectorWrite<'_>) -> Result<(u64, Option<Bytes>)> {
+        self.core
+            .redb
+            .write_vectors_with(write, &LogBacklog(&self.core))
+    }
+
+    fn vector_rows(
+        &self,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        self.core.redb.vector_rows(from, to, limit)
+    }
+
+    /// The deltas of the backlog, then the deltas and the vectors of the
+    /// tables in one snapshot. A vector is never in the log.
+    fn text_and_vector_rows(&self, from: Bound<&[u8]>, to: Bound<&[u8]>) -> Result<(Rows, Rows)> {
+        let core = &self.core;
+        // The table first: a commit leaves it only after the tables hold
+        // it, so the read of the tables after it misses no commit.
+        let backlog = match core.view() {
+            Some((p, table)) => table.text_rows(from, to, p, usize::MAX),
+            None => Vec::new(),
+        };
+        let (deltas, vectors) = core.redb.text_and_vector_rows(from, to)?;
+        if backlog.is_empty() {
+            return Ok((deltas, vectors));
+        }
+        let mut merged: BTreeMap<Bytes, Bytes> = deltas.into_iter().collect();
+        merged.extend(backlog);
+        Ok((merged.into_iter().collect(), vectors))
+    }
+
+    fn has_vectors(&self) -> Result<bool> {
+        self.core.redb.has_vectors()
     }
 
     fn begin_batch(&self, plan: &BatchPlan) -> Result<Box<dyn WriteTxn + '_>> {

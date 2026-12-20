@@ -8,14 +8,14 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use redb::{ReadTransaction, ReadableTable, TableDefinition};
 
 use super::declared::tables::{
-    DERIVATIONS, OUTBOX, OUTBOX_CONSUMERS, PACK_KEPT, PACK_MARKS, PACK_WINDOW,
+    DERIVATIONS, OUTBOX, OUTBOX_CONSUMERS, PACK_KEPT, PACK_MARKS, PACK_WINDOW, VECTORS,
 };
 use super::text::{TEXT_DELTAS, TEXT_TXN};
 use super::{
     BLOBS, Db, RECORDS, RedbBackend, SEQUENCES, TXN_OIDS, TXNS, backend, kv, open_optional,
 };
 use crate::error::{Result, ZoeError};
-use crate::format::{self, text};
+use crate::format::{self, text, vectors};
 use crate::scrub::{Missing, ScanRow, Table};
 
 impl RedbBackend {
@@ -105,6 +105,20 @@ fn chunk(
                     None => false,
                 };
                 Ok((!indexed).then_some(Missing::TextKey))
+            })
+        }
+        Table::Vectors => {
+            let deltas = open_optional(&txn, TEXT_DELTAS)?;
+            scan(&txn, VECTORS, &bounds, |key| {
+                // A key that does not parse names no delta.
+                let Some(parsed) = vectors::split_key(key) else {
+                    return Ok(None);
+                };
+                let found = match &deltas {
+                    Some(deltas) => deltas.get(parsed.delta).map_err(backend)?.is_some(),
+                    None => false,
+                };
+                Ok((!found).then_some(Missing::VectorDelta))
             })
         }
         Table::Outbox => scan(&txn, OUTBOX, &bounds, |_| Ok(None)),

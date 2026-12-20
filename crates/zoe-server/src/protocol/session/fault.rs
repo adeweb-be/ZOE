@@ -239,6 +239,8 @@ impl Fault {
             | ZoeError::InvalidText(_)
             | ZoeError::InvalidDerivation(_)
             | ZoeError::NoRecord { .. }
+            | ZoeError::InvalidVector(_)
+            | ZoeError::NoDelta { .. }
             | ZoeError::InvalidOutbox(_)
             | ZoeError::InvalidMark(_)
             | ZoeError::UnknownConsumer { .. } => Self::value_error(text),
@@ -251,6 +253,7 @@ impl Fault {
             | ZoeError::CorruptSequence { .. }
             | ZoeError::CorruptKv { .. }
             | ZoeError::CorruptText { .. }
+            | ZoeError::CorruptVector { .. }
             | ZoeError::CorruptMessage { .. }
             | ZoeError::CorruptMark { .. }
             | ZoeError::CorruptConsumer { .. }

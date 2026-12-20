@@ -105,6 +105,16 @@
 //! stays while it keeps a record or a delta. A delta whose frame fails
 //! stops the pack with `CorruptText`.
 //!
+//! The write that removes a text delta removes its rows of `vectors` too
+//! (ADR 0071, section 8), with or without garbage collection, in a step
+//! and in a full pack. Pack never decodes a vector. The rows of `vectors`
+//! count toward the bound of a step: a delta goes in one step with its
+//! vectors, so a step that would pass the bound with the vectors of the
+//! next delta ends before that delta, and a step holds at least one
+//! delta. A pack with a retention window moves the delta into the window
+//! and removes its vectors for good: the window holds no vector. A dry run
+//! counts the vectors.
+//!
 //! The text indexes of the process hold a `PackCap` each. A pack packs at
 //! the lowest tid of the caps at most, so it never removes an unindex that
 //! a live text index has not applied.
@@ -225,6 +235,12 @@ pub struct PackReport {
     /// The number of values of derivations that the pack removed with
     /// their records (ADR 0064, section 8).
     pub derivations: u64,
+    /// The number of rows of `vectors` that the pack removed with their
+    /// text deltas (ADR 0071, section 8), as the plan of each step counted
+    /// them.
+    pub vectors: u64,
+    /// The bytes of the stored frames of these rows.
+    pub vector_bytes: u64,
     /// The number of marked records that the pack moved into `pack_kept`
     /// (ADR 0066, section 7). `records` does not count them.
     pub kept: u64,
@@ -562,10 +578,10 @@ impl Store {
     /// objects whose newest record at or before `at` is a deletion.
     ///
     /// The pack runs in steps (ADR 0066, section 8): each step removes at
-    /// most `Options::pack_step` records, text deltas, kept revisions or
-    /// empty transaction rows in one backend write under the commit
-    /// sequencer, then the pack pauses `Options::pack_pause` with no lock
-    /// held. So a commit waits for at most one step. The close of the due
+    /// most `Options::pack_step` records, text deltas with their vectors,
+    /// kept revisions or empty transaction rows in one backend write under
+    /// the commit sequencer, then the pack pauses `Options::pack_pause`
+    /// with no lock held. So a commit waits for at most one step. The close of the due
     /// windows at the start of the pack runs in the same steps. The result
     /// is the result of `pack_full` at the same tid.
     pub fn pack(&self, at: Tid) -> Result<PackReport> {
@@ -946,6 +962,8 @@ struct Pack<'s> {
     keeping: Keeping,
     /// The scans of `pack_marks` and `pack_kept`.
     sweep: keep::Sweep,
+    /// True when the rows hold the table `vectors`, once the plan read it.
+    has_vectors: Option<bool>,
     report: PackReport,
 }
 
@@ -962,6 +980,9 @@ struct DeltaRemoval {
     /// false, the delta goes only because the mark does not reach its
     /// catalog, and it stays when a finish links the catalog again.
     by_rules: bool,
+    /// The rows of `vectors` of the delta and the bytes of their frames,
+    /// once the plan counted them. The removal of the delta removes them.
+    vectors: Option<(u64, u64)>,
 }
 
 /// The key without its tid of the text deltas that the scan reads, and
@@ -1018,6 +1039,7 @@ impl<'s> Pack<'s> {
             kept_tids: HashSet::new(),
             keeping: Keeping::new(store.pack_keep),
             sweep: keep::Sweep::default(),
+            has_vectors: None,
             report: PackReport::default(),
         }
     }
@@ -1475,14 +1497,27 @@ impl<'s> Pack<'s> {
     /// A key or a frame that fails, at or before T, is `CorruptText`.
     fn plan_deltas(&mut self, batch: usize) -> Result<Vec<DeltaRemoval>> {
         let mut removals = Vec::new();
+        // The rows of the step: each delta with its vectors.
+        let mut rows = 0;
         loop {
-            while removals.len() < batch {
-                match self.deltas.pending.pop_front() {
-                    Some(removal) => removals.push(removal),
-                    None => break,
+            while rows < batch {
+                let Some(mut removal) = self.deltas.pending.pop_front() else {
+                    break;
+                };
+                let (vectors, _) = self.count_vectors(&mut removal)?;
+                let size = usize::try_from(vectors)
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(1);
+                // A delta goes in one step with its vectors. A step holds
+                // at least one delta.
+                if !removals.is_empty() && rows.saturating_add(size) > batch {
+                    self.deltas.pending.push_front(removal);
+                    return Ok(removals);
                 }
+                rows = rows.saturating_add(size);
+                removals.push(removal);
             }
-            if removals.len() == batch {
+            if rows >= batch {
                 return Ok(removals);
             }
             if self.deltas.done {
@@ -1496,15 +1531,35 @@ impl<'s> Pack<'s> {
                 Some(key) => Excluded(key.as_slice()),
                 None => Unbounded,
             };
-            let rows = self.rows().text_rows(from, Unbounded, DELTA_CHUNK)?;
-            self.deltas.done = rows.len() < DELTA_CHUNK;
-            for (key, frame) in &rows {
+            let page = self.rows().text_rows(from, Unbounded, DELTA_CHUNK)?;
+            self.deltas.done = page.len() < DELTA_CHUNK;
+            for (key, frame) in &page {
                 self.scan_delta(key, frame)?;
             }
-            if let Some((last, _)) = rows.into_iter().last() {
+            if let Some((last, _)) = page.into_iter().last() {
                 self.deltas.from = Some(last);
             }
         }
+    }
+
+    /// Return the rows of `vectors` of the delta of `removal` and the bytes
+    /// of their frames, and keep them in `removal`. A store without the
+    /// table has none, and the count reads nothing.
+    fn count_vectors(&mut self, removal: &mut DeltaRemoval) -> Result<(u64, u64)> {
+        if let Some(counted) = removal.vectors {
+            return Ok(counted);
+        }
+        let has = match self.has_vectors {
+            Some(has) => has,
+            None => *self.has_vectors.insert(self.rows().has_vectors()?),
+        };
+        let counted = if has {
+            crate::vectors::rows_of_delta(self.rows(), &removal.key)?
+        } else {
+            (0, 0)
+        };
+        removal.vectors = Some(counted);
+        Ok(counted)
     }
 
     /// Read the row `key` of `text_deltas`, whose stored frame is `frame`,
@@ -1538,6 +1593,9 @@ impl<'s> Pack<'s> {
                     tid,
                     clear: true,
                     by_rules: true,
+                    // No key of `vectors` starts with the key of a clear
+                    // delta.
+                    vectors: Some((0, 0)),
                 });
             }
             Some(_) => {
@@ -1598,6 +1656,7 @@ impl<'s> Pack<'s> {
                     tid,
                     clear: false,
                     by_rules,
+                    vectors: None,
                 });
             } else {
                 self.kept_tids.insert(tid);
@@ -1708,6 +1767,9 @@ impl<'s> Pack<'s> {
             } else {
                 self.report.text_deltas += 1;
             }
+            let (vectors, bytes) = removal.vectors.unwrap_or((0, 0));
+            self.report.vectors += vectors;
+            self.report.vector_bytes += bytes;
         }
     }
 

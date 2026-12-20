@@ -33,6 +33,7 @@ pub mod testing;
 mod text;
 mod types;
 mod undo;
+mod vectors;
 pub mod vfs;
 mod wal;
 
@@ -44,6 +45,7 @@ pub use derivation::{DerivationCheck, DerivationFinding, Derived, KindTotals, LI
 pub use error::{Result, ZoeError};
 pub use fork::ForkInfo;
 pub use format::declared::{Declared, Held, Mechanism, StoredFormat};
+pub use format::vectors::{Components as VectorComponents, Encoding as VectorEncoding, Vector};
 pub use format::window::{WindowHeader, WindowState};
 pub use format::{Codec, Compression};
 pub use guard::SizeLimit;
@@ -69,6 +71,9 @@ pub use store::{Migrated, Options, Store, WriteLog};
 pub use text::{LiveText, TextChange, TextCheck, TextDelta, TextFinding, check_rid};
 pub use types::{Oid, Tid};
 pub use undo::{UndoConflict, Undone, undo_id, undo_tid};
+pub use vectors::{
+    LiveVectors, Passage, VectorCheck, VectorFinding, VectorTotals, VectorsDropped, encoding_name,
+};
 
 /// Lock `mutex`. A thread that panicked while it held the mutex does not
 /// stop the others: they take the data as that thread left it.

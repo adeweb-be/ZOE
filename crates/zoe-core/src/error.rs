@@ -171,6 +171,55 @@ pub enum ZoeError {
     #[error("invalid derivation call: {0}")]
     InvalidDerivation(&'static str),
 
+    /// A put of vectors names a text delta that the store does not hold
+    /// (ADR 0071, section 4). The put writes nothing.
+    #[error(
+        "no text delta for a vector: catalog {catalog:?}, index {index:?}, rid {rid}, tid {tid:?}"
+    )]
+    NoDelta {
+        /// The oid of the catalog.
+        catalog: Oid,
+        /// The index id.
+        index: String,
+        /// The rid.
+        rid: i32,
+        /// The tid of the delta.
+        tid: Tid,
+    },
+
+    /// A row of `vectors` does not pass its checksum, its payload does not
+    /// decode, a component is not finite, or a read found its key out of
+    /// its range or its number out of order (ADR 0071, section 5). A read
+    /// never gives an absent vector for it. The error names the catalog,
+    /// the index, the rid, the tid of the delta, the model and the number
+    /// of the passage, never a component.
+    #[error(
+        "corrupt vector: catalog {catalog:?}, index {index:?}, rid {rid}, tid {tid:?}, model {model:?}, passage {number}"
+    )]
+    CorruptVector {
+        /// The oid of the catalog.
+        catalog: Oid,
+        /// The index id.
+        index: String,
+        /// The rid.
+        rid: i32,
+        /// The tid of the delta.
+        tid: Tid,
+        /// The model id.
+        model: String,
+        /// The number of the passage.
+        number: u32,
+    },
+
+    /// A call of the vectors has a bad argument: a model id of 0 or of
+    /// more than 255 bytes, a passage that does not fall inside the text of
+    /// its delta or on characters, passages whose starts do not increase,
+    /// a dimension of 0, of more than 65,535 or not the same for each
+    /// passage, a component that is not finite in its encoding, or a delta
+    /// that is an unindex (ADR 0071, section 4). The call writes nothing.
+    #[error("invalid vector call: {0}")]
+    InvalidVector(&'static str),
+
     /// A call of the outbox has a bad argument: a topic of 0 or of more
     /// than 255 bytes, a consumer name of 0 or of more than 255 bytes, a
     /// payload of more than 1 MiB, a read limit of 0, or the tid of an

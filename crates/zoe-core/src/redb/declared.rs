@@ -3,10 +3,9 @@
 //! 5; ADR 0071, section "What format 6 declares").
 //!
 //! The card of each mechanism writes its tables with the definitions of
-//! `tables`. Until then, only the test hook creates them: this build
-//! writes no row of `vectors`. The derivations
-//! write `derivations` (`crate::derivation`), and the outbox writes
-//! `outbox` and `outbox_consumers` (`crate::outbox`). The make of a fork
+//! `tables`. The vectors write `vectors` (`crate::vectors`), the
+//! derivations write `derivations` (`crate::derivation`), and the outbox
+//! writes `outbox` and `outbox_consumers` (`crate::outbox`). The make of a fork
 //! writes the fork rows (`super::RedbBackend::initialise_fork`). An open
 //! checks the declarations with `held`, after the row `format` and before
 //! any other read, and refuses the store at the first one of a mechanism
@@ -20,7 +19,7 @@ use redb::{ReadTransaction, ReadableTable, TableHandle};
 use super::{KV_EPHEMERAL, META, backend};
 use crate::error::{Result, ZoeError};
 use crate::format::declared::{self, Declared};
-use crate::format::fork;
+use crate::format::{fork, seal, vectors};
 
 /// The definitions of the tables of format 5 and of format 6. A key of
 /// `pack_kept` is the key of a record, 16 bytes. Every other key is bytes
@@ -102,6 +101,28 @@ pub(super) fn refuse_held(txn: &ReadTransaction) -> Result<()> {
         Some(declared) => Err(ZoeError::Format(declared.refusal())),
         None => Ok(()),
     }
+}
+
+/// Fail with `Format` when the store of `txn` is encrypted and holds the
+/// table `vectors`, also an empty one (ADR 0071, section "What format 6
+/// declares"). An encrypted store takes no vector, so such a store is not
+/// one that this build writes.
+pub(super) fn refuse_sealed_vectors(txn: &ReadTransaction) -> Result<()> {
+    let meta = txn.open_table(META).map_err(backend)?;
+    if meta.get(seal::ENCRYPTION).map_err(backend)?.is_none() {
+        return Ok(());
+    }
+    let held = txn
+        .list_tables()
+        .map_err(backend)?
+        .any(|table| table.name() == vectors::VECTORS);
+    if held {
+        return Err(ZoeError::Format(format!(
+            "the store holds the table `{}`, and an encrypted store takes no vector:              format 6 declares no vector with encryption at rest",
+            vectors::VECTORS
+        )));
+    }
+    Ok(())
 }
 
 /// Tell if `kv_ephemeral` holds an ephemeral marker. The marker is the

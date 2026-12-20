@@ -4,18 +4,19 @@
 //! The walk reads each table in key order, a chunk at a time: `records`,
 //! `blobs` with the file of each blob record, `txns`, `txn_oids`,
 //! `sequences`, `kv_ephemeral`, `kv_durable`, `text_deltas`, `text_txn`,
-//! `outbox`, `outbox_consumers`, `derivations`, `pack_window` with the
-//! payload of each header and the frames inside each row of a window,
-//! `pack_marks` and `pack_kept`, with
-//! the frames inside each kept revision and its blob file. Then it reads
+//! `vectors`, `outbox`, `outbox_consumers`, `derivations`, `pack_window`
+//! with the payload of each header and the frames inside each row of a
+//! window, `pack_marks` and `pack_kept`, with the frames inside each kept
+//! revision and its blob file. Then it reads
 //! the entries of the write-ahead log after the folded tid, from the
 //! disk. It checks the checksum of each frame and the size
 //! and the BLAKE3 hash of each blob file. It checks that each record
 //! has its key in the transaction index, that each key of the index has
-//! its record and its transaction row, and that each delta has its key in
-//! `text_txn` and each key of `text_txn` its delta. One snapshot of the
-//! tables gives each chunk and these checks, so a commit or a pack beside
-//! the walk makes no fault.
+//! its record and its transaction row, that each delta has its key in
+//! `text_txn` and each key of `text_txn` its delta, and that each row of
+//! `vectors` has its delta in `text_deltas`. One snapshot of the tables
+//! gives each chunk and these checks, so a commit or a pack beside the
+//! walk makes no fault.
 //!
 //! The walk stops at no fault. It lists each fault once, with its key
 //! space and its key, never with a payload, a text or the key of a
@@ -33,6 +34,7 @@
 use std::fmt;
 use std::io::{self, Read};
 use std::num::NonZeroU64;
+use std::ops::Bound::Included;
 use std::ops::ControlFlow;
 use std::time::Duration;
 
@@ -42,7 +44,7 @@ use crate::backend::Bytes;
 use crate::crypt::StreamCheck;
 use crate::error::ZoeError;
 use crate::format::seal::{BLOB_HEAD_LEN, BLOB_MAGIC};
-use crate::format::{self, FrameError, KeySpace, outbox, text, window};
+use crate::format::{self, FrameError, KeySpace, outbox, text, vectors, window};
 use crate::kv::Flavour;
 use crate::store::Store;
 use crate::types::{Oid, Tid};
@@ -85,6 +87,8 @@ pub enum Space {
     /// The index of the deltas by tid, `text_txn`: a key without its
     /// delta, or a delta without its key.
     TextIndex,
+    /// The vectors of the passages of the text deltas, `vectors`.
+    Vectors,
     /// The messages of the outbox, `outbox`.
     Outbox,
     /// The consumers of the outbox, `outbox_consumers`.
@@ -116,6 +120,7 @@ impl Space {
             Space::KvDurable => "kv_durable",
             Space::TextDeltas => "text_deltas",
             Space::TextIndex => "text_txn",
+            Space::Vectors => "vectors",
             Space::Outbox => "outbox",
             Space::OutboxConsumers => "outbox_consumers",
             Space::Derivations => "derivations",
@@ -188,6 +193,21 @@ pub enum Row {
         rid: Option<i32>,
         /// The tid of the delta.
         tid: Tid,
+    },
+    /// A vector of a passage of a text delta.
+    Vector {
+        /// The oid of the catalog.
+        catalog: Oid,
+        /// The index id.
+        index: String,
+        /// The rid.
+        rid: i32,
+        /// The tid of the delta.
+        tid: Tid,
+        /// The model id.
+        model: String,
+        /// The number of the passage.
+        number: u32,
     },
     /// A message of the outbox.
     Message {
@@ -282,6 +302,20 @@ impl fmt::Display for Row {
                     tid.hex()
                 )
             }
+            Row::Vector {
+                catalog,
+                index,
+                rid,
+                tid,
+                model,
+                number,
+            } => write!(
+                f,
+                "vector of rid {rid} in index {index:?} of catalog {}, tid {}, model {model:?}, \
+                 passage {number}",
+                catalog.hex(),
+                tid.hex()
+            ),
             Row::Message { topic, tid, index } => {
                 write!(f, "topic {topic:?}, tid {}, index {index}", tid.hex())
             }
@@ -433,6 +467,8 @@ pub(crate) enum Table {
     TextDeltas,
     /// `text_txn`. The link is the delta of the key.
     TextTxn,
+    /// `vectors`. The link is the delta of the row in `text_deltas`.
+    Vectors,
     /// `outbox`.
     Outbox,
     /// `outbox_consumers`.
@@ -460,6 +496,8 @@ pub(crate) enum Missing {
     TextKey,
     /// A key of `text_txn` without its delta.
     Delta,
+    /// A row of `vectors` without its delta in `text_deltas`.
+    VectorDelta,
 }
 
 /// One row of a chunk of `Backend::scrub_rows`: the key and the value as
@@ -518,6 +556,7 @@ impl Walk<'_, '_> {
         self.table(Table::Kv(Flavour::Durable), Self::kv_row)?;
         self.table(Table::TextDeltas, Self::delta)?;
         self.table(Table::TextTxn, Self::text_key)?;
+        self.table(Table::Vectors, Self::vector)?;
         self.table(Table::Outbox, Self::message)?;
         self.table(Table::OutboxConsumers, Self::consumer)?;
         self.table(Table::Derivations, Self::derivation)?;
@@ -833,6 +872,46 @@ impl Walk<'_, '_> {
         ControlFlow::Continue(())
     }
 
+    /// Check a row of `vectors`: its frame under the tag 6, and its delta
+    /// in `text_deltas`. The tables of a store with the log can lack a
+    /// delta that the log holds, and a pack can remove a delta with its
+    /// rows after the read of the chunk: the walk reads the delta and the
+    /// row again through the store before it reports a missing delta. A
+    /// fork holds no delta at or before its fork tid: the walk checks the
+    /// frame of such a row and skips its link.
+    fn vector(&mut self, _: Table, row: ScanRow) -> ControlFlow<()> {
+        let at = vector_row(&row.key);
+        if let Some(problem) = self.frame(KeySpace::Vectors, &row.key, &row.value) {
+            self.fault(Space::Vectors, at.clone(), problem);
+        }
+        if row.missing != Some(Missing::VectorDelta) {
+            return ControlFlow::Continue(());
+        }
+        let Some(parsed) = vectors::split_key(&row.key) else {
+            return ControlFlow::Continue(());
+        };
+        if self
+            .store
+            .fork_info()
+            .is_some_and(|fork| parsed.tid <= fork.tid)
+        {
+            return ControlFlow::Continue(());
+        }
+        let backend = &self.store.backend;
+        let delta = parsed.delta;
+        let found = backend
+            .text_rows(Included(delta), Included(delta), 1)
+            .map(|rows| !rows.is_empty());
+        let kept = backend
+            .vector_rows(Included(&row.key), Included(&row.key), 1)
+            .map(|rows| !rows.is_empty());
+        match (found, kept) {
+            (Ok(true), _) | (_, Ok(false)) => {}
+            _ => self.fault(Space::Vectors, at, "the vector has no delta in text_deltas"),
+        }
+        ControlFlow::Continue(())
+    }
+
     /// Check a message in `outbox`.
     fn message(&mut self, _: Table, row: ScanRow) -> ControlFlow<()> {
         if let Some(problem) = self.frame(KeySpace::Outbox, &row.key, &row.value) {
@@ -1054,6 +1133,7 @@ fn space_of(table: Table) -> Space {
         Table::Kv(flavour) => Space::kv(flavour),
         Table::TextDeltas => Space::TextDeltas,
         Table::TextTxn => Space::TextIndex,
+        Table::Vectors => Space::Vectors,
         Table::Outbox => Space::Outbox,
         Table::OutboxConsumers => Space::OutboxConsumers,
         Table::Derivations => Space::Derivations,
@@ -1138,6 +1218,21 @@ fn delta_row(key: &[u8]) -> Row {
             index: parts.index.to_owned(),
             rid: parts.rid,
             tid,
+        },
+        None => key_row(key),
+    }
+}
+
+/// Return the row of the vector under `key`, a key of `vectors`.
+fn vector_row(key: &[u8]) -> Row {
+    match vectors::split_key(key) {
+        Some(parts) => Row::Vector {
+            catalog: parts.catalog,
+            index: parts.index.to_owned(),
+            rid: parts.rid,
+            tid: parts.tid,
+            model: parts.model.to_owned(),
+            number: parts.number,
         },
         None => key_row(key),
     }

@@ -279,7 +279,12 @@ impl Clears {
 
     /// Return the tid of the newest clear delta of `prefix`, the key of a
     /// clear delta without its tid, before `before`.
-    fn newest_before(&self, store: &Store, prefix: &[u8], before: Tid) -> Result<Option<Tid>> {
+    pub(crate) fn newest_before(
+        &self,
+        store: &Store,
+        prefix: &[u8],
+        before: Tid,
+    ) -> Result<Option<Tid>> {
         let generation = {
             let inner = crate::lock(&self.inner);
             if let Some(list) = inner.lists.get(prefix) {

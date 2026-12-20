@@ -73,7 +73,7 @@
 //! phase 7: `fork` (ADR 0063), `outbox` (ADR 0064), `seal` (ADR 0065) and
 //! `window` (ADR 0066). This build has each of these mechanisms.
 //! `ZOE format 6` (ADR 0071) is format 5 with the table `vectors`, tag 6
-//! (`vectors`). This build does not have the vectors. `declared` lists the
+//! (`vectors`). This build has the vectors (`crate::vectors`). `declared` lists the
 //! declarations that make an open of a build without a mechanism refuse a
 //! store, and names the mechanism of each.
 //!

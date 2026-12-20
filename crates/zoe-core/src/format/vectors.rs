@@ -31,8 +31,8 @@
 //! and one model have the numbers 0 to n − 1, one encoding, one dimension
 //! and starts that increase.
 //!
-//! This build does not have the vectors. Every open of a store that holds
-//! the table refuses the store (`declared`).
+//! An encrypted store holds no row of `vectors`: an open of an encrypted
+//! store that holds the table fails (`declared`).
 
 use super::text;
 use crate::types::{Oid, Tid};

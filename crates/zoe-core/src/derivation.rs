@@ -74,6 +74,13 @@ impl Pending {
     pub(crate) fn set_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         *crate::lock(&self.hook) = hook;
     }
+
+    /// Return the test hook of the puts: a put of a derivation or of
+    /// vectors runs it in its backend write, before the commit.
+    #[cfg(feature = "testing")]
+    pub(crate) fn hook(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        crate::lock(&self.hook).clone()
+    }
 }
 
 /// One value of `Store::derivation_list`.
@@ -266,7 +273,7 @@ impl Store {
             timestamp(now.checked_sub(keep).unwrap_or(UNIX_EPOCH))
         });
         #[cfg(feature = "testing")]
-        let hook = crate::lock(&self.derivations.hook).clone();
+        let hook = self.derivations.hook();
         #[cfg(not(feature = "testing"))]
         let hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>> = None;
         self.backend.write_derivations(&DerivationWrite::Put {

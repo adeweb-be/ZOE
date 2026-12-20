@@ -123,6 +123,17 @@ fn row_to_json(row: &Row) -> Map<String, Value> {
             rid,
             tid,
         } => json!({"catalog": catalog.0, "index": index, "rid": rid, "tid": tid.0}),
+        Row::Vector {
+            catalog,
+            index,
+            rid,
+            tid,
+            model,
+            number,
+        } => json!({
+            "catalog": catalog.0, "index": index, "rid": rid, "tid": tid.0, "model": model,
+            "number": number
+        }),
         Row::Message { topic, tid, index } => {
             json!({"topic": topic, "tid": tid.0, "index": index})
         }

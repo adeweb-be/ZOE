@@ -21,8 +21,8 @@ use crate::error::{Result, ZoeError};
 use crate::format::{self, Frames, KeySpace, outbox};
 use crate::types::{Oid, Tid};
 
-/// The records of the backlog of the write-ahead log, which a put reads
-/// beside the tables.
+/// The records and the deltas of the backlog of the write-ahead log, which
+/// a put reads beside the tables.
 pub(crate) trait Backlog {
     /// Tell if the backlog holds the record of `oid` at `tid`: `Some(true)`
     /// for a deletion, `Some(false)` for another record, `None` when the
@@ -33,6 +33,10 @@ pub(crate) trait Backlog {
     /// Return the tid of the first record of `oid` after `tid` in the
     /// backlog.
     fn next_after(&self, oid: Oid, tid: Tid) -> Option<Tid>;
+
+    /// Return the stored frame of the delta `key`, a key of `text_deltas`,
+    /// when the backlog holds it. A put of vectors reads it.
+    fn text(&self, key: &[u8]) -> Option<Bytes>;
 }
 
 /// The backlog of a store without a write-ahead log: it holds no record.
@@ -44,6 +48,10 @@ impl Backlog for NoBacklog {
     }
 
     fn next_after(&self, _: Oid, _: Tid) -> Option<Tid> {
+        None
+    }
+
+    fn text(&self, _: &[u8]) -> Option<Bytes> {
         None
     }
 }
