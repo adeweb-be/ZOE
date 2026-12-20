@@ -83,7 +83,7 @@ fn remove_range(
     let mut table = txn.open_table(VECTORS).map_err(backend)?;
     let keys: Vec<Bytes> = {
         let mut keys = Vec::new();
-        for entry in table.range::<&[u8]>((from, to)).map_err(backend)? {
+        for entry in table.range((from, to)).map_err(backend)? {
             let (key, _) = entry.map_err(backend)?;
             keys.push(key.value().to_vec());
         }
@@ -182,11 +182,7 @@ pub(super) fn stage(
             let mut last: Option<Bytes> = None;
             {
                 let table = txn.open_table(VECTORS).map_err(backend)?;
-                for entry in table
-                    .range::<&[u8]>((from, to))
-                    .map_err(backend)?
-                    .take(read)
-                {
+                for entry in table.range((from, to)).map_err(backend)?.take(read) {
                     let (key, _) = entry.map_err(backend)?;
                     let key = key.value();
                     // A key that does not parse stays, as evidence.
@@ -231,7 +227,7 @@ pub(super) fn rows_of(
         return Ok(Vec::new());
     };
     let mut rows = Vec::new();
-    for entry in table.range::<&[u8]>((from, to)).map_err(backend)? {
+    for entry in table.range((from, to)).map_err(backend)? {
         let (key, value) = entry.map_err(backend)?;
         rows.push((key.value().to_vec(), value.value().to_vec()));
         if rows.len() == limit {
@@ -254,14 +250,14 @@ pub(super) fn deltas_and_rows(
     let txn = db.begin_read().map_err(backend)?;
     let mut deltas = Vec::new();
     if let Some(table) = open_optional(&txn, TEXT_DELTAS)? {
-        for entry in table.range::<&[u8]>((from, to)).map_err(backend)? {
+        for entry in table.range((from, to)).map_err(backend)? {
             let (key, value) = entry.map_err(backend)?;
             deltas.push((key.value().to_vec(), value.value().to_vec()));
         }
     }
     let mut rows = Vec::new();
     if let Some(table) = open_optional(&txn, VECTORS)? {
-        for entry in table.range::<&[u8]>((from, to)).map_err(backend)? {
+        for entry in table.range((from, to)).map_err(backend)? {
             let (key, value) = entry.map_err(backend)?;
             rows.push((key.value().to_vec(), value.value().to_vec()));
         }
