@@ -1464,6 +1464,39 @@ pub(crate) fn check_base_format(dir: &Path) -> Result<()> {
         return Ok(());
     };
     let name = RedbBackend::read_format(&db)?;
+    base_of_format(&base, &name)
+}
+
+/// Fail with `Fork` unless the base of the fork in the folder `dir`, with
+/// the fork rows `info`, is a store of the format of this build. `zoe
+/// migrate` calls it before it moves a fork of format 5 (ADR 0071, section
+/// "What format 6 declares"): a fork moves after its base. The call reads
+/// the base with the read-only database of redb and never writes it. A
+/// fork outside a folder (`None`), a base in memory and a base that does
+/// not read fail too: the call moves no fork whose base it did not read.
+pub(crate) fn check_base_to_move(dir: Option<&Path>, info: &ForkInfo) -> Result<()> {
+    let Some(dir) = dir else {
+        return Err(ZoeError::Fork(
+            "zoe migrate moves a fork only in its folder, after its base".to_owned(),
+        ));
+    };
+    let base = base_path(dir, info)?;
+    let name = ::redb::Builder::new()
+        .open_read_only(base.join(DATABASE))
+        .map_err(|error| {
+            ZoeError::Fork(format!(
+                "the base {} does not read ({error}), and zoe migrate moves a fork after its \
+                 base: migrate the base first",
+                base.display()
+            ))
+        })
+        .and_then(|db| RedbBackend::read_format(&db))?;
+    base_of_format(&base, &name)
+}
+
+/// Fail with `Fork` that names the base `base` when its format name `name`
+/// is not the name of this build.
+fn base_of_format(base: &Path, name: &[u8]) -> Result<()> {
     if name == format::FORMAT_NAME {
         return Ok(());
     }
@@ -1471,7 +1504,7 @@ pub(crate) fn check_base_format(dir: &Path) -> Result<()> {
         "the base {} has the format {}, and zoe migrate never writes the base of a fork: \
          migrate the base first",
         base.display(),
-        String::from_utf8_lossy(&name)
+        String::from_utf8_lossy(name)
     )))
 }
 

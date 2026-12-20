@@ -30,8 +30,9 @@
 //! file is the 8 bytes of `txn_key`. The key of a sequence row is the
 //! UTF-8 bytes of the name of the sequence. The key of a row of a KV
 //! namespace is the bytes of `kv_key`. The key of a text delta is its key
-//! in `text_deltas` (`text`). So a frame that is read under another key,
-//! or in another key space, fails the check.
+//! in `text_deltas` (`text`), and the key of a vector its key in `vectors`
+//! (`vectors`). So a frame that is read under another key, or in another
+//! key space, fails the check.
 //!
 //! The payload holds the data in the form that the codec byte gives. The
 //! checksum covers the payload as stored, so a read verifies the stored
@@ -71,8 +72,10 @@
 //! flag, the ops of the log and the stored forms of the mechanisms of
 //! phase 7: `fork` (ADR 0063), `outbox` (ADR 0064), `seal` (ADR 0065) and
 //! `window` (ADR 0066). This build has each of these mechanisms.
-//! `declared` lists the declarations that make an open of a build without
-//! a mechanism refuse a store, and names the mechanism of each.
+//! `ZOE format 6` (ADR 0071) is format 5 with the table `vectors`, tag 6
+//! (`vectors`). This build does not have the vectors. `declared` lists the
+//! declarations that make an open of a build without a mechanism refuse a
+//! store, and names the mechanism of each.
 //!
 //! `Frames` gives how a store writes and reads its frames: the branch id
 //! of the store (ADR 0063), and the seal of an encrypted store (ADR 0065).
@@ -97,6 +100,7 @@ pub mod fork;
 pub mod outbox;
 pub mod seal;
 pub(crate) mod text;
+pub mod vectors;
 pub(crate) mod wal;
 pub mod window;
 
@@ -121,12 +125,18 @@ pub(crate) use codec::compressions;
 pub(crate) use codec::{decode as decode_payload, encode as encode_payload};
 
 /// The name and version of the format, in the `format` row of `meta`
-/// (ADR 0067). A store of this format has the tables, the `meta` rows and
-/// the write-ahead log of `FORMAT_4_NAME`, and the declarations of
-/// `declared` when it uses their mechanisms. An open refuses a store with
-/// another name. `zoe migrate` moves a store of `FORMAT_4_NAME` or of
-/// `FORMAT_3_NAME` to this format.
-pub const FORMAT_NAME: &[u8] = b"ZOE format 5";
+/// (ADR 0071, section "What format 6 declares"). A store of this format
+/// has the tables, the `meta` rows and the write-ahead log of
+/// `FORMAT_5_NAME`, and the table `vectors` when it uses the vectors. An
+/// open refuses a store with another name. `zoe migrate` moves a store of
+/// `FORMAT_5_NAME`, `FORMAT_4_NAME` or `FORMAT_3_NAME` to this format.
+pub const FORMAT_NAME: &[u8] = b"ZOE format 6";
+
+/// The name of format 5 (ADR 0067): the tables, the `meta` rows and the
+/// write-ahead log of `FORMAT_4_NAME`, and the declarations of phase 7. Its
+/// log is the log of this format. An open refuses it with a message that
+/// names `zoe migrate`.
+pub const FORMAT_5_NAME: &[u8] = b"ZOE format 5";
 
 /// The name of format 4: the row `object_count` in `meta`, the tables
 /// `text_deltas` and `text_txn` (ADR 0060), and the write-ahead log in
@@ -148,10 +158,10 @@ pub const FLAG_SEALED: u8 = 0x01;
 /// input, so a frame verifies only in the key space that wrote it.
 ///
 /// A tag never changes, and no key space takes the tag of another, also
-/// after one is removed. 0 is not a tag. The tag 6 is reserved for the
-/// key space `vectors` that the specification plans. The tags 10 to 15
-/// are the key spaces of format 5 (ADR 0067). A later frame kind takes the
-/// tag 16, with another format name.
+/// after one is removed. 0 is not a tag. The tags 10 to 15 are the key
+/// spaces of format 5 (ADR 0067), and the tag 6 is the key space `vectors`
+/// of format 6 (ADR 0071). A later frame kind takes the tag 16, with
+/// another format name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum KeySpace {
@@ -165,6 +175,9 @@ pub enum KeySpace {
     Intents = 4,
     /// The sequence rows, in `sequences`.
     Sequences = 5,
+    /// The vectors of the passages of the text deltas, in `vectors`
+    /// (ADR 0071).
+    Vectors = 6,
     /// The rows of the ephemeral KV namespaces, in `kv_ephemeral`.
     KvEphemeral = 7,
     /// The rows of the durable KV namespaces, in `kv_durable`.
@@ -1031,12 +1044,13 @@ mod tests {
     }
 
     /// Every key space of this build.
-    const SPACES: [KeySpace; 14] = [
+    const SPACES: [KeySpace; 15] = [
         KeySpace::Records,
         KeySpace::Blobs,
         KeySpace::Txns,
         KeySpace::Intents,
         KeySpace::Sequences,
+        KeySpace::Vectors,
         KeySpace::KvEphemeral,
         KeySpace::KvDurable,
         KeySpace::TextDeltas,
@@ -1051,7 +1065,7 @@ mod tests {
     #[test]
     fn the_tags_of_the_key_spaces_never_change() {
         let tags = SPACES.map(KeySpace::tag);
-        assert_eq!(tags, [1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+        assert_eq!(tags, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
     }
 
     #[test]
