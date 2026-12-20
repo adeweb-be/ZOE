@@ -253,9 +253,13 @@ conformance only=pythons *tests="zoedb/tests/conformance":
 # at each phase of a commit, for `seeds` seeds. Then the split writers of
 # `tests/simulated_split_merges.rs` run for `split_seeds` seeds: they split
 # one BTree with the split merge on, and the driver checks the tree after
-# each recovery. A failing seed prints `ZOE_SIM_SEED=<seed>`, and
-# `ZOE_SIM_SEED` runs that seed alone. `just test` runs both with their
-# default seeds, and does not collect the process kill loop.
+# each recovery. Then the follower of the vectors of
+# `tests/simulated_vectors.rs` runs for `seeds` seeds: its store crashes
+# during commits and during the puts of the follower, and the run checks
+# the vectors after each restart. A failing seed prints
+# `ZOE_SIM_SEED=<seed>`, and `ZOE_SIM_SEED` runs that seed alone. `just
+# test` runs the three with their default seeds, and does not collect the
+# process kill loop.
 crash runs="200" seed="" seeds="200" split_seeds="200":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -274,7 +278,8 @@ crash runs="200" seed="" seeds="200" split_seeds="200":
     if [ "$status" -ne 0 ]; then
         echo "just crash: the kill loop failed. Run it again with: just crash {{ runs }} $seed" >&2
     fi
-    for run in "simulated_kill_loop {{ seeds }}" "simulated_split_merges {{ split_seeds }}"; do
+    for run in "simulated_kill_loop {{ seeds }}" "simulated_split_merges {{ split_seeds }}" \
+        "simulated_vectors {{ seeds }}"; do
         read -r test count <<<"$run"
         echo "just crash: $test, $count seeds"
         simulated=0

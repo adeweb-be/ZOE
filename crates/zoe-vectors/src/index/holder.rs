@@ -1362,15 +1362,17 @@ fn own_path(config: &HolderConfig, id: &IndexId) -> Option<PathBuf> {
         .map(|dir| file::path(dir, id.catalog, &id.index, &id.model))
 }
 
-/// The fingerprint that an index takes: that of `policy` when the
+/// The fingerprint that an index takes: that of `policy` when a live
 /// consumer of the follower for it has its row, else `held`.
 fn fingerprint(store: &Store, id: &IndexId, policy: &Policy, held: u64) -> u64 {
-    let name = policy::consumer(id.catalog, &id.model, policy.fingerprint);
-    if store.feed_position(&name).is_ok() {
-        policy.fingerprint
-    } else {
-        held
-    }
+    let followed = store.outbox_consumers().is_ok_and(|consumers| {
+        consumers.iter().any(|c| {
+            c.topic.is_empty()
+                && c.state == zoe_core::ConsumerState::Live
+                && policy::is_consumer(&c.name, id.catalog, &id.model, policy.fingerprint)
+        })
+    });
+    if followed { policy.fingerprint } else { held }
 }
 
 /// Open the index of `entry`: from its file, or from the store at

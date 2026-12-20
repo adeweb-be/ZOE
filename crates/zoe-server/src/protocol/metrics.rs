@@ -90,6 +90,12 @@
 //!   the memory of the vector indexes of each catalog, their builds
 //!   included, and the published commits after the tid of its index that
 //!   lags most.
+//! - `zoe_vectors_lag_tids{catalog, model}`, `zoe_vectors_lag_seconds{catalog,
+//!   model}`: the published transactions after the position of the
+//!   consumer of the follower of the vectors, up to 10,000, and the age of
+//!   the oldest of them (ADR 0071, section 11).
+//! - `zoe_vectors_puts_total{model, outcome}`: the texts that the follower
+//!   handled: `put`, `miss` or `refused`.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -643,6 +649,75 @@ fn embedding(out: &mut String, storages: &[(&Exported, String)]) {
     }
 }
 
+/// Write the metrics of the followers of the vectors of `storages` (ADR
+/// 0071, section 11). A storage with no follower gives no sample.
+fn followers(out: &mut String, storages: &[(&Exported, String)]) {
+    let followers: Vec<_> = storages
+        .iter()
+        .filter_map(|(storage, labels)| {
+            let mirrors = storage.hub.follower()?;
+            let counts = mirrors.follower()?.counts();
+            Some((counts, labels))
+        })
+        .collect();
+    let lanes = || {
+        followers.iter().flat_map(|(counts, labels)| {
+            counts.catalogs.iter().flat_map(move |c| {
+                c.models.iter().map(move |m| {
+                    let labels = format!(
+                        "{labels},catalog=\"{:016x}\",model=\"{}\"",
+                        c.catalog,
+                        escape(&m.model)
+                    );
+                    (labels, m)
+                })
+            })
+        })
+    };
+    let name = "zoe_vectors_lag_tids";
+    head(
+        out,
+        name,
+        "gauge",
+        "The published transactions after the position of the follower of the vectors of the catalog and the model, up to 10000; 10000 during a pass.",
+    );
+    for (labels, m) in lanes() {
+        let _ = writeln!(out, "{name}{{{labels}}} {}", m.lag_tids);
+    }
+    let name = "zoe_vectors_lag_seconds";
+    head(
+        out,
+        name,
+        "gauge",
+        "The age of the oldest published transaction after the position of the follower of the vectors of the catalog and the model, in seconds; 0 when it follows each one.",
+    );
+    for (labels, m) in lanes() {
+        let _ = writeln!(out, "{name}{{{labels}}} {}", m.lag_seconds);
+    }
+    let name = "zoe_vectors_puts_total";
+    head(
+        out,
+        name,
+        "counter",
+        "The texts that the follower of the vectors put, by model and outcome: put, miss (a pack removed the delta) or refused.",
+    );
+    for (counts, labels) in &followers {
+        for (model, puts) in &counts.puts {
+            let model = escape(model);
+            for (outcome, n) in [
+                ("put", puts.put),
+                ("miss", puts.miss),
+                ("refused", puts.refused),
+            ] {
+                let _ = writeln!(
+                    out,
+                    "{name}{{{labels},model=\"{model}\",outcome=\"{outcome}\"}} {n}"
+                );
+            }
+        }
+    }
+}
+
 /// Return the metrics of `storages` in the Prometheus text format.
 pub(crate) fn render(storages: &[Exported]) -> String {
     let mut out = String::new();
@@ -853,6 +928,7 @@ pub(crate) fn render(storages: &[Exported]) -> String {
         }
     }
     embedding(&mut out, &storages);
+    followers(&mut out, &storages);
     scalar(
         &mut out,
         "zoe_clients_connected",
@@ -1148,7 +1224,7 @@ mod tests {
             .observe_vector(Observation::Answered(Way::Graph, 0.002));
         one.metrics.observe_vector(Observation::Failed("lag"));
         let text = render(&[one, exported("a\"b")]);
-        assert_eq!(text.matches("# TYPE ").count(), 44);
+        assert_eq!(text.matches("# TYPE ").count(), 47);
         assert!(text.contains("zoe_mcp_sessions 2\n"), "{text}");
         assert!(
             text.contains("zoe_mcp_calls_total{storage=\"1\",tool=\"history\"} 2\n"),

@@ -57,6 +57,12 @@ BTrees = { git = "https://github.com/adeweb-be/BTrees", rev = "f7dfacc28befc0382
 [tool.uv.workspace]
 members = ["zoedb"]
 
+# `just test` runs pytest in this directory, so pytest reads this table.
+# A test that runs longer than 600 seconds dumps the stack of each Python
+# thread into the log.
+[tool.pytest.ini_options]
+faulthandler_timeout = 600
+
 [tool.ruff]
 target-version = "py312"
 

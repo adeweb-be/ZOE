@@ -76,6 +76,7 @@ mod embedding;
 mod plain;
 mod resolution_log;
 mod table;
+mod vectors;
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry::{Occupied, Vacant};
@@ -375,7 +376,10 @@ pub(crate) struct Storage {
     catalog_config: CatalogConfig,
     /// The embedding provider of the store (ADR 0072), when its keys give
     /// one.
-    embedder: Option<zoe_vectors::Embedder>,
+    embedder: Option<Arc<zoe_vectors::Embedder>>,
+    /// The log lines of the follower of the vectors (ADR 0071), until the
+    /// storage logs them.
+    vector_lines: Arc<vectors::Lines>,
 }
 
 impl Storage {
@@ -926,7 +930,8 @@ impl Storage {
             max_tokens: embed_max_tokens,
             dimension: embed_dimension,
         }
-        .open(py)?;
+        .open(py)?
+        .map(Arc::new);
         let vector_keys = vector_keys(vector_backend, vector_memory, vector_graph_rows)?;
         let conflict_modes = options.structural_merges.clone();
         let conflict_staging = options.staging_memory;
@@ -1040,10 +1045,14 @@ impl Storage {
         // The vector indexes of the catalogs live in `vectors/` of the
         // store directory (ADR 0073, section 4). A read-only storage writes
         // nothing there.
-        let mut vectors = vector_keys.holder();
-        vectors.dir = Some(path.clone());
-        vectors.read_only = read_only;
-        catalog_config.vectors = Some(vectors);
+        let mut holder = vector_keys.holder();
+        holder.dir = Some(path.clone());
+        holder.read_only = read_only;
+        catalog_config.vectors = Some(holder);
+        // The follower of the vectors starts with the mirrors, in their
+        // thread, when the store has a provider (ADR 0071, section 6).
+        let vector_lines = Arc::default();
+        catalog_config.follower = vectors::config(embedder.as_ref(), read_only, &vector_lines);
         let storage = Self {
             shared,
             path: path.to_string_lossy().into_owned(),
@@ -1059,6 +1068,7 @@ impl Storage {
             catalog: Mutex::new(None),
             catalog_config,
             embedder,
+            vector_lines,
         };
         let store = storage.opened(py)?;
         let (ephemeral, registered) = py.detach(move || {
@@ -1913,20 +1923,44 @@ impl Storage {
     }
 
     /// Return the counts of the catalog mirrors of the store (ADR 0059,
-    /// section 11) as a dict, and log the events of the mirrors. The key
-    /// `embedding` gives the counts of the embedding provider (ADR 0072,
-    /// section 9), or `None` without a provider.
+    /// section 11) as a dict, and log the events of the mirrors and the
+    /// lines of the follower of the vectors. The key `embedding` gives the
+    /// counts of the embedding provider (ADR 0072, section 9), or `None`
+    /// without a provider. The key `vectors` gives the counts of the
+    /// follower of the vectors (ADR 0071, section 11).
     #[pyo3(name = "_catalog_counts")]
     fn catalog_counts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let found = self
-            .mirrors()
+        let mirrors = self.mirrors();
+        let found = mirrors
+            .as_ref()
             .map(|m| py.detach(|| (m.counts(), m.take_events())));
         let counts = found.map(|(counts, events)| {
             catalog::log(py, events);
             counts
         });
         let dict = catalog::counts(py, counts)?;
-        dict.set_item("embedding", embedding::counts(py, self.embedder.as_ref())?)?;
+        dict.set_item(
+            "embedding",
+            embedding::counts(py, self.embedder.as_deref())?,
+        )?;
+        let follower = mirrors
+            .as_ref()
+            .and_then(|m| m.follower().map(|f| py.detach(|| f.counts())));
+        let follower = follower.unwrap_or_else(|| zoe_vectors::follower::Counts {
+            off: Some(
+                if self.embedder.is_none() {
+                    "no embedding provider"
+                } else if self.read_only {
+                    "a read-only store puts no vector"
+                } else {
+                    "no catalog is registered in zoe.catalog"
+                }
+                .to_owned(),
+            ),
+            ..zoe_vectors::follower::Counts::default()
+        });
+        dict.set_item("vectors", vectors::counts(py, &follower)?)?;
+        vectors::log(py, &self.vector_lines);
         Ok(dict)
     }
 
@@ -2780,6 +2814,7 @@ impl Storage {
         if let Some(mirrors) = self.mirrors() {
             mirrors.committed(committed.0);
         }
+        vectors::log(py, &self.vector_lines);
         called?;
         Ok(tid)
     }

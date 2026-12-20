@@ -164,6 +164,27 @@ impl Onnx {
         &self.counters
     }
 
+    /// The identity of the model behind the model id (ADR 0072, section
+    /// 5): the sha256 of `model.onnx` and of `tokenizer.json`, the pooling,
+    /// `embed-max-tokens` and the prefix of a passage, as a compact JSON
+    /// object with sorted keys. It reads both files and loads nothing.
+    pub fn identity(&self) -> Result<String, String> {
+        let dir = &self.config.dir;
+        let sha = |name: &str| {
+            graph::sha256(&dir.join(name))
+                .map(|sha| hex(&sha))
+                .map_err(|e| format!("{name}: {e}"))
+        };
+        let keys = std::collections::BTreeMap::from([
+            ("max-tokens", self.config.max_tokens.to_string()),
+            ("model-sha256", sha(MODEL)?),
+            ("passage-prefix", self.config.passage_prefix.clone()),
+            ("pooling", self.pooling.name().to_owned()),
+            ("tokenizer-sha256", sha(TOKENIZER)?),
+        ]);
+        serde_json::to_string(&keys).map_err(|e| e.to_string())
+    }
+
     /// Give the tokenizer and the graph. The first call loads them; a load
     /// that fails is tried again at the next call.
     fn load(&self) -> Result<Arc<Loaded>, EmbedError> {
@@ -555,6 +576,30 @@ mod tests {
         assert!(
             matches!(positions(&dir), Err(Refused::Open(text)) if text.starts_with("embed-model-dir"))
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_identity_holds_the_sha256_of_the_files_and_the_keys_that_change_a_vector() {
+        let dir = std::env::temp_dir().join(format!("zoe-onnx-identity-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(MODEL), b"graph").unwrap();
+        fs::write(dir.join(TOKENIZER), b"{}").unwrap();
+        let identity = |change: &dyn Fn(&mut OnnxConfig)| {
+            let mut config = OnnxConfig::new("m", &dir);
+            config.pooling = Some(Pooling::Mean);
+            change(&mut config);
+            Onnx::new(config).unwrap().identity().unwrap()
+        };
+        let plain = identity(&|_| {});
+        assert!(plain.contains(&hex(&graph::sha256(&dir.join(MODEL)).unwrap())));
+        assert_eq!(plain, identity(&|c| c.query_prefix = "query: ".into()));
+        assert_eq!(plain, identity(&|c| c.threads = 1));
+        assert_ne!(plain, identity(&|c| c.passage_prefix = "passage: ".into()));
+        assert_ne!(plain, identity(&|c| c.pooling = Some(Pooling::Cls)));
+        assert_ne!(plain, identity(&|c| c.max_tokens = 128));
+        fs::write(dir.join(TOKENIZER), b"{ }").unwrap();
+        assert_ne!(plain, identity(&|_| {}));
         fs::remove_dir_all(&dir).unwrap();
     }
 }
