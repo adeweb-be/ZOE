@@ -91,6 +91,10 @@ pub(super) struct ServeArgs {
     #[arg(long, value_name = "COMMAND")]
     encryption_key_command: Option<String>,
 
+    /// The embedding provider of the store of --path (ADR 0072).
+    #[command(flatten)]
+    embed: EmbedArgs,
+
     /// A store that the server serves under the storage name NAME, which a
     /// client gives to register. Repeat the option to serve more stores.
     /// The twin gives one store. The server creates a store that does not
@@ -107,8 +111,8 @@ pub(super) struct ServeArgs {
     /// serve without --, except config and storage, such as listen =
     /// "127.0.0.1:8100". Each [storages.NAME] table adds a store, with the
     /// keys path, blob-dir, read-only, pack-gc, quota, outbox-max-age,
-    /// pack-retention, pack-step, pack-pause, encryption-key-file and
-    /// encryption-key-command. An
+    /// pack-retention, pack-step, pack-pause, encryption-key-file,
+    /// encryption-key-command and the embed-* keys of its provider. An
     /// option on the command line or in its twin wins over the file. An
     /// unknown key is an error.
     #[arg(long, env = "ZOE_CONFIG", value_name = "FILE")]
@@ -713,6 +717,146 @@ pub(super) struct ServeArgs {
     storages: Vec<Storage>,
 }
 
+/// The keys of the embedding provider of the store of `--path` (ADR 0072,
+/// section 8). The top-level keys of the configuration file give them too,
+/// for that store only. A `[storages.NAME]` table gives the keys of its
+/// store, and inherits none. A store without any key has no provider, so
+/// nothing is embedded.
+#[derive(Debug, Args)]
+pub(super) struct EmbedArgs {
+    /// The provider of the store of --path: endpoint (the default), onnx
+    /// in a build with the feature onnx only, or stub, whose vectors come
+    /// from the words of a text and carry no meaning.
+    #[arg(long, env = "ZOE_EMBED_PROVIDER", value_name = "PROVIDER", value_parser = embed_key("embed-provider"))]
+    embed_provider: Option<String>,
+
+    /// The model id that the provider answers for, as the policy of
+    /// zoe.vectors lists it, 1 to 200 bytes. Necessary with endpoint. The
+    /// stub refuses it: its model id is stub-<dimension>.
+    #[arg(long, env = "ZOE_EMBED_MODEL", value_name = "MODEL", value_parser = embed_key("embed-model"))]
+    embed_model: Option<String>,
+
+    /// The URL of the embeddings route of the endpoint, http or https, such
+    /// as http://127.0.0.1:8080/v1/embeddings. There is no built-in
+    /// address. A host that is not a loopback address is remote: it needs
+    /// https and --embed-remote, else the start fails with a usage error.
+    #[arg(long, env = "ZOE_EMBED_ENDPOINT", value_name = "URL", value_parser = embed_key("embed-endpoint"))]
+    embed_endpoint: Option<String>,
+
+    /// The value of model in each request to the endpoint. The default is
+    /// the model id.
+    #[arg(long, env = "ZOE_EMBED_REQUEST_MODEL", value_name = "MODEL", value_parser = embed_key("embed-request-model"))]
+    embed_request_model: Option<String>,
+
+    /// A file of one line: the bearer token of the endpoint. The server
+    /// reads it at its start. The token goes to no log line, error or
+    /// metric. Without it, a request has no authorization header.
+    #[arg(long, env = "ZOE_EMBED_TOKEN_FILE", value_name = "FILE", value_parser = embed_key("embed-token-file"))]
+    embed_token_file: Option<String>,
+
+    /// Let the provider send texts to an https endpoint whose host is not a
+    /// loopback address. The start logs the host. False by default.
+    #[arg(
+        long,
+        env = "ZOE_EMBED_REMOTE",
+        value_name = "BOOL",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    embed_remote: Option<bool>,
+
+    /// A PEM file of the certificates that sign the certificate of an https
+    /// endpoint. The default is the certificates of the system. An https
+    /// endpoint with neither fails the start.
+    #[arg(long, env = "ZOE_EMBED_TLS_CA", value_name = "FILE", value_parser = embed_key("embed-tls-ca"))]
+    embed_tls_ca: Option<String>,
+
+    /// The most texts of one request to the endpoint, 1 or more. The
+    /// default is 32.
+    #[arg(long, env = "ZOE_EMBED_BATCH", value_name = "TEXTS", value_parser = embed_key("embed-batch"))]
+    embed_batch: Option<String>,
+
+    /// The most bytes of the body of one request, 1 or more, with the units
+    /// of --cache-size. The default is 1MB.
+    #[arg(long, env = "ZOE_EMBED_REQUEST_BYTES", value_name = "BYTES", value_parser = embed_key("embed-request-bytes"))]
+    embed_request_bytes: Option<String>,
+
+    /// The most requests to the endpoint at once, 1 or more. The default is
+    /// 4.
+    #[arg(long, env = "ZOE_EMBED_CONCURRENCY", value_name = "REQUESTS", value_parser = embed_key("embed-concurrency"))]
+    embed_concurrency: Option<String>,
+
+    /// The longest time of one request, in whole seconds with the syntax of
+    /// --lock-timeout, more than 0. The default is 30 seconds.
+    #[arg(long, env = "ZOE_EMBED_TIMEOUT", value_name = "SECONDS", value_parser = embed_key("embed-timeout"))]
+    embed_timeout: Option<String>,
+
+    /// The retries of a request of a passage, 0 or more. The default is 3.
+    #[arg(long, env = "ZOE_EMBED_RETRIES", value_name = "RETRIES", value_parser = embed_key("embed-retries"))]
+    embed_retries: Option<String>,
+
+    /// The text before each query. Empty by default.
+    #[arg(long, env = "ZOE_EMBED_QUERY_PREFIX", value_name = "TEXT", value_parser = embed_key("embed-query-prefix"))]
+    embed_query_prefix: Option<String>,
+
+    /// The text before each passage. Empty by default.
+    #[arg(long, env = "ZOE_EMBED_PASSAGE_PREFIX", value_name = "TEXT", value_parser = embed_key("embed-passage-prefix"))]
+    embed_passage_prefix: Option<String>,
+
+    /// The dimension of the vectors, 1 to 65535. Necessary with stub. With
+    /// another provider, an answer of another dimension is not valid.
+    #[arg(long, env = "ZOE_EMBED_DIMENSION", value_name = "COMPONENTS", value_parser = embed_key("embed-dimension"))]
+    embed_dimension: Option<String>,
+}
+
+impl EmbedArgs {
+    /// The keys that the options and their twins give.
+    #[cfg_attr(not(feature = "serve"), allow(dead_code))]
+    fn settings(&self) -> zoe_vectors::Settings {
+        let mut settings = zoe_vectors::Settings {
+            remote: self.embed_remote,
+            ..zoe_vectors::Settings::default()
+        };
+        let texts = [
+            ("embed-provider", &self.embed_provider),
+            ("embed-model", &self.embed_model),
+            ("embed-endpoint", &self.embed_endpoint),
+            ("embed-request-model", &self.embed_request_model),
+            ("embed-token-file", &self.embed_token_file),
+            ("embed-tls-ca", &self.embed_tls_ca),
+            ("embed-batch", &self.embed_batch),
+            ("embed-request-bytes", &self.embed_request_bytes),
+            ("embed-concurrency", &self.embed_concurrency),
+            ("embed-timeout", &self.embed_timeout),
+            ("embed-retries", &self.embed_retries),
+            ("embed-query-prefix", &self.embed_query_prefix),
+            ("embed-passage-prefix", &self.embed_passage_prefix),
+            ("embed-dimension", &self.embed_dimension),
+        ];
+        for (key, text) in texts {
+            if let Some(text) = text {
+                // The parser of the option read the text already.
+                let _ = settings.set(key, text);
+            }
+        }
+        settings
+    }
+}
+
+/// The parser of the option of the key `key` of a provider: it reads the
+/// value with the syntax of the key, and keeps its text.
+fn embed_key(
+    key: &'static str,
+) -> impl Fn(&str) -> Result<String, String> + Clone + Send + Sync + 'static {
+    move |text: &str| {
+        zoe_vectors::Settings::default()
+            .set(key, text)
+            .map(|()| text.to_owned())
+    }
+}
+
 /// The value of `--listen`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Listen {
@@ -774,6 +918,9 @@ pub(super) struct Storage {
     /// The pause after each step of a pack of the store, in milliseconds.
     /// `None` takes `--pack-pause`.
     pub(super) pack_pause: Option<u64>,
+    /// The keys of the embedding provider of the store. Without a key, the
+    /// store has no provider.
+    pub(super) embedding: zoe_vectors::Settings,
 }
 
 impl Storage {
@@ -793,6 +940,7 @@ impl Storage {
             pack_retention: None,
             pack_step: None,
             pack_pause: None,
+            embedding: zoe_vectors::Settings::default(),
         }
     }
 }
@@ -947,6 +1095,14 @@ pub(super) fn configure(
             ));
         }
         serve.storages = storages(serve, config.storages).map_err(usage_error)?;
+        // The keys of a provider and the rule of a remote host fail the
+        // start before anything is on disk.
+        for storage in &serve.storages {
+            storage
+                .embedding
+                .check()
+                .map_err(|error| usage_error(format!("the storage {}: {error}", storage.name)))?;
+        }
         if serve.shared_blob_dir {
             check_unshared(&serve.storages).map_err(usage_error)?;
         }
@@ -1069,7 +1225,15 @@ fn storages(args: &ServeArgs, file: Vec<Storage>) -> Result<Vec<Storage>, String
                 .to_owned(),
         );
     }
+    let embedding = args.embed.settings();
+    if let (None, Some(key)) = (&args.path, embedding.given().first()) {
+        return Err(format!(
+            "--{key} is a key of the provider of the store of --path: give --path too, \
+             or the keys of a [storages.NAME] table"
+        ));
+    }
     let path = args.path.iter().map(|path| Storage {
+        embedding: embedding.clone(),
         blob_dir: args.blob_dir.clone(),
         quota: args.quota,
         encryption_key_file: args.encryption_key_file.clone(),
@@ -1144,6 +1308,7 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
         if let Some(key) = key {
             options = options.encryption_key(key);
         }
+        options = options.embedding(storage.embedding.clone());
         match &storage.blob_dir {
             Some(dir) => options.blob_dir(dir),
             None => options,

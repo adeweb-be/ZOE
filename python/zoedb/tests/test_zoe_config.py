@@ -752,3 +752,216 @@ def test_a_client_takes_the_twins_of_the_read_sets(monkeypatch):
     monkeypatch.setenv("ZOE_READ_SETS", "2")
     with pytest.raises(ValueError, match="ZOE_READ_SETS"):
         config.client_read_sets(None, None)
+
+
+# A loopback endpoint that no test reaches: the open of a provider sends
+# no request.
+ENDPOINT = "http://127.0.0.1:9/v1/embeddings"
+
+
+def test_the_embed_keys_take_their_keys_their_twins_and_the_uri(tmp_path, monkeypatch):
+    captured(monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    options = open_stanza(
+        f"path {tmp_path}",
+        "embed-provider endpoint",
+        "embed-model model-a",
+        f"embed-endpoint {ENDPOINT}",
+        "embed-request-model model-b",
+        "embed-token-file ~/token",
+        "embed-remote false",
+        "embed-tls-ca ~/ca.pem",
+        "embed-batch 8",
+        "embed-request-bytes 64KB",
+        "embed-concurrency 2",
+        "embed-timeout 1m",
+        "embed-retries 0",
+        "embed-query-prefix query:",
+        "embed-passage-prefix passage:",
+        "embed-dimension 384",
+    )
+    assert {
+        key: value for key, value in options.items() if key.startswith("embed_")
+    } == {
+        "embed_provider": "endpoint",
+        "embed_model": "model-a",
+        "embed_endpoint": ENDPOINT,
+        "embed_request_model": "model-b",
+        "embed_token_file": str(tmp_path / "token"),
+        "embed_remote": False,
+        "embed_tls_ca": str(tmp_path / "ca.pem"),
+        "embed_batch": 8,
+        "embed_request_bytes": 64 * 1024,
+        "embed_concurrency": 2,
+        "embed_timeout": 60,
+        "embed_retries": 0,
+        "embed_query_prefix": "query:",
+        "embed_passage_prefix": "passage:",
+        "embed_dimension": 384,
+    }
+    # The twins give the keys that the section does not set.
+    monkeypatch.setenv("ZOE_EMBED_PROVIDER", "stub")
+    monkeypatch.setenv("ZOE_EMBED_DIMENSION", "16")
+    options = open_stanza(f"path {tmp_path}", "embed-dimension 8")
+    assert options["embed_provider"] == "stub"
+    assert options["embed_dimension"] == 8
+    # Without a key and a twin, zoe.Storage gets no embed_ argument, so the
+    # store has no provider.
+    monkeypatch.delenv("ZOE_EMBED_PROVIDER")
+    monkeypatch.delenv("ZOE_EMBED_DIMENSION")
+    options = open_stanza(f"path {tmp_path}")
+    assert not [key for key in options if key.startswith("embed_")]
+    # The URI keeps the space at the end of a prefix.
+    factory, _ = config.resolve_uri(
+        f"zoe://{tmp_path}?embed-provider=stub&embed-dimension=4"
+        "&embed-query-prefix=query%3A%20&embed-remote=true"
+    )
+    options = factory()
+    assert options["embed_provider"] == "stub"
+    assert options["embed_dimension"] == 4
+    assert options["embed_query_prefix"] == "query: "
+    assert options["embed_remote"] is True
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "embed-remote maybe",
+        "embed-batch -1",
+        "embed-request-bytes 0",
+        "embed-timeout 0",
+        "embed-dimension many",
+    ],
+)
+def test_a_bad_value_of_an_embed_key_names_the_key(tmp_path, line):
+    with pytest.raises(ValueError, match=line.split()[0]):
+        open_stanza(f"path {tmp_path}", line)
+    assert not os.listdir(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("lines", "key"),
+    [
+        (["embed-provider stub"], "embed-dimension"),
+        (["embed-provider stub", "embed-dimension 8", "embed-model m"], "embed-model"),
+        (["embed-provider onnx"], "embed-provider"),
+        (["embed-provider cloud"], "embed-provider"),
+        (["embed-model model-a"], "embed-endpoint"),
+        ([f"embed-endpoint {ENDPOINT}"], "embed-model"),
+        (
+            [f"embed-endpoint {ENDPOINT}", "embed-model m", "embed-batch 0"],
+            "embed-batch",
+        ),
+        (["embed-provider stub", "embed-dimension 70000"], "embed-dimension"),
+        (["embed-endpoint ftp://127.0.0.1/", "embed-model m"], "embed-endpoint"),
+    ],
+)
+def test_keys_that_do_not_agree_raise_value_error_that_names_the_key(
+    tmp_path, lines, key
+):
+    store = tmp_path / "store"
+    with pytest.raises(ValueError, match=key):
+        open_stanza(f"path {store}", *lines)
+    assert not store.exists()
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["https://embed.example.org/v1/embeddings", "http://192.0.2.1:8080/v1/embeddings"],
+)
+def test_a_remote_endpoint_without_embed_remote_raises_storage_error(tmp_path, url):
+    from ZODB.POSException import StorageError
+
+    store = tmp_path / "store"
+    host = url.split("/")[2].split(":")[0]
+    with pytest.raises(StorageError, match="embed-remote") as raised:
+        open_stanza(f"path {store}", f"embed-endpoint {url}", "embed-model model-a")
+    assert host in str(raised.value)
+    factory, _ = config.resolve_uri(
+        f"zoe://{store}?embed-endpoint={url}&embed-model=model-a"
+    )
+    with pytest.raises(StorageError, match="embed-remote"):
+        factory()
+    assert not store.exists()
+
+
+def test_the_open_logs_the_provider_and_the_counts_give_its_metrics(tmp_path, caplog):
+    token = tmp_path / "token"
+    token.write_text("zoe-test-t0ken-31d9\n")
+    caplog.set_level("INFO", logger="zoe.storage")
+    storage = open_stanza(
+        f"path {tmp_path / 'one'}",
+        f"embed-endpoint {ENDPOINT}?tenant=q7",
+        "embed-model model-a",
+        f"embed-token-file {token}",
+    )
+    try:
+        embedding = storage._catalog_counts()["embedding"]
+    finally:
+        storage.close()
+    assert embedding["provider"] == "endpoint"
+    assert embedding["model"] == "model-a"
+    assert embedding["remote"] is False
+    assert embedding["zoe_vectors_remote_bytes_total"] == 0
+    for role in ("query", "passage"):
+        latency = embedding["zoe_embed_latency_seconds"][role]
+        assert latency["count"] == 0
+        assert latency["sum"] == 0
+        assert all(count == 0 for _, count in latency["buckets"])
+    lines = [r for r in caplog.records if "embedding provider" in r.getMessage()]
+    assert [r.levelname for r in lines] == ["INFO"]
+    line = lines[0].getMessage()
+    for part in ("endpoint", "model-a", "127.0.0.1:9", "loopback"):
+        assert part in line, line
+    for secret in ("t0ken", "/v1/embeddings", "tenant"):
+        assert secret not in caplog.text
+
+    # The stub logs at WARNING: its vectors carry no meaning.
+    caplog.clear()
+    storage = open_stanza(
+        f"path {tmp_path / 'two'}", "embed-provider stub", "embed-dimension 8"
+    )
+    try:
+        embedding = storage._catalog_counts()["embedding"]
+    finally:
+        storage.close()
+    assert (embedding["provider"], embedding["model"]) == ("stub", "stub-8")
+    lines = [r for r in caplog.records if "embedding provider" in r.getMessage()]
+    assert [r.levelname for r in lines] == ["WARNING"]
+    assert "stub-8" in lines[0].getMessage()
+
+    # A store without a key has no provider.
+    storage = open_stanza(f"path {tmp_path / 'three'}")
+    try:
+        assert storage._catalog_counts()["embedding"] is None
+    finally:
+        storage.close()
+
+
+def test_the_storage_takes_the_embed_arguments(tmp_path):
+    from ZODB.POSException import StorageError
+
+    import zoe
+
+    with pytest.raises(ValueError, match="embed-batch"):
+        zoe.Storage(str(tmp_path / "a"), embed_batch=-1)
+    with pytest.raises(ValueError, match="embed-timeout"):
+        zoe.Storage(str(tmp_path / "a"), embed_timeout=-1.0)
+    with pytest.raises(StorageError, match="embed-token-file"):
+        zoe.Storage(
+            str(tmp_path / "a"),
+            embed_endpoint=ENDPOINT,
+            embed_model="model-a",
+            embed_token_file=str(tmp_path / "missing"),
+        )
+    # With embed_remote, a remote https host passes the rule, and the open
+    # reads the certificates.
+    with pytest.raises(StorageError, match="embed-tls-ca"):
+        zoe.Storage(
+            str(tmp_path / "a"),
+            embed_endpoint="https://embed.example.org/v1/embeddings",
+            embed_model="model-a",
+            embed_remote=True,
+            embed_tls_ca=str(tmp_path / "missing.pem"),
+        )
+    assert not (tmp_path / "a").exists()

@@ -67,6 +67,21 @@ KEYS = {
     "encryption-key-command",
     "plain-blob-dir",
     "plain-blob-cache-size",
+    "embed-provider",
+    "embed-model",
+    "embed-endpoint",
+    "embed-request-model",
+    "embed-token-file",
+    "embed-remote",
+    "embed-tls-ca",
+    "embed-batch",
+    "embed-request-bytes",
+    "embed-concurrency",
+    "embed-timeout",
+    "embed-retries",
+    "embed-query-prefix",
+    "embed-passage-prefix",
+    "embed-dimension",
 }
 # The ways to give a value to a key.
 SOURCES = ["stanza", "environment", "uri"]

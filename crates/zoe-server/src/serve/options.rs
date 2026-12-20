@@ -90,6 +90,7 @@ pub struct StorageOptions {
     pub(super) pack_retention: Option<u64>,
     pub(super) pack_step: Option<u64>,
     pub(super) pack_pause: Option<Duration>,
+    pub(super) embedding: zoe_vectors::Settings,
 }
 
 impl StorageOptions {
@@ -108,7 +109,18 @@ impl StorageOptions {
             pack_retention: None,
             pack_step: None,
             pack_pause: None,
+            embedding: zoe_vectors::Settings::default(),
         }
+    }
+
+    /// Give the store the embedding provider of the keys `settings` (ADR
+    /// 0072). The start checks the keys, reads their files and logs the
+    /// provider before it opens the store. Without this call, or without a
+    /// key, the store has no provider.
+    #[must_use]
+    pub fn embedding(mut self, settings: zoe_vectors::Settings) -> Self {
+        self.embedding = settings;
+        self
     }
 
     /// Open the store with the wrapping key `key` (ADR 0065): the store

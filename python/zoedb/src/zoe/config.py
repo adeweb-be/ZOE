@@ -31,6 +31,13 @@ environment, and two sources of the environment raise
 `ZOE_PLAIN_BLOB_DIR`, itself too (ADR 0065, section 8). ZConfig gives each
 value of the section as text, and this module converts the section, the
 twins and the URI with the same converters.
+
+The `embed-*` keys give the embedding provider of the store (ADR 0072,
+section 8). Without any of them, the store has no provider, and nothing is
+embedded. `zoe.Storage` checks them before the open of the store: keys that
+do not agree raise `ValueError`, and an endpoint off the loopback without
+`embed-remote` raises `StorageError`. ZConfig strips the spaces at the end
+of a value, so a prefix that ends with a space comes through the URI only.
 """
 
 import os
@@ -229,6 +236,36 @@ def seconds(value):
     return number
 
 
+def positive_seconds(value):
+    """Return seconds, as ZConfig's time-interval gives them, such as 30s.
+    Refuse 0 and less."""
+    number = seconds(value)
+    if number <= 0:
+        raise ValueError(f"{value!r} is not a time of more than 0 seconds")
+    return number
+
+
+# The keys of the embedding provider of a store (ADR 0072, section 8), and
+# the converters of their values. `zoe.Storage` checks their ranges and
+# their agreement.
+EMBED_KEYS = {
+    "embed-provider": stock_datatypes["string"],
+    "embed-model": stock_datatypes["string"],
+    "embed-endpoint": stock_datatypes["string"],
+    "embed-request-model": stock_datatypes["string"],
+    "embed-token-file": stock_datatypes["string"],
+    "embed-remote": stock_datatypes["boolean"],
+    "embed-tls-ca": stock_datatypes["string"],
+    "embed-batch": count,
+    "embed-request-bytes": size_limit,
+    "embed-concurrency": count,
+    "embed-timeout": positive_seconds,
+    "embed-retries": count,
+    "embed-query-prefix": stock_datatypes["string"],
+    "embed-passage-prefix": stock_datatypes["string"],
+    "embed-dimension": count,
+}
+
 # The keys and the converters of their values.
 KEYS = {
     "path": stock_datatypes["string"],
@@ -268,7 +305,11 @@ KEYS = {
     "encryption-key-command": stock_datatypes["string"],
     "plain-blob-dir": stock_datatypes["string"],
     "plain-blob-cache-size": cache_size,
+    **EMBED_KEYS,
 }
+
+# The keys of the embedding provider whose leading ~ is the home directory.
+EMBED_PATHS = ("embed-token-file", "embed-tls-ca")
 
 # The keys of the source of the wrapping key. `zoe.Storage` and `zoe
 # serve` read their twins, and `ZOE_ENCRYPTION_KEY`, themselves.
@@ -356,6 +397,15 @@ def open_storage(settings):
     conflict_log = settings.get("conflict-log")
     key_file = settings.get("encryption-key-file")
     plain_blob_dir = settings.get("plain-blob-dir")
+    # Only the keys that the settings give, so that a store without them
+    # has no provider.
+    embedding = {}
+    for key in EMBED_KEYS:
+        value = settings.get(key)
+        if value is not None:
+            if key in EMBED_PATHS:
+                value = os.path.expanduser(value)
+            embedding[key.replace("-", "_")] = value
     return zoe.Storage(
         os.path.expanduser(path),
         read_only=settings.get("read-only", False),
@@ -393,6 +443,7 @@ def open_storage(settings):
         encryption_key_command=settings.get("encryption-key-command"),
         plain_blob_dir=os.path.expanduser(plain_blob_dir) if plain_blob_dir else None,
         plain_blob_cache_size=settings.get("plain-blob-cache-size"),
+        **embedding,
     )
 
 

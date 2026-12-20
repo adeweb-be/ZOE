@@ -29,7 +29,10 @@ zoe.Storage(
     early_lock_classes=None, native_reader=True, outbox_max_age=None,
     encryption_key_file=None, encryption_key_command=None, plain_blob_dir=None,
     plain_blob_cache_size=None, read_sets=None, read_sets_limit=None, conflict_log=None,
-    conflict_log_size=None,
+    conflict_log_size=None, embed_provider=None, embed_model=None, embed_endpoint=None,
+    embed_request_model=None, embed_token_file=None, embed_remote=None, embed_tls_ca=None,
+    embed_batch=None, embed_request_bytes=None, embed_concurrency=None, embed_timeout=None,
+    embed_retries=None, embed_query_prefix=None, embed_passage_prefix=None, embed_dimension=None,
 )
 ```
 
@@ -68,6 +71,7 @@ A ZODB storage in the directory `path`, in this process. The open creates the di
 | `encryption_key_command` | `None` | A command that prints the wrapping key. The storage runs it with no shell at the open. It does not go with `encryption_key_file`. Without both, the key comes from `ZOE_ENCRYPTION_KEY_FILE`, `ZOE_ENCRYPTION_KEY_COMMAND` or the key text in `ZOE_ENCRYPTION_KEY`. |
 | `plain_blob_dir` | `None` | The directory in which an encrypted store makes its plain blob directory (ADR 0065, section 8), else `ZOE_PLAIN_BLOB_DIR`, else `XDG_RUNTIME_DIR`: a new directory of mode `0700` for the read-only plain copies that `loadBlob` gives and for `temporaryDirectory()`. It stays after `close`, and goes when Python frees the storage. It holds plain blob bytes: put it on a file system in memory. A directory in the store folder or in the blob directory raises `StorageError`. Without a place, the open of an encrypted store with blobs, or of a fork whose base has blobs, raises `StorageError`, which names `plain-blob-dir`. |
 | `plain_blob_cache_size` | `None` | The bound of the plain copies, in bytes; `None` is 256 MiB. The oldest copies go first, but not a copy that `loadBlob` gave in the last minute. |
+| `embed_provider`, `embed_model`, `embed_endpoint`, `embed_request_model`, `embed_token_file`, `embed_remote`, `embed_tls_ca`, `embed_batch`, `embed_request_bytes`, `embed_concurrency`, `embed_timeout`, `embed_retries`, `embed_query_prefix`, `embed_passage_prefix`, `embed_dimension` | `None` each: no provider | The embedding provider of the store (ADR 0072), as the `embed-*` keys of `<zoe>` give it (see [zope.conf sections](zope-conf.md)); `embed_timeout` is in seconds, `embed_request_bytes` in bytes. The open checks them, reads their files and logs the start line of the provider under the logger `zoe.storage`, before it opens the store; it sends no request. A value out of its range and arguments that do not agree raise `ValueError`, which names the key. An endpoint off the loopback without `embed_remote` or without `https`, a key file that does not read and an `https` endpoint with no certificate raise `StorageError`. |
 
 It implements `IBlobStorageRestoreable`, `IStorageCurrentRecordIteration`, `IStorageIteration`, `IStorageUndoable` and `IExternalGC`, and the interfaces that they extend: `IStorage`, `IBlobStorage` and `IStorageRestoreable`. Its methods beyond these interfaces:
 

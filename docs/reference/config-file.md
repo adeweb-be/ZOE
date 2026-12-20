@@ -18,7 +18,7 @@ The stores add up. The server serves the store of `--path` under the storage nam
 ## Keys
 
 - The top-level keys are the long options of `zoe serve` without `--`, such as `listen` and `admin-listen` (see [The zoe command](cli.md#zoe-serve)). Three options are not keys: `config`, `storage` and `structural-merge-class`. The `[storages.NAME]` tables take the place of `--storage`, and the table `[structural-merge-classes]` the place of `--structural-merge-class`.
-- A key takes a string, an integer or a boolean, with the syntax of its option: `listen = "127.0.0.1:8100"`, `client-queue-size = 1000`, `feed-connections = 32`, `read-only = true`, `shutdown-timeout = "30s"`, `scrub-interval = "1d"`, `scrub-rate = "16MB"`. The keys of the catalog mirrors are `catalog-memory`, `catalog-window-tids`, `catalog-window-seconds`, `catalog-rebase-rows` and `catalog-wait`: `catalog-memory = "2GB"`, `catalog-wait = "1s"`. The guardrails of each store are `max-record-size`, `max-transaction-size`, `max-blob-size` and `staging-memory`: `max-record-size = "16MB"`, `staging-memory = 0`. The keys `quota`, `encryption-key-file` and `encryption-key-command` are for the store of `--path` only. The key `mcp-listen` opens the MCP listener: `mcp-listen = "127.0.0.1:8102"`. An address that is not loopback needs the keys `tls-cert`, `tls-key` and `tls-client-ca` too, or the file is a usage error.
+- A key takes a string, an integer or a boolean, with the syntax of its option: `listen = "127.0.0.1:8100"`, `client-queue-size = 1000`, `feed-connections = 32`, `read-only = true`, `shutdown-timeout = "30s"`, `scrub-interval = "1d"`, `scrub-rate = "16MB"`. The keys of the catalog mirrors are `catalog-memory`, `catalog-window-tids`, `catalog-window-seconds`, `catalog-rebase-rows` and `catalog-wait`: `catalog-memory = "2GB"`, `catalog-wait = "1s"`. The guardrails of each store are `max-record-size`, `max-transaction-size`, `max-blob-size` and `staging-memory`: `max-record-size = "16MB"`, `staging-memory = 0`. The keys `quota`, `encryption-key-file`, `encryption-key-command` and the `embed-*` keys of the embedding provider are for the store of `--path` only. The key `mcp-listen` opens the MCP listener: `mcp-listen = "127.0.0.1:8102"`. An address that is not loopback needs the keys `tls-cert`, `tls-key` and `tls-client-ca` too, or the file is a usage error.
 - Each `[storages.NAME]` table adds a store under the storage name `NAME`.
 - The table `[structural-merge-classes]` gives the mode of classes of tier 1, as `CLASS = MODE`. When the command line or the twin gives `--structural-merge-class`, the server ignores this table.
 
@@ -35,6 +35,7 @@ The stores add up. The server serves the store of `--path` under the storage nam
 | `outbox-max-age` | the option `outbox-max-age` | The longest time that a consumer of the outbox of the store can fall behind: a string or an integer with the syntax of `--outbox-max-age`, such as `"7d"` or `604800`. It wins over the option for this store. |
 | `encryption-key-file` | none: the key of the variables | The file of the wrapping key of the store, a string that is not empty (see [Keys of an encrypted store](cli.md#keys-of-an-encrypted-store)). |
 | `encryption-key-command` | none: the key of the variables | The command that prints the wrapping key of the store, a string. A table gives one source at most. |
+| `embed-provider`, `embed-model`, `embed-endpoint`, `embed-request-model`, `embed-token-file`, `embed-remote`, `embed-tls-ca`, `embed-batch`, `embed-request-bytes`, `embed-concurrency`, `embed-timeout`, `embed-retries`, `embed-query-prefix`, `embed-passage-prefix`, `embed-dimension` | none: no provider | The keys of the embedding provider of the store (ADR 0072), each a string, an integer or a boolean with the syntax of its option (see [The zoe command](cli.md#zoe-serve)). A table inherits none of the top-level `embed-*` keys. |
 
 A relative path is relative to the working directory of the server.
 
@@ -48,7 +49,9 @@ These are usage errors. The command exits with 2 before it opens or creates anyt
 - a `[storages.NAME]` table without `path`, or with an empty name;
 - a `[storages.NAME]` table with both `encryption-key-file` and `encryption-key-command`;
 - no store at all: no `--path`, no `--storage` and no table;
-- a storage name that comes twice.
+- a storage name that comes twice;
+- keys of an embedding provider that do not agree, or a value out of its range;
+- an endpoint whose host is not a loopback address, without `embed-remote` or without `https`.
 
 ## Example
 

@@ -315,6 +315,105 @@
         last minute. The default is 256 MiB.
       </description>
     </key>
+    <key name="embed-provider" datatype="string">
+      <description>
+        The embedding provider of the store: endpoint, the default,
+        onnx in a build with the feature onnx only, or stub, whose
+        vectors come from the words of a text and carry no meaning.
+        Without an embed-* key, the store has no provider, and nothing
+        is embedded.
+      </description>
+    </key>
+    <key name="embed-model" datatype="string">
+      <description>
+        The model id that the provider answers for, 1 to 200 bytes.
+        Necessary with endpoint. The stub refuses it: its model id is
+        stub-DIMENSION.
+      </description>
+    </key>
+    <key name="embed-endpoint" datatype="string">
+      <description>
+        The URL of the embeddings route of the endpoint, http or
+        https, such as http://127.0.0.1:8080/v1/embeddings. There is
+        no built-in address. A host that is not a loopback address
+        needs https and embed-remote.
+      </description>
+    </key>
+    <key name="embed-request-model" datatype="string">
+      <description>
+        The value of model in each request to the endpoint. The
+        default is embed-model.
+      </description>
+    </key>
+    <key name="embed-token-file" datatype="string">
+      <description>
+        A file of one line: the bearer token of the endpoint. A
+        leading ~ is the home directory. The token goes to no log
+        line, error or metric.
+      </description>
+    </key>
+    <key name="embed-remote" datatype="string">
+      <description>
+        If true, the provider can send texts to an https endpoint
+        whose host is not a loopback address. The open logs the host.
+        The default is false.
+      </description>
+    </key>
+    <key name="embed-tls-ca" datatype="string">
+      <description>
+        A PEM file of the certificates that sign the certificate of an
+        https endpoint. The default is the certificates of the system.
+        A leading ~ is the home directory.
+      </description>
+    </key>
+    <key name="embed-batch" datatype="string">
+      <description>
+        The most texts of one request to the endpoint, 1 or more. The
+        default is 32.
+      </description>
+    </key>
+    <key name="embed-request-bytes" datatype="string">
+      <description>
+        The most bytes of the body of one request, 1 or more, as
+        ZConfig's byte-size gives them, such as 1MB. The default is 1
+        MiB.
+      </description>
+    </key>
+    <key name="embed-concurrency" datatype="string">
+      <description>
+        The most requests to the endpoint at once, 1 or more. The
+        default is 4.
+      </description>
+    </key>
+    <key name="embed-timeout" datatype="string">
+      <description>
+        The longest time of one request, in whole seconds, more than
+        0, such as 30s. The default is 30 seconds.
+      </description>
+    </key>
+    <key name="embed-retries" datatype="string">
+      <description>
+        The retries of a request of passages, 0 or more. A query gets
+        no retry. The default is 3.
+      </description>
+    </key>
+    <key name="embed-query-prefix" datatype="string">
+      <description>
+        The text before each query. Empty by default.
+      </description>
+    </key>
+    <key name="embed-passage-prefix" datatype="string">
+      <description>
+        The text before each passage. Empty by default.
+      </description>
+    </key>
+    <key name="embed-dimension" datatype="string">
+      <description>
+        The dimension of the vectors, 1 to 65535. Necessary with stub.
+        With another provider, an answer of another dimension is an
+        error.
+      </description>
+    </key>
   </sectiontype>
 
   <sectiontype name="ssl">
@@ -526,6 +625,105 @@
         not both.
       </description>
     </key>
+    <key name="embed-provider" datatype="string">
+      <description>
+        The embedding provider of this store: endpoint, the default,
+        onnx in a build with the feature onnx only, or stub, whose
+        vectors come from the words of a text and carry no meaning.
+        Without an embed-* key, this store has no provider, and
+        nothing is embedded.
+      </description>
+    </key>
+    <key name="embed-model" datatype="string">
+      <description>
+        The model id that the provider answers for, 1 to 200 bytes.
+        Necessary with endpoint. The stub refuses it: its model id is
+        stub-DIMENSION.
+      </description>
+    </key>
+    <key name="embed-endpoint" datatype="string">
+      <description>
+        The URL of the embeddings route of the endpoint, http or
+        https, such as http://127.0.0.1:8080/v1/embeddings. There is
+        no built-in address. A host that is not a loopback address
+        needs https and embed-remote.
+      </description>
+    </key>
+    <key name="embed-request-model" datatype="string">
+      <description>
+        The value of model in each request to the endpoint. The
+        default is embed-model.
+      </description>
+    </key>
+    <key name="embed-token-file" datatype="string">
+      <description>
+        A file of one line: the bearer token of the endpoint. A
+        leading ~ is the home directory. The token goes to no log
+        line, error or metric.
+      </description>
+    </key>
+    <key name="embed-remote" datatype="string">
+      <description>
+        If true, the provider can send texts to an https endpoint
+        whose host is not a loopback address. The open logs the host.
+        The default is false.
+      </description>
+    </key>
+    <key name="embed-tls-ca" datatype="string">
+      <description>
+        A PEM file of the certificates that sign the certificate of an
+        https endpoint. The default is the certificates of the system.
+        A leading ~ is the home directory.
+      </description>
+    </key>
+    <key name="embed-batch" datatype="string">
+      <description>
+        The most texts of one request to the endpoint, 1 or more. The
+        default is 32.
+      </description>
+    </key>
+    <key name="embed-request-bytes" datatype="string">
+      <description>
+        The most bytes of the body of one request, 1 or more, as
+        ZConfig's byte-size gives them, such as 1MB. The default is 1
+        MiB.
+      </description>
+    </key>
+    <key name="embed-concurrency" datatype="string">
+      <description>
+        The most requests to the endpoint at once, 1 or more. The
+        default is 4.
+      </description>
+    </key>
+    <key name="embed-timeout" datatype="string">
+      <description>
+        The longest time of one request, in whole seconds, more than
+        0, such as 30s. The default is 30 seconds.
+      </description>
+    </key>
+    <key name="embed-retries" datatype="string">
+      <description>
+        The retries of a request of passages, 0 or more. A query gets
+        no retry. The default is 3.
+      </description>
+    </key>
+    <key name="embed-query-prefix" datatype="string">
+      <description>
+        The text before each query. Empty by default.
+      </description>
+    </key>
+    <key name="embed-passage-prefix" datatype="string">
+      <description>
+        The text before each passage. Empty by default.
+      </description>
+    </key>
+    <key name="embed-dimension" datatype="string">
+      <description>
+        The dimension of the vectors, 1 to 65535. Necessary with stub.
+        With another provider, an answer of another dimension is an
+        error.
+      </description>
+    </key>
   </sectiontype>
 
   <sectiontype name="zoe-server">
@@ -580,6 +778,105 @@
         A command that prints the wrapping key of the store of path. The
         server runs it once at its start, with no shell. Give a file or a
         command, not both.
+      </description>
+    </key>
+    <key name="embed-provider" datatype="string">
+      <description>
+        The embedding provider of the store of path, and not of a storage subsection: endpoint, the
+        default, onnx in a build with the feature onnx only, or stub,
+        whose vectors come from the words of a text and carry no
+        meaning. Without an embed-* key, the store of path has no
+        provider, and nothing is embedded.
+      </description>
+    </key>
+    <key name="embed-model" datatype="string">
+      <description>
+        The model id that the provider answers for, 1 to 200 bytes.
+        Necessary with endpoint. The stub refuses it: its model id is
+        stub-DIMENSION.
+      </description>
+    </key>
+    <key name="embed-endpoint" datatype="string">
+      <description>
+        The URL of the embeddings route of the endpoint, http or
+        https, such as http://127.0.0.1:8080/v1/embeddings. There is
+        no built-in address. A host that is not a loopback address
+        needs https and embed-remote.
+      </description>
+    </key>
+    <key name="embed-request-model" datatype="string">
+      <description>
+        The value of model in each request to the endpoint. The
+        default is embed-model.
+      </description>
+    </key>
+    <key name="embed-token-file" datatype="string">
+      <description>
+        A file of one line: the bearer token of the endpoint. A
+        leading ~ is the home directory. The token goes to no log
+        line, error or metric.
+      </description>
+    </key>
+    <key name="embed-remote" datatype="string">
+      <description>
+        If true, the provider can send texts to an https endpoint
+        whose host is not a loopback address. The open logs the host.
+        The default is false.
+      </description>
+    </key>
+    <key name="embed-tls-ca" datatype="string">
+      <description>
+        A PEM file of the certificates that sign the certificate of an
+        https endpoint. The default is the certificates of the system.
+        A leading ~ is the home directory.
+      </description>
+    </key>
+    <key name="embed-batch" datatype="string">
+      <description>
+        The most texts of one request to the endpoint, 1 or more. The
+        default is 32.
+      </description>
+    </key>
+    <key name="embed-request-bytes" datatype="string">
+      <description>
+        The most bytes of the body of one request, 1 or more, as
+        ZConfig's byte-size gives them, such as 1MB. The default is 1
+        MiB.
+      </description>
+    </key>
+    <key name="embed-concurrency" datatype="string">
+      <description>
+        The most requests to the endpoint at once, 1 or more. The
+        default is 4.
+      </description>
+    </key>
+    <key name="embed-timeout" datatype="string">
+      <description>
+        The longest time of one request, in whole seconds, more than
+        0, such as 30s. The default is 30 seconds.
+      </description>
+    </key>
+    <key name="embed-retries" datatype="string">
+      <description>
+        The retries of a request of passages, 0 or more. A query gets
+        no retry. The default is 3.
+      </description>
+    </key>
+    <key name="embed-query-prefix" datatype="string">
+      <description>
+        The text before each query. Empty by default.
+      </description>
+    </key>
+    <key name="embed-passage-prefix" datatype="string">
+      <description>
+        The text before each passage. Empty by default.
+      </description>
+    </key>
+    <key name="embed-dimension" datatype="string">
+      <description>
+        The dimension of the vectors, 1 to 65535. Necessary with stub.
+        With another provider, an answer of another dimension is an
+        error.
       </description>
     </key>
     <key name="listen" datatype="string">

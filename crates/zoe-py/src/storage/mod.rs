@@ -72,6 +72,7 @@
 
 mod blob;
 mod conflicts;
+mod embedding;
 mod plain;
 mod resolution_log;
 mod table;
@@ -371,6 +372,9 @@ pub(crate) struct Storage {
     catalog: Mutex<Option<Arc<Mirrors>>>,
     /// The settings of the catalog mirrors.
     catalog_config: CatalogConfig,
+    /// The embedding provider of the store (ADR 0072), when its keys give
+    /// one.
+    embedder: Option<zoe_vectors::Embedder>,
 }
 
 impl Storage {
@@ -678,6 +682,16 @@ impl Storage {
     /// tid of its commit. `plain_blob_cache_size` bounds the copies, in
     /// bytes; `None` is 256 MiB.
     ///
+    /// The `embed_*` arguments give the embedding provider of the store
+    /// (ADR 0072, section 8), as the `embed-*` keys of `<zoe>` do. Without
+    /// any of them, the store has no provider. The open checks them, reads
+    /// their files and logs the start line of the provider under the
+    /// logger `zoe.storage` before it opens the store; it sends no request.
+    /// Keys that do not agree raise `ValueError`, which names the key. A
+    /// host that is not a loopback address without `embed_remote`, a key
+    /// file that does not read and an `https` endpoint without certificates
+    /// raise `StorageError`. `embed_timeout` is in seconds.
+    ///
     /// A folder that holds a fork (ADR 0063) opens as a fork: the store
     /// reads its base as of the fork tid and writes into the folder only.
     /// `_fork_of` is the private argument of `zoe.Storage.fork`: an open
@@ -699,7 +713,12 @@ impl Storage {
         conflict_log = None, conflict_log_size = None, catalog_memory = None,
         catalog_window_tids = None, catalog_window_seconds = None, catalog_rebase_rows = None,
         catalog_wait = None, encryption_key_file = None, encryption_key_command = None,
-        plain_blob_dir = None, plain_blob_cache_size = None, _fork_of = None, _durable = true
+        plain_blob_dir = None, plain_blob_cache_size = None, embed_provider = None,
+        embed_model = None, embed_endpoint = None, embed_request_model = None,
+        embed_token_file = None, embed_remote = None, embed_tls_ca = None, embed_batch = None,
+        embed_request_bytes = None, embed_concurrency = None, embed_timeout = None,
+        embed_retries = None, embed_query_prefix = None, embed_passage_prefix = None,
+        embed_dimension = None, _fork_of = None, _durable = true
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -735,6 +754,21 @@ impl Storage {
         encryption_key_command: Option<String>,
         plain_blob_dir: Option<PathBuf>,
         plain_blob_cache_size: Option<u64>,
+        embed_provider: Option<String>,
+        embed_model: Option<String>,
+        embed_endpoint: Option<String>,
+        embed_request_model: Option<String>,
+        embed_token_file: Option<PathBuf>,
+        embed_remote: Option<bool>,
+        embed_tls_ca: Option<PathBuf>,
+        embed_batch: Option<Bound<'_, PyInt>>,
+        embed_request_bytes: Option<Bound<'_, PyInt>>,
+        embed_concurrency: Option<Bound<'_, PyInt>>,
+        embed_timeout: Option<f64>,
+        embed_retries: Option<Bound<'_, PyInt>>,
+        embed_query_prefix: Option<String>,
+        embed_passage_prefix: Option<String>,
+        embed_dimension: Option<Bound<'_, PyInt>>,
         _fork_of: Option<Py<Storage>>,
         _durable: bool,
     ) -> PyResult<Self> {
@@ -850,6 +884,26 @@ impl Storage {
         {
             return Err(PyValueError::new_err(SEALED_CONFLICT_LOG));
         }
+        // The provider opens before anything is on disk. Its open sends no
+        // request.
+        let embedder = embedding::Args {
+            provider: embed_provider,
+            model: embed_model,
+            endpoint: embed_endpoint,
+            request_model: embed_request_model,
+            token_file: embed_token_file,
+            remote: embed_remote,
+            tls_ca: embed_tls_ca,
+            batch: embed_batch,
+            request_bytes: embed_request_bytes,
+            concurrency: embed_concurrency,
+            timeout: embed_timeout,
+            retries: embed_retries,
+            query_prefix: embed_query_prefix,
+            passage_prefix: embed_passage_prefix,
+            dimension: embed_dimension,
+        }
+        .open(py)?;
         let conflict_modes = options.structural_merges.clone();
         let conflict_staging = options.staging_memory;
         let base = match &_fork_of {
@@ -973,6 +1027,7 @@ impl Storage {
             server_writes: AtomicBool::new(false),
             catalog: Mutex::new(None),
             catalog_config,
+            embedder,
         };
         let store = storage.opened(py)?;
         let (ephemeral, registered) = py.detach(move || {
@@ -1827,7 +1882,9 @@ impl Storage {
     }
 
     /// Return the counts of the catalog mirrors of the store (ADR 0059,
-    /// section 11) as a dict, and log the events of the mirrors.
+    /// section 11) as a dict, and log the events of the mirrors. The key
+    /// `embedding` gives the counts of the embedding provider (ADR 0072,
+    /// section 9), or `None` without a provider.
     #[pyo3(name = "_catalog_counts")]
     fn catalog_counts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let found = self
@@ -1837,7 +1894,9 @@ impl Storage {
             catalog::log(py, events);
             counts
         });
-        catalog::counts(py, counts)
+        let dict = catalog::counts(py, counts)?;
+        dict.set_item("embedding", embedding::counts(py, self.embedder.as_ref())?)?;
+        Ok(dict)
     }
 
     /// Return a new owner of early write-intent locks (ADR 0045). It holds

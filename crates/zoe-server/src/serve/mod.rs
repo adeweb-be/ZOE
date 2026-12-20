@@ -108,6 +108,9 @@ pub enum Error {
     /// The conflict log is set, and the store of this storage is
     /// encrypted.
     SealedConflictLog(String),
+    /// The embedding provider of this storage does not open: a key file
+    /// does not read, or an `https` endpoint finds no certificate.
+    Embedding(String, zoe_vectors::Refused),
 }
 
 impl fmt::Display for Error {
@@ -140,6 +143,7 @@ impl fmt::Display for Error {
                 "storage {name}: an encrypted store refuses --conflict-log: \
                  a record holds pickles in plain bytes"
             ),
+            Self::Embedding(name, error) => write!(f, "storage {name}: {error}"),
         }
     }
 }
@@ -317,6 +321,24 @@ impl Server {
             )),
             None => None,
         };
+        // The embedding providers open before the stores, so a key file
+        // that does not read creates no store. An open sends no request.
+        let mut embedders = Vec::with_capacity(options.storages.len());
+        for storage in &options.storages {
+            let embedder = storage
+                .embedding
+                .open()
+                .map_err(|error| Error::Embedding(storage.name.clone(), error))?;
+            if let Some(embedder) = &embedder {
+                let (name, line) = (storage.name.as_str(), embedder.start_line());
+                if embedder.warns() {
+                    tracing::warn!(storage = name, "{line}");
+                } else {
+                    tracing::info!(storage = name, "{line}");
+                }
+            }
+            embedders.push(embedder.map(Arc::new));
+        }
         // This thread is not a thread of the runtime. Each store has its
         // own lock manager, and each storage its own invalidations.
         let mut storages = Vec::with_capacity(options.storages.len());
@@ -324,7 +346,7 @@ impl Server {
         // A store that does not open stops the catalog mirrors of the
         // stores that opened before it, so no build keeps their stores.
         let opened = (|| -> Result<(), Error> {
-            for storage in &options.storages {
+            for (storage, embedder) in options.storages.iter().zip(embedders) {
                 let read_only = options.is_read_only(storage);
                 let store = if read_only {
                     open_read_only(&storage.name, &storage.path, options.store_options(storage))?
@@ -372,7 +394,8 @@ impl Server {
                         (!options.transaction_timeout.is_zero())
                             .then_some(options.transaction_timeout),
                     )
-                    .catalog(options.catalog_config());
+                    .catalog(options.catalog_config())
+                    .embedder(embedder);
                 // The catalog mirrors of a registered catalog build in the
                 // background, so the start does not wait for them.
                 named.start_catalog();
