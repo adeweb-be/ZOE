@@ -9,9 +9,11 @@
 //! For each prefilter and each backend, the scenario gives the mean recall
 //! at k against the truth, the recall under which 5 % of the queries
 //! fall, and the recall of the worst query; for `builtin`, the queries
-//! whose hits equal the truth, rid for rid, where two rids whose scores
-//! differ by at most one unit (10^-6 of a cosine) can come in either
-//! order; and the mean overlap of the first k rids of the two backends.
+//! whose hits equal the truth, rid for rid; and the mean overlap of the
+//! first k rids of the two backends. Two rids whose scores differ by at
+//! most one unit (10^-6 of a cosine) can come in either order: so in a
+//! recall and in an overlap, a hit that ties the last of the k hits of the
+//! reference counts as a hit of the reference.
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -122,9 +124,9 @@ pub async fn agree(settings: AgreeSettings) -> Result<Json, Error> {
             let truth = hits(&backends[0], &policy, prefilter, text, settings.k).await?;
             let b = hits(&backends[1], &policy, prefilter, text, settings.k).await?;
             let q = hits(&backends[2], &policy, prefilter, text, settings.k).await?;
-            builtin.push(recall(&b.rids, &truth.rids));
-            qdrant.push(recall(&q.rids, &truth.rids));
-            overlaps.push(overlap(&b.rids, &q.rids));
+            builtin.push(recall(&b, &truth, settings.k));
+            qdrant.push(recall(&q, &truth, settings.k));
+            overlaps.push(overlap(&b, &q, settings.k));
             if same(&b, &truth) {
                 equal += 1;
             }
@@ -267,25 +269,46 @@ async fn hits(
     Ok(Hits { rids, scores })
 }
 
-/// The share of the rids of `truth` that `got` holds: 1 for an empty
-/// truth.
-pub fn recall(got: &[i32], truth: &[i32]) -> f64 {
-    if truth.is_empty() {
-        return 1.0;
-    }
-    let found = truth.iter().filter(|rid| got.contains(rid)).count();
-    found as f64 / truth.len() as f64
+/// The hits of `got` that `reference` holds, or that tie its last hit:
+/// a score at most one unit under the last score of a full `reference`
+/// (`k` hits). Rids with the same score can come in either order, so at
+/// the last place either rid is a hit of the top k.
+fn shared(got: &Hits, reference: &Hits, k: usize) -> usize {
+    let last = (reference.rids.len() >= k && reference.scores.len() == reference.rids.len())
+        .then(|| reference.scores.last().copied())
+        .flatten();
+    got.rids
+        .iter()
+        .enumerate()
+        .filter(|(i, rid)| {
+            reference.rids.contains(rid)
+                || last
+                    .zip(got.scores.get(*i))
+                    .is_some_and(|(last, score)| i64::from(*score) >= i64::from(last) - 1)
+        })
+        .count()
 }
 
-/// The share of the rids that two lists of hits share: 1 for two empty
+/// The recall of `got` against `truth`, with the depth `k`: the share of
+/// the hits of `truth` that `got` finds, where a hit that ties the last
+/// hit of `truth` counts as found. 1 for an empty truth.
+fn recall(got: &Hits, truth: &Hits, k: usize) -> f64 {
+    if truth.rids.is_empty() {
+        return 1.0;
+    }
+    let found = shared(got, truth, k).min(truth.rids.len());
+    found as f64 / truth.rids.len() as f64
+}
+
+/// The share of the hits of `b` that `a` holds, with the depth `k`, where a
+/// hit that ties the last hit of `a` counts as held. 1 for two empty
 /// lists.
-pub fn overlap(a: &[i32], b: &[i32]) -> f64 {
-    let n = a.len().max(b.len());
+fn overlap(a: &Hits, b: &Hits, k: usize) -> f64 {
+    let n = a.rids.len().max(b.rids.len());
     if n == 0 {
         return 1.0;
     }
-    let shared = a.iter().filter(|rid| b.contains(rid)).count();
-    shared as f64 / n as f64
+    shared(b, a, k).min(n) as f64 / n as f64
 }
 
 /// True when `got` equals `truth` rid for rid, where a rid can differ at a
@@ -346,12 +369,41 @@ mod tests {
         assert!(Prefilter::parse("=Subject:x").is_err());
     }
 
+    fn hits(rids: &[i32], scores: &[i32]) -> Hits {
+        Hits {
+            rids: rids.to_vec(),
+            scores: scores.to_vec(),
+        }
+    }
+
     #[test]
     fn the_recall_and_the_overlap_count_shared_rids() {
-        assert_eq!(recall(&[1, 2, 3, 4], &[1, 2, 5, 6]), 0.5);
-        assert_eq!(recall(&[], &[]), 1.0);
-        assert_eq!(overlap(&[1, 2, 3], &[3, 2, 9]), 2.0 / 3.0);
-        assert_eq!(overlap(&[], &[]), 1.0);
+        let truth = hits(&[1, 2, 5, 6], &[900, 800, 700, 600]);
+        let got = hits(&[1, 2, 3, 4], &[900, 800, 500, 400]);
+        assert_eq!(recall(&got, &truth, 4), 0.5);
+        assert_eq!(recall(&hits(&[], &[]), &hits(&[], &[]), 4), 1.0);
+        let a = hits(&[1, 2, 3], &[900, 800, 700]);
+        let b = hits(&[3, 2, 9], &[700, 800, 600]);
+        assert_eq!(overlap(&a, &b, 3), 2.0 / 3.0);
+        assert_eq!(overlap(&hits(&[], &[]), &hits(&[], &[]), 3), 1.0);
+    }
+
+    #[test]
+    fn a_hit_that_ties_the_last_hit_of_the_truth_counts() {
+        let truth = hits(&[1, 2, 3], &[900, 800, 800]);
+        // Rid 4 has the score of rid 3, the last hit of the truth.
+        let got = hits(&[1, 2, 4], &[900, 800, 800]);
+        assert_eq!(recall(&got, &truth, 3), 1.0);
+        assert_eq!(overlap(&truth, &got, 3), 1.0);
+        // One unit under the last score is a tie; two units are not.
+        let near = hits(&[1, 2, 4], &[900, 800, 799]);
+        assert_eq!(recall(&near, &truth, 3), 1.0);
+        let under = hits(&[1, 2, 4], &[900, 800, 798]);
+        assert_eq!(recall(&under, &truth, 3), 2.0 / 3.0);
+        // A truth with fewer than k hits holds every row: no tie.
+        let short = hits(&[1, 2], &[900, 800]);
+        let other = hits(&[1, 4], &[900, 800]);
+        assert_eq!(recall(&other, &short, 3), 0.5);
     }
 
     #[test]
