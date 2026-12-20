@@ -12,7 +12,13 @@ use zoe_core::{Oid, Passage, Store, Tid, VectorEncoding};
 
 mod common;
 
+// The watch of the tests of `zoe-vectors`: a test past its bound ends the
+// process with the names of its threads.
+#[path = "../../zoe-vectors/tests/watch/mod.rs"]
+mod watch;
+
 use common::{assert_exit, fresh_dir, open_store, record, s, zoe};
+use watch::watchdog;
 
 const CATALOG: Oid = Oid(1);
 const INDEX: &str = "SearchableText";
@@ -130,6 +136,7 @@ fn holds(haystack: &[u8], needle: &[u8]) -> bool {
 
 #[test]
 fn a_conversion_to_a_data_fs_writes_no_vector_and_counts_them() {
+    let _watch = watchdog();
     let dir = fresh_dir("to-data-fs");
     let (with, without) = (dir.join("with"), dir.join("without"));
     build(&with.join("store"), true);
@@ -175,6 +182,7 @@ fn a_conversion_to_a_data_fs_writes_no_vector_and_counts_them() {
 
 #[test]
 fn a_conversion_from_a_data_fs_makes_no_vector() {
+    let _watch = watchdog();
     let dir = fresh_dir("from-data-fs");
     build(&dir.join("store"), true);
     let (output, data_fs) = convert(&dir);
