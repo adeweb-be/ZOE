@@ -28,6 +28,10 @@
 //! - `vector`, with the feature `vectors`: the vector clause of a plan,
 //!   the fusion by reciprocal rank and the passages of a reply (ADR 0073,
 //!   sections 6 and 7).
+//! - `tokens`, with the feature `vectors`: the tokens of
+//!   `allowedRolesAndUsers` of the rows of a version, the labels of a
+//!   backend of the vector indexes outside the process (ADR 0073, section
+//!   5).
 //! - `testing`, with the feature `testing`: the records of a catalog as
 //!   Products.ZCatalog writes them, and the deltas and the settings of its
 //!   text indexes, for tests.
@@ -55,6 +59,8 @@ pub mod table;
 pub mod testing;
 #[cfg(feature = "text")]
 pub mod text;
+#[cfg(feature = "vectors")]
+mod tokens;
 pub mod value;
 #[cfg(feature = "vectors")]
 pub mod vector;

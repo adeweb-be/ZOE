@@ -58,6 +58,20 @@
 //! 1 s up to 30 s. A read-only open writes nothing in a backend, so its
 //! indexes are unavailable. Such an index takes no memory of the bound.
 //!
+//! **The labels.** A backend outside the process keeps the `portal_type`
+//! and the tokens of `allowedRolesAndUsers` of each row, which the host
+//! reads in its mirror at the target of the step
+//! (`HolderConfig::tokens_of`). After each pass, the thread refreshes the
+//! labels of each such index at its tid I: it asks the host for the rows
+//! whose tokens changed since the last refresh
+//! (`HolderConfig::relabelled`), and writes again the labels of these rows
+//! and of the rows whose tokens the host did not give at their write.
+//! While the mirror does not hold I, the refresh waits for a later pass.
+//! The first open from the head of the backend refreshes every row once;
+//! an open that rebuilds the index refreshes the rows whose tokens the host
+//! did not give. A stale label costs recall, never a refused row: the
+//! search checks each hit against the prefilter.
+//!
 //! **The search as of a tid.** A query at the exclusive tid T, of the
 //! snapshot S, fails with `packed` at or before the pack watermark, and
 //! with `cleared` before a clear delta that the index holds. The replaced
@@ -180,7 +194,7 @@ pub struct HolderConfig {
     /// The tokens of `allowedRolesAndUsers` of a rid, for the labels of a
     /// backend outside the process.
     pub tokens_of: Option<TokensOf>,
-    /// The rids whose tokens changed between two tids. At each step, a
+    /// The rids whose tokens changed between two tids. After each pass, a
     /// backend outside the process writes their labels again.
     pub relabelled: Option<Relabelled>,
     /// The hooks of the tests.
@@ -377,6 +391,10 @@ struct Life {
     /// The wait before the next open of an index outside the process that
     /// fails.
     delay: Duration,
+    /// The tid of the last refresh of the labels of an index outside the
+    /// process: the changes of tokens after it are not in its labels yet.
+    /// 0 before the first refresh: every row gets its labels again.
+    labelled: u64,
 }
 
 /// The backend of an index.
@@ -454,6 +472,9 @@ struct Entry {
     pair: RwLock<Pair>,
     life: Mutex<Life>,
     building: AtomicBool,
+    /// The keys of the rows whose labels the host did not give at their
+    /// last write in a backend outside the process.
+    missed: Arc<Mutex<RoaringBitmap>>,
 }
 
 impl Entry {
@@ -467,6 +488,10 @@ impl Entry {
 
     fn set_pair(&self, pair: Pair) {
         *self.pair.write().unwrap_or_else(PoisonError::into_inner) = pair;
+    }
+
+    fn missed(&self) -> MutexGuard<'_, RoaringBitmap> {
+        self.missed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -1038,6 +1063,7 @@ fn run(shared: &Arc<Shared>) {
         last_step = Some(Instant::now());
         drain(shared, store);
         for entry in &entries {
+            refresh(shared, entry);
             check_cap(shared, store, entry, target);
             plan_build(shared, entry);
         }
@@ -1134,8 +1160,12 @@ fn read_policies(shared: &Arc<Shared>, store: &Store) {
                 }
             }
             None => {
+                let missed: Arc<Mutex<RoaringBitmap>> = Arc::default();
                 let index = match &shared.config.external {
-                    Some(make) => Index::External(make(&id, labels_of(&shared.config))),
+                    Some(make) => {
+                        let labels = labels_of(&shared.config, Arc::clone(&missed));
+                        Index::External(make(&id, labels))
+                    }
                     None => Index::Builtin(Builtin::new(shared.config.settings)),
                 };
                 let entry = Entry {
@@ -1154,8 +1184,10 @@ fn read_policies(shared: &Arc<Shared>, store: &Store) {
                         warned: false,
                         retry: None,
                         delay: RETRY_FIRST,
+                        labelled: 0,
                     }),
                     building: AtomicBool::new(false),
+                    missed,
                 };
                 inner.entries.insert(id, Arc::new(entry));
             }
@@ -1165,13 +1197,24 @@ fn read_policies(shared: &Arc<Shared>, store: &Store) {
 }
 
 /// The labels of the rows of an index outside the process: the
-/// `portal_type` and the tokens that the host gives.
-fn labels_of(config: &HolderConfig) -> LabelsOf {
+/// `portal_type` and the tokens that the host gives. A rid whose tokens the
+/// host does not give goes into `missed`, so a later refresh writes its
+/// labels again.
+fn labels_of(config: &HolderConfig, missed: Arc<Mutex<RoaringBitmap>>) -> LabelsOf {
     let type_of = config.type_of.clone();
     let tokens_of = config.tokens_of.clone();
-    Arc::new(move |catalog, rid, tid| Labels {
-        portal_type: type_of.as_ref().and_then(|f| f(catalog, rid, tid)),
-        tokens: tokens_of.as_ref().and_then(|f| f(catalog, rid, tid)),
+    Arc::new(move |catalog, rid, tid| {
+        let tokens = tokens_of.as_ref().map(|f| f(catalog, rid, tid));
+        if matches!(tokens, Some(None)) {
+            missed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(key(rid));
+        }
+        Labels {
+            portal_type: type_of.as_ref().and_then(|f| f(catalog, rid, tid)),
+            tokens: tokens.flatten(),
+        }
     })
 }
 
@@ -1486,6 +1529,9 @@ fn open_external(
                 life.pending = pending;
                 life.cleared = cleared;
                 life.stopped = None;
+                // The labels in the backend can miss the changes of tokens
+                // before its tid: the first open refreshes every row.
+                life.labelled = life.labelled.min(head.tid);
             }
             // A step that stopped can have put some texts at its target.
             entry.set_pair(Pair {
@@ -1613,7 +1659,11 @@ fn load_from_store(
     let held = fingerprint(store, id, &policy, 0);
     match &entry.index {
         Index::Builtin(index) => load_builtin(store, id, index, target, held, room)?,
-        Index::External(index) => load_external(store, id, index.as_ref(), target, held)?,
+        Index::External(index) => {
+            // The load writes the labels of each row at `target`.
+            entry.missed().clear();
+            load_external(store, id, index.as_ref(), target, held)?;
+        }
     }
     let pending = pending_at(shared, store, entry, &policy, target)?;
     let cleared = newest_clear(store, id, target)?;
@@ -1622,6 +1672,7 @@ fn load_from_store(
         life.pending = pending;
         life.cleared = cleared;
         life.stopped = None;
+        life.labelled = target;
     }
     entry.set_pair(Pair { at: target, target });
     Ok(())
@@ -2022,15 +2073,6 @@ fn step(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> bool
             }
         }
     }
-    // The rows whose security changed get their labels again.
-    if let Some(index) = external
-        && let Some(relabelled) = &shared.config.relabelled
-        && let Some(rids) = relabelled(id.catalog, at, until)
-        && let Err(e) = index.relabel(&rids)
-    {
-        fail(entry, &e.to_string());
-        return false;
-    }
     let held = entry.index.get().state().map_or(0, |(_, fp)| fp);
     let fp = if held == policy.fingerprint {
         held
@@ -2055,6 +2097,43 @@ fn step(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> bool
         target: until,
     });
     until < target
+}
+
+/// Refresh the labels of the index outside the process of `entry` at its
+/// tid: write again the labels of the rows whose tokens changed since the
+/// last refresh, and of the rows whose tokens the host did not give. The
+/// host tells the rows from its mirror; while the mirror does not hold the
+/// tid, the refresh waits for a later pass. It keeps no lock of the holder
+/// while it asks the host or calls the backend.
+fn refresh(shared: &Shared, entry: &Entry) {
+    let (Some(index), Some(relabelled)) = (entry.index.external(), &shared.config.relabelled)
+    else {
+        return;
+    };
+    let at = entry.pair().at;
+    let from = {
+        let life = entry.life();
+        if life.state != IndexState::Ready || life.stopped.is_some() {
+            return;
+        }
+        life.labelled
+    };
+    if from >= at && entry.missed().is_empty() {
+        return;
+    }
+    let Some(mut rids) = relabelled(entry.id.catalog, from, at) else {
+        return;
+    };
+    let missed = std::mem::take(&mut *entry.missed());
+    rids.extend(missed.iter().map(super::rid));
+    rids.sort_unstable();
+    rids.dedup();
+    if let Err(e) = index.relabel(&rids) {
+        *entry.missed() |= missed;
+        fail(entry, &e.to_string());
+        return;
+    }
+    entry.life().labelled = at;
 }
 
 /// Drain the puts of the follower.

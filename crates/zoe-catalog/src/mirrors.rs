@@ -174,6 +174,11 @@ pub struct Hooks {
     /// them.
     #[cfg(feature = "text")]
     pub before_text_follow: Option<Hook>,
+    /// Before the index holder asks the mirror for the rows whose tokens
+    /// changed, with the oid of the catalog. It runs in the thread of the
+    /// holder.
+    #[cfg(feature = "vectors")]
+    pub before_relabel: Option<Hook>,
 }
 
 /// The state of one mirror, as `status` gives it.
@@ -2200,21 +2205,36 @@ fn fall_back(shared: &Shared, inner: &mut Inner, catalog: u64, why: &str) {
     }
 }
 
-/// The start of the follower of the vectors, and its read of the type of
-/// a rid in a mirror.
+/// The start of the follower of the vectors and of the index holder, and
+/// their reads of the type and of the tokens of a rid in a mirror.
 #[cfg(feature = "vectors")]
 mod vectors {
-    use std::sync::{Arc, Weak};
+    use std::sync::{Arc, Mutex, PoisonError, Weak};
 
     use zoe_vectors::follower::{Follower, Unready};
     use zoe_vectors::index::Holder;
 
     use super::{BUILDS, Shared, State, vector_opener};
+    use crate::base::Base;
     use crate::change::{self, Slot};
+    use crate::mirror::Snapshot;
+    use crate::shadow::Changed;
+    use crate::tokens::{self, TOKENS_INDEX, Tokens};
     use crate::value::Val;
 
     /// The index that gives the type of a rid.
     const TYPE_INDEX: &str = "portal_type";
+
+    /// The versions whose tokens the holder keeps: the target of a step
+    /// and the tid before it.
+    const KEPT: usize = 2;
+
+    /// The tokens of the last versions that the holder asked for.
+    type Kept = Mutex<Vec<Arc<Tokens>>>;
+
+    /// The tokens of some versions, `None` for a version that the mirror
+    /// no longer holds, with the base of the versions.
+    type Found = (Arc<Base>, Vec<Option<Arc<Tokens>>>);
 
     /// Start the index holder of the store of `shared` (ADR 0073), when its
     /// config gives its settings. The store published each commit up to
@@ -2234,8 +2254,133 @@ mod vectors {
                 .pop()
                 .flatten()
         }));
+        // A backend outside the process filters on the tokens of a row
+        // (ADR 0073, section 5). The holder asks for them at a tid that it
+        // holds, and for the rows whose tokens changed between two such
+        // tids. A mirror that does not hold the tid gives nothing.
+        if settings.external.is_some() {
+            let kept: Arc<Kept> = Arc::default();
+            let (weak, held) = (Arc::downgrade(shared), Arc::clone(&kept));
+            settings.tokens_of = Some(Arc::new(move |catalog, rid, tid| {
+                let shared = weak.upgrade()?;
+                let (base, mut found) = tokens_at(&shared, &held, catalog, &[tid]).ok()?;
+                Some(found.pop().flatten()?.of(&base, rid))
+            }));
+            let weak = Arc::downgrade(shared);
+            settings.relabelled = Some(Arc::new(move |catalog, after, last| {
+                let shared = weak.upgrade()?;
+                if let Some(hook) = &shared.config.hooks.before_relabel {
+                    hook(catalog);
+                }
+                relabelled(&shared, &kept, catalog, after, last).ok()
+            }));
+        }
         let open = vector_opener(&shared.open);
         Some(Arc::new(Holder::start(open, published, settings)))
+    }
+
+    /// The rids of the mirror of `catalog` whose tokens differ between the
+    /// versions at `after` and at `last`. When the mirror no longer holds
+    /// the version at `after`, each rid of the version at `last`.
+    fn relabelled(
+        shared: &Shared,
+        kept: &Kept,
+        catalog: u64,
+        after: u64,
+        last: u64,
+    ) -> Result<Vec<i32>, Unready> {
+        if after >= last {
+            let (_, found) = tokens_at(shared, kept, catalog, &[last])?;
+            return match found[0] {
+                Some(_) => Ok(Vec::new()),
+                None => Err(Unready::Later),
+            };
+        }
+        let (base, found) = tokens_at(shared, kept, catalog, &[after, last])?;
+        match (&found[0], &found[1]) {
+            (Some(then), Some(now)) => Ok(tokens::differ(&base, then, now)),
+            (None, Some(now)) => Ok(now.rids(&base)),
+            (_, None) => Err(Unready::Later),
+        }
+    }
+
+    /// What `tokens_at` finds of a version under the lock of the mirrors.
+    enum Seen {
+        /// The tokens that the holder keeps.
+        Kept(Arc<Tokens>),
+        /// The version, whose tokens are to read.
+        Read(Snapshot),
+        /// The mirror no longer holds the version.
+        Gone,
+    }
+
+    /// The tokens of the versions at `tids` of the mirror of `catalog`,
+    /// with their base. `None` in the place of a version that the mirror
+    /// no longer holds. `kept` keeps the tokens of the last versions.
+    fn tokens_at(
+        shared: &Shared,
+        kept: &Kept,
+        catalog: u64,
+        tids: &[u64],
+    ) -> Result<Found, Unready> {
+        let (base, found) = {
+            let inner = shared.lock();
+            let Some(entry) = inner.entries.get(&catalog) else {
+                return Err(Unready::NoMirror(format!(
+                    "the store has no registration key for {catalog:#x}"
+                )));
+            };
+            let versions = match &entry.state {
+                State::Pending | State::Building => return Err(Unready::Later),
+                State::Refused(why) => return Err(Unready::NoMirror(why.clone())),
+                State::Dropped => {
+                    return Err(Unready::NoMirror(
+                        "the memory bound dropped the mirror".to_owned(),
+                    ));
+                }
+                State::Ready(versions) => versions,
+            };
+            let base = Arc::clone(&versions.base);
+            let touched = |c: &Changed| c.rows || c.indexes.contains(TOKENS_INDEX);
+            let held = kept.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut found = Vec::with_capacity(tids.len());
+            for &v in tids {
+                // The base does not hold a change of the rows or of the
+                // index before the end of a rebuild.
+                if versions.applied < v || entry.marks.iter().any(|(at, c)| v >= *at && touched(c))
+                {
+                    return Err(Unready::Later);
+                }
+                if v < versions.floor || entry.fresh.iter().any(|(at, c)| v < *at && touched(c)) {
+                    found.push(Seen::Gone);
+                } else if let Some(tokens) = held.iter().find(|t| t.serves(catalog, v, &base)) {
+                    found.push(Seen::Kept(Arc::clone(tokens)));
+                } else {
+                    found.push(versions.snapshot(v).map_or(Seen::Gone, Seen::Read));
+                }
+            }
+            (base, found)
+        };
+        let mut out = Vec::with_capacity(tids.len());
+        for (&v, found) in tids.iter().zip(found) {
+            out.push(match found {
+                Seen::Gone => None,
+                Seen::Kept(tokens) => Some(tokens),
+                Seen::Read(snapshot) => {
+                    let (of, over) = snapshot.resolve();
+                    let tokens =
+                        Arc::new(Tokens::new(catalog, v, &of, &over).map_err(Unready::NoMirror)?);
+                    let mut held = kept.lock().unwrap_or_else(PoisonError::into_inner);
+                    held.retain(|t| !t.stale());
+                    held.push(Arc::clone(&tokens));
+                    if held.len() > KEPT {
+                        held.remove(0);
+                    }
+                    Some(tokens)
+                }
+            });
+        }
+        Ok((base, out))
     }
 
     /// Start the follower of the store of `shared`, when its config names
