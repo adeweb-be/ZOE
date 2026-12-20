@@ -37,6 +37,7 @@ The stores add up. The server serves the store of `--path` under the storage nam
 | `encryption-key-command` | none: the key of the variables | The command that prints the wrapping key of the store, a string. A table gives one source at most. |
 | `embed-provider`, `embed-model`, `embed-endpoint`, `embed-request-model`, `embed-token-file`, `embed-remote`, `embed-tls-ca`, `embed-batch`, `embed-request-bytes`, `embed-concurrency`, `embed-timeout`, `embed-retries`, `embed-model-dir`, `embed-threads`, `embed-pooling`, `embed-query-prefix`, `embed-passage-prefix`, `embed-max-tokens`, `embed-dimension` | none: no provider | The keys of the embedding provider of the store (ADR 0072), each a string, an integer or a boolean with the syntax of its option (see [The zoe command](cli.md#zoe-serve)). A table inherits none of the top-level `embed-*` keys. |
 | `vector-backend`, `vector-memory`, `vector-graph-rows` | the defaults of the options | The keys of the vector indexes of the store (ADR 0073), each a string or an integer with the syntax of its option (see [The zoe command](cli.md#zoe-serve)). A table inherits none of the top-level `vector-*` keys. |
+| `qdrant-url`, `qdrant-api-key-file`, `qdrant-prefix` | none | The keys of the backend `qdrant` of the vector indexes of the store (ADR 0073, section 5), each a string with the syntax of its option. `qdrant-url` and `qdrant-prefix` are necessary with `vector-backend = "qdrant"`. A table inherits none of the top-level `qdrant-*` keys. |
 
 A relative path is relative to the working directory of the server.
 

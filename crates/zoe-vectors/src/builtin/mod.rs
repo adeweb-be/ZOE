@@ -74,7 +74,9 @@ impl Default for Settings {
     }
 }
 
-/// The way that a search took, the label `way` of its latency.
+/// The way that a search took, the label `way` of its latency. `Exact`,
+/// `Filter` and `Graph` are the ways of `builtin`; `Rids`, `Tokens` and
+/// `Parts` are the ways of `qdrant` (ADR 0073, section 5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Way {
     /// The exact search over every row.
@@ -83,6 +85,13 @@ pub enum Way {
     Filter,
     /// The walk of the graph and the exact search of the tail.
     Graph,
+    /// A filter on the rids of the prefilter in the backend.
+    Rids,
+    /// A filter on the hints in the backend, the over-fetch and the check.
+    Tokens,
+    /// The rids of the prefilter in parts, after the rounds of the
+    /// over-fetch.
+    Parts,
 }
 
 impl Way {
@@ -92,6 +101,17 @@ impl Way {
             Way::Exact => "exact",
             Way::Filter => "filter",
             Way::Graph => "graph",
+            Way::Rids => "rids",
+            Way::Tokens => "tokens",
+            Way::Parts => "parts",
+        }
+    }
+
+    /// The backend of the way, the label `backend` of its latency.
+    pub fn backend(self) -> &'static str {
+        match self {
+            Way::Exact | Way::Filter | Way::Graph => "builtin",
+            Way::Rids | Way::Tokens | Way::Parts => "qdrant",
         }
     }
 }
@@ -609,9 +629,10 @@ impl Builtin {
         }
         let mut best = Best::new(want.k);
         match way {
-            Way::Exact => exact(&state, vector, prefilter, &mut best),
             Way::Filter => filtered(&state, vector, prefilter, &mut best),
             Way::Graph => walk(&state, vector, want.k, prefilter, &mut best),
+            // `way_of` gives only the ways of `builtin`.
+            _ => exact(&state, vector, prefilter, &mut best),
         }
         let mut hits: Vec<Hit> = best
             .places()

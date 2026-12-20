@@ -1345,6 +1345,32 @@ ci *functions="check test docs":
         dagger call --mod ci "$f"
     done
 
+# Start the Qdrant of the tests of the backend qdrant in the foreground,
+# with its gRPC port at http://127.0.0.1:6334, until Ctrl-C. It is the
+# release that CI runs, from the qdrant profile of the shell. Its storage
+# goes to target/qdrant, empty at each start. The tests find it through
+# ZOE_TEST_QDRANT_URL, and fail without it: in another shell,
+# `ZOE_TEST_QDRANT_URL=http://127.0.0.1:6334 just test`.
+qdrant:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! command -v qdrant >/dev/null; then
+        echo "just qdrant: Qdrant is in the qdrant profile of the shell." >&2
+        echo "Run: devenv --profile qdrant shell -- just qdrant" >&2
+        exit 1
+    fi
+    dir="{{ justfile_directory() }}/target/qdrant"
+    rm -rf "$dir"
+    mkdir -p "$dir"
+    cd "$dir"
+    export QDRANT__SERVICE__HOST=127.0.0.1
+    export QDRANT__SERVICE__HTTP_PORT=6333
+    export QDRANT__SERVICE__GRPC_PORT=6334
+    export QDRANT__STORAGE__STORAGE_PATH="$dir/storage"
+    export QDRANT__STORAGE__SNAPSHOTS_PATH="$dir/snapshots"
+    export QDRANT__TELEMETRY_DISABLED=true
+    exec qdrant
+
 # Build the release artifacts. `just release` builds the static `zoe`
 # binary and the server image, as an OCI tarball, into target/dist through
 # the Dagger function release. `just release binary DIR` builds the static

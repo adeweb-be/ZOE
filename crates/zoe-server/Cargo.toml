@@ -29,6 +29,8 @@ serve = [
     "dep:opentelemetry_sdk",
     "dep:tracing-opentelemetry",
     "dep:zoe-wire",
+    "dep:qdrant-client",
+    "dep:roaring",
 ]
 # The local ONNX provider of `embed-provider onnx` (ADR 0072, section 4).
 # The default build and the release binary do not turn it on.
@@ -45,6 +47,14 @@ path = "src/main.rs"
 
 [[test]]
 name = "mcp"
+required-features = ["serve"]
+
+[[test]]
+name = "qdrant"
+required-features = ["serve"]
+
+[[test]]
+name = "backends_agree"
 required-features = ["serve"]
 
 [[test]]
@@ -77,7 +87,14 @@ libc = { workspace = true, optional = true }
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-otlp = { workspace = true, optional = true }
 opentelemetry_sdk = { workspace = true, optional = true }
+# The backend `qdrant` of the vector indexes of `zoe serve` (ADR 0073,
+# section 5): a client of Qdrant over gRPC, on tonic and tokio. Its default
+# features download snapshots over reqwest, which the backend does not do;
+# the feature `serde` gives the metadata of a collection.
+qdrant-client = { version = "1.20.0", default-features = false, features = ["serde"], optional = true }
 redb = { workspace = true, optional = true }
+# The prefilter of a search of the backend `qdrant`.
+roaring = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["rt-multi-thread", "net", "io-util", "sync", "signal", "macros"] }
 tokio-rustls = { workspace = true, optional = true }

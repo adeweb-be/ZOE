@@ -47,6 +47,17 @@
 //! A fork with no file of its own reads the file of its nearest base whose
 //! tid is at or before the fork tid, and writes only its own folder.
 //!
+//! **A backend outside the process.** With `HolderConfig::external`, each
+//! index lives in a backend outside the process, as `qdrant` in `zoe
+//! serve`. The open reads the head of the index in the backend: a head of
+//! the model and the fingerprint of the policy, with a tid that the store
+//! holds after the pack watermark, steps from its tid; another head, or
+//! none, rebuilds the index from the vectors of the store. Each step first
+//! records its target in the backend. A call that fails stops the index and
+//! drops its cap; the thread opens it again after a wait that doubles from
+//! 1 s up to 30 s. A read-only open writes nothing in a backend, so its
+//! indexes are unavailable. Such an index takes no memory of the bound.
+//!
 //! **The search as of a tid.** A query at the exclusive tid T, of the
 //! snapshot S, fails with `packed` at or before the pack watermark, and
 //! with `cleared` before a clear delta that the index holds. The replaced
@@ -67,6 +78,7 @@ use std::time::{Duration, Instant};
 use roaring::RoaringBitmap;
 use zoe_core::{Flavour, Oid, PackCap, Store, TextChange, Tid};
 
+use super::external::{External, Externals, Labels, LabelsOf, Relabelled, TokensOf};
 use super::{Hints, Hit, IndexError, Prefilter, Text, VectorIndex, Want};
 use super::{key, live, normalize, order};
 use crate::builtin::file::{self, Refused};
@@ -90,6 +102,13 @@ const SCAN: usize = 1_024;
 
 /// The default of `vector-memory`: 2 GiB.
 pub const MEMORY: usize = 2 << 30;
+
+/// The first wait before a new open of an index outside the process that
+/// failed. The wait doubles after each failure, up to `RETRY_LAST`.
+const RETRY_FIRST: Duration = Duration::from_secs(1);
+
+/// The longest wait before a new open of an index outside the process.
+const RETRY_LAST: Duration = Duration::from_secs(30);
 
 /// The store of the holder.
 pub trait StoreRef: Send + Sync {
@@ -155,6 +174,15 @@ pub struct HolderConfig {
     pub type_of: Option<TypeOf>,
     /// The metrics of the searches.
     pub observe: Option<Observe>,
+    /// The backend outside the process of each index, as `qdrant` in `zoe
+    /// serve`. `None` keeps each index in `builtin`.
+    pub external: Option<Externals>,
+    /// The tokens of `allowedRolesAndUsers` of a rid, for the labels of a
+    /// backend outside the process.
+    pub tokens_of: Option<TokensOf>,
+    /// The rids whose tokens changed between two tids. At each step, a
+    /// backend outside the process writes their labels again.
+    pub relabelled: Option<Relabelled>,
     /// The hooks of the tests.
     pub hooks: HolderHooks,
 }
@@ -170,6 +198,9 @@ impl Default for HolderConfig {
             builds: None,
             type_of: None,
             observe: None,
+            external: None,
+            tokens_of: None,
+            relabelled: None,
             hooks: HolderHooks::default(),
         }
     }
@@ -340,11 +371,86 @@ struct Life {
     reserved: usize,
     /// True after the WARN line of a build that does not fit.
     warned: bool,
+    /// When the thread opens again an index outside the process that
+    /// failed.
+    retry: Option<Instant>,
+    /// The wait before the next open of an index outside the process that
+    /// fails.
+    delay: Duration,
+}
+
+/// The backend of an index.
+enum Index {
+    /// The backend of this crate.
+    Builtin(Builtin),
+    /// A backend outside the process.
+    External(Arc<dyn External>),
+}
+
+impl Index {
+    fn get(&self) -> &dyn VectorIndex {
+        match self {
+            Index::Builtin(index) => index,
+            Index::External(index) => index.as_ref(),
+        }
+    }
+
+    fn builtin(&self) -> Option<&Builtin> {
+        match self {
+            Index::Builtin(index) => Some(index),
+            Index::External(_) => None,
+        }
+    }
+
+    fn external(&self) -> Option<&dyn External> {
+        match self {
+            Index::Builtin(_) => None,
+            Index::External(index) => Some(index.as_ref()),
+        }
+    }
+
+    /// The bytes in this process: none for a backend outside it.
+    fn bytes(&self) -> usize {
+        self.builtin().map_or(0, Builtin::bytes)
+    }
+
+    fn rids(&self) -> Vec<i32> {
+        match self {
+            Index::Builtin(index) => index.rids(),
+            Index::External(index) => index.rids(),
+        }
+    }
+
+    fn tid_of(&self, rid: i32) -> Option<u64> {
+        match self {
+            Index::Builtin(index) => index.tid_of(rid),
+            Index::External(index) => index.tid_of(rid),
+        }
+    }
+
+    /// The rows of the matrix, of the graph and of the tail: none for a
+    /// backend outside the process.
+    fn rows(&self) -> (usize, usize, usize) {
+        self.builtin().map_or((0, 0, 0), Builtin::rows)
+    }
+
+    fn search_way(
+        &self,
+        vector: &[f32],
+        want: Want,
+        prefilter: Prefilter<'_>,
+        hints: &Hints<'_>,
+    ) -> Result<(Vec<Hit>, Way), IndexError> {
+        match self {
+            Index::Builtin(index) => index.search_way(vector, want, prefilter),
+            Index::External(index) => index.search_way(vector, want, prefilter, hints),
+        }
+    }
 }
 
 struct Entry {
     id: IndexId,
-    index: Builtin,
+    index: Index,
     pair: RwLock<Pair>,
     life: Mutex<Life>,
     building: AtomicBool,
@@ -484,7 +590,7 @@ impl Holder {
     /// Tell if the index `id` has a graph. A hook for the tests.
     pub fn has_graph(&self, id: &IndexId) -> bool {
         let entry = self.shared.lock().entries.get(id).cloned();
-        entry.is_some_and(|e| e.index.has_graph())
+        entry.is_some_and(|e| e.index.builtin().is_some_and(Builtin::has_graph))
     }
 
     /// The counts of the indexes.
@@ -515,7 +621,7 @@ impl Holder {
                     tid,
                     lag_tids: published.iter().filter(|t| **t > tid).count() as u64,
                     bytes: entry.index.bytes() + life.reserved,
-                    rids: entry.index.len(),
+                    rids: entry.index.get().len(),
                     rows,
                     graph_rows,
                     pending: life.pending.len(),
@@ -634,10 +740,12 @@ impl Holder {
                 let narrowed = keys - &replaced;
                 entry
                     .index
-                    .search_way(&vector, q.want, Prefilter::Rids(&narrowed))
+                    .search_way(&vector, q.want, Prefilter::Rids(&narrowed), &q.hints)
             }
             Prefilter::All if replaced.is_empty() => {
-                entry.index.search_way(&vector, q.want, Prefilter::All)
+                entry
+                    .index
+                    .search_way(&vector, q.want, Prefilter::All, &q.hints)
             }
             Prefilter::All => {
                 // The index takes no complement: ask for more, then drop the
@@ -648,7 +756,7 @@ impl Holder {
                 };
                 entry
                     .index
-                    .search_way(&vector, more, Prefilter::All)
+                    .search_way(&vector, more, Prefilter::All, &q.hints)
                     .map(|(mut hits, way)| {
                         hits.retain(|h| !replaced.contains(key(h.rid)));
                         (hits, way)
@@ -783,7 +891,7 @@ fn unavailable(e: zoe_core::ZoeError) -> SearchError {
 }
 
 /// The keys of the rids of an index.
-fn entry_keys(index: &Builtin) -> RoaringBitmap {
+fn entry_keys(index: &Index) -> RoaringBitmap {
     index.rids().into_iter().map(key).collect()
 }
 
@@ -903,16 +1011,23 @@ fn run(shared: &Arc<Shared>) {
             break;
         }
         read_policies(shared, store);
+        wake(shared);
         load_entries(shared, store, target);
         if let Some(at) = last_step
             && at.elapsed() < STEP_EVERY
         {
-            let rest = STEP_EVERY - at.elapsed();
-            let inner = shared.lock();
+            let rest = STEP_EVERY.saturating_sub(at.elapsed());
+            // Keep one guard: a second lock of `inner` in this thread
+            // never returns.
+            let mut inner = shared.lock();
             if !inner.stop {
-                let _ = shared.changed.wait_timeout(inner, rest);
+                inner = shared
+                    .changed
+                    .wait_timeout(inner, rest)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
             }
-            shared.lock().dirty = true;
+            inner.dirty = true;
             continue;
         }
         let entries: Vec<Arc<Entry>> = shared.lock().entries.values().cloned().collect();
@@ -1019,9 +1134,13 @@ fn read_policies(shared: &Arc<Shared>, store: &Store) {
                 }
             }
             None => {
+                let index = match &shared.config.external {
+                    Some(make) => Index::External(make(&id, labels_of(&shared.config))),
+                    None => Index::Builtin(Builtin::new(shared.config.settings)),
+                };
                 let entry = Entry {
                     id: id.clone(),
-                    index: Builtin::new(shared.config.settings),
+                    index,
                     pair: RwLock::new(Pair::default()),
                     life: Mutex::new(Life {
                         state: IndexState::Loading,
@@ -1033,6 +1152,8 @@ fn read_policies(shared: &Arc<Shared>, store: &Store) {
                         save_due: false,
                         reserved: 0,
                         warned: false,
+                        retry: None,
+                        delay: RETRY_FIRST,
                     }),
                     building: AtomicBool::new(false),
                 };
@@ -1041,6 +1162,17 @@ fn read_policies(shared: &Arc<Shared>, store: &Store) {
         }
     }
     inner.policies = policies;
+}
+
+/// The labels of the rows of an index outside the process: the
+/// `portal_type` and the tokens that the host gives.
+fn labels_of(config: &HolderConfig) -> LabelsOf {
+    let type_of = config.type_of.clone();
+    let tokens_of = config.tokens_of.clone();
+    Arc::new(move |catalog, rid, tid| Labels {
+        portal_type: type_of.as_ref().and_then(|f| f(catalog, rid, tid)),
+        tokens: tokens_of.as_ref().and_then(|f| f(catalog, rid, tid)),
+    })
 }
 
 /// Why an index does not load.
@@ -1112,20 +1244,56 @@ fn load_entries(shared: &Arc<Shared>, store: &Store, target: u64) {
         {
             opened = open(shared, store, &entry, target);
         }
+        // An index outside the process opens again after a wait, and logs
+        // only the first failure of a row.
+        let external = entry.index.external().is_some() && !shared.config.read_only;
         let state = match opened.map_err(Failed::why) {
-            Ok(()) => IndexState::Ready,
+            Ok(()) => {
+                if external && entry.life().stopped.is_none() {
+                    entry.life().delay = RETRY_FIRST;
+                }
+                IndexState::Ready
+            }
             Err(why) => {
-                tracing::warn!(
-                    catalog = format!("{:#x}", entry.id.catalog),
-                    index = entry.id.index.as_str(),
-                    model = entry.id.model.as_str(),
-                    "the vector index does not load: {why}"
-                );
+                if !external || entry.life().delay == RETRY_FIRST {
+                    tracing::warn!(
+                        catalog = format!("{:#x}", entry.id.catalog),
+                        index = entry.id.index.as_str(),
+                        model = entry.id.model.as_str(),
+                        "the vector index does not load: {why}"
+                    );
+                }
+                if external {
+                    retry_later(&entry);
+                }
                 IndexState::Unavailable(why)
             }
         };
         entry.life().state = state;
         shared.notify();
+    }
+}
+
+/// Plan the next open of the index outside the process of `entry`, after
+/// a wait that doubles at each failure.
+fn retry_later(entry: &Entry) {
+    let mut life = entry.life();
+    life.retry = Some(Instant::now() + life.delay);
+    life.delay = (life.delay * 2).min(RETRY_LAST);
+}
+
+/// Give a new open to each index outside the process whose wait ended.
+fn wake(shared: &Shared) {
+    let entries: Vec<Arc<Entry>> = shared.lock().entries.values().cloned().collect();
+    let now = Instant::now();
+    for entry in entries {
+        let mut life = entry.life();
+        if life.retry.is_some_and(|at| at <= now) {
+            life.retry = None;
+            life.stopped = None;
+            life.cap = None;
+            life.state = IndexState::Loading;
+        }
     }
 }
 
@@ -1145,7 +1313,9 @@ fn evict(shared: &Shared, entry: &Entry) -> bool {
         if rank(&other).0 == 0 || other.index.bytes() == 0 {
             continue;
         }
-        let _ = other.index.rebuild(&mut std::iter::empty(), 0, 0);
+        if let Some(index) = other.index.builtin() {
+            let _ = index.rebuild(&mut std::iter::empty(), 0, 0);
+        }
         let mut life = other.life();
         life.state = IndexState::Unavailable(
             "vector-memory holds the index of the model that answers the queries".to_owned(),
@@ -1182,12 +1352,18 @@ fn fingerprint(store: &Store, id: &IndexId, policy: &Policy, held: u64) -> u64 {
 /// `target`. Then read the vectors of its pending keys, and take a cap of
 /// pack.
 fn open(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> Result<(), Failed> {
+    let index = match &entry.index {
+        Index::Builtin(index) => index,
+        Index::External(index) => {
+            return open_external(shared, store, entry, index.as_ref(), target);
+        }
+    };
     let config = &shared.config;
     let id = &entry.id;
     let policy = entry.life().policy.clone();
     let watermark = store.pack_watermark()?.0;
     let last = store.last_transaction().0;
-    let others = used(shared).saturating_sub(entry.index.bytes());
+    let others = used(shared).saturating_sub(index.bytes());
     let room = config.memory.saturating_sub(others);
     let accept = |bound: u64| {
         move |head: &file::Head| -> Result<(), String> {
@@ -1252,7 +1428,7 @@ fn open(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> Resu
                 state = live_only(state);
             }
             {
-                let mut held = entry.index.write_state();
+                let mut held = index.write_state();
                 state.layout = held.layout + 1;
                 *held = state;
             }
@@ -1274,6 +1450,108 @@ fn open(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> Resu
     // A put that a crash kept from the hand-over is not lost.
     read_pending(shared, store, entry)?;
     Ok(())
+}
+
+/// Open the index of `entry` in its backend outside the process: from the
+/// head that the backend keeps when it serves, else from the store at
+/// `target`. Then read the vectors of its pending keys, and take a cap of
+/// pack.
+fn open_external(
+    shared: &Arc<Shared>,
+    store: &Store,
+    entry: &Entry,
+    index: &dyn External,
+    target: u64,
+) -> Result<(), Failed> {
+    if shared.config.read_only {
+        return Err(Failed::Other(
+            "a read-only open writes nothing in a backend outside the process".to_owned(),
+        ));
+    }
+    let id = &entry.id;
+    let policy = entry.life().policy.clone();
+    let watermark = store.pack_watermark()?.0;
+    let last = store.last_transaction().0;
+    let head = index.open().map_err(|e| e.to_string())?;
+    let refused = match &head {
+        None => Some("the backend holds no whole index".to_owned()),
+        Some(head) => refuse_head(store, id, &policy, index, head, watermark, last),
+    };
+    match (head, refused) {
+        (Some(head), None) => {
+            let cleared = newest_clear(store, id, head.tid)?;
+            let pending = pending_at(shared, store, entry, &policy, head.tid)?;
+            {
+                let mut life = entry.life();
+                life.pending = pending;
+                life.cleared = cleared;
+                life.stopped = None;
+            }
+            // A step that stopped can have put some texts at its target.
+            entry.set_pair(Pair {
+                at: head.tid,
+                target: head.target.max(head.tid),
+            });
+        }
+        (_, refused) => {
+            tracing::info!(
+                catalog = format!("{:#x}", id.catalog),
+                index = id.index.as_str(),
+                model = id.model.as_str(),
+                "the vector index of the backend does not serve, it builds again from the \
+                 store: {}",
+                refused.unwrap_or_default()
+            );
+            load_from_store(shared, store, entry, target, usize::MAX)?;
+        }
+    }
+    take_cap(shared, store, entry, target, usize::MAX)?;
+    // A put that a crash kept from the hand-over is not lost.
+    read_pending(shared, store, entry)?;
+    Ok(())
+}
+
+/// Why the head of an index outside the process does not serve: another
+/// model or fingerprint than the policy, a tid after the last tid of the
+/// store or at the pack watermark, vectors of another dimension than the
+/// store. `None` when it serves.
+fn refuse_head(
+    store: &Store,
+    id: &IndexId,
+    policy: &Policy,
+    index: &dyn External,
+    head: &super::external::Head,
+    watermark: u64,
+    last: u64,
+) -> Option<String> {
+    if head.model != id.model {
+        return Some(format!("another model, {}", head.model));
+    }
+    if head.fingerprint != policy.fingerprint {
+        return Some("another fingerprint than the policy".to_owned());
+    }
+    if head.tid > last || head.target > last {
+        return Some(format!("its tid {:#x} is after the store", head.target));
+    }
+    if watermark > 0 && head.tid <= watermark {
+        return Some(format!(
+            "its tid {:#x} is at or before the pack watermark",
+            head.tid
+        ));
+    }
+    let rid = index.rids().into_iter().next()?;
+    let tid = index.tid_of(rid)?;
+    match store.vectors(Oid(id.catalog), &id.index, rid, Tid(tid), &id.model) {
+        Ok(rows) => match rows.first() {
+            Some(row) if row.components.dimension() != head.dimension => Some(format!(
+                "vectors of {} components, not {}",
+                head.dimension,
+                row.components.dimension()
+            )),
+            _ => None,
+        },
+        Err(e) => Some(e.to_string()),
+    }
 }
 
 /// Tell if the vectors of the store for one rid of `found` have the
@@ -1332,6 +1610,104 @@ fn load_from_store(
 ) -> Result<(), Failed> {
     let id = &entry.id;
     let policy = entry.life().policy.clone();
+    let held = fingerprint(store, id, &policy, 0);
+    match &entry.index {
+        Index::Builtin(index) => load_builtin(store, id, index, target, held, room)?,
+        Index::External(index) => load_external(store, id, index.as_ref(), target, held)?,
+    }
+    let pending = pending_at(shared, store, entry, &policy, target)?;
+    let cleared = newest_clear(store, id, target)?;
+    {
+        let mut life = entry.life();
+        life.pending = pending;
+        life.cleared = cleared;
+        life.stopped = None;
+    }
+    entry.set_pair(Pair { at: target, target });
+    Ok(())
+}
+
+/// The texts of the store in one upsert of a backend outside the process.
+const BATCH: usize = 256;
+
+/// Load the backend outside the process `index` from the vectors of the
+/// store at `target`, in batches, so the texts are never all in memory.
+/// The index takes its head at the end: a load that stops leaves no head,
+/// and the next open loads again.
+fn load_external(
+    store: &Store,
+    id: &IndexId,
+    index: &dyn External,
+    target: u64,
+    fingerprint: u64,
+) -> Result<(), Failed> {
+    index
+        .rebuild(&mut std::iter::empty(), 0, 0)
+        .map_err(|e| e.to_string())?;
+    index.stepping(target).map_err(|e| e.to_string())?;
+    let mut batch: Vec<Text> = Vec::with_capacity(BATCH);
+    let mut failed: Option<IndexError> = None;
+    store.vectors_as_of(
+        Oid(id.catalog),
+        &id.index,
+        &id.model,
+        Tid(target.saturating_add(1)),
+        |live| {
+            if failed.is_some() {
+                return;
+            }
+            batch.push(text_of_live(&live));
+            if batch.len() >= BATCH {
+                if let Err(e) = index.upsert(&batch) {
+                    failed = Some(e);
+                }
+                batch.clear();
+            }
+        },
+    )?;
+    if let Some(e) = failed {
+        return Err(e.to_string().into());
+    }
+    if !batch.is_empty() {
+        index.upsert(&batch).map_err(|e| e.to_string())?;
+    }
+    index
+        .advance(target, fingerprint)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// The text of the live vectors `live` of the store, each vector unit
+/// length.
+fn text_of_live(live: &zoe_core::LiveVectors) -> Text {
+    let mut spans = Vec::with_capacity(live.vectors.len());
+    let mut vectors = Vec::with_capacity(live.vectors.len());
+    for row in &live.vectors {
+        let mut v = row.components.to_f32();
+        if !normalize(&mut v) {
+            v.iter_mut().for_each(|x| *x = 0.0);
+        }
+        spans.push((row.start, row.end));
+        vectors.push(v);
+    }
+    Text {
+        rid: live.rid,
+        tid: live.tid.0,
+        spans,
+        vectors,
+    }
+}
+
+/// Load the index `index` of `builtin` from the vectors of the store at
+/// `target`, unless they pass `room` bytes.
+fn load_builtin(
+    store: &Store,
+    id: &IndexId,
+    index: &Builtin,
+    target: u64,
+    fingerprint: u64,
+    room: usize,
+) -> Result<(), Failed> {
     let mut texts = Vec::new();
     let mut bytes = 0usize;
     let mut over = false;
@@ -1374,20 +1750,9 @@ fn load_from_store(
             "it needs more than {bytes} bytes, past the {room} bytes that vector-memory leaves"
         )));
     }
-    let held = fingerprint(store, id, &policy, 0);
-    entry
-        .index
-        .rebuild(&mut texts.into_iter(), target, held)
+    index
+        .rebuild(&mut texts.into_iter(), target, fingerprint)
         .map_err(|e| e.to_string())?;
-    let pending = pending_at(shared, store, entry, &policy, target)?;
-    let cleared = newest_clear(store, id, target)?;
-    {
-        let mut life = entry.life();
-        life.pending = pending;
-        life.cleared = cleared;
-        life.stopped = None;
-    }
-    entry.set_pair(Pair { at: target, target });
     Ok(())
 }
 
@@ -1515,18 +1880,30 @@ fn read_pending(shared: &Shared, store: &Store, entry: &Entry) -> zoe_core::Resu
 
 /// Upsert `text` in the index of `entry`, unless it passes the memory.
 /// Tell if it did. An upsert past the memory stops the index at its tid.
+/// A backend outside the process takes no memory of the bound.
 fn upsert(shared: &Shared, entry: &Entry, text: Text) -> bool {
-    let grows: usize = text.vectors.iter().map(|v| v.len() * 4).sum();
-    if used(shared) + grows > shared.config.memory {
-        stop_index(entry, "an upsert would pass vector-memory");
-        return false;
+    if entry.index.builtin().is_some() {
+        let grows: usize = text.vectors.iter().map(|v| v.len() * 4).sum();
+        if used(shared) + grows > shared.config.memory {
+            stop_index(entry, "an upsert would pass vector-memory");
+            return false;
+        }
     }
-    match entry.index.upsert(std::slice::from_ref(&text)) {
+    match entry.index.get().upsert(std::slice::from_ref(&text)) {
         Ok(()) => true,
         Err(e) => {
-            stop_index(entry, &e.to_string());
+            fail(entry, &e.to_string());
             false
         }
+    }
+}
+
+/// Stop the index of `entry` after a call or a read that failed. An index
+/// outside the process opens again after a wait.
+fn fail(entry: &Entry, why: &str) {
+    stop_index(entry, why);
+    if entry.index.external().is_some() {
+        retry_later(entry);
     }
 }
 
@@ -1586,14 +1963,24 @@ fn step(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> bool
         true
     });
     if let Err(e) = scanned {
-        stop_index(entry, &format!("the deltas do not read: {e}"));
+        fail(entry, &format!("the deltas do not read: {e}"));
         return false;
     }
     entry.set_pair(Pair { at, target: until });
+    let external = entry.index.external();
+    if let Some(index) = external
+        && let Err(e) = index.stepping(until)
+    {
+        fail(entry, &e.to_string());
+        return false;
+    }
     let policy = entry.life().policy.clone();
     if clear.is_some() {
         let all = entry.index.rids();
-        let _ = entry.index.delete(&all);
+        if let Err(e) = entry.index.get().delete(&all) {
+            fail(entry, &e.to_string());
+            return false;
+        }
         entry.life().pending.clear();
     }
     for rid in rids {
@@ -1603,18 +1990,22 @@ fn step(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> bool
         let live = match live_vectors(store, id, rid, until + 1) {
             Ok(live) => live,
             Err(e) => {
-                stop_index(entry, &format!("a text does not read: {e}"));
+                fail(entry, &format!("a text does not read: {e}"));
                 return false;
             }
         };
         let k = key(rid);
+        if !matches!(live, Live::Vectors(..))
+            && let Err(e) = entry.index.get().delete(&[rid])
+        {
+            fail(entry, &e.to_string());
+            return false;
+        }
         match live {
             Live::None => {
-                let _ = entry.index.delete(&[rid]);
                 entry.life().pending.remove(k);
             }
             Live::Text(text) => {
-                let _ = entry.index.delete(&[rid]);
                 let pending = cuts(&shared.config, &policy, id.catalog, rid, until, &text);
                 let mut life = entry.life();
                 if pending {
@@ -1631,13 +2022,25 @@ fn step(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> bool
             }
         }
     }
-    let held = entry.index.state().map_or(0, |(_, fp)| fp);
+    // The rows whose security changed get their labels again.
+    if let Some(index) = external
+        && let Some(relabelled) = &shared.config.relabelled
+        && let Some(rids) = relabelled(id.catalog, at, until)
+        && let Err(e) = index.relabel(&rids)
+    {
+        fail(entry, &e.to_string());
+        return false;
+    }
+    let held = entry.index.get().state().map_or(0, |(_, fp)| fp);
     let fp = if held == policy.fingerprint {
         held
     } else {
         fingerprint(store, id, &policy, held)
     };
-    let _ = entry.index.advance(until, fp);
+    if let Err(e) = entry.index.get().advance(until, fp) {
+        fail(entry, &e.to_string());
+        return false;
+    }
     {
         let mut life = entry.life();
         if let Some(c) = clear {
@@ -1681,7 +2084,7 @@ fn drain(shared: &Arc<Shared>, store: &Store) {
             continue;
         }
         let k = key(put.rid);
-        let held = entry.index.state().map_or(0, |(_, fp)| fp);
+        let held = entry.index.get().state().map_or(0, |(_, fp)| fp);
         if held == policy.fingerprint && !entry.life().pending.contains(k) {
             continue;
         }
@@ -1692,7 +2095,7 @@ fn drain(shared: &Arc<Shared>, store: &Store) {
                 }
             }
             Ok(_) => {}
-            Err(e) => stop_index(&entry, &format!("a text does not read: {e}")),
+            Err(e) => fail(&entry, &format!("a text does not read: {e}")),
         }
     }
 }
@@ -1710,8 +2113,9 @@ fn check_cap(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) {
         }
         match (&life.cap, &life.stopped) {
             (Some(cap), None) => Some(cap.tid().0),
-            // A stopped index loads again when a pack passes its tid.
-            (None, Some(_)) => Some(at),
+            // A stopped index loads again when a pack passes its tid. An
+            // index outside the process opens again after its wait.
+            (None, Some(_)) if entry.index.builtin().is_some() => Some(at),
             _ => None,
         }
     };
@@ -1737,18 +2141,26 @@ fn check_cap(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) {
         .and_then(|()| take_cap(shared, store, entry, target, room));
     entry.life().state = match result {
         Ok(()) => IndexState::Ready,
-        Err(failed) => IndexState::Unavailable(failed.why()),
+        Err(failed) => {
+            if entry.index.external().is_some() {
+                retry_later(entry);
+            }
+            IndexState::Unavailable(failed.why())
+        }
     };
 }
 
 /// Start the build of a graph of `entry` in the background, when one is
 /// due and fits in the memory.
 fn plan_build(shared: &Arc<Shared>, entry: &Arc<Entry>) {
+    let Some(index) = entry.index.builtin() else {
+        return;
+    };
     if entry.building.load(Ordering::Relaxed) || entry.life().state != IndexState::Ready {
         return;
     }
-    let copy = entry.index.bytes() <= shared.config.memory / 2;
-    let Some(job) = entry.index.plan(copy) else {
+    let copy = index.bytes() <= shared.config.memory / 2;
+    let Some(job) = index.plan(copy) else {
         return;
     };
     let bytes = job.bytes();
@@ -1784,9 +2196,10 @@ fn plan_build(shared: &Arc<Shared>, entry: &Arc<Entry>) {
             let started = Instant::now();
             let built = job.run(&shared.cancel);
             if let Some(built) = built
-                && entry.index.swap(built)
+                && let Some(index) = entry.index.builtin()
+                && index.swap(built)
             {
-                let (rows, graph_rows, _) = entry.index.rows();
+                let (rows, graph_rows, _) = index.rows();
                 tracing::info!(
                     catalog = format!("{:#x}", entry.id.catalog),
                     index = entry.id.index.as_str(),
@@ -1826,6 +2239,9 @@ fn save_all(shared: &Arc<Shared>, store: &Store, closing: bool) {
     }
     let entries: Vec<Arc<Entry>> = shared.lock().entries.values().cloned().collect();
     for entry in entries {
+        let Some(index) = entry.index.builtin() else {
+            continue;
+        };
         let Some(path) = own_path(config, &entry.id) else {
             continue;
         };
@@ -1837,7 +2253,7 @@ fn save_all(shared: &Arc<Shared>, store: &Store, closing: bool) {
             life.save_due = false;
             life.pending.clone()
         };
-        let image = entry.index.image();
+        let image = index.image();
         if let Err(e) = file::save(&path, &image, &pending) {
             tracing::warn!(path = %path.display(), "the file of the vector index does not write: {e}");
         }

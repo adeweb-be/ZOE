@@ -34,6 +34,7 @@ mod feed;
 pub use protocol::fuzz;
 #[cfg(feature = "serve")]
 mod protocol;
+pub mod qdrant;
 #[cfg(feature = "serve")]
 mod runtime;
 #[cfg(feature = "serve")]
