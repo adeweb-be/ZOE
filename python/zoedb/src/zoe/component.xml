@@ -804,8 +804,8 @@
     <key name="vector-backend" datatype="string">
       <description>
         The backend of the vector indexes of the store: builtin, the
-        default, or qdrant. This build has no backend qdrant: it is a
-        usage error.
+        default, or qdrant, a Qdrant collection for each catalog, which
+        needs qdrant-url and qdrant-prefix.
       </description>
     </key>
     <key name="vector-memory" datatype="string">
@@ -820,6 +820,27 @@
         The rows below which a vector index has no graph, so that each
         search is exact. 0 gives each index a graph. The default is
         20000.
+      </description>
+    </key>
+    <key name="qdrant-url" datatype="string">
+      <description>
+        The gRPC address of the Qdrant of the vector indexes of the
+        store, http:// or https://, with vector-backend qdrant. No
+        default.
+      </description>
+    </key>
+    <key name="qdrant-api-key-file" datatype="string">
+      <description>
+        A file of one line: the API key of that Qdrant. A leading ~ is
+        the home directory. The key goes to Qdrant only, never to a log
+        line, error or metric. The default is none: no key.
+      </description>
+    </key>
+    <key name="qdrant-prefix" datatype="string">
+      <description>
+        The prefix of the names of the collections of the store in
+        Qdrant: 1 to 64 ASCII letters, digits, _ or -. No default: each
+        store that shares one Qdrant needs a prefix of its own.
       </description>
     </key>
   </sectiontype>
@@ -1008,8 +1029,8 @@
     <key name="vector-backend" datatype="string">
       <description>
         The backend of the vector indexes of the store: builtin, the
-        default, or qdrant. This build has no backend qdrant: it is a
-        usage error.
+        default, or qdrant, a Qdrant collection for each catalog, which
+        needs qdrant-url and qdrant-prefix.
       </description>
     </key>
     <key name="vector-memory" datatype="string">
@@ -1024,6 +1045,27 @@
         The rows below which a vector index has no graph, so that each
         search is exact. 0 gives each index a graph. The default is
         20000.
+      </description>
+    </key>
+    <key name="qdrant-url" datatype="string">
+      <description>
+        The gRPC address of the Qdrant of the vector indexes of the
+        store, http:// or https://, with vector-backend qdrant. No
+        default.
+      </description>
+    </key>
+    <key name="qdrant-api-key-file" datatype="string">
+      <description>
+        A file of one line: the API key of that Qdrant. A leading ~ is
+        the home directory. The key goes to Qdrant only, never to a log
+        line, error or metric. The default is none: no key.
+      </description>
+    </key>
+    <key name="qdrant-prefix" datatype="string">
+      <description>
+        The prefix of the names of the collections of the store in
+        Qdrant: 1 to 64 ASCII letters, digits, _ or -. No default: each
+        store that shares one Qdrant needs a prefix of its own.
       </description>
     </key>
     <key name="listen" datatype="string">

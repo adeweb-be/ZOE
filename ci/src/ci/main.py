@@ -10,6 +10,16 @@ NIX_IMAGE = "nixos/nix:2.35.2"
 # The PostgreSQL of the RelStorage baseline.
 POSTGRES_IMAGE = "postgres:17.10-alpine"
 
+# The Qdrant of the tests of the backend qdrant of the vector indexes
+# (ADR 0073, section 5): an exact release, and the digest of its index.
+QDRANT_IMAGE = (
+    "qdrant/qdrant:v1.20.4"
+    "@sha256:82ffd84c4e2fff9634e7d2ef1e48c17f397585e0f96e6d90362b95c89d8e6439"
+)
+
+# The gRPC port of Qdrant, which the backend uses.
+QDRANT_PORT = 6334
+
 # The devenv release that reads devenv.yaml and devenv.lock. Keep it equal
 # to require_version in devenv.yaml.
 DEVENV = "github:cachix/devenv/v2.4.0"
@@ -74,6 +84,14 @@ debug = false
 [profile.test.package."*"]
 debug = false
 """
+
+
+def qdrant() -> dagger.Service:
+    """Return the Qdrant of the tests of the backend qdrant, with no
+    storage that outlives the pipeline."""
+    return (
+        dag.container().from_(QDRANT_IMAGE).with_exposed_port(QDRANT_PORT).as_service()
+    )
 
 
 def just(
@@ -198,8 +216,16 @@ class Ci:
         """Run the Rust tests and the Python tests on every interpreter."""
         # The Python tests run the blob suite of ZODB, which opens a
         # committed blob for writing and expects a PermissionError. Root
-        # gets none unless file modes apply.
-        ctr = await self.recipe(source, "test", file_modes=True)
+        # gets none unless file modes apply. The tests of the backend
+        # qdrant find Qdrant through ZOE_TEST_QDRANT_URL, and fail
+        # without it.
+        ctr = await self.recipe(
+            source,
+            "test",
+            file_modes=True,
+            env={"ZOE_TEST_QDRANT_URL": f"http://qdrant:{QDRANT_PORT}"},
+            services={"qdrant": qdrant()},
+        )
         return await ctr.stdout()
 
     @function

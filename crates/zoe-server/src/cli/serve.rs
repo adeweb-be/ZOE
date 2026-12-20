@@ -34,6 +34,8 @@ use clap::Args;
 use zoe_core::{Compression, Mode};
 use zoe_vectors::index::IndexKeys;
 
+use crate::qdrant::QdrantKeys;
+
 use super::{Boolish, Failure};
 use crate::defaults;
 
@@ -896,8 +898,8 @@ fn embed_key(
 #[derive(Debug, Args)]
 pub(super) struct VectorArgs {
     /// The backend of the vector index of the store of --path: builtin,
-    /// the default, or qdrant. This build has no backend qdrant: it is a
-    /// usage error.
+    /// the default, or qdrant, a collection of a Qdrant server for each
+    /// catalog, which needs --qdrant-url and --qdrant-prefix.
     #[arg(long, env = "ZOE_VECTOR_BACKEND", value_name = "BACKEND", value_parser = vector_key("vector-backend"))]
     vector_backend: Option<String>,
 
@@ -912,6 +914,23 @@ pub(super) struct VectorArgs {
     /// default is 20000.
     #[arg(long, env = "ZOE_VECTOR_GRAPH_ROWS", value_name = "ROWS", value_parser = vector_key("vector-graph-rows"))]
     vector_graph_rows: Option<String>,
+
+    /// The gRPC address of the Qdrant of the store of --path, http:// or
+    /// https://, with vector-backend qdrant. No default.
+    #[arg(long, env = "ZOE_QDRANT_URL", value_name = "URL", value_parser = qdrant_key("qdrant-url"))]
+    qdrant_url: Option<String>,
+
+    /// The file that holds the API key of the Qdrant of the store of
+    /// --path, on one line. The key goes to Qdrant only, never into a log.
+    /// Without it, no key.
+    #[arg(long, env = "ZOE_QDRANT_API_KEY_FILE", value_name = "FILE", value_parser = qdrant_key("qdrant-api-key-file"))]
+    qdrant_api_key_file: Option<String>,
+
+    /// The prefix of the names of the collections of the store of --path
+    /// in Qdrant: 1 to 64 ASCII letters, digits, _ or -. No default: each
+    /// store that shares one Qdrant needs a prefix of its own.
+    #[arg(long, env = "ZOE_QDRANT_PREFIX", value_name = "PREFIX", value_parser = qdrant_key("qdrant-prefix"))]
+    qdrant_prefix: Option<String>,
 }
 
 impl VectorArgs {
@@ -931,6 +950,39 @@ impl VectorArgs {
             }
         }
         keys
+    }
+}
+
+impl VectorArgs {
+    /// The keys of the backend `qdrant` that the options and their twins
+    /// give.
+    #[cfg_attr(not(feature = "serve"), allow(dead_code))]
+    fn qdrant(&self) -> QdrantKeys {
+        let mut keys = QdrantKeys::default();
+        let texts = [
+            ("qdrant-url", &self.qdrant_url),
+            ("qdrant-api-key-file", &self.qdrant_api_key_file),
+            ("qdrant-prefix", &self.qdrant_prefix),
+        ];
+        for (key, text) in texts {
+            if let Some(text) = text {
+                // The parser of the option read the text already.
+                let _ = keys.set(key, text);
+            }
+        }
+        keys
+    }
+}
+
+/// The parser of the option of the key `key` of the backend `qdrant`: it
+/// reads the value with the syntax of the key, and keeps its text.
+fn qdrant_key(
+    key: &'static str,
+) -> impl Fn(&str) -> Result<String, String> + Clone + Send + Sync + 'static {
+    move |text: &str| {
+        QdrantKeys::default()
+            .set(key, text)
+            .map(|()| text.to_owned())
     }
 }
 
@@ -1012,6 +1064,8 @@ pub(super) struct Storage {
     pub(super) embedding: zoe_vectors::Settings,
     /// The keys of the vector index of the store.
     pub(super) vectors: IndexKeys,
+    /// The keys of the backend `qdrant` of the store.
+    pub(super) qdrant: QdrantKeys,
 }
 
 impl Storage {
@@ -1033,6 +1087,7 @@ impl Storage {
             pack_pause: None,
             embedding: zoe_vectors::Settings::default(),
             vectors: IndexKeys::default(),
+            qdrant: QdrantKeys::default(),
         }
     }
 }
@@ -1201,6 +1256,10 @@ pub(super) fn configure(
                 .vectors
                 .check(zoe_vectors::index::Face::Server)
                 .map_err(named)?;
+            storage
+                .qdrant
+                .check(storage.vectors.backend.unwrap_or_default())
+                .map_err(named)?;
         }
         if serve.shared_blob_dir {
             check_unshared(&serve.storages).map_err(usage_error)?;
@@ -1332,7 +1391,9 @@ fn storages(args: &ServeArgs, file: Vec<Storage>) -> Result<Vec<Storage>, String
         ));
     }
     let vectors = args.vector.keys();
-    if let (None, Some(key)) = (&args.path, vectors.given().first()) {
+    let qdrant = args.vector.qdrant();
+    let given = vectors.given().into_iter().chain(qdrant.given()).next();
+    if let (None, Some(key)) = (&args.path, given) {
         return Err(format!(
             "--{key} is a key of the vector index of the store of --path: give --path too, \
              or the keys of a [storages.NAME] table"
@@ -1341,6 +1402,7 @@ fn storages(args: &ServeArgs, file: Vec<Storage>) -> Result<Vec<Storage>, String
     let path = args.path.iter().map(|path| Storage {
         embedding: embedding.clone(),
         vectors: vectors.clone(),
+        qdrant: qdrant.clone(),
         blob_dir: args.blob_dir.clone(),
         quota: args.quota,
         encryption_key_file: args.encryption_key_file.clone(),
@@ -1417,6 +1479,7 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
         }
         options = options.embedding(storage.embedding.clone());
         options = options.vectors(storage.vectors.clone());
+        options = options.qdrant(storage.qdrant.clone());
         match &storage.blob_dir {
             Some(dir) => options.blob_dir(dir),
             None => options,

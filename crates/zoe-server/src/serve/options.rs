@@ -92,6 +92,7 @@ pub struct StorageOptions {
     pub(super) pack_pause: Option<Duration>,
     pub(super) embedding: zoe_vectors::Settings,
     pub(super) vectors: zoe_vectors::index::IndexKeys,
+    pub(super) qdrant: crate::qdrant::QdrantKeys,
 }
 
 impl StorageOptions {
@@ -112,6 +113,7 @@ impl StorageOptions {
             pack_pause: None,
             embedding: zoe_vectors::Settings::default(),
             vectors: zoe_vectors::index::IndexKeys::default(),
+            qdrant: crate::qdrant::QdrantKeys::default(),
         }
     }
 
@@ -132,6 +134,17 @@ impl StorageOptions {
     #[must_use]
     pub fn vectors(mut self, keys: zoe_vectors::index::IndexKeys) -> Self {
         self.vectors = keys;
+        self
+    }
+
+    /// Give the backend `qdrant` of the vector indexes of the store the
+    /// keys `keys` (ADR 0073, section 5): the address of Qdrant, the file
+    /// of its API key and the prefix of the collections. They serve with
+    /// `vector-backend qdrant` only. The start reads the file of the key
+    /// before it opens the store; the command line checks the keys.
+    #[must_use]
+    pub fn qdrant(mut self, keys: crate::qdrant::QdrantKeys) -> Self {
+        self.qdrant = keys;
         self
     }
 

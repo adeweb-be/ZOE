@@ -5,8 +5,8 @@
 //! test and the names of the threads that still run. So a thread that does
 //! not stop fails the run, and the log names it.
 //!
-//! The tests of `zoe-server` that start a follower take this file by its
-//! path.
+//! The tests of `zoe-server` that start a holder or a follower take this
+//! file by its path.
 
 use std::io::Write as _;
 use std::sync::mpsc::{self, RecvTimeoutError};

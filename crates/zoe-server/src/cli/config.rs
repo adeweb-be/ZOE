@@ -166,6 +166,7 @@ fn storage(name: &str, value: &Value) -> Result<Storage, String> {
     let mut pack_pause = None;
     let mut embedding = zoe_vectors::Settings::default();
     let mut vectors = zoe_vectors::index::IndexKeys::default();
+    let mut qdrant = crate::qdrant::QdrantKeys::default();
     for (key, value) in table {
         let boolean = || {
             value
@@ -243,6 +244,14 @@ fn storage(name: &str, value: &Value) -> Result<Storage, String> {
                     .set(key, &text)
                     .map_err(|error| format!("{STORAGES}.{name}.{error}"))?;
             }
+            key if crate::qdrant::KEYS.contains(&key) => {
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| format!("{STORAGES}.{name}.{key} takes a string"))?;
+                qdrant
+                    .set(key, text)
+                    .map_err(|error| format!("{STORAGES}.{name}.{error}"))?;
+            }
             _ => return Err(format!("{key} is not a key of {STORAGES}.{name}")),
         }
     }
@@ -266,6 +275,7 @@ fn storage(name: &str, value: &Value) -> Result<Storage, String> {
         pack_pause,
         embedding,
         vectors,
+        qdrant,
         ..defaults
     })
 }
@@ -400,6 +410,7 @@ mod tests {
                     pack_pause: None,
                     embedding: zoe_vectors::Settings::default(),
                     vectors: zoe_vectors::index::IndexKeys::default(),
+                    qdrant: crate::qdrant::QdrantKeys::default(),
                 },
                 Storage {
                     name: "main".into(),
@@ -416,6 +427,7 @@ mod tests {
                     pack_pause: None,
                     embedding: zoe_vectors::Settings::default(),
                     vectors: zoe_vectors::index::IndexKeys::default(),
+                    qdrant: crate::qdrant::QdrantKeys::default(),
                 },
             ]
         );

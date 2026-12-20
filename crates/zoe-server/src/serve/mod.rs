@@ -108,6 +108,9 @@ pub enum Error {
     /// The conflict log is set, and the store of this storage is
     /// encrypted.
     SealedConflictLog(String),
+    /// The client of the backend `qdrant` of this storage does not open:
+    /// its keys, or the file of its API key.
+    Qdrant(String, String),
     /// The embedding provider of this storage does not open: a key file
     /// does not read, or an `https` endpoint finds no certificate.
     Embedding(String, zoe_vectors::Refused),
@@ -144,6 +147,7 @@ impl fmt::Display for Error {
                  a record holds pickles in plain bytes"
             ),
             Self::Embedding(name, error) => write!(f, "storage {name}: {error}"),
+            Self::Qdrant(name, error) => write!(f, "storage {name}: {error}"),
         }
     }
 }
@@ -339,6 +343,16 @@ impl Server {
             }
             embedders.push(embedder.map(Arc::new));
         }
+        // The clients of the backend `qdrant` open before the stores too.
+        // An open sends no request.
+        let externals = options
+            .storages
+            .iter()
+            .map(|storage| {
+                qdrant(storage, runtime.handle())
+                    .map_err(|error| Error::Qdrant(storage.name.clone(), error))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         // This thread is not a thread of the runtime. Each store has its
         // own lock manager, and each storage its own invalidations.
         let mut storages = Vec::with_capacity(options.storages.len());
@@ -346,7 +360,8 @@ impl Server {
         // A store that does not open stops the catalog mirrors of the
         // stores that opened before it, so no build keeps their stores.
         let opened = (|| -> Result<(), Error> {
-            for (storage, embedder) in options.storages.iter().zip(embedders) {
+            let each = options.storages.iter().zip(embedders).zip(externals);
+            for ((storage, embedder), external) in each {
                 let read_only = options.is_read_only(storage);
                 let store = if read_only {
                     open_read_only(&storage.name, &storage.path, options.store_options(storage))?
@@ -383,7 +398,10 @@ impl Server {
                 });
                 let named = NamedStorage::new(&storage.name, &storage.path, store, options.queues);
                 let mut catalog = options.catalog_config();
-                catalog.vectors = Some(storage.vectors.holder());
+                catalog.vectors = Some(zoe_vectors::index::HolderConfig {
+                    external,
+                    ..storage.vectors.holder()
+                });
                 // The follower of the vectors calls the provider of the
                 // store (ADR 0071, section 6).
                 catalog.follower =
@@ -658,6 +676,29 @@ impl Drop for Server {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// The way to make the vector indexes of the store of `storage` in its
+/// Qdrant, with the calls on the runtime of `handle`. `None` with the
+/// backend `builtin`. The error names the key, never the API key.
+fn qdrant(
+    storage: &StorageOptions,
+    handle: &tokio::runtime::Handle,
+) -> Result<Option<zoe_vectors::index::Externals>, String> {
+    let backend = storage.vectors.backend.unwrap_or_default();
+    storage.qdrant.check(backend)?;
+    let (Some(url), Some(prefix)) = (&storage.qdrant.url, &storage.qdrant.prefix) else {
+        return Ok(None);
+    };
+    let api_key = storage.qdrant.api_key()?;
+    let client = crate::qdrant::Client::new(url, api_key, prefix, handle.clone())?;
+    tracing::info!(
+        storage = storage.name.as_str(),
+        url = url.as_str(),
+        prefix = prefix.as_str(),
+        "the vector indexes of the store are in Qdrant"
+    );
+    Ok(Some(client.externals()))
 }
 
 /// Build the multi-thread runtime of a server.

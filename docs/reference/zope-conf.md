@@ -169,9 +169,12 @@ An unknown key, a bad boolean, a storage without a path and a storage name that 
 | `embed-passage-prefix` | `--embed-passage-prefix` | The text before each passage. The default is empty. |
 | `embed-max-tokens` | `--embed-max-tokens` | The most tokens of one text for the `onnx` provider, at most the positions of the model. The default is `512`. |
 | `embed-dimension` | `--embed-dimension` | The dimension of the vectors, 1 to 65535. Necessary with `stub`. With an endpoint or `onnx`, a vector of another dimension is an error. The default is none. |
-| `vector-backend` | `--vector-backend` | The backend of the vector indexes of the store of `path`: `builtin`. This build has no backend `qdrant`. The default is `builtin`. |
+| `vector-backend` | `--vector-backend` | The backend of the vector indexes of the store of `path`: `builtin` or `qdrant`, which needs `qdrant-url` and `qdrant-prefix`. The default is `builtin`. |
 | `vector-memory` | `--vector-memory` | The most memory of the vector indexes of the store of `path`, as a byte size, 1 or more. The default is `2GB`. |
 | `vector-graph-rows` | `--vector-graph-rows` | The rows below which a vector index of the store of `path` has no graph. `0` gives each index a graph. The default is `20000`. |
+| `qdrant-url` | `--qdrant-url` | The gRPC address of the Qdrant of the store of `path`, `http://` or `https://`, with `vector-backend qdrant`. No default. |
+| `qdrant-api-key-file` | `--qdrant-api-key-file` | A file of one line: the API key of that Qdrant. A leading `~` is the home directory. The key goes to Qdrant only. The default is none: no key. |
+| `qdrant-prefix` | `--qdrant-prefix` | The prefix of the names of the collections of the store of `path` in Qdrant: 1 to 64 ASCII letters, digits, `_` or `-`. No default: each store that shares one Qdrant needs a prefix of its own. |
 | `listen` | `--listen` | The address of the ZEO port, `HOST:PORT` or the path of a unix domain socket. The default is `127.0.0.1:8100`. |
 | `admin-listen` | `--admin-listen` | The address of the admin port. Without it, the server opens no admin port. |
 | `mcp-listen` | `--mcp-listen` | The address of the MCP listener: the read-only ops tools over MCP with streamable HTTP. Without it, the server opens no MCP listener. An address that is not loopback needs `tls-cert`, `tls-key` and `tls-client-ca`. |
@@ -254,9 +257,12 @@ A store that `zoe serve` serves under the storage name `NAME`, the name of the s
 | `embed-passage-prefix` | empty | The text before each passage. |
 | `embed-max-tokens` | `512` | The most tokens of one text for the `onnx` provider, at most the positions of the model. |
 | `embed-dimension` | none | The dimension of the vectors, 1 to 65535. Necessary with `stub`. With an endpoint or `onnx`, a vector of another dimension is an error. |
-| `vector-backend` | `builtin` | The backend of the vector indexes of the store. This build has no backend `qdrant`. |
+| `vector-backend` | `builtin` | The backend of the vector indexes of the store: `builtin` or `qdrant`, which needs `qdrant-url` and `qdrant-prefix`. |
 | `vector-memory` | `2GB` | The most memory of the vector indexes of the store, as a byte size, 1 or more. |
 | `vector-graph-rows` | `20000` | The rows below which a vector index of the store has no graph. `0` gives each index a graph. |
+| `qdrant-url` | none | The gRPC address of the Qdrant of the store, `http://` or `https://`, with `vector-backend qdrant`. |
+| `qdrant-api-key-file` | none: no key | A file of one line: the API key of that Qdrant. A leading `~` is the home directory. The key goes to Qdrant only. |
+| `qdrant-prefix` | none | The prefix of the names of the collections of the store in Qdrant: 1 to 64 ASCII letters, digits, `_` or `-`. Each store that shares one Qdrant needs a prefix of its own. |
 
 ## The `zoe://` URI
 

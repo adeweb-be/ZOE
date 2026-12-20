@@ -21,7 +21,9 @@ import, and `_catalog_counts()["vectors"]` gives its counts:
 - an invalid policy logs one WARN line under `zoe.vectors`;
 - an encrypted store and a read-only storage start no follower;
 - the thread of the follower starts with a registered catalog, and stops
-  at the close.
+  at the close;
+- `zoe.Storage` refuses the backend `qdrant` at its open, and the message
+  names `zoe serve`.
 
 A provider whose answer the test holds is an endpoint on the loopback: a
 small server of the embeddings API in a thread of the test.
@@ -454,3 +456,9 @@ def test_the_thread_starts_with_a_registered_catalog_and_stops_at_the_close(
     finally:
         storage.close()
     assert threads().count("zoe-embed") == before
+
+
+def test_the_storage_refuses_the_backend_qdrant_and_names_zoe_serve(tmp_path):
+    with pytest.raises(ValueError, match="zoe serve"):
+        zoe.Storage(str(tmp_path / "store"), vector_backend="qdrant")
+    assert not (tmp_path / "store").exists()
