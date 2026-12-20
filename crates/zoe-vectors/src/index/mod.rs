@@ -21,6 +21,7 @@ use roaring::RoaringBitmap;
 
 pub mod holder;
 pub mod keys;
+pub mod live;
 
 pub use holder::{
     Answer, Holder, HolderConfig, HolderHooks, Hook, IndexCounts, IndexId, IndexState, Observation,

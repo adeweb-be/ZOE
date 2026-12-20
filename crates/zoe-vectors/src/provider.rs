@@ -181,6 +181,36 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
+/// The deadline of the embedding of a query (ADR 0072, section 10). It
+/// covers the wait for a place and the request. An endpoint also ends a
+/// request at `embed-timeout`, so the deadline is the smaller of the two.
+pub const QUERY_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Embed the text of a query with `provider`, with `Role::Query` and the
+/// deadline `QUERY_DEADLINE`. A query gets no retry. The error is the
+/// reason: a refusal of the text, a provider that is unavailable or not
+/// valid, "busy", or "time-out". It never holds the text.
+pub fn embed_query(provider: &dyn Provider, text: &str) -> Result<Vec<f32>, String> {
+    let stop = Stop::at(Instant::now() + QUERY_DEADLINE);
+    match provider.embed(Role::Query, &[text], &stop) {
+        Ok(mut outcomes) if outcomes.len() == 1 => match outcomes.pop() {
+            Some(Ok(vector)) => Ok(vector),
+            Some(Err(refusal)) => Err(format!(
+                "the provider refused the query: {}",
+                refusal.reason
+            )),
+            None => Err("the provider gave no vector".to_owned()),
+        },
+        Ok(outcomes) => Err(format!(
+            "the provider gave {} outcomes for one query",
+            outcomes.len()
+        )),
+        Err(EmbedError::Stopped) => Err("time-out".to_owned()),
+        Err(EmbedError::Unavailable(why)) => Err(format!("the provider is unavailable: {why}")),
+        Err(EmbedError::Invalid(why)) => Err(format!("the provider is not valid: {why}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

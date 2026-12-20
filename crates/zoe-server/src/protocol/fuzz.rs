@@ -1,6 +1,7 @@
 //! The entry of the fuzz targets in `fuzz/`: the frame decoder and the
 //! message decoder of `zoe serve`, and the decoders of the plan, of its
-//! text clause and of the overlay of a catalog query, and of the arguments
+//! text clause, of its vector clause and of the overlay of a catalog
+//! query, and of the arguments
 //! of `text_query`, on any bytes.
 //!
 //! This module compiles with the feature `fuzz`, and in the unit tests of
@@ -41,7 +42,8 @@ pub fn read_messages(data: &[u8], max_frame_size: u32) -> usize {
 /// a `catalog_query` call: the msgpack value of the plan, then, when bytes
 /// remain, the msgpack value of the overlay, both within the bounds of a
 /// frame. The plan reads as a plan of ADR 0059, section 8, with the kind
-/// of each clause and its text clause of ADR 0060, section 12; the overlay
+/// of each clause, its text clause of ADR 0060, section 12, and its vector
+/// clause of ADR 0073, section 6; the overlay
 /// as nil or `[[oid, pickle]...]`, and each of its records as a node of a
 /// tree, with the keys and with the records of `data`, as the mirror reads
 /// it. The value of the plan also goes through the decoders of the
@@ -60,8 +62,12 @@ pub fn read_plan(data: &[u8]) -> bool {
     let _ = zoe_catalog::text::clause::decode_clause(&wire, false);
     let _ = zoe_catalog::text::clause::decode_filter(&wire);
     let _ = zoe_catalog::text::clause::too_large(&wire);
+    let _ = zoe_catalog::vector::decode_clause(&wire, false);
     let read = match zoe_catalog::split_text(&wire) {
-        Ok((rest, _)) => zoe_catalog::decode_typed(&rest).is_ok(),
+        Ok((rest, text)) => {
+            let (rest, vector) = zoe_catalog::split_vector(&rest, text.is_some());
+            zoe_catalog::decode_typed(&rest).is_ok() && !matches!(vector, Some(Err(_)))
+        }
         Err(_) => false,
     };
     if overlay.is_empty() {
@@ -254,6 +260,10 @@ mod tests {
                 "unknown-key",
                 "malformed",
                 "overlay-malformed",
+                "vector-two",
+                "vector-bad-mode",
+                "vector-out-of-range",
+                "vector-seed-and-query",
             ]
             .contains(&name.as_str());
             assert_eq!(read_plan(&data), !refused, "plan/{name}");
