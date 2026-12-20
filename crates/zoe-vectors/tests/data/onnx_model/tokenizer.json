@@ -1,0 +1,172 @@
+{
+ "version": "1.0",
+ "truncation": null,
+ "padding": null,
+ "added_tokens": [
+  {
+   "id": 0,
+   "content": "<s>",
+   "single_word": false,
+   "lstrip": false,
+   "rstrip": false,
+   "normalized": false,
+   "special": true
+  },
+  {
+   "id": 1,
+   "content": "<pad>",
+   "single_word": false,
+   "lstrip": false,
+   "rstrip": false,
+   "normalized": false,
+   "special": true
+  },
+  {
+   "id": 2,
+   "content": "</s>",
+   "single_word": false,
+   "lstrip": false,
+   "rstrip": false,
+   "normalized": false,
+   "special": true
+  },
+  {
+   "id": 3,
+   "content": "<unk>",
+   "single_word": false,
+   "lstrip": false,
+   "rstrip": false,
+   "normalized": false,
+   "special": true
+  }
+ ],
+ "normalizer": {
+  "type": "Lowercase"
+ },
+ "pre_tokenizer": {
+  "type": "Whitespace"
+ },
+ "post_processor": {
+  "type": "TemplateProcessing",
+  "single": [
+   {
+    "SpecialToken": {
+     "id": "<s>",
+     "type_id": 0
+    }
+   },
+   {
+    "Sequence": {
+     "id": "A",
+     "type_id": 0
+    }
+   },
+   {
+    "SpecialToken": {
+     "id": "</s>",
+     "type_id": 0
+    }
+   }
+  ],
+  "pair": [
+   {
+    "SpecialToken": {
+     "id": "<s>",
+     "type_id": 0
+    }
+   },
+   {
+    "Sequence": {
+     "id": "A",
+     "type_id": 0
+    }
+   },
+   {
+    "SpecialToken": {
+     "id": "</s>",
+     "type_id": 0
+    }
+   },
+   {
+    "Sequence": {
+     "id": "B",
+     "type_id": 0
+    }
+   },
+   {
+    "SpecialToken": {
+     "id": "</s>",
+     "type_id": 0
+    }
+   }
+  ],
+  "special_tokens": {
+   "<s>": {
+    "id": "<s>",
+    "ids": [
+     0
+    ],
+    "tokens": [
+     "<s>"
+    ]
+   },
+   "</s>": {
+    "id": "</s>",
+    "ids": [
+     2
+    ],
+    "tokens": [
+     "</s>"
+    ]
+   }
+  }
+ },
+ "decoder": null,
+ "model": {
+  "type": "WordLevel",
+  "vocab": {
+   "<s>": 0,
+   "<pad>": 1,
+   "</s>": 2,
+   "<unk>": 3,
+   "the": 4,
+   "of": 5,
+   "and": 6,
+   "to": 7,
+   "a": 8,
+   "in": 9,
+   "for": 10,
+   "with": 11,
+   "on": 12,
+   "is": 13,
+   "new": 14,
+   "old": 15,
+   "open": 16,
+   "public": 17,
+   "report": 18,
+   "meeting": 19,
+   "rules": 20,
+   "school": 21,
+   "water": 22,
+   "street": 23,
+   "permit": 24,
+   "request": 25,
+   "office": 26,
+   "time": 27,
+   "year": 28,
+   "work": 29,
+   "help": 30,
+   "budget": 31,
+   "decision": 32,
+   "service": 33,
+   "query": 34,
+   "passage": 35,
+   "zoe": 36,
+   ",": 37,
+   ".": 38,
+   "!": 39,
+   ":": 40
+  },
+  "unk_token": "<unk>"
+ }
+}

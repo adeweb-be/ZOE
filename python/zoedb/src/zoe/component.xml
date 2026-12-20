@@ -327,8 +327,8 @@
     <key name="embed-model" datatype="string">
       <description>
         The model id that the provider answers for, 1 to 200 bytes.
-        Necessary with endpoint. The stub refuses it: its model id is
-        stub-DIMENSION.
+        Necessary with endpoint and onnx. The stub refuses it: its model
+        id is stub-DIMENSION.
       </description>
     </key>
     <key name="embed-endpoint" datatype="string">
@@ -368,8 +368,9 @@
     </key>
     <key name="embed-batch" datatype="string">
       <description>
-        The most texts of one request to the endpoint, 1 or more. The
-        default is 32.
+        The most texts of one request to the endpoint, or of one run of
+        the graph of the onnx provider, 1 or more. The default is 32 for
+        the endpoint and 1 for onnx.
       </description>
     </key>
     <key name="embed-request-bytes" datatype="string">
@@ -397,6 +398,26 @@
         no retry. The default is 3.
       </description>
     </key>
+    <key name="embed-model-dir" datatype="string">
+      <description>
+        The model directory of the onnx provider: model.onnx and
+        tokenizer.json, as sentence-transformers writes them. Necessary
+        with onnx. The provider reads only this directory and fetches
+        nothing. A leading ~ is the home directory.
+      </description>
+    </key>
+    <key name="embed-threads" datatype="string">
+      <description>
+        The most threads of one call of the onnx provider, 1 or more.
+        The default is 4, at most the cores of the machine.
+      </description>
+    </key>
+    <key name="embed-pooling" datatype="string">
+      <description>
+        The pooling of the onnx provider: cls or mean. The default comes
+        from 1_Pooling/config.json of the model directory, else mean.
+      </description>
+    </key>
     <key name="embed-query-prefix" datatype="string">
       <description>
         The text before each query. Empty by default.
@@ -405,6 +426,13 @@
     <key name="embed-passage-prefix" datatype="string">
       <description>
         The text before each passage. Empty by default.
+      </description>
+    </key>
+    <key name="embed-max-tokens" datatype="string">
+      <description>
+        The most tokens of one text for the onnx provider, at most the
+        positions of the model. The tokenizer cuts the rest. The default
+        is 512.
       </description>
     </key>
     <key name="embed-dimension" datatype="string">
@@ -658,8 +686,8 @@
     <key name="embed-model" datatype="string">
       <description>
         The model id that the provider answers for, 1 to 200 bytes.
-        Necessary with endpoint. The stub refuses it: its model id is
-        stub-DIMENSION.
+        Necessary with endpoint and onnx. The stub refuses it: its model
+        id is stub-DIMENSION.
       </description>
     </key>
     <key name="embed-endpoint" datatype="string">
@@ -699,8 +727,9 @@
     </key>
     <key name="embed-batch" datatype="string">
       <description>
-        The most texts of one request to the endpoint, 1 or more. The
-        default is 32.
+        The most texts of one request to the endpoint, or of one run of
+        the graph of the onnx provider, 1 or more. The default is 32 for
+        the endpoint and 1 for onnx.
       </description>
     </key>
     <key name="embed-request-bytes" datatype="string">
@@ -728,6 +757,26 @@
         no retry. The default is 3.
       </description>
     </key>
+    <key name="embed-model-dir" datatype="string">
+      <description>
+        The model directory of the onnx provider: model.onnx and
+        tokenizer.json, as sentence-transformers writes them. Necessary
+        with onnx. The provider reads only this directory and fetches
+        nothing. A leading ~ is the home directory.
+      </description>
+    </key>
+    <key name="embed-threads" datatype="string">
+      <description>
+        The most threads of one call of the onnx provider, 1 or more.
+        The default is 4, at most the cores of the machine.
+      </description>
+    </key>
+    <key name="embed-pooling" datatype="string">
+      <description>
+        The pooling of the onnx provider: cls or mean. The default comes
+        from 1_Pooling/config.json of the model directory, else mean.
+      </description>
+    </key>
     <key name="embed-query-prefix" datatype="string">
       <description>
         The text before each query. Empty by default.
@@ -736,6 +785,13 @@
     <key name="embed-passage-prefix" datatype="string">
       <description>
         The text before each passage. Empty by default.
+      </description>
+    </key>
+    <key name="embed-max-tokens" datatype="string">
+      <description>
+        The most tokens of one text for the onnx provider, at most the
+        positions of the model. The tokenizer cuts the rest. The default
+        is 512.
       </description>
     </key>
     <key name="embed-dimension" datatype="string">
@@ -834,8 +890,8 @@
     <key name="embed-model" datatype="string">
       <description>
         The model id that the provider answers for, 1 to 200 bytes.
-        Necessary with endpoint. The stub refuses it: its model id is
-        stub-DIMENSION.
+        Necessary with endpoint and onnx. The stub refuses it: its model
+        id is stub-DIMENSION.
       </description>
     </key>
     <key name="embed-endpoint" datatype="string">
@@ -875,8 +931,9 @@
     </key>
     <key name="embed-batch" datatype="string">
       <description>
-        The most texts of one request to the endpoint, 1 or more. The
-        default is 32.
+        The most texts of one request to the endpoint, or of one run of
+        the graph of the onnx provider, 1 or more. The default is 32 for
+        the endpoint and 1 for onnx.
       </description>
     </key>
     <key name="embed-request-bytes" datatype="string">
@@ -904,6 +961,26 @@
         no retry. The default is 3.
       </description>
     </key>
+    <key name="embed-model-dir" datatype="string">
+      <description>
+        The model directory of the onnx provider: model.onnx and
+        tokenizer.json, as sentence-transformers writes them. Necessary
+        with onnx. The provider reads only this directory and fetches
+        nothing. A leading ~ is the home directory.
+      </description>
+    </key>
+    <key name="embed-threads" datatype="string">
+      <description>
+        The most threads of one call of the onnx provider, 1 or more.
+        The default is 4, at most the cores of the machine.
+      </description>
+    </key>
+    <key name="embed-pooling" datatype="string">
+      <description>
+        The pooling of the onnx provider: cls or mean. The default comes
+        from 1_Pooling/config.json of the model directory, else mean.
+      </description>
+    </key>
     <key name="embed-query-prefix" datatype="string">
       <description>
         The text before each query. Empty by default.
@@ -912,6 +989,13 @@
     <key name="embed-passage-prefix" datatype="string">
       <description>
         The text before each passage. Empty by default.
+      </description>
+    </key>
+    <key name="embed-max-tokens" datatype="string">
+      <description>
+        The most tokens of one text for the onnx provider, at most the
+        positions of the model. The tokenizer cuts the rest. The default
+        is 512.
       </description>
     </key>
     <key name="embed-dimension" datatype="string">

@@ -15,11 +15,12 @@ use std::time::Duration;
 
 use crate::endpoint::{self, Endpoint, EndpointConfig};
 use crate::metrics::Counters;
+use crate::onnx::{self, Pooling};
 use crate::provider::{EmbedError, Outcome, Provider, Role, Stop};
 use crate::stub::Stub;
 
 /// The keys of a provider, in the order of the table of ADR 0072.
-pub const KEYS: [&str; 15] = [
+pub const KEYS: [&str; 19] = [
     "embed-provider",
     "embed-model",
     "embed-endpoint",
@@ -32,9 +33,34 @@ pub const KEYS: [&str; 15] = [
     "embed-concurrency",
     "embed-timeout",
     "embed-retries",
+    "embed-model-dir",
+    "embed-threads",
+    "embed-pooling",
     "embed-query-prefix",
     "embed-passage-prefix",
+    "embed-max-tokens",
     "embed-dimension",
+];
+
+/// The keys of the endpoint only.
+const ENDPOINT_KEYS: [&str; 9] = [
+    "embed-endpoint",
+    "embed-request-model",
+    "embed-token-file",
+    "embed-remote",
+    "embed-tls-ca",
+    "embed-request-bytes",
+    "embed-concurrency",
+    "embed-timeout",
+    "embed-retries",
+];
+
+/// The keys of the ONNX provider only.
+const ONNX_KEYS: [&str; 4] = [
+    "embed-model-dir",
+    "embed-threads",
+    "embed-pooling",
+    "embed-max-tokens",
 ];
 
 /// The most bytes of a model id.
@@ -135,10 +161,18 @@ pub struct Settings {
     pub timeout: Option<Duration>,
     /// `embed-retries`.
     pub retries: Option<u32>,
+    /// `embed-model-dir`. A leading `~` is the home directory.
+    pub model_dir: Option<PathBuf>,
+    /// `embed-threads`.
+    pub threads: Option<usize>,
+    /// `embed-pooling`.
+    pub pooling: Option<Pooling>,
     /// `embed-query-prefix`.
     pub query_prefix: Option<String>,
     /// `embed-passage-prefix`.
     pub passage_prefix: Option<String>,
+    /// `embed-max-tokens`.
+    pub max_tokens: Option<usize>,
     /// `embed-dimension`.
     pub dimension: Option<usize>,
 }
@@ -146,11 +180,12 @@ pub struct Settings {
 impl Settings {
     /// Read `text`, the value of the key `key`, with the syntax of the key:
     /// a boolean for `embed-remote`; a whole number for `embed-batch`,
-    /// `embed-concurrency`, `embed-retries` and `embed-dimension`; a size
-    /// with `KB`, `MB` or `GB` (powers of 1024) for `embed-request-bytes`;
-    /// whole seconds with `s`, `m`, `h` or `d` for `embed-timeout`; text
-    /// for the others. The ranges are for `check`. The error names the
-    /// key.
+    /// `embed-concurrency`, `embed-retries`, `embed-threads`,
+    /// `embed-max-tokens` and `embed-dimension`; a size with `KB`, `MB` or
+    /// `GB` (powers of 1024) for `embed-request-bytes`; whole seconds with
+    /// `s`, `m`, `h` or `d` for `embed-timeout`; `cls` or `mean` for
+    /// `embed-pooling`; text for the others. The ranges are for `check`.
+    /// The error names the key.
     pub fn set(&mut self, key: &str, text: &str) -> Result<(), String> {
         let bad = |what: &str| format!("{key}: {text} is not {what}");
         let number = || {
@@ -178,6 +213,10 @@ impl Settings {
                 let retries = number()?;
                 self.retries = Some(u32::try_from(retries).map_err(|_| bad("a number of retries"))?)
             }
+            "embed-model-dir" => self.model_dir = Some(PathBuf::from(text)),
+            "embed-threads" => self.threads = Some(number()?),
+            "embed-pooling" => self.pooling = Some(text.parse()?),
+            "embed-max-tokens" => self.max_tokens = Some(number()?),
             "embed-query-prefix" => self.query_prefix = Some(text.to_owned()),
             "embed-passage-prefix" => self.passage_prefix = Some(text.to_owned()),
             "embed-dimension" => self.dimension = Some(number()?),
@@ -201,8 +240,12 @@ impl Settings {
             self.concurrency.is_some(),
             self.timeout.is_some(),
             self.retries.is_some(),
+            self.model_dir.is_some(),
+            self.threads.is_some(),
+            self.pooling.is_some(),
             self.query_prefix.is_some(),
             self.passage_prefix.is_some(),
+            self.max_tokens.is_some(),
             self.dimension.is_some(),
         ];
         KEYS.iter()
@@ -221,17 +264,15 @@ impl Settings {
         }
         let key = |text: String| Err(Refused::Key(text));
         let kind = self.provider.unwrap_or(Kind::Endpoint);
-        if kind == Kind::Onnx {
-            return key(
-                "embed-provider onnx needs a build with the feature onnx: this build has no \
-                 ONNX provider"
-                    .into(),
-            );
+        if kind == Kind::Onnx && !onnx::in_this_build() {
+            return Err(onnx::not_in_this_build());
         }
         let at_least_one = [
             ("embed-batch", self.batch),
             ("embed-request-bytes", self.request_bytes),
             ("embed-concurrency", self.concurrency),
+            ("embed-threads", self.threads),
+            ("embed-max-tokens", self.max_tokens),
         ];
         for (name, value) in at_least_one {
             if value == Some(0) {
@@ -269,7 +310,13 @@ impl Settings {
                     return key("embed-dimension: necessary with embed-provider stub".into());
                 }
             }
-            Kind::Endpoint | Kind::Onnx => {
+            Kind::Endpoint => {
+                if let Some(other) = given.iter().find(|k| ONNX_KEYS.contains(k)) {
+                    return key(format!(
+                        "{other} does not apply to embed-provider endpoint: it is a key of \
+                         embed-provider onnx"
+                    ));
+                }
                 let Some(url) = &self.endpoint else {
                     return key(format!(
                         "embed-endpoint: necessary with embed-provider endpoint, which {} \
@@ -281,6 +328,20 @@ impl Settings {
                     return key("embed-model: necessary with embed-provider endpoint".into());
                 }
                 endpoint::target(url, self.remote.unwrap_or(false))?;
+            }
+            Kind::Onnx => {
+                if let Some(other) = given.iter().find(|k| ENDPOINT_KEYS.contains(k)) {
+                    return key(format!(
+                        "{other} does not apply to embed-provider onnx: it is a key of \
+                         embed-provider endpoint"
+                    ));
+                }
+                if self.model.is_none() {
+                    return key("embed-model: necessary with embed-provider onnx".into());
+                }
+                if self.model_dir.is_none() {
+                    return key("embed-model-dir: necessary with embed-provider onnx".into());
+                }
             }
         }
         Ok(Some(kind))
@@ -308,6 +369,42 @@ impl Settings {
         config
     }
 
+    /// The settings of the ONNX provider of these keys, with the defaults
+    /// of the keys that are not given.
+    #[cfg(feature = "onnx")]
+    pub fn onnx_config(&self) -> onnx::OnnxConfig {
+        let dir = self.model_dir.as_deref().map(home).unwrap_or_default();
+        let mut config = onnx::OnnxConfig::new(self.model.as_deref().unwrap_or_default(), dir);
+        config.batch = self.batch.unwrap_or(onnx::BATCH);
+        config.threads = self.threads.unwrap_or_else(onnx::threads);
+        config.pooling = self.pooling;
+        config.max_tokens = self.max_tokens.unwrap_or(onnx::MAX_TOKENS);
+        config.query_prefix = self.query_prefix.clone().unwrap_or_default();
+        config.passage_prefix = self.passage_prefix.clone().unwrap_or_default();
+        config.dimension = self.dimension;
+        config
+    }
+
+    /// Check the model directory of the ONNX provider and make it. It loads
+    /// nothing.
+    #[cfg(feature = "onnx")]
+    fn open_onnx(&self) -> Result<Embedder, Refused> {
+        let onnx = onnx::Onnx::new(self.onnx_config())?;
+        Ok(Embedder {
+            line: onnx.start_line(),
+            counters: Arc::clone(onnx.counters()),
+            kind: Kind::Onnx,
+            remote: false,
+            provider: Arc::new(onnx),
+        })
+    }
+
+    /// A build without the feature `onnx` has no ONNX provider.
+    #[cfg(not(feature = "onnx"))]
+    fn open_onnx(&self) -> Result<Embedder, Refused> {
+        Err(onnx::not_in_this_build())
+    }
+
     /// Check the keys, read their files and make the provider of the store.
     /// It sends no request. Return `None` when no key is given.
     pub fn open(&self) -> Result<Option<Embedder>, Refused> {
@@ -329,7 +426,8 @@ impl Settings {
                     provider: Arc::new(stub),
                 }
             }
-            Kind::Endpoint | Kind::Onnx => {
+            Kind::Onnx => self.open_onnx()?,
+            Kind::Endpoint => {
                 let endpoint = Endpoint::new(self.endpoint_config())?;
                 Embedder {
                     line: endpoint.start_line(),
@@ -514,9 +612,12 @@ mod tests {
             .filter(|k| !["embed-provider", "embed-dimension"].contains(k))
         {
             let mut other = stub.clone();
-            other
-                .set(key, if *key == "embed-remote" { "true" } else { "1" })
-                .unwrap();
+            let text = match *key {
+                "embed-remote" => "true",
+                "embed-pooling" => "cls",
+                _ => "1",
+            };
+            other.set(key, text).unwrap();
             let error = other.check().unwrap_err().to_string();
             assert!(error.starts_with(key), "{error}");
         }
@@ -524,10 +625,79 @@ mod tests {
         assert!(error.to_string().contains("embed-dimension"), "{error}");
     }
 
+    #[cfg(not(feature = "onnx"))]
     #[test]
     fn onnx_names_its_feature() {
         let error = settings(&[("embed-provider", "onnx")]).check().unwrap_err();
         assert!(error.to_string().contains("feature onnx"), "{error}");
+        let s = settings(&[
+            ("embed-provider", "onnx"),
+            ("embed-model", "m"),
+            ("embed-model-dir", "/models/m"),
+        ]);
+        let error = s.open().unwrap_err();
+        assert!(error.to_string().contains("feature onnx"), "{error}");
+    }
+
+    #[cfg(feature = "onnx")]
+    #[test]
+    fn onnx_needs_its_model_and_its_directory() {
+        let error = settings(&[("embed-provider", "onnx")]).check().unwrap_err();
+        assert!(error.to_string().starts_with("embed-model"), "{error}");
+        let error = settings(&[("embed-provider", "onnx"), ("embed-model", "m")])
+            .check()
+            .unwrap_err();
+        assert!(error.to_string().starts_with("embed-model-dir"), "{error}");
+        let s = settings(&[
+            ("embed-provider", "onnx"),
+            ("embed-model", "m"),
+            ("embed-model-dir", "/models/m"),
+            ("embed-pooling", "cls"),
+            ("embed-query-prefix", "query: "),
+        ]);
+        assert_eq!(s.check(), Ok(Some(Kind::Onnx)));
+        let config = s.onnx_config();
+        assert_eq!(config.batch, onnx::BATCH);
+        assert_eq!(config.threads, onnx::threads());
+        assert_eq!(config.max_tokens, onnx::MAX_TOKENS);
+        assert_eq!(config.pooling, Some(Pooling::Cls));
+        for key in ENDPOINT_KEYS {
+            let mut other = s.clone();
+            let text = match key {
+                "embed-remote" => "true",
+                "embed-endpoint" => "http://127.0.0.1:1/v1/embeddings",
+                _ => "1",
+            };
+            other.set(key, text).unwrap();
+            let error = other.check().unwrap_err().to_string();
+            assert!(error.starts_with(key), "{error}");
+        }
+        for (key, text) in [("embed-threads", "0"), ("embed-max-tokens", "0")] {
+            let mut other = s.clone();
+            other.set(key, text).unwrap();
+            let error = other.check().unwrap_err().to_string();
+            assert!(error.starts_with(key), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_keys_of_onnx_do_not_apply_to_an_endpoint() {
+        for (key, text) in [
+            ("embed-model-dir", "/models/m"),
+            ("embed-threads", "2"),
+            ("embed-pooling", "mean"),
+            ("embed-max-tokens", "128"),
+        ] {
+            let s = settings(&[
+                ("embed-endpoint", "http://127.0.0.1:1/v1/embeddings"),
+                ("embed-model", "m"),
+                (key, text),
+            ]);
+            let error = s.check().unwrap_err().to_string();
+            assert!(error.starts_with(key), "{error}");
+        }
+        let error = Settings::default().set("embed-pooling", "max").unwrap_err();
+        assert!(error.starts_with("embed-pooling"), "{error}");
     }
 
     #[test]

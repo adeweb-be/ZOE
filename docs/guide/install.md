@@ -71,6 +71,31 @@ It writes two files, with the version of the workspace in their names:
 
 Both recipes need Linux x86-64. No recipe builds a release binary for macOS yet.
 
+## The ONNX provider
+
+The wheel and the binary embed texts through an endpoint by default (`embed-provider endpoint`): they link no ONNX runtime. The local ONNX provider (`embed-provider onnx`, ADR 0072) embeds in the process that holds the store, so no byte of a text leaves the machine. It is behind the build flag `onnx`. Give the word `onnx` after the directory:
+
+```sh
+just release binary target/dist onnx
+just release wheel target/wheels 3.13 onnx
+```
+
+The flag adds no native library and downloads nothing at build time: tract runs the graph, and the crate `tokenizers` reads the tokenizer, both in Rust. A build without the flag refuses `embed-provider onnx`, and the message names the flag. `just release` with no argument and the server image have no ONNX provider.
+
+The provider takes a model directory that you give: `embed-model-dir` names a directory that holds `model.onnx` and `tokenizer.json`, and can hold `config.json` and `1_Pooling/config.json`, as sentence-transformers writes them. ZOE ships no model and fetches nothing. For example, in `zope.conf`:
+
+```text
+<zoe>
+  path /var/lib/zoe/site
+  embed-provider onnx
+  embed-model multilingual-107m
+  embed-model-dir /var/lib/zoe/models/multilingual-107m
+  embed-threads 4
+</zoe>
+```
+
+`embed-model` is the model id that the policy of `zoe.vectors` lists. The open of the store checks the two files, and that `embed-max-tokens` (512 by default) is at most the positions that `config.json` gives; it loads nothing. The first call loads the model and logs the sha256 of `model.onnx` and of `tokenizer.json`. A call runs on at most `embed-threads` threads, which end with the call. The other keys of the provider are in [zope.conf sections](../reference/zope-conf.md) and [The zoe command](../reference/cli.md#zoe-serve).
+
 ### Install the binary on a host
 
 Copy the binary to `/usr/local/bin/zoe` and make it executable:

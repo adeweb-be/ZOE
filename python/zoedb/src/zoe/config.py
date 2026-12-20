@@ -36,7 +36,8 @@ The `embed-*` keys give the embedding provider of the store (ADR 0072,
 section 8). Without any of them, the store has no provider, and nothing is
 embedded. `zoe.Storage` checks them before the open of the store: keys that
 do not agree raise `ValueError`, and an endpoint off the loopback without
-`embed-remote` raises `StorageError`. ZConfig strips the spaces at the end
+`embed-remote` raises `StorageError`. `embed-provider onnx` needs a build of
+the extension with the feature `onnx`. ZConfig strips the spaces at the end
 of a value, so a prefix that ends with a space comes through the URI only.
 
 The `vector-*` keys give the vector index of the store (ADR 0073, section
@@ -265,8 +266,12 @@ EMBED_KEYS = {
     "embed-concurrency": count,
     "embed-timeout": positive_seconds,
     "embed-retries": count,
+    "embed-model-dir": stock_datatypes["string"],
+    "embed-threads": count,
+    "embed-pooling": stock_datatypes["string"],
     "embed-query-prefix": stock_datatypes["string"],
     "embed-passage-prefix": stock_datatypes["string"],
+    "embed-max-tokens": count,
     "embed-dimension": count,
 }
 
@@ -332,7 +337,7 @@ KEYS = {
 }
 
 # The keys of the embedding provider whose leading ~ is the home directory.
-EMBED_PATHS = ("embed-token-file", "embed-tls-ca")
+EMBED_PATHS = ("embed-token-file", "embed-tls-ca", "embed-model-dir")
 
 # The keys of the source of the wrapping key. `zoe.Storage` and `zoe
 # serve` read their twins, and `ZOE_ENCRYPTION_KEY`, themselves.

@@ -200,7 +200,7 @@ fn a_frame_limit_out_of_range_is_a_usage_error() {
 
 /// The keys of an embedding provider, each with a value that its syntax
 /// takes (ADR 0072, section 8).
-const EMBED_KEYS: [(&str, &str); 15] = [
+const EMBED_KEYS: [(&str, &str); 19] = [
     ("embed-provider", "endpoint"),
     ("embed-model", "model-a"),
     ("embed-endpoint", "http://127.0.0.1:9/v1/embeddings"),
@@ -213,8 +213,12 @@ const EMBED_KEYS: [(&str, &str); 15] = [
     ("embed-concurrency", "2"),
     ("embed-timeout", "10s"),
     ("embed-retries", "1"),
+    ("embed-model-dir", "models/model-a"),
+    ("embed-threads", "2"),
+    ("embed-pooling", "cls"),
     ("embed-query-prefix", "query: "),
     ("embed-passage-prefix", "passage: "),
+    ("embed-max-tokens", "128"),
     ("embed-dimension", "8"),
 ];
 
@@ -298,6 +302,22 @@ fn each_key_of_a_provider_reaches_the_server_from_each_face() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(stderr.contains(key), "{how} {key}: {stderr}");
         }
+    }
+}
+
+#[test]
+fn a_build_without_the_flag_refuses_the_onnx_provider() {
+    // The zoe binary of the tests has no feature onnx.
+    let keys = [
+        ("embed-provider", "onnx"),
+        ("embed-model", "model-a"),
+        ("embed-model-dir", "models/model-a"),
+    ];
+    for how in ["option", "twin", "file", "table"] {
+        let output = serve_with_keys("embed-onnx-flag", how, &keys);
+        assert_exit(&output, 2, &format!("{how} embed-provider onnx"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("feature onnx"), "{how}: {stderr}");
     }
 }
 
