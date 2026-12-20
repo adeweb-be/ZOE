@@ -9,6 +9,7 @@ Native retrieval: passages, embeddings, the `VectorIndex` trait and hybrid searc
 - `src/stub.rs`: `Stub`, the provider of `embed-provider stub`: a vector from the words of a text, in every build.
 - `src/onnx/`: the local ONNX provider of `embed-provider onnx` (ADR 0072, section 4). `mod.rs`, in every build: its defaults, `Pooling` and the refusal of a build without the feature `onnx`. `provider.rs`, behind the feature: `Onnx`, the check of the model directory at the open, the load at the first call, the tokenizer, the groups of a call on at most `embed-threads` threads, the pooling and the refusals. `Onnx::identity` reads the sha256 of both files for the follower. `graph.rs`, behind the feature: the graph on tract, one for each file and sha256 in the process.
 - `tests/data/onnx_model.py` writes the tiny model of `tests/onnx.rs` and its known answers, `tests/data/onnx_model.json`, with no code of the crate. Run it again after a change to it; the repository holds what it writes.
+- `tests/watch/mod.rs`: `watchdog`, the watch of a test that starts the thread of a holder or of a follower. A test that runs past its bound ends the process with the name of the test and the names of the threads that still run. `crates/zoe-server/tests/vectors_follow.rs` takes the file by its path. `tests/holder_stop.rs` checks that a stop of the holder ends its thread at each moment of a pass.
 - `src/metrics.rs`: `Counters`, the time of each call by role and the bytes of each request, for `zoe_embed_latency_seconds` and `zoe_vectors_remote_bytes_total`. The skins add the labels.
 - `src/policy.rs`: the policy of a catalog in the namespace `zoe.vectors` (`parse`) and its fingerprint (ADR 0071, section 2), and the name of the consumer of the follower of a model (`consumer`, `consumer_of` with the fingerprint of the provider, `is_consumer`).
 - `src/chunk.rs`: the cut `v1` (`passages`) and the cut of a type (`cut_of`, `of_policy`).
@@ -43,3 +44,5 @@ Native retrieval: passages, embeddings, the `VectorIndex` trait and hybrid searc
 - An encrypted store has no vector index and no `vectors/`.
 - The indexes of a store, their builds included, hold at most `vector-memory`. A load or a build that would pass it does not start; an upsert that would pass it stops the index at its tid.
 - A log line holds no text, no vector and no token. A log line of the follower holds no component either.
+- The thread of the index holder keeps at most one guard of the state of the holder (`Shared::lock`) at a time. It keeps none while it calls the opener or reads the store. So `Holder::stop` ends for a stop at each moment of a pass.
+- A test that starts the thread of a holder or of a follower calls `watchdog()` first, so a thread that does not stop fails the run.

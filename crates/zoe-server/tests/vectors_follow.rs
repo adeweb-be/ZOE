@@ -38,8 +38,13 @@ use zoe_vectors::chunk::passages;
 use zoe_vectors::stub::Stub;
 
 mod common;
+// The watch of the tests of `zoe-vectors`: a test past its bound ends the
+// process with the names of its threads.
+#[path = "../../zoe-vectors/tests/watch/mod.rs"]
+mod watch;
 
 use common::{Conn, Value, fresh_dir, open_store, p64, spawn_lock, u64_of};
+use watch::watchdog;
 
 /// The longest wait of a test for the server.
 const WAIT: Duration = Duration::from_secs(60);
@@ -332,6 +337,7 @@ fn reopen(path: &Path) -> Store {
 
 #[test]
 fn a_commit_gets_the_vectors_of_its_cut_under_the_key_of_its_delta() {
+    let _watch = watchdog();
     let dir = fresh_dir("vectors-commit");
     let path = dir.join("store");
     let catalog = prepare(&path, &policy(STUB), None);
@@ -356,6 +362,7 @@ fn a_commit_gets_the_vectors_of_its_cut_under_the_key_of_its_delta() {
 
 #[test]
 fn an_unindex_leaves_no_live_vector_of_its_rid() {
+    let _watch = watchdog();
     let dir = fresh_dir("vectors-unindex");
     let path = dir.join("store");
     let catalog = prepare(&path, &policy(STUB), None);
@@ -384,6 +391,7 @@ fn an_unindex_leaves_no_live_vector_of_its_rid() {
 
 #[test]
 fn a_restart_steps_from_the_position_and_leaves_no_text_without_vectors() {
+    let _watch = watchdog();
     let dir = fresh_dir("vectors-restart");
     let path = dir.join("store");
     let catalog = prepare(&path, &policy(STUB), None);
@@ -427,6 +435,7 @@ fn a_restart_steps_from_the_position_and_leaves_no_text_without_vectors() {
 
 #[test]
 fn a_change_of_the_policy_embeds_the_live_texts_again() {
+    let _watch = watchdog();
     let dir = fresh_dir("vectors-policy");
     let path = dir.join("store");
     let catalog = prepare(&path, &policy(STUB), None);
@@ -581,6 +590,7 @@ fn serve(stream: TcpStream, state: &(Mutex<GateState>, Condvar)) {
 
 #[test]
 fn the_lag_rises_under_the_commits_and_returns_to_0() {
+    let _watch = watchdog();
     let dir = fresh_dir("vectors-lag");
     let path = dir.join("store");
     let catalog = prepare(&path, &policy(GATE), None);
@@ -651,6 +661,7 @@ fn key() -> WrappingKey {
 
 #[test]
 fn an_encrypted_store_starts_no_follower() {
+    let _watch = watchdog();
     let dir = fresh_dir("vectors-encrypted");
     let path = dir.join("store");
     let key = key();
@@ -682,6 +693,7 @@ fn an_encrypted_store_starts_no_follower() {
 
 #[test]
 fn a_pack_during_the_follow_removes_no_delta_that_the_follower_did_not_pass() {
+    let _watch = watchdog();
     let dir = fresh_dir("vectors-pack");
     let path = dir.join("store");
     let catalog = prepare(&path, &policy(GATE), None);

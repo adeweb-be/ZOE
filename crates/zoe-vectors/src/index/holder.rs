@@ -907,12 +907,18 @@ fn run(shared: &Arc<Shared>) {
         if let Some(at) = last_step
             && at.elapsed() < STEP_EVERY
         {
-            let rest = STEP_EVERY - at.elapsed();
-            let inner = shared.lock();
+            let rest = STEP_EVERY.saturating_sub(at.elapsed());
+            // Keep one guard: a second lock of `inner` in this thread
+            // never returns.
+            let mut inner = shared.lock();
             if !inner.stop {
-                let _ = shared.changed.wait_timeout(inner, rest);
+                inner = shared
+                    .changed
+                    .wait_timeout(inner, rest)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
             }
-            shared.lock().dirty = true;
+            inner.dirty = true;
             continue;
         }
         let entries: Vec<Arc<Entry>> = shared.lock().entries.values().cloned().collect();
