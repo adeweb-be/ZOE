@@ -68,6 +68,15 @@ pub trait Catalogs: Send + Sync + 'static {
     /// Return at most `limit` pairs of the durable namespace `name`, in the
     /// byte order of the keys, from `start` (included).
     fn kv_scan(&self, name: &str, start: Option<&[u8]>, limit: u64) -> Result<Pairs, String>;
+
+    /// Embed the question `text` with the query provider of the model
+    /// `model` (ADR 0072, `Role::Query`), for the answer cache. Return
+    /// `None` when the store has no provider of that model. An error is
+    /// the reason, which never holds the text.
+    fn embed_question(&self, model: &str, text: &str) -> Option<Result<Vec<f32>, String>> {
+        let _ = (model, text);
+        None
+    }
 }
 
 /// The pairs of a scan of a namespace: each key with its value.
@@ -101,11 +110,11 @@ const SCAN: u64 = 1_000;
 /// The indexes that a tool reads.
 const SECURITY: &str = "allowedRolesAndUsers";
 const EFFECTIVE: &str = "effectiveRange";
-const UID: &str = "UID";
+pub(crate) const UID: &str = "UID";
 const PATH: &str = "path";
 const ID: &str = "getId";
 const GOPIP: &str = "getObjPositionInParent";
-const TEXT: &str = "SearchableText";
+pub(crate) const TEXT: &str = "SearchableText";
 
 /// The key of the order of a folder in its annotations.
 const ORDER: &str = "plone.folder.ordered.order";
@@ -133,7 +142,7 @@ const DOCUMENT_COLUMNS: [(&str, &str); 9] = [
 const CHILD_COLUMNS: [&str; 5] = ["Title", "portal_type", "review_state", "modified", "UID"];
 
 /// The most bytes of a query.
-const MAX_QUERY: usize = 4_096;
+pub(crate) const MAX_QUERY: usize = 4_096;
 
 /// The bounds and the default of `k` of `search` and `similar`.
 const RESULTS: (i64, i64, i64) = (1, 50, 10);
@@ -151,10 +160,10 @@ const MAX_ROWS: i64 = 100_000;
 const NO_CATALOG: &str = "the store has no registered catalog";
 const SEVERAL: &str =
     "the store has several catalogs: give the argument site, the path of the site";
-const CATALOG_FAILED: &str = "the catalog did not answer";
+pub(crate) const CATALOG_FAILED: &str = "the catalog did not answer";
 const VECTORS_FAILED: &str = "the vector side did not answer";
 const NO_POLICY: &str = "the catalog has no policy of vectors: use the mode bm25";
-const QUEUE_BEHIND: &str = "the indexing queue is behind";
+pub(crate) const QUEUE_BEHIND: &str = "the indexing queue is behind";
 const AFTER: &str = "as_of is after the last published tid";
 const HISTORY: &str = "this principal reads only the last published tid: give no as_of";
 
@@ -170,9 +179,9 @@ pub(crate) struct Answer {
 }
 
 /// An error of a tool, with the reason of a refusal.
-struct Fault {
-    text: String,
-    denied: Option<&'static str>,
+pub(crate) struct Fault {
+    pub(crate) text: String,
+    pub(crate) denied: Option<&'static str>,
 }
 
 impl From<String> for Fault {
@@ -345,7 +354,7 @@ pub(crate) fn tools(site: Option<bool>) -> Vec<Tool> {
 }
 
 /// Return a read-only tool.
-fn tool(name: &'static str, description: &'static str, schema: Value) -> Tool {
+pub(crate) fn tool(name: &'static str, description: &'static str, schema: Value) -> Tool {
     let Value::Object(schema) = schema else {
         unreachable!("a schema is an object")
     };
@@ -376,13 +385,13 @@ pub(crate) struct Call<'a> {
 
 /// The tids and the catalog of a call, and the paths of the indexing
 /// queue of the catalog.
-struct At {
-    catalog: Oid,
+pub(crate) struct At {
+    pub(crate) catalog: Oid,
     /// The last published tid at the call.
-    latest: Tid,
+    pub(crate) latest: Tid,
     /// The tid of the call.
-    tid: Tid,
-    queue: Vec<String>,
+    pub(crate) tid: Tid,
+    pub(crate) queue: Vec<String>,
 }
 
 impl At {
@@ -393,7 +402,7 @@ impl At {
 
     /// Tell if `path` is at or below the path of an operation of the
     /// indexing queue.
-    fn queued(&self, path: &str) -> bool {
+    pub(crate) fn queued(&self, path: &str) -> bool {
         self.queue.iter().any(|q| {
             let q = q.trim_end_matches('/');
             path == q
@@ -405,19 +414,19 @@ impl At {
 }
 
 /// A plan of a tool, before its columns.
-struct Plan {
+pub(crate) struct Plan {
     clauses: Vec<Mp>,
     /// The order clause: the GopipIndex, the oid of the order and the path
     /// of the folder.
     order: Option<(Oid, String)>,
     b_start: i64,
-    b_size: Option<i64>,
-    rn: i64,
+    pub(crate) b_size: Option<i64>,
+    pub(crate) rn: i64,
 }
 
 impl Plan {
     /// The plan of `clauses`, with no sort, the first `rows` rows.
-    fn first(clauses: Vec<Mp>, rows: i64) -> Self {
+    pub(crate) fn first(clauses: Vec<Mp>, rows: i64) -> Self {
         Plan {
             clauses,
             order: None,
@@ -457,7 +466,7 @@ impl Plan {
 }
 
 /// A reply of the mirror.
-struct Reply {
+pub(crate) struct Reply {
     rids: Vec<i32>,
     actual: Option<u64>,
     paths: Vec<Option<String>>,
@@ -470,9 +479,9 @@ struct Reply {
 /// A row of a reply: its rid, its path, its place in the reply and its
 /// cells, `None` for a cell that the reply does not give.
 #[derive(Clone)]
-struct Row {
-    rid: i32,
-    path: String,
+pub(crate) struct Row {
+    pub(crate) rid: i32,
+    pub(crate) path: String,
     slot: usize,
     cells: Vec<Option<Mp>>,
 }
@@ -487,7 +496,7 @@ impl Row {
     }
 
     /// The text of the cell `i`, when it is a str.
-    fn text(&self, i: usize) -> Option<String> {
+    pub(crate) fn text(&self, i: usize) -> Option<String> {
         match self.cells.get(i) {
             Some(Some(Mp::String(text))) => text.as_str().map(str::to_owned),
             _ => None,
@@ -527,7 +536,7 @@ impl Call<'_> {
 
     /// Log `why`, the text of a failure of the catalog, and return the
     /// error of the agent.
-    fn failed(&self, reason: &str, why: &str, text: &str) -> Fault {
+    pub(crate) fn failed(&self, reason: &str, why: &str, text: &str) -> Fault {
         tracing::warn!(
             tool = self.tool,
             reason,
@@ -994,7 +1003,7 @@ impl Call<'_> {
     /// reply and its rows. When a row of the reply is nil, ask for each
     /// column alone, so that a missing column or a cell of another type
     /// leaves only its own cell empty.
-    fn rows(
+    pub(crate) fn rows(
         &self,
         at: &At,
         plan: &Plan,
@@ -1076,7 +1085,7 @@ impl Call<'_> {
 
     /// The clauses of the principal: its tokens on `allowedRolesAndUsers`,
     /// and `effectiveRange` now unless it sees inactive content.
-    fn principal_clauses(&self) -> Vec<Mp> {
+    pub(crate) fn principal_clauses(&self) -> Vec<Mp> {
         let tokens: Vec<&str> = self.principal.tokens().iter().map(String::as_str).collect();
         let mut clauses = vec![keys_clause(SECURITY, &tokens)];
         if !self.principal.sees_inactive() {
@@ -1091,7 +1100,7 @@ impl Call<'_> {
 
     /// Return the tids and the catalog of a call with `args`, and the
     /// indexing queue of the catalog.
-    fn at(&self, args: &Args<'_>) -> Result<At, Fault> {
+    pub(crate) fn at(&self, args: &Args<'_>) -> Result<At, Fault> {
         let latest = self
             .catalogs
             .published()
@@ -1184,7 +1193,7 @@ impl Call<'_> {
     }
 
     /// Return the policy of the vectors of `catalog`, or `None`.
-    fn policy(&self, catalog: Oid) -> Result<Option<Policy>, Fault> {
+    pub(crate) fn policy(&self, catalog: Oid) -> Result<Option<Policy>, Fault> {
         let value = self
             .catalogs
             .kv_get(policy::NAMESPACE, &catalog.0.to_be_bytes())
@@ -1299,14 +1308,14 @@ fn has_vector(plan: &Plan) -> bool {
 }
 
 /// The arguments of a call.
-struct Args<'a> {
+pub(crate) struct Args<'a> {
     arguments: &'a JsonObject,
 }
 
 impl<'a> Args<'a> {
     /// The arguments `arguments` of a tool whose arguments are `known`.
     /// Another argument is an error.
-    fn new(arguments: &'a JsonObject, known: &[&str]) -> Result<Self, Fault> {
+    pub(crate) fn new(arguments: &'a JsonObject, known: &[&str]) -> Result<Self, Fault> {
         if let Some(other) = arguments.keys().find(|key| !known.contains(&key.as_str())) {
             return Err(Fault::from(format!(
                 "unknown argument {other}; the arguments are {}",
@@ -1317,7 +1326,7 @@ impl<'a> Args<'a> {
     }
 
     /// The string `key`, or `None`.
-    fn string(&self, key: &str) -> Result<Option<String>, Fault> {
+    pub(crate) fn string(&self, key: &str) -> Result<Option<String>, Fault> {
         match self.arguments.get(key) {
             None | Some(Value::Null) => Ok(None),
             Some(Value::String(text)) => Ok(Some(text.clone())),
@@ -1436,7 +1445,7 @@ fn parent_of(path: &str) -> &str {
 }
 
 /// The tid after `tid`: the exclusive tid of a read as of `tid`.
-fn next(tid: Tid) -> Tid {
+pub(crate) fn next(tid: Tid) -> Tid {
     Tid(tid.0.saturating_add(1))
 }
 
@@ -1472,7 +1481,7 @@ fn words_held(text: &str, words: &BTreeSet<&str>) -> usize {
 }
 
 /// The clause `v` of the values `values` on `index`, any of them.
-fn keys_clause(index: &str, values: &[&str]) -> Mp {
+pub(crate) fn keys_clause(index: &str, values: &[&str]) -> Mp {
     map(vec![
         ("k", s("v")),
         ("i", s(index)),

@@ -26,7 +26,7 @@
 //! a client CA, because the tools give decoded object state: a client
 //! without a certificate that the CA verifies fails its handshake. A
 //! certificate of the read-only client CA gets the same tools as one of
-//! the client CA: every tool is read-only.
+//! the client CA: no tool writes the store.
 //!
 //! At most `SESSIONS` sessions run at once, and at most `CONNECTIONS`
 //! connections are open: the accept loop waits for a free place before it
@@ -49,6 +49,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use zoe_catalog::{Wire, encode_reply, split_text, split_vector};
 use zoe_core::{Flavour, Oid, Store, Tid};
 use zoe_mcp::{Catalogs, Http, HttpSettings, Observer, OpenStorage, Pairs, Principal};
+use zoe_vectors::Provider;
 
 use super::Error;
 use crate::feed::tail::Tails;
@@ -102,9 +103,42 @@ impl Observer for Counts {
     }
 
     fn denied(&self, storage: &str, reason: &str) {
-        if let Some((_, metrics)) = self.storages.iter().find(|(name, _)| name == storage) {
+        if let Some(metrics) = self.metrics(storage) {
             metrics.add_mcp_denied(reason);
         }
+    }
+
+    fn answered(&self, storage: &str, outcome: &str) {
+        if let Some(metrics) = self.metrics(storage) {
+            metrics.add_mcp_answer(outcome);
+        }
+    }
+
+    fn answers_dropped(&self, storage: &str, entries: u64) {
+        if let Some(metrics) = self.metrics(storage) {
+            metrics
+                .mcp_answers_dropped
+                .fetch_add(entries, Ordering::Relaxed);
+        }
+    }
+
+    fn answers_held(&self, storage: &str, entries: u64, bytes: u64) {
+        if let Some(metrics) = self.metrics(storage) {
+            metrics
+                .mcp_answers_entries
+                .store(entries, Ordering::Relaxed);
+            metrics.mcp_answers_bytes.store(bytes, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Counts {
+    /// Return the metrics of the storage `storage`.
+    fn metrics(&self, storage: &str) -> Option<&Metrics> {
+        self.storages
+            .iter()
+            .find(|(name, _)| name == storage)
+            .map(|(_, metrics)| &**metrics)
     }
 }
 
@@ -172,12 +206,24 @@ impl Catalogs for Hosted {
             .kv_scan(Flavour::Durable, name, start, None, limit)
             .map_err(|e| e.to_string())
     }
+
+    fn embed_question(&self, model: &str, text: &str) -> Option<Result<Vec<f32>, String>> {
+        let embedder = self.0.embedder.as_deref()?;
+        (embedder.model() == model).then(|| zoe_vectors::embed_query(embedder, text))
+    }
 }
 
 /// Return the MCP server of the storages of `exported`, in their order.
 /// Take any `Host` header when `loopback` is false: the client CA then
-/// guards the listener. With `principal`, each session runs as it.
-pub(super) fn http(exported: Vec<Exported>, loopback: bool, principal: Option<Principal>) -> Http {
+/// guards the listener. With `principal`, each session runs as it, and
+/// each storage with a catalog gets an answer cache of at most
+/// `answers_memory` bytes, when it is above 0.
+pub(super) fn http(
+    exported: Vec<Exported>,
+    loopback: bool,
+    principal: Option<Principal>,
+    answers_memory: usize,
+) -> Http {
     let open = exported
         .iter()
         .map(|storage| OpenStorage {
@@ -201,20 +247,23 @@ pub(super) fn http(exported: Vec<Exported>, loopback: bool, principal: Option<Pr
             any_host: !loopback,
             observer: Some(Arc::new(counts)),
             principal,
+            answers_memory,
         },
     )
 }
 
-/// Accept the clients of the listener until `stopping` tells that the
-/// server stops. Then end the sessions of `http` and drop the listener.
-/// With `tls`, each connection starts with the TLS handshake. At most
-/// `CONNECTIONS` connections are open at once.
+/// Start the followers of the answer caches of `http`. Then accept the
+/// clients of the listener until `stopping` tells that the server stops.
+/// Then end the sessions and the followers of `http` and drop the
+/// listener. With `tls`, each connection starts with the TLS handshake. At
+/// most `CONNECTIONS` connections are open at once.
 pub(super) async fn serve(
     listener: TcpListener,
     http: Arc<Http>,
     tls: Option<Arc<Tls>>,
     mut stopping: Stopping,
 ) {
+    http.follow();
     let places = Arc::new(Semaphore::new(CONNECTIONS));
     loop {
         let place = tokio::select! {
@@ -258,7 +307,7 @@ async fn connection(
         return;
     };
     match tokio::time::timeout(HANDSHAKE, tls.accept(stream)).await {
-        // Every tool is read-only, so a read-only certificate gets them all.
+        // No tool writes the store, so a read-only certificate gets them all.
         Ok(Ok((stream, _read_only))) => http.serve_connection(stream).await,
         Ok(Err(error)) => {
             tracing::warn!(client = %peer, "MCP: the TLS handshake failed: {error}");
