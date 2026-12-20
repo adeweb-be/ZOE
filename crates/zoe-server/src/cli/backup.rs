@@ -89,6 +89,7 @@ fn write_report(out: &mut dyn Write, path: &Path, to: &Path, report: &Backup) ->
             ("deltas", &report.deltas),
             ("marks", &report.marks),
             ("kept", &report.kept),
+            ("vectors", &report.vectors),
         ],
     )
 }
@@ -113,6 +114,7 @@ mod tests {
             deltas: 2,
             marks: 0,
             kept: 0,
+            vectors: 3,
         }
     }
 
@@ -127,6 +129,7 @@ mod tests {
         let full = text(&report(Some("dumps/a.zoedump"), 0));
         assert!(full.contains("dumps/a.zoedump (full)\n"), "{full}");
         assert!(full.contains("  blobs         1 (10 bytes)\n"), "{full}");
+        assert!(full.contains("  vectors       3\n"), "{full}");
         let incremental = text(&report(Some("dumps/b.zoedump"), 5));
         assert!(incremental.contains("(incremental)\n"), "{incremental}");
     }

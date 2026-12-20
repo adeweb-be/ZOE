@@ -204,6 +204,8 @@ fn backup_to_json(check: &BackupCheck) -> Value {
         "deltas": restored.deltas,
         "marks": restored.marks,
         "kept": restored.kept,
+        "vectors": restored.vectors,
+        "vectors_left_out": restored.vectors_left_out,
         "differences": check.differences,
     })
 }
@@ -242,6 +244,7 @@ fn write_backup_text(
             ("deltas", &restored.deltas),
             ("marks", &restored.marks),
             ("kept", &restored.kept),
+            ("vectors", &restored.vectors),
         ],
     )?;
     writeln!(out, "Differences: {}", check.differences.len())?;
@@ -758,6 +761,8 @@ mod tests {
                 deltas: 0,
                 marks: 0,
                 kept: 0,
+                vectors: 0,
+                vectors_left_out: 0,
                 last_tid: Tid(0x10),
             },
             differences: vec!["the store lacks transaction 0x0000000000000010".to_owned()],

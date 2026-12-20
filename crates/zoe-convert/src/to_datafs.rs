@@ -83,7 +83,8 @@ const BUSHY: &[u8] = b"bushy";
 /// outbox out too, and `Report.messages` counts the messages that a live
 /// consumer did not pass. It leaves the marks and the kept revisions out,
 /// and `Report.marks` and `Report.kept` count them. It leaves the
-/// retention windows out, and `Report.windows` counts them.
+/// retention windows out, and `Report.windows` counts them. It leaves the
+/// vectors of the text deltas out, and `Report.vectors` counts them.
 pub fn to_datafs(source: &Store, data_fs: &Path, blob_dir: &Path) -> Result<Report, Error> {
     let _lock = lock(&sibling(data_fs, LOCK_SUFFIX)?)?;
     let temp = sibling(data_fs, TEMP_SUFFIX)?;
@@ -380,8 +381,15 @@ fn verify(
         report.records += txn.records.len() as u64;
         report.last_tid = txn.tid;
         // The deltas of the transaction stay out of the file. The read
-        // gives their keys only, never a text.
-        report.deltas += store.text_changed(Tid(txn.tid.0 - 1), txn.tid)?.len() as u64;
+        // gives their keys only, never a text. Their vectors stay out too.
+        let deltas = store.text_changed(Tid(txn.tid.0 - 1), txn.tid)?;
+        report.deltas += deltas.len() as u64;
+        for delta in &deltas {
+            if let Some(rid) = delta.rid {
+                let models = store.delta_vectors(delta.catalog, &delta.index, rid, delta.tid)?;
+                report.vectors += models.iter().map(|m| m.rows.len() as u64).sum::<u64>();
+            }
+        }
 
         for record in txn.records.iter().filter(|record| record.data.is_some()) {
             let (oid, tid) = (record.oid, txn.tid);

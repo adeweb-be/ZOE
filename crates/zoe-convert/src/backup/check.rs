@@ -9,7 +9,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zoe_core::crypt::WrappingKey;
-use zoe_core::{DurableRow, Oid, Options, Store, TextChange, TextDelta, Tid, TxnInfo, ZoeError};
+use zoe_core::{
+    DeltaVectors, DurableRow, Oid, Options, Store, TextChange, TextDelta, Tid, TxnInfo, ZoeError,
+};
 
 use super::chain::chain;
 use super::restore::{Restored, restore_with};
@@ -77,6 +79,15 @@ pub struct BackupCheck {
 /// record of the catalog: a pack with garbage collection removed the
 /// catalog. A difference names the catalog, the index, the rid and the
 /// tid of a delta, never its text.
+///
+/// The rows of the vectors of each text delta of the dumps (ADR 0071,
+/// section 10) must be the same in the store, byte for byte, for each
+/// model, unless the store lacks the delta, or holds other passages or
+/// another encoding for that delta and model: the follower embedded the
+/// text again. A row of the store that the dumps lack is no difference.
+/// A difference names the delta and the model, never a text or a
+/// component. A copy with a key is an encrypted store, which holds no
+/// vector, so then the call compares none.
 ///
 /// A dump that does not restore fails the call with its error, and an
 /// open that fails fails the call with the error of `open`. The call
@@ -415,8 +426,13 @@ fn compare_deltas(
             }
         }
         match ours.next_if(|delta| delta_order(delta) == delta_order(&dumped)) {
-            Some(delta) if delta == dumped => {}
-            Some(delta) => problems.push(format!("{}: the delta differs", delta_name(&delta, tid))),
+            Some(delta) => {
+                if delta != dumped {
+                    problems.push(format!("{}: the delta differs", delta_name(&delta, tid)));
+                }
+                compare_vectors(store, copy, &dumped, tid, problems)?;
+            }
+            // A pack removed the delta with its vectors.
             None if packed => {}
             None => problems.push(format!(
                 "{}: the store lacks the delta",
@@ -429,6 +445,58 @@ fn compare_deltas(
             "{}: the store has a delta that the dumps do not have",
             delta_name(&delta, tid)
         ));
+    }
+    Ok(())
+}
+
+/// Compare the vectors of the text delta `dumped` at `tid` of `copy` with
+/// those of the same delta in `store`, which holds it. Each model of the
+/// delta in `copy` must have the same rows in `store`, byte for byte. Rows
+/// of the model in `store` with other passages or another encoding are no
+/// difference: the follower embeds a text again only when its rows do not
+/// have the offsets of its cut and the encoding of its policy (ADR 0071,
+/// section 6). A model or a row that only `store` has is no difference.
+fn compare_vectors(
+    store: &Store,
+    copy: &Store,
+    dumped: &TextDelta,
+    tid: Tid,
+    problems: &mut Problems,
+) -> Result<(), Error> {
+    let (Some(rid), Some(_)) = (dumped.rid, &dumped.text) else {
+        return Ok(());
+    };
+    let theirs = copy.delta_vectors(dumped.catalog, &dumped.index, rid, tid)?;
+    if theirs.is_empty() {
+        return Ok(());
+    }
+    let name = delta_name(dumped, tid);
+    let ours = match store.delta_vectors(dumped.catalog, &dumped.index, rid, tid) {
+        Ok(ours) => ours,
+        Err(error) => {
+            problems.push(format!("{name}: the vectors: {error}"));
+            return Ok(());
+        }
+    };
+    // The offsets and the encoding of each row: a put of the follower
+    // changes one of them.
+    let passages = |model: &DeltaVectors| -> Vec<_> {
+        model
+            .rows
+            .iter()
+            .map(|row| (row.start, row.end, row.encoding))
+            .collect()
+    };
+    for model in &theirs {
+        let id = &model.model;
+        match ours.iter().find(|ours| ours.model == *id) {
+            Some(mine) if mine.rows == model.rows => {}
+            Some(mine) if passages(mine) != passages(model) => {}
+            Some(_) => problems.push(format!("{name}: the vectors of model {id:?} differ")),
+            None => problems.push(format!(
+                "{name}: the store lacks the vectors of model {id:?}"
+            )),
+        }
     }
     Ok(())
 }
