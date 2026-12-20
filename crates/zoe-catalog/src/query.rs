@@ -469,7 +469,11 @@ impl<'a> View<'a> {
     /// plan with no clause: the rows that a text clause and a vector clause
     /// search.
     #[cfg(feature = "text")]
-    pub(crate) fn rows_of(&self, plan: &Plan, trace: &mut Trace) -> Result<RoaringBitmap, Fallback> {
+    pub(crate) fn rows_of(
+        &self,
+        plan: &Plan,
+        trace: &mut Trace,
+    ) -> Result<RoaringBitmap, Fallback> {
         Ok(match self.result_set(plan, trace)? {
             Some(rs) => rs,
             None => self.all_rows(),

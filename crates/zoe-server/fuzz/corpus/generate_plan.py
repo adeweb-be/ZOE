@@ -78,8 +78,16 @@ def text(index, query, languages=None, cleared=(), staged=(), settings=None):
     }
 
 
-def vector(mode, query=None, seed=None, index=None, depth=None, passages=None,
-           constant=None, staged=None):
+def vector(
+    mode,
+    query=None,
+    seed=None,
+    index=None,
+    depth=None,
+    passages=None,
+    constant=None,
+    staged=None,
+):
     return {
         "k": "e",
         "i": index,
@@ -182,7 +190,10 @@ SEEDS = {
                 seed=-7,
                 index="SearchableText",
                 depth=1000,
-                staged=[["SearchableText", 7, "en", "alpha"], ["SearchableText", 9, "", None]],
+                staged=[
+                    ["SearchableText", 7, "en", "alpha"],
+                    ["SearchableText", 9, "", None],
+                ],
             ),
         ],
         sort=[["sortable_title", False]],
@@ -207,7 +218,9 @@ SEEDS = {
     "vector-bad-mode": plan(
         [text("Title", node("atom", w=["alpha"])), vector("vector", query="alpha")]
     ),
-    "vector-out-of-range": plan([vector("vector", query="alpha", depth=1001, passages=17)]),
+    "vector-out-of-range": plan(
+        [vector("vector", query="alpha", depth=1001, passages=17)]
+    ),
     "vector-seed-and-query": plan([vector("vector", query="alpha", seed=3)]),
     "unknown-kind": plan([{"k": "x-unknown", "i": "getObjPositionInParent", "q": [1]}]),
     "unknown-key": {**plan([keys("getId", ["a"])]), "o": [["getId", 1]]},

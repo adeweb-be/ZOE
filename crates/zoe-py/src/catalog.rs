@@ -585,7 +585,11 @@ pub(crate) fn reply_of_value<'py>(
                 )?;
             }
             ("pd", Value::Integer(n)) => {
-                out.set_item(key, n.as_u64().ok_or_else(|| bad("a pending count that is not a u64"))?)?;
+                out.set_item(
+                    key,
+                    n.as_u64()
+                        .ok_or_else(|| bad("a pending count that is not a u64"))?,
+                )?;
             }
             ("ps", Value::Array(items)) => out.set_item("ps", passages_of_value(py, items)?)?,
             ("tid" | "r" | "n" | "a" | "rows" | "paths" | "f" | "why" | "vx" | "pd" | "ps", _) => {
@@ -614,7 +618,11 @@ fn passages_of_value<'py>(
 ) -> PyResult<Bound<'py, PyList>> {
     use rmpv::Value;
     let bad = || PyValueError::new_err("a catalog reply with a passage of another form");
-    let int = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(bad);
+    let int = |v: &Value| {
+        v.as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(bad)
+    };
     let list = PyList::empty(py);
     for found in items {
         let Value::Array(found) = found else {
@@ -630,7 +638,11 @@ fn passages_of_value<'py>(
             };
             let score = match score {
                 Value::Nil => None,
-                v => Some(v.as_i64().and_then(|n| i32::try_from(n).ok()).ok_or_else(bad)?),
+                v => Some(
+                    v.as_i64()
+                        .and_then(|n| i32::try_from(n).ok())
+                        .ok_or_else(bad)?,
+                ),
             };
             out.append((
                 index.as_str().ok_or_else(bad)?,

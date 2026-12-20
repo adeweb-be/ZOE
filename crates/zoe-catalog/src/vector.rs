@@ -146,7 +146,9 @@ fn ranged(v: &Wire, name: &str, low: i64, high: i64) -> Result<Option<i64>, Stri
     match v {
         Wire::Nil => Ok(None),
         Wire::Int(n) if (low..=high).contains(n) => Ok(Some(*n)),
-        Wire::Int(_) => bad(format!("{name} of a vector clause is not in {low} to {high}")),
+        Wire::Int(_) => bad(format!(
+            "{name} of a vector clause is not in {low} to {high}"
+        )),
         _ => bad(format!("{name} of a vector clause is not an int or nil")),
     }
 }
@@ -241,12 +243,16 @@ pub fn decode_clause(wire: &Wire, has_text: bool) -> Result<VectorClause, String
     let (q, seed) = (clause.query.is_some(), clause.seed.is_some());
     match mode {
         Mode::Vector if has_text => bad("a vector clause of the mode vector with a text clause"),
-        Mode::Vector if q == seed => bad("a vector clause of the mode vector without exactly one of q and seed"),
+        Mode::Vector if q == seed => {
+            bad("a vector clause of the mode vector without exactly one of q and seed")
+        }
         Mode::Hybrid | Mode::Bm25 if !has_text => bad(format!(
             "a vector clause of the mode {} without a text clause",
             mode.name()
         )),
-        _ if seed && mode != Mode::Vector => bad("a seed in a vector clause of another mode than vector"),
+        _ if seed && mode != Mode::Vector => {
+            bad("a seed in a vector clause of another mode than vector")
+        }
         Mode::Hybrid if !q => bad("a vector clause of the mode hybrid without q"),
         Mode::Bm25 if q => bad("a vector clause of the mode bm25 with q"),
         _ => Ok(clause),
@@ -535,7 +541,9 @@ pub(crate) fn answer(
 ) -> Result<Reply, Fallback> {
     match (clause.mode, text) {
         (Mode::Bm25, Some(text)) => bm25(view, plan, columns, text, clause, sides, search),
-        (Mode::Hybrid, Some(text)) => ranked(view, plan, columns, Some(text), clause, sides, search),
+        (Mode::Hybrid, Some(text)) => {
+            ranked(view, plan, columns, Some(text), clause, sides, search)
+        }
         (Mode::Vector, None) => ranked(view, plan, columns, None, clause, sides, search),
         _ => Err(Fallback::new(
             Reason::Plan,
@@ -699,8 +707,19 @@ fn ranked(
     let side = vector_side(view, plan, clause, sides, &policy, &index, &keys, &staged);
     let (vector_hits, pending, vx, query) = match side {
         Ok(side) => (side.hits, Some(side.pending), None, Some(side.query)),
-        Err(e) if hybrid && matches!(e.error.kind, TextErrorKind::Unavailable | TextErrorKind::Lag) => {
-            (Vec::new(), None, Some(e.error.kind.name().to_owned()), e.query)
+        Err(e)
+            if hybrid
+                && matches!(
+                    e.error.kind,
+                    TextErrorKind::Unavailable | TextErrorKind::Lag
+                ) =>
+        {
+            (
+                Vec::new(),
+                None,
+                Some(e.error.kind.name().to_owned()),
+                e.query,
+            )
         }
         Err(e) => return Ok(error_reply(e.error)),
     };
@@ -712,7 +731,10 @@ fn ranked(
             .map(|(rid, score)| (rid, nano(score)))
             .collect()
     } else {
-        vector_hits.iter().map(|h| (h.rid, micro(h.score))).collect()
+        vector_hits
+            .iter()
+            .map(|h| (h.rid, micro(h.score)))
+            .collect()
     };
     let mut reply = if plan.sort.is_empty() {
         let b_start = plan.b_start.max(0) as usize;
@@ -817,7 +839,13 @@ fn rid_passages(
                 .iter()
                 .take(keep)
                 .filter_map(|p| {
-                    passage(index, p.n, (p.start, p.end), Some(micro(p.score)), &live.text)
+                    passage(
+                        index,
+                        p.n,
+                        (p.start, p.end),
+                        Some(micro(p.score)),
+                        &live.text,
+                    )
                 })
                 .collect());
         }
@@ -827,7 +855,9 @@ fn rid_passages(
             .store
             .text_before(oid, index, rid, Tid(sides.tid))
             .map_err(|e| store_error(&e))?;
-        return Ok(live.map_or_else(Vec::new, |l| cut_passages(view, policy, index, rid, &l.text, keep)));
+        return Ok(live.map_or_else(Vec::new, |l| {
+            cut_passages(view, policy, index, rid, &l.text, keep)
+        }));
     };
     let live = live::read(sides.store, sides.catalog, index, model, rid, sides.tid)
         .map_err(|e| store_error(&e))?;
@@ -880,7 +910,7 @@ fn vector_side(
     keys: &RoaringBitmap,
     staged: &StagedTexts<'_>,
 ) -> Result<Side, SideError> {
-    use TextErrorKind::{Unavailable, NoVector};
+    use TextErrorKind::{NoVector, Unavailable};
     let store = sides.store;
     let policy = match policy {
         Ok(Some(p)) => p,
@@ -1055,7 +1085,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!((c.depth, c.passages, c.constant), (1000, 16, 1));
-        assert!(decode_clause(&clause(vec![("m", s("vector")), ("seed", Wire::Int(-3))]), false).is_ok());
+        assert!(
+            decode_clause(
+                &clause(vec![("m", s("vector")), ("seed", Wire::Int(-3))]),
+                false
+            )
+            .is_ok()
+        );
         assert!(decode_clause(&clause(vec![("m", s("bm25")), ("ps", Wire::Int(3))]), true).is_ok());
     }
 
@@ -1079,11 +1115,17 @@ mod tests {
             (vec![("m", s("vector")), q(), ("ps", Wire::Int(17))], false),
             (vec![("m", s("vector")), q(), ("c", Wire::Int(0))], false),
             (vec![("m", s("vector")), q(), ("x", Wire::Nil)], false),
-            (vec![("m", s("vector")), ("seed", Wire::Int(1 << 40))], false),
+            (
+                vec![("m", s("vector")), ("seed", Wire::Int(1 << 40))],
+                false,
+            ),
             (vec![("m", s("vector")), q(), ("i", s(""))], false),
             (vec![("m", s("vector")), q(), ("st", s("x"))], false),
         ] {
-            assert!(decode_clause(&clause(items.clone()), has_text).is_err(), "{items:?}");
+            assert!(
+                decode_clause(&clause(items.clone()), has_text).is_err(),
+                "{items:?}"
+            );
         }
     }
 

@@ -587,7 +587,9 @@ impl Mirrors {
         kinds: &[ClauseKind],
         overlay: Option<&[(u64, Vec<u8>)]>,
     ) -> Result<Reply, Fallback> {
-        self.query_full(catalog, tid, plan, columns, kinds, overlay, None, None, None)
+        self.query_full(
+            catalog, tid, plan, columns, kinds, overlay, None, None, None,
+        )
     }
 
     /// Answers a plan as `query_typed` does, with the order clause `order`
@@ -603,7 +605,9 @@ impl Mirrors {
         overlay: Option<&[(u64, Vec<u8>)]>,
         order: Option<&Order>,
     ) -> Result<Reply, Fallback> {
-        self.query_full(catalog, tid, plan, columns, kinds, overlay, None, None, order)
+        self.query_full(
+            catalog, tid, plan, columns, kinds, overlay, None, None, order,
+        )
     }
 
     /// Answers a plan as `query_ordered` does, with the text clause `text`
@@ -621,7 +625,9 @@ impl Mirrors {
         text: Option<&crate::text::TextClause>,
         order: Option<&Order>,
     ) -> Result<Reply, Fallback> {
-        self.query_full(catalog, tid, plan, columns, kinds, overlay, text, None, order)
+        self.query_full(
+            catalog, tid, plan, columns, kinds, overlay, text, None, order,
+        )
     }
 
     /// Answers a plan as `query_with_text` does, with the vector clause
@@ -641,7 +647,9 @@ impl Mirrors {
         vector: Option<&crate::vector::VectorClause>,
         order: Option<&Order>,
     ) -> Result<Reply, Fallback> {
-        self.query_full(catalog, tid, plan, columns, kinds, overlay, text, vector, order)
+        self.query_full(
+            catalog, tid, plan, columns, kinds, overlay, text, vector, order,
+        )
     }
 
     /// Answers a plan as `query_typed` does, with its text clause `text`,
@@ -1004,7 +1012,9 @@ impl Mirrors {
                     };
                     crate::text::engine::run_in(texts, store, &query, Some(filter)).map(|a| a.found)
                 }
-                None => Err(crate::text::Failure::unavailable("the plan has no text clause")),
+                None => Err(crate::text::Failure::unavailable(
+                    "the plan has no text clause",
+                )),
             },
         )
     }

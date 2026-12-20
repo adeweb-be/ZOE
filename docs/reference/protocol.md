@@ -83,6 +83,21 @@ A plan can hold the order clause `"o": {"i": index, "oid": oid, "p": path}` with
 
 A plan can hold one text clause, `{"k": "t", "i": index, "q": node, "lg": [language...] | nil, "cl": [index...], "st": [[index, rid, language, text | nil]...], "set": settings | nil}` (ADR 0060, section 12). The mirror runs the other clauses first and gives their rids to the text index of the catalog. With no sort, the reply gets `sc`, the integer score of each rid of `r` as a signed 32-bit big-endian int in one bin, in the order of the scores, then of the rids descending; each other clause adds 1 to the score. With a sort, the hits are a set in the order of the sort, and the reply has no `sc`. When the text clause fails, the reply is `{"tid", "e", "why"}`, with `e` one of `unavailable`, `packed`, `cleared`, `corrupt` and `too_large`. A text clause of another form fails the call with `ValueError`. In the mode `compat`, the clause gives the rids, the order, the counts and the scores of ZCTextIndex with the lexicon `plone_lexicon` of Plone 6.1, and reads its index alone.
 
+A plan can hold one vector clause (ADR 0073, section 6), with no extension of its own:
+
+```text
+{"k": "e", "i": index | nil, "q": text | nil, "seed": rid | nil,
+ "m": "vector" | "hybrid" | "bm25", "n": depth | nil,
+ "ps": passages | nil, "c": constant | nil, "st": [staged...] | nil}
+```
+
+- `i` is the text index of the passages, the first index of the policy in `zoe.vectors` when nil. `q` is the text of the query, which the server embeds with the provider of the store; `seed` is a rid, whose live vectors give the query vector, and which is never a hit.
+- The mode `vector` has exactly one of `q` and `seed`, and no text clause; `hybrid` has `q` and a text clause; `bm25` has a text clause and neither `q` nor `seed`. `n` is the depth of each list, 1 to 1,000 (100 by default); `ps` the most passages of each rid, 0 to 16 (0 by default); `c` the constant of the fusion, 1 to 1,000 (60 by default). `st` holds the staged texts of a plan with no text clause, as the text clause holds them. A clause of another form, and two vector clauses, give the reason `plan`.
+- The other clauses run first: their rows are the prefilter of the vectors and the filter of the text clause, so no row that they refuse comes in the reply.
+- With no sort, `r` comes by score, then rid descending, and `sc` holds the cosine times 10^6 (`vector`), the fused score times 10^9 (`hybrid`: the sum of 1 / (c + rank) over the first `n` hits of each list), or the score of the text clause (`bm25`). With a sort, the hits are a set in the order of the sort, and the reply has no `sc`.
+- The reply also gets `ps`, when the clause asks for passages: for each of the first `rn` rids of `r`, a list of passages `[index, number, start, end, score | nil, text]`, best first, each the slice `start..end` (byte offsets) of the live text of its rid at the snapshot, with its cosine times 10^6, or nil for a passage of the cut of the policy; `pd`, the count of the texts that wait for their vectors, in the modes `vector` and `hybrid`; and `vx`, `unavailable` or `lag`, when the mode `hybrid` gives the text side alone because the vector side failed.
+- The error form gains `lag` (more than 10,000 replaced rids inside the prefilter), `no_vector` (a seed with no live text with vectors) and `unsupported`. In the mode `vector`, a failure of the vector side (no policy, no index, no provider, a provider that fails, is busy or passes the deadline of 5 seconds) gives `unavailable`. On an encrypted store, a vector clause fails the call with `Unsupported`, and the connection stays open.
+
 ### `text`
 
 The extension `text` stages the text deltas of a catalog in the transaction of the connection and reads the text index of the catalog, in `text/<oid>/` of the store directory (ADR 0060). The text indexes start with the catalog mirrors of the store.
