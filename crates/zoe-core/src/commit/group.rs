@@ -429,7 +429,7 @@ fn plan(
             };
         }
         for (flavour, key, value, delete) in member.staged.kv_lens() {
-            let (key, value) = (key as u64, value as u64);
+            let (key, value) = (key.len() as u64, value as u64);
             estimate += if delete {
                 1 + 2 + key + 64
             } else {
@@ -453,6 +453,31 @@ fn plan(
     }
 }
 
+/// Tell if the write of the batch of `members` copies a namespace of the
+/// base of a fork: the batch makes the first write of the fork to it (ADR
+/// 0063, section 5). A store that is not a fork reads nothing here. A fork
+/// reads one row of the overlay for each namespace that the batch writes.
+fn copies_namespace(store: &Store, members: &[(Member, Result<Finished>)]) -> Result<bool> {
+    let (Some(link), Some(overlay)) = (&store.backend.fork, store.backend.overlay()) else {
+        return Ok(false);
+    };
+    let mut seen = BTreeSet::new();
+    for (member, finished) in members {
+        if finished.is_err() {
+            continue;
+        }
+        for (flavour, row, _, _) in member.staged.kv_lens() {
+            if let Some((name, _)) = format::split_kv_key(row)
+                && seen.insert((flavour, name))
+                && link.copies(overlay, flavour, name)?
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Write the members that have a tid in one write of the backend and commit
 /// it, without a sync when `deferred` is true. The write appends the batch
 /// to the log, or writes it into the tables, as `Backend::begin_batch`
@@ -467,7 +492,12 @@ fn write(
     now_ms: u64,
     previous: Tid,
 ) -> Result<Vec<Option<String>>> {
-    let plan = plan(store, members, deferred, previous);
+    let mut plan = plan(store, members, deferred, previous);
+    if copies_namespace(store, members)? {
+        // The staging does not know the bytes of the copy. The largest
+        // estimate sends the batch into the tables, not into the log.
+        plan.estimate = u64::MAX;
+    }
     let mut write = store.backend.begin_batch(&plan)?;
     let mut intents = Vec::new();
     // The tid of the newest delta of each key that a member of the batch
@@ -1374,6 +1404,64 @@ mod tests {
             );
         });
         assert!(store.locks.is_empty());
+    }
+
+    #[test]
+    fn members_that_first_write_one_namespace_of_a_fork_share_one_copy() {
+        const NAME: &str = "queue";
+        fn voted_kv<'s>(store: &'s Store, writes: &[(&[u8], Option<&[u8]>)]) -> Txn<&'s Store> {
+            let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+            for &(key, value) in writes {
+                match value {
+                    Some(value) => txn.kv_set(Flavour::Durable, NAME, key, value, None),
+                    None => txn.kv_delete(Flavour::Durable, NAME, key),
+                }
+                .unwrap();
+            }
+            txn.vote().unwrap();
+            txn
+        }
+        let base = Store::open_vfs(MemVfs::new()).unwrap();
+        let rows: [(&[u8], Option<&[u8]>); 3] =
+            [(b"a", Some(b"1")), (b"b", Some(b"2")), (b"c", Some(b"3"))];
+        voted_kv(&base, &rows).finish().unwrap();
+        // No fold starts by itself.
+        let options = crate::store::Options {
+            write_log: crate::store::WriteLog {
+                fold_bytes: 1 << 40,
+                fold_age: Duration::from_secs(3600),
+                backlog_bytes: 1 << 41,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let store = base
+            .fork_in(MemVfs::new(), crate::clock::SystemClock, options)
+            .unwrap();
+        let oid = store.new_oid().unwrap();
+        let txns = vec![
+            voted(&store, oid, b"leads a batch of its own"),
+            voted_kv(&store, &[(b"d", Some(b"4"))]),
+            voted_kv(&store, &[(b"a", None)]),
+            voted_kv(&store, &[(b"b", Some(b"5"))]),
+        ];
+        for outcome in finish_in_two_batches(&store, txns, || {}) {
+            outcome.unwrap();
+        }
+        // The batch that copies goes into the tables, after the fold of the
+        // batch before it.
+        assert_eq!(store.backlog_bytes(), 0);
+        let expected: [(&[u8], &[u8]); 3] = [(b"b", b"5"), (b"c", b"3"), (b"d", b"4")];
+        let found = store
+            .kv_scan(Flavour::Durable, NAME, None, None, 10)
+            .unwrap();
+        assert_eq!(
+            found,
+            expected.map(|(key, value)| (key.into(), value.into()))
+        );
+        // The fork holds the namespace, so the next batch goes to the log.
+        voted_kv(&store, &[(b"e", Some(b"6"))]).finish().unwrap();
+        assert!(store.backlog_bytes() > 0);
     }
 
     /// A clock whose `waiter` panics once it is armed.

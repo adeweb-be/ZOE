@@ -411,14 +411,14 @@ impl Staging {
         self.kv.get(&(flavour, row.to_vec()))
     }
 
-    /// Return the flavour, the length of the key of the row and the length
-    /// of the value of each staged namespace write: 0 for a delete, with
-    /// true for a delete. This reads no value.
-    pub(crate) fn kv_lens(&self) -> impl Iterator<Item = (Flavour, usize, usize, bool)> + '_ {
+    /// Return the flavour, the key of the row and the length of the value
+    /// of each staged namespace write: 0 for a delete, with true for a
+    /// delete. This reads no value.
+    pub(crate) fn kv_lens(&self) -> impl Iterator<Item = (Flavour, &[u8], usize, bool)> + '_ {
         self.kv.iter().map(|((flavour, row), staged)| {
             (
                 *flavour,
-                row.len(),
+                row.as_slice(),
                 staged.value_len(),
                 staged.value.is_none(),
             )
