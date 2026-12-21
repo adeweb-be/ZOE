@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use crate::format::Frames;
 use crate::format::wal::{Commit as EntryCommit, Op, OpKind};
 use crate::kv::Flavour;
 use crate::types::{Oid, Tid};
@@ -88,12 +89,13 @@ pub(super) struct Picked {
 
 impl Picked {
     /// Return the bytes of the rows that the ops of the commit become in
-    /// the tables, as its publication counted them.
-    pub(super) fn rows(&self) -> u64 {
+    /// the tables of the store whose frames are `frames`, as its
+    /// publication counted them.
+    pub(super) fn rows(&self, frames: &Frames) -> u64 {
         let entry: &LogEntry = &self.entry;
         entry.ops[self.ops.clone()]
             .iter()
-            .map(|op| rows_of(entry, op))
+            .map(|op| rows_of(entry, op, frames))
             .sum()
     }
 }
@@ -135,16 +137,16 @@ fn index(flavour: Flavour) -> usize {
 
 /// Return the bytes of the rows that `op` of `entry` becomes in the
 /// tables: its key and its frame, the key of its index, and the blob file
-/// of a blob record. A removal of a namespace row counts 0: the write of
-/// the fold subtracts the row that it removes.
-fn rows_of(entry: &LogEntry, op: &Op) -> u64 {
+/// of a blob record, whose size `frames` read. A removal of a namespace row
+/// counts 0: the write of the fold subtracts the row that it removes.
+fn rows_of(entry: &LogEntry, op: &Op, frames: &Frames) -> u64 {
     let frame = op.frame.len();
     let bytes = match op.kind {
         OpKind::Txn => 8 + frame,
         OpKind::Record => 16 + frame + 16,
         OpKind::Blob => {
             let key = crate::format::record_key(op.oid, op.tid);
-            let file = crate::redb::blob_size(&key, entry.frame(op));
+            let file = crate::redb::blob_size(&key, entry.frame(op), frames);
             return (key.len() + frame) as u64 + file;
         }
         OpKind::Ephemeral | OpKind::Durable => op.key.len() + frame,
@@ -206,13 +208,15 @@ impl Table {
     /// Insert `commits`, commits of `entry`, into the table and the
     /// backlog, at the monotonic time `now`, and count them in `counters`.
     /// The commits come in tid order, after each commit of the backlog.
-    /// Return the bytes of the rows that the commits become in the tables.
+    /// Return the bytes of the rows that the commits become in the tables
+    /// of the store whose frames are `frames`.
     pub(super) fn publish(
         &mut self,
         entry: Arc<LogEntry>,
         commits: &[EntryCommit],
         now: Duration,
         counters: &Counters,
+        frames: &Frames,
     ) -> u64 {
         if commits.is_empty() {
             return 0;
@@ -224,7 +228,7 @@ impl Table {
         for commit in commits {
             let mut records = 0;
             for op in &entry.ops[commit.ops.clone()] {
-                all_rows += rows_of(&entry, op);
+                all_rows += rows_of(&entry, op, frames);
                 let place = Place {
                     entry: number,
                     frame: op.frame.clone(),
@@ -742,6 +746,7 @@ pub(super) fn empty_range(from: Bound<&[u8]>, to: Bound<&[u8]>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::MAIN_BRANCH;
     use crate::format::wal::EntryBuilder;
 
     /// Return an entry of two commits, tids 5 and 6, each with a record of
@@ -782,7 +787,13 @@ mod tests {
         let (entry, commits) = entry();
         let counters = Counters::default();
         let mut table = Table::default();
-        table.publish(Arc::new(entry), &commits, Duration::ZERO, &counters);
+        table.publish(
+            Arc::new(entry),
+            &commits,
+            Duration::ZERO,
+            &counters,
+            &Frames::plain(MAIN_BRANCH),
+        );
         assert_eq!(counters.commits.load(Ordering::SeqCst), 2);
 
         let newest = |p| {
@@ -816,7 +827,13 @@ mod tests {
         let ops = entry.ops.len() as u64;
         let counters = Counters::default();
         let mut table = Table::default();
-        table.publish(Arc::new(entry), &commits, Duration::ZERO, &counters);
+        table.publish(
+            Arc::new(entry),
+            &commits,
+            Duration::ZERO,
+            &counters,
+            &Frames::plain(MAIN_BRANCH),
+        );
         assert_eq!(
             counters.bytes.load(Ordering::SeqCst),
             len + OP_INDEX_BYTES * ops

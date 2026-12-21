@@ -156,6 +156,8 @@ The catalog of Plone keeps, for each object, who can see it. After a share or a 
 
 - Name `security` in `ZOE_PLONE_BACKENDS` of each instance. An instance without it gives right results, but writes each entry below the folder. Each instance needs the wheel: without it, the catalog does not load.
 - At the first start, a thread puts the index into the catalog of each site, in one transaction for each site that indexes every entry again. Until it commits, Plone works as before. A new site gets the index when it is created.
+- Make the first start and the way back (below) at a quiet time. A request that adds, deletes or reindexes an object during the transaction of a site, and commits after it, gets a `ConflictError`, and Zope runs it again. No change is lost. A script that Zope does not run again fails with the `ConflictError`: run it again. For each of these conflicts, the log gives `Unexpected error while trying to resolve conflict on <class 'BTrees.Length.Length'>` with a traceback, at the level ERROR.
+- A change of the index that commits first makes the transaction start again, at most 5 times. Then the logger `zoe.plone.security` gives `security index: the index of … did not change`, and the site keeps the index that it has. For the first start, restart one instance; for the way back, run the script again.
 - Use it with the backend `catalog`: the mirror then takes the inherited roles in memory. Without a mirror, a search takes them in Python, and is slower than with the stock index.
 - An add-on that changes the roles or the permissions of the objects below a folder must reindex each object that it changes. A `reindexObjectSecurity` of the folder alone does not reach them.
 - On a stock `<zeoclient>` and on a read-only store, the backend puts no index in.
@@ -172,7 +174,17 @@ Stock Plone writes on a GET of a page with images: the information of each new s
 - After an edit of the image, the page names new scales. The URL of an old scale, in a page that a cache kept, still answers for one day.
 - A `DemoStorage` keeps no derivation. There, and on a stock `<zeoclient>`, the scales work as in stock Plone. A fork keeps derivations: it reads the scales of its base and keeps its own.
 
-`zoe.plone.scales.uninstall()` gives the stock scales back. They are made again on demand. `uninstall(drop=True)` also removes the scales from the store; else the pack removes them with the records of their objects.
+To go back, take `scales` out of `ZOE_PLONE_BACKENDS` of every instance, and restart them. A page that renders then makes its scales again, as in stock Plone. But stock Plone does not know the scales that the catalog names: their URLs answer 404 in the listings, in the REST API and in the pages that a cache kept. So run this step on each site, in a script of one instance, when no instance has the backend, and before you remove the wheel:
+
+```python
+from zoe.plone import scales
+
+scales.update_image_scales(site)
+```
+
+It computes the metadata `image_scales` of the catalog again for each object with an image, which writes the annotation that stock Plone needs for these URLs. It reindexes nothing, and commits for each 100 entries of the catalog. After a stop, run it again: it writes only what is left. The log gives the path of each object that it cannot read. A URL that the catalog does not name, such as that of an old image in a kept page, stays 404 until the page renders again.
+
+`zoe.plone.scales.uninstall()` gives the stock scales back in one process that runs. `uninstall(drop=True)` also removes the scales from the store; else the pack removes them with the records of their objects.
 
 ### The versioning backend
 
@@ -341,7 +353,7 @@ A client without `zoedb` cannot read the classes of `zoe.plone`. It loads the pr
 2. With `indexing`, let the indexer empty the queue: `pending` of `@@zoe-indexing` is 0.
 3. On each site, import the profile `zoe.plone:uninstall`, "ZOE (uninstall)". It removes the behaviour from the types, gives each workflow history back as a `PersistentMapping`, gives the properties back as dicts, gives the stock tools of CMFEditions back to a site with `zoe.plone:versioning`, and switches off the merges that the profile turned on.
 4. Pack the store with garbage collection, at a time after the uninstall (see [Pack](pack.md)). The pack removes the old records of the classes of `zoe.plone`.
-5. Remove the backends from `ZOE_PLONE_BACKENDS`, then remove the wheel.
+5. Remove the backends from `ZOE_PLONE_BACKENDS`, and restart the instances. With `scales`, then call `zoe.plone.scales.update_image_scales(site)` for each site, in a script of one instance (see [The scales backend](#the-scales-backend)). Then remove the wheel.
 
 `zoe convert --to-data-fs` checks a part of these steps. It refuses a store that still holds a moved registry, or records of the properties, the workflow histories or the versioning tools of `zoe.plone`, and it writes nothing (see [Convert](convert.md#guards)). It does not check the catalogs: look in `portal_catalog` of each site that no index is a `ZoeSecurityIndex` or a `ZoeTextIndex`.
 

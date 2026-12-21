@@ -193,7 +193,8 @@ impl Core {
         let now = self.clock.monotonic();
         {
             let mut table = self.table.write().unwrap_or_else(PoisonError::into_inner);
-            let rows = table.publish(Arc::new(entry), commits, now, &self.counters);
+            let frames = self.redb.frames();
+            let rows = table.publish(Arc::new(entry), commits, now, &self.counters, frames);
             self.redb.add_objects(new_oids);
             self.redb.add_logged(rows);
         }
@@ -317,7 +318,7 @@ impl Logged {
                     }
                 }
             }
-            rows += table.publish(Arc::new(entry), &commits, now, &counters);
+            rows += table.publish(Arc::new(entry), &commits, now, &counters, redb.frames());
         }
         redb.add_objects(new);
         redb.add_logged(rows);
@@ -486,7 +487,8 @@ pub(crate) fn fold_into(dir: &Path, redb: &RedbBackend, slice_bytes: u64) -> Res
     let mut table = Table::default();
     let counters = Counters::default();
     for (entry, commits) in replayed.entries {
-        table.publish(Arc::new(entry), &commits, Duration::ZERO, &counters);
+        let frames = redb.frames();
+        table.publish(Arc::new(entry), &commits, Duration::ZERO, &counters, frames);
     }
     loop {
         let picked = table.pick(Tid::MAX, slice_bytes);

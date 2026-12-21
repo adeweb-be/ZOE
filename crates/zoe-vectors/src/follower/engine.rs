@@ -16,7 +16,9 @@
 //! the other passages in calls of `max_batch` passages, and puts the
 //! vectors of a text after the call that gives its last passage. A failed
 //! call of the provider ends the step with no acknowledgement and waits:
-//! 1 s, doubled after each failed step, at most 60 s.
+//! 1 s, doubled after each failed step, at most 60 s. The wait of a model
+//! goes with the last policy that lists it, and the wait of a lane goes
+//! with its lane. A policy that comes back starts with no wait.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
@@ -98,7 +100,9 @@ enum Tally {
 /// The waits after the failed steps of a provider or of a lane.
 #[derive(Debug, Default)]
 struct Backoff {
+    /// The failed steps since the last step that worked.
     failures: u32,
+    /// The end of the wait, or `None` when nothing waits.
     until: Option<Instant>,
 }
 
@@ -118,6 +122,17 @@ struct Job {
 struct Read {
     registered: bool,
     policy: Result<Policy, String>,
+}
+
+impl Read {
+    /// Tell if the follower runs a lane of the catalog for `model`.
+    fn follows(&self, model: &str) -> bool {
+        self.registered
+            && self
+                .policy
+                .as_ref()
+                .is_ok_and(|p| p.models.iter().any(|m| m == model))
+    }
 }
 
 /// The rounds of the follower of one store.
@@ -171,7 +186,9 @@ impl Engine {
         super::counts(&status, &consumers, None, SystemTime::now())
     }
 
-    /// The end of the nearest wait after a failed step, if any.
+    /// The end of the nearest wait after a failed step, if any. A time in
+    /// the past is the end of a wait that ended after the start of the last
+    /// round: the next round takes it away.
     pub fn next_wake(&self) -> Option<Instant> {
         self.providers
             .values()
@@ -182,6 +199,7 @@ impl Engine {
 
     /// Run one round on `store`, up to `last`, a published tid.
     pub fn round(&mut self, store: &Store, last: Tid) {
+        self.end_waits();
         if !self.read_identities() {
             return;
         }
@@ -206,6 +224,7 @@ impl Engine {
             }
         }
         self.show_catalogs(&policies);
+        self.forget_waits(&policies);
         for (catalog, read) in &policies {
             if self.stop.load(Ordering::Relaxed) {
                 return;
@@ -223,6 +242,31 @@ impl Engine {
                 self.lane(store, *catalog, policy, model, last);
             }
         }
+    }
+
+    /// Take away the end of each wait that is over, and keep its count of
+    /// failed steps. So the end of a wait wakes the thread for one round,
+    /// also when no lane runs in that round.
+    fn end_waits(&mut self) {
+        let now = Instant::now();
+        for backoff in self.providers.values_mut().chain(self.lanes.values_mut()) {
+            if backoff.until.is_some_and(|until| until <= now) {
+                backoff.until = None;
+            }
+        }
+    }
+
+    /// Forget the waits of the lanes that `policies` does not list, and of
+    /// the models that no lane uses. A model keeps its wait while one
+    /// catalog uses it.
+    fn forget_waits(&mut self, policies: &BTreeMap<u64, Read>) {
+        self.lanes.retain(|(catalog, model), _| {
+            policies
+                .get(catalog)
+                .is_some_and(|read| read.follows(model))
+        });
+        self.providers
+            .retain(|model, _| policies.values().any(|read| read.follows(model)));
     }
 
     /// Read the policy of each key of `zoe.vectors`, and tell if its
@@ -275,13 +319,9 @@ impl Engine {
             })
             .collect();
         status.lanes.retain(|(catalog, model), _| {
-            policies.get(catalog).is_some_and(|read| {
-                read.registered
-                    && read
-                        .policy
-                        .as_ref()
-                        .is_ok_and(|p| p.models.iter().any(|m| m == model))
-            })
+            policies
+                .get(catalog)
+                .is_some_and(|read| read.follows(model))
         });
     }
 
