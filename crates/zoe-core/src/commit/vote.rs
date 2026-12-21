@@ -1006,16 +1006,20 @@ impl VoteCheck {
             .collect();
         for chunk in read_current.chunks(READ_CHUNK) {
             let serials = txn.current_serials(chunk.iter().map(|&(oid, _)| oid))?;
+            #[cfg(test)]
+            tests::serials_read();
             for (&(oid, read), serial) in chunk.iter().zip(serials) {
-                // The last commit of an oid held with a hand-off can be in
-                // flight: the store does not hold it yet.
-                if let Some(handoff) = txn.handed.get(&oid)
-                    && handoff.commit.ended().is_none()
-                    && handoff.commit.tid() != Some(read)
-                {
-                    return Ok(Some(Stale::read_current(oid, handoff.commit.tid(), read)));
+                let mut current = serial.unwrap_or(Tid::ZERO);
+                if let Some(handoff) = txn.handed.get(&oid) {
+                    // The last commit of an oid held with a hand-off can be
+                    // in flight: the store does not hold it yet.
+                    if handoff.commit.ended().is_none() && handoff.commit.tid() != Some(read) {
+                        return Ok(Some(Stale::read_current(oid, handoff.commit.tid(), read)));
+                    }
+                    // The commit can end after the read of the serials of
+                    // the chunk. So the check reads this serial again.
+                    current = txn.current_serial(oid)?;
                 }
-                let current = serial.unwrap_or(Tid::ZERO);
                 if current == read || txn.passed.contains(&oid) {
                     continue;
                 }
@@ -1190,4 +1194,86 @@ impl VoteCheck {
 /// clear delta: the byte after the catalog is 0.
 fn is_clear(key: &[u8]) -> bool {
     key.get(8) == Some(&0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::sync::mpsc;
+    use std::thread;
+
+    use zoe_pickle::python::{Heap, Value};
+
+    use super::*;
+    use crate::testing::{commit, record, wait_until};
+    use crate::vfs::MemVfs;
+
+    thread_local! {
+        /// The function that the next `serials_read` of this thread calls.
+        static SERIALS_READ: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    /// Call the function that a test set for this thread, once. The check
+    /// of the read-current oids calls this after it read the serials of a
+    /// chunk, before it uses them.
+    pub(super) fn serials_read() {
+        if let Some(hook) = SERIALS_READ.take() {
+            hook();
+        }
+    }
+
+    /// Return the record of a `BTrees.Length.Length` of `value`.
+    fn length(value: i128) -> Vec<u8> {
+        let mut heap = Heap::new();
+        let class = heap.new_class("BTrees.Length", "Length");
+        record(&heap, class, Value::Int(value))
+    }
+
+    /// Begin a transaction that writes `data` for `oid`, read at `serial`.
+    fn writing<'s>(store: &'s Store, oid: Oid, serial: Tid, data: &[u8]) -> Txn<&'s Store> {
+        let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+        txn.store(oid, serial, data).unwrap();
+        txn
+    }
+
+    #[test]
+    fn a_read_current_check_sees_a_commit_that_ends_after_the_read_of_the_serials() {
+        let store = Store::open_vfs(MemVfs::new()).unwrap();
+        let oid = store.new_oid().unwrap();
+        let read = commit(&store, oid, Tid::ZERO, &length(0));
+        let mut first = writing(&store, oid, read, &length(1));
+        first.vote().unwrap();
+        let (serials, serials_are_read) = mpsc::channel();
+        let (ended, first_ended) = mpsc::channel();
+        thread::scope(|scope| {
+            // The transaction writes the oid and also reads it as current.
+            let second = scope.spawn(|| {
+                let mut txn = writing(&store, oid, read, &length(1));
+                txn.check_current_serial(oid, read).unwrap();
+                SERIALS_READ.set(Some(Box::new(move || {
+                    serials.send(()).unwrap();
+                    first_ended.recv().unwrap();
+                })));
+                let voted = txn.vote();
+                (voted, txn.conflict_serials())
+            });
+            wait_until(|| store.locks.waiting(oid) == 1);
+            // The first finish hands off the lock, and its batch waits for
+            // the commit sequencer. So the second vote merges onto the
+            // first commit and reads the serial before it.
+            let sequencer = store.lock_sequencer();
+            let first = scope.spawn(move || first.finish());
+            serials_are_read.recv().unwrap();
+            drop(sequencer);
+            let first = first.join().unwrap().unwrap();
+            ended.send(()).unwrap();
+            let (voted, serials) = second.join().unwrap();
+            assert!(
+                matches!(voted, Err(ZoeError::ReadConflict { oid: o }) if o == oid),
+                "{voted:?}"
+            );
+            assert_eq!(serials, Some((first, read)));
+        });
+        assert!(store.locks.is_empty());
+    }
 }
