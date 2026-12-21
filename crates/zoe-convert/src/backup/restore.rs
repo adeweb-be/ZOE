@@ -78,6 +78,11 @@ pub struct Restored {
 /// for each delta and model. A restore into an encrypted store leaves the
 /// vectors out and counts them.
 ///
+/// The new store gets the pack watermark of the last dump, or the one of
+/// the full dump when it is higher. So it refuses each undo that the store
+/// refused as packed when the last dump was written, and each undo that
+/// needs history that the dumps lack.
+///
 /// `target` must not exist, or be an empty directory on the filesystem of
 /// its parent: a directory that holds a store or other files, or a mount
 /// point, fails the call with `Target`. The call checks the hash of every
@@ -232,11 +237,19 @@ fn build(
         last_tid: Tid::ZERO,
     };
     let mut names = BTreeSet::new();
+    let mut watermark = Tid::ZERO;
     // The durable rows of the last dump: each dump holds every row.
     let mut rows = Vec::new();
     for (at, dump) in dumps.iter().enumerate() {
         let last = at + 1 == dumps.len();
         let mut reader = DumpReader::open(dump, opener)?;
+        // The last dump holds the watermark of the store. The full dump
+        // lacks what a pack at or before its own watermark removed, also
+        // when a revert of that pack lowered the watermark of the store
+        // after it. Each later dump holds its whole range.
+        if at == 0 || last {
+            watermark = watermark.max(reader.watermark);
+        }
         rows.clear();
         // The marks and the kept revisions of the last dump that wait for
         // their write. The kept revisions are at or before the last tid of
@@ -322,6 +335,9 @@ fn build(
         report.dumps += 1;
         report.last_tid = dump.last;
     }
+    // After the last transaction: the watermark never goes past the last
+    // tid of the store.
+    store.restore_pack_watermark(watermark)?;
     report.sequences = names.len() as u64;
     // One backend write holds them all.
     store.kv_restore_durable(&rows)?;
