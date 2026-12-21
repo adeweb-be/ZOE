@@ -12,12 +12,13 @@ A checkout of the results repository holds every family (ADR 0054):
     results/client/<machine>/<python>/<started>-<commit>.json
     results/plone/<machine>/<python>/<fixture>/<started>-<commit>.json
     results/catalog/<machine>/<fixture>/<started>-<commit>.json
+    results/vectors/<machine>/<fixture>/<started>-<commit>.json
 
-A catalog run has no Python on its measured path, so its path has no
-<python> part, and its entry in the index has `python` null. A file
-under another directory of `results/` is a result of zodbshootout in
-the layout of version 1. `index.json` of version 2 lists every document
-of the tree, oldest first.
+A catalog run and a run of the retrieval benchmark have no Python on
+their measured path, so their path has no <python> part, and their entry
+in the index has `python` null. A file under another directory of
+`results/` is a result of zodbshootout in the layout of version 1.
+`index.json` of version 2 lists every document of the tree, oldest first.
 """
 
 import json
@@ -35,8 +36,12 @@ FAMILY_KEYS = {
     "rows": "client",
     "fixture": "plone",
     "catalog": "catalog",
+    "vectors": "vectors",
 }
 FAMILIES = tuple(FAMILY_KEYS.values())
+# The families whose path and entry have no Python build, and whose key
+# holds the name of the fixture.
+NO_PYTHON = ("catalog", "vectors")
 
 # A part of a path in the layout: no separator, and no leading dot.
 SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -82,8 +87,8 @@ def published_path(document: dict) -> str | None:
     of a path."""
     kind = family(document)
     parts = [document["machine"]["name"]]
-    if kind == "catalog":
-        parts.append(document["catalog"]["name"])
+    if kind in NO_PYTHON:
+        parts.append(document[kind]["name"])
     else:
         parts.append(python_tag(document["python"]))
     if kind == "shootout":
@@ -120,11 +125,11 @@ def entry(path: str, document: dict) -> dict:
     elif kind == "client":
         stacks = _once(row["client"] for row in document["rows"])
         scenarios = _once(row["workload"] for row in document["rows"])
-    elif kind == "catalog":
-        # One stack runs: zoe serve with its mirror.
+    elif kind in NO_PYTHON:
+        # One stack runs: zoe serve with its mirror, or with its vectors.
         stacks = ["zoe"]
         scenarios = _once(s["name"] for s in document["scenarios"])
-        fixture = document["catalog"]["name"]
+        fixture = document[kind]["name"]
     else:
         stacks = _once(stack["name"] for stack in document["stacks"])
         scenarios = _once(s["name"] for s in document["scenarios"])
@@ -133,7 +138,7 @@ def entry(path: str, document: dict) -> dict:
         "family": kind,
         "path": path,
         "machine": document["machine"]["name"],
-        "python": None if kind == "catalog" else python_tag(document["python"]),
+        "python": None if kind in NO_PYTHON else python_tag(document["python"]),
         "stacks": stacks,
         "fixture": fixture,
         "scenarios": scenarios,

@@ -1,6 +1,6 @@
 # 0054. One published format for every benchmark: one layout, the index of version 2, the B5 summary and `just bench publish`
 
-Status: accepted. It changes no on-disk format, no wire protocol and no public Python API. It changes the output of `just bench plone report --json` and the layout of the results repository. The amendment at the end, the family `catalog`, is accepted.
+Status: accepted. It changes no on-disk format, no wire protocol and no public Python API. It changes the output of `just bench plone report --json` and the layout of the results repository. The amendments at the end, the families `catalog` and `vectors`, are accepted.
 
 ## Context
 
@@ -130,3 +130,30 @@ Status: accepted. Card ZOE-300, decision Q14 of the plan of phase 6 (#597). It a
 
 1. **`python` of the entry.** Null. The other choice was the build of the plans.
 2. **`text-rebuild` alone.** Refused. ZOE-299 runs `text-rebuild` alone, so its numbers publish only when `just bench catalog` can run it with the default set in one run. The other choice was: `text-rebuild` alone on `catalog-1m` is a full run of its own set, and the dashboard shows the latest document of each set.
+
+## Amendment: the family `vectors`
+
+Status: accepted. Card ZOE-409, which asks that `just bench publish` know the results of `just bench vectors` (ZOE-408, ZOE-409; ADR 0073, section 9; ADR 0074, O6). It adds a sixth family. It changes no on-disk format, no wire protocol and no public Python API. The five families above do not change.
+
+1. **The family and its key** (section 1). The family `vectors` has one document for each scenario of each run of `just bench vectors`, valid against `bench/schema/vectors.schema.json`. A document holds one scenario: `just bench vectors` runs its scenarios one after the other, on two fixtures, and writes each document when its scenario ends. Its key is `vectors`: the fixture of the run, with its `name`, its `preset` (`standin` for the stand-in set, the name of the B5 preset of a copy of a B5 fixture, else `custom`) and its counts. The key `server` gives the provider and the model of the embeddings.
+2. **The layout** (section 2). `results/vectors/<machine>/<fixture>/<started>-<commit>.json`. `<fixture>` is `vectors.name`, such as `standin-onnx`, or `<name>-vectors-onnx` for the copy of the B5 fixture `<name>`. The path has no `<python>` part, for the reason of the catalog: the numbers are those of `zoe serve`, and the Zope instances of `quality`, `lag` and `asof` run the Python of the zoeclient scenario. Two documents of one run differ by `<started>`, because each scenario stamps its own start. `vectors` joins the family names that a machine cannot take.
+3. **The entry in `index.json`** (section 3). `family` is `vectors`; `python` is null; `stacks` is `["zoe"]`; `fixture` is `vectors.name`; `scenarios` holds the name of the scenario of the document. `index_version` stays 2.
+4. **What is publishable** (section 4). Rules 1, 3, 4 and 6 apply as they are. A document of the family has one more rule: its fixture and its labelled set are public. `publish` refuses a document whose `vectors.preset` is `custom`, and a `quality` whose `set` is `custom`, with the reason. A site runs `just bench vectors quality --set PATH` on its own set, and its numbers stay on its runner: the name of its fixture can name the site, and nobody else can check them. A part of a run is publishable, as for the native gate (section 7, point 2): a document holds one scenario, and the dashboard shows the latest document of each fixture and scenario.
+5. **No private data** (section 6). A document holds numbers only: no query, no text, no path of a document, no host name, user name, address or password.
+6. **The keys of the scenarios.** The keys of the document are `schema_version`, `machine`, `run`, `vectors`, `server` and `scenarios`. Each scenario has its `name`:
+   - `agree` (G2, ADR 0073, section 9): `queries`, `k`, and for each prefilter (`name`, `rows`) the measures of `builtin` and of `qdrant` (`mean_recall`, `p5_recall`, `worst_recall`, `equal`) and their `overlap`.
+   - `quality` (G3, ADR 0073, section 9; G6, ADR 0074, section 13 and O6): `set` (`standin` or `custom`), `queries`, `judgements`; for each mode of `@search` (`bm25`, `vector`, `hybrid`) `ndcg_at_10`, `recall_at_100` and the `errors` by type; `hybrid_over_bm25` with the differences `ndcg_at_10` and `recall_at_100`, the 95 % interval `low` and `high` of the paired bootstrap over `resamples`, and the verdict `beats`; `cache` with `threshold`, `lookups`, `hits`, `wrong_hits`, `unanswered`, `hit_rate` and the counts of `zoe_mcp_answers_total` by outcome in `outcomes`; `similarity` with `depth`, `wrong_max`, `same_pairs` and `same_above` (ADR 0074, the amendment "the threshold of a hit").
+   - `lag` (G4): `seconds`, `samples`, `commits`, `commits_per_second`, `lag_seconds` (`p50`, `p99`, `max`), `lag_tids`, and the B5 `load` (`scenario`, `stack`, `steps`, `warmup_seconds`).
+   - `asof` (G5): `seconds`, `readers`, `queries`, `answered`, `tids`, `passages`, `dead_passages`, `refusals`, `errors` and the B5 `load`.
+7. **`publish`, `index` and the dashboard** (section 5). `just bench publish` and `just bench index` take a vectors document as they take the others. For each machine, fixture and scenario, the dashboard shows the latest document as plain tables, with the earlier ones a selector away. It computes no number that the document does not hold.
+
+### Consequences of the amendment
+
+- `bench/README.md` ("The results repository"), `bench/dashboard/README.md` and "Regression tracking" of the specification name the sixth family.
+- The acceptance test: the case of `quality` and `publish` in `bench/vectors/tests/test_harness.py`.
+- A checkout without a vectors document gets the same index as before.
+
+### Alternatives of the amendment
+
+- **One document for each run, with all its scenarios.** `agree` and `quality` run on the fixture of the stand-in, `lag` and `asof` on a copy of a B5 fixture, and a document has one fixture. One document for each fixture would hold `agree` and `quality` together, so a run of `quality` alone would hide the last `agree`.
+- **A labelled set of a site is publishable under a name that it gives.** Nobody can check its numbers, and its texts stay on its runner. Rejected.

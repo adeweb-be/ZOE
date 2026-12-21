@@ -16,8 +16,9 @@ A document is publishable when it is of a known family and valid against
 the schema of its family, when it is not a quick run, when its commit is on
 the branch REF of the ZOE repository, when its tree had no change that the
 commit does not hold, when each run of a B5 summary passed its
-verification, when a catalog run is a full run, and when its path is free
-in the checkout. No file that
+verification, when a catalog run is a full run, when a run of the
+retrieval benchmark is on a public fixture and labelled set, and when its
+path is free in the checkout. No file that
 `publish` writes passes through a symbolic link, so it writes nothing
 outside the checkout.
 """
@@ -46,6 +47,7 @@ SCHEMA_OF = {
     "client": "client.schema.json",
     "plone": "plone.schema.json",
     "catalog": "catalog.schema.json",
+    "vectors": "vectors.schema.json",
 }
 MAIN = "origin/main"
 # A full catalog run: the preset of G2, G3 and G4, and each scenario of the
@@ -312,6 +314,21 @@ def _partial(document: dict) -> list[str]:
     return reasons
 
 
+def _private(document: dict) -> list[str]:
+    """Return why a document of the retrieval benchmark is not public: its
+    fixture comes from a set that the run took by path (preset `custom`),
+    or its scenario `quality` ran a labelled set that it took by path. The
+    numbers of such a set are not checkable, and its name can name a
+    site."""
+    reasons = []
+    if document["vectors"]["preset"] == "custom":
+        reasons.append("a run on a fixture of a custom set")
+    for scenario in document["scenarios"]:
+        if scenario.get("set") == "custom":
+            reasons.append(f"{scenario['name']} on a custom labelled set")
+    return reasons
+
+
 def _check(
     data: bytes, main: str, schemas: dict, on_main: dict[str, bool]
 ) -> tuple[str | None, list[str], dict | None]:
@@ -357,6 +374,8 @@ def _check(
                 )
     if kind == "catalog":
         reasons += _partial(document)
+    if kind == "vectors":
+        reasons += _private(document)
     target = layout.published_path(document)
     if target is None:
         reasons.append("its path in the layout holds a part that is not a name")
