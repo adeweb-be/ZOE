@@ -29,6 +29,16 @@
 //! next advance, once the consumer of the follower for that fingerprint
 //! has its row.
 //!
+//! **A change of the provider.** Each index records the provider of its
+//! vectors: the provider of the live consumer of the follower for its
+//! model and the fingerprint of its policy, read at each load. A put of
+//! another provider drops the index: the backend drops its vectors, the
+//! file of `builtin` goes, and the index drops its cap of pack. While the
+//! index is dropped, a search scores each rid of the prefilter from the
+//! live vectors of the store at the snapshot, as it scores a replaced rid.
+//! When the live consumer has another provider than the index records, the
+//! pass of the follower ended: the index loads again from the store.
+//!
 //! **The cap of pack.** A writer holds a cap of pack at the tid of each
 //! index while it steps. An index that cannot step drops its cap. After
 //! each step, a pack watermark above the tid of the cap reloads the index
@@ -90,7 +100,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use roaring::RoaringBitmap;
-use zoe_core::{Flavour, Oid, PackCap, Store, TextChange, Tid};
+use zoe_core::{Consumer, ConsumerState, Flavour, Oid, PackCap, Store, TextChange, Tid};
 
 use super::external::{External, Externals, Labels, LabelsOf, Relabelled, TokensOf};
 use super::{Hints, Hit, IndexError, Prefilter, Text, VectorIndex, Want};
@@ -243,7 +253,8 @@ pub enum IndexState {
 }
 
 /// A put of the follower of the vectors: the vectors of the delta of `rid`
-/// at `tid` in `index` of `catalog`, for `model`.
+/// at `tid` in `index` of `catalog`, for `model`, from the provider
+/// `provider`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Put {
     /// The oid of the catalog.
@@ -256,6 +267,9 @@ pub struct Put {
     pub tid: u64,
     /// The model.
     pub model: String,
+    /// The fingerprint of the provider, as in the name of the consumer of
+    /// the follower.
+    pub provider: u32,
 }
 
 /// A query of the vector side.
@@ -346,7 +360,7 @@ impl std::error::Error for SearchError {}
 pub struct IndexCounts {
     /// The index.
     pub id: IndexId,
-    /// `loading`, `ready`, `stopped` or `unavailable`.
+    /// `loading`, `ready`, `stopped`, `dropped` or `unavailable`.
     pub state: &'static str,
     /// The tid of the index, 0 before its load.
     pub tid: u64,
@@ -395,6 +409,12 @@ struct Life {
     /// process: the changes of tokens after it are not in its labels yet.
     /// 0 before the first refresh: every row gets its labels again.
     labelled: u64,
+    /// The fingerprint of the provider of the vectors of the index. `None`
+    /// when no live consumer of the follower told it at the load.
+    provider: Option<u32>,
+    /// True after a put of another provider: the index holds no vector
+    /// until it loads again from the store.
+    dropped: bool,
 }
 
 /// The backend of an index.
@@ -639,6 +659,7 @@ impl Holder {
                     id: entry.id.clone(),
                     state: match (&life.state, &life.stopped) {
                         (IndexState::Loading, _) => "loading",
+                        (IndexState::Ready, _) if life.dropped => "dropped",
                         (IndexState::Ready, None) => "ready",
                         (IndexState::Ready, Some(_)) => "stopped",
                         (IndexState::Unavailable(_), _) => "unavailable",
@@ -726,9 +747,14 @@ impl Holder {
         let id = &entry.id;
         let pair_guard = entry.pair.read().unwrap_or_else(PoisonError::into_inner);
         let pair = *pair_guard;
-        let (cleared, policy, pending_keys) = {
+        let (cleared, policy, pending_keys, dropped) = {
             let life = entry.life();
-            (life.cleared, life.policy.clone(), life.pending.clone())
+            (
+                life.cleared,
+                life.policy.clone(),
+                life.pending.clone(),
+                life.dropped,
+            )
         };
         if cleared > 0 && q.before <= cleared {
             return Err(SearchError::Cleared(format!(
@@ -736,18 +762,29 @@ impl Holder {
                 q.before
             )));
         }
-        let low = pair.at.min(snapshot);
-        let high = pair.target.max(snapshot);
-        let changed = changed_rids(store, id, low, high).map_err(unavailable)?;
-        let replaced: RoaringBitmap = match &changed {
-            Changed::Rids(rids) => rids.iter().map(|r| key(*r)).collect(),
-            Changed::All(rids) => {
-                let mut all: RoaringBitmap = rids.iter().map(|r| key(*r)).collect();
-                match q.prefilter {
-                    Prefilter::Rids(keys) => all |= keys,
-                    Prefilter::All => all |= entry_keys(&entry.index),
+        let replaced: RoaringBitmap = if dropped {
+            // A dropped index holds no vector: each rid is replaced.
+            match q.prefilter {
+                Prefilter::Rids(keys) => keys.clone(),
+                Prefilter::All => rids_at(store, id, snapshot, MAX_REPLACED + 1)
+                    .map_err(unavailable)?
+                    .into_iter()
+                    .map(key)
+                    .collect(),
+            }
+        } else {
+            let low = pair.at.min(snapshot);
+            let high = pair.target.max(snapshot);
+            match changed_rids(store, id, low, high).map_err(unavailable)? {
+                Changed::Rids(rids) => rids.iter().map(|r| key(*r)).collect(),
+                Changed::All(rids) => {
+                    let mut all: RoaringBitmap = rids.iter().map(|r| key(*r)).collect();
+                    match q.prefilter {
+                        Prefilter::Rids(keys) => all |= keys,
+                        Prefilter::All => all |= entry_keys(&entry.index),
+                    }
+                    all
                 }
-                all
             }
         };
         let inside = match q.prefilter {
@@ -761,6 +798,7 @@ impl Holder {
             )));
         }
         let (mut hits, way) = match q.prefilter {
+            _ if dropped => Ok((Vec::new(), Way::Exact)),
             Prefilter::Rids(keys) => {
                 let narrowed = keys - &replaced;
                 entry
@@ -1062,7 +1100,13 @@ fn run(shared: &Arc<Shared>) {
         }
         last_step = Some(Instant::now());
         drain(shared, store);
+        let consumers = if entries.is_empty() {
+            Vec::new()
+        } else {
+            store.outbox_consumers().unwrap_or_default()
+        };
         for entry in &entries {
+            follow_provider(shared, store, entry, &consumers, target);
             refresh(shared, entry);
             check_cap(shared, store, entry, target);
             plan_build(shared, entry);
@@ -1185,6 +1229,8 @@ fn read_policies(shared: &Arc<Shared>, store: &Store) {
                         retry: None,
                         delay: RETRY_FIRST,
                         labelled: 0,
+                        provider: None,
+                        dropped: false,
                     }),
                     building: AtomicBool::new(false),
                     missed,
@@ -1292,9 +1338,11 @@ fn load_entries(shared: &Arc<Shared>, store: &Store, target: u64) {
         let external = entry.index.external().is_some() && !shared.config.read_only;
         let state = match opened.map_err(Failed::why) {
             Ok(()) => {
-                if external && entry.life().stopped.is_none() {
-                    entry.life().delay = RETRY_FIRST;
+                let mut life = entry.life();
+                if external && life.stopped.is_none() {
+                    life.delay = RETRY_FIRST;
                 }
+                life.dropped = false;
                 IndexState::Ready
             }
             Err(why) => {
@@ -1391,6 +1439,32 @@ pub(crate) fn fingerprint(store: &Store, id: &IndexId, policy: &Policy, held: u6
     if followed { policy.fingerprint } else { held }
 }
 
+/// The provider of the vectors that the follower puts for the model of
+/// `id` with `policy`: the provider of the live consumer of the follower
+/// for the model and the fingerprint of the policy, among `consumers`.
+/// `None` when no such consumer has its row, or more than one has.
+fn followed(consumers: &[Consumer], id: &IndexId, policy: &Policy) -> Option<u32> {
+    let mut found = None;
+    for c in consumers {
+        if !c.topic.is_empty() || c.state != ConsumerState::Live {
+            continue;
+        }
+        if let Some(p) = policy::provider_of(&c.name, id.catalog, &id.model, policy.fingerprint) {
+            if found.is_some_and(|f| f != p) {
+                return None;
+            }
+            found = Some(p);
+        }
+    }
+    found
+}
+
+/// The provider of the vectors of the index `id` at a load: `followed`
+/// with the consumers of the store.
+fn followed_now(store: &Store, id: &IndexId, policy: &Policy) -> Option<u32> {
+    followed(&store.outbox_consumers().unwrap_or_default(), id, policy)
+}
+
 /// Open the index of `entry`: from its file, or from the store at
 /// `target`. Then read the vectors of its pending keys, and take a cap of
 /// pack.
@@ -1403,7 +1477,10 @@ fn open(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> Resu
     };
     let config = &shared.config;
     let id = &entry.id;
-    let policy = entry.life().policy.clone();
+    let (policy, dropped) = {
+        let life = entry.life();
+        (life.policy.clone(), life.dropped)
+    };
     let watermark = store.pack_watermark()?.0;
     let last = store.last_transaction().0;
     let others = used(shared).saturating_sub(index.bytes());
@@ -1432,7 +1509,8 @@ fn open(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> Resu
         }
     };
     let mut loaded = None;
-    if let Some(path) = own_path(config, id) {
+    // A dropped index holds vectors of another provider in its file.
+    if !dropped && let Some(path) = own_path(config, id) {
         match file::load(&path, accept(u64::MAX)) {
             Ok(found) => loaded = Some(found),
             Err(Refused::Missing) => {}
@@ -1443,6 +1521,7 @@ fn open(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> Resu
         }
     }
     if loaded.is_none()
+        && !dropped
         && store.fork_info().is_some()
         && let Some(dir) = &config.dir
     {
@@ -1476,11 +1555,13 @@ fn open(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> Resu
                 *held = state;
             }
             let cleared = newest_clear(store, id, tid)?;
+            let provider = followed_now(store, id, &policy);
             {
                 let mut life = entry.life();
                 life.pending = found.pending;
                 life.cleared = cleared;
                 life.stopped = None;
+                life.provider = provider;
             }
             entry.set_pair(Pair {
                 at: tid,
@@ -1512,23 +1593,29 @@ fn open_external(
         ));
     }
     let id = &entry.id;
-    let policy = entry.life().policy.clone();
+    let (policy, dropped) = {
+        let life = entry.life();
+        (life.policy.clone(), life.dropped)
+    };
     let watermark = store.pack_watermark()?.0;
     let last = store.last_transaction().0;
     let head = index.open().map_err(|e| e.to_string())?;
     let refused = match &head {
         None => Some("the backend holds no whole index".to_owned()),
+        Some(_) if dropped => Some("the index dropped the vectors of another provider".to_owned()),
         Some(head) => refuse_head(store, id, &policy, index, head, watermark, last),
     };
     match (head, refused) {
         (Some(head), None) => {
             let cleared = newest_clear(store, id, head.tid)?;
             let pending = pending_at(shared, store, entry, &policy, head.tid)?;
+            let provider = followed_now(store, id, &policy);
             {
                 let mut life = entry.life();
                 life.pending = pending;
                 life.cleared = cleared;
                 life.stopped = None;
+                life.provider = provider;
                 // The labels in the backend can miss the changes of tokens
                 // before its tid: the first open refreshes every row.
                 life.labelled = life.labelled.min(head.tid);
@@ -1667,12 +1754,14 @@ fn load_from_store(
     }
     let pending = pending_at(shared, store, entry, &policy, target)?;
     let cleared = newest_clear(store, id, target)?;
+    let provider = followed_now(store, id, &policy);
     {
         let mut life = entry.life();
         life.pending = pending;
         life.cleared = cleared;
         life.stopped = None;
         life.labelled = target;
+        life.provider = provider;
     }
     entry.set_pair(Pair { at: target, target });
     Ok(())
@@ -1837,6 +1926,22 @@ pub(crate) fn pending_keys(
     at: u64,
 ) -> zoe_core::Result<RoaringBitmap> {
     let mut pending = RoaringBitmap::new();
+    for rid in rids_at(store, id, at, usize::MAX)? {
+        if holds(rid) {
+            continue;
+        }
+        if let Live::Text(text) = live_vectors(store, id, rid, at.saturating_add(1))?
+            && cuts(config, policy, id.catalog, rid, at, &text)
+        {
+            pending.insert(key(rid));
+        }
+    }
+    Ok(pending)
+}
+
+/// The rids of the index `id` with a delta at or before `at`, in order, at
+/// most `most` of them: a scan of the keys of the deltas of the index.
+fn rids_at(store: &Store, id: &IndexId, at: u64, most: usize) -> zoe_core::Result<Vec<i32>> {
     let mut rids: Vec<i32> = Vec::new();
     let mut after = TextChange {
         tid: Tid::ZERO,
@@ -1855,6 +1960,9 @@ pub(crate) fn pending_keys(
             }
             if k.tid.0 <= at && rids.last() != Some(&rid) {
                 rids.push(rid);
+                if rids.len() >= most {
+                    break 'scan;
+                }
             }
         }
         match keys.last() {
@@ -1862,17 +1970,7 @@ pub(crate) fn pending_keys(
             _ => break,
         }
     }
-    for rid in rids {
-        if holds(rid) {
-            continue;
-        }
-        if let Live::Text(text) = live_vectors(store, id, rid, at.saturating_add(1))?
-            && cuts(config, policy, id.catalog, rid, at, &text)
-        {
-            pending.insert(key(rid));
-        }
-    }
-    Ok(pending)
+    Ok(rids)
 }
 
 /// The tid of the newest clear delta of the index `id` at or before `at`,
@@ -1994,14 +2092,21 @@ fn stop_index(entry: &Entry, why: &str) {
 /// Step the index of `entry` from its tid to `target`, at most
 /// `STEP_RIDS` rids. Tell if deltas remain after the step.
 fn step(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> bool {
-    {
+    let dropped = {
         let life = entry.life();
         if life.state != IndexState::Ready || life.stopped.is_some() {
             return false;
         }
-    }
+        life.dropped
+    };
     let at = entry.pair().at;
     if target <= at {
+        return false;
+    }
+    if dropped {
+        // A dropped index holds no vector: it moves to `target` with no
+        // read.
+        entry.set_pair(Pair { at: target, target });
         return false;
     }
     let id = &entry.id;
@@ -2130,7 +2235,7 @@ fn refresh(shared: &Shared, entry: &Entry) {
     let at = entry.pair().at;
     let from = {
         let life = entry.life();
-        if life.state != IndexState::Ready || life.stopped.is_some() {
+        if life.state != IndexState::Ready || life.stopped.is_some() || life.dropped {
             return;
         }
         life.labelled
@@ -2153,6 +2258,112 @@ fn refresh(shared: &Shared, entry: &Entry) {
     entry.life().labelled = at;
 }
 
+/// Drop the vectors of the index of `entry` after a put of another
+/// provider than its own. A query that started before the drop ends first.
+/// Then each query reads the live vectors of the store, until the index
+/// loads again from the store after the pass of the follower. The index
+/// holds no cap of pack, and its file goes, so an open after a crash loads
+/// from the store.
+fn drop_index(shared: &Shared, entry: &Entry) {
+    tracing::warn!(
+        catalog = format!("{:#x}", entry.id.catalog),
+        index = entry.id.index.as_str(),
+        model = entry.id.model.as_str(),
+        "a put of another provider of the model: the vector index drops its vectors until the \
+         pass of the follower ends, and its queries read the vectors of the store"
+    );
+    {
+        let _pair = entry.pair.write().unwrap_or_else(PoisonError::into_inner);
+        let mut life = entry.life();
+        life.dropped = true;
+        life.pending.clear();
+        life.cap = None;
+        life.stopped = None;
+        life.save_due = false;
+    }
+    if entry.index.builtin().is_some()
+        && !shared.config.read_only
+        && let Some(path) = own_path(&shared.config, &entry.id)
+        && let Err(e) = std::fs::remove_file(&path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(path = %path.display(), "the file of the vector index does not go: {e}");
+    }
+    if let Err(e) = entry.index.get().rebuild(&mut std::iter::empty(), 0, 0) {
+        tracing::warn!(
+            catalog = format!("{:#x}", entry.id.catalog),
+            index = entry.id.index.as_str(),
+            model = entry.id.model.as_str(),
+            "the vector index does not drop its vectors in its backend: {e}"
+        );
+    }
+}
+
+/// Follow the provider of the vectors of the index of `entry`. When the
+/// live consumer of the follower has another provider than the index
+/// records, the pass of the follower for that provider ended: the index
+/// drops its vectors, if it did not yet, and loads again from the store at
+/// `target`. Until the load ends, its queries read the store.
+fn follow_provider(
+    shared: &Arc<Shared>,
+    store: &Store,
+    entry: &Entry,
+    consumers: &[Consumer],
+    target: u64,
+) {
+    let (policy, recorded) = {
+        let life = entry.life();
+        if life.state != IndexState::Ready {
+            return;
+        }
+        (life.policy.clone(), life.provider)
+    };
+    let Some(now) = followed(consumers, &entry.id, &policy) else {
+        return;
+    };
+    match recorded {
+        Some(p) if p == now => return,
+        // The first pass of the follower put its vectors through the
+        // drain.
+        None => {
+            entry.life().provider = Some(now);
+            return;
+        }
+        Some(_) => {}
+    }
+    tracing::info!(
+        catalog = format!("{:#x}", entry.id.catalog),
+        index = entry.id.index.as_str(),
+        model = entry.id.model.as_str(),
+        "the pass of the follower for another provider ended: the vector index loads again \
+         from the store"
+    );
+    if !entry.life().dropped {
+        drop_index(shared, entry);
+    }
+    let others = used(shared).saturating_sub(entry.index.bytes());
+    let room = shared.config.memory.saturating_sub(others);
+    let result = load_from_store(shared, store, entry, target, room)
+        .and_then(|()| take_cap(shared, store, entry, target, room))
+        .and_then(|()| read_pending(shared, store, entry).map_err(Failed::from));
+    match result {
+        Ok(()) => entry.life().dropped = false,
+        Err(failed) => {
+            let why = failed.why();
+            tracing::warn!(
+                catalog = format!("{:#x}", entry.id.catalog),
+                index = entry.id.index.as_str(),
+                model = entry.id.model.as_str(),
+                "the vector index does not load: {why}"
+            );
+            entry.life().state = IndexState::Unavailable(why);
+            if entry.index.external().is_some() {
+                retry_later(entry);
+            }
+        }
+    }
+}
+
 /// Drain the puts of the follower.
 fn drain(shared: &Arc<Shared>, store: &Store) {
     let puts: Vec<Put> = shared.lock().handed.drain(..).collect();
@@ -2165,13 +2376,19 @@ fn drain(shared: &Arc<Shared>, store: &Store) {
         let Some(entry) = shared.lock().entries.get(&id).cloned() else {
             continue;
         };
-        let (ready, policy) = {
+        let (ready, policy, other) = {
             let life = entry.life();
+            let ready = life.state == IndexState::Ready && !life.dropped;
             (
-                life.state == IndexState::Ready && life.stopped.is_none(),
+                ready && life.stopped.is_none(),
                 life.policy.clone(),
+                ready && life.provider.is_some_and(|p| p != put.provider),
             )
         };
+        if other {
+            drop_index(shared, &entry);
+            continue;
+        }
         if !ready {
             continue;
         }
@@ -2252,8 +2469,14 @@ fn plan_build(shared: &Arc<Shared>, entry: &Arc<Entry>) {
     let Some(index) = entry.index.builtin() else {
         return;
     };
-    if entry.building.load(Ordering::Relaxed) || entry.life().state != IndexState::Ready {
+    if entry.building.load(Ordering::Relaxed) {
         return;
+    }
+    {
+        let life = entry.life();
+        if life.state != IndexState::Ready || life.dropped {
+            return;
+        }
     }
     let copy = index.bytes() <= shared.config.memory / 2;
     let Some(job) = index.plan(copy) else {
@@ -2343,7 +2566,7 @@ fn save_all(shared: &Arc<Shared>, store: &Store, closing: bool) {
         };
         let pending = {
             let mut life = entry.life();
-            if life.state != IndexState::Ready || (!closing && !life.save_due) {
+            if life.state != IndexState::Ready || life.dropped || (!closing && !life.save_due) {
                 continue;
             }
             life.save_due = false;

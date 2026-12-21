@@ -237,6 +237,18 @@ pub fn is_consumer(name: &str, catalog: u64, model: &str, fingerprint: u64) -> b
     }
 }
 
+/// The fingerprint of the provider in `name`, a consumer of the follower
+/// for `catalog`, `model` and `fingerprint`. `None` for another name, and
+/// for a name with no provider.
+pub fn provider_of(name: &str, catalog: u64, model: &str, fingerprint: u64) -> Option<u32> {
+    let rest = name.strip_prefix(&consumer(catalog, model, fingerprint))?;
+    let provider = rest.strip_prefix('/')?;
+    if provider.len() != 8 || !provider.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(provider, 16).ok()
+}
+
 fn strings(value: &Json, key: &str, most: usize) -> Result<Vec<String>, String> {
     let Json::Array(items) = value else {
         return Err(format!("{key}: not a list"));
@@ -304,6 +316,16 @@ mod tests {
                 String::from_utf8_lossy(bad)
             );
         }
+    }
+
+    #[test]
+    fn the_name_of_a_consumer_gives_its_provider() {
+        let name = consumer_of(7, "m", 9, 0xab);
+        assert_eq!(provider_of(&name, 7, "m", 9), Some(0xab));
+        assert_eq!(provider_of(&name, 7, "m", 10), None);
+        assert_eq!(provider_of(&name, 7, "n", 9), None);
+        assert_eq!(provider_of(&consumer(7, "m", 9), 7, "m", 9), None);
+        assert_eq!(provider_of(&format!("{name}0"), 7, "m", 9), None);
     }
 
     #[test]

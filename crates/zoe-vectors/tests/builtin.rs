@@ -13,11 +13,17 @@
 //!   meanwhile give the exact answer.
 //! - A read-only open writes nothing beside the store.
 //! - An encrypted store opens no graph.
+//! - A change of the provider of a model, with the same policy, drops the
+//!   index. Until the rebuild after the pass of the follower ends, a search
+//!   gives the answers of the exact search of the vectors of the store.
+//!   After it, each vector that a search reads is a vector of the new
+//!   provider.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use roaring::RoaringBitmap;
 use zoe_core::crypt::WrappingKey;
@@ -25,11 +31,13 @@ use zoe_core::testing::fresh_dir;
 use zoe_core::{Flavour, Oid, Options, Passage, Store, Tid, VectorEncoding, ZoeError};
 use zoe_vectors::builtin::simd::dot;
 use zoe_vectors::builtin::{Builtin, GRAPH_ROWS, Settings, Way, file};
+use zoe_vectors::follower::{Config, Engine, Model, Name};
 use zoe_vectors::index::{
-    Answer, Hints, Hit, Holder, HolderConfig, HolderHooks, Hook, IndexId, Opener, Prefilter, Query,
-    SearchError, StoreRef, Text, VectorIndex, Want, key, normalize,
+    Answer, Hints, Hit, Holder, HolderConfig, HolderHooks, Hook, IndexId, Opener, Prefilter, Put,
+    Query, SearchError, StoreRef, Text, VectorIndex, Want, key, normalize,
 };
 use zoe_vectors::policy::{self, NAMESPACE, Policy};
+use zoe_vectors::{EmbedError, Outcome, Provider, Role, Stop};
 
 mod watch;
 
@@ -425,6 +433,9 @@ enum Write {
     Unindex(i32),
     /// The policy of the vectors of the catalog.
     Policy(&'static str),
+    /// The registration of the catalog in `zoe.catalog`, which the
+    /// follower of the vectors needs.
+    Catalog,
 }
 
 /// Commit `writes` in one transaction. Return the tid.
@@ -433,6 +444,15 @@ fn commit(store: &Store, writes: &[Write]) -> u64 {
     let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
     for write in writes {
         match write {
+            Write::Catalog => txn
+                .kv_set(
+                    Flavour::Durable,
+                    "zoe.catalog",
+                    &CATALOG.to_be_bytes(),
+                    b"",
+                    None,
+                )
+                .unwrap(),
             Write::Text(rid, text) => txn
                 .text_set(Oid(CATALOG), INDEX, *rid, "en", text, before)
                 .unwrap(),
@@ -905,4 +925,312 @@ fn an_encrypted_store_opens_no_graph() {
         !dir.path().join(file::DIRECTORY).exists(),
         "an encrypted store has no vectors/"
     );
+}
+
+/// The model of the providers of the test of a change of the provider.
+const STUB: &str = "stub-16";
+
+/// The policy of that test.
+const STUB_POLICY: &str = r#"{"models": ["stub-16"]}"#;
+
+/// The texts of that test: rids 1 to `RIDS`.
+const RIDS: i32 = 40;
+
+/// The topics and the words of the texts and of the queries.
+const TOPICS: [&str; 5] = ["harbour", "orchard", "glacier", "market", "library"];
+const NOUNS: [&str; 7] = [
+    "lamp", "river", "ledger", "violin", "bridge", "tower", "garden",
+];
+
+/// The stub provider with a seed of its own: the vector of a text is the
+/// sum of a vector for each word, from the seed and the word, made unit
+/// length. So texts that share words give near vectors, and another seed
+/// gives other vectors under the same model id. A call after the first
+/// `budget` calls fails.
+struct Seeded {
+    seed: u64,
+    calls: AtomicUsize,
+    budget: AtomicUsize,
+}
+
+impl Seeded {
+    fn new(seed: u64) -> Arc<Seeded> {
+        Arc::new(Seeded {
+            seed,
+            calls: AtomicUsize::new(0),
+            budget: AtomicUsize::new(usize::MAX),
+        })
+    }
+
+    fn vector(&self, text: &str) -> Vec<f32> {
+        let mut vector = vec![0f32; 16];
+        for word in text.split(|c: char| !c.is_alphanumeric()) {
+            if word.is_empty() {
+                continue;
+            }
+            let mut hash = self.seed;
+            for byte in word.to_lowercase().bytes() {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            let mut rng = Rng(hash);
+            for x in &mut vector {
+                *x += rng.normal();
+            }
+        }
+        unit(vector)
+    }
+
+    /// Let `calls` more calls succeed, then fail each call.
+    fn fail_after(&self, calls: usize) {
+        let made = self.calls.load(Ordering::SeqCst);
+        self.budget.store(made + calls, Ordering::SeqCst);
+    }
+
+    /// The provider as the follower takes it, with an identity of its
+    /// seed.
+    fn follower_model(self: &Arc<Seeded>) -> Model {
+        Model {
+            provider: Arc::clone(self) as Arc<dyn Provider>,
+            identity: format!(r#"{{"seed":{}}}"#, self.seed),
+            read_identity: None,
+        }
+    }
+}
+
+impl Provider for Seeded {
+    fn model(&self) -> &str {
+        STUB
+    }
+
+    fn dimension(&self) -> Option<usize> {
+        Some(16)
+    }
+
+    fn max_batch(&self) -> usize {
+        4
+    }
+
+    fn embed(&self, _: Role, texts: &[&str], _: &Stop) -> Result<Vec<Outcome>, EmbedError> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        if call >= self.budget.load(Ordering::SeqCst) {
+            return Err(EmbedError::Unavailable(
+                "the test fails the call".to_owned(),
+            ));
+        }
+        Ok(texts.iter().map(|text| Ok(self.vector(text))).collect())
+    }
+}
+
+/// The text of `rid` in its version `version`, of a topic and with a word.
+fn topic_text(rid: i32, version: u32) -> String {
+    let at = rid as usize;
+    format!(
+        "the text of rid {rid} in its version {version} on the {} and the {}",
+        TOPICS[at % TOPICS.len()],
+        NOUNS[at % NOUNS.len()]
+    )
+}
+
+/// A follower of `provider` that hands each put to `holder`, run round by
+/// round.
+fn follower(provider: &Arc<Seeded>, holder: &Arc<Holder>) -> Engine {
+    let holder = Arc::downgrade(holder);
+    let config = Config {
+        models: vec![provider.follower_model()],
+        handed: Some(Arc::new(move |put: &Put| {
+            if let Some(holder) = holder.upgrade() {
+                holder.handed(put.clone());
+            }
+        })),
+        retry: Duration::from_millis(1),
+        retry_most: Duration::from_millis(4),
+        ..Config::default()
+    };
+    Engine::new(config, Arc::new(AtomicBool::new(false)))
+}
+
+/// The providers of the consumers of the follower, by fingerprint.
+fn providers(store: &Store) -> Vec<u32> {
+    store
+        .outbox_consumers()
+        .unwrap()
+        .into_iter()
+        .filter_map(|c| Name::parse(&c.name))
+        .map(|n| n.provider)
+        .collect()
+}
+
+/// Run rounds of `engine` until the consumers of the follower are of the
+/// provider `provider` alone.
+fn pass(engine: &mut Engine, store: &Store, provider: u32) {
+    let deadline = Instant::now() + WAIT;
+    while providers(store) != [provider] {
+        assert!(Instant::now() < deadline, "the pass of the follower ends");
+        engine.round(store, store.last_transaction());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The live texts of the store before `before`, with their vectors of the
+/// model `STUB` made unit length, and the text of each passage.
+fn stored(store: &Store, before: u64) -> (Live, BTreeMap<i32, Vec<String>>) {
+    let mut live = Live::new();
+    let mut texts = BTreeMap::new();
+    store
+        .vectors_as_of(Oid(CATALOG), INDEX, STUB, Tid(before), |found| {
+            let mut vectors = Vec::new();
+            let mut spans = Vec::new();
+            for row in &found.vectors {
+                vectors.push(unit(row.components.to_f32()));
+                spans.push(found.text[row.start as usize..row.end as usize].to_owned());
+            }
+            live.insert(found.rid, (found.tid.0, vectors));
+            texts.insert(found.rid, spans);
+        })
+        .unwrap();
+    (live, texts)
+}
+
+/// Tell if the vector `stored` is the vector of `provider` for `text`, up
+/// to the rounding of the encoding of the store.
+fn of(provider: &Seeded, text: &str, stored: &[f32]) -> bool {
+    let want = provider.vector(text);
+    want.iter().zip(stored).all(|(a, b)| (a - b).abs() < 1e-2)
+}
+
+#[test]
+fn a_change_of_the_provider_drops_the_index_until_the_rebuild_after_the_pass() {
+    let _watch = watchdog();
+    let dir = fresh_dir("vectors-provider");
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    let old = Seeded::new(1);
+    let new = Seeded::new(2);
+    let (old_fp, new_fp) = (
+        old.follower_model().fingerprint(),
+        new.follower_model().fingerprint(),
+    );
+    assert_ne!(old_fp, new_fp);
+    commit(&store, &[Write::Catalog, Write::Policy(STUB_POLICY)]);
+    let texts: Vec<Write> = (1..=RIDS)
+        .map(|rid| Write::Text(rid, topic_text(rid, 1)))
+        .collect();
+    commit(&store, &texts);
+    let path = file::path(dir.path(), CATALOG, INDEX, STUB);
+    let mut queries: Vec<Vec<f32>> = Vec::new();
+    for (q, topic) in TOPICS.iter().enumerate() {
+        let text = format!("the {topic} and the {}", NOUNS[q % NOUNS.len()]);
+        queries.push(old.vector(&text));
+        queries.push(new.vector(&text));
+    }
+    let some = bitmap((1..=RIDS).filter(|rid| rid % 3 == 0));
+    let all = RIDS as usize;
+    let check = |holder: &Holder, live: &Live, what: &str| {
+        let now = store.last_transaction().0 + 1;
+        for (q, query) in queries.iter().enumerate() {
+            let what = format!("{what}, query {q}");
+            let answer = search(holder, query, all, Prefilter::All, now).unwrap();
+            assert_eq!(answer.hits.len(), all, "{what}: each text");
+            assert_live(&answer, &truth_at(live, query, all, |_| true), &what);
+            assert_eq!(answer.pending, 0, "{what}: the pending texts");
+            let answer = search(holder, query, 10, Prefilter::Rids(&some), now).unwrap();
+            let allow = |rid| some.contains(key(rid));
+            assert_live(&answer, &truth_at(live, query, 10, allow), &what);
+        }
+    };
+
+    // The first provider: its pass puts each text, and the drain upserts
+    // each put. Then an edit steps the index, which takes the fingerprint
+    // of the policy, and a clean close writes the file.
+    let holder = Arc::new(start(
+        &store,
+        dir.path(),
+        false,
+        GRAPH_ROWS,
+        HolderHooks::default(),
+    ));
+    let mut first = follower(&old, &holder);
+    pass(&mut first, &store, old_fp);
+    let t2 = commit(&store, &[Write::Text(1, topic_text(1, 2))]);
+    first.round(&store, store.last_transaction());
+    holder.committed(t2);
+    assert!(
+        holder.wait_for(WAIT, |c| c
+            .iter()
+            .any(|c| c.state == "ready" && c.tid >= t2 && c.rids == all)),
+        "the index holds each text: {:?}",
+        holder.counts()
+    );
+    let (live, passages) = stored(&store, t2 + 1);
+    assert!(
+        passages
+            .iter()
+            .all(|(rid, spans)| of(&old, &spans[0], &live[rid].1[0])),
+        "the store holds the vectors of the first provider"
+    );
+    check(&holder, &live, "the first provider");
+    holder.stop();
+    drop(holder);
+    assert!(path.exists(), "the clean close writes the file");
+
+    // The second provider, with the same model id and the same policy. Its
+    // pass puts a few texts, then a call fails: the store holds the vectors
+    // of both providers, and the index drops its own.
+    let holder = Arc::new(start(
+        &store,
+        dir.path(),
+        false,
+        GRAPH_ROWS,
+        HolderHooks::default(),
+    ));
+    assert!(ready(&holder, t2), "the index loads its file");
+    let mut second = follower(&new, &holder);
+    new.fail_after(1);
+    second.round(&store, store.last_transaction());
+    assert_eq!(providers(&store), [old_fp], "the pass did not end");
+    assert!(
+        holder.wait_for(WAIT, |c| c
+            .iter()
+            .any(|c| c.state == "dropped" && c.rids == 0)),
+        "a put of the second provider drops the index: {:?}",
+        holder.counts()
+    );
+    // The drop removes the file before it empties the index.
+    assert!(!path.exists(), "the drop removes the file");
+    let (mixed, passages) = stored(&store, t2 + 1);
+    let renewed = passages
+        .iter()
+        .filter(|(rid, spans)| of(&new, &spans[0], &mixed[rid].1[0]))
+        .count();
+    assert!(
+        renewed > 0 && renewed < all,
+        "the store holds the vectors of both providers: {renewed} of the second"
+    );
+    // Until the rebuild, a search gives the exact answer of the vectors of
+    // the store.
+    check(&holder, &mixed, "the index dropped");
+    let answer = search(&holder, &queries[0], 10, Prefilter::All, t2 + 1).unwrap();
+    assert_eq!(answer.way, Way::Exact);
+
+    // The pass ends: its subscribe unsubscribes the consumer of the first
+    // provider, and the index loads again from the store.
+    new.fail_after(usize::MAX / 2);
+    pass(&mut second, &store, new_fp);
+    assert!(
+        holder.wait_for(WAIT, |c| c
+            .iter()
+            .any(|c| c.state == "ready" && c.tid >= t2 && c.rids == all)),
+        "the index loads again after the pass: {:?}",
+        holder.counts()
+    );
+    let (live, passages) = stored(&store, t2 + 1);
+    assert!(
+        passages
+            .iter()
+            .all(|(rid, spans)| of(&new, &spans[0], &live[rid].1[0])),
+        "the store holds the vectors of the second provider alone"
+    );
+    // Each search reads each text, and its score is that of the vectors of
+    // the second provider.
+    check(&holder, &live, "after the rebuild");
+    holder.stop();
 }

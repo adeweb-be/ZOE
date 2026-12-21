@@ -30,6 +30,10 @@
 //!   from the tid of its collection.
 //! - A rebuild from the store gives the same answers as the index that
 //!   stepped, and an open of the collection serves them with no rebuild.
+//! - A put of another provider of the model deletes the collection, and
+//!   the searches read the vectors of the store. After the pass of the
+//!   follower, the collection builds again from the store and holds no
+//!   point of the old provider.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{ErrorKind, copy};
@@ -53,8 +57,8 @@ use zoe_vectors::builtin::Way;
 use zoe_vectors::builtin::simd::dot;
 use zoe_vectors::index::{
     Answer, External, Head, Hints, Hit, Holder, HolderConfig, IndexId, Labels, LabelsOf,
-    Observation, Observe, Opener, Prefilter, Query, SearchError, StoreRef, Text, VectorIndex, Want,
-    key, normalize, order,
+    Observation, Observe, Opener, Prefilter, Put, Query, SearchError, StoreRef, Text, VectorIndex,
+    Want, key, normalize, order,
 };
 use zoe_vectors::policy::{self, NAMESPACE, Policy};
 
@@ -1106,6 +1110,158 @@ fn a_rebuild_from_the_store_gives_the_same_answers() {
         let rids: Vec<i32> = answer.hits.iter().map(|h| h.rid).collect();
         assert_eq!(rids, stepped[q], "query {q}: the same answer");
     }
+    holder.stop();
+    assert_eq!(fixture.collections().len(), 1, "the collection is back");
+}
+
+/// The fingerprints of two providers of the model of the tests.
+const OLD: u32 = 0x0a0a_0a0a;
+const NEW: u32 = 0x0b0b_0b0b;
+
+/// The consumer of the follower for the policy of the tests and the
+/// provider `provider`.
+fn consumer_of(provider: u32) -> String {
+    let fingerprint = Policy::parse(POLICY.as_bytes()).unwrap().fingerprint;
+    policy::consumer_of(CATALOG, MODEL, fingerprint, provider)
+}
+
+/// The put of the vectors of `rid` at `tid` by the provider `provider`.
+fn put_of(rid: i32, tid: u64, provider: u32) -> Put {
+    Put {
+        catalog: CATALOG,
+        index: INDEX.to_owned(),
+        rid,
+        tid,
+        model: MODEL.to_owned(),
+        provider,
+    }
+}
+
+/// Check that each search of `queries` gives each text of `live`, in the
+/// order of the truth, and that each passage that it gives scores as the
+/// vector of `live` with its number. A point of another vector fails it.
+fn check_each_vector(holder: &Holder, queries: &[Vec<f32>], live: &Live, when: &str) {
+    let all = live.len();
+    let now = live.values().map(|(tid, _)| *tid).max().unwrap_or(0) + 1;
+    for (q, query) in queries.iter().enumerate() {
+        let what = format!("{when}, query {q}");
+        let answer = holder
+            .search(&Query {
+                catalog: CATALOG,
+                index: None,
+                model: None,
+                vector: query,
+                want: Want {
+                    k: all,
+                    passages: 3,
+                },
+                prefilter: Prefilter::All,
+                hints: Hints::default(),
+                before: now,
+            })
+            .unwrap();
+        assert_order(&answer.hits, &truth_at(live, query, all, |_| true), &what);
+        for hit in &answer.hits {
+            let vectors = &live[&hit.rid].1;
+            assert!(!hit.passages.is_empty(), "{what}: rid {}", hit.rid);
+            assert!(
+                hit.passages.len() <= vectors.len(),
+                "{what}: rid {}",
+                hit.rid
+            );
+            for passage in &hit.passages {
+                let want = dot(query, &vectors[passage.n as usize]);
+                assert!(
+                    (passage.score - want).abs() < CLOSE,
+                    "{what}: rid {} passage {}: the score {}, not {want}",
+                    hit.rid,
+                    passage.n,
+                    passage.score
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_change_of_the_provider_drops_the_collection_and_its_rebuild_keeps_no_old_point() {
+    let _watch = watchdog();
+    let fixture = Fixture::new("provider");
+    let dir = fresh_dir("qdrant-provider");
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    let mut rng = Rng(9);
+    let space = Space::new(&mut rng, 16, 4);
+    commit(&store, &[Write::Policy(POLICY)]);
+    let texts: Vec<Write> = (1..=40)
+        .map(|rid| Write::Text(rid, words(rid, 1)))
+        .collect();
+    let t1 = commit(&store, &texts);
+    let mut old = Live::new();
+    for rid in 1..=40 {
+        let vectors = space.passages(&mut rng);
+        put(&store, rid, t1, &vectors);
+        old.insert(rid, (t1, vectors));
+    }
+    store.feed_subscribe(&consumer_of(OLD), None).unwrap();
+    // The new provider gives other vectors to the same passages.
+    let new: Live = old
+        .iter()
+        .map(|(rid, (tid, vectors))| {
+            let vectors = vectors.iter().map(|_| space.vector(&mut rng)).collect();
+            (*rid, (*tid, vectors))
+        })
+        .collect();
+    let queries: Vec<Vec<f32>> = (0..10).map(|_| space.vector(&mut rng)).collect();
+    let holder = start(&store, dir.path(), &fixture.client());
+    assert!(ready(&holder, t1), "the index loads");
+    check_each_vector(&holder, &queries, &old, "the old provider");
+    assert_eq!(fixture.collections().len(), 1, "one collection");
+
+    // The pass of the new provider puts the rids 1 to 20 again: the first
+    // put drops the index, and its collection goes.
+    let mut mixed = old.clone();
+    for rid in 1..=20 {
+        put(&store, rid, t1, &new[&rid].1);
+        mixed.insert(rid, new[&rid].clone());
+        holder.handed(put_of(rid, t1, NEW));
+    }
+    assert!(
+        holder.wait_for(WAIT, |c| c
+            .iter()
+            .any(|c| c.state == "dropped" && c.rids == 0)),
+        "a put of the new provider drops the index: {:?}",
+        holder.counts()
+    );
+    // The index holds no rid once the collection is deleted.
+    assert!(
+        fixture.collections().is_empty(),
+        "the drop deletes the collection"
+    );
+    // Until the rebuild, a search reads the vectors of the store.
+    check_each_vector(&holder, &queries, &mixed, "the index dropped");
+
+    // The pass ends: the consumer of the new provider has its row, and that
+    // of the old one goes. The collection builds again from the store.
+    for rid in 21..=40 {
+        put(&store, rid, t1, &new[&rid].1);
+        holder.handed(put_of(rid, t1, NEW));
+    }
+    store.feed_subscribe(&consumer_of(NEW), None).unwrap();
+    store.feed_unsubscribe(&consumer_of(OLD)).unwrap();
+    assert!(
+        holder.wait_for(WAIT, |c| c
+            .iter()
+            .any(|c| c.state == "ready" && c.tid >= t1 && c.rids == 40)),
+        "the index builds again after the pass: {:?}",
+        holder.counts()
+    );
+    check_each_vector(&holder, &queries, &new, "after the rebuild");
+    holder.stop();
+
+    // An open of the collection serves the vectors of the new provider.
+    let holder = start(&store, dir.path(), &fixture.client());
+    assert!(ready(&holder, t1), "the index opens");
+    check_each_vector(&holder, &queries, &new, "the index that opened");
     holder.stop();
     assert_eq!(fixture.collections().len(), 1, "the collection is back");
 }

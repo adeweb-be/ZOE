@@ -1021,6 +1021,7 @@ impl Engine {
         job: &Job,
     ) -> Result<(), Halt> {
         let key = (catalog, model.to_owned());
+        let provider = self.model(model).map_or(0, Model::fingerprint);
         let passages: Vec<Passage<'_>> = job
             .passages
             .iter()
@@ -1049,6 +1050,7 @@ impl Engine {
                     rid: job.rid,
                     tid: job.tid.0,
                     model: model.to_owned(),
+                    provider,
                 };
                 if let Some(handed) = &self.config.handed {
                     handed(&done);
