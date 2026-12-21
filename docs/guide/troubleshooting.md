@@ -210,6 +210,16 @@ zoe serve: cannot listen on 127.0.0.1:8100: Address already in use (os error 98)
 
 **Fix.** Stop the other process, or give another port. On a unix domain socket, the server removes a socket file on which no process accepts connections, and fails when a process accepts there.
 
+### `accept failed: Too many open files`
+
+```text
+WARN zoe_server::serve::failures: accept failed: Too many open files (os error 24) port="zeo" failures=9
+```
+
+**Cause.** The server reached its limit of open files. Each connection takes one descriptor, and a Zope process on the native client opens several. The new connections wait, and the server tries again after 1 second at most. A commit that must open a file, such as one with a blob, can fail at the limit.
+
+**Fix.** The server raises its soft limit to the hard limit at its start, and logs the result as `the limit of open files`. Raise the hard limit to 65,536 or more: `LimitNOFILE=` in the systemd unit, `minfds` in the section `[supervisord]` of supervisor (see [Deploy on a host](deploy-host.md#the-limit-of-open-files)), or the container runtime of the node (see [Deploy on Kubernetes](deploy-kubernetes.md#how-the-pod-runs)). Then restart the server. When the log also holds `too many connections that did not register`, look for the peers that connect and send nothing: limit the ZEO port to the hosts of the instances.
+
 ### The configuration file
 
 A file that does not parse, an unknown key, a value of the wrong type and a `[storages.NAME]` table without `path` exit with 2, before the server creates anything. The message names the file and the key, such as `the configuration file zoe.toml: no-such-key is not a key of the file`. [The configuration file of zoe serve](../reference/config-file.md#errors) lists the errors.

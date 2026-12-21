@@ -36,6 +36,7 @@ kubectl apply -n NAMESPACE -f deploy/tier1/
 - The image sets `ZOE_PATH=/var/lib/zoe` and `ZOE_LISTEN=0.0.0.0:8100`. The volume `data` mounts at `/var/lib/zoe`. The ConfigMap gives the other settings, in `ZOE_CONFIG=/etc/zoe/zoe.toml`. An environment variable wins over a key of the file.
 - The container runs as the user 65532, with a read-only root file system and no capability.
 - The startup probe waits for `/healthz` while the store opens, up to one hour. An open after a stop that was not clean repairs the database file, and takes longer on a large store. The liveness probe on `/healthz` starts after it.
+- Kubernetes has no field for the limit of open files: the container runtime of the node sets it. At its start, the server raises its soft limit to the hard limit and logs it as `the limit of open files`. Check that line: the limit must be 65,536 or more when many instances connect. If it is lower, raise it in the configuration of the container runtime.
 - The readiness probe on `/readyz` keeps the clients away until the store is ready, and from SIGTERM on.
 - The admin port 8101 has no authentication and listens on the pod network: a pod that reaches it can drain the server and read the feed of the commits. When you do not trust each pod of the cluster, limit the port with a NetworkPolicy (see [The admin port](monitoring.md#the-admin-port)).
 
