@@ -45,12 +45,14 @@ const BUSHY: &[u8] = b"bushy";
 /// blob directory `blob_dir`, then verify the file against the store.
 ///
 /// The file has the magic `FS30`. Each transaction of the store becomes a
-/// transaction record with the status ` ` and the same tid, user,
-/// description and extension bytes. Each record becomes a data record that
-/// holds its pickle, and a deletion becomes a data record with a back
-/// pointer of 0. The blob of each record goes to `blob_dir` in the bushy
-/// layout, read-only, as ZODB writes it. The converter writes no `.index`
-/// file: FileStorage builds the index when it opens the file.
+/// transaction record with the same tid, user, description and extension
+/// bytes. Its status is `p` at or before the pack watermark of the store,
+/// and ` ` after it, so FileStorage refuses each undo that the store
+/// refuses as packed. Each record becomes a data record that holds its
+/// pickle, and a deletion becomes a data record with a back pointer of 0.
+/// The blob of each record goes to `blob_dir` in the bushy layout,
+/// read-only, as ZODB writes it. The converter writes no `.index` file:
+/// FileStorage builds the index when it opens the file.
 ///
 /// The conversion resumes after the last tid of an existing `data_fs`.
 /// That tid must be a tid of the store, else the call fails with
@@ -71,9 +73,12 @@ const BUSHY: &[u8] = b"bushy";
 /// checks that the blob directory has every blob of the store with its
 /// size, and compares the first blob and then one blob in 16 byte for
 /// byte. A difference fails the call with `Mismatch`, which lists the
-/// differences. Then the conversion keeps the old file and removes the file
-/// that it wrote. A blob that the store does not read is not written. This
-/// is not a difference: `Report.problems` names each such blob.
+/// differences. A transaction of an existing file at or before the pack
+/// watermark without the status `p` is a difference too, because the
+/// conversion does not change the status of a transaction of the file.
+/// After a difference, the conversion keeps the old file and removes the
+/// file that it wrote. A blob that the store does not read is not written.
+/// This is not a difference: `Report.problems` names each such blob.
 ///
 /// A `Data.fs` holds no KV namespace, so the conversion leaves the durable
 /// rows out, and `Report.durable_keys` counts their keys. It leaves the
@@ -118,6 +123,7 @@ fn durable_keys(source: &Store) -> Result<u64, Error> {
 /// Do the conversion of `to_datafs` through the temporary file `temp`.
 fn convert(source: &Store, data_fs: &Path, temp: &Path, blob_dir: &Path) -> Result<Report, Error> {
     let last = source.last_transaction();
+    let packed = source.pack_watermark()?;
     let existing = match fs::symlink_metadata(data_fs) {
         // The rename would put a file in place of the link, and the target
         // of the link would keep the old file.
@@ -167,7 +173,8 @@ fn convert(source: &Store, data_fs: &Path, temp: &Path, blob_dir: &Path) -> Resu
             for record in txn.records.iter().filter(|record| record.data.is_some()) {
                 blobs.write(source, record.oid, txn.tid)?;
             }
-            writer.write_txn(&txn)?;
+            let status = if txn.tid <= packed { b'p' } else { b' ' };
+            writer.write_txn(&txn, status)?;
             copied += 1;
         }
         writer.finish()?;
@@ -176,7 +183,7 @@ fn convert(source: &Store, data_fs: &Path, temp: &Path, blob_dir: &Path) -> Resu
     drop(txns);
 
     let file = if written { temp } else { data_fs };
-    let (mut report, differences) = verify(file, &blobs.dir, source, last)?;
+    let (mut report, differences) = verify(file, &blobs.dir, source, last, packed)?;
     if !differences.is_empty() {
         // The caller removes the temporary file.
         return Err(Error::Mismatch {
@@ -332,20 +339,23 @@ fn write_blob_file(blob: &mut impl Read, path: &Path) -> Result<bool, Error> {
 }
 
 /// Compare the FileStorage file at `path` with every transaction of
-/// `store` up to `last`. Return the report and the differences.
+/// `store` up to `last`. Return the report and the differences. `packed` is
+/// the pack watermark of the store.
 ///
 /// The counts of the report describe the store. `Report.problems` lists
 /// each blob that the store does not read and that the blob directory does
 /// not have: the copy skips such a blob, so it is not a difference. Each
 /// other finding is a difference: a transaction of the store that the file
 /// does not have and the reverse, a record or a metadata field that
-/// differs, a blob file that is missing or differs, and a transaction that
-/// the store does not read.
+/// differs, a blob file that is missing or differs, a transaction at or
+/// before `packed` without the status `p`, and a transaction that the store
+/// does not read.
 fn verify(
     path: &Path,
     blobs: &BlobDir,
     store: &Store,
     last: Tid,
+    packed: Tid,
 ) -> Result<(Report, Vec<String>), Error> {
     let mut report = Report::empty();
     let mut unread = Problems::default();
@@ -356,6 +366,19 @@ fn verify(
         let txn = match pair {
             TxnPair::Both((header, records), txn) => {
                 compare_txn(&header, &records, &txn, &mut differences);
+                // A `p` after the watermark is no difference: FileStorage
+                // then only refuses more undos than the store.
+                if txn.tid <= packed && header.status != b'p' {
+                    differences.add(
+                        ProblemKind::MetadataDiffers,
+                        format!(
+                            "transaction {}: the store is packed up to {}, \
+                             and the Data.fs does not mark the transaction as packed",
+                            txn.tid.hex(),
+                            packed.hex()
+                        ),
+                    );
+                }
                 txn
             }
             TxnPair::FileOnly((header, _)) => {
@@ -704,6 +727,42 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_does_not_mark_the_last_pack_is_refused_and_kept() {
+        let mapping = b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.\x80\x03}q\x01.";
+        let (dir, store) = setup("exit-packed-later");
+        let tid = commit(&store, b"", &[(0, mapping)], &[]);
+        convert(&store, &dir).unwrap();
+        let data_fs = dir.join("Data.fs");
+        let before = fs::read(&data_fs).unwrap();
+
+        // The pack removes nothing, so only the status differs.
+        store.pack(tid).unwrap();
+        assert_eq!(store.pack_watermark().unwrap(), tid);
+        for _ in 0..2 {
+            let error = convert(&store, &dir).unwrap_err();
+            let Error::Mismatch { problems, .. } = &error else {
+                panic!("not a mismatch: {error:?}");
+            };
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            assert!(problems[0].contains(&tid.hex()), "{problems:?}");
+            assert_eq!(fs::read(&data_fs).unwrap(), before);
+            assert!(!dir.join("Data.fs.new").exists());
+            // The second run has a transaction to add.
+            commit(&store, b"", &[(1, mapping)], &[]);
+        }
+
+        // A new file marks the pack.
+        fs::remove_file(&data_fs).unwrap();
+        convert(&store, &dir).unwrap();
+        let mut reader = Reader::open(&data_fs).unwrap();
+        let mut statuses = Vec::new();
+        while let Some(txn) = reader.next_txn().unwrap() {
+            statuses.push(txn.status);
+        }
+        assert_eq!(statuses, [b'p', b' ', b' ']);
+    }
+
+    #[test]
     fn the_temporary_files_of_a_crash_are_replaced() {
         let (dir, store) = setup("exit-leftover");
         let tid = commit(&store, b"", &[(1, b"a")], &[(2, b"blob")]);
@@ -785,17 +844,20 @@ mod tests {
         let data_fs = dir.join("Data.fs");
         let mut writer = Writer::create(&data_fs).unwrap();
         writer
-            .write_txn(&zoe_core::TxnInfo {
-                tid,
-                user: b"other".to_vec(),
-                description: b"".to_vec(),
-                extension: b"".to_vec(),
-                records: vec![zoe_core::RecordInfo {
-                    oid: Oid(1),
+            .write_txn(
+                &zoe_core::TxnInfo {
                     tid,
-                    data: Some(b"x".to_vec()),
-                }],
-            })
+                    user: b"other".to_vec(),
+                    description: b"".to_vec(),
+                    extension: b"".to_vec(),
+                    records: vec![zoe_core::RecordInfo {
+                        oid: Oid(1),
+                        tid,
+                        data: Some(b"x".to_vec()),
+                    }],
+                },
+                b' ',
+            )
             .unwrap();
         writer.finish().unwrap();
 
