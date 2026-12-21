@@ -2,6 +2,10 @@
 //! stores, the blob stores, the deletions, the restores, the namespace
 //! writes and the read-current marks. Each call checks the order of the
 //! calls and the size limits before it stages anything.
+//!
+//! Each call also refuses data that does not fit in a frame, whatever the
+//! limits of the store, and a restore transaction makes this check too.
+//! The finish cannot write such data, and a failed finish halts the store.
 
 use std::borrow::Cow;
 use std::ops::Deref;
@@ -17,6 +21,9 @@ use crate::guard::SizeLimit;
 use crate::kv::{self, Flavour};
 use crate::store::Store;
 use crate::types::{Oid, Tid};
+
+// A message always fits in a frame, so `outbox_put` does not check it.
+const _: () = assert!(format::outbox::MAX_MESSAGE_LEN < format::MAX_FRAME_DATA);
 
 impl<S: Deref<Target = Store>> Txn<S> {
     /// Stage a new version of `oid`. `serial` is the serial that the client
@@ -90,12 +97,19 @@ impl<S: Deref<Target = Store>> Txn<S> {
     /// The callers check the order of the call first, so a call out of
     /// order is `Protocol`, whatever its size.
     pub(super) fn check_size(&self, oid: Oid, data: &[u8]) -> Result<u64> {
+        self.check_pickle_size(oid, data.len())
+    }
+
+    /// Check a pickle of `size` bytes for `oid`, as `check_size` does.
+    fn check_pickle_size(&self, oid: Oid, size: usize) -> Result<u64> {
         if self.is_restore() {
+            check_pickle_frame(oid, size)?;
             return Ok(self.stored_bytes);
         }
         let guardrails = &self.store.guardrails;
-        let size = data.len() as u64;
-        guardrails.check(SizeLimit::Record, oid, size)?;
+        guardrails.check(SizeLimit::Record, oid, size as u64)?;
+        check_pickle_frame(oid, size)?;
+        let size = size as u64;
         // A pickle that replaces a staged pickle of the same oid counts
         // once. The check reads the length of the staged pickle, never its
         // bytes, so a spilled pickle costs no read.
@@ -290,6 +304,7 @@ impl<S: Deref<Target = Store>> Txn<S> {
         crate::text::check_language(language)?;
         let key = format::text::text_prefix(catalog, index, rid);
         let payload = text.map(|text| format::text::encode_payload(language, text));
+        check_text_frame(payload.as_ref().map_or(0, Vec::len))?;
         let stored_bytes = self.stored_bytes;
         self.stage_text(key, payload.as_deref(), Tid::ZERO, true, stored_bytes)
     }
@@ -328,6 +343,7 @@ impl<S: Deref<Target = Store>> Txn<S> {
     pub(super) fn check_text_size(&self, key: &[u8], size: usize, freed: u64) -> Result<u64> {
         let guardrails = &self.store.guardrails;
         guardrails.check_text(SizeLimit::Record, size as u64)?;
+        check_text_frame(size)?;
         let size = (key.len() + size) as u64;
         let staged = self
             .staged
@@ -432,6 +448,7 @@ impl<S: Deref<Target = Store>> Txn<S> {
     fn check_kv_size(&self, flavour: Flavour, row: &[u8], size: usize) -> Result<u64> {
         let guardrails = &self.store.guardrails;
         guardrails.check_kv(SizeLimit::Record, size as u64)?;
+        check_kv_frame(size)?;
         let size = (row.len() + size) as u64;
         let staged = self
             .staged
@@ -617,9 +634,10 @@ impl<S: Deref<Target = Store>> Txn<S> {
     /// A blob that `store_blob` staged for `oid` stays, unless `data` is a
     /// deletion: a deleted object has no blob.
     ///
-    /// A restore copies a record as it is: it checks no size limit.
+    /// A restore copies a record as it is: it checks no size limit. A
+    /// pickle that does not fit in a frame is refused with `TooLarge`.
     pub fn restore(&mut self, oid: Oid, data: Option<&[u8]>) -> Result<()> {
-        let current = self.check_restore(oid)?;
+        let current = self.check_restore(oid, data.map_or(0, <[u8]>::len))?;
         let area = &self.store.backend.staging;
         self.staged
             .put(area, oid, current, data.unwrap_or_default(), true)?;
@@ -665,9 +683,10 @@ impl<S: Deref<Target = Store>> Txn<S> {
         self.stage_blob(oid, current, data, true, self.stored_bytes, blob)
     }
 
-    /// Check that `restore` can stage a copy of `oid`, and return the
-    /// current serial of `oid`. A refused call changes nothing.
-    fn check_restore(&self, oid: Oid) -> Result<Tid> {
+    /// Check that `restore` can stage a copy of `oid` with a pickle of
+    /// `size` bytes, and return the current serial of `oid`. A refused call
+    /// changes nothing.
+    fn check_restore(&self, oid: Oid, size: usize) -> Result<Tid> {
         self.check_thread()?;
         if self.tid.is_none() {
             return Err(ZoeError::Protocol("restore outside a restore transaction"));
@@ -676,13 +695,14 @@ impl<S: Deref<Target = Store>> Txn<S> {
             return Err(ZoeError::Protocol("restore after vote"));
         }
         check_oid(oid)?;
+        check_pickle_frame(oid, size)?;
         self.current_serial(oid)
     }
 
     /// Check that `restore_blob` can stage a copy of `oid` with `data`, and
     /// return the current serial of `oid`.
     fn check_restore_blob(&self, oid: Oid, data: &[u8]) -> Result<Tid> {
-        let current = self.check_restore(oid)?;
+        let current = self.check_restore(oid, data.len())?;
         if data.is_empty() {
             return Err(ZoeError::Protocol("restore of a blob with an empty pickle"));
         }
@@ -714,4 +734,168 @@ fn check_oid(oid: Oid) -> Result<()> {
         return Err(ZoeError::Protocol("oid u64::MAX is reserved"));
     }
     Ok(())
+}
+
+/// Check that a pickle of `size` bytes for `oid` fits in a frame. A refusal
+/// is `TooLarge` with the limit `Record`.
+fn check_pickle_frame(oid: Oid, size: usize) -> Result<()> {
+    check_frame(size, format::MAX_FRAME_DATA, |size, max| {
+        ZoeError::TooLarge {
+            oid,
+            limit: SizeLimit::Record,
+            size,
+            max,
+        }
+    })
+}
+
+/// Check that the row of a value of `size` bytes fits in a frame, as
+/// `check_pickle_frame` does for a pickle. The row of an ephemeral key
+/// holds its expiry before the value, and the bound leaves room for it in
+/// each flavour. A refusal is `KvTooLarge`.
+fn check_kv_frame(size: usize) -> Result<()> {
+    let max = format::MAX_FRAME_DATA - format::KV_U64_LEN;
+    check_frame(size, max, |size, max| ZoeError::KvTooLarge {
+        limit: SizeLimit::Record,
+        size,
+        max,
+    })
+}
+
+/// Check that a text delta fits in a frame, as `check_pickle_frame` does
+/// for a pickle. `size` is the length of its payload, the language
+/// included. A refusal is `TextTooLarge`.
+fn check_text_frame(size: usize) -> Result<()> {
+    check_frame(size, format::MAX_FRAME_DATA, |size, max| {
+        ZoeError::TextTooLarge {
+            limit: SizeLimit::Record,
+            size,
+            max,
+        }
+    })
+}
+
+/// Fail with the error that `refuse` gives for `size` and `max` when `size`
+/// is over `max`.
+fn check_frame(size: usize, max: usize, refuse: impl Fn(u64, u64) -> ZoeError) -> Result<()> {
+    if size > max {
+        return Err(refuse(size as u64, max as u64));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::BlobRecord;
+    use crate::crypt::{DataKey, FrameKey};
+    use crate::format::{Compression, Frames, KeySpace, MAX_FRAME_DATA};
+    use crate::store::Options;
+    use crate::vfs::MemVfs;
+
+    /// Open a store in memory whose size limits are over the bound of a
+    /// frame.
+    fn store() -> Store {
+        let options = Options {
+            max_record_size: Some(u64::MAX),
+            max_transaction_size: Some(u64::MAX),
+            ..Options::default()
+        };
+        Store::open_full(MemVfs::new(), crate::clock::SystemClock, options).unwrap()
+    }
+
+    /// Return the size and the limit of the refusal `error` of a record
+    /// limit.
+    fn refusal(error: ZoeError) -> (u64, u64) {
+        match error {
+            ZoeError::TooLarge {
+                oid: Oid(1),
+                limit: SizeLimit::Record,
+                size,
+                max,
+            }
+            | ZoeError::KvTooLarge {
+                limit: SizeLimit::Record,
+                size,
+                max,
+            }
+            | ZoeError::TextTooLarge {
+                limit: SizeLimit::Record,
+                size,
+                max,
+            } => (size, max),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn data_over_the_bound_of_a_frame_is_refused() {
+        let store = store();
+        let txn = store.tpc_begin(b"", b"", b"").unwrap();
+        let max = MAX_FRAME_DATA;
+        let over = (max as u64 + 1, max as u64);
+
+        assert_eq!(txn.check_pickle_size(Oid(1), max).unwrap(), max as u64);
+        let error = txn.check_pickle_size(Oid(1), max + 1).unwrap_err();
+        assert_eq!(refusal(error), over);
+
+        let key = format::text::text_prefix(Oid(1), "text", 1);
+        let stored = txn.check_text_size(&key, max, 0).unwrap();
+        assert_eq!(stored, (key.len() + max) as u64);
+        let error = txn.check_text_size(&key, max + 1, 0).unwrap_err();
+        assert_eq!(refusal(error), over);
+
+        // The row of an ephemeral key holds the 8 bytes of its expiry.
+        let max = max - 8;
+        let over = (max as u64 + 1, max as u64);
+        let row = format::kv_key(b"name", b"key");
+        for flavour in [Flavour::Ephemeral, Flavour::Durable] {
+            let stored = txn.check_kv_size(flavour, &row, max).unwrap();
+            assert_eq!(stored, (row.len() + max) as u64);
+            let error = txn.check_kv_size(flavour, &row, max + 1).unwrap_err();
+            assert_eq!(refusal(error), over);
+        }
+    }
+
+    #[test]
+    fn a_restore_over_the_bound_of_a_frame_is_refused() {
+        let store = store();
+        let txn = store.tpc_begin_restore(Tid(100), b"", b"", b"").unwrap();
+        let max = MAX_FRAME_DATA;
+        let over = (max as u64 + 1, max as u64);
+
+        assert_eq!(txn.check_restore(Oid(1), max).unwrap(), Tid::ZERO);
+        let error = txn.check_restore(Oid(1), max + 1).unwrap_err();
+        assert_eq!(refusal(error), over);
+
+        // `store` in a restore transaction.
+        assert_eq!(txn.check_pickle_size(Oid(1), max).unwrap(), 0);
+        let error = txn.check_pickle_size(Oid(1), max + 1).unwrap_err();
+        assert_eq!(refusal(error), over);
+    }
+
+    /// The bytes around the data of a frame do not depend on its length, so
+    /// short data gives them. The longest case is a record with a blob that
+    /// a pack kept, in the window of a later pack, in an encrypted store.
+    #[test]
+    fn the_bound_leaves_room_for_the_frames_around_a_record() {
+        let data = b"data";
+        let key = FrameKey::with_seed(&DataKey::from_bytes([1; 32]), [2; 32], 0);
+        let frames = Frames::sealed(0, Arc::new(key));
+        let encode = |space, payload: &[u8]| {
+            frames.encode(space, &[0; 16], Tid::ZERO, payload, Compression::None)
+        };
+        let blob = format::blob::encode_blob(&BlobRecord {
+            hash: [3; 32],
+            size: 1,
+        });
+        let record = encode(KeySpace::Records, data);
+        let blob = encode(KeySpace::Blobs, &blob);
+        let kept = format::window::encode_kept(Tid(1), &record, Some(&blob));
+        let kept = encode(KeySpace::PackKept, &kept);
+        let window = encode(KeySpace::PackWindow, &kept);
+
+        let around = window.len() - data.len();
+        assert!(u32::try_from(MAX_FRAME_DATA + around).is_ok(), "{around}");
+    }
 }
