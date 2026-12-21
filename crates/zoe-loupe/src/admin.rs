@@ -160,6 +160,13 @@ struct Clients {
 #[derive(Deserialize)]
 struct Locks {
     locks: Vec<Lock>,
+    /// True when the voted transactions hold more locks than `locks`
+    /// lists. A server without the bound of the reply does not send it.
+    #[serde(default)]
+    truncated: bool,
+    /// The number of the locks of the voted transactions.
+    #[serde(default)]
+    count: Option<u64>,
 }
 
 impl Admin {
@@ -193,6 +200,11 @@ impl Admin {
 
     /// Return the locks of the voted transactions of the storage, in oid
     /// order.
+    ///
+    /// The server lists at most 10,000 locks (ADR 0062, the second
+    /// amendment). A reply that it cuts is `Server`, with the number of
+    /// the locks: a list that misses locks would tell the operator and a
+    /// dry run that an object is free.
     pub fn locks(&self) -> Result<Vec<Lock>> {
         self.locks_within(READ_WAIT)
     }
@@ -202,6 +214,16 @@ impl Admin {
     pub(crate) fn locks_within(&self, wait: Duration) -> Result<Vec<Lock>> {
         let body = self.call("GET", "/admin/locks", wait)?;
         let reply: Locks = self.parse(&body)?;
+        if reply.truncated {
+            let count = reply
+                .count
+                .map_or_else(|| "more".to_owned(), |count| count.to_string());
+            return Err(self.failed(format!(
+                "the lock table holds {count} locks of voted transactions, more than the {} that \
+                 the reply lists",
+                reply.locks.len()
+            )));
+        }
         Ok(reply.locks)
     }
 
@@ -377,10 +399,74 @@ pub fn resume(server: &Server, admin: &Admin, confirm: &str) -> Result<serde_jso
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
+    use std::thread;
     use std::time::Instant;
 
     use super::*;
+
+    /// Return the admin port of a server that answers one request with
+    /// the JSON body `body`, and the thread of that server.
+    fn answering(body: &'static str) -> (Admin, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let admin = Admin::new(listener.local_addr().unwrap().to_string(), "1");
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                line.clear();
+            }
+            let mut stream = reader.into_inner();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        (admin, server)
+    }
+
+    /// A lock of the replies of the tests.
+    const LOCK: &str = r#"{"oid": "0x2a", "mode": "exclusive", "connection": 2,
+        "client": "worker-2", "since": 1700000003.9, "age": 0.01}"#;
+
+    #[test]
+    fn a_reply_that_is_not_cut_gives_its_locks() {
+        for body in [
+            r#"{"locks": [LOCK], "truncated": false, "count": 1}"#,
+            // A server without the bound of the reply.
+            r#"{"locks": [LOCK]}"#,
+        ] {
+            let body: &'static str = Box::leak(body.replace("LOCK", LOCK).into_boxed_str());
+            let (admin, server) = answering(body);
+            let locks = admin.locks().unwrap();
+            server.join().unwrap();
+            assert_eq!(locks.len(), 1, "{body}");
+            assert_eq!(locks[0].oid, Oid(0x2a));
+            assert_eq!(locks[0].client, "worker-2");
+        }
+    }
+
+    #[test]
+    fn a_reply_that_is_cut_is_a_read_that_fails_with_the_count() {
+        let body: &'static str = Box::leak(
+            r#"{"locks": [LOCK], "truncated": true, "count": 1048576}"#
+                .replace("LOCK", LOCK)
+                .into_boxed_str(),
+        );
+        let (admin, server) = answering(body);
+        let read = admin.locks_within(DRY_RUN_WAIT);
+        server.join().unwrap();
+        let Err(Error::Server { message, .. }) = read else {
+            panic!("a cut reply fails: {read:?}");
+        };
+        assert!(message.contains("1048576 locks"), "{message}");
+        assert!(message.contains("more than the 1 that"), "{message}");
+    }
 
     #[test]
     fn a_read_of_the_locks_ends_with_an_error_after_its_wait() {
