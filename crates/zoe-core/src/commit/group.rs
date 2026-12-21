@@ -257,9 +257,17 @@ impl Drop for Lead<'_> {
 /// backend write transaction. An error of that write fails each of them,
 /// and the store halts. The write commits without a sync when each of
 /// these members is a deferred restore.
+///
+/// The sequencer is empty while the leader checks and writes the members.
+/// So a panic of the leader halts the store. It can leave a tid in a commit
+/// in flight that no write holds, and no later batch may write that tid as
+/// a previous serial. The last tid goes back into the sequencer in two
+/// cases: no member got a tid, so no write follows, or the write ended
+/// without an error. An error of the write leaves the sequencer empty, and
+/// a store that halted before the batch stays halted.
 fn write_batch(store: &Store, batch: Vec<(u64, Member)>) -> Vec<Outcome> {
     let mut sequencer = store.lock_sequencer();
-    let Some(start) = *sequencer else {
+    let Some(start) = sequencer.take() else {
         return batch
             .into_iter()
             .map(|(_, member)| (Some(member), Err(ZoeError::Halted)))
@@ -301,12 +309,12 @@ fn write_batch(store: &Store, batch: Vec<(u64, Member)>) -> Vec<Outcome> {
             (member, finished)
         })
         .collect();
-    if last != start {
+    if last == start {
+        *sequencer = Some(start);
+    } else {
         let deferred = members
             .iter()
             .all(|(member, finished)| member.deferred || finished.is_err());
-        // The sequencer stays empty if the write below fails.
-        *sequencer = None;
         // Only a batch that syncs gets the span `fsync`.
         let span = if deferred {
             tracing::Span::none()
@@ -702,6 +710,7 @@ mod tests {
     use crate::commit::Txn;
     use crate::lock::LockCancel;
     use crate::merge::{Resolution, Resolved};
+    use crate::store::tests::faulty_store;
     use crate::testing::{CountingVfs, record, wait_until};
     use crate::vfs::MemVfs;
 
@@ -1404,6 +1413,175 @@ mod tests {
             assert_eq!(*conflict, oid);
             assert_eq!(record.tid, store.last_transaction());
         });
+    }
+
+    /// Return a cancel that ends each wait at once: a request that must
+    /// wait then fails.
+    fn no_wait() -> LockCancel {
+        let cancel = LockCancel::new();
+        cancel.cancel();
+        cancel
+    }
+
+    /// Vote on a transaction that read `oid` at `read` and writes a new
+    /// object, then abort it. The vote never waits for a lock.
+    fn read_current(store: &Store, oid: Oid, read: Tid) -> Result<()> {
+        let mut txn = writing(store, store.new_oid().unwrap(), Tid::ZERO, &length(7));
+        txn.check_current_serial(oid, read).unwrap();
+        txn.set_lock_cancel(no_wait());
+        txn.vote()
+    }
+
+    #[test]
+    fn a_panic_of_the_leader_settles_its_hand_offs() {
+        let store = Store::open_vfs(MemVfs::new()).unwrap();
+        let (oid, read) = created(&store, &length(0));
+        store.set_observer(Arc::new(Panics));
+        let mut first = writing(&store, oid, read, &length(1));
+        first.vote().unwrap();
+        thread::scope(|scope| {
+            let second = scope.spawn(|| {
+                let mut txn = writing(&store, oid, read, &length(1));
+                txn.vote().map(|()| txn)
+            });
+            wait_until(|| store.locks.waiting(oid) == 1);
+            // The batch is visible when the leader panics.
+            assert!(scope.spawn(move || first.finish()).join().is_err());
+            // The second vote took the lock with the hand-off, and gives
+            // the lock back.
+            second.join().unwrap().unwrap().abort();
+        });
+        let last = store.last_transaction();
+        assert_eq!(store.load(oid).unwrap(), (length(1), last));
+        // A shared request and an intent request do not wait.
+        read_current(&store, oid, last).unwrap();
+        let mut intents = crate::IntentLocks::new(&store);
+        intents.set_lock_cancel(no_wait());
+        assert_eq!(intents.lock(&[oid]).unwrap(), [last]);
+        drop(intents);
+        assert!(store.locks.is_empty());
+    }
+
+    #[test]
+    fn a_panic_of_the_leader_before_its_write_halts_the_store() {
+        let (store, faults) = faulty_store();
+        let (oid, read) = created(&store, &length(0));
+        let (kept, revision) = created(&store, b"kept");
+        let ahead = voted(&store, store.new_oid().unwrap(), b"ahead");
+        let mut first = writing(&store, oid, read, &length(1));
+        first.vote().unwrap();
+        // The leader reads the pack watermark for the mark of this member.
+        let mut marking = store.tpc_begin(b"", b"", b"").unwrap();
+        marking.keep(kept, Some(revision), "owner").unwrap();
+        marking.vote().unwrap();
+        thread::scope(|scope| {
+            let second = scope.spawn(|| {
+                let mut txn = writing(&store, oid, read, &length(1));
+                txn.vote().map(|()| txn)
+            });
+            wait_until(|| store.locks.waiting(oid) == 1);
+            // The leader of an earlier batch waits for the sequencer. So
+            // the first commit and the mark share the next batch, in this
+            // order.
+            let sequencer = store.lock_sequencer();
+            let joined = store.group.joined();
+            let ahead = scope.spawn(move || ahead.finish());
+            wait_until(|| store.group.leading());
+            let first = scope.spawn(move || first.finish());
+            let second = second.join().unwrap().unwrap();
+            assert_eq!(second.natively_resolved(), [oid]);
+            let marking = scope.spawn(move || marking.finish());
+            wait_until(|| store.group.joined() == joined + 3);
+            faults.watermark.store(true, Ordering::Relaxed);
+            drop(sequencer);
+            ahead.join().unwrap().unwrap();
+            // One of the two finishes leads, and panics. The other one gets
+            // an error.
+            let outcomes = [first.join(), marking.join()];
+            assert_eq!(outcomes.iter().filter(|joined| joined.is_err()).count(), 1);
+            for outcome in outcomes.into_iter().flatten() {
+                assert!(matches!(outcome, Err(ZoeError::Backend(_))), "{outcome:?}");
+            }
+            faults.watermark.store(false, Ordering::Relaxed);
+            // The first commit has a tid that no write holds. So the merge
+            // onto it does not commit.
+            let second = second.finish();
+            assert!(matches!(second, Err(ZoeError::Halted)), "{second:?}");
+        });
+        assert_eq!(store.load(oid).unwrap(), (length(0), read));
+        assert!(store.locks.is_empty());
+    }
+
+    thread_local! {
+        /// True on a thread whose waits panic.
+        static WAITS_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// A clock whose waiters panic in a wait of a thread of `WAITS_PANIC`.
+    struct PanickingWaits;
+
+    struct PanickingWaiter(Arc<dyn Waiter>);
+
+    impl crate::clock::Clock for PanickingWaits {
+        fn now(&self) -> std::time::SystemTime {
+            std::time::SystemTime::now()
+        }
+
+        fn waiter(&self) -> Arc<dyn Waiter> {
+            Arc::new(PanickingWaiter(crate::clock::SystemClock.waiter()))
+        }
+    }
+
+    impl Waiter for PanickingWaiter {
+        fn wait(&self, timeout: Duration) {
+            assert!(!WAITS_PANIC.get(), "the wait fails");
+            self.0.wait(timeout);
+        }
+
+        fn wake(&self) {
+            self.0.wake();
+        }
+    }
+
+    #[test]
+    fn a_finish_that_unwinds_in_the_queue_keeps_its_hand_offs() {
+        let store = Store::open_in(MemVfs::new(), PanickingWaits).unwrap();
+        let (oid, read) = created(&store, &length(0));
+        let ahead = voted(&store, store.new_oid().unwrap(), b"ahead");
+        let mut first = writing(&store, oid, read, &length(1));
+        first.vote().unwrap();
+        thread::scope(|scope| {
+            let second = scope.spawn(|| {
+                let mut txn = writing(&store, oid, read, &length(1));
+                txn.vote().map(|()| txn)
+            });
+            wait_until(|| store.locks.waiting(oid) == 1);
+            let sequencer = store.lock_sequencer();
+            let ahead = scope.spawn(move || ahead.finish());
+            wait_until(|| store.group.leading());
+            // The first finish hands off its lock, then its wait for the
+            // batch panics. Its member stays in the queue.
+            let first = scope.spawn(move || {
+                WAITS_PANIC.set(true);
+                first.finish()
+            });
+            assert!(first.join().is_err());
+            second.join().unwrap().unwrap().abort();
+            // The store does not hold the first commit, so a check of the
+            // serial must wait.
+            let voted = read_current(&store, oid, read);
+            assert!(
+                matches!(voted, Err(ZoeError::Conflict { oid: o }) if o == oid),
+                "{voted:?}"
+            );
+            drop(sequencer);
+            ahead.join().unwrap().unwrap();
+        });
+        // The next batch writes the member.
+        voted(&store, store.new_oid().unwrap(), b"next")
+            .finish()
+            .unwrap();
+        assert_eq!(store.load(oid).unwrap().0, length(1));
     }
 
     #[test]
