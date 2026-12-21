@@ -138,12 +138,27 @@ impl Bm25StatisticsProvider for OwnStats {
 /// The result of a node for one document.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Eval {
-    /// The node matches every document: an `and` leaves it out.
+    /// The document does not hold the words of the node, and the analyzer
+    /// of a field with a word of the document drops them all: an `and`
+    /// leaves the node out.
     Every,
     /// The document does not match.
     No,
     /// The document matches, with this score.
     Yes(Score),
+}
+
+impl Eval {
+    /// The result of an atom or a phrase with the score `total`. `dropped`
+    /// tells if the analyzer of a field with a word of the document drops
+    /// all its words.
+    fn of(total: Option<Score>, dropped: bool) -> Eval {
+        match total {
+            Some(s) => Eval::Yes(s),
+            None if dropped => Eval::Every,
+            None => Eval::No,
+        }
+    }
 }
 
 /// The scorer of the overlay of one query.
@@ -244,41 +259,37 @@ impl<'s> Scorer<'s> {
     ) -> Eval {
         match node {
             Node::Atom { words } => {
-                let mut any_terms = false;
+                let mut dropped = false;
                 let mut total: Option<Score> = None;
                 for read in reads {
-                    let terms = translator.terms(read, words);
-                    if terms.is_empty() {
-                        continue;
-                    }
-                    any_terms = true;
                     let Some(fw) = doc.fields.get(&read.field.text) else {
                         continue;
                     };
+                    let terms = translator.terms(read, words);
+                    if terms.is_empty() {
+                        dropped |= !fw.words.is_empty();
+                        continue;
+                    }
                     for t in &terms {
                         if let Some(s) = self.word(fw, read, t) {
                             total = Some(total.unwrap_or(0.0) + s);
                         }
                     }
                 }
-                match (any_terms, total) {
-                    (false, _) => Eval::Every,
-                    (true, None) => Eval::No,
-                    (true, Some(s)) => Eval::Yes(s),
-                }
+                Eval::of(total, dropped)
             }
             Node::Phrase { words } => {
-                let mut any_terms = false;
+                let mut dropped = false;
                 let mut total: Option<Score> = None;
                 for read in reads {
-                    let terms = translator.terms(read, words);
-                    if terms.is_empty() {
-                        continue;
-                    }
-                    any_terms = true;
                     let Some(fw) = doc.fields.get(&read.field.text) else {
                         continue;
                     };
+                    let terms = translator.terms(read, words);
+                    if terms.is_empty() {
+                        dropped |= !fw.words.is_empty();
+                        continue;
+                    }
                     if terms.len() == 1 {
                         if let Some(s) = self.word(fw, read, &terms[0]) {
                             total = Some(total.unwrap_or(0.0) + s);
@@ -320,11 +331,7 @@ impl<'s> Scorer<'s> {
                     }
                     total = Some(total.unwrap_or(0.0) + s);
                 }
-                match (any_terms, total) {
-                    (false, _) => Eval::Every,
-                    (true, None) => Eval::No,
-                    (true, Some(s)) => Eval::Yes(s),
-                }
+                Eval::of(total, dropped)
             }
             Node::Glob { pattern } => {
                 let mut total: Option<Score> = None;
