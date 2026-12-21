@@ -689,8 +689,8 @@ impl Storage {
     ///
     /// The `catalog_*` arguments give the settings of the catalog mirrors of
     /// the store (ADR 0059), as the `catalog-*` keys of `<zoe>` do. `None`
-    /// keeps a default. `catalog_rebase_rows` is 1 or more: 0 raises
-    /// `ValueError`.
+    /// keeps a default. `catalog_window_tids` and `catalog_rebase_rows` are 1
+    /// or more: 0 raises `ValueError`.
     ///
     /// The `embed_*` arguments give the embedding provider of the store
     /// (ADR 0072, section 8), as the `embed-*` keys of `<zoe>` do. Without
@@ -3179,8 +3179,8 @@ fn vector_keys(
 }
 
 /// The settings of the catalog mirrors from the arguments of the storage:
-/// a bound in bytes, a count of change sets, seconds, a count of rows, 1
-/// or more, and seconds. `None` keeps a default.
+/// a bound in bytes, a count of change sets, seconds, a count of rows and
+/// seconds. Each count is 1 or more. `None` keeps a default.
 fn catalog_config(
     memory: Option<u64>,
     window_tids: Option<u64>,
@@ -3198,6 +3198,11 @@ fn catalog_config(
             .map_err(|_| PyValueError::new_err("catalog_memory is too large"))?;
     }
     if let Some(tids) = window_tids {
+        if tids == 0 {
+            return Err(PyValueError::new_err(
+                "the catalog window tids are 1 or more",
+            ));
+        }
         config.window_tids = usize::try_from(tids)
             .map_err(|_| PyValueError::new_err("catalog_window_tids is too large"))?;
     }

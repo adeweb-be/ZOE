@@ -458,6 +458,17 @@ def test_the_rebase_rows_of_the_catalog_are_1_or_more(tmp_path, monkeypatch, ope
     assert path.exists()
 
 
+def test_the_window_tids_of_the_constructor_are_1_or_more(tmp_path):
+    import zoe
+
+    path = tmp_path / "store"
+    with pytest.raises(ValueError, match="the catalog window tids are 1 or more"):
+        zoe.Storage(str(path), catalog_window_tids=0)
+    assert not path.exists()
+    zoe.Storage(str(path), catalog_window_tids=1).close()
+    assert path.exists()
+
+
 @pytest.mark.parametrize(
     "line",
     [
