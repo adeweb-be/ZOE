@@ -51,6 +51,8 @@ The server is one static binary, with no Python on the host. Install it as `/usr
 - systemd: copy `systemd/zoe.service` to `/etc/systemd/system/`, then run `systemctl daemon-reload` and `systemctl enable --now zoe`. systemd creates `/var/lib/zoe` for the user `zoe`.
 - supervisor: create `/var/lib/zoe` and `/var/log/zoe`, owned by `zoe`, copy `supervisor/zoe.conf` into the include directory of supervisord, then run `supervisorctl update`.
 
+The server needs a hard limit of 65,536 open files or more, and raises its soft limit to it at its start. The systemd unit sets it. With supervisor, set `minfds` in the section `[supervisord]` of the main configuration file. In Tier 1, the container runtime of the node sets it.
+
 Both stop the server with SIGTERM and wait 45 seconds, above `shutdown-timeout`, before they send SIGKILL. Both restart the server when it fails; a stop on SIGTERM exits with 0, and is not a failure.
 
 ## The Grafana dashboard

@@ -30,6 +30,7 @@ mod message;
 mod method;
 pub(crate) mod metrics;
 pub(crate) mod negotiation;
+pub(crate) mod newcomer;
 mod pipeline;
 mod resolution;
 pub(crate) mod scrub;
@@ -60,6 +61,7 @@ use zoe_wire::PROTOCOL;
 
 use crate::runtime::{BoxFuture, Runtime, Tokio};
 
+use newcomer::Newcomer;
 use pipeline::Calls;
 pub(crate) use pipeline::Pool;
 pub(crate) use resolution::ResolutionLog;
@@ -229,6 +231,14 @@ async fn until(connection: Option<&watch::Sender<Close>>, close: Close) {
     }
 }
 
+/// Wait for `timer`, or forever when it is `None`.
+async fn fires(timer: &mut Option<BoxFuture<()>>) {
+    match timer {
+        Some(timer) => timer.await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Wait for `timeout` on `runtime`, or forever when it is `None`.
 pub(crate) async fn idle(runtime: &dyn Runtime, timeout: Option<Duration>) {
     match timeout {
@@ -255,6 +265,11 @@ pub(crate) async fn idle(runtime: &dyn Runtime, timeout: Option<Duration>) {
 /// hub is: the writer stops at once, and each call ends at the first reply
 /// that it cannot queue. `None` closes no idle connection.
 ///
+/// `newcomer` bounds the connection until the frame of its `register`
+/// arrived: its time, its frames and its place among the connections of the
+/// server that did not register. The end of that time closes the connection
+/// as the idle timeout does.
+///
 /// At a stop, the reader reads no more calls. The calls that the reader
 /// already started run, so a `tpc_finish` that the server received commits
 /// and gets its reply. A vote that waits for a lock goes on waiting, while
@@ -270,6 +285,7 @@ pub(crate) async fn serve_connection(
     storages: Arc<Storages>,
     max_frame_size: u32,
     idle_timeout: Option<Duration>,
+    newcomer: Newcomer,
     stopping: Stopping,
 ) {
     let peer = stream
@@ -277,7 +293,7 @@ pub(crate) async fn serve_connection(
         .map_or_else(|_| "a client".to_owned(), |addr| addr.to_string());
     let connection = Connection::tokio(peer, stream.as_raw_fd(), max_frame_size, idle_timeout);
     let (reader, writer) = stream.into_split();
-    serve_stream(reader, writer, connection, storages, stopping).await;
+    serve_newcomer(reader, writer, connection, newcomer, storages, stopping).await;
 }
 
 /// Serve one client on `stream`, a connection on the unix domain socket at
@@ -289,13 +305,14 @@ pub(crate) async fn serve_unix_connection(
     storages: Arc<Storages>,
     max_frame_size: u32,
     idle_timeout: Option<Duration>,
+    newcomer: Newcomer,
     stopping: Stopping,
 ) {
     let pid = stream.peer_cred().ok().and_then(|cred| cred.pid());
     let peer = unix_peer(&path, pid);
     let connection = Connection::tokio(peer, stream.as_raw_fd(), max_frame_size, idle_timeout);
     let (reader, writer) = stream.into_split();
-    serve_stream(reader, writer, connection, storages, stopping).await;
+    serve_newcomer(reader, writer, connection, newcomer, storages, stopping).await;
 }
 
 /// Return the label of a client on the unix domain socket at `path`, as
@@ -360,11 +377,28 @@ impl Connection {
 }
 
 /// Serve one client on the two halves of its stream, as
-/// `serve_connection` does, on the runtime of `connection`.
+/// `serve_connection` does, on the runtime of `connection`. The server
+/// accepts the connection now, and no table counts it.
+#[cfg(any(test, feature = "sim"))]
 pub(crate) async fn serve_stream(
+    reader: impl AsyncRead + Unpin + Send,
+    writer: impl AsyncWrite + Unpin + Send + 'static,
+    connection: Connection,
+    storages: Arc<Storages>,
+    stopping: Stopping,
+) {
+    let newcomer = Newcomer::uncounted(connection.runtime.now());
+    serve_newcomer(reader, writer, connection, newcomer, storages, stopping).await;
+}
+
+/// Serve one client on the two halves of its stream, as
+/// `serve_connection` does, on the runtime of `connection`, with the bounds
+/// of `newcomer` until it registers.
+pub(crate) async fn serve_newcomer(
     mut reader: impl AsyncRead + Unpin + Send,
     mut writer: impl AsyncWrite + Unpin + Send + 'static,
     connection: Connection,
+    mut newcomer: Newcomer,
     storages: Arc<Storages>,
     mut stopping: Stopping,
 ) {
@@ -379,26 +413,42 @@ pub(crate) async fn serve_stream(
     if frame::write(&mut writer, PROTOCOL).await.is_err() {
         return;
     }
+    // The end of the time of a newcomer. `None` once it registered.
+    let mut late = Some(newcomer.late(&*runtime));
+    let newcomer_frame = max_frame_size.min(newcomer::MAX_FRAME);
     // A client that does not answer the protocol does not hold a stop.
     let protocol = tokio::select! {
         biased;
         () = stopping.wait() => return,
-        protocol = frame::read(&mut reader, max_frame_size) => protocol,
+        protocol = frame::read(&mut reader, newcomer_frame) => protocol,
         () = idle(&*runtime, idle_timeout) => {
             tracing::info!(client = peer.as_str(), "no protocol within the idle timeout: closing the connection");
+            return;
+        }
+        () = fires(&mut late) => {
+            newcomer::log_late(&peer);
             return;
         }
     };
     match protocol {
         Ok(Some(protocol)) if protocol == PROTOCOL => {}
         Ok(Some(protocol)) if protocol == RUOK => {
+            newcomer.arrived();
             // The status reads the stores, so it runs on the read pool.
             let pool = storages.pool.clone();
             let reply = pool.run(&*runtime, move || storages.ruok()).await;
-            if let Some(reply) = reply {
-                let _ = frame::write(&mut writer, reply.as_bytes()).await;
+            // No table counts the connection now. So a client that does not
+            // read its reply has the time of a newcomer.
+            tokio::select! {
+                biased;
+                () = async {
+                    if let Some(reply) = reply {
+                        let _ = frame::write(&mut writer, reply.as_bytes()).await;
+                    }
+                    let _ = tokio::io::AsyncWriteExt::shutdown(&mut writer).await;
+                } => {}
+                () = runtime.sleep(newcomer::REGISTER_WITHIN) => {}
             }
-            let _ = tokio::io::AsyncWriteExt::shutdown(&mut writer).await;
             return;
         }
         Ok(Some(_)) => {
@@ -479,6 +529,11 @@ pub(crate) async fn serve_stream(
         // does not count while a call of the connection runs, and starts
         // again when the last call ends.
         let idle_calls = calls.idle(idle_timeout);
+        let longest = if calls.is_registered() {
+            max_frame_size
+        } else {
+            newcomer_frame
+        };
         let read = tokio::select! {
             biased;
             () = ended.wait() => {
@@ -490,12 +545,17 @@ pub(crate) async fn serve_stream(
                 stopped = true;
                 break;
             }
-            read = frame::read(&mut reader, max_frame_size) => read,
+            read = frame::read(&mut reader, longest) => read,
             () = idle_calls => {
                 tracing::info!(client = peer.as_str(), "no frame within the idle timeout: closing the connection");
                 // No call runs now. The writer stops at once, also when it
                 // waits for a client that reads nothing. Then the
                 // transaction aborts.
+                sending.close();
+                break;
+            }
+            () = fires(&mut late) => {
+                newcomer::log_late(&peer);
                 sending.close();
                 break;
             }
@@ -534,13 +594,22 @@ pub(crate) async fn serve_stream(
             break;
         }
         if call.is_heartbeat() {
+            // The read of a frame wins over the end of the time. So a
+            // newcomer that sends heartbeats without a pause ends here.
+            if !calls.is_registered() && newcomer.is_late(&*runtime) {
+                newcomer::log_late(&peer);
+                sending.close();
+                break;
+            }
             continue;
         }
         // The reader waits while `QUEUE` calls run or wait, while more
         // than `sending::WAITING` bytes of replies wait, while the window
         // of the read pool is full, and while the session queue is full.
         // The idle time counts during this wait while no call runs. So a
-        // client that reads nothing loses its connection and its locks.
+        // client that reads nothing loses its connection and its locks. The
+        // time of a newcomer counts too: only one that reads no reply of its
+        // earlier `register` calls waits here.
         let quiet = calls.quiet_beside_ticket();
         let ticket = tokio::select! {
             biased;
@@ -561,11 +630,27 @@ pub(crate) async fn serve_stream(
                 sending.close();
                 break;
             }
+            () = fires(&mut late) => {
+                newcomer::log_late(&peer);
+                sending.close();
+                break;
+            }
         };
         if ticket.is_closed() {
             break;
         }
+        if !calls.is_registered() {
+            // The call is `register`: any other one closes the connection.
+            newcomer.arrived();
+            late = None;
+        }
         calls.start(call, ticket).await;
+        // `start` waited for the end of `register`. One that failed leaves
+        // the connection open, and the client can register again.
+        if !calls.is_registered() {
+            newcomer.again(runtime.now());
+            late = Some(newcomer.late(&*runtime));
+        }
     }
     // Any other end of the connection ends the lock wait of its vote, so a
     // gone client holds no lock.
@@ -764,7 +849,8 @@ mod tests {
         runtime.spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let max = crate::serve::DEFAULT_MAX_FRAME_SIZE.get();
-            serve_connection(stream, served, max, None, never_stops()).await;
+            let newcomer = Newcomer::uncounted(Tokio.now());
+            serve_connection(stream, served, max, None, newcomer, never_stops()).await;
         });
 
         let mut client = Client::connect(addr).unwrap();
@@ -849,6 +935,7 @@ mod tests {
                     Arc::clone(&served),
                     max,
                     None,
+                    Newcomer::uncounted(Tokio.now()),
                     never_stops(),
                 ));
             }
@@ -1317,7 +1404,8 @@ mod tests {
         let served = runtime.spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let max = crate::serve::DEFAULT_MAX_FRAME_SIZE.get();
-            serve_connection(stream, storages, max, None, stopping).await;
+            let newcomer = Newcomer::uncounted(Tokio.now());
+            serve_connection(stream, storages, max, None, newcomer, stopping).await;
         });
         // The client has a receive buffer of 4 KiB. So a reply of 1 MiB
         // that it does not read stays in the send queue of the server, and

@@ -21,6 +21,7 @@
 - An oid or a tid is 8 bytes. A serial can also be a str whose UTF-8 bytes are 8 bytes, as ZEO's tests send it.
 - An unknown method, a call before `register`, a frame that is cut or is not a message, and a frame longer than `--max-frame-size` close the connection.
 - The server ignores the heartbeat, id -1, except that it is a frame for `--idle-timeout`.
+- A connection has 10 seconds from its accept to send `register`, the TLS handshake included. Heartbeats do not extend them. A `register` that fails starts the 10 seconds again. Until it registers, its frames have at most 16 KiB. When more than 768 connections did not register, the server closes the oldest of them. No option sets these bounds. A client that registered has none of them.
 
 ## Compatibility matrix
 
