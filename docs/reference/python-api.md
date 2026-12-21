@@ -61,7 +61,7 @@ A ZODB storage in the directory `path`, in this process. The open creates the di
 | `structural_merges` | `None`, `"on"` | The mode of tier 1: `"on"`, `"shadow"` or `"off"`. |
 | `structural_merge_classes` | `None` | A dict of class, as `module.name`, to its own mode of tier 1. |
 | `posting_dicts` | `None`, `"off"` | The mode of the posting-dict rule and the first-key rule of ADR 0042. |
-| `resolution_log` | `None` | A file that gets one JSON line for each result of tier 1. A shadow mode without it raises `ValueError`. |
+| `resolution_log` | `None` | A file that gets one JSON line for each result of tier 1. The storage creates it with the mode 0600, and a file that exists keeps its mode. A shadow mode without it raises `ValueError`. |
 | `read_sets` | `None`, 0 | The share of the transactions of a Connection that send their read set in the transaction extension, a number from 0 to 1 (ADR 0068). With 0, a transaction does and sends nothing more. A read-only storage sends none. Another value raises `ValueError`. |
 | `read_sets_limit` | `None`, 4,000 | The most pairs of an oid and a serial of one read set, an `int` from 1 to 4,000. A longer read set is not sent. Another value raises `ValueError`. |
 | `conflict_log` | `None` | A file that gets one record for each conflict of a vote of the storage, with the pickles of the transaction, for `zoe replay` (ADR 0068). The storage creates it with the mode 0600, opens it in append mode and never syncs it. A conflict that `_p_resolveConflict` refuses gets a record too. A key source or an encrypted store raises `ValueError`. A read-only storage opens no file. |
