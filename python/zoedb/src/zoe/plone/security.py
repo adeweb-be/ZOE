@@ -679,14 +679,22 @@ def security_index(catalog):
     return index.__of__(catalog._catalog)
 
 
-def _read_current(catalog):
-    """Make the commit of the transaction fail when a change of the index
-    `allowedRolesAndUsers` of `catalog` commits first."""
-    index = aq_base(catalog._catalog.indexes.get(INDEX))
+def _retire(catalog):
+    """Set the counter of the index `allowedRolesAndUsers` of `catalog` to
+    None, before another index takes its place.
+
+    Each change of the index adds to its counter. Two changes merge, but no
+    merge takes None. So the commit of a request that changed the index
+    before the swap fails with `ConflictError`, and Zope runs the request
+    again, on the new index. In the same way, the commit of the swap fails
+    when a change of the index commits first."""
+    index = aq_base(catalog._catalog.indexes[INDEX])
     counter = getattr(index, "_counter", None)
-    jar = getattr(counter, "_p_jar", None)
-    if jar is not None:
-        jar.readCurrent(counter)
+    if counter is None:
+        # The first change writes the index object, to add a counter.
+        index._counter = Length(None)
+    else:
+        counter.set(None)
 
 
 def replace_index(catalog):
@@ -696,7 +704,7 @@ def replace_index(catalog):
     if security_index(catalog) is not None:
         return False
     if INDEX in catalog.indexes():
-        _read_current(catalog)
+        _retire(catalog)
         catalog.delIndex(INDEX)
     catalog.addIndex(INDEX, ZoeSecurityIndex(INDEX))
     catalog.reindexIndex(INDEX, None)
@@ -709,7 +717,7 @@ def restore_index(catalog):
     entry. Return False when the catalog holds no `ZoeSecurityIndex`."""
     if security_index(catalog) is None:
         return False
-    _read_current(catalog)
+    _retire(catalog)
     catalog.delIndex(INDEX)
     catalog.addIndex(INDEX, "KeywordIndex")
     catalog.reindexIndex(INDEX, None)
@@ -1076,7 +1084,8 @@ def _swap(db, path, change):
     """Run `change` (`replace_index` or `restore_index`) on the catalog of
     the site at `path` of the root database `db`, in a transaction of its
     own, under the lease of the site. Retry it after a conflict. Take no
-    lease when the catalog needs no change."""
+    lease when the catalog needs no change. A request that changed the old
+    index and commits after this transaction gets a conflict (`_retire`)."""
     from zoe.plone.indexing import _Context
 
     manager = transaction.TransactionManager()

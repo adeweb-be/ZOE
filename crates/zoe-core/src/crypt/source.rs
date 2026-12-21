@@ -15,11 +15,17 @@
 //! KiB, or an output that is not a key text fails with `KeySource`, whose
 //! message names the program and the status, never the output. The call
 //! writes zeros over the output after the parse.
+//!
+//! The call reads the output while the command runs, and the 30 seconds
+//! cover both. A process that the command leaves behind can keep the
+//! output open. So, when the command ended with the status 0, an output
+//! that holds a key text is complete. Any other output is complete at its
+//! end.
 
 use std::fmt;
-use std::io::Read;
+use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
@@ -27,13 +33,13 @@ use zeroize::Zeroizing;
 use super::WrappingKey;
 use crate::error::{Result, ZoeError};
 
-/// The longest run of a key command.
+/// The longest run of a key command, the read of its output included.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The most bytes of the output of a key command.
-const MAX_OUTPUT: u64 = 4096;
+const MAX_OUTPUT: usize = 4096;
 
-/// The time between two checks of the end of a key command.
+/// The time between two checks of a key command and its output.
 const POLL: Duration = Duration::from_millis(10);
 
 /// The names of the environment variables of one key: the key text, a
@@ -175,7 +181,8 @@ pub fn resolve(file: Option<&Path>, command: Option<&str>) -> Result<Option<Wrap
 }
 
 /// Run the key command `command`, with no shell, and read the key text
-/// that it prints. Kill it after `timeout`.
+/// that it prints, for at most `timeout`. Kill the command when the call
+/// fails before its end.
 fn run(command: &str, timeout: Duration) -> Result<WrappingKey> {
     let mut words = command.split_ascii_whitespace();
     let program = words
@@ -189,42 +196,87 @@ fn run(command: &str, timeout: Duration) -> Result<WrappingKey> {
         .stderr(Stdio::inherit())
         .spawn()
         .map_err(|e| fail(format!("does not start: {e}")))?;
+    let key = read_key(&mut child, timeout);
+    // `kill` sends nothing to a command that `read_key` saw end. It fails
+    // on a command that runs as another user: a wait for that one has no
+    // limit.
+    if key.is_err() && child.kill().is_ok() {
+        let _ = child.wait();
+    }
+    key.map_err(fail)
+}
+
+/// Read the key text that `child` prints, for at most `timeout`. The error
+/// says what failed, and never holds the output.
+fn read_key(child: &mut Child, timeout: Duration) -> std::result::Result<WrappingKey, String> {
+    let unread = |e: io::Error| format!("gave an output that does not read: {e}");
     let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(fail(format!(
-                    "ran for more than {} seconds and was killed",
-                    timeout.as_secs()
-                )));
+    let mut stdout = child.stdout.take().ok_or("has no output")?;
+    set_nonblocking(&stdout).map_err(unread)?;
+    // The byte after the bound shows an output that is too long. The buffer
+    // never grows, so it leaves no copy of the key text in freed memory.
+    let mut output = Zeroizing::new([0; MAX_OUTPUT + 1]);
+    let mut len = 0;
+    let mut closed = false;
+    loop {
+        // This check comes before the read. The read after the end of the
+        // command then finds all that the command wrote.
+        let status = child
+            .try_wait()
+            .map_err(|e| format!("cannot be waited for: {e}"))?;
+        if let Some(status) = status.filter(|status| !status.success()) {
+            return Err(format!("failed: {status}"));
+        }
+        while !closed {
+            match stdout.read(&mut output[len..]) {
+                Ok(0) => closed = true,
+                Ok(read) => len += read,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(unread(e)),
             }
-            Ok(None) => std::thread::sleep(POLL),
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(fail(format!("cannot be waited for: {e}")));
+            if len > MAX_OUTPUT {
+                return Err(format!("printed more than {MAX_OUTPUT} bytes"));
             }
         }
-    };
-    let mut output = Zeroizing::new(Vec::new());
-    if let Some(stdout) = child.stdout.take() {
-        stdout
-            .take(MAX_OUTPUT + 1)
-            .read_to_end(&mut output)
-            .map_err(|e| fail(format!("gave an output that does not read: {e}")))?;
+        if status.is_some() {
+            // The start of a key text is never a key text itself.
+            if let Ok(key) = WrappingKey::parse(&output[..len]) {
+                return Ok(key);
+            }
+            if closed {
+                return Err(
+                    "did not print a key text: 64 hexadecimal digits or the base64 of 32 bytes"
+                        .to_owned(),
+                );
+            }
+        }
+        if Instant::now() >= deadline {
+            let seconds = timeout.as_secs();
+            return Err(match status {
+                None => format!("ran for more than {seconds} seconds and was killed"),
+                Some(_) => format!(
+                    "ended without a key text, and a process that it started kept its output \
+                     open for more than {seconds} seconds"
+                ),
+            });
+        }
+        std::thread::sleep(POLL);
     }
-    if !status.success() {
-        return Err(fail(format!("failed: {status}")));
+}
+
+/// Make each read of `stdout` return at once, with `WouldBlock` when the
+/// pipe is empty.
+fn set_nonblocking(stdout: &ChildStdout) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the descriptor belongs to `stdout`, which stays open for the
+    // call. `F_SETFL` takes an integer and reads no memory of the process.
+    #[allow(unsafe_code)]
+    let done = unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+    if done == -1 {
+        return Err(io::Error::last_os_error());
     }
-    if output.len() as u64 > MAX_OUTPUT {
-        return Err(fail(format!("printed more than {MAX_OUTPUT} bytes")));
-    }
-    WrappingKey::parse(&output).map_err(|_| {
-        fail("did not print a key text: 64 hexadecimal digits or the base64 of 32 bytes".to_owned())
-    })
+    Ok(())
 }
 
 #[cfg(test)]
@@ -298,6 +350,61 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_process_that_keeps_the_output_open_does_not_hold_the_key_back() {
+        let (_dir, path) = script("key-left-behind", &format!("sleep 20 &\necho {HEX}"));
+        let start = Instant::now();
+        assert_eq!(run(path.to_str().unwrap(), TIMEOUT).unwrap(), expected());
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn the_timeout_covers_the_read_of_the_output() {
+        let (_dir, path) = script("key-never-ends", "sleep 20 &\necho not-a-key");
+        let start = Instant::now();
+        match run(path.to_str().unwrap(), Duration::from_secs(2)) {
+            Err(ZoeError::KeySource(text)) => {
+                assert!(text.contains("kept its output open"), "{text}");
+                assert!(!text.contains("not-a-key"), "{text}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_process_of_the_command_can_print_the_key_after_its_end() {
+        // The background process prints when the call has taken the status
+        // of the script: until then, the process id of the script exists.
+        let body = format!("(while kill -0 $$ 2>/dev/null; do :; done; echo {HEX}) &");
+        let (_dir, path) = script("key-late", &body);
+        assert_eq!(run(path.to_str().unwrap(), TIMEOUT).unwrap(), expected());
+    }
+
+    #[test]
+    fn a_command_that_fills_the_pipe_fails_on_the_size_and_is_reaped() {
+        let (_dir, path) = script(
+            "key-fills-pipe",
+            "echo $$ > \"$0.pid\"\nexec head -c 1000000 /dev/zero",
+        );
+        match run(path.to_str().unwrap(), TIMEOUT) {
+            Err(ZoeError::KeySource(text)) => assert!(text.contains("more than 4096"), "{text}"),
+            other => panic!("{other:?}"),
+        }
+        // A process that nobody waited for still takes the signal 0.
+        let pid = std::fs::read_to_string(path.with_extension("pid")).unwrap();
+        let alive = Command::new("/bin/sh")
+            .args(["-c", "kill -0 \"$0\"", pid.trim()])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(
+            !alive.success(),
+            "the process {} is still there",
+            pid.trim()
+        );
     }
 
     #[test]

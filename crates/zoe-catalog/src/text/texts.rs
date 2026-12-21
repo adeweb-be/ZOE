@@ -21,7 +21,20 @@
 //! cap.
 //!
 //! A delta that fails its checksum stops the index of its catalog: each
-//! text query of the catalog then fails with `corrupt`.
+//! text query of the catalog then fails with `corrupt`. Such an index does
+//! not open again before a change of its settings or a restart.
+//!
+//! Another failure of an open, of a rebuild or of a commit, and a panic of
+//! the work on an index, stop that index alone. The thread drops the
+//! writer, the maps and the cap of pack of the index, so it frees their
+//! memory and holds no pack. The directory keeps the last commit, and the
+//! files of a rebuild that failed go. The queries fail with `unavailable`.
+//! The thread opens the index again after a wait that doubles from 1 s up
+//! to 30 s, and that is at least four times the time of the try (`Retry`).
+//! The open steps from the last commit, or rebuilds the index when a pack
+//! passed its tid. The next failure waits 1 s again once the index takes a
+//! new tid. A panic outside the work on one index stops them all in the
+//! same way.
 //!
 //! A fork with no index of its own in its folder reads the index of a
 //! base, read-only, when that index holds the deltas up to a tid at or
@@ -55,6 +68,7 @@ use crate::read::NAMESPACE as CATALOGS;
 use super::clause::{TextError, TextErrorKind};
 use super::index::{self, Analyzers, Fields, Maps, SegmentRids};
 use super::rebuild::Step;
+use super::retry::Retry;
 use super::settings::{CatalogSettings, Layout, NAMESPACE};
 
 /// The longest time that the writer holds a delta before a commit.
@@ -97,7 +111,8 @@ pub enum TextState {
     Building,
     /// It answers queries.
     Ready,
-    /// It cannot answer: the reason.
+    /// It cannot answer: the reason. After a failure, the thread opens it
+    /// again at the end of a wait.
     Unavailable(String),
     /// A delta fails its checksum: the delta.
     Corrupt(String),
@@ -132,6 +147,24 @@ struct Entry {
     /// True when no index serves the catalog: its settings name no text
     /// index, or do not parse. Such an entry has no lag.
     indexless: bool,
+    /// The wait before the next open, after a failure.
+    retry: Retry,
+}
+
+impl Entry {
+    /// Give the index the state `state`. The queries lose the snap of an
+    /// index that is not ready.
+    fn set(&mut self, state: TextState) {
+        if state != TextState::Ready {
+            if let Some(snap) = self.snap.take() {
+                self.held = Some(snap.tid);
+            }
+            if self.state == TextState::Ready {
+                self.since = Instant::now();
+            }
+        }
+        self.state = state;
+    }
 }
 
 struct Inner {
@@ -492,9 +525,13 @@ struct Live {
     borrowed: bool,
 }
 
+/// Why a query of an index gets `unavailable` after a panic.
+const PANICKED: &str = "the thread of the text index panicked";
+
 /// The thread of the text indexes.
 fn run(shared: &Arc<Shared>) {
     let mut lives: HashMap<u64, Live> = HashMap::new();
+    let mut pause = Retry::default();
     loop {
         let timeout = lives
             .values()
@@ -503,11 +540,16 @@ fn run(shared: &Arc<Shared>) {
             .min()
             .unwrap_or(TICK)
             .min(TICK);
+        // After a pass that panicked, no commit wakes the thread before its
+        // next try.
+        let rest = pause.rest(Instant::now());
         {
             let inner = shared.lock();
             let (mut inner, _) = shared
                 .changed
-                .wait_timeout_while(inner, timeout, |i| !i.stop && !i.dirty)
+                .wait_timeout_while(inner, timeout.max(rest), |i| {
+                    !i.stop && (!i.dirty || !rest.is_zero())
+                })
                 .unwrap_or_else(PoisonError::into_inner);
             if inner.stop {
                 break;
@@ -524,18 +566,13 @@ fn run(shared: &Arc<Shared>) {
             shared.changed.notify_all();
             break;
         };
-        let pass = catch_unwind(AssertUnwindSafe(|| pass(shared, store, &mut lives)));
-        if pass.is_err() {
-            lives.clear();
-            let mut inner = shared.lock();
-            for e in inner.entries.values_mut() {
-                e.state = TextState::Unavailable("the thread of the text index panicked".into());
-                e.snap = None;
+        let started = Instant::now();
+        match catch_unwind(AssertUnwindSafe(|| pass(shared, store, &mut lives))) {
+            Ok(()) => pause = Retry::default(),
+            Err(_) => {
+                lives.clear();
+                stop_all(shared, &mut pause, started.elapsed());
             }
-            inner.loaded = true;
-            drop(inner);
-            tracing::error!("the thread of the text indexes panicked");
-            shared.changed.notify_all();
         }
         drop(reads);
     }
@@ -543,10 +580,82 @@ fn run(shared: &Arc<Shared>) {
     drop(lives);
 }
 
+/// Stop each index after a pass that panicked outside the work on one
+/// index, `took` after its start. `pause` is the wait of the thread. An
+/// index that a damaged delta stopped, and a catalog with no index, keep
+/// their state.
+fn stop_all(shared: &Shared, pause: &mut Retry, took: Duration) {
+    let now = Instant::now();
+    let wait = pause.fail(now, took);
+    let mut inner = shared.lock();
+    for e in inner.entries.values_mut() {
+        if !e.indexless && !matches!(e.state, TextState::Corrupt(_)) {
+            e.retry.fail(now, took);
+            e.set(TextState::Unavailable(PANICKED.into()));
+        }
+    }
+    inner.loaded = true;
+    drop(inner);
+    tracing::error!(
+        "the thread of the text indexes panicked; the next try is in {:.1} s",
+        wait.as_secs_f64()
+    );
+    shared.changed.notify_all();
+}
+
+/// Why the work on an index stops.
+enum Stop {
+    /// A read of the store or a call of tantivy fails.
+    Failed(ZoeError),
+    /// The index cannot answer, and a new open gives the same: the reason.
+    Never(String),
+}
+
+impl From<ZoeError> for Stop {
+    fn from(e: ZoeError) -> Stop {
+        Stop::Failed(e)
+    }
+}
+
+/// The error of tantivy `e`, or its text, as an error of the store.
+fn of_tantivy(e: impl ToString) -> ZoeError {
+    ZoeError::Backend(e.to_string().into())
+}
+
+/// Do `work` on the index of `catalog`. A failure and a panic stop this
+/// index alone: they drop its writer, its reader and its cap of pack.
+fn guard(
+    shared: &Shared,
+    lives: &mut HashMap<u64, Live>,
+    catalog: u64,
+    work: impl FnOnce(&mut HashMap<u64, Live>) -> Result<(), Stop>,
+) {
+    let started = Instant::now();
+    let stop = match catch_unwind(AssertUnwindSafe(|| work(lives))) {
+        Ok(Ok(())) => return,
+        Ok(Err(stop)) => Some(stop),
+        Err(_) => None,
+    };
+    lives.remove(&catalog);
+    fail(shared, catalog, stop, started.elapsed());
+}
+
+/// Give a new open to each index whose wait ended.
+fn wake(shared: &Shared) {
+    let now = Instant::now();
+    let mut inner = shared.lock();
+    for e in inner.entries.values_mut() {
+        if e.retry.due(now) {
+            e.set(TextState::Opening);
+        }
+    }
+}
+
 /// One pass of the thread: the settings, the opens and the rebuilds, the
 /// commits and the batches of the writers.
 fn pass(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, Live>) {
     read_settings(shared, store, lives);
+    wake(shared);
     let opening: Vec<u64> = {
         let inner = shared.lock();
         inner
@@ -560,7 +669,16 @@ fn pass(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, Live>) {
         if shared.cancel.load(Ordering::Relaxed) {
             return;
         }
-        open_index(shared, store, lives, catalog);
+        let started = Instant::now();
+        guard(shared, lives, catalog, |lives| {
+            open_index(shared, store, lives, catalog)
+        });
+        if lives.contains_key(&catalog)
+            && let Some(e) = shared.lock().entries.get_mut(&catalog)
+            && e.retry.opened(started.elapsed())
+        {
+            tracing::info!("the text index of {catalog:#x} answers again");
+        }
     }
     follow(shared, store, lives);
 }
@@ -581,7 +699,6 @@ fn read_settings(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, L
         }
     };
     let mut inner = shared.lock();
-    inner.generations = Some(generations);
     let gone: Vec<u64> = inner
         .entries
         .keys()
@@ -604,6 +721,7 @@ fn read_settings(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, L
                     held: None,
                     since: Instant::now(),
                     indexless: true,
+                    retry: Retry::default(),
                 };
                 inner.entries.insert(catalog, entry);
                 lives.remove(&catalog);
@@ -618,6 +736,7 @@ fn read_settings(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, L
                     held: None,
                     since: Instant::now(),
                     indexless: true,
+                    retry: Retry::default(),
                 };
                 inner.entries.insert(catalog, entry);
                 lives.remove(&catalog);
@@ -652,11 +771,15 @@ fn read_settings(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, L
                         held: None,
                         since: Instant::now(),
                         indexless: false,
+                        retry: Retry::default(),
                     },
                 );
             }
         }
     }
+    // The entries follow the settings now. A panic before this line leaves
+    // the read to the next pass.
+    inner.generations = Some(generations);
     inner.loaded = true;
     drop(inner);
     shared.changed.notify_all();
@@ -716,38 +839,30 @@ pub(super) fn registered(
 fn set_state(shared: &Shared, catalog: u64, state: TextState) {
     let mut inner = shared.lock();
     if let Some(e) = inner.entries.get_mut(&catalog) {
-        if state != TextState::Ready {
-            if let Some(snap) = e.snap.take() {
-                e.held = Some(snap.tid);
-            }
-            if e.state == TextState::Ready {
-                e.since = Instant::now();
-            }
-        }
-        e.state = state;
+        e.set(state);
     }
     drop(inner);
     shared.changed.notify_all();
 }
 
 /// Open the index of `catalog`, or rebuild it.
-fn open_index(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, Live>, catalog: u64) {
-    let Some(settings) = shared
+fn open_index(
+    shared: &Arc<Shared>,
+    store: &Store,
+    lives: &mut HashMap<u64, Live>,
+    catalog: u64,
+) -> Result<(), Stop> {
+    let Some((settings, failed)) = shared
         .lock()
         .entries
         .get(&catalog)
-        .map(|e| e.settings.clone())
+        .map(|e| (e.settings.clone(), e.retry.failed()))
     else {
-        return;
+        return Ok(());
     };
     let layout = settings.layout();
     let Some(dir) = &shared.config.dir else {
-        set_state(
-            shared,
-            catalog,
-            TextState::Unavailable("the store has no directory for text/".into()),
-        );
-        return;
+        return Err(Stop::Never("the store has no directory for text/".into()));
     };
     let path = index::directory(dir, catalog);
     let read_only = shared.config.read_only;
@@ -760,15 +875,18 @@ fn open_index(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, Live
                 if !settings_hold(shared, store) {
                     // The settings changed: the next pass reads them first.
                     set_state(shared, catalog, TextState::Opening);
-                    return;
+                    return Ok(());
                 }
-                if publish(shared, catalog, &mut live, &settings).is_ok() {
-                    lives.insert(catalog, live);
-                    return;
+                match publish(shared, catalog, &mut live, &settings) {
+                    Ok(()) => {
+                        lives.insert(catalog, live);
+                        return Ok(());
+                    }
+                    Err(e) => tracing::info!(
+                        "the fork reads no text index of a base for {catalog:#x}: its snap \
+                         fails: {e}"
+                    ),
                 }
-                tracing::info!(
-                    "the fork reads no text index of a base for {catalog:#x}: its snap fails"
-                );
             }
             Err(why) => {
                 tracing::info!("the fork reads no text index of a base for {catalog:#x}: {why}");
@@ -794,17 +912,8 @@ fn open_index(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, Live
                     }
                 }
             };
-            let cleared = match clears(store, catalog, &layout, tid) {
-                Ok(c) => c,
-                Err(e) => return fail(shared, catalog, &e),
-            };
-            let reader = match index::reader(&index) {
-                Ok(r) => r,
-                Err(e) => {
-                    set_state(shared, catalog, TextState::Unavailable(e.to_string()));
-                    return;
-                }
-            };
+            let cleared = clears(store, catalog, &layout, tid)?;
+            let reader = index::reader(&index).map_err(of_tantivy)?;
             let fields = index::schema(&layout).1;
             let cap = if read_only {
                 None
@@ -843,23 +952,21 @@ fn open_index(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, Live
             if !settings_hold(shared, store) {
                 // The settings changed: the next pass reads them first.
                 set_state(shared, catalog, TextState::Opening);
-                return;
+                return Ok(());
             }
-            if publish(shared, catalog, &mut live, &settings).is_err() {
-                return;
-            }
+            publish(shared, catalog, &mut live, &settings)?;
             lives.insert(catalog, live);
+            Ok(())
         }
-        Err(why) if read_only => {
-            set_state(
-                shared,
-                catalog,
-                TextState::Unavailable(format!("a read-only store does not rebuild: {why}")),
-            );
-        }
+        Err(why) if read_only => Err(Stop::Never(format!(
+            "a read-only store does not rebuild: {why}"
+        ))),
         Err(why) => {
-            tracing::warn!("the text index of {catalog:#x} builds again: {why}");
-            rebuild(shared, store, lives, catalog, &settings);
+            // The next tries of a rebuild that fails log their failure only.
+            if !failed {
+                tracing::warn!("the text index of {catalog:#x} builds again: {why}");
+            }
+            rebuild(shared, store, lives, catalog, &settings)
         }
     }
 }
@@ -1088,16 +1195,21 @@ fn first_key(catalog: u64) -> TextChange {
     }
 }
 
-/// Stop the index of `catalog` at a read that failed: a damaged delta
-/// makes it corrupt, another error unavailable.
-fn fail(shared: &Shared, catalog: u64, error: &ZoeError) {
-    match error {
-        ZoeError::CorruptText {
-            catalog: c,
-            index,
-            rid,
-            tid,
-        } => {
+/// Stop the index of `catalog` after `took` of work that failed for
+/// `stop`, or that panicked for `None`. A damaged delta makes the index
+/// corrupt. Another failure and a panic make it unavailable until its next
+/// open, and log one line that names the wait. The line of a panic does not
+/// give its message, which can hold a text.
+fn fail(shared: &Shared, catalog: u64, stop: Option<Stop>, took: Duration) {
+    let why = match stop {
+        Some(Stop::Failed(
+            ref error @ ZoeError::CorruptText {
+                catalog: ref c,
+                ref index,
+                ref rid,
+                ref tid,
+            },
+        )) => {
             tracing::error!(
                 catalog = format!("{:#018x}", c.0),
                 index = %index,
@@ -1106,12 +1218,32 @@ fn fail(shared: &Shared, catalog: u64, error: &ZoeError) {
                 "a text delta fails its checksum: the text index of the catalog stops"
             );
             set_state(shared, catalog, TextState::Corrupt(error.to_string()));
+            return;
         }
-        other => {
-            tracing::warn!("the text index of {catalog:#x} stops: {other}");
-            set_state(shared, catalog, TextState::Unavailable(other.to_string()));
+        Some(Stop::Never(why)) => {
+            set_state(shared, catalog, TextState::Unavailable(why));
+            return;
         }
+        Some(Stop::Failed(error)) => Some(error.to_string()),
+        None => None,
+    };
+    let wait = shared
+        .lock()
+        .entries
+        .get_mut(&catalog)
+        .map_or(Duration::ZERO, |e| e.retry.fail(Instant::now(), took))
+        .as_secs_f64();
+    match &why {
+        Some(why) => tracing::warn!(
+            "the text index of {catalog:#x} stops: {why}; the next try is in {wait:.1} s"
+        ),
+        None => tracing::error!(
+            "the thread of the text indexes panicked at the index of {catalog:#x}; the next try \
+             is in {wait:.1} s"
+        ),
     }
+    let why = why.unwrap_or_else(|| PANICKED.to_owned());
+    set_state(shared, catalog, TextState::Unavailable(why));
 }
 
 /// The live texts of `rid` before `before`, for each index of `layout`.
@@ -1261,8 +1393,15 @@ fn rebuild(
     lives: &mut HashMap<u64, Live>,
     catalog: u64,
     settings: &CatalogSettings,
-) {
-    build_index(shared, store, lives, catalog, settings, false);
+) -> Result<(), Stop> {
+    build_index(shared, store, lives, catalog, settings, false)
+}
+
+/// Remove the files in `path` of a build that stopped for `error`. They
+/// serve no open, and a full disk needs their bytes.
+fn discard(path: &Path, error: ZoeError) -> Stop {
+    let _ = std::fs::remove_dir_all(path);
+    Stop::Failed(error)
 }
 
 /// Build the index of `catalog` from the live texts at the last tid, in
@@ -1276,7 +1415,7 @@ fn build_index(
     catalog: u64,
     settings: &CatalogSettings,
     serving: bool,
-) {
+) -> Result<(), Stop> {
     lives.remove(&catalog);
     if !serving {
         set_state(shared, catalog, TextState::Building);
@@ -1286,18 +1425,15 @@ fn build_index(
     }
     let layout = settings.layout();
     let Some(dir) = &shared.config.dir else {
-        return;
+        return Ok(());
     };
     let path = index::directory(dir, catalog);
     let built = match build(store, catalog, &layout, &path, 1, &shared.cancel, &|_| {}) {
         Ok(built) => built,
-        Err(Halt::Cancelled) => return,
+        Err(Halt::Cancelled) => return Ok(()),
         Err(Halt::Packed) => return build_index(shared, store, lives, catalog, settings, serving),
-        Err(Halt::Store(e)) => return fail(shared, catalog, &e),
-        Err(Halt::Index(why)) => {
-            set_state(shared, catalog, TextState::Unavailable(why));
-            return;
-        }
+        Err(Halt::Store(e)) => return Err(discard(&path, e)),
+        Err(Halt::Index(why)) => return Err(discard(&path, of_tantivy(why))),
     };
     // The build read the last tid first. A commit up to that tid that
     // wrote the settings shows in the generations: then the index can
@@ -1305,15 +1441,9 @@ fn build_index(
     // reads the settings, then opens the index or builds it again.
     if !settings_hold(shared, store) {
         set_state(shared, catalog, TextState::Opening);
-        return;
+        return Ok(());
     }
-    let reader = match index::reader(&built.index) {
-        Ok(r) => r,
-        Err(e) => {
-            set_state(shared, catalog, TextState::Unavailable(e.to_string()));
-            return;
-        }
-    };
+    let reader = index::reader(&built.index).map_err(of_tantivy)?;
     let mut live = Live {
         _index: built.index,
         writer: Some(built.writer),
@@ -1330,35 +1460,27 @@ fn build_index(
         cap: Some(built.cap),
         borrowed: false,
     };
-    if publish(shared, catalog, &mut live, settings).is_ok() {
-        lives.insert(catalog, live);
-    }
+    publish(shared, catalog, &mut live, settings)?;
+    lives.insert(catalog, live);
+    Ok(())
 }
 
-/// Reload the reader of `live` and give queries its new snap.
+/// Reload the reader of `live` and give queries its new snap. After a
+/// failure, the caller drops `live`.
 fn publish(
     shared: &Shared,
     catalog: u64,
     live: &mut Live,
     settings: &CatalogSettings,
-) -> Result<(), ()> {
+) -> Result<(), ZoeError> {
     // The reader of the index of a base reads the commit that `borrow`
     // checked. A reload would read a later commit of the base, whose
     // documents can hold texts after the fork tid.
-    if !live.borrowed
-        && let Err(e) = live.reader.reload()
-    {
-        set_state(shared, catalog, TextState::Unavailable(e.to_string()));
-        return Err(());
+    if !live.borrowed {
+        live.reader.reload().map_err(of_tantivy)?;
     }
     let searcher = live.reader.searcher();
-    let maps = match Maps::build(&searcher, &live.fields, &mut live.segments) {
-        Ok(m) => m,
-        Err(e) => {
-            set_state(shared, catalog, TextState::Unavailable(e.to_string()));
-            return Err(());
-        }
-    };
+    let maps = Maps::build(&searcher, &live.fields, &mut live.segments).map_err(of_tantivy)?;
     let snap = Snap {
         searcher,
         maps: Arc::new(maps),
@@ -1369,6 +1491,11 @@ fn publish(
     };
     let mut inner = shared.lock();
     if let Some(e) = inner.entries.get_mut(&catalog) {
+        // An index that takes a new tid works. An open alone does not tell
+        // it: the next commit can fail as the last one did.
+        if e.snap.as_ref().is_some_and(|old| old.tid < snap.tid) {
+            e.retry = Retry::default();
+        }
         e.snap = Some(Arc::new(snap));
         e.state = TextState::Ready;
     }
@@ -1407,6 +1534,7 @@ fn advance(shared: &Shared, catalog: u64, tid: u64) {
             tid,
             cleared: old.cleared.clone(),
         }));
+        e.retry = Retry::default();
     }
     prune_handed(&mut inner);
     drop(inner);
@@ -1428,12 +1556,13 @@ fn rebuild_after_pack(
     store: &Store,
     lives: &mut HashMap<u64, Live>,
     catalog: u64,
-) {
+) -> Result<(), Stop> {
     lives.remove(&catalog);
-    if let Some(settings) = settings_of(shared, catalog) {
-        tracing::warn!("a pack passed the cap of the text index of {catalog:#x}: it builds again");
-        rebuild(shared, store, lives, catalog, &settings);
-    }
+    let Some(settings) = settings_of(shared, catalog) else {
+        return Ok(());
+    };
+    tracing::warn!("a pack passed the cap of the text index of {catalog:#x}: it builds again");
+    rebuild(shared, store, lives, catalog, &settings)
 }
 
 /// Apply the commits up to the last hand-off to each index, and commit the
@@ -1445,7 +1574,9 @@ fn follow(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, Live>) {
         .map(|(c, _)| *c)
         .collect();
     for catalog in passed {
-        rebuild_after_pack(shared, store, lives, catalog);
+        guard(shared, lives, catalog, |lives| {
+            rebuild_after_pack(shared, store, lives, catalog)
+        });
     }
     if let Some(hook) = &shared.before_follow {
         let mut catalogs: Vec<u64> = lives.keys().copied().collect();
@@ -1486,54 +1617,65 @@ fn follow(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, Live>) {
         if shared.cancel.load(Ordering::Relaxed) {
             return;
         }
-        let Some(live) = lives.get_mut(&catalog) else {
-            continue;
-        };
-        if (live.writer.is_none() && !live.borrowed) || live.applied >= target {
-            continue;
-        }
-        let mine: Vec<&TextChange> = changes
-            .iter()
-            .filter(|c| {
-                c.catalog.0 == catalog
-                    && c.tid.0 > live.applied
-                    && live.layout.iter().any(|(name, _, _)| *name == c.index)
-            })
-            .collect();
-        if live.borrowed {
-            match follow_borrowed(shared, store, live, catalog, mine.is_empty(), target) {
-                Borrowed::Follows => {}
-                Borrowed::Packed => rebuild_after_pack(shared, store, lives, catalog),
-                Borrowed::Own if shared.config.read_only => {}
-                Borrowed::Own => {
-                    if let Some(settings) = settings_of(shared, catalog) {
-                        tracing::info!(
-                            "the fork needs a text index of its own for {catalog:#x}: it builds \
-                             it, and its queries read the index of its base meanwhile"
-                        );
-                        build_index(shared, store, lives, catalog, &settings, true);
-                    }
-                }
-            }
-            continue;
-        }
-        if mine.iter().any(|c| c.rid.is_none()) {
-            if let Some(settings) = settings_of(shared, catalog) {
-                tracing::info!("a clear delta of {catalog:#x}: its text index builds again");
-                rebuild(shared, store, lives, catalog, &settings);
-            }
-            continue;
-        }
-        match apply(shared, store, live, catalog, &mine, target) {
-            Ok(false) => {}
-            Ok(true) => rebuild_after_pack(shared, store, lives, catalog),
-            Err(e) => {
-                lives.remove(&catalog);
-                fail(shared, catalog, &e);
-            }
-        }
+        guard(shared, lives, catalog, |lives| {
+            follow_one(shared, store, lives, catalog, &changes, target)
+        });
     }
     commit_due(shared, store, lives);
+}
+
+/// Apply `changes`, the deltas of every catalog up to `target`, to the
+/// index of `catalog`.
+fn follow_one(
+    shared: &Arc<Shared>,
+    store: &Store,
+    lives: &mut HashMap<u64, Live>,
+    catalog: u64,
+    changes: &[TextChange],
+    target: u64,
+) -> Result<(), Stop> {
+    let Some(live) = lives.get_mut(&catalog) else {
+        return Ok(());
+    };
+    if (live.writer.is_none() && !live.borrowed) || live.applied >= target {
+        return Ok(());
+    }
+    let mine: Vec<&TextChange> = changes
+        .iter()
+        .filter(|c| {
+            c.catalog.0 == catalog
+                && c.tid.0 > live.applied
+                && live.layout.iter().any(|(name, _, _)| *name == c.index)
+        })
+        .collect();
+    if live.borrowed {
+        return match follow_borrowed(shared, store, live, catalog, mine.is_empty(), target) {
+            Borrowed::Follows => Ok(()),
+            Borrowed::Packed => rebuild_after_pack(shared, store, lives, catalog),
+            Borrowed::Own if shared.config.read_only => Ok(()),
+            Borrowed::Own => {
+                let Some(settings) = settings_of(shared, catalog) else {
+                    return Ok(());
+                };
+                tracing::info!(
+                    "the fork needs a text index of its own for {catalog:#x}: it builds it, and \
+                     its queries read the index of its base meanwhile"
+                );
+                build_index(shared, store, lives, catalog, &settings, true)
+            }
+        };
+    }
+    if mine.iter().any(|c| c.rid.is_none()) {
+        let Some(settings) = settings_of(shared, catalog) else {
+            return Ok(());
+        };
+        tracing::info!("a clear delta of {catalog:#x}: its text index builds again");
+        return rebuild(shared, store, lives, catalog, &settings);
+    }
+    if apply(shared, store, live, catalog, &mine, target)? {
+        rebuild_after_pack(shared, store, lives, catalog)?;
+    }
+    Ok(())
 }
 
 /// Build an index of its own for each catalog whose index of a base lacks
@@ -1568,7 +1710,9 @@ fn replace_lagging(
                 "the text index of the base lacks deltas of {catalog:#x}, and the fork has a \
                  commit: the fork builds an index of its own"
             );
-            build_index(shared, store, lives, catalog, &settings, true);
+            guard(shared, lives, catalog, |lives| {
+                build_index(shared, store, lives, catalog, &settings, true)
+            });
         }
     }
 }
@@ -1648,9 +1792,7 @@ fn apply(
             writer.delete_term(Term::from_field_i64(live.fields.rid, i64::from(rid)));
             if !texts.is_empty() {
                 let doc = index::document(&live.fields, &mut live.analyzers, rid, &texts);
-                writer
-                    .add_document(doc)
-                    .map_err(|e| ZoeError::Backend(e.to_string().into()))?;
+                writer.add_document(doc).map_err(of_tantivy)?;
             }
         }
         live.pending += end - start;
@@ -1687,23 +1829,23 @@ fn commit_due(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, Live
         .map(|(c, _)| *c)
         .collect();
     for catalog in due {
-        let Some(live) = lives.get_mut(&catalog) else {
-            continue;
-        };
-        match commit(shared, store, live, catalog) {
-            Ok(false) => {}
-            Ok(true) => rebuild_after_pack(shared, store, lives, catalog),
-            Err(e) => {
-                lives.remove(&catalog);
-                fail(shared, catalog, &e);
+        guard(shared, lives, catalog, |lives| {
+            let Some(live) = lives.get_mut(&catalog) else {
+                return Ok(());
+            };
+            if commit(shared, store, live, catalog)? {
+                rebuild_after_pack(shared, store, lives, catalog)?;
             }
-        }
+            Ok(())
+        });
     }
 }
 
 /// Commit the writer of `live` with the tid of its last delta, then give
 /// queries the new snap. Tell if a pack passed the cap of the index: the
 /// check runs before the publication, and a lost cap publishes nothing.
+/// After a failure, the caller drops `live`: the writer of tantivy does not
+/// go on after a commit that failed.
 fn commit(shared: &Shared, store: &Store, live: &mut Live, catalog: u64) -> Result<bool, ZoeError> {
     if live.writer.is_none() {
         return Ok(false);
@@ -1726,7 +1868,7 @@ fn commit(shared: &Shared, store: &Store, live: &mut Live, catalog: u64) -> Resu
             p.set_payload(&payload);
             p.commit()
         })
-        .map_err(|e| ZoeError::Backend(e.to_string().into()))?;
+        .map_err(of_tantivy)?;
     live.committed = live.applied;
     live.pending = 0;
     live.first_pending = None;
@@ -1734,7 +1876,7 @@ fn commit(shared: &Shared, store: &Store, live: &mut Live, catalog: u64) -> Resu
         cap.advance(Tid(live.committed));
     }
     let settings = settings_of(shared, catalog).unwrap_or_default();
-    let _ = publish(shared, catalog, live, &settings);
+    publish(shared, catalog, live, &settings)?;
     Ok(false)
 }
 
