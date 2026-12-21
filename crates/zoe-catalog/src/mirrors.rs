@@ -179,7 +179,19 @@ pub struct Hooks {
     /// holder.
     #[cfg(feature = "vectors")]
     pub before_relabel: Option<Hook>,
+    /// Before a query, with the oid of the catalog and the index of each
+    /// clause of its plan. A clause for which it gives true leaves the
+    /// plan. It runs in the thread of the query. The security suite of
+    /// retrieval drops the security clause with it, to prove that the
+    /// suite finds a leak.
+    #[cfg(feature = "testing")]
+    pub drop_clause: Option<ClauseHook>,
 }
+
+/// A hook of the tests that decides on a clause of a plan, called with the
+/// oid of the catalog and the index of the clause.
+#[cfg(feature = "testing")]
+pub type ClauseHook = Arc<dyn Fn(u64, &str) -> bool + Send + Sync>;
 
 /// The state of one mirror, as `status` gives it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -673,6 +685,13 @@ impl Mirrors {
         order: Option<&Order>,
     ) -> Result<Reply, Fallback> {
         let started = Instant::now();
+        #[cfg(feature = "testing")]
+        let kept = self.drop_clauses(catalog, plan, kinds);
+        #[cfg(feature = "testing")]
+        let (plan, kinds) = match &kept {
+            Some((plan, kinds)) => (plan, kinds.as_slice()),
+            None => (plan, kinds),
+        };
         if let Some(records) = overlay {
             self.shared.counters.overlay(records.len());
         }
@@ -685,6 +704,42 @@ impl Mirrors {
             Err(f) => self.shared.counters.python(f.reason, started.elapsed()),
         }
         answer
+    }
+
+    /// The plan `plan` and the kinds `kinds` of its clauses without the
+    /// clauses that the hook `drop_clause` drops, or `None` when it drops
+    /// none.
+    #[cfg(feature = "testing")]
+    fn drop_clauses(
+        &self,
+        catalog: u64,
+        plan: &Plan,
+        kinds: &[ClauseKind],
+    ) -> Option<(Plan, Vec<ClauseKind>)> {
+        let drop = self.shared.config.hooks.drop_clause.as_ref()?;
+        let gone: Vec<bool> = plan
+            .clauses
+            .iter()
+            .map(|clause| drop(catalog, &clause.index))
+            .collect();
+        if !gone.contains(&true) {
+            return None;
+        }
+        let mut kept = plan.clone();
+        kept.clauses = plan
+            .clauses
+            .iter()
+            .zip(&gone)
+            .filter(|(_, gone)| !**gone)
+            .map(|(clause, _)| clause.clone())
+            .collect();
+        let kinds = kinds
+            .iter()
+            .zip(&gone)
+            .filter(|(_, gone)| !**gone)
+            .map(|(kind, _)| *kind)
+            .collect();
+        Some((kept, kinds))
     }
 
     /// Answers the plan `plan` in the form of section 8, with its rows, as
