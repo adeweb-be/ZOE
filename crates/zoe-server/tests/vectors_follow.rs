@@ -368,6 +368,10 @@ fn an_unindex_leaves_no_live_vector_of_its_rid() {
     let catalog = prepare(&path, &policy(STUB), None);
     let server = start(&path, stub(), None);
     let mut conn = client(&server);
+    // The first pass embeds the live texts at its start, so it must end
+    // before the unindex.
+    let first = u64_of(&conn.call("lastTransaction", vec![]).unwrap());
+    followed(&server, catalog, STUB, first, None);
     let tid = commit(&mut conn, catalog, &[Op::Unindex(1002)]);
     followed(&server, catalog, STUB, tid, None);
     server.stop();
