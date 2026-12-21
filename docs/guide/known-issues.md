@@ -1,6 +1,6 @@
 # Known issues
 
-This page lists the limits of ZOE today that a user meets. The status table of the [technical specification](../spec/technical-specification.md#status) lists every part that is not built.
+This page lists the limits of ZOE that a user meets, and the parts that a user can look for and that are [not built yet](#not-built-yet). The status table of the [technical specification](../spec/technical-specification.md#status) gives the state of each part of the design.
 
 ## Nothing is published
 
@@ -31,7 +31,7 @@ In a Plone process, other C extensions, such as `ExtensionClass`, also turn the 
 A store has one lock. A Zope instance in-process, a server, `zoe pack`, `zoe verify`, `zoe backup`, `zoe mcp` and Loupe on a store folder each take it. So:
 
 - the tools of the command line and Loupe on a store folder run only while the instance or the server is stopped, or on a copy of the store. Loupe can also connect to a running server, and then takes no lock;
-- `zoe backup` has no online mode yet. Stop the server for a backup;
+- `zoe backup` needs the store free: stop the instance or the server for a backup;
 - `read-only true` in `<zoe>` does not let a second process open the store.
 
 ## A slow first open after a crash
@@ -44,11 +44,23 @@ A `Data.fs` holds no KV namespace and no sequence. `zoe convert --to-data-fs`, `
 
 ## Not built yet
 
-Some parts of the design that a user can look for:
+The store and the server:
 
-- a backup through the server, and a continuous backup;
-- a Helm chart, and servers with replicas;
-- `zoe admin` and the maintenance mode of the server;
-- an editor of records in Loupe, and the dry run of a pack in Loupe on a server;
-- `zoe mcp` against a server;
+- a backup of a store that a server holds, a continuous backup, and dumps to a bucket;
+- servers with replicas and a failover, a Helm chart, and a backup job in the manifests for Kubernetes;
+- blobs in an object store, such as S3;
+- a converter from RelStorage;
 - the reload of a TLS certificate without a restart.
+
+MCP:
+
+- tools that change content.
+
+Loupe:
+
+- the integrity check does not list the classes that the site does not provide: use `zoe verify --classes`;
+- the live tail shows no lock waits, no conflicts and no sizes;
+- the editor does not undo several transactions in one step, does not create or copy a blob, and does not offer the classes of the store for a create;
+- on a server, Loupe shows no inbound references, does not run the dry run of a pack, and does not close one client;
+- the dialogs list no lock of a transaction that did not vote yet, and no lock on a store folder. The lock table leaves out some locks of the server (see [The admin calls](../reference/protocol.md#the-admin-calls));
+- on a classic ZEO server, Loupe only reads, and only the refusal of expert mode has a test.

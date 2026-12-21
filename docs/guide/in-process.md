@@ -34,7 +34,11 @@ To keep the content of an existing site, convert its `Data.fs` first (see [Conve
 
 ## The store directory
 
-The store directory holds the database file `zoe.redb`, the file `lock` and, by default, the blob directory `blobs`. Do not copy the files of a store that a process holds open. To copy a store, use `zoe backup` (see [Back up and restore](backup-restore.md)).
+The store directory holds the database file `zoe.redb`, the write-ahead log `wal/`, the file `lock` and, by default, the blob directory `blobs`. It can also hold `staging`, the temporary files of open transactions, and `text`, `vectors` and `loupe-index`, which ZOE builds again when they are missing.
+
+A commit is durable in `wal/` first, and goes to `zoe.redb` a moment later. A clean close moves every commit to `zoe.redb`. So while a process holds the store, and after a crash or a kill, `wal/` can hold commits that no other file has: a copy of `zoe.redb` alone loses them.
+
+To copy a store, use `zoe backup` (see [Back up and restore](backup-restore.md)). If you copy the files, copy the whole directory, with the blob directory when it is elsewhere, or copy nothing. Do it only while no process holds the store.
 
 ## Settings
 
