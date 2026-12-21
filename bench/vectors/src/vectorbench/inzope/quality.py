@@ -43,6 +43,8 @@ site = addPloneSite(
     extension_ids=("plone.app.contenttypes:default", "plone.restapi:default"),
     setup_content=False,
 )
+# The import step of ZoeTextIndex needs a catalog that the database holds.
+transaction.commit()
 setSite(site)
 setup = site.portal_setup
 setup.runAllImportStepsFromProfile("profile-zoe.plone:text")

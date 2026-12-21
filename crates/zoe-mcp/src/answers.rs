@@ -60,7 +60,7 @@ use crate::target::Target;
 
 /// The lowest cosine of the question of a lookup and the question of an
 /// entry for a hit.
-pub const THRESHOLD: f32 = 0.9;
+pub const THRESHOLD: f32 = 0.91;
 
 /// The names of the tools of the cache.
 pub(crate) const LOOKUP: &str = "answer_lookup";
@@ -1087,7 +1087,7 @@ mod tests {
         let cache = Answers::new("1".to_owned(), usize::MAX, None);
         let who = anonymous();
         cache.insert(entry(&who, unit(&[1.0, 0.0]), 1, 1), None);
-        // The cosine of (1, 0) and (1, 0.5) is 0.894, below 0.9.
+        // The cosine of (1, 0) and (1, 0.5) is 0.894, below the threshold.
         assert!(cache.nearest(&key(&who), &unit(&[1.0, 0.5])).is_none());
         // The cosine of (1, 0) and (1, 0.4) is 0.928.
         assert!(cache.nearest(&key(&who), &unit(&[1.0, 0.4])).is_some());
