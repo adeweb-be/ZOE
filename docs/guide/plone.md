@@ -122,6 +122,14 @@ transaction.commit()
 
 `registry.move_back(site.portal_registry)` and a commit give the records back to the registry, with nothing lost. Move the registry back before you leave ZOE, before you copy the site, and before you delete it.
 
+### The security backend
+
+With `security` in `ZOE_PLONE_BACKENDS`, the index `allowedRolesAndUsers` of the catalog is a `ZoeSecurityIndex`. A share or a transition of a folder then writes the catalog entry of the folder, and not the entry of each object below it (ADR 0061).
+
+- At the first start with the backend, a thread puts the index into the catalog of each site, in one transaction for each site that indexes every entry again. `zoe.plone.security.uninstall()`, in a script of one instance, puts the stock index back in the same way.
+- Do both at a quiet time. A request that adds, deletes or reindexes an object during that transaction, and commits after it, gets a `ConflictError`, and Zope runs it again. No change is lost. A script that Zope does not run again fails with the `ConflictError`: run it again. For each of these conflicts, the log gives `Unexpected error while trying to resolve conflict on <class 'BTrees.Length.Length'>` with a traceback, at the level ERROR.
+- A change of the index that commits first makes the transaction start again, at most 5 times. Then the logger `zoe.plone.security` gives `security index: the index of … did not change`, and the site keeps the index that it has. For the first start, restart one instance; for `uninstall()`, run the script again.
+
 ### The scales backend
 
 Stock Plone writes on a GET of a page with images: the information of each new scale goes into an annotation of the object, and the first request of a scale writes the scale as a blob. With `scales`, the store keeps each scale as a derivation of the record of its object (see [Derivations](../spec/technical-specification.md#derivations-f34-adr-0064)). The URLs of the scales stay the URLs of stock Plone.
