@@ -138,13 +138,16 @@ Reverted the pack of the store var/zoe at tid 0x040c7f8a35f72679. It gave back:
   deltas   0
   kept     0
   marks    0
+A chain of dumps that started after that pack does not hold these rows: its next zoe backup needs a new directory.
 ```
 
 The revert gives back the records, the transactions, the text deltas, the kept revisions and the marks that the pack removed, and the pack time of the pack before it. The commits after the pack stay. A second revert gives back the pack before, when its window is still open. The revert checks the window first, and changes nothing when the last pack has no open window, when a commit created again an object that the pack removed whole, or when a row or a blob file of the window is damaged or missing.
 
 A revert that stops, such as at a crash, leaves the store in a state that no other process opens: the message names `zoe pack --revert`. Run it again to finish the revert.
 
-`zoe verify` gives each window with its pack time, its close time, its state and its rows. A backup never holds a window, and a conversion to a `Data.fs` leaves the windows out and says so. After a revert, `zoe verify --backup` accepts the rows that came back, also when the chain of dumps started after the pack.
+`zoe verify` gives each window with its pack time, its close time, its state and its rows. A backup never holds a window, and a conversion to a `Data.fs` leaves the windows out and says so.
+
+A chain of dumps that started after the pack does not hold the rows that a revert gives back, so a restore of it gives a store without them. After the revert, the next `zoe backup` into its directory fails: write a new full dump into a new directory (see [A revert and the chain of dumps](backup-restore.md#a-revert-and-the-chain-of-dumps)). A chain that started before the pack holds the rows, and goes on.
 
 ## A stopped pack
 

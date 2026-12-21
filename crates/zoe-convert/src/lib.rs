@@ -258,6 +258,27 @@ pub enum Error {
         watermark: Tid,
     },
 
+    /// The pack watermark of the store is before the one of the first
+    /// dump: a revert gave back what a pack before that dump removed (ADR
+    /// 0066, section 3). The dumps do not hold it, so the backup writes
+    /// nothing.
+    #[error(
+        "{}: the pack watermark of the store is {}, before the pack watermark {} of the first \
+         dump: the dumps do not hold what the revert of that pack gave back; \
+         write a new full dump into a new directory",
+        path.display(),
+        .watermark.hex(),
+        .dumps.hex()
+    )]
+    BackupReverted {
+        /// The path of the backup directory.
+        path: PathBuf,
+        /// The pack watermark of the first dump.
+        dumps: Tid,
+        /// The pack watermark of the store.
+        watermark: Tid,
+    },
+
     /// The dumps of the backup directory are sealed and the store is
     /// plain, or the reverse (ADR 0065, section 11). A chain holds one kind
     /// of dump, so the backup writes nothing.
