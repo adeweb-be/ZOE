@@ -4,11 +4,12 @@
 //! For each reading panel, the JSON of Loupe equals the report of the
 //! tool on the same store: `verify`, `scrub`, the dry run of pack and the
 //! dry run of `rename-class`. A pack through Loupe leaves the store that
-//! `zoe pack` leaves, a revert gives the store back, a fork that Loupe
-//! makes opens and reads as the base at its tid, and an export writes the
-//! file of `zoe export`. A writing panel without expert mode, or without
-//! its typed confirmation, is refused and writes nothing. The reading
-//! panels change no byte of the store.
+//! `zoe pack` leaves, and a revert gives the store back. The check of a
+//! chain of dumps counts the records that a revert gave back and the chain
+//! lacks. A fork that Loupe makes opens and reads as the base at its tid,
+//! and an export writes the file of `zoe export`. A writing panel without
+//! expert mode, or without its typed confirmation, is refused and writes
+//! nothing. The reading panels change no byte of the store.
 //!
 //! The end-to-end test of the window, `apps/loupe/tests/e2e/operations.spec.ts`,
 //! runs `the_operations_fixture_store_opens` with `ZOE_LOUPE_FIXTURE` set
@@ -416,6 +417,44 @@ fn a_revert_through_loupe_gives_the_store_back() {
     assert!(reverted["records"].as_u64().unwrap() > 0, "{reverted}");
     drop(folder);
     assert_eq!(contents(&dir), before);
+}
+
+#[test]
+fn a_chain_that_a_revert_made_incomplete_is_not_the_same_as_the_store() {
+    let root = fresh_dir("operations-revert-chain");
+    let (dir, backups) = (root.join("store"), root.join("backups"));
+    let scratch = root.join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    // No object refers to the source of the dangling reference, so the
+    // pack removes its only record.
+    let removed = write_dangling_store(&dir);
+    let folder = expert_writer(&dir, operations::pack_options(&Options::default(), 1));
+    let at = folder.last_tid();
+    let check = || {
+        let check = operations::verify_backup(&folder, &backups, &scratch).unwrap();
+        serde_json::to_value(check).unwrap()
+    };
+
+    // The chain starts after the pack, so it does not hold that record.
+    operations::pack(&folder, at, Write::Pack.word(), &mut go_on).unwrap();
+    assert!(folder.store().load(removed).is_err());
+    operations::dump(&folder, &backups, Write::Dump.word()).unwrap();
+    let packed = check();
+    assert_eq!(packed["differences"], json!([]), "{packed}");
+    assert_eq!(packed["missing"], json!(0), "{packed}");
+    assert_eq!(packed["same"], json!(true), "{packed}");
+
+    // The revert gives the record back. The check has no difference, and
+    // counts what the chain lacks.
+    operations::revert(&folder, Write::Revert.word()).unwrap();
+    folder.store().load(removed).unwrap();
+    let reverted = check();
+    let open = || Ok::<_, zoe_convert::Error>(folder.store());
+    let tool = zoe_convert::verify_backup(&backups, &scratch, open).unwrap();
+    assert!(tool.missing > 0, "{tool:?}");
+    assert_eq!(reverted["differences"], json!([]), "{reverted}");
+    assert_eq!(reverted["missing"], json!(tool.missing), "{reverted}");
+    assert_eq!(reverted["same"], json!(false), "{reverted}");
 }
 
 #[test]

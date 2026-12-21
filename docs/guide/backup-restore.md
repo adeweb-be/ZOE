@@ -104,7 +104,7 @@ After a revert of a pack, a chain that started after that pack can lack current 
 Current records that the dumps lack: 12. A revert of a pack gave them back, and the chain is incomplete: write a new full dump into a new directory
 ```
 
-These records are no difference, so the line alone does not change the exit code. A restore of the chain gives a store without them.
+These records are no difference, so the line alone does not change the exit code. A restore of the chain gives a store without them. The panel "Backup" of Loupe gives the same count and the same advice (see [The operations screen](loupe.md#the-operations-screen)).
 
 ## Restore
 
