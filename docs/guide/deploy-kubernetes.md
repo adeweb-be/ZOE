@@ -13,6 +13,7 @@ Tier 1 has one writer. A reschedule of the pod stops the server for some seconds
 | `services.yaml` | the Service `zoe` on the ZEO port, and the headless Service `zoe-admin` on the admin port |
 | `servicemonitor.yaml` | the ServiceMonitor `zoe`, which scrapes `/metrics` on the admin port |
 | `poddisruptionbudget.yaml` | the PodDisruptionBudget `zoe`, with `maxUnavailable: 0` |
+| `networkpolicy.yaml` | the NetworkPolicy `zoe`, which opens the ZEO port to every client and the admin port only to Prometheus and to the pods that you label |
 
 Every object has the label `app.kubernetes.io/name: zoe`.
 
@@ -23,7 +24,8 @@ Set these values in the files:
 - the image of the StatefulSet: the image that you pushed to your registry, with a release tag (see [Install](install.md#push-the-image-to-your-registry)). The file names `ghcr.io/adeweb-be/zoe:latest`, which is not published yet;
 - the storage class of the volume claim template, to an SSD class of your cluster. The fsync latency of the class sets the write throughput, so measure the class before you choose it;
 - the size of the volume claim, 20 GiB in the file, and the resources of the container;
-- the labels of the ServiceMonitor that the `serviceMonitorSelector` of your Prometheus selects. The ServiceMonitor needs the CRDs of the Prometheus Operator. Without them, do not apply `servicemonitor.yaml`.
+- the labels of the ServiceMonitor that the `serviceMonitorSelector` of your Prometheus selects. The ServiceMonitor needs the CRDs of the Prometheus Operator. Without them, do not apply `servicemonitor.yaml`;
+- the source of Prometheus in the NetworkPolicy: the namespace of your Prometheus, `monitoring` in the file, and the labels of its pods. With other values, Prometheus cannot read the metrics.
 
 Then apply the directory in a namespace:
 
@@ -37,7 +39,21 @@ kubectl apply -n NAMESPACE -f deploy/tier1/
 - The container runs as the user 65532, with a read-only root file system and no capability.
 - The startup probe waits for `/healthz` while the store opens, up to one hour. An open after a stop that was not clean repairs the database file, and takes longer on a large store. The liveness probe on `/healthz` starts after it.
 - The readiness probe on `/readyz` keeps the clients away until the store is ready, and from SIGTERM on.
-- The admin port 8101 has no authentication and listens on the pod network: a pod that reaches it can drain the server and read the feed of the commits. When you do not trust each pod of the cluster, limit the port with a NetworkPolicy (see [The admin port](monitoring.md#the-admin-port)).
+- The admin port 8101 has no authentication and listens on the pod network. The NetworkPolicy guards it, see below.
+
+## Who reaches the ports
+
+The NetworkPolicy selects the pod of the server, so it closes each port that it does not name to the other pods:
+
+| Port | Who reaches it |
+| --- | --- |
+| 8100, ZEO | every client, as without the policy. To let only the Plone instances through, add the labels of their pods as a source. |
+| 8101, admin | Prometheus, and the pods of the same namespace with the label `zoe.dev/admin: "true"`. Give this label to a pod that runs `zoe admin`, `zoe feed` or `zoe mcp --admin`. |
+| another port | nobody. The manifests open no MCP listener: when you set `mcp-listen`, add its port to the policy. |
+
+- The policy needs a network plugin that enforces NetworkPolicy. Without one, the cluster accepts the object and each pod still reaches the admin port. To check it, call `/readyz` on the Service `zoe-admin` from a pod without the label: the call must time out or fail.
+- The probes come from the kubelet, on the node of the pod, and the plugin must let that node through. So the policy does not stop a process of that node, and with most plugins it does not stop a pod with `hostNetwork` there.
+- Whoever may create a pod in the namespace can give it the label, and so reaches the admin port.
 
 ## Stop and move the pod
 

@@ -12,7 +12,7 @@ The admin port has no authentication, and it stays plain HTTP when the ZEO port 
 - read the user, the description and the classes of each transaction in the feed (`/feed`);
 - read the clients and their locks, and add, move or remove a consumer of the feed (the other calls of `/admin/`).
 
-So put it on the loopback address or on a private address, never on a public one. Let only the supervisor, Prometheus, and the hosts that run `zoe admin`, `zoe feed`, `zoe mcp --admin` or Loupe reach it. The manifests for Kubernetes put it on the pod network and hold no NetworkPolicy, so each pod can reach it unless your cluster forbids it. [Protocol](../reference/protocol.md#the-admin-calls) lists the calls.
+So put it on the loopback address or on a private address, never on a public one. Let only the supervisor, Prometheus, and the hosts that run `zoe admin`, `zoe feed`, `zoe mcp --admin` or Loupe reach it. The manifests for Kubernetes put it on the pod network, behind a NetworkPolicy that names who reaches it (see [Deploy on Kubernetes](deploy-kubernetes.md#who-reaches-the-ports)). [Protocol](../reference/protocol.md#the-admin-calls) lists the calls.
 
 | Path | 200 when | 503 when |
 | --- | --- | --- |

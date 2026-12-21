@@ -1,0 +1,51 @@
+# The ports of the server that other pods reach. The admin port has no
+# authentication: a client of it reads the feed, with the users and the
+# descriptions of the transactions, and can drain a storage. So only the
+# sources below reach it.
+#
+# The policy selects the pod of the server, so each port that it does not
+# name is closed to the other pods. When you set mcp-listen in the
+# ConfigMap, add a rule for its port here.
+#
+# The policy needs a network plugin that enforces NetworkPolicy. The
+# kubelet sends the probes from the node of the pod, and the plugin must
+# let that node through. The policy limits no traffic that the pod sends.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: zoe
+  labels:
+    app.kubernetes.io/name: zoe
+    app.kubernetes.io/component: server
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: zoe
+      app.kubernetes.io/component: server
+  policyTypes: ["Ingress"]
+  ingress:
+    # The ZEO port, for the ZEO clients: the Plone instances. The rule
+    # names no source, so every client reaches the port. To let only the
+    # pods of the Plone instances through, add their labels as a source.
+    - ports:
+        - port: zeo
+          protocol: TCP
+    # The admin port.
+    - from:
+        # Prometheus. Set the namespace and the labels of the pods of your
+        # Prometheus. The two selectors are one source: a pod must match
+        # both.
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+        # The pods of this namespace that run zoe admin, zoe feed or
+        # zoe mcp --admin. Give them this label.
+        - podSelector:
+            matchLabels:
+              zoe.dev/admin: "true"
+      ports:
+        - port: admin
+          protocol: TCP
