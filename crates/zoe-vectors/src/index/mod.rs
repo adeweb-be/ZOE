@@ -27,11 +27,12 @@ pub mod external;
 pub mod holder;
 pub mod keys;
 pub mod live;
+mod retry;
 
 pub use external::{External, Externals, Head, Labels, LabelsOf, Relabelled, TokensOf};
 pub use holder::{
-    Answer, Holder, HolderConfig, HolderHooks, Hook, IndexCounts, IndexId, IndexState, Observation,
-    Observe, Opener, Put, Query, SearchError, StoreRef, TypeOf,
+    Answer, Fails, Holder, HolderConfig, HolderHooks, Hook, IndexCounts, IndexId, IndexState,
+    Observation, Observe, Opener, Put, Query, SearchError, StoreRef, TypeOf,
 };
 pub use keys::{Backend, Face, IndexKeys};
 
