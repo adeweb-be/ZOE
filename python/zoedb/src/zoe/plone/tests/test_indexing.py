@@ -372,6 +372,71 @@ class TestIndexer(IndexingTestCase):
         login(portal, TEST_USER_NAME)
         self.assertEqual(queue_of(portal).scan(), [])
 
+    def run_with_a_save(self, save):
+        """Run the indexer. Call `save(site)` in a thread and commit, after
+        the first batch took its snapshot."""
+        db = self.portal._p_jar.db()
+        errors = []
+
+        class Window(indexing.Indexer):
+            def _begin(self, tm, connection):
+                super()._begin(tm, connection)
+                if not errors:
+                    errors.append(in_thread(db, save))
+
+        Window(self.portal).run()
+        transaction.begin()
+        self.assertEqual(errors, [None])
+        self.assertEqual(queue_of(self.portal).scan(), [])
+
+    def test_a_share_that_goes_away_reaches_a_document_that_the_queue_holds(self):
+        # The folder is published, so its value is Anonymous, with the share
+        # and without it. The Document is private.
+        portal = self.portal
+        workflow = portal.portal_workflow
+        workflow.setChainForPortalTypes(
+            ("Folder", "Document"), ("simple_publication_workflow",)
+        )
+        portal.invokeFactory("Folder", "folder", title="Folder")
+        workflow.doActionFor(portal["folder"], "publish")
+        portal["folder"].manage_setLocalRoles("qi-reader", ["Reader"])
+        portal["folder"].reindexObjectSecurity()
+        transaction.commit()
+        drain(portal)
+        portal["folder"].invokeFactory("Document", "doc", title="Document")
+        transaction.commit()
+        shares = []
+
+        def unshare(site):
+            folder = site["folder"]
+            # The calls of the Sharing page.
+            folder.manage_delLocalRoles(["qi-reader"])
+            folder.reindexObjectSecurity()
+            notify(ObjectModifiedEvent(folder))
+            shares.append(folder.get_local_roles_for_userid("qi-reader"))
+
+        self.run_with_a_save(unshare)
+        self.assertEqual(shares, [()])
+        self.assertEqual(self.search(allowedRolesAndUsers=["user:qi-reader"]), [])
+
+    def test_a_transition_of_a_folder_that_the_queue_holds(self):
+        portal = self.portal
+        workflow = portal.portal_workflow
+        workflow.setChainForPortalTypes(("Document",), ())
+        workflow.setChainForPortalTypes(("Folder",), ("simple_publication_workflow",))
+        word = self.token()
+        portal.invokeFactory("Folder", "folder", title=f"Folder {word}")
+        portal["folder"].invokeFactory("Document", "doc", title=f"Added {word}")
+        workflow.doActionFor(portal["folder"], "publish")
+        transaction.commit()
+        self.run_with_a_save(
+            lambda site: site.portal_workflow.doActionFor(site["folder"], "retract")
+        )
+        self.assertEqual(len(self.search(SearchableText=word)), 2)
+        self.assertEqual(
+            self.search(SearchableText=word, allowedRolesAndUsers=["Anonymous"]), []
+        )
+
     def test_two_moves_whose_keys_come_in_reverse_order(self):
         portal = self.portal
         portal.invokeFactory("Folder", "a", title="A")

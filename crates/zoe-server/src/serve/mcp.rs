@@ -208,6 +208,10 @@ impl Catalogs for Hosted {
             .map_err(|e| e.to_string())
     }
 
+    fn kv_generation(&self, name: &str) -> Result<Tid, String> {
+        self.store()?.kv_generation(name).map_err(|e| e.to_string())
+    }
+
     fn embed_question(&self, model: &str, text: &str) -> Option<Result<Vec<f32>, String>> {
         let embedder = self.0.embedder.as_deref()?;
         (embedder.model() == model).then(|| zoe_vectors::embed_query(embedder, text))

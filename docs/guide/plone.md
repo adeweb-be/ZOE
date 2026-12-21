@@ -11,8 +11,12 @@ A Plone 6.1 site runs on ZOE with no change: on `<zoe>` in-process, or as a clie
 | the locks of edit forms in the store | the backend `locking` | `<zoe>` or `<zoeclient>` |
 | queued indexing | the backend `indexing` | `<zoe>` or `<zoeclient>` |
 | the registry in the store | the backend `registry`, then a move | `<zoe>` or `<zoeclient>` |
+| the catalog searches from the store | the backend `catalog` | `<zoe>` or `<zoeclient>` with `native on` |
+| one catalog write for a share or a transition of a folder | the backend `security` | `<zoe>` or `<zoeclient>` |
 | the scales of images in the store | the backend `scales` | `<zoe>` or `<zoeclient>` with `native on` |
+| the versions of an object from its history in the store | the backend `versioning`, then the profile `zoe.plone:versioning` | `<zoe>` or `<zoeclient>` with `native on` |
 | a reindex of each object that Loupe changed | the backend `reindex` | `<zoe>` or `<zoeclient>` |
+| the text index `ZoeTextIndex` | the backend `catalog`, then the profile `zoe.plone:text` | `<zoe>` or `<zoeclient>` with `native on`, a store that is not encrypted |
 | the modes `vector` and `hybrid` of `@search`, with passages | the profile `zoe.plone:vectors`, after the text index | `<zoe>` or `<zoeclient>` with `native on`, and a provider |
 
 A feature that needs `<zoe>` or `<zoeclient>` uses the sequences, the KV namespaces, the outbox or the derivations of the store. A stock `<zeoclient>` has neither, and there the feature keeps the stock behaviour of Plone.
@@ -81,16 +85,27 @@ Turn a backend on in each instance, with the variable `ZOE_PLONE_BACKENDS` in `z
 </environment>
 ```
 
-With plone.recipe.zope2instance, set `environment-vars = ZOE_PLONE_BACKENDS locking,indexing`. You can also include the ZCML file of a backend in your add-on: `zoe.plone:locking.zcml`, `zoe.plone:indexing.zcml`, `zoe.plone:registry.zcml`, `zoe.plone:scales.zcml`, `zoe.plone:versioning.zcml` or `zoe.plone:reindex.zcml`. An unknown name stops the start with `ValueError`.
+With plone.recipe.zope2instance, set `environment-vars = ZOE_PLONE_BACKENDS locking,indexing`. You can also include the ZCML file of a backend in your add-on: `zoe.plone:locking.zcml`, `zoe.plone:indexing.zcml`, `zoe.plone:registry.zcml`, `zoe.plone:catalog.zcml`, `zoe.plone:security.zcml`, `zoe.plone:scales.zcml`, `zoe.plone:versioning.zcml` or `zoe.plone:reindex.zcml`. An unknown name stops the start with `ValueError`.
 
 | Backend | What it does |
 | --- | --- |
-| `locking` | The lock of an edit form goes to an ephemeral namespace of the store, with its time to live. Opening an edit form then writes no object. |
+| `locking` | The lock of an edit form goes to an ephemeral namespace of the store, with its time to live. Opening an edit form then writes no object. The lock of a checkout (plone.app.iterate) stays on the object, as in stock Plone. |
 | `indexing` | A save writes its catalog operations to a queue in the store, and writes no object of the catalog. One indexer for each site applies the queue. |
 | `registry` | `zoe.plone.registry.move(site.portal_registry)` moves the records of the registry to a namespace of the store. A write of the registry then writes only the records that change. |
+| `catalog` | The store keeps a mirror of the catalog of each site in memory, and answers the searches from it. The text index and the vectors need this backend. |
+| `security` | A share or a transition of a folder writes the catalog entry of the folder, and not the entry of each object below it. |
 | `scales` | The scales of images are derivations of the store, beside the records of their objects. A page with images and a GET of a scale then write no object. |
 | `versioning` | With the profile `zoe.plone:versioning` on a site, the versions of an object are records of the object in the store, in place of the copies of CMFEditions. A save of a version then writes no record of its own. |
 | `reindex` | A commit of Loupe puts each object that it writes in a queue of the store. A thread of each instance reindexes the objects in the catalog of their site within seconds. |
+
+### The locking backend
+
+You can turn `locking` on and off while checkouts are open.
+
+- The lock of a checkout, and each other lock whose type is not stealable, stays on its object. It is in each backup and each copy, and it counts with and without the backend.
+- A lock that an object holds from before the backend counts until it ends. The unlock removes it from the object.
+- An object can hold a lock itself and have one in the namespace. Then the lock on the object counts, and its unlock removes both.
+- After you turn the backend off, the locks of the open edit forms do not count.
 
 ### Queued indexing
 
@@ -121,6 +136,31 @@ transaction.commit()
 ```
 
 `registry.move_back(site.portal_registry)` and a commit give the records back to the registry, with nothing lost. Move the registry back before you leave ZOE, before you copy the site, and before you delete it.
+
+### The catalog backend
+
+With `catalog`, the process that holds the store keeps a mirror of the catalog of each site in memory: the instance with `<zoe>`, or `zoe serve` for its clients. The mirror answers the searches with the hits, the order and the counts of the stock search. Turn it on for a site whose searches and listings are slow, and before the text index or the vectors.
+
+- Name `catalog` in `ZOE_PLONE_BACKENDS` of each instance. The backend registers the catalog of each site in the store, and changes nothing in the catalog itself. An instance without the backend keeps the stock search.
+- The mirror builds in the background after each open of the store. Until it is ready, the stock search answers. On a server, the metric `zoe_catalog_mirror_ready` is 1 once it is ready.
+- The mirror serves the field, keyword, date, date range, boolean, UUID and path indexes of Plone, `ZoeSecurityIndex` and `ZoeTextIndex`, and a listing in the order of a folder. The stock search answers a query on another index, such as a ZCTextIndex or an index of an add-on.
+- The mirror of a stock catalog of 1,000,000 entries takes about 1.1 GB. `catalog-memory` bounds the mirrors of a store, 2 GiB by default (see [zope.conf sections](../reference/zope-conf.md) and [The zoe command](../reference/cli.md#zoe-serve)).
+- To check the mirror on your site first, set `ZOE_PLONE_CATALOG_MODE compare` beside `ZOE_PLONE_BACKENDS`. Each search then also runs the stock search and returns its result, and the logger `zoe.plone.catalog` logs each difference at ERROR. Each search costs both. Remove the variable to use the mirror.
+- On a stock `<zeoclient>`, with `native false` and on a `DemoStorage`, the searches stay stock.
+
+To go back, first import `zoe.plone:text-uninstall` on each site with a `ZoeTextIndex`. Then call `zoe.plone.catalog.uninstall()` once, in a script of an instance that has the backend. It removes the registrations, in transactions of its own, and raises `Unsupported` while a site holds a `ZoeTextIndex`. Then take `catalog` out of every instance before it restarts: an instance that starts with the backend registers the catalogs again.
+
+### The security backend
+
+The catalog of Plone keeps, for each object, who can see it. After a share or a transition of a folder, stock Plone writes the entry of each object below the folder. With `security`, the index `allowedRolesAndUsers` is a `ZoeSecurityIndex`: it keeps what each object holds itself, and a search takes the inherited roles from the containers. So a share or a transition of a folder writes the entry of the folder alone. Turn it on for a site whose editors share or publish folders with many objects.
+
+- Name `security` in `ZOE_PLONE_BACKENDS` of each instance. An instance without it gives right results, but writes each entry below the folder. Each instance needs the wheel: without it, the catalog does not load.
+- At the first start, a thread puts the index into the catalog of each site, in one transaction for each site that indexes every entry again. Until it commits, Plone works as before. A new site gets the index when it is created.
+- Use it with the backend `catalog`: the mirror then takes the inherited roles in memory. Without a mirror, a search takes them in Python, and is slower than with the stock index.
+- An add-on that changes the roles or the permissions of the objects below a folder must reindex each object that it changes. A `reindexObjectSecurity` of the folder alone does not reach them.
+- On a stock `<zeoclient>` and on a read-only store, the backend puts no index in.
+
+To go back, call `zoe.plone.security.uninstall()` once, in a script of an instance that has the backend. It puts the stock index back into each catalog and indexes every entry again, in transactions of its own. Then take `security` out of every instance before it restarts: an instance that starts with the backend puts the index in again. Do this before you remove `zoedb`: without the class of the index, the catalog does not load, and every search fails.
 
 ### The scales backend
 
@@ -286,12 +326,12 @@ You can also keep `install()` and set `ZOE_PLONE_FORKS=1` in the environment of 
 
 A client without `zoedb` cannot read the classes of `zoe.plone`. It loads the properties of the members and groups, and the workflow histories of the types with the behaviour, as broken objects. So remove `zoe.plone` in this order:
 
-1. On each site, move each registry back with `registry.move_back`, and commit. With the vectors, import the profile `zoe.plone:vectors-uninstall`. With `ZoeTextIndex`, import the profile `zoe.plone:text-uninstall`.
+1. On each site, move each registry back with `registry.move_back`, and commit. With the vectors, import the profile `zoe.plone:vectors-uninstall`. With `ZoeTextIndex`, import the profile `zoe.plone:text-uninstall`. Then, with the backends `security` and `catalog`, call `zoe.plone.security.uninstall()` and `zoe.plone.catalog.uninstall()` once, in a script of one instance (see [The security backend](#the-security-backend) and [The catalog backend](#the-catalog-backend)). The profile `zoe.plone:uninstall` does not do it.
 2. With `indexing`, let the indexer empty the queue: `pending` of `@@zoe-indexing` is 0.
 3. On each site, import the profile `zoe.plone:uninstall`, "ZOE (uninstall)". It removes the behaviour from the types, gives each workflow history back as a `PersistentMapping`, gives the properties back as dicts, gives the stock tools of CMFEditions back to a site with `zoe.plone:versioning`, and switches off the merges that the profile turned on.
 4. Pack the store with garbage collection, at a time after the uninstall (see [Pack](pack.md)). The pack removes the old records of the classes of `zoe.plone`.
 5. Remove the backends from `ZOE_PLONE_BACKENDS`, then remove the wheel.
 
-`zoe convert --to-data-fs` checks steps 1, 3 and 4. It refuses a store that still holds a moved registry or current records of the classes of `zoe.plone`, and it writes nothing (see [Convert](convert.md#guards)).
+`zoe convert --to-data-fs` checks a part of these steps. It refuses a store that still holds a moved registry, or records of the properties, the workflow histories or the versioning tools of `zoe.plone`, and it writes nothing (see [Convert](convert.md#guards)). It does not check the catalogs: look in `portal_catalog` of each site that no index is a `ZoeSecurityIndex` or a `ZoeTextIndex`.
 
-A copy of the store to a `Data.fs` leaves out the KV namespaces. So it leaves out the queue of queued indexing and the locks of edit forms. An empty queue loses nothing. A lock lives for minutes.
+A copy of the store to a `Data.fs` leaves out the KV namespaces. So it leaves out the queue of queued indexing and the locks of edit forms. An empty queue loses nothing. The lock of an edit form lives for minutes. The lock of an open checkout is on the object, so the copy holds it.

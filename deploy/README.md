@@ -1,6 +1,6 @@
 # Deployment
 
-This directory holds the files that run `zoe serve`: the Tier 1 manifests for Kubernetes, the units for a host, and the Grafana dashboard of the metrics. `just deploy check` checks them. The Helm chart comes in phase 5.
+This directory holds the files that run `zoe serve`: the Tier 1 manifests for Kubernetes, the units for a host, and the Grafana dashboard of the metrics. `just deploy check` checks them. [Known issues](../docs/guide/known-issues.md#not-built-yet) lists what is not built, such as a Helm chart.
 
 The user guide gives the steps for a user: [Deploy on a host](../docs/guide/deploy-host.md), [Deploy on Kubernetes](../docs/guide/deploy-kubernetes.md) and [Monitoring](../docs/guide/monitoring.md).
 
@@ -27,7 +27,7 @@ Tier 1 is one `zoe serve` as a StatefulSet with one replica, and one volume for 
 
 Every object has the label `app.kubernetes.io/name: zoe`. Before you apply them, set:
 
-- the tag of the image `ghcr.io/adeweb-be/zoe` in the StatefulSet, to a release version;
+- the image of the StatefulSet, to the image that you built and pushed to your registry (see [Install](../docs/guide/install.md#push-the-image-to-your-registry)). The file names `ghcr.io/adeweb-be/zoe:latest`, which is not published yet;
 - the storage class of the volume claim template, to an SSD class of the cluster. The fsync latency of the class sets the write throughput: benchmark the class before you choose it;
 - the size of the volume claim and the resources of the container;
 - the labels of the ServiceMonitor that the `serviceMonitorSelector` of your Prometheus selects. The ServiceMonitor needs the CRDs of the Prometheus Operator; without them, do not apply `servicemonitor.yaml`.
@@ -36,17 +36,17 @@ Then apply the directory in a namespace:
 
     kubectl apply -n <namespace> -f deploy/tier1/
 
-The probes use the admin port. The startup probe waits for `/healthz` while the stores open: an open can take long, for example when it rebuilds the free-space map after a stop that was not clean, and `/healthz` gives 503 until the end of the open. The liveness probe on `/healthz` starts after it. The readiness probe on `/readyz` keeps clients away until the stores are ready, and from SIGTERM on.
+The probes use the admin port. It has no authentication: a pod that reaches it can drain the server and read the feed of the commits (see [The admin port](../docs/guide/monitoring.md#the-admin-port)). The startup probe waits for `/healthz` while the stores open: an open can take long, for example when it rebuilds the free-space map after a stop that was not clean, and `/healthz` gives 503 until the end of the open. The liveness probe on `/healthz` starts after it. The readiness probe on `/readyz` keeps clients away until the stores are ready, and from SIGTERM on.
 
 On SIGTERM, the server completes the `tpc_finish` calls that it received, aborts the other transactions and closes the stores, in at most `shutdown-timeout` (30 seconds). `terminationGracePeriodSeconds` is 45, above it. If you change `shutdown-timeout` in the ConfigMap, keep the grace period above it.
 
 The PodDisruptionBudget stops a node drain from evicting the server, because one replica means that an eviction stops all writes. Move the pod in a manual window: delete it, and the StatefulSet starts it again.
 
-The manifests hold no backup job yet. The backup job of Tier 1 comes with the backup of a store through the admin port of the server. Until then, `zoe backup --path` opens the store itself, and a running server holds the lock of the store: the backup runs only while the server is stopped (see [Back up and restore](../docs/guide/backup-restore.md) in the user guide).
+The manifests hold no backup job. `zoe backup --path` opens the store itself, and a running server holds the lock of the store: the backup runs only while the server is stopped (see [Back up and restore](../docs/guide/backup-restore.md) in the user guide).
 
 ## A host with systemd or supervisor
 
-The server is one static binary, with no Python on the host. Install it as `/usr/local/bin/zoe`, create the user `zoe`, and install `zoe.toml` as `/etc/zoe/zoe.toml`. Set the addresses in it: the ZEO port on the private address that the clients reach, and the admin port on a private address, never on a public one.
+The server is one static binary, with no Python on the host. Install it as `/usr/local/bin/zoe`, create the user `zoe`, and install `zoe.toml` as `/etc/zoe/zoe.toml`. Set the addresses in it: the ZEO port on the private address that the clients reach, and the admin port, which has no authentication, on the loopback address or a private one, never on a public one.
 
 - systemd: copy `systemd/zoe.service` to `/etc/systemd/system/`, then run `systemctl daemon-reload` and `systemctl enable --now zoe`. systemd creates `/var/lib/zoe` for the user `zoe`.
 - supervisor: create `/var/lib/zoe` and `/var/log/zoe`, owned by `zoe`, copy `supervisor/zoe.conf` into the include directory of supervisord, then run `supervisorctl update`.

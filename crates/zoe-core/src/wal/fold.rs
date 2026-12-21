@@ -255,7 +255,8 @@ fn fold_slice(core: &Core, waiter: &dyn Waiter) -> Result<Option<Report>> {
     let _entered = span.enter();
     let started = core.clock.monotonic();
     check(&picked, core.redb.frames())?;
-    let mut write = core.redb.begin_fold(rows(&picked))?;
+    let logged = rows(&picked, core.redb.frames());
+    let mut write = core.redb.begin_fold(logged)?;
     write_commits(&mut *write, &picked)?;
     // The sync of a slice does not start during the sync of a finish.
     core.mark.wait_end(waiter);
@@ -275,11 +276,11 @@ fn fold_slice(core: &Core, waiter: &dyn Waiter) -> Result<Option<Report>> {
     }))
 }
 
-/// Return the bytes of the rows that the log counted for `picked`. The
-/// write of the slice subtracts them, since it counts the rows that it
-/// writes itself.
-fn rows(picked: &[Picked]) -> u64 {
-    picked.iter().map(Picked::rows).sum()
+/// Return the bytes of the rows that the log of the store whose frames are
+/// `frames` counted for `picked`. The write of the slice subtracts them,
+/// since it counts the rows that it writes itself.
+fn rows(picked: &[Picked], frames: &Frames) -> u64 {
+    picked.iter().map(|commit| commit.rows(frames)).sum()
 }
 
 /// Check the checksum of each frame of `picked` under its key space and its

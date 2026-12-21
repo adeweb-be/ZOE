@@ -255,13 +255,25 @@ fn lead(head: &[u8]) -> Option<Lead> {
     })
 }
 
-/// Write the frame of `payload` to `writer`.
+/// Write the frame of `payload` to `writer`, as `write_bytes` does.
 pub(crate) async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     payload: &[u8],
 ) -> Result<(), Error> {
-    writer.write_all(&frame(payload)?).await?;
+    write_bytes(writer, &frame(payload)?).await?;
     Ok(())
+}
+
+/// Write `frame`, the bytes of one whole frame, to `writer`, then flush it.
+/// A TLS stream takes bytes while its socket is full, and sends them only
+/// at its next write or at a flush. So the socket has the whole frame when
+/// the call returns. The flush of a TCP or unix domain socket does nothing.
+pub(crate) async fn write_bytes<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: &[u8],
+) -> io::Result<()> {
+    writer.write_all(frame).await?;
+    writer.flush().await
 }
 
 /// Return the frame of `payload`: its length, then its bytes.
@@ -501,6 +513,9 @@ pub(crate) fn get<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
     use super::*;
 
     /// Return the bin of the 8 big-endian bytes of `n`, as a stock server
@@ -766,6 +781,48 @@ mod tests {
         ] {
             assert!(matches!(decode(&bytes), Err(Error::Protocol(_))));
         }
+    }
+
+    /// A writer that takes all the bytes at once and sends them only at a
+    /// flush, as a TLS stream does while its socket is full.
+    #[derive(Default)]
+    struct Held {
+        taken: Vec<u8>,
+        sent: Vec<u8>,
+    }
+
+    impl AsyncWrite for Held {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.taken.extend_from_slice(bytes);
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let taken = std::mem::take(&mut self.taken);
+            self.sent.extend(taken);
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.poll_flush(cx)
+        }
+    }
+
+    #[test]
+    fn a_writer_that_holds_bytes_until_a_flush_sends_each_frame_whole() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut held = Held::default();
+        rt.block_on(write_frame(&mut held, b"M5")).unwrap();
+        assert_eq!(held.sent, b"\0\0\0\x02M5");
+        held.sent.clear();
+        rt.block_on(write_bytes(&mut held, &heartbeat())).unwrap();
+        assert_eq!(held.sent, heartbeat());
     }
 
     /// Write the frame of `payload` through a pipe of 64 bytes, then read

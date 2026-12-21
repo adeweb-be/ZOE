@@ -553,7 +553,7 @@ async fn write(
         let written = tokio::select! {
             biased;
             () = closed(&mut closing) => break,
-            written = stream.write_all(&frame) => written,
+            written = protocol::write_bytes(&mut stream, &frame) => written,
         };
         if written.is_err() {
             break;

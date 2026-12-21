@@ -32,7 +32,7 @@ zoe verify: var/zoe: the store was not closed cleanly, and its repair failed: Pe
 
 **Cause.** The repair writes the database file `zoe.redb`, and it cannot: the file system is read-only, or the user cannot write the file.
 
-**Fix.** Run the tool as the user that owns the store, or copy the store to a writable place and run the tool there.
+**Fix.** Run the tool as the user that owns the store, or copy the whole store directory to a writable place and run the tool there.
 
 ### `the store has blobs, but the blob directory ... has no layout file`
 
@@ -54,9 +54,26 @@ In-process, the open raises a `StorageError` that ends with `open the store with
 
 ### `unknown store format`
 
-**Cause.** The directory holds a file `zoe.redb` that this build does not read: a store of a newer build of ZOE, or a file that is not a store.
+```text
+unknown store format: ZOE format 5: run `zoe migrate STORE` to move the store to ZOE format 6
+```
 
-**Fix.** Open the store with the build that wrote it, or with a newer one. A store of the old `ZOE format 1` gets this error too, and this build does not upgrade it.
+**Cause.** The store has another format than the one that this build reads.
+
+**Fix.** When the message names `zoe migrate`, stop the process that holds the store, then run `zoe migrate STORE` (see [The zoe command](../reference/cli.md#zoe-migrate)). When it does not, this build cannot move the store: open it with the build that wrote it.
+
+### An encryption key error
+
+In-process, these errors are `zoe.EncryptionKeyError`. A command writes the message and exits with 1.
+
+| Message | Cause | Fix |
+| --- | --- | --- |
+| `the store is encrypted: give its key with ...` | the open got no key | Give the key: `encryption-key-file`, `encryption-key-command` or `ZOE_ENCRYPTION_KEY`. |
+| `the store is not encrypted: open it without a key` | the open of a plain store got a key, for example from a variable that is meant for another store | Remove the key for this store. |
+| `wrong key: ...`, with two key ids | the key is not the key of the store | Give the key whose key id the message names for the store. |
+| `encryption key: ...` | the source of the key failed: a file that does not read, a command that fails, a text that is not a key, or two sources | Correct the source that the message names. |
+
+See [Give the key to a store](encryption.md#give-the-key-to-a-store).
 
 ### `a finish failed: reopen the store to commit again`
 
@@ -78,13 +95,13 @@ Usage: zoe pack [OPTIONS] --path <STORE> --days <N>
 
 **Fix.** Write `--pack-gc=false`. The same holds for `--read-only`, `--shared-blob-dir`, `--dry-run` and `--force`. An option alone means `true`.
 
-### `this build has no server`
+### `this build has no ...; run the zoe binary`
 
 ```text
 zoe serve: this build has no server; run the `zoe` binary
 ```
 
-**Cause.** You ran `zoe serve` or `zoe mcp` through the console script of the wheel, which has no server.
+**Cause.** You ran `zoe serve`, `zoe mcp`, `zoe feed`, `zoe export` or `zoe admin` through the console script of the wheel, which does not hold these commands. The message names the missing part: `no server`, `no MCP server`, `no feed`, `no Parquet writer` or `no admin calls`.
 
 **Fix.** Run the static `zoe` binary (see [Install](install.md#the-binary-and-the-image)). `python -m zoe.serve` also runs the binary.
 
@@ -190,6 +207,8 @@ A file that does not parse, an unknown key, a value of the wrong type and a `[st
 | --- | --- | --- |
 | `starting` | the stores still open. An open after a crash repairs the database file and takes longer. | Wait. Give the startup probe time. |
 | `stopping` | the server got SIGTERM or SIGINT | Nothing: the readiness probe keeps the clients away during the stop. |
+| `NAME: draining` | a `zoe admin drain` of the storage runs | Wait for its report. |
+| `NAME: drained` | the storage is in maintenance mode | Resume it: `zoe admin resume --admin HOST:PORT --storage-name NAME` (see [Maintenance mode](server.md#maintenance-mode)). |
 | `NAME: not ready: the lock table held entries at the open` | the lock table of the store held entries just after the open. The lock table lives in memory, and a new open starts with an empty table, so this is a fault of ZOE. | Restart the server. Report the fault with the log of the start. |
 
 ## The clients
@@ -296,12 +315,12 @@ ValueError: <zoe> needs path, or the ZOE_PATH variable
 ### `no backend ... of zoe.plone`
 
 ```text
-ValueError: no backend 'search' of zoe.plone: use locking, indexing or registry
+ValueError: no backend 'search' of zoe.plone: use locking, indexing, registry, catalog, security, scales, versioning or reindex
 ```
 
 **Cause.** `ZOE_PLONE_BACKENDS` names a backend that does not exist. The instance does not start.
 
-**Fix.** Use the names `locking`, `indexing` and `registry`, separated by commas.
+**Fix.** Use the names that the message gives, separated by commas (see [The backends](plone.md#the-backends)).
 
 ### `Unsupported` on each request, from the registry
 
