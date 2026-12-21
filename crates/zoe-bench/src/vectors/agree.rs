@@ -161,7 +161,8 @@ fn plan_of(prefilter: &Prefilter, text: &str, k: usize) -> rmpv::Value {
 
 /// Wait until the index of `backend` answers with no pending text. Fail
 /// after the ready timeout: a server that cannot reach its provider or
-/// Qdrant answers `unavailable` until then.
+/// Qdrant answers `unavailable` until then, and a mirror that builds
+/// refuses with `not_ready`.
 async fn wait_ready(
     backend: &Backend,
     policy: &Policy,
@@ -179,6 +180,7 @@ async fn wait_ready(
             None if pending(&reply) == 0 => return Ok(()),
             None => format!("{} texts wait for their vectors", pending(&reply)),
             Some(("error", kind, why)) if kind == "unavailable" => format!("unavailable: {why}"),
+            Some(("refusal", kind, why)) if kind == "not_ready" => format!("not_ready: {why}"),
             Some((form, kind, why)) => {
                 return Err(Error::Run(format!(
                     "the {} server answers the {form} {kind}: {why}",

@@ -1,6 +1,6 @@
 # 0074. The content tools and the answer cache: a principal of tokens, the security clauses first, and answers that a lookup checks
 
-Status: accepted. The human took the recommendation of each open point on #850. Card ZOE-393, a spike (finding: `docs/spikes/content-tools-and-answer-cache.md`; prototype: branch `spike/ZOE-393` at `ca40ca16`). This record gives the design of the content half of F20, the tools `search`, `get_document`, `list_children` and `similar` of the MCP server, with the principal that they run as, and of F37, the answer cache, with its tools `answer_lookup` and `answer_store`. It amends ADR 0028 with the options of the principal of `zoe serve` and `zoe mcp`, and the option of the bound of the cache. It declares nothing in ZOE format 6: the cache lives in memory. It adds no Python module (Q13).
+Status: accepted. The human took the recommendation of each open point on #850. Card ZOE-393, a spike (finding: `docs/spikes/content-tools-and-answer-cache.md`; prototype: branch `spike/ZOE-393` at `ca40ca16`). This record gives the design of the content half of F20, the tools `search`, `get_document`, `list_children` and `similar` of the MCP server, with the principal that they run as, and of F37, the answer cache, with its tools `answer_lookup` and `answer_store`. It amends ADR 0028 with the options of the principal of `zoe serve` and `zoe mcp`, and the option of the bound of the cache. It declares nothing in ZOE format 6: the cache lives in memory. It adds no Python module (Q13). The amendment at the end, the threshold of a hit, is accepted.
 
 What it takes from the wire. `search` in the mode `bm25`, `get_document`, `list_children` and the answer cache use calls that exist: `catalog_query` with the clauses of ADR 0059, `text_info` (ADR 0060) for the live text of a row, and `kv_scan` and `kv_get` (ADR 0043) for the registration, the policy of the passages and the indexing queue. Their passages are the cut of ADR 0071 (accepted), version 1, which the tool makes from the live text. The modes `vector` and `hybrid` of `search` use the vector clause of Q12, with the text of the query, and the passages of its reply. `similar` needs one more form of that clause: a seed rid. ADR 0073, which ZOE-392 writes, gives the vector clause; this record changes no message itself, and section 9 lists what it needs from ADR 0073.
 
@@ -209,3 +209,18 @@ Each point gives the options and the recommendation. The human took the recommen
 ## What format 6 declares
 
 Nothing. The answer cache lives in the memory of `zoe serve`.
+
+## Amendment: the threshold of a hit
+
+Status: accepted. O6 (a) decides it; card ZOE-409 gives the measure. It changes no on-disk format, no wire protocol, no public Python API and no tool. Section 11 and O6 change as below. The rest of the record does not change.
+
+1. **The criterion.** The threshold is the lowest cosine at which no hit answers a question whose relevant documents differ from those of the stored question, on the stand-in set (ADR 0073, section 9) with the model of the runs (ADR 0072). A hit needs a cosine that reaches the threshold (section 11), so the criterion holds when the threshold is above the cosine of each pair of questions whose relevant documents differ. That holds for every order of the lookups and the stores, and a lower threshold fails it for some order.
+2. **The measure.** `just bench vectors quality` gives it as `similarity.wrong_max`: the highest cosine of two questions of the labelled set whose relevant documents differ, over the 20 nearest questions of each question (`similarity.depth` is 21, the question among them). When the 20 nearest questions of a question all have its relevant documents, the cosine of the 20th bounds the nearest that differs. The run reads the cosines from a second Plone site of the copy of the store, whose Documents are the questions and whose policy embeds the title alone in f32; for the model of the runs, which puts no prefix before a query or a passage, that cosine is the one of a lookup. `similarity.same_above` counts the pairs with the same relevant documents above `wrong_max`, the hits that the threshold still allows. The run also asks each question through the cache, in the order of the set, and gives the hits, the wrong hits and the hit rate at the threshold of the build (`cache.threshold`).
+3. **The value.** The smallest multiple of 0.01 above `wrong_max` of the run on the reference machine. This record gets the value from that run, and `zoe_mcp::ANSWER_THRESHOLD` with it, in one pull request. Until then the constant stays 0.9.
+4. **No value.** When two questions with the same text have other relevant documents, `wrong_max` is 1 and no threshold meets the criterion. The run then gives the number, and the choice goes back to the human.
+
+### Consequences of the amendment
+
+- The specification ("The answer cache") names the criterion and the value 0.9 until the run.
+- `bench/vectors/tests/test_quality.py` checks that the threshold of the harness is the constant of `zoe-mcp`, so the document of a run names the threshold of its build.
+

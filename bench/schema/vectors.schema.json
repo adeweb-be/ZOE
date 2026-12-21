@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/adeweb-be/ZOE/main/bench/schema/vectors.schema.json",
   "title": "ZOE retrieval benchmark result",
-  "description": "One run of a scenario of `just bench vectors` (the family vectors): the agreement of the backends builtin and qdrant on the top k (G2), the lag of the follower of the vectors under a write load (G4), or the search as of a tid under a write load (G5), through zoe serve, on one machine (ADR 0072, ADR 0073). Results are numbers only: no query, no text, no path, no host name, user name or address.",
+  "description": "One run of a scenario of `just bench vectors` (the family vectors): the agreement of the backends builtin and qdrant on the top k (G2), the quality of the modes of @search and the answer cache on a labelled set (G3, G6), the lag of the follower of the vectors under a write load (G4), or the search as of a tid under a write load (G5), through zoe serve, on one machine (ADR 0072, ADR 0073, ADR 0074). Results are numbers only: no query, no text, no path, no host name, user name or address.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -163,6 +163,9 @@
           "$ref": "#/$defs/agree"
         },
         {
+          "$ref": "#/$defs/quality"
+        },
+        {
           "$ref": "#/$defs/lag"
         },
         {
@@ -240,6 +243,238 @@
                 "minimum": 0,
                 "maximum": 1
               }
+            }
+          }
+        }
+      }
+    },
+    "mode": {
+      "description": "The measures of one mode of @search over the questions of the labelled set (ADR 0073, section 9). A question that @search refuses in the mode gets no hit.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "ndcg_at_10",
+        "recall_at_100",
+        "errors"
+      ],
+      "properties": {
+        "name": {
+          "enum": [
+            "bm25",
+            "vector",
+            "hybrid"
+          ]
+        },
+        "ndcg_at_10": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1,
+          "description": "The mean nDCG at 10, with a gain of 1 for a relevant document."
+        },
+        "recall_at_100": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1,
+          "description": "The mean share of the relevant documents of a question in its first 100 hits."
+        },
+        "errors": {
+          "description": "The questions that @search refused in the mode, by the type of the error, or `status N` for an error without one.",
+          "$ref": "#/$defs/reasons"
+        }
+      }
+    },
+    "quality": {
+      "description": "G3 and G6: the questions of a labelled set through @search in the modes bm25, vector and hybrid, and through the answer cache of the MCP listener, on a copy of a fixture of a set (ADR 0073, section 9; ADR 0074, section 13 and O6).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "set",
+        "queries",
+        "judgements",
+        "modes",
+        "hybrid_over_bm25",
+        "cache",
+        "similarity"
+      ],
+      "properties": {
+        "name": {
+          "const": "quality"
+        },
+        "set": {
+          "description": "standin for the labelled set of the stand-in set of ADR 0073, custom for a labelled set that the run took by path.",
+          "enum": [
+            "standin",
+            "custom"
+          ]
+        },
+        "queries": {
+          "description": "The questions of the labelled set.",
+          "$ref": "#/$defs/count"
+        },
+        "judgements": {
+          "description": "The relevant documents of the questions, summed.",
+          "$ref": "#/$defs/count"
+        },
+        "modes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/mode"
+          }
+        },
+        "hybrid_over_bm25": {
+          "description": "The mean of hybrid minus the mean of bm25, and the rule of ADR 0073, section 9: hybrid beats bm25 when its mean nDCG at 10 is higher, the lower end of the 95 % interval of a paired bootstrap of the difference over the questions is above 0, and its mean recall at 100 is not lower.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "ndcg_at_10",
+            "low",
+            "high",
+            "recall_at_100",
+            "resamples",
+            "beats"
+          ],
+          "properties": {
+            "ndcg_at_10": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": -1,
+              "maximum": 1,
+              "description": "The difference of the mean nDCG at 10."
+            },
+            "low": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": -1,
+              "maximum": 1,
+              "description": "The lower end of the 95 % interval of the difference of nDCG at 10."
+            },
+            "high": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": -1,
+              "maximum": 1,
+              "description": "The upper end of the 95 % interval of the difference of nDCG at 10."
+            },
+            "recall_at_100": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": -1,
+              "maximum": 1,
+              "description": "The difference of the mean recall at 100."
+            },
+            "resamples": {
+              "description": "The resamples of the bootstrap.",
+              "type": "integer",
+              "minimum": 1
+            },
+            "beats": {
+              "description": "The verdict of the rule; null when a measure is missing.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          }
+        },
+        "cache": {
+          "description": "The questions in the order of the set through the answer cache of the listener of zoe serve with a principal: answer_lookup, and on a miss search in the mode hybrid and answer_store with its hits as the citations.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "threshold",
+            "lookups",
+            "hits",
+            "wrong_hits",
+            "unanswered",
+            "hit_rate",
+            "outcomes"
+          ],
+          "properties": {
+            "threshold": {
+              "description": "The lowest cosine of a hit in the build of the run.",
+              "type": "number",
+              "minimum": -1,
+              "maximum": 1
+            },
+            "lookups": {
+              "$ref": "#/$defs/count"
+            },
+            "hits": {
+              "description": "The lookups that gave an answer.",
+              "$ref": "#/$defs/count"
+            },
+            "wrong_hits": {
+              "description": "The hits whose stored question has other relevant documents than the question of the lookup.",
+              "$ref": "#/$defs/count"
+            },
+            "unanswered": {
+              "description": "The misses whose search gave no hit to cite, or failed, so no answer was stored.",
+              "$ref": "#/$defs/count"
+            },
+            "hit_rate": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 1,
+              "description": "hit / (hit + miss + stale + unavailable) of the outcomes (ADR 0074, section 13); null for no lookup."
+            },
+            "outcomes": {
+              "description": "The change of zoe_mcp_answers_total over the run, by outcome.",
+              "$ref": "#/$defs/reasons"
+            }
+          }
+        },
+        "similarity": {
+          "description": "The nearest questions of each question, by the cosine of their embeddings, which sets the threshold of a hit (ADR 0074, O6).",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "depth",
+            "wrong_max",
+            "same_pairs",
+            "same_above"
+          ],
+          "properties": {
+            "depth": {
+              "description": "The nearest questions that the run reads for each question, the question itself among them.",
+              "type": "integer",
+              "minimum": 1
+            },
+            "wrong_max": {
+              "description": "The highest cosine of two questions whose relevant documents differ; null when no such pair is near. The threshold of the criterion of ADR 0074, O6, is above it.",
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": -1,
+              "maximum": 1
+            },
+            "same_pairs": {
+              "description": "The pairs of questions with the same relevant documents.",
+              "$ref": "#/$defs/count"
+            },
+            "same_above": {
+              "description": "The pairs of questions with the same relevant documents whose cosine is above wrong_max.",
+              "$ref": "#/$defs/count"
             }
           }
         }

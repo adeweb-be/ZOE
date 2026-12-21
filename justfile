@@ -922,20 +922,25 @@ plone scenario="zoe" command="start" *args:
 # `just plone zoeclient build` and a fixture of B5, and builds `zoe` in
 # release first.
 # `just bench vectors` runs the retrieval benchmark of bench/vectors (ADR
-# 0073; G2, G4, G5): it prepares the fixtures that are missing, then runs
-# `agree`, `lag` and `asof`, each through `zoe-bench vectors` and `zoe
-# serve` with the ONNX provider and the model of the runs, and writes one
-# document of the family `vectors` for each to target/bench/vectors/results.
+# 0073, ADR 0074; G2 to G6): it prepares the fixtures that are missing,
+# then runs `agree`, `quality`, `lag` and `asof` through `zoe serve` with
+# the ONNX provider and the model of the runs, and writes one document of
+# the family `vectors` for each to target/bench/vectors/results.
 # `just bench vectors prepare` downloads the model of the runs and the
-# stand-in set into target/bench/vectors and checks their sha256, loads the
-# set as the documents of a synthetic site with ZoeTextIndex and the
+# stand-in set into target/bench/vectors and checks their digests, loads
+# the set as the documents of a synthetic site with ZoeTextIndex and the
 # profile zoe.plone:vectors, gives the B5 fixture `small` the same
 # profiles in a copy, and embeds both. `just bench vectors agree` needs
 # Qdrant (`just qdrant`); `lag` and `asof` run the B5 scenario `edit` on the
-# copy. `just bench vectors test` runs the tests of the harness. They need
-# `just plone zeo build` and `just plone zoeclient build`, build `zoe` with
-# the ONNX provider and `zoe-bench` in release first, and hold the bench
-# lock, except the tests.
+# copy. `just bench vectors quality` runs the questions of a labelled set
+# (`--set PATH`, the stand-in by default) through @search in the modes
+# bm25, vector and hybrid and through the answer cache of the MCP listener.
+# `just bench vectors labelled DIR OUT` writes the labelled set of a set in
+# the form of BEIR. `just bench vectors test` runs the tests of the
+# harness. They need `just plone zeo build` and `just plone zoeclient
+# build`. Each command but `labelled` builds `zoe` with the ONNX provider
+# and `zoe-bench` in release first, and holds the bench lock, except the
+# tests and `labelled`.
 # `just bench showcase` runs the publishable set on this machine: the
 # builds, the fixtures, the B5 runs of `small` and `medium` on `zeo` and
 # `zoe-native-qi-kv`, one B5 summary for each fixture, and the native gate
@@ -1012,7 +1017,7 @@ bench *args="run":
         "plone catalog cold" | "plone catalog intersect" | "plone catalog mix") lock=true ;;
         "plone catalog text" | "plone catalog text-rebuild") lock=true ;;
         "replay test "* | "replay report "*) lock=false ;;
-        "vectors test "*) lock=false ;;
+        "vectors test "* | "vectors labelled "*) lock=false ;;
         vectors\ *) lock=true ;;
         replay\ *) lock=true ;;
         *) lock=false ;;
@@ -1082,6 +1087,11 @@ _bench-vectors *args:
     if [ -n "${ZOE_CXX_LIBS:-}" ]; then
         export LD_LIBRARY_PATH="$ZOE_CXX_LIBS${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     fi
+    vectorbench=(uv run --locked --python 3.13 --project bench/vectors)
+    # `labelled` converts a file and runs no server.
+    if [ "${1:-}" = labelled ]; then
+        exec "${vectorbench[@]}" python -m vectorbench "$@"
+    fi
     target="$(mkdir -p "${CARGO_TARGET_DIR:-target}" && cd "${CARGO_TARGET_DIR:-target}" && pwd)"
     # zoe serve embeds with the ONNX provider (ADR 0072, section 4).
     if [ -z "${ZOE_BINARY:-}" ]; then
@@ -1093,7 +1103,6 @@ _bench-vectors *args:
         ZOE_BENCH_BINARY="$target/release/zoe-bench"
     fi
     export ZOE_BINARY ZOE_BENCH_BINARY
-    vectorbench=(uv run --locked --python 3.13 --project bench/vectors)
     if [ "${1:-}" = test ]; then
         shift
         exec "${vectorbench[@]}" pytest -q "${@:-bench/vectors/tests}"

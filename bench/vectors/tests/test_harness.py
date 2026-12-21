@@ -15,12 +15,20 @@
   binaries, and Qdrant at `ZOE_TEST_QDRANT_URL`; it skips without them.
   `just bench vectors test` runs the tests. The servers listen on the
   ports of B5 plus 700.
+- `quality` writes a result that the schema of the family accepts, and
+  `just bench publish` copies it into a checkout of the results
+  repository, in the layout of the family `vectors` (ADR 0054, the
+  amendment "the family vectors"). A `quality` on a labelled set that the
+  run took by path is not publishable. This test needs `just` and the
+  environment of `bench/shootout`, and skips without `just`.
 """
 
 import dataclasses
 import json
 import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import jsonschema
@@ -307,3 +315,117 @@ def test_each_scenario_runs_on_a_tiny_fixture_with_the_stub(tmp_path):
     assert lag["commits"] > 0 and lag["load"]["scenario"] == "edit"
     asof = json.loads(out["asof"].read_text())["scenarios"][0]
     assert asof["passages"] > 0 and asof["dead_passages"] == 0
+
+
+STANDIN = {
+    "name": "standin-onnx",
+    "preset": "standin",
+    "documents": 17405,
+    "provider": "onnx",
+    "model": "multilingual-107m",
+}
+
+
+def quality_entry(kind: str = "standin") -> dict:
+    """An entry of `quality` with numbers of the size of a run on the
+    stand-in."""
+    mode = {"ndcg_at_10": 0.4, "recall_at_100": 0.7, "errors": {}}
+    return {
+        "name": "quality",
+        "set": kind,
+        "queries": 506,
+        "judgements": 1395,
+        "modes": [
+            {**mode, "name": "bm25", "ndcg_at_10": 0.2, "recall_at_100": 0.5},
+            {**mode, "name": "vector"},
+            {**mode, "name": "hybrid", "ndcg_at_10": 0.42},
+        ],
+        "hybrid_over_bm25": {
+            "ndcg_at_10": 0.22,
+            "low": 0.19,
+            "high": 0.25,
+            "recall_at_100": 0.2,
+            "resamples": 10000,
+            "beats": True,
+        },
+        "cache": {
+            "threshold": 0.9,
+            "lookups": 506,
+            "hits": 7,
+            "wrong_hits": 0,
+            "unanswered": 0,
+            "hit_rate": 7 / 506,
+            "outcomes": {"hit": 7, "miss": 499, "stored": 499},
+        },
+        "similarity": {
+            "depth": 21,
+            "wrong_max": 0.93,
+            "same_pairs": 40,
+            "same_above": 6,
+        },
+    }
+
+
+def publish(*args: str) -> subprocess.CompletedProcess:
+    """Run `just bench publish` with `args`, in the environment of
+    bench/shootout."""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("UV_", "VIRTUAL_ENV"))
+    }
+    return subprocess.run(
+        ["just", "bench", "publish", *args],
+        cwd=servers.REPO,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_quality_writes_a_result_that_publish_copies(tmp_path):
+    doc = runs.document(STANDIN, quality_entry(), "2026-12-20T10:00:00Z")
+    jsonschema.validate(doc, SCHEMA)
+    assert doc["scenarios"][0]["name"] == "quality"
+    if shutil.which("just") is None:
+        pytest.skip("just is not on the path: run `just bench vectors test`")
+    commit = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=servers.REPO,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    doc["run"].update(commit=commit, dirty=False)
+    source = runs.write(doc, "quality", tmp_path / "out" / "quality.json")
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / "index.json").write_text('{"index_version": 2, "results": []}\n')
+    done = publish("--main", "HEAD", str(source), str(checkout))
+    assert done.returncode == 0, done.stderr
+    machine = doc["machine"]["name"]
+    path = f"results/vectors/{machine}/standin-onnx/20261220T100000Z-{commit[:12]}.json"
+    assert (checkout / path).read_bytes() == source.read_bytes()
+    index = json.loads((checkout / "index.json").read_text())
+    assert [e for e in index["results"] if e["family"] == "vectors"] == [
+        {
+            "family": "vectors",
+            "path": path,
+            "machine": machine,
+            "python": None,
+            "stacks": ["zoe"],
+            "fixture": "standin-onnx",
+            "scenarios": ["quality"],
+            "started": "2026-12-20T10:00:00Z",
+            "commit": commit,
+        }
+    ]
+    # A labelled set that the run took by path stays on its runner.
+    custom = runs.document(STANDIN, quality_entry("custom"), "2026-12-20T11:00:00Z")
+    custom["run"].update(commit=commit, dirty=False)
+    other = runs.write(custom, "quality", tmp_path / "custom" / "quality.json")
+    before = (checkout / "index.json").read_bytes()
+    done = publish("--main", "HEAD", str(other), str(checkout))
+    assert done.returncode == 1
+    assert "quality on a custom labelled set" in done.stderr
+    assert (checkout / "index.json").read_bytes() == before
