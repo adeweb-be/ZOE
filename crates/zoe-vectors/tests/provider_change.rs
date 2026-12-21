@@ -8,14 +8,18 @@
 //! - The marks tell the providers also when the consumer of the old
 //!   provider goes during the pass.
 //! - A text that the new provider refuses keeps no vector of the old one.
+//! - A pass of the new provider takes no vector from an earlier delta of a
+//!   text: not after a change of the cut, and not for a text that the
+//!   provider refused before.
 //! - After a crash at any moment of a pass, a pass of either provider gives
 //!   every text a vector of that provider, and no mark stays.
 //! - An index that opens in the middle of a pass reads the vectors of the
 //!   store, and loads after the pass, also with two dimensions.
 //! - An index that two dimensions made unavailable loads after the pass.
 //!
-//! Each text is one passage. Each vector has one component of 1, at the
-//! axis of its provider, so a vector tells its provider.
+//! Each text is one passage, except where a test gives another cut. Each
+//! vector has one component of 1, at the axis of its provider, so a vector
+//! tells its provider.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -160,6 +164,67 @@ fn fill(store: &Store, rids: i32) {
     txn.finish().unwrap();
 }
 
+/// A policy that cuts `EDITED` into two passages.
+const SHORT: &str = r#"{"models": ["model-a"], "size": 30, "overlap": 0}"#;
+
+/// A text of one sentence, and the text of an edit that adds one.
+const FIRST: &str = "The first sentence stays.";
+const EDITED: &str = "The first sentence stays. The second one is new.";
+
+/// Commit the policy `policy` of the catalog.
+fn set_policy(store: &Store, policy: &str) {
+    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+    txn.kv_set(
+        Flavour::Durable,
+        "zoe.vectors",
+        &CATALOG.to_be_bytes(),
+        policy.as_bytes(),
+        None,
+    )
+    .unwrap();
+    txn.vote().unwrap();
+    txn.finish().unwrap();
+}
+
+/// Commit the text `text` of the rid 1.
+fn set_text(store: &Store, text: &str) {
+    let before = Tid(store.last_transaction().0 + 1);
+    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+    txn.text_set(Oid(CATALOG), INDEX, 1, "en", text, before)
+        .unwrap();
+    txn.vote().unwrap();
+    txn.finish().unwrap();
+}
+
+/// The passages of the live text of the rid 1, each with the axis of its
+/// vector.
+fn passages(store: &Store) -> Vec<(String, usize)> {
+    let before = Tid(store.last_transaction().0 + 1);
+    let (tid, live) = store
+        .text_delta_before(Oid(CATALOG), INDEX, 1, before)
+        .unwrap()
+        .unwrap();
+    let rows = store.vectors(Oid(CATALOG), INDEX, 1, tid, MODEL).unwrap();
+    rows.iter()
+        .map(|row| {
+            let vector = row.components.to_f32();
+            (
+                live.text[row.start as usize..row.end as usize].to_owned(),
+                vector.iter().position(|x| *x == 1.0).unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// The two passages of `EDITED` in the policy `SHORT`, with vectors of the
+/// provider `axis`.
+fn both(axis: usize) -> Vec<(String, usize)> {
+    vec![
+        (FIRST.to_owned(), axis),
+        ("The second one is new.".to_owned(), axis),
+    ]
+}
+
 /// The follower of a process that starts with `provider`. It hands its puts
 /// to `holder`.
 fn follower(provider: &Arc<Axis>, holder: Option<&Arc<Holder>>) -> Engine {
@@ -294,6 +359,53 @@ fn a_text_that_the_new_provider_refuses_keeps_no_vector_of_the_old_one() {
     run(&store, &b);
     assert_eq!(axes(&store, 3), [Some(1), None, Some(1)]);
     ended(&store, &b, "the pass of B");
+}
+
+#[test]
+fn a_pass_after_a_change_of_the_cut_takes_no_vector_of_an_earlier_delta() {
+    let store = Store::open_vfs(MemVfs::new()).unwrap();
+    fill(&store, 0);
+    let a = Arc::new(Axis::new(0, 4, 256));
+    set_text(&store, FIRST);
+    run(&store, &a);
+    set_text(&store, EDITED);
+    run(&store, &a);
+    // The pass of B embeds the edited text again. The delta before it keeps
+    // the vector of A for the first sentence.
+    let b = Arc::new(Axis::new(1, 4, 256));
+    run(&store, &b);
+    ended(&store, &b, "the pass of B");
+    assert_eq!(passages(&store), [(EDITED.to_owned(), 1)]);
+
+    set_policy(&store, SHORT);
+    run(&store, &b);
+    ended(&store, &b, "the pass of the new cut");
+    assert_eq!(passages(&store), both(1));
+}
+
+#[test]
+fn a_pass_takes_no_vector_of_an_earlier_delta_for_a_text_that_was_refused() {
+    let store = Store::open_vfs(MemVfs::new()).unwrap();
+    fill(&store, 0);
+    set_policy(&store, SHORT);
+    let a = Arc::new(Axis::new(0, 4, 256));
+    set_text(&store, FIRST);
+    run(&store, &a);
+    set_text(&store, EDITED);
+    run(&store, &a);
+    assert_eq!(passages(&store), both(0));
+    let refuses = Arc::new(Axis::new(1, 4, 256).refuse("second"));
+    run(&store, &refuses);
+    ended(&store, &refuses, "the pass of B");
+    assert_eq!(passages(&store), []);
+
+    // The next pass of B, which takes the text now.
+    let name = store.outbox_consumers().unwrap()[0].name.clone();
+    assert!(store.feed_unsubscribe(&name).unwrap());
+    let b = Arc::new(Axis::new(1, 4, 256));
+    run(&store, &b);
+    ended(&store, &b, "the next pass of B");
+    assert_eq!(passages(&store), both(1));
 }
 
 #[test]

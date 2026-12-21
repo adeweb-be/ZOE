@@ -259,7 +259,7 @@ The human took the recommendation of each point at the acceptance. The decision 
 
 ## Amendment (ZOE-450): the marks of a pass
 
-Status: accepted. Card ZOE-450 (#956). It changes no on-disk format, no wire protocol, no public Python API and no key. It amends section 5 and open point 5 (a), ADR 0071, section 6 ("A pass"), and items 1, 2 and 4 of the amendment of ZOE-414 of ADR 0073.
+Status: accepted. Card ZOE-450 (#956). It changes no on-disk format, no wire protocol, no public Python API and no key. It amends section 5, the copy of section 11 and open point 5 (a), ADR 0071, section 6 ("A pass"), and items 1, 2 and 4 of the amendment of ZOE-414 of ADR 0073.
 
 Section 5 asks that the vectors under one model id come from one provider. Open point 5 (a) puts the fingerprint of the provider in the name of the consumer of the follower. That consumer gets its row only when the pass ends, and a vector does not tell its provider. So a pass of a provider B that stopped before its end left vectors of B beside those of the old provider A, and no row told it. After a return to A, the follower found the live consumer of A and stepped from it: the vectors of B stayed, and a query ranked the two. With two dimensions, the load of the index refused the vectors, and the index stayed unavailable after the pass that made them one again. A first pass of A that stopped, then a pass of B, kept the vectors of A in the same way.
 
@@ -275,7 +275,9 @@ Section 5 asks that the vectors under one model id come from one provider. Open 
 **The rules of a start:**
 
 - A lane steps only when its consumer is live and is the only row of the follower for the catalog and the model. Else it runs a pass.
-- A pass keeps the vectors that it finds, with the skip and the copy, only when the rows name its own provider alone. Else it embeds every text again. A vector does not tell its provider, so the pass cannot keep those of its own provider alone.
+- A pass keeps the vectors that it finds, with the skip of ADR 0071, section 6, step 3, only when the rows name its own provider alone. Else it embeds every text again. A vector does not tell its provider, so the pass cannot keep those of its own provider alone.
+- A pass never copies a vector from an earlier delta of a text, whatever the rows name. A pass embeds the live texts only, so an earlier delta keeps the vectors of the old provider until a pack removes it. After a change of the cut, or after a text that the provider refused, a copy would put such a vector under the live delta. The copy of section 11 is for a step alone.
+- A step copies only vectors of its own provider. The position P of its consumer is the tid at which a pass or a step of the same provider ended. The previous delta of a text that a step embeds was live at P, or came after P. When it was live at P, its rows come from that provider, or it has none, as for a text that the provider refused. When it came after P, it has no rows, or those of a step of the same provider that failed. A text that was unindexed and set again has no previous live delta, so the step copies nothing for it. A step embeds only the last of several deltas of one text, and the delta before it has no rows.
 - A pass that embeds every text again removes the vectors of a text that the provider or the store refuses: they can come from the other provider.
 
 | A crash or a stop | What the next start finds | What it does |
@@ -303,6 +305,7 @@ Section 5 asks that the vectors under one model id come from one provider. Open 
 
 - A pass that an older build stopped left no mark. `zoe catalog rebuild-vectors` with the `embed-*` options embeds every text again. The same command repairs a restore and a fork of the two cases above.
 - The vectors of a text delta that is not live stay those of the old provider until a pack removes the delta: a query as of an old tid can read them, as before.
+- A pass writes no mark while it only reads. When an operator unsubscribes the consumer of A, the process stops before the next pass of A ends, and the next start has the provider B, no row names A: the pass of B keeps the vectors of A. `zoe catalog rebuild-vectors` repairs this case too.
 
 **Alternatives.**
 

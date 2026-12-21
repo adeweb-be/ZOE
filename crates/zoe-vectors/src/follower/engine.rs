@@ -15,14 +15,18 @@
 //! name, and its own (`marks`). Then it unsubscribes its own consumer, so a
 //! live consumer tells that its pass ended. The marks go after the subscribe
 //! at the end of the pass, that of the pass last. So a pass that stops
-//! leaves the marks. The next pass reuses the vectors of the store only when
-//! the rows of the follower name its own provider alone.
+//! leaves the marks. The next pass skips the texts whose vectors match their
+//! cut only when the rows of the follower name its own provider alone.
 //!
 //! The texts of a step or of a pass go in chunks: the follower reads the
-//! live texts of a chunk, cuts them, copies the vector of each passage
-//! that the previous delta of its key holds with the same bytes, embeds
-//! the other passages in calls of `max_batch` passages, and puts the
-//! vectors of a text after the call that gives its last passage. A failed
+//! live texts of a chunk, cuts them, embeds the passages in calls of
+//! `max_batch` passages, and puts the vectors of a text after the call that
+//! gives its last passage. A step copies the vector of each passage that the
+//! previous delta of its key holds with the same bytes, and embeds only the
+//! others. A pass copies none: it embeds the live texts only, so an earlier
+//! delta can hold the vectors of another provider. The previous delta of a
+//! step was live at the position of its consumer, where a pass or a step of
+//! the same provider followed it, or came after that position. A failed
 //! call of the provider ends the step with no acknowledgement and waits:
 //! 1 s, doubled after each failed step, at most 60 s. The wait of a model
 //! goes with the last policy that lists it, and the wait of a lane goes
@@ -129,9 +133,12 @@ struct Job {
 
 /// How a step or a pass writes the vectors of its texts.
 struct Walk {
-    /// Skip a text whose rows match its cut, and copy the vectors of the
-    /// passages that the previous delta of its key holds.
-    reuse: bool,
+    /// Skip a text whose rows match its cut.
+    skip: bool,
+    /// Copy the vectors of the passages that the previous delta of a key
+    /// holds. Only a step does: an earlier delta can hold the vectors of
+    /// another provider after a pass.
+    copy: bool,
     /// The marks that a pass writes before its first write of vectors.
     /// Empty after it, and for a step.
     marks: Vec<String>,
@@ -675,7 +682,8 @@ impl Engine {
         })?;
         let at = Tid(last.0.saturating_add(1));
         let mut walk = Walk {
-            reuse: true,
+            skip: true,
+            copy: true,
             marks: Vec::new(),
             consumer: name.to_owned(),
         };
@@ -694,8 +702,8 @@ impl Engine {
     /// `last`, drop the vectors that the policy does not list, subscribe
     /// the consumer `name` at `last`, and remove the other rows of the
     /// follower for the catalog and the model. With `fresh`, embed each text
-    /// again, with no skip and no copy, and make the new vectors durable
-    /// before the drop.
+    /// again, with no skip, and make the new vectors durable before the
+    /// drop.
     #[allow(clippy::too_many_arguments)]
     fn pass(
         &mut self,
@@ -725,12 +733,13 @@ impl Engine {
         }
         // The vectors of another provider come from another model, and a
         // vector does not tell its provider: the pass embeds every text
-        // again, with no skip and no copy. The mark of the pass comes last,
-        // so it never stands without those of the other providers.
+        // again, with no skip. The mark of the pass comes last, so it never
+        // stands without those of the other providers.
         let mut providers = marks::providers(&store.outbox_consumers()?, catalog, model);
         providers.remove(&name.provider);
         let mut walk = Walk {
-            reuse: !fresh && providers.is_empty(),
+            skip: !fresh && providers.is_empty(),
+            copy: false,
             marks: providers
                 .into_iter()
                 .chain([name.provider])
@@ -821,7 +830,7 @@ impl Engine {
     }
 
     /// Embed every live text of the policy of `catalog` at `last` again
-    /// for `model`, with no skip and no copy: `zoe catalog
+    /// for `model`, with no skip: `zoe catalog
     /// rebuild-vectors` (ADR 0071; ADR 0073, section 3). The caller holds
     /// the lock of the store, and the policy lists the model.
     ///
@@ -898,10 +907,11 @@ impl Engine {
     }
 
     /// Embed and put the live texts at `at` of the keys of `chunk`. With
-    /// `walk.reuse`, skip a text whose rows have the offsets of its cut and
-    /// the encoding of the policy, and copy the vector of each passage that
-    /// the previous delta of its key holds with the same bytes. Without it,
-    /// a refused text loses its rows, which can come from another provider.
+    /// `walk.skip`, skip a text whose rows have the offsets of its cut and
+    /// the encoding of the policy. Without it, a refused text loses its
+    /// rows, which can come from another provider. With `walk.copy`, copy
+    /// the vector of each passage that the previous delta of its key holds
+    /// with the same bytes.
     #[allow(clippy::too_many_arguments)]
     fn follow(
         &mut self,
@@ -940,11 +950,11 @@ impl Engine {
                         && row.end as usize == p.end
                         && row.components.encoding() == encoding
                 });
-            if same && (walk.reuse || passages.is_empty()) {
+            if same && (walk.skip || passages.is_empty()) {
                 continue;
             }
             let mut vectors = vec![None; passages.len()];
-            if walk.reuse && !passages.is_empty() {
+            if walk.copy && !passages.is_empty() {
                 let earlier = store.text_delta_before(Oid(catalog), index, *rid, tid)?;
                 if let Some((before, old)) = earlier {
                     let rows = store
@@ -1171,7 +1181,7 @@ fn fail(config: &Config, backoff: &mut Backoff, level: Level, what: &str) {
     backoff.until = Some(Instant::now() + doubled.min(config.retry_most));
 }
 
-/// Remove the vectors of the delta of `job` in a pass with no reuse, whose
+/// Remove the vectors of the delta of `job` in a pass with no skip, whose
 /// text has no new vectors: the old ones can come from another provider.
 fn clear(
     store: &Store,
@@ -1181,7 +1191,7 @@ fn clear(
     job: &Job,
     walk: &mut Walk,
 ) -> Result<(), Halt> {
-    if walk.reuse {
+    if walk.skip {
         return Ok(());
     }
     walk.begin(store)?;
