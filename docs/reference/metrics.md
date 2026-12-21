@@ -127,6 +127,11 @@ Some lines that an operator looks for:
 | WARN | `the fold could not prepare a spare segment of the write-ahead log: the commits go on while the current segment has room`; the store halts when the segment is full and a new one still cannot be created | `error`, `retry_seconds` (the time to the next try) |
 | ERROR | `transaction timeout after the vote: closing the connection` | `seconds` |
 | INFO | `no frame within the idle timeout: closing the connection` | `client` |
+| INFO | `the limit of open files`, or `the limit of open files: raised`, once at the start | `limit`, and `before` when the server raised it |
+| WARN | `cannot raise the limit of open files:` and the error | `limit`, `wanted` |
+| WARN | `accept failed:` and the error; at most one line in 5 seconds for each port | `port` (`zeo`, `admin` or `mcp`), `failures` (the count since the last line) |
+| INFO | `no register in the time after the accept: closing the connection` | `client`, `seconds` |
+| WARN | `too many connections that did not register: closing the oldest`; at most one line in 5 seconds | `closed` (the count since the last line), `most` |
 | INFO | `a stream of the feed starts` | `storage`, `client`, `from` |
 | INFO | `a stream of the feed ends:` and the reason | `storage`, `client`, `from`, `last_tid`, `messages` |
 | WARN | `the feed cannot read the store:` and the error | `storage` |

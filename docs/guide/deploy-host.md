@@ -53,6 +53,13 @@ The unit runs `/usr/local/bin/zoe serve --config /etc/zoe/zoe.toml` as the user 
 
 The program waits 45 seconds after SIGTERM before SIGKILL (`stopwaitsecs=45`). It restarts the server when it exits with a code other than 0. The log goes to `/var/log/zoe/zoe.log`: stdout holds the lines `admin` and `listening`, and stderr the logs.
 
+## The limit of open files
+
+Each connection takes a file descriptor, and so do the files of the stores. A Zope process on the native client opens several connections. The default soft limit of many systems, 1,024, is too low for many processes. At its start, the server raises its soft limit to the hard limit and logs it as `the limit of open files`. So the hard limit counts: give 65,536 or more.
+
+- systemd: the unit sets `LimitNOFILE=65536`.
+- supervisor: a program section has no key for it. The server inherits the limit of supervisord. Set `minfds=65536` in the section `[supervisord]` of the main configuration file, then restart supervisord. It can raise its hard limit only when it runs as root.
+
 ## Check the server
 
 ```sh
