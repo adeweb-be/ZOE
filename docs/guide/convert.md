@@ -53,6 +53,8 @@ Converted var/filestorage/Data.fs into the store var/zoe
 
 `zodbconvert` of ZODB also works: give it a source `<filestorage>` and a destination `<zoe>` section, with `%import zoe`. `zoe convert` also verifies the result.
 
+`zodbconvert`, and each other tool that calls `copyTransactionsFrom`, keeps the last pack of the source too, in both directions, for a `<zoe>` section and for a client of `zoe serve`. The target refuses the undo of each transaction that the source refuses. A copy into `<zoe>` writes the time of that pack at its end, or when an error stops it. So when the process of the copy was killed, start the copy again into a new store. Do not pack the target during a copy.
+
 ## Guards
 
 The command checks its input before it writes anything:

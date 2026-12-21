@@ -1251,11 +1251,13 @@ impl Storage {
         let start = start.map(u64_of).transpose()?.map(Tid);
         let stop = stop.map(u64_of).transpose()?.map(Tid);
         let store = self.opened(py)?;
+        let owned = Arc::downgrade(&store.0);
         let transactions = py
             .detach(move || store.iterator(start, stop))
             .map_err(|e| core(py, e))?;
         Ok(Transactions {
             transactions: Mutex::new(transactions),
+            store: owned,
         })
     }
 
@@ -1310,6 +1312,21 @@ impl Storage {
             self.start_sweeper(py);
         }
         Ok(())
+    }
+
+    /// Raise the pack watermark of the store to `tid`, the tid of the last
+    /// transaction with the status `"p"` that a copy committed. The call
+    /// never lowers the watermark. `tid` must not be after the last tid.
+    ///
+    /// `zoe.storage.Storage.copyTransactionsFrom` calls it once for the
+    /// whole copy. No pack of the store runs at the same time.
+    #[pyo3(name = "_restore_pack_watermark")]
+    fn restore_pack_watermark(&self, py: Python<'_>, tid: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.writable(py)?;
+        let tid = Tid(u64_of(tid)?);
+        let store = self.opened(py)?;
+        py.detach(move || store.restore_pack_watermark(tid))
+            .map_err(|e| core(py, e))
     }
 
     /// Return the sequence `name` of the store. Its `next()` gives values
@@ -2021,8 +2038,10 @@ impl Storage {
     ///
     /// `status` is the status of the copied transaction, as ZODB's copy
     /// functions give it: `" "` or `"p"`, as text or bytes. The store keeps
-    /// no transaction status, so the status is not kept. Any other status
-    /// raises `StorageTransactionError`.
+    /// no transaction status. The `"p"` of a restore transaction says that
+    /// the last pack of the source is at or after `tid`, so `tpc_finish`
+    /// raises the pack watermark to `tid`. Any other status raises
+    /// `StorageTransactionError`.
     ///
     /// With `intents`, an owner of early write-intent locks of this
     /// storage, the transaction adopts its locks: the vote counts them as
@@ -2042,9 +2061,7 @@ impl Storage {
         if begun {
             return Err(errors::duplicate_transaction(py));
         }
-        if let Some(status) = status {
-            check_status(status)?;
-        }
+        let packed = status.map(is_packed).transpose()?.unwrap_or(false);
         let tid = tid.map(u64_of).transpose()?.map(Tid);
         let user = text(&transaction.getattr("user")?)?;
         let description = text(&transaction.getattr("description")?)?;
@@ -2079,7 +2096,12 @@ impl Storage {
                 Ok(txn)
             })
             .map_err(|e| core(py, e))?;
-        let entry = Arc::new(Entry::new(transaction.clone().unbind(), txn, notes));
+        let entry = Arc::new(Entry::new(
+            transaction.clone().unbind(),
+            txn,
+            notes,
+            packed && tid.is_some(),
+        ));
         // `close` can run since the store was read. The table refuses the
         // transaction then, so that no transaction keeps the store open
         // after `close`.
@@ -2758,6 +2780,10 @@ impl Storage {
 
     /// Commit `transaction` and return its tid. Call `func` with the tid
     /// before ZODB can see the commit.
+    ///
+    /// The commit of a restore transaction with the status `"p"` raises the
+    /// pack watermark to its tid. The commit is durable then, so a raise
+    /// that fails gives its error only after the publication.
     #[pyo3(signature = (transaction, func = None))]
     fn tpc_finish<'py>(
         &self,
@@ -2775,11 +2801,17 @@ impl Storage {
             .ok_or_else(|| errors::unknown_transaction(py))?;
         let plain = self.plain_dir();
         let mut warning = None;
-        let publication = py
+        let finished = py
             .detach(|| {
                 let txn = entry
                     .take()
                     .ok_or(ZoeError::Protocol("the transaction is finished or aborted"))?;
+                // This share keeps the store open from the commit to the
+                // raise of the watermark.
+                let packed = entry
+                    .packed
+                    .then(|| self.open_store().ok_or(ZoeError::Closed))
+                    .transpose()?;
                 // A finish before a second vote passed ends the conflicts
                 // that the first vote listed.
                 if let Some(notes) = &entry.notes {
@@ -2793,15 +2825,15 @@ impl Storage {
                         plain.keep_committed(oid, finished.tid, &held);
                     }
                 }
-                Ok::<_, ZoeError>(Publication::after(
-                    &self.published,
-                    finished.previous,
-                    finished.tid,
-                ))
+                let publication =
+                    Publication::after(&self.published, finished.previous, finished.tid);
+                let raised =
+                    packed.map_or(Ok(()), |store| store.restore_pack_watermark(finished.tid));
+                Ok::<_, ZoeError>((publication, raised))
             })
             .map_err(|e| core(py, e));
         conflicts::warn(py, warning);
-        let publication = publication?;
+        let (publication, raised) = finished?;
         let committed = publication.tid();
         let tid = p64(py, committed.0);
         let called = match func {
@@ -2816,6 +2848,7 @@ impl Storage {
         }
         vectors::log(py, &self.vector_lines);
         called?;
+        raised.map_err(|e| core(py, e))?;
         Ok(tid)
     }
 
@@ -2938,6 +2971,8 @@ impl Drop for Storage {
 #[pyclass(frozen, module = "zoe._zoe", name = "Transactions")]
 pub(crate) struct Transactions {
     transactions: Mutex<zoe_core::Transactions>,
+    /// The store, for `packed`.
+    store: Weak<Owned>,
 }
 
 #[pymethods]
@@ -2974,6 +3009,21 @@ impl Transactions {
             PyBytes::new(py, &txn.extension),
             records,
         )))
+    }
+
+    /// Tell if the transaction `tid` is at or before the pack watermark, so
+    /// that its status is `"p"`.
+    ///
+    /// A pack writes its watermark with or before its first removal. So a
+    /// call after the read of a transaction covers each record that the
+    /// read did not find.
+    fn packed(&self, py: Python<'_>, tid: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let tid = Tid(u64_of(tid)?);
+        py.detach(|| {
+            let store = self.store.upgrade().ok_or(ZoeError::Closed)?;
+            Ok::<_, ZoeError>(tid <= store.store.pack_watermark()?)
+        })
+        .map_err(|e| core(py, e))
     }
 }
 
@@ -3102,15 +3152,16 @@ fn core(py: Python<'_>, error: ZoeError) -> PyErr {
     Failure::from(error).into_py(py)
 }
 
-/// Check the status that ZODB gives to a copied transaction: `" "` for a
-/// normal one, `"p"` for one that a pack changed. Raise
+/// Read the status that ZODB gives to a copied transaction. Return true for
+/// `"p"`, the status of a transaction at or before the last pack of the
+/// source, and false for `" "`, a normal one. Raise
 /// `StorageTransactionError` for any other status.
-fn check_status(status: &Bound<'_, PyAny>) -> PyResult<()> {
-    let value = text(status)?;
-    if value == b" " || value == b"p" {
-        return Ok(());
+fn is_packed(status: &Bound<'_, PyAny>) -> PyResult<bool> {
+    match text(status)?.as_slice() {
+        b" " => Ok(false),
+        b"p" => Ok(true),
+        _ => Err(errors::status(status.py(), status)),
     }
-    Err(errors::status(status.py(), status))
 }
 
 /// Return the serial that a transaction read for an object: `None` is
