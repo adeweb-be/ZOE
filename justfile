@@ -6,6 +6,13 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 # The interpreters that the Python tests run on.
 pythons := "3.12 3.13 3.14 3.14t"
 
+# `just test` runs the whole Python suite on `full_pythons`, and the test
+# files of `smoke` on `smoke_pythons`: the import of the extension, the
+# storage, the configuration and the native client.
+full_pythons := "3.13 3.14t"
+smoke_pythons := "3.12 3.14"
+smoke := "zoedb/tests/test_package.py zoedb/tests/acceptance/test_storage.py zoedb/tests/acceptance/test_config.py zoedb/tests/client/test_native_skeleton.py"
+
 # List the recipes.
 default:
     @just --list
@@ -37,10 +44,14 @@ fmt:
     rustfmt --edition 2024 apps/loupe/src-tauri/build.rs apps/loupe/src-tauri/src/main.rs
     ruff format python ci/src deploy plone bench
 
-# Run the Rust tests, then the Python tests on every interpreter, then the
-# checks of the deployment files.
+# Run the Rust tests, then the Python tests, then the checks of the
+# deployment files. Two interpreters run the whole Python suite, and the two
+# others run a smoke set. `just test-python` runs the whole suite on the four.
 test:
-    cargo test --workspace --locked
+    # The simulated tests of zoe-server run 50 seeds each, unless the caller
+    # sets ZOE_SIM_SEEDS. `just crash` runs the kill loop, the split writers
+    # and the vectors with more seeds.
+    ZOE_SIM_SEEDS="${ZOE_SIM_SEEDS:-50}" cargo test --workspace --locked
     # The tests of the local ONNX provider need the feature onnx. The build
     # of the workspace leaves it off, so the zoe binary of the tests has no
     # ONNX provider.
@@ -50,8 +61,20 @@ test:
     # counts.
     cargo test --release --locked -p zoe-core --test bit_flip_harness -- --show-output
     # The tests of the server run the `zoe` binary that cargo test built.
-    ZOE_BINARY="$(cd "${CARGO_TARGET_DIR:-target}" && pwd)/debug/zoe" just _pytest "{{ pythons }}"
+    ZOE_BINARY="$(cd "${CARGO_TARGET_DIR:-target}" && pwd)/debug/zoe"; \
+    export ZOE_BINARY; \
+    just _pytest "{{ smoke_pythons }}" {{ smoke }}; \
+    just _pytest "{{ full_pythons }}"
     just deploy check
+
+# Run the whole Python suite on each interpreter of `only`, the four of the
+# project by default. The arguments that follow go to pytest:
+# `just test-python 3.12 zoedb/tests/test_zoe_config.py` runs one file on one
+# interpreter.
+test-python only=pythons *args:
+    ZOE_BINARY="$(just _zoe debug)"; \
+    export ZOE_BINARY; \
+    just _pytest "{{ only }}" {{ args }}
 
 # Run the Rust tests of one crate, for the edit-test loop. The arguments
 # that follow go to cargo test: `just test-crate zoe-core --test guardrails`
@@ -60,10 +83,10 @@ test-crate crate *args:
     cargo test --locked -p {{ crate }} {{ args }}
 
 # Run pytest in the uv workspace of python/ on each interpreter of `only`,
-# with the pytest arguments that follow.
+# with the pytest arguments that follow. The heading of each run gives them.
 _pytest only *args:
     for py in {{ only }}; do \
-        echo "== CPython $py"; \
+        echo "== CPython $py" {{ args }}; \
         UV_PROJECT_ENVIRONMENT=.venv-$py uv run --locked --directory python --python $py pytest -q {{ args }}; \
     done
 
@@ -258,8 +281,8 @@ conformance only=pythons *tests="zoedb/tests/conformance":
 # during commits and during the puts of the follower, and the run checks
 # the vectors after each restart. A failing seed prints
 # `ZOE_SIM_SEED=<seed>`, and `ZOE_SIM_SEED` runs that seed alone. `just
-# test` runs the three with their default seeds, and does not collect the
-# process kill loop.
+# test` runs the three with 50 seeds each, and does not collect the process
+# kill loop.
 crash runs="200" seed="" seeds="200" split_seeds="200":
     #!/usr/bin/env bash
     set -euo pipefail
