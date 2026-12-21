@@ -2,7 +2,7 @@
 
 Tier 1 is one `zoe serve` as a StatefulSet with one replica, and one volume for the store and its blobs. The Plone instances are ZEO clients of the Service `zoe` on port 8100, with the storage name `1`. The manifests are in [`deploy/tier1/`](https://github.com/adeweb-be/ZOE/tree/main/deploy/tier1) of the repository. `just deploy check` tests them.
 
-Tier 1 has one writer. A reschedule of the pod stops the server for some seconds, and the clients reconnect. A Helm chart and the tiers with replicas are not built yet.
+Tier 1 has one writer. A reschedule of the pod stops the server for some seconds, and the clients reconnect. There is no Helm chart and no tier with replicas (see [Known issues](known-issues.md#not-built-yet)).
 
 ## The objects
 
@@ -37,6 +37,7 @@ kubectl apply -n NAMESPACE -f deploy/tier1/
 - The container runs as the user 65532, with a read-only root file system and no capability.
 - The startup probe waits for `/healthz` while the store opens, up to one hour. An open after a stop that was not clean repairs the database file, and takes longer on a large store. The liveness probe on `/healthz` starts after it.
 - The readiness probe on `/readyz` keeps the clients away until the store is ready, and from SIGTERM on.
+- The admin port 8101 has no authentication and listens on the pod network: a pod that reaches it can drain the server and read the feed of the commits. When you do not trust each pod of the cluster, limit the port with a NetworkPolicy (see [The admin port](monitoring.md#the-admin-port)).
 
 ## Stop and move the pod
 
@@ -46,4 +47,4 @@ The PodDisruptionBudget stops a node drain from evicting the server: one replica
 
 ## Back up
 
-The manifests hold no backup job yet. `zoe backup` opens the store itself, and the running server holds the lock of the store. So a backup needs the server stopped, for example with the StatefulSet scaled to 0 and a job that mounts the volume. An online backup through the server is not built yet. See [Back up and restore](backup-restore.md).
+The manifests hold no backup job. `zoe backup` opens the store itself, and the running server holds the lock of the store. So a backup needs the server stopped, for example with the StatefulSet scaled to 0 and a job that mounts the volume. See [Back up and restore](backup-restore.md).

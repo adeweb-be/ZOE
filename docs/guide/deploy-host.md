@@ -26,7 +26,7 @@ log-format = "json"
 
 - `path` is the store of the storage name `1`. Its blobs go to `/var/lib/zoe/blobs`. Add stores with `[storages.NAME]` tables.
 - `listen` is the ZEO port. Put it on the private address of the host that the ZEO clients reach.
-- `admin-listen` is the admin port, with `/healthz`, `/readyz` and `/metrics`. Put it on a private address, never on a public one.
+- `admin-listen` is the admin port, with the probes, `/metrics`, the feed and the calls that drain and resume a storage. It has no authentication. Put it on the loopback address or on a private address, never on a public one (see [The admin port](monitoring.md#the-admin-port)).
 - `shutdown-timeout` is the longest time of a stop. The units wait longer before they send SIGKILL.
 
 [The configuration file of zoe serve](../reference/config-file.md) gives every key.
@@ -71,4 +71,4 @@ sudo -u zoe zoe backup --path /var/lib/zoe --to /var/backups/zoe
 systemctl start zoe
 ```
 
-Create `/var/backups/zoe` for the user `zoe` first. Run the backup as that user: the dumps then belong to it, and a repair of the store keeps the owner of the store. The clients reconnect when the server is back. An online backup through the server is not built yet.
+Create `/var/backups/zoe` for the user `zoe` first. Run the backup as that user: the dumps then belong to it, and a repair of the store keeps the owner of the store. The clients reconnect when the server is back. ZOE has no online backup (see [Known issues](known-issues.md#not-built-yet)).
