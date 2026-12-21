@@ -45,6 +45,8 @@ pub(crate) mod sweep;
 pub mod fuzz;
 #[cfg(test)]
 pub(crate) mod testing;
+#[cfg(test)]
+mod tls_tests;
 
 use std::future::Future;
 use std::os::fd::{AsRawFd, RawFd};
