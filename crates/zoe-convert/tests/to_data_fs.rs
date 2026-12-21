@@ -165,8 +165,10 @@ fn blob_file(dir: &Path, oid: Oid, tid: Tid) -> PathBuf {
 type Blobs = Vec<(Oid, Tid, Vec<u8>)>;
 
 /// The transactions of a store, in the shape of `FsTxn`, and the blobs of
-/// its records.
+/// its records. The status is `p` at or before the pack watermark, and ` `
+/// after it.
 fn store_txns(store: &Store) -> (Vec<FsTxn>, Blobs) {
+    let watermark = store.pack_watermark().unwrap();
     let mut txns = Vec::new();
     let mut blobs = Vec::new();
     for txn in store.iterator(None, None).unwrap() {
@@ -180,7 +182,7 @@ fn store_txns(store: &Store) -> (Vec<FsTxn>, Blobs) {
         }
         txns.push(FsTxn {
             tid: txn.tid,
-            status: b' ',
+            status: if txn.tid <= watermark { b'p' } else { b' ' },
             user: txn.user,
             description: txn.description,
             extension: txn.extension,
@@ -206,10 +208,15 @@ fn by_oid(mut txns: Vec<FsTxn>) -> Vec<FsTxn> {
 /// the blobs of `store`.
 fn assert_written(store: &Store, data_fs: &Path, blob_dir: &Path) {
     let written = read_data_fs(&std::fs::read(data_fs).unwrap());
-    assert!(
-        written.iter().all(|txn| txn.status == b' '),
-        "a written transaction is complete and not packed"
-    );
+    let watermark = store.pack_watermark().unwrap();
+    for txn in &written {
+        let status = if txn.tid <= watermark { b'p' } else { b' ' };
+        assert_eq!(
+            txn.status, status,
+            "a transaction is packed at or before the watermark only: {:?}",
+            txn.tid
+        );
+    }
     let (txns, blobs) = store_txns(store);
     assert_eq!(by_oid(written), by_oid(txns));
     for (oid, tid, bytes) in blobs {
@@ -240,6 +247,17 @@ fn data_fs_round_trips_through_zoe() {
     let first = Store::open(work.join("zoe")).unwrap();
     let read = from_datafs(&input, Some(&input_blobs), &first).unwrap();
     assert!(read.problems.is_empty(), "{read:?}");
+    // The watermark comes from the input, so a store that lost it fails.
+    let packed = read_data_fs(&std::fs::read(&input).unwrap())
+        .iter()
+        .filter(|txn| txn.status == b'p')
+        .map(|txn| txn.tid)
+        .max();
+    assert_eq!(
+        first.pack_watermark().unwrap(),
+        packed.unwrap_or(Tid::ZERO),
+        "the watermark is the highest tid that the input marks as packed"
+    );
 
     let out = work.join("out");
     std::fs::create_dir_all(&out).unwrap();

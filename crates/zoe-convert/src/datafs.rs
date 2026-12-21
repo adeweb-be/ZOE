@@ -10,6 +10,8 @@
 //! file, and makes the store durable once per batch of transactions and
 //! once at its end, before the verification pass. A crash loses only the
 //! restores of the open batch, and the next conversion resumes after them.
+//! After the last sync, the pass sets the pack watermark of the store to
+//! the highest tid with the status `p`.
 //!
 //! The copy pass holds one record at a time. The store holds the records of
 //! a restore transaction in memory until its finish. The verification pass
@@ -52,6 +54,13 @@ const BLOB_CHUNK: usize = 1 << 20;
 /// anything. Each transaction is restored under its own tid, with its
 /// user, its description and its extension bytes unchanged.
 ///
+/// The pack watermark of the store becomes the highest tid with the status
+/// `p`, the tid of the last transaction that a pack of the file kept. So
+/// the store refuses the undo of that transaction and of each one before
+/// it, as FileStorage does. A file that was never packed leaves the
+/// watermark as it is. A conversion that resumes reads the status of every
+/// transaction of the file, so it sets the same watermark.
+///
 /// A restore commits without a sync of the database file, and its blob
 /// files wait in the blob temporary directory of the store without a sync.
 /// The store becomes durable after each batch of at most 1,000
@@ -86,18 +95,31 @@ pub fn from_datafs(
 }
 
 /// Copy the transactions of `reader` that are after the last tid of
-/// `target`, and make them durable. Return the count of copied
-/// transactions.
+/// `target`, and make them durable. Then raise the pack watermark of
+/// `target` to the highest tid with the status `p` that `target` holds.
+/// Return the count of copied transactions.
 ///
-/// After an error, the call makes the restores before it durable too, and
-/// returns the first error.
+/// After an error, the call makes the restores before it durable and
+/// raises the watermark too, and returns the first error.
 fn copy(reader: &mut Reader, blobs: Option<&BlobDir>, target: &Store) -> Result<u64, Error> {
     let mut batch = Batch::default();
-    let copied = copy_batches(reader, blobs, target, &mut batch);
-    let synced = batch.sync(target);
+    let mut packed = Tid::ZERO;
+    let copied = copy_batches(reader, blobs, target, &mut batch, &mut packed);
+    let synced = batch
+        .sync(target)
+        .and_then(|()| restore_watermark(target, packed));
     let copied = copied?;
     synced?;
     Ok(copied)
+}
+
+/// Raise the pack watermark of `target` to `packed`. `Tid::ZERO` is no
+/// pack, and does nothing.
+fn restore_watermark(target: &Store, packed: Tid) -> Result<(), Error> {
+    if packed > Tid::ZERO {
+        target.restore_pack_watermark(packed)?;
+    }
+    Ok(())
 }
 
 /// The restores of the copy pass since the last sync of the store.
@@ -132,20 +154,34 @@ impl Batch {
 
 /// Copy the transactions as `copy` does, and sync the store after each
 /// full batch. The restores of the last batch stay in `batch`.
+///
+/// `packed` gets the highest tid with the status `p` of the transactions
+/// that the store holds: those that it held before the call, and the
+/// copied ones. It stays as it is when the store does not continue the
+/// file.
 fn copy_batches(
     reader: &mut Reader,
     blobs: Option<&BlobDir>,
     target: &Store,
     batch: &mut Batch,
+    packed: &mut Tid,
 ) -> Result<u64, Error> {
     let last = target.last_transaction();
     // An empty store continues every file. A store that is not empty
     // continues the file only when its last tid is a tid of the file.
     let mut continues = last == Tid::ZERO;
     let mut copied = 0;
+    // The last tid with the status `p` that the pass read.
+    let mut seen = Tid::ZERO;
     while let Some(txn) = reader.next_txn()? {
+        if txn.status == b'p' {
+            seen = txn.tid;
+        }
         if txn.tid <= last {
             continues = txn.tid == last;
+            if continues {
+                *packed = seen;
+            }
             continue;
         }
         if !continues {
@@ -153,6 +189,7 @@ fn copy_batches(
         }
         let bytes = copy_txn(reader, &txn, blobs, target)?;
         copied += 1;
+        *packed = seen;
         batch.add(bytes, target)?;
     }
     if !continues {
@@ -656,6 +693,108 @@ mod tests {
         assert_eq!(reopened.last_transaction(), Tid(20));
         assert_eq!(reopened.load(Oid(1)).unwrap(), (b"b".to_vec(), Tid(20)));
         drop(store);
+    }
+
+    /// Restore one record under `tid`, as a batch of the copy pass does.
+    fn restore(store: &Store, tid: u64, oid: u64, data: &[u8]) {
+        let mut txn = store.tpc_begin_restore(Tid(tid), b"", b"", b"").unwrap();
+        txn.restore(Oid(oid), Some(data)).unwrap();
+        txn.vote().unwrap();
+        txn.finish().unwrap();
+    }
+
+    fn undo(store: &Store, tid: Tid) -> Result<Tid, ZoeError> {
+        let mut txn = store.tpc_begin(b"", b"undo", b"").unwrap();
+        txn.undo(tid)?;
+        txn.vote()?;
+        txn.finish()
+    }
+
+    #[test]
+    fn a_conversion_after_any_batch_sets_the_highest_packed_tid() {
+        let txns: [(u64, u8, u64, &[u8]); 5] = [
+            (10, b'p', 1, b"a"),
+            // A status between two packed transactions changes nothing:
+            // FileStorage looks for a `p` from the end of the file.
+            (20, b' ', 2, b"b"),
+            (30, b'p', 3, b"c"),
+            (40, b' ', 4, b"d"),
+            (50, b' ', 4, b"e"),
+        ];
+        let mut file = FileBuilder::new();
+        for (tid, status, oid, data) in txns {
+            file.txn(tid, status, NO_META, &[(oid, Data::Bytes(data))]);
+        }
+        let path = file.write("watermark-resume");
+        for held in 0..=txns.len() {
+            // A run that stopped after a batch left the transactions of
+            // the batch and no watermark.
+            let store = Store::open_vfs(MemVfs::new()).unwrap();
+            for &(tid, _, oid, data) in &txns[..held] {
+                restore(&store, tid, oid, data);
+            }
+            let report = from_datafs(&path, None, &store).unwrap();
+            assert!(report.problems.is_empty(), "{report:?}");
+            assert_eq!(report.copied, (txns.len() - held) as u64);
+
+            for tid in [10, 20, 30] {
+                let undone = undo(&store, Tid(tid));
+                assert!(
+                    matches!(undone, Err(ZoeError::Undo { .. })),
+                    "{held} held, {tid}: {undone:?}"
+                );
+            }
+            assert_eq!(store.pack_watermark().unwrap(), Tid(30));
+            assert_eq!(store.load(Oid(1)).unwrap(), (b"a".to_vec(), Tid(10)));
+
+            // The watermark of a later pack stays.
+            store.restore_pack_watermark(Tid(40)).unwrap();
+            from_datafs(&path, None, &store).unwrap();
+            assert_eq!(store.pack_watermark().unwrap(), Tid(40));
+        }
+    }
+
+    #[test]
+    fn a_file_that_was_never_packed_leaves_no_watermark() {
+        let mut file = FileBuilder::new();
+        file.txn(10, b' ', NO_META, &[(1, Data::Bytes(b"a"))]);
+        let store = Store::open_vfs(MemVfs::new()).unwrap();
+        from_datafs(&file.write("watermark-none"), None, &store).unwrap();
+        assert_eq!(store.pack_watermark().unwrap(), Tid::ZERO);
+    }
+
+    #[test]
+    fn an_error_of_the_copy_pass_sets_the_watermark_of_the_copied_part() {
+        let mut file = FileBuilder::new();
+        file.txn(10, b'p', NO_META, &[(1, Data::Bytes(b"a"))]);
+        file.txn(20, b' ', NO_META, &[(2, Data::Bytes(b"b"))]);
+        // A tid that does not increase stops the copy pass with `Corrupt`.
+        file.txn(20, b' ', NO_META, &[(2, Data::Bytes(b"c"))]);
+        let vfs = MemVfs::new();
+        let store = Store::open_vfs(vfs.clone()).unwrap();
+        let error = from_datafs(&file.write("watermark-error"), None, &store).unwrap_err();
+        assert!(matches!(error, Error::Corrupt { .. }), "{error:?}");
+
+        // The watermark is durable with the restores before the error.
+        let reopened = Store::open_vfs(vfs.crash_now(|_| 0)).unwrap();
+        assert_eq!(reopened.last_transaction(), Tid(20));
+        assert_eq!(reopened.pack_watermark().unwrap(), Tid(10));
+        drop(store);
+    }
+
+    #[test]
+    fn a_store_that_does_not_continue_the_file_keeps_its_watermark() {
+        let mut file = FileBuilder::new();
+        file.txn(10, b'p', NO_META, &[(1, Data::Bytes(b"a"))]);
+        file.txn(30, b'p', NO_META, &[(1, Data::Bytes(b"b"))]);
+        let path = file.write("watermark-diverged");
+        for last in [20, 40] {
+            let store = Store::open_vfs(MemVfs::new()).unwrap();
+            restore(&store, last, 1, b"x");
+            let error = from_datafs(&path, None, &store).unwrap_err();
+            assert!(matches!(error, Error::Diverged { .. }), "{error:?}");
+            assert_eq!(store.pack_watermark().unwrap(), Tid::ZERO);
+        }
     }
 
     #[test]

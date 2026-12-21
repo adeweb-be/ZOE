@@ -62,6 +62,8 @@ An encrypted store opens only with its wrapping key (ADR 0065). The subcommands 
 
 Convert a `Data.fs` into a store, or a store into a `Data.fs`. Give `--from-data-fs` or `--to-data-fs`, not both. Each conversion resumes after the last transaction of its target, verifies the target, and writes a report. A report that lists a problem fails the command with 1.
 
+Each conversion keeps the last pack of its source, so the target refuses the undo of a transaction at or before that pack. With `--from-data-fs`, the last pack of the store is the last transaction of the file with the status `p`, which a pack of FileStorage gives to the transactions that it keeps. With `--to-data-fs`, each transaction at or before the last pack of the store gets the status `p`. The command does not change the transactions of an existing `Data.fs`, so it fails with 1 and keeps the file when the store was packed after the file was written.
+
 A `Data.fs` has no place for the text deltas of the text indexes of ZOE (ADR 0060, section 6). With `--to-data-fs`, the command leaves them out and never fails for them: its report counts them on the line `left out`, with no text, and a warning goes to stderr. With `--from-data-fs`, it writes no delta.
 
 A `Data.fs` has no place for the messages of the outbox either (ADR 0064, section 11). With `--to-data-fs`, the command leaves them out and never fails for them: its report counts the messages that a live consumer of their topic did not pass on the line `left out`, and a warning goes to stderr.
