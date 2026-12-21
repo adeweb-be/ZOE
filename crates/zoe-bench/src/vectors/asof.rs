@@ -120,7 +120,8 @@ pub async fn asof(settings: AsofSettings) -> Result<Json, Error> {
 
 /// Wait until a query of the vector mode gets an answer. Fail after the
 /// ready timeout: a server that cannot reach its provider answers
-/// `unavailable` until then.
+/// `unavailable` until then, and a mirror that builds refuses with
+/// `not_ready`.
 async fn wait_ready(
     client: &Client,
     policy: &Policy,
@@ -140,7 +141,8 @@ async fn wait_ready(
         let reply = query(client, policy, client.last_transaction(), probe.clone()).await?;
         let why = match failure(&reply) {
             None => return Ok(()),
-            Some(("error", kind, why)) if kind == "unavailable" => why,
+            Some(("error", kind, why)) if kind == "unavailable" => format!("unavailable: {why}"),
+            Some(("refusal", kind, why)) if kind == "not_ready" => format!("not_ready: {why}"),
             Some((form, kind, why)) => {
                 return Err(Error::Run(format!(
                     "the server answers the {form} {kind}: {why}"
@@ -149,7 +151,7 @@ async fn wait_ready(
         };
         if started.elapsed() >= settings.ready_timeout {
             return Err(Error::Run(format!(
-                "the vector index is not ready after {:.0} s: unavailable: {why}",
+                "the vector index is not ready after {:.0} s: {why}",
                 settings.ready_timeout.as_secs_f64()
             )));
         }
