@@ -18,7 +18,7 @@ Built: FieldIndex, KeywordIndex, DateIndex, DateRangeIndex, BooleanIndex, UUIDIn
 - `vector.rs`, with the feature `vectors`: the vector clause (`decode_clause`), the fusion (`fuse`), the answer of each mode on a `View` and the passages of a reply. `tests/hybrid.rs` is its acceptance test in the process.
 - `order.rs`: the order clause of a plan, and the read of the order of its folder at each query.
 - `overlay.rs`: the transaction overlay of a query: its decode from msgpack, provisional oids, and its read over the version of the query.
-- `mirrors.rs`: the mirrors of a store, their thread, their builds and the bound.
+- `mirrors.rs`: the mirrors of a store, their thread, their builds and the bound. `Hooks` holds the hooks of the tests; with the feature `testing`, `drop_clause` drops clauses from each plan before its answer, so the security suite of retrieval (`crates/zoe-server/tests/retrieval_security.rs`) proves that it finds a leak.
 - `shadow.rs`: the shadow rebuild: the structures that a stale commit changed, their build beside the base, their catch-up and the swap.
 - `reason.rs`, `counts.rs`: the reasons of a fallback and the counts.
 - `testing.rs`, with the feature `testing`: the records of a catalog as Products.ZCatalog writes them, and `commit`; with the feature `text`, `commit_text`, the deltas and the settings of the text indexes of a catalog.
