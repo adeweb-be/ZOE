@@ -44,7 +44,7 @@ The processor writes one key for each operation in `zoe.plone.indexing:<oid of t
 ### 4. The thread, and one indexer for each site
 
 - A thread takes a free lease: it writes its token in a commit with no record, reads the key again, and goes on only when it holds its token. It reads the lease before each batch, so two holders overlap by one batch at most, which costs conflicts, not a wrong catalog. After a crash, another process takes the lease within 30 s.
-- A thread reads only the mount points of its own database (`listMountPaths()` of the `dbtab`), so a search does not grow with the number of databases.
+- A thread reads only the mount points of its own database (`listMountPaths()` of the `dbtab`), so a search does not grow with the number of databases. Amendment (ZOE-446): it also finds the site of each catalog of its database that has a registration key (ADR 0059, section 1), so a site inside a folder is served after a restart when the backend `catalog` registered it.
 - The thread finds the catalog as an attribute of the site, not as a local utility.
 
 ### 5. What stays synchronous

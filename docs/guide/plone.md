@@ -198,6 +198,17 @@ The suites of Plone and plone.restapi pass with `ZoeTextIndex` in the mode `comp
 
 To go back, import the profile `zoe.plone:text-uninstall`. It fills ZCTextIndex indexes of the type `Okapi BM25 Rank` while the `ZoeTextIndex` indexes serve, then puts them in their places. It also resumes after a failure halfway when you import it again. The backend `catalog` refuses its uninstall while a site holds a `ZoeTextIndex`.
 
+### A site inside a folder
+
+The backend `catalog` registers the catalog of each site in the store. The store answers the searches of a registered catalog only. A start of an instance finds the sites at the top of the Zope root, and at or just below each mount point. It does not search the folders for a site such as `/folder/site`. Such a site is registered:
+
+- when it is created in an instance with the backend `catalog`;
+- when you import the profile `zoe.plone:text` on it.
+
+The registration then stays at each start. A site inside a folder without a registration runs its searches in Python. If it holds a `ZoeTextIndex`, each text search raises `Unavailable`: import `zoe.plone:text` again on the site to register it. The backends `security`, `indexing` and `reindex` find a site inside a folder through its registration.
+
+The delete of a site removes its registration. When an instance without the backend `catalog` deletes the site, the registration stays until the first start after a pack with garbage collection.
+
 ### The vectors and `@search`
 
 With the text index in place, a site can also search by meaning: the store cuts the texts of `SearchableText` into passages, embeds them with the provider of the store, and `@search` of plone.restapi ranks by the vectors, or fuses them with the text search. It needs everything that the text index needs, a `ZoeTextIndex` for `SearchableText` (the profile `zoe.plone:text`), a store that is not encrypted, and a provider in the stanza of the store: `embed-provider`, with `embed-model` (see [Install](install.md)). Without a provider, the store embeds nothing, and the modes `vector` and `hybrid` cannot answer.
