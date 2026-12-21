@@ -84,6 +84,7 @@ The core:
 - **The moves.** A move marks the stock history as changed, so a move and a transition from one snapshot conflict. The import step `zoe.plone.history` moves the histories at each import, as the profile has one version, in batches of 100 objects, one transaction each.
 - **The import of the policy.** The site keeps the overrides of each profile under its profile id. The policy composes with the policy in the database: the groups and fields of a class join, a blocked class stays blocked, and the other keys take the new value, but for section 9.
 - **The way back loses no status.** `restore` retires the `WorkflowHistory` with the one item `{0: ()}`, which tier 2 does not take. So a transaction that writes the old history from the same snapshot conflicts with the restore.
+- **A stale catalog entry stops neither move.** Both take the objects from the catalog. They skip an entry whose object is gone, log its path, and log the number of skipped entries. An error of the store stops them. An object that moved keeps its `WorkflowHistory` when the catalog does not hold its new path: after a pack with GC, `zoe convert --to-data-fs` refuses the store and gives the oid of that history.
 - **A blocked class stays blocked.** No override, of one profile or several, can switch it on, unblock it or remove it. The import logs a warning.
 
 ### 11. The strategy `keys`: a mapping merges key by key

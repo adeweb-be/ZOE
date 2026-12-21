@@ -86,7 +86,7 @@ pub(super) struct Member {
     pub(super) description: Vec<u8>,
     pub(super) extension: Vec<u8>,
     /// The commit in flight of this member, when it handed off a lock. The
-    /// leader gives it its tid.
+    /// leader gives it its tid, and never ends it.
     pub(super) commit: Option<Arc<InFlight>>,
     /// The oids whose records this member merged onto the record of a
     /// commit in flight, with that commit.
@@ -169,6 +169,10 @@ impl GroupCommit {
                 let mut lead = Lead {
                     group: self,
                     tickets: batch.iter().map(|(ticket, _)| *ticket).collect(),
+                    commits: batch
+                        .iter()
+                        .filter_map(|(_, member)| member.commit.clone())
+                        .collect(),
                     outcomes: None,
                 };
                 lead.outcomes = Some(write_batch(store, batch));
@@ -200,16 +204,21 @@ impl GroupCommit {
 
 /// The batch of a leader. When it drops, it gives each member its outcome,
 /// ends the lead and wakes the waiting finishes. After a panic of the
-/// leader, the outcome of each member is unknown.
+/// leader, the outcome of each member is unknown. The drop then also ends
+/// each commit in flight of the batch, because the finish of the leader
+/// unwinds and does not end its own commit.
 struct Lead<'a> {
     group: &'a GroupCommit,
     tickets: Vec<u64>,
+    /// The commits in flight of the members.
+    commits: Vec<Arc<InFlight>>,
     outcomes: Option<Vec<Outcome>>,
 }
 
 impl Drop for Lead<'_> {
     fn drop(&mut self) {
         let outcomes = self.outcomes.take();
+        let panicked = outcomes.is_none();
         let mut queue = self.group.lock();
         match outcomes {
             Some(outcomes) => queue
@@ -223,6 +232,11 @@ impl Drop for Lead<'_> {
         queue.leading = false;
         let sleepers = mem::take(&mut queue.sleepers);
         drop(queue);
+        if panicked {
+            for commit in &self.commits {
+                commit.end(false);
+            }
+        }
         for sleeper in sleepers {
             sleeper.wake();
         }
@@ -236,7 +250,10 @@ impl Drop for Lead<'_> {
 /// fails only its member, with `Protocol`. An undo of a transaction at or
 /// before the pack watermark fails only its member, with `Undo`: a pack
 /// that came after the undo read its records can have removed what the
-/// undo gives back. The other members go in one
+/// undo gives back. A member that fails alone keeps its commit in flight:
+/// the store does not hold the members before it yet, and a vote that
+/// waits for the end of the commit reads the store next. The finish of the
+/// member ends the commit after the batch. The other members go in one
 /// backend write transaction. An error of that write fails each of them,
 /// and the store halts. The write commits without a sync when each of
 /// these members is a deferred restore.
@@ -274,11 +291,8 @@ fn write_batch(store: &Store, batch: Vec<(u64, Member)>) -> Vec<Outcome> {
                     ))
                 }
             });
-            if let Some(commit) = &member.commit {
-                match &tid {
-                    Ok(tid) => commit.assign(*tid),
-                    Err(_) => commit.end(false),
-                }
+            if let (Some(commit), Ok(tid)) = (&member.commit, &tid) {
+                commit.assign(*tid);
             }
             let finished = tid.map(|tid| Finished {
                 tid,
@@ -678,6 +692,9 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::subscriber::with_default;
+    use tracing::{Event, Metadata, Subscriber};
     use zoe_pickle::btrees::new_bucket_state;
     use zoe_pickle::python::{Heap, Value};
 
@@ -1243,6 +1260,152 @@ mod tests {
         assert!(store.locks.is_empty());
     }
 
+    /// A `tracing` subscriber that holds a leader at its gate at the start
+    /// of the span `fsync`. The leader checked each member and gave the
+    /// tids, and wrote nothing.
+    struct AtWrite(Arc<Gate>);
+
+    impl Subscriber for AtWrite {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            metadata.name() == "fsync"
+        }
+
+        fn new_span(&self, span: &Attributes<'_>) -> Id {
+            if span.metadata().name() == "fsync" {
+                self.0.pass();
+            }
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+        fn event(&self, _: &Event<'_>) {}
+
+        fn enter(&self, _: &Id) {}
+
+        fn exit(&self, _: &Id) {}
+    }
+
+    #[test]
+    fn a_finish_that_fails_alone_ends_its_commit_after_its_batch() {
+        let store = Store::open_vfs(MemVfs::new()).unwrap();
+        // The second transaction undoes the change of `undone`.
+        let (undone, serial) = created(&store, &length(0));
+        let mut change = writing(&store, undone, serial, &length(1));
+        change.vote().unwrap();
+        let change = change.finish().unwrap();
+        let (oid, read) = created(&store, &length(0));
+        // The third transaction also writes `last`, whose lock the blocker
+        // holds. So its vote stops after it gets the lock of `oid`.
+        let (last, last_read) = created(&store, &length(0));
+        let mut blocker = writing(&store, last, last_read, &length(5));
+        blocker.vote().unwrap();
+        let ahead = voted(&store, store.new_oid().unwrap(), &length(0));
+        let mut first = writing(&store, oid, read, &length(1));
+        first.vote().unwrap();
+        let synced = Arc::new(Gate::default());
+        store.set_observer(synced.clone());
+        let written = Arc::new(Gate::default());
+        thread::scope(|scope| {
+            let second = scope.spawn(|| {
+                let mut txn = writing(&store, oid, read, &length(1));
+                txn.undo(change).unwrap();
+                txn.vote().map(|()| txn)
+            });
+            wait_until(|| store.locks.waiting(oid) == 1);
+            let third = scope.spawn(|| {
+                let mut txn = writing(&store, oid, read, &length(10));
+                txn.store(last, last_read, &length(10)).unwrap();
+                txn.vote().map(|()| txn)
+            });
+            wait_until(|| store.locks.waiting(oid) == 2);
+            // The leader of an earlier batch stops after its sync, without
+            // the commit sequencer. So the first and the second finish
+            // share the next batch, and a pack can run.
+            synced.armed.store(true, Ordering::SeqCst);
+            let ahead = scope.spawn(move || ahead.finish());
+            wait_until(|| synced.held.load(Ordering::SeqCst));
+            let at_write = AtWrite(Arc::clone(&written));
+            let first = scope.spawn(move || with_default(at_write, || first.finish_after()));
+            // The second vote merges onto the first commit. Then a pack
+            // passes the tid that the transaction undoes.
+            let second = second.join().unwrap().unwrap();
+            assert_eq!(second.natively_resolved(), [oid]);
+            store.pack(change).unwrap();
+            let at_write = AtWrite(Arc::clone(&written));
+            let second = scope.spawn(move || with_default(at_write, || second.finish_after()));
+            // The third vote has the lock of `oid` with the hand-off of the
+            // second commit.
+            wait_until(|| store.locks.waiting(last) == 1);
+            synced.open.store(true, Ordering::SeqCst);
+            // The second member failed, and the store does not hold the
+            // first commit. The third vote checks `oid` now.
+            wait_until(|| written.held.load(Ordering::SeqCst));
+            blocker.abort();
+            let third = third.join().unwrap().unwrap();
+            written.open.store(true, Ordering::SeqCst);
+            ahead.join().unwrap().unwrap();
+            let first = first.join().unwrap().unwrap();
+            let second = second.join().unwrap();
+            assert!(
+                matches!(second, Err(ZoeError::Undo { oid: None, .. })),
+                "{second:?}"
+            );
+            // The third vote merged onto the second commit, so its finish
+            // fails. It does not commit over the state before the first
+            // commit.
+            let third = third.finish();
+            assert!(matches!(third, Err(ZoeError::Protocol(_))), "{third:?}");
+            assert_eq!(store.load(oid).unwrap(), (length(1), first.tid));
+        });
+        // A new try from the same serial merges onto the first commit.
+        let mut again = writing(&store, oid, read, &length(10));
+        again.vote().unwrap();
+        let again = again.finish().unwrap();
+        assert_eq!(store.load(oid).unwrap(), (length(11), again));
+        assert!(store.locks.is_empty());
+    }
+
+    /// An observer that panics after the sync of each batch.
+    struct Panics;
+
+    impl Observer for Panics {
+        fn batch_synced(&self, _: usize) {
+            panic!("the observer fails");
+        }
+    }
+
+    #[test]
+    fn a_panic_of_the_leader_ends_its_commit_in_flight() {
+        let store = Store::open_vfs(MemVfs::new()).unwrap();
+        let (oid, read) = created(&store, &io_dict(1, &[(1, 1)]));
+        store.set_observer(Arc::new(Panics));
+        let mut first = writing(&store, oid, read, &io_dict(1, &[(1, 1), (2, 1)]));
+        first.vote().unwrap();
+        thread::scope(|scope| {
+            // Tier 1 does not decide, so the vote waits for the end of the
+            // first commit.
+            let second = scope.spawn(|| {
+                let mut txn = writing(&store, oid, read, &io_dict(1, &[(1, 1), (3, 1)]));
+                txn.vote_resolving()
+            });
+            wait_until(|| store.locks.waiting(oid) == 1);
+            // The first finish leads its batch. The batch is visible when
+            // the leader panics.
+            assert!(scope.spawn(move || first.finish()).join().is_err());
+            // The wait ends before the lock deadline, which would fail the
+            // vote.
+            let conflicts = second.join().unwrap().unwrap();
+            let [(conflict, record)] = &conflicts[..] else {
+                panic!("{conflicts:?}");
+            };
+            assert_eq!(*conflict, oid);
+            assert_eq!(record.tid, store.last_transaction());
+        });
+    }
+
     #[test]
     fn a_read_current_check_waits_while_a_hand_off_is_in_flight() {
         let store = Store::open_vfs(MemVfs::new()).unwrap();
@@ -1289,13 +1452,18 @@ mod tests {
         open: std::sync::atomic::AtomicBool,
     }
 
+    impl Gate {
+        /// Hold the calling thread until the test opens the gate.
+        fn pass(&self) {
+            self.held.store(true, Ordering::SeqCst);
+            wait_until(|| self.open.load(Ordering::SeqCst));
+        }
+    }
+
     impl Observer for Gate {
         fn batch_synced(&self, _: usize) {
             if self.armed.load(Ordering::SeqCst) {
-                self.held.store(true, Ordering::SeqCst);
-                while !self.open.load(Ordering::SeqCst) {
-                    thread::sleep(Duration::from_millis(1));
-                }
+                self.pass();
             }
         }
     }

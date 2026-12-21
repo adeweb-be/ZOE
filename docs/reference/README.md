@@ -1,6 +1,6 @@
 # Settings reference
 
-These pages list every setting that a user of ZOE gives, and what the code does with it. They state what the code does today. Where the [technical specification](../spec/technical-specification.md) says more, the specification describes the design, and parts of it are not built.
+These pages list every setting that a user of ZOE gives, and what the code does with it. They state what the code does today. Where the [technical specification](../spec/technical-specification.md) says more, the specification describes the design. [Known issues](../guide/known-issues.md#not-built-yet) lists what is not built.
 
 | Page | What it lists |
 | --- | --- |

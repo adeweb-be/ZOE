@@ -6,6 +6,8 @@ Amended by ADR 0068: the feed leaves out the key `zoe.read_set`.
 
 Amended by ZOE-357: the calls `GET /admin/clients` and `GET /admin/locks`, which the table of the clients of each storage answers ("Amendment (ZOE-357)" below). The human accepted it in the pull request of the card.
 
+Amended by ZOE-440: the admin port refuses the requests of a web page ("Third amendment (ZOE-440)" below).
+
 ## Context
 
 F23 asks for a change feed: a resumable stream of the committed transactions, with the tid, the oids and their classes, the user, the description and the extension, from any tid, on the admin port, for external indexers, cache purgers, Loupe and MCP. The section "Change feed" of the specification names a gRPC stream and a WebSocket. Q3 replaced both with one long-lived HTTP request that streams JSON lines. The gate item G2 is "an external indexer driven by the feed misses no commit through the kill loop".
@@ -324,3 +326,38 @@ Step 3 of ZOE-388 writes these changes: the row of `GET /admin/locks` and its ex
 - **A cap on the locks of each transaction** (1,000 each, with a key `transactions` of counts): no bound in bytes, because each connection can hold a voted transaction.
 - **A filter by oid** (`oids=OID,...`) with the cap: exact dry runs up to about 500 oids, the head bound of rule 7, for a parameter with a list, its parse and its errors.
 - **The list and a note in Loupe**, in the place of the error: the dry run then tells the objects whose locks are not known, but the window, its Tauri command and `locks_on` of Loupe change too.
+
+## Third amendment (ZOE-440): the requests of a web page
+
+Status: accepted. It adds one refusal to the admin port, 403 `forbidden`. It changes rule 12 of section 12 as below, and the errors of section 5 gain a row. It changes no message of the ZEO port, no message of the feed, no on-disk format and no public Python API.
+
+### Context
+
+The port has no authentication (rule 12), so an operator keeps it on a private address. The browser of the operator reaches that address too, and runs the pages of any site:
+
+- A page may send `POST /admin/drain`. The call has no body and needs no header, so the browser sends it without a preflight request, and the storage stays in maintenance mode until a resume. The page cannot read the reply, and does not need to.
+- A page may give its own name the address of the port (DNS rebinding). The browser then takes the port for the site of the page, and the page reads `/feed`, `/admin/clients` and `/metrics`.
+
+### The two checks
+
+1. **`Origin`.** A request for `/feed`, or for a path under `/admin/`, with a header `Origin` gets 403, whatever the value, the method and the address of the port. A browser puts the header in each `POST` of a page, the value `null` included. The clients of the port are programs, and send none. `/healthz`, `/readyz` and `/metrics` change nothing, and their replies allow no other site to read them, so they do not check the header.
+2. **`Host`.** When the port listens on a loopback address, a request for any path, the probes, `/metrics` and an unknown path included, gets 403 when a `Host` of the request does not name a loopback address. `Host` holds the name of the page after a DNS rebinding. The names that pass are `localhost` in any case, each address of `127.0.0.0/8` and `[::1]`, with any port or none. The port does not count, because a tunnel or a port-forward has a port of its own. A request without a `Host` passes: HTTP/1.0 does not need the header, and a browser always sends it.
+
+| Path | `Origin` | `Host`, on a loopback address |
+| --- | --- | --- |
+| `/feed`, `/admin/NAME` | checked | checked |
+| `/healthz`, `/readyz`, `/metrics`, another path | not checked | checked |
+
+The refusal of `/feed` and of a path under `/admin/` is the object of section 5, with the code `forbidden`. The refusal of another path is one line of text. The two checks come before the method, the parameters and the state of the stores.
+
+**The name `zoe`.** Loupe sends `Host: zoe` with its calls, whatever the address. So the value `zoe`, without a port, passes too. A browser gives the port in `Host` for each port but 80, so a page at a site of the name `zoe` does not pass on another port. `zoe` is not a public domain, so only the resolver of the operator can give the name an address.
+
+### Another address
+
+On an address that is not loopback, the port checks no `Host`. It does not know its names there: a Service of Kubernetes, a target of Prometheus and a probe each use another one. The check of `Origin` stays, so a page changes no state. A DNS rebinding can still read `/metrics`, `/feed` and the calls of the method `GET`, because a browser sends no `Origin` with a `GET` to the site of the page. The network guards such an address: rule 12 stays, and the guide says so.
+
+### Consequences of the amendment
+
+- `zoe admin`, `zoe feed`, `zoe mcp --admin`, Loupe, Prometheus, the probes of Kubernetes, `curl`, a tunnel of SSH and `kubectl port-forward` go on. Each sends no `Origin`. On a loopback address each sends a loopback name, or, for the calls of Loupe, the name `zoe`.
+- A name of the operator for a loopback address, such as a line of `/etc/hosts`, gets 403. The operator gives `localhost` or `127.0.0.1` in its place.
+- A page of the operator that calls the port gets 403. It goes through a program that sends no `Origin`.

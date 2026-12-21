@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::io::Read;
+use std::ops::Bound::{Excluded, Included};
 
 use super::{BlobStore, is_owned_name, oid_levels};
 use crate::backend::Backend;
@@ -10,6 +11,7 @@ use crate::error::{Result, ZoeError};
 use crate::format::blob::{
     BLOB_DIR, LAYOUT, LAYOUT_FILE, NEW_LAYOUT_FILE, TMP_DIR, blob_name, intent_tid, oid_dir,
 };
+use crate::format::{KeySpace, record_key, window};
 use crate::types::{Oid, Tid};
 use crate::vfs::parent;
 
@@ -29,12 +31,13 @@ impl BlobStore {
     ///
     /// Then a writer removes the leftovers of a crash in `blobs/tmp/`: the
     /// blob files that an intent file names and that `backend` has no blob
-    /// record for, then the intent files and the temporary files. In
-    /// `blobs/tmp/` it removes only the regular files whose names the store
-    /// owns (`is_owned_name`). Other files stay. It does this only when the
-    /// layout file exists. The first blob writes the layout
-    /// file before any intent file or temporary file, so a directory
-    /// without it holds none, and its other files are never removed.
+    /// record for, in its key spaces or in an open retention window, then
+    /// the intent files and the temporary files. In `blobs/tmp/` it removes
+    /// only the regular files whose names the store owns
+    /// (`is_owned_name`). Other files stay. It does this only when the
+    /// layout file exists. The first blob writes the layout file before any
+    /// intent file or temporary file, so a directory without it holds none,
+    /// and its other files are never removed.
     ///
     /// A read-only store only reads the layout file and changes nothing.
     /// It leaves the leftovers of a crash to the next writer. A blob file
@@ -151,10 +154,11 @@ impl BlobStore {
             self.dir.sync_dir_at(dir)?;
         }
 
+        let windows = Windows::read(backend)?;
         let mut orphan_dirs = BTreeSet::new();
         for (tid, oids) in &intents {
             for &oid in oids {
-                if has_blob_record(backend, oid, *tid)? {
+                if has_blob_record(backend, oid, *tid)? || windows.hold_blob(oid, *tid)? {
                     continue;
                 }
                 let blob = blob_name(oid, *tid);
@@ -193,5 +197,73 @@ fn has_blob_record(backend: &dyn Backend, oid: Oid, tid: Tid) -> Result<bool> {
         Ok(found) => Ok(found.is_some()),
         Err(ZoeError::CorruptBlob { .. } | ZoeError::Format(_)) => Ok(true),
         Err(e) => Err(e),
+    }
+}
+
+/// The retention windows of a store that a revert can give back (ADR
+/// 0066).
+struct Windows<'a> {
+    /// The backend that holds the rows of the windows: the overlay of a
+    /// fork, else the store.
+    rows: &'a dyn Backend,
+    /// The pack tid of each window that has a header.
+    packs: Vec<Tid>,
+}
+
+impl<'a> Windows<'a> {
+    /// Read the headers of the windows of `backend`.
+    ///
+    /// A window without a header is a close that a crash or a stop left. No
+    /// revert gives it back, so its blob files can go now: the next close
+    /// removes its rows, and accepts a blob file that is gone.
+    fn read(backend: &'a dyn Backend) -> Result<Self> {
+        let rows = backend.overlay().unwrap_or(backend);
+        // The keys of the headers start with the byte 0, and no key of a
+        // row does.
+        let headers = rows.window_rows(Included(&[0]), Excluded(&[1]), usize::MAX)?;
+        let packs = headers
+            .iter()
+            .filter_map(|(key, _)| Some(Tid(u64::from_be_bytes(key.get(1..)?.try_into().ok()?))))
+            .collect();
+        Ok(Self { rows, packs })
+    }
+
+    /// Tell if a window holds the blob record of `oid` at `tid`. The call
+    /// reads at most two rows of each window: the record, and the kept
+    /// revision. It never scans a window.
+    fn hold_blob(&self, oid: Oid, tid: Tid) -> Result<bool> {
+        let revision = record_key(oid, tid);
+        // A pack moves only revisions at or before its tid.
+        for &pack in self.packs.iter().filter(|&&pack| pack >= tid) {
+            for space in [KeySpace::Records, KeySpace::PackKept] {
+                let key = window::row_key(space, pack, &revision)
+                    .expect("a window keeps the rows of these key spaces");
+                let mut found = self.rows.window_rows(Included(&key), Included(&key), 1)?;
+                if let Some((_, row)) = found.pop()
+                    && self.names_blob(space, &key, &revision, &row)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Tell if `row`, the stored frame of the row `key` of a window, holds
+    /// a blob record. The row holds `revision` of `space`. A row that does
+    /// not read counts as a blob record, as a damaged blob record does: the
+    /// close of its window takes the blob file.
+    fn names_blob(&self, space: KeySpace, key: &[u8], revision: &[u8], row: &[u8]) -> bool {
+        let frames = self.rows.frames();
+        let Ok(outer) = frames.decode(KeySpace::PackWindow, key, row) else {
+            return true;
+        };
+        if space == KeySpace::Records {
+            return window::decode_record(&outer.data).is_none_or(|(_, blob)| blob.is_some());
+        }
+        let Ok(kept) = frames.decode(KeySpace::PackKept, revision, &outer.data) else {
+            return true;
+        };
+        window::decode_kept(&kept.data).is_none_or(|(_, _, blob)| blob.is_some())
     }
 }

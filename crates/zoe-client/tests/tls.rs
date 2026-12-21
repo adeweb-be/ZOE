@@ -11,13 +11,26 @@
 
 mod common;
 
+use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::pin::Pin;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll};
+use std::time::Duration;
 
-use common::{Fresh, Started, fresh_dir, start, start_with};
-use zoe_client::{Client, Endpoint, Error, Options, Tls, TlsOptions, Tokio};
+use common::{Fresh, Started, bin8, fresh_dir, start, start_with};
+use rmpv::Value;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+use tokio::sync::watch;
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::server::TlsStream;
+use zoe_client::runtime::{BoxFuture, Stream};
+use zoe_client::{Client, Endpoint, Error, Options, Runtime, Tls, TlsOptions, Tokio};
+use zoe_core::{Oid, Tid};
 use zoe_server::serve::{ServeOptions, Server};
 
 /// The extensions of a self-signed CA certificate, without spaces.
@@ -393,4 +406,176 @@ fn without_authenticate_a_ca_of_the_system_store_checks_the_chain() {
 #[test]
 fn without_authenticate_a_ca_that_the_system_store_does_not_hold_fails_the_open() {
     in_child("system-other", "other-ca", "refused");
+}
+
+/// The bytes that the stream under TLS holds in each direction, as a
+/// socket with small buffers.
+const SOCKET: usize = 4 * 1024;
+
+/// The stream of the client under TLS. `full` is true while the last write
+/// waits for the server to read.
+struct Socket {
+    stream: DuplexStream,
+    full: watch::Sender<bool>,
+}
+
+impl AsyncRead for Socket {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Socket {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let written = Pin::new(&mut self.stream).poll_write(cx, bytes);
+        self.full.send_replace(written.is_pending());
+        written
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+/// A runtime whose one connection is a `Socket`. Its sleeps never end, so
+/// the client sends no heartbeat.
+struct OneSocket(Mutex<Option<Socket>>);
+
+impl Runtime for OneSocket {
+    fn connect(&self, _addr: SocketAddr) -> BoxFuture<io::Result<Box<dyn Stream>>> {
+        let socket = self.0.lock().unwrap().take();
+        Box::pin(async move {
+            let socket = socket.ok_or(io::ErrorKind::ConnectionRefused)?;
+            Ok(Box::new(socket) as Box<dyn Stream>)
+        })
+    }
+
+    fn spawn(&self, task: BoxFuture<()>) {
+        tokio::spawn(task);
+    }
+
+    fn sleep(&self, _duration: Duration) -> BoxFuture<()> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// The server side of a connection over TLS, one frame at a time.
+struct Peer(TlsStream<DuplexStream>);
+
+impl Peer {
+    /// Run the TLS handshake of the server on `stream`.
+    async fn accept(stream: DuplexStream) -> Self {
+        let certs = certs();
+        // rustls marks the ring provider as deprecated. The client uses it.
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let chain = vec![CertificateDer::from_pem_file(certs.join("server.pem")).unwrap()];
+        let key = PrivateKeyDer::from_pem_file(certs.join("server.key")).unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        Self(acceptor.accept(stream).await.unwrap())
+    }
+
+    async fn write(&mut self, payload: &[u8]) {
+        let len = u32::try_from(payload.len()).unwrap();
+        self.0.write_all(&len.to_be_bytes()).await.unwrap();
+        self.0.write_all(payload).await.unwrap();
+        self.0.flush().await.unwrap();
+    }
+
+    async fn read(&mut self) -> Vec<u8> {
+        let len = self.0.read_u32().await.unwrap();
+        let mut payload = vec![0; len as usize];
+        self.0.read_exact(&mut payload).await.unwrap();
+        payload
+    }
+
+    /// Read a call of `method`. Return its id and its args.
+    async fn call(&mut self, method: &str) -> (Value, Vec<Value>) {
+        let payload = self.read().await;
+        let message = rmpv::decode::read_value(&mut payload.as_slice()).unwrap();
+        let Value::Array(parts) = message else {
+            panic!("not a message");
+        };
+        let [id, _, name, args] = <[Value; 4]>::try_from(parts).unwrap();
+        assert_eq!(name.as_str(), Some(method));
+        let Value::Array(args) = args else {
+            panic!("the args of {method} are not an array");
+        };
+        (id, args)
+    }
+
+    /// Read a call of `method`, and reply with `value`.
+    async fn answer(&mut self, method: &str, value: Value) {
+        let (id, _) = self.call(method).await;
+        let reply = Value::Array(vec![id, 0.into(), ".reply".into(), value]);
+        let mut payload = Vec::new();
+        rmpv::encode::write_value(&mut payload, &reply).unwrap();
+        self.write(&payload).await;
+    }
+}
+
+/// The client stores a record of 4 MiB, and sends nothing after it. The
+/// server reads only when the client can write no more bytes, and gets the
+/// whole store. The stream under TLS holds `SOCKET` bytes, and rustls holds
+/// up to 64 KiB more. The test runs its tasks on one thread, so the server
+/// reads nothing while the client writes. So the last bytes of the store
+/// never fit in the stream when the client gives them to rustls, on each
+/// run.
+#[tokio::test]
+async fn a_server_that_reads_late_gets_a_large_store_whole() {
+    let ca = certs().join("server-ca.pem");
+    let tls = Tls::load(&TlsOptions::without_certificate(Some(&ca))).unwrap();
+    let (near, far) = tokio::io::duplex(SOCKET);
+    let (full, mut watched) = watch::channel(false);
+    let socket = Socket { stream: near, full };
+    let runtime = Arc::new(OneSocket(Mutex::new(Some(socket))));
+    let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let endpoint = Endpoint::new(addr).tls(tls, "localhost").unwrap();
+    let record: Vec<u8> = (0..4 << 20).map(|i: u32| (i % 253) as u8).collect();
+
+    let server = async {
+        let mut peer = Peer::accept(far).await;
+        peer.write(b"M5").await;
+        assert_eq!(peer.read().await, b"M5");
+        peer.answer("register", bin8(0)).await;
+        peer.answer("get_info", Value::Map(vec![])).await;
+        peer.call("tpc_begin").await;
+        watched.wait_for(|full| *full).await.unwrap();
+        let (_, args) = peer.call("storea").await;
+        // The connection stays open until the test ends.
+        (peer, args)
+    };
+    let client = async {
+        let client = Client::open_endpoint(runtime, &endpoint, "1", &Options::default())
+            .await
+            .unwrap();
+        let mut txn = client.begin(b"", b"", b"").await.unwrap();
+        txn.store(Oid(1), Tid(0), &record).await.unwrap();
+        // The drop of the transaction sends its abort.
+        (client, txn)
+    };
+    let both = async { tokio::join!(server, client) };
+    let ended = tokio::time::timeout(Duration::from_secs(30), both).await;
+    let Ok(((_peer, args), _client)) = ended else {
+        panic!("the end of the store did not reach the server");
+    };
+    assert!(args[2] == Value::Binary(record), "another record");
 }

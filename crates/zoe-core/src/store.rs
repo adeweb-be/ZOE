@@ -1726,6 +1726,41 @@ impl Store {
         Ok(())
     }
 
+    /// Raise the pack watermark to `tid`, the tid of the last pack of the
+    /// source, for a restore or a conversion that copied the transactions
+    /// of that source. The store then refuses each undo that the source
+    /// refuses.
+    ///
+    /// The call never lowers the watermark: a `tid` at or before it writes
+    /// nothing. The write is one backend write of its own under the commit
+    /// sequencer, with a sync, so each commit before the call is durable
+    /// too. The caller runs no pack at the same time: a pack that started
+    /// before the call can write a lower tid after it.
+    ///
+    /// A `tid` after the last tid fails with `Protocol`, because no pack
+    /// has such a tid. A read-only store fails with `ReadOnly`, and a
+    /// halted store with `Halted`. A failed write leaves the store halted,
+    /// as a failed `sync` does.
+    pub fn restore_pack_watermark(&self, tid: Tid) -> Result<()> {
+        self.writable()?;
+        let mut sequencer = self.lock_sequencer();
+        let last = (*sequencer).ok_or(ZoeError::Halted)?;
+        if tid > last {
+            return Err(ZoeError::Protocol("a pack watermark after the last tid"));
+        }
+        if tid <= self.backend.pack_watermark()? {
+            return Ok(());
+        }
+        self.backend.fold(last)?;
+        // The sequencer stays empty if the write below fails.
+        *sequencer = None;
+        let mut write = self.backend.begin_write()?;
+        write.put_pack_watermark(tid)?;
+        write.commit()?;
+        *sequencer = Some(last);
+        Ok(())
+    }
+
     /// Fold every commit that the log holds into the tables, and wait for
     /// the end of that fold (ADR 0056). The commits after the call can
     /// stay in the log.
@@ -2590,6 +2625,22 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_restore_of_the_pack_watermark_halts_the_store() {
+        let (store, faults) = faulty_store();
+        let oid = store.new_oid().unwrap();
+        let first = commit(&store, oid, Tid::ZERO, b"a").unwrap();
+        faults.write.store(true, Ordering::Relaxed);
+        let error = store.restore_pack_watermark(first);
+        assert!(matches!(error, Err(ZoeError::Backend(_))), "{error:?}");
+        faults.write.store(false, Ordering::Relaxed);
+
+        let error = store.restore_pack_watermark(first);
+        assert!(matches!(error, Err(ZoeError::Halted)), "{error:?}");
+        let error = commit(&store, oid, first, b"b");
+        assert!(matches!(error, Err(ZoeError::Halted)), "{error:?}");
+    }
+
+    #[test]
     fn a_halted_store_refuses_a_pack() {
         let (store, faults) = faulty_store();
         let oid = store.new_oid().unwrap();
@@ -2942,6 +2993,10 @@ mod tests {
             Err(ZoeError::ReadOnly)
         ));
         assert!(matches!(store.sync(), Err(ZoeError::ReadOnly)));
+        assert!(matches!(
+            store.restore_pack_watermark(tid),
+            Err(ZoeError::ReadOnly)
+        ));
         assert!(matches!(
             store.sequence("intids").next(),
             Err(ZoeError::ReadOnly)

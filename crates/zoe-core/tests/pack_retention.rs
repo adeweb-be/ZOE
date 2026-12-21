@@ -16,6 +16,10 @@
 //!   The store opens and reads as packed, and the next close ends the work.
 //! - The crash simulation at each point of a pack, of a revert and of a
 //!   close leaves a store from which the same call ends.
+//! - A power loss can bring back the intent file of a commit of a blob
+//!   whose record a pack moved into a window. The open keeps the blob file,
+//!   the revert gives the blob back, and the close removes the file. A blob
+//!   file that no blob record and no window names goes at the open.
 //! - A store without `pack-retention` packs byte for byte as before: no
 //!   window, and every other row as with a window.
 //! - A header that does not read refuses every writer open, and the
@@ -31,6 +35,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::time::Duration;
 
+use zoe_core::crypt::WrappingKey;
 use zoe_core::testing::format::{self, KeySpace, window};
 use zoe_core::testing::{self, ManualClock};
 use zoe_core::vfs::{MemVfs, Vfs};
@@ -1185,4 +1190,225 @@ fn every_crash_image_of_a_close_closes_again() {
         assert_eq!(reads(&store, &tids), packed, "{image:?}");
         assert!(refused(store.pack_revert(), None), "{image:?}");
     }
+}
+
+/// Commit b, a blob, then drop it from the root. Return the two tids. The
+/// first commit is the last one that syncs `blobs/tmp/`.
+fn dropped_blob(store: &Store) -> [Tid; 2] {
+    let t1 = commit(
+        store,
+        &[
+            Step::Record(ROOT, record("root", &[A, B])),
+            Step::Record(A, record("a1", &[])),
+            Step::Blob(B, FIRST),
+        ],
+    );
+    let t2 = commit(store, &[Step::Record(ROOT, record("root", &[A]))]);
+    [t1, t2]
+}
+
+/// The name of the blob file of `oid` at `tid`.
+fn blob_name(oid: Oid, tid: Tid) -> String {
+    let levels: String = oid.0.to_be_bytes().map(|b| format!("0x{b:02x}/")).concat();
+    format!("blobs/{levels}{:#018x}.blob", tid.0)
+}
+
+/// The name of the intent file of the commit at `tid`.
+fn intent_name(tid: Tid) -> String {
+    format!("blobs/tmp/{:#018x}.intent", tid.0)
+}
+
+/// The files of `vfs` after a power loss now, which loses each operation
+/// without a sync. The intent file of the commit of b at `tid` is back: no
+/// sync covers its removal.
+fn power_loss(vfs: &MemVfs, tid: Tid) -> MemVfs {
+    let image = vfs.crash_now(|_| 0);
+    let names = image.names();
+    assert!(names.contains(&intent_name(tid)), "{names:?}");
+    assert!(names.contains(&blob_name(B, tid)), "{names:?}");
+    image
+}
+
+/// Check that an open of `vfs` removed the intent file of `tid` and kept
+/// the blob file of b at `tid`.
+fn check_kept_file(vfs: &MemVfs, tid: Tid) {
+    let names = vfs.names();
+    assert!(!names.contains(&intent_name(tid)), "{names:?}");
+    assert!(names.contains(&blob_name(B, tid)), "{names:?}");
+}
+
+#[test]
+fn the_open_after_a_power_loss_keeps_the_blob_file_of_a_window() {
+    for key in [None, Some(WrappingKey::from_bytes([7; 32]))] {
+        let sealed = key.is_some();
+        let options = Options {
+            encryption_key: key,
+            ..options(1)
+        };
+        let clock = ManualClock::new();
+        let vfs = MemVfs::new();
+        let store = Store::open_full(vfs.clone(), clock.clone(), options.clone()).unwrap();
+        let [t1, t2] = dropped_blob(&store);
+        assert_eq!(store.pack(t2).unwrap().window, Some(t2));
+        assert!(matches!(store.load_blob(B, t1), Ok(None)));
+        let image = power_loss(&vfs, t1);
+        drop(store);
+
+        let store = Store::open_full(image.clone(), clock.clone(), options).unwrap();
+        check_kept_file(&image, t1);
+        store
+            .pack_revert()
+            .unwrap_or_else(|e| panic!("sealed {sealed}: {e}"));
+        assert_eq!(read_blob(&store, B, t1).unwrap(), FIRST, "sealed {sealed}");
+    }
+}
+
+#[test]
+fn the_open_finds_the_blob_record_in_the_second_of_two_windows() {
+    let clock = ManualClock::new();
+    let vfs = MemVfs::new();
+    let store = open(&vfs, &clock, 1);
+    let t1 = commit(
+        &store,
+        &[
+            Step::Record(ROOT, record("root", &[A, B])),
+            Step::Record(A, record("a1", &[])),
+            Step::Blob(B, FIRST),
+        ],
+    );
+    // The first pack moves a, and the second one moves b.
+    let t2 = commit(&store, &[Step::Record(ROOT, record("root", &[B]))]);
+    store.pack(t2).unwrap();
+    assert!(matches!(store.load_blob(B, t1), Ok(Some(_))));
+    let t3 = commit(&store, &[Step::Record(ROOT, record("root", &[]))]);
+    store.pack(t3).unwrap();
+    assert!(matches!(store.load_blob(B, t1), Ok(None)));
+    let image = power_loss(&vfs, t1);
+    drop(store);
+
+    let store = open(&image, &clock, 1);
+    assert_eq!(store.pack_windows().unwrap().len(), 2);
+    check_kept_file(&image, t1);
+    assert_eq!(store.pack_revert().unwrap().pack, t3);
+    assert_eq!(read_blob(&store, B, t1).unwrap(), FIRST);
+}
+
+#[test]
+fn the_open_keeps_the_blob_file_of_a_kept_revision_in_a_window() {
+    let clock = ManualClock::new();
+    let vfs = MemVfs::new();
+    let store = open(&vfs, &clock, 1);
+    let [t1, t2] = dropped_blob(&store);
+    // The first pack moves b into `pack_kept`. After the release of its
+    // mark, the second pack moves the kept revision into its window.
+    commit(&store, &[Step::Keep(B, t1)]);
+    assert_eq!(store.pack(t2).unwrap().kept, 1);
+    let released = commit(&store, &[Step::Release(B, t1)]);
+    store.pack(released).unwrap();
+    assert!(store.kept_revisions(None, 10).unwrap().is_empty());
+    let image = power_loss(&vfs, t1);
+    drop(store);
+
+    let store = open(&image, &clock, 1);
+    check_kept_file(&image, t1);
+    assert_eq!(store.pack_revert().unwrap().pack, released);
+    assert_eq!(store.kept_revisions(None, 10).unwrap().len(), 1);
+    assert_eq!(read_blob(&store, B, t1).unwrap(), FIRST);
+}
+
+#[test]
+fn the_open_of_a_fork_keeps_the_blob_file_of_its_window() {
+    let clock = ManualClock::new();
+    let base = open(&MemVfs::new(), &clock, 0);
+    commit(&base, &[Step::Record(ROOT, record("root", &[]))]);
+    let vfs = MemVfs::new();
+    let fork = base
+        .fork_in(vfs.clone(), clock.clone(), options(1))
+        .unwrap();
+    let [t1, t2] = dropped_blob(&fork);
+    assert_eq!(fork.pack(t2).unwrap().window, Some(t2));
+    let image = power_loss(&vfs, t1);
+    drop(fork);
+
+    let fork = base
+        .fork_in(image.clone(), clock.clone(), options(1))
+        .unwrap();
+    check_kept_file(&image, t1);
+    fork.pack_revert().unwrap();
+    assert_eq!(read_blob(&fork, B, t1).unwrap(), FIRST);
+}
+
+#[test]
+fn the_close_removes_the_blob_file_that_the_open_kept() {
+    // A row that does not read counts as a blob record at the open, and
+    // the close takes its blob file.
+    for damaged in [false, true] {
+        let clock = ManualClock::new();
+        let vfs = MemVfs::new();
+        let store = open(&vfs, &clock, 1);
+        let [t1, t2] = dropped_blob(&store);
+        store.pack(t2).unwrap();
+        if damaged {
+            let row = format::record_key(B, t1);
+            let key = window::row_key(KeySpace::Records, t2, &row).unwrap();
+            let mut frame = testing::read_window_frame(&store, &key).unwrap();
+            let last = frame.len() - 1;
+            frame[last] ^= 0x01;
+            testing::write_window_frame(&store, &key, Some(&frame)).unwrap();
+        }
+        let image = power_loss(&vfs, t1);
+        drop(store);
+
+        let store = open(&image, &clock, 1);
+        check_kept_file(&image, t1);
+        clock.advance(DAY);
+        assert_eq!(store.close_windows().unwrap().windows, vec![t2]);
+        assert!(testing::window_keys(&store).unwrap().is_empty());
+        let files = blob_files(&image);
+        assert!(files.is_empty(), "damaged {damaged}: {files:?}");
+    }
+}
+
+#[test]
+fn the_open_removes_a_blob_file_that_no_record_and_no_window_names() {
+    let clock = ManualClock::new();
+    let built = MemVfs::new();
+    // One commit writes b and d, two blobs. The window of the first pack
+    // holds b.
+    let (t1, t3) = {
+        let store = open(&built, &clock, 1);
+        let t1 = commit(
+            &store,
+            &[
+                Step::Record(ROOT, record("root", &[B, D])),
+                Step::Blob(B, FIRST),
+                Step::Blob(D, SECOND),
+            ],
+        );
+        let t2 = commit(&store, &[Step::Record(ROOT, record("root", &[D]))]);
+        store.pack(t2).unwrap();
+        let t3 = commit(&store, &[Step::Record(ROOT, record("root", &[]))]);
+        (t1, t3)
+    };
+    // The second pack has no retention: it removes d for good.
+    let vfs = built.durable_copy();
+    {
+        let store = open(&vfs, &clock, 0);
+        assert_eq!(store.pack(t3).unwrap().window, None);
+        vfs.mark("packed");
+    }
+    let (b, d) = (blob_name(B, t1), blob_name(D, t1));
+    let mut removed = 0;
+    for image in &vfs.crash_images() {
+        let image_vfs = image.vfs();
+        let before = image_vfs.names().contains(&d);
+        let store = Store::open_full(image_vfs.clone(), clock.clone(), options(0))
+            .unwrap_or_else(|e| panic!("{image:?} does not open: {e}"));
+        let names = image_vfs.names();
+        assert!(names.contains(&b), "{image:?}");
+        let recorded = store.load_blob(D, t1).unwrap().is_some();
+        assert_eq!(names.contains(&d), recorded, "{image:?}");
+        removed += usize::from(before && !recorded);
+    }
+    assert!(removed > 0, "no image with a blob file to remove");
 }
