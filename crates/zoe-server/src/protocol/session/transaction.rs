@@ -20,6 +20,7 @@ use crate::protocol::compress::{Compressor, Job};
 use crate::protocol::extension;
 use crate::protocol::message::{self, Call};
 use crate::protocol::method::{self, Op};
+use crate::protocol::pipeline::{Place, Places};
 use crate::protocol::status::{Showing, Stats};
 use crate::runtime::Runtime;
 
@@ -130,6 +131,12 @@ pub(crate) struct Transaction {
     /// The compression pool and the runtime of its jobs. Without them, the
     /// finish encodes each staged pickle.
     pub(super) compress: Option<(Compressor, Arc<dyn Runtime>)>,
+    /// The places of the transactions that hold a thread. Without them,
+    /// nothing bounds these transactions.
+    places: Option<Places>,
+    /// The place of the thread, from the first call that needs one until
+    /// the thread ends.
+    place: Option<Place>,
 }
 
 impl Transaction {
@@ -142,6 +149,8 @@ impl Transaction {
             committed: None,
             intents: None,
             compress: None,
+            places: None,
+            place: None,
         }
     }
 
@@ -151,16 +160,65 @@ impl Transaction {
         self
     }
 
+    /// Take a place of `places` before the thread holds a core transaction
+    /// or intent locks.
+    pub(crate) fn within(mut self, places: Places) -> Self {
+        self.places = Some(places);
+        self
+    }
+
     /// Tell if a transaction is open, or if the session holds intent
     /// locks for its next transaction.
     pub(crate) fn is_open(&self) -> bool {
         self.open.is_some() || self.holds_intents()
     }
 
+    /// Tell if the transaction needs its thread between two calls: it has a
+    /// core transaction, or the session holds intent locks. A transaction
+    /// that did not begin, or that an error ended, needs none.
+    pub(crate) fn holds_thread(&self) -> bool {
+        self.open.as_ref().is_some_and(|open| open.txn.is_ok()) || self.holds_intents()
+    }
+
+    /// Release what the thread holds, because it ends. Only a transaction
+    /// that failed stays, with its id and its first error. Its vote needs
+    /// nothing else. The drops can write a file, so this call runs on the
+    /// thread.
+    pub(crate) fn release_thread(&mut self) {
+        debug_assert!(!self.holds_thread());
+        self.intents = None;
+        if let Some(open) = &mut self.open {
+            open.upload = None;
+            open.jobs = Vec::new();
+            open.undos = Vec::new();
+            open.mark = None;
+            open.notes = None;
+        }
+        self.place = None;
+    }
+
+    /// Take a place for the thread, if it has none. Fail with
+    /// `StorageError` when the other transactions hold every place.
+    fn take_place(&mut self) -> Result<(), Fault> {
+        if self.place.is_none()
+            && let Some(places) = &self.places
+        {
+            let place = places
+                .take()
+                .ok_or_else(|| Fault::too_many_transactions(places.most()))?;
+            self.place = Some(place);
+        }
+        Ok(())
+    }
+
     /// Return the transaction timeout of the storage when the open
-    /// transaction passed a vote, or `None`.
+    /// transaction passed a vote and holds its locks, or `None`.
     pub(crate) fn voted_timeout(&self) -> Option<Duration> {
-        if self.open.as_ref().is_some_and(|open| open.voted) {
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.voted && open.txn.is_ok())
+        {
             self.session.storage.transaction_timeout
         } else {
             None
@@ -353,6 +411,9 @@ impl Transaction {
     /// does nothing. A `tpc_begin` of another transaction leaves the open
     /// one as it is: a later call of the other transaction fails, because
     /// it is not the open one.
+    ///
+    /// When the other transactions hold every place, the transaction does
+    /// not begin, and its vote fails with `StorageError`.
     fn tpc_begin(&mut self, args: Args<'_>) -> Result<Value, Fault> {
         let Some(id) = args.values.first() else {
             return Err(args.takes("4 to 6 arguments"));
@@ -417,7 +478,9 @@ impl Transaction {
     /// `StorageTransactionError` (`LockOrder`), and the call takes nothing.
     /// A wait past the lock timeout, or the end of the connection, fails
     /// with `ConflictError`. A call in an open transaction, or of a client
-    /// that registered read-only, fails.
+    /// that registered read-only, fails. The locks hold the thread of the
+    /// session, so the call takes a place, and fails with `StorageError`
+    /// when none is free.
     fn lock_intent(&mut self, args: Args<'_>) -> Result<Value, Fault> {
         let [oids] = args.exactly::<1>()?;
         if self.session.read_only() {
@@ -439,6 +502,7 @@ impl Transaction {
             .iter()
             .map(|oid| u64_of(oid).map(Oid))
             .collect::<Result<Vec<Oid>, Fault>>()?;
+        self.take_place()?;
         let session = &self.session;
         let intents = self.intents.get_or_insert_with(|| {
             let mut intents = IntentLocks::new(Arc::clone(&session.store));
@@ -461,8 +525,9 @@ impl Transaction {
         Ok(Value::Nil)
     }
 
-    /// Return the core transaction that `args` of `tpc_begin` describe.
-    fn begin(&self, args: Args<'_>) -> Result<Txn<Arc<Store>>, Fault> {
+    /// Return the core transaction that `args` of `tpc_begin` describe. It
+    /// holds the thread, so it takes a place.
+    fn begin(&mut self, args: Args<'_>) -> Result<Txn<Arc<Store>>, Fault> {
         if args.values.len() < 4 || args.values.len() > 6 {
             return Err(args.takes("4 to 6 arguments"));
         }
@@ -482,6 +547,7 @@ impl Transaction {
         let user = text_bytes(&args.values[1])?;
         let description = text_bytes(&args.values[2])?;
         let ext = extension::pickle(&args.values[3]).map_err(Fault::type_error)?;
+        self.take_place()?;
         let store = Arc::clone(&self.session.store);
         let mut txn = match args.values.get(4).filter(|tid| !tid.is_nil()) {
             None => Txn::begin(store, &user, &description, &ext),
@@ -761,7 +827,10 @@ impl Transaction {
     /// the undo, as ZEO's server does, and an error there fails the vote.
     fn undoa(&mut self, args: Args<'_>) -> Result<Value, Fault> {
         let [trans_id, id] = args.exactly::<2>()?;
-        self.current(id)?.undos.push(trans_id.clone());
+        let open = self.current(id)?;
+        if open.txn.is_ok() {
+            open.undos.push(trans_id.clone());
+        }
         Ok(Value::Nil)
     }
 
