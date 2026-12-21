@@ -755,7 +755,7 @@ ZConfig keeps a `#` after a value as part of the value, so a comment takes a lin
 | `catalog-memory` | `ZOE_CATALOG_MEMORY` | the bound of the memory of the catalog mirrors of the store, as ZConfig's `byte-size`: `2GB`, `512MB` (ADR 0059, section 6) | `2GB` |
 | `catalog-window-tids` | `ZOE_CATALOG_WINDOW_TIDS` | the newer change sets past which a change set leaves the mirror window, 1 or more | `10000` |
 | `catalog-window-seconds` | `ZOE_CATALOG_WINDOW_SECONDS` | the age past which a change set leaves the mirror window, as ZConfig's `time-interval`: `10m` | `10m` |
-| `catalog-rebase-rows` | `ZOE_CATALOG_REBASE_ROWS` | the rows of the overrides of the last tid past which a mirror rebases | `20000` |
+| `catalog-rebase-rows` | `ZOE_CATALOG_REBASE_ROWS` | the rows of the overrides of the last tid past which a mirror rebases, 1 or more | `20000` |
 | `catalog-wait` | `ZOE_CATALOG_WAIT` | the longest wait of a catalog query for the mirror to reach its snapshot, as ZConfig's `time-interval`: `1s` | `1s` |
 | `encryption-key-file` | `ZOE_ENCRYPTION_KEY_FILE` | a file that holds the wrapping key of an encrypted store (see "Record framing"); a leading `~` is the home directory | none |
 | `encryption-key-command` | `ZOE_ENCRYPTION_KEY_COMMAND` | a command that prints the wrapping key: split on white space, run with no shell, the standard input closed and a timeout of 30 seconds, at each open; it does not go with `encryption-key-file` | none |

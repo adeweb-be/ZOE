@@ -423,6 +423,41 @@ def test_a_bad_value_of_a_catalog_key_raises(tmp_path, line):
         open_stanza(f"path {tmp_path}", line)
 
 
+def rebase_rows_in_the_section(path, rows, monkeypatch):
+    return open_stanza(f"path {path}", f"catalog-rebase-rows {rows}")
+
+
+def rebase_rows_in_the_environment(path, rows, monkeypatch):
+    monkeypatch.setenv("ZOE_CATALOG_REBASE_ROWS", str(rows))
+    return open_stanza(f"path {path}")
+
+
+def rebase_rows_in_the_constructor(path, rows, monkeypatch):
+    import zoe
+
+    return zoe.Storage(str(path), catalog_rebase_rows=rows)
+
+
+@pytest.mark.parametrize(
+    "open_with",
+    [
+        rebase_rows_in_the_section,
+        rebase_rows_in_the_environment,
+        rebase_rows_in_the_constructor,
+    ],
+)
+def test_the_rebase_rows_of_the_catalog_are_1_or_more(tmp_path, monkeypatch, open_with):
+    path = tmp_path / "store"
+    # The reason is the one that `zoe serve` gives.
+    reason = "the catalog rebase rows are 1 or more: 0 would rebase after each commit"
+    with pytest.raises(ValueError, match=reason):
+        open_with(path, 0, monkeypatch)
+    # The refusal comes before the open: it makes no store.
+    assert not path.exists()
+    open_with(path, 1, monkeypatch).close()
+    assert path.exists()
+
+
 @pytest.mark.parametrize(
     "line",
     [
