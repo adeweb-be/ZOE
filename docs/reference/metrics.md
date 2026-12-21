@@ -124,6 +124,7 @@ Some lines that an operator looks for:
 | WARN | `transaction open past transaction-warn` | `duration_ms`, `oids`, and `oid` and `tid` when they are known |
 | WARN | the repair of a store that a writer left open, which holds `repaired the store` | `storage` |
 | ERROR | `the open cut the damaged last entry of the write-ahead log: the commits after previous_tid up to last_tid are lost` | `storage`, `previous_tid`, `last_tid` |
+| WARN | `the fold could not prepare a spare segment of the write-ahead log: the commits go on while the current segment has room`; the store halts when the segment is full and a new one still cannot be created | `error`, `retry_seconds` (the time to the next try) |
 | ERROR | `transaction timeout after the vote: closing the connection` | `seconds` |
 | INFO | `no frame within the idle timeout: closing the connection` | `client` |
 | INFO | `the limit of open files`, or `the limit of open files: raised`, once at the start | `limit`, and `before` when the server raised it |
