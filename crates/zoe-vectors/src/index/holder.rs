@@ -31,13 +31,21 @@
 //!
 //! **A change of the provider.** Each index records the provider of its
 //! vectors: the provider of the live consumer of the follower for its
-//! model and the fingerprint of its policy, read at each load. A put of
-//! another provider drops the index: the backend drops its vectors, the
-//! file of `builtin` goes, and the index drops its cap of pack. While the
-//! index is dropped, a search scores each rid of the prefilter from the
-//! live vectors of the store at the snapshot, as it scores a replaced rid.
-//! When the live consumer has another provider than the index records, the
-//! pass of the follower ended: the index loads again from the store.
+//! model and the fingerprint of its policy, read before each load. With no
+//! such consumer, it is the only provider that the rows of the follower
+//! name for the model. A put of another provider drops the index: the
+//! backend drops its vectors, the file of `builtin` goes, and the index
+//! drops its cap of pack. While the index is dropped, a search scores each
+//! rid of the prefilter from the live vectors of the store at the snapshot,
+//! as it scores a replaced rid. When the live consumer has another provider
+//! than the index records, the pass of the follower ended: the index loads
+//! again from the store.
+//!
+//! While the consumers and the marks of the follower name more than one
+//! provider for the model, the store can hold vectors of each of them. An
+//! index that opens then drops its vectors in place of its load, and an
+//! index that does not load drops too. It loads from the store when the
+//! rows name one provider again and the consumer of the policy is live.
 //!
 //! **The cap of pack.** A writer holds a cap of pack at the tid of each
 //! index while it steps. An index that cannot step drops its cap. After
@@ -107,6 +115,7 @@ use super::{Hints, Hit, IndexError, Prefilter, Text, VectorIndex, Want};
 use super::{key, live, normalize, order};
 use crate::builtin::file::{self, Refused};
 use crate::builtin::{self, Builtin, Way};
+use crate::follower::marks;
 use crate::policy::{self, Policy};
 
 /// The longest time between two steps.
@@ -393,6 +402,9 @@ struct Life {
     pending: RoaringBitmap,
     /// The tid of the newest clear delta that the index holds, 0 for none.
     cleared: u64,
+    /// True from the time that the rows of the follower name more than one
+    /// provider of the model, until the load that comes after it.
+    mixed: bool,
     cap: Option<PackCap>,
     save_due: bool,
     /// The bytes of a build in the background.
@@ -410,7 +422,7 @@ struct Life {
     /// 0 before the first refresh: every row gets its labels again.
     labelled: u64,
     /// The fingerprint of the provider of the vectors of the index. `None`
-    /// when no live consumer of the follower told it at the load.
+    /// when no row of the follower told it before the load.
     provider: Option<u32>,
     /// True after a put of another provider: the index holds no vector
     /// until it loads again from the store.
@@ -1222,6 +1234,7 @@ fn read_policies(shared: &Arc<Shared>, store: &Store) {
                         policy: p,
                         pending: RoaringBitmap::new(),
                         cleared: 0,
+                        mixed: false,
                         cap: None,
                         save_due: false,
                         reserved: 0,
@@ -1323,6 +1336,17 @@ fn load_entries(shared: &Arc<Shared>, store: &Store, target: u64) {
         .filter(|e| e.life().state == IndexState::Loading)
         .cloned()
         .collect();
+    if waiting.is_empty() {
+        return;
+    }
+    let consumers = store.outbox_consumers().unwrap_or_default();
+    waiting.retain(|e| !drop_mixed(shared, e, &consumers));
+    for entry in &waiting {
+        // The provider before the load: a pass that ends during the load
+        // makes the index load again.
+        let mut life = entry.life();
+        life.provider = loaded(&consumers, &entry.id, &life.policy);
+    }
     waiting.sort_by_key(|e| rank(e));
     for entry in waiting {
         if shared.cancel.load(Ordering::Relaxed) || shared.lock().stop {
@@ -1459,10 +1483,14 @@ fn followed(consumers: &[Consumer], id: &IndexId, policy: &Policy) -> Option<u32
     found
 }
 
-/// The provider of the vectors of the index `id` at a load: `followed`
-/// with the consumers of the store.
-fn followed_now(store: &Store, id: &IndexId, policy: &Policy) -> Option<u32> {
-    followed(&store.outbox_consumers().unwrap_or_default(), id, policy)
+/// The provider of the vectors that a load of the index `id` reads: that of
+/// `followed`, else the only provider that the rows of the follower among
+/// `consumers` name for the model, as during its first pass.
+fn loaded(consumers: &[Consumer], id: &IndexId, policy: &Policy) -> Option<u32> {
+    followed(consumers, id, policy).or_else(|| {
+        let providers = marks::providers(consumers, id.catalog, &id.model);
+        providers.first().copied().filter(|_| providers.len() == 1)
+    })
 }
 
 /// Open the index of `entry`: from its file, or from the store at
@@ -1555,13 +1583,11 @@ fn open(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> Resu
                 *held = state;
             }
             let cleared = newest_clear(store, id, tid)?;
-            let provider = followed_now(store, id, &policy);
             {
                 let mut life = entry.life();
                 life.pending = found.pending;
                 life.cleared = cleared;
                 life.stopped = None;
-                life.provider = provider;
             }
             entry.set_pair(Pair {
                 at: tid,
@@ -1609,13 +1635,11 @@ fn open_external(
         (Some(head), None) => {
             let cleared = newest_clear(store, id, head.tid)?;
             let pending = pending_at(shared, store, entry, &policy, head.tid)?;
-            let provider = followed_now(store, id, &policy);
             {
                 let mut life = entry.life();
                 life.pending = pending;
                 life.cleared = cleared;
                 life.stopped = None;
-                life.provider = provider;
                 // The labels in the backend can miss the changes of tokens
                 // before its tid: the first open refreshes every row.
                 life.labelled = life.labelled.min(head.tid);
@@ -1743,6 +1767,7 @@ fn load_from_store(
 ) -> Result<(), Failed> {
     let id = &entry.id;
     let policy = entry.life().policy.clone();
+    let provider = loaded(&store.outbox_consumers().unwrap_or_default(), id, &policy);
     let held = fingerprint(store, id, &policy, 0);
     match &entry.index {
         Index::Builtin(index) => load_builtin(store, id, index, target, held, room)?,
@@ -1754,7 +1779,6 @@ fn load_from_store(
     }
     let pending = pending_at(shared, store, entry, &policy, target)?;
     let cleared = newest_clear(store, id, target)?;
-    let provider = followed_now(store, id, &policy);
     {
         let mut life = entry.life();
         life.pending = pending;
@@ -2258,28 +2282,52 @@ fn refresh(shared: &Shared, entry: &Entry) {
     entry.life().labelled = at;
 }
 
-/// Drop the vectors of the index of `entry` after a put of another
-/// provider than its own. A query that started before the drop ends first.
+/// Drop the index of `entry` while the rows of the follower among
+/// `consumers` name more than one provider of its model: the store can hold
+/// vectors of each of them. The queries read the store until
+/// `follow_provider` loads the index. Tell if the rows name more than one.
+///
+/// A read-only open writes nothing in a backend outside the process, so
+/// such an index stays unavailable.
+fn drop_mixed(shared: &Shared, entry: &Entry, consumers: &[Consumer]) -> bool {
+    let id = &entry.id;
+    if marks::providers(consumers, id.catalog, &id.model).len() < 2
+        || (shared.config.read_only && entry.index.external().is_some())
+    {
+        return false;
+    }
+    if !std::mem::replace(&mut entry.life().mixed, true) {
+        drop_index(shared, entry);
+    }
+    entry.life().state = IndexState::Ready;
+    true
+}
+
+/// Drop the vectors of the index of `entry`, when the store holds vectors of
+/// another provider. A query that started before the drop ends first.
 /// Then each query reads the live vectors of the store, until the index
 /// loads again from the store after the pass of the follower. The index
 /// holds no cap of pack, and its file goes, so an open after a crash loads
 /// from the store.
 fn drop_index(shared: &Shared, entry: &Entry) {
-    tracing::warn!(
-        catalog = format!("{:#x}", entry.id.catalog),
-        index = entry.id.index.as_str(),
-        model = entry.id.model.as_str(),
-        "a put of another provider of the model: the vector index drops its vectors until the \
-         pass of the follower ends, and its queries read the vectors of the store"
-    );
-    {
+    let before = {
         let _pair = entry.pair.write().unwrap_or_else(PoisonError::into_inner);
         let mut life = entry.life();
-        life.dropped = true;
         life.pending.clear();
         life.cap = None;
         life.stopped = None;
         life.save_due = false;
+        std::mem::replace(&mut life.dropped, true)
+    };
+    if !before {
+        tracing::warn!(
+            catalog = format!("{:#x}", entry.id.catalog),
+            index = entry.id.index.as_str(),
+            model = entry.id.model.as_str(),
+            "the store can hold vectors of another provider of the model: the vector index \
+             drops its vectors until the pass of the follower ends, and its queries read the \
+             vectors of the store"
+        );
     }
     if entry.index.builtin().is_some()
         && !shared.config.read_only
@@ -2299,11 +2347,13 @@ fn drop_index(shared: &Shared, entry: &Entry) {
     }
 }
 
-/// Follow the provider of the vectors of the index of `entry`. When the
-/// live consumer of the follower has another provider than the index
-/// records, the pass of the follower for that provider ended: the index
-/// drops its vectors, if it did not yet, and loads again from the store at
-/// `target`. Until the load ends, its queries read the store.
+/// Follow the provider of the vectors of the index of `entry`. While the
+/// rows of the follower name more than one provider, the index is dropped.
+/// When they name one again, or when the live consumer of the follower has
+/// another provider than the index records, the pass of the follower ended:
+/// the index drops its vectors, if it did not yet, and loads again from the
+/// store at `target`. Until the load ends, its queries read the store. So an
+/// index that is unavailable loads again when a pass ends.
 fn follow_provider(
     shared: &Arc<Shared>,
     store: &Store,
@@ -2311,22 +2361,30 @@ fn follow_provider(
     consumers: &[Consumer],
     target: u64,
 ) {
-    let (policy, recorded) = {
+    if drop_mixed(shared, entry, consumers) {
+        return;
+    }
+    let (policy, recorded, mixed) = {
         let life = entry.life();
-        if life.state != IndexState::Ready {
+        if life.state == IndexState::Loading {
             return;
         }
-        (life.policy.clone(), life.provider)
+        (life.policy.clone(), life.provider, life.mixed)
     };
     let Some(now) = followed(consumers, &entry.id, &policy) else {
         return;
     };
     match recorded {
+        _ if mixed => {}
         Some(p) if p == now => return,
         // The first pass of the follower put its vectors through the
-        // drain.
+        // drain. An index that is unavailable did not take them.
         None => {
-            entry.life().provider = Some(now);
+            let mut life = entry.life();
+            life.provider = Some(now);
+            if life.state != IndexState::Ready {
+                life.state = IndexState::Loading;
+            }
             return;
         }
         Some(_) => {}
@@ -2335,11 +2393,17 @@ fn follow_provider(
         catalog = format!("{:#x}", entry.id.catalog),
         index = entry.id.index.as_str(),
         model = entry.id.model.as_str(),
-        "the pass of the follower for another provider ended: the vector index loads again \
-         from the store"
+        "the pass of the follower ended, and the store holds the vectors of one provider: the \
+         vector index loads again from the store"
     );
     if !entry.life().dropped {
         drop_index(shared, entry);
+    }
+    {
+        let mut life = entry.life();
+        life.state = IndexState::Ready;
+        life.provider = Some(now);
+        life.mixed = false;
     }
     let others = used(shared).saturating_sub(entry.index.bytes());
     let room = shared.config.memory.saturating_sub(others);

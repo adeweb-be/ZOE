@@ -256,3 +256,58 @@ The human took the recommendation of each point at the acceptance. The decision 
 5. **The identity of a model id** (section 5). (a) The follower adds a fingerprint of the keys of section 5 (with the sha256 of the model files for the ONNX provider) to the name of its consumer, as ADR 0071 adds the fingerprint of the policy, so a change of the model behind an id starts a pass and the vectors of one id stay of one model (recommended; an amendment of ADR 0071, section 6, that ZOE-399 builds). (b) No record: the start line and the log of the hashes show the model, and the operator gives a new model id to a new model.
 6. **Several providers at once**, for the switch of a model (ADR 0071, section 7). (a) The flat keys give one provider. For several, `<zoe>` takes `<embedding>` subsections, and a `<storage NAME>` section of `<zoe-server>` takes them too; each holds the keys of section 8 without `embed-`, `model` included. The configuration file of `zoe serve` takes `[[storages.NAME.embedding]]` tables, and `[[embedding]]` at the top level for the store of `--path`. `zoe.Storage` takes `embeddings`, a list of dicts with the same keys, `_` for `-`. `zoe://`, the twins and the options give only the flat keys. A store with the flat keys and subsections fails its open (recommended; ZOE-399 builds it, with the switch). (b) One provider for each store in phase 8: a switch of model stops the queries of the vector mode until the new pass ends.
 7. **The stub in the builds.** ZOE-395 puts it behind the feature `testing`. (a) In every build, as the value `stub` of `embed-provider`, logged at WARN (recommended): the Python and Plone tests need it through the keys of the wheel that they build, and its id `stub-<dimension>` never stands for a real model. (b) Only behind the feature `testing`, so a production build cannot give meaningless vectors.
+
+## Amendment (ZOE-450): the marks of a pass
+
+Status: accepted. Card ZOE-450 (#956). It changes no on-disk format, no wire protocol, no public Python API and no key. It amends section 5 and open point 5 (a), ADR 0071, section 6 ("A pass"), and items 1, 2 and 4 of the amendment of ZOE-414 of ADR 0073.
+
+Section 5 asks that the vectors under one model id come from one provider. Open point 5 (a) puts the fingerprint of the provider in the name of the consumer of the follower. That consumer gets its row only when the pass ends, and a vector does not tell its provider. So a pass of a provider B that stopped before its end left vectors of B beside those of the old provider A, and no row told it. After a return to A, the follower found the live consumer of A and stepped from it: the vectors of B stayed, and a query ranked the two. With two dimensions, the load of the index refused the vectors, and the index stayed unavailable after the pass that made them one again. A first pass of A that stopped, then a pass of B, kept the vectors of A in the same way.
+
+**The marks.** A mark names a provider whose vectors the store can hold for one catalog and one model id. It is a consumer of the topic `zoe.vectors` of the outbox, named with the oid of the catalog in 16 hexadecimal digits, `/`, the model id, `/`, and the fingerprint of the provider in 8 hexadecimal digits. No message goes to that topic.
+
+**The order of the writes of a pass:**
+
+1. Before its first write of vectors, the pass writes a mark for each other provider that a row of the follower names for the catalog and the model (a consumer in any state, or a mark), then its own mark, then it unsubscribes its own consumer when it has one. Each is a write with a sync, and the vectors come after them. So a mark is durable before the first vector of its provider. A pass that writes nothing, as when its provider does not answer, leaves no mark.
+2. The puts, with no sync of their own.
+3. The drop of the catalog, then the subscribe of its consumer, with a sync that makes each put before it durable.
+4. The removal of the other rows of the follower for the catalog and the model, consumers and marks, its own mark last.
+
+**The rules of a start:**
+
+- A lane steps only when its consumer is live and is the only row of the follower for the catalog and the model. Else it runs a pass.
+- A pass keeps the vectors that it finds, with the skip and the copy, only when the rows name its own provider alone. Else it embeds every text again. A vector does not tell its provider, so the pass cannot keep those of its own provider alone.
+- A pass that embeds every text again removes the vectors of a text that the provider or the store refuses: they can come from the other provider.
+
+| A crash or a stop | What the next start finds | What it does |
+| --- | --- | --- |
+| before or between the marks | no vector of B | with A, a pass that only reads and removes the marks, or one that embeds every text again when the mark of B stands; with B, a pass that embeds every text again |
+| after the marks, before the consumer of B | the marks of A and B | with A or B, a pass that embeds every text again |
+| after the consumer of B, before the removal of the rows of A | the rows of A and B | with A or B, the same |
+| before the removal of the mark of B | the consumer and the mark of B | with B, a pass that only reads and removes the mark; with A, a pass that embeds every text again |
+| a first pass of A, after its mark | the mark of A | with A, a pass that goes on from the vectors that it finds; with B, a pass that embeds every text again |
+
+**Why it is no change of the format.** `outbox_consumers` is a key space of format 5 with any topic of at most 255 bytes and any name of at most 255. ADR 0071 says that the consumers of the follower in it are not part of the format and need no row of their own. A mark is one more of them.
+
+| | What the marks do there |
+| --- | --- |
+| `zoe backup`, `zoe restore` | a dump holds no consumer, so no mark. A dump taken during a pass restores vectors of both providers, and the pass of the restored store keeps them. ADR 0071, section 10, asks for a new full dump after a pass that follows a change; it also ends this case |
+| pack | the floor of a pack reads the consumers of the feed only, so a mark keeps no transaction row |
+| `outbox-max-age` | the sweep drops a consumer of a topic only for an old message of that topic, so a mark never goes with its age |
+| a fork | its overlay starts with no consumer, so it has no mark of its base. A fork made during a pass keeps the vectors that it finds |
+| a read-only open | the follower does not run. The holder reads the marks and answers from the store; a collection of `qdrant` stays unavailable, as a read-only open does not write it |
+| an older build | it opens the store and does not read the marks. It leaves them, so the next start of this build runs a pass again |
+
+**The queries.** During a pass, and after one that stopped, the rule of ADR 0073 (amendment of ZOE-414, item 3) holds: the index is dropped, and the exact search reads the vectors of the store at the snapshot, old and new, with `lag` past 10,000 rids. The vectors of another dimension than the query vector give no hit. The index now takes this state from the rows of the follower too: when they name more than one provider of the model, an index that opens drops its vectors, and so does one that did not load. When the pass ends and the rows name one provider, the index loads from the store. So an unavailable index loads again at the end of a pass, and a return to A, whose fingerprint the index can hold already, loads it too. At a load with no live consumer, the index records the provider of the mark of the first pass.
+
+**Limits.**
+
+- A pass that an older build stopped left no mark. `zoe catalog rebuild-vectors` with the `embed-*` options embeds every text again. The same command repairs a restore and a fork of the two cases above.
+- The vectors of a text delta that is not live stay those of the old provider until a pack removes the delta: a query as of an old tid can read them, as before.
+
+**Alternatives.**
+
+- **A row in `meta`, a byte in the frame of a vector or a key space of the marks.** Each is a change of the format. Not needed.
+- **The state or the position of the consumer of the provider.** A live consumer holds the floor of a pack, a dropped one tells a sweep, and any row under that name tells an older build that the provider has a position. Not taken.
+- **A key in the namespace `zoe.vectors`.** It holds the policies, one for each catalog, and a write of it is a transaction of the store that each reader of the policies follows. Not taken.
+- **The removal of every vector of A before the first one of B.** The store never holds two providers, and a pass that stopped can go on. But the queries have no vector until the pass puts them, against item 3 of the amendment of ZOE-414. Not taken.
+- **`unavailable` until the pass ends.** The vectors would never rank across two providers. The amendment of ZOE-414 chose the search of the store during a pass. Not taken.
