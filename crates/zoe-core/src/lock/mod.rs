@@ -43,11 +43,19 @@
 //! store holds the last commit of the oid (`settle`). Until then, only an
 //! exclusive request takes the lock, and the call that takes it gets the
 //! hand-off.
+//!
+//! Each lock keeps its holder: the transaction, or the owner of intent
+//! locks, that took it (`LockHolder`). A hand-off gives the lock to the
+//! holder of the request at the head of the queue, and `adopt` gives the
+//! intent locks of an owner to the transaction that adopts them. `read`
+//! copies the locks with their holders under the mutex, and does the rest
+//! of its work without it.
 
 mod handoff;
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
@@ -151,9 +159,41 @@ pub(crate) enum Mode {
     Intent,
 }
 
+/// The holder of locks in the lock table of a store: one transaction, or
+/// one owner of intent locks. Each `Txn` and each `IntentLocks` of a store
+/// has its own holder, which `Txn::lock_holder` and
+/// `IntentLocks::lock_holder` give. A transaction that adopts intent locks
+/// becomes their holder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LockHolder(NonZeroU64);
+
+/// The kind of a lock in the lock table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LockKind {
+    /// The lock of an oid that the transaction reads as current. Other
+    /// shared locks can hold the oid at the same time.
+    Shared,
+    /// The lock of an oid that the transaction writes, or an intent lock.
+    /// No other lock holds the oid at the same time.
+    Exclusive,
+}
+
+/// One lock of the lock table, as `Store::lock_table` copies it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HeldLock {
+    /// The locked oid.
+    pub oid: Oid,
+    /// The kind of the lock.
+    pub kind: LockKind,
+    /// The transaction or the owner of intent locks that holds it.
+    pub holder: LockHolder,
+}
+
 /// A request that waits in the queue of an oid.
 struct Queued {
     mode: Mode,
+    /// The holder of the request. It holds the lock after the grant.
+    holder: LockHolder,
     /// The thread of the request waits on this waiter. The pointer also
     /// identifies the request in the queue.
     wake: Arc<dyn Waiter>,
@@ -176,11 +216,79 @@ fn wake_all(woken: Woken) {
     }
 }
 
+/// The holders of the lock of one oid. Only a shared lock has more than
+/// one holder. The first holder is inline, so a lock with one holder
+/// allocates nothing.
+#[derive(Debug, Default)]
+struct Holders {
+    /// The holder, or the first shared holder. `None` when no request
+    /// holds the lock: `others` is then empty.
+    first: Option<LockHolder>,
+    /// The other shared holders.
+    others: Vec<LockHolder>,
+}
+
+impl Holders {
+    /// Return the number of holds.
+    fn len(&self) -> usize {
+        usize::from(self.first.is_some()) + self.others.len()
+    }
+
+    /// Tell if no request holds the lock.
+    fn is_empty(&self) -> bool {
+        self.first.is_none()
+    }
+
+    fn add(&mut self, holder: LockHolder) {
+        if self.first.is_none() {
+            self.first = Some(holder);
+        } else {
+            self.others.push(holder);
+        }
+    }
+
+    /// Remove one hold of `holder`. Each release names the holder of the
+    /// lock. If no hold has that holder, the call removes another hold, so
+    /// the number of holds still goes down by one.
+    fn remove(&mut self, holder: LockHolder) {
+        if self.first == Some(holder) {
+            self.first = self.others.pop();
+        } else if let Some(index) = self.others.iter().position(|&other| other == holder) {
+            self.others.swap_remove(index);
+        } else {
+            debug_assert!(false, "a release by {holder:?}, which holds no lock");
+            if self.others.pop().is_none() {
+                self.first = None;
+            }
+        }
+    }
+
+    /// Make `to` the holder of one hold of `from`. Return false when no
+    /// hold has the holder `from`.
+    fn replace(&mut self, from: LockHolder, to: LockHolder) -> bool {
+        let found = std::iter::once(&mut self.first)
+            .flatten()
+            .chain(self.others.iter_mut())
+            .find(|holder| **holder == from);
+        match found {
+            Some(holder) => {
+                *holder = to;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = LockHolder> + '_ {
+        self.first.into_iter().chain(self.others.iter().copied())
+    }
+}
+
 /// The lock state of one oid.
 #[derive(Default)]
 struct Entry {
-    /// The number of requests that hold the lock.
-    holders: usize,
+    /// The requests that hold the lock.
+    holders: Holders,
     /// True when the holder holds the lock in exclusive mode.
     exclusive: bool,
     /// The hand-off of the commit in flight that writes the last state of
@@ -208,8 +316,8 @@ impl Entry {
     /// does not hold the last commit of the oid yet.
     fn admits(&self, mode: Mode) -> bool {
         match mode {
-            Mode::Exclusive => self.holders == 0,
-            Mode::Intent | Mode::Shared if self.holders == 0 => self.committing.is_none(),
+            Mode::Exclusive => self.holders.is_empty(),
+            Mode::Intent | Mode::Shared if self.holders.is_empty() => self.committing.is_none(),
             Mode::Intent => false,
             Mode::Shared => !self.exclusive,
         }
@@ -222,8 +330,8 @@ impl Entry {
             .flatten()
     }
 
-    fn take(&mut self, mode: Mode) {
-        self.holders += 1;
+    fn take(&mut self, mode: Mode, holder: LockHolder) {
+        self.holders.add(holder);
         self.exclusive = mode != Mode::Shared;
     }
 
@@ -237,7 +345,7 @@ impl Entry {
             .is_some_and(|head| self.admits(head.mode))
         {
             if let Some(head) = self.queue.pop_front() {
-                self.take(head.mode);
+                self.take(head.mode, head.holder);
                 woken.push(head.wake);
             }
         }
@@ -250,7 +358,7 @@ impl Entry {
     }
 
     fn is_unused(&self) -> bool {
-        self.holders == 0 && self.queue.is_empty() && self.committing.is_none()
+        self.holders.is_empty() && self.queue.is_empty() && self.committing.is_none()
     }
 }
 
@@ -283,12 +391,12 @@ impl Table {
         }
     }
 
-    /// Release one hold on each lock of `held`, and grant each lock to
-    /// the waiters that it admits. Add these waiters to `woken`.
-    fn release(&mut self, held: &[Held], woken: &mut Woken) {
+    /// Release the hold of `holder` on each lock of `held`, and grant each
+    /// lock to the waiters that it admits. Add these waiters to `woken`.
+    fn release(&mut self, holder: LockHolder, held: &[Held], woken: &mut Woken) {
         for &Held { oid, .. } in held {
             if let Some(entry) = self.entries.get_mut(&oid) {
-                entry.holders -= 1;
+                entry.holders.remove(holder);
                 entry.grant(woken);
                 if entry.is_unused() {
                     self.entries.remove(&oid);
@@ -302,6 +410,8 @@ impl Table {
 #[derive(Debug, Default)]
 pub(crate) struct LockManager {
     table: Mutex<Table>,
+    /// The number of the last holder that `holder` gave.
+    holders: AtomicU64,
 }
 
 /// A lock that a call took: its oid, and the time on the store clock when
@@ -315,6 +425,8 @@ pub(crate) struct Held {
 /// The locks that one `acquire` call took. Dropping it releases them.
 pub(crate) struct Locks<'m> {
     manager: &'m LockManager,
+    /// The holder of the locks.
+    holder: LockHolder,
     held: Vec<Held>,
     /// The locks that came with a hand-off.
     handoffs: Vec<(Oid, Arc<Handoff>)>,
@@ -334,7 +446,7 @@ impl std::fmt::Debug for Locks<'_> {
 
 impl Drop for Locks<'_> {
     fn drop(&mut self) {
-        self.manager.release(&self.held);
+        self.manager.release(self.holder, &self.held);
     }
 }
 
@@ -371,6 +483,7 @@ pub(crate) struct Refused {
 /// queue, or releases the lock that a grant gave to it.
 struct InQueue<'a> {
     manager: &'a LockManager,
+    holder: LockHolder,
     oid: Oid,
     wake: &'a Arc<dyn Waiter>,
     armed: bool,
@@ -390,7 +503,7 @@ impl Drop for InQueue<'_> {
                 oid: self.oid,
                 since: SystemTime::UNIX_EPOCH,
             };
-            table.release(&[held], &mut woken);
+            table.release(self.holder, &[held], &mut woken);
         }
         drop(table);
         wake_all(woken);
@@ -400,6 +513,12 @@ impl Drop for InQueue<'_> {
 impl LockManager {
     fn table(&self) -> MutexGuard<'_, Table> {
         crate::lock(&self.table)
+    }
+
+    /// Return a new holder of locks. The call takes no mutex.
+    pub(crate) fn holder(&self) -> LockHolder {
+        let number = self.holders.fetch_add(1, Ordering::Relaxed);
+        LockHolder(NonZeroU64::MIN.saturating_add(number))
     }
 
     /// Lock each oid of `requests` in its mode.
@@ -415,6 +534,8 @@ impl LockManager {
     /// Each lock keeps the time of `clock` when the call took it. The call
     /// reads `clock` at its start and after each wait, without the mutex.
     /// It gets a waiter from `clock` only when it must wait.
+    ///
+    /// The locks have the holder `tests::HOLDER`.
     #[cfg(test)]
     pub(crate) fn acquire(
         &self,
@@ -422,16 +543,18 @@ impl LockManager {
         timeout: Duration,
         clock: &dyn Clock,
     ) -> Result<Locks<'_>, Refused> {
-        self.acquire_cancellable(requests, timeout, clock, None)
+        self.acquire_cancellable(tests::HOLDER, requests, timeout, clock, None)
     }
 
-    /// Lock each oid of `requests` as `acquire` does. A `cancel` ends the
-    /// wait as the timeout does: the call leaves the queue, releases the
-    /// locks that it took and fails with `Conflict` on the oid that it
-    /// waits for. A call that must wait after the cancel fails at once. A
-    /// call that does not wait takes its locks also after a cancel.
+    /// Lock each oid of `requests` for `holder`, as `acquire` does. A
+    /// `cancel` ends the wait as the timeout does: the call leaves the
+    /// queue, releases the locks that it took and fails with `Conflict` on
+    /// the oid that it waits for. A call that must wait after the cancel
+    /// fails at once. A call that does not wait takes its locks also after
+    /// a cancel.
     pub(crate) fn acquire_cancellable(
         &self,
+        holder: LockHolder,
         requests: &[(Oid, Mode)],
         timeout: Duration,
         clock: &dyn Clock,
@@ -447,6 +570,7 @@ impl LockManager {
         let mut since = clock.now();
         let mut locks = Locks {
             manager: self,
+            holder,
             held: Vec::with_capacity(requests.len()),
             handoffs: Vec::new(),
             deadline,
@@ -465,7 +589,7 @@ impl LockManager {
             let entry = table.entries.entry(oid).or_default();
             let free = entry.queue.is_empty() && entry.admits(mode);
             if free {
-                entry.take(mode);
+                entry.take(mode, holder);
                 if let Some(handoff) = entry.handoff(mode) {
                     locks.handoffs.push((oid, handoff));
                 }
@@ -483,7 +607,7 @@ impl LockManager {
                 // A call that must wait after a cancel fails at once.
                 if cancelled() {
                     let mut woken = Woken::new();
-                    table.release(&locks.held, &mut woken);
+                    table.release(holder, &locks.held, &mut woken);
                     drop(table);
                     wake_all(woken);
                     return Err(Refused {
@@ -493,12 +617,14 @@ impl LockManager {
                 }
                 entry.queue.push_back(Queued {
                     mode,
+                    holder,
                     wake: Arc::clone(&wake),
                 });
                 // If the clock panics, the guard takes the request out of
                 // the queue, or gives back the lock that it got.
                 let mut queued = InQueue {
                     manager: self,
+                    holder,
                     oid,
                     wake: &wake,
                     armed: true,
@@ -530,7 +656,7 @@ impl LockManager {
                         queued.armed = false;
                         let mut woken = Woken::new();
                         table.withdraw(oid, &wake, &mut woken);
-                        table.release(&locks.held, &mut woken);
+                        table.release(holder, &locks.held, &mut woken);
                         drop(table);
                         wake_all(woken);
                         return Err(Refused {
@@ -559,14 +685,69 @@ impl LockManager {
         Ok(locks)
     }
 
-    /// Release one hold on each lock of `held`. `held` must come from
-    /// `Locks::keep`.
-    pub(crate) fn release(&self, held: &[Held]) {
+    /// Release the hold of `holder` on each lock of `held`. `held` must
+    /// come from `Locks::keep` of a call for `holder`, or from `adopt` to
+    /// `holder`.
+    pub(crate) fn release(&self, holder: LockHolder, held: &[Held]) {
         if !held.is_empty() {
             let mut woken = Woken::new();
-            self.table().release(held, &mut woken);
+            self.table().release(holder, held, &mut woken);
             wake_all(woken);
         }
+    }
+
+    /// Make `to` the holder of each lock of `held`, which `from` holds.
+    /// The locks stay held: no request gets or loses a lock, and no waiter
+    /// wakes.
+    pub(crate) fn adopt(&self, held: &[Held], from: LockHolder, to: LockHolder) {
+        if held.is_empty() || from == to {
+            return;
+        }
+        let mut table = self.table();
+        for lock in held {
+            let replaced = table
+                .entries
+                .get_mut(&lock.oid)
+                .is_some_and(|entry| entry.holders.replace(from, to));
+            debug_assert!(replaced, "{from:?} holds no lock of {:?}", lock.oid);
+        }
+    }
+
+    /// Return a copy of each lock that a request holds, with its kind and
+    /// its holder, in oid order, then in the order of the holders. With
+    /// `holder`, return only the locks of that holder.
+    ///
+    /// The call holds the mutex of the lock table only while it copies the
+    /// entries. It sorts the copy after it releases the mutex. A request
+    /// that waits holds no lock of its oid, so the copy does not show it.
+    pub(crate) fn read(&self, holder: Option<LockHolder>) -> Vec<HeldLock> {
+        let mut locks = {
+            let table = self.table();
+            let mut locks = Vec::with_capacity(if holder.is_some() {
+                0
+            } else {
+                table.entries.len()
+            });
+            for (&oid, entry) in &table.entries {
+                let kind = if entry.exclusive {
+                    LockKind::Exclusive
+                } else {
+                    LockKind::Shared
+                };
+                for held in entry.holders.iter() {
+                    if holder.is_none_or(|holder| holder == held) {
+                        locks.push(HeldLock {
+                            oid,
+                            kind,
+                            holder: held,
+                        });
+                    }
+                }
+            }
+            locks
+        };
+        locks.sort_unstable_by_key(|lock| (lock.oid, lock.holder));
+        locks
     }
 
     /// Take the exclusive lock of `oid` only when it is free: no request
@@ -578,7 +759,12 @@ impl LockManager {
     /// passes a request that waits. A free lock without a hand-off means
     /// that the store holds the last commit of `oid`. The lock keeps the
     /// time of `clock`, which the call reads without the mutex.
-    pub(crate) fn try_exclusive(&self, oid: Oid, clock: &dyn Clock) -> Option<Held> {
+    pub(crate) fn try_exclusive(
+        &self,
+        oid: Oid,
+        holder: LockHolder,
+        clock: &dyn Clock,
+    ) -> Option<Held> {
         let since = clock.now();
         let mut table = self.table();
         if table
@@ -588,7 +774,11 @@ impl LockManager {
         {
             return None;
         }
-        table.entries.entry(oid).or_default().take(Mode::Exclusive);
+        table
+            .entries
+            .entry(oid)
+            .or_default()
+            .take(Mode::Exclusive, holder);
         Some(Held { oid, since })
     }
 
@@ -635,14 +825,15 @@ impl LockManager {
             let Some(index) = held.iter().position(|lock| lock.oid == oid) else {
                 continue;
             };
-            if !(exclusive_head && entry.exclusive && entry.holders == 1) {
+            if !(exclusive_head && entry.exclusive && entry.holders.len() == 1) {
                 continue;
             }
-            // The hold passes to the head of the queue: the count of the
-            // holders stays 1.
+            // The hold passes to the head of the queue: the head becomes the
+            // one holder.
             let Some(head) = entry.queue.pop_front() else {
                 continue;
             };
+            entry.holders.first = Some(head.holder);
             entry.committing = Some(Arc::clone(&handoff));
             woken.push(head.wake);
             handed.push((held.swap_remove(index), handoff));
@@ -716,6 +907,10 @@ mod tests {
 
     /// A timeout that no test reaches when the code is correct.
     const LONG: Duration = Duration::from_secs(10);
+
+    /// The holder of the locks of `LockManager::acquire`. No holder that
+    /// `LockManager::holder` gives in a test is equal to it.
+    pub(super) const HOLDER: LockHolder = LockHolder(NonZeroU64::MAX);
 
     /// Wait until `count` requests wait for `oid`.
     fn until_waiting(locks: &LockManager, oid: Oid, count: usize) {
@@ -840,7 +1035,7 @@ mod tests {
         drop(held);
         let kept = waiting.join().unwrap().unwrap();
         assert_eq!(*wakes.lock().unwrap(), [true]);
-        locks.release(&kept);
+        locks.release(HOLDER, &kept);
         assert!(locks.is_empty());
     }
 
@@ -893,7 +1088,7 @@ mod tests {
         let oids: Vec<_> = held.iter().map(|lock| lock.oid).collect();
         assert_eq!(oids, [Oid(1), Oid(2)]);
         assert!(!locks.is_empty());
-        locks.release(&held);
+        locks.release(HOLDER, &held);
         assert!(locks.is_empty());
     }
 
@@ -926,7 +1121,7 @@ mod tests {
                     Held { oid: Oid(2), since }
                 ]
             );
-            locks.release(&held);
+            locks.release(HOLDER, &held);
         });
         assert!(locks.is_empty());
     }
@@ -1238,6 +1433,7 @@ mod tests {
                 let start = Instant::now();
                 let refused = locks
                     .acquire_cancellable(
+                        HOLDER,
                         &[(Oid(1), Exclusive), (Oid(2), Exclusive)],
                         LONG,
                         &SystemClock,
@@ -1273,6 +1469,7 @@ mod tests {
         let start = Instant::now();
         let refused = locks
             .acquire_cancellable(
+                HOLDER,
                 &[(Oid(1), Exclusive), (Oid(2), Exclusive)],
                 LONG,
                 &SystemClock,
@@ -1294,19 +1491,31 @@ mod tests {
         let cancel = LockCancel::new();
         cancel.cancel();
         let held = locks
-            .acquire_cancellable(&[(Oid(1), Exclusive)], LONG, &SystemClock, Some(&cancel))
+            .acquire_cancellable(
+                HOLDER,
+                &[(Oid(1), Exclusive)],
+                LONG,
+                &SystemClock,
+                Some(&cancel),
+            )
             .unwrap();
         // A call that has its locks keeps them after a cancel.
         let other = LockCancel::new();
         let kept = locks
-            .acquire_cancellable(&[(Oid(2), Shared)], LONG, &SystemClock, Some(&other))
+            .acquire_cancellable(
+                HOLDER,
+                &[(Oid(2), Shared)],
+                LONG,
+                &SystemClock,
+                Some(&other),
+            )
             .unwrap()
             .keep();
         other.cancel();
         assert_eq!(locks.waiting(Oid(1)), 0);
         drop(held);
         assert!(!locks.is_empty());
-        locks.release(&kept);
+        locks.release(HOLDER, &kept);
         assert!(locks.is_empty());
     }
 
@@ -1323,6 +1532,7 @@ mod tests {
                     scope.spawn(|| {
                         locks
                             .acquire_cancellable(
+                                HOLDER,
                                 &[(Oid(1), Shared)],
                                 LONG,
                                 &SystemClock,
@@ -1397,7 +1607,7 @@ mod tests {
             assert_eq!(oids, [Oid(2), Oid(3)]);
             let (owned, handoffs) = owner.join().unwrap();
             assert!(Arc::ptr_eq(&handoffs[0].1, &first));
-            locks.release(&owned);
+            locks.release(HOLDER, &owned);
             // The commit is in flight: a shared request waits, and the next
             // exclusive request takes the lock with the hand-off.
             let refused = locks
@@ -1416,11 +1626,11 @@ mod tests {
                 .unwrap();
             assert!(free.handoffs.is_empty());
             drop(free);
-            locks.release(&held);
+            locks.release(HOLDER, &held);
             reader
                 .join()
                 .unwrap()
-                .map(|kept| locks.release(&kept))
+                .map(|kept| locks.release(HOLDER, &kept))
                 .unwrap();
         });
         assert!(locks.is_empty());
@@ -1459,7 +1669,7 @@ mod tests {
             assert!(Arc::ptr_eq(&handoffs[0].1, &later));
             // The end of the first commit leaves the later hand-off.
             locks.settle(handed.iter().map(|(lock, handoff)| (lock.oid, handoff)));
-            locks.release(&taken);
+            locks.release(HOLDER, &taken);
             let refused = locks
                 .acquire(&[(Oid(1), Shared)], Duration::ZERO, &SystemClock)
                 .map_err(|refused| refused.error);
@@ -1477,7 +1687,7 @@ mod tests {
                     .map(|(lock, handoff)| (lock.oid, handoff)),
             );
             let kept = reader.join().unwrap().unwrap();
-            locks.release(&kept);
+            locks.release(HOLDER, &kept);
         });
         assert!(locks.is_empty());
     }
@@ -1538,21 +1748,179 @@ mod tests {
         assert!(locks.is_empty());
     }
 
+    /// Return a lock of a read.
+    fn lock(oid: u64, kind: LockKind, holder: LockHolder) -> HeldLock {
+        HeldLock {
+            oid: Oid(oid),
+            kind,
+            holder,
+        }
+    }
+
+    #[test]
+    fn the_read_gives_each_lock_with_its_kind_and_its_holder() {
+        let locks = LockManager::default();
+        let (one, two) = (locks.holder(), locks.holder());
+        assert_ne!(one, two);
+        let first = locks
+            .acquire_cancellable(
+                one,
+                &[(Oid(1), Exclusive), (Oid(2), Shared)],
+                Duration::ZERO,
+                &SystemClock,
+                None,
+            )
+            .unwrap()
+            .keep();
+        let second = locks
+            .acquire_cancellable(two, &[(Oid(2), Shared)], Duration::ZERO, &SystemClock, None)
+            .unwrap();
+        assert_eq!(
+            locks.read(None),
+            [
+                lock(1, LockKind::Exclusive, one),
+                lock(2, LockKind::Shared, one),
+                lock(2, LockKind::Shared, two),
+            ]
+        );
+        assert_eq!(locks.read(Some(two)), [lock(2, LockKind::Shared, two)]);
+        // The release of one shared holder keeps the other one.
+        locks.release(one, &first);
+        assert_eq!(locks.read(None), [lock(2, LockKind::Shared, two)]);
+        drop(second);
+        assert_eq!(locks.read(None), []);
+        assert!(locks.is_empty());
+    }
+
+    #[test]
+    fn a_grant_gives_the_lock_to_the_holder_of_the_waiter() {
+        let locks = LockManager::default();
+        let (one, two) = (locks.holder(), locks.holder());
+        let first = locks
+            .acquire_cancellable(
+                one,
+                &[(Oid(1), Exclusive)],
+                Duration::ZERO,
+                &SystemClock,
+                None,
+            )
+            .unwrap();
+        thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                locks
+                    .acquire_cancellable(two, &[(Oid(1), Shared)], LONG, &SystemClock, None)
+                    .map(Locks::keep)
+                    .map_err(|refused| refused.error)
+            });
+            until_waiting(&locks, Oid(1), 1);
+            // A request that waits holds no lock.
+            assert_eq!(locks.read(Some(two)), []);
+            drop(first);
+            let kept = waiter.join().unwrap().unwrap();
+            assert_eq!(locks.read(None), [lock(1, LockKind::Shared, two)]);
+            locks.release(two, &kept);
+        });
+        assert!(locks.is_empty());
+    }
+
+    #[test]
+    fn a_hand_off_gives_the_lock_to_the_holder_at_the_head() {
+        let locks = LockManager::default();
+        let (one, two) = (locks.holder(), locks.holder());
+        let mut held = locks
+            .acquire_cancellable(
+                one,
+                &[(Oid(1), Exclusive)],
+                Duration::ZERO,
+                &SystemClock,
+                None,
+            )
+            .unwrap()
+            .keep();
+        let handoff = handoff();
+        thread::scope(|scope| {
+            let owner = scope.spawn(|| {
+                locks
+                    .acquire_cancellable(two, &[(Oid(1), Exclusive)], LONG, &SystemClock, None)
+                    .unwrap()
+                    .keep()
+            });
+            until_waiting(&locks, Oid(1), 1);
+            let handed = locks.hand_off(vec![(Oid(1), Arc::clone(&handoff))], &mut held);
+            assert!(held.is_empty());
+            let owned = owner.join().unwrap();
+            assert_eq!(locks.read(None), [lock(1, LockKind::Exclusive, two)]);
+            locks.release(two, &owned);
+            // The entry keeps the hand-off, and no request holds the lock.
+            assert_eq!(locks.read(None), []);
+            locks.settle(handed.iter().map(|(lock, handoff)| (lock.oid, handoff)));
+        });
+        assert!(locks.is_empty());
+    }
+
+    #[test]
+    fn adopt_gives_the_locks_to_another_holder() {
+        let locks = LockManager::default();
+        let (owner, txn) = (locks.holder(), locks.holder());
+        let held = locks
+            .acquire_cancellable(
+                owner,
+                &[(Oid(1), Mode::Intent), (Oid(2), Mode::Intent)],
+                Duration::ZERO,
+                &SystemClock,
+                None,
+            )
+            .unwrap()
+            .keep();
+        assert_eq!(
+            locks.read(Some(owner)),
+            [
+                lock(1, LockKind::Exclusive, owner),
+                lock(2, LockKind::Exclusive, owner),
+            ]
+        );
+        locks.adopt(&held, owner, txn);
+        assert_eq!(locks.read(Some(owner)), []);
+        assert_eq!(
+            locks.read(None),
+            [
+                lock(1, LockKind::Exclusive, txn),
+                lock(2, LockKind::Exclusive, txn),
+            ]
+        );
+        locks.release(txn, &held);
+        assert!(locks.is_empty());
+    }
+
+    #[test]
+    fn try_exclusive_takes_the_lock_for_its_holder() {
+        let locks = LockManager::default();
+        let holder = locks.holder();
+        let held = locks
+            .try_exclusive(Oid(3), holder, &SystemClock)
+            .expect("a free lock");
+        assert_eq!(locks.read(None), [lock(3, LockKind::Exclusive, holder)]);
+        locks.release(holder, &[held]);
+        assert!(locks.is_empty());
+    }
+
     #[test]
     fn try_exclusive_takes_a_free_lock_only() {
         let locks = LockManager::default();
         let clock = SystemClock;
-        let held = locks.try_exclusive(Oid(5), &clock).expect("a free lock");
+        let held = locks
+            .try_exclusive(Oid(5), HOLDER, &clock)
+            .expect("a free lock");
         assert_eq!(held.oid, Oid(5));
         // A held lock is not free, in either mode.
-        assert!(locks.try_exclusive(Oid(5), &clock).is_none());
+        assert!(locks.try_exclusive(Oid(5), HOLDER, &clock).is_none());
         let shared = locks
             .acquire(&[(Oid(6), Shared)], LONG, &clock)
             .unwrap()
             .keep();
-        assert!(locks.try_exclusive(Oid(6), &clock).is_none());
-        locks.release(&[held]);
-        locks.release(&shared);
+        assert!(locks.try_exclusive(Oid(6), HOLDER, &clock).is_none());
+        locks.release(HOLDER, &[held]);
+        locks.release(HOLDER, &shared);
         assert!(locks.is_empty());
     }
 
@@ -1571,12 +1939,12 @@ mod tests {
                     .acquire(&[(Oid(7), Exclusive)], LONG, &SystemClock)
                     .unwrap()
                     .keep();
-                locks.release(&held);
+                locks.release(HOLDER, &held);
             })
         };
         until_waiting(&locks, Oid(7), 1);
-        assert!(locks.try_exclusive(Oid(7), &clock).is_none());
-        locks.release(&first);
+        assert!(locks.try_exclusive(Oid(7), HOLDER, &clock).is_none());
+        locks.release(HOLDER, &first);
         waiter.join().unwrap();
         assert!(locks.is_empty());
     }
@@ -1600,7 +1968,7 @@ mod tests {
                 let held = got.keep();
                 // The new owner releases before the holder is durable: the
                 // entry keeps the hand-off.
-                locks.release(&held);
+                locks.release(HOLDER, &held);
                 sender.send(handoffs).unwrap();
             })
         };
@@ -1615,10 +1983,12 @@ mod tests {
         assert_eq!(receiver.recv().unwrap().len(), 1);
         // No request holds the lock, but the store may not hold the last
         // commit of the oid yet.
-        assert!(locks.try_exclusive(Oid(8), &clock).is_none());
+        assert!(locks.try_exclusive(Oid(8), HOLDER, &clock).is_none());
         locks.settle([(Oid(8), &handoff)]);
-        let held = locks.try_exclusive(Oid(8), &clock).expect("a settled lock");
-        locks.release(&[held]);
+        let held = locks
+            .try_exclusive(Oid(8), HOLDER, &clock)
+            .expect("a settled lock");
+        locks.release(HOLDER, &[held]);
         assert!(locks.is_empty());
     }
 }

@@ -369,11 +369,6 @@ impl Transaction {
                 }
             }
             // The transaction adopts the intent locks of the session.
-            let adopted = self
-                .intents
-                .as_ref()
-                .map(IntentLocks::oids)
-                .unwrap_or_default();
             if let (Ok(begun), Some(intents)) = (&mut txn, self.intents.as_mut())
                 && let Err(error) = begun.adopt_intents(intents)
             {
@@ -386,10 +381,8 @@ impl Transaction {
             {
                 intents.release();
             }
-            let mut showing = self.session.show_transaction();
-            if let (Ok(_), Some(showing)) = (&txn, showing.as_mut()) {
-                showing.adopted(adopted);
-            }
+            let holder = txn.as_ref().ok().map(Txn::lock_holder);
+            let showing = self.session.show_transaction(holder);
             let storage = &self.session.storage;
             let notes = match (&storage.conflict_log, &txn) {
                 (Some(log), Ok(_)) => {
@@ -607,9 +600,6 @@ impl Transaction {
         });
         if let (Some((oid, serial)), Some(notes)) = (noted, open.notes.as_deref_mut()) {
             notes.read_current(oid, serial);
-        }
-        if let (Some((oid, _)), Some(showing)) = (noted, open.showing.as_mut()) {
-            showing.read_current(oid);
         }
         Ok(Value::Nil)
     }

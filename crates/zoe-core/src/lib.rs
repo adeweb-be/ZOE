@@ -53,7 +53,7 @@ pub use kv::{
     DurableRow, Flavour, KvCheck, KvFinding, MAX_TTL_SECONDS, SCAN_BYTES, SCAN_LIMIT,
     SWEEP_INTERVAL, SWEEP_LIMIT, Swept,
 };
-pub use lock::LockCancel;
+pub use lock::{HeldLock, LockCancel, LockHolder, LockKind};
 pub use mark::{KeptRevision, MAX_OWNER_LEN, Mark, MarkCheck, MarkFinding, RestoredKept};
 pub use merge::{Mode, Reason, Resolution, Resolved, StructuralMerges};
 pub use outbox::{

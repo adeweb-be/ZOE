@@ -25,14 +25,17 @@ fn state(storage: &NamedStorage) -> Option<&'static str> {
     clients[0].transaction().map(status::Shown::state)
 }
 
-/// Return the locks of the only connection of `storage`.
+/// Return the locks of the voted transaction of the only connection of
+/// `storage`, as `/admin/locks` joins the lock table of the core with the
+/// table of the clients, or `None` without a voted transaction.
 fn locks(storage: &NamedStorage) -> Option<Vec<(Oid, Mode)>> {
+    let held = storage.store.lock_table();
     let clients = table(storage);
     assert_eq!(clients.len(), 1);
-    clients[0]
-        .transaction()
-        .and_then(status::Shown::locks)
-        .map(|(_, oids)| oids.to_vec())
+    clients[0].transaction().and_then(status::Shown::voted)?;
+    let (locks, count) = status::voted_locks(&held, &clients, usize::MAX);
+    assert_eq!(locks.len(), count);
+    Some(locks.iter().map(|lock| (lock.oid, lock.mode)).collect())
 }
 
 /// Return a registered connection of `storage` with the peer `peer`.

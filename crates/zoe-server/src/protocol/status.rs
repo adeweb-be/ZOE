@@ -12,16 +12,17 @@
 //!
 //! The counters also hold the table of the registered connections of the
 //! storage ([`Clients`]), which the admin calls `/admin/clients` and
-//! `/admin/locks` read.
+//! `/admin/locks` read. `/admin/locks` joins the table with a copy of the
+//! lock table of the core ([`voted_locks`]).
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::SystemTime;
 
 use rmpv::Value;
-use zoe_core::{Oid, Tid};
+use zoe_core::{HeldLock, LockHolder, LockKind, Oid, Tid};
 
 use super::clock;
 
@@ -112,7 +113,8 @@ impl Stats {
 ///
 /// `register` adds a slot ([`Clients::add`]), and the end of the session
 /// takes it out. `set_client_label` and `tpc_begin` change the slot under
-/// its own mutex. The thread of the transaction then sets the cells of
+/// its own mutex. `tpc_begin` keeps with the transaction the holder of the
+/// locks of its core transaction (`Txn::lock_holder`). The thread of the transaction then sets the cells of
 /// the transaction ([`Shown`]): a vote and a finish set an atomic and a
 /// `OnceLock` only, and take no mutex. A read takes the mutex of the table
 /// to copy its pointers, then the mutex of each slot to copy the label and
@@ -167,21 +169,14 @@ const ENDED: u8 = 3;
 pub(crate) struct Shown {
     /// The time of `tpc_begin`.
     since: SystemTime,
+    /// The holder of the locks of the core transaction, or `None` for a
+    /// transaction that did not begin in the core.
+    holder: Option<LockHolder>,
     /// `OPEN`, `VOTING`, `VOTED` or `ENDED`.
     state: AtomicU8,
-    /// The locks that the transaction holds. The vote that passes sets
-    /// them, before the state `VOTED`.
-    locks: OnceLock<Locks>,
-}
-
-/// The locks of a voted transaction.
-#[derive(Debug)]
-struct Locks {
-    /// The time at which the vote passed, after its checks and its
-    /// merges.
-    since: SystemTime,
-    /// Each oid with its mode, in oid order.
-    oids: Vec<(Oid, Mode)>,
+    /// The time at which the first vote that passed ended, after its
+    /// checks and its merges. The vote sets it before the state `VOTED`.
+    voted: OnceLock<SystemTime>,
 }
 
 /// The mode of a lock of the core.
@@ -191,6 +186,15 @@ pub(crate) enum Mode {
     Exclusive,
     /// The lock of an oid that the transaction read current.
     Shared,
+}
+
+impl From<LockKind> for Mode {
+    fn from(kind: LockKind) -> Self {
+        match kind {
+            LockKind::Exclusive => Mode::Exclusive,
+            LockKind::Shared => Mode::Shared,
+        }
+    }
 }
 
 impl Mode {
@@ -319,20 +323,18 @@ impl Listed {
         lock(&self.slot.state).label = label;
     }
 
-    /// Show a new transaction of the connection, open from now. The drop
-    /// of the returned value ends it.
-    pub(crate) fn begin(&self) -> Showing {
+    /// Show a new transaction of the connection, open from now, whose
+    /// core transaction holds its locks as `holder`. The drop of the
+    /// returned value ends it.
+    pub(crate) fn begin(&self, holder: Option<LockHolder>) -> Showing {
         let shown = Arc::new(Shown {
             since: SystemTime::now(),
+            holder,
             state: AtomicU8::new(OPEN),
-            locks: OnceLock::new(),
+            voted: OnceLock::new(),
         });
         lock(&self.slot.state).transaction = Some(Arc::clone(&shown));
-        Showing {
-            shown,
-            read_current: Vec::new(),
-            adopted: Vec::new(),
-        }
+        Showing { shown }
     }
 }
 
@@ -347,48 +349,19 @@ impl Drop for Listed {
 #[derive(Debug)]
 pub(crate) struct Showing {
     shown: Arc<Shown>,
-    /// The oids that the transaction read current.
-    read_current: Vec<Oid>,
-    /// The oids of the intent locks that the transaction adopted.
-    adopted: Vec<Oid>,
 }
 
 impl Showing {
-    /// Note that the transaction read `oid` current, so its vote takes a
-    /// shared lock of `oid`.
-    pub(crate) fn read_current(&mut self, oid: Oid) {
-        self.read_current.push(oid);
-    }
-
-    /// Note that the transaction adopted the intent locks of `oids`.
-    pub(crate) fn adopted(&mut self, oids: Vec<Oid>) {
-        self.adopted.extend(oids);
-    }
-
     /// Show that the first vote of the transaction runs.
     pub(crate) fn voting(&self) {
         self.shown.state.store(VOTING, Ordering::Release);
     }
 
-    /// Show that a vote passed. The transaction holds an exclusive lock of
-    /// each oid of `written` and of each adopted intent lock, and a shared
-    /// lock of each other oid that it read current. The first call sets the
-    /// locks, and a later vote keeps them. A lock that the core holds for
-    /// another oid is not in the list: an oid that the split merge resolves
-    /// without a record leaves the staging and keeps its lock.
-    pub(crate) fn voted(&self, written: impl Iterator<Item = Oid>) {
-        let mut modes: BTreeMap<Oid, Mode> = self
-            .read_current
-            .iter()
-            .map(|&oid| (oid, Mode::Shared))
-            .collect();
-        for oid in written.chain(self.adopted.iter().copied()) {
-            modes.insert(oid, Mode::Exclusive);
-        }
-        let _ = self.shown.locks.set(Locks {
-            since: SystemTime::now(),
-            oids: modes.into_iter().collect(),
-        });
+    /// Show that a vote passed: the transaction holds its locks until it
+    /// ends. The first call sets the time, and a later vote keeps it. The
+    /// lock table of the core holds the locks, so the call writes no list.
+    pub(crate) fn voted(&self) {
+        let _ = self.shown.voted.set(SystemTime::now());
         self.shown.state.store(VOTED, Ordering::Release);
     }
 }
@@ -415,17 +388,69 @@ impl Shown {
         self.since
     }
 
-    /// Return the time at which the vote passed, and each locked oid
-    /// with its mode, in oid order. A transaction that holds no lock gives
+    /// Return the holder of the locks of the transaction and the time at
+    /// which its vote passed, while it is voted. Another transaction gives
     /// `None`.
-    pub(crate) fn locks(&self) -> Option<(SystemTime, &[(Oid, Mode)])> {
+    pub(crate) fn voted(&self) -> Option<(LockHolder, SystemTime)> {
         if self.state.load(Ordering::Acquire) != VOTED {
             return None;
         }
-        self.locks
-            .get()
-            .map(|locks| (locks.since, locks.oids.as_slice()))
+        Some((self.holder?, *self.voted.get()?))
     }
+}
+
+/// A lock of a voted transaction, as `/admin/locks` lists it.
+pub(crate) struct VotedLock<'c> {
+    /// The locked oid.
+    pub(crate) oid: Oid,
+    /// The mode of the lock.
+    pub(crate) mode: Mode,
+    /// The connection of the transaction that holds the lock.
+    pub(crate) client: &'c Client,
+    /// The time at which the vote of that transaction passed.
+    pub(crate) since: SystemTime,
+}
+
+/// Return the first `cap` locks of `held` whose holder is the voted
+/// transaction of a connection of `clients`, in oid order, then in the
+/// order of the connections, and the number of all these locks.
+///
+/// `held` is a copy of the lock table of the core, in oid order. The call
+/// keeps the locks of the oids of the first `cap` locks only, and counts
+/// the others.
+pub(crate) fn voted_locks<'c>(
+    held: &[HeldLock],
+    clients: &'c [Client],
+    cap: usize,
+) -> (Vec<VotedLock<'c>>, usize) {
+    let voted: HashMap<LockHolder, (&Client, SystemTime)> = clients
+        .iter()
+        .filter_map(|client| {
+            let (holder, since) = client.transaction()?.voted()?;
+            Some((holder, (client, since)))
+        })
+        .collect();
+    let mut locks: Vec<VotedLock<'c>> = Vec::new();
+    let mut count = 0;
+    for lock in held {
+        let Some(&(client, since)) = voted.get(&lock.holder) else {
+            continue;
+        };
+        count += 1;
+        // A later lock of the last kept oid can come first in the order of
+        // the connections, so the call keeps it for the sort.
+        if locks.len() < cap || locks.last().is_some_and(|last| last.oid == lock.oid) {
+            locks.push(VotedLock {
+                oid: lock.oid,
+                mode: lock.kind.into(),
+                client,
+                since,
+            });
+        }
+    }
+    locks.sort_by_key(|lock| (lock.oid, lock.client.connection));
+    locks.truncate(cap);
+    (locks, count)
 }
 
 /// The status of a named storage at one time.

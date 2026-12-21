@@ -104,7 +104,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::blob::PendingBlob;
 use crate::error::{Result, ZoeError};
-use crate::lock::{Handoff, Held, InFlight, LockCancel};
+use crate::lock::{Handoff, Held, HeldLock, InFlight, LockCancel, LockHolder};
 use crate::merge::policy::{Policy, Rules};
 use crate::merge::{Resolution, Verification};
 use crate::store::Store;
@@ -146,6 +146,8 @@ pub struct Txn<S: Deref<Target = Store>> {
     store: S,
     /// The thread that began the transaction.
     thread: ThreadId,
+    /// The holder of the locks of the transaction in the lock table.
+    holder: LockHolder,
     /// The tid of a restore transaction. A normal transaction gets its tid
     /// at finish.
     tid: Option<Tid>,
@@ -257,10 +259,12 @@ impl<S: Deref<Target = Store>> Txn<S> {
     /// Begin a transaction on `store`, driven by the calling thread.
     pub fn begin(store: S, user: &[u8], description: &[u8], extension: &[u8]) -> Self {
         let began = store.clock.now();
+        let holder = store.locks.holder();
         Self {
             blobs: BTreeMap::new(),
             store,
             thread: thread::current().id(),
+            holder,
             tid: None,
             deferred: false,
             defer_blobs: false,
@@ -390,7 +394,9 @@ impl<S: Deref<Target = Store>> Txn<S> {
 
     /// Adopt the early write-intent locks of `intents` (ADR 0045): the vote
     /// counts them as its own, and the end of the transaction releases
-    /// them. `intents` then holds no lock.
+    /// them. `intents` then holds no lock. The transaction becomes the
+    /// holder of the locks in the lock table: the call takes the mutex of
+    /// the lock table once, when `intents` holds a lock.
     ///
     /// The call must come before the vote, and `intents` must be an owner
     /// of the store of the transaction. Otherwise it fails with `Protocol`
@@ -405,9 +411,21 @@ impl<S: Deref<Target = Store>> Txn<S> {
         if !std::ptr::eq(intents.store(), &*self.store) {
             return Err(ZoeError::Protocol("intent locks of another store"));
         }
-        self.intents.extend(intents.take());
+        let taken = intents.take();
+        self.store
+            .locks
+            .adopt(&taken, intents.lock_holder(), self.holder);
+        self.intents.extend(taken);
         self.intents.sort_by_key(|lock| lock.oid);
         Ok(())
+    }
+
+    /// Return the holder of the locks of the transaction in the lock table
+    /// of its store: the holder of each lock that its votes take, and of
+    /// each intent lock that it adopts. `Store::locks_of` reads these
+    /// locks.
+    pub fn lock_holder(&self) -> LockHolder {
+        self.holder
     }
 
     /// Let `cancel` end the lock wait of the votes of this transaction from
@@ -462,11 +480,36 @@ impl Store {
         }
     }
 
-    /// Release the locks `held`, then log each one held past `lock-warn`.
-    /// The release reads no clock, so the locks are free before the log.
-    pub(crate) fn release_locks(&self, held: &[Held]) {
-        self.locks.release(held);
+    /// Release the locks `held` of `holder`, then log each one held past
+    /// `lock-warn`. The release reads no clock, so the locks are free
+    /// before the log.
+    pub(crate) fn release_locks(&self, holder: LockHolder, held: &[Held]) {
+        self.locks.release(holder, held);
         self.log_released(held);
+    }
+
+    /// Return a copy of each lock of the lock table: its oid, its kind and
+    /// its holder, in oid order, then in the order of the holders.
+    ///
+    /// The lock table holds the locks of the votes that passed and of the
+    /// votes that run, the locks that the split merge takes, and the intent
+    /// locks. A request that waits for a lock holds no lock of that oid,
+    /// so the copy does not show it. A lock that a hand-off gave shows
+    /// with its new holder.
+    ///
+    /// The call holds the mutex of the lock table only while it copies the
+    /// entries, and sorts the copy after it releases the mutex. So a vote
+    /// or a finish waits at most for the copy. The call changes nothing.
+    pub fn lock_table(&self) -> Vec<HeldLock> {
+        self.locks.read(None)
+    }
+
+    /// Return a copy of each lock of `holder`, a transaction
+    /// (`Txn::lock_holder`) or an owner of intent locks
+    /// (`IntentLocks::lock_holder`), in oid order, as `lock_table` does.
+    /// A holder that holds no lock gives an empty list.
+    pub fn locks_of(&self, holder: LockHolder) -> Vec<HeldLock> {
+        self.locks.read(Some(holder))
     }
 
     /// Log each lock of `held` held past `lock-warn`, once the lock manager

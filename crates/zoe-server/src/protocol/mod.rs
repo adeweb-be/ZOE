@@ -65,6 +65,7 @@ pub(crate) use pipeline::Pool;
 pub(crate) use resolution::ResolutionLog;
 use sending::{Closing, Sending};
 pub(crate) use session::maintenance;
+pub(crate) use status::voted_locks;
 pub(crate) use storage::{NamedStorage, Queues, Storages, stop_catalogs};
 
 /// The payload that a client sends in place of a protocol to ask for the

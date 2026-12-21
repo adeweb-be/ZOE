@@ -262,3 +262,65 @@ Status: accepted. The human accepted it at the checkpoint of ZOE-357, in the pul
 8. **Loupe.** Loupe reads both calls, `/readyz` and `/metrics` for its operations screen of a server, and the lock table for the dry run of an edit, a revert, a new blob file and a plan (a create, a delete, a move or a copy), and for the preview of an undo. Each dry run and each preview reads the lock table once, for the set of the objects that the commit stores or deletes and, for a plan, the objects that it marks read-current. It gives the locks of other clients that the vote waits for: each lock on an object that the commit writes, and an `exclusive` lock on an object that it only marks, because the vote takes a shared lock there. A read of the lock table that fails, or that gets no reply within 5 seconds, gives the dry run or the preview no list and the error, which the commit dialog, the plan dialog and the dialog of the undo show; the dry run and the preview do not fail for it, and the commit stays possible. It sends the pack over ZEO, and the drain and the resume as `zoe admin` does, after its own check of a read-only connection: the server keeps its rule that a connection that registered read-only by its own choice may pack.
 
 9. **The scope fence of the card.** The table needed five files outside the first fence of ZOE-357: `protocol/pipeline.rs` (the address of the peer), `session/session.rs` (`register`, the label, the drop of the registration), `session/transaction.rs` (`tpc_begin`, the read-current oids, the end of the transaction), `session/vote.rs` (voting and voted) and `protocol/status.rs` (the table). The orchestrator extended the fence to them, with their unit tests, on the card, on the conditions of items 4 and 5. The human confirmed that extension, and the re-export of `lib.rs` for the acceptance test, with this amendment.
+
+## Second amendment (ZOE-388): the lock table of the core, and the bound of `GET /admin/locks`
+
+Status: accepted. The checkpoint of step 1 of ZOE-388; the human accepted it with the bound of section 3 and the answer of Loupe of section 4, and the rejected alternatives give the other options. It amends items 2, 4, 5 and 6 of the amendment of ZOE-357. It adds two keys to the reply of `GET /admin/locks` and a bound on the locks that the reply lists: a change of the wire contract of the admin port. It adds a public read of the lock table to `zoe-core`. It changes no message of the ZEO port, no message of the feed, no on-disk format and no public Python API.
+
+### Context
+
+Item 6 gives three limits of the reply of `GET /admin/locks`. The lock table of the core has no holder, so the reply comes from a list that each vote builds in the table of the clients:
+
+- a lock that the split merge (ADR 0049) takes or keeps on an oid that the transaction does not stage after its vote is not listed;
+- each vote that passes builds a map and a list of every oid that it locked, about 16 bytes for each oid, also when no one reads the admin port;
+- the reply has no size bound. A voted transaction of a million oids gives more than 100 MB, and Loupe reads at most 64 MiB of a reply.
+
+### 1. The holder in the lock table of the core
+
+- Each lock of the lock table keeps its holder (`zoe_core::LockHolder`): the transaction (`Txn::lock_holder`) or the owner of intent locks (`IntentLocks::lock_holder`) that took it. A grant and a hand-off give the lock to the holder of the request that gets it. `Txn::adopt_intents` makes the transaction the holder of the intent locks that it adopts.
+- `Store::lock_table` copies each lock (`HeldLock`: the oid, the kind `Exclusive` or `Shared`, the holder) and `Store::locks_of(holder)` the locks of one holder. Each takes the mutex of the lock table for the copy only, and sorts the copy in oid order, then in the order of the holders, after it releases the mutex. An intent lock is `Exclusive`. A request that waits holds no lock of its oid, so the copy does not show it.
+- A vote and a finish take no new lock. A call that takes a lock writes its holder into the entry of the oid under the mutex that it holds already. A lock with one holder allocates nothing more; the other holders of a shared lock go into a list of the entry. Each entry of the lock table grows by 24 bytes. `Txn::adopt_intents` takes the mutex of the lock table once, when it adopts locks, at `tpc_begin`.
+- The lock table lives in the memory of the process: the on-disk format does not change.
+
+### 2. The source of the reply
+
+This amends items 2, 4, 5 and 6.
+
+- **The table of the clients.** `tpc_begin` keeps the holder of its transaction with the transaction. A vote that passes sets the time and the state `voted`, as item 4 says, and no list of oids. The rest of item 4 stays.
+- **The reply.** `GET /admin/locks` reads `Store::lock_table` once, then the table of the clients as item 5 says, and lists each lock whose holder is the transaction of a registered connection in the state `voted`. So the reply lists every lock that the lock table holds for a voted transaction: the locks that the split merge takes or keeps (item 6, third limit), and the intent locks that the transaction adopted. `mode` is `exclusive` for an exclusive lock of the core, an intent lock included, and `shared` for a shared lock. `connection`, `client`, `since` and `age` and the order of the list stay as item 2 gives them.
+- **The read.** It runs on a blocking thread, as item 5 says. It takes the mutex of the lock table of the core for the copy only, with no other lock under it, then the mutexes of the table of the clients as item 5 says. So a read delays a vote or a finish by the copy at most: a time in proportion to the entries of the lock table. This is the case of rule 8, "a read of a state under the mutex that guards it", and it replaces the words of item 5 that the read takes no lock of the lock manager of the core. The copy takes 24 bytes for each lock, for the time of the call. The read never writes a lock object for each lock of the table: it sorts the copy and writes the objects of the bound of section 3 only.
+- **The limits that stay.** A vote that waits for its locks (`voting`) shows none of them, and a connection that holds intent locks without an open transaction shows none. The read of the core gives these locks, with the holder of the transaction or of the owner of the intent locks of the session. The table of the clients does not name the owner, so the reply does not list them. A later card can add them as a change of this record.
+
+### 3. The bound of the reply
+
+A lock object takes about 120 bytes of JSON, and up to about 900 with a label of 200 characters (the longest label that the table keeps).
+
+`locks` lists at most 10,000 locks: the first ones in oid order, then in the order of the connections. That is about 1.3 MB with short labels, and less than 10 MB with the longest labels, far below the 64 MiB that Loupe reads. Two new keys are always there: `truncated`, true when the voted transactions hold more locks than `locks` lists, and `count`, the number of locks that the voted transactions hold. A list that is cut is complete for each oid below the oid of its last lock.
+
+```json
+{"locks": [{"oid": "0x1", "mode": "exclusive", "connection": 2, "client": "worker-2",
+            "since": 1700000003.9, "age": 0.01}, ...],
+ "truncated": true, "count": 1048576}
+```
+
+The cap is a constant of the server: the call takes no new parameter. An optional parameter `limit` can come later, as an additive change (rule 10). The shape of each lock object and the order of the list stay, so a consumer that reads only `locks` reads a reply that is not cut as before.
+
+### 4. What Loupe does with a reply that is cut
+
+`Admin` reads `truncated` and `count`. A reply without them, from a server before this amendment, counts as a reply that is not cut.
+
+Loupe takes a cut reply as a read of the lock table that fails, with an error that gives `count` and the 10,000 locks that the reply lists. The "Locks" panel shows the error in the place of the list; the panel of the clients still shows each voted transaction. The dry run and the preview of an undo give no list and the error, as item 8 says for a read that fails, and the commit stays possible. A cut reply needs a voted transaction of more than 10,000 locks, or many voted transactions at once, at the time of the read.
+
+### 5. What does not change
+
+The path, the method, the parameters and the errors of `GET /admin/locks`, the keys of each lock object, the order of the list, `GET /admin/clients`, the ZEO port, the feed, the on-disk format and the public Python API.
+
+### 6. The specification
+
+Step 3 of ZOE-388 writes these changes: the row of `GET /admin/locks` and its example in `docs/reference/protocol.md` (the source, the cap, `truncated` and `count`); the "Locks" panel, the dry run and the preview with a cut reply in `docs/guide/loupe.md`; the admin calls and the dry run of Loupe in `docs/spec/technical-specification.md`; `crates/zoe-server/CLAUDE.md`.
+
+### Rejected alternatives
+
+- **A cap on the locks of each transaction** (1,000 each, with a key `transactions` of counts): no bound in bytes, because each connection can hold a voted transaction.
+- **A filter by oid** (`oids=OID,...`) with the cap: exact dry runs up to about 500 oids, the head bound of rule 7, for a parameter with a list, its parse and its errors.
+- **The list and a note in Loupe**, in the place of the error: the dry run then tells the objects whose locks are not known, but the window, its Tauri command and `locks_on` of Loupe change too.
