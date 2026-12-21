@@ -1468,7 +1468,8 @@ def _result(catalog, reply, jar, start, rows=True):
     A reply with scores (`sc`) gives the result of `Catalog.search` for a
     text index and no sort: a `LazyMap` of `(score, rid)` pairs, whose
     brains hold the score and the normalized score, `100 * score / max`
-    with `max` the score of the first hit."""
+    with `max` the score of the first hit. A `max` of 0 or less, which a
+    vector search can give, gives the normalized score 0."""
     from ZTUtils.Lazy import LazyCat, LazyMap
 
     if not reply["r"] and not reply["a"]:
@@ -1482,7 +1483,7 @@ def _result(catalog, reply, jar, start, rows=True):
 
         def scored(item):
             score, rid = item
-            norm = int(100.0 * score / top)
+            norm = int(100.0 * score / top) if top > 0 else 0
             if brain is not None:
                 return brain(rid, (score, norm))
             return catalog.instantiate(
