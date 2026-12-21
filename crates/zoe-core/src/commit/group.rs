@@ -34,6 +34,16 @@
 //! sync of a placement fails the batch and halts the store
 //! (`blob::Unplaced`).
 //!
+//! The first commit of a fork that writes a namespace copies the namespace
+//! of the base in the backend write of its batch (ADR 0063, section 5). A
+//! base that the process shares can write a durable namespace after the
+//! fork tid at any time. So the leader checks the generation of each
+//! durable namespace that a member writes, after the waits of the batch and
+//! before the blob files of the member go into place. A member that fails
+//! the check fails alone. A commit of the base between the check and the
+//! end of the copy fails the copy, so it fails the batch and halts the
+//! store of the fork.
+//!
 //! The queue mutex is held with no other lock. The leader takes the commit
 //! sequencer after it releases the queue mutex. A finish that waits for the
 //! end of a batch waits on a waiter of the store clock, so a simulator runs
@@ -267,12 +277,14 @@ impl Drop for Lead<'_> {
 /// the store does not hold the members before it yet, and a vote that
 /// waits for the end of the commit reads the store next. The finish of the
 /// member ends the commit after the batch. A member that merged onto a
-/// commit without a tid fails alone with `Protocol`. A member whose blob
-/// files cannot go into their place fails alone too, unless a sync failed:
-/// that fails the batch and halts the store. The other members go in one
-/// backend write transaction. An error of that write fails each of them,
-/// and the store halts. The write commits without a sync when each of
-/// these members is a deferred restore.
+/// commit without a tid fails alone with `Protocol`. A member of a fork
+/// fails alone with `Fork` when the fork must copy a durable namespace that
+/// the base wrote after the fork tid. A member whose blob files cannot go
+/// into their place fails alone too, unless a sync failed: that fails the
+/// batch and halts the store. The other members go in one backend write
+/// transaction. An error of that write fails each of them, and the store
+/// halts. The write commits without a sync when each of these members is a
+/// deferred restore.
 ///
 /// The sequencer is empty while the leader checks and writes the members.
 /// So a panic of the leader halts the store. It can leave a tid in a commit
@@ -483,9 +495,13 @@ fn plan(
 /// base of a fork: the batch makes the first write of the fork to it (ADR
 /// 0063, section 5). A store that is not a fork reads nothing here. A fork
 /// reads one row of the overlay for each namespace that the batch writes.
-fn copies_namespace(store: &Store, members: &[(Member, Result<Finished>)]) -> Result<bool> {
+///
+/// A namespace that does not read counts as a copy. This answer only
+/// chooses the path of the batch: `check_namespaces` or the copy gives the
+/// error.
+fn copies_namespace(store: &Store, members: &[(Member, Result<Finished>)]) -> bool {
     let (Some(link), Some(overlay)) = (&store.backend.fork, store.backend.overlay()) else {
-        return Ok(false);
+        return false;
     };
     let mut seen = BTreeSet::new();
     for (member, finished) in members {
@@ -495,13 +511,40 @@ fn copies_namespace(store: &Store, members: &[(Member, Result<Finished>)]) -> Re
         for (flavour, row, _, _) in member.staged.kv_lens() {
             if let Some((name, _)) = format::split_kv_key(row)
                 && seen.insert((flavour, name))
-                && link.copies(overlay, flavour, name)?
+                && link.copies(overlay, flavour, name).unwrap_or(true)
             {
-                return Ok(true);
+                return true;
             }
         }
     }
-    Ok(false)
+    false
+}
+
+/// Fail with `Fork` when the store is a fork and `staged` writes a durable
+/// namespace that the overlay does not hold and that the base wrote after
+/// the fork tid. The read of the generation row through the fork makes the
+/// check. An ephemeral namespace has no generation, so it has no check. A
+/// store that is not a fork reads nothing here.
+///
+/// The caller holds the commit sequencer of the fork. The read never takes
+/// the commit sequencer of the base. It can only wait for the lock of the
+/// unfolded table of the base, which a commit or a fold of the base holds
+/// for work in memory. The base never takes a lock of the fork.
+fn check_namespaces(store: &Store, staged: &Staging) -> Result<()> {
+    if store.fork_info().is_none() {
+        return Ok(());
+    }
+    let mut seen = BTreeSet::new();
+    for (flavour, row, _, _) in staged.kv_lens() {
+        if flavour == Flavour::Durable
+            && let Some((name, _)) = format::split_kv_key(row)
+            && seen.insert(name)
+        {
+            let generation = format::kv_key(name, b"");
+            store.backend.kv_row(Flavour::Durable, &generation)?;
+        }
+    }
+    Ok(())
 }
 
 /// Write the members that have a tid in one write of the backend and commit
@@ -521,7 +564,7 @@ fn write(
     previous: Tid,
 ) -> Result<Vec<Option<String>>> {
     let mut plan = plan(store, members, deferred, previous);
-    if copies_namespace(store, members)? {
+    if copies_namespace(store, members) {
         // The staging does not know the bytes of the copy. The largest
         // estimate sends the batch into the tables, not into the log.
         plan.estimate = u64::MAX;
@@ -536,6 +579,12 @@ fn write(
             *finished = Err(ZoeError::Protocol(
                 "a commit that this commit merged onto failed",
             ));
+            continue;
+        }
+        // The base can write during the waits of `begin_batch`, so the
+        // check comes after them.
+        if let Err(error) = check_namespaces(store, &member.staged) {
+            *finished = Err(error);
             continue;
         }
         if let Some(oid) = member.staged.last_oid() {
@@ -1862,6 +1911,76 @@ pub(super) mod tests {
         // The fork holds the namespace, so the next batch goes to the log.
         voted_kv(&store, &[(b"e", Some(b"6"))]).finish().unwrap();
         assert!(store.backlog_bytes() > 0);
+    }
+
+    /// Begin a transaction that sets `key` in a durable namespace, the same
+    /// one in each call, and vote.
+    fn voted_set<'s>(store: &'s Store, key: &[u8], value: &[u8]) -> Txn<&'s Store> {
+        let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+        txn.kv_set(Flavour::Durable, "queue", key, value, None)
+            .unwrap();
+        txn.vote().unwrap();
+        txn
+    }
+
+    fn fork_of(base: &Store) -> Store {
+        let options = crate::store::Options::default();
+        base.fork_in(MemVfs::new(), crate::clock::SystemClock, options)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_base_that_writes_a_namespace_before_the_finish_fails_only_that_finish() {
+        // The base of the fork writes the namespace, then the base of that
+        // base.
+        for nearest in [true, false] {
+            let root = Store::open_vfs(MemVfs::new()).unwrap();
+            voted_set(&root, b"a", b"1").finish().unwrap();
+            let base = fork_of(&root);
+            let store = fork_of(&base);
+            let oids = [(); 3].map(|()| store.new_oid().unwrap());
+            let txns = vec![
+                voted(&store, oids[0], b"leads a batch of its own"),
+                voted_set(&store, b"b", b"2"),
+                voted(&store, oids[1], b"in the batch"),
+            ];
+            let writer = if nearest { &base } else { &root };
+            voted_set(writer, b"a", b"3").finish().unwrap();
+            let outcomes = finish_in_two_batches(&store, txns, || {});
+            let [Ok(first), Err(ZoeError::Fork(_)), Ok(second)] = &outcomes[..] else {
+                panic!("nearest: {nearest}, {outcomes:?}");
+            };
+            assert_eq!(second.previous, first.tid);
+            assert_eq!(
+                store.load(oids[1]).unwrap(),
+                (b"in the batch".to_vec(), second.tid)
+            );
+            let later = voted(&store, oids[2], b"later").finish_after().unwrap();
+            assert_eq!(later.previous, second.tid);
+            assert!(store.locks.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_base_that_writes_a_namespace_while_the_leader_waits_fails_only_that_finish() {
+        let base = Store::open_vfs(MemVfs::new()).unwrap();
+        voted_set(&base, b"a", b"1").finish().unwrap();
+        let store = fork_of(&base);
+        let txn = voted_set(&store, b"b", b"2");
+        let gate = Arc::new(Gate::default());
+        let finished = thread::scope(|scope| {
+            let at_write = AtWrite(Arc::clone(&gate));
+            let finish = scope.spawn(move || with_default(at_write, || txn.finish()));
+            wait_until(|| gate.held.load(Ordering::SeqCst));
+            // The leader of the fork holds its commit sequencer.
+            voted_set(&base, b"a", b"3").finish().unwrap();
+            gate.open.store(true, Ordering::SeqCst);
+            finish.join().unwrap()
+        });
+        assert!(matches!(finished, Err(ZoeError::Fork(_))), "{finished:?}");
+        let oid = store.new_oid().unwrap();
+        voted(&store, oid, b"later").finish().unwrap();
+        assert!(store.locks.is_empty());
     }
 
     /// A clock whose `waiter` panics once it is armed.
