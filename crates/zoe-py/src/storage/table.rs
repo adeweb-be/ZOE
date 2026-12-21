@@ -17,6 +17,7 @@ use zoe_core::{Oid, Store, ZoeError};
 use super::conflicts::Notes;
 use super::{Owned, SetOnDrop, SharedTxn, StoreRef};
 use crate::errors::Failure;
+use crate::logs::Watch;
 
 /// One open transaction.
 pub(super) struct Entry {
@@ -166,11 +167,13 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    pub(super) fn new(store: Store) -> Self {
+    /// Share `store`. `log` counts it for the thread of the log lines.
+    pub(super) fn new(store: Store, log: Watch) -> Self {
         let database_closed = Arc::new(AtomicBool::new(false));
         let store = StoreRef(Arc::new(Owned {
             store,
             _closed: SetOnDrop(Arc::clone(&database_closed)),
+            _log: log,
         }));
         Self {
             store: RwLock::new(Some(store)),

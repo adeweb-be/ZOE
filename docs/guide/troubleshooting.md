@@ -81,6 +81,18 @@ See [Give the key to a store](encryption.md#give-the-key-to-a-store).
 
 **Fix.** Free space on the disk, then restart the instance or the server. The open of the store gives the last durable commit.
 
+### `the open cut the damaged last entry of the write-ahead log`
+
+```text
+/srv/zoe: the open cut the damaged last entry of the write-ahead log: the commits after 0410f9c02a8b1d33 up to 0410f9c02f51a6ee are lost
+```
+
+The line is at the level ERROR. In-process, it is under the logger `zoe.storage`. `zoe serve` writes it with the name of the storage.
+
+**Cause.** The process or the machine stopped without a close, and the last entry of the write-ahead log does not pass its checksum. The crash stopped a commit during its write, and then no client saw that commit complete. Or the disk damaged commits that were complete. The open cannot tell the two apart.
+
+**Fix.** The store works, and its last commit is the first tid of the line. Check the disk. If a user saw a change that is gone, do that change again.
+
 ## The command line
 
 ### `error: unexpected argument 'false' found`

@@ -1,6 +1,6 @@
 # Monitoring
 
-`zoe serve` reports through four channels: the admin port, the metrics, the logs and the traces. The in-process storage has no admin port and no metrics.
+`zoe serve` reports through four channels: the admin port, the metrics, the logs and the traces. The in-process storage has no admin port and no metrics, and its lines go to the `logging` module of Python (see [The logs of the in-process storage](#the-logs-of-the-in-process-storage)).
 
 ## The admin port
 
@@ -61,6 +61,28 @@ Lines to look for:
 | `the shutdown timeout ends: closing the connections that remain` | a stop reached `--shutdown-timeout` |
 
 `--lock-warn` and `--transaction-warn` are off by default. Turn them on to find slow commits.
+
+### The logs of the in-process storage
+
+In-process, the lines go to the `logging` module of Python, from the level INFO on. So they are in the event log of the Zope instance, and the level of its loggers filters them:
+
+| Logger | Its lines are about |
+| --- | --- |
+| `zoe.storage` | the storage: the commits that an open lost, the errors of the sweep, a consumer of the outbox that the sweep dropped, a conflict log that does not write |
+| `zoe.core` | the store: its write-ahead log, its merge policy |
+| `zoe.catalog` | the catalog mirrors and the text indexes |
+| `zoe.vectors` | the vectors and their indexes |
+
+A line of `zoe.core`, of `zoe.catalog` or of `zoe.vectors` does not name its store. The lines hold no pickle bytes, no text of a document, no user and no description of a transaction.
+
+Lines to look for:
+
+| Message | Means |
+| --- | --- |
+| `the open cut the damaged last entry of the write-ahead log` | the open lost the commits that the line names (see [Troubleshooting](troubleshooting.md#the-open-cut-the-damaged-last-entry-of-the-write-ahead-log)) |
+| `the fold of the write-ahead log failed: the store halts` | the store refuses every later commit, for example because the disk is full. Correct the cause, then restart the instance. |
+| `a sweep step failed` | the expired keys and the read messages of the outbox stay until a later step passes. The storage runs a step once a minute. |
+| `the queue of the log was full` | the process gave lines faster than its handlers wrote them, and the oldest lines are lost |
 
 ## Traces
 
