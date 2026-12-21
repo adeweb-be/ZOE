@@ -229,6 +229,20 @@ struct State {
     failed: bool,
 }
 
+/// Return the options that open a file in append mode and create it with the
+/// mode 0600 when it is new: only its owner reads it. A log that holds data
+/// of the store opens with them, the conflict log and the resolution log.
+///
+/// The mode goes with the open call, so the file never exists with another
+/// mode. A file that exists keeps its mode.
+pub fn private_append() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.append(true).create(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+}
+
 impl ConflictLog {
     /// Open the file `path` in append mode, with the mode 0600 when it is
     /// new. `bound` bounds the length of the file. `modes` are the keys of
@@ -244,11 +258,7 @@ impl ConflictLog {
         modes: StructuralMerges,
         staging: usize,
     ) -> io::Result<ConflictLog> {
-        let mut options = OpenOptions::new();
-        options.read(true).append(true).create(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(path)?;
+        let mut file = private_append().read(true).open(path)?;
         let last = last_id(&mut file)?;
         Ok(ConflictLog {
             path: path.to_owned(),

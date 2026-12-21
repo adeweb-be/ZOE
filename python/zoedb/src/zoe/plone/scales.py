@@ -48,9 +48,17 @@ sizes that the record lacks, then acknowledges the messages.
 `install()` registers the adapter, the subscriber of the saves and the
 subscriber of the open of a database; `scales.zcml` and
 `ZOE_PLONE_BACKENDS=scales` call it when the ZCML loads. `uninstall()`
-gives the stock adapter back: the scales are made again on demand, as
-stock does. `uninstall(drop=True)` also removes the values of the kind
-from the stores of the databases that the backend knows.
+gives the stock adapter back: a page that renders makes its scales again
+on demand, as stock does. `uninstall(drop=True)` also removes the values of
+the kind from the stores of the databases that the backend knows.
+
+The stock storage serves a uid only when the annotation `plone.scale` of
+the object holds it, and a save with the backend writes no annotation. So
+the URLs of the metadata `image_scales` of the catalog answer 404 after the
+backend goes. `update_image_scales(site)` computes this metadata again with
+the stock storage, which registers each uid. It is not a part of
+`uninstall()`: that call changes one process and knows no site, and an
+instance that starts without the backend never makes it.
 
 The adapter, `_encode`, `_decode` and `_record_of` import no Plone, so the
 tests without Plone use them. Without plone.scale, `ScaleStorage` takes
@@ -60,6 +68,7 @@ the uid of `_Annotations`, the same uid as plone.scale gives.
 import atexit
 import functools
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -68,6 +77,7 @@ import time
 import weakref
 from collections.abc import MutableMapping
 
+import transaction
 from persistent import Persistent
 from transaction.interfaces import TransientError
 from ZODB.DemoStorage import DemoStorage
@@ -88,6 +98,7 @@ __all__ = [
     "install",
     "installed",
     "uninstall",
+    "update_image_scales",
 ]
 
 logger = logging.getLogger("zoe.plone.scales")
@@ -119,6 +130,12 @@ STOP_WAIT = 10.0
 # The bytes of an object in a message before its path: its oid and the
 # length of its path.
 ENTRY = 12
+# The metadata column of the catalog that names the scales of an object.
+COLUMN = "image_scales"
+# The number of catalog entries that `update_image_scales` reads in one
+# transaction, and the number of times that it tries a transaction.
+BATCH = 100
+TRIES = 3
 
 # The state of an object that the current transaction changed or added:
 # it has no committed record.
@@ -1054,3 +1071,106 @@ def uninstall(drop=False):
         if _usable(db) and not db.storage.isReadOnly():
             while db.storage.derivation_drop(KIND, 1000):
                 pass
+
+
+def update_image_scales(site):
+    """Compute the metadata `image_scales` of the catalog of `site` again
+    with the stock storage, for each entry that names scales. The stock
+    storage then holds the uid of each scale, so the URLs of the metadata
+    answer. Return the number of these entries.
+
+    Call it in a script, on each site, when no instance has the backend: it
+    raises `RuntimeError` in a process with the backend. It changes no
+    index and no other column.
+
+    It commits the transaction of the caller first, then one transaction
+    for each `BATCH` entries of the catalog. A conflict runs a transaction
+    again, at most `TRIES` times. A run after a stop reads the entries from
+    the start, and writes only what is left."""
+    if installed():
+        raise RuntimeError(
+            "update_image_scales needs the stock storage of plone.scale: take"
+            " scales out of ZOE_PLONE_BACKENDS of each instance first"
+        )
+    from zope.component.hooks import site as current_site
+
+    from zoe.plone.catalog_repair import _with_request
+
+    # The abort of a batch must not drop a change of the caller.
+    transaction.commit()
+    updated = 0
+    # The indexer finds no scale without a request.
+    with current_site(site), _with_request(site.portal_catalog) as catalog:
+        inner = catalog._catalog
+        position = inner.schema.get(COLUMN)
+        last = None
+        while position is not None:
+            # Other transactions change the tree, so find the place again.
+            rids = inner.data.keys(last, None, last is not None)
+            rids = list(itertools.islice(rids, BATCH))
+            if not rids:
+                break
+            updated += _update_batch(catalog, position, rids)
+            last = rids[-1]
+    logger.info("scales: updated the image_scales of %d catalog entries", updated)
+    return updated
+
+
+def _update_batch(catalog, position, rids):
+    """Update the entries `rids` in a transaction of their own. Return the
+    number of entries that name scales."""
+    tries = 0
+    while True:
+        transaction.begin()
+        try:
+            updated = sum(_update_entry(catalog, position, rid) for rid in rids)
+            transaction.commit()
+            return updated
+        except TransientError:
+            transaction.abort()
+            tries += 1
+            if tries == TRIES:
+                raise
+
+
+def _update_entry(catalog, position, rid):
+    """Update the column at `position` of the entry `rid`. Return True when
+    the entry names scales and its object gives them. An object that is
+    gone or that fails keeps its entry, and the log gives its path."""
+    from zoe.plone.indexing import _resolve
+
+    inner = catalog._catalog
+    record = inner.data.get(rid)
+    if record is None or not record[position]:
+        return False
+    path = inner.paths.get(rid)
+    if path is None:
+        return False
+    try:
+        obj = _resolve(catalog.getPhysicalRoot(), path)
+        value = None if obj is None else _image_scales_of(obj, catalog)
+    except (TransientError, StorageError):
+        raise
+    except Exception:
+        logger.exception("scales: the image_scales of %s failed", path)
+        return False
+    if not value:
+        logger.warning(
+            "scales: %s stays as it is in the catalog: it %s",
+            path,
+            "is gone" if obj is None else "gives no image_scales",
+        )
+        return False
+    if value != record[position]:
+        inner.data[rid] = (*record[:position], value, *record[position + 1 :])
+    return True
+
+
+def _image_scales_of(obj, catalog):
+    """Return the value of the column for `obj`, or None. The indexer of
+    Plone calls `pre_scale` for each scale that it names, and the stock
+    `pre_scale` writes the uid into the annotation of `obj`."""
+    from plone.indexer.interfaces import IIndexableObject
+    from zope.component import getMultiAdapter
+
+    return getattr(getMultiAdapter((obj, catalog), IIndexableObject), COLUMN, None)

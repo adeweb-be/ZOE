@@ -102,7 +102,7 @@ The specification of the marks ("Storage core", "Marks") changes with it: `histo
 
 **A purge of a version** releases its marks and writes a tombstone, in the transaction of the purge:
 
-1. The backend finds the marks of the version with no read of the marks. The record of the object is `(oid, tid)` of the version, from the listing. For the objects that it owns, it walks the version in a historical Connection at its tid, as the save walked the object, and takes the serial of each owned object there.
+1. The backend finds the marks of the version with no read of the marks. The record of the object is `(oid, tid)` of the version, from the listing. For the objects that it owns, it walks the version in a historical Connection at its tid, as the save walked the object, and takes the serial of each owned object there. The Connection closes when the walk ends, with an empty cache, so a delete of many versions has one open at a time.
 2. It calls `release_revision(oid, tid, "versions/<token>", transaction)` for each. A release of a mark that is not there is no error.
 3. It writes the tombstone: a row of the durable namespace `zoe.plone.versioning` whose key is the oid of the object and the token of the version, oid first, and whose value holds the tid of the version and its `sys_metadata`.
 

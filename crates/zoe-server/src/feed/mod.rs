@@ -145,17 +145,25 @@ pub(crate) fn request(method: &str, target: &str, head: &[u8], more: bool) -> Re
     parse(query).map_err(bad)
 }
 
+/// Return the value of each header `name` of the request head `head`,
+/// without the spaces around it. The case of `name` does not count.
+pub(crate) fn header_values(head: &[u8], name: &str) -> Vec<String> {
+    String::from_utf8_lossy(head)
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.trim().to_owned())
+        .collect()
+}
+
 /// Tell if the request head `head` announces a body: a `Content-Length`
 /// other than 0, or a `Transfer-Encoding`.
 pub(crate) fn has_body(head: &[u8]) -> bool {
-    String::from_utf8_lossy(head).lines().skip(1).any(|line| {
-        let Some((name, value)) = line.split_once(':') else {
-            return false;
-        };
-        let name = name.trim();
-        name.eq_ignore_ascii_case("transfer-encoding")
-            || (name.eq_ignore_ascii_case("content-length") && value.trim() != "0")
-    })
+    !header_values(head, "transfer-encoding").is_empty()
+        || header_values(head, "content-length")
+            .iter()
+            .any(|value| value != "0")
 }
 
 /// Read the query of a request for `/feed`, in the form encoding of HTML

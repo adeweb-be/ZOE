@@ -1,10 +1,10 @@
 //! A writer of FileStorage files (`Data.fs`).
 //!
 //! The writer writes the format that `filestorage.rs` reads, as
-//! FileStorage's `restore` writes it. Each transaction record has the
-//! status ` `. Each data record holds its data. A deletion is a data record
-//! with a data length of 0 and a back pointer of 0. The writer writes no
-//! other back pointer.
+//! FileStorage's `restore` writes it. The caller gives the status of each
+//! transaction record. Each data record holds its data. A deletion is a
+//! data record with a data length of 0 and a back pointer of 0. The writer
+//! writes no other back pointer.
 //!
 //! The previous-record offset of a data record is the offset of the newest
 //! record of its oid before it, or 0. The writer keeps that offset for each
@@ -121,13 +121,13 @@ impl Writer {
         })
     }
 
-    /// Append the transaction `txn` with its records in the order of
-    /// `txn.records`.
+    /// Append the transaction `txn` with the status `status` and its
+    /// records in the order of `txn.records`.
     ///
     /// A user, a description or an extension longer than 65535 bytes fails
     /// with `TooLong` before anything is written, because the header holds
     /// each length in 2 bytes.
-    pub(crate) fn write_txn(&mut self, txn: &TxnInfo) -> Result<(), Error> {
+    pub(crate) fn write_txn(&mut self, txn: &TxnInfo, status: u8) -> Result<(), Error> {
         let mut lens = [0u16; 3];
         let fields = [
             ("user", &txn.user),
@@ -152,7 +152,7 @@ impl Writer {
 
         self.write(&txn.tid.0.to_be_bytes())?;
         self.write(&len.to_be_bytes())?;
-        self.write(b" ")?;
+        self.write(&[status])?;
         for len in lens {
             self.write(&len.to_be_bytes())?;
         }
@@ -236,7 +236,7 @@ mod tests {
     fn write(path: &Path, txns: &[TxnInfo]) {
         let mut writer = Writer::create(path).unwrap();
         for txn in txns {
-            writer.write_txn(txn).unwrap();
+            writer.write_txn(txn, b' ').unwrap();
         }
         writer.finish().unwrap();
     }
@@ -339,7 +339,7 @@ mod tests {
         let tail = tail(&part).unwrap();
         assert_eq!(tail.last, Tid(20));
         let mut writer = Writer::append(&part, tail).unwrap();
-        writer.write_txn(&txns[2]).unwrap();
+        writer.write_txn(&txns[2], b' ').unwrap();
         writer.finish().unwrap();
         assert_eq!(
             std::fs::read(&part).unwrap(),
@@ -353,7 +353,7 @@ mod tests {
         let mut writer = Writer::create(&path).unwrap();
         let long = vec![b'x'; 65536];
         let error = writer
-            .write_txn(&txn(10, [b"", &long, b""], &[(1, Some(b"a"))]))
+            .write_txn(&txn(10, [b"", &long, b""], &[(1, Some(b"a"))]), b' ')
             .unwrap_err();
         assert!(
             matches!(
@@ -368,7 +368,7 @@ mod tests {
         );
         // A field of 65535 bytes fits.
         writer
-            .write_txn(&txn(10, [&long[1..], b"", b""], &[(1, Some(b"a"))]))
+            .write_txn(&txn(10, [&long[1..], b"", b""], &[(1, Some(b"a"))]), b' ')
             .unwrap();
         writer.finish().unwrap();
         assert_eq!(read(&path)[0].0.user.len(), 65535);

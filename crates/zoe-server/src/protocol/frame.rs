@@ -48,7 +48,7 @@ pub(crate) async fn read<R: AsyncRead + Unpin>(
     Ok(Some(payload))
 }
 
-/// Write the frame of `payload` to `writer`.
+/// Write the frame of `payload` to `writer`, as `write_parts` does.
 pub(crate) async fn write<W: AsyncWrite + Unpin>(writer: &mut W, payload: &[u8]) -> io::Result<()> {
     write_parts(writer, &[payload]).await
 }
@@ -57,6 +57,11 @@ pub(crate) async fn write<W: AsyncWrite + Unpin>(writer: &mut W, payload: &[u8])
 /// each part in its order. The bytes of the parts go to the writer as they
 /// are, with no copy, in one vectored write when the writer takes them all.
 /// A payload longer than `u32::MAX` bytes fails with `InvalidInput`.
+///
+/// The write ends with a flush. A TLS stream takes bytes while its socket
+/// is full, and sends them only at its next write or at a flush. So the
+/// socket has the whole frame when the call returns. The flush of a TCP or
+/// unix domain socket does nothing.
 pub(crate) async fn write_parts<W: AsyncWrite + Unpin>(
     writer: &mut W,
     parts: &[&[u8]],
@@ -77,7 +82,7 @@ pub(crate) async fn write_parts<W: AsyncWrite + Unpin>(
         }
         IoSlice::advance_slices(&mut slices, written);
     }
-    Ok(())
+    writer.flush().await
 }
 
 #[cfg(test)]
@@ -158,6 +163,51 @@ mod tests {
         let mut whole = Vec::new();
         block_on(write_parts(&mut whole, &parts)).unwrap();
         assert_eq!(whole, slow.0);
+    }
+
+    /// A writer that takes all the bytes at once and sends them only at a
+    /// flush, as a TLS stream does while its socket is full.
+    #[derive(Default)]
+    struct Held {
+        taken: Vec<u8>,
+        sent: Vec<u8>,
+    }
+
+    impl AsyncWrite for Held {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            bytes: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            self.taken.extend_from_slice(bytes);
+            std::task::Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            let taken = std::mem::take(&mut self.taken);
+            self.sent.extend(taken);
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            self.poll_flush(cx)
+        }
+    }
+
+    #[test]
+    fn a_writer_that_holds_bytes_until_a_flush_sends_each_frame_whole() {
+        let mut held = Held::default();
+        block_on(write(&mut held, b"M5")).unwrap();
+        assert_eq!(held.sent, encode(b"M5").unwrap());
+        held.sent.clear();
+        block_on(write_parts(&mut held, &[b"head", b"the data"])).unwrap();
+        assert_eq!(held.sent, encode(b"headthe data").unwrap());
     }
 
     #[test]
