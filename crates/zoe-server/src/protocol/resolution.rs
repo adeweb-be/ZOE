@@ -2,15 +2,18 @@
 //! result of tier 1 in a vote. `--resolution-log` names it.
 //!
 //! The lines hold the user and the description of both transactions, and
-//! the keys that tier 1 merged, so they never go to the server log. The
-//! file is opened in append mode at the start, and each vote writes its
-//! lines in one write. The file is never synced: it is not in the store.
+//! the keys that tier 1 merged, so they never go to the server log, and a
+//! new file has the mode 0600. The file is opened in append mode at the
+//! start, and each vote writes its lines in one write. The file is never
+//! synced: it is not in the store.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::conflicts::private_append;
 
 /// An open resolution log.
 pub(crate) struct ResolutionLog {
@@ -21,9 +24,10 @@ pub(crate) struct ResolutionLog {
 }
 
 impl ResolutionLog {
-    /// Opens the file `path` in append mode, and creates it if necessary.
+    /// Opens the file `path` in append mode, and creates it with the mode
+    /// 0600 if necessary. A file that exists keeps its mode.
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let file = private_append().open(path)?;
         Ok(ResolutionLog {
             path: path.to_path_buf(),
             file: Mutex::new(file),

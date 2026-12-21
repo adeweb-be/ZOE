@@ -48,9 +48,10 @@
 //! rows name one provider again and the consumer of the policy is live.
 //!
 //! **The cap of pack.** A writer holds a cap of pack at the tid of each
-//! index while it steps. An index that cannot step drops its cap. After
-//! each step, a pack watermark above the tid of the cap reloads the index
-//! from the store.
+//! index while it steps. An index that cannot step drops its cap. A pack
+//! watermark above the tid of the cap reloads the index from the store: the
+//! thread checks it after the reads of each step, before the index takes
+//! its new tid, and after each pass.
 //!
 //! **The memory.** The indexes of a store hold at most `vector-memory`
 //! bytes, the builds in the background included. A load or a build that
@@ -58,6 +59,24 @@
 //! index that does not load fail with `unavailable`. An upsert that would
 //! pass it stops the index at its tid: it drops its cap, and its queries
 //! take the texts after its tid from the store.
+//!
+//! **A failure and a panic.** The thread does the work on each index under
+//! a guard, so a failure or a panic stops one index and not the others. An
+//! index that a call or a read stops keeps its tid and its answers, and
+//! drops its cap of pack. An index that does not load, or whose work
+//! panicked, is unavailable and holds no vector and no cap. Each one logs a
+//! line that names the next try. The thread tries again after a wait that
+//! doubles from 1 s up to 30 s, and that is at least four times the time of
+//! the try (`Retry`): an index that stopped at its tid takes a cap again and
+//! steps, and one that is unavailable loads. A pack that passed the tid of
+//! an index loads it again from the store. The next failure waits 1 s again
+//! after a step to a new tid. Three states wait for another event in place
+//! of a new try: an index past `vector-memory`, an index of `builtin` at a
+//! row of the store that fails its checksum, and an index outside the
+//! process of a read-only open. A panic outside the work on one index stops
+//! each index at its tid in the same way. The build of a graph gives its
+//! memory back and lets the next build start whatever the way that it ends;
+//! after a panic, the next build has the same wait.
 //!
 //! **The file.** A writer writes the file of an index after each build of
 //! a graph and at a clean close, never at each step. A read-only open
@@ -72,8 +91,8 @@
 //! holds after the pack watermark, steps from its tid; another head, or
 //! none, rebuilds the index from the vectors of the store. Each step first
 //! records its target in the backend. A call that fails stops the index and
-//! drops its cap; the thread opens it again after a wait that doubles from
-//! 1 s up to 30 s. A read-only open writes nothing in a backend, so its
+//! drops its cap; the thread opens it again from its head after the wait of
+//! a failure. A read-only open writes nothing in a backend, so its
 //! indexes are unavailable. Such an index takes no memory of the bound.
 //!
 //! **The labels.** A backend outside the process keeps the `portal_type`
@@ -98,9 +117,12 @@
 //! 10,000 replaced rids in the prefilter fail with `lag`. The index
 //! searches the prefilter less the replaced rids; the holder scores the
 //! live vectors at S of each replaced rid of the prefilter from the store.
-//! So each hit is a passage of a text that is live at S.
+//! When the pack watermark is after I, a pack can have removed deltas of
+//! that range, and each rid of the prefilter is replaced. So each hit is a
+//! passage of a text that is live at S.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
@@ -108,9 +130,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use roaring::RoaringBitmap;
-use zoe_core::{Consumer, ConsumerState, Flavour, Oid, PackCap, Store, TextChange, Tid};
+use zoe_core::{Consumer, ConsumerState, Flavour, Oid, PackCap, Store, TextChange, Tid, ZoeError};
 
 use super::external::{External, Externals, Labels, LabelsOf, Relabelled, TokensOf};
+use super::retry::Retry;
 use super::{Hints, Hit, IndexError, Prefilter, Text, VectorIndex, Want};
 use super::{key, live, normalize, order};
 use crate::builtin::file::{self, Refused};
@@ -136,12 +159,9 @@ const SCAN: usize = 1_024;
 /// The default of `vector-memory`: 2 GiB.
 pub const MEMORY: usize = 2 << 30;
 
-/// The first wait before a new open of an index outside the process that
-/// failed. The wait doubles after each failure, up to `RETRY_LAST`.
-const RETRY_FIRST: Duration = Duration::from_secs(1);
-
-/// The longest wait before a new open of an index outside the process.
-const RETRY_LAST: Duration = Duration::from_secs(30);
+/// Why an index that the thread stopped after a panic does not step or does
+/// not answer.
+const PANICKED: &str = "the thread of the vector indexes panicked";
 
 /// The store of the holder.
 pub trait StoreRef: Send + Sync {
@@ -166,6 +186,10 @@ pub type TypeOf = Arc<dyn Fn(u64, i32, u64) -> Option<String> + Send + Sync>;
 /// A hook of the tests, called with the id of an index.
 pub type Hook = Arc<dyn Fn(&IndexId) + Send + Sync>;
 
+/// A hook of the tests, called with the id of an index. An error fails the
+/// work of the thread on that index.
+pub type Fails = Arc<dyn Fn(&IndexId) -> Result<(), String> + Send + Sync>;
+
 /// What a search reports: its way and its time, or its failure.
 pub type Observe = Arc<dyn Fn(Observation) + Send + Sync>;
 
@@ -183,6 +207,11 @@ pub enum Observation {
 pub struct HolderHooks {
     /// Before a build of a graph, after it took the one-build lock.
     pub before_graph: Option<Hook>,
+    /// Before an open of an index reads its file or the store.
+    pub before_open: Option<Fails>,
+    /// In a step of an index, after its upserts and its deletes, before the
+    /// index takes its new tid.
+    pub before_advance: Option<Fails>,
 }
 
 /// The settings of a holder: the keys `vector-memory`, `vector-graph-rows`
@@ -257,7 +286,8 @@ pub enum IndexState {
     Loading,
     /// It answers.
     Ready,
-    /// It cannot answer: the reason.
+    /// It cannot answer: the reason. After a failure or a panic, the thread
+    /// loads it again at the end of a wait.
     Unavailable(String),
 }
 
@@ -396,7 +426,8 @@ struct Pair {
 
 struct Life {
     state: IndexState,
-    /// Why the index stopped at its tid: an upsert past the memory.
+    /// Why the index stopped at its tid: an upsert past the memory, a call
+    /// or a read that failed, or a panic outside the work on one index.
     stopped: Option<String>,
     policy: Policy,
     pending: RoaringBitmap,
@@ -411,12 +442,13 @@ struct Life {
     reserved: usize,
     /// True after the WARN line of a build that does not fit.
     warned: bool,
-    /// When the thread opens again an index outside the process that
-    /// failed.
-    retry: Option<Instant>,
-    /// The wait before the next open of an index outside the process that
-    /// fails.
-    delay: Duration,
+    /// When the work of the thread on the index began, under its guard.
+    began: Instant,
+    /// The wait before the next try, after a failure or a panic.
+    retry: Retry,
+    /// The wait before the next build of a graph, after a build that
+    /// panicked.
+    graph: Retry,
     /// The tid of the last refresh of the labels of an index outside the
     /// process: the changes of tokens after it are not in its labels yet.
     /// 0 before the first refresh: every row gets its labels again.
@@ -424,7 +456,8 @@ struct Life {
     /// The fingerprint of the provider of the vectors of the index. `None`
     /// when no row of the follower told it before the load.
     provider: Option<u32>,
-    /// True after a put of another provider: the index holds no vector
+    /// True after a put of another provider, and after a failure or a panic
+    /// that made the thread empty the index: the index holds no vector
     /// until it loads again from the store.
     dropped: bool,
 }
@@ -759,7 +792,7 @@ impl Holder {
         let id = &entry.id;
         let pair_guard = entry.pair.read().unwrap_or_else(PoisonError::into_inner);
         let pair = *pair_guard;
-        let (cleared, policy, pending_keys, dropped) = {
+        let (cleared, policy, pending_keys, mut dropped) = {
             let life = entry.life();
             (
                 life.cleared,
@@ -774,16 +807,16 @@ impl Holder {
                 q.before
             )));
         }
-        let replaced: RoaringBitmap = if dropped {
+        // The keys of each rid that the query can give.
+        let every = || match q.prefilter {
+            Prefilter::Rids(keys) => Ok(keys.clone()),
+            Prefilter::All => rids_at(store, id, snapshot, MAX_REPLACED + 1)
+                .map(|rids| rids.into_iter().map(key).collect())
+                .map_err(unavailable),
+        };
+        let mut replaced: RoaringBitmap = if dropped {
             // A dropped index holds no vector: each rid is replaced.
-            match q.prefilter {
-                Prefilter::Rids(keys) => keys.clone(),
-                Prefilter::All => rids_at(store, id, snapshot, MAX_REPLACED + 1)
-                    .map_err(unavailable)?
-                    .into_iter()
-                    .map(key)
-                    .collect(),
-            }
+            every()?
         } else {
             let low = pair.at.min(snapshot);
             let high = pair.target.max(snapshot);
@@ -799,6 +832,14 @@ impl Holder {
                 }
             }
         };
+        // An index that stopped holds no cap: a pack that passed its tid can
+        // have removed a delta of the range. A pack moves its watermark
+        // before its first removal, so this read after the scan finds it.
+        // The query then takes each rid from the store.
+        if !dropped && store.pack_watermark().map_err(unavailable)?.0 > pair.at {
+            dropped = true;
+            replaced = every()?;
+        }
         let inside = match q.prefilter {
             Prefilter::All => replaced.clone(),
             Prefilter::Rids(keys) => &replaced & keys,
@@ -1061,10 +1102,20 @@ fn text_of(rid: i32, tid: u64, vectors: Vec<(u32, u32, Vec<f32>)>) -> Text {
 
 fn run(shared: &Arc<Shared>) {
     let mut last_step: Option<Instant> = None;
+    let mut pause = Retry::default();
     loop {
+        let rest = pause.rest(Instant::now());
         let (target, stop) = {
             let mut inner = shared.lock();
-            if !inner.dirty && !inner.stop {
+            if !rest.is_zero() {
+                // After a pass that panicked, no commit wakes the thread
+                // before its next try.
+                inner = shared
+                    .changed
+                    .wait_timeout_while(inner, rest, |i| !i.stop)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            } else if !inner.dirty && !inner.stop {
                 inner = shared
                     .changed
                     .wait_timeout(inner, TICK)
@@ -1074,63 +1125,159 @@ fn run(shared: &Arc<Shared>) {
             inner.dirty = false;
             (inner.target, inner.stop)
         };
-        let Some(held) = (shared.open)() else {
-            if stop {
-                break;
-            }
-            continue;
-        };
-        let store = held.store();
+        let started = Instant::now();
+        match catch_unwind(AssertUnwindSafe(|| {
+            pass(shared, target, stop, &mut last_step)
+        })) {
+            Ok(()) => pause = Retry::default(),
+            Err(_) => stop_all(shared, &mut pause, started.elapsed()),
+        }
         if stop {
-            save_all(shared, store, true);
             break;
         }
-        read_policies(shared, store);
-        wake(shared);
-        load_entries(shared, store, target);
-        if let Some(at) = last_step
-            && at.elapsed() < STEP_EVERY
-        {
-            let rest = STEP_EVERY.saturating_sub(at.elapsed());
-            // Keep one guard: a second lock of `inner` in this thread
-            // never returns.
-            let mut inner = shared.lock();
-            if !inner.stop {
-                inner = shared
-                    .changed
-                    .wait_timeout(inner, rest)
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0;
-            }
-            inner.dirty = true;
-            continue;
+    }
+    shared.notify();
+}
+
+/// One pass of the thread: the policies, the loads, the steps up to
+/// `target`, the puts of the follower and the files. With `stop` true, the
+/// pass only writes the files.
+fn pass(shared: &Arc<Shared>, target: u64, stop: bool, last_step: &mut Option<Instant>) {
+    let Some(held) = (shared.open)() else {
+        return;
+    };
+    let store = held.store();
+    if stop {
+        save_all(shared, store, true);
+        return;
+    }
+    read_policies(shared, store);
+    wake(shared, store, target);
+    load_entries(shared, store, target);
+    if let Some(at) = *last_step
+        && at.elapsed() < STEP_EVERY
+    {
+        let rest = STEP_EVERY.saturating_sub(at.elapsed());
+        // Keep one guard: a second lock of `inner` in this thread
+        // never returns.
+        let mut inner = shared.lock();
+        if !inner.stop {
+            inner = shared
+                .changed
+                .wait_timeout(inner, rest)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
-        let entries: Vec<Arc<Entry>> = shared.lock().entries.values().cloned().collect();
-        let mut more = false;
-        for entry in &entries {
-            more |= step(shared, store, entry, target);
-        }
-        last_step = Some(Instant::now());
-        drain(shared, store);
-        let consumers = if entries.is_empty() {
-            Vec::new()
-        } else {
-            store.outbox_consumers().unwrap_or_default()
-        };
-        for entry in &entries {
+        inner.dirty = true;
+        return;
+    }
+    let entries: Vec<Arc<Entry>> = shared.lock().entries.values().cloned().collect();
+    let mut more = false;
+    for entry in &entries {
+        more |= guard(entry, || step(shared, store, entry, target)).unwrap_or(false);
+    }
+    *last_step = Some(Instant::now());
+    drain(shared, store);
+    let consumers = if entries.is_empty() {
+        Vec::new()
+    } else {
+        store.outbox_consumers().unwrap_or_default()
+    };
+    for entry in &entries {
+        guard(entry, || {
             follow_provider(shared, store, entry, &consumers, target);
             refresh(shared, entry);
             check_cap(shared, store, entry, target);
             plan_build(shared, entry);
-        }
-        save_all(shared, store, false);
-        shared.lock().loaded = true;
-        if more {
-            shared.lock().dirty = true;
-        }
-        shared.notify();
+        });
+    }
+    save_all(shared, store, false);
+    shared.lock().loaded = true;
+    if more {
+        shared.lock().dirty = true;
     }
     shared.notify();
+}
+
+/// Do `work` on the index of `entry`, and give its result. A panic stops
+/// this index alone, and gives `None`. The caller holds no lock of the
+/// holder.
+fn guard<R>(entry: &Entry, work: impl FnOnce() -> R) -> Option<R> {
+    entry.life().began = Instant::now();
+    match catch_unwind(AssertUnwindSafe(work)) {
+        Ok(done) => Some(done),
+        Err(_) => {
+            panicked(entry);
+            None
+        }
+    }
+}
+
+/// Stop the index of `entry` after a panic of the work on it. The index can
+/// hold a half of a change, so it answers no query before its next load.
+/// The log line does not give the message of the panic, which can hold a
+/// text.
+fn panicked(entry: &Entry) {
+    let wait = {
+        let mut life = entry.life();
+        life.state = IndexState::Unavailable(PANICKED.to_owned());
+        life.stopped = None;
+        life.cap = None;
+        life.pending.clear();
+        life.save_due = false;
+        let took = life.began.elapsed();
+        life.retry.fail(Instant::now(), took)
+    };
+    empty(entry);
+    tracing::error!(
+        catalog = format!("{:#x}", entry.id.catalog),
+        index = entry.id.index.as_str(),
+        model = entry.id.model.as_str(),
+        "the thread of the vector indexes panicked at the vector index; {}",
+        next_try(wait)
+    );
+}
+
+/// Free the memory of the index of `entry`, which stays unavailable until
+/// it loads from the store. A query that found the index before reads the
+/// vectors of the store. An index outside the process keeps its vectors.
+fn empty(entry: &Entry) {
+    let Some(index) = entry.index.builtin() else {
+        return;
+    };
+    if index.bytes() == 0 {
+        return;
+    }
+    let _pair = entry.pair.write().unwrap_or_else(PoisonError::into_inner);
+    entry.life().dropped = true;
+    let _ = index.rebuild(&mut std::iter::empty(), 0, 0);
+}
+
+/// Stop each index at its tid after a pass that panicked outside the work
+/// on one index, `took` after its start. `pause` is the wait of the thread.
+/// The indexes answer, and hold no cap of pack while the thread waits.
+fn stop_all(shared: &Shared, pause: &mut Retry, took: Duration) {
+    let now = Instant::now();
+    let wait = pause.fail(now, took);
+    tracing::error!(
+        "the thread of the vector indexes panicked; {}",
+        next_try(wait)
+    );
+    let entries: Vec<Arc<Entry>> = shared.lock().entries.values().cloned().collect();
+    for entry in entries {
+        let mut life = entry.life();
+        if life.state == IndexState::Ready && life.stopped.is_none() && !life.dropped {
+            life.stopped = Some(PANICKED.to_owned());
+            life.cap = None;
+            life.retry.fail(now, took);
+        }
+    }
+    shared.notify();
+}
+
+/// The words of a log line on the wait before the next try.
+fn next_try(wait: Duration) -> String {
+    format!("the next try is in {:.1} s", wait.as_secs_f64())
 }
 
 /// Read the policies when a commit wrote `zoe.vectors` since the last read,
@@ -1181,7 +1328,6 @@ fn read_policies(shared: &Arc<Shared>, store: &Store) {
         start = Some(next);
     }
     let mut inner = shared.lock();
-    inner.generation = Some(generation);
     let mut wanted: BTreeMap<IndexId, Policy> = BTreeMap::new();
     for (catalog, p) in &policies {
         for index in p.distinct_indexes() {
@@ -1239,8 +1385,9 @@ fn read_policies(shared: &Arc<Shared>, store: &Store) {
                         save_due: false,
                         reserved: 0,
                         warned: false,
-                        retry: None,
-                        delay: RETRY_FIRST,
+                        began: Instant::now(),
+                        retry: Retry::default(),
+                        graph: Retry::default(),
                         labelled: 0,
                         provider: None,
                         dropped: false,
@@ -1253,6 +1400,9 @@ fn read_policies(shared: &Arc<Shared>, store: &Store) {
         }
     }
     inner.policies = policies;
+    // The entries follow the policies now. A panic before this line leaves
+    // the read to the next pass.
+    inner.generation = Some(generation);
 }
 
 /// The labels of the rows of an index outside the process: the
@@ -1281,6 +1431,10 @@ pub(crate) fn labels_of(config: &HolderConfig, missed: Arc<Mutex<RoaringBitmap>>
 pub(crate) enum Failed {
     /// It does not fit in `vector-memory`: the reason.
     Memory(String),
+    /// A row of the store fails its checksum: the reason.
+    Damaged(String),
+    /// A new load gives the same failure: the reason.
+    Never(String),
     /// Another reason.
     Other(String),
 }
@@ -1288,14 +1442,39 @@ pub(crate) enum Failed {
 impl Failed {
     pub(crate) fn why(self) -> String {
         match self {
-            Failed::Memory(why) | Failed::Other(why) => why,
+            Failed::Memory(why)
+            | Failed::Damaged(why)
+            | Failed::Never(why)
+            | Failed::Other(why) => why,
+        }
+    }
+
+    /// The failure of a read of the store: `what` does not read.
+    fn read(what: &str, e: &ZoeError) -> Failed {
+        let why = format!("{what} does not read: {e}");
+        if damaged(e) {
+            Failed::Damaged(why)
+        } else {
+            Failed::Other(why)
         }
     }
 }
 
-impl From<zoe_core::ZoeError> for Failed {
-    fn from(e: zoe_core::ZoeError) -> Failed {
-        Failed::Other(e.to_string())
+/// Tell if `e` is a text delta or a vector that fails its checksum.
+fn damaged(e: &ZoeError) -> bool {
+    matches!(
+        e,
+        ZoeError::CorruptText { .. } | ZoeError::CorruptVector { .. }
+    )
+}
+
+impl From<ZoeError> for Failed {
+    fn from(e: ZoeError) -> Failed {
+        if damaged(&e) {
+            Failed::Damaged(e.to_string())
+        } else {
+            Failed::Other(e.to_string())
+        }
     }
 }
 
@@ -1352,64 +1531,123 @@ fn load_entries(shared: &Arc<Shared>, store: &Store, target: u64) {
         if shared.cancel.load(Ordering::Relaxed) || shared.lock().stop {
             return;
         }
-        let mut opened = open(shared, store, &entry, target);
-        if matches!(opened, Err(Failed::Memory(_))) && rank(&entry).0 == 0 && evict(shared, &entry)
-        {
-            opened = open(shared, store, &entry, target);
-        }
-        // An index outside the process opens again after a wait, and logs
-        // only the first failure of a row.
-        let external = entry.index.external().is_some() && !shared.config.read_only;
-        let state = match opened.map_err(Failed::why) {
-            Ok(()) => {
-                let mut life = entry.life();
-                if external && life.stopped.is_none() {
-                    life.delay = RETRY_FIRST;
-                }
-                life.dropped = false;
-                IndexState::Ready
-            }
-            Err(why) => {
-                if !external || entry.life().delay == RETRY_FIRST {
-                    tracing::warn!(
-                        catalog = format!("{:#x}", entry.id.catalog),
-                        index = entry.id.index.as_str(),
-                        model = entry.id.model.as_str(),
-                        "the vector index does not load: {why}"
-                    );
-                }
-                if external {
-                    retry_later(&entry);
-                }
-                IndexState::Unavailable(why)
-            }
-        };
-        entry.life().state = state;
+        guard(&entry, || load(shared, store, &entry, target));
         shared.notify();
     }
 }
 
-/// Plan the next open of the index outside the process of `entry`, after
-/// a wait that doubles at each failure.
-fn retry_later(entry: &Entry) {
+/// Load the index of `entry`, which then answers, or is unavailable.
+fn load(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) {
+    let mut opened = open(shared, store, entry, target);
+    if matches!(opened, Err(Failed::Memory(_))) && rank(entry).0 == 0 && evict(shared, entry) {
+        opened = open(shared, store, entry, target);
+    }
+    if let Err(failed) = opened {
+        refuse(entry, failed);
+        return;
+    }
     let mut life = entry.life();
-    life.retry = Some(Instant::now() + life.delay);
-    life.delay = (life.delay * 2).min(RETRY_LAST);
+    life.dropped = false;
+    life.state = IndexState::Ready;
+    let took = life.began.elapsed();
+    if life.retry.opened(took) && life.stopped.is_none() {
+        tracing::info!(
+            catalog = format!("{:#x}", entry.id.catalog),
+            index = entry.id.index.as_str(),
+            model = entry.id.model.as_str(),
+            "the vector index answers again"
+        );
+    }
 }
 
-/// Give a new open to each index outside the process whose wait ended.
-fn wake(shared: &Shared) {
+/// Make the index of `entry` unavailable after a load that failed. It holds
+/// no vector and no cap of pack until it loads.
+fn refuse(entry: &Entry, failed: Failed) {
+    let next = plan_try(entry, &failed);
+    let why = failed.why();
+    tracing::warn!(
+        catalog = format!("{:#x}", entry.id.catalog),
+        index = entry.id.index.as_str(),
+        model = entry.id.model.as_str(),
+        "the vector index does not load: {why}{next}"
+    );
+    {
+        let mut life = entry.life();
+        life.state = IndexState::Unavailable(why);
+        life.cap = None;
+    }
+    empty(entry);
+}
+
+/// Plan the next try of the index of `entry` after `failed`, and give the
+/// words of the log line on it. They are empty for a failure that a new try
+/// does not change. An index outside the process tries again also at a
+/// damaged row: a later commit can replace the text of the row.
+fn plan_try(entry: &Entry, failed: &Failed) -> String {
+    match failed {
+        Failed::Memory(_) | Failed::Never(_) => return String::new(),
+        Failed::Damaged(_) if entry.index.external().is_none() => return String::new(),
+        Failed::Damaged(_) | Failed::Other(_) => {}
+    }
+    let mut life = entry.life();
+    let took = life.began.elapsed();
+    format!("; {}", next_try(life.retry.fail(Instant::now(), took)))
+}
+
+/// Start the next try of each index whose wait ended. An index of `builtin`
+/// that stopped at its tid steps again. Another index loads.
+fn wake(shared: &Arc<Shared>, store: &Store, target: u64) {
     let entries: Vec<Arc<Entry>> = shared.lock().entries.values().cloned().collect();
     let now = Instant::now();
     for entry in entries {
-        let mut life = entry.life();
-        if life.retry.is_some_and(|at| at <= now) {
-            life.retry = None;
-            life.stopped = None;
-            life.cap = None;
-            life.state = IndexState::Loading;
+        {
+            let mut life = entry.life();
+            if !life.retry.due(now) {
+                continue;
+            }
+            let ready = life.state == IndexState::Ready;
+            if ready && life.stopped.is_none() {
+                // The index loaded or dropped its vectors since.
+                continue;
+            }
+            if !ready || entry.index.external().is_some() {
+                life.stopped = None;
+                life.cap = None;
+                life.state = IndexState::Loading;
+                continue;
+            }
+        }
+        guard(&entry, || resume(shared, store, &entry, target));
+    }
+}
+
+/// Let the index of `entry`, which stopped at its tid, step again from
+/// there, under a new cap of pack. When a pack passed its tid, the index
+/// loads again from the store.
+fn resume(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) {
+    entry.life().stopped = None;
+    if !shared.config.read_only {
+        let at = entry.pair().at;
+        let cap = store.pack_cap(Tid(at));
+        match store.pack_watermark() {
+            Ok(watermark) if watermark.0 > at => {
+                drop(cap);
+                reload(shared, store, entry, target);
+                return;
+            }
+            Ok(_) => entry.life().cap = Some(cap),
+            Err(e) => {
+                fail(entry, Failed::read("the pack watermark", &e));
+                return;
+            }
         }
     }
+    tracing::info!(
+        catalog = format!("{:#x}", entry.id.catalog),
+        index = entry.id.index.as_str(),
+        model = entry.id.model.as_str(),
+        "the vector index steps again"
+    );
 }
 
 /// Drop the indexes of the other models of the catalog of `entry`, whose
@@ -1437,6 +1675,7 @@ fn evict(shared: &Shared, entry: &Entry) -> bool {
         );
         life.cap = None;
         life.pending.clear();
+        life.retry = Retry::default();
         dropped = true;
     }
     dropped
@@ -1497,6 +1736,9 @@ fn loaded(consumers: &[Consumer], id: &IndexId, policy: &Policy) -> Option<u32> 
 /// `target`. Then read the vectors of its pending keys, and take a cap of
 /// pack.
 fn open(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> Result<(), Failed> {
+    if let Some(hook) = &shared.config.hooks.before_open {
+        hook(&entry.id)?;
+    }
     let index = match &entry.index {
         Index::Builtin(index) => index,
         Index::External(index) => {
@@ -1614,7 +1856,7 @@ fn open_external(
     target: u64,
 ) -> Result<(), Failed> {
     if shared.config.read_only {
-        return Err(Failed::Other(
+        return Err(Failed::Never(
             "a read-only open writes nothing in a backend outside the process".to_owned(),
         ));
     }
@@ -2075,38 +2317,36 @@ fn upsert(shared: &Shared, entry: &Entry, text: Text) -> bool {
     if entry.index.builtin().is_some() {
         let grows: usize = text.vectors.iter().map(|v| v.len() * 4).sum();
         if used(shared) + grows > shared.config.memory {
-            stop_index(entry, "an upsert would pass vector-memory");
+            stop_index(entry, "an upsert would pass vector-memory", "");
             return false;
         }
     }
     match entry.index.get().upsert(std::slice::from_ref(&text)) {
         Ok(()) => true,
         Err(e) => {
-            fail(entry, &e.to_string());
+            fail(entry, Failed::Other(e.to_string()));
             false
         }
     }
 }
 
-/// Stop the index of `entry` after a call or a read that failed. An index
-/// outside the process opens again after a wait.
-fn fail(entry: &Entry, why: &str) {
-    stop_index(entry, why);
-    if entry.index.external().is_some() {
-        retry_later(entry);
-    }
+/// Stop the index of `entry` at its tid after a call or a read that failed.
+/// It tries again after a wait.
+fn fail(entry: &Entry, failed: Failed) {
+    let next = plan_try(entry, &failed);
+    stop_index(entry, &failed.why(), &next);
 }
 
 /// Stop the index of `entry` at its tid: it steps no more and drops its
-/// cap of pack.
-fn stop_index(entry: &Entry, why: &str) {
+/// cap of pack. `next` ends the log line: the words on the next try.
+fn stop_index(entry: &Entry, why: &str, next: &str) {
     let mut life = entry.life();
     if life.stopped.is_none() {
         tracing::warn!(
             catalog = format!("{:#x}", entry.id.catalog),
             index = entry.id.index.as_str(),
             model = entry.id.model.as_str(),
-            "the vector index stops at its tid: {why}"
+            "the vector index stops at its tid: {why}{next}"
         );
     }
     life.stopped = Some(why.to_owned());
@@ -2160,7 +2400,7 @@ fn step(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> bool
         true
     });
     if let Err(e) = scanned {
-        fail(entry, &format!("the deltas do not read: {e}"));
+        fail(entry, Failed::read("the log of the deltas", &e));
         return false;
     }
     entry.set_pair(Pair { at, target: until });
@@ -2168,14 +2408,14 @@ fn step(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> bool
     if let Some(index) = external
         && let Err(e) = index.stepping(until)
     {
-        fail(entry, &e.to_string());
+        fail(entry, Failed::Other(e.to_string()));
         return false;
     }
     let policy = entry.life().policy.clone();
     if clear.is_some() {
         let all = entry.index.rids();
         if let Err(e) = entry.index.get().delete(&all) {
-            fail(entry, &e.to_string());
+            fail(entry, Failed::Other(e.to_string()));
             return false;
         }
         entry.life().pending.clear();
@@ -2187,7 +2427,7 @@ fn step(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> bool
         let live = match live_vectors(store, id, rid, until + 1) {
             Ok(live) => live,
             Err(e) => {
-                fail(entry, &format!("a text does not read: {e}"));
+                fail(entry, Failed::read("a text", &e));
                 return false;
             }
         };
@@ -2195,7 +2435,7 @@ fn step(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> bool
         if !matches!(live, Live::Vectors(..))
             && let Err(e) = entry.index.get().delete(&[rid])
         {
-            fail(entry, &e.to_string());
+            fail(entry, Failed::Other(e.to_string()));
             return false;
         }
         match live {
@@ -2219,6 +2459,16 @@ fn step(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> bool
             }
         }
     }
+    if let Some(hook) = &shared.config.hooks.before_advance
+        && let Err(why) = hook(id)
+    {
+        fail(entry, Failed::Other(why));
+        return false;
+    }
+    if cap_lost(store, entry) {
+        reload(shared, store, entry, target);
+        return false;
+    }
     let held = entry.index.get().state().map_or(0, |(_, fp)| fp);
     let fp = if held == policy.fingerprint {
         held
@@ -2226,7 +2476,7 @@ fn step(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> bool
         fingerprint(store, id, &policy, held)
     };
     if let Err(e) = entry.index.get().advance(until, fp) {
-        fail(entry, &e.to_string());
+        fail(entry, Failed::Other(e.to_string()));
         return false;
     }
     {
@@ -2237,6 +2487,9 @@ fn step(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> bool
         if let Some(cap) = &life.cap {
             cap.advance(Tid(until));
         }
+        // An index that takes a new tid works. A load alone does not tell
+        // it: the next step can fail as the last one did.
+        life.retry = Retry::default();
     }
     entry.set_pair(Pair {
         at: until,
@@ -2276,7 +2529,7 @@ fn refresh(shared: &Shared, entry: &Entry) {
     rids.dedup();
     if let Err(e) = index.relabel(&rids) {
         *entry.missed() |= missed;
-        fail(entry, &e.to_string());
+        fail(entry, Failed::Other(e.to_string()));
         return;
     }
     entry.life().labelled = at;
@@ -2412,19 +2665,7 @@ fn follow_provider(
         .and_then(|()| read_pending(shared, store, entry).map_err(Failed::from));
     match result {
         Ok(()) => entry.life().dropped = false,
-        Err(failed) => {
-            let why = failed.why();
-            tracing::warn!(
-                catalog = format!("{:#x}", entry.id.catalog),
-                index = entry.id.index.as_str(),
-                model = entry.id.model.as_str(),
-                "the vector index does not load: {why}"
-            );
-            entry.life().state = IndexState::Unavailable(why);
-            if entry.index.external().is_some() {
-                retry_later(entry);
-            }
-        }
+        Err(failed) => refuse(entry, failed),
     }
 }
 
@@ -2440,41 +2681,55 @@ fn drain(shared: &Arc<Shared>, store: &Store) {
         let Some(entry) = shared.lock().entries.get(&id).cloned() else {
             continue;
         };
-        let (ready, policy, other) = {
-            let life = entry.life();
-            let ready = life.state == IndexState::Ready && !life.dropped;
-            (
-                ready && life.stopped.is_none(),
-                life.policy.clone(),
-                ready && life.provider.is_some_and(|p| p != put.provider),
-            )
-        };
-        if other {
-            drop_index(shared, &entry);
-            continue;
-        }
-        if !ready {
-            continue;
-        }
-        let at = entry.pair().at;
-        if put.tid > at {
-            continue;
-        }
-        let k = key(put.rid);
-        let held = entry.index.get().state().map_or(0, |(_, fp)| fp);
-        if held == policy.fingerprint && !entry.life().pending.contains(k) {
-            continue;
-        }
-        match live_vectors(store, &id, put.rid, at + 1) {
-            Ok(Live::Vectors(tid, vectors)) if tid == put.tid => {
-                if upsert(shared, &entry, text_of(put.rid, tid, vectors)) {
-                    entry.life().pending.remove(k);
-                }
-            }
-            Ok(_) => {}
-            Err(e) => fail(&entry, &format!("a text does not read: {e}")),
-        }
+        guard(&entry, || drain_put(shared, store, &entry, &put));
     }
+}
+
+/// Take one put of the follower in the index of `entry`.
+fn drain_put(shared: &Shared, store: &Store, entry: &Entry, put: &Put) {
+    let (ready, policy, other) = {
+        let life = entry.life();
+        let ready = life.state == IndexState::Ready && !life.dropped;
+        (
+            ready && life.stopped.is_none(),
+            life.policy.clone(),
+            ready && life.provider.is_some_and(|p| p != put.provider),
+        )
+    };
+    if other {
+        drop_index(shared, entry);
+        return;
+    }
+    if !ready {
+        return;
+    }
+    let at = entry.pair().at;
+    if put.tid > at {
+        return;
+    }
+    let k = key(put.rid);
+    let held = entry.index.get().state().map_or(0, |(_, fp)| fp);
+    if held == policy.fingerprint && !entry.life().pending.contains(k) {
+        return;
+    }
+    match live_vectors(store, &entry.id, put.rid, at + 1) {
+        Ok(Live::Vectors(tid, vectors)) if tid == put.tid => {
+            if upsert(shared, entry, text_of(put.rid, tid, vectors)) {
+                entry.life().pending.remove(k);
+            }
+        }
+        Ok(_) => {}
+        Err(e) => fail(entry, Failed::read("a text", &e)),
+    }
+}
+
+/// Tell if a pack passed the cap of the index of `entry`. Such a pack
+/// started before the cap, and can have removed a delta before the step
+/// read it. A pack moves its watermark before its first removal, so the
+/// check after the reads of a step finds it.
+fn cap_lost(store: &Store, entry: &Entry) -> bool {
+    let cap = entry.life().cap.as_ref().map(PackCap::tid);
+    cap.is_some_and(|cap| store.pack_watermark().is_ok_and(|w| w > cap))
 }
 
 /// Reload an index whose cap a pack passed.
@@ -2505,6 +2760,12 @@ fn check_cap(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) {
     if watermark.0 <= cap_tid {
         return;
     }
+    reload(shared, store, entry, target);
+}
+
+/// Load the index of `entry` again from the store at `target`, after a pack
+/// passed its tid. The queries wait for the load.
+fn reload(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) {
     tracing::warn!(
         catalog = format!("{:#x}", entry.id.catalog),
         index = entry.id.index.as_str(),
@@ -2516,15 +2777,10 @@ fn check_cap(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) {
     let room = shared.config.memory.saturating_sub(others);
     let result = load_from_store(shared, store, entry, target, room)
         .and_then(|()| take_cap(shared, store, entry, target, room));
-    entry.life().state = match result {
-        Ok(()) => IndexState::Ready,
-        Err(failed) => {
-            if entry.index.external().is_some() {
-                retry_later(entry);
-            }
-            IndexState::Unavailable(failed.why())
-        }
-    };
+    match result {
+        Ok(()) => entry.life().state = IndexState::Ready,
+        Err(failed) => refuse(entry, failed),
+    }
 }
 
 /// Start the build of a graph of `entry` in the background, when one is
@@ -2538,7 +2794,10 @@ fn plan_build(shared: &Arc<Shared>, entry: &Arc<Entry>) {
     }
     {
         let life = entry.life();
-        if life.state != IndexState::Ready || life.dropped {
+        if life.state != IndexState::Ready
+            || life.dropped
+            || !life.graph.rest(Instant::now()).is_zero()
+        {
             return;
         }
     }
@@ -2562,52 +2821,86 @@ fn plan_build(shared: &Arc<Shared>, entry: &Arc<Entry>) {
     }
     entry.life().reserved = bytes;
     entry.building.store(true, Ordering::Relaxed);
-    let worker = Arc::clone(shared);
-    let built_entry = Arc::clone(entry);
+    let building = Building {
+        shared: Arc::clone(shared),
+        entry: Arc::clone(entry),
+    };
     let spawned = thread::Builder::new()
         .name("zoe-vectors-graph".to_owned())
-        .spawn(move || {
-            let shared = worker;
-            let entry = built_entry;
-            let _one = shared
-                .config
-                .builds
-                .map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner));
-            if let Some(hook) = &shared.config.hooks.before_graph {
-                hook(&entry.id);
-            }
-            let started = Instant::now();
-            let built = job.run(&shared.cancel);
-            if let Some(built) = built
-                && let Some(index) = entry.index.builtin()
-                && index.swap(built)
-            {
-                let (rows, graph_rows, _) = index.rows();
-                tracing::info!(
-                    catalog = format!("{:#x}", entry.id.catalog),
-                    index = entry.id.index.as_str(),
-                    model = entry.id.model.as_str(),
-                    rows,
-                    graph_rows,
-                    seconds = started.elapsed().as_secs_f64(),
-                    "the graph of the vector index is built"
-                );
-                entry.life().save_due = true;
-            }
-            entry.life().reserved = 0;
-            entry.building.store(false, Ordering::Relaxed);
-            shared.lock().dirty = true;
-            shared.notify();
-        });
-    match spawned {
-        Ok(handle) => {
-            let mut inner = shared.lock();
-            inner.builds.retain(|b| !b.is_finished());
-            inner.builds.push(handle);
+        .spawn(move || building.run(job));
+    if let Ok(handle) = spawned {
+        let mut inner = shared.lock();
+        inner.builds.retain(|b| !b.is_finished());
+        inner.builds.push(handle);
+    }
+}
+
+/// A build of a graph in the background. Its drop gives the memory of the
+/// build back and lets the next build start, whatever the way that the
+/// build ends: also a panic, and a thread that does not start.
+struct Building {
+    shared: Arc<Shared>,
+    entry: Arc<Entry>,
+}
+
+impl Drop for Building {
+    fn drop(&mut self) {
+        self.entry.life().reserved = 0;
+        self.entry.building.store(false, Ordering::Relaxed);
+        self.shared.lock().dirty = true;
+        self.shared.notify();
+    }
+}
+
+impl Building {
+    /// Build the graph of `job` in this thread and swap it in. After a
+    /// panic, the index keeps its answers, and the next build waits.
+    fn run(self, job: builtin::Job) {
+        let _one = self
+            .shared
+            .config
+            .builds
+            .map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner));
+        let started = Instant::now();
+        if catch_unwind(AssertUnwindSafe(|| self.build(job, started))).is_ok() {
+            return;
         }
-        Err(_) => {
-            entry.life().reserved = 0;
-            entry.building.store(false, Ordering::Relaxed);
+        let id = &self.entry.id;
+        let took = started.elapsed();
+        let wait = self.entry.life().graph.fail(Instant::now(), took);
+        tracing::error!(
+            catalog = format!("{:#x}", id.catalog),
+            index = id.index.as_str(),
+            model = id.model.as_str(),
+            "the build of the graph of the vector index panicked; {}",
+            next_try(wait)
+        );
+    }
+
+    fn build(&self, job: builtin::Job, started: Instant) {
+        let (shared, entry) = (&self.shared, &self.entry);
+        if let Some(hook) = &shared.config.hooks.before_graph {
+            hook(&entry.id);
+        }
+        let Some(built) = job.run(&shared.cancel) else {
+            return;
+        };
+        if let Some(index) = entry.index.builtin()
+            && index.swap(built)
+        {
+            let (rows, graph_rows, _) = index.rows();
+            tracing::info!(
+                catalog = format!("{:#x}", entry.id.catalog),
+                index = entry.id.index.as_str(),
+                model = entry.id.model.as_str(),
+                rows,
+                graph_rows,
+                seconds = started.elapsed().as_secs_f64(),
+                "the graph of the vector index is built"
+            );
+            let mut life = entry.life();
+            life.save_due = true;
+            life.graph = Retry::default();
         }
     }
 }
@@ -2622,23 +2915,29 @@ fn save_all(shared: &Arc<Shared>, store: &Store, closing: bool) {
     }
     let entries: Vec<Arc<Entry>> = shared.lock().entries.values().cloned().collect();
     for entry in entries {
-        let Some(index) = entry.index.builtin() else {
-            continue;
-        };
-        let Some(path) = own_path(config, &entry.id) else {
-            continue;
-        };
-        let pending = {
-            let mut life = entry.life();
-            if life.state != IndexState::Ready || life.dropped || (!closing && !life.save_due) {
-                continue;
-            }
-            life.save_due = false;
-            life.pending.clone()
-        };
-        let image = index.image();
-        if let Err(e) = file::save(&path, &image, &pending) {
-            tracing::warn!(path = %path.display(), "the file of the vector index does not write: {e}");
+        guard(&entry, || save(config, &entry, closing));
+    }
+}
+
+/// Write the file of the index of `entry`, when it is due or at a clean
+/// close.
+fn save(config: &HolderConfig, entry: &Entry, closing: bool) {
+    let Some(index) = entry.index.builtin() else {
+        return;
+    };
+    let Some(path) = own_path(config, &entry.id) else {
+        return;
+    };
+    let pending = {
+        let mut life = entry.life();
+        if life.state != IndexState::Ready || life.dropped || (!closing && !life.save_due) {
+            return;
         }
+        life.save_due = false;
+        life.pending.clone()
+    };
+    let image = index.image();
+    if let Err(e) = file::save(&path, &image, &pending) {
+        tracing::warn!(path = %path.display(), "the file of the vector index does not write: {e}");
     }
 }

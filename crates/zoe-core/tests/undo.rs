@@ -75,6 +75,45 @@ fn an_undo_of_a_creation_deletes_the_object() {
 }
 
 #[test]
+fn a_restored_pack_watermark_refuses_the_undos_at_or_before_it() {
+    let vfs = MemVfs::new();
+    let store = Store::open_vfs(vfs.clone()).unwrap();
+    let (a, b) = (store.new_oid().unwrap(), store.new_oid().unwrap());
+    let first = commit(&store, a, Tid::ZERO, b"one");
+    let second = commit(&store, b, Tid::ZERO, b"two");
+    let third = commit(&store, b, second, b"three");
+    let watermark = || store.pack_watermark().unwrap();
+    assert_eq!(watermark(), Tid::ZERO);
+
+    store.restore_pack_watermark(second).unwrap();
+    assert_eq!(watermark(), second);
+    for tid in [first, second] {
+        let error = undo(&store, tid).unwrap_err();
+        assert!(matches!(error, ZoeError::Undo { .. }), "{error:?}");
+    }
+    let log = store.undo_log(Tid::MAX, 10).unwrap();
+    assert_eq!(log.iter().map(|row| row.tid).collect::<Vec<_>>(), [third]);
+    assert_eq!(current(&store, a).unwrap(), b"one");
+
+    // A tid at or before the watermark changes nothing.
+    for tid in [Tid::ZERO, first, second] {
+        store.restore_pack_watermark(tid).unwrap();
+        assert_eq!(watermark(), second);
+    }
+    // No pack has a tid after the last tid.
+    let error = store.restore_pack_watermark(Tid(third.0 + 1)).unwrap_err();
+    assert!(matches!(error, ZoeError::Protocol(_)), "{error:?}");
+    assert_eq!(watermark(), second);
+
+    // A power loss keeps the watermark.
+    let image = Store::open_vfs(vfs.crash_now(|_| 0)).unwrap();
+    assert_eq!(image.pack_watermark().unwrap(), second);
+    // A transaction after the watermark stays undoable.
+    undo(&store, third).unwrap();
+    assert_eq!(current(&store, b).unwrap(), b"two");
+}
+
+#[test]
 fn an_undo_after_a_later_change_merges_through_tier_1() {
     let store = store();
     let oid = store.new_oid().unwrap();

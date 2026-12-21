@@ -138,10 +138,17 @@ Some lines that an operator looks for:
 | WARN | `the shutdown timeout ends: closing the connections that remain` | none |
 | INFO | `embedding provider endpoint for the model MODEL: host HOST:PORT, loopback` or `remote (embed-remote)`, once at the start for each store with an endpoint; never a path, a query or a token | `storage` |
 | WARN | `embedding provider stub for the model stub-DIMENSION: its vectors carry no meaning`, once at the start for each store with the stub | `storage` |
-| WARN | `the vector index does not load:` and the reason, such as the bytes that it needs past `vector-memory`; its queries fail with `unavailable` | `catalog`, `index`, `model` |
+| WARN | `the vector index does not load:` and the reason, such as the bytes that it needs past `vector-memory`, then `the next try is in SECONDS s` when it loads again by itself; its queries fail with `unavailable` | `catalog`, `index`, `model` |
+| INFO | `the vector index answers again`, after a load that failed; `the vector index steps again`, after a stop at its tid | `catalog`, `index`, `model` |
 | WARN | `the graph of the vector index needs BYTES bytes, past vector-memory`, once for each index | `catalog`, `index`, `model` |
-| WARN | `the vector index stops at its tid:` and the reason: an upsert past `vector-memory`, or a read of the store that failed | `catalog`, `index`, `model` |
+| WARN | `the vector index stops at its tid:` and the reason: an upsert past `vector-memory`, or a call or a read that failed, then `the next try is in SECONDS s` when it steps again by itself | `catalog`, `index`, `model` |
 | WARN | `a pack passed the vector index: it loads again from the store` | `catalog`, `index`, `model` |
+| ERROR | `the thread of the vector indexes panicked at the vector index`, then `the next try is in SECONDS s`; with no field when the panic is outside the work on one index | `catalog`, `index`, `model` |
+| ERROR | `the build of the graph of the vector index panicked`, then `the next try is in SECONDS s` | `catalog`, `index`, `model` |
+| WARN | `the text index of CATALOG stops:` and the reason, then `the next try is in SECONDS s`; its queries fail with `unavailable` | none |
+| INFO | `the text index of CATALOG answers again`, after a failure or a panic | none |
+| ERROR | `the thread of the text indexes panicked at the index of CATALOG`, or `the thread of the text indexes panicked` outside the work on one index, then `the next try is in SECONDS s` | none |
+| ERROR | `a text delta fails its checksum: the text index of the catalog stops`; its queries fail with `corrupt` | `catalog`, `index`, `rid`, `tid` |
 | INFO | `the graph of the vector index is built`; never a text, a vector or a token | `catalog`, `index`, `model`, `rows`, `graph_rows`, `seconds` |
 
 ## Traces
