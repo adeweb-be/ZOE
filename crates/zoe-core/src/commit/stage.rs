@@ -738,7 +738,7 @@ fn check_oid(oid: Oid) -> Result<()> {
 
 /// Check that a pickle of `size` bytes for `oid` fits in a frame. A refusal
 /// is `TooLarge` with the limit `Record`.
-fn check_pickle_frame(oid: Oid, size: usize) -> Result<()> {
+pub(super) fn check_pickle_frame(oid: Oid, size: usize) -> Result<()> {
     check_frame(size, format::MAX_FRAME_DATA, |size, max| {
         ZoeError::TooLarge {
             oid,
@@ -874,8 +874,23 @@ mod tests {
         assert_eq!(refusal(error), over);
     }
 
-    /// The bytes around the data of a frame do not depend on its length, so
-    /// short data gives them. The longest case is a record with a blob that
+    #[test]
+    fn a_merge_over_the_bound_of_a_frame_gives_no_answer() {
+        let store = store();
+        let max = MAX_FRAME_DATA;
+
+        let txn = store.tpc_begin(b"", b"", b"").unwrap();
+        assert_eq!(txn.merged_len(Oid(1), max, 0, None), Some(max as u64));
+        assert_eq!(txn.merged_len(Oid(1), max + 1, 0, None), None);
+        txn.abort();
+
+        let txn = store.tpc_begin_restore(Tid(100), b"", b"", b"").unwrap();
+        assert_eq!(txn.merged_len(Oid(1), max, 0, None), Some(0));
+        assert_eq!(txn.merged_len(Oid(1), max + 1, 0, None), None);
+    }
+
+    /// A value of a table has at most 3 GiB. The bytes around the data of a
+    /// frame do not depend on its length, so short data gives them. The longest case is a record with a blob that
     /// a pack kept, in the window of a later pack, in an encrypted store.
     #[test]
     fn the_bound_leaves_room_for_the_frames_around_a_record() {
@@ -896,6 +911,6 @@ mod tests {
         let window = encode(KeySpace::PackWindow, &kept);
 
         let around = window.len() - data.len();
-        assert!(u32::try_from(MAX_FRAME_DATA + around).is_ok(), "{around}");
+        assert!(MAX_FRAME_DATA + around <= 3 << 30, "{around}");
     }
 }

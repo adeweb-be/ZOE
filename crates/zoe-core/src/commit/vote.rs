@@ -11,6 +11,7 @@ use std::time::Duration;
 use super::group;
 use super::observer::Stopwatch;
 use super::split::adopt;
+use super::stage::check_pickle_frame;
 use super::tier::Tier;
 use super::{READ_CHUNK, Shadowed, Txn, order, split, staging};
 use crate::backend::Record;
@@ -564,7 +565,8 @@ impl<S: Deref<Target = Store>> Txn<S> {
 
     /// Return the transaction size after a merged pickle of `oid` replaces
     /// its staged pickle in a transaction of `stored_bytes`, or `None` when
-    /// the pickle breaks `max-record-size` or `max-transaction-size`.
+    /// the pickle breaks `max-record-size` or `max-transaction-size`, or
+    /// does not fit in a frame. A restore transaction checks only the frame.
     pub(super) fn merged_size(&self, oid: Oid, pickle: &[u8], stored_bytes: u64) -> Option<u64> {
         self.merged_size_replacing(oid, pickle, stored_bytes, None)
     }
@@ -580,11 +582,24 @@ impl<S: Deref<Target = Store>> Txn<S> {
         stored_bytes: u64,
         replaced: Option<u64>,
     ) -> Option<u64> {
+        self.merged_len(oid, pickle.len(), stored_bytes, replaced)
+    }
+
+    /// Return what `merged_size_replacing` gives for a pickle of `size`
+    /// bytes.
+    pub(super) fn merged_len(
+        &self,
+        oid: Oid,
+        size: usize,
+        stored_bytes: u64,
+        replaced: Option<u64>,
+    ) -> Option<u64> {
+        check_pickle_frame(oid, size).ok()?;
         if self.is_restore() {
             return Some(stored_bytes);
         }
         let guardrails = &self.store.guardrails;
-        let size = pickle.len() as u64;
+        let size = size as u64;
         guardrails.check(SizeLimit::Record, oid, size).ok()?;
         let replaced = replaced.unwrap_or_else(|| {
             self.staged
