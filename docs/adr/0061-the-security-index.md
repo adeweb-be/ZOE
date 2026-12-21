@@ -1,6 +1,6 @@
 # 0061. The security index: the inherited inputs of `allowedRolesAndUsers`
 
-Status: accepted. Card ZOE-285 (finding: `docs/spikes/security-index.md`); the build is ZOE-301. This record adds a public Python API to `zoe.plone`: the index class `zoe.plone.security.ZoeSecurityIndex` and the opt-in backend `security` (`install()`, `uninstall()`, `installed()`). It changes what Plone writes for a change of security. It changes no wire message and no on-disk format.
+Status: accepted. Card ZOE-285 (finding: `docs/spikes/security-index.md`); the build is ZOE-301. This record adds a public Python API to `zoe.plone`: the index class `zoe.plone.security.ZoeSecurityIndex` and the opt-in backend `security` (`install()`, `uninstall()`, `installed()`). It changes what Plone writes for a change of security. It changes no wire message and no on-disk format. Amended by ZOE-456: the requests in flight when an index goes in or out ("Amendment (ZOE-456)").
 
 ## Context
 
@@ -80,6 +80,8 @@ With a `ZoeSecurityIndex`, the Indexer of ADR 0047 does not add the catalog subt
 
 A catalog without a `ZoeSecurityIndex` runs the stock methods (section 3).
 
+The amendment tells what happens to a request in flight when an index goes in or out.
+
 The way back of a site: run `uninstall()` in one instance, then remove the option from every instance. The way back runs before zoedb leaves the environment: without the class `ZoeSecurityIndex`, the catalog does not load, and every search fails.
 
 A GenericSetup import of `catalog.xml` keeps an index whose id exists. An import that purges the catalog puts the stock index back. An export writes the meta_type `ZoeSecurityIndex`, which a site without zoedb cannot import.
@@ -131,3 +133,26 @@ F33 says: "incremental security index (the inherited inputs of allowedRolesAndUs
 - **No change of `reindexObjectSecurity`.** The index writes nothing for the entries that do not change, but the walk wakes every object of the subtree, and queued indexing writes one key for each.
 - **A subtree operation in CMFCore.** A change of CMFCore, out of scope.
 - **A stock `KeywordIndex` beside the new index.** It writes what the stock index writes.
+
+## Amendment (ZOE-456): the requests in flight when an index goes in or out
+
+The transaction of section 5 that puts an index in or out, the swap, indexes every catalog entry again from its own snapshot. A request that began before the commit of the swap and commits after it writes the objects of the old index. The swap wrote none of them, so nothing conflicts. The new index then keeps the value of before the request: a share that goes away stays in the searches. An object that the request adds has no entry in the new index, and an object that it removes keeps one.
+
+1. **The swap retires the old index.** In its own transaction, it sets the `_counter` of the old index to None. `_counter` is a `BTrees.Length`, and each change of the index adds to it. Two changes of an index merge, but no merge takes None. So a request that changed the old index gets a `ConflictError` at its commit, and the publisher of Zope runs it again, on the new index. This holds in both directions, for `install()` and for `uninstall()`.
+2. **The swap takes no older state.** A change of the index that commits during the swap makes the commit of the swap fail in the same way. The swap then runs again, at most 5 times, under the same lease.
+
+The points that this rests on:
+
+- **Each change of the old index writes the counter.** A `KeywordIndex` adds to it at each `index_object`, also when the value stays the same, at each `unindex_object` of an entry, and at `clear`. A `ZoeSecurityIndex` adds to it when the inputs of an entry change, when an entry goes, when the chains below a removed entry change, and at `clear`. When it does not add, it writes nothing. An index of an old site can hold no counter: its first change then writes the index object, to add one. For such an index, the swap writes the index object too, and no merge exists for it.
+- **No merge takes None.** Tier 1 merges a `Length` only when its three states are ints, and else leaves the conflict to the `_p_resolveConflict` of the class. That method adds the states, and None raises `TypeError`, which ZODB turns into `ConflictError`. ZODB also logs it at the level ERROR, with the traceback. An int or a float in the place of None would merge.
+- **An undo.** The undo of the swap gives the counter its number back, with the old index. No transaction after the swap writes that counter, so the undo has nothing to merge. The old index then holds the values of before the swap: `uninstall()` is the way back, not an undo.
+- **An older snapshot.** A request that only reads keeps the old index and its number, as of its snapshot. No request reads None: a catalog that a snapshot of after the swap gives holds the new index.
+- **Queued indexing.** A save writes keys only, so it has no conflict. The Indexer applies the keys after the swap, on the new index.
+
+A request that adds, removes or reindexes an object during the swap can run twice. A script that is no request fails with `ConflictError`, and its caller runs it again. The guide says to choose a quiet time.
+
+### Alternatives of the amendment
+
+- **A comparison of the old index with its state after the swap, twice.** The thread reads the old index again after the swap, and indexes the entries that changed. The searches give the old value until then, a request can commit after the second read, and a thread that stops between the swap and the reads loses the change.
+- **`readCurrent` on the counter.** It finds a change that commits before the swap. It writes nothing, so a request that commits after the swap finds no conflict.
+- **A write of the index object.** A change of an index with a counter does not write the index object, so nothing conflicts.

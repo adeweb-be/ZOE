@@ -14,6 +14,13 @@ The admin port has no authentication, and it stays plain HTTP when the ZEO port 
 
 So put it on the loopback address or on a private address, never on a public one. Let only the supervisor, Prometheus, and the hosts that run `zoe admin`, `zoe feed`, `zoe mcp --admin` or Loupe reach it. The manifests for Kubernetes put it on the pod network and hold no NetworkPolicy, so each pod can reach it unless your cluster forbids it. [Protocol](../reference/protocol.md#the-admin-calls) lists the calls.
 
+The admin port takes no request of a web page, so that a page in the browser of an operator cannot drain a storage. It answers 403 in two cases:
+
+- A request for `/feed` or under `/admin/` has the header `Origin`, which a browser sends for a page. The probes and `/metrics` do not check this header.
+- The port listens on a loopback address, such as `127.0.0.1:8101`, and the header `Host` of a request, for any path, does not name one. `localhost`, an address of `127.0.0.0/8` and `[::1]` pass, with any port, so a tunnel and `kubectl port-forward` work. Give Prometheus and the command line one of these names, not a name of your own.
+
+On an address that is not loopback, the port checks no `Host`, because it does not know its names there. A web page that gives its own name the address of the port (DNS rebinding) can then read `/metrics`, `/feed` and the lists under `/admin/`. Let only the hosts that need the port reach such an address.
+
 | Path | 200 when | 503 when |
 | --- | --- | --- |
 | `/healthz` | every store is open | the stores still open |

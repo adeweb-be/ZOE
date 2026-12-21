@@ -9,6 +9,9 @@
 //! - A failed step acknowledges nothing, logs one line at its first
 //!   failure and one INFO line at the first success after it, and waits
 //!   1 s, doubled at each failed step. A new tid does not end the wait.
+//! - The wait of a model goes with the last policy that lists it, and a
+//!   policy that comes back starts with no wait. The end of a wait wakes
+//!   the follower for one round, also when no lane runs in that round.
 //! - A change of the model behind a model id starts a pass that embeds
 //!   every text again.
 //! - An identity that reads the files of a model names the consumer only
@@ -158,6 +161,32 @@ fn commit(store: &Store, writes: &[Write<'_>]) -> Tid {
     }
     txn.vote().unwrap();
     txn.finish().unwrap()
+}
+
+/// Write the policy of `catalog` and its registration, or remove the
+/// policy for `None`.
+fn set_policy(store: &Store, catalog: u64, policy: Option<&str>) {
+    let key = catalog.to_be_bytes();
+    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+    match policy {
+        Some(policy) => {
+            txn.kv_set(Flavour::Durable, "zoe.catalog", &key, b"", None)
+                .unwrap();
+            txn.kv_set(
+                Flavour::Durable,
+                "zoe.vectors",
+                &key,
+                policy.as_bytes(),
+                None,
+            )
+            .unwrap();
+        }
+        None => txn
+            .kv_delete(Flavour::Durable, "zoe.vectors", &key)
+            .unwrap(),
+    }
+    txn.vote().unwrap();
+    txn.finish().unwrap();
 }
 
 /// Run a round of `engine` up to the last tid of `store`.
@@ -370,6 +399,106 @@ fn a_failed_step_acknowledges_nothing_logs_twice_and_waits() {
 }
 
 #[test]
+fn the_wait_of_a_model_goes_with_its_policy() {
+    let store = Store::open_vfs(MemVfs::new()).unwrap();
+    let events = Arc::default();
+    let provider = Recording::new(256, &events);
+    let retry = Duration::from_millis(1);
+    let (mut engine, _) = engine(&provider, "", &events, retry);
+    provider.fail(Some(EmbedError::Unavailable("no answer".into())));
+    commit(
+        &store,
+        &[
+            Write::Policy(r#"{"models": ["stub-8"]}"#),
+            Write::Text(1, "one text"),
+        ],
+    );
+    round(&mut engine, &store);
+    assert_eq!(provider.calls(), 1);
+    let wake = engine.next_wake().unwrap();
+
+    set_policy(&store, CATALOG, None);
+    std::thread::sleep(wake.saturating_duration_since(Instant::now()));
+    round(&mut engine, &store);
+    assert_eq!(provider.calls(), 1);
+    assert_eq!(engine.next_wake(), None);
+}
+
+#[test]
+fn a_model_keeps_its_wait_while_one_catalog_uses_it() {
+    const OTHER: u64 = CATALOG + 1;
+    const POLICY: &str = r#"{"models": ["stub-8"]}"#;
+    let store = Store::open_vfs(MemVfs::new()).unwrap();
+    let events = Arc::default();
+    let provider = Recording::new(256, &events);
+    // No wait of this test ends.
+    let retry = Duration::from_secs(3_600);
+    let (mut engine, _) = engine(&provider, "", &events, retry);
+    provider.fail(Some(EmbedError::Unavailable("no answer".into())));
+    set_policy(&store, OTHER, Some(POLICY));
+    commit(&store, &[Write::Policy(POLICY), Write::Text(1, "one text")]);
+    round(&mut engine, &store);
+    assert_eq!(provider.calls(), 1);
+    let wake = engine.next_wake().unwrap();
+
+    // The other catalog still uses the model: the wait stays.
+    set_policy(&store, CATALOG, None);
+    round(&mut engine, &store);
+    assert_eq!(engine.next_wake(), Some(wake));
+    set_policy(&store, CATALOG, Some(POLICY));
+    round(&mut engine, &store);
+    assert_eq!(provider.calls(), 1);
+    assert_eq!(engine.next_wake(), Some(wake));
+
+    // The model goes from the last policy that lists it: the wait goes.
+    set_policy(&store, OTHER, None);
+    set_policy(&store, CATALOG, Some(r#"{"models": ["stub-16"]}"#));
+    round(&mut engine, &store);
+    assert_eq!(engine.next_wake(), None);
+
+    // The policy comes back before the end of the old wait: the next round
+    // calls the provider, and a failure waits as a first one.
+    set_policy(&store, CATALOG, Some(POLICY));
+    let start = Instant::now();
+    round(&mut engine, &store);
+    assert_eq!(provider.calls(), 2);
+    let wake = engine.next_wake().unwrap();
+    assert!(wake >= start + retry && wake <= Instant::now() + retry);
+}
+
+#[test]
+fn a_wait_that_ended_wakes_no_round_when_the_provider_gets_no_call() {
+    let store = Store::open_vfs(MemVfs::new()).unwrap();
+    let events = Arc::default();
+    let provider = Recording::new(256, &events);
+    let retry = Duration::from_millis(1);
+    let (mut engine, _) = engine(&provider, "", &events, retry);
+    provider.fail(Some(EmbedError::Unavailable("no answer".into())));
+    commit(
+        &store,
+        &[
+            Write::Policy(r#"{"models": ["stub-8"]}"#),
+            Write::Text(1, "one text"),
+        ],
+    );
+    round(&mut engine, &store);
+    let wake = engine.next_wake().unwrap();
+
+    // The policy names types and the catalog has no mirror: the lane stays,
+    // and its step stops before a call of the provider.
+    set_policy(
+        &store,
+        CATALOG,
+        Some(r#"{"models": ["stub-8"], "types": {"File": null}}"#),
+    );
+    std::thread::sleep(wake.saturating_duration_since(Instant::now()));
+    round(&mut engine, &store);
+    assert_eq!(provider.calls(), 1);
+    assert_eq!(lane(&engine, &store).state, "failing");
+    assert_eq!(engine.next_wake(), None);
+}
+
+#[test]
 fn a_provider_that_is_not_valid_logs_an_error() {
     let store = Store::open_vfs(MemVfs::new()).unwrap();
     let events = Arc::default();
@@ -543,6 +672,42 @@ fn an_identity_from_the_files_of_a_model_names_the_consumer_after_its_read() {
         .collect();
     assert_eq!(names.len(), 1);
     assert_eq!(names[0].provider, read.fingerprint());
+}
+
+#[test]
+fn a_read_of_an_identity_that_works_ends_its_wait_with_no_policy() {
+    let store = Store::open_vfs(MemVfs::new()).unwrap();
+    let provider = Recording::new(256, &Arc::default());
+    // The first read fails, the next one gives the identity.
+    let reads = Arc::new(Mutex::new(0));
+    let counted = Arc::clone(&reads);
+    let retry = Duration::from_millis(1);
+    let config = Config {
+        models: vec![Model {
+            provider: provider as Arc<dyn Provider>,
+            identity: "{}".to_owned(),
+            read_identity: Some(Arc::new(move || {
+                let mut reads = counted.lock().unwrap();
+                *reads += 1;
+                if *reads == 1 {
+                    Err("model.onnx: not found".to_owned())
+                } else {
+                    Ok(r#"{"model-sha256":"aa"}"#.to_owned())
+                }
+            })),
+        }],
+        log: Some(Arc::new(|_, _| {})),
+        retry,
+        retry_most: retry * 8,
+        ..Config::default()
+    };
+    let mut engine = Engine::new(config, Arc::default());
+    round(&mut engine, &store);
+    let wake = engine.next_wake().unwrap();
+    std::thread::sleep(wake.saturating_duration_since(Instant::now()));
+    round(&mut engine, &store);
+    assert_eq!(*reads.lock().unwrap(), 2);
+    assert_eq!(engine.next_wake(), None);
 }
 
 #[test]

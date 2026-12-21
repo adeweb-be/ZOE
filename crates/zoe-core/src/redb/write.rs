@@ -190,7 +190,7 @@ impl<'a> RedbWrite<'a> {
         let old = blobs
             .insert(key, frame)
             .map_err(backend)?
-            .map(|old| (old.value().len(), blob_size(key, old.value())));
+            .map(|old| (old.value().len(), blob_size(key, old.value(), self.frames)));
         let file = size as i64 - old.map_or(0, |(_, size)| size) as i64;
         self.change += rows::put(key.len(), frame.len(), old.map(|(len, _)| len)) + file;
         Ok(())
@@ -470,7 +470,7 @@ impl WriteTxn for RedbWrite<'_> {
             Framed::Record(oid, tid, frame) => self.put_record_frame(oid, tid, frame, true),
             Framed::Blob(oid, tid, frame) => {
                 let key = format::record_key(oid, tid);
-                self.put_blob_frame(&key, frame, blob_size(&key, frame))?;
+                self.put_blob_frame(&key, frame, blob_size(&key, frame, self.frames))?;
                 self.max_oid = self.max_oid.max(Some(oid));
                 Ok(())
             }
@@ -536,7 +536,7 @@ impl WriteTxn for RedbWrite<'_> {
         let old = blobs
             .remove(&key)
             .map_err(backend)?
-            .map(|old| (old.value().len(), blob_size(&key, old.value())));
+            .map(|old| (old.value().len(), blob_size(&key, old.value(), self.frames)));
         let file = old.map_or(0, |(_, size)| size) as i64;
         self.change += rows::removed(key.len(), old.map(|(len, _)| len)) - file;
         Ok(())
@@ -785,7 +785,7 @@ impl WriteTxn for RedbWrite<'_> {
                 self.put_record_frame(oid, tid, record, false)?;
                 if let Some(blob) = blob {
                     let key = format::record_key(oid, tid);
-                    self.put_blob_frame(&key, blob, blob_size(&key, blob))?;
+                    self.put_blob_frame(&key, blob, blob_size(&key, blob, self.frames))?;
                 }
             }
             Back::Txn(frame, meta) => {
