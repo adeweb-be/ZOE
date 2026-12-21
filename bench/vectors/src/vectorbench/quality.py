@@ -75,7 +75,7 @@ NEIGHBOURS = 21
 CITATIONS = 10
 # The lowest cosine of a hit of the answer cache: the constant THRESHOLD
 # of zoe-mcp. A test checks that they agree.
-THRESHOLD = 0.9
+THRESHOLD = 0.91
 # The principal of the MCP listener, and the user of `@search`: the role
 # Manager sees the private Documents of the set.
 PRINCIPAL = "Manager"
