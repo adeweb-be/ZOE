@@ -91,6 +91,24 @@ batches are those of the Python path, and each brain comes from
 `Catalog.__getitem__`. A split search counts as native, and once more as
 `client_sort`.
 
+The vector clause (ADR 0073, sections 6 and 8). `@search` of
+`zoe.plone.vectors` sets the context variable `_vector` to a
+`_VectorSearch` around its call of `searchResults`. The hook takes it
+once, and only for its `Catalog`, and puts a vector clause at the end of
+the plan: in the mode `vector`, the text of the query and the texts that
+the transaction staged for the catalog (`st`); in the mode `hybrid`, the
+text of the query, beside the text clause of the plan; in the mode `bm25`,
+a clause that asks only for the passages, when the plan has a text clause
+and the search asks for passages. A search with passages and an overlay
+keeps `rn` and sends no columns, so the first rids get their passages. A
+native reply gives the `_VectorSearch` the scores of the mode `vector`,
+the passages, the pending count and the reason `vx`. A search with a
+vector clause builds no throwaway mirror and is not compared in the mode
+`compare`. On the Python path, the mode `vector` raises
+`zoe.storage.Unavailable` and keeps the reason in the `_VectorSearch`; the
+modes `hybrid` and `bm25` run the stock search, with no vector clause, and
+give the reason as `degraded`.
+
 The hook decides the reasons `unsupported`, `index`, `option`,
 `and_range`, `sort`, `too_large` and the `overlay` that it cannot pickle;
 the store decides the others. An error of `catalog_query` that the hook
@@ -162,6 +180,8 @@ Only `install()` and the functions that Plone calls import Plone.
 
 import atexit
 import collections
+import contextlib
+import contextvars
 import functools
 import json
 import logging
@@ -256,6 +276,10 @@ _counts_file = {}
 # Python path with its side, or None; `mismatch` is the shape of its
 # mismatch, or None. The replay reads it.
 _last = threading.local()
+
+# The vector clause of the current search of `@search`: a `_VectorSearch`
+# or None.
+_vector = contextvars.ContextVar("zoe.plone.catalog.vector", default=None)
 
 # A function that the tests give to change a native result before the
 # comparison of the mode `compare`. None outside the tests.
@@ -695,9 +719,12 @@ def _search(self, query, sort_index=None, reverse=False, limit=None, merge=True)
         from Products.ZCatalog.Catalog import Catalog
 
         return Catalog.search(self, query, sort_index, reverse, limit, merge)
+    vector = _take_vector(self)
     _last.outcome = None
     _last.mismatch = None
-    native, reason, plan = _native(self, query, sort_index, reverse, limit, merge)
+    native, reason, plan = _native(
+        self, query, sort_index, reverse, limit, merge, vector
+    )
     if native is None:
         _count("queries", "python")
         if reason is not None:
@@ -706,6 +733,12 @@ def _search(self, query, sort_index=None, reverse=False, limit=None, merge=True)
     else:
         _count("queries", "native")
         _last.outcome = "native"
+    if vector is not None:
+        return _vector_result(
+            vector,
+            native,
+            lambda: stock(self, query, sort_index, reverse, limit, merge),
+        )
     if state.get("mode") == "compare":
         try:
             result = stock(self, query, sort_index, reverse, limit, merge)
@@ -736,10 +769,11 @@ def _search(self, query, sort_index=None, reverse=False, limit=None, merge=True)
     return stock(self, query, sort_index, reverse, limit, merge)
 
 
-def _native(catalog, query, sort_index, reverse, limit, merge):
+def _native(catalog, query, sort_index, reverse, limit, merge, vector=None):
     """Answer the query from the mirror. Return the result, or None with
     the reason that the hook decided (None for a reason of the store), and
-    the plan."""
+    the plan. With the `_VectorSearch` `vector`, the plan holds its vector
+    clause, and `vector` keeps what the reply gives back."""
     jar = getattr(catalog, "_p_jar", None)
     oid = getattr(catalog, "_p_oid", None)
     if jar is None or oid is None:
@@ -748,7 +782,11 @@ def _native(catalog, query, sort_index, reverse, limit, merge):
     supported = getattr(storage, "catalog_supported", None)
     throwaway = False
     if supported is None or not supported():
-        if _installed.get("mode") != "compare" or not _test_storage(storage):
+        if (
+            _installed.get("mode") != "compare"
+            or vector is not None
+            or not _test_storage(storage)
+        ):
             return None, "unsupported", None
         throwaway = True
     start = _start_of(jar)
@@ -763,6 +801,10 @@ def _native(catalog, query, sort_index, reverse, limit, merge):
     if throwaway and text:
         # A throwaway mirror has no text index.
         return None, "unsupported", plan
+    if vector is not None:
+        clause = vector.clause(text, oid, jar)
+        if clause is not None:
+            plan["c"].append(clause)
     kept = {name: plan[name] for name in ("bs", "bz", "rn")}
     split = "o" not in plan and _gopip_alone(sort_index) is not None
     if split:
@@ -780,6 +822,9 @@ def _native(catalog, query, sort_index, reverse, limit, merge):
         # `Catalog.__getitem__`.
         cols, rn = plan["cols"], plan["rn"]
         plan["cols"], plan["rn"] = None, 0
+        if vector is not None and vector.passages:
+            # The rids of `rn` get their passages, and no row.
+            plan["rn"] = rn
         try:
             overlay = _overlay(jar)
         except _TooLarge:
@@ -828,13 +873,133 @@ def _native(catalog, query, sort_index, reverse, limit, merge):
             _count("refused", why[:200])
         _fallback_why(oid, reply["f"], why, log=not throwaway)
         return None, None, plan
+    if shift:
+        reply = _unshift(reply, shift)
+    if vector is not None:
+        vector.took(reply)
     if split:
         result = _split_result(catalog, reply, query, sort_index, reverse, limit)
         _count("client_sort")
         return result, None, plan
-    if shift:
-        reply = _unshift(reply, shift)
     return _result(catalog, reply, jar, start, overlay is None), None, plan
+
+
+class _VectorSearch:
+    """The vector clause of one search of `@search` (ADR 0073, section 8),
+    and what the hook gives back.
+
+    `catalog` is the `Catalog` object of `portal_catalog`, `mode` is
+    `vector`, `hybrid` or `bm25`, `text` is the text of the query (None in
+    the mode `bm25`), and `passages` is the most passages of each hit. The
+    hook sets `taken` when it takes the clause. A native reply gives
+    `scores` (the score of each rid in the mode `vector`), `hits` (the
+    passages of each rid), `pending` and, in the mode `hybrid`, `degraded`
+    (the reason of a failure of the vector side). A search on the Python
+    path gives `degraded`, or `reason` in the mode `vector`."""
+
+    def __init__(self, catalog, mode, text, passages):
+        from Acquisition import aq_base
+
+        self.catalog = aq_base(catalog)
+        self.mode = mode
+        self.text = text
+        self.passages = passages
+        self.taken = False
+        self.scores = {}
+        self.hits = {}
+        self.pending = None
+        self.degraded = None
+        self.reason = None
+
+    def clause(self, text, oid, jar):
+        """The vector clause of a plan with a text clause (`text`) or
+        without one, of the catalog `oid` in the Connection `jar`; None
+        when the plan gets no vector clause. The mode `bm25` asks only for
+        the passages of the hits of the text clause."""
+        if self.mode == "vector":
+            return {
+                "k": "e",
+                "m": "vector",
+                "q": self.text,
+                "ps": self.passages,
+                "st": _staged_texts(oid, jar),
+            }
+        if self.mode == "hybrid":
+            return {"k": "e", "m": "hybrid", "q": self.text, "ps": self.passages}
+        if text and self.passages:
+            return {"k": "e", "m": "bm25", "ps": self.passages}
+        return None
+
+    def took(self, reply):
+        """Keep the scores, the passages, the pending count and the reason
+        of a failure of the vector side of the native `reply`."""
+        rids = list(reply["r"])
+        if self.mode == "vector" and reply.get("sc") is not None:
+            self.scores = dict(zip(rids, reply["sc"], strict=True))
+        # The passages cover the first `rn` rids only.
+        self.hits = dict(zip(rids, reply.get("ps") or (), strict=False))
+        self.pending = reply.get("pd")
+        if reply.get("vx") is not None:
+            self.degraded = reply["vx"]
+
+
+@contextlib.contextmanager
+def _vector_clause(search):
+    """Set the vector clause of the searches of the block to the
+    `_VectorSearch` `search`, or to None. The hook takes it once."""
+    token = _vector.set(search)
+    try:
+        yield search
+    finally:
+        _vector.reset(token)
+
+
+def _take_vector(catalog):
+    """Take the vector clause of the current search when `catalog` is its
+    `Catalog`, once. Return it, or None."""
+    found = _vector.get()
+    if found is None or found.taken:
+        return None
+    from Acquisition import aq_base
+
+    if aq_base(catalog) is not found.catalog:
+        return None
+    found.taken = True
+    return found
+
+
+def _vector_result(vector, native, stock):
+    """The result of a search with the vector clause `vector`: the native
+    result; else `Unavailable` in the mode `vector`, which has no Python
+    path; else the result of `stock()`, with the reason in `degraded`."""
+    if native is not None:
+        return native
+    outcome = _last.outcome
+    reason = outcome[0] if isinstance(outcome, tuple) else "unsupported"
+    if vector.mode == "vector":
+        from zoe.storage import Unavailable
+
+        vector.reason = reason
+        raise Unavailable(f"the vector search takes no Python path: {reason}")
+    vector.degraded = reason
+    return stock()
+
+
+def _staged_texts(oid, jar):
+    """The texts that the current transaction of `jar` staged for the
+    catalog `oid`, as the text clause holds them."""
+    from zoe.plone.textindex import _deltas
+
+    deltas = _deltas(jar, create=False)
+    if deltas is None:
+        return []
+    return [
+        [index, rid, language, text]
+        for (catalog, index, rid), (language, text) in sorted(
+            deltas.texts.items(), key=lambda item: item[0]
+        )
+        if catalog == oid
+    ]
 
 
 def _gopip_alone(sort_index):
@@ -1065,7 +1230,7 @@ def _unshift(reply, shift):
     out["r"] = list(reply["r"])[shift:]
     out["sc"] = scores[shift:]
     out["n"] = len(out["r"])
-    for name in ("rows", "paths"):
+    for name in ("rows", "paths", "ps"):
         if reply.get(name) is not None:
             out[name] = list(reply[name])[shift:]
     return out

@@ -98,6 +98,16 @@ registry, so the profile is there. The mirror window of its store holds
 with a few commits. Its resources are those of `ZOE_SITE`. `tearDown`
 uninstalls the backend when `setUp` installed it.
 
+`ZOE_VECTORS_SITE` is the site of `ZOE_TEXT_SITE` over the fixture of
+plone.restapi (`PLONE_RESTAPI_DX_FIXTURE`), in a store with the stub
+provider of dimension 8, with the profiles `plone.restapi:default` and
+`zoe.plone:vectors` imported, and the policy `VECTORS_POLICY` for its
+catalog. The modes `vector` and `hybrid` of `@search` need a store that
+answers `catalog_query` and a provider: a test storage serves neither, and
+a fork opens with no provider. The layer loads `vectors.zcml` of
+`zoe.plone` in the registry of `ZOE_TEXT_SITE`. Its resources are those
+of `ZOE_SITE`.
+
 `ZOE_SERVE_SITE` is the same site in a database whose storage is a
 `zoe.zeo.ClientStorage` with the native client inside, of a `zoe serve`
 on a store of its own, with no `DemoStorage` on it: the server holds the
@@ -578,6 +588,76 @@ class ZoeTextSite(ZoeSite):
         del self._backend, self._root, self._profiles
 
 
+#: The policy of the vectors of `ZOE_VECTORS_SITE`: the model of the stub
+#: provider of its store, and short passages.
+VECTORS_POLICY = {"models": ["stub-8"], "size": 60, "overlap": 10}
+
+
+class ZoeVectorsSite(ZoeTextSite):
+    """The site of `ZoeTextSite` on a store with the stub provider, with
+    the profiles `plone.restapi:default` and `zoe.plone:vectors`, and the
+    policy `VECTORS_POLICY`."""
+
+    def open(self, directory):
+        import zoe
+
+        return zoe.Storage(
+            f"{directory}/zoe",
+            catalog_window_tids=TEXT_WINDOW_TIDS,
+            embed_provider="stub",
+            embed_dimension=8,
+        )
+
+    def setUp(self):
+        from plone.app.testing import SITE_OWNER_NAME
+        from plone.testing import zope as zope_testing
+        from Products.GenericSetup.registry import (
+            _import_step_registry,
+            _profile_registry,
+        )
+        from Testing.makerequest import makerequest
+        from zope.component.hooks import getSite, setSite
+        from zope.configuration import xmlconfig
+
+        import zoe.plone
+        from zoe.plone import vectors
+
+        super().setUp()
+        known = set(_profile_registry.listProfiles())
+        steps = set(_import_step_registry.listSteps())
+        xmlconfig.file("vectors.zcml", zoe.plone, context=self["configurationContext"])
+        self._profiles |= set(_profile_registry.listProfiles()) - known
+        self._steps = set(_import_step_registry.listSteps()) - steps
+        site = getSite()
+        connection = self["zoeDB"].open()
+        try:
+            app = makerequest(connection.root()["Application"])
+            zope_testing.login(app["acl_users"], SITE_OWNER_NAME)
+            portal = app["plone"]
+            setSite(portal)
+            setup = portal.portal_setup
+            setup.runAllImportStepsFromProfile("profile-plone.restapi:default")
+            setup.runAllImportStepsFromProfile("profile-zoe.plone:vectors")
+            # The policy of the profile names a model that the stub does
+            # not give.
+            policy = vectors.policy_of(json.dumps(VECTORS_POLICY))
+            vectors._install(portal.portal_catalog, policy)
+            transaction.commit()
+        finally:
+            transaction.abort()
+            zope_testing.logout()
+            setSite(site)
+            connection.close()
+
+    def tearDown(self):
+        from Products.GenericSetup.registry import _import_step_registry
+
+        for step in self._steps:
+            _import_step_registry.unregisterStep(step)
+        del self._steps
+        super().tearDown()
+
+
 class ZoeServeSite(ZoeSite):
     """The Plone site of `ZoeSite` in a database whose storage is a
     `zoe.zeo.ClientStorage` with the native client inside, of a `zoe serve`
@@ -622,12 +702,16 @@ def __getattr__(name):
         "ZOE_SITE": (ZoeSite, "ZoeSite"),
         "ZOE_SERVE_SITE": (ZoeServeSite, "ZoeServeSite"),
         "ZOE_TEXT_SITE": (ZoeTextSite, "ZoeTextSite"),
+        "ZOE_VECTORS_SITE": (ZoeVectorsSite, "ZoeVectorsSite"),
     }
     if name in made:
         if name not in _layers:
-            from plone.app.testing import PLONE_FIXTURE
+            if name == "ZOE_VECTORS_SITE":
+                from plone.restapi.testing import PLONE_RESTAPI_DX_FIXTURE as base
+            else:
+                from plone.app.testing import PLONE_FIXTURE as base
 
             factory, layer = made[name]
-            _layers[name] = factory(bases=(PLONE_FIXTURE,), name=layer)
+            _layers[name] = factory(bases=(base,), name=layer)
         return _layers[name]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

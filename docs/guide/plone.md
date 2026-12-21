@@ -13,6 +13,7 @@ A Plone 6.1 site runs on ZOE with no change: on `<zoe>` in-process, or as a clie
 | the registry in the store | the backend `registry`, then a move | `<zoe>` or `<zoeclient>` |
 | the scales of images in the store | the backend `scales` | `<zoe>` or `<zoeclient>` with `native on` |
 | a reindex of each object that Loupe changed | the backend `reindex` | `<zoe>` or `<zoeclient>` |
+| the modes `vector` and `hybrid` of `@search`, with passages | the profile `zoe.plone:vectors`, after the text index | `<zoe>` or `<zoeclient>` with `native on`, and a provider |
 
 A feature that needs `<zoe>` or `<zoeclient>` uses the sequences, the KV namespaces, the outbox or the derivations of the store. A stock `<zeoclient>` has neither, and there the feature keeps the stock behaviour of Plone.
 
@@ -197,6 +198,36 @@ The suites of Plone and plone.restapi pass with `ZoeTextIndex` in the mode `comp
 
 To go back, import the profile `zoe.plone:text-uninstall`. It fills ZCTextIndex indexes of the type `Okapi BM25 Rank` while the `ZoeTextIndex` indexes serve, then puts them in their places. It also resumes after a failure halfway when you import it again. The backend `catalog` refuses its uninstall while a site holds a `ZoeTextIndex`.
 
+### The vectors and `@search`
+
+With the text index in place, a site can also search by meaning: the store cuts the texts of `SearchableText` into passages, embeds them with the provider of the store, and `@search` of plone.restapi ranks by the vectors, or fuses them with the text search. It needs everything that the text index needs, a `ZoeTextIndex` for `SearchableText` (the profile `zoe.plone:text`), a store that is not encrypted, and a provider in the stanza of the store: `embed-provider`, with `embed-model` (see [Install](install.md)). Without a provider, the store embeds nothing, and the modes `vector` and `hybrid` cannot answer.
+
+Import the profile `zoe.plone:vectors`, "ZOE vectors", on the site. It writes the policy of the vectors of `portal_catalog` into the store, and adds a browser layer for `@search`. The policy of the profile names the model id `multilingual-107m`, the index `SearchableText`, passages of 1,000 characters with an overlap of 200, and vectors in `f16`. The model id must be the `embed-model` of the provider. For another model, or other passages, put a file `zoe-vectors.json` in the profile of the site, and import that profile after `zoe.plone:vectors`:
+
+```json
+{
+  "models": ["multilingual-107m"],
+  "size": 1000,
+  "overlap": 200,
+  "types": {"File": {"size": 2000}, "Image": null}
+}
+```
+
+`models` holds 1 to 4 model ids, and the first one answers the queries. `indexes` lists the text indexes that give passages (`["SearchableText"]` by default), and `encoding` is `f32`, `f16` (the default) or `i8`. `types` gives the passages of a `portal_type` their own size and overlap, or none with `null`. The import refuses an instance without the backend `catalog`, a storage without text, an encrypted store and a catalog without a `ZoeTextIndex` for each index of the policy, and changes nothing. A key that the policy does not know, or a value out of its range, fails the import with `ValueError`. After the import, the store embeds the texts of the site in the background: `zoe_vectors_lag_tids` falls to 0 when it is done.
+
+`@search` then takes two more parameters. A request with neither keeps the stock behaviour and response.
+
+- `mode`: `bm25` (the default) is the text search of the stock service; `vector` ranks the content by the vectors of its passages against the text of `SearchableText`, and needs no word of the query in the text; `hybrid` fuses the text search and the vectors by reciprocal rank. `vector` and `hybrid` need `SearchableText`.
+- `return=passages`: each item gets `passages`, at most 3, the parts of its text that answer the query best, each with `text`, `index`, and `start` and `end`, the byte offsets of the part in the UTF-8 text.
+
+```console
+$ curl -H 'Accept: application/json' 'https://zoe.example.org/Plone/@search?SearchableText=garden+tools&mode=hybrid&return=passages'
+```
+
+The response adds `mode` and `pending`, the count of texts that the store has not embedded yet. In the mode `vector`, each item gets `score`, the cosine of its best passage times 10^6. When the mode `hybrid` or `bm25` cannot use the vectors, the response holds the hits of the text search and `degraded` with the reason, for example `unavailable`. In the mode `vector`, the same failure answers 503. `@search` shows each user only what `searchResults` gives that user: the permissions, the local roles and the publication dates filter the content before the ranking, in every mode.
+
+To go back, import `zoe.plone:vectors-uninstall`. It removes the policy and the browser layer: the store removes the vectors of the catalog, and `@search` is the stock service again.
+
 ### The repair of a damaged catalog
 
 With the backend `catalog`, the store mirrors the catalog of each site and answers its searches. The mirror never guesses a value: it refuses a catalog whose `uids` is not the inverse of `paths`, and an index that names a rid outside `paths`. The searches then take the Python path, with the stock results. The store logs `the catalog 0x… gets no mirror`, and `zoe.plone` logs a warning that names `@@zoe-catalog-repair`. A crash during an indexing, or an old bug of an add-on, can leave such damage. The repair finds four kinds:
@@ -255,7 +286,7 @@ You can also keep `install()` and set `ZOE_PLONE_FORKS=1` in the environment of 
 
 A client without `zoedb` cannot read the classes of `zoe.plone`. It loads the properties of the members and groups, and the workflow histories of the types with the behaviour, as broken objects. So remove `zoe.plone` in this order:
 
-1. On each site, move each registry back with `registry.move_back`, and commit. With `ZoeTextIndex`, import the profile `zoe.plone:text-uninstall`.
+1. On each site, move each registry back with `registry.move_back`, and commit. With the vectors, import the profile `zoe.plone:vectors-uninstall`. With `ZoeTextIndex`, import the profile `zoe.plone:text-uninstall`.
 2. With `indexing`, let the indexer empty the queue: `pending` of `@@zoe-indexing` is 0.
 3. On each site, import the profile `zoe.plone:uninstall`, "ZOE (uninstall)". It removes the behaviour from the types, gives each workflow history back as a `PersistentMapping`, gives the properties back as dicts, gives the stock tools of CMFEditions back to a site with `zoe.plone:versioning`, and switches off the merges that the profile turned on.
 4. Pack the store with garbage collection, at a time after the uninstall (see [Pack](pack.md)). The pack removes the old records of the classes of `zoe.plone`.

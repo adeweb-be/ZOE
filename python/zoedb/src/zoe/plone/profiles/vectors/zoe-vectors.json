@@ -1,0 +1,8 @@
+{
+  "models": ["multilingual-107m"],
+  "indexes": ["SearchableText"],
+  "size": 1000,
+  "overlap": 200,
+  "encoding": "f16",
+  "types": {}
+}
