@@ -89,7 +89,7 @@ With plone.recipe.zope2instance, set `environment-vars = ZOE_PLONE_BACKENDS lock
 
 | Backend | What it does |
 | --- | --- |
-| `locking` | The lock of an edit form goes to an ephemeral namespace of the store, with its time to live. Opening an edit form then writes no object. |
+| `locking` | The lock of an edit form goes to an ephemeral namespace of the store, with its time to live. Opening an edit form then writes no object. The lock of a checkout (plone.app.iterate) stays on the object, as in stock Plone. |
 | `indexing` | A save writes its catalog operations to a queue in the store, and writes no object of the catalog. One indexer for each site applies the queue. |
 | `registry` | `zoe.plone.registry.move(site.portal_registry)` moves the records of the registry to a namespace of the store. A write of the registry then writes only the records that change. |
 | `catalog` | The store keeps a mirror of the catalog of each site in memory, and answers the searches from it. The text index and the vectors need this backend. |
@@ -97,6 +97,15 @@ With plone.recipe.zope2instance, set `environment-vars = ZOE_PLONE_BACKENDS lock
 | `scales` | The scales of images are derivations of the store, beside the records of their objects. A page with images and a GET of a scale then write no object. |
 | `versioning` | With the profile `zoe.plone:versioning` on a site, the versions of an object are records of the object in the store, in place of the copies of CMFEditions. A save of a version then writes no record of its own. |
 | `reindex` | A commit of Loupe puts each object that it writes in a queue of the store. A thread of each instance reindexes the objects in the catalog of their site within seconds. |
+
+### The locking backend
+
+You can turn `locking` on and off while checkouts are open.
+
+- The lock of a checkout, and each other lock whose type is not stealable, stays on its object. It is in each backup and each copy, and it counts with and without the backend.
+- A lock that an object holds from before the backend counts until it ends. The unlock removes it from the object.
+- An object can hold a lock itself and have one in the namespace. Then the lock on the object counts, and its unlock removes both.
+- After you turn the backend off, the locks of the open edit forms do not count.
 
 ### Queued indexing
 
@@ -325,4 +334,4 @@ A client without `zoedb` cannot read the classes of `zoe.plone`. It loads the pr
 
 `zoe convert --to-data-fs` checks a part of these steps. It refuses a store that still holds a moved registry, or records of the properties, the workflow histories or the versioning tools of `zoe.plone`, and it writes nothing (see [Convert](convert.md#guards)). It does not check the catalogs: look in `portal_catalog` of each site that no index is a `ZoeSecurityIndex` or a `ZoeTextIndex`.
 
-A copy of the store to a `Data.fs` leaves out the KV namespaces. So it leaves out the queue of queued indexing and the locks of edit forms. An empty queue loses nothing. A lock lives for minutes.
+A copy of the store to a `Data.fs` leaves out the KV namespaces. So it leaves out the queue of queued indexing and the locks of edit forms. An empty queue loses nothing. The lock of an edit form lives for minutes. The lock of an open checkout is on the object, so the copy holds it.
