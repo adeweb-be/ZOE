@@ -94,11 +94,19 @@ def test_a_security_reindex_marks_its_entry():
             ("reindex", "/p/f", [], True),
             ("reindex", "/p/f", ["allowedRolesAndUsers"], False),
             ("reindex", "/p/g", ["review_state", "allowedRolesAndUsers"], False),
+            ("reindex", "/p/g", ["Title"], False),
+            ("reindex", "/p/h", ["review_state"], False),
+            ("reindex", "/p/h", [], True),
+            ("index", "/p/i", [], True),
+            ("unindex", "/p/j", [], True),
         )
     )
     # A full reindex keeps the mark of its security reindex.
     assert entries["/p/f"].full and entries["/p/f"].security
-    assert not entries["/p/g"].security
+    # So does an operation that names another index too.
+    assert entries["/p/g"].security
+    # An operation that names no security index gives no mark.
+    assert not any(entries[path].security for path in ("/p/h", "/p/i", "/p/j"))
 
 
 def test_highest_keeps_the_top_of_each_subtree():
