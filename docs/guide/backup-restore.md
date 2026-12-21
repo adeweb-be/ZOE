@@ -1,6 +1,6 @@
 # Back up and restore
 
-`zoe backup` writes the store into dump files in a backup directory. `zoe restore` builds a new store from them. A dump holds the transactions with their records, blobs and text deltas, the sequences, the durable KV namespaces, and the marks and the kept revisions of a pack (see [Pack](pack.md)). So a restore gives the same tids, oids, pickles and blob files, the deltas of the text indexes, the data of `zoe.plone`, and the revisions that the marks keep. A dump has the version 4. A backup directory that holds a dump of version 2 or 3 needs a new full dump in a new directory. The dumps of an encrypted store are sealed (see [An encrypted store](#an-encrypted-store)).
+`zoe backup` writes the store into dump files in a backup directory. `zoe restore` builds a new store from them. A dump holds the transactions with their records, blobs, text deltas and vectors, the sequences, the durable KV namespaces, and the marks and the kept revisions of a pack (see [Pack](pack.md)). So a restore gives the same tids, oids, pickles and blob files, the deltas of the text indexes, the vectors, the data of `zoe.plone`, and the revisions that the marks keep. A dump has the version 5. A backup directory that holds a dump of version 2, 3 or 4 needs a new full dump in a new directory. The dumps of an encrypted store are sealed (see [An encrypted store](#an-encrypted-store)).
 
 ## When to back up
 
@@ -9,7 +9,7 @@
 - in-process: stop the Zope instance;
 - with a server: stop `zoe serve`.
 
-An online backup through the server is not built yet. A store that a process holds gives this error:
+ZOE has no online backup (see [Known issues](known-issues.md#not-built-yet)). A store that a process holds gives this error:
 
 ```text
 zoe backup: var/zoe: the store or its blob directory is locked by another open store
@@ -40,6 +40,9 @@ Backed up the store var/zoe into backups/zoe
   sequences     0
   durable rows  0
   deltas        0
+  marks         0
+  kept          0
+  vectors       0
 ```
 
 The backup directory holds one file for each dump, named after its range of tids: `<after>-<last>.zoedump`. The command never changes a dump that it wrote. Copy the whole directory to your backup media. Keep the dumps of a chain together: a restore needs each dump from the full dump on.
@@ -74,6 +77,9 @@ Compared the dumps in backups/zoe with the store var/zoe
   sequences        0
   durable rows     0
   deltas           0
+  marks            0
+  kept             0
+  vectors          0
 Differences: 0
 ```
 
@@ -95,6 +101,9 @@ Restored the store var/zoe-restored from backups/zoe
   sequences     0
   durable rows  0
   deltas        0
+  marks         0
+  kept          0
+  vectors       0
 ```
 
 - The target must not exist, or must be an empty directory. The command refuses a directory that holds a store, with `zoe restore: var/zoe-restored: holds a store; a restore never writes into a store`. To restore in place, move the damaged store away first.
@@ -115,7 +124,7 @@ zoe backup --path var/zoe --to backups/zoe --encryption-key-file /run/keys/zoe.k
 - Without the key, `zoe backup` of an encrypted store fails with 1 and writes nothing. It never writes a plain dump of an encrypted store.
 - `zoe restore` of sealed dumps needs the key that made them, and makes a store that is encrypted under that key. Without a key, it fails with 1 and makes no store. With another key, it fails with 1, and the message gives the key id that the dumps need and the key id of the key given.
 - `zoe verify --backup` of sealed dumps needs the key. Its scratch copy is encrypted under the key too.
-- Plain dumps and a key give an encrypted store. This is the way from a plain store to an encrypted one:
+- Plain dumps and a key give an encrypted store. An encrypted store holds no vectors: the restore leaves them out, and the line `vectors` of the report counts them. This is the way from a plain store to an encrypted one:
 
 ```sh
 zoe restore --from backups/zoe --path var/zoe-encrypted --encryption-key-file /run/keys/zoe.key

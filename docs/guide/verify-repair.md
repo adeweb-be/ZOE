@@ -36,7 +36,7 @@ Classes: 2
 
 The command checks:
 
-- the checksum of each record, of each transaction row, of each sequence row and of each row of the KV namespaces (the line `checksums`); the rows of `meta` have no checksum;
+- the checksum of each row of the tables: the records, the transactions, the sequences, the KV namespaces, the text deltas, the vectors, the derivations, the outbox, and the marks, the kept revisions and the retention windows of a pack (the line `checksums`); the rows of `meta` have no checksum;
 - the blob file of each blob record: its size and its hash (`blob files`);
 - the references of each current record: each object that it refers to has a record (`references`);
 - each current record: the command reads its references from the pickle (`pickles`), and counts its class under `Classes`; a class that does not read counts as `<unknown>` there, and is not a finding;
@@ -44,7 +44,7 @@ The command checks:
 - with `--classes`, each class of the store against the classes of your application (`unknown classes`);
 - the write-ahead log in `wal/` (`log`): a damaged log is a finding, and the command then checks the tables alone.
 
-Each problem is a finding. A finding fails the command with exit code 1. The report goes to stdout.
+Each problem is a finding. A finding fails the command with exit code 1. The report goes to stdout. It has more lines for a fork, and for a store that holds vectors, derivations, messages, marks or retention windows.
 
 | Option | Use it to |
 | --- | --- |
@@ -71,15 +71,15 @@ Faults: 1
   records oid 0x0000000000000002, tid 0x03f6db4f22222222: the frame fails its checksum
 ```
 
-The walk reads the records, the blob records with their files, the transaction rows, the sequences, the rows of the KV namespaces, the text deltas, then the entries of the write-ahead log that the tables do not hold yet. It also checks that each record has its key in the transaction index and each key its record. A fault names a record by its oid and its tid, a row of a namespace by the namespace and a hash of its key, and a text delta by the catalog, the index, the rid and the tid. The report never holds the data of a record, a text or a key of a namespace.
+The walk reads every table whose rows have a checksum, the blob files, then the entries of the write-ahead log that the tables do not hold yet. It also checks that each record has its key in the transaction index and each key its record. A fault names a record by its oid and its tid, a row of a namespace by the namespace and a hash of its key, and a text delta by the catalog, the index, the rid and the tid. [The zoe command](../reference/cli.md#zoe-scrub) lists the tables and the key of each fault. The report never holds the data of a record, a text or a key of a namespace.
 
-A fault fails the command with exit code 1. `--format json` gives one JSON document, and `--blob-dir DIR` reads the blob files of a store whose blobs are not in `blobs` in the store directory (see [The zoe command](../reference/cli.md#zoe-scrub)). A fault means damage: do as for a record or a blob that fails its check (see [A finding](#a-finding)).
+A fault fails the command with exit code 1. `--format json` gives one JSON document, and `--blob-dir DIR` reads the blob files of a store whose blobs are not in `blobs` in the store directory. A fault means damage: do as for a record or a blob that fails its check (see [A finding](#a-finding)).
 
 `zoe serve` scrubs its stores on a schedule, without a stop: `--scrub-interval 7d` walks each store once a week, on a thread of its own, at most `--scrub-rate` bytes in a second (16MB by default). Each walk logs each fault at ERROR, and `/metrics` gives `zoe_scrub_faults`, the faults of the last walk, and `zoe_scrub_last_end_seconds`, the end of the last walk (see [Admin port, metrics and logs](../reference/metrics.md)). Alert on `zoe_scrub_faults` above 0, and on a last end older than the interval.
 
 ## A store that was not closed cleanly
 
-A process that ends without a close leaves the database file open: after SIGKILL, a crash or a loss of power. Every commit that a client saw complete is in the file. But the file needs a repair before a read-only open.
+A process that ends without a close leaves the database file open: after SIGKILL, a crash or a loss of power. Every commit that a client saw complete is in the store directory: in `zoe.redb`, or in the write-ahead log `wal/` alone. So keep the directory whole (see [The store directory](in-process.md#the-store-directory)). The database file needs a repair before a read-only open.
 
 The repair happens on its own:
 
@@ -90,7 +90,7 @@ The repair happens on its own:
   zoe verify: var/zoe: the store was not closed cleanly: repaired the store
   ```
 
-The repair writes only the database file `zoe.redb`. It keeps every durable commit and changes no data. On a store that was closed cleanly, a tool changes no byte.
+The repair writes only the database file `zoe.redb`, and moves the commits of the log into it. It keeps every durable commit and changes no data. On a store that was closed cleanly, a tool changes no byte.
 
 The repair needs write access to `zoe.redb`. On a read-only file system, or for a user that cannot write the file, it fails, and the tool exits with 1:
 
@@ -98,7 +98,7 @@ The repair needs write access to `zoe.redb`. On a read-only file system, or for 
 zoe verify: var/zoe: the store was not closed cleanly, and its repair failed: Permission denied (os error 13)
 ```
 
-Copy the store to a writable place, or open it once with a writer.
+Copy the whole store directory to a writable place, or open the store once with a writer.
 
 ## A finding
 

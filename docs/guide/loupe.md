@@ -20,7 +20,7 @@ The buttons "Store folder" and "Server" pick the source.
 
 Type the path of a store folder in the field "Store folder" and press "Open", or press "Browse". Loupe holds the lock of the store while the folder is open. So stop the Zope instance or the server first, or open a copy of the store: a restore of a backup is one (see [Back up and restore](backup-restore.md)). To look at a store that a server serves, connect to the server instead.
 
-Loupe changes no byte of a store that was closed cleanly. It keeps its index of inbound references in the directory `loupe-index` of the store folder (see [The object browser](#the-object-browser)). A store that a writer left open gets a repair at the open, and the window says so: `<path>: the store was not closed cleanly: repaired the store` (see [Verify and repair](verify-repair.md#a-store-that-was-not-closed-cleanly)).
+Outside expert mode, Loupe changes no byte of a store that was closed cleanly. It keeps its index of inbound references in the directory `loupe-index` of the store folder (see [The object browser](#the-object-browser)). A store that a writer left open gets a repair at the open, and the window says so: `<path>: the store was not closed cleanly: repaired the store` (see [Verify and repair](verify-repair.md#a-store-that-was-not-closed-cleanly)).
 
 ## Connect to a server
 
@@ -183,4 +183,4 @@ On a server, the screen "Operations" has four panels, for the storage of the con
 
 ## Not built yet
 
-The integrity check does not take the list of the classes of the site, so it does not list the classes with no module: use `zoe verify --classes`. The live tail shows no lock waits, no conflicts and no sizes, and it does not keep the index of inbound references of a server. The editor does not undo several transactions in one step, does not create or copy a blob, and does not offer the classes of the store for a create. On a server, it shows no inbound references and does not run the dry run of a pack, and the operations screen does not close one client. The dialogs list no lock of a transaction that did not vote yet, and no lock on a store folder, which no other client writes. The lock table also leaves out some locks of the server (see [The admin calls](../reference/protocol.md#the-admin-calls)). Loupe only reads a classic ZEO server, and it is tested only for the refusal of expert mode.
+[Known issues](known-issues.md#not-built-yet) lists what Loupe does not do yet.

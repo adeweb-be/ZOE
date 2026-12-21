@@ -4,21 +4,29 @@
 
 ## The admin port
 
-`--admin-listen HOST:PORT`, or the key `admin-listen` of the configuration file, opens the admin port: a small HTTP server for the probes of a supervisor and for Prometheus. Without it, the server opens no admin port. Put it on a private address: it has no authentication.
+`--admin-listen HOST:PORT`, or the key `admin-listen` of the configuration file, opens the admin port: a small HTTP server for the probes of a supervisor, for Prometheus, for the change feed and for the admin calls. Without it, the server opens no admin port.
+
+The admin port has no authentication, and it stays plain HTTP when the ZEO port speaks TLS. Anyone who reaches it can:
+
+- drain a storage, which closes its clients and stops their site until a resume (`/admin/drain`, `/admin/resume`);
+- read the user, the description and the classes of each transaction in the feed (`/feed`);
+- read the clients and their locks, and add, move or remove a consumer of the feed (the other calls of `/admin/`).
+
+So put it on the loopback address or on a private address, never on a public one. Let only the supervisor, Prometheus, and the hosts that run `zoe admin`, `zoe feed`, `zoe mcp --admin` or Loupe reach it. The manifests for Kubernetes put it on the pod network and hold no NetworkPolicy, so each pod can reach it unless your cluster forbids it. [Protocol](../reference/protocol.md#the-admin-calls) lists the calls.
 
 | Path | 200 when | 503 when |
 | --- | --- | --- |
 | `/healthz` | every store is open | the stores still open |
-| `/readyz` | every store is open and ready | the stores still open; the server stops; the lock table of a store held entries at the open |
+| `/readyz` | every store is open and ready | the stores still open; the server stops; a storage drains or is drained; the lock table of a store held entries at the open |
 | `/metrics` | every store is open | the stores still open |
 
-The body of `/healthz` has one line for each storage, such as `1: open`, or the line `starting`. During a stop, `/healthz` still answers 200. The body of `/readyz` has one line for each storage, such as `1: ready`, or the line `starting` or `stopping`. A store whose lock table held entries at the open answers `NAME: not ready: the lock table held entries at the open`; see [Troubleshooting](troubleshooting.md#readyz-answers-not-ready).
+The body of `/healthz` has one line for each storage, such as `1: open`, or the line `starting`. During a stop, `/healthz` still answers 200. The body of `/readyz` has one line for each storage, such as `1: ready`, or the line `starting` or `stopping`. A storage in [maintenance mode](server.md#maintenance-mode) answers `NAME: draining`, then `NAME: drained`. A store whose lock table held entries at the open answers `NAME: not ready: the lock table held entries at the open`; see [Troubleshooting](troubleshooting.md#readyz-answers-not-ready).
 
 Use `/healthz` for a liveness probe and `/readyz` for a readiness probe. An open after a stop that was not clean repairs the database file, and takes longer on a large store: give the startup probe time.
 
 ## Metrics
 
-`/metrics` gives the metrics in the Prometheus text format. Each metric has the label `storage`, the storage name. Some metrics to watch:
+`/metrics` gives the metrics in the Prometheus text format. Each metric but `zoe_mcp_sessions` has the label `storage`, the storage name. Some metrics to watch:
 
 | Metric | Watch for |
 | --- | --- |
