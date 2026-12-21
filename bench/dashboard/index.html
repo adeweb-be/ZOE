@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ZOE benchmarks</title>
-<meta name="description" content="The published benchmark results of ZOE against ZEO 6: the Plone end-to-end benchmark, the native gate, the client benchmark, the catalog benchmark and zodbshootout.">
+<meta name="description" content="The published benchmark results of ZOE against ZEO 6: the Plone end-to-end benchmark, the native gate, the client benchmark, the catalog benchmark, the retrieval benchmark and zodbshootout.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%232a78d6'/%3E%3Cpath d='M3 12l3-4 3 2 4-6' stroke='%23fff' stroke-width='1.6' fill='none'/%3E%3C/svg%3E">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js" integrity="sha512-CQBWl4fJHWbryGE+Pc7UAxWMUMNMWzWxF4SQo9CgkJIN1kx6djDQZjh3Y8SZ1d+6I+1zze6Z7kHXO7q3UyZAWw==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 <style>
@@ -209,6 +209,7 @@
       <a href="#native">Native gate</a>
       <a href="#client">Client benchmark</a>
       <a href="#catalog">Catalog</a>
+      <a href="#vectors">Retrieval</a>
       <a href="#shootout">zodbshootout</a>
       <a href="#reproduce">Reproduce</a>
     </nav>
@@ -246,6 +247,12 @@
     <div id="catalog-body"></div>
   </section>
 
+  <section class="family" id="vectors" hidden>
+    <h2>Retrieval</h2>
+    <p class="note">just bench vectors: the vectors of zoe serve with the ONNX provider and the model of the runs, on the stand-in labelled set and on a copy of the B5 fixture with the vectors. One result per fixture and scenario. The Python selector does not apply.</p>
+    <div id="vectors-body"></div>
+  </section>
+
   <section class="family" id="shootout" hidden>
     <h2>zodbshootout</h2>
     <p class="note">Each line is one storage; each point is one full run on the chosen machine and Python build. Click a point to open its ZOE commit.</p>
@@ -266,7 +273,7 @@
       <p>In a checkout of the ZOE repository, inside <code>devenv shell</code>, one command runs the published set on one machine: B5 on the fixtures <code>small</code> and <code>medium</code> with the stacks <code>zeo</code> and <code>zoe-native-qi-kv</code>, the native gate and the client benchmark. It resumes after a stop.</p>
       <pre><code>just bench showcase --plan    # each run of the set and its estimate; runs nothing
 just bench showcase           # writes target/bench/showcase/&lt;started&gt;/</code></pre>
-      <p>zodbshootout runs on its own: <code>just bench</code> writes <code>target/bench/results</code>. The catalog benchmark too: <code>just bench catalog</code> runs its default set on <code>catalog-1m</code> and writes <code>target/bench/catalog/&lt;started&gt;.json</code>. Then <code>just bench publish</code> checks each document and copies it into a checkout of the results repository, with this page:</p>
+      <p>zodbshootout runs on its own: <code>just bench</code> writes <code>target/bench/results</code>. The catalog benchmark too: <code>just bench catalog</code> runs its default set on <code>catalog-1m</code> and writes <code>target/bench/catalog/&lt;started&gt;.json</code>. And the retrieval benchmark: <code>just bench vectors</code> writes one document for each scenario to <code>target/bench/vectors/results</code>. Then <code>just bench publish</code> checks each document and copies it into a checkout of the results repository, with this page:</p>
       <pre><code>just bench publish target/bench/showcase/&lt;started&gt; CHECKOUT</code></pre>
       <p>It takes only a full run of a clean tree at a commit of <code>main</code>, and for B5 only verified runs. It never commits and never pushes. The harness and what it measures: <a href="https://github.com/adeweb-be/ZOE/blob/main/bench/README.md">bench/README.md</a>.</p>
     </div>
@@ -283,7 +290,7 @@ import { load, BASELINE, COLUMNS, CURVES } from "./data.js";
 
 const COMMIT_URL = "https://github.com/adeweb-be/ZOE/commit/";
 const DASH = "–";
-const FAMILIES = ["plone", "native", "client", "catalog", "shootout"];
+const FAMILIES = ["plone", "native", "client", "catalog", "vectors", "shootout"];
 // The colour slot of each stack and storage. A colour follows its name.
 const SLOT = {
   "zoe-native": 1,
@@ -518,7 +525,7 @@ function empty(family) {
 }
 function runLine(document) {
   const run = document.method.run ?? {};
-  if (document.family === "catalog") {
+  if (document.family === "catalog" || document.family === "vectors") {
     return h("p", { class: "meta" },
       "Machine ", h("strong", {}, document.machine),
       " · commit ", commitLink(run.commit), ` · started ${when(run.started)}`);
@@ -539,6 +546,7 @@ function methodBlock(document) {
     h("h5", {}, "Run"), kv(method.run, { started: when, commit: commitLink }),
   ];
   if (method.catalog) parts.push(h("h5", {}, "Fixture"), kv(method.catalog));
+  if (method.vectors) parts.push(h("h5", {}, "Fixture"), kv(method.vectors));
   if (method.server) parts.push(h("h5", {}, "Server"), catalogKv(method.server));
   if (method.metrics) parts.push(h("h5", {}, "Metrics"), catalogKv(method.metrics));
   if (method.rule) parts.push(h("h5", {}, "Rule"), kv(method.rule));
@@ -554,7 +562,7 @@ function methodBlock(document) {
 // One block per group of documents: the latest document, and a selector of
 // the earlier ones.
 function groupBlock(group, title, render) {
-  const key = JSON.stringify([group.family, group.machine, group.python, group.fixture]);
+  const key = JSON.stringify([group.family, group.machine, group.python, group.fixture, group.scenario ?? null]);
   const paths = [group.latest, ...group.earlier];
   const select = h("select", { "aria-label": `Run of ${title}` });
   paths.forEach((path, at) => {
@@ -887,6 +895,83 @@ function renderCatalog(machine) {
       : "No result of this family is published yet.")]));
 }
 
+// The scenarios of just bench vectors.
+const VECTORS_SCENARIOS = {
+  agree: "G2: each query of the stand-in in the mode vector on the exact search of builtin (the truth), on builtin as it answers and on qdrant, at prefilters of none, 30 % and 1 % of the Documents.",
+  quality: "G3 and G6: the questions of the labelled set through @search in the modes bm25, vector and hybrid (nDCG at 10, recall at 100, and the rule of hybrid beats bm25), through the answer cache of the MCP listener (the hit rate), and the nearest questions that set the threshold of a hit.",
+  lag: "G4: the lag of the follower of the vectors on the admin port during the B5 scenario edit.",
+  asof: "G5: readers in the modes vector and hybrid at the last tid and at older tids during the B5 scenario edit; a dead passage is a passage of a text that is not live at the tid of its query.",
+};
+// A number of a vectors document: a count as it is, a time with its unit,
+// another number to three significant digits. The numbers in an object
+// whose key ends in _seconds are times.
+function vectorsValue(key, value) {
+  if (typeof value !== "number") return plain(value);
+  if (key.endsWith("_seconds") || key === "seconds") return value < 1 ? `${num(value, 1000)} ms` : `${num(value)} s`;
+  return Number.isInteger(value) ? exact.format(value) : num(value);
+}
+function vectorsKv(object, parent = "") {
+  const list = h("dl", { class: "kv" });
+  for (const [key, value] of Object.entries(object ?? {})) {
+    const nested = value !== null && typeof value === "object" && !Array.isArray(value);
+    const unit = parent.endsWith("_seconds") ? parent : key;
+    list.append(h("dt", {}, key), h("dd", {}, nested ? vectorsKv(value, key) : vectorsValue(unit, value)));
+  }
+  return list;
+}
+// A list of named objects as a table: one row per object, one column per
+// key of the first one.
+function vectorsTable(items) {
+  const keys = Object.keys(items[0]).filter((key) => key !== "name");
+  const head = h("thead", {}, h("tr", {},
+    h("th", { scope: "col" }, "name"),
+    keys.map((key) => header(key))));
+  const body = h("tbody", {}, items.map((item) => h("tr", {},
+    h("th", { scope: "row" }, h("code", {}, String(item.name))),
+    keys.map((key) => {
+      const value = item[key];
+      const nested = value !== null && typeof value === "object";
+      return h("td", {}, nested ? vectorsKv(value, key) : vectorsValue(key, value));
+    }))));
+  return wrap(h("table", {}, head, body));
+}
+function vectorsScenario(scenario) {
+  const scalars = {};
+  const parts = [];
+  for (const [key, value] of Object.entries(scenario)) {
+    if (key === "name") continue;
+    const named = Array.isArray(value) && value.length
+      && value.every((item) => item !== null && typeof item === "object" && "name" in item);
+    if (named) parts.push(h("h5", {}, key), vectorsTable(value));
+    else if (value !== null && typeof value === "object" && !Array.isArray(value)) parts.push(h("h5", {}, key), vectorsKv(value, key));
+    else scalars[key] = value;
+  }
+  return h("section", {},
+    h("h4", {}, h("code", {}, scenario.name)),
+    VECTORS_SCENARIOS[scenario.name] ? h("p", { class: "desc" }, VECTORS_SCENARIOS[scenario.name]) : null,
+    vectorsKv(scalars),
+    parts);
+}
+function vectorsDocument(document) {
+  const fixture = document.method.vectors ?? {};
+  const server = document.method.server ?? {};
+  return h("div", {},
+    runLine(document),
+    h("p", { class: "meta" },
+      `Fixture ${fixture.name}: preset ${fixture.preset}, ${num(fixture.counts?.documents)} documents. `,
+      `Provider ${server.provider}, model ${server.model}.`),
+    document.scenario_results.map((scenario) => vectorsScenario(scenario)),
+    methodBlock(document));
+}
+function renderVectors(machine) {
+  const groups = state.model.selection.filter((group) => group.family === "vectors" && group.machine === machine);
+  $("vectors-body").replaceChildren(...(groups.length
+    ? groups.map((group) => groupBlock(group, `Fixture ${group.fixture} · ${group.scenario}`, vectorsDocument))
+    : [h("div", { class: "empty" }, documentsOf("vectors").length
+      ? "No result of this family for this machine."
+      : "No result of this family is published yet.")]));
+}
+
 const HOUR = 3600000;
 const DAY = 24 * HOUR;
 // The steps of a time axis, from an hour to a year.
@@ -1044,7 +1129,7 @@ function fillSelect(select, values, wanted) {
 }
 function refreshPythons() {
   const machine = $("machine").value;
-  // A catalog document has no Python build.
+  // A catalog document and a vectors document have no Python build.
   const pythons = [...new Set(state.model.documents
     .filter((document) => document.machine === machine && document.python)
     .map((document) => document.python))].sort();
@@ -1059,6 +1144,7 @@ function render() {
   renderNative(machine, python);
   renderClient(machine, python);
   renderCatalog(machine);
+  renderVectors(machine);
   renderShootout(machine, python);
   flush();
 }

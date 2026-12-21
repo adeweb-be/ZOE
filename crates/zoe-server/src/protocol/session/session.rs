@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use rmpv::Value;
-use zoe_core::{Finished, LockCancel, Oid, Store, Tid, TxnMeta, ZoeError, undo_id};
+use zoe_core::{Finished, LockCancel, LockHolder, Oid, Store, Tid, TxnMeta, ZoeError, undo_id};
 use zoe_wire::extension::{SERVER_WRITES, TRACE_CONTEXT};
 use zoe_wire::p64;
 
@@ -143,12 +143,13 @@ impl Session {
     }
 
     /// Show a new transaction of the connection in the table of the
-    /// clients, open from now. A session that did not register shows
-    /// none. The drop of the returned value ends the transaction.
-    pub(super) fn show_transaction(&self) -> Option<Showing> {
+    /// clients, open from now, whose core transaction holds its locks as
+    /// `holder`. A session that did not register shows none. The drop of
+    /// the returned value ends the transaction.
+    pub(super) fn show_transaction(&self, holder: Option<LockHolder>) -> Option<Showing> {
         self.registration
             .get()
-            .map(|registration| registration.listed.begin())
+            .map(|registration| registration.listed.begin(holder))
     }
 
     /// End the lock wait of the vote of the session, and each later one.

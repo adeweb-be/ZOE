@@ -129,10 +129,11 @@ impl Transaction {
             }) => {
                 open.voted = true;
                 open.listed = conflicts.len() as u64;
-                // The admin calls show the locks of the transaction. The
+                // The admin calls show the transaction as voted, with the
+                // locks that the lock table of the core holds for it. The
                 // cells need no lock.
-                if let (Some(showing), Ok(txn)) = (&open.showing, &open.txn) {
-                    showing.voted(txn.staged_oids());
+                if let (Some(showing), Ok(_)) = (&open.showing, &open.txn) {
+                    showing.voted();
                 }
                 // A vote that passes counts the conflicts that the client
                 // resolved and the oids that tier 1 merged. A first vote

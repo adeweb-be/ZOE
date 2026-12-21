@@ -24,10 +24,12 @@
 //! - `GET /admin/clients?storage=NAME` lists the registered connections
 //!   of a storage, with the state of the open transaction of each, and
 //!   `GET /admin/locks?storage=NAME` the locks of the voted transactions
-//!   with their holders (ADR 0062, the amendment on the clients and the
-//!   lock table). Both read the table of the clients of the storage on a
-//!   blocking thread, and take no lock that a vote, a finish, the hub or
-//!   the core takes.
+//!   with their holders, at most 10,000 of them (ADR 0062, the amendments
+//!   on the clients and the lock table). Both read the table of the
+//!   clients of the storage on a blocking thread, and take no lock that a
+//!   vote, a finish or the hub takes. The read of the locks copies the
+//!   lock table of the core under its mutex first, and takes no other lock
+//!   of the core.
 //! - The calls follow the rule of ADR 0062, section 12: the parameters in
 //!   the query, no body, a JSON object as the reply.
 //! - Each other path gives 404. A probe with a method other than `GET` or
@@ -71,6 +73,11 @@ const MAX_HEAD: usize = 8 * 1024;
 /// once, so this time is short: silent clients hold a place of
 /// `MAX_CONNECTIONS` at most this long.
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The most locks that a reply of `/admin/locks` lists (ADR 0062, the
+/// second amendment). A lock takes at most about 900 bytes of JSON, so a
+/// reply stays below 10 MB.
+const MAX_LOCKS: usize = 10_000;
 
 /// The most admin connections that the server serves at the same time.
 /// The next connection waits in the backlog of the port.
@@ -748,8 +755,9 @@ fn table_held(name: &str) {
 
 /// Read the table of the clients of `storage` on a blocking thread, and
 /// return the reply of `list`. The read takes the mutex of the table and
-/// of each slot for a copy, and no lock of a vote, a finish, the hub or
-/// the core.
+/// of each slot for a copy, and no lock of a vote, a finish or the hub. The
+/// read of the locks also copies the lock table of the core under its
+/// mutex, and takes no other lock of the core.
 async fn table(storage: &Exported, list: List, runtime: &dyn Runtime) -> Reply {
     let storage = storage.clone();
     let body = blocking(runtime, move || match list {
@@ -816,31 +824,42 @@ fn clients_body(storage: &Exported) -> Json {
     json!({ "clients": clients })
 }
 
-/// Return the JSON body of `/admin/locks` for `storage`: each lock of a
-/// voted transaction, in oid order, with the connection that holds it.
+/// Return the JSON body of `/admin/locks` for `storage`: the first
+/// `MAX_LOCKS` locks of the voted transactions, in oid order, then in the
+/// order of the connections, each with the connection that holds it;
+/// `truncated`, true when the voted transactions hold more locks; and
+/// `count`, the number of their locks.
+///
+/// The call copies the lock table of the core first. The copy holds the
+/// mutex of the lock table and no other lock. Then the call reads the
+/// table of the clients. A closed store has no lock.
 fn locks_body(storage: &Exported) -> Json {
     let now = SystemTime::now();
+    let held = storage
+        .store
+        .upgrade()
+        .map(|store| store.lock_table())
+        .unwrap_or_default();
     let clients = storage.stats.clients.read(|| table_held(&storage.name));
-    let mut locks = Vec::new();
-    for client in &clients {
-        let Some((since, oids)) = client.transaction().and_then(|shown| shown.locks()) else {
-            continue;
-        };
-        for &(oid, mode) in oids {
-            let lock = json!({
-                "oid": oid.repr(),
-                "mode": mode.name(),
-                "connection": client.connection,
-                "client": client.client,
-                "since": epoch_seconds(since),
-                "age": age(since, now),
-            });
-            locks.push((oid, client.connection, lock));
-        }
-    }
-    locks.sort_by_key(|(oid, connection, _)| (*oid, *connection));
-    let locks: Vec<Json> = locks.into_iter().map(|(_, _, lock)| lock).collect();
-    json!({ "locks": locks })
+    let (listed, count) = protocol::voted_locks(&held, &clients, MAX_LOCKS);
+    let locks: Vec<Json> = listed
+        .iter()
+        .map(|lock| {
+            json!({
+                "oid": lock.oid.repr(),
+                "mode": lock.mode.name(),
+                "connection": lock.client.connection,
+                "client": lock.client.client,
+                "since": epoch_seconds(lock.since),
+                "age": age(lock.since, now),
+            })
+        })
+        .collect();
+    json!({
+        "locks": locks,
+        "truncated": count > locks.len(),
+        "count": count,
+    })
 }
 
 /// Run `work` on a blocking thread of `runtime`. Return `None` when `work`

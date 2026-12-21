@@ -10,7 +10,10 @@
   `ZoeTextIndex`, the policy of the vectors and the vectors.
 
 `vectors.json` of a fixture names the provider and the model that made its
-vectors. Each `zoe serve` of a scenario takes the same.
+vectors. Each `zoe serve` of a scenario takes the same. `ids.txt` of the
+fixture of a set holds the id of each document of the set, in the order of
+its Documents (`/Plone/set/d<i>` for the line i), so a labelled set can
+name a document by its id.
 """
 
 import contextlib
@@ -33,6 +36,10 @@ ROOT = servers.REPO / "target" / "bench" / "vectors"
 FIXTURES = ROOT / "fixtures"
 META = "vectors.json"
 QUERIES = "queries.txt"
+IDS = "ids.txt"
+# The path of the Document of the line i of the corpus of a set, as
+# inzope/standin.py makes it.
+SET_PATH = "/Plone/set/d{}"
 INZOPE = Path(__file__).resolve().parent / "inzope"
 
 # The prefilters of `agree` (ADR 0073, section 9) on the creators of the
@@ -227,6 +234,25 @@ def check_set(directory: Path, counts: tuple[int, int] | None) -> list[str]:
     return texts
 
 
+def corpus_ids(corpus: Path) -> list[str]:
+    """The `_id` of each line of the file `corpus` of a set."""
+    with corpus.open() as file:
+        return [str(json.loads(line)["_id"]) for line in file if line.strip()]
+
+
+def ids(directory: Path, meta: dict) -> list[str]:
+    """The id of each document of the fixture of a set in `directory`, by
+    the number of its Document. A fixture of the stand-in without
+    `ids.txt` takes them from the corpus of the stand-in."""
+    path = directory / IDS
+    if path.is_file():
+        return path.read_text().splitlines()
+    if meta["preset"] == "standin":
+        corpus = sources.standin(ROOT / "standin") / "corpus.jsonl"
+        return corpus_ids(corpus)
+    raise RuntimeError(f"the fixture {meta['name']} has no {IDS}: run prepare again")
+
+
 def prepare_set(source: Path, meta: dict, name: str, preset: str) -> Path:
     """Make the fixture `name` of the set in `source`, with the provider of
     `meta`. A fixture of the same name goes first."""
@@ -237,6 +263,7 @@ def prepare_set(source: Path, meta: dict, name: str, preset: str) -> Path:
     counts = sources.SET_COUNTS if preset == "standin" else None
     texts = check_set(source, counts)
     (target / QUERIES).write_text("\n".join(texts) + "\n")
+    (target / IDS).write_text("\n".join(corpus_ids(source / "corpus.jsonl")) + "\n")
     store = target / "store"
     found = zope(
         "standin.py",

@@ -35,7 +35,7 @@ impl<'t, S: Deref<Target = Store>> TxnSource<'t, S> {
         let mut locked = self.locked.borrow_mut();
         if locked.len() > kept {
             let released = locked.split_off(kept);
-            self.txn.store.locks.release(&released);
+            self.txn.store.locks.release(self.txn.holder, &released);
         }
     }
 }
@@ -100,7 +100,10 @@ impl<S: Deref<Target = Store>> split::Source for TxnSource<'_, S> {
             return Ok(true);
         }
         let store: &Store = &self.txn.store;
-        match store.locks.try_exclusive(oid, &*store.clock) {
+        match store
+            .locks
+            .try_exclusive(oid, self.txn.holder, &*store.clock)
+        {
             Some(held) => {
                 locked.push(held);
                 Ok(true)

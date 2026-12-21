@@ -33,10 +33,14 @@ export const CURVES = ["edit", "create-spread"];
 
 // The families of the tables. The page shows the latest document of each
 // group, and a selector gives the earlier ones.
-export const SELECTED = ["native", "client", "plone", "catalog"];
+export const SELECTED = ["native", "client", "plone", "catalog", "vectors"];
 
 // The families whose groups have a fixture.
-const FIXTURED = ["plone", "catalog"];
+const FIXTURED = ["plone", "catalog", "vectors"];
+
+// The families whose groups have a scenario: a document of the retrieval
+// benchmark holds the run of one scenario.
+const SCENARIOED = ["vectors"];
 
 // The keys of a document that the method of the page shows.
 const METHOD = {
@@ -54,6 +58,7 @@ const METHOD = {
     "scenarios",
   ],
   catalog: ["machine", "run", "catalog", "settings", "server", "metrics"],
+  vectors: ["machine", "run", "vectors", "server"],
 };
 
 export async function load(read) {
@@ -94,6 +99,8 @@ function describe(entry, source) {
   } else if (entry.family === "catalog") {
     document.scenario_results = source.scenarios;
     document.tables = catalogTables(source);
+  } else if (entry.family === "vectors") {
+    document.scenario_results = source.scenarios;
   }
   return document;
 }
@@ -276,24 +283,24 @@ function shootoutCharts(entries, sources) {
   return [...charts.values()];
 }
 
-// One group per family of SELECTED, machine, Python build and, for plone
-// and catalog, fixture: the newest document and the others, newest first.
-// A catalog document has no Python build: its python is null.
+// One group per family of SELECTED, machine, Python build and, for plone,
+// catalog and vectors, fixture, and for vectors the scenarios: the newest
+// document and the others, newest first. A catalog document and a vectors
+// document have no Python build: their python is null.
 function selection(entries) {
   const groups = new Map();
   for (const entry of entries) {
     if (!SELECTED.includes(entry.family)) continue;
     const fixture = FIXTURED.includes(entry.family) ? (entry.fixture ?? null) : null;
     const python = entry.python ?? null;
-    const key = JSON.stringify([entry.family, entry.machine, python, fixture]);
+    const scenarios = SCENARIOED.includes(entry.family) ? (entry.scenarios ?? []).join(" ") : null;
+    const parts = [entry.family, entry.machine, python, fixture];
+    if (scenarios !== null) parts.push(scenarios);
+    const key = JSON.stringify(parts);
     if (!groups.has(key)) {
-      groups.set(key, {
-        family: entry.family,
-        machine: entry.machine,
-        python,
-        fixture,
-        members: [],
-      });
+      const group = { family: entry.family, machine: entry.machine, python, fixture };
+      if (scenarios !== null) group.scenario = scenarios;
+      groups.set(key, { ...group, members: [] });
     }
     groups.get(key).members.push(entry);
   }

@@ -1,5 +1,5 @@
 //! Acceptance test of the admin calls `GET /admin/clients` and
-//! `GET /admin/locks` (ADR 0062, section 12, and its amendment).
+//! `GET /admin/locks` (ADR 0062, section 12, and its amendments).
 //!
 //! `GET /admin/clients?storage=NAME` lists the registered connections of
 //! the storage: the label or the address of each, whether it registered
@@ -9,11 +9,17 @@
 //! the mode and the age of the lock. A reply holds no user, no
 //! description and no pickle bytes. An unknown storage gives 404.
 //!
-//! An admin read takes no lock that a vote, a finish, the hub or the core
-//! takes. So the calls answer while a vote waits for a lock, and a read
-//! that a test hook holds in the middle of its walk of the table delays
-//! no commit. The tests run the server in the process, so the hook can
-//! hold the read. They wait on conditions, never on a guessed time.
+//! `/admin/locks` reads the lock table of the core (ADR 0062, the second
+//! amendment). So it lists a lock that the split merge keeps on an oid
+//! that leaves the staging. A reply lists at most 10,000 locks, and gives
+//! `truncated` and `count`.
+//!
+//! An admin read takes no lock that a vote, a finish or the hub takes. Of
+//! the core, it takes the mutex of the lock table for a copy only. So the
+//! calls answer while a vote waits for a lock, and a read that a test hook
+//! holds in the middle of its walk of the table delays no commit. The
+//! tests run the server in the process, so the hook can hold the read.
+//! They wait on conditions, never on a guessed time.
 //!
 //! `zoe admin clients|locks --admin HOST:PORT [--storage-name NAME]`
 //! calls the port and prints the JSON reply on stdout, as it comes. The
@@ -30,11 +36,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value as Json;
+use zoe_core::{Oid, testing};
+use zoe_pickle::btrees::new_bucket_state;
+use zoe_pickle::python::{Heap, Value as PyValue};
 use zoe_server::serve::{ServeOptions, Server, StorageOptions};
 
 mod common;
 
-use common::{Conn, Value, assert_exit, fresh_dir, new_oids, p64, record, spawn_lock, u64_of, zoe};
+use common::{
+    Conn, Value, assert_exit, commit, fresh_dir, new_oids, p64, record, spawn_lock, u64_of, zoe,
+};
 
 /// The longest wait of a test for the server.
 const WAIT: Duration = Duration::from_secs(60);
@@ -665,4 +676,257 @@ fn zoe_admin_clients_and_zoe_admin_locks_fail_as_the_other_admin_commands() {
         assert!(output.stdout.is_empty(), "{}", text(&output.stdout));
         assert_eq!(text(&output.stderr), failed);
     }
+}
+
+/// The most locks that a reply of `/admin/locks` lists.
+const MAX_LOCKS: usize = 10_000;
+
+/// Return the reply of `GET /admin/locks` for `storage`, after a check of
+/// its bound: `truncated` and `count` are there, and `count` is the number
+/// of the locks when the reply is not cut.
+fn lock_reply(admin: SocketAddr, storage: &str) -> Json {
+    let reply = read(admin, &format!("/admin/locks?storage={storage}"));
+    let listed = reply["locks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{reply}"));
+    let count = reply["count"].as_u64().unwrap_or_else(|| panic!("{reply}"));
+    match reply["truncated"].as_bool() {
+        Some(false) => assert_eq!(listed.len() as u64, count, "{reply}"),
+        Some(true) => assert_eq!(listed.len(), MAX_LOCKS, "{reply}"),
+        None => panic!("no truncated in {reply}"),
+    }
+    reply
+}
+
+/// Return the oid and the mode of each lock of `reply`.
+fn modes(reply: &Json) -> Vec<(String, String)> {
+    reply["locks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|lock| {
+            (
+                lock["oid"].as_str().unwrap().to_owned(),
+                lock["mode"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// Open a connection as `connect` does, for a client that declares the
+/// extension `server_writes`: its vote may write records that it did not
+/// store (ADR 0049).
+fn connect_writing(addr: SocketAddr, storage: &str, label: &str) -> Conn {
+    let mut conn = Conn::open(addr);
+    conn.call(
+        "register",
+        vec![
+            Value::from(storage),
+            Value::Boolean(false),
+            Value::Array(vec![Value::from("server_writes")]),
+        ],
+    )
+    .unwrap();
+    conn.send_async("set_client_label", vec![Value::from(label)]);
+    conn.call("lastTransaction", vec![]).unwrap();
+    conn
+}
+
+/// The module of the tree of the split merge.
+const MODULE: &str = "BTrees.IIBTree";
+
+/// Return a persistent reference to the bucket `oid`.
+fn reference(heap: &mut Heap, oid: u64) -> PyValue {
+    let bytes = heap.new_bytes(&oid.to_be_bytes());
+    let class = heap.new_class(MODULE, "IIBucket");
+    let data = heap.new_tuple(vec![bytes, class]);
+    heap.new_reference(data).unwrap()
+}
+
+/// Return the record of a bucket of `keys`, each with the value 1, and its
+/// next bucket.
+fn bucket(keys: &[i128], next: Option<u64>) -> Vec<u8> {
+    let mut heap = Heap::with_instances();
+    let class = heap.new_class(MODULE, "IIBucket");
+    let items = keys
+        .iter()
+        .flat_map(|&key| [PyValue::Int(key), PyValue::Int(1)])
+        .collect();
+    let next = next.map(|oid| reference(&mut heap, oid));
+    let state = new_bucket_state(&mut heap, items, next);
+    testing::record(&heap, class, state)
+}
+
+/// Return the record of a node whose children are buckets: its first
+/// child, then each separator and its child.
+fn node(first: u64, children: &[(i128, u64)]) -> Vec<u8> {
+    let mut heap = Heap::with_instances();
+    let class = heap.new_class(MODULE, "IIBTree");
+    let mut items = vec![reference(&mut heap, first)];
+    for &(separator, oid) in children {
+        items.push(PyValue::Int(separator));
+        items.push(reference(&mut heap, oid));
+    }
+    let children = heap.new_tuple(items);
+    let first = reference(&mut heap, first);
+    let state = heap.new_tuple(vec![children, first]);
+    testing::record(&heap, class, state)
+}
+
+/// Return the record of a merge policy that turns the split merge on.
+fn policy() -> Vec<u8> {
+    let mut heap = Heap::new();
+    let class = heap.new_class("zoe.policy", "MergePolicy");
+    let classes = heap.new_dict(Vec::new());
+    let items = vec![
+        (heap.new_str("version"), PyValue::Int(1)),
+        (heap.new_str("classes"), classes),
+        (heap.new_str("split_merges"), heap.new_str("on")),
+    ];
+    let state = heap.new_dict(items);
+    testing::record(&heap, class, state)
+}
+
+/// Return the writes of a split of the bucket `anchor` of a tree of two
+/// buckets, `first` and `anchor`, under `root`: `anchor` keeps `left`, and
+/// the new bucket `new` gets `right`. The transaction read them at `tid`.
+fn split_writes(
+    (root, first, anchor): (u64, u64, u64),
+    tid: u64,
+    new: u64,
+    left: &[i128],
+    right: &[i128],
+) -> Vec<(u64, u64, Vec<u8>)> {
+    vec![
+        (root, tid, node(first, &[(40, anchor), (right[0], new)])),
+        (anchor, tid, bucket(left, Some(new))),
+        (new, 0, bucket(right, None)),
+    ]
+}
+
+#[test]
+fn a_lock_that_the_split_merge_keeps_on_an_oid_that_leaves_the_staging_is_in_the_reply() {
+    let dir = fresh_dir("admin-calls-split-merge");
+    let server = start("1", &dir.join("store"));
+    let admin = server.admin_addr().unwrap();
+    let mut split = connect_writing(server.addr(), "1", "split");
+    let mut other = connect(server.addr(), "1", "other");
+
+    // The merge policy, the root of ZODB that names it, and a tree of two
+    // buckets, [10, 20, 30] and [40, 50, 60].
+    let oids: Vec<u64> = new_oids(&mut split, 10)
+        .into_iter()
+        .filter(|&oid| oid != 0)
+        .collect();
+    let [policy_oid, root, first, second, x, y] = oids[..6] else {
+        panic!("{oids:?}");
+    };
+    commit(&mut split, 1, &[(policy_oid, 0, policy())]).unwrap();
+    commit(&mut split, 2, &[(0, 0, testing::root(Oid(policy_oid)))]).unwrap();
+    let tid = commit(
+        &mut split,
+        3,
+        &[
+            (root, 0, node(first, &[(40, second)])),
+            (first, 0, bucket(&[10, 20, 30], Some(second))),
+            (second, 0, bucket(&[40, 50, 60], None)),
+        ],
+    )
+    .unwrap();
+    let tree = (root, first, second);
+
+    // The other side splits the second bucket into [40, 50] and Y.
+    commit(
+        &mut other,
+        1,
+        &split_writes(tree, tid, y, &[40, 50], &[60, 70]),
+    )
+    .unwrap();
+
+    // The transaction splits it into [40, 45] and X. The vote merges with
+    // rule 3 of ADR 0049: it resolves the node and X without a record, so
+    // they leave the staging and keep their locks, and it locks Y and
+    // writes it.
+    begin(&mut split, 4);
+    for (oid, serial, data) in split_writes(tree, tid, x, &[40, 45], &[50, 60]) {
+        split.send_async(
+            "storea",
+            vec![p64(oid), p64(serial), Value::Binary(data), Value::from(4)],
+        );
+    }
+    split.call("vote", vec![Value::from(4)]).unwrap();
+
+    // The reply lists the four exclusive locks of the transaction: the
+    // node and X, which left the staging, the bucket and Y.
+    let listed = clients(admin, "1");
+    let holder = client(&listed, "split");
+    assert_eq!(state(holder), Some("voted"));
+    let reply = lock_reply(admin, "1");
+    let mut locked = [root, second, x, y];
+    locked.sort_unstable();
+    let expected: Vec<(String, String)> = locked
+        .iter()
+        .map(|&oid| (repr(oid), "exclusive".to_owned()))
+        .collect();
+    assert_eq!(modes(&reply), expected, "{reply}");
+    assert_eq!(reply["truncated"], false, "{reply}");
+    assert_eq!(reply["count"], 4, "{reply}");
+    for lock in reply["locks"].as_array().unwrap() {
+        assert_eq!(lock["client"], "split", "{lock}");
+        assert_eq!(lock["connection"], holder["connection"], "{lock}");
+    }
+
+    // The finish releases the locks.
+    split.call("tpc_finish", vec![Value::from(4)]).unwrap();
+    let reply = lock_reply(admin, "1");
+    assert_eq!(reply["locks"], Json::Array(Vec::new()), "{reply}");
+    assert_eq!(reply["count"], 0, "{reply}");
+    drop((split, other));
+    server.stop();
+}
+
+#[test]
+fn a_voted_transaction_with_more_locks_than_the_bound_gives_the_first_ones_and_the_count() {
+    let dir = fresh_dir("admin-calls-bound");
+    let server = start("1", &dir.join("store"));
+    let admin = server.admin_addr().unwrap();
+    let mut voted = connect(server.addr(), "1", "large");
+
+    // One transaction writes 50 oids more than the bound.
+    let total = MAX_LOCKS + 50;
+    let mut written = Vec::new();
+    while written.len() < total {
+        written.extend(new_oids(&mut voted, 100));
+    }
+    written.truncate(total);
+    begin(&mut voted, 1);
+    for &oid in &written {
+        store(&mut voted, 1, oid, 0);
+    }
+    voted.call("vote", vec![Value::from(1)]).unwrap();
+
+    // The reply lists the first locks in oid order, up to the bound, and
+    // counts them all.
+    let reply = lock_reply(admin, "1");
+    assert_eq!(reply["truncated"], true);
+    assert_eq!(reply["count"], total as u64);
+    written.sort_unstable();
+    let expected: Vec<(String, String)> = written[..MAX_LOCKS]
+        .iter()
+        .map(|&oid| (repr(oid), "exclusive".to_owned()))
+        .collect();
+    assert_eq!(modes(&reply), expected);
+    for lock in reply["locks"].as_array().unwrap() {
+        assert_eq!(lock["client"], "large", "{lock}");
+    }
+    let (_, _, body) = get(admin, "/admin/locks?storage=1");
+    assert!(body.len() < 10_000_000, "{} bytes", body.len());
+
+    // After the finish, the reply is empty and not cut.
+    voted.call("tpc_finish", vec![Value::from(1)]).unwrap();
+    let reply = lock_reply(admin, "1");
+    assert_eq!(reply["truncated"], false, "{reply}");
+    assert_eq!(reply["count"], 0, "{reply}");
+    drop(voted);
+    server.stop();
 }
