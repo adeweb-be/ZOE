@@ -12,6 +12,9 @@
 //! - `zoe-bench pack` builds a store in the process, runs readers and
 //!   writers while a full pack and a pack in steps run, and prints the
 //!   latencies of the reads and the commits as JSON.
+//! - `zoe-bench vectors agree|lag|asof` runs a scenario of the retrieval
+//!   benchmark against `zoe serve` and prints its entry of `scenarios` of
+//!   the family `vectors` as JSON.
 //!
 //! The exit code is 0 on success, 1 on a failure and 2 on a usage error.
 
@@ -19,6 +22,7 @@ use std::fs::File;
 use std::io::{self, BufReader, Write};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -31,6 +35,10 @@ use zoe_bench::conflicts::Ranking;
 use zoe_bench::hot::{self, HotSettings, Object};
 use zoe_bench::load::{self, LoadSettings, SaturateSettings, Workload};
 use zoe_bench::pack::PackSettings;
+use zoe_bench::vectors::agree::{AgreeSettings, Prefilter};
+use zoe_bench::vectors::asof::AsofSettings;
+use zoe_bench::vectors::lag::LagSettings;
+use zoe_bench::vectors::{self, read_queries};
 
 /// A load generator that speaks the ZEO protocol.
 #[derive(Debug, Parser)]
@@ -67,6 +75,104 @@ enum Command {
     /// full pack and a pack in steps run on copies of it, and report the
     /// latencies of the reads and the commits (F26).
     Pack(PackArgs),
+    /// Run a scenario of the retrieval benchmark of the vectors against
+    /// zoe serve: agree, lag or asof.
+    Vectors {
+        #[command(subcommand)]
+        scenario: VectorsScenario,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum VectorsScenario {
+    /// Send each query to the truth, to builtin and to qdrant, and give the
+    /// recall at k of each backend and their overlap at each prefilter.
+    Agree(AgreeArgs),
+    /// Read the lag of the follower of the vectors on the admin port during
+    /// a write load, and the rate of commits.
+    Lag(LagArgs),
+    /// Run readers at old and new tids during a write load, and count the
+    /// passages that are not slices of the live text at their tid.
+    Asof(AsofArgs),
+}
+
+#[derive(Debug, Args)]
+struct AgreeArgs {
+    /// The server of the truth: builtin with a vector-graph-rows above the
+    /// rows of the store.
+    #[arg(long, value_name = "HOST:PORT")]
+    truth: String,
+    /// The server of builtin as it answers.
+    #[arg(long, value_name = "HOST:PORT")]
+    builtin: String,
+    /// The server of qdrant.
+    #[arg(long, value_name = "HOST:PORT")]
+    qdrant: String,
+    /// The storage name on each server.
+    #[arg(long, default_value = "1")]
+    storage: String,
+    /// The file of the queries, one query on each line.
+    #[arg(long, value_name = "FILE")]
+    queries: PathBuf,
+    /// A prefilter: NAME for every row, or NAME=INDEX:VALUE[,VALUE...] for
+    /// the rows whose field or keyword index INDEX holds one of the values.
+    /// Repeat it for each prefilter.
+    #[arg(long, value_name = "PREFILTER", default_value = "none", value_parser = Prefilter::parse)]
+    prefilter: Vec<Prefilter>,
+    /// The k of the recall.
+    #[arg(long, default_value = "10", value_parser = clap::value_parser!(u64).range(1..=1_000))]
+    k: u64,
+    /// The longest wait for the index of each server, in seconds.
+    #[arg(long, default_value = "600", value_name = "SECONDS", value_parser = seconds)]
+    ready_timeout: f64,
+}
+
+#[derive(Debug, Args)]
+struct LagArgs {
+    /// The admin address of zoe serve.
+    #[arg(long, value_name = "HOST:PORT")]
+    admin: String,
+    /// The time of the window, in seconds.
+    #[arg(long, value_name = "SECONDS", value_parser = seconds)]
+    seconds: f64,
+    /// The time between two samples, in seconds.
+    #[arg(long, default_value = "1", value_name = "SECONDS", value_parser = seconds)]
+    interval: f64,
+    /// The longest wait for the gauges of the follower, in seconds.
+    #[arg(long, default_value = "60", value_name = "SECONDS", value_parser = seconds)]
+    ready_timeout: f64,
+    /// The longest wait for the follower to catch up after the window, in
+    /// seconds.
+    #[arg(long, default_value = "600", value_name = "SECONDS", value_parser = seconds)]
+    drain_timeout: f64,
+}
+
+#[derive(Debug, Args)]
+struct AsofArgs {
+    /// The address of zoe serve.
+    #[arg(long, value_name = "HOST:PORT")]
+    server: String,
+    /// The storage name.
+    #[arg(long, default_value = "1")]
+    storage: String,
+    /// The file of the queries, one query on each line.
+    #[arg(long, value_name = "FILE")]
+    queries: PathBuf,
+    /// The time of the readers, in seconds.
+    #[arg(long, value_name = "SECONDS", value_parser = seconds)]
+    seconds: f64,
+    /// The readers, one connection each.
+    #[arg(long, default_value = "4", value_parser = positive)]
+    readers: usize,
+    /// The depth of each query, and the rids whose passages a reply gives.
+    #[arg(long, default_value = "10", value_parser = clap::value_parser!(u64).range(1..=1_000))]
+    depth: u64,
+    /// The most passages of each rid.
+    #[arg(long, default_value = "3", value_parser = clap::value_parser!(u64).range(1..=16))]
+    passages: u64,
+    /// The longest wait for the index, in seconds.
+    #[arg(long, default_value = "600", value_name = "SECONDS", value_parser = seconds)]
+    ready_timeout: f64,
 }
 
 #[derive(Debug, Args)]
@@ -415,6 +521,7 @@ fn main() -> ExitCode {
             run("saturate", load::saturate(addr, settings))
         }
         Command::Catalog(args) => catalog_command(args),
+        Command::Vectors { scenario } => vectors_command(scenario),
         Command::Pack(args) => {
             let settings = PackSettings {
                 dir: args.dir,
@@ -526,6 +633,84 @@ fn catalog_command(args: CatalogArgs) -> ExitCode {
         }
         Err(e) => {
             eprintln!("zoe-bench catalog: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Run `zoe-bench vectors`.
+fn vectors_command(scenario: VectorsScenario) -> ExitCode {
+    let queries =
+        |path: &PathBuf| read_queries(path).map_err(|e| eprintln!("zoe-bench vectors: {e}"));
+    let future: Pin<Box<dyn Future<Output = Result<serde_json::Value, vectors::Error>>>> =
+        match scenario {
+            VectorsScenario::Agree(args) => {
+                let (Some(truth), Some(builtin), Some(qdrant)) = (
+                    address("vectors agree", "--truth", &args.truth),
+                    address("vectors agree", "--builtin", &args.builtin),
+                    address("vectors agree", "--qdrant", &args.qdrant),
+                ) else {
+                    return ExitCode::from(2);
+                };
+                let Ok(queries) = queries(&args.queries) else {
+                    return ExitCode::from(2);
+                };
+                Box::pin(vectors::agree::agree(AgreeSettings {
+                    truth,
+                    builtin,
+                    qdrant,
+                    storage: args.storage,
+                    queries,
+                    prefilters: args.prefilter,
+                    k: args.k as usize,
+                    ready_timeout: Duration::from_secs_f64(args.ready_timeout),
+                }))
+            }
+            VectorsScenario::Lag(args) => {
+                let Some(admin) = address("vectors lag", "--admin", &args.admin) else {
+                    return ExitCode::from(2);
+                };
+                Box::pin(vectors::lag::lag(LagSettings {
+                    admin,
+                    seconds: args.seconds,
+                    interval: Duration::from_secs_f64(args.interval),
+                    ready_timeout: Duration::from_secs_f64(args.ready_timeout),
+                    drain_timeout: Duration::from_secs_f64(args.drain_timeout),
+                }))
+            }
+            VectorsScenario::Asof(args) => {
+                let Some(server) = address("vectors asof", "--server", &args.server) else {
+                    return ExitCode::from(2);
+                };
+                let Ok(queries) = queries(&args.queries) else {
+                    return ExitCode::from(2);
+                };
+                Box::pin(vectors::asof::asof(AsofSettings {
+                    server,
+                    storage: args.storage,
+                    queries,
+                    seconds: args.seconds,
+                    readers: args.readers,
+                    depth: args.depth as usize,
+                    passages: args.passages as usize,
+                    ready_timeout: Duration::from_secs_f64(args.ready_timeout),
+                }))
+            }
+        };
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("zoe-bench vectors: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(future) {
+        Ok(report) => print("vectors", &report),
+        Err(e) => {
+            eprintln!("zoe-bench vectors: {e}");
             ExitCode::FAILURE
         }
     }
