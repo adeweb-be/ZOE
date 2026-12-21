@@ -25,7 +25,10 @@ The test checks, on both sites:
   the old bytes, and the tag of the page names a new scale, of the new
   image;
 - after a save, the worker makes the scale of each allowed size;
-- `uninstall()` gives the stock adapter back, and the scales still serve.
+- `uninstall()` gives the stock adapter back, and the scales still serve;
+- after `uninstall()`, the stock storage knows no scale that the metadata
+  `image_scales` names, and `update_image_scales` makes the URL of each one
+  answer.
 
 `just plone zoe backends -t test_scales` runs this module.
 """
@@ -428,6 +431,33 @@ class TheScales:
             self.assertEqual(scales._workers, {})
             self.assertEqual(self.source(page, name), url)
             self.assertEqual(self.get(url), data)
+        finally:
+            scales.install()
+            notify(DatabaseOpenedWithRoot(self.db))
+
+    def test_the_urls_of_the_catalog_answer_after_the_way_back(self):
+        if not self.layer.own:
+            self.skipTest("the backend was installed before the layer")
+        urls = self.metadata_urls()
+        self.assertTrue(urls)
+        scales.uninstall()
+        try:
+            with in_site(self.db, commit=False) as portal:
+                for url in sorted(urls):
+                    path, name = url.split("/@@images/")
+                    obj = portal.unrestrictedTraverse(
+                        path.removeprefix("http://nohost/plone/")
+                    )
+                    storage = getMultiAdapter((obj, None), IImageScaleStorage)
+                    uid = name.rsplit(".", 1)[0]
+                    self.assertIsNone(storage.get_or_generate(uid), url)
+            with in_site(self.db) as portal:
+                self.assertGreaterEqual(
+                    scales.update_image_scales(portal), len(PICTURES) + 1
+                )
+            self.assertEqual(self.metadata_urls(), urls)
+            for url in sorted(urls):
+                self.assertTrue(self.get(url), url)
         finally:
             scales.install()
             notify(DatabaseOpenedWithRoot(self.db))
