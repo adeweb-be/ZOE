@@ -195,6 +195,7 @@ An error comes before the head of a stream, as one reply with `Content-Type: app
 | Status | `error` | When | Other keys |
 | --- | --- | --- | --- |
 | 400 | `bad_request` | a missing or bad `storage` or `from`, an unknown or a repeated parameter, a request with a body | |
+| 403 | `forbidden` | the request has the header `Origin`, as a request of a web page; or the port listens on a loopback address, and `Host` does not name one | |
 | 404 | `unknown_storage` | `storage` names no storage of the server | |
 | 405 | `method_not_allowed` | a method other than `GET`; the head has `Allow: GET` | |
 | 404 | `unknown_consumer` | `consumer` names no named consumer of the feed of the storage | |
@@ -209,7 +210,7 @@ An error comes before the head of a stream, as one reply with `Content-Type: app
 
 ## The admin calls
 
-The admin port also takes calls that change the state of the server, by the rule of ADR 0062, section 12. A call is `POST /admin/NAME`, or `GET /admin/NAME` for a call that reads; another method gets 405 with `Allow`. Its parameters go in the query, with the form encoding of HTML forms; a request has no body, and an unknown or a repeated parameter gets 400 `bad_request`. `storage=NAME` names one storage; without it, a drain and a resume act on every storage of the server, in the order of the configuration, and a call of the consumers, `GET /admin/clients` and `GET /admin/locks` get 400. A reply is one JSON object with `Content-Type: application/json`. An error has the form of the errors of the feed: 400 `bad_request`, 404 `unknown_storage`, 409 `conflict` for a call that the state of a storage refuses, 503 `starting` before the stores open, and 503 `stopping` from the stop signal on. `zoe admin` calls each of them from the command line (see [The zoe command](cli.md#zoe-admin)): `zoe admin clients` calls `GET /admin/clients`, and `zoe admin locks` calls `GET /admin/locks`.
+The admin port also takes calls that change the state of the server, by the rule of ADR 0062, section 12. A call is `POST /admin/NAME`, or `GET /admin/NAME` for a call that reads; another method gets 405 with `Allow`. Its parameters go in the query, with the form encoding of HTML forms; a request has no body, and an unknown or a repeated parameter gets 400 `bad_request`. `storage=NAME` names one storage; without it, a drain and a resume act on every storage of the server, in the order of the configuration, and a call of the consumers, `GET /admin/clients` and `GET /admin/locks` get 400. A reply is one JSON object with `Content-Type: application/json`. An error has the form of the errors of the feed: 400 `bad_request`, 403 `forbidden` for a request with the header `Origin` or, on a loopback address, with a `Host` that does not name one, 404 `unknown_storage`, 409 `conflict` for a call that the state of a storage refuses, 503 `starting` before the stores open, and 503 `stopping` from the stop signal on. `zoe admin` calls each of them from the command line (see [The zoe command](cli.md#zoe-admin)): `zoe admin clients` calls `GET /admin/clients`, and `zoe admin locks` calls `GET /admin/locks`.
 
 ```text
 POST /admin/drain?storage=NAME&timeout=SECONDS HTTP/1.1
