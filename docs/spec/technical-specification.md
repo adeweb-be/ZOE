@@ -570,7 +570,7 @@ pub trait Backend: Send + Sync {
     fn load_serial(&self, oid: Oid, tid: Tid) -> Result<Option<Bytes>>;
     fn load_blob(&self, oid: Oid, tid: Tid) -> Result<Option<BlobRecord>>;
     fn last_tid(&self) -> Tid;
-    fn begin_write(&self) -> Result<WriteTxn<'_>>;  // a write of the tables: pack batch, sync, sequence, sweep step, durable rows
+    fn begin_write(&self) -> Result<WriteTxn<'_>>;  // a write of the tables: pack batch, raise of the pack watermark, revert, close of a window, sync, sequence, sweep step, consumer of the outbox, durable rows, marks and kept revisions
     fn begin_batch(&self, plan: &BatchPlan) -> Result<WriteTxn<'_>>;  // one per commit batch: the log or a direct batch, after the waits for the fold
     fn fold(&self, tid: Tid) -> Result<()>;  // fold each commit up to tid into the tables and wait
     fn backlog_bytes(&self) -> u64;  // the bytes of the backlog of the log
@@ -1477,6 +1477,7 @@ One Zope instance with `<zoe>` in `zope.conf`. No server, no extra process, one 
 - `readinessProbe` on `/readyz`, `livenessProbe` on `/healthz`, `terminationGracePeriodSeconds` above `shutdown-timeout`.
 - A `Service` on the ZEO port and a second on the admin port; a `ServiceMonitor` for Prometheus.
 - `PodDisruptionBudget` with `maxUnavailable: 0` so a node drain waits for a manual window until Tier 2 exists.
+- A `NetworkPolicy` that opens the ZEO port to every client, and the admin port only to Prometheus and to the pods with the label `zoe.dev/admin: "true"`.
 - Backups: a `CronJob` running `zoe backup` into a backup directory or a bucket (incremental, by tid range, through the iterator) and `zoe verify --backup`. Both open the store read-only and take its lock, so they cannot run on a store that a running instance or a server holds.
 
 ### Tier 2 mechanics
