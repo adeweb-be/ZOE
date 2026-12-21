@@ -144,6 +144,9 @@
   <!-- The index class ZoeTextIndex and the profiles zoe.plone:text and
        zoe.plone:text-uninstall (ADR 0060). -->
   <include file="text.zcml" />
+  <!-- The profiles zoe.plone:vectors and zoe.plone:vectors-uninstall, and
+       @search with mode and return (ADR 0073, section 8). -->
+  <include file="vectors.zcml" />
 
   <genericsetup:importStep
       name="zoe.plone.merge_policy"

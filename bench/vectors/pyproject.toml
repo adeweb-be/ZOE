@@ -1,0 +1,50 @@
+# The retrieval benchmark of the vectors (ADR 0073, G2, G4 and G5): the
+# fixtures of the stand-in set and of B5 with the policy of the vectors,
+# and the scenarios agree, lag and asof of `zoe-bench vectors` through zoe
+# serve. It is not a package that the project ships, so it is not a member
+# of the uv workspace in python/. It drives B5 through plonebench, and the
+# Plone sites come from the buildout scenario zoeclient of plone/.
+[build-system]
+requires = ["uv_build>=0.12,<0.13"]
+build-backend = "uv_build"
+
+[project]
+name = "zoe-vectorbench"
+version = "0.0.0"
+description = "Runs the retrieval benchmark of the vectors through zoe serve: the agreement of the backends, the lag of the follower and the search as of a tid."
+license = "Apache-2.0"
+requires-python = ">=3.12"
+dependencies = [
+    # B5, its fixtures, its stacks and its Zope scripts.
+    "zoe-plonebench",
+    # The server lifecycle and the provenance of every harness.
+    "zoe-bench-common",
+    # The check of each document against bench/schema.
+    "jsonschema>=4",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1",
+]
+
+[tool.uv.sources]
+# Editable, so that the packages find the repository from their own path.
+zoe-plonebench = { path = "../plone", editable = true }
+zoe-bench-common = { path = "../common", editable = true }
+
+[tool.uv.build-backend]
+module-name = "vectorbench"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+
+[tool.ruff.lint.per-file-ignores]
+# The scripts of inzope/ run inside Zope, which gives them `app`.
+"src/vectorbench/inzope/*.py" = ["F821"]

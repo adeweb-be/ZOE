@@ -4,13 +4,14 @@ A load generator that speaks the ZEO protocol. It measures what `zodbshootout` c
 
 ## Layout
 
-- `src/main.rs`: the command, with clap: `catalog`, `conflicts`, `hot`, `load`, `pack` and `saturate`.
+- `src/main.rs`: the command, with clap: `catalog`, `conflicts`, `hot`, `load`, `pack`, `saturate` and `vectors`.
 - `src/lib.rs`: the modules, and `Error`, the error of a run of `hot`, `load` or `saturate`.
 - `src/catalog/`: `catalog`, the catalog mirror and the text index of `zoe serve` on a fixture (`bench/README.md`, "zoe-bench catalog"). `plans.rs` reads the plans file that a step of the harness makes in Zope; `server.rs` starts and stops `zoe serve`, reads `/metrics` and `/proc`, drops the pages of a store from the page cache and changes the mode of its text indexes with no server on it; `cells.rs` runs the cells; `mod.rs` the scenarios and the result; `report.rs` the Markdown report. `tests/catalog.rs` runs each scenario on a small store of `zoe_catalog::testing`, with the `zoe` binary that `cargo test --workspace` builds.
 - `src/conflicts.rs`: the ranking of the ConflictErrors of Zope logs.
 - `src/hot.rs`: `hot`, the writers of one hot object (F7, N5). Each writer increments a `BTrees.Length`, which tier 1 merges, or a `PersistentMapping`, which no tier merges, with vote-time locks or with early write-intent locks (`--early-locks`, ADR 0045). The report gives the commits, the `ConflictError`s, the transactions that gave up, and from `GET /metrics` of the admin port the syncs, the lock hand-offs and the intent locks of the run.
 - `src/load.rs`: `load` and `saturate` on `zoe-client`, and their reports. `Report` is the form of the report of `load`, `saturate` and `hot`.
 - `src/pack.rs`: `pack`, the reads and the commits of a store while a pack runs (F26, ADR 0066, section 8). It builds a store in the process with `zoe-core`, copies it once for each mode, and runs readers and writers on each copy, first for a baseline, then while a pack runs: `full`, the pack of `zoe pack` (`Store::pack_full`), and `steps`, the pack of `zoe serve` and of `zoe.Storage` (`Store::pack`) with `--pack-step` and `--pack-pause`. The report gives the p50, the p99, the p99.9 and the most of the reads and of the commits of each phase. It starts no server. `just bench pack` runs it (`bench/README.md`, "The pack benchmark").
+- `src/vectors/`: `vectors`, the scenarios of the retrieval benchmark through `zoe serve` (`bench/README.md`, "The retrieval benchmark of the vectors"). `agree.rs` gives the recall at 10 of `builtin` and `qdrant` against the exact search at each prefilter (G2 of ADR 0073); `lag.rs` reads the lag of the follower of the vectors on the admin port (G4); `asof.rs` searches at old and new tids and checks each passage against the live text (G5); `mod.rs` the policy, the clauses and the spread. Each scenario prints one entry of `scenarios`; the harness `bench/vectors` makes the document. `tests/vectors.rs` runs each scenario with the stub provider on a small store.
 - `src/schedule.rs`: the seeded generator, the Zipf law and the schedule of a client.
 - `src/machine.rs`: the description of the machine and of the run.
 - `bench/schema/zoe-bench.schema.json`: the JSON schema of the reports of `load` and `saturate`. A unit test in `src/load.rs` checks that the schema requires each key of a report.
@@ -35,4 +36,5 @@ A load generator that speaks the ZEO protocol. It measures what `zodbshootout` c
 - The lock wait is the time of the vote, because the server takes the locks of the oids at the vote.
 - zoe-bench uses `zoe-client` and does not change its API. tokio is allowed in this crate.
 - `catalog` runs no Python. A latency counts only for an answered query: a reply `f` is a refusal with its reason, a reply `e` an error with its kind. Its result holds no host name, user name, path or address.
+- `vectors` runs no Python. A scenario that cannot reach its server, whose server cannot reach its provider or Qdrant, or whose index does not answer in time, exits with 1 and prints no number. Its entry holds numbers only: no query, no text, no address.
 - `catalog/server.rs` holds the only `unsafe` code of the crate: one function with `#[allow(unsafe_code)]` and a `SAFETY` comment, which calls `posix_fadvise(POSIX_FADV_DONTNEED)` on Linux. The workspace lint `unsafe_code = "deny"` stays.

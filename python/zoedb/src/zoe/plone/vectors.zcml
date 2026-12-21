@@ -1,0 +1,63 @@
+<configure
+    xmlns="http://namespaces.zope.org/zope"
+    xmlns:cache="http://namespaces.zope.org/cache"
+    xmlns:genericsetup="http://namespaces.zope.org/genericsetup"
+    xmlns:plone="http://namespaces.plone.org/plone"
+    xmlns:zcml="http://namespaces.zope.org/zcml"
+    >
+
+  <!-- The vectors of a site (ADR 0073, section 8): the profiles
+       zoe.plone:vectors and zoe.plone:vectors-uninstall, their import
+       step, and @search with mode and return for the browser layer of the
+       profile. configure.zcml includes this file. -->
+  <include
+      package="Products.GenericSetup"
+      file="meta.zcml"
+      />
+
+  <genericsetup:registerProfile
+      name="vectors"
+      title="ZOE vectors"
+      directory="profiles/vectors"
+      description="Writes the policy of the vectors of portal_catalog into the ZOE store, so the store embeds the texts of its ZoeTextIndex indexes, and gives @search the modes vector and hybrid and the passages. It needs the backend catalog of zoe.plone, a ZoeTextIndex for each index of the policy and a storage with the extension text, and refuses an encrypted store."
+      provides="Products.GenericSetup.interfaces.EXTENSION"
+      />
+  <genericsetup:registerProfile
+      name="vectors-uninstall"
+      title="ZOE vectors (uninstall)"
+      directory="profiles/vectors_uninstall"
+      description="Removes the policy of the vectors of portal_catalog, so the store stops to embed its texts and drops its vectors, and gives @search back."
+      provides="Products.GenericSetup.interfaces.EXTENSION"
+      />
+  <genericsetup:importStep
+      name="zoe.plone.vectors"
+      title="ZOE vectors"
+      description="Writes the policy of the vectors of portal_catalog, when the profile holds zoe-vectors.json, and removes it, when it holds zoe-vectors-uninstall.txt."
+      handler=".vectors.import_step"
+      >
+    <depends name="catalog" />
+  </genericsetup:importStep>
+
+  <!-- @search of plone.restapi, with mode and return, for a request with
+       the browser layer of the profile zoe.plone:vectors. -->
+  <configure zcml:condition="installed plone.restapi">
+    <include
+        package="plone.rest"
+        file="meta.zcml"
+        />
+    <plone:service
+        method="GET"
+        factory=".vectors.SearchGet"
+        for="zope.interface.Interface"
+        permission="zope2.View"
+        layer=".vectors.IVectorsLayer"
+        name="@search"
+        />
+    <cache:ruleset
+        for=".vectors.SearchGet"
+        ruleset="plone.content.dynamic"
+        zcml:condition="have plone-app-caching-3"
+        />
+  </configure>
+
+</configure>

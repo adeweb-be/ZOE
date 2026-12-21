@@ -921,6 +921,21 @@ plone scenario="zoe" command="start" *args:
 # writes target/bench/replay/conflicts/<started>/conflicts.json. It needs
 # `just plone zoeclient build` and a fixture of B5, and builds `zoe` in
 # release first.
+# `just bench vectors` runs the retrieval benchmark of bench/vectors (ADR
+# 0073; G2, G4, G5): it prepares the fixtures that are missing, then runs
+# `agree`, `lag` and `asof`, each through `zoe-bench vectors` and `zoe
+# serve` with the ONNX provider and the model of the runs, and writes one
+# document of the family `vectors` for each to target/bench/vectors/results.
+# `just bench vectors prepare` downloads the model of the runs and the
+# stand-in set into target/bench/vectors and checks their sha256, loads the
+# set as the documents of a synthetic site with ZoeTextIndex and the
+# profile zoe.plone:vectors, gives the B5 fixture `small` the same
+# profiles in a copy, and embeds both. `just bench vectors agree` needs
+# Qdrant (`just qdrant`); `lag` and `asof` run the B5 scenario `edit` on the
+# copy. `just bench vectors test` runs the tests of the harness. They need
+# `just plone zeo build` and `just plone zoeclient build`, build `zoe` with
+# the ONNX provider and `zoe-bench` in release first, and hold the bench
+# lock, except the tests.
 # `just bench showcase` runs the publishable set on this machine: the
 # builds, the fixtures, the B5 runs of `small` and `medium` on `zeo` and
 # `zoe-native-qi-kv`, one B5 summary for each fixture, and the native gate
@@ -936,9 +951,10 @@ plone scenario="zoe" command="start" *args:
 # build to its end, so one benchmark runs at a time: `run`, `native`,
 # `client`, `load`, `saturate`, `pack`, `plone prepare`, `plone run`,
 # `plone campaign`, `catalog prepare`, `catalog plans`, `catalog` with its
-# scenarios, and `replay RUN`. The showcase takes it for each of its
-# runs. A child command of a holder takes it through the open file that
-# ZOE_BENCH_LOCK_FD names, so it does not wait for its parent. The tests,
+# scenarios, `replay RUN`, and `vectors` with its commands. The showcase
+# takes it for each of its runs. A child command of a holder takes it
+# through the open file that ZOE_BENCH_LOCK_FD names, so it does not wait
+# for its parent. The tests,
 # the reports, `gate`, `index` and `publish` take no lock.
 [positional-arguments]
 bench *args="run":
@@ -959,7 +975,7 @@ bench *args="run":
         set -- "$command" run "$@"
     fi
     case "${1:-}" in
-        plone | replay)
+        plone | replay | vectors)
             family="$1"
             shift
             ;;
@@ -996,6 +1012,8 @@ bench *args="run":
         "plone catalog cold" | "plone catalog intersect" | "plone catalog mix") lock=true ;;
         "plone catalog text" | "plone catalog text-rebuild") lock=true ;;
         "replay test "* | "replay report "*) lock=false ;;
+        "vectors test "*) lock=false ;;
+        vectors\ *) lock=true ;;
         replay\ *) lock=true ;;
         *) lock=false ;;
     esac
@@ -1052,6 +1070,35 @@ _bench-plone *args:
         exec "${plonebench[@]}" python -m plonebench.catalog "$@"
     fi
     exec "${plonebench[@]}" python -m plonebench "$@"
+
+# The retrieval benchmark of bench/vectors.
+[positional-arguments]
+_bench-vectors *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export UV_PROJECT_ENVIRONMENT="{{ justfile_directory() }}/target/bench/vectors/venv"
+    # Locust loads greenlet, which links libstdc++.so.6. On Linux the
+    # shell gives its directory in ZOE_CXX_LIBS.
+    if [ -n "${ZOE_CXX_LIBS:-}" ]; then
+        export LD_LIBRARY_PATH="$ZOE_CXX_LIBS${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    fi
+    target="$(mkdir -p "${CARGO_TARGET_DIR:-target}" && cd "${CARGO_TARGET_DIR:-target}" && pwd)"
+    # zoe serve embeds with the ONNX provider (ADR 0072, section 4).
+    if [ -z "${ZOE_BINARY:-}" ]; then
+        cargo build --release --locked -p zoe-server --features onnx --bin zoe >&2
+        ZOE_BINARY="$target/release/zoe"
+    fi
+    if [ -z "${ZOE_BENCH_BINARY:-}" ]; then
+        cargo build --release --locked -p zoe-bench --bin zoe-bench >&2
+        ZOE_BENCH_BINARY="$target/release/zoe-bench"
+    fi
+    export ZOE_BINARY ZOE_BENCH_BINARY
+    vectorbench=(uv run --locked --python 3.13 --project bench/vectors)
+    if [ "${1:-}" = test ]; then
+        shift
+        exec "${vectorbench[@]}" pytest -q "${@:-bench/vectors/tests}"
+    fi
+    exec "${vectorbench[@]}" python -m vectorbench "${@:-run}"
 
 # The log replay of bench/replay (B6).
 [positional-arguments]

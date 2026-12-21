@@ -1,0 +1,512 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/adeweb-be/ZOE/main/bench/schema/vectors.schema.json",
+  "title": "ZOE retrieval benchmark result",
+  "description": "One run of a scenario of `just bench vectors` (the family vectors): the agreement of the backends builtin and qdrant on the top k (G2), the lag of the follower of the vectors under a write load (G4), or the search as of a tid under a write load (G5), through zoe serve, on one machine (ADR 0072, ADR 0073). Results are numbers only: no query, no text, no path, no host name, user name or address.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "machine",
+    "run",
+    "vectors",
+    "server",
+    "scenarios"
+  ],
+  "$defs": {
+    "count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "seconds": {
+      "description": "A time in seconds, or null when the run does not give it.",
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "reasons": {
+      "description": "A count for each reason or kind, keyed by its name.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 0
+      }
+    },
+    "spread": {
+      "description": "The p50, the p99 and the maximum of the samples of a gauge; null for no sample.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "p50",
+        "p99",
+        "max"
+      ],
+      "properties": {
+        "p50": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "p99": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "max": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
+    },
+    "measures": {
+      "description": "The recalls at k of one backend against the truth, over the queries of one prefilter.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mean_recall",
+        "p5_recall",
+        "worst_recall"
+      ],
+      "properties": {
+        "mean_recall": {
+          "description": "The mean recall at k.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1
+        },
+        "p5_recall": {
+          "description": "The recall under which 5 % of the queries fall.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1
+        },
+        "worst_recall": {
+          "description": "The recall of the worst query.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1
+        },
+        "equal": {
+          "description": "builtin only: the queries whose hits equal the truth rid for rid, where two rids whose scores differ by at most 10^-6 of a cosine can come in either order.",
+          "$ref": "#/$defs/count"
+        }
+      }
+    },
+    "load": {
+      "description": "The write load of the scenario: a B5 run (ADR 0072, section 11). Absent when another process wrote.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scenario",
+        "stack",
+        "steps",
+        "warmup_seconds"
+      ],
+      "properties": {
+        "scenario": {
+          "description": "The B5 scenario, such as edit.",
+          "type": "string",
+          "minLength": 1
+        },
+        "stack": {
+          "description": "The B5 stack.",
+          "type": "string",
+          "minLength": 1
+        },
+        "steps": {
+          "description": "The steps of the run: the users and the seconds of each.",
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "array",
+            "prefixItems": [
+              {
+                "type": "integer",
+                "minimum": 1
+              },
+              {
+                "type": "number",
+                "exclusiveMinimum": 0
+              }
+            ],
+            "minItems": 2,
+            "maxItems": 2
+          }
+        },
+        "warmup_seconds": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "scenario": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/agree"
+        },
+        {
+          "$ref": "#/$defs/lag"
+        },
+        {
+          "$ref": "#/$defs/asof"
+        }
+      ]
+    },
+    "agree": {
+      "description": "G2: each query in the mode vector on the truth (builtin with its exact search only), on builtin as it answers and on qdrant, on copies of one store, inside each prefilter (ADR 0073, section 9).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "queries",
+        "k",
+        "prefilters"
+      ],
+      "properties": {
+        "name": {
+          "const": "agree"
+        },
+        "queries": {
+          "description": "The queries of each prefilter.",
+          "$ref": "#/$defs/count"
+        },
+        "k": {
+          "description": "The k of the recall, and the depth of each query.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "prefilters": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "rows",
+              "builtin",
+              "qdrant",
+              "overlap"
+            ],
+            "properties": {
+              "name": {
+                "description": "The name of the prefilter, such as none, 30% or 1%.",
+                "type": "string",
+                "minLength": 1
+              },
+              "rows": {
+                "description": "The rows of the prefilter; with none, the documents of the text index.",
+                "$ref": "#/$defs/count"
+              },
+              "builtin": {
+                "allOf": [
+                  {
+                    "$ref": "#/$defs/measures"
+                  },
+                  {
+                    "required": [
+                      "equal"
+                    ]
+                  }
+                ]
+              },
+              "qdrant": {
+                "$ref": "#/$defs/measures"
+              },
+              "overlap": {
+                "description": "The mean overlap of the first k rids of builtin and qdrant.",
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    "lag": {
+      "description": "G4: the gauges of the follower of the vectors on the admin port during a write load (ADR 0072, section 11). Each sample takes the largest gauge over the catalogs and the models.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "seconds",
+        "samples",
+        "commits",
+        "commits_per_second",
+        "lag_seconds",
+        "lag_tids"
+      ],
+      "properties": {
+        "name": {
+          "const": "lag"
+        },
+        "seconds": {
+          "description": "The time of the window.",
+          "type": "number",
+          "minimum": 0
+        },
+        "samples": {
+          "description": "The samples of the window.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "commits": {
+          "description": "The commits of zoe_commits_total in the window.",
+          "$ref": "#/$defs/count"
+        },
+        "commits_per_second": {
+          "type": "number",
+          "minimum": 0
+        },
+        "lag_seconds": {
+          "description": "zoe_vectors_lag_seconds.",
+          "$ref": "#/$defs/spread"
+        },
+        "lag_tids": {
+          "description": "zoe_vectors_lag_tids.",
+          "$ref": "#/$defs/spread"
+        },
+        "load": {
+          "$ref": "#/$defs/load"
+        }
+      }
+    },
+    "asof": {
+      "description": "G5: readers at old and new tids during a write load, in the modes vector and hybrid. A passage is dead when its rid has no live text at the tid of its query, or when it is not the slice of that text between its offsets (ADR 0073, sections 2 and 6). G5 holds with no dead passage.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "seconds",
+        "readers",
+        "queries",
+        "answered",
+        "tids",
+        "passages",
+        "dead_passages",
+        "refusals",
+        "errors"
+      ],
+      "properties": {
+        "name": {
+          "const": "asof"
+        },
+        "seconds": {
+          "description": "The time of the readers.",
+          "type": "number",
+          "minimum": 0
+        },
+        "readers": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "queries": {
+          "description": "The queries sent.",
+          "$ref": "#/$defs/count"
+        },
+        "answered": {
+          "description": "The queries with an answer: no reply e, no reply f.",
+          "$ref": "#/$defs/count"
+        },
+        "tids": {
+          "description": "The distinct tids of the queries.",
+          "$ref": "#/$defs/count"
+        },
+        "passages": {
+          "description": "The passages checked.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "dead_passages": {
+          "description": "The passages of a text that is not live at the tid of their query.",
+          "$ref": "#/$defs/count"
+        },
+        "refusals": {
+          "description": "The replies f, by reason.",
+          "$ref": "#/$defs/reasons"
+        },
+        "errors": {
+          "description": "The replies e, by kind.",
+          "$ref": "#/$defs/reasons"
+        },
+        "load": {
+          "$ref": "#/$defs/load"
+        }
+      }
+    }
+  },
+  "properties": {
+    "schema_version": {
+      "description": "The version of this schema. A change that a reader of the previous version cannot read increments it.",
+      "const": 1
+    },
+    "machine": {
+      "description": "The machine of the client and of zoe serve. It holds no host name, user name or path.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "cpu",
+        "logical_cpus",
+        "memory_bytes",
+        "os",
+        "kernel",
+        "arch"
+      ],
+      "properties": {
+        "name": {
+          "description": "A stable name for the machine, used as a path segment in the results repository.",
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]*$"
+        },
+        "cpu": {
+          "description": "The CPU model.",
+          "type": "string",
+          "minLength": 1
+        },
+        "logical_cpus": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "memory_bytes": {
+          "description": "The physical memory, or 0 when the system does not give it.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "os": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kernel": {
+          "description": "The kernel release.",
+          "type": "string",
+          "minLength": 1
+        },
+        "arch": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "run": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "started",
+        "commit",
+        "dirty"
+      ],
+      "properties": {
+        "started": {
+          "description": "When the run started, in UTC, to the second.",
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+        },
+        "commit": {
+          "description": "The ZOE commit of the run, or null when it is not known.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{7,40}$"
+        },
+        "dirty": {
+          "description": "True when the tree held changes that the commit does not; false when it held none; null when git fails. Only false is publishable (ADR 0054).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      }
+    },
+    "vectors": {
+      "description": "The fixture of the run. Its key names the family vectors.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "preset",
+        "counts"
+      ],
+      "properties": {
+        "name": {
+          "description": "The name of the fixture.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+        },
+        "preset": {
+          "description": "standin for the stand-in set of ADR 0073, the B5 preset of a B5 fixture such as small, else custom.",
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]*$"
+        },
+        "counts": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "documents"
+          ],
+          "properties": {
+            "documents": {
+              "description": "The documents of the text index of the policy.",
+              "$ref": "#/$defs/count"
+            }
+          }
+        }
+      }
+    },
+    "server": {
+      "description": "The embedding provider of zoe serve (ADR 0072).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "model"
+      ],
+      "properties": {
+        "provider": {
+          "enum": [
+            "onnx",
+            "endpoint",
+            "stub"
+          ]
+        },
+        "model": {
+          "description": "The model id of the policy.",
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "scenarios": {
+      "description": "The scenario of the run.",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/scenario"
+      }
+    }
+  }
+}
