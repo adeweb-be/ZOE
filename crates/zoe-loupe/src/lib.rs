@@ -88,7 +88,7 @@ pub use report::{
     ClassWrites, NEWEST, OID_LIMIT, REQUEST_METHOD, RequestRow, RequestRows, Requests, Write,
     WritesOnGet, is_get,
 };
-pub use server::{Server, Settings, TlsSettings};
+pub use server::{Connection, Server, Settings, TlsSettings};
 pub use snapshot::Snapshot;
 pub use source::{Commit, Commits, Source, Transactions};
 pub use space::{
