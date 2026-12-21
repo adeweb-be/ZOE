@@ -54,7 +54,6 @@ __all__ = ["ZoeSecurityIndex", "install", "installed", "uninstall"]
 
 logger = logging.getLogger("zoe.plone.security")
 
-PERMISSION = "Access contents information"
 ATTRIBUTE = "_Access_contents_information_Permission"
 INDEX = "allowedRolesAndUsers"
 

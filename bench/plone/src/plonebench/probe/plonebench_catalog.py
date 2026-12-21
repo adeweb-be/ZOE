@@ -65,10 +65,6 @@ _CATALOG_MODULES = (
 )
 
 
-class _Other(Exception):
-    """A value of a type that the format does not carry."""
-
-
 def encode(value, depth=0):
     """Return the typed form of `value`. A value of another type gives
     `{"$": "other", "class": NAME}`."""
