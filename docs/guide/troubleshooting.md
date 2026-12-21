@@ -134,14 +134,15 @@ zoe convert: var/export/Data.fs.lock: No such file or directory (os error 2)
 ### `zoe convert: ... the store holds ... of the classes of zoe.plone`
 
 ```text
-zoe convert: var/zoe: the store holds 1 record of the classes of zoe.plone. A client without zoedb loads them as broken objects, so a site of the copy cannot read the properties of its members and groups, or its workflow histories:
-  zoe.plone.history.WorkflowHistory: 1 record (0x000000000000002d)
-Import the profile zoe.plone:uninstall on each site of the store first: it gives the stock values back. Then pack the store with zoe pack, with its GC, at a time after the uninstall: the pack removes the records that no object references, such as those of a deleted member or of deleted content. Then convert. Or give --force (ZOE_FORCE) to convert anyway.
+zoe convert: var/zoe: the store holds 2 records of the classes of zoe.plone. A client without zoedb loads them as broken objects, so a site of the copy fails where it uses them:
+  zoe.plone.security.ZoeSecurityIndex: 1 record (0x0000000000000051): call zoe.plone.security.uninstall() in an instance that has the backend security
+  zoe.plone.history.WorkflowHistory: 1 record (0x000000000000002d): import the profile zoe.plone:uninstall on each site
+Do the step of each class first, in this order: it gives the stock values back. Then pack the store with zoe pack, with its GC, at a time after the last step: the pack removes the records that no object references, such as those of an index that a step replaced, of a deleted member or of deleted content. Then convert. Or give --force (ZOE_FORCE) to convert anyway.
 ```
 
 **Cause.** `--to-data-fs` found records of the classes of `zoe.plone`, which a client without `zoedb` loads as broken objects. A moved registry gives a message of the same kind, which names `move_back`.
 
-**Fix.** Follow the steps of [Uninstall](plone.md#uninstall): move each registry back, import the profile `zoe.plone:uninstall`, then pack the store with garbage collection. Or give `--force` when the copy does not need these data.
+**Fix.** Follow the steps of [Uninstall](plone.md#uninstall): move each registry back, do the step that the message names for each class, then pack the store with garbage collection. When the message still names an index after its step, the store holds the old record of the index: pack it. Or give `--force` when the copy does not need these data.
 
 ### `zoe restore`: the target holds a store
 
