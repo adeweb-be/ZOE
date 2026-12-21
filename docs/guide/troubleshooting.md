@@ -75,12 +75,6 @@ In-process, these errors are `zoe.EncryptionKeyError`. A command writes the mess
 
 See [Give the key to a store](encryption.md#give-the-key-to-a-store).
 
-### `a finish failed: reopen the store to commit again`
-
-**Cause.** A commit failed at its write to the disk, for example on a full disk. The outcome of that commit is unknown, so the store refuses every later commit. In-process, the error is a `StorageSystemError`.
-
-**Fix.** Free space on the disk, then restart the instance or the server. The open of the store gives the last durable commit.
-
 ### `the open cut the damaged last entry of the write-ahead log`
 
 ```text
@@ -92,6 +86,12 @@ The line is at the level ERROR. In-process, it is under the logger `zoe.storage`
 **Cause.** The process or the machine stopped without a close, and the last entry of the write-ahead log does not pass its checksum. The crash stopped a commit during its write, and then no client saw that commit complete. Or the disk damaged commits that were complete. The open cannot tell the two apart.
 
 **Fix.** The store works, and its last commit is the first tid of the line. Check the disk. If a user saw a change that is gone, do that change again.
+
+### `a finish failed: reopen the store to commit again`
+
+**Cause.** A commit failed at its write to the disk, for example on a full disk. The outcome of that commit is unknown, so the store refuses every later commit. In-process, the error is a `StorageSystemError`.
+
+**Fix.** Free space on the disk, then restart the instance or the server. The open of the store gives the last durable commit.
 
 ## The command line
 
