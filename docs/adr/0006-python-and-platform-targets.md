@@ -77,13 +77,14 @@ The four runs of the Python suite check mostly the same Rust code, one after the
 3. **The smoke set.** The variable `smoke` of the `justfile` lists its files:
    - `test_package.py`: the import of the extension and of the modules of `zoe`, and the version of the wheel;
    - `acceptance/test_storage.py`: `zoe.Storage` opens, commits, reads and raises the errors of ZODB, also from several threads;
+   - `test_zoe_reader.py`: the reader of ZOE, which builds the objects of a record through the C API of each version;
    - `acceptance/test_config.py`: the `<zoe>` stanza, the `zoe://` URI and the environment twins;
    - `client/test_native_skeleton.py`: the native client opens, commits, reads and gets invalidations, against `zoe serve` and against a stock ZEO server.
 4. **The four on demand.** `just test-python` runs the whole suite on the four interpreters, and `just test-python 3.12` on one. `just conformance` still runs on the four.
 
 What only a whole run on 3.12 and 3.14 finds:
 
-- A fault of one version in a part that the smoke set does not run: the reader of ZOE, which builds the objects of a record through the C API; blobs; conflict resolution; pack and undo; the catalog, the text and the vector queries; the outbox and the derivations; the signal handlers; the persistent cache and the reconnection of the native client; the `zoe` command of the wheel; and `zoe.plone`, of which the smoke set imports some modules and runs nothing.
+- A fault of one version in a part that the smoke set does not run: blobs; conflict resolution; pack and undo; the catalog, the text and the vector queries; the outbox and the derivations; the signal handlers; the persistent cache and the reconnection of the native client; the `zoe` command of the wheel; and `zoe.plone`, of which the smoke set imports some modules and runs nothing.
 - In these parts, a function of the standard library that 3.12 does not have, or that 3.14 removed or changed.
 - In these parts, a fault that a dependency (`persistent`, `BTrees`, `zodbpickle`, ZODB, ZEO) shows on 3.12 or on 3.14 with the GIL only.
 

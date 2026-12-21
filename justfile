@@ -8,10 +8,10 @@ pythons := "3.12 3.13 3.14 3.14t"
 
 # `just test` runs the whole Python suite on `full_pythons`, and the test
 # files of `smoke` on `smoke_pythons`: the import of the extension, the
-# storage, the configuration and the native client.
+# storage, the reader, the configuration and the native client.
 full_pythons := "3.13 3.14t"
 smoke_pythons := "3.12 3.14"
-smoke := "zoedb/tests/test_package.py zoedb/tests/acceptance/test_storage.py zoedb/tests/acceptance/test_config.py zoedb/tests/client/test_native_skeleton.py"
+smoke := "zoedb/tests/test_package.py zoedb/tests/acceptance/test_storage.py zoedb/tests/test_zoe_reader.py zoedb/tests/acceptance/test_config.py zoedb/tests/client/test_native_skeleton.py"
 
 # List the recipes.
 default:
