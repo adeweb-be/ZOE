@@ -1,6 +1,6 @@
 # Protocol
 
-`zoe serve` speaks the ZEO 6 protocol, so an unmodified `ZEO.ClientStorage` connects. This page gives the methods of the protocol, what `zoe serve` does with each group, the ZOE extensions, and the feed of the admin port. The [technical specification](../spec/technical-specification.md) gives the full contract, and `docs/spikes/zeo-wire.md` the shapes of the messages.
+`zoe serve` speaks the ZEO 6 protocol, so an unmodified `ZEO.ClientStorage` connects. This page gives the frames of the protocol, the limits and the end of a connection, the methods and what `zoe serve` does with each group, the ZOE extensions, and the feed of the admin port. The [technical specification](../spec/technical-specification.md) gives the design, and `docs/spikes/zeo-wire.md` the shapes of the messages.
 
 ## Who talks to whom
 
@@ -17,11 +17,62 @@
 
 - A frame is a 4-byte big-endian length and a payload.
 - The server sends `M5` first. The client answers `M5`, or `ruok` for a JSON status and a close.
-- Every other payload is a msgpack array `[id, flags, method, args]`. A connection that got the extension `trace_context` can add a fifth element, its trace context.
-- An oid or a tid is 8 bytes. A serial can also be a str whose UTF-8 bytes are 8 bytes, as ZEO's tests send it.
-- An unknown method, a call before `register`, a frame that is cut or is not a message, and a frame longer than `--max-frame-size` close the connection.
+- Every other payload is a msgpack array `[id, flags, method, args]`. Bytes, such as an oid, a tid or a pickle, are bin, and a name or a key of a map is str. The client reads an array as a tuple. A connection that got the extension `trace_context` can add a fifth element, its trace context.
+- A call that waits for its reply has an int id, or `[oid, tid]` for `loadBefore`, and the flags false. An asynchronous call, of the client or of the server, has the id 0 and the flags true, and gets no reply.
+- A reply repeats the id of its call, with the method `.reply` and the flags 0. An error has the flags 2 and `[class, args]`, where `args` holds the arguments or the attributes of the exception.
+- An oid or a tid is 8 bytes. A serial can also be a str whose UTF-8 bytes are 8 bytes, as ZEO's tests send it. Any other str for an oid, a tid or a serial fails with `TypeError`, or with `POSKeyError` in `history`. The server always sends bytes.
+- An unknown method, a call before `register`, an asynchronous call that fails, a frame that is cut or is not a message, and a frame past a limit close the connection. An error of a step of the open transaction, such as a `storea`, fails the vote, not the call.
 - The server ignores the heartbeat, id -1, except that it is a frame for `--idle-timeout`.
-- A connection has 10 seconds from its accept to send `register`, the TLS handshake included. Heartbeats do not extend them. A `register` that fails starts the 10 seconds again. Until it registers, its frames have at most 16 KiB. When more than 768 connections did not register, the server closes the oldest of them. No option sets these bounds. A client that registered has none of them.
+- A connection has 10 seconds from its accept to send `register`, the TLS handshake included. Heartbeats do not extend them, and the time that the server takes to run the call does not count. A `register` that fails starts the 10 seconds again. Until it registers, its frames have at most 16 KiB, or `--max-frame-size` when that is less. When more than 768 connections did not register, the server closes the oldest of them. No option sets these bounds, and an idle timeout shorter than 10 seconds wins. A client that registered has none of them.
+- A `ruok` must arrive within the same 10 seconds, and its reply has 10 more seconds to go out.
+- A stock client with several addresses registers with one server at a time. When the first server takes longer than 10 seconds to register it and to verify its cache, the second server closes its connection. The client connects again at its next try.
+
+## The limits of a connection
+
+The calls of one connection run concurrently, so a reply can come before the reply of an earlier call. The calls of the transaction run in their order. The server starts no later call before the end of a `register`, a `set_client_label` or an `iterator_gc`.
+
+| What | Limit | Past the limit |
+| --- | --- | --- |
+| a frame | `--max-frame-size` | The connection closes, before the server reserves memory for the frame. |
+| the values of a frame | 100,000 msgpack values, about 60 levels deep | The connection closes. So a frame costs at most about twice its size and 16.2 MiB of memory. |
+| the calls that run or wait | 4 for each connection | The server reads one more call, then no more bytes, so TCP makes the client wait. |
+| the calls that read, such as `loadBefore` | 1 to 4 for each connection, see below | The next call waits. |
+| the replies that wait for the client | 4 for each connection, and 1 MiB | No call starts, and a download sends no chunk. A larger reply goes out whole. |
+| the invalidations that wait for the client | `--client-queue-size` messages for each connection | The connection closes. |
+| the open transactions, and the connections that hold early locks | 384 for the server | The transaction does not begin: its later calls do nothing, and its vote fails with `StorageError`. A `lock_intent` fails with it at once. |
+| the downloads (`sendBlob`) | 64 for the server | The download waits for its turn, in the order of arrival. The client gets no error. |
+
+Only the two limits with an option can change.
+
+A new connection runs 1 call that reads at a time. Each reply that the socket took, while at most 1 MiB of other replies waits, adds 1 call, up to 4. A reply that comes while more than 1 MiB waits sets the number back to 1. So the replies that wait for one client hold at most 1 MiB, and one reply for each of these calls. Small replies also add calls for a client that does not read: such a client can hold 4 large replies, once.
+
+## The end of a connection
+
+The server closes a connection for these causes, besides the cases of [the wire](#the-wire):
+
+- **The client is idle.** It sent no frame for `--idle-timeout`, and no call of the connection ran. The time starts at the accept, then at the last whole frame or at the end of the last call, the later of the two. So a client that waits for the reply of its call is not idle, and a frame that takes longer than the timeout to arrive is cut.
+- **The client takes nothing.** A frame waits for it, and its socket took no byte for `--idle-timeout`, also while a call runs, during a download, or after the client closed its side. Each byte that the client takes starts the time again. A heartbeat does not.
+- **The client reads too slowly.** It sent a call, and the server waits until at most 1 MiB of its replies waits. During this wait, the server reads no frame, not even a heartbeat, and the idle time counts while no call runs. So with 32 MiB of replies, a client that reads under about 110 KB/s is closed at the default of 300 seconds.
+- **Its transaction stays open** past `--transaction-timeout` after its vote. The calls that wait do not run.
+- **Its queue of invalidations is full**, or the server cannot read the oids of a commit. The client connects again and verifies its cache.
+- **A call panics** in the server.
+- **A drain of its storage, or a stop of the server.**
+
+After a frame or a call that the protocol refuses, the server drops the bytes that the client still sends, until it sends nothing for 50 ms, or for 500 ms at most. So the close is not a reset.
+
+At the end of a connection:
+
+- The calls that arrived run, those of the transaction in their order. A call that waits does not run after a call that closed the connection or after a reply that found no client. A `sendBlob` that waits for its turn never runs.
+- Then the open transaction aborts. Its locks, its upload file and the iterators of the connection go.
+- A vote that waits for a lock fails with `ConflictError`, and a `tpc_finish` behind it does not commit. At a drain or a stop, this vote goes on waiting.
+- The server sends the replies that remain to a client that still reads. After a timeout or a full queue of invalidations, it closes at once and sends none.
+
+The server sets no TCP keepalive, so it does not see a host that dies without a close. The connection of that host keeps its locks:
+
+- until `--transaction-timeout` after its vote, or until `--idle-timeout` after its last frame or its last call, whichever comes first. With both at 0, nothing in the server ends that;
+- while its vote waits for a lock, `--lock-timeout` at most. A vote that gets its locks keeps them as above;
+- while its `pack` runs, for the pack and the idle timeout;
+- during a `sendBlob`, for the time that it waits for its turn, and for the idle timeout after the last byte that the socket took.
 
 ## Compatibility matrix
 
