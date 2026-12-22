@@ -18,6 +18,7 @@ parquet = ["zoe-convert/parquet", "dep:zoe-loupe"]
 serve = [
     "dep:tokio",
     "dep:libc",
+    "dep:rustix",
     "dep:tokio-rustls",
     "dep:rustls",
     "dep:toml",
@@ -100,6 +101,8 @@ qdrant-client = { version = "1.20.0", default-features = false, features = ["ser
 redb = { workspace = true, optional = true }
 # The prefilter of a search of the backend `qdrant`.
 roaring = { workspace = true, optional = true }
+# The limit of the open files of `zoe serve`.
+rustix = { version = "1.1", default-features = false, features = ["process", "std"], optional = true }
 rustls = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["rt-multi-thread", "net", "io-util", "sync", "signal", "macros"] }
 tokio-rustls = { workspace = true, optional = true }

@@ -188,8 +188,8 @@ in
   # `devenv --profile profiling shell`. The default shell and CI do not
   # fetch it, because heaptrack brings Qt. perf needs a
   # `kernel.perf_event_paranoid` of 2 or less on the host. py-spy samples
-  # a Python process with the GIL; `just bench profile` runs it. The three
-  # tools are Linux only, so the profile is empty on macOS.
+  # a Python process with the GIL. The three tools are Linux only, so the
+  # profile is empty on macOS.
   profiles.profiling.module = {
     packages = lib.optionals isLinux [
       pkgs.heaptrack

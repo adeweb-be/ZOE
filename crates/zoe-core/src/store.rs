@@ -1731,11 +1731,14 @@ impl Store {
     /// of that source. The store then refuses each undo that the source
     /// refuses.
     ///
-    /// The call never lowers the watermark: a `tid` at or before it writes
-    /// nothing. The write is one backend write of its own under the commit
-    /// sequencer, with a sync, so each commit before the call is durable
-    /// too. The caller runs no pack at the same time: a pack that started
-    /// before the call can write a lower tid after it.
+    /// The call never lowers the watermark, and no pack lowers it later: a
+    /// pack that runs keeps the higher tid. A revert of a pack at or after
+    /// `tid` sets it to `tid` at least: a window of such a pack whose header
+    /// holds a lower watermark gets `tid`. A call that raises nothing
+    /// writes nothing. The write is one backend write of its own under the
+    /// commit sequencer, with a sync, so each commit before the call is
+    /// durable too. The caller runs no revert at the same time: the last
+    /// batch of a revert sets the watermark that its start read.
     ///
     /// A `tid` after the last tid fails with `Protocol`, because no pack
     /// has such a tid. A read-only store fails with `ReadOnly`, and a
@@ -1748,14 +1751,21 @@ impl Store {
         if tid > last {
             return Err(ZoeError::Protocol("a pack watermark after the last tid"));
         }
-        if tid <= self.backend.pack_watermark()? {
+        let raises = tid > self.backend.pack_watermark()?;
+        let headers = self.headers_raised_to(tid)?;
+        if !raises && headers.is_empty() {
             return Ok(());
         }
         self.backend.fold(last)?;
         // The sequencer stays empty if the write below fails.
         *sequencer = None;
         let mut write = self.backend.begin_write()?;
-        write.put_pack_watermark(tid)?;
+        if raises {
+            write.put_pack_watermark(tid)?;
+        }
+        for (pack, header) in headers {
+            write.put_window_header(pack, &header.encode())?;
+        }
         write.commit()?;
         *sequencer = Some(last);
         Ok(())
@@ -2109,7 +2119,7 @@ impl std::str::FromStr for Compression {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::sync::atomic::AtomicBool;
@@ -2151,7 +2161,7 @@ mod tests {
 
     /// The faults that a test turns on and off.
     #[derive(Default)]
-    struct Faults {
+    pub(crate) struct Faults {
         /// `load_before` fails.
         load: AtomicBool,
         /// `begin_write` fails.
@@ -2164,6 +2174,8 @@ mod tests {
         landed: AtomicBool,
         /// `current_serials` gives one serial fewer than it got oids.
         short: AtomicBool,
+        /// `pack_watermark` panics.
+        pub(crate) watermark: AtomicBool,
     }
 
     /// A backend that fails when a test turns a fault on.
@@ -2351,6 +2363,10 @@ mod tests {
         }
 
         fn pack_watermark(&self) -> Result<Tid> {
+            assert!(
+                !self.faults.watermark.load(Ordering::Relaxed),
+                "a damaged page"
+            );
             self.inner.pack_watermark()
         }
 
@@ -2407,7 +2423,7 @@ mod tests {
     }
 
     /// Open a store whose backend fails when a test turns a fault on.
-    fn faulty_store() -> (Store, Arc<Faults>) {
+    pub(crate) fn faulty_store() -> (Store, Arc<Faults>) {
         let mut store = Store::open_vfs(MemVfs::new()).unwrap();
         let faults = Arc::new(Faults::default());
         // The inner store keeps the directory. The tests of this store use

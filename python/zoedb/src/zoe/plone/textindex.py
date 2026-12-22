@@ -1362,16 +1362,22 @@ def install_text(setup, mode="enhanced"):
     puts each pending index in the place of its ZCTextIndex, in the commit
     of the caller. An import after a failure finds the pending indexes and
     indexes the catalog again into them. The pending ZCTextIndex indexes of
-    a step back that failed go first."""
+    a step back that failed go first. The step registers the catalog when it
+    has no registration key, so a new import repairs a site whose key is
+    lost."""
     site = _site_of(setup)
     tool = site.portal_catalog
     mode = _mode(mode)
     _check_site(tool)
     _check_plain(tool)
     from zoe.plone import register_text_index
+    from zoe.plone.catalog import register_catalog
 
     register_text_index()
     catalog = tool._catalog
+    # The store builds a text index only for a registered catalog. The start
+    # of an instance does not register a site in a folder.
+    register_catalog(aq_base(catalog), catalog._p_jar or aq_base(tool)._p_jar)
     languages = _site_languages(site)
     # The pending ZCTextIndex indexes of a step back that failed go: the
     # `ZoeTextIndex` indexes still serve.

@@ -1,0 +1,230 @@
+"""Operations that fail in queued indexing (ADR 0047), without a Plone site:
+the indexer of `zoe.plone.indexing` on a `zoe.Storage`.
+
+Plone is not installed in the environment of these tests. The Zope
+application of the store holds a site: an OFS folder with a
+`portal_catalog`, whose `Catalog` of Products.ZCatalog holds the index
+`title`, and a folder that keeps its items in a tree. The tests write the
+keys of the queue themselves.
+"""
+
+import collections
+
+import pytest
+import ZODB
+from BTrees.OOBTree import OOBTree
+from OFS.Application import Application
+from OFS.Folder import Folder
+from OFS.SimpleItem import SimpleItem
+from Products.PluginIndexes.FieldIndex.FieldIndex import FieldIndex
+from Products.ZCatalog.Catalog import Catalog as ZCatalogCatalog
+from test_zoe_plone_indexing_security import Site, path_of
+from Testing.makerequest import makerequest
+from ZODB.Connection import Connection
+from ZODB.POSException import POSKeyError
+
+import zoe
+import zoe.kv
+from zoe.plone import indexing
+
+DOC = "/site/folder/doc"
+
+
+class Catalog(SimpleItem):
+    """The calls of the catalog tool of CMFCore that the indexer makes."""
+
+    def __init__(self, id):
+        self.id = id
+        self._catalog = ZCatalogCatalog()
+        self._catalog.addIndex("title", FieldIndex("title"))
+
+    def _indexObject(self, obj):
+        self._catalog.catalogObject(obj, path_of(obj))
+
+    def _reindexObject(self, obj, idxs=(), update_metadata=1):
+        self._catalog.catalogObject(
+            obj, path_of(obj), idxs=list(idxs), update_metadata=update_metadata
+        )
+
+    def uncatalog_object(self, path):
+        self._catalog.uncatalogObject(path)
+
+
+class TreeFolder(Folder):
+    """A folder that keeps its items in a tree, as a container of Dexterity
+    does: an item is missing when a record of the tree does not load, and
+    `hasObject` raises the error."""
+
+    _tree = None
+
+    def __init__(self, id):
+        self._tree = OOBTree()
+        super().__init__(id)
+
+    def __getattr__(self, name):
+        try:
+            return self._tree[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+    def __getitem__(self, name):
+        try:
+            return self._getOb(name)
+        except AttributeError:
+            raise KeyError(name) from None
+
+    def _getOb(self, id):
+        try:
+            return self._tree[id].__of__(self)
+        except KeyError:
+            raise AttributeError(id) from None
+
+    def hasObject(self, id):
+        return id in self._tree
+
+
+class Doc(SimpleItem):
+    """A content object of the site."""
+
+    def __init__(self, id, title="old"):
+        self.id = id
+        self.title = title
+
+    def reindexObject(self, idxs=()):
+        raise NotImplementedError
+
+
+@pytest.fixture
+def db(tmp_path, monkeypatch):
+    """A store with a site, whose catalog holds the document `DOC`."""
+    # `_uid` needs plone.uuid.
+    monkeypatch.setattr(indexing, "_uid", lambda obj: None)
+    db = ZODB.DB(zoe.Storage(str(tmp_path / "store")))
+    with db.transaction() as conn:
+        app = Application()
+        conn.root()["Application"] = app
+        app._setObject("site", Site("site"), set_owner=False)
+        site = app["site"]
+        site._setObject("portal_catalog", Catalog("portal_catalog"), set_owner=False)
+        site._setObject("folder", TreeFolder("folder"), set_owner=False)
+        add(site, "doc")
+    yield db
+    db.close()
+
+
+def add(site, *names):
+    """Add documents to the folder and to the catalog."""
+    for name in names:
+        site["folder"]._tree[name] = Doc(name)
+        site.portal_catalog._indexObject(site["folder"][name])
+
+
+def site_of(connection):
+    return connection.root()["Application"]["site"]
+
+
+def namespace(connection, name_of=indexing.queue_name):
+    """Return the queue of the catalog, or its failed namespace."""
+    oid = site_of(connection).portal_catalog._p_oid
+    return zoe.kv.Namespace(connection, "durable", name_of(oid))
+
+
+def queue(db, op, *paths):
+    """Commit one operation for each path to the queue."""
+    with db.transaction() as conn:
+        for number, path in enumerate(paths):
+            key = indexing.make_key(1, b"\x00" * 8, number)
+            namespace(conn).set(key, indexing.encode(op, path, (), True))
+
+
+def values(db, name_of=indexing.queue_name):
+    """Return the operations of the queue, or of the failed namespace."""
+    with db.transaction() as conn:
+        return [
+            indexing.decode(value) for _key, value in namespace(conn, name_of).scan()
+        ]
+
+
+def entries(db):
+    """Return the title that the catalog holds for each path."""
+    with db.transaction() as conn:
+        catalog = site_of(conn).portal_catalog._catalog
+        index = catalog.getIndex("title")
+        return {
+            path: index.getEntryForObject(rid) for path, rid in catalog.uids.items()
+        }
+
+
+def run(db):
+    """Run the indexer once."""
+    connection = db.open()
+    try:
+        indexer = indexing.Indexer(site_of(connection))
+    finally:
+        connection.close()
+    return indexer.run()
+
+
+def lose_the_tree(db, monkeypatch):
+    """Make each load of the record of the tree of the folder fail."""
+    with db.transaction() as conn:
+        lost = site_of(conn)["folder"]._tree._p_oid
+    db.cacheMinimize()
+    load = Connection.setstate
+
+    def setstate(self, obj):
+        if obj._p_oid == lost:
+            raise POSKeyError(lost)
+        load(self, obj)
+
+    monkeypatch.setattr(Connection, "setstate", setstate)
+
+
+@pytest.mark.parametrize("op", ["reindex", "unindex"])
+def test_a_tree_record_that_does_not_load_keeps_the_entry(db, monkeypatch, op):
+    queue(db, op, DOC)
+    lose_the_tree(db, monkeypatch)
+    run(db)
+    [value] = values(db)
+    assert value["failures"] == 1
+    assert value["error"].startswith("POSKeyError: ")
+    assert entries(db) == {DOC: "old"}
+
+
+@pytest.mark.parametrize("acquired", [False, True])
+def test_a_path_below_a_damaged_tree_is_not_gone(db, monkeypatch, acquired):
+    if acquired:
+        # Traversal of `DOC` finds this object when the folder gives none.
+        with db.transaction() as conn:
+            site_of(conn)._setObject("doc", Doc("doc"), set_owner=False)
+    lose_the_tree(db, monkeypatch)
+    with db.transaction() as conn:
+        app = makerequest(conn.root()["Application"])
+        for ask in (indexing._resolve, indexing._missing):
+            with pytest.raises(POSKeyError):
+                ask(app, DOC)
+
+
+def test_the_entries_of_gone_objects_go_and_load_each_container_once(db, monkeypatch):
+    names = [f"doc-{number}" for number in range(50)]
+    with db.transaction() as conn:
+        add(site_of(conn), *names)
+    with db.transaction() as conn:
+        folder = site_of(conn)["folder"]
+        for name in names:
+            del folder._tree[name]
+        containers = [site_of(conn)._p_oid, folder._p_oid, folder._tree._p_oid]
+    queue(db, "unindex", *(f"/site/folder/{name}" for name in names))
+    db.cacheMinimize()
+    loads = collections.Counter()
+    load = Connection.setstate
+
+    def setstate(self, obj):
+        loads[obj._p_oid] += 1
+        load(self, obj)
+
+    monkeypatch.setattr(Connection, "setstate", setstate)
+    assert run(db) == 50
+    assert [loads[oid] for oid in containers] == [1, 1, 1]
+    assert values(db) == []
+    assert entries(db) == {DOC: "old"}
