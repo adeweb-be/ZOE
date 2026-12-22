@@ -354,31 +354,17 @@ For each staged `(oid, serial_seen)`, compare with the current serial; equal mea
 
 #### 2. Tier 1, structural
 
-Tier 1 (F5, F6) merges in Rust the conflicts of `BTrees.Length.Length` and of the buckets, sets, BTrees and tree sets of every family of BTrees but `fs`. It runs in the vote that takes the locks, on each stale written oid that a client could resolve. The merged record is the record of ZODB's resolver, byte for byte, when that resolver imports each class under the name that the record gives. As in BTrees, a BTree or a tree set merges only when it holds one bucket inline. `crates/zoe-core/CLAUDE.md` gives the rules, `crates/zoe-pickle/CLAUDE.md` the values.
+Tier 1 (F5, F6) merges in Rust the conflicts of `BTrees.Length.Length` and of the buckets, sets, BTrees and tree sets of every BTrees family but `fs`, in the vote and an undo. The merged record equals that of ZODB's resolver, byte for byte, when that resolver imports each class under the name in the record. As in BTrees, a tree merges only when it holds one bucket inline.
 
-**It never guesses.** A comparison that Rust cannot make (values of mixed types, a dict, an int against a float), a record that does not decode, or an object that the model does not hold gives no answer: the conflict goes on as without the merge.
+**It never guesses.** A comparison that Rust cannot make, a record that does not decode or an object outside the model gives no answer: the conflict goes on as without the merge. A refusal fails the vote with `ConflictError`.
 
-**What the client sees.** The reply of `vote` gives a merged oid bare, as a ZEO 6 server does, and `tpc_vote` of `zoe.Storage` returns it. A refusal fails the vote with `ConflictError` at once.
+Three switches, off by default, merge where ZODB's resolver refuses:
 
-**Where ZODB refuses.** Three switches, each off by default in the core, merge where ZODB's resolver refuses. With one on, tier 1 no longer equals that resolver:
+- `posting-dicts`: two rules for the postings of ZCTextIndex (ADR 0042).
+- `split_merges`: the split merge, of concurrent splits in one BTree (ADR 0048).
+- `folder_orders`: the order merge, of concurrent creations in one plone.folder folder (ADR 0052).
 
-- `posting-dicts` (ADR 0042), for ZCTextIndex: the posting-dict rule merges two changes of a dict of int to int entry by entry, and the first-key rule accepts a delete of the first key of an inline bucket by the committed transaction. Their refusals: "Lever 1: resolve in Rust, never in Python on the server".
-- `split_merges` of the merge policy: the split merge (ADR 0048).
-- `folder_orders` of the merge policy: the order merge (ADR 0052).
-
-**The split merge** has three rules, for each node by itself:
-
-1. A stale node only marked read-current passes when the other side only split or replaced children that the transaction neither stored nor marked read-current. The vote writes nothing for it.
-2. The splits of different children of one node merge into the committed node.
-3. A bucket that the transaction split once, and that the other side split once or changed without a split, merges the keys of its range. When both split it, the keys go to the buckets of the other side, also to one that the transaction did not store. This needs its lock, without a wait, and a client that declares `server_writes` (see "Extension negotiation") or `zoe.Storage` under a ZODB database.
-
-It never takes a bucket out of the tree. Any other change of a node, a delete in a merged range, or a child node that the transaction split and the other side changed gives no answer.
-
-**The order merge** serves two creations in one folder of plone.folder. When both sides only appended ids to the order, the vote stages the committed order, then the ids of the transaction, and gives these ids their new positions. The same id on both sides refuses. Any other change, such as a delete, a move, a sort or a rename, gives no answer. While the switch is not `off`, tier 2 never merges an order.
-
-An undo runs neither merge.
-
-**On a Plone site**, the profile `zoe.plone:default` sets `split_merges` and `folder_orders` to `on`, not `posting-dicts`. It also switches on the tier 2 entries of the two stock container classes (see "The classes and the profile of `zoe.plone`"), so two creations do not conflict on their folder. A site switches on the entry of an add-on container class itself. The sites of a database share these four modes: the [lowest](../reference/python-api.md#the-modes-that-the-sites-of-a-database-share) wins.
+The last two never run in an undo. The profile `zoe.plone:default` sets both to `on`; the [lowest mode](../reference/python-api.md#the-modes-that-the-sites-of-a-database-share) of the sites wins. Details: the `CLAUDE.md` of `zoe-core` and `zoe-pickle`.
 
 #### 3. Tier 2, field-level
 
@@ -428,32 +414,23 @@ Shadow mode runs tiers 1 and 2 on every conflict but leaves the outcome of the c
 
 ### Pack
 
-A pack removes old revisions, and the objects that nothing refers to (F8). See ADR 0025, the [guide](../guide/pack.md), and the settings of [`<zoe>`](../reference/zope-conf.md#zoe) and [`zoe`](../reference/cli.md#zoe-pack).
+A pack removes old revisions, and the objects that nothing refers to (F8). See ADR 0025, ADR 0066, the [guide](../guide/pack.md), [`<zoe>`](../reference/zope-conf.md#zoe) and [`zoe pack`](../reference/cli.md#zoe-pack).
 
-**What it keeps.** T is the lower of the requested tid and the last tid. A pack at T keeps every record after T and, for each object that a reader at T or later can reach, the newest record at or before T, a deletion included. It removes every other record with its blob record and its derivations, then its blob file, and writes no deletion record. The mark starts at the root object and every object that a record after T refers to, and follows the newest records at or before T. Weak references and references into another database keep nothing. A reachable record that does not decode fails the pack before it removes anything. A pack never unpickles a record, reads a derivation or decodes a vector.
+**What it keeps.** T is the lower of the requested tid and the last tid. A pack at T keeps every record after T and, for each object that a reader at T or later can reach, the newest record at or before T, a deletion included. With `pack-gc` false, that record stays for every object, unless it is a deletion. The mark starts at the root object and each object that a record after T refers to; weak references and references into another database keep nothing. Every other record goes, with its blob and derivations.
 
-A commit during the pack that links an object again keeps the object, if it comes before the batch that would remove it. A later link can name a removed object, as in ZODB.
+A transaction row before T goes when it keeps no record and no text delta, also when its commit wrote no record. The row at T stays, and the rows that a live consumer of the feed still needs (ADR 0064). In a reachable catalog, the live text of a document at T or later never changes; an open text index caps T (ADR 0060).
 
-A transaction row before T goes when it keeps no record and no text delta, also when its commit wrote no record. The row at T stays, for the next backup. So does each row at or after the lowest position of a live named consumer of the feed (ADR 0064, section 5).
+**How it removes.** Reads never wait, and a commit waits for one batch at most: online, a pack pauses after each (F26). The first batch writes the watermark W: nothing at or before W can be undone (F11), and only a revert lowers W. A blob file goes only after the removal of its record is durable. After a stop or crash, the store is valid, and the next pack at T or later removes the rest. A reachable record that does not decode fails the pack before any removal; a failed checksum stops it.
 
-**The batches.** Each batch is one backend write and takes the oldest record of an object first. Reads never wait, and a commit waits for one batch at most. The first batch of deltas or of records writes the watermark W: nothing at or before W can be undone (F11), a pack at an earlier tid packs nothing, and only a revert lowers W. A blob file goes only after the removal of its blob record is durable. An intent file names it first, so the next open removes what a crash left.
+**Marks** (F36). A pack moves a marked revision that it would remove into the kept revisions, with its blob, where only `loadSerial`, `loadBlob` and `history` read it (ADR 0069). When the mark is gone, the next pack removes it.
 
-A stop or a crash leaves the store as the last batch left it, and the next pack at T or later removes the rest. A failed batch write halts the store. A record, delta, mark or kept revision that fails its checksum stops the pack, which never deletes evidence of corruption. A read-only store refuses a pack. A dry run writes nothing (F26).
+**The retention window** (F26). With `pack-retention` above 0, a pack moves the rows into a window that no read opens, until the close removes them for good.
 
-**Steps** (F26; ADR 0066, section 8). The packs of `zoe serve`, of ZEO and of `zoe.Storage` run in steps, batches that `pack-step` bounds, and pause `pack-pause` after each with no lock held. The stop of `zoe serve` and a drain end a pack or a close of the windows, also in a pause. The close of `zoe.Storage` ends only a close of the windows: a pack runs on, and holds the store. `zoe pack`, offline, takes no steps and removes the same rows. Only oid counts in a retention window can differ.
+- `zoe pack --revert`, offline, gives back the window at W: records with their blobs, transaction rows, text deltas, kept revisions, marks, and the watermark before the pack. The commits after the pack stay.
+- It cannot give back derivations, vectors, the rows of a pack without retention, or a window whose close began.
+- A refusal changes nothing. A revert that stops must run again before the store serves.
 
-**Text deltas** (ADR 0060, section 4). A pack keeps every delta after T. Of the deltas at or before T, it keeps the newest text delta of each key, unless that one is an unindex or a later clear delta hides it. It removes the others with their vectors (ADR 0071, section 8) and, with garbage collection, every delta of a catalog that the mark does not reach. The clear deltas go last, so no stop brings a dead text back. In a reachable catalog, the live text of a document at T or later never changes. An open text index caps T, so no pack removes an unindex that the index has not applied.
-
-**Without garbage collection.** With `pack-gc` false, a pack reads no reference. It keeps every record after T and the newest one at or before T of each object, unless that one is a deletion.
-
-**Marks** (F36; ADR 0066, section 7). A pack that would remove a marked revision moves it into the kept revisions with its blob, without its derivations. Only `loadSerial`, `loadBlob` and `history` read it (ADR 0069). A mark keeps nothing that the record refers to. Each pack removes the kept revisions that no mark names. `zoe pack --keep=false` removes every mark and kept revision, except a mark that a commit sets meanwhile.
-
-**The retention window** (F26; ADR 0066, sections 1 to 6). With `pack-retention` above 0, a pack after W moves the rows that it removes into a window. Their blob files stay; their derivations and vectors go for good. No read opens the window. A pack at the tid of an open window moves its rows into that window, whatever its retention. Every other pack removes for good.
-
-- `zoe pack --revert`, offline, gives back the window at W, and only that one. A refusal changes nothing. The commits after the pack stay. W goes back to the watermark before the pack, never below a tid that a copy raised it to. A revert that stops leaves the state reverting: every open but the scrub of an encrypted store then fails with `Format`, and the next revert goes on. A damaged header fails every open but those of `zoe scrub` and `zoe verify`.
-- The close removes each due window at the start of each pack and once a minute. The header goes first: after a stop, the window no longer reverts, and the next close goes on.
-
-**Forks** (ADR 0063, section 7). The pack of a fork removes rows of its overlay only, and nothing at the fork tid F or before. It also keeps the newest record at or before T of each object that the base holds at F, reachable or not, a deletion included, each delta that hides a delta of the base, and each derivation that the fork put for a record of the base. A window of the base does not keep a fork alive. An open fork of `zoe.Storage.fork` caps the packs of its base at F (see "Forks").
+**Forks.** The pack of a fork removes rows of its overlay only (see "Forks").
 
 ### Blobs
 
@@ -1075,18 +1052,7 @@ The file ends in `.zoec`, so the native client never opens the file of a stock c
 
 #### Reconnects
 
-A client that loses its listener closes every connection of its pool, and connects again in the background. A transaction that began before the loss never commits on a later connection. Before the client takes a server, it verifies its cache as ZEO does, and refuses a server that is behind it.
-
-A call runs again after a loss only when a second run does no harm. A read changes nothing. A second `new_oids` can waste oids, and a second `sequence_next` can skip a value: neither gives one twice. `lock_intent` takes locks on the server, so it runs again only while the client has no server. So does `loadBefore`: its acceptance test fixes that an error on a connected client raises at once. A step of a transaction never runs again. [A client without a server](../reference/python-api.md#a-client-without-a-server) lists the calls.
-
-The differences from the client of ZEO:
-
-- The DB gets `invalidateCache()` at the loss. ZEO calls it at each connection.
-- An empty cache verifies as a full one does, so the DB gets the changed oids.
-- `disconnect_poll` works. ZEO ignores it.
-- A cache file that is ahead of the server, or whose verification fails, loses its entries, because the DB has no state yet. ZEO refuses the server, or tries again.
-- A vote that still lists a conflict after nine rounds of resolution raises `ConflictError`. ZEO goes on to the finish.
-- `restore` ends the cache entry of its oid. ZEO leaves its cache as it is.
+A client that loses its listener closes all its connections, and connects again in the background. A transaction that began before the loss never commits on a later connection. The client verifies its cache as ZEO does, and refuses a server that is behind it. A call runs again only when a second run does no harm, and a step of a transaction never does. The reference gives [the calls](../reference/python-api.md#a-client-without-a-server) and [the differences from ZEO's client](../reference/python-api.md#differences-from-the-client-of-zeo).
 
 #### Blobs
 
