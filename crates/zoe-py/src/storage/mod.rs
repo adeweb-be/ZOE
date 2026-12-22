@@ -1,9 +1,10 @@
 //! `zoe._zoe.Storage`: the ZODB storage API over a core store.
 //!
 //! `zoe.storage.Storage` subclasses it in Python. The class releases the
-//! GIL around every call into the core, and holds no mutex while Python
-//! code runs. The per-OID locks of a vote are not mutexes: they stay held
-//! while `_p_resolveConflict` runs.
+//! GIL around every call into the core, but `store` and `stage_kv` keep it
+//! when no other call uses the transaction. The class holds no mutex while
+//! Python code runs. The per-OID locks of a vote are not mutexes: they stay
+//! held while `_p_resolveConflict` runs.
 //!
 //! The storage keeps a table of the open transactions, keyed by the
 //! address of the ZODB transaction object. Each entry keeps the object
@@ -1346,7 +1347,8 @@ impl Storage {
     ///
     /// The pack runs in steps of `pack_step` rows, with a pause of
     /// `pack_pause` after each. The whole pack runs without the GIL. Other
-    /// threads read and commit while it runs. A read-only storage refuses
+    /// threads read and commit while it runs. The pack takes no per-OID
+    /// lock. A second pack waits for the first. A read-only storage refuses
     /// the pack.
     #[pyo3(name = "_pack")]
     fn pack(&self, py: Python<'_>, tid: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -2450,7 +2452,8 @@ impl Storage {
     /// The previous serial of the version is the current serial of `oid` in
     /// the store, not `serial`. If another transaction changes `oid` before
     /// the vote, the vote raises `ConflictError`. The store keeps every
-    /// pickle whole, so `prev_txn` is not used. A read-only storage refuses
+    /// pickle whole, so `prev_txn` is not used. In another transaction, the
+    /// call raises `StorageTransactionError`. A read-only storage refuses
     /// the call.
     #[allow(clippy::too_many_arguments)]
     fn restore(
