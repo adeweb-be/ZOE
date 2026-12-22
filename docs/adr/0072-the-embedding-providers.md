@@ -267,7 +267,7 @@ Section 5 asks that the vectors under one model id come from one provider. Open 
 
 **The order of the writes of a pass:**
 
-1. Before its first write of vectors, the pass writes a mark for each other provider that a row of the follower names for the catalog and the model (a consumer in any state, or a mark), then its own mark, then it unsubscribes its own consumer when it has one. Each is a write with a sync, and the vectors come after them. So a mark is durable before the first vector of its provider. A pass that writes nothing, as when its provider does not answer, leaves no mark.
+1. Before its first write of vectors, the pass writes a mark for each other provider that a row of the follower names for the catalog and the model (a consumer in any state, or a mark, in the store or in a base of a fork), then its own mark, then it unsubscribes its own consumer when it has one. Each is a write with a sync, and the vectors come after them. So a mark is durable before the first vector of its provider. A pass that writes nothing, as when its provider does not answer, leaves no mark.
 2. The puts, with no sync of their own.
 3. The drop of the catalog, then the subscribe of its consumer, with a sync that makes each put before it durable.
 4. The removal of the other rows of the follower for the catalog and the model, consumers and marks, its own mark last.
@@ -275,7 +275,7 @@ Section 5 asks that the vectors under one model id come from one provider. Open 
 **The rules of a start:**
 
 - A lane steps only when its consumer is live and is the only row of the follower for the catalog and the model. Else it runs a pass.
-- A pass keeps the vectors that it finds, with the skip of ADR 0071, section 6, step 3, only when the rows name its own provider alone. Else it embeds every text again. A vector does not tell its provider, so the pass cannot keep those of its own provider alone.
+- A pass keeps the vectors that it finds, with the skip of ADR 0071, section 6, step 3, only when the rows name its own provider alone, those of the bases of a fork included. Else it embeds every text again. A vector does not tell its provider, so the pass cannot keep those of its own provider alone.
 - A pass never copies a vector from an earlier delta of a text, whatever the rows name. A pass embeds the live texts only, so an earlier delta keeps the vectors of the old provider until a pack removes it. After a change of the cut, or after a text that the provider refused, a copy would put such a vector under the live delta. The copy of section 11 is for a step alone.
 - A step copies only vectors of its own provider. The position P of its consumer is the tid at which a pass or a step of the same provider ended. The previous delta of a text that a step embeds was live at P, or came after P. When it was live at P, its rows come from that provider, or it has none, as for a text that the provider refused. When it came after P, it has no rows, or those of a step of the same provider that failed. A text that was unindexed and set again has no previous live delta, so the step copies nothing for it. A step embeds only the last of several deltas of one text, and the delta before it has no rows.
 - A pass that embeds every text again removes the vectors of a text that the provider or the store refuses: they can come from the other provider.
@@ -295,7 +295,7 @@ Section 5 asks that the vectors under one model id come from one provider. Open 
 | `zoe backup`, `zoe restore` | a dump holds no consumer, so no mark. A dump taken during a pass restores vectors of both providers, and the pass of the restored store keeps them. ADR 0071, section 10, asks for a new full dump after a pass that follows a change; it also ends this case |
 | pack | the floor of a pack reads the consumers of the feed only, so a mark keeps no transaction row |
 | `outbox-max-age` | the sweep drops a consumer of a topic only for an old message of that topic, so a mark never goes with its age |
-| a fork | its overlay starts with no consumer, so it has no mark of its base. A fork made during a pass keeps the vectors that it finds |
+| a fork | its overlay starts with no consumer and no mark (ADR 0064, section 11). A pass of a fork also counts the providers that the rows of the follower in each base name at its start, through `Store::fork_base_consumers` (ZOE-551). When all of them name the provider of the pass, it embeds only the texts that the fork changed. Else, as in a fork with another provider or a fork made during a pass of its base, it writes a mark for each of them and embeds every text again, into the overlay. The base keeps its vectors. A later pass of such a fork embeds every text again too, because the rows of the base stay |
 | a read-only open | the follower does not run. The holder reads the marks and answers from the store; a collection of `qdrant` stays unavailable, as a read-only open does not write it |
 | an older build | it opens the store and does not read the marks. It leaves them, so the next start of this build runs a pass again |
 
@@ -303,7 +303,8 @@ Section 5 asks that the vectors under one model id come from one provider. Open 
 
 **Limits.**
 
-- A pass that an older build stopped left no mark. `zoe catalog rebuild-vectors` with the `embed-*` options embeds every text again. The same command repairs a restore and a fork of the two cases above.
+- A pass that an older build stopped left no mark. `zoe catalog rebuild-vectors` with the `embed-*` options embeds every text again. The same command repairs a restore of a dump taken during a pass.
+- A base that changes its provider after the pass of a fork changes the vectors that the fork reads from it. The follower of the fork steps from its own consumer, so it does not see the change. The next pass of the fork embeds every text again, and `zoe catalog rebuild-vectors` with the `embed-*` options on the fork does it at once.
 - The vectors of a text delta that is not live stay those of the old provider until a pack removes the delta: a query as of an old tid can read them, as before.
 - A pass writes no mark while it only reads. When an operator unsubscribes the consumer of A, the process stops before the next pass of A ends, and the next start has the provider B, no row names A: the pass of B keeps the vectors of A. `zoe catalog rebuild-vectors` repairs this case too.
 
