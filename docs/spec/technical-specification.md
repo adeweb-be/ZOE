@@ -239,10 +239,10 @@ Each key space is a table of redb. Numbers are big-endian in a key, so its bytes
 | --- | --- | --- | --- | --- |
 | `records` | 1 | oid, tid | *z*: the pickle; previous serial: that of the previous record | the object versions; an empty payload marks a deletion by `deleteObject` |
 | `txn_oids` | none | tid, oid | empty | the transaction index, one key per record (ADR 0026) |
-| `txns` | 3 | tid | the status byte, the oid count `u64`, then user, description and extension, each after its length `u32` | the transaction log; status is `committing` until the finish record lands |
+| `txns` | 3 | tid | the status byte (1 committed; 0 committing is declared and never written), the oid count `u64`, then user, description and extension, each after its length `u32` | the transaction log |
 | `blobs` | 2 | oid, tid | the BLAKE3 hash of the blob file (32 bytes), its size `u64` | the blob revisions (ADR 0023); a store without the table has no blobs |
 | `sequences` | 5 | the sequence name, UTF-8 text | the first value that the store has not reserved, `u64` | the sequences (ADR 0024) |
-| `kv_ephemeral` | 7 | the namespace (a name), then the key (1 to 1,024 bytes) | the expiry (a time), then the value | the ephemeral namespaces of F31 (ADR 0043) |
+| `kv_ephemeral` | 7 | the namespace (a name), then the key (1 to 1,024 bytes) | the expiry (a time), then the value | the ephemeral namespaces of F31 (ADR 0043); in a fork, the empty key marks a namespace that the overlay holds |
 | `kv_expiry` | none | the expiry, then the key of the `kv_ephemeral` row | empty | the index of the expiries, for a sweep step |
 | `kv_durable` | 8 | as for `kv_ephemeral` | the value; under the empty key, the tid of the last commit that wrote the namespace | the durable namespaces of F31 (ADR 0043) |
 | `text_deltas` | 9 | a text delta: the oid of the catalog, the index id (a name), the rid (4 bytes, sign bit flipped), the tid; a clear delta: the oid, the byte 0, the index id, the tid | *z*: the length of the language (1 byte), the language (0 to 35 bytes of ASCII), the text (UTF-8); empty for an unindex and a clear delta; previous serial: the tid of the previous delta of the same key | the text deltas of F18 (ADR 0060) |
@@ -250,12 +250,12 @@ Each key space is a table of redb. Numbers are big-endian in a key, so its bytes
 | `outbox` | 10 | the topic (a name), the tid, its index in the transaction `u32` | *z*: the message, 0 to 1 MiB | the outbox of F34 (ADR 0064) |
 | `outbox_consumers` | 11 | the topic (a name, or the byte 0 for the feed), the consumer (1 to 255 bytes of UTF-8) | the position, a tid, then the state (1 byte: 0 live, 1 dropped) | the consumers (ADR 0064) |
 | `derivations` | 12 | oid, tid, the kind (a name), the name (a name, or the byte 0 for none), the part `u32` | *z*: 32,000 bytes of the value, the last part its rest; part 0 starts with the length of the value `u64`, at most 16 MiB | the derivations of F34 (ADR 0064) |
-| `pack_window` | 13 | a header: the byte 0, the pack tid; a row: the tag of its key space (1, 3, 9, 14 or 15), the pack tid, its key there | a header: the time of the pack, the watermark before it, the state (1 byte: 0 open, 1 reverting), the close time; a row: its stored frame, for a record with the frame of its blob record | the retention window (ADR 0066) |
+| `pack_window` | 13 | a header: the byte 0, the pack tid; a row: the tag of its key space (1, 3, 9, 14 or 15), the pack tid, its key there | a header: the time of the pack, the watermark that a revert sets, the state (1 byte: 0 open, 1 reverting), the close time; a row: its stored frame, for a record with the frame of its blob record | the retention window (ADR 0066) |
 | `pack_marks` | 14 | oid, tid, the owner (a name) | the tid of the commit that set the mark | the marks (ADR 0066) |
 | `pack_kept` | 15 | oid, tid | the pack tid, the record frame after its length `u32`, then the frame of its blob record or nothing | the marked revisions that a pack moved (ADR 0066) |
 | `vectors` | 6 | the key of the text delta, the model id (a name), the number of the passage `u32` | the encoding (1 byte: 1 float32, 2 float16, 3 int8), the dimension `u16`, the start and the end of the passage `u32`, the components | the vectors (ADR 0071) |
 
-The intent files of the blob store have the tag 4. The first use creates the tables of the KV namespaces, F34, pack and the vectors; a new store has the others.
+Intent files have the tag 4. The first use creates the tables of the KV namespaces, F34, pack and the vectors; a new store has the others.
 
 The table `meta` has text keys. Its values are not frames and have no tag; a number is a big-endian `u64`.
 
@@ -275,9 +275,9 @@ The table `meta` has text keys. Its values are not frames and have no tag; a num
 
 `loadBefore(oid, tid)` is a reverse range scan of `records` from `(oid, tid - 1)`, `load(oid)` is `loadBefore(oid, MAX)`, and `loadSerial` is a point read: the RelStorage history-preserving layout, which makes MVCC and `history()` free.
 
-Beside the tables, the directory `wal/` holds the write-ahead log. An entry is one commit batch, each frame byte for byte as in the tables. ADR 0056 gives the bytes of a segment, of an entry and of the ops 1 to 8, ADR 0060 the op 9, ADR 0067 the ops 10 to 12.
+The directory `wal/` holds the write-ahead log. An entry is one commit batch, each frame byte for byte as in the tables. ADR 0056 gives the bytes of a segment, an entry and the ops 1 to 8, ADR 0060 the op 9, ADR 0067 the ops 10 to 12.
 
-A change of a key space, a key, a value, a tag, an op, a flag or a row of `meta` is a new format name, with a step of `zoe migrate`. An open takes `ZOE format 6` only: any other name fails with `Format`. [`zoe migrate`](../reference/cli.md#zoe-migrate) moves a store of format 5, 4 or 3. ADR 0067 and ADR 0071 say what the formats 5 and 6 declare.
+A change of a key space, a key, a value, a tag, an op, a flag or a row of `meta` is a new format name, with a step of `zoe migrate`. An open takes `ZOE format 6` only: any other name fails with `Format`. [`zoe migrate`](../reference/cli.md#zoe-migrate) moves a store of format 5, 4 or 3. ADR 0067 and ADR 0071 declare the formats 5 and 6.
 
 ### KV namespaces (F31, ADR 0043)
 
