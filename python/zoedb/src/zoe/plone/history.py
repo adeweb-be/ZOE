@@ -35,6 +35,7 @@ Plone.
 """
 
 import copy
+import logging
 
 import transaction
 from persistent.mapping import PersistentMapping
@@ -57,6 +58,8 @@ __all__ = [
     "uninstall",
 ]
 
+logger = logging.getLogger("zoe.plone.history")
+
 #: The entry of `WorkflowHistory` in the merge policy.
 ENTRY = {
     "tier2": "on",
@@ -64,7 +67,9 @@ ENTRY = {
     "options": {"append": {"state": "review_state"}},
 }
 
-#: The number of objects that an import step changes in one transaction.
+#: The number of objects that an import step changes in one transaction. The
+#: step frees the pickle cache each time that it read this number of entries
+#: of the catalog.
 BATCH = 100
 
 
@@ -156,25 +161,68 @@ def restore(obj):
     return True
 
 
+def _find(brain, root):
+    """Return the object of the catalog entry `brain`, or None when it is
+    gone: a container on its path does not hold the next id. `root` is the
+    Zope root. When traversal gives no object of this path, the containers
+    tell if the object is gone (`zoe.plone.indexing._held_object`). An error
+    of the store, `POSKeyError` included, goes to the caller."""
+    from zExceptions import NotFound
+    from ZODB.POSException import POSKeyError
+
+    from zoe.plone.indexing import _held_object
+
+    path = brain.getPath()
+    try:
+        obj = brain._unrestrictedGetObject()
+        if "/".join(obj.getPhysicalPath()) == path:
+            return obj
+    except POSKeyError:
+        raise
+    except (KeyError, AttributeError, NotFound):
+        # The containers tell if the object is gone.
+        pass
+    return _held_object(root, path)
+
+
 def _each(site, query, change):
     """Run `change` on each object that the catalog of `site` finds with
-    `query`, `BATCH` objects for each transaction. Return the number of
-    objects that changed."""
+    `query`, `BATCH` objects for each transaction. Skip an entry whose
+    object is gone, and log its path. Return the number of objects that
+    changed and the number of entries that it skipped."""
     from Products.CMFCore.utils import getToolByName
 
-    catalog = getToolByName(site, "portal_catalog")
+    from zoe.plone.catalog_repair import _with_request
+
     changed = 0
+    skipped = 0
     pending = 0
-    for brain in catalog.unrestrictedSearchResults(**query):
-        if change(brain._unrestrictedGetObject()):
-            changed += 1
-            pending += 1
-        if pending >= BATCH:
+    # Traversal to a comment needs a request.
+    with _with_request(getToolByName(site, "portal_catalog")) as catalog:
+        root = catalog.getPhysicalRoot()
+        brains = catalog.unrestrictedSearchResults(**query)
+        for count, brain in enumerate(brains, 1):
+            obj = _find(brain, root)
+            if obj is None:
+                skipped += 1
+                logger.warning(
+                    "workflow histories: skipped the catalog entry %s: its object"
+                    " is gone",
+                    brain.getPath(),
+                )
+            elif change(obj):
+                changed += 1
+                pending += 1
+            if pending >= BATCH:
+                transaction.commit()
+                pending = 0
+            # A site that the transaction adds has no connection yet. The
+            # cache keeps each object with a change that is not committed.
+            if count % BATCH == 0 and site._p_jar is not None:
+                site._p_jar.cacheGC()
+        if pending:
             transaction.commit()
-            pending = 0
-    if pending:
-        transaction.commit()
-    return changed
+    return changed, skipped
 
 
 def history_types(site):
@@ -212,10 +260,17 @@ def move_histories(site):
 
     The objects come from the catalog by their type: the index
     `object_provides` of an object that the catalog indexed before the
-    behaviour does not hold the marker yet."""
+    behaviour does not hold the marker yet. A catalog entry whose object is
+    gone changes nothing: the log gives its path."""
+    return _move_each(site)[0]
+
+
+def _move_each(site):
+    """Do the work of `move_histories`. Return the number of objects that
+    changed and the number of catalog entries that it skipped."""
     names = history_types(site)
     if not names:
-        return 0
+        return 0, 0
     return _each(site, {"portal_type": names}, move)
 
 
@@ -230,7 +285,17 @@ def move(obj):
 
 def restore_histories(site):
     """Give each object of `site` its history back as a
-    `PersistentMapping`. Return the number of objects that changed."""
+    `PersistentMapping`. Return the number of objects that changed.
+
+    The objects come from the catalog. A catalog entry whose object is gone
+    changes nothing: the log gives its path. An object that moved keeps its
+    `WorkflowHistory` when the catalog does not hold its new path."""
+    return _restore_each(site)[0]
+
+
+def _restore_each(site):
+    """Do the work of `restore_histories`. Return the number of objects that
+    changed and the number of catalog entries that it skipped."""
     return _each(site, {"path": "/".join(site.getPhysicalPath())}, restore)
 
 
@@ -248,8 +313,12 @@ def import_histories(context):
     the profile, and changes only what is left to move."""
     if context.readDataFile(MOVE) is None:
         return
-    moved = move_histories(context.getSite())
-    context.getLogger("zoe.plone").info("moved %d workflow histories", moved)
+    moved, skipped = _move_each(context.getSite())
+    context.getLogger("zoe.plone").info(
+        "moved %d workflow histories, skipped %d catalog entries without an object",
+        moved,
+        skipped,
+    )
 
 
 def uninstall(context):
@@ -272,5 +341,18 @@ def uninstall(context):
                 if behavior not in ("zoe.plone.history", marker)
             )
             fti.manage_changeProperties(behaviors=kept)
-    restored = restore_histories(site)
-    context.getLogger("zoe.plone").info("restored %d workflow histories", restored)
+    restored, skipped = _restore_each(site)
+    logger = context.getLogger("zoe.plone")
+    logger.info(
+        "restored %d workflow histories, skipped %d catalog entries without an object",
+        restored,
+        skipped,
+    )
+    if skipped:
+        logger.warning(
+            "an object that moved keeps its WorkflowHistory when the catalog does"
+            " not hold its new path. To check, pack the store with garbage"
+            " collection, then run zoe convert --to-data-fs: while such a history"
+            " stays, it refuses the store and gives the oid of the history. Catalog"
+            " the object and import this profile again"
+        )

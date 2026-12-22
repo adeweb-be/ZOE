@@ -20,6 +20,7 @@ use crate::protocol::compress::{Compressor, Job};
 use crate::protocol::extension;
 use crate::protocol::message::{self, Call};
 use crate::protocol::method::{self, Op};
+use crate::protocol::pipeline::{Place, Places};
 use crate::protocol::status::{Showing, Stats};
 use crate::runtime::Runtime;
 
@@ -90,6 +91,9 @@ pub(super) struct Open {
     /// True after a vote that passed: the transaction holds its locks
     /// until it ends. The transaction timeout counts from then.
     pub(super) voted: bool,
+    /// True for a copy of a transaction that a pack of the source kept,
+    /// with the status `"p"`: its commit raises the pack watermark.
+    pub(super) packed: bool,
     /// The mark of the transaction in the maintenance state of the
     /// storage, or `None` for a transaction that did not begin. A drain
     /// waits for a marked transaction whose first vote passed.
@@ -130,6 +134,12 @@ pub(crate) struct Transaction {
     /// The compression pool and the runtime of its jobs. Without them, the
     /// finish encodes each staged pickle.
     pub(super) compress: Option<(Compressor, Arc<dyn Runtime>)>,
+    /// The places of the transactions that hold a thread. Without them,
+    /// nothing bounds these transactions.
+    places: Option<Places>,
+    /// The place of the thread, from the first call that needs one until
+    /// the thread ends.
+    place: Option<Place>,
 }
 
 impl Transaction {
@@ -142,6 +152,8 @@ impl Transaction {
             committed: None,
             intents: None,
             compress: None,
+            places: None,
+            place: None,
         }
     }
 
@@ -151,16 +163,65 @@ impl Transaction {
         self
     }
 
+    /// Take a place of `places` before the thread holds a core transaction
+    /// or intent locks.
+    pub(crate) fn within(mut self, places: Places) -> Self {
+        self.places = Some(places);
+        self
+    }
+
     /// Tell if a transaction is open, or if the session holds intent
     /// locks for its next transaction.
     pub(crate) fn is_open(&self) -> bool {
         self.open.is_some() || self.holds_intents()
     }
 
+    /// Tell if the transaction needs its thread between two calls: it has a
+    /// core transaction, or the session holds intent locks. A transaction
+    /// that did not begin, or that an error ended, needs none.
+    pub(crate) fn holds_thread(&self) -> bool {
+        self.open.as_ref().is_some_and(|open| open.txn.is_ok()) || self.holds_intents()
+    }
+
+    /// Release what the thread holds, because it ends. Only a transaction
+    /// that failed stays, with its id and its first error. Its vote needs
+    /// nothing else. The drops can write a file, so this call runs on the
+    /// thread.
+    pub(crate) fn release_thread(&mut self) {
+        debug_assert!(!self.holds_thread());
+        self.intents = None;
+        if let Some(open) = &mut self.open {
+            open.upload = None;
+            open.jobs = Vec::new();
+            open.undos = Vec::new();
+            open.mark = None;
+            open.notes = None;
+        }
+        self.place = None;
+    }
+
+    /// Take a place for the thread, if it has none. Fail with
+    /// `StorageError` when the other transactions hold every place.
+    fn take_place(&mut self) -> Result<(), Fault> {
+        if self.place.is_none()
+            && let Some(places) = &self.places
+        {
+            let place = places
+                .take()
+                .ok_or_else(|| Fault::too_many_transactions(places.most()))?;
+            self.place = Some(place);
+        }
+        Ok(())
+    }
+
     /// Return the transaction timeout of the storage when the open
-    /// transaction passed a vote, or `None`.
+    /// transaction passed a vote and holds its locks, or `None`.
     pub(crate) fn voted_timeout(&self) -> Option<Duration> {
-        if self.open.as_ref().is_some_and(|open| open.voted) {
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.voted && open.txn.is_ok())
+        {
             self.session.storage.transaction_timeout
         } else {
             None
@@ -353,6 +414,9 @@ impl Transaction {
     /// does nothing. A `tpc_begin` of another transaction leaves the open
     /// one as it is: a later call of the other transaction fails, because
     /// it is not the open one.
+    ///
+    /// When the other transactions hold every place, the transaction does
+    /// not begin, and its vote fails with `StorageError`.
     fn tpc_begin(&mut self, args: Args<'_>) -> Result<Value, Fault> {
         let Some(id) = args.values.first() else {
             return Err(args.takes("4 to 6 arguments"));
@@ -400,6 +464,7 @@ impl Transaction {
                 of_get: args.values.get(3).is_some_and(of_get),
                 undos: Vec::new(),
                 voted: false,
+                packed: copies_packed(args),
                 mark,
                 notes,
                 showing,
@@ -417,7 +482,9 @@ impl Transaction {
     /// `StorageTransactionError` (`LockOrder`), and the call takes nothing.
     /// A wait past the lock timeout, or the end of the connection, fails
     /// with `ConflictError`. A call in an open transaction, or of a client
-    /// that registered read-only, fails.
+    /// that registered read-only, fails. The locks hold the thread of the
+    /// session, so the call takes a place, and fails with `StorageError`
+    /// when none is free.
     fn lock_intent(&mut self, args: Args<'_>) -> Result<Value, Fault> {
         let [oids] = args.exactly::<1>()?;
         if self.session.read_only() {
@@ -439,6 +506,7 @@ impl Transaction {
             .iter()
             .map(|oid| u64_of(oid).map(Oid))
             .collect::<Result<Vec<Oid>, Fault>>()?;
+        self.take_place()?;
         let session = &self.session;
         let intents = self.intents.get_or_insert_with(|| {
             let mut intents = IntentLocks::new(Arc::clone(&session.store));
@@ -461,8 +529,9 @@ impl Transaction {
         Ok(Value::Nil)
     }
 
-    /// Return the core transaction that `args` of `tpc_begin` describe.
-    fn begin(&self, args: Args<'_>) -> Result<Txn<Arc<Store>>, Fault> {
+    /// Return the core transaction that `args` of `tpc_begin` describe. It
+    /// holds the thread, so it takes a place.
+    fn begin(&mut self, args: Args<'_>) -> Result<Txn<Arc<Store>>, Fault> {
         if args.values.len() < 4 || args.values.len() > 6 {
             return Err(args.takes("4 to 6 arguments"));
         }
@@ -470,8 +539,8 @@ impl Transaction {
             return Err(Fault::read_only());
         }
         // A copy gives the status of the copied transaction: " " for a
-        // normal one, "p" for one that a pack of FileStorage changed. The
-        // store keeps no status, as in `zoe.Storage`.
+        // normal one, "p" for one at or before the last pack of the
+        // source. The store keeps no status, but the pack watermark.
         if args
             .values
             .get(5)
@@ -482,6 +551,7 @@ impl Transaction {
         let user = text_bytes(&args.values[1])?;
         let description = text_bytes(&args.values[2])?;
         let ext = extension::pickle(&args.values[3]).map_err(Fault::type_error)?;
+        self.take_place()?;
         let store = Arc::clone(&self.session.store);
         let mut txn = match args.values.get(4).filter(|tid| !tid.is_nil()) {
             None => Txn::begin(store, &user, &description, &ext),
@@ -761,7 +831,10 @@ impl Transaction {
     /// the undo, as ZEO's server does, and an error there fails the vote.
     fn undoa(&mut self, args: Args<'_>) -> Result<Value, Fault> {
         let [trans_id, id] = args.exactly::<2>()?;
-        self.current(id)?.undos.push(trans_id.clone());
+        let open = self.current(id)?;
+        if open.txn.is_ok() {
+            open.undos.push(trans_id.clone());
+        }
         Ok(Value::Nil)
     }
 
@@ -769,13 +842,35 @@ impl Transaction {
     /// invalidations of the commit: `call` publishes the commit. A finish
     /// that fails publishes nothing. As in ZEO, a finish of a transaction
     /// that is not the open one does nothing and gives None.
+    ///
+    /// The commit of a copy with the status `"p"` raises the pack watermark
+    /// to its tid before the reply. A raise that fails gives its error as
+    /// the reply. The commit is durable then, so it is published.
     fn tpc_finish(&mut self, call: &Call) -> Outcome {
+        let packed = self.open.as_ref().is_some_and(|open| open.packed);
         let finished = match self.finish(Args::of(call)) {
             Ok(Some(finished)) => finished,
             Ok(None) => return Outcome::Done(Value::Nil),
             Err(fault) => return Outcome::Failed(fault),
         };
-        let reply = (!call.oneway).then(|| message::reply(call.id.clone(), p64(finished.tid.0)));
+        let raised = if packed {
+            self.session.store.restore_pack_watermark(finished.tid)
+        } else {
+            Ok(())
+        };
+        if let Err(error) = &raised {
+            tracing::error!(
+                tid = format_args!("{:016x}", finished.tid.0),
+                "the pack watermark of a copied transaction was not written: {error}"
+            );
+        }
+        let reply = (!call.oneway).then(|| match raised {
+            Ok(()) => message::reply(call.id.clone(), p64(finished.tid.0)),
+            Err(error) => {
+                let fault = Fault::from(error);
+                message::error(call.id.clone(), fault.class, fault.args)
+            }
+        });
         self.committed = Some((finished, reply));
         Outcome::Published
     }
@@ -953,6 +1048,14 @@ impl Drop for Transaction {
             Stats::add(&stats.aborts);
         }
     }
+}
+
+/// Tell if `args` of `tpc_begin` copy a transaction with the status `"p"`:
+/// a restore transaction, with a tid. A transaction without a tid copies
+/// nothing.
+fn copies_packed(args: Args<'_>) -> bool {
+    args.values.get(4).is_some_and(|tid| !tid.is_nil())
+        && args.values.get(5).and_then(Value::as_str) == Some("p")
 }
 
 /// The rid `value`: an int in the signed 32-bit range of the rids of

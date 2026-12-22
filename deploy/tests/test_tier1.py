@@ -12,6 +12,8 @@ StatefulSet, as the specification lists them:
 - a `Service` on the ZEO port and a second one on the admin port, and a
   `ServiceMonitor` that scrapes `/metrics` there;
 - a `PodDisruptionBudget` with `maxUnavailable: 0`;
+- a `NetworkPolicy` that opens the ZEO port to every client, and the
+  admin port, which has no authentication, only to the pods that it names;
 - a `CronJob` that runs `zoe backup --admin` against the server, then
   restores the dumps into a scratch directory with `zoe restore` and runs
   `zoe verify` on the copy. It waits for phase 7: the phase 2 manifests
@@ -63,6 +65,26 @@ def server_container():
     return statefulset, next(
         c for c in containers if c["image"].startswith("ghcr.io/adeweb-be/zoe")
     )
+
+
+def ingress_rules():
+    """The rules of the NetworkPolicy, each as its port names and its sources.
+
+    A rule without `ports` opens every port of the container, and a rule
+    without `from`, or with an empty one, lets every source through.
+    """
+    _, container = server_container()
+    names = {p["containerPort"]: p["name"] for p in container["ports"]}
+    (policy,) = one("NetworkPolicy")
+    rules = []
+    for rule in policy["spec"]["ingress"]:
+        ports = set()
+        for port in rule.get("ports") or [{"port": name} for name in names.values()]:
+            assert "endPort" not in port, "name each port, not a range"
+            assert port.get("protocol", "TCP") == "TCP"
+            ports.add(names.get(port["port"], port["port"]))
+        rules.append((ports, rule.get("from") or []))
+    return rules
 
 
 def test_every_object_has_the_name_label():
@@ -119,6 +141,46 @@ def test_the_services_and_the_service_monitor():
 def test_the_disruption_budget_waits_for_a_manual_window():
     (budget,) = one("PodDisruptionBudget")
     assert budget["spec"]["maxUnavailable"] == 0
+
+
+def test_the_network_policy_selects_the_pods_of_the_server():
+    statefulset, _ = server_container()
+    (policy,) = one("NetworkPolicy")
+    assert policy["apiVersion"] == "networking.k8s.io/v1"
+    selector = policy["spec"]["podSelector"]
+    # Another key, such as matchExpressions, can leave the pods out.
+    assert set(selector) == {"matchLabels"}
+    labels = statefulset["spec"]["template"]["metadata"]["labels"]
+    assert selector["matchLabels"].items() <= labels.items()
+    # A pod of another component does not lose its ports.
+    assert selector == statefulset["spec"]["selector"]
+    assert policy["spec"]["policyTypes"] == ["Ingress"]
+
+
+def test_the_network_policy_names_each_port_of_the_container():
+    _, container = server_container()
+    rules = ingress_rules()
+    opened = [port for ports, _ in rules for port in ports]
+    assert set(opened) == {p["name"] for p in container["ports"]}
+    # The ZEO port keeps every source.
+    assert any("zeo" in ports and not sources for ports, sources in rules)
+
+
+def test_the_admin_port_is_open_only_to_named_pods():
+    rules = [sources for ports, sources in ingress_rules() if "admin" in ports]
+    assert rules
+    for sources in rules:
+        # A rule without a source lets every client through.
+        assert sources
+        for source in sources:
+            # An address, a whole namespace and an empty selector are not
+            # named pods.
+            assert set(source) <= {"namespaceSelector", "podSelector"}, source
+            assert source["podSelector"].get("matchLabels"), source
+            if "namespaceSelector" in source:
+                assert source["namespaceSelector"].get("matchLabels"), source
+    labels = [source["podSelector"]["matchLabels"] for s in rules for source in s]
+    assert {"zoe.dev/admin": "true"} in labels
 
 
 @pytest.mark.xfail(

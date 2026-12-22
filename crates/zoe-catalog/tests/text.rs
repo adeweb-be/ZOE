@@ -318,6 +318,15 @@ fn set<'a>(index: &'a str, rid: i32, text: &'a str) -> TextOp<'a> {
     }
 }
 
+fn set_in<'a>(index: &'a str, rid: i32, language: &'a str, text: &'a str) -> TextOp<'a> {
+    TextOp::Set {
+        index,
+        rid,
+        language,
+        text,
+    }
+}
+
 fn unindex(index: &str, rid: i32) -> TextOp<'_> {
     TextOp::Unindex { index, rid }
 }
@@ -1655,6 +1664,152 @@ fn an_index_in_cl_leaves_the_committed_hits_of_the_other_indexes() {
         .into_iter()
         .collect();
     assert_eq!(found, BTreeSet::from([1, 2, 5]));
+}
+
+/// The texts of the tests of the stop words of two languages: the index,
+/// the rid, the language and the text. `the` and `of` are stop words in
+/// English only, `le`, `du` and `ton` in French only. The document 5 has no
+/// language, and the document 6 one that no field has: both go to the field
+/// of the first language, English. The document 21 has its title in French
+/// and its text in English.
+const TWO_LANGUAGES: [(&str, i32, &str, &str); 13] = [
+    ("Title", 1, "en", "the report of the budget"),
+    ("Title", 2, "en", "a report"),
+    ("Title", 3, "en", "a ton of steel"),
+    ("Title", 4, "en", "steel"),
+    ("Title", 5, "", "the memo"),
+    ("Title", 6, "de", "a memo of the board"),
+    ("Title", 11, "fr", "le budget"),
+    ("Title", 12, "fr", "le rapport du budget"),
+    ("Title", 13, "fr", "le th\u{e9} vert"),
+    ("Title", 14, "fr", "vert"),
+    ("Title", 21, "fr", "le budget"),
+    ("SearchableText", 21, "en", "an annual report"),
+    ("SearchableText", 22, "en", "an annual budget"),
+];
+
+/// Each query of the tests of the stop words of two languages, with its
+/// index and its rids.
+fn two_language_queries() -> Vec<(&'static str, Wire, Vec<i32>)> {
+    let words = |words: &[&str]| -> Vec<Wire> { words.iter().map(|w| atom(&[w])).collect() };
+    let all = |w: &[&str]| and(words(w), vec![]);
+    vec![
+        // A stop word leaves the query for the documents of its language.
+        ("Title", all(&["le", "budget"]), vec![11, 12, 21]),
+        ("Title", all(&["the", "report"]), vec![1, 2]),
+        ("Title", all(&["the", "memo"]), vec![5, 6]),
+        // The documents of another language need it.
+        ("Title", all(&["ton", "steel"]), vec![3]),
+        ("Title", all(&["the", "vert"]), vec![13]),
+        // Each language drops one word: a document needs the other one.
+        ("Title", all(&["the", "le"]), vec![13]),
+        // A stop word alone finds only the documents that hold it.
+        ("Title", atom(&["the"]), vec![13]),
+        ("Title", atom(&["le"]), vec![]),
+        // Every language drops `on`.
+        ("Title", all(&["on"]), vec![]),
+        ("Title", all(&["on", "steel"]), vec![3, 4]),
+        // The nots.
+        (
+            "Title",
+            and(words(&["le", "budget"]), words(&["rapport"])),
+            vec![11, 21],
+        ),
+        (
+            "Title",
+            and(words(&["budget"]), words(&["the"])),
+            vec![1, 11, 12, 21],
+        ),
+        (
+            "Title",
+            and(words(&["budget"]), vec![all(&["the", "report"])]),
+            vec![11, 12, 21],
+        ),
+        // An `or` reads only the documents that hold a word.
+        ("Title", or(words(&["the", "steel"])), vec![3, 4, 13]),
+        // A phrase: each language drops its own words.
+        ("Title", phrase(&["the", "report"]), vec![1, 2]),
+        (
+            "Title",
+            and(vec![phrase(&["of", "the"]), atom(&["report"])], vec![]),
+            vec![1, 2],
+        ),
+        // A query of one language.
+        ("Title", all(&["report", "budget"]), vec![1]),
+        ("Title", all(&["rapport", "budget"]), vec![12]),
+        // A document with its texts in two languages.
+        ("SearchableText", all(&["annual", "budget"]), vec![21, 22]),
+        ("SearchableText", all(&["le", "budget"]), vec![11, 12, 21]),
+        (
+            "SearchableText",
+            and(words(&["annual"]), words(&["budget"])),
+            vec![],
+        ),
+    ]
+}
+
+#[test]
+fn a_stop_word_of_one_language_leaves_the_query_for_the_documents_of_that_language() {
+    let site = Site::new("text-stop-words", &settings(&["en", "fr"]));
+    let ops: Vec<TextOp<'_>> = TWO_LANGUAGES
+        .iter()
+        .map(|(index, rid, language, text)| set_in(index, *rid, language, text))
+        .collect();
+    site.ready_at(site.store.last_transaction().0);
+    // The index lacks the commit: the text overlay answers alone.
+    let tid = site.commit_quietly(&ops);
+    let now = site.now();
+    for (index, q, rids) in two_language_queries() {
+        let found = site.query(now, &clause_of(index, q.clone()), None).unwrap();
+        assert_eq!(found.rids, rids, "the overlay: {q:?}");
+    }
+    // The index holds the commit. The same texts, staged, replace each
+    // document: the overlay gives the hits and the scores of the index.
+    site.mirrors.committed(tid);
+    site.ready_at(tid);
+    let texts: Vec<Wire> = TWO_LANGUAGES
+        .iter()
+        .map(|(index, rid, language, text)| {
+            Wire::Array(vec![
+                s(index),
+                Wire::Int(i64::from(*rid)),
+                s(language),
+                s(text),
+            ])
+        })
+        .collect();
+    let every: Vec<i32> = (0..40).collect();
+    for (index, q, rids) in two_language_queries() {
+        let found = site.query(now, &clause_of(index, q.clone()), None).unwrap();
+        assert_eq!(found.rids, rids, "the index: {q:?}");
+        let overlay = clause_with(index, q.clone(), vec![], texts.clone(), Wire::Nil);
+        let staged = site.query(now, &overlay, None).unwrap();
+        assert_eq!(staged, found, "the staged texts: {q:?}");
+        // Each strategy counts the same hits, also with a limit.
+        let clause = clause::decode_clause(&clause_of(index, q.clone()), false).unwrap();
+        for forced in [
+            Strategy::FilterDrives,
+            Strategy::HitsDrive,
+            Strategy::Bitset,
+        ] {
+            let query = Query {
+                catalog: site.catalog,
+                tid: now,
+                clause: &clause,
+                filter: Some(&every),
+                want: Want::Top(Some(1)),
+                forced: Some(forced),
+            };
+            let answer = engine::run(site.mirrors.texts(), &site.store, &query).unwrap();
+            assert_eq!(answer.found.count, rids.len() as u64, "{forced:?}: {q:?}");
+            assert_eq!(answer.found.hits.len(), rids.len().min(1));
+        }
+    }
+    // The stop word adds nothing to a score.
+    let scores = |q: Wire| site.query(now, &clause_of("Title", q), None).unwrap();
+    let with = scores(and(vec![atom(&["le"]), atom(&["rapport"])], vec![]));
+    let without = scores(atom(&["rapport"]));
+    assert_eq!(with, without);
 }
 
 #[test]

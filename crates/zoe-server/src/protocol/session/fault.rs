@@ -92,6 +92,18 @@ impl Fault {
         ))
     }
 
+    /// The error of a transaction that does not begin, because the server
+    /// holds `most` open transactions: `StorageError`, as for a storage in
+    /// maintenance mode. The client aborts the transaction and keeps its
+    /// connection. The class is not a conflict, so no client drops a record
+    /// of its cache for it.
+    pub(super) fn too_many_transactions(most: usize) -> Self {
+        Self::storage(format!(
+            "the server has {most} open transactions, the most that it takes: \
+             try the transaction again later"
+        ))
+    }
+
     /// An undo that `reason` refuses, on `oid` when an object stops it. A
     /// stock client rebuilds it as a `MultipleUndoErrors` of one error,
     /// which is an `UndoError`. Each error is `(oid, reason)`, as in the

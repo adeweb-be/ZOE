@@ -20,18 +20,30 @@ The test checks:
   pack removes its record;
 - a delete of the object releases the marks of its versions and removes
   its tombstones, so the next pack removes their records;
+- a delete has one historical connection open at a time, whatever the
+  number of versions, and a version that the caller read stays readable;
+- a version answers at each of many uses of its historical connection;
+- a purge after a read of the version releases every mark of it, also when
+  the read gave it the order of the children of the working copy;
+- an error while a historical connection closes keeps no connection open
+  and does not replace the error that ended the transaction;
 - the install of a site refuses a storage without marks, and a
   `DemoStorage` passes with a warning.
 """
 
 import logging
+import sys
 import time
+import types
 
 import pytest
 import transaction
 import ZODB
+from BTrees.OOBTree import OOBTree
 from persistent import Persistent
+from persistent.list import PersistentList
 from persistent.mapping import PersistentMapping
+from ZODB.Connection import Connection
 from ZODB.DemoStorage import DemoStorage
 from ZODB.MappingStorage import MappingStorage
 from ZODB.POSException import POSKeyError
@@ -261,6 +273,127 @@ def test_a_delete_releases_the_marks_and_removes_the_tombstones(db):
     for tid in (t0, t1, t2):
         with pytest.raises(POSKeyError):
             db.storage.loadSerial(oid, tid)
+
+
+def test_a_delete_has_one_historical_connection_open_at_a_time(db, monkeypatch):
+    create(db, "zero")
+    for number in range(1, 10):
+        edit(db, save=f"save {number}", title=f"title {number}", note=number)
+    opened = []
+
+    def count(db, *args, open=ZODB.DB.open, **kwargs):
+        connection = open(db, *args, **kwargs)
+        if connection.before is not None:
+            opened.append(sum(1 for each in db.historical_pool if each.opened))
+        return connection
+
+    monkeypatch.setattr(ZODB.DB, "open", count)
+    with db.transaction() as connection:
+        versioning.removed(connection.root()["item"], Removed())
+        assert opened == [1] * 10
+        # The connections that the DB keeps hold no object.
+        kept = [each._cache.cache_non_ghost_count for each in db.historical_pool]
+        assert kept == [0] * 10
+        del connection.root()["item"]
+
+
+def test_a_purge_leaves_a_version_that_the_caller_read_as_it_is(db):
+    create(db, "zero")
+    edit(db, save="first", title="one", note="a")
+    edit(db, title="now", note="z")
+    with db.transaction() as connection:
+        item = connection.root()["item"]
+        entry = versioning._versions(item)[1]
+        version = versioning._historical(item, entry)
+        notes = version.notes
+        versioning._purge(item, entry)
+        # Free the states, so the reads load them again.
+        version._p_jar.cacheMinimize()
+        assert (version.title, notes["note"]) == ("one", "a")
+
+
+def test_a_version_answers_at_each_use_of_its_historical_connection(db):
+    create(db, "zero")
+    edit(db, save="first", title="one", note="a")
+    edit(db, title="now", note="z")
+    connections = set()
+    # More uses than the recursion limit of Python, each in a transaction
+    # of its own.
+    for _ in range(1100):
+        with db.transaction() as connection:
+            item = connection.root()["item"]
+            _id, version, *_ = versioning.History(item).version(1)
+            assert (version.title, version.notes["note"]) == ("one", "a")
+            connections.add(id(version._p_jar))
+            # The next use loads the records again.
+            version._p_jar.cacheMinimize()
+    # The DB gave the same connection for each use.
+    assert len(connections) == 1
+
+
+def test_a_purge_after_a_read_leaves_no_mark_of_the_version(db, monkeypatch):
+    # The keys of the annotations where plone.folder keeps the order of the
+    # children of a container.
+    module = types.ModuleType("plone.folder.default")
+    module.DefaultOrdering = types.SimpleNamespace(ORDER_KEY="order", POS_KEY="pos")
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    with db.transaction() as connection:
+        connection.root()["item"] = item = Item("zero")
+        connection.add(item)
+        order = PersistentList(["a"])
+        item.__annotations__ = annotations = OOBTree({"order": order})
+        versioning._save(item, "created")
+        owned = [item, item.notes, annotations, order]
+    t0 = db.lastTransaction()
+    oids = [value._p_oid for value in owned]
+    # A later record of each object, so that only a mark keeps the first.
+    with db.transaction() as connection:
+        item = connection.root()["item"]
+        item.title = "now"
+        item.notes["note"] = "z"
+        item.__annotations__["key"] = "now"
+        item.__annotations__["order"].append("b")
+    with db.transaction() as connection:
+        item = connection.root()["item"]
+        _id, version, *_ = versioning.History(item).version(0)
+        assert version.title == "zero"
+        assert "key" not in version.__annotations__
+        # The order of the working copy.
+        assert list(version.__annotations__["order"]) == ["a", "b"]
+    pack(db)
+    for oid in oids:
+        assert db.storage.loadSerial(oid, t0)
+    with db.transaction() as connection:
+        item = connection.root()["item"]
+        versioning._purge(item, versioning._versions(item)[0])
+    pack(db)
+    for oid in oids:
+        with pytest.raises(POSKeyError):
+            db.storage.loadSerial(oid, t0)
+
+
+def test_an_error_at_the_close_of_a_version_does_not_replace_an_error(
+    db, monkeypatch, caplog
+):
+    create(db, "zero")
+    edit(db, save="first", title="one")
+
+    def fail(connection):
+        raise ValueError("the cache")
+
+    with (
+        pytest.raises(LookupError, match="the request"),
+        db.transaction() as connection,
+    ):
+        item = connection.root()["item"]
+        for entry in versioning._versions(item):
+            versioning._historical(item, entry)
+        assert all(each.opened for each in db.historical_pool)
+        monkeypatch.setattr(Connection, "cacheMinimize", fail)
+        raise LookupError("the request")
+    assert [each.opened for each in db.historical_pool] == [None, None]
+    errors = [str(record.exc_info[1]) for record in caplog.records if record.exc_info]
+    assert errors == ["the cache", "the cache"]
 
 
 def test_the_install_refuses_a_storage_without_marks(db, caplog):
