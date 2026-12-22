@@ -3,8 +3,9 @@
 //! Each call runs outside the transaction of the connection, also while a
 //! transaction is open. `derivation_get` and `derivation_list` run on the
 //! read pool. `derivation_put`, `derivation_delete` and `derivation_drop`
-//! run on a thread of their own: each is one backend write of the store,
-//! which waits for the writer of the store. A write sends no invalidation.
+//! run on a thread of their own, one at a time for each storage
+//! (`method::Lane::Write`): each is one backend write of the store, which
+//! waits for the writer of the store. A write sends no invalidation.
 //!
 //! Oids and tids are 8 bytes, `kind` is a str, `name` and `value` are bin.
 //! A name that is not UTF-8 fails with `ValueError`. A read-only

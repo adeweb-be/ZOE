@@ -92,6 +92,10 @@ pub(crate) struct NamedStorage {
     /// The place of the packs of the clients. The store runs one pack at a
     /// time, so one pack holds a thread and the next ones wait for it.
     pub(super) packs: Places,
+    /// The place of the writes of the clients outside a transaction
+    /// (`method::Lane::Write`). The store takes one write at a time, so one
+    /// write holds a thread and the next ones wait for it.
+    pub(super) writes: Places,
     /// The embedding provider of the store, when its keys give one (ADR
     /// 0072).
     pub(super) embedder: Option<Arc<zoe_vectors::Embedder>>,
@@ -102,6 +106,10 @@ pub(crate) struct NamedStorage {
 }
 
 impl NamedStorage {
+    /// The places of one storage: the one of the packs and the one of the
+    /// writes. The call in each place holds a thread.
+    pub(crate) const PLACES: usize = 2;
+
     /// Serve `store`, in the directory `path`, under the name `name`, with
     /// the bounds `queues`. The status starts now. The store reports its
     /// sync batches and its lock waits to the metrics of the storage.
@@ -132,6 +140,7 @@ impl NamedStorage {
             transaction_timeout: None,
             maintenance: Arc::new(maintenance),
             packs: Places::new(1),
+            writes: Places::new(1),
             embedder: None,
             #[cfg(feature = "sim")]
             in_memory: false,

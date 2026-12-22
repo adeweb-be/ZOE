@@ -1211,15 +1211,41 @@ impl Session {
         &self.storage.packs
     }
 
+    /// Tell if the session refuses the write `call`, a call of the lane
+    /// `method::Lane::Write`, before it reads the arguments. Such a call
+    /// fails at once, so it waits for no other write. The method that
+    /// writes checks the arguments, so a wrong argument fails after the
+    /// wait.
+    pub(crate) fn refuses_write(&self, call: &Call) -> bool {
+        self.read_only() || self.undeclared(&call.method).is_some()
+    }
+
+    /// Return the place of the writes of the storage outside a transaction.
+    pub(crate) fn writes(&self) -> &Places {
+        &self.storage.writes
+    }
+
     /// Return the error of a pack that a stop of the server or a drain of
     /// the storage ended, in its wait or between two steps. It does not
     /// wait, so a task can call it.
     pub(crate) fn pack_stopped(&self) -> Fault {
+        Fault::storage(format!("pack stopped: {}", self.stop_cause()))
+    }
+
+    /// Return the error of a write outside a transaction that a stop of the
+    /// server or a drain of the storage ended in its wait. It does not wait,
+    /// so a task can call it.
+    pub(crate) fn write_stopped(&self) -> Fault {
+        Fault::storage(format!("the write did not run: {}", self.stop_cause()))
+    }
+
+    /// Tell what stopped a call of the session.
+    fn stop_cause(&self) -> &'static str {
         if self.storage.maintenance.serves() {
-            Fault::of_pack(&ZoeError::Closed)
+            "the server stops"
         } else {
             // A drain closed the connection, and the server goes on.
-            Fault::storage("pack stopped: the storage drains")
+            "the storage drains"
         }
     }
 }

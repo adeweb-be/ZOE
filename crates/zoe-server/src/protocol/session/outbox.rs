@@ -5,7 +5,8 @@
 //! Each call here runs outside the transaction of the connection, also
 //! while a transaction is open. `outbox_read` runs on the read pool.
 //! `outbox_subscribe`, `outbox_acknowledge` and `outbox_unsubscribe` run on
-//! a thread of their own: each is one backend write of the store, which
+//! a thread of their own, one at a time for each storage
+//! (`method::Lane::Write`): each is one backend write of the store, which
 //! waits for the writer of the store.
 //!
 //! `topic`, `consumer` and a payload are bin, a tid is 8 bytes. A topic or

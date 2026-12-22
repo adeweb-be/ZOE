@@ -42,6 +42,7 @@ The calls of one connection run concurrently, so a reply can come before the rep
 | the open transactions, and the connections that hold early locks | 384 for the server | The transaction does not begin: its later calls do nothing, and its vote fails with `StorageError`. A `lock_intent` fails with it at once. |
 | the downloads (`sendBlob`) | 64 for the server | The download waits for its turn, in the order of arrival. The client gets no error. |
 | the packs (`pack`) | 1 for each storage | The pack waits for its turn, in the order of arrival. The client gets no error, except at a drain or a stop: then the pack does not run, and fails with `StorageError`. |
+| the writes outside a transaction: `derivation_put`, `derivation_delete`, `derivation_drop`, `outbox_subscribe`, `outbox_acknowledge` and `outbox_unsubscribe` | 1 for each storage, for the six together | The write waits for its turn, in the order of arrival. The client gets no error, except at a drain or a stop: then the write does not run, and fails with `StorageError`. |
 
 Only the two limits with an option can change.
 
@@ -63,7 +64,7 @@ After a frame or a call that the protocol refuses, the server drops the bytes th
 
 At the end of a connection:
 
-- The calls that arrived run, those of the transaction in their order. A call that waits does not run after a call that closed the connection or after a reply that found no client. A `sendBlob` or a `pack` that waits for its turn never runs.
+- The calls that arrived run, those of the transaction in their order. A call that waits does not run after a call that closed the connection or after a reply that found no client. A `sendBlob`, a `pack` or a write outside the transaction that waits for its turn never runs.
 - Then the open transaction aborts. Its locks, its upload file and the iterators of the connection go.
 - A vote that waits for a lock fails with `ConflictError`, and a `tpc_finish` behind it does not commit. At a drain or a stop, this vote goes on waiting.
 - The server sends the replies that remain to a client that still reads. After a timeout or a full queue of invalidations, it closes at once and sends none.
@@ -72,7 +73,7 @@ The server sets no TCP keepalive, so it does not see a host that dies without a 
 
 - until `--transaction-timeout` after its vote, or until `--idle-timeout` after its last frame or its last call, whichever comes first. With both at 0, nothing in the server ends that;
 - while its vote waits for a lock, `--lock-timeout` at most. A vote that gets its locks keeps them as above;
-- while its `pack` waits for its turn or runs, for that time and the idle timeout;
+- while its `pack` or its write outside the transaction waits for its turn or runs, for that time and the idle timeout;
 - during a `sendBlob`, for the time that it waits for its turn, and for the idle timeout after the last byte that the socket took.
 
 ## Compatibility matrix
@@ -168,7 +169,7 @@ The extension `derivations` reads and writes the derivations of the store: value
 - `derivation_get(oid, tid, kind, name)` gives the value as bin, or nil. A damaged value fails with the class `zoe.storage.CorruptDerivation`, whose text names the oid, the tid, the kind and the name.
 - `derivation_list(oid, kind)` gives `[[tid, name, length], ...]`, the values of the oid and the kind of all its records, newest tid first, at most 1,000.
 - `derivation_delete(oid, tid, kind, name)` removes a value. `derivation_drop(kind, limit)` removes at most `limit` values of the kind in the whole store and gives their number, an int: call it again until it gives 0.
-- The reads run on the read pool, and the writes on a thread of their own. A read-only connection or store fails the writes with `ReadOnlyError`. A bad argument fails with `TypeError` or `ValueError`, and the connection stays open.
+- The reads run on the read pool. The writes of a storage run one at a time, with those of `outbox`, in the order of arrival (see [the limits](#the-limits-of-a-connection)). A `derivation_drop` reads the whole table of the derivations, also with a small `limit`, and the next writes wait for that time. A read-only connection or store fails the writes with `ReadOnlyError`. A bad argument fails with `TypeError` or `ValueError`, and the connection stays open.
 
 ### `outbox`
 
@@ -181,7 +182,7 @@ The extension `outbox` stages messages in a transaction and delivers them at lea
 - `outbox_unsubscribe(topic, consumer)` removes the consumer, and gives nil.
 - The four calls of the consumers run outside the transaction of the connection: the read on the read pool, the writes on a thread of their own. An unknown consumer and a limit below 1 fail with `ValueError`. A consumer that fell behind by more than `outbox-max-age` is dropped: its read and its acknowledgement fail with the class `zoe.storage.ConsumerDropped`, which names the topic and the consumer, until it subscribes again. A read-only connection or store fails the writes with `ReadOnlyError`. The connection stays open.
 
-A consumer reads, does its work, then acknowledges the tid of the last message that it handled. After a crash, it reads from its position again, so it gets each message at least once. A read never ends inside the messages of one transaction, so an acknowledgement of the tid of the last message read passes no message.
+A consumer reads, does its work, then acknowledges the tid of the last message that it handled. After a crash, it reads from its position again, so it gets each message at least once. A read never ends inside the messages of one transaction, so an acknowledgement of the tid of the last message read passes no message. The writes of the consumers of a storage run one at a time, with those of `derivations`, in the order of arrival (see [the limits](#the-limits-of-a-connection)). An acknowledgement that did not run moves no position, so the consumer reads its messages again.
 
 ### `marks`
 
