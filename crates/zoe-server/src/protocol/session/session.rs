@@ -154,8 +154,9 @@ impl Session {
     }
 
     /// End the lock wait of the vote of the session, and each later one.
-    /// The vote then fails, and its transaction releases the locks that it
-    /// took. The end of the connection calls it.
+    /// The vote then fails with `ConflictError`, and its transaction
+    /// releases the locks that it took. The status and the metrics count a
+    /// conflict. The end of the connection calls it.
     pub(crate) fn end_lock_wait(&self) {
         self.lock_cancel.cancel();
     }
@@ -1135,6 +1136,9 @@ impl Session {
     /// client. It also goes out after the pack when `wait` is false. When
     /// the sizes do not read, no client gets `info`, and the reply is nil,
     /// because the pack is done.
+    ///
+    /// A store without a root object packs too. A stock FileStorage fails
+    /// with `KeyError`.
     ///
     /// A read-only connection packs, as in ZEO: `zeopack` connects
     /// read-only. A store that the server opened read-only refuses the pack
