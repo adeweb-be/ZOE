@@ -27,7 +27,7 @@ log-format = "json"
 - `path` is the store of the storage name `1`. Its blobs go to `/var/lib/zoe/blobs`. Add stores with `[storages.NAME]` tables.
 - `listen` is the ZEO port. Put it on the private address of the host that the ZEO clients reach.
 - `admin-listen` is the admin port, with the probes, `/metrics`, the feed and the calls that drain and resume a storage. It has no authentication. Put it on the loopback address or on a private address, never on a public one (see [The admin port](monitoring.md#the-admin-port)).
-- `shutdown-timeout` is the longest time of a stop. The units wait longer before they send SIGKILL.
+- `shutdown-timeout` is the longest wait of a stop for the calls and the connections. The stores close after it. The units wait longer before they send SIGKILL.
 
 [The configuration file of zoe serve](../reference/config-file.md) gives every key.
 
@@ -41,7 +41,7 @@ systemctl enable --now zoe
 
 The unit runs `/usr/local/bin/zoe serve --config /etc/zoe/zoe.toml` as the user `zoe`. systemd creates the state directory `/var/lib/zoe` for that user. The logs go to the journal: `journalctl -u zoe`.
 
-- `TimeoutStopSec=45`: the stop on SIGTERM takes at most `shutdown-timeout`, 30 seconds. systemd sends SIGKILL only after 45 seconds. If you raise `shutdown-timeout`, raise `TimeoutStopSec` above it.
+- `TimeoutStopSec=45`: on SIGTERM, the server waits at most `shutdown-timeout`, 30 seconds, for the calls and the connections, then closes the stores. systemd sends SIGKILL only after 45 seconds. If you raise `shutdown-timeout`, raise `TimeoutStopSec` above it.
 - `Restart=on-failure`: systemd restarts the server when it fails. A stop on SIGTERM exits with 0, which is not a failure.
 - The unit hardens the service: the server writes only to its state directory. If you put a store or a blob directory elsewhere, add that directory to `ReadWritePaths=`.
 

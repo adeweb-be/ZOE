@@ -19,10 +19,15 @@
 //! fingerprints with no consumer get a pass: every live text of the policy
 //! at one tid, then the subscribe of the consumer at that tid.
 //!
+//! While a pass writes vectors, a mark names each provider whose vectors the
+//! store can hold (`marks`). A lane that finds a mark runs a pass. The pass
+//! embeds every text again when a consumer or a mark names another provider.
+//!
 //! An encrypted store, a read-only open and a store with no provider
 //! start no thread. `Follower::counts` then says why.
 
 mod engine;
+pub(crate) mod marks;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -36,6 +41,7 @@ use zoe_core::{ConsumerState, Tid};
 
 pub use engine::Engine;
 pub(crate) use engine::{CATALOGS, scan};
+pub use marks::{MARKS, mark};
 
 use crate::provider::Provider;
 use crate::settings::{Embedder, ReadIdentity};

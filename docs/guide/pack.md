@@ -89,7 +89,7 @@ Write the boolean option of `zoe` with `=`: `--pack-gc false` is a usage error.
 
 An application can mark a revision of an object, so that no pack removes it. The mark has an owner, a name of 1 to 255 bytes, and a commit sets it or clears it, with the methods `keep_revision` and `release_revision` of the storage (see [Python API](../reference/python-api.md)). Through `zoe serve`, only the native client of `zoe.zeo.ClientStorage` has them.
 
-A pack that would remove a marked revision moves it aside, into the kept revisions, with its blob. `loadSerial` and `loadBlob` of that revision still give it. The current state, the history, the undo log and the iterator do not show it, as after a pack without marks. A mark keeps only its own revision and its blob, not the objects that it refers to.
+A pack that would remove a marked revision moves it aside, into the kept revisions, with its blob. `loadSerial` and `loadBlob` of that revision still give it, and `history` lists it. The current state, `loadBefore`, the undo log and the iterator do not show it, as after a pack without marks. A mark keeps only its own revision and its blob, not the objects that it refers to.
 
 After the mark is cleared, the next pack removes the kept revision and its blob file.
 
