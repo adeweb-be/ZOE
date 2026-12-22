@@ -92,7 +92,7 @@ In `crates/zoe-loupe/src/`:
 - The BTree writes take their node forms and their sizes from `zoe_pickle::btrees`. The plan marks read-current each node that a lookup reads and the plan does not write.
 - A dry run writes nothing and allocates no oid. It does not fail for the lock table, for the marker of the queue or for the references that it cannot check: a field `..._error` gives the reason.
 - A dry run reads the lock table once for all its oids, never once for each oid.
-- Read the marker of the reindex queue before the transaction begins, and stage one key for each object that the call writes, before the vote. Loupe never writes the marker.
+- Read the marker of the reindex queue before the transaction begins, and stage one key for each object that the call writes, before the vote. An object whose local roles or permissions the call changes gets a second key, but not an object that the call creates or deletes. Loupe never writes the marker.
 
 ## The operations screens
 
@@ -115,7 +115,7 @@ In `crates/zoe-loupe/src/`:
 - `REQUEST_METHOD` and `is_get`, and `REQUEST_METHOD` and `of_get` of `crates/zoe-server/src/protocol/session/transaction.rs`.
 - `EXCLUSIVE`, and the modes of `crates/zoe-server/src/protocol/status.rs`. `HOST`, and `LOUPE_HOST` of `crates/zoe-server/src/admin.rs`.
 - `UNKNOWN_CLASS` of the tail, and `PackReport::UNKNOWN_CLASS`.
-- The namespace, the marker, the key and the value of `reindex.rs`, and those of `python/zoedb/src/zoe/plone/reindex.py`.
+- The namespace, the marker, the two keys and the value of `reindex.rs`, and those of `python/zoedb/src/zoe/plone/reindex.py`.
 - `pack_options`, and the defaults and the batches of `zoe pack`.
 
 ## Known limits

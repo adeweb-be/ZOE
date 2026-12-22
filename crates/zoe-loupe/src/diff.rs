@@ -88,15 +88,7 @@ fn diff_within<'t>(before: &'t Tree, after: &'t Tree, work: usize) -> Vec<Change
     let (a, b) = (before.resolver(), after.resolver());
     let (json_a, _) = state::convert(&a, before.state());
     let (json_b, _) = state::convert(&b, after.state());
-    let mut differ = Differ {
-        a: &a,
-        b: &b,
-        work,
-        pointers: POINTER_BUDGET,
-        overflow: false,
-        compared: HashMap::new(),
-        changes: Vec::new(),
-    };
+    let mut differ = Differ::new(&a, &b, work);
     differ.walk(
         Side {
             json: &json_a,
@@ -116,6 +108,60 @@ fn diff_within<'t>(before: &'t Tree, after: &'t Tree, work: usize) -> Vec<Change
         }];
     }
     differ.changes
+}
+
+/// Tell if an attribute whose name `named` accepts changes, appears or goes
+/// from the state of `before` to the state of `after`. The state is the
+/// dict of the attributes, or the pair `(dict, slots)` of an object with
+/// slots. Another state has no attributes.
+///
+/// The values compare as in the diff, within its work budget. Return true
+/// when the trees cannot tell.
+pub(crate) fn attributes_differ<'t>(
+    before: &'t Tree,
+    after: &'t Tree,
+    named: impl Fn(&str) -> bool,
+) -> bool {
+    let (a, b) = (before.resolver(), after.resolver());
+    let (Some(x), Some(y)) = (
+        attributes(&a, before.state(), &named),
+        attributes(&b, after.state(), &named),
+    ) else {
+        return true;
+    };
+    let mut differ = Differ::new(&a, &b, WORK_BUDGET);
+    x.len() != y.len()
+        || x.iter().any(|(name, value)| {
+            y.get(name)
+                .is_none_or(|other| !differ.equal(value, other).unwrap_or(false))
+        })
+}
+
+/// Return the attributes of `state` whose names `named` accepts, by name.
+/// The last entry of a name wins, as in Python. Return `None` when the tree
+/// does not model the state or a name.
+fn attributes<'t>(
+    resolver: &Resolver<'t>,
+    state: &'t Node,
+    named: impl Fn(&str) -> bool,
+) -> Option<HashMap<String, &'t Node>> {
+    let parts = match resolver.resolve(state)? {
+        Node::Opaque(_) => return None,
+        Node::Tuple(pair) => pair
+            .items
+            .iter()
+            .map(|part| resolver.resolve(part))
+            .collect::<Option<Vec<_>>>()?,
+        state => vec![state],
+    };
+    let mut found = HashMap::new();
+    for (key, value) in parts.into_iter().flat_map(dict_entries) {
+        resolver.resolve(key)?;
+        if let Some(name) = text::text(resolver, key).filter(|name| named(name)) {
+            found.insert(name, value);
+        }
+    }
+    Some(found)
 }
 
 /// A value in one state: its JSON and its node in the tree.
@@ -141,7 +187,21 @@ struct Differ<'r, 't> {
     changes: Vec<Change>,
 }
 
-impl<'t> Differ<'_, 't> {
+impl<'r, 't> Differ<'r, 't> {
+    /// Return a differ of the trees of `a` and `b`, whose comparisons take
+    /// at most `work` steps.
+    fn new(a: &'r Resolver<'t>, b: &'r Resolver<'t>, work: usize) -> Self {
+        Differ {
+            a,
+            b,
+            work,
+            pointers: POINTER_BUDGET,
+            overflow: false,
+            compared: HashMap::new(),
+            changes: Vec::new(),
+        }
+    }
+
     /// Compare the value `a` before with the value `b` after. `at` is the
     /// JSON pointer of the two values.
     fn walk(&mut self, a: Side<'_, 't>, b: Side<'_, 't>, at: &mut String) {

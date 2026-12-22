@@ -24,8 +24,9 @@
 //!
 //! While the store holds the marker of the reindex queue of `zoe.plone`,
 //! each commit, undo and commit of a plan also stages one key of the queue
-//! for each object that it writes, in its own transaction (the module
-//! `reindex`). The dry run tells if the store holds the marker.
+//! for each object that it writes, and a second key for each object whose
+//! security it changes, in its own transaction (the module `reindex`). The
+//! dry run tells if the store holds the marker.
 //!
 //! The guards:
 //!
@@ -57,9 +58,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use zoe_client::{Client, Error as ClientError, Transaction};
+use zoe_client::{Error as ClientError, Transaction};
 use zoe_core::{Flavour, Oid, Store, Tid, Txn, ZoeError};
-use zoe_wire::extension::KV;
 
 use crate::admin::Lock;
 use crate::crud::{Plan, check_provisional};
@@ -754,7 +754,7 @@ impl Editor for Folder {
 
     fn write(&self, draft: &Draft, upload: Option<&Upload>, description: &str) -> Result<Tid> {
         check_commit(self.expert(), description)?;
-        let queued = self.queued()?;
+        let queue = store_queue(self, [(draft.oid, draft.serial, &draft.record[..])])?;
         let mut txn = self.begin(description)?;
         let store = self.store();
         match (&draft.blob, upload) {
@@ -771,13 +771,13 @@ impl Editor for Folder {
             }
             (Some(_), Some(_)) => return Err(both_blobs()),
         }
-        stage_keys(&mut txn, queued, [draft.oid])?;
+        stage_keys(&mut txn, &queue, [draft.oid])?;
         end(txn)
     }
 
     fn write_undo(&self, preview: &UndoPreview, description: &str) -> Result<Tid> {
         check_commit(self.expert(), description)?;
-        let queued = self.queued()?;
+        let queue = undo_queue(self, preview)?;
         let mut txn = self.begin(&undo_description(preview.tid, description))?;
         // The vote checks each serial that the preview read, so the undo
         // reads the state that the preview showed, or fails.
@@ -798,7 +798,7 @@ impl Editor for Folder {
                 reason: NO_TIER.to_owned(),
             });
         }
-        stage_keys(&mut txn, queued, undone.oids.iter().copied())?;
+        stage_keys(&mut txn, &queue, undone.oids.iter().copied())?;
         end(txn)
     }
 
@@ -813,7 +813,7 @@ impl Editor for Folder {
                 reason: "oid 0x00 is the root of the database: Loupe does not delete it".into(),
             });
         }
-        let queued = self.queued()?;
+        let queue = store_queue(self, plan.records())?;
         let mut txn = self.begin(description)?;
         // The vote checks each serial of the plan, so the commit writes
         // this plan, or nothing. The caller compares the plan with the one
@@ -827,7 +827,7 @@ impl Editor for Folder {
         for &(oid, serial) in &plan.deletes {
             txn.delete(oid, serial)?;
         }
-        stage_keys(&mut txn, queued, plan.written())?;
+        stage_keys(&mut txn, &queue, plan.written())?;
         end(txn)
     }
 
@@ -877,13 +877,6 @@ impl Folder {
             &extension_pickle(),
         )?)
     }
-
-    /// Tell if the store holds the marker of the reindex queue. The folder
-    /// holds the store lock, so no other writer changes the marker before
-    /// the commit.
-    fn queued(&self) -> Result<bool> {
-        Ok(self.reindex_queue()?.is_some())
-    }
 }
 
 /// Return the locks of other clients on the objects `oids` and the error
@@ -905,67 +898,99 @@ pub(crate) fn read_queue(editor: &dyn Editor) -> (Option<ReindexQueue>, Option<S
     }
 }
 
-/// Stage one key of the reindex queue for each oid of `oids` in `txn`,
-/// when `queued` tells that the store holds the marker of the queue. The
-/// keys then commit or abort with the transaction.
+/// What a commit stages in the reindex queue: `None` when the store holds
+/// no marker of the queue, else the oids whose security the commit changes.
+/// The commit stages the key of each object that it writes, and the
+/// security key of each of these oids.
+type Queue = Option<BTreeSet<Oid>>;
+
+/// Return the queue of a commit that stores each record of `stores` over
+/// its serial. An object without a record at its serial is new, and gets no
+/// security key. Call it before the transaction begins.
+///
+/// A folder holds the store lock, so the marker does not change before the
+/// commit. On a server, another client can change it. The commit then stages
+/// a key without the marker, or no key with it.
+fn store_queue<'r>(
+    editor: &dyn Editor,
+    stores: impl IntoIterator<Item = (Oid, Tid, &'r [u8])>,
+) -> Result<Queue> {
+    if editor.reindex_queue()?.is_none() {
+        return Ok(None);
+    }
+    let mut security = BTreeSet::new();
+    for (oid, serial, record) in stores {
+        let before = current_record(editor, oid, serial)?;
+        if before.is_some_and(|(before, _)| reindex::changes_security(&before, record)) {
+            security.insert(oid);
+        }
+    }
+    Ok(Some(security))
+}
+
+/// Return the queue of the undo of `preview`, as `store_queue` does. The
+/// undo puts back what its transaction changed, also when it merges the
+/// object with a later change. So the records of the transaction and those
+/// before it tell what changes. An object that the undo creates or deletes
+/// gets no security key.
+fn undo_queue(editor: &dyn Editor, preview: &UndoPreview) -> Result<Queue> {
+    if editor.reindex_queue()?.is_none() {
+        return Ok(None);
+    }
+    let mut security = BTreeSet::new();
+    for object in &preview.objects {
+        let undone = current_record(editor, object.oid, preview.tid)?;
+        let before = current_record(editor, object.oid, Tid(preview.tid.0.saturating_sub(1)))?;
+        if let (Some((undone, _)), Some((before, _))) = (undone, before)
+            && reindex::changes_security(&undone, &before)
+        {
+            security.insert(object.oid);
+        }
+    }
+    Ok(Some(security))
+}
+
+/// Return the keys that a commit with the queue `queue` stages for the
+/// objects `oids`.
+fn queue_keys(queue: &Queue, oids: impl IntoIterator<Item = Oid>) -> Vec<Vec<u8>> {
+    let Some(security) = queue else {
+        return Vec::new();
+    };
+    let mut keys = Vec::new();
+    for oid in oids {
+        keys.push(reindex::key(oid).to_vec());
+        if security.contains(&oid) {
+            keys.push(reindex::security_key(oid).to_vec());
+        }
+    }
+    keys
+}
+
+/// Stage the keys of `queue` for the objects `oids` in `txn`. The keys then
+/// commit or abort with the transaction.
 fn stage_keys(
     txn: &mut Txn<&Store>,
-    queued: bool,
+    queue: &Queue,
     oids: impl IntoIterator<Item = Oid>,
 ) -> Result<()> {
-    if !queued {
-        return Ok(());
-    }
     let value = reindex::value();
-    for oid in oids {
-        txn.kv_set(
-            Flavour::Durable,
-            REINDEX_NAMESPACE,
-            &reindex::key(oid),
-            &value,
-            None,
-        )?;
+    for key in queue_keys(queue, oids) {
+        txn.kv_set(Flavour::Durable, REINDEX_NAMESPACE, &key, &value, None)?;
     }
     Ok(())
 }
 
-/// Tell if the store of the server of `client` holds the marker of the
-/// reindex queue. A server that did not accept the extension `kv` holds
-/// none.
-///
-/// Another client can change the marker between this read and the commit.
-/// The commit then stages a key without the marker, or no key with it.
-async fn server_queued(client: &Client) -> std::result::Result<bool, ClientError> {
-    if !client.extensions().iter().any(|name| name == KV) {
-        return Ok(false);
-    }
-    let marker = client
-        .kv_get(Flavour::Durable, REINDEX_NAMESPACE, REINDEX_MARKER)
-        .await?;
-    Ok(marker.is_some())
-}
-
-/// Stage one key of the reindex queue for each oid of `oids` in the
-/// transaction `txn` of a server, when `queued` tells that its store holds
-/// the marker of the queue.
+/// Stage the keys of `queue` for the objects `oids` in the transaction
+/// `txn` of a server.
 async fn stage_server_keys(
     txn: &mut Transaction,
-    queued: bool,
+    queue: &Queue,
     oids: &[Oid],
 ) -> std::result::Result<(), ClientError> {
-    if !queued {
-        return Ok(());
-    }
     let value = reindex::value();
-    for &oid in oids {
-        txn.kv_set(
-            Flavour::Durable,
-            REINDEX_NAMESPACE,
-            &reindex::key(oid),
-            &value,
-            None,
-        )
-        .await?;
+    for key in queue_keys(queue, oids.iter().copied()) {
+        txn.kv_set(Flavour::Durable, REINDEX_NAMESPACE, &key, &value, None)
+            .await?;
     }
     Ok(())
 }
@@ -1044,6 +1069,7 @@ impl Editor for Server {
         if draft.blob.is_some() && upload.is_some() {
             return Err(both_blobs());
         }
+        let queue = store_queue(self, [(draft.oid, draft.serial, &draft.record[..])])?;
         let user = commit_user().into_bytes();
         let description = description.as_bytes().to_vec();
         let draft = draft.clone();
@@ -1052,7 +1078,6 @@ impl Editor for Server {
             None => None,
         };
         self.commit_with(move |client| async move {
-            let queued = server_queued(&client).await?;
             let mut txn = client.begin(&user, &description, &extension_map()).await?;
             let (oid, serial, record) = (draft.oid, draft.serial, &draft.record);
             match (&draft.blob, &mut reader) {
@@ -1070,7 +1095,7 @@ impl Editor for Server {
                 }
                 (None, None) => txn.store(oid, serial, record).await?,
             }
-            stage_server_keys(&mut txn, queued, &[oid]).await?;
+            stage_server_keys(&mut txn, &queue, &[oid]).await?;
             let resolved = txn.vote_resolved().await?;
             if let Some(&oid) = resolved.first() {
                 txn.abort().await?;
@@ -1082,6 +1107,7 @@ impl Editor for Server {
 
     fn write_undo(&self, preview: &UndoPreview, description: &str) -> Result<Tid> {
         self.check_write(description)?;
+        let queue = undo_queue(self, preview)?;
         let user = commit_user().into_bytes();
         let description = undo_description(preview.tid, description).into_bytes();
         let id = zoe_core::undo_id(preview.tid);
@@ -1094,7 +1120,6 @@ impl Editor for Server {
         // fails the vote below.
         let undone: Vec<Oid> = reads.iter().map(|&(oid, _)| oid).collect();
         self.commit_with(move |client| async move {
-            let queued = server_queued(&client).await?;
             let mut txn = client.begin(&user, &description, &extension_map()).await?;
             // The vote checks each serial that the preview read, so the
             // undo reads the state that the preview showed, or fails.
@@ -1102,7 +1127,7 @@ impl Editor for Server {
                 txn.check_current_serial(oid, serial).await?;
             }
             txn.undo(&id).await?;
-            stage_server_keys(&mut txn, queued, &undone).await?;
+            stage_server_keys(&mut txn, &queue, &undone).await?;
             // The vote lists the oids of the undo as resolved. Another oid
             // is a merge of the vote.
             let resolved = txn.vote_resolved().await?;
@@ -1129,12 +1154,12 @@ impl Editor for Server {
                 reason: "a server has no reverse-reference index: Loupe deletes no object on a server, it unlinks only".into(),
             });
         }
+        let queue = store_queue(self, plan.records())?;
         let user = commit_user().into_bytes();
         let description = description.as_bytes().to_vec();
         let written: Vec<Oid> = plan.written().collect();
         let plan = plan.clone();
         self.commit_with(move |client| async move {
-            let queued = server_queued(&client).await?;
             let mut txn = client.begin(&user, &description, &extension_map()).await?;
             // The vote checks each serial of the plan, so the commit writes
             // this plan, or nothing. The caller compares the plan with the
@@ -1145,7 +1170,7 @@ impl Editor for Server {
             for stored in &plan.stores {
                 txn.store(stored.oid, stored.serial, &stored.record).await?;
             }
-            stage_server_keys(&mut txn, queued, &written).await?;
+            stage_server_keys(&mut txn, &queue, &written).await?;
             let resolved = txn.vote_resolved().await?;
             if let Some(&oid) = resolved.first() {
                 txn.abort().await?;

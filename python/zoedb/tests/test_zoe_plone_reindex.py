@@ -3,17 +3,19 @@ site: the drain of the backend `reindex` on a `zoe.Storage`.
 
 While the store holds the marker of the queue, each commit of the editor of
 Loupe stages one key in the durable namespace `zoe.plone.reindex` for each
-object that it writes, in its own transaction: the 8 bytes of the oid. The
-test stages the keys as Loupe does: with a change of each object, in one
-transaction.
+object that it writes, in its own transaction: the 8 bytes of the oid. A
+commit that changes the local roles or a permission of an object also
+stages its security key: the 8 bytes of the oid, then `s`. The test stages
+the keys as Loupe does: with a change of each object, in one transaction.
 
 Plone is not installed in the environment of these tests. The Zope
 application of the store holds a site: an OFS folder that is a local site
 of zope.component and holds a `portal_catalog`. The catalog of the test
 maps the UID of each content object to its path, and answers
 `unrestrictedSearchResults(UID=...)` as the catalog tool of CMFCore does.
-Each content object records the calls of `reindexObject`, and adds one to
-a counter of its catalog, as the catalog tool writes its catalog.
+Each content object records the calls of `reindexObject` and of
+`reindexObjectSecurity`, and adds one to a counter of its catalog, as the
+catalog tool writes its catalog.
 
 The test checks:
 
@@ -21,6 +23,11 @@ The test checks:
 - each key leads to one reindex call for its object, with the indexes of
   the catalog, and goes;
 - the key of a missing oid goes, with a log line;
+- a security key leads to one call of `reindexObjectSecurity`, without an
+  event, and the first key of the object leads to none;
+- a security reindex that fails leaves its key, and the first key of the
+  object goes: each key has a transaction of its own;
+- the security key of a missing oid goes, with a log line;
 - the key of an object that is no content of a site goes, with a log line;
 - the key of an object of a site that is new since the last search of the
   sites is reindexed, not dropped: the drain searches the sites again, once
@@ -98,6 +105,10 @@ ATTEMPTS = collections.Counter()
 EVENTS = []
 # The titles of the objects that `reindexObject` read.
 TITLES = []
+# The calls of `reindexObjectSecurity`: the path of the object.
+SECURITY = []
+# The ids of the objects whose `reindexObjectSecurity` fails.
+SECURITY_FAILING = set()
 # The gates of `reindexObject`, by the id of the object: the next call
 # sets the first event, then waits for the second.
 GATES = {}
@@ -161,6 +172,12 @@ class Content(SimpleItem):
         CALLS.append(("/".join(self.getPhysicalPath()), tuple(idxs)))
         TITLES.append(self.title)
 
+    def reindexObjectSecurity(self):
+        if self.getId() in SECURITY_FAILING:
+            raise RuntimeError(f"the security reindex of {self.getId()} fails")
+        self.portal_catalog.count += 1
+        SECURITY.append("/".join(self.getPhysicalPath()))
+
 
 def wait_for(condition, what):
     """Wait until `condition()` is true, at most `WAIT` seconds."""
@@ -200,6 +217,8 @@ def fresh(monkeypatch):
     ATTEMPTS.clear()
     EVENTS.clear()
     TITLES.clear()
+    SECURITY.clear()
+    SECURITY_FAILING.clear()
     GATES.clear()
 
 
@@ -370,6 +389,68 @@ def test_with_the_setting_the_drain_sends_object_modified_event(
     # The event comes before the reindex: no call was made when it came.
     assert events == [("ObjectModifiedEvent", "/site/doc-1", 0)]
     assert CALLS == [("/site/doc-1", ("Title", "UID"))]
+
+
+def test_a_security_key_leads_to_one_security_reindex_without_an_event(
+    db, events, monkeypatch
+):
+    monkeypatch.setenv(reindex.EVENT, "1")
+    start(db)
+    wait_for(lambda: marker(db) is not None, "write the marker")
+    # The first key alone: no security reindex.
+    (oid,) = stage(db, "site/doc-1")
+    wait_for(lambda: not queued(db), "empty the queue")
+    assert CALLS == [("/site/doc-1", ("Title", "UID"))]
+    assert SECURITY == []
+    # The two keys of the object, as an edit of the local roles stages them.
+    stage(db, "site/doc-1", oids=[oid + b"s"])
+    wait_for(lambda: not queued(db), "empty the queue")
+    assert CALLS == [("/site/doc-1", ("Title", "UID"))] * 2
+    assert SECURITY == ["/site/doc-1"]
+    # The security key alone: no other reindex, and no event.
+    stage(db, oids=[oid + b"s"])
+    wait_for(lambda: not queued(db), "empty the queue")
+    assert SECURITY == ["/site/doc-1"] * 2
+    assert len(CALLS) == 2
+    assert [path for _type, path, _count in events] == ["/site/doc-1"] * 2
+
+
+def test_a_security_reindex_that_fails_leaves_its_key(db, caplog):
+    caplog.set_level(logging.WARNING, logger="zoe.plone.reindex")
+    SECURITY_FAILING.add("doc-2")
+    with db.transaction() as conn:
+        oid = conn.root()["Application"]["site"]["doc-2"]._p_oid
+    start(db)
+    wait_for(lambda: marker(db) is not None, "write the marker")
+    stage(db, "site/doc-2", oids=[oid + b"s"])
+    wait_for(lambda: logged(caplog, oid_repr(oid), "failed 2 times"), "try again")
+    # The first key went in a transaction of its own.
+    assert queued(db) == {oid + b"s"}
+    assert CALLS == [("/site/doc-2", ("Title", "UID"))]
+    assert SECURITY == []
+    failures = [record for record in caplog.records if record.exc_info]
+    assert len(failures) == 1, failures
+    assert "its key stays" in failures[0].getMessage()
+    # The reindex works again: a later pass does it, and deletes the key.
+    SECURITY_FAILING.clear()
+    wait_for(lambda: not queued(db), "empty the queue")
+    assert SECURITY == ["/site/doc-2"]
+    assert len(CALLS) == 1
+
+
+def test_the_security_key_of_a_missing_oid_goes_with_a_log_line(db, caplog):
+    caplog.set_level(logging.WARNING, logger="zoe.plone.reindex")
+    start(db)
+    wait_for(lambda: marker(db) is not None, "write the marker")
+    missing = db.storage.new_oid()
+    # A key of 9 bytes with another end is the key of no object.
+    other = missing + b"x"
+    stage(db, oids=[missing + b"s", other])
+    wait_for(lambda: not queued(db), "empty the queue")
+    assert CALLS == []
+    assert SECURITY == []
+    wait_for(lambda: logged(caplog, oid_repr(missing), "gone"), "log the key")
+    wait_for(lambda: logged(caplog, repr(other), "is no oid"), "log the other key")
 
 
 def test_a_setting_that_is_not_known_is_refused(db, monkeypatch):
