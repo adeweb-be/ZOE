@@ -29,6 +29,8 @@ from OFS.SimpleItem import SimpleItem
 from Products.PluginIndexes.FieldIndex.FieldIndex import FieldIndex
 from Products.PluginIndexes.KeywordIndex.KeywordIndex import KeywordIndex
 from Products.ZCatalog.Catalog import Catalog as ZCatalogCatalog
+from ZODB.POSException import MountedStorageError, POSKeyError
+from ZODB.utils import z64
 from zope.component import getGlobalSiteManager, getUtility
 from zope.component.interfaces import ISite
 from zope.interface import Interface, implementer
@@ -98,6 +100,15 @@ class IndexQueue:
 
 
 STOCK_OPTIMIZE = IndexQueue.optimize
+
+
+class OutOfReach(SimpleItem):
+    """Stands for a mount point of Products.ZODBMountPoint in the place of
+    the catalog, whose database gives an error."""
+
+    id = "portal_catalog"
+    _isMountedObject = 1
+    _v_connect_error = (POSKeyError, POSKeyError(z64), "")
 
 
 def path_of(obj):
@@ -395,6 +406,17 @@ def test_a_reindex_without_a_security_change_searches_no_subtree(db):
     assert len(queued(db)) == 2
     run(db)
     assert SEARCHES == []
+
+
+def test_a_save_fails_while_the_catalog_is_out_of_reach(db):
+    """The operations of the save would go to a queue that no indexer
+    reads."""
+    with db.transaction() as conn:
+        conn.root()["Application"]["site"]._setOb("portal_catalog", OutOfReach())
+    last = db.storage.lastTransaction()
+    with pytest.raises(MountedStorageError), save(db) as site:
+        add(site, "doc")
+    assert db.storage.lastTransaction() == last
 
 
 def test_uninstall_gives_the_stock_merge_back():
