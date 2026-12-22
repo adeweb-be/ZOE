@@ -721,7 +721,7 @@ One process serves any number of stores, as ZEO does: `zoe serve --storage main=
 
 ### Configuration file
 
-`--config FILE` reads the options of `zoe serve` from [a TOML file](../reference/config-file.md), and each `[storages.NAME]` table adds a store. The command line wins over the variable, and the variable over the file; the encryption key sources have their own rule (ADR 0065, section 6). The command checks the whole file before it opens or creates anything, so a wrong file changes nothing on disk.
+`--config FILE` reads the options of `zoe serve` from [a TOML file](../reference/config-file.md), and each `[storages.NAME]` table adds a store. The command checks the whole file before it opens or creates anything, so a wrong file changes nothing on disk.
 
 ### The `<zoe-server>` section
 
