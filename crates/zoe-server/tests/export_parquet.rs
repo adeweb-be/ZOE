@@ -16,11 +16,15 @@
 //! - `None` and a missing attribute are null.
 //! - A record that does not decode is skipped and counted, and the command
 //!   exits with 1.
+//! - The command refuses a file in the directory of the store or in its
+//!   blob directory, also through a symbolic link.
 //! - The store keeps its bytes, and neither the output nor the file holds
 //!   an attribute that the command did not name, or a record of another
 //!   class.
 
 use std::fs::File;
+use std::io::Write;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 use parquet::basic::{LogicalType, Repetition, TimeUnit, Type as Physical};
@@ -545,4 +549,57 @@ fn a_record_that_does_not_decode_is_skipped_counted_and_fails_the_command() {
     // The file holds the record that decodes.
     let (_, rows) = read(&file);
     assert_eq!(by_oid(&rows), vec![(1, T1.0)]);
+}
+
+#[test]
+fn the_command_writes_no_file_in_the_directories_of_the_store() {
+    let dir = fresh_dir("inside");
+    let store = dir.join("store");
+    corpus(&store);
+    let blob = {
+        let store = open_store(&store);
+        let mut file = store.new_blob_file().unwrap();
+        file.write_all(b"blob bytes").unwrap();
+        let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+        let pickle = b"\x80\x03cZODB.blob\nBlob\nq\x00.\x80\x03N.";
+        txn.store_blob(Oid(9), Tid::ZERO, pickle, file).unwrap();
+        txn.vote().unwrap();
+        let tid = txn.finish().unwrap();
+        store.blob_path(Oid(9), tid).unwrap()
+    };
+    assert!(blob.starts_with(store.join("blobs")), "{blob:?}");
+    let link = dir.join("link.parquet");
+    symlink(store.join("zoe.redb"), &link).unwrap();
+
+    let before = files_of(&store);
+    let folder = std::fs::canonicalize(&store).unwrap();
+    for file in [
+        store.join("zoe.redb"),
+        store.join("items.parquet"),
+        blob,
+        store.join("blobs").join("items.parquet"),
+        link.clone(),
+    ] {
+        let output = export(&store, &file, &[]);
+        assert_exit(&output, 1, s(&file));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(s(&file)) && stderr.contains(s(&folder)),
+            "{file:?}: {stderr}"
+        );
+        assert_eq!(files_of(&store), before, "{file:?}: the store changed");
+    }
+    let target = std::fs::read_link(&link).unwrap();
+    assert_eq!(target, store.join("zoe.redb"), "the link changed");
+
+    // A directory beside the store takes the file, and a second export
+    // replaces it.
+    let beside = dir.join("store-exports");
+    std::fs::create_dir(&beside).unwrap();
+    let file = beside.join("items.parquet");
+    assert_exit(&export(&store, &file, &["--as-of", "0x0100"]), 0, "new");
+    assert_eq!(by_oid(&read(&file).1), vec![(1, T1.0), (4, T1.0)]);
+    assert_exit(&export(&store, &file, &[]), 0, "a file that exists");
+    assert_eq!(by_oid(&read(&file).1), vec![(1, T2.0), (2, T2.0)]);
+    assert_eq!(files_of(&store), before, "an export changed the store");
 }
