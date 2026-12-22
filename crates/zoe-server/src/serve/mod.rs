@@ -18,7 +18,8 @@
 //! client CA registers read-only only. A failed handshake closes only its
 //! connection. TLS needs a TCP address.
 //!
-//! A stop takes at most the shutdown timeout. The server stops accepting
+//! A stop waits at most the shutdown timeout for the calls and the
+//! connections. The stores close after it. The server stops accepting
 //! connections, and each connection reads no more calls. The calls that
 //! the server already received run, so a `tpc_finish` that the
 //! server received commits and gets its reply. A running pack stops between
@@ -565,10 +566,10 @@ impl Server {
         self.mcp
     }
 
-    /// Stop the server within its shutdown timeout. Accept no more
-    /// connections. Commit each `tpc_finish` that the server received and
-    /// send its reply. Abort the other open transactions, close every
-    /// connection and close the stores.
+    /// Stop the server. Accept no more connections. Commit each
+    /// `tpc_finish` that the server received and send its reply. Abort the
+    /// other open transactions and close every connection, within the
+    /// shutdown timeout. Then close the stores.
     pub fn stop(mut self) {
         self.shutdown();
     }
