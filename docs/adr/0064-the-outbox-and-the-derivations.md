@@ -45,7 +45,7 @@ A commit waits for at most one write of a consumer (a subscribe, an acknowledgem
 
 ### 3. The removal of a message
 
-A message goes when every live consumer of its topic passed it. A topic without a live consumer keeps no message: a consumer that subscribes later starts at the last published tid, so it would not get the older ones.
+A message goes when every live consumer of its topic passed it. A topic without a live consumer keeps no message: a consumer that subscribes later starts at the last published tid, so it would not get the older ones. A topic with a consumer row that does not read keeps every message. While a consumer key does not parse, no message goes: its topic is not known.
 
 The sweep step of the store (`Store::sweep`, ADR 0043) removes them, after the expired keys, at most 1,000 messages a step, in one backend write that reads the consumers and removes the messages. `subscribe` and the removal take one mutex of the store, so a removal never takes a message after the position that a subscribe gives. `zoe serve` runs the step once a minute for each writable store (ADR 0043). `zoe.Storage` runs it on its thread from the open of a store with an `outbox` or a `derivations` table, or from its first message or its first put of a derivation (section 7).
 
