@@ -1034,6 +1034,7 @@ impl Drop for Calls {
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
@@ -1055,14 +1056,24 @@ mod tests {
     /// Return the storages of a new store for the test `name`, with a read
     /// pool of one thread. `places` transactions hold a thread at most.
     fn storages_with(name: &str, places: usize) -> (Arc<Storages>, Arc<Store>) {
+        let (dir, store) = new_store(name);
+        let storages = storages_of(&dir, &store).with_places(Places::new(places));
+        (Arc::new(storages), store)
+    }
+
+    /// Return the directory and the store of a new store for the test `name`.
+    fn new_store(name: &str) -> (PathBuf, Arc<Store>) {
         let dir = std::env::temp_dir().join(format!("zoe-pipeline-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = Arc::new(Store::open(&dir).unwrap());
-        let storage = NamedStorage::new("1", &dir, Arc::clone(&store), Queues::DEFAULT);
-        let storages = Storages::new(vec![Arc::new(storage)], Queues::DEFAULT.client)
+        (dir, store)
+    }
+
+    /// Return the storages of `store`, with a read pool of one thread.
+    fn storages_of(dir: &Path, store: &Arc<Store>) -> Storages {
+        let storage = NamedStorage::new("1", dir, Arc::clone(store), Queues::DEFAULT);
+        Storages::new(vec![Arc::new(storage)], Queues::DEFAULT.client)
             .with_pool(Pool::new(NonZeroUsize::MIN))
-            .with_places(Places::new(places));
-        (Arc::new(storages), store)
     }
 
     fn call(id: i64, method: &str, args: Vec<Value>) -> Call {
@@ -1664,11 +1675,11 @@ mod tests {
     /// and the arguments of `sendBlob` for its blob, `BLOB`.
     /// `downloads` downloads hold a thread at most.
     fn storages_with_blob(name: &str, downloads: usize) -> (Arc<Storages>, Arc<Store>, Vec<Value>) {
-        let (storages, store) = storages(name);
-        let storages = Arc::into_inner(storages)
-            .unwrap()
-            .with_downloads(Places::new(downloads));
+        let (dir, store) = new_store(name);
+        // The hub starts after the last commit of the store. It publishes no
+        // commit after one that did not go through it.
         let tid = commit_blob(&store, zoe_core::Oid(1), &BLOB);
+        let storages = storages_of(&dir, &store).with_downloads(Places::new(downloads));
         (Arc::new(storages), store, vec![p64(1), p64(tid.0)])
     }
 
@@ -1732,11 +1743,13 @@ mod tests {
         let (storages, _store, blob) = storages_with_blob("downloads-circle", 1);
         run(&runtime(), "the downloads wait for each other", async {
             // The downloads that wait hold each room of the session queue
-            // but one, and each slot but one.
+            // and each slot. The first one starts when the place is free.
             let mut peer = Peer::connect_with(&storages, true, QUEUE, never_stops()).await;
+            let place = storages.downloads.take().unwrap();
             for _ in 0..QUEUE {
                 peer.download(&blob).await;
             }
+            drop(place);
             assert_eq!(peer.blobs(QUEUE).await.len(), QUEUE * BLOB.len());
             // Each slot and each room is free again.
             assert!(peer.ask("ping", Vec::new()).await.is_ok());
