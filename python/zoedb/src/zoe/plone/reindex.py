@@ -40,8 +40,6 @@ content of a site, goes with a WARNING event. So does the key of an object
 without a UID: no catalog can hold it. An error of the store on the way to
 the object or to a site, or in the catalog of a site, does not tell that an
 object is in no site. When no other site holds the object, it is a failure.
-While a database of the group is closed, the key of an object in no other
-site is such a failure too: the closed database can hold the site.
 A failure leaves its key: the drain skips the key for a pause that doubles
 at each failure, up to `KEY_BACKOFF` seconds, so the keys after it do not
 wait. It logs the traceback of the first failure, then the count. Two
@@ -70,19 +68,12 @@ import time
 
 import transaction
 from transaction.interfaces import TransientError
-from ZODB.POSException import POSKeyError
+from ZODB.POSException import POSKeyError, StorageError
 from ZODB.utils import oid_repr
 
 import zoe.kv
-from zoe.plone._bases import (
-    again_after_close,
-    closed_databases,
-    guarded_commit,
-    open_connection,
-    open_storage,
-    private_connection,
-)
-from zoe.plone._sites import candidates, catalog_of, hides
+from zoe.plone._bases import open_storage
+from zoe.plone._sites import candidates, catalog_of, load_state, through_mount
 
 __all__ = [
     "MARKER",
@@ -240,19 +231,21 @@ def _sites_at(app, paths, unreached):
 
     from zoe.plone.indexing import _held_object
 
-    root = aq_base(app)._p_jar.db()
     sites = {}
     for path in paths:
         try:
             site = _held_object(app, path)
-            if getattr(aq_base(site), "portal_catalog", None) is None:
+            load_state(aq_base(site))
+            # The catalog can be in a database of its own.
+            tool = getattr(aq_base(site), "portal_catalog", None)
+            if through_mount(tool) is None:
                 continue
             catalog = catalog_of(site)
             if catalog is not None:
                 catalog._p_activate()
-        except Exception as error:
-            if isinstance(error, TransientError) or not hides(root, error):
-                raise
+        except TransientError:
+            raise
+        except (POSKeyError, StorageError) as error:
             unreached[path] = error.with_traceback(None)
             continue
         sites[path] = site
@@ -283,7 +276,7 @@ def _connection(db):
     own, and the machinery of Plone that reads `transaction.get()`, such as
     the indexing queue of CMFCore, joins them. At the end, abort the
     transaction and close the connection."""
-    connection = open_connection(db)
+    connection = db.open()
     try:
         yield connection
     finally:
@@ -316,10 +309,6 @@ class _NoSite(_Skip):
     """The object of a key is in no site that the drain knows."""
 
 
-class _Moved(_Skip):
-    """The object of a key is at another path than the catalogs tell."""
-
-
 class _Unreached(Exception):
     """The object of a key can be in a site that does not load: the key
     stays."""
@@ -328,9 +317,9 @@ class _Unreached(Exception):
 def _content(app, sites, jar, key):
     """Return the object of `key` in the connection `jar`, wrapped from
     `app`, and its site. Raise `_Skip` when the object is gone, is not at
-    its path in the catalog, or is no content of a site. An error in the
-    catalog of a site or on the path goes to the caller when no other site
-    holds the object."""
+    its path in the catalog, or is no content of a site. An error of the
+    store in the catalog of a site or on the path goes to the caller when no
+    other site holds the object."""
     from Acquisition import aq_base
     from zExceptions import NotFound
 
@@ -376,14 +365,13 @@ def _content(app, sites, jar, key):
                 moved = True
         except TransientError:
             raise
-        except Exception as error:
-            # Another site can hold the object. The catalog of this site can
-            # be in a closed database.
+        except (POSKeyError, StorageError) as error:
+            # Another site can hold the object.
             failed = error
     if failed is not None:
         raise failed
     if moved:
-        raise _Moved("is not at its path in the catalog")
+        raise _Skip("is not at its path in the catalog")
     raise _NoSite("is no content of a site")
 
 
@@ -576,20 +564,12 @@ class _Drain(threading.Thread):
             try:
                 obj, site = self._content(app, sites, jar, key)
             except _Skip as skip:
-                # Ask this after the reads: a close comes before its errors.
-                if isinstance(skip, (_NoSite, _Moved)):
-                    closed = closed_databases(self.root)
-                    if closed:
-                        raise _Unreached(
-                            "the object can be in a site of a closed database:"
-                            f" {', '.join(sorted(closed))}"
-                        ) from skip
                 if isinstance(skip, _NoSite) and self._unreached:
                     raise _Unreached(
                         "the object can be in a site that does not load"
                     ) from next(iter(self._unreached.values()))
                 queue.delete(key)
-                guarded_commit(jar)
+                transaction.commit()
                 logger.warning(
                     "reindex: the key %s goes: the object %s", oid_repr(key), skip
                 )
@@ -607,7 +587,7 @@ class _Drain(threading.Thread):
             # A list of every index keeps the modification date.
             obj.reindexObject(idxs=list(site.portal_catalog.indexes()))
             queue.delete(key)
-            guarded_commit(jar)
+            transaction.commit()
         except TransientError:
             transaction.abort()
             logger.info(
@@ -684,22 +664,22 @@ def uninstall():
     if root is None:
         return
     for db in _stores(root):
+        if db.storage.kv_get("durable", NAMESPACE, MARKER) is None:
+            continue
         try:
-            again_after_close(db, _unmark, db)
+            manager = transaction.TransactionManager()
+            connection = db.open(transaction_manager=manager)
+            try:
+                txn = manager.begin()
+                txn.note(NOTE)
+                txn.setUser(USER, "")
+                zoe.kv.Namespace(connection, "durable", NAMESPACE).delete(MARKER)
+                manager.commit()
+            finally:
+                manager.abort()
+                connection.close()
         except Exception:
             logger.exception(
                 "reindex: the marker of %s stays; remove it, or Loupe stages keys",
                 db.database_name,
             )
-
-
-def _unmark(db):
-    """Remove the marker from the store of `db`, when it holds one."""
-    if db.storage.kv_get("durable", NAMESPACE, MARKER) is None:
-        return
-    with private_connection(db) as (connection, manager):
-        txn = manager.begin()
-        txn.note(NOTE)
-        txn.setUser(USER, "")
-        zoe.kv.Namespace(connection, "durable", NAMESPACE).delete(MARKER)
-        manager.commit()

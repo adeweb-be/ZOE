@@ -49,7 +49,7 @@ from Products.ZCatalog.Catalog import Catalog
 from ZODB.POSException import ConflictError, StorageError
 
 import zoe.kv
-from zoe.plone._bases import again_after_close, open_connection, open_storage
+from zoe.plone._bases import open_connection, open_storage
 from zoe.plone._sites import candidates, text_of
 
 __all__ = ["ZoeSecurityIndex", "install", "installed", "uninstall"]
@@ -924,12 +924,8 @@ def _restore_all(db):
     unreached = {}
     paths = _sites(db, unreached)
     left = ["/".join(path) for path in paths if not _swap(db, path, restore_index)]
-    # The process does not have the closed databases open.
-    left.extend(
-        text_of(place)
-        for place in unreached
-        if open_storage(db.databases.get(place[0])) is not None
-    )
+    # The process does not have a closed database open: its place holds None.
+    left.extend(text_of(place) for place in unreached if place[1] is not None)
     if left:
         raise StorageError(
             f"security index: the stock index is not back in: {', '.join(left)}."
@@ -997,15 +993,8 @@ def _sites(db, unreached=None):
     `zoe.plone._sites` finds and whose catalog is in a writable database
     with KV namespaces. Its dict `unreached` gets what an error of the store
     hides."""
-    return again_after_close(db, _find_sites, db, unreached)
-
-
-def _find_sites(db, unreached):
-    """Do the work of `_sites`, once."""
     from Products.CMFCore.interfaces import ISiteRoot
 
-    if unreached is not None:
-        unreached.clear()
     manager = transaction.TransactionManager()
     connection = open_connection(db, manager)
     try:
@@ -1030,7 +1019,7 @@ def _find_sites(db, unreached):
 def _writable(jar):
     """Tell if the connection `jar` is on a writable storage with KV
     namespaces."""
-    storage = open_storage(jar.db()) if jar is not None else None
+    storage = None if jar is None else open_storage(jar.db())
     if storage is None or storage.isReadOnly():
         return False
     return zoe.kv._supported(jar)
@@ -1054,7 +1043,7 @@ class _Lease:
 
     def _write(self, delete=False):
         manager = transaction.TransactionManager()
-        connection = open_connection(self._db, manager)
+        connection = self._db.open(transaction_manager=manager)
         try:
             manager.begin()
             lease = zoe.kv.Namespace(connection, "ephemeral", self._name)
@@ -1112,23 +1101,11 @@ def _swap(db, path, change):
     own, under the lease of the site. Retry it after a conflict. Take no
     lease when the catalog needs no change. A request that changed the old
     index and commits after this transaction gets a conflict (`_retire`).
-    Return True when the catalog needs no more change. Log an error, so the
-    caller goes on with the other sites."""
-    try:
-        return again_after_close(db, _change_index, db, path, change)
-    except Exception:
-        logger.exception(
-            "security index: the index of %s did not change", "/".join(path)
-        )
-        return False
-
-
-def _change_index(db, path, change):
-    """Do the work of `_swap`, once. An error goes to the caller."""
+    Return True when the catalog needs no more change."""
     from zoe.plone.indexing import _Context
 
     manager = transaction.TransactionManager()
-    connection = open_connection(db, manager)
+    connection = db.open(transaction_manager=manager)
     context = _Context()
     lease = None
     try:
@@ -1168,6 +1145,12 @@ def _change_index(db, path, change):
                 manager.abort()
                 if attempt == TRIES - 1:
                     raise
+    except Exception:
+        manager.abort()
+        logger.exception(
+            "security index: the index of %s did not change", "/".join(path)
+        )
+        return False
     finally:
         manager.abort()
         if lease is not None:

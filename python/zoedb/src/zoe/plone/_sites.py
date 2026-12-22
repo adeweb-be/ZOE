@@ -17,8 +17,8 @@ import logging
 import weakref
 
 from transaction.interfaces import TransientError
+from ZODB import POSException
 from ZODB.POSException import (
-    ConnectionStateError,
     MountedStorageError,
     POSKeyError,
     StorageError,
@@ -30,6 +30,13 @@ import zoe.kv
 from zoe.plone._bases import closed_databases, open_storage
 
 logger = logging.getLogger("zoe.plone.sites")
+
+# What ZODB raises for a state that does not load. `StateLoadError` needs ZODB
+# 6.4 or later.
+_NOT_LOADED = (
+    AttributeError,
+    getattr(POSException, "StateLoadError", AttributeError),
+)
 
 # The places that `_skipping` logged, by their root database.
 _logged = weakref.WeakKeyDictionary()
@@ -45,11 +52,12 @@ def candidates(app, database=None, unreached=None):
     object is a site. An object can come twice.
 
     The search skips an object, a mount point and the site of a registered
-    catalog that an error of the store hides. It skips each closed database.
-    The dict `unreached`, if any, gets the error, by the name of the database
-    and the oid of the object or the catalog, the path of the mount point, or
-    None for a closed database. A `TransientError` goes to the caller. A
-    catalog without a record is gone: it is not in the dict."""
+    catalog that an error of the store hides. It leaves out each closed
+    database. The dict `unreached`, if any, gets the error, by the name of
+    the database and the oid of the object or the catalog, the path of the
+    mount point, or None for a closed database. A `TransientError` goes to
+    the caller. A catalog without a record is gone: it is not in the
+    dict."""
     from Acquisition import aq_base
 
     from zoe.plone.indexing import _mount_paths
@@ -75,6 +83,7 @@ def candidates(app, database=None, unreached=None):
     loaded = []
     for obj in found:
         with _skipping(root, _place_of(aq_base(obj)), unreached):
+            load_state(aq_base(obj))
             known.add(_place_of(catalog_of(obj)))
             loaded.append(obj)
     for name in names:
@@ -91,6 +100,18 @@ def catalog_of(site):
 
     tool = getattr(aq_base(site), "portal_catalog", None)
     return aq_base(getattr(aq_base(tool), "_catalog", None))
+
+
+def load_state(obj):
+    """Load the state of `obj`, if it is persistent. A state that refers to an
+    object of a closed database does not load. Before 6.4, ZODB gives an
+    `AttributeError`, which `getattr` takes for a missing attribute. So raise
+    `StorageError`."""
+    if hasattr(type(obj), "_p_activate"):
+        try:
+            obj._p_activate()
+        except _NOT_LOADED as error:
+            raise StorageError(f"an object does not load: {error!r}") from error
 
 
 def load_catalog(connection, oid):
@@ -143,19 +164,6 @@ def _has_keys(db):
     return True
 
 
-def hides(root, error):
-    """Tell if `error` hides one object of the group of the root database
-    `root`: it is an error of the store. While a database of the group is
-    closed, another error can hide one too: the state of an object that
-    refers to the closed database does not load. The error of a connection
-    that ended hides them all, so it is not such an error."""
-    if isinstance(error, (POSKeyError, StorageError)):
-        return True
-    if isinstance(error, (TransientError, ConnectionStateError)):
-        return False
-    return bool(closed_databases(root))
-
-
 @contextlib.contextmanager
 def _skipping(root, place, unreached):
     """Run a block that reads the object at `place`. At an error of the
@@ -166,9 +174,7 @@ def _skipping(root, place, unreached):
         yield
     except TransientError:
         raise
-    except Exception as error:
-        if not hides(root, error):
-            raise
+    except (POSKeyError, StorageError) as error:
         # The traceback holds the objects of the connection.
         unreached[place] = error.with_traceback(None)
         logged = _logged.setdefault(root, set())
@@ -207,7 +213,7 @@ def through_mount(obj):
     object, a mount point of Products.ZODBMountPoint hides the error, and
     is itself the item. Then return None when the database holds no object
     there, and raise `MountedStorageError` for another error. The mount of a
-    closed database raises `AttributeError` too. So while a database of the
+    closed database gives an `AttributeError` too. So while a database of the
     group is closed, no error tells that there is no object."""
     from Acquisition import aq_base
     from zExceptions import NotFound
@@ -269,6 +275,7 @@ def _site_of(app, catalog):
         found = through_mount(found._getOb(name))
         if found is None:
             return None
+        load_state(aq_base(found))
         if catalog_of(found) is catalog:
             return found
     return None

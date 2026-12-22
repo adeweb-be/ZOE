@@ -282,7 +282,7 @@ The delete of a site removes its registration. When an instance without the back
 
 ### A site that does not load
 
-An error of the store can hide a site: a record that does not load, of an object at the top of the Zope root, of the catalog or of a container on the path to the site, or a mount point whose database gives no object. So can a database of a mount point that a script closed in the process. The other sites work. The logger `zoe.plone.sites` names what the search does not reach, once, at the level WARNING. Repair the store, or bring the database back (see [Verify a store](verify-repair.md#verify-a-store)). Until then:
+An error of the store can hide a site: a record that does not load, of an object at the top of the Zope root, of the catalog or of a container on the path to the site, or a mount point whose database gives no object. The other sites work. The logger `zoe.plone.sites` names what the search does not reach, once, at the level WARNING. Repair the store, or bring the database back (see [Verify a store](verify-repair.md#verify-a-store)). Until then:
 
 - `catalog` keeps the registration of the site, and registers the other sites. A site without a registration gets it at a later start.
 - `indexing` applies the queues of the other sites. A later look for the sites finds the site.

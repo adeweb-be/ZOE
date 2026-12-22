@@ -86,7 +86,7 @@ from ZODB.utils import z64
 
 import zoe.kv
 import zoe.outbox
-from zoe.plone._bases import has_ended, open_storage, private_connection
+from zoe.plone._bases import open_storage, private_connection
 
 __all__ = [
     "CONSUMER",
@@ -844,16 +844,10 @@ def database_opened(event):
 
 def _start(root):
     for db in list(root.databases.values()):
-        try:
-            if not _works_on(db):
-                continue
-            # Subscribe first, so a save before the first worker is not lost.
-            zoe.outbox.Consumer(db.storage, TOPIC, CONSUMER).subscribe()
-        except Exception:
-            if open_storage(db) is not None:
-                raise
-            # The database closed meanwhile. Start the other workers.
+        if not _works_on(db):
             continue
+        # Subscribe first, so a save before the first worker is not lost.
+        zoe.outbox.Consumer(db.storage, TOPIC, CONSUMER).subscribe()
         with _install_lock:
             worker = _workers.get(id(db))
             if worker is not None and worker.is_alive():
@@ -866,8 +860,7 @@ class _Worker(threading.Thread):
     """The worker of the scales of a database: it reads the messages of the
     saves, completes the scales of each object, and acknowledges the
     messages, while it holds the lease of the storage. It finds each
-    object from the root database `root`. The thread ends when its database
-    closes."""
+    object from the root database `root`."""
 
     def __init__(self, db, root):
         super().__init__(name=f"zoe.plone.scales {db.database_name}", daemon=True)
@@ -888,10 +881,7 @@ class _Worker(threading.Thread):
             self.join(STOP_WAIT)
 
     def run(self):
-        storage = open_storage(self._db)
-        if storage is None:
-            return
-        consumer = zoe.outbox.Consumer(storage, TOPIC, CONSUMER)
+        consumer = zoe.outbox.Consumer(self._db.storage, TOPIC, CONSUMER)
         failures = 0
         try:
             while not self._stopping.is_set() and open_storage(self._db) is not None:
@@ -948,9 +938,7 @@ class _Worker(threading.Thread):
 
     def _turn(self, consumer):
         """Handle the messages of one read. Return True when the read gave
-        messages. When the close of a database ends the connection, the
-        objects after it are out of reach. Then acknowledge nothing, so
-        another read gives the messages again."""
+        messages."""
         from zoe.plone.indexing import _Context
         from zoe.storage import ConsumerDropped
 
@@ -975,8 +963,6 @@ class _Worker(threading.Thread):
                         # Another read gives the messages again.
                         return True
                     self._job(app, context, oid, path)
-                if has_ended(connection):
-                    return True
             finally:
                 context.exit()
         consumer.acknowledge(messages[-1][0])
@@ -1060,8 +1046,7 @@ def uninstall(drop=False):
     """Give the stock adapter back, remove the subscribers and stop the
     workers. With `drop`, also remove the values of `KIND` from the
     storages of the open databases of the process that keep derivations. A
-    database that closes meanwhile keeps the values that are left. A second
-    call does nothing."""
+    second call does nothing."""
     from plone.scale.storage import IImageScaleStorage
 
     with _install_lock:
@@ -1084,15 +1069,9 @@ def uninstall(drop=False):
         return
     for db in list(root.databases.values()):
         storage = open_storage(db)
-        if storage is None:
-            continue
-        try:
-            if _usable(db) and not storage.isReadOnly():
-                while storage.derivation_drop(KIND, 1000):
-                    pass
-        except Exception:
-            if open_storage(db) is not None:
-                raise
+        if storage is not None and _usable(db) and not storage.isReadOnly():
+            while storage.derivation_drop(KIND, 1000):
+                pass
 
 
 def update_image_scales(site):

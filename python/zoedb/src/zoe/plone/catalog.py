@@ -194,7 +194,7 @@ import threading
 import transaction
 
 import zoe.kv
-from zoe.plone._bases import again_after_close, open_connection, open_storage
+from zoe.plone._bases import open_connection, open_storage
 from zoe.plone._sites import candidates, catalog_of, load_catalog
 
 __all__ = ["MODES", "NAMESPACE", "install", "installed", "uninstall"]
@@ -492,27 +492,19 @@ def register(db):
     database `db` and of its mounted databases, in the database of the
     catalog, and remove the keys of the catalogs that are gone. A key whose
     oid loads a catalog stays, also when the search does not find its
-    site. So does the key of a catalog that an error of the store hides. A
-    closed database keeps its keys."""
+    site. So does the key of a catalog that an error of the store hides."""
+    found = {id(each): set() for each in _databases(db)}
+    unreached = {}
     try:
-        found, unreached = again_after_close(db, _find_catalogs, db)
+        for catalog in _catalogs(db, unreached):
+            jar = catalog._p_jar
+            found.setdefault(id(jar.db()), set()).add(catalog._p_oid)
     except Exception:
         logger.exception("catalog mirror: the search of the sites failed")
         return
     for each in _databases(db):
         kept = {where for name, where in unreached if name == each.database_name}
         _write_keys(each, found.get(id(each), set()), kept)
-
-
-def _find_catalogs(db):
-    """Return the oids of the catalogs of the sites, by the id of their
-    database, and what an error of the store hides from the search."""
-    found = {}
-    unreached = {}
-    for catalog in _catalogs(db, unreached):
-        jar = catalog._p_jar
-        found.setdefault(id(jar.db()), set()).add(catalog._p_oid)
-    return found, unreached
 
 
 def _databases(db):
@@ -535,21 +527,9 @@ def _write_keys(db, oids, kept=None):
     """Write the missing keys of the oids `oids` to the namespace of `db`
     and remove the other keys, in a transaction of its own. With the set
     `kept`, a key whose oid is in it or loads a catalog stays. An error of
-    the storage changes no key, and neither does the close of `db`: log it,
-    so the caller goes on with the other databases."""
-    try:
-        again_after_close(db, _change_keys, db, oids, kept)
-    except Exception:
-        logger.exception(
-            "catalog mirror: the registration keys of %s were not written",
-            db.database_name,
-        )
-
-
-def _change_keys(db, oids, kept):
-    """Do the work of `_write_keys`. An error goes to the caller."""
+    the storage changes no key."""
     manager = transaction.TransactionManager()
-    connection = open_connection(db, manager)
+    connection = db.open(transaction_manager=manager)
     try:
         keys = zoe.kv.Namespace(connection, "durable", NAMESPACE)
         present = {bytes(k) for k, _ in zoe.kv.scan_all(keys.scan)}
@@ -567,6 +547,11 @@ def _change_keys(db, oids, kept):
         for oid in gone:
             keys.delete(oid)
         manager.commit()
+    except Exception:
+        logger.exception(
+            "catalog mirror: the registration keys of %s were not written",
+            db.database_name,
+        )
     finally:
         manager.abort()
         connection.close()
