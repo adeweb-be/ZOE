@@ -446,6 +446,22 @@ def test_an_operation_waits_longer_after_each_failure(db, service, clock, monkey
     assert entries(db) == {DOC: "new"}
 
 
+def test_the_thread_leaves_the_queue_of_a_read_only_store(db, tmp_path, clock):
+    edit(db, "doc", "new")
+    db.close()
+    read_only = ZODB.DB(zoe.Storage(str(tmp_path / "store"), read_only=True))
+    service = indexing._Service(read_only, read_only)
+    try:
+        # Without the check, the lease raises `ReadOnlyError`.
+        serve(service, clock)
+        assert len(values(read_only)) == 1
+        assert entries(read_only) == {DOC: "old"}
+    finally:
+        service.stop()
+        atexit.unregister(service.stop)
+        read_only.close()
+
+
 def test_retry_failed_puts_an_operation_back(db, service, clock, monkeypatch):
     tries = fail_until(monkeypatch, clock, 200)
     edit(db, "doc", "new")
