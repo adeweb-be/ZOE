@@ -1,6 +1,6 @@
 # Back up and restore
 
-`zoe backup` writes the store into dump files in a backup directory. `zoe restore` builds a new store from them. A dump holds the transactions with their records, blobs, text deltas and vectors, the sequences, the durable KV namespaces, and the marks and the kept revisions of a pack (see [Pack](pack.md)). So a restore gives the same tids, oids, pickles and blob files, the deltas of the text indexes, the vectors, the data of `zoe.plone`, and the revisions that the marks keep. A dump has the version 5. A backup directory that holds a dump of version 2, 3 or 4 needs a new full dump in a new directory. The dumps of an encrypted store are sealed (see [An encrypted store](#an-encrypted-store)).
+`zoe backup` writes the store into dump files in a backup directory. `zoe restore` builds a new store from them. A dump holds the time of the last pack, the transactions with their records, blobs, text deltas and vectors, the sequences, the durable KV namespaces, and the marks and the kept revisions of a pack (see [Pack](pack.md)). So a restore gives the same tids, oids, pickles and blob files, the deltas of the text indexes, the vectors, the data of `zoe.plone`, and the revisions that the marks keep. A dump has the version 6. A backup directory that holds a dump of version 2, 3, 4 or 5 needs a new full dump in a new directory. The dumps of an encrypted store are sealed (see [An encrypted store](#an-encrypted-store)).
 
 ## When to back up
 
@@ -59,6 +59,19 @@ zoe backup: backups/zoe: the store was packed at tid 0x040c80440de1d2aa, after t
 
 Then start a new chain: write a new full dump into a new backup directory, such as `zoe backup --path var/zoe --to backups/zoe-2`. Keep the old directory as long as you need the history that it holds.
 
+### A revert and the chain of dumps
+
+A pack with a retention window can be reverted (see [The retention window](pack.md#the-retention-window)). A chain that started after the pack does not hold what the pack removed, and no later dump of the chain gets it back. So after `zoe pack --revert`, the next backup into that directory refuses, also when nothing is new. It writes nothing and exits with 1:
+
+```text
+zoe backup: backups/zoe: the pack watermark of the store is 0x0000000000000000, before the pack watermark 0x040c7f8a35f72679 of the first dump: the dumps do not hold what the revert of that pack gave back; write a new full dump into a new directory
+```
+
+The pack watermark is the time of the last pack. Start a new chain, as after a pack that breaks the chain. A chain that started before the pack holds everything, and goes on after the revert.
+
+- The backup cannot tell whether the pack removed something. So it also refuses after the revert of a pack that removed nothing.
+- Another pack after the revert, before the next backup, can hide the revert from `zoe backup`. `zoe verify --backup` still finds what the chain lacks (see [Check a backup](#check-a-backup)). So write a new full dump right after a revert.
+
 ## Check a backup
 
 `zoe verify --backup` restores the dumps into a scratch copy and compares the copy with the store:
@@ -85,6 +98,14 @@ Differences: 0
 
 The scratch copy goes to the temporary directory, or to `--scratch DIR`. It needs room for the whole store. The command removes it at the end. A difference fails the command with 1.
 
+After a revert of a pack, a chain that started after that pack can lack current records of the store. The report then counts them on a line of its own:
+
+```text
+Current records that the dumps lack: 12. A revert of a pack gave them back, and the chain is incomplete: write a new full dump into a new directory
+```
+
+These records are no difference, so the line alone does not change the exit code. A restore of the chain gives a store without them. The panel "Backup" of Loupe gives the same count and the same advice (see [The operations screen](loupe.md#the-operations-screen)).
+
 ## Restore
 
 ```sh
@@ -108,6 +129,7 @@ Restored the store var/zoe-restored from backups/zoe
 
 - The target must not exist, or must be an empty directory. The command refuses a directory that holds a store, with `zoe restore: var/zoe-restored: holds a store; a restore never writes into a store`. To restore in place, move the damaged store away first.
 - The command checks every dump before it writes anything. A damaged dump fails the restore, and the target stays empty.
+- The new store keeps the last pack of the dumps: it refuses the undo of a transaction at or before that pack, and its undo log does not list one, as the store that you backed up.
 - The blobs of the new store go to `blobs` in the store directory. Point `blob-dir` or `--blob-dir` there, or move the directory.
 
 Then check the new store with `zoe verify` (see [Verify and repair](verify-repair.md)), and start the instance or the server on it.

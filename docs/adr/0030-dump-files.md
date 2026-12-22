@@ -1,6 +1,6 @@
 # 0030. Dump files: a format of ZOE's own, one file per tid range
 
-Status: accepted. Amended by ADR 0060, section 6: the version `0x03` adds the entries `X`, `Y` and `C` of the text deltas after the records of each transaction, and a build that writes it refuses a dump of version `0x02`. Amended by ADR 0066, section 10: the version `0x04` adds, after the durable rows and before the transactions, every mark and every kept revision at `last`, each kind in key order: `M` (`0x4D`, a mark: the oid and the tid, 8 bytes each; the owner, as a byte string of 1 to 255 bytes of UTF-8; the tid of the commit that set it, 8 bytes), `P` (`0x50`, a kept revision: the oid, the tid and the pack tid, 8 bytes each; the pickle, as a byte string, never empty) and `Q` (`0x51`, a kept revision with its blob: the fields of `P`, then the blob size, 8 bytes, the BLAKE3 hash of the blob, 32 bytes, and the blob bytes). A mark is set at or after its revision and at or before `last`; a kept revision is packed at or after its tid and at or before `last`. A restore writes the marks and the kept revisions of the last dump of the chain, and leaves out a kept revision whose record an earlier dump holds: that record is the same revision. `zoe verify --backup` reads `records` only, so a kept revision is a record that a pack removed. A build that writes the version `0x04` refuses a dump of version `0x02` or `0x03` with a message that asks for a new full dump in a new directory. Amended by ADR 0065, section 11: the sealed dump of an encrypted store (see "Amendment (ZOE-338): sealed dumps"). Amended by ADR 0071, section 10: the version `0x05` adds the entry `V` of the vectors of the text deltas after the deltas of each transaction, and a build that writes it refuses a dump of version `0x02`, `0x03` or `0x04` (see "Amendment (ZOE-398): the vectors").
+Status: accepted. Amended by ADR 0060, section 6: the version `0x03` adds the entries `X`, `Y` and `C` of the text deltas after the records of each transaction, and a build that writes it refuses a dump of version `0x02`. Amended by ADR 0066, section 10: the version `0x04` adds, after the durable rows and before the transactions, every mark and every kept revision at `last`, each kind in key order: `M` (`0x4D`, a mark: the oid and the tid, 8 bytes each; the owner, as a byte string of 1 to 255 bytes of UTF-8; the tid of the commit that set it, 8 bytes), `P` (`0x50`, a kept revision: the oid, the tid and the pack tid, 8 bytes each; the pickle, as a byte string, never empty) and `Q` (`0x51`, a kept revision with its blob: the fields of `P`, then the blob size, 8 bytes, the BLAKE3 hash of the blob, 32 bytes, and the blob bytes). A mark is set at or after its revision and at or before `last`; a kept revision is packed at or after its tid and at or before `last`. A restore writes the marks and the kept revisions of the last dump of the chain, and leaves out a kept revision whose record an earlier dump holds: that record is the same revision. `zoe verify --backup` reads `records` only, so a kept revision is a record that a pack removed. A build that writes the version `0x04` refuses a dump of version `0x02` or `0x03` with a message that asks for a new full dump in a new directory. Amended by ADR 0065, section 11: the sealed dump of an encrypted store (see "Amendment (ZOE-338): sealed dumps"). Amended by ADR 0071, section 10: the version `0x05` adds the entry `V` of the vectors of the text deltas after the deltas of each transaction, and a build that writes it refuses a dump of version `0x02`, `0x03` or `0x04` (see "Amendment (ZOE-398): the vectors"). Amended again: the version `0x06` adds the entry `W` of the pack watermark, the first entry of the file, and a build that writes it refuses a dump of version `0x02`, `0x03`, `0x04` or `0x05` (see "Amendment (ZOE-423): the pack watermark"). Amended again: `zoe backup` refuses to continue a chain that lacks what a revert of a pack gave back (see "Amendment (ZOE-424): a chain that a revert made incomplete").
 
 ## Context
 
@@ -133,3 +133,51 @@ A row of the store that the dumps lack is no difference, and a model of the stor
 **Versions.** A build that writes the version `0x05` refuses a dump of version `0x02`, `0x03` or `0x04` in `zoe backup` and `zoe restore`, with a message that asks for a new full dump in a new directory. An encrypted store has no vector, so its sealed dumps hold no entry `V`: the sealed form does not change, and a sealed dump stays `ZOESDMP` `0x01` around a plain dump of version `0x05`.
 
 **`zoe convert`.** `--to-data-fs` leaves the vectors out, since a `Data.fs` holds no vector, and its report and its warning count the rows of the text deltas of the store. `--from-data-fs` makes none.
+
+## Amendment (ZOE-423): the pack watermark
+
+Status: accepted. A dump holds the pack watermark of its store, and a restore gives it to the new store. So the new store refuses each undo that the store refuses as packed (F11). Without the watermark, a restored store accepts the undo of a transaction before the last pack. The dumps do not hold the revisions that the pack removed, so such an undo deletes live objects.
+
+**The file.** A dump gets the version `0x06`. Its first entry, right after the header, is the pack watermark:
+
+| Entry | Tag | Fields after the tag |
+| --- | --- | --- |
+| pack watermark | `W` (`0x57`) | the pack watermark of the store at `last`, 8 bytes; 0 for a store that was never packed |
+
+- Each dump has this entry once, also when the watermark is 0.
+- The watermark is at or before `last`, because a pack never goes past the last tid of its store.
+- The reader refuses a file whose first entry is another one, a second entry `W`, and a watermark after `last`.
+- The entry has a fixed place, so a command reads the watermark of a dump without a read of the rest of the file. For a sealed dump, it opens the first chunk.
+
+**The backup.** The dump holds the watermark that the store has when the backup writes it. The backup opens the store read-only, so no pack changes it during the call.
+
+**The restore.** After the last transaction, the restore raises the watermark of the new store with `Store::restore_pack_watermark`, in one durable write. It takes the higher of two watermarks:
+
+- The watermark of the last dump: the store had it at the last tid of the chain.
+- The watermark of the full dump. The full dump lacks the history that a pack at or before it removed. A revert of that pack (ADR 0066, section 3) lowers the watermark of the store and gives the history back to the store, but not to the chain. So the last dump can have a lower watermark than the history of the chain allows.
+
+A watermark of a dump between them does not count. Each dump after the full dump holds every record of its range, because a backup refuses a store that was packed after the last tid of the dumps. A restore of the first dumps of a chain follows the same rule, with the last dump that it reads. A chain that began before a pack gives a store with more history than its source, and that store refuses the same undos as its source.
+
+**`zoe verify --backup`.** The check compares the watermark of the store with the watermark of the full dump:
+
+- A higher watermark is no difference, because a pack can follow the backup. A watermark after the last tid of the dumps is a difference: that pack changed history that the next dump must hold.
+- A lower watermark is a difference when the store holds no more transactions, records and text deltas up to the last tid of the full dump than the chain: the store lacks what the pack removed, and accepts an undo that needs it.
+- A lower watermark is no difference when the store holds more of them: a revert of the pack gave the history back.
+
+The watermark of the last dump needs no comparison of its own. The chain holds all the history after the watermark of the full dump, so the check already finds each record that the store lacks after its own watermark. A lower watermark there comes from a revert after the backup.
+
+**Versions.** A build that writes the version `0x06` refuses a dump of version `0x02`, `0x03`, `0x04` or `0x05` in `zoe backup` and `zoe restore`, with a message that asks for a new full dump in a new directory. The sealed form does not change: a sealed dump stays `ZOESDMP` `0x01` around a plain dump of version `0x06`.
+
+## Amendment (ZOE-424): a chain that a revert made incomplete
+
+Status: accepted. It changes no format: the watermark of the full dump tells what the backup needs.
+
+A pack with a retention window moves an unreachable object out of the records. A chain that starts during the window does not hold the object. A revert of the pack (ADR 0066, section 3) gives the object back to the store, but no later dump of the chain holds it, because it is at or before the last tid of the full dump. A restore of that chain gives a store without the object.
+
+**`zoe backup`.** The backup compares the watermark of the store with the watermark of the full dump. Only a revert lowers the watermark of a store. So a store with a lower watermark reverted a pack that ran before the full dump, and the chain does not hold what the revert gave back. The backup then fails with an error that names the backup directory and asks for a new full dump in a new directory. It writes nothing, and it fails also when the store has no transaction after the dumps. A chain that started before the pack holds the rows, and the watermark of its full dump is at or before the one that the revert gives back, so that chain goes on.
+
+**`zoe verify --backup`.** A pack after the revert can raise the watermark of the store again, and the backup then goes on. The check reads the whole chain, so it is the complete check. It counts the current records of the store at or before the last tid of the full dump that the chain lacks, and gives them on a line of their own, which says that the chain is incomplete. They stay no difference, so the exit code does not change.
+
+**A known limit.** The revert of a pack that removed nothing gives nothing back, and the chain lacks nothing. The backup refuses that chain too: the revert leaves no trace of the window in the store, and a dump holds no count of its rows. A new full dump costs less than a read of the whole chain in each backup after a revert.
+
+The rule of the restore stays: it takes the higher of the watermarks of the full dump and of the last dump. The refusal keeps `zoe backup` from a last dump with a lower watermark than the full dump, and the restore does not depend on that.

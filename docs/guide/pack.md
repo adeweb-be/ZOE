@@ -89,7 +89,7 @@ Write the boolean option of `zoe` with `=`: `--pack-gc false` is a usage error.
 
 An application can mark a revision of an object, so that no pack removes it. The mark has an owner, a name of 1 to 255 bytes, and a commit sets it or clears it, with the methods `keep_revision` and `release_revision` of the storage (see [Python API](../reference/python-api.md)). Through `zoe serve`, only the native client of `zoe.zeo.ClientStorage` has them.
 
-A pack that would remove a marked revision moves it aside, into the kept revisions, with its blob. `loadSerial` and `loadBlob` of that revision still give it. The current state, the history, the undo log and the iterator do not show it, as after a pack without marks. A mark keeps only its own revision and its blob, not the objects that it refers to.
+A pack that would remove a marked revision moves it aside, into the kept revisions, with its blob. `loadSerial` and `loadBlob` of that revision still give it, and `history` lists it. The current state, `loadBefore`, the undo log and the iterator do not show it, as after a pack without marks. A mark keeps only its own revision and its blob, not the objects that it refers to.
 
 After the mark is cleared, the next pack removes the kept revision and its blob file.
 
@@ -138,13 +138,16 @@ Reverted the pack of the store var/zoe at tid 0x040c7f8a35f72679. It gave back:
   deltas   0
   kept     0
   marks    0
+A chain of dumps that started after that pack does not hold these rows: its next zoe backup needs a new directory.
 ```
 
 The revert gives back the records, the transactions, the text deltas, the kept revisions and the marks that the pack removed, and the pack time of the pack before it. The commits after the pack stay. A second revert gives back the pack before, when its window is still open. The revert checks the window first, and changes nothing when the last pack has no open window, when a commit created again an object that the pack removed whole, or when a row or a blob file of the window is damaged or missing.
 
 A revert that stops, such as at a crash, leaves the store in a state that no other process opens: the message names `zoe pack --revert`. Run it again to finish the revert.
 
-`zoe verify` gives each window with its pack time, its close time, its state and its rows. A backup never holds a window, and a conversion to a `Data.fs` leaves the windows out and says so. After a revert, `zoe verify --backup` accepts the rows that came back, also when the chain of dumps started after the pack.
+`zoe verify` gives each window with its pack time, its close time, its state and its rows. A backup never holds a window, and a conversion to a `Data.fs` leaves the windows out and says so.
+
+A chain of dumps that started after the pack does not hold the rows that a revert gives back, so a restore of it gives a store without them. After the revert, the next `zoe backup` into its directory fails: write a new full dump into a new directory (see [A revert and the chain of dumps](backup-restore.md#a-revert-and-the-chain-of-dumps)). A chain that started before the pack holds the rows, and goes on.
 
 ## A stopped pack
 

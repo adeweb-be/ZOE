@@ -14,6 +14,7 @@ use zoe_core::{
 };
 
 use super::chain::chain;
+use super::dump::DumpReader;
 use super::restore::{Restored, restore_with};
 use crate::Error;
 use crate::compare::{RecordDiff, diff_records, txn_records};
@@ -33,6 +34,11 @@ pub struct BackupCheck {
     /// The differences between the dumps and the store, one per line. At
     /// most 100 lines, and a last line counts the others.
     pub differences: Vec<String>,
+    /// The current records of the store that the dumps lack, because a
+    /// revert of a pack gave them back after the first dump. They are no
+    /// difference. Above 0, the chain is incomplete: a restore gives a store
+    /// without them, and only a new full dump in a new directory holds them.
+    pub missing: u64,
 }
 
 /// Restore the dumps of the backup directory `dir` into a new directory in
@@ -68,7 +74,15 @@ pub struct BackupCheck {
 /// before the last tid of the first dump of the chain, a record, a
 /// transaction or a delta of the store that the chain lacks is no
 /// difference, and neither is a current record of the store that the
-/// chain lacks.
+/// chain lacks. `BackupCheck::missing` counts these current records, also
+/// after a later pack raised the pack watermark again.
+///
+/// The first dump lacks the history that a pack at or before its pack
+/// watermark removed. So a store with a lower pack watermark must hold a
+/// part of that history, which a revert of the pack gave back. A store
+/// that holds none of it is a difference: it accepts undos whose history
+/// is gone. Any other pack watermark up to the last tid of the dumps is no
+/// difference, because a pack or a revert can follow the backup.
 ///
 /// Each delta of the dumps must be the same in the store, unless the
 /// store lacks it and its tid is at or before the pack watermark: a pack
@@ -122,11 +136,18 @@ pub fn verify_backup_with<S: Borrow<Store>, E: From<Error>>(
     let checked = restore_with(dir, &copy, key)
         .map_err(E::from)
         .and_then(|restored| {
-            // The restore read the chain, so it has a first dump.
-            let first = chain(dir)
-                .map_err(E::from)?
-                .first()
-                .map_or(Tid::ZERO, |dump| dump.last);
+            // The restore read the chain, so it has a first dump. Its pack
+            // watermark comes early in the file.
+            let full = match chain(dir).map_err(E::from)?.first() {
+                Some(dump) => Full {
+                    last: dump.last,
+                    watermark: DumpReader::open(dump, key).map_err(E::from)?.watermark,
+                },
+                None => Full {
+                    last: Tid::ZERO,
+                    watermark: Tid::ZERO,
+                },
+            };
             let options = Options {
                 encryption_key: key.cloned(),
                 ..Options::default()
@@ -134,11 +155,12 @@ pub fn verify_backup_with<S: Borrow<Store>, E: From<Error>>(
             let opened =
                 Store::open_read_only_with(&copy, options).map_err(|e| E::from(Error::from(e)))?;
             let store = open()?;
-            let differences =
-                compare(store.borrow(), &opened, restored.last_tid, first).map_err(E::from)?;
+            let (differences, missing) =
+                compare(store.borrow(), &opened, restored.last_tid, full).map_err(E::from)?;
             Ok(BackupCheck {
                 restored,
                 differences,
+                missing,
             })
         });
     match fs::remove_dir_all(&copy) {
@@ -191,12 +213,28 @@ fn process_is_gone(pid: u32) -> bool {
     done != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
+/// The first dump of the chain, the full dump.
+#[derive(Clone, Copy)]
+struct Full {
+    /// Its last tid.
+    last: Tid,
+    /// Its pack watermark.
+    watermark: Tid,
+}
+
 /// Return the differences between `store` and the restored dumps `copy`,
-/// up to the last tid `last` of the dumps. `first` is the last tid of the
-/// first dump of the chain.
-fn compare(store: &Store, copy: &Store, last: Tid, first: Tid) -> Result<Vec<String>, Error> {
+/// up to the last tid `last` of the dumps, whose first dump is `full`, and
+/// the number of current records of `BackupCheck::missing`.
+fn compare(
+    store: &Store,
+    copy: &Store,
+    last: Tid,
+    full: Full,
+) -> Result<(Vec<String>, u64), Error> {
+    let first = full.last;
     let watermark = store.pack_watermark()?;
     let mut problems = Problems::default();
+    let mut missing = 0;
     let mut ours = store.iterator(None, Some(last))?.peekable();
     for dumped in copy.iterator(None, None)? {
         let dumped = dumped?;
@@ -232,8 +270,17 @@ fn compare(store: &Store, copy: &Store, last: Tid, first: Tid) -> Result<Vec<Str
             last.hex()
         ));
     } else {
-        compare_current(store, copy, last, (watermark, first), &mut problems)?;
+        missing = compare_current(store, copy, last, (watermark, first), &mut problems)?;
         compare_live_texts(store, copy, last, watermark, &mut problems)?;
+    }
+    if watermark < full.watermark && rows(store, first)? <= rows(copy, first)? {
+        problems.summary(format!(
+            "the pack watermark of the store is {}, before the pack watermark {} of the first \
+             dump, and the store holds no history before that pack that the dumps lack: it can \
+             accept an undo that the pack must refuse",
+            watermark.hex(),
+            full.watermark.hex()
+        ));
     }
 
     for name in copy.sequence_names()? {
@@ -254,7 +301,20 @@ fn compare(store: &Store, copy: &Store, last: Tid, first: Tid) -> Result<Vec<Str
     if store.last_transaction() == last {
         compare_durable(store, copy, &mut problems)?;
     }
-    Ok(problems.finish())
+    Ok((problems.finish(), missing))
+}
+
+/// Return the number of transactions, records and text deltas of `store` up
+/// to `last`. What does not read does not count: the comparison reports it.
+fn rows(store: &Store, last: Tid) -> Result<usize, Error> {
+    let mut rows = 0;
+    for txn in store.iterator(None, Some(last))?.flatten() {
+        rows += 1 + txn.records.len();
+        rows += store
+            .text_deltas_at(txn.tid)
+            .map_or(0, |deltas| deltas.len());
+    }
+    Ok(rows)
 }
 
 /// Compare the durable rows of `store` with those of `copy`. A difference
@@ -301,15 +361,16 @@ fn compare_durable(store: &Store, copy: &Store, problems: &mut Problems) -> Resu
 /// when its serial is at or before `watermark`: a pack removed it. A
 /// record that `store` has and `copy` lacks is no difference when its
 /// serial is at or before `first`, the last tid of the first dump: a
-/// revert gave it back.
+/// revert gave it back. Return the number of these records.
 fn compare_current(
     store: &Store,
     copy: &Store,
     last: Tid,
     (watermark, first): (Tid, Tid),
     problems: &mut Problems,
-) -> Result<(), Error> {
+) -> Result<u64, Error> {
     let before = Tid(last.0.saturating_add(1));
+    let mut missing = 0;
     let (mut ours, mut theirs) = (OidVersions::new(store), OidVersions::new(copy));
     let (mut mine, mut restored) = (ours.next_oid()?, theirs.next_oid()?);
     loop {
@@ -335,14 +396,18 @@ fn compare_current(
         let same = match (current_mine, current(copy, oid, before)?) {
             (a, b) if a == b => true,
             (None, Some((serial, _))) => serial <= watermark,
-            (Some((serial, _)), None) => serial <= first && lacks(copy, oid, serial)?,
+            (Some((serial, _)), None) => {
+                let reverted = serial <= first && lacks(copy, oid, serial)?;
+                missing += u64::from(reverted);
+                reverted
+            }
             _ => false,
         };
         if !same {
             problems.push(format!("{at}: the current record differs"));
         }
     }
-    Ok(())
+    Ok(missing)
 }
 
 /// Tell whether `store` has no record, not even a deletion, that `tid`

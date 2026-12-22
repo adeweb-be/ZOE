@@ -309,11 +309,11 @@ fn a_restore_refuses_a_dump_of_version_1() {
     let store = sample(&source);
     let full = backup(&store, &dumps).unwrap();
     drop(store);
-    // A dump of version 1 gets the refusal of an unknown version, 6.
+    // A dump of version 1 gets the refusal of an unknown version, 7.
     let path = full.dump.unwrap();
     let good = fs::read(&path).unwrap();
     let mut refusals = Vec::new();
-    for version in [1, 6] {
+    for version in [1, 7] {
         let mut bytes = good.clone();
         bytes[7] = version;
         let end = bytes.len() - HASH;
@@ -843,22 +843,57 @@ fn a_revert_of_a_pack_that_a_chain_started_after_is_no_difference() {
     assert_eq!(store.load_serial(Oid(1), Tid(150)).unwrap(), pickle(b"5"));
     let check = check_dumps(&store, &dumps, &scratch).unwrap();
     assert_eq!(check.differences, Vec::<String>::new());
+    // The chain lacks the current record of oid 1. The current record of
+    // oid 2 is a deletion.
+    assert_eq!(check.missing, 1);
 
-    // The chain goes on after the revert.
-    commit(&store, 300, &[W::Data(1, &pickle(b"7"))]);
-    backup(&store, &dumps).unwrap();
-    let check = check_dumps(&store, &dumps, &scratch).unwrap();
-    assert_eq!(check.differences, Vec::<String>::new());
-    assert_eq!(check.restored.last_tid, Tid(300));
+    // The chain does not go on after the revert, with nothing new and with
+    // a new commit.
+    let refused = || match backup(&store, &dumps) {
+        Err(Error::BackupReverted {
+            path,
+            dumps: packed,
+            watermark,
+        }) => assert_eq!(
+            (path, packed, watermark),
+            (dumps.clone(), Tid(200), Tid::ZERO)
+        ),
+        other => panic!("{other:?}"),
+    };
+    refused();
+    commit(&store, 300, &[W::Data(0, &pickle(b"root again"))]);
+    refused();
+    assert_eq!(dump_files(&dumps).len(), 1);
+
+    // A new full dump in a new directory holds what the revert gave back.
+    let (fresh, target) = (dir.join("fresh"), dir.join("target"));
+    backup(&store, &fresh).unwrap();
+    let check = check_dumps(&store, &fresh, &scratch).unwrap();
+    assert_eq!((check.differences, check.missing), (Vec::new(), 0));
     drop(store);
+    restore(&fresh, &target).unwrap();
+    let restored = Store::open(&target).unwrap();
+    assert_eq!(restored.load(Oid(1)).unwrap(), (pickle(b"6"), Tid(200)));
+    assert_eq!(
+        restored.load_serial(Oid(1), Tid(150)).unwrap(),
+        pickle(b"5")
+    );
+    drop(restored);
 
     // After the first dump, a transaction that the chain lacks still
-    // differs. A copy of the first dump goes on with another commit at
-    // 250 and the commit at 300.
+    // differs. The chain goes on with a copy of the first dump and a commit
+    // at 300. Another copy goes on with another commit at 250 and the
+    // commit at 300.
     let part = dir.join("part");
     fs::create_dir(&part).unwrap();
     let full = dump_files(&dumps).remove(0);
     fs::copy(&full, part.join(full.file_name().unwrap())).unwrap();
+    let next = dir.join("next");
+    restore(&part, &next).unwrap();
+    let next = Store::open(&next).unwrap();
+    commit(&next, 300, &[W::Data(1, &pickle(b"7"))]);
+    backup(&next, &dumps).unwrap();
+    drop(next);
     let other = dir.join("other");
     restore(&part, &other).unwrap();
     let other = Store::open(&other).unwrap();
@@ -873,6 +908,86 @@ fn a_revert_of_a_pack_that_a_chain_started_after_is_no_difference() {
     let five = "oid 0x0000000000000005 at 0x000000000000012c: the current record differs";
     assert!(text.contains(five), "{text}");
     drop(other);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_chain_that_started_before_a_pack_goes_on_after_its_revert() {
+    let dir = test_dir("backup-revert-before");
+    let (source, dumps, scratch) = (dir.join("source"), dir.join("dumps"), dir.join("scratch"));
+    let options = Options {
+        pack_retention: 7,
+        ..Options::default()
+    };
+    let store = Store::open_with(&source, options).unwrap();
+    // The root refers to no object, so the pack removes oid 1.
+    commit(
+        &store,
+        100,
+        &[W::Data(0, &pickle(b"root")), W::Data(1, &pickle(b"x"))],
+    );
+    commit(&store, 200, &[W::Data(0, &pickle(b"root 2"))]);
+    backup(&store, &dumps).unwrap();
+    store.pack(Tid(200)).unwrap();
+    assert!(store.load(Oid(1)).is_err());
+    commit(&store, 300, &[W::Data(0, &pickle(b"root 3"))]);
+    backup(&store, &dumps).unwrap();
+
+    store.pack_revert().unwrap();
+    assert_eq!(store.pack_watermark().unwrap(), Tid::ZERO);
+    assert_eq!(backup(&store, &dumps).unwrap().dump, None);
+    commit(&store, 400, &[W::Data(0, &pickle(b"root 4"))]);
+    backup(&store, &dumps).unwrap();
+    assert_eq!(dump_files(&dumps).len(), 3);
+    let check = check_dumps(&store, &dumps, &scratch).unwrap();
+    assert_eq!((check.differences, check.missing), (Vec::new(), 0));
+
+    let target = dir.join("target");
+    restore(&dumps, &target).unwrap();
+    let restored = Store::open(&target).unwrap();
+    assert_eq!(restored.load(Oid(1)).unwrap(), (pickle(b"x"), Tid(100)));
+    drop((store, restored));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_check_counts_what_a_chain_lacks_after_a_revert_and_one_more_pack() {
+    let dir = test_dir("backup-revert-pack");
+    let (source, dumps, scratch) = (dir.join("source"), dir.join("dumps"), dir.join("scratch"));
+    let options = |pack_gc| Options {
+        pack_gc,
+        pack_retention: 7,
+        ..Options::default()
+    };
+    let store = Store::open_with(&source, options(true)).unwrap();
+    // The root refers to no object, so the pack removes oids 1 and 2.
+    commit(
+        &store,
+        100,
+        &[
+            W::Data(0, &pickle(b"root")),
+            W::Data(1, &pickle(b"x")),
+            W::Data(2, &pickle(b"y")),
+        ],
+    );
+    commit(&store, 200, &[W::Data(1, &pickle(b"x again"))]);
+    store.pack(Tid(200)).unwrap();
+    backup(&store, &dumps).unwrap();
+    store.pack_revert().unwrap();
+    drop(store);
+
+    // The next pack keeps oids 1 and 2, and raises the watermark to the one
+    // of the first dump. So the backup goes on, and the check finds what
+    // the chain lacks.
+    let store = Store::open_with(&source, options(false)).unwrap();
+    store.pack(Tid(200)).unwrap();
+    assert_eq!(store.pack_watermark().unwrap(), Tid(200));
+    commit(&store, 300, &[W::Data(0, &pickle(b"root again"))]);
+    backup(&store, &dumps).unwrap();
+    let check = check_dumps(&store, &dumps, &scratch).unwrap();
+    assert_eq!(check.differences, Vec::<String>::new());
+    assert_eq!(check.missing, 2);
+    drop(store);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1405,6 +1520,42 @@ fn a_restore_refuses_a_dump_of_version_3() {
         "{error}"
     );
     assert!(!target.exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_restore_refuses_a_dump_whose_pack_watermark_breaks_the_layout() {
+    let dir = test_dir("backup-watermark-entry");
+    let (source, dumps, target) = (dir.join("store"), dir.join("dumps"), dir.join("target"));
+    let store = sample(&source);
+    let full = backup(&store, &dumps).unwrap();
+    drop(store);
+    let path = full.dump.unwrap();
+    let good = fs::read(&path).unwrap();
+    // The first entry of a store that was never packed: the tid 0.
+    assert_eq!(good[HEADER..HEADER + 9], [b'W', 0, 0, 0, 0, 0, 0, 0, 0]);
+    let mut second = good.clone();
+    second.splice(HEADER..HEADER, good[HEADER..HEADER + 9].iter().copied());
+    let mut after = good.clone();
+    after[HEADER + 8] = 201;
+    let mut missing = good.clone();
+    missing.drain(HEADER..HEADER + 9);
+    for (mut bytes, part) in [
+        (second, "an unexpected tag 0x57 at offset 33"),
+        (after, "0x00000000000000c9 is after tid 0x00000000000000c8"),
+        (missing, "not the pack watermark"),
+    ] {
+        let end = bytes.len() - HASH;
+        let hash = blake3::hash(&bytes[..end]);
+        bytes[end..].copy_from_slice(hash.as_bytes());
+        fs::write(&path, bytes).unwrap();
+        let error = restore(&dumps, &target).unwrap_err();
+        assert!(
+            matches!(&error, Error::Dump { reason, .. } if reason.contains(part)),
+            "{part}: {error}"
+        );
+        assert_nothing_at(&target);
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 

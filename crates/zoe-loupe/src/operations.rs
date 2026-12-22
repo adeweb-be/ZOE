@@ -608,7 +608,7 @@ pub fn dump(folder: &Folder, dir: &Path, confirm: &str) -> Result<Dumped> {
 }
 
 /// The comparison of the dumps of a backup directory with the store, as
-/// `zoe verify --backup --format json` gives it.
+/// `zoe verify --backup --format json` gives it, with the verdict `same`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct BackupState {
     /// The dump files that the copy restored.
@@ -632,9 +632,16 @@ pub struct BackupState {
     pub marks: u64,
     /// The kept revisions of the copy.
     pub kept: u64,
-    /// Each difference between the copy and the store. An empty list
-    /// means that the dumps restore the store up to their last tid.
+    /// Each difference between the copy and the store.
     pub differences: Vec<String>,
+    /// The current records of the store that the dumps lack, because a
+    /// revert of a pack gave them back. They are no difference. Above 0,
+    /// the chain is incomplete: only a new full dump in a new directory
+    /// holds them.
+    pub missing: u64,
+    /// True when the dumps restore the store up to their last tid: there
+    /// is no difference, and the dumps lack no current record.
+    pub same: bool,
 }
 
 impl From<BackupCheck> for BackupState {
@@ -651,7 +658,9 @@ impl From<BackupCheck> for BackupState {
             deltas: restored.deltas,
             marks: restored.marks,
             kept: restored.kept,
+            same: check.differences.is_empty() && check.missing == 0,
             differences: check.differences,
+            missing: check.missing,
         }
     }
 }
