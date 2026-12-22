@@ -46,6 +46,7 @@ What the table leaves out:
 - **`getTid`** gives the serial of the record that the reads of the connection see. It fails with `POSKeyError` for an oid without a record or whose record is a deletion.
 - **`history`** gives the maps of FileStorage, newest first. A bad oid fails with `POSKeyError`, and a size that is not an int with `TypeError`.
 - **`record_iternext`** past the last object fails with `ValueError`.
+- **The extension of `tpc_begin`** is a msgpack map. The store keeps its pickle in protocol 3, or empty bytes for an empty map, as `zoe.Storage` stores it. Another value than a map or nil is an error of `tpc_begin`.
 - **An error of `tpc_begin`** fails the vote, and the connection stays open. A stock server closes the connection.
 - **A nil serial** in `storea` and `storeBlobEnd` is the serial of a new object. When the oid has a record, the vote fails with `ConflictError`.
 - **The second vote.** The transaction keeps its locks after a first vote that lists conflicts. A stock server releases its lock there. The second vote checks every serial again, and returns `[]` or fails.

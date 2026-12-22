@@ -217,7 +217,7 @@ zoe serve: cannot listen on 127.0.0.1:8100: Address already in use (os error 98)
 WARN zoe_server::serve::failures: accept failed: Too many open files (os error 24) port="zeo" failures=9
 ```
 
-**Cause.** The server reached its limit of open files. Each connection takes one descriptor, and a Zope process on the native client opens several. The new connections wait, and the server tries again after 1 second at most. A commit that must open a file, such as one with a blob, can fail at the limit.
+**Cause.** The server reached its limit of open files. Each connection takes one descriptor, and a Zope process on the native client opens several. The new connections wait. The server tries again after 100 ms, then after a time that doubles with each failure, up to 1 second. A commit that must open a file, such as one with a blob, can fail at the limit.
 
 **Fix.** The server raises its soft limit to the hard limit at its start, and logs the result as `the limit of open files`. Raise the hard limit to 65,536 or more: `LimitNOFILE=` in the systemd unit, `minfds` in the section `[supervisord]` of supervisor (see [Deploy on a host](deploy-host.md#the-limit-of-open-files)), or the container runtime of the node (see [Deploy on Kubernetes](deploy-kubernetes.md#how-the-pod-runs)). Then restart the server. When the log also holds `too many connections that did not register`, look for the peers that connect and send nothing: limit the ZEO port to the hosts of the instances.
 
