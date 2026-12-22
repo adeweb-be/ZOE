@@ -68,6 +68,10 @@ impl Changed {
     /// Tells if a query of `plan` with the rows `columns` reads a changed
     /// structure: the rows, an index of a clause or of the sort, or the
     /// table for a reply with rows.
+    ///
+    /// The index `portal_type`, which a vector clause reads for the cut of
+    /// a passage, does not count. An old type gives another cut of the same
+    /// live text, and no other path answers a vector clause.
     pub fn needed_by(&self, plan: &Plan, columns: &Columns) -> bool {
         self.rows
             || (self.table && columns.cols.is_some())
