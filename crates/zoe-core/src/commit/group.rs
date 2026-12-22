@@ -418,10 +418,11 @@ const KV_OP_FIXED: u64 = 1 + 2 + 4 + format::HEADER_LEN as u64 + 64;
 
 /// Return the plan of the batch of `members` (ADR 0056, section 4): its
 /// pickle bytes, the bytes of its large records and its size in the
-/// backlog, from the lengths that the index of the staging holds. A frame
-/// is never longer than its pickle and its header, so the estimate is
-/// never below the size. `previous` is the last tid of the store before
-/// the batch.
+/// backlog, from the lengths that the index of the staging holds. A plain
+/// frame is never longer than its pickle and its header, so the estimate
+/// of a plain store is never below the size. On an encrypted store, each
+/// seal adds bytes that the estimate does not count. `previous` is the last
+/// tid of the store before the batch.
 fn plan(
     store: &Store,
     members: &[(Member, Result<Finished>)],

@@ -346,7 +346,9 @@ impl ForkBackend {
     /// asks if the overlay holds it, then reads the rows. The rows of the
     /// base are then the rows of the fork at the time of the question. The
     /// generation of a durable namespace, read after its rows, tells if
-    /// they are its rows at F.
+    /// they are its rows at F. Two calls of one scan can give rows of the
+    /// base, then rows of the overlay: the first write of the fork came
+    /// between them.
     fn level_rows(
         &self,
         flavour: Flavour,

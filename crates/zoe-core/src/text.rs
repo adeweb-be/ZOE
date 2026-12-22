@@ -234,6 +234,9 @@ pub(crate) fn catalog_of(key: &[u8]) -> Oid {
 /// that tid read nothing from the store. The struct keeps at most
 /// `CLEAR_NONE` negative entries, and drops them all past that bound. A
 /// commit with a clear delta of an index drops its negative entry.
+///
+/// A list can hold a clear delta that a pack removed. The pack also
+/// removed each text delta before it, so a read gives the same text.
 #[derive(Default)]
 pub(crate) struct Clears {
     inner: Mutex<ClearsInner>,
