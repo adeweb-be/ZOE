@@ -73,6 +73,26 @@ A `Data.fs` has no place for the marks and the kept revisions either (ADR 0066, 
 
 A `Data.fs` has no place for the retention windows either. With `--to-data-fs`, the command leaves them out and never fails for them: its report counts them on the line `left out`, and a warning goes to stderr, because `zoe pack --revert` cannot give back a pack of the copy.
 
+A `Data.fs` has no place for the KV namespaces, the vectors, the derivations and the sequences either. With `--to-data-fs`, the command leaves them out: its report counts the keys of the durable namespaces and the vectors, each on a line `left out` with a warning on stderr, and it does not count the ephemeral keys, the derivations and the sequences. A moved registry of `zoe.plone` is a namespace that fails the command (see `--force`).
+
+The report describes the source: the lines `transactions`, `records`, `blobs` and `last tid`. `copied` counts the transactions that this run copied. The line `problems` gives the number of problems. One line for each kind of problem follows, with its count, then the problems: first those of the whole source, then at most 100 others, and a line that counts the rest.
+
+| Kind | Problem |
+| --- | --- |
+| `stops before the end of the file` | The `Data.fs` ends inside a transaction or in bytes that are no transaction. The conversion stops there. |
+| `no blob directory` | The `Data.fs` has blob records, and the command got no `--data-fs-blob-dir`. This is one problem, whatever the number of blob records. |
+| `missing transactions` | One side has a transaction that the other side does not have. |
+| `users, descriptions or extensions that differ` | The metadata of a transaction differs. |
+| `missing records` | One side of a transaction has a record that the other side does not have. |
+| `records that differ` | A pickle differs. |
+| `missing blob files` | The blob directory of the `Data.fs` has no file for a blob record. |
+| `blobs that the store does not have` | The store has no blob for a blob record of the `Data.fs`. |
+| `blobs that differ` | The size or the bytes of a blob differ. |
+| `blobs that the store does not read` | A blob file of the store is missing, or fails its check. |
+| `failed reads of the store` | The store does not read its transactions. |
+
+With `--to-data-fs`, the report lists only the blobs that the store does not read: the command does not write them, keeps the new `Data.fs` and exits with 1. Each other difference fails the command with no report. The message on stderr lists the differences, and an existing `Data.fs` stays as it was.
+
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. With `--from-data-fs`, the command creates the store when it does not exist. With `--to-data-fs`, the store must exist. |
@@ -82,7 +102,7 @@ A `Data.fs` has no place for the retention windows either. With `--to-data-fs`, 
 | `--data-fs-blob-dir DIR` | `ZOE_DATA_FS_BLOB_DIR` | none | The blob directory of the `Data.fs`. A conversion from a `Data.fs` without it copies no blob, and its report counts the blob records as a problem. |
 | `--encryption-key-file PATH` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds the wrapping key of the store (see [Keys of an encrypted store](#keys-of-an-encrypted-store)). With `--from-data-fs`, a new store with a key is encrypted. With `--to-data-fs`, the `Data.fs` is plain. |
 | `--encryption-key-command COMMAND` | `ZOE_ENCRYPTION_KEY_COMMAND` | none | A command that prints the wrapping key of the store. It does not go with `--encryption-key-file`. |
-| `--force[=BOOL]` | `ZOE_FORCE` | `false` | With `--to-data-fs`, convert a store that holds a moved registry of `zoe.plone` (ADR 0043, part B) or records of the classes of `zoe.plone`, and write a warning that names each registry and each class. Without it, the command refuses such a store and writes nothing: a `Data.fs` holds no namespace, and a client without `zoedb` loads these records as broken objects. `--force=false` refuses also when the twin forces. It has no effect with `--from-data-fs`. |
+| `--force[=BOOL]` | `ZOE_FORCE` | `false` | With `--to-data-fs`, convert a store that holds a moved registry of `zoe.plone` (ADR 0043, part B) or records of the classes of `zoe.plone`, and write a warning that names each registry and each class, on stderr and in the report. Without it, the command refuses such a store and writes nothing: a `Data.fs` holds no namespace, and a client without `zoedb` loads these records as broken objects. The message names each registry by its oid and its namespace, and each class with its count, its first five oids and its way back (see [Guards](../guide/convert.md#guards)). `--force=false` refuses also when the twin forces. It has no effect with `--from-data-fs`. |
 
 ## `zoe pack`
 
@@ -314,12 +334,29 @@ On a fork (ADR 0063), the check reads the overlay and the base as of the fork ti
 | --- | --- | --- | --- |
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. |
 | `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store. A store with blobs whose blob directory has no layout file fails the command before the check. |
-| `--format FORMAT` | `ZOE_FORMAT` | `text` | The format of the report: `text`, lines for a person, or `json`, one JSON document for a program, with oids and tids as integers. The key `format` gives the format name of the store, `ZOE format 6`, and each declaration of `ZOE format 5` and `ZOE format 6` that it holds, `{name, held: [{name, kind, mechanism}]}` (ADR 0067, ADR 0071). The key `vectors` gives, for each catalog and model, `{catalog, model, texts, passages, bytes, dimension, encoding}` (ADR 0071, section 9); a row of `vectors` that does not read, or whose delta is missing, is a finding of `checksums`, named by its key. |
+| `--format FORMAT` | `ZOE_FORMAT` | `text` | The format of the report: `text`, lines for a person, or `json`, one JSON document for a program, with oids and tids as integers. The table below gives its keys. |
 | `--classes FILE` | `ZOE_CLASSES` | none | A file of the classes that the application provides, one `module.name` on each line. A class of the store that the file does not name is a finding. It does not go with `--backup`. |
 | `--backup DIR` | `ZOE_BACKUP` | none | Compare the dumps of this backup directory with the store, in place of the check of the store. The command restores the dumps into a copy, opens the store read-only, compares the copy with the store up to the last tid of the dumps, and removes the copy. A difference is a finding. The comparison covers the text deltas and the live text of each document at the last tid of the dumps; a delta that a pack removed at or before the pack watermark is no difference, and a difference of a delta names the catalog, the index, the rid and the tid, never the text. A store that lost the time of the last pack of the dumps is a finding; a later pack at or before the last tid of the dumps, or a revert of a pack, is not. |
 | `--scratch SCRATCH` | `ZOE_SCRATCH` | the temporary directory, `TMPDIR` | The directory of the copy of `--backup`, on a filesystem with room for the whole store. It needs `--backup`. The command removes the copy at the end, also when the check fails. |
 | `--encryption-key-file PATH` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds the wrapping key of an encrypted store (see [Keys of an encrypted store](#keys-of-an-encrypted-store)). The check decodes the pickles, so it needs the key. |
 | `--encryption-key-command COMMAND` | `ZOE_ENCRYPTION_KEY_COMMAND` | none | A command that prints the wrapping key of the store. It does not go with `--encryption-key-file`. |
+
+The JSON report without `--backup` has these keys, and the keys that the paragraphs above name.
+
+| Key | Value |
+| --- | --- |
+| `checksums` | The rows that do not read: `[{oid, tid, error}]`. `oid` and `tid` are null when the row has none. |
+| `blobs` | The blob files that are missing or damaged: `[{oid, tid, error}]`. |
+| `references` | The references to an object without a current record: `[{oid, tid, missing}]`. `oid` and `tid` name the record that holds the reference, and `missing` is the oid of its target. |
+| `pickles` | The current records whose references do not read: `[{oid, tid, error}]`. |
+| `classes` | The number of current records of each class: `{class: count}`. |
+| `unknown_classes` | The classes that the file of `--classes` does not name. |
+| `object_count` | The object count that the store keeps, or null when it keeps none. |
+| `count` | `{stored, counted}` when the object count differs from the number of oids that have a record, else null. |
+| `log` | `{tid, error}` for a damaged write-ahead log, else null. The check then reads the tables alone. |
+| `namespaces` | `{ephemeral_keys, durable_keys, expired_keys}`. `expired_keys` counts the ephemeral keys that expired and that the store did not remove yet. |
+| `format` | `{name, held: [{name, kind, mechanism}]}`: the format name of the store, `ZOE format 6`, and each declaration of `ZOE format 5` and `ZOE format 6` that it holds, of the kind `row`, `marker` or `table` (ADR 0067, ADR 0071). |
+| `vectors` | For each catalog and model, `{catalog, model, texts, passages, bytes, dimension, encoding}` (ADR 0071, section 9). `encoding` is `f32`, `f16` or `i8`, or two names joined by `+` while a model holds two. A row of `vectors` that does not read, or whose delta is missing or is not a text, is a finding of `checksums`: it has the tid of the delta and no oid, and names the row by its key, never a text or a component. |
 
 ## `zoe scrub`
 
@@ -351,7 +388,7 @@ The command reads the current record of each object. In each record, it renames 
 
 A record that names an old class in a form that the rename does not change stays as it is, and the report lists it: a class inside a construct that the pickle layer keeps opaque, such as the arguments of a `__reduce__`, and a class written as a pair of strings in place of a class. A record that names an old class and does not decode stays as it is too, and the report lists it. The command renames the other records, then exits with 1.
 
-A rename opens the store for writes, so a store that `zoe serve` or another process holds fails with 1 and nothing changes. A dry run opens the store read-only, and takes its lock too. A second run with the same map finds nothing to change and exits with 0.
+A rename opens the store for writes, so a store that `zoe serve` or another process holds fails with 1 and nothing changes. A dry run opens the store read-only, and takes its lock too. A second run with the same map finds nothing to change. It exits with 0, or with 1 while the store holds a record that the command cannot change.
 
 The report gives the current records that the command read, the records that it rewrote, the transactions, the records that it cannot change and those that do not decode, then a line for each class of the map. `records` counts the changed records of the class, `states` the changed records that hold the class in their state, `references` the class hints of the class that changed, and `unchanged` the records that name the class and stay as they are. A list of these records follows, by oid and tid. The report holds class names, oids and counts, never pickle bytes.
 
@@ -381,9 +418,23 @@ Renamed the classes of the map classes.map in the store var/zoe:
 Write the current records of one class of a store as one Parquet file, with one column for each attribute that you name (F25). The command reads the records with zoe-pickle and runs no Python. Only the `zoe` binary has it.
 
 - The file has the columns `oid` and `tid`, the serial of the record, both unsigned 64-bit integers, then one column for each attribute, in the order of the command line. It holds one row for each current record of the class: no other class and no other attribute.
-- Each column has one type. A column of bools, ints that fit 64 bits, floats, strs or bytes values has that type. A column of naive `datetime` values is a timestamp; a column of aware `datetime` values or Zope `DateTime` values is a timestamp adjusted to UTC. A column of persistent references holds the oid of each target, as an unsigned 64-bit integer. Each other value, such as a list, and each value of a column whose values have several types, is text: the JSON of Loupe for that value. `None` and a missing attribute are null. The specification ("`zoe export`") gives the table of the types.
-- The command opens the store read-only, as Loupe does, and holds its lock until it ends. A damaged write-ahead log fails the command. A record that does not decode is no row: the command writes the file without it, counts it on the line `not decoded`, and fails with 1.
+- Each column has one type, from the values of all its rows (see the table below). `None` and a missing attribute are null. The command never changes a value to fit the type of its column.
+- The command opens the store read-only, as Loupe does, and holds its lock until it ends. A damaged write-ahead log fails the command, so an export never misses a commit. A record that does not decode, whose state is not a dict, or whose JSON does not hold the value of a `json (text)` column, is no row: the command writes the file without it, counts it on the line `not decoded`, and fails with 1. A record whose class does not decode counts too.
 - The report names the class, the store, the tid of the view, the file, the counts and the type of each column, never a value.
+
+| Values of the column | Type in the file | In the report |
+| --- | --- | --- |
+| `bool` | `BOOLEAN` | `boolean` |
+| `int` that fits 64 bits | `INT64` | `int64` |
+| `float` | `DOUBLE` | `double` |
+| `str` | `BYTE_ARRAY`, logical type `STRING` | `text` |
+| `bytes` | `BYTE_ARRAY` | `bytes` |
+| naive `datetime` | `INT64`, logical type `TIMESTAMP` in microseconds, not adjusted to UTC | `timestamp (naive)` |
+| Zope `DateTime`, and `datetime` whose zone is a `datetime.timezone`, `pytz.utc` or a zone that `pytz` localized | `INT64`, logical type `TIMESTAMP` in microseconds, adjusted to UTC | `timestamp (UTC)` |
+| persistent reference | `INT64`, logical type unsigned 64-bit integer: the oid of the target | `reference (uint64)` |
+| any other value, such as a list, a dict or a `datetime` with another zone; values of several kinds; no value | `BYTE_ARRAY`, logical type `STRING`: the JSON of Loupe for each value | `json (text)` |
+
+The JSON of Loupe has limits: it cuts a text that takes more than 65,536 bytes, and a value that is too deep or too large is `{"$elided": ...}`.
 
 ```text
 zoe export --parquet var/items.parquet --path var/zoe --class my.module.Item --attribute title,count,modified
