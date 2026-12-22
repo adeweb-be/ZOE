@@ -2,14 +2,14 @@
 //! `zoe verify --backup` (ADR 0071, section 10; the amendment of ADR 0030;
 //! N15).
 //!
-//! A dump of version 5 carries the vectors of the text deltas of each
+//! A dump of version 6 carries the vectors of the text deltas of each
 //! transaction after its deltas: the entry `V`, with the payload of each
 //! row byte for byte. A restore puts them back, through a full dump and an
 //! incremental dump, so each vector of the dumps reads the same in the new
 //! store. A vector that a put writes after the dump of its transaction is
 //! in no dump. A restore into an encrypted store leaves the vectors out
 //! and counts them. A sealed dump keeps its form, `ZOESDMP` `0x01`, around
-//! a plain dump of version 5. `zoe verify --backup` finds a vector that
+//! a plain dump of version 6. `zoe verify --backup` finds a vector that
 //! differs and names it without a text or a component. It finds no
 //! difference for a vector that a pack removed with its delta, nor for the
 //! other passages of a text that the follower embedded again. `zoe backup`
@@ -385,7 +385,7 @@ fn a_sealed_dump_keeps_its_form_around_a_plain_dump_of_version_5() {
         .expect("the sealed dump opens with its key");
     let mut plain = Vec::new();
     sealed.read_to_end(&mut plain).unwrap();
-    assert_eq!(&plain[..8], b"ZOEDUMP\x05", "the plain dump inside");
+    assert_eq!(&plain[..8], b"ZOEDUMP\x06", "the plain dump inside");
 
     let output = restore(&dumps, &target, Some(&key));
     assert_exit(&output, 0, "a restore of sealed dumps");
@@ -497,7 +497,7 @@ fn verify_finds_no_difference_for_a_vector_that_a_pack_removed() {
 /// commands read it before the hash of the file.
 fn make_version_4(path: &Path) {
     let mut bytes = std::fs::read(path).unwrap();
-    assert_eq!(&bytes[..8], b"ZOEDUMP\x05");
+    assert_eq!(&bytes[..8], b"ZOEDUMP\x06");
     bytes[7] = 4;
     std::fs::write(path, bytes).unwrap();
 }
