@@ -11,8 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 use pyo3::prelude::*;
-use zoe_client::lock;
-use zoe_core::{Oid, Store, ZoeError};
+use zoe_core::{Oid, Store, ZoeError, lock};
 
 use super::conflicts::Notes;
 use super::{Owned, SetOnDrop, SharedTxn, StoreRef};

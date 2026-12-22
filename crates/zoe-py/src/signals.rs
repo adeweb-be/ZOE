@@ -33,7 +33,7 @@ use pyo3::types::PyDict;
 use signal_hook::consts::{SIGHUP, SIGTERM};
 use signal_hook::iterator::{Handle, Signals};
 use signal_hook::low_level::emulate_default_handler;
-use zoe_client::lock;
+use zoe_core::lock;
 
 use crate::logs;
 use crate::storage::{Shared, StoreRef};

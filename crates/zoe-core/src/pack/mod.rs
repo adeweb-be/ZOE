@@ -165,7 +165,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Bound::{Excluded, Included, Unbounded};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use zoe_pickle::{PersistentId, decode_class_name, persistent_ids};
@@ -176,6 +176,7 @@ use crate::error::{Result, ZoeError};
 use crate::format::text as keys;
 use crate::format::window::WindowHeader;
 use crate::kv::millis;
+use crate::lock;
 use crate::mark::Keeping;
 use crate::store::Store;
 use crate::types::{Oid, Tid};
@@ -527,11 +528,6 @@ impl PackState {
 /// and `deltas` deltas.
 fn batch_span(records: usize, deltas: usize) -> tracing::Span {
     tracing::info_span!("pack_batch", records, deltas)
-}
-
-/// Lock `mutex`. A panic of another thread does not hide the state.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Stops the notes of the finishes when the pack ends, also on an error.

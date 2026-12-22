@@ -64,10 +64,7 @@ pub(super) fn log(py: Python<'_>, lines: &Lines) {
     if lines.is_empty() {
         return;
     }
-    let Ok(logger) = py
-        .import("logging")
-        .and_then(|logging| logging.call_method1("getLogger", ("zoe.vectors",)))
-    else {
+    let Ok(logger) = logs::get_logger(py, "zoe.vectors") else {
         return;
     };
     for (level, text) in lines {

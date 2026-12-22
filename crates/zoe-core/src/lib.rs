@@ -39,8 +39,11 @@ mod wal;
 pub mod worker;
 
 pub use backend::{BlobRecord, Bytes, Record, RecordEncoding, TxnMeta, TxnStatus};
-pub use blob::{BlobFile, BlobReader, CheckedBlob};
-pub use clock::{Clock, SystemClock, Waiter, civil_from_days, civil_from_tid, timestamp};
+pub use blob::{BlobFile, BlobReader, CheckedBlob, fill};
+pub use clock::{
+    Clock, SystemClock, Waiter, civil_from_days, civil_from_tid, days_from_civil, tid_seconds,
+    timestamp,
+};
 pub use commit::{Encoded, Finished, IntentLocks, Observer, Txn};
 pub use derivation::{DerivationCheck, DerivationFinding, Derived, KindTotals, LIST_LIMIT};
 pub use error::{Result, ZoeError};
@@ -79,7 +82,7 @@ pub use vectors::{
 
 /// Lock `mutex`. A thread that panicked while it held the mutex does not
 /// stop the others: they take the data as that thread left it.
-pub(crate) fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

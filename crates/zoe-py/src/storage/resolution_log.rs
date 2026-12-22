@@ -9,10 +9,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use pyo3::prelude::*;
-use zoe_client::lock;
+use zoe_core::lock;
 use zoe_server::conflicts::private_append;
 
 use super::SharedTxn;
+use crate::logs;
 
 /// The resolution log of ADR 0042: a file of JSON lines, one for each
 /// result of tier 1 in a vote. It is opened in append mode, each vote
@@ -82,9 +83,7 @@ impl ResolutionLog {
 pub(super) fn warn_log_failure(py: Python<'_>, error: &str) {
     let message =
         format!("a write of the resolution log failed; later failures are not logged: {error}");
-    let logged = py
-        .import("logging")
-        .and_then(|logging| logging.call_method1("getLogger", ("zoe.storage",)))
+    let logged = logs::get_logger(py, "zoe.storage")
         .and_then(|logger| logger.call_method1("warning", (message,)));
     if let Err(error) = logged {
         error.write_unraisable(py, None);

@@ -12,8 +12,8 @@ use pyo3::gc::PyVisit;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
 use tokio::runtime::Runtime;
-use zoe_client::{Error, PoolTransaction, Turn, lock, traced};
-use zoe_core::{Oid, Tid};
+use zoe_client::{Error, PoolTransaction, Turn, traced};
+use zoe_core::{Oid, Tid, lock};
 
 use super::convert::{blob_error, client_error};
 use super::{check_process, this_process, traceparent};
