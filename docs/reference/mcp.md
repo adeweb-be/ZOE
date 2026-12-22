@@ -92,13 +92,13 @@ A client that subscribes to the resource gets `notifications/resources/updated` 
 
 ## Inside zoe serve
 
-`zoe serve --mcp-listen HOST:PORT` serves the tools, the prompts and the tail resource over MCP with streamable HTTP, at the path `/mcp`. Another path gets 404. The command writes the line `mcp <address>` to stdout, after the line `admin`, so a port of 0 gives a free port.
+`zoe serve --mcp-listen HOST:PORT` serves the tools, the prompts and the tail resource over MCP with streamable HTTP, at the path `/mcp`. Another path gets 404. The command writes the line `mcp <address>` to stdout, after the line `admin`, so a port of 0 gives a free port. The port binds before the stores open: a port that does not bind fails the start, and the server creates no store.
 
 - The tools read the stores that the server holds open. They take no lock of the store and no mutex of the invalidations, so no commit waits for a lock that a tool holds. They run on the threads that the ZEO port also takes for its transactions and its reads. At most 4 tools, prompts and reads of the tail run at once, for all the sessions together, and a call past them waits for its turn without a thread, so the tools never fill the threads that the commits need. Their reads still share the disk and the processor with the ZEO clients.
 - With one storage, the tools and the prompts take the arguments of `zoe mcp`. With several, each takes the argument `storage` too. A tool call without it, or with a name that the server does not serve, is a tool error. A prompt without it is the JSON-RPC error -32602.
 - The listener speaks TLS with `--tls-cert` and `--tls-key`, and checks the client certificates as the ZEO port does. A certificate of `--tls-read-only-client-ca` gets the same tools: no tool writes the store.
 - An address that is not loopback needs `--tls-cert` and `--tls-client-ca`, because the tools give decoded object state. Without them, `zoe serve` exits with 2 and creates no store.
-- On a loopback address, the listener takes only a `Host` header of a loopback name (`localhost`, `127.0.0.1`, `::1`).
+- On a loopback address, the listener takes only a `Host` header of a loopback name (`localhost`, `127.0.0.1`, `::1`), against DNS rebinding. On another address, the client certificate guards the listener, and it takes any `Host` header.
 - At most 64 sessions run at once. An `initialize` past them fails. A session with no request and no message for 5 minutes ends, and its client opens a new one. A subscription to the tail pings its client every 75 seconds, and ends when the client does not answer within 75 seconds, so the session of a client that went away ends too.
 - At most 256 connections are open at once. A client past them waits until a connection closes. A client of MCP 2026-07-28 or later sends its requests without a session, so it takes a connection but no session.
 - A stop ends the sessions. A call that did not start fails. The stop waits for the calls that run until the end of `--shutdown-timeout`, and the server logs a warning when one still runs then: the store that it reads does not close cleanly.
