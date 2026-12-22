@@ -70,7 +70,7 @@ A reader refuses a file that breaks a rule, a blob that does not match its hash,
 - A damaged store stops every backup until it is repaired.
 - A backup holds one transaction and a 64 KiB blob buffer in memory. A restore holds one record and the same buffer. A blob of 200 MB took 12 MB of memory to back up and restore.
 - The dumps hold no `next_oid`. A restored store gives new oids above every oid of the dumps.
-- `zoe backup` takes the lock of the store, so it cannot back up a store that a server holds. It takes no blob directory option.
+- `zoe backup` takes the lock of the store, so it cannot back up a store that a server holds. It takes no blob directory option. Amendment (ZOE-503): it takes the blob directory of the store with `--blob-dir`.
 - No FileStorage tool reads a dump.
 
 ## Alternatives

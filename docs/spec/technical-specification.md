@@ -752,7 +752,8 @@ The server is a single static binary with no Python inside and no Plone eggs bes
 - the stacks of the threads;
 - for each connection, its decoded calls, its replies and its hub queue, which has no bound in bytes;
 - for each open transaction, about three times `staging-memory`;
-- for each store with a registered catalog, the mirrors (`catalog-memory`), the text indexes, the vector indexes (`vector-memory`) and the answer cache (`mcp-answers-memory`).
+- for each store with a registered catalog, the mirrors (`catalog-memory`), the text indexes and the vector indexes (`vector-memory`);
+- for each storage of the MCP listener, with `mcp-principal`, the answer cache (`mcp-answers-memory`).
 
 The guide gives [the numbers](../guide/deploy-host.md#the-memory-of-the-server). `crates/zoe-server/tests/large_store.rs` checks N6 and N7.
 

@@ -40,8 +40,10 @@
 //!
 //! The thread that begins a transaction drives it: `store`, the blob
 //! stores, `delete`, `restore`, the blob restores, `check_current_serial`,
-//! `vote` and `vote_resolving` from another thread fail with
-//! `WrongThread`. `finish` and `abort` work from any thread.
+//! `undo`, `vote`, `vote_resolving`, and each call that stages a write of a
+//! namespace, of the text index, of the outbox or of a mark, from another
+//! thread fail with `WrongThread`. `finish` and `abort` work from any
+//! thread.
 //!
 //! `store_blob` stages a record with a synced blob file. `store_blob_at`
 //! takes the blob file by its path in the blob temporary directory, by

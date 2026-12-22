@@ -76,7 +76,7 @@ The memory of the server does not grow with the size of its stores, except by ab
 | store with a registered catalog | the catalog mirrors | `catalog-memory`, 2 GiB by default. Near its end, the build of a mirror takes about 1.6 to 2 times the bytes of `zoe_catalog_mirror_bytes` |
 | catalog with a text index | the writer and the maps of the documents | 256 MiB, and about 12 MB for 1,000,000 documents. The mode `compat` adds about 4 MB for each index |
 | store with a registered catalog | the vector indexes, with their builds | `vector-memory`, 2 GiB by default |
-| store with a registered catalog | the [answer cache](../reference/mcp.md#the-answer-cache), with `mcp-principal` | `mcp-answers-memory`, 64 MiB by default |
+| storage of the MCP listener | the [answer cache](../reference/mcp.md#the-answer-cache), with `mcp-principal` | `mcp-answers-memory`, 64 MiB by default |
 
 The threads add their stacks, at most 2 MiB each: one runtime thread for each core, and at most 512 blocking threads, plus the threads of `blocking-threads`, plus one more for each core.
 
