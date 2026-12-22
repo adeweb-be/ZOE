@@ -1594,8 +1594,8 @@ class _Service(threading.Thread):
 
     def _serve(self, path):
         """Run the indexer of the site at `path` when its queue holds an
-        operation that does not wait for its next try, and the thread holds
-        the lease."""
+        operation that does not wait for its next try, the storage takes
+        writes, and the thread holds the lease."""
         from Acquisition import aq_base
 
         tm = transaction.TransactionManager()
@@ -1610,6 +1610,10 @@ class _Service(threading.Thread):
             jar = getattr(catalog, "_p_jar", None)
             if jar is None or jar.db() is not self._db or not zoe.kv._supported(jar):
                 self._drop(path)
+                return
+            if jar.db().storage.isReadOnly():
+                # A read-only storage takes no lease and no batch. Keep the
+                # site: a client with a fallback can take writes later.
                 return
             oid = catalog._p_oid
             queue = zoe.kv.Namespace(jar, "durable", queue_name(oid))
