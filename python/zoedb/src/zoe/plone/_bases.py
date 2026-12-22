@@ -9,6 +9,11 @@
   `registry_ops`.
 - `has_namespaces(jar)` tells if the storage of a connection has KV
   namespaces.
+- `open_storage(db)` gives the storage of an open database, and None for a
+  closed one. `closed_databases(db)` names the closed databases of a group.
+- `open_connection(db, manager)` opens a connection, also after another
+  database of the group closed. The modules of `zoe.plone` open each
+  connection with it.
 - `private_connection(db)` opens a connection with a transaction manager
   of its own.
 
@@ -86,6 +91,49 @@ def has_namespaces(jar):
     return True
 
 
+def open_storage(db):
+    """Return the storage of the database `db`, or None when `db` is None or
+    closed.
+
+    A closed database stays in the `databases` of its group. `DB.close()`
+    deletes the attribute `storage` of the object. The class `ZODB.DB` has an
+    attribute `storage` too, a text. So read the attributes of the object
+    only."""
+    return None if db is None else vars(db).get("storage")
+
+
+def closed_databases(db):
+    """Return the names of the closed databases of the group of `db`."""
+    group = list(db.databases.items())
+    return {name for name, each in group if open_storage(each) is None}
+
+
+def open_connection(db, manager=None):
+    """Open a connection of `db` with the transaction manager `manager`, or
+    with the one of the thread.
+
+    The close of another database of the group also ends each connection of
+    `db` that was joined with a connection of that database. The pool of `db`
+    keeps such a connection. Its open raises `AttributeError` and takes it out
+    of the pool, so then open the next one."""
+    for _ in range(db.getPoolSize()):
+        try:
+            return db.open(transaction_manager=manager)
+        except AttributeError:
+            db._connectionMap(_end_open)
+    return db.open(transaction_manager=manager)
+
+
+def _end_open(connection):
+    """End the open of `connection` when it lost its storage.
+
+    That open raises before the transaction manager knows the connection, and
+    leaves it half open. The close of its database then raises `KeyError` on
+    it, and does not close the storage."""
+    if connection._storage is None:
+        connection.opened = connection.transaction_manager = None
+
+
 @contextlib.contextmanager
 def private_connection(db):
     """Open a connection of `db` with a transaction manager of its own, so
@@ -93,7 +141,7 @@ def private_connection(db):
     and the manager. At the end, abort the transaction of the manager and
     close the connection."""
     manager = transaction.TransactionManager()
-    connection = db.open(transaction_manager=manager)
+    connection = open_connection(db, manager)
     try:
         yield connection, manager
     finally:

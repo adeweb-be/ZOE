@@ -488,6 +488,13 @@ impl Table {
         self.blobs.get(&(oid, tid)).map(|place| self.bytes(place))
     }
 
+    /// Return the keys of the first blob records at or before `p`, in key
+    /// order, at most `limit`.
+    pub(super) fn first_blobs(&self, limit: usize, p: Tid) -> Vec<(Oid, Tid)> {
+        let keys = self.blobs.keys().filter(|(_, tid)| *tid <= p);
+        keys.take(limit).copied().collect()
+    }
+
     /// Return the versions of `oid` at or before `p`, oldest first, with
     /// their frames.
     pub(super) fn versions(

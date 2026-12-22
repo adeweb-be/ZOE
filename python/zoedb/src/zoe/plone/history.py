@@ -164,18 +164,20 @@ def restore(obj):
 def _find(brain, root):
     """Return the object of the catalog entry `brain`, or None when it is
     gone: a container on its path does not hold the next id. `root` is the
-    Zope root. When traversal gives no object of this path, the containers
-    tell if the object is gone (`zoe.plone.indexing._held_object`). An error
-    of the store, `POSKeyError` included, goes to the caller."""
+    Zope root. When traversal gives no object of this path, or a mount point
+    in the place of its object, the containers tell if the object is gone
+    (`zoe.plone.indexing._held_object`). An error of the store,
+    `POSKeyError` included, goes to the caller."""
     from zExceptions import NotFound
     from ZODB.POSException import POSKeyError
 
+    from zoe.plone._sites import is_mount_point
     from zoe.plone.indexing import _held_object
 
     path = brain.getPath()
     try:
         obj = brain._unrestrictedGetObject()
-        if "/".join(obj.getPhysicalPath()) == path:
+        if not is_mount_point(obj) and "/".join(obj.getPhysicalPath()) == path:
             return obj
     except POSKeyError:
         raise

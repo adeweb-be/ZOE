@@ -129,6 +129,20 @@ impl Backend for RedbBackend {
         }
     }
 
+    fn first_blobs(&self, limit: usize) -> Result<Vec<(Oid, Tid)>> {
+        let txn = self.db.begin_read().map_err(backend)?;
+        let Some(blobs) = open_optional(&txn, BLOBS)? else {
+            return Ok(Vec::new());
+        };
+        let rows = blobs.iter().map_err(backend)?;
+        rows.take(limit)
+            .map(|row| {
+                let (key, _) = row.map_err(backend)?;
+                Ok(format::split_record_key(key.value()))
+            })
+            .collect()
+    }
+
     fn last_tid(&self) -> Tid {
         Tid(self.last_tid.load(Ordering::Acquire))
     }

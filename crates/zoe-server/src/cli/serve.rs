@@ -40,6 +40,8 @@ use crate::qdrant::QdrantKeys;
 
 use super::{Boolish, Failure};
 use crate::defaults;
+use crate::settings::StoreSettings;
+pub(super) use crate::settings::{byte_size, size_limit, whole_seconds};
 
 /// The options of `zoe serve`.
 #[derive(Debug, Args)]
@@ -68,7 +70,7 @@ pub(super) struct ServeArgs {
         long,
         env = "ZOE_QUOTA",
         value_name = "BYTES",
-        value_parser = size_limit
+        value_parser = store_key("quota", |s| s.quota)
     )]
     quota: Option<u64>,
 
@@ -287,7 +289,7 @@ pub(super) struct ServeArgs {
         long,
         env = "ZOE_CACHE_SIZE",
         value_name = "BYTES",
-        value_parser = byte_size
+        value_parser = store_key("cache-size", |s| s.cache_size)
     )]
     cache_size: Option<usize>,
 
@@ -357,7 +359,7 @@ pub(super) struct ServeArgs {
         long,
         env = "ZOE_LOCK_TIMEOUT",
         value_name = "SECONDS",
-        value_parser = whole_seconds
+        value_parser = store_key("lock-timeout", |s| s.lock_timeout)
     )]
     lock_timeout: Option<Duration>,
 
@@ -370,7 +372,7 @@ pub(super) struct ServeArgs {
         long,
         env = "ZOE_MAX_RECORD_SIZE",
         value_name = "BYTES",
-        value_parser = size_limit
+        value_parser = store_key("max-record-size", |s| s.max_record_size)
     )]
     max_record_size: Option<u64>,
 
@@ -382,7 +384,7 @@ pub(super) struct ServeArgs {
         long,
         env = "ZOE_MAX_TRANSACTION_SIZE",
         value_name = "BYTES",
-        value_parser = size_limit
+        value_parser = store_key("max-transaction-size", |s| s.max_transaction_size)
     )]
     max_transaction_size: Option<u64>,
 
@@ -393,7 +395,7 @@ pub(super) struct ServeArgs {
         long,
         env = "ZOE_MAX_BLOB_SIZE",
         value_name = "BYTES",
-        value_parser = size_limit
+        value_parser = store_key("max-blob-size", |s| s.max_blob_size)
     )]
     max_blob_size: Option<u64>,
 
@@ -406,7 +408,7 @@ pub(super) struct ServeArgs {
         long,
         env = "ZOE_STAGING_MEMORY",
         value_name = "BYTES",
-        value_parser = byte_size
+        value_parser = store_key("staging-memory", |s| s.staging_memory)
     )]
     staging_memory: Option<usize>,
 
@@ -418,7 +420,7 @@ pub(super) struct ServeArgs {
         long,
         env = "ZOE_LOCK_WARN",
         value_name = "SECONDS",
-        value_parser = whole_seconds
+        value_parser = store_key("lock-warn", |s| s.lock_warn)
     )]
     lock_warn: Option<Duration>,
 
@@ -429,7 +431,7 @@ pub(super) struct ServeArgs {
         long,
         env = "ZOE_TRANSACTION_WARN",
         value_name = "SECONDS",
-        value_parser = whole_seconds
+        value_parser = store_key("transaction-warn", |s| s.transaction_warn)
     )]
     transaction_warn: Option<Duration>,
 
@@ -562,7 +564,7 @@ pub(super) struct ServeArgs {
         long,
         env = "ZOE_COMPRESSION",
         value_name = "CODEC",
-        value_parser = clap::builder::ValueParser::new(str::parse::<Compression>)
+        value_parser = store_key("compression", |s| s.compression)
     )]
     compression: Option<Compression>,
 
@@ -600,7 +602,7 @@ pub(super) struct ServeArgs {
         env = "ZOE_OUTBOX_MAX_AGE",
         value_name = "SECONDS",
         default_value = defaults::OUTBOX_MAX_AGE,
-        value_parser = whole_seconds
+        value_parser = store_key("outbox-max-age", |s| s.outbox_max_age)
     )]
     outbox_max_age: Duration,
 
@@ -614,7 +616,8 @@ pub(super) struct ServeArgs {
         long,
         env = "ZOE_PACK_RETENTION",
         value_name = "DAYS",
-        default_value_t = 0
+        default_value_t = 0,
+        value_parser = store_key("pack-retention", |s| s.pack_retention)
     )]
     pack_retention: u64,
 
@@ -630,7 +633,7 @@ pub(super) struct ServeArgs {
         env = "ZOE_PACK_STEP",
         value_name = "ROWS",
         default_value_t = defaults::PACK_STEP,
-        value_parser = clap::value_parser!(u64).range(1..)
+        value_parser = store_key("pack-step", |s| s.pack_step)
     )]
     pack_step: u64,
 
@@ -644,10 +647,10 @@ pub(super) struct ServeArgs {
         long,
         env = "ZOE_PACK_PAUSE",
         value_name = "MILLISECONDS",
-        default_value_t = defaults::PACK_PAUSE,
-        value_parser = clap::value_parser!(u64).range(0..=defaults::PACK_PAUSE_MAX)
+        default_value = defaults::PACK_PAUSE,
+        value_parser = store_key("pack-pause", |s| s.pack_pause)
     )]
-    pack_pause: u64,
+    pack_pause: Duration,
 
     /// The mode of the structural merges (tier 1) of each class that
     /// --structural-merge-class does not name (ADR 0042). on, the default,
@@ -788,6 +791,31 @@ pub(super) struct ServeArgs {
     #[arg(skip)]
     #[cfg_attr(not(feature = "serve"), allow(dead_code))]
     storages: Vec<Storage>,
+}
+
+impl ServeArgs {
+    /// The settings of the server for its stores. 0 turns a warning off.
+    /// `--quota` is for the store of `--path` only.
+    #[cfg(feature = "serve")]
+    fn settings(&self) -> StoreSettings {
+        StoreSettings {
+            lock_timeout: self.lock_timeout,
+            cache_size: self.cache_size,
+            compression: self.compression,
+            max_record_size: self.max_record_size,
+            max_transaction_size: self.max_transaction_size,
+            max_blob_size: self.max_blob_size,
+            staging_memory: self.staging_memory,
+            lock_warn: self.lock_warn.filter(|time| !time.is_zero()),
+            transaction_warn: self.transaction_warn.filter(|time| !time.is_zero()),
+            pack_gc: Some(self.pack_gc),
+            quota: None,
+            outbox_max_age: Some(self.outbox_max_age),
+            pack_retention: Some(self.pack_retention),
+            pack_step: Some(self.pack_step),
+            pack_pause: Some(self.pack_pause),
+        }
+    }
 }
 
 /// The keys of the embedding provider of the store of `--path` (ADR 0072,
@@ -942,6 +970,19 @@ impl EmbedArgs {
             }
         }
         settings
+    }
+}
+
+/// The parser of the option of the key `key` of `StoreSettings`, whose
+/// value `field` gives.
+fn store_key<T: 'static>(
+    key: &'static str,
+    field: fn(StoreSettings) -> Option<T>,
+) -> impl Fn(&str) -> Result<T, String> + Clone + Send + Sync + 'static {
+    move |text: &str| {
+        let mut settings = StoreSettings::default();
+        settings.read(key, text)?;
+        field(settings).ok_or_else(|| format!("{key} has no value"))
     }
 }
 
@@ -1103,26 +1144,17 @@ pub(super) struct Storage {
     pub(super) blob_dir: Option<PathBuf>,
     /// True when the server serves the store for reads only.
     pub(super) read_only: bool,
-    /// False when a pack of the store keeps the objects that no reader can
-    /// reach.
+    /// This field, and each other one that holds a key of `TABLE_KEYS`, is
+    /// that of `StoreSettings`. `pack_pause` is in milliseconds.
     pub(super) pack_gc: bool,
-    /// The quota of the store, in bytes. `None` sets no quota.
     pub(super) quota: Option<u64>,
     /// The file of the wrapping key of the store, or `None`.
     pub(super) encryption_key_file: Option<PathBuf>,
     /// The command that prints the wrapping key of the store, or `None`.
     pub(super) encryption_key_command: Option<String>,
-    /// The longest time that a consumer of the outbox of the store can
-    /// fall behind. `None` takes `--outbox-max-age`.
     pub(super) outbox_max_age: Option<Duration>,
-    /// The days of the retention window of a pack of the store. `None`
-    /// takes `--pack-retention`.
     pub(super) pack_retention: Option<u64>,
-    /// The most rows of one step of a pack of the store. `None` takes
-    /// `--pack-step`.
     pub(super) pack_step: Option<u64>,
-    /// The pause after each step of a pack of the store, in milliseconds.
-    /// `None` takes `--pack-pause`.
     pub(super) pack_pause: Option<u64>,
     /// The keys of the embedding provider of the store. Without a key, the
     /// store has no provider.
@@ -1171,26 +1203,6 @@ fn class_mode(value: &str) -> Result<(String, Mode), String> {
     zoe_core::merge::class_mode(value)
 }
 
-/// Parse a time in whole seconds, as ZConfig's `time-interval` does: a
-/// whole number, 0 or more, with the suffix `s`, `m`, `h` or `d` in any
-/// case, or none for seconds.
-pub(super) fn whole_seconds(value: &str) -> Result<Duration, String> {
-    let text = value.trim().to_ascii_lowercase();
-    let (number, unit) = match text.as_bytes().last() {
-        Some(b's') => (&text[..text.len() - 1], 1),
-        Some(b'm') => (&text[..text.len() - 1], 60),
-        Some(b'h') => (&text[..text.len() - 1], 3_600),
-        Some(b'd') => (&text[..text.len() - 1], 86_400),
-        _ => (text.as_str(), 1),
-    };
-    number
-        .parse::<u64>()
-        .ok()
-        .and_then(|n| n.checked_mul(unit))
-        .map(Duration::from_secs)
-        .ok_or_else(|| format!("{value} is not a whole number of seconds, 0 or more"))
-}
-
 /// Read the bound of the catalog mirrors: a byte size of `byte_size`,
 /// more than 0.
 fn catalog_memory(value: &str) -> Result<usize, String> {
@@ -1208,15 +1220,6 @@ fn scrub_rate(value: &str) -> Result<NonZeroU64, String> {
         .ok_or_else(|| "the scrub rate is 1 byte or more in a second".to_owned())
 }
 
-/// Read a size limit or a quota of a store: a byte size of `byte_size`, 1
-/// or more.
-pub(super) fn size_limit(value: &str) -> Result<u64, String> {
-    u64::try_from(byte_size(value)?)
-        .ok()
-        .filter(|&bytes| bytes > 0)
-        .ok_or_else(|| "a size limit is 1 byte or more".to_owned())
-}
-
 /// Read the rows past which a mirror rebases: a whole number, 1 or more. 0
 /// would rebase after each commit.
 fn rebase_rows(value: &str) -> Result<u64, String> {
@@ -1227,25 +1230,6 @@ fn rebase_rows(value: &str) -> Result<u64, String> {
         Ok(rows) => Ok(rows),
         Err(_) => Err(format!("{value} is not a whole number of rows")),
     }
-}
-
-/// Parse a size in bytes, as ZConfig's `byte-size` does: a whole number,
-/// 0 or more, with the suffix `KB`, `MB` or `GB` in any case, or none for
-/// bytes. A suffix is a power of 1024.
-fn byte_size(value: &str) -> Result<usize, String> {
-    let text = value.trim().to_ascii_lowercase();
-    let (number, unit) = match text.len().checked_sub(2).map(|n| text.split_at(n)) {
-        Some((number, "kb")) => (number, 1 << 10),
-        Some((number, "mb")) => (number, 1 << 20),
-        Some((number, "gb")) => (number, 1 << 30),
-        _ => (text.as_str(), 1),
-    };
-    number
-        .trim_end()
-        .parse::<usize>()
-        .ok()
-        .and_then(|n| n.checked_mul(unit))
-        .ok_or_else(|| format!("{value} is not a whole number of bytes, 0 or more"))
 }
 
 /// Complete the arguments `cli` of the command line `args`, whose parse
@@ -1521,24 +1505,17 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
     // installed the handlers.
     crate::serve::block_stop_signals()?;
     let storages = args.storages.iter().zip(keys).map(|(storage, key)| {
-        let mut options = StorageOptions::new(&storage.name, &storage.path)
-            .read_only(storage.read_only)
-            .pack_gc(storage.pack_gc);
-        if let Some(bytes) = storage.quota {
-            options = options.quota(bytes);
-        }
-        if let Some(age) = storage.outbox_max_age {
-            options = options.outbox_max_age(age);
-        }
-        if let Some(days) = storage.pack_retention {
-            options = options.pack_retention(days);
-        }
-        if let Some(rows) = storage.pack_step {
-            options = options.pack_step(rows);
-        }
-        if let Some(pause) = storage.pack_pause {
-            options = options.pack_pause(Duration::from_millis(pause));
-        }
+        let mut options =
+            StorageOptions::new(&storage.name, &storage.path).read_only(storage.read_only);
+        options.settings = StoreSettings {
+            pack_gc: Some(storage.pack_gc),
+            quota: storage.quota,
+            outbox_max_age: storage.outbox_max_age,
+            pack_retention: storage.pack_retention,
+            pack_step: storage.pack_step,
+            pack_pause: storage.pack_pause.map(Duration::from_millis),
+            ..StoreSettings::default()
+        };
         if let Some(key) = key {
             options = options.encryption_key(key);
         }
@@ -1563,11 +1540,6 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
         .idle_timeout(args.idle_timeout)
         .transaction_timeout(args.transaction_timeout)
         .read_only(args.read_only)
-        .pack_gc(args.pack_gc)
-        .outbox_max_age(args.outbox_max_age)
-        .pack_retention(args.pack_retention)
-        .pack_step(args.pack_step)
-        .pack_pause(Duration::from_millis(args.pack_pause))
         .shared_blob_dir(args.shared_blob_dir)
         .structural_merges(zoe_core::StructuralMerges {
             mode: args.structural_merges,
@@ -1575,6 +1547,7 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
             posting_dicts: args.posting_dicts,
             resolution_log: args.resolution_log.is_some(),
         });
+    options.settings = args.settings();
     if let Some(path) = &args.resolution_log {
         options = options.resolution_log(path);
     }
@@ -1583,15 +1556,6 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
     }
     if let Some(bytes) = args.conflict_log_size {
         options = options.conflict_log_size(bytes);
-    }
-    if let Some(timeout) = args.lock_timeout {
-        options = options.lock_timeout(timeout);
-    }
-    if let Some(bytes) = args.cache_size {
-        options = options.cache_size(bytes);
-    }
-    if let Some(compression) = args.compression {
-        options = options.compression(compression);
     }
     if let Some(bytes) = args.catalog_memory {
         options = options.catalog_memory(bytes);
@@ -1607,24 +1571,6 @@ pub(super) fn run(args: &ServeArgs, out: &mut dyn Write) -> Result<(), Failure> 
     }
     if let Some(wait) = args.catalog_wait {
         options = options.catalog_wait(wait);
-    }
-    if let Some(bytes) = args.max_record_size {
-        options = options.max_record_size(bytes);
-    }
-    if let Some(bytes) = args.max_transaction_size {
-        options = options.max_transaction_size(bytes);
-    }
-    if let Some(bytes) = args.max_blob_size {
-        options = options.max_blob_size(bytes);
-    }
-    if let Some(bytes) = args.staging_memory {
-        options = options.staging_memory(bytes);
-    }
-    if let Some(threshold) = args.lock_warn.filter(|t| !t.is_zero()) {
-        options = options.lock_warn(threshold);
-    }
-    if let Some(threshold) = args.transaction_warn.filter(|t| !t.is_zero()) {
-        options = options.transaction_warn(threshold);
     }
     // The traces flush when `_traces` drops, after the stop of the server.
     let _traces = init_logs(args.log_format)?;

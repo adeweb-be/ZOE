@@ -74,6 +74,8 @@ use crate::vfs::{Dir, DirLock, WriteFile, parent};
 
 mod dir;
 mod file;
+#[cfg(test)]
+mod owner_tests;
 mod recover;
 #[cfg(test)]
 mod tests;

@@ -1,6 +1,6 @@
 # Protocol
 
-`zoe serve` speaks the ZEO 6 protocol, so an unmodified `ZEO.ClientStorage` connects. This page gives the methods of the protocol, what `zoe serve` does with each group, the ZOE extensions, and the feed of the admin port. The [technical specification](../spec/technical-specification.md) gives the full contract, and `docs/spikes/zeo-wire.md` the shapes of the messages.
+`zoe serve` speaks the ZEO 6 protocol, so an unmodified `ZEO.ClientStorage` connects. This page gives the frames of the protocol, the limits and the end of a connection, the methods and what `zoe serve` does with each group, the ZOE extensions, and the feed of the admin port. The [technical specification](../spec/technical-specification.md) gives the design, and `docs/spikes/zeo-wire.md` the shapes of the messages.
 
 ## Who talks to whom
 
@@ -17,11 +17,62 @@
 
 - A frame is a 4-byte big-endian length and a payload.
 - The server sends `M5` first. The client answers `M5`, or `ruok` for a JSON status and a close.
-- Every other payload is a msgpack array `[id, flags, method, args]`. A connection that got the extension `trace_context` can add a fifth element, its trace context.
-- An oid or a tid is 8 bytes. A serial can also be a str whose UTF-8 bytes are 8 bytes, as ZEO's tests send it.
-- An unknown method, a call before `register`, a frame that is cut or is not a message, and a frame longer than `--max-frame-size` close the connection.
+- Every other payload is a msgpack array `[id, flags, method, args]`. Bytes, such as an oid, a tid or a pickle, are bin, and a name or a key of a map is str. The client reads an array as a tuple. A connection that got the extension `trace_context` can add a fifth element, its trace context.
+- A call that waits for its reply has an int id, or `[oid, tid]` for `loadBefore`, and the flags false. An asynchronous call, of the client or of the server, has the id 0 and the flags true, and gets no reply.
+- A reply repeats the id of its call, with the method `.reply` and the flags 0. An error has the flags 2 and `[class, args]`, where `args` holds the arguments or the attributes of the exception.
+- An oid or a tid is 8 bytes. A serial can also be a str whose UTF-8 bytes are 8 bytes, as ZEO's tests send it. Any other str for an oid, a tid or a serial fails with `TypeError`, or with `POSKeyError` in `history`. The server always sends bytes.
+- An unknown method, a call before `register`, an asynchronous call that fails, a frame that is cut or is not a message, and a frame past a limit close the connection. An error of a step of the open transaction, such as a `storea`, fails the vote, not the call.
 - The server ignores the heartbeat, id -1, except that it is a frame for `--idle-timeout`.
-- A connection has 10 seconds from its accept to send `register`, the TLS handshake included. Heartbeats do not extend them. A `register` that fails starts the 10 seconds again. Until it registers, its frames have at most 16 KiB. When more than 768 connections did not register, the server closes the oldest of them. No option sets these bounds. A client that registered has none of them.
+- A connection has 10 seconds from its accept to send `register`, the TLS handshake included. Heartbeats do not extend them, and the time that the server takes to run the call does not count. A `register` that fails starts the 10 seconds again. Until it registers, its frames have at most 16 KiB, or `--max-frame-size` when that is less. When more than 768 connections did not register, the server closes the oldest of them. No option sets these bounds, and an idle timeout shorter than 10 seconds wins. A client that registered has none of them.
+- A `ruok` must arrive within the same 10 seconds, and its reply has 10 more seconds to go out.
+- A stock client with several addresses registers with one server at a time. When the first server takes longer than 10 seconds to register it and to verify its cache, the second server closes its connection. The client connects again at its next try.
+
+## The limits of a connection
+
+The calls of one connection run concurrently, so a reply can come before the reply of an earlier call. The calls of the transaction run in their order. The server starts no later call before the end of a `register`, a `set_client_label` or an `iterator_gc`.
+
+| What | Limit | Past the limit |
+| --- | --- | --- |
+| a frame | `--max-frame-size` | The connection closes, before the server reserves memory for the frame. |
+| the values of a frame | 100,000 msgpack values, about 60 levels deep | The connection closes. So a frame costs at most about twice its size and 16.2 MiB of memory. |
+| the calls that run or wait | 4 for each connection | The server reads one more call, then no more bytes, so TCP makes the client wait. |
+| the calls that read, such as `loadBefore` | 1 to 4 for each connection, see below | The next call waits. |
+| the replies that wait for the client | 4 for each connection, and 1 MiB | No call starts, and a download sends no chunk. A larger reply goes out whole. |
+| the invalidations that wait for the client | `--client-queue-size` messages for each connection | The connection closes. |
+| the open transactions, and the connections that hold early locks | 384 for the server | The transaction does not begin: its later calls do nothing, and its vote fails with `StorageError`. A `lock_intent` fails with it at once. |
+| the downloads (`sendBlob`) | 64 for the server | The download waits for its turn, in the order of arrival. The client gets no error. |
+
+Only the two limits with an option can change.
+
+A new connection runs 1 call that reads at a time. Each reply that the socket took, while at most 1 MiB of other replies waits, adds 1 call, up to 4. A reply that comes while more than 1 MiB waits sets the number back to 1. So the replies that wait for one client hold at most 1 MiB, and one reply for each of these calls. Small replies also add calls for a client that does not read: such a client can hold 4 large replies, once.
+
+## The end of a connection
+
+The server closes a connection for these causes, besides the cases of [the wire](#the-wire):
+
+- **The client is idle.** It sent no frame for `--idle-timeout`, and no call of the connection ran. The time starts at the accept, then at the last whole frame or at the end of the last call, the later of the two. So a client that waits for the reply of its call is not idle, and a frame that takes longer than the timeout to arrive is cut.
+- **The client takes nothing.** A frame waits for it, and its socket took no byte for `--idle-timeout`, also while a call runs, during a download, or after the client closed its side. Each byte that the client takes starts the time again. A heartbeat does not.
+- **The client reads too slowly.** It sent a call, and the server waits until at most 1 MiB of its replies waits. During this wait, the server reads no frame, not even a heartbeat, and the idle time counts while no call runs. So with 32 MiB of replies, a client that reads under about 110 KB/s is closed at the default of 300 seconds.
+- **Its transaction stays open** past `--transaction-timeout` after its vote. The calls that wait do not run.
+- **Its queue of invalidations is full**, or the server cannot read the oids of a commit. The client connects again and verifies its cache.
+- **A call panics** in the server.
+- **A drain of its storage, or a stop of the server.**
+
+After a frame or a call that the protocol refuses, the server drops the bytes that the client still sends, until it sends nothing for 50 ms, or for 500 ms at most. So the close is not a reset.
+
+At the end of a connection:
+
+- The calls that arrived run, those of the transaction in their order. A call that waits does not run after a call that closed the connection or after a reply that found no client. A `sendBlob` that waits for its turn never runs.
+- Then the open transaction aborts. Its locks, its upload file and the iterators of the connection go.
+- A vote that waits for a lock fails with `ConflictError`, and a `tpc_finish` behind it does not commit. At a drain or a stop, this vote goes on waiting.
+- The server sends the replies that remain to a client that still reads. After a timeout or a full queue of invalidations, it closes at once and sends none.
+
+The server sets no TCP keepalive, so it does not see a host that dies without a close. The connection of that host keeps its locks:
+
+- until `--transaction-timeout` after its vote, or until `--idle-timeout` after its last frame or its last call, whichever comes first. With both at 0, nothing in the server ends that;
+- while its vote waits for a lock, `--lock-timeout` at most. A vote that gets its locks keeps them as above;
+- while its `pack` runs, for the pack and the idle timeout;
+- during a `sendBlob`, for the time that it waits for its turn, and for the idle timeout after the last byte that the socket took.
 
 ## Compatibility matrix
 
@@ -35,8 +86,24 @@ The methods that the `ZEOStorage` of ZEO 6 exposes, and the ZOE extensions:
 | blobs | `storeBlobStart`, `storeBlobChunk`, `storeBlobEnd`, `storeBlobShared`, `sendBlob` | as ZEO | `storeBlobStart` opens an upload in the open transaction, each `storeBlobChunk` adds to it, and `storeBlobEnd` stages the blob. They have no reply. A call out of this order, or for a transaction that is not open, and an upload file that the server cannot create or write close the connection. In `storeBlobEnd`, a bad oid, serial or pickle and an error of the store fail the vote. `storeBlobShared` needs `--shared-blob-dir`. `sendBlob` checks the size and the hash of the blob before it sends it: `receiveBlobStart`, one `receiveBlobChunk` for each chunk of 64 KiB, `receiveBlobStop`, then the reply. A blob that fails the check gives `StorageSystemError` and no chunk, and a missing blob `POSKeyError`. |
 | copy and backup | `restorea`, `iterator_start`, `iterator_next`, `iterator_record_start`, `iterator_record_next`, `iterator_gc` | as ZEO | For `zodbconvert`, backups and `zodbverify`. `iterator_next` gives the status `p` for a transaction at or before the last pack of the store, and `" "` after it. The commit of a transaction that `tpc_begin` began with a tid and the status `p` raises the time of the last pack of the store to that tid. A connection keeps at most 1,000 open iterators. |
 | maintenance | `pack` | as ZEO | Online: the other calls go on while it runs. A read-only connection packs, as in ZEO, and a read-only store refuses. |
-| undo | `undo`, `undoa`, `undoInfo`, `undoLog` | as ZEO | An undo that no tier merges fails the vote with `MultipleUndoErrors`. |
+| undo | `undoa`, `undoInfo`, `undoLog` | as ZEO | `undoa` puts the undo in the open transaction, and the first vote runs it. The reply of the vote gives each oid of the undone transaction. An undo that no tier merges fails the vote with `MultipleUndoErrors`. |
 | extensions | `sequence_next`, `kv_get`, `kv_scan`, `kv_generation`, `kv_set`, `kv_delete`, `lock_intent`, `unlock_intent`, `catalog_query`, `text_set`, `text_unindex`, `text_clear`, `text_query`, `text_info`, `derivation_put`, `derivation_get`, `derivation_list`, `derivation_delete`, `derivation_drop`, `outbox_put`, `outbox_subscribe`, `outbox_read`, `outbox_acknowledge`, `outbox_unsubscribe`, `keepRevision`, `releaseRevision` | ZOE only | Only after the client declared the extension in `register`. Another connection gets `ValueError`, and stays open, but a call without a reply closes it. |
+
+What the table leaves out:
+
+- **The sizes.** In `get_info`, `length` is the object count of the store, `size` the bytes of the files in the store directory, and `name` the store directory. `get_size_info` and each `info` message give the same `length` and `size`.
+- **`server_status`.** The connections of a storage share its counters. `conflicts_resolved` counts the conflicts that the clients resolved through the vote. `lock_time` is nil and `waiting` is 0, because no lock covers the whole storage. `timeout-thread-is-alive` is true with an idle timeout or a transaction timeout, else `"stub"`. `start` is in UTC. `ruok` gives the same map for each storage, as JSON: `{storage id: map}`.
+- **`getInvalidations`** gives `[last published tid, oids]`, each oid once. The bound counts only the transactions that wrote records. No commit waits for the read of the index.
+- **`getTid`** gives the serial of the record that the reads of the connection see. It fails with `POSKeyError` for an oid without a record or whose record is a deletion.
+- **`history`** gives the maps of FileStorage, newest first. A bad oid fails with `POSKeyError`, and a size that is not an int with `TypeError`.
+- **`record_iternext`** past the last object fails with `ValueError`.
+- **An error of `tpc_begin`** fails the vote, and the connection stays open. A stock server closes the connection.
+- **A nil serial** in `storea` and `storeBlobEnd` is the serial of a new object. When the oid has a record, the vote fails with `ConflictError`.
+- **The second vote.** The transaction keeps its locks after a first vote that lists conflicts. A stock server releases its lock there. The second vote checks every serial again, and returns `[]` or fails.
+- **`storeBlobShared`** takes a file name in the directory of the oid. The name has no `/` and ends in `.tmp` or `.tmp-`. The server takes the file by rename, and the clients read the committed blob in place. A refusal fails the vote and leaves the file. The server and its clients run as the same user and trust each other.
+- **The iterators** belong to their connection, with ids from 0. Past the bound, a start fails with `StorageError`. `iterator_gc` ignores an unknown id. `iterator_next` gives `[tid, status, user, description, extension]`. An extension that msgpack cannot carry, or that shares a list or a dict, fails the call with `ValueError`, and the iterator stays open. The records of a transaction come in oid order. The iterator leaves out a record that a pack removed after its start. A record that is gone after the last pack fails the call once with `CorruptTxn`.
+- **`restorea`** needs a transaction that `tpc_begin` began with a tid.
+- **`pack(time, wait)`** packs at the tid of `time`, as FileStorage computes it, or at the last published tid when that is lower. The reply comes after the pack, also when `wait` is false. A stock server then replies at once. Each client of the storage gets `info`, the client that packs before its reply. A client whose certificate is read-only gets `ReadOnlyError`. A record that fails its checksum or does not decode stops the pack with `StorageSystemError`. A stop or a drain ends the pack between two steps with `StorageError`.
 
 After each commit, every other client of the storage gets one `invalidateTransaction(tid, oids)`, also with an empty list, as ZEO 6.2 does. The client that committed gets `info {length, size}`, then the reply of its `tpc_finish`, and no invalidation.
 
@@ -94,12 +161,13 @@ A plan can hold one vector clause (ADR 0073, section 6), with no extension of it
  "ps": passages | nil, "c": constant | nil, "st": [staged...] | nil}
 ```
 
-- `i` is the text index of the passages, the first index of the policy in `zoe.vectors` when nil. `q` is the text of the query, which the server embeds with the provider of the store; `seed` is a rid, whose live vectors give the query vector, and which is never a hit.
-- The mode `vector` has exactly one of `q` and `seed`, and no text clause; `hybrid` has `q` and a text clause; `bm25` has a text clause and neither `q` nor `seed`. `n` is the depth of each list, 1 to 1,000 (100 by default); `ps` the most passages of each rid, 0 to 16 (0 by default); `c` the constant of the fusion, 1 to 1,000 (60 by default). `st` holds the staged texts of a plan with no text clause, as the text clause holds them. A clause of another form, and two vector clauses, give the reason `plan`.
-- The other clauses run first: their rows are the prefilter of the vectors and the filter of the text clause, so no row that they refuse comes in the reply.
-- With no sort, `r` comes by score, then rid descending, and `sc` holds the cosine times 10^6 (`vector`), the fused score times 10^9 (`hybrid`: the sum of 1 / (c + rank) over the first `n` hits of each list), or the score of the text clause (`bm25`). With a sort, the hits are a set in the order of the sort, and the reply has no `sc`.
-- The reply also gets `ps`, when the clause asks for passages: for each of the first `rn` rids of `r`, a list of passages `[index, number, start, end, score | nil, text]`, best first, each the slice `start..end` (byte offsets) of the live text of its rid at the snapshot, with its cosine times 10^6, or nil for a passage of the cut of the policy; `pd`, the count of the texts that wait for their vectors, in the modes `vector` and `hybrid`; and `vx`, `unavailable` or `lag`, when the mode `hybrid` gives the text side alone because the vector side failed.
-- The error form gains `lag` (more than 10,000 replaced rids inside the prefilter), `no_vector` (a seed with no live text with vectors) and `unsupported`. In the mode `vector`, a failure of the vector side (no policy, no index, no provider, a provider that fails, is busy or passes the deadline of 5 seconds) gives `unavailable`. On an encrypted store, a vector clause fails the call with `Unsupported`, and the connection stays open.
+- `i` is the text index of the passages, the first index of the policy in `zoe.vectors` when nil. `q` is the text of the query, which the server embeds with the provider of the first model of the policy. `seed` is a rid: the query vector is the mean of the vectors of its live text, made unit length. The seed is never a hit, and it can be outside the rows of the plan. The server does not check who sees it: a caller that serves a principal does.
+- The mode `vector` has exactly one of `q` and `seed`, and no text clause; `hybrid` has `q` and a text clause; `bm25` has a text clause and neither `q` nor `seed`. `n` is the depth of each list, 1 to 1,000 (100 by default); `ps` the most passages of each rid, 0 to 16 (0 by default); `c` the constant of the fusion, 1 to 1,000 (60 by default). `st` holds the staged texts of a plan with no text clause, as the text clause holds them. A rid with a staged text gets no hit of the vectors and no passage; `pd` counts it when the policy gives its text a passage. An index in `cl` of the text clause gives no hit of the vectors. A clause of another form, and two vector clauses, give the reason `plan`.
+- The other clauses run first: their rows are the prefilter of the vectors and the filter of the text clause, so no row that they refuse comes in the reply or takes a rank. A plan with no other clause searches every row, so a caller that serves a principal puts the security clause in the plan.
+- With no sort, `r` comes by score, then rid descending, and `sc` holds the cosine times 10^6 (`vector`), the fused score times 10^9 (`hybrid`: the sum of 1 / (c + rank) over the first `n` hits of each list), or the score of the text clause (`bm25`). The scores of `hybrid` and `bm25` depend on the whole text index, texts that the plan refuses included. `a` is at most `n` in the mode `vector` and at most 2 × `n` in the mode `hybrid`. With a sort, the hits are a set in the order of the sort, and the reply has no `sc`.
+- The reply also gets `ps`, when the clause asks for passages: for each of the first `rn` rids of `r`, a list of passages `[index, number, start, end, score | nil, text]`, best first, each the slice `start..end` (byte offsets) of the live text of its rid at the snapshot, with its cosine times 10^6, or nil for a passage of the cut of the policy; `pd`, the count of the texts among the rows of the plan that wait for their vectors, in the modes `vector` and `hybrid`; and `vx`, `unavailable` or `lag`, in the place of `pd`, when the mode `hybrid` gives the text side alone because the vector side failed.
+- In the modes `vector` and `hybrid`, the vectors of a rid score its passages. A rid whose text has no vector gets the first passages of the cut, and so does each rid when the query got no vector. In the mode `bm25`, the passages of the cut come by the count of the distinct words of the text query that each holds, in lower case, then by number. The cut is that of the policy for the `portal_type` of the row, with no passage for a type whose policy is `null`, or 1,000 characters with an overlap of 200 with no policy. The passages count toward the 16 MiB of a reply: past them, the error is `too_large`.
+- The error form gains `lag` (more than 10,000 replaced rids inside the prefilter), `no_vector` (a seed with no live text with vectors) and `unsupported`. In the mode `vector`, a failure of the vector side (no policy, no index, no provider, a provider that fails, is busy or passes the deadline) gives `unavailable`. The deadline of the provider is 5 seconds, or `embed-timeout` when it is shorter, with no retry. An endpoint is busy when `embed-concurrency` other queries of the store are in a call. `packed` and `cleared` give the error form in the mode `hybrid` too. On an encrypted store, a vector clause fails the call with `Unsupported`, and the connection stays open.
 
 ### `text`
 
@@ -185,10 +253,10 @@ Zoe-Last-Tid: 0x03f1a2b3c4d5e6f7
 | --- | --- |
 | `tid` | The tid of the transaction, in ZODB form. |
 | `user`, `description` | The user name and the description of the transaction, as text. Each byte sequence that is not UTF-8 becomes U+FFFD. |
-| `extension` | The JSON of the decoded extension dict: `{}` for an empty extension, and `null` for an extension that does not decode. `None` and a float that is not finite become `null`, `bytes` a string with the rule of `user`, a tuple or a list an array, a dict an object. |
+| `extension` | The JSON of the decoded extension dict, without the key `zoe.read_set`, the read set of a sampled transaction (ADR 0068): `{}` for an empty extension, and `null` for an extension that does not decode or that msgpack cannot carry, such as one with an int of more than 64 bits. `None` and a float that is not finite become `null`, `bytes` a string with the rule of `user`, a tuple or a list an array, a dict an object. |
 | `objects` | The pair `[oid, class]` of each record of the transaction that the store holds, in oid order. The class is `module.name`, from the class pickle of the record, never from its state. A deletion has `null`, and a class pickle that names no class or does not decode has `"<unknown>"`. A transaction without a record has `[]`. |
 
-The keys come in this order. A message holds no pickle bytes. A transaction at or before the pack watermark shows the records that the pack left. A later version can add a key, and a consumer ignores a key that it does not know.
+The keys come in this order. A message holds no pickle bytes, and the server does not cut a long message. A transaction at or before the pack watermark shows the records that the pack left. A later version can add a key, and a consumer ignores a key that it does not know.
 
 A consumer that stores the tid of each message in the same transaction as its own effects handles each transaction exactly once, through its own crashes and those of the server. The server sends only the commits that it made durable and published. After a SIGKILL and a restart, a stream from the tid of the consumer replays each commit that the server made durable but did not publish, and no other. A consumer that stores its tid after its effects handles a transaction again after a crash between the two.
 
@@ -198,7 +266,7 @@ An error comes before the head of a stream, as one reply with `Content-Type: app
 
 | Status | `error` | When | Other keys |
 | --- | --- | --- | --- |
-| 400 | `bad_request` | a missing or bad `storage` or `from`, an unknown or a repeated parameter, a request with a body | |
+| 400 | `bad_request` | a missing or bad `storage`, `from` or `consumer`, `from` and `consumer` together, an unknown or a repeated parameter, a request with a body | |
 | 403 | `forbidden` | the request has the header `Origin`, as a request of a web page; or the port listens on a loopback address, and `Host` does not name one | |
 | 404 | `unknown_storage` | `storage` names no storage of the server | |
 | 405 | `method_not_allowed` | a method other than `GET`; the head has `Allow: GET` | |
@@ -206,7 +274,7 @@ An error comes before the head of a stream, as one reply with `Content-Type: app
 | 410 | `packed` | `from` is before the pack watermark, and a pack removed its row | `first`, the oldest tid that the store holds, or `null`; `watermark`, the pack watermark |
 | 410 | `consumer_dropped` | the sweep dropped the named consumer: it fell behind by more than `outbox-max-age` | |
 | 503 | `starting` | the stores are not all open | |
-| 503 | `stopping` | the stop signal came | |
+| 503 | `stopping` | the stop signal came, or the store closed | |
 | 503 | `busy` | `--feed-connections` streams are open; the head has `Retry-After: 1` | |
 | 503 | `unavailable` | the read of the store before the head failed | |
 
@@ -214,7 +282,7 @@ An error comes before the head of a stream, as one reply with `Content-Type: app
 
 ## The admin calls
 
-The admin port also takes calls that change the state of the server, by the rule of ADR 0062, section 12. A call is `POST /admin/NAME`, or `GET /admin/NAME` for a call that reads; another method gets 405 with `Allow`. Its parameters go in the query, with the form encoding of HTML forms; a request has no body, and an unknown or a repeated parameter gets 400 `bad_request`. `storage=NAME` names one storage; without it, a drain and a resume act on every storage of the server, in the order of the configuration, and a call of the consumers, `GET /admin/clients` and `GET /admin/locks` get 400. A reply is one JSON object with `Content-Type: application/json`. An error has the form of the errors of the feed: 400 `bad_request`, 403 `forbidden` for a request with the header `Origin` or, on a loopback address, with a `Host` that does not name one, 404 `unknown_storage`, 409 `conflict` for a call that the state of a storage refuses, 503 `starting` before the stores open, and 503 `stopping` from the stop signal on, also for a drain that waits then. The oids and the tids are in ZODB form. A later version can add a key to a reply, and a consumer ignores a key that it does not know. `zoe admin` calls each of them from the command line (see [The zoe command](cli.md#zoe-admin)): `zoe admin clients` calls `GET /admin/clients`, and `zoe admin locks` calls `GET /admin/locks`.
+The admin port also takes calls that change the state of the server, by the rule of ADR 0062, section 12. A call is `POST /admin/NAME`, or `GET /admin/NAME` for a call that reads; another method gets 405 with `Allow`. Its parameters go in the query, with the form encoding of HTML forms; a request has no body, and an unknown or a repeated parameter gets 400 `bad_request`. `storage=NAME` names one storage; without it, a drain and a resume act on every storage of the server, in the order of the configuration, and a call of the consumers, `GET /admin/clients` and `GET /admin/locks` get 400. A reply is one JSON object with `Content-Type: application/json`. An error has the form of the errors of the feed: 400 `bad_request`, 403 `forbidden` for a request with the header `Origin` or, on a loopback address, with a `Host` that does not name one, 404 `unknown_storage`, 409 `conflict` for a call that the state of a storage refuses, 503 `starting` before the stores open, 503 `stopping` from the stop signal on, also for a drain that waits then, and 503 `unavailable` when the store fails the call. The oids and the tids are in ZODB form. A later version can add a key to a reply, and a consumer ignores a key that it does not know. `zoe admin` calls each of them from the command line (see [The zoe command](cli.md#zoe-admin)): `zoe admin clients` calls `GET /admin/clients`, and `zoe admin locks` calls `GET /admin/locks`.
 
 ```text
 POST /admin/drain?storage=NAME&timeout=SECONDS HTTP/1.1
@@ -234,7 +302,7 @@ GET /admin/locks?storage=NAME HTTP/1.1
 | `POST /admin/subscribe` | `storage`, `consumer`; `from`, a tid in ZODB form, the last published tid by default | `{"consumer", "position"}`. A new named consumer of the feed starts at `from`; a live one keeps its position; a dropped one becomes live again at `from`. A `from` after the last published tid gets 400, and a `from` whose row a pack removed 410 `packed`, with `first` and `watermark`. A read-only storage gets 409 `read_only`. |
 | `POST /admin/acknowledge` | `storage`, `consumer`, `tid` | `{"consumer", "position"}`: the position moves to `tid`, never back. A `tid` after the last published tid gets 400, an unknown consumer 404 `unknown_consumer`, a dropped one 410 `consumer_dropped`. |
 | `POST /admin/unsubscribe` | `storage`, `consumer` | `{"consumer", "removed"}`: `removed` is false for an unknown consumer. |
-| `GET /admin/consumers` | `storage` | `{"consumers": [...]}`: each consumer of the outbox of the storage, the named consumers of the feed with `"topic": ""` and the consumers of each topic, with `topic`, `consumer`, `position`, `state` (`live` or `dropped`), `behind`, the messages or the transactions after its position, up to 10,000, and `oldest`, the tid of the oldest of them, or `null`. |
+| `GET /admin/consumers` | `storage` | `{"consumers": [...]}`: each consumer of the outbox of the storage, the named consumers of the feed with `"topic": ""` and the consumers of each topic, with `topic`, `consumer`, `position`, `state` (`live` or `dropped`), `behind`, the messages or the transactions after its position, up to 10,000, and `oldest`, the tid of the oldest of them, or `null`. The consumers of the topic `zoe.vectors` are the marks of a pass of the vectors, one for each catalog, model and embedding provider, and they go when the pass ends (ADR 0072). `zoe_outbox_behind` shows them too. |
 | `GET /admin/clients` | `storage` | `{"clients": [{"connection", "client", "address", "read_only", "connected", "transaction"}, ...]}`: each registered connection of the storage, in the order of its `register`. `connection` is its number in the storage. `client` is the label of its last `set_client_label`, else the address of its peer, as the log lines name it, and `address` the address of the peer or `null`. `connected` is the time of the `register`, in seconds since the Unix epoch. `transaction` is `null`, or the open transaction: `{"state", "since", "age"}`, with `state` `open`, `voting` while its first vote waits for its locks or takes them, or `voted` once it holds them, `since` the time of `tpc_begin` and `age` the seconds since then. |
 | `GET /admin/locks` | `storage` | `{"locks": [{"oid", "mode", "connection", "client", "since", "age"}, ...], "truncated", "count"}`: the locks of the voted transactions of the storage, in oid order, then in the order of the connections, at most 10,000 of them. `truncated` is true when the voted transactions hold more locks than `locks` lists, and `count` is the number of their locks; a list that is cut is complete for each oid below the oid of its last lock. `mode` is `exclusive` for an exclusive lock of the core: an oid that the transaction writes, an oid that the split merge (ADR 0049) locks for it, or an intent lock that it adopted; `shared` for an oid that it read current. `connection` and `client` name the holder as `GET /admin/clients` names it. `since` is the time at which the vote passed, after its checks and its merges, and `age` the seconds since then. |
 
@@ -249,4 +317,4 @@ $ zoe admin locks --admin 127.0.0.1:8081 --storage-name 1
 
 During a drain and after it, the storage refuses `register` and each new transaction with `StorageError`. A stock client tries to register again later, as while a server is down. [Run a server](../guide/server.md#maintenance-mode) gives the steps of a drain.
 
-A named consumer of the feed keeps the transaction rows after its position from a pack, and the sweep of the server drops it when it falls behind by more than `outbox-max-age`, with a WARN line in the log.
+A named consumer of the feed keeps the transaction rows after its position from a pack, and the sweep of the server drops it when it falls behind by more than `outbox-max-age`, with a WARN line in the log. `POST /admin/acknowledge` and `POST /admin/unsubscribe` write the store, as `POST /admin/subscribe` does, so a read-only storage refuses them too with 409 `read_only`.

@@ -1060,7 +1060,7 @@ impl NativeClient {
             pool.catalog_query(Oid(oid), Tid(before), plan, overlay)
                 .await
         })?;
-        crate::catalog::reply_of_value(py, reply)
+        crate::catalog::reply_of_value(py, &reply)
     }
 
     /// Answer the text clause `clause` on the text index of the server

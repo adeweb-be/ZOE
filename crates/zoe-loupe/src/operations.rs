@@ -166,20 +166,19 @@ pub fn integrity(
 }
 
 /// Check the blob directory of the store of `folder`, as `zoe verify`
-/// does. A store with blob records whose blob directory has no layout file
-/// fails with `Tool`, whose text names the directory.
+/// does. A store with blob records whose blob directory has no layout file,
+/// or is the one of another store, fails with `Tool`, whose text names the
+/// directory.
 fn check_blob_dir(folder: &Folder) -> Result<()> {
-    match folder.store().check_blob_dir() {
-        Ok(()) => Ok(()),
-        Err(ZoeError::MissingBlobDir { path }) => Err(Error::Tool {
-            message: format!(
-                "{}: {}",
-                folder.path().display(),
-                zoe_convert::missing_blob_dir(&path)
-            ),
-        }),
-        Err(error) => Err(error.into()),
-    }
+    let text = match folder.store().check_blob_dir() {
+        Ok(()) => return Ok(()),
+        Err(ZoeError::MissingBlobDir { path }) => zoe_convert::missing_blob_dir(&path),
+        Err(ZoeError::ForeignBlobDir { path }) => zoe_convert::foreign_blob_dir(&path),
+        Err(error) => return Err(error.into()),
+    };
+    Err(Error::Tool {
+        message: format!("{}: {text}", folder.path().display()),
+    })
 }
 
 /// The report of a scrub, as the scrub panel shows it.

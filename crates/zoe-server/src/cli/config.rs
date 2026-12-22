@@ -5,23 +5,17 @@
 //! `config` and `storage`. A key takes a string, an integer or a boolean,
 //! with the syntax of its option. Each `[storages.NAME]` table adds a store
 //! that the server serves under the storage name NAME. Its keys are `path`,
-//! which is necessary, `blob-dir`, `read-only`, `pack-gc`, `quota`,
-//! `outbox-max-age`, `pack-retention`, `pack-step`, `pack-pause`,
-//! `encryption-key-file`, `encryption-key-command`, the `embed-*` keys
-//! and the `vector-*` keys.
-//! The key `quota` takes a string or an integer with the syntax of `--quota`, the key
-//! `outbox-max-age` with the syntax of `--outbox-max-age`, the key
-//! `pack-retention` an integer of days of 0 or more, the key `pack-step` an
-//! integer of rows of 1 or more, and the key `pack-pause` an integer of
-//! milliseconds of 0 or more. A table names one source of the key of its
-//! store at most. The `embed-*` keys of a table give the embedding provider
-//! of its store, with the syntax of their options; a table inherits none of
-//! the top-level `embed-*` keys, which give the provider of the store of
-//! `--path` only. The `vector-*` keys of a table give the vector index of
-//! its store, with the same rule.
-//! The table
-//! `[structural-merge-classes]` gives the mode of classes of tier 1, as
-//! `"BTrees.IOBTree.IOBucket" = "shadow"`.
+//! which is necessary, `blob-dir`, `read-only`, the keys of
+//! `settings::TABLE_KEYS`, `encryption-key-file`, `encryption-key-command`,
+//! the `embed-*` keys and the `vector-*` keys. The keys `quota` and
+//! `outbox-max-age` take a string or an integer with the syntax of their
+//! options. A table names one source of the key of its store at most. The
+//! `embed-*` keys of a table give the embedding provider of its store, with
+//! the syntax of their options; a table inherits none of the top-level
+//! `embed-*` keys, which give the provider of the store of `--path` only.
+//! The `vector-*` keys of a table give the vector index of its store, with
+//! the same rule. The table `[structural-merge-classes]` gives the mode of
+//! classes of tier 1, as `"BTrees.IOBTree.IOBucket" = "shadow"`.
 //!
 //! An option on the command line or in its twin wins over the file. So the
 //! file gives only the options that neither of them gives. The stores of
@@ -34,8 +28,8 @@ use clap::parser::ValueSource;
 use clap::{ArgMatches, Command};
 use toml::{Table, Value};
 
-use super::serve::{Storage, size_limit, whole_seconds};
-use crate::defaults;
+use super::serve::Storage;
+use crate::settings::{StoreSettings, TABLE_KEYS};
 
 /// The top-level key of the stores.
 const STORAGES: &str = "storages";
@@ -156,14 +150,9 @@ fn storage(name: &str, value: &Value) -> Result<Storage, String> {
     let mut path = None;
     let mut blob_dir = None;
     let mut read_only = None;
-    let mut pack_gc = None;
-    let mut quota = None;
+    let mut settings = StoreSettings::default();
     let mut key_file = None;
     let mut key_command = None;
-    let mut outbox_max_age = None;
-    let mut pack_retention = None;
-    let mut pack_step = None;
-    let mut pack_pause = None;
     let mut embedding = zoe_vectors::Settings::default();
     let mut vectors = zoe_vectors::index::IndexKeys::default();
     let mut qdrant = crate::qdrant::QdrantKeys::default();
@@ -177,43 +166,21 @@ fn storage(name: &str, value: &Value) -> Result<Storage, String> {
             "path" => path = Some(path_of(name, key, value)?),
             "blob-dir" => blob_dir = Some(path_of(name, key, value)?),
             "read-only" => read_only = Some(boolean()?),
-            "pack-gc" => pack_gc = Some(boolean()?),
-            "quota" => quota = Some(bytes(name, key, value)?),
             "encryption-key-file" => key_file = Some(path_of(name, key, value)?),
             "encryption-key-command" => key_command = Some(text(name, key, value)?),
-            "outbox-max-age" => outbox_max_age = Some(seconds(name, key, value)?),
-            "pack-retention" => {
-                let days = value
-                    .as_integer()
-                    .and_then(|days| u64::try_from(days).ok())
-                    .ok_or_else(|| {
-                        format!("{STORAGES}.{name}.{key} takes an integer of days, 0 or more")
-                    })?;
-                pack_retention = Some(days);
-            }
-            "pack-step" => {
-                let rows = value
-                    .as_integer()
-                    .and_then(|rows| u64::try_from(rows).ok())
-                    .filter(|&rows| rows > 0)
-                    .ok_or_else(|| {
-                        format!("{STORAGES}.{name}.{key} takes an integer of rows, 1 or more")
-                    })?;
-                pack_step = Some(rows);
-            }
-            "pack-pause" => {
-                let pause = value
-                    .as_integer()
-                    .and_then(|pause| u64::try_from(pause).ok())
-                    .filter(|pause| *pause <= defaults::PACK_PAUSE_MAX)
-                    .ok_or_else(|| {
-                        format!(
-                            "{STORAGES}.{name}.{key} takes an integer of milliseconds, \
-                             0 to {}",
-                            defaults::PACK_PAUSE_MAX
-                        )
-                    })?;
-                pack_pause = Some(pause);
+            key if let Some((_, takes)) = TABLE_KEYS.iter().find(|row| row.0 == key) => {
+                let bad = || format!("{STORAGES}.{name}.{key} takes {takes}");
+                let unit = matches!(key, "quota" | "outbox-max-age");
+                let text = match value {
+                    Value::Boolean(flag) if key == "pack-gc" => flag.to_string(),
+                    Value::Integer(n) if key != "pack-gc" => n.to_string(),
+                    Value::String(text) if unit => text.clone(),
+                    _ => return Err(bad()),
+                };
+                settings.set(key, &text).map_err(|error| match unit {
+                    true => format!("{STORAGES}.{name}.{error}"),
+                    false => bad(),
+                })?;
             }
             key if zoe_vectors::settings::KEYS.contains(&key) => {
                 let text = match value {
@@ -265,14 +232,14 @@ fn storage(name: &str, value: &Value) -> Result<Storage, String> {
     Ok(Storage {
         blob_dir,
         read_only: read_only.unwrap_or(defaults.read_only),
-        pack_gc: pack_gc.unwrap_or(defaults.pack_gc),
-        quota,
+        pack_gc: settings.pack_gc.unwrap_or(defaults.pack_gc),
+        quota: settings.quota,
         encryption_key_file: key_file,
         encryption_key_command: key_command,
-        outbox_max_age,
-        pack_retention,
-        pack_step,
-        pack_pause,
+        outbox_max_age: settings.outbox_max_age,
+        pack_retention: settings.pack_retention,
+        pack_step: settings.pack_step,
+        pack_pause: settings.pack_pause.map(|time| time.as_millis() as u64),
         embedding,
         vectors,
         qdrant,
@@ -287,28 +254,6 @@ fn text(name: &str, key: &str, value: &Value) -> Result<String, String> {
         Some(text) if !text.is_empty() => Ok(text.to_owned()),
         _ => Err(format!("{STORAGES}.{name}.{key} takes a string")),
     }
-}
-
-/// Return the time that the key `key` of `[storages.NAME]` gives: a string
-/// or an integer with the syntax of `--outbox-max-age`.
-fn seconds(name: &str, key: &str, value: &Value) -> Result<std::time::Duration, String> {
-    let text = match value {
-        Value::String(text) => text.clone(),
-        Value::Integer(number) => number.to_string(),
-        _ => return Err(format!("{STORAGES}.{name}.{key} takes a number of seconds")),
-    };
-    whole_seconds(&text).map_err(|error| format!("{STORAGES}.{name}.{key}: {error}"))
-}
-
-/// Return the bytes that the key `key` of `[storages.NAME]` gives: a
-/// string or an integer with the syntax of a size limit, 1 or more.
-fn bytes(name: &str, key: &str, value: &Value) -> Result<u64, String> {
-    let text = match value {
-        Value::String(text) => text.clone(),
-        Value::Integer(number) => number.to_string(),
-        _ => return Err(format!("{STORAGES}.{name}.{key} takes a number of bytes")),
-    };
-    size_limit(&text).map_err(|error| format!("{STORAGES}.{name}.{key}: {error}"))
 }
 
 /// Return the path that the key `key` of `[storages.NAME]` gives. It is a

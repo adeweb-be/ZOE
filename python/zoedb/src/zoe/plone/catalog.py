@@ -194,6 +194,7 @@ import threading
 import transaction
 
 import zoe.kv
+from zoe.plone._bases import open_connection, open_storage
 from zoe.plone._sites import candidates, catalog_of, load_catalog
 
 __all__ = ["MODES", "NAMESPACE", "install", "installed", "uninstall"]
@@ -439,8 +440,8 @@ def _text_index_held():
     """The oid of a catalog of a site of the databases that the process has
     open that holds a `ZoeTextIndex`, as a text, or None."""
     db = _root.get("db")
-    # A closed database has no storage: no catalog of it is open.
-    if db is None or getattr(db, "_mvcc_storage", None) is None:
+    # No catalog of a closed database is open.
+    if open_storage(db) is None:
         return None
     for catalog in _catalogs(db, {}, hidden=True):
         for index in catalog.indexes.values():
@@ -511,9 +512,7 @@ def _databases(db):
     KV namespaces and a writable storage."""
     out = []
     for each in list(db.databases.values()):
-        # A closed database stays in the group. It loses its own `storage`,
-        # and the class of ZODB still has a placeholder of that name.
-        storage = vars(each).get("storage")
+        storage = open_storage(each)
         if storage is None or storage.isReadOnly():
             continue
         try:
@@ -530,7 +529,7 @@ def _write_keys(db, oids, kept=None):
     `kept`, a key whose oid is in it or loads a catalog stays. An error of
     the storage changes no key."""
     manager = transaction.TransactionManager()
-    connection = db.open(transaction_manager=manager)
+    connection = open_connection(db, manager)
     try:
         keys = zoe.kv.Namespace(connection, "durable", NAMESPACE)
         present = {bytes(k) for k, _ in zoe.kv.scan_all(keys.scan)}
@@ -567,7 +566,7 @@ def _catalogs(db, unreached, hidden=False):
     from Products.CMFCore.interfaces import ISiteRoot
 
     manager = transaction.TransactionManager()
-    connection = db.open(transaction_manager=manager)
+    connection = open_connection(db, manager)
     try:
         seen = set()
         for obj in candidates(connection.root()["Application"], unreached=unreached):

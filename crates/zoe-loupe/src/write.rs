@@ -819,8 +819,9 @@ impl Editor for Folder {
         }
         let queued = self.queued()?;
         let mut txn = self.begin(description)?;
-        // The vote checks each serial that the plan read, so the commit
-        // writes the plan that the dry run showed, or nothing.
+        // The vote checks each serial of the plan, so the commit writes
+        // this plan, or nothing. The caller compares the plan with the one
+        // that the operator saw.
         for &(oid, serial) in &plan.reads {
             txn.check_current_serial(oid, serial)?;
         }
@@ -1136,8 +1137,9 @@ impl Editor for Server {
         self.commit_with(move |client| async move {
             let queued = server_queued(&client).await?;
             let mut txn = client.begin(&user, &description, &extension_map()).await?;
-            // The vote checks each serial that the plan read, so the commit
-            // writes the plan that the dry run showed, or nothing.
+            // The vote checks each serial of the plan, so the commit writes
+            // this plan, or nothing. The caller compares the plan with the
+            // one that the operator saw.
             for &(oid, serial) in &plan.reads {
                 txn.check_current_serial(oid, serial).await?;
             }

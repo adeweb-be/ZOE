@@ -221,7 +221,8 @@ pub(super) struct ConvertArgs {
     /// Copy the transactions of the store into this Data.fs.
     ///
     /// The store must exist. The command resumes after the last
-    /// transaction of the Data.fs, and needs the blob directory.
+    /// transaction of the Data.fs, and needs the blob directory. It refuses
+    /// a file in the directory of the store or in its blob directory.
     #[arg(
         long,
         env = "ZOE_TO_DATA_FS",
@@ -232,6 +233,9 @@ pub(super) struct ConvertArgs {
 
     /// The blob directory of the Data.fs.
     ///
+    /// It must be separate from the blob directory of the store: the
+    /// command refuses one directory for both, and one inside the other.
+    /// With --to-data-fs, it must also be outside the store directory.
     /// A conversion from a Data.fs without it copies no blob, and its
     /// report counts the blob records as a problem.
     #[arg(long, env = "ZOE_DATA_FS_BLOB_DIR", value_name = "DIR")]
@@ -289,6 +293,17 @@ fn from_data_fs(
     // The open of the store creates it. Check the file first, so that a
     // wrong file creates no store.
     check_data_fs(data_fs)?;
+    // The open also takes the blob directory of the store, and removes the
+    // leftovers of a crash there. So the check of the two blob directories
+    // comes first too.
+    if let Some(data_fs_blobs) = data_fs_blobs {
+        let blobs = options
+            .blob_dir
+            .clone()
+            .unwrap_or_else(|| path.join("blobs"));
+        zoe_convert::separate_blob_dirs(data_fs_blobs, &blobs)
+            .map_err(|e| convert_failure(path, e))?;
+    }
     let store = Store::open_with(path, options).map_err(|e| blob_dir_failure(path, e))?;
     let report = zoe_convert::from_datafs(data_fs, data_fs_blobs, &store)
         .map_err(|e| convert_failure(path, e))?;
