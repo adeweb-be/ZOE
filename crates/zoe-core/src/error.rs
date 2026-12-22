@@ -468,6 +468,20 @@ pub enum ZoeError {
         path: PathBuf,
     },
 
+    /// The store has blob records, and its blob directory is the one of
+    /// another store: it holds blob files that the store has no record of,
+    /// and no blob file of the store where the check looks. The blob
+    /// directory option is wrong. The call that refuses the directory
+    /// changes nothing in it.
+    #[error(
+        "the store has blobs, but the blob directory {} holds the blob files of another store: open the store with its blob directory",
+        path.display()
+    )]
+    ForeignBlobDir {
+        /// The blob directory of the other store.
+        path: PathBuf,
+    },
+
     /// The blob directory has no layout file, and it holds files of
     /// another program. A writer open refuses it, so that the recovery of
     /// the blob store never removes those files. A blob directory without

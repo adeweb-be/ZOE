@@ -86,6 +86,28 @@ pub fn outside_store(store: &Path, blob_dir: Option<&Path>, target: &Path) -> Re
     outside(&[store.to_owned(), blobs], target)
 }
 
+/// Check that `blob_dir`, the blob directory of a `Data.fs`, and
+/// `store_blobs`, the blob directory of the store that a conversion writes,
+/// share no file: they are not one directory, and neither lies in the other.
+/// Else fail with `SharedBlobDir`. The check resolves the symbolic links of
+/// the part of each path that exists. It writes nothing.
+///
+/// The store and the `Data.fs` give their blob files the same names. So a
+/// conversion into a shared directory replaces the files of its source.
+/// `from_datafs` makes this check on its open store. The open of a store
+/// for writes creates the store and recovers its blob directory, so a
+/// caller that opens the store makes the check first.
+pub fn separate_blob_dirs(blob_dir: &Path, store_blobs: &Path) -> Result<(), Error> {
+    let (source, target) = (resolved(blob_dir), resolved(store_blobs));
+    if source.starts_with(&target) || target.starts_with(&source) {
+        return Err(Error::SharedBlobDir {
+            path: blob_dir.to_owned(),
+            store: store_blobs.to_owned(),
+        });
+    }
+    Ok(())
+}
+
 /// Check that `target` is in none of the directories `folders`, else fail
 /// with `InStore`, which names the directory.
 fn outside(folders: &[PathBuf], target: &Path) -> Result<(), Error> {
@@ -243,6 +265,37 @@ mod tests {
         }
         outside_open_store(&store, &root.join("file")).unwrap();
         drop(store);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn two_blob_directories_that_share_files_are_refused() {
+        let root = fresh_dir("shared");
+        let (blobs, link) = (root.join("blobs"), root.join("link"));
+        fs::create_dir(&blobs).unwrap();
+        symlink(&blobs, &link).unwrap();
+        for other in [
+            blobs.clone(),
+            link.clone(),
+            blobs.join("new"),
+            link.join("new"),
+            root.clone(),
+        ] {
+            for (source, target) in [(&blobs, &other), (&other, &blobs)] {
+                match separate_blob_dirs(source, target) {
+                    Err(Error::SharedBlobDir { path, store }) => {
+                        assert_eq!((&path, &store), (source, target));
+                    }
+                    found => panic!("{source:?} and {target:?}: {found:?}"),
+                }
+            }
+        }
+
+        // Directories beside each other. One of them does not exist.
+        for other in ["blobs2", "new"] {
+            separate_blob_dirs(&blobs, &root.join(other)).unwrap();
+            separate_blob_dirs(&root.join(other), &blobs).unwrap();
+        }
         fs::remove_dir_all(&root).unwrap();
     }
 

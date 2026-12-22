@@ -94,7 +94,7 @@ The provider takes a model directory that you give: `embed-model-dir` names a di
 </zoe>
 ```
 
-`embed-model` is the model id that the policy of `zoe.vectors` lists. The open of the store checks the two files, and that `embed-max-tokens` (512 by default) is at most the positions that `config.json` gives; it loads nothing. The first call loads the model and logs the sha256 of `model.onnx` and of `tokenizer.json`. A call runs on at most `embed-threads` threads, which end with the call. The other keys of the provider are in [zope.conf sections](../reference/zope-conf.md) and [The zoe command](../reference/cli.md#zoe-serve).
+`embed-model` is the model id that the policy of `zoe.vectors` lists. The open of the store checks the two files, and that `embed-max-tokens` (512 by default) is at most the positions that `config.json` gives; it loads nothing. The first call loads the model and logs the sha256 of `model.onnx` and of `tokenizer.json`. At its start, the follower of the vectors reads the sha256 of both files: other files under the same model id make it embed every text again. A call runs on at most `embed-threads` threads, which end with the call. The other keys of the provider are in [zope.conf sections](../reference/zope-conf.md) and [The zoe command](../reference/cli.md#zoe-serve).
 
 ### Install the binary on a host
 

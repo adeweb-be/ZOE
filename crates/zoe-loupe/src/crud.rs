@@ -36,8 +36,8 @@ use crate::reindex::ReindexQueue;
 use crate::snapshot::{Snapshot, strong_references};
 use crate::source::Source;
 use crate::write::{
-    BLOB_CLASS, Editor, check_commit, is_blob, read_locks, read_queue, serialize_current,
-    serialize_oids,
+    BLOB_CLASS, Editor, check_commit, current_record, is_blob, read_locks, read_queue,
+    serialize_current, serialize_oids,
 };
 use crate::{Error, Result, container, parse_oid, state};
 
@@ -429,13 +429,19 @@ impl<'e> Work<'e> {
         if let Some(&serial) = self.serials.get(&oid) {
             return self.editor.load_serial(oid, serial);
         }
-        match self.view.record(oid)? {
+        match self.current(oid)? {
             Some((record, serial)) => {
                 self.serials.insert(oid, serial);
                 Ok(record)
             }
             None => Err(refused(format!("oid {}: no current record", oid.repr()))),
         }
+    }
+
+    /// Return the current record of `oid` in the source and its serial. The
+    /// plan reads it at the tid of its view.
+    fn current(&self, oid: Oid) -> Result<Option<(Vec<u8>, Tid)>> {
+        current_record(self.editor, oid, self.view.tid())
     }
 
     /// Return the record that `serial` wrote for `oid`: the serial that the
@@ -521,7 +527,7 @@ impl<'e> Work<'e> {
         }
         let record = match self.records.get(&oid) {
             Some(record) => record.clone(),
-            None => match self.view.record(oid) {
+            None => match self.current(oid) {
                 Ok(Some((record, _))) => record,
                 Ok(None) => return Err(format!("oid {}: no current record", oid.repr())),
                 Err(error) => return Err(error.to_string()),
@@ -690,7 +696,7 @@ impl<'e> Work<'e> {
             {
                 continue;
             }
-            let Some((record, serial)) = self.view.record(candidate)? else {
+            let Some((record, serial)) = self.current(candidate)? else {
                 continue;
             };
             if !self.sources_after(index, candidate)?.is_empty() {
@@ -816,7 +822,7 @@ impl<'e> Work<'e> {
         while let Some(next) = queue.pop_front() {
             let record = match self.records.get(&next) {
                 Some(record) => record.clone(),
-                None => match self.view.record(next)? {
+                None => match self.current(next)? {
                     Some((record, _)) => record,
                     None => continue,
                 },
@@ -1096,8 +1102,10 @@ impl dyn Editor + '_ {
     /// and on a server the locks of other clients that its vote waits for.
     pub fn dry_run_plan(&self, plan: &Plan) -> Result<PlanDryRun> {
         self.check_expert()?;
-        let source: &dyn Source = self;
-        let view = source.latest()?;
+        let last = self.last_transaction()?;
+        let serial_of = |oid: Oid| -> Result<Option<Tid>> {
+            Ok(current_record(self, oid, last)?.map(|(_, serial)| serial))
+        };
         let decode = |oid: Oid, record: &[u8]| {
             zoe_pickle::decode_record(record).map_err(|source| Error::Refused { oid, source })
         };
@@ -1105,7 +1113,7 @@ impl dyn Editor + '_ {
         let mut objects = Vec::new();
         let mut changed = false;
         for stored in &plan.stores {
-            let current = view.record(stored.oid)?.map(|(_, serial)| serial);
+            let current = serial_of(stored.oid)?;
             let after = decode(stored.oid, &stored.record)?;
             let (action, serial, changes) = if stored.serial == Tid::ZERO {
                 changed |= current.is_some();
@@ -1132,7 +1140,7 @@ impl dyn Editor + '_ {
             });
         }
         for &(oid, serial) in &plan.deletes {
-            let current = view.record(oid)?.map(|(_, serial)| serial);
+            let current = serial_of(oid)?;
             changed |= current != Some(serial);
             let old = self.load_serial(oid, serial)?;
             let change = Change {
@@ -1151,7 +1159,7 @@ impl dyn Editor + '_ {
             });
         }
         for &(oid, serial) in &plan.reads {
-            let current = view.record(oid)?.map(|(_, serial)| serial);
+            let current = serial_of(oid)?;
             changed |= current != Some(serial);
             objects.push(Planned {
                 oid,

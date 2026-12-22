@@ -53,7 +53,7 @@ Each metric but `zoe_mcp_sessions` has the label `storage`, the storage name. A 
 | `zoe_intent_locks_total` | counter | `storage` | The early write-intent locks that the sessions took (ADR 0044, part B). |
 | `zoe_intent_lock_wait_seconds` | histogram | `storage` | The time of each `lock_intent` call to take its locks, a wait past the lock timeout included. |
 | `zoe_conflicts_resolved_total` | counter | `storage`, `path` | The oids in conflict that a vote passed after their resolution. `path="native"`: tier 1 or tier 2 merged them on the server. `path="python"`: the client resolved them, and a second vote passed. |
-| `zoe_structural_merges_total` | counter | `storage`, `tier`, `mode`, `outcome` | The results of tier 1 and tier 2 in the votes. `tier` is `1` or `2`, `mode` is `on` or `shadow`, `outcome` is `merged`, `refused` or `undecided`. |
+| `zoe_structural_merges_total` | counter | `storage`, `tier`, `mode`, `outcome` | The results of tier 1 and tier 2 in the votes. `tier` is `1` or `2`, `mode` is `on` or `shadow`, `outcome` is `merged`, `refused` or `undecided`. A `passed` line of the resolution log counts as `merged`. |
 | `zoe_shadow_verifications_total` | counter | `storage`, `tier`, `same` | The merges of shadow mode that a second vote compared with the record of the client. `same` is `true` when the two records are the same. |
 | `zoe_conflicts_raised_total` | counter | `storage` | The transactions that raised a conflict: a vote that failed with a conflict, or a transaction that ended between the two votes, so that the client raised `ConflictError`. |
 | `zoe_writes_on_get_total` | counter | `storage`, `class` | The records that the transactions of GET and HEAD requests committed, by class, the records of new objects included. `zoe.plone` marks such a transaction with the key `zoe.request_method` of its extension, also through a stock `ZEO.ClientStorage`. A deletion, a pickle whose class does not decode and a write of a KV namespace count nothing. The metric has no sample before the first such record. |
@@ -161,6 +161,28 @@ Some lines that an operator looks for:
 | ERROR | `the thread of the text indexes panicked at the index of CATALOG`, or `the thread of the text indexes panicked` outside the work on one index, then `the next try is in SECONDS s` | none |
 | ERROR | `a text delta fails its checksum: the text index of the catalog stops`; its queries fail with `corrupt` | `catalog`, `index`, `rid`, `tid` |
 | INFO | `the graph of the vector index is built`; never a text, a vector or a token | `catalog`, `index`, `model`, `rows`, `graph_rows`, `seconds` |
+
+### The resolution log
+
+The key `resolution-log` names this file. It is not a part of the server log, and it holds text of the site: users, descriptions and keys. Each line is one JSON object, for one result of tier 1 or tier 2 in a vote or in an undo:
+
+| Field | Value |
+| --- | --- |
+| `time`, `storage` | The time, in seconds, and the storage name. In-process, `storage` is `null`. |
+| `oid`, `class`, `tier`, `mode` | The object, its class, `1` or `2`, and `on` or `shadow`. |
+| `policy` | The version of the merge policy, or `null`. |
+| `outcome`, `code`, `reason` | `merged`, `refused`, `undecided` or `passed`. `code` is the reason number of BTrees. `passed` is a node that rule 1 of the split merge lets through (ADR 0048). |
+| `shadow` | The outcome that a rule in shadow mode gives, with its `code` and `reason`, or `null`. |
+| `split` | The rule of the split merge, `1`, `2` or `3`. Only a line of the split merge has it. |
+| `order` | `list` or `pos`, the order or the positions of a folder (ADR 0052). Only a line of the order merge has it. |
+| `applied` | True when the vote or the undo took the outcome. It is false in shadow mode. |
+| `undo` | True for the merge of an undo. |
+| `keys`, `changed` | At most 20 of the keys that the new record changed, and the count of them all. In tier 2, they are the fields, or the keys of a field of the strategy `keys`. |
+| `fields` | The field or the coupled group whose strategy refused, in tier 2. |
+| `committed`, `read` | The serial of the committed record, and the serial that the transaction read. |
+| `user`, `description`, `committed_user`, `committed_description` | The user and the description of both transactions. |
+
+When a client resolves a conflict that shadow mode merged, the second vote writes one more line. Its `outcome` is `verified`, and `same` tells if the record of the client is the merged record, byte for byte.
 
 ## Traces
 

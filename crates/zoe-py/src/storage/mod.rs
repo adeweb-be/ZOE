@@ -1781,15 +1781,16 @@ impl Storage {
                     "the store has no registration key",
                 ),
             };
-            return catalog::reply(py, tid, &Err(fallback));
+            return catalog::reply(py, tid, Err(fallback));
         };
         let (answer, events) = py.detach(|| {
-            let answer = mirrors.query_wire_overlay(oid, before, &plan, records.as_deref());
+            let query = zoe_catalog::split(plan).and_then(|p| p.query(oid, before, records));
+            let answer = query.map(|query| mirrors.answer_read(query));
             (answer, mirrors.take_events())
         });
         catalog::log(py, events);
         match answer {
-            Ok(answer) => catalog::reply(py, tid, &answer),
+            Ok(answer) => catalog::reply(py, tid, answer),
             Err(why) => Err(PyValueError::new_err(why)),
         }
     }

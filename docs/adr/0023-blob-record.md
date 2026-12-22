@@ -52,6 +52,8 @@ A directory that exists is not always durable: a killed process can stop between
 
 **The store does not record its blob directory.** Each open must give the same one, as with FileStorage. A writer open refuses with `MissingBlobDir` a store with blob records (`Backend::has_blobs`) whose blob directory has no layout file, because the first blob makes the layout file durable before any blob record. zoe-py maps it to `StorageError`.
 
+**The open looks for the files of the store.** A durable blob record always has its file. So a writer open looks for the files of the first blob records of the store, before the recovery reads or removes anything. The first file in its place ends the check: the usual open looks at one file. When none of the first 16 has its file, the open walks the blob tree, and lists at most 1,024 directories. It refuses the directory with `ForeignBlobDir`, and changes nothing in it, when it finds a blob file that the store does not know and none that the store knows. The store knows a file by a blob record, a kept revision, a record, or a row of an open retention window. In any doubt, such as an empty tree or a read that fails, the store opens: a store that lost its blob files must open. `Store::check_blob_dir` makes the same check after a read-only open.
+
 **One open store per blob directory.** A writer takes an exclusive `flock` on the blob directory itself (`Vfs::lock_dir`) before it reads or removes anything there, and keeps it until the store closes. Another holder fails with `Locked`. A filesystem that cannot lock a directory fails the open.
 
 **A blob directory without a layout file is new or foreign.** The first blob writes the layout file before any other file, so a blob directory without it may hold nothing, an empty `tmp/`, or a `tmp/` with only `layout.tmp`. The open and the first blob refuse anything else with `NotBlobDir`, and change nothing in it.
@@ -68,7 +70,7 @@ A crash before the backend commit leaves only temporary files and blob files tha
 - The S3 blob store and dedup by hash (F38) can use the hash in every blob record.
 - A copy of a store with another blob directory needs a copy of that directory, as with FileStorage.
 - A wrong or missing `blob_dir` fails the open of a store with blobs, and deletes no blob file.
-- One case stays open: another store that opens by mistake with the blob directory of a crashed store can remove a blob file that the crashed store committed. Only a store identity, a format change, would tell them apart. So each store needs its own blob directory.
+- Two cases stay open: a store without a blob record, and a copy of a store that gets the blob directory of the original. When it opens by mistake with the blob directory of a crashed store, it can remove a blob file that the crashed store committed. Only a store identity, a format change, would tell them apart. So each store needs its own blob directory.
 
 ## Alternatives
 

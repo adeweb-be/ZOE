@@ -453,14 +453,14 @@ impl dyn Editor + '_ {
 
     /// Apply `edits` to the record that `serial` wrote for `oid`, and
     /// return the draft. A new reference reads the class of its target in
-    /// the last transaction.
+    /// the current record of the target. A target without a current record
+    /// is refused.
     pub fn update(&self, oid: Oid, serial: Tid, edits: &[Edit]) -> Result<Draft> {
         self.check_expert()?;
         let record = self.record(oid, serial)?;
-        let source: &dyn Source = self;
-        let view = source.latest()?;
+        let last = self.last_transaction()?;
         let class_of = |target: Oid| -> std::result::Result<Option<(String, String)>, String> {
-            match view.record(target) {
+            match current_record(self, target, last) {
                 Ok(Some((record, _))) => Ok(zoe_pickle::decode_class_name(&record).ok().flatten()),
                 Ok(None) => Err(format!("oid {}: no current record", target.repr())),
                 Err(error) => Err(error.to_string()),
@@ -580,7 +580,7 @@ impl dyn Editor + '_ {
         );
         let source: &dyn Source = self;
         let view = source.latest()?;
-        let current = view.record(draft.oid)?;
+        let current = current_record(self, draft.oid, view.tid())?;
         let record = current.as_ref().map(|(record, _)| &record[..]);
         let (dangling, dangling_error) = match self.dangling(&draft.record, record, view.tid()) {
             Ok(oids) => (oids, None),
@@ -633,14 +633,11 @@ impl dyn Editor + '_ {
             Some(record) => references(record)?,
             None => BTreeSet::new(),
         };
-        // `load_before` gives no kept revision. A view gives one for an
-        // object that a pack removed.
-        let before = Tid(last.0.saturating_add(1));
         let mut dangling = Vec::new();
         for &oid in references(new)?.difference(&known) {
-            match self.load_before(oid, before) {
+            match current_record(self, oid, last) {
                 Ok(Some(_)) => {}
-                Ok(None) | Err(Error::Store(ZoeError::NotFound { .. })) => dangling.push(oid),
+                Ok(None) => dangling.push(oid),
                 Err(error) => return Err(error.to_string()),
             }
         }
@@ -663,6 +660,23 @@ impl dyn Editor + '_ {
     pub fn commit_file(&self, draft: &Draft, upload: &Upload, description: &str) -> Result<Tid> {
         check_commit(self.expert(), description)?;
         self.write(draft, Some(upload), description)
+    }
+}
+
+/// Return the current record of `oid` and its serial at the last tid
+/// `last`, or `None` when `oid` has no record or its record is a deletion.
+///
+/// A kept revision is not a current record. `load_before` never gives one,
+/// but a view gives one for an object that a pack removed. So a view does
+/// not tell if an object has a current record.
+pub(crate) fn current_record(
+    source: &dyn Source,
+    oid: Oid,
+    last: Tid,
+) -> Result<Option<(Vec<u8>, Tid)>> {
+    match source.load_before(oid, Tid(last.0.saturating_add(1))) {
+        Err(Error::Store(ZoeError::NotFound { .. })) => Ok(None),
+        found => found,
     }
 }
 
