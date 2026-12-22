@@ -20,7 +20,8 @@ data:
     # it. Never put it on a public address.
     admin-listen = "0.0.0.0:8101"
 
-    # The stop on SIGTERM ends at this timeout. The StatefulSet gives the
+    # The longest wait of a stop on SIGTERM for the calls and the
+    # connections. The stores close after it. The StatefulSet gives the
     # pod a terminationGracePeriodSeconds above it.
     shutdown-timeout = "30s"
 

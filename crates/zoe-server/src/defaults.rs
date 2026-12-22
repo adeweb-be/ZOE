@@ -8,7 +8,8 @@ pub(crate) const INVALIDATION_QUEUE_SIZE: usize = 100_000;
 /// The most invalidations that wait for one client.
 pub(crate) const CLIENT_QUEUE_SIZE: usize = 1_000;
 
-/// The longest time that a stop takes, in whole seconds.
+/// The longest wait of a stop for the calls and the connections, in whole
+/// seconds. The stores close after it.
 pub(crate) const SHUTDOWN_TIMEOUT: &str = "30";
 
 /// The longest time that a connection sends no frame while no call of the

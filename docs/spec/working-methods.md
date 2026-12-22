@@ -56,11 +56,11 @@ Every card cites a requirement id of the specification.
 
 ## Roadmap
 
-Eleven phases, each closed by a measurable gate from the specification's testing harness; the in-process storage ships first because it needs no server and already proves the core. There are no durations: the work is done by agents, and a phase starts as soon as the gates it needs are green, so phases 3 to 7 run in parallel once the server gate is passed. Phase 7 has three slices, 7a, 7b and 7c: its gate closes on 7a, and the cards of 7b and 7c close on their own acceptance tests.
+Eleven phases, each closed by a measurable gate from the [test plan](testing.md); the in-process storage ships first because it needs no server and already proves the core. There are no durations: the work is done by agents, and a phase starts as soon as the gates it needs are green, so phases 3 to 7 run in parallel once the server gate is passed. Phase 7 has three slices, 7a, 7b and 7c: its gate closes on 7a, and the cards of 7b and 7c close on their own acceptance tests.
 
 &#91;embedded content: roadmap · eleven phases and their gates\]
 
-Each diamond is a gate from the testing harness; nothing moves to the next band until its gate is green.
+Each diamond is a gate from the test plan; nothing moves to the next band until its gate is green.
 
 | Phase | Scope | Gate | Needs |
 | --- | --- | --- | --- |
