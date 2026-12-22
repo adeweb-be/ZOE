@@ -88,7 +88,7 @@ WARN the text index of 0x2a stops: No space left on device (os error 28); the ne
 WARN the vector index does not load: ...; the next try is in 2.0 s catalog="0x2a" index="SearchableText" model="..."
 ```
 
-**Cause.** The text index or a vector index of a catalog failed: a full disk, a read that failed, a Qdrant that does not answer. The searches that need it fail with `unavailable` until the index answers again. A vector index that logs `the vector index stops at its tid` still answers, more slowly after each commit. No data is lost: the store holds each text and each vector.
+**Cause.** The text index or a vector index of a catalog failed: a full disk, no free file descriptor, a read that failed, a Qdrant that does not answer. The searches that need it fail with `unavailable` until the index answers again. A vector index that logs `the vector index stops at its tid` still answers, more slowly after each commit. No data is lost: the store holds each text and each vector.
 
 **Fix.** Remove the cause, for example free space on the disk. No restart is necessary: the index tries again by itself, at the time that the line names. The wait doubles from 1 to 30 seconds after each failure, and is at least four times the time that the try took. The log then holds `answers again` or `steps again`. While it waits, the index holds no pack and keeps no memory for its search, except a vector index that stopped at its tid. When a pack ran meanwhile, the index builds again from the store.
 
