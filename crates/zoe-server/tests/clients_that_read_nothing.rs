@@ -1,10 +1,9 @@
 //! Clients that send calls and read nothing hold few threads of the server,
 //! so they never stop the other clients.
 //!
-//! The reader of such a connection waits for room for its next call, so
-//! the idle timeout does not close it. Its calls must not hold threads of
-//! the read pool or many threads of the blocking pool while it reads
-//! nothing.
+//! The server keeps such a connection until the idle timeout. Its calls
+//! must not hold threads of the read pool or many threads of the blocking
+//! pool while it reads nothing.
 
 use std::io::Write;
 use std::time::{Duration, Instant};

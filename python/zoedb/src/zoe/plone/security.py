@@ -46,10 +46,10 @@ from BTrees.Length import Length
 from BTrees.OOBTree import OOBTree
 from Products.PluginIndexes.KeywordIndex.KeywordIndex import KeywordIndex
 from Products.ZCatalog.Catalog import Catalog
-from ZODB.POSException import ConflictError
+from ZODB.POSException import ConflictError, StorageError
 
 import zoe.kv
-from zoe.plone._sites import candidates
+from zoe.plone._sites import candidates, text_of
 
 __all__ = ["ZoeSecurityIndex", "install", "installed", "uninstall"]
 
@@ -729,6 +729,8 @@ _stock = {}
 # The stock methods of CMFCore, kept after `uninstall()`: a request that
 # runs a replaced method while `uninstall()` runs calls them.
 _originals = {}
+# Set while a catalog can hold the index after an `uninstall()` that failed.
+_unfinished = threading.Event()
 # The lock of `install()` and `uninstall()`. A call holds it to its end,
 # its transactions and `_join()` included. Only these two functions take
 # it: no request waits for it. A call of one inside the other deadlocks.
@@ -867,6 +869,7 @@ def install():
         }
         _originals.update(stock)
         _stock.update(stock)
+        _unfinished.clear()
         CatalogAware.reindexObjectSecurity = reindexObjectSecurity
         # The stock method takes POST only, through the web.
         MembershipTool.deleteLocalRoles = postonly(deleteLocalRoles)
@@ -885,27 +888,47 @@ def uninstall():
     nothing. A call waits for the end of an `install()` or an
     `uninstall()` in progress, and for the threads that put the index in.
     A request that runs a replaced method meanwhile ends with the stock
-    method."""
+    method.
+
+    When an index does not change, or an error of the store hides a site,
+    the call changes the other catalogs, then raises `StorageError` with
+    the names of what is left. The next call then does the rest."""
     from Products.CMFCore.CMFCatalogAware import CatalogAware
     from Products.CMFCore.MembershipTool import MembershipTool
     from zope.component import getGlobalSiteManager
 
     with _install_lock:
-        if not _stock:
+        if _stock:
+            registry = getGlobalSiteManager()
+            for handler, required in _handlers():
+                registry.unregisterHandler(handler, required)
+            CatalogAware.reindexObjectSecurity = _stock["reindexObjectSecurity"]
+            MembershipTool.deleteLocalRoles = _stock["deleteLocalRoles"]
+            # `_originals` keeps the stock methods for the calls in flight.
+            _stock.clear()
+            _unfinished.set()
+        if not _unfinished.is_set():
             return
-        registry = getGlobalSiteManager()
-        for handler, required in _handlers():
-            registry.unregisterHandler(handler, required)
-        CatalogAware.reindexObjectSecurity = _stock["reindexObjectSecurity"]
-        MembershipTool.deleteLocalRoles = _stock["deleteLocalRoles"]
-        # `_originals` keeps the stock methods for the calls in flight.
-        _stock.clear()
         _join()
         db = _root_db()
-        if db is None:
-            return
-        for path in _sites(db):
-            _swap(db, path, restore_index)
+        if db is not None:
+            _restore_all(db)
+        _unfinished.clear()
+
+
+def _restore_all(db):
+    """Put the stock index back into each catalog of the sites of the root
+    database `db`. Raise `StorageError` when a catalog can still hold a
+    `ZoeSecurityIndex`."""
+    unreached = {}
+    paths = _sites(db, unreached)
+    left = ["/".join(path) for path in paths if not _swap(db, path, restore_index)]
+    left.extend(text_of(place) for place in unreached)
+    if left:
+        raise StorageError(
+            f"security index: the stock index is not back in: {', '.join(left)}."
+            " Repair the store, then call uninstall() again"
+        )
 
 
 def _root_db():
@@ -963,17 +986,19 @@ def _install_all(db):
         _swap(db, path, replace_index)
 
 
-def _sites(db):
+def _sites(db, unreached=None):
     """Return the paths of the sites of the root database `db` that
     `zoe.plone._sites` finds and whose catalog is in a writable database
-    with KV namespaces."""
+    with KV namespaces. Its dict `unreached` gets what an error of the store
+    hides."""
     from Products.CMFCore.interfaces import ISiteRoot
 
     manager = transaction.TransactionManager()
     connection = db.open(transaction_manager=manager)
     try:
         out = []
-        for obj in candidates(connection.root()["Application"]):
+        app = connection.root()["Application"]
+        for obj in candidates(app, unreached=unreached):
             base = aq_base(obj)
             if not ISiteRoot.providedBy(base):
                 continue
@@ -1072,7 +1097,8 @@ def _swap(db, path, change):
     the site at `path` of the root database `db`, in a transaction of its
     own, under the lease of the site. Retry it after a conflict. Take no
     lease when the catalog needs no change. A request that changed the old
-    index and commits after this transaction gets a conflict (`_retire`)."""
+    index and commits after this transaction gets a conflict (`_retire`).
+    Return True when the catalog needs no more change."""
     from zoe.plone.indexing import _Context
 
     manager = transaction.TransactionManager()
@@ -1086,11 +1112,11 @@ def _swap(db, path, change):
         tool = aq_base(site.portal_catalog)
         jar = tool._p_jar
         if not _writable(jar):
-            return
+            return True
         holds = security_index(site.portal_catalog) is not None
         if holds == (change is replace_index):
             # The catalog holds the index that `change` gives it already.
-            return
+            return True
         lease = _Lease(jar.db(), tool._p_oid)
         if not lease.take():
             logger.warning(
@@ -1099,19 +1125,19 @@ def _swap(db, path, change):
                 "/".join(path),
             )
             lease = None
-            return
+            return False
         for attempt in range(TRIES):
             manager.begin()
             try:
                 site = app.unrestrictedTraverse(path)
                 if not change(site.portal_catalog):
                     manager.abort()
-                    return
+                    return True
                 txn = manager.get()
                 txn.note(f"zoe.plone: security index of {'/'.join(path)}")
                 txn.setUser("System Processes", "")
                 manager.commit()
-                return
+                return True
             except ConflictError:
                 manager.abort()
                 if attempt == TRIES - 1:
@@ -1121,6 +1147,7 @@ def _swap(db, path, change):
         logger.exception(
             "security index: the index of %s did not change", "/".join(path)
         )
+        return False
     finally:
         manager.abort()
         if lease is not None:

@@ -53,17 +53,17 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::{
-    Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
-};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use zoe_core::worker::{Next, Retry, Signal, Work, Worker};
 
 use crate::base::Base;
 use crate::build::{BuildError, Built, build};
 use crate::change::{ChangeSet, Shapes, Unfollowed, read_records};
 use crate::counts::{Counters, Counts, MirrorCounts};
-use crate::mirror::{Versions, rebase};
+use crate::mirror::{Snapshot, Versions, rebase};
 use crate::order::{self as order_clause, Order};
 use crate::overlay;
 use crate::plan::{ClauseKind, PlanError, Wire, decode_ordered};
@@ -80,10 +80,6 @@ pub type Hook = Arc<dyn Fn(u64) + Send + Sync>;
 
 /// One build at a time in the process.
 static BUILDS: Mutex<()> = Mutex::new(());
-
-/// The longest sleep of the thread between two passes: the change sets
-/// leave the window as time passes.
-const TICK: Duration = Duration::from_secs(1);
 
 /// The time before a failed rebase runs again.
 const REBASE_RETRY: Duration = Duration::from_secs(60);
@@ -318,17 +314,13 @@ impl Entry {
     }
 }
 
+#[derive(Default)]
 struct Inner {
     entries: BTreeMap<u64, Entry>,
-    /// The last tid that the store published, as the hand-offs give it.
-    target: u64,
     /// The tids of the recent hand-offs.
     handed: VecDeque<u64>,
     /// The generation of the namespace at its last read.
     generation: Option<u64>,
-    stop: bool,
-    /// The thread has work: a hand-off, or the end of a build or a rebase.
-    dirty: bool,
     events: Vec<String>,
     built: Option<(u64, Result<Built, BuildError>)>,
     rebased: Vec<(u64, Result<Base, String>)>,
@@ -344,11 +336,12 @@ struct Inner {
 
 struct Shared {
     inner: Mutex<Inner>,
-    changed: Condvar,
+    /// Its stop flag also ends the builds, the rebases and the shadow
+    /// rebuilds. Each one wakes the thread at its end.
+    signal: Signal,
     config: Config,
     open: Opener,
     counters: Arc<Counters>,
-    cancel: AtomicBool,
 }
 
 /// The state that the thread keeps for the maintenance of a mirror. A query
@@ -399,6 +392,10 @@ impl Drop for Held<'_> {
     }
 }
 
+/// What a query reads of a mirror: the version, its maintenance, and the
+/// tid up to which the version holds the commits.
+type Version = (Snapshot, Option<Arc<RwLock<Maint>>>, u64);
+
 /// The text clause of a plan (ADR 0060, section 12), with the feature
 /// `text`.
 #[cfg(feature = "text")]
@@ -418,7 +415,8 @@ type VectorPart = ();
 /// The mirrors of one store, and the text indexes of its catalogs.
 pub struct Mirrors {
     shared: Arc<Shared>,
-    thread: Mutex<Option<JoinHandle<()>>>,
+    /// `None` when the thread did not start.
+    worker: Option<Worker>,
     /// The text indexes, when the store has a directory and is not
     /// encrypted (ADR 0060, ADR 0065).
     #[cfg(feature = "text")]
@@ -464,34 +462,18 @@ impl Mirrors {
             )
         });
         let shared = Arc::new(Shared {
-            inner: Mutex::new(Inner {
-                entries: BTreeMap::new(),
-                target: published,
-                handed: VecDeque::new(),
-                generation: None,
-                stop: false,
-                dirty: true,
-                events: Vec::new(),
-                built: None,
-                rebased: Vec::new(),
-                shadowed: Vec::new(),
-                jobs: 0,
-                building: false,
-                answers: 0,
-                overlays: 0,
-            }),
-            changed: Condvar::new(),
+            inner: Mutex::default(),
+            signal: Signal::new(published),
             config,
             open,
             counters,
-            cancel: AtomicBool::new(false),
         });
-        let worker = Arc::clone(&shared);
-        let thread = thread::Builder::new()
-            .name("zoe-catalog".to_owned())
-            .spawn(move || run(&worker))
-            .ok();
-        if thread.is_none() {
+        let passes = Passes {
+            shared: Arc::clone(&shared),
+            workers: Vec::new(),
+        };
+        let worker = Worker::start("zoe-catalog", &shared.signal, passes);
+        if worker.is_none() {
             shared
                 .lock()
                 .events
@@ -503,7 +485,7 @@ impl Mirrors {
         let follower = vectors::start(&shared, published, vectors.as_ref());
         Mirrors {
             shared,
-            thread: Mutex::new(thread),
+            worker,
             #[cfg(feature = "text")]
             texts,
             #[cfg(feature = "vectors")]
@@ -537,14 +519,12 @@ impl Mirrors {
     /// never waits for the mirror.
     pub fn committed(&self, tid: u64) {
         let mut inner = self.shared.lock();
-        inner.target = inner.target.max(tid);
         inner.handed.push_back(tid);
         if inner.handed.len() > 100_000 {
             inner.handed.pop_front();
         }
-        inner.dirty = true;
         drop(inner);
-        self.shared.changed.notify_all();
+        self.shared.signal.committed(tid);
         #[cfg(feature = "text")]
         if let Some(texts) = &self.texts {
             texts.committed(tid);
@@ -798,86 +778,15 @@ impl Mirrors {
         let needed = v.min(store.last_tid());
         drop(store);
         let deadline = Instant::now() + shared.config.wait;
-        let mut held = Held { shared, bytes: 0 };
-        let (snapshot, maint, at) = {
-            let mut inner = shared.lock();
-            loop {
-                let answers = inner.answers + 1;
-                let Some(entry) = inner.entries.get_mut(&catalog) else {
-                    return Err(Fallback::new(
-                        Reason::NotRegistered,
-                        format!("the store has no registration key for {catalog:#x}"),
-                    ));
-                };
-                match &entry.state {
-                    State::Pending | State::Building => {
-                        return Err(match entry.stale_at {
-                            Some(at) if v >= at => Fallback::new(
-                                Reason::Stale,
-                                format!("the commit {at:#x} changed what the mirror reads"),
-                            ),
-                            _ => Fallback::new(Reason::NotReady, "the mirror is building"),
-                        });
-                    }
-                    State::Refused(why) => return Err(Fallback::new(Reason::Refused, why.clone())),
-                    State::Dropped => {
-                        return Err(Fallback::new(
-                            Reason::Dropped,
-                            "the memory bound dropped the mirror",
-                        ));
-                    }
-                    State::Ready(versions) if versions.applied >= needed => {
-                        // A query never reads a structure of the base that a
-                        // commit up to its tid changed.
-                        if let Some((at, _)) = entry
-                            .marks
-                            .iter()
-                            .find(|(at, c)| v >= *at && c.needed_by(plan, columns))
-                        {
-                            return Err(Fallback::new(
-                                Reason::Stale,
-                                format!("the commit {at:#x} changed what the query reads"),
-                            ));
-                        }
-                        if entry
-                            .fresh
-                            .iter()
-                            .any(|(at, c)| v < *at && c.needed_by(plan, columns))
-                        {
-                            return Err(Fallback::new(
-                                Reason::OutsideWindow,
-                                "the mirror rebuilt a structure that the query reads after the tid",
-                            ));
-                        }
-                        let Some(snapshot) = versions.snapshot(v) else {
-                            return Err(Fallback::new(
-                                Reason::OutsideWindow,
-                                "a commit after the tid has no change set in the mirror",
-                            ));
-                        };
-                        // The version holds each commit up to `at`.
-                        let at = v.min(versions.applied);
-                        let maint = entry.maint.clone();
-                        entry.last_answer = answers;
-                        inner.answers = answers;
-                        break (snapshot, maint, at);
-                    }
-                    State::Ready(_) => {}
-                }
-                let now = Instant::now();
-                if now >= deadline {
-                    return Err(Fallback::new(
-                        Reason::Lag,
-                        "the mirror did not reach the tid in time",
-                    ));
-                }
-                inner = shared
-                    .changed
-                    .wait_timeout(inner, deadline - now)
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0;
-            }
+        let find = || {
+            shared
+                .version(catalog, v, needed, plan, columns)
+                .transpose()
         };
+        let lag = || Fallback::new(Reason::Lag, "the mirror did not reach the tid in time");
+        let found = shared.signal.wait(deadline, find);
+        let (snapshot, maint, at) = found.ok_or_else(lag)??;
+        let mut held = Held { shared, bytes: 0 };
         let answer = catch_unwind(AssertUnwindSafe(|| {
             let (base, over) = snapshot.resolve();
             View::new(&base, &over).check_kinds(plan, kinds)?;
@@ -1063,24 +972,9 @@ impl Mirrors {
         timeout: Duration,
         test: impl Fn(Option<&Status>) -> bool,
     ) -> bool {
+        let held = || test(self.status(catalog).as_ref()).then_some(());
         let deadline = Instant::now() + timeout;
-        let mut inner = self.shared.lock();
-        loop {
-            let found = inner.entries.get(&catalog).map(status);
-            if test(found.as_ref()) {
-                return true;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            inner = self
-                .shared
-                .changed
-                .wait_timeout(inner, (deadline - now).min(Duration::from_millis(50)))
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
+        self.shared.signal.wait(deadline, held).is_some()
     }
 
     /// The counts of the mirrors.
@@ -1123,7 +1017,9 @@ impl Mirrors {
     /// Tells the thread and the builds to stop, and does not wait for them.
     /// `stop` waits.
     pub fn signal_stop(&self) {
-        self.shared.signal_stop();
+        if let Some(worker) = &self.worker {
+            worker.signal_stop();
+        }
         #[cfg(feature = "text")]
         if let Some(texts) = &self.texts {
             texts.signal_stop();
@@ -1140,7 +1036,9 @@ impl Mirrors {
 
     /// Stops the thread and the builds, and waits for them.
     pub fn stop(&self) {
-        self.shared.signal_stop();
+        if let Some(worker) = &self.worker {
+            worker.signal_stop();
+        }
         // The call of a provider in flight ends at its next check.
         #[cfg(feature = "vectors")]
         if let Some(follower) = &self.follower {
@@ -1158,20 +1056,9 @@ impl Mirrors {
         if let Some(vectors) = &self.vectors {
             vectors.stop();
         }
-        let thread = self
-            .thread
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(thread) = thread {
-            let _ = thread.join();
+        if let Some(worker) = &self.worker {
+            worker.stop();
         }
-    }
-}
-
-impl Drop for Mirrors {
-    fn drop(&mut self) {
-        self.shared.signal_stop();
     }
 }
 
@@ -1209,12 +1096,80 @@ impl Shared {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn signal_stop(&self) {
+    /// The version `v` of the mirror of `catalog`, its maintenance and the
+    /// tid up to which it holds the commits, for a query of `plan` and
+    /// `columns`. `None` while the mirror did not apply the commits up to
+    /// `needed`. The checks and the version read one state, under one lock.
+    fn version(
+        &self,
+        catalog: u64,
+        v: u64,
+        needed: u64,
+        plan: &Plan,
+        columns: &Columns,
+    ) -> Result<Option<Version>, Fallback> {
         let mut inner = self.lock();
-        inner.stop = true;
-        drop(inner);
-        self.cancel.store(true, AtomicOrdering::Relaxed);
-        self.changed.notify_all();
+        let answers = inner.answers + 1;
+        let Some(entry) = inner.entries.get_mut(&catalog) else {
+            return Err(Fallback::new(
+                Reason::NotRegistered,
+                format!("the store has no registration key for {catalog:#x}"),
+            ));
+        };
+        let versions = match &entry.state {
+            State::Pending | State::Building => {
+                return Err(match entry.stale_at {
+                    Some(at) if v >= at => Fallback::new(
+                        Reason::Stale,
+                        format!("the commit {at:#x} changed what the mirror reads"),
+                    ),
+                    _ => Fallback::new(Reason::NotReady, "the mirror is building"),
+                });
+            }
+            State::Refused(why) => return Err(Fallback::new(Reason::Refused, why.clone())),
+            State::Dropped => {
+                return Err(Fallback::new(
+                    Reason::Dropped,
+                    "the memory bound dropped the mirror",
+                ));
+            }
+            State::Ready(versions) if versions.applied < needed => return Ok(None),
+            State::Ready(versions) => versions,
+        };
+        // A query never reads a structure of the base that a commit up to
+        // its tid changed.
+        if let Some((at, _)) = entry
+            .marks
+            .iter()
+            .find(|(at, c)| v >= *at && c.needed_by(plan, columns))
+        {
+            return Err(Fallback::new(
+                Reason::Stale,
+                format!("the commit {at:#x} changed what the query reads"),
+            ));
+        }
+        if entry
+            .fresh
+            .iter()
+            .any(|(at, c)| v < *at && c.needed_by(plan, columns))
+        {
+            return Err(Fallback::new(
+                Reason::OutsideWindow,
+                "the mirror rebuilt a structure that the query reads after the tid",
+            ));
+        }
+        let Some(snapshot) = versions.snapshot(v) else {
+            return Err(Fallback::new(
+                Reason::OutsideWindow,
+                "a commit after the tid has no change set in the mirror",
+            ));
+        };
+        // The version holds each commit up to `at`.
+        let at = v.min(versions.applied);
+        let maint = entry.maint.clone();
+        entry.last_answer = answers;
+        inner.answers = answers;
+        Ok(Some((snapshot, maint, at)))
     }
 
     fn event(&self, inner: &mut Inner, text: String) {
@@ -1344,48 +1299,41 @@ impl Reads for Weakly<'_> {
     }
 }
 
-/// The thread of the mirrors.
-fn run(shared: &Arc<Shared>) {
-    let mut workers: Vec<JoinHandle<()>> = Vec::new();
-    loop {
-        {
-            let inner = shared.lock();
-            let (mut inner, _) = shared
-                .changed
-                .wait_timeout_while(inner, TICK, |i| !i.stop && !i.dirty)
-                .unwrap_or_else(PoisonError::into_inner);
-            if inner.stop {
-                break;
-            }
-            inner.dirty = false;
-        }
-        let Some(store) = (shared.open)() else {
-            break;
+/// The work of the thread of the mirrors.
+struct Passes {
+    shared: Arc<Shared>,
+    /// The threads of the builds, the rebases and the shadow rebuilds.
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl Work for Passes {
+    fn pass(&mut self, _: u64) -> Next {
+        let Some(store) = (self.shared.open)() else {
+            return Next::End;
         };
-        let pass = catch_unwind(AssertUnwindSafe(|| {
-            pass(shared, &*store, &mut workers);
-        }));
-        drop(store);
-        if pass.is_err() {
-            let mut inner = shared.lock();
-            for e in inner.entries.values_mut() {
-                e.state = State::Refused("the thread of the mirror panicked".into());
-                e.maint = None;
-                e.bytes = 0;
-                e.forget_shadow();
-            }
-            let text =
-                "the thread of the catalog mirrors panicked: each query takes the Python path"
-                    .to_owned();
-            shared.event(&mut inner, text);
-            drop(inner);
-            shared.changed.notify_all();
-        }
-        workers.retain(|w| !w.is_finished());
+        self.workers.retain(|w| !w.is_finished());
+        pass(&self.shared, &*store, &mut self.workers);
+        Next::Commit
     }
-    shared.cancel.store(true, AtomicOrdering::Relaxed);
-    for worker in workers {
-        let _ = worker.join();
+
+    fn last(&mut self) {
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+
+    /// The next pass comes with no pause.
+    fn panicked(&mut self, _: &mut Retry, _: Duration) {
+        let mut inner = self.shared.lock();
+        for e in inner.entries.values_mut() {
+            e.state = State::Refused("the thread of the mirror panicked".into());
+            e.maint = None;
+            e.bytes = 0;
+            e.forget_shadow();
+        }
+        let text = "the thread of the catalog mirrors panicked: each query takes the Python path"
+            .to_owned();
+        self.shared.event(&mut inner, text);
     }
 }
 
@@ -1454,8 +1402,7 @@ fn pass(shared: &Arc<Shared>, store: &dyn Reads, workers: &mut Vec<JoinHandle<()
                 let shared = worker;
                 let room = |bytes: usize| {
                     let mut inner = shared.lock();
-                    !shared.cancel.load(AtomicOrdering::Relaxed)
-                        && shared.room(&mut inner, Some(catalog), bytes)
+                    !shared.signal.stopping() && shared.room(&mut inner, Some(catalog), bytes)
                 };
                 let result = catch_unwind(AssertUnwindSafe(|| rebase(&base, &head, tid, &room)))
                     .unwrap_or_else(|_| Err("the rebase panicked".into()));
@@ -1463,11 +1410,8 @@ fn pass(shared: &Arc<Shared>, store: &dyn Reads, workers: &mut Vec<JoinHandle<()
                 if let Some(hook) = &shared.config.hooks.before_swap {
                     hook(catalog);
                 }
-                let mut inner = shared.lock();
-                inner.rebased.push((catalog, result));
-                inner.dirty = true;
-                drop(inner);
-                shared.changed.notify_all();
+                shared.lock().rebased.push((catalog, result));
+                shared.signal.wake();
             });
         match spawned {
             Ok(worker) => workers.push(worker),
@@ -1544,7 +1488,7 @@ fn read_registration(shared: &Arc<Shared>, store: &dyn Reads) {
         }
     }
     drop(inner);
-    shared.changed.notify_all();
+    shared.signal.publish();
 }
 
 /// Lays the base of a build that ended.
@@ -1590,11 +1534,12 @@ fn install_build(shared: &Arc<Shared>) {
         }
     }
     drop(inner);
-    shared.changed.notify_all();
+    shared.signal.publish();
 }
 
 /// Starts the build of a pending mirror, when no build of the store runs.
 fn start_build(shared: &Arc<Shared>, workers: &mut Vec<JoinHandle<()>>) {
+    let tid = shared.signal.target();
     let mut inner = shared.lock();
     if inner.building || inner.built.is_some() {
         return;
@@ -1602,7 +1547,7 @@ fn start_build(shared: &Arc<Shared>, workers: &mut Vec<JoinHandle<()>>) {
     // The store shows a commit before its hand-off. A build reads at the
     // last hand-off: it waits for the hand-off of the commit that wrote
     // the registration that the thread read.
-    if inner.generation.is_some_and(|g| g > inner.target) {
+    if inner.generation.is_some_and(|g| g > tid) {
         return;
     }
     let Some((&catalog, e)) = inner
@@ -1614,7 +1559,6 @@ fn start_build(shared: &Arc<Shared>, workers: &mut Vec<JoinHandle<()>>) {
     };
     e.state = State::Building;
     e.bytes = 0;
-    let tid = inner.target;
     inner.building = true;
     drop(inner);
     let worker = Arc::clone(shared);
@@ -1626,7 +1570,7 @@ fn start_build(shared: &Arc<Shared>, workers: &mut Vec<JoinHandle<()>>) {
                 let _one = BUILDS.lock().unwrap_or_else(PoisonError::into_inner);
                 // A build of another store can hold the lock for long: a
                 // stop during that wait starts no walk.
-                let cancelled = || shared.cancel.load(AtomicOrdering::Relaxed);
+                let cancelled = || shared.signal.stopping();
                 if !cancelled()
                     && let Some(hook) = &shared.config.hooks.before_build
                 {
@@ -1634,8 +1578,7 @@ fn start_build(shared: &Arc<Shared>, workers: &mut Vec<JoinHandle<()>>) {
                 }
                 let room = |bytes: usize| {
                     let mut inner = shared.lock();
-                    !shared.cancel.load(AtomicOrdering::Relaxed)
-                        && shared.room(&mut inner, Some(catalog), bytes)
+                    !shared.signal.stopping() && shared.room(&mut inner, Some(catalog), bytes)
                 };
                 let reads = Weakly(&shared.open);
                 let built = if cancelled() {
@@ -1657,9 +1600,8 @@ fn start_build(shared: &Arc<Shared>, workers: &mut Vec<JoinHandle<()>>) {
             let mut inner = shared.lock();
             inner.building = false;
             inner.built = Some((catalog, result));
-            inner.dirty = true;
             drop(inner);
-            shared.changed.notify_all();
+            shared.signal.wake();
         });
     match spawned {
         Ok(worker) => workers.push(worker),
@@ -1675,24 +1617,22 @@ fn start_build(shared: &Arc<Shared>, workers: &mut Vec<JoinHandle<()>>) {
 
 /// Applies the commits up to the last hand-off to each ready mirror.
 fn apply_commits(shared: &Arc<Shared>, store: &dyn Reads) {
-    let (target, ready) = {
-        let inner = shared.lock();
-        let ready: Vec<(u64, u64)> = inner
-            .entries
-            .iter()
-            .filter_map(|(c, e)| match &e.state {
-                State::Ready(v) if v.applied < inner.target => Some((*c, v.applied)),
-                _ => None,
-            })
-            .collect();
-        (inner.target, ready)
-    };
+    let target = shared.signal.target();
+    let ready: Vec<(u64, u64)> = shared
+        .lock()
+        .entries
+        .iter()
+        .filter_map(|(c, e)| match &e.state {
+            State::Ready(v) if v.applied < target => Some((*c, v.applied)),
+            _ => None,
+        })
+        .collect();
     let Some(from) = ready.iter().map(|(_, applied)| applied + 1).min() else {
         return;
     };
     let catalogs: Vec<u64> = ready.iter().map(|(c, _)| *c).collect();
     let mut each = |commit: Commit| -> bool {
-        if shared.cancel.load(AtomicOrdering::Relaxed) {
+        if shared.signal.stopping() {
             return false;
         }
         if let Some(hook) = &shared.config.hooks.before_apply {
@@ -1709,10 +1649,10 @@ fn apply_commits(shared: &Arc<Shared>, store: &dyn Reads) {
             make_stale(shared, &mut inner, *catalog, from, &e);
         }
         drop(inner);
-        shared.changed.notify_all();
+        shared.signal.publish();
         return;
     }
-    if shared.cancel.load(AtomicOrdering::Relaxed) {
+    if shared.signal.stopping() {
         return;
     }
     let mut inner = shared.lock();
@@ -1754,7 +1694,7 @@ fn apply_commits(shared: &Arc<Shared>, store: &dyn Reads) {
         inner.handed.pop_front();
     }
     drop(inner);
-    shared.changed.notify_all();
+    shared.signal.publish();
 }
 
 /// Applies one commit to the mirror of `catalog`. The shapes take the
@@ -1865,7 +1805,7 @@ fn apply(shared: &Arc<Shared>, catalog: u64, commit: &Commit) {
     }
     drop(inner);
     drop(base);
-    shared.changed.notify_all();
+    shared.signal.publish();
 }
 
 /// The tid of the first stale commit of the mirror of `catalog`.
@@ -1891,7 +1831,7 @@ fn make_stale(shared: &Shared, inner: &mut Inner, catalog: u64, tid: u64, why: &
     e.bytes = 0;
     e.rebasing = false;
     e.forget_shadow();
-    inner.dirty = true;
+    shared.signal.wake();
     let text =
         format!("the catalog mirror of {catalog:#x} is stale at {tid:#x} and builds again: {why}");
     shared.event(inner, text);
@@ -1928,7 +1868,7 @@ fn install_rebases(shared: &Arc<Shared>) {
         }
     }
     drop(inner);
-    shared.changed.notify_all();
+    shared.signal.publish();
 }
 
 /// Starts the shadow rebuild of each mirror that has one due, when no
@@ -1994,11 +1934,8 @@ fn start_shadows(shared: &Arc<Shared>, workers: &mut Vec<JoinHandle<()>>) {
                             Err(ShadowError::Failed("the shadow rebuild panicked".into()))
                         })
                 };
-                let mut inner = shared.lock();
-                inner.shadowed.push((catalog, id, result));
-                inner.dirty = true;
-                drop(inner);
-                shared.changed.notify_all();
+                shared.lock().shadowed.push((catalog, id, result));
+                shared.signal.wake();
             });
         match spawned {
             Ok(worker) => workers.push(worker),
@@ -2015,8 +1952,7 @@ fn start_shadows(shared: &Arc<Shared>, workers: &mut Vec<JoinHandle<()>>) {
 /// commits that the mirror applied meanwhile.
 fn run_shadow(shared: &Arc<Shared>, cancel: &AtomicBool, job: Job) -> Result<Shadow, ShadowError> {
     let catalog = job.catalog;
-    let cancelled =
-        || cancel.load(AtomicOrdering::Relaxed) || shared.cancel.load(AtomicOrdering::Relaxed);
+    let cancelled = || cancel.load(AtomicOrdering::Relaxed) || shared.signal.stopping();
     let stopped = || ShadowError::Failed("the shadow rebuild stopped".into());
     if cancelled() {
         return Err(stopped());
@@ -2156,7 +2092,7 @@ fn install_shadows(shared: &Arc<Shared>, store: &dyn Reads) {
         let laid = catch_unwind(AssertUnwindSafe(|| {
             let mut built = built;
             // The commits that the mirror applied after the shadow.
-            let cancelled = || shared.cancel.load(AtomicOrdering::Relaxed);
+            let cancelled = || shared.signal.stopping();
             if built.applied < old.applied {
                 catch_up(store, &mut built, old.applied, &cancelled)?;
             }
@@ -2204,7 +2140,7 @@ fn install_shadows(shared: &Arc<Shared>, store: &dyn Reads) {
             Err(ShadowError::Failed(why)) => fall_back(shared, &mut inner, catalog, &why),
         }
         drop(inner);
-        shared.changed.notify_all();
+        shared.signal.publish();
     }
 }
 

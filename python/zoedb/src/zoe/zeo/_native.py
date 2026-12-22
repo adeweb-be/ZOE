@@ -474,11 +474,11 @@ class _NativeClientStorage(zodb._IntentOwners, ClientStorage):
     on the client (ADR 0057).
 
     `sync()` with `server_sync` pings the listener, and returns when the
-    DB got each commit that the server published before the reply. Each
-    connection sends `client_label` to the server. `new_addr` gives the
-    addresses of the next connection: the client keeps its server until it
-    loses it. `len()` and `getSize()` read the last sizes that the server
-    sent.
+    DB got each commit that the server published before the reply. Without
+    a server, it waits for one, as the `ping` of ZEO does. Each connection
+    sends `client_label` to the server. `new_addr` gives the addresses of
+    the next connection: the client keeps its server until it loses it.
+    `len()` and `getSize()` read the last sizes that the server sent.
     """
 
     # The native client speaks only the msgpack protocol of ZEO 6.
@@ -892,7 +892,8 @@ class _NativeClientStorage(zodb._IntentOwners, ClientStorage):
         The lost connection can be a listener that a new one replaced, or
         another connection of the pool. With `again`, call again, once.
         Without `again`, raise. Give `again` only to a call that can run
-        twice with no harm: a read, or `new_oids`.
+        twice with no harm, such as a read, a ping, `new_oids` or
+        `sequence_next`.
         """
         try:
             return call()
@@ -974,8 +975,13 @@ class _NativeClientStorage(zodb._IntentOwners, ClientStorage):
         if not self.server_sync:
             return
         self._check_process()
-        # A thread that gives a tid to the DB does not wait for itself.
-        self._native.sync(not getattr(self._local, "delivering", False))
+        if getattr(self._local, "delivering", False):
+            # This thread gives a tid or an event to the DB. Before its end,
+            # the client gives no later tid and takes no new server. So wait
+            # for neither.
+            self._native.sync(False)
+        else:
+            self._with_server(lambda: self._native.sync(True), again=True)
 
     # The iterators of the server, as ZEO keeps them, with a lock: several
     # transactions end at once.
@@ -1311,7 +1317,8 @@ class _NativeClientStorage(zodb._IntentOwners, ClientStorage):
             return self._oids.pop()
 
     def _sequence_next(self, name):
-        return self._native.sequence_next(name)
+        # A second call can skip a value. It never gives a value twice.
+        return self._with_server(lambda: self._native.sequence_next(name), again=True)
 
     # The KV namespaces.
 
@@ -1396,14 +1403,14 @@ class _NativeClientStorage(zodb._IntentOwners, ClientStorage):
         """Answer a text clause on the text index of the server, with the
         arguments and the reply of `zoe.Storage.text_query`."""
         return self._with_server(
-            lambda: self._native.text_query(catalog, tid, clause, filter)
+            lambda: self._native.text_query(catalog, tid, clause, filter), again=True
         )
 
     def text_info(self, catalog, index, tid, rid=None):
         """Give the counts of a text index of the server, with the
         arguments and the reply of `zoe.Storage.text_info`."""
         return self._with_server(
-            lambda: self._native.text_info(catalog, index, tid, rid)
+            lambda: self._native.text_info(catalog, index, tid, rid), again=True
         )
 
     # The derivations (ADR 0064). Each call runs outside any transaction,
