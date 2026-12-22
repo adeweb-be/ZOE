@@ -333,7 +333,7 @@ The split of the plan stands:
 4. A query during a rebuild waits up to its timeout, then fails with `Unavailable` (section 10).
 5. The transliteration table of the compatibility mode is generated from Unidecode 1.4.0, the pin of Plone 6.1, and changes only with a release of Plone that changes the pin (section 11).
 6. The settings of `ZoeTextIndex` are in the durable namespace `zoe.text` (section 14).
-7. tantivy is behind the cargo feature `text` of `zoe-catalog`, on in `zoe serve` and in the wheel. It adds 9.4 MB to a stripped release binary. A build without the feature has no text index.
+7. tantivy is a plain dependency of `zoe-catalog`: each build of `zoe serve` and of the wheel has the text index. It adds 9.4 MB to a stripped release binary.
 
 The other names of this record: the calls `text_clear`, `text_query` and `text_info` of the extension `text`; the errors `InvalidText`, `TextTooLarge`, `TextConflict` and `CorruptText` of the core; `zoe.storage.Unavailable` in Python. The timeout of item 4 is `catalog-wait` (ADR 0059). This record adds no setting: the commit interval of the writer (500 ms or 10,000 deltas) and its budget (256 MB) are fixed.
 

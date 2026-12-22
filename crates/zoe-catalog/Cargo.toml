@@ -9,55 +9,39 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+# The glob of the compatibility mode of the text index whose prefix is a
+# regular expression. tantivy already depends on it.
+regex = "1"
 # The plan, the reply and the overlay of `catalog_query` as msgpack values,
 # for the server and the native client.
-# The glob of the compatibility mode whose prefix is a regular expression
-# (feature `text`). tantivy already depends on it.
-regex = { version = "1", optional = true }
 rmpv.workspace = true
 roaring.workspace = true
-# The settings of the namespace `zoe.text` (feature `text`).
-serde_json = { workspace = true, optional = true }
-# The text index (feature `text`).
-tantivy = { workspace = true, optional = true }
-# The log of a damaged delta (feature `text`).
-tracing = { workspace = true, optional = true }
-# The NFKC of the splitter of the compatibility mode (feature `text`).
-unicode-normalization = { version = "0.1", optional = true }
+# The settings of the namespace `zoe.text`.
+serde_json.workspace = true
+# The native text index of each registered catalog (ADR 0060).
+tantivy.workspace = true
+# The log of a damaged delta.
+tracing.workspace = true
+# The NFKC of the splitter of the compatibility mode.
+unicode-normalization = "0.1"
 zoe-core.workspace = true
 zoe-pickle.workspace = true
 # The follower of the vectors (ADR 0071) and the vector index (ADR 0073)
-# of the catalogs (feature `vectors`).
-zoe-vectors = { workspace = true, optional = true }
+# of each catalog with a policy in `zoe.vectors`.
+zoe-vectors.workspace = true
 
 [features]
 # The module `testing`, which writes the records of a catalog for the tests
 # of this crate and of the crates that serve the mirror. Only
 # dev-dependencies turn it on.
 testing = ["zoe-pickle/testing"]
-# The native text index of each registered catalog, on tantivy (ADR 0060).
-# A build without it has no text index and links no tantivy.
-text = [
-    "dep:tantivy",
-    "dep:serde_json",
-    "dep:tracing",
-    "dep:regex",
-    "dep:unicode-normalization",
-]
-# The follower of the vectors (ADR 0071) and the vector index (ADR 0073)
-# of each catalog with a policy in `zoe.vectors`. The mirrors start them
-# and hand them each commit. The vector clause of a plan needs the text
-# index: its modes `hybrid` and `bm25` fuse or cut the hits of the text
-# clause.
-vectors = ["dep:zoe-vectors", "text"]
 
 [dev-dependencies]
-serde_json.workspace = true
 # The hooks that damage a delta on purpose.
 zoe-core = { workspace = true, features = ["testing"] }
 # This crate with the module `testing`. Cargo builds dev-dependencies only
 # for tests, examples and benchmarks.
-zoe-catalog = { path = ".", features = ["testing", "text", "vectors"] }
+zoe-catalog = { path = ".", features = ["testing"] }
 
 [lints]
 workspace = true

@@ -1,5 +1,4 @@
-//! The native text index of the catalogs (ADR 0060), behind the feature
-//! `text`.
+//! The native text index of the catalogs (ADR 0060).
 //!
 //! - `settings`: the settings of the text indexes of a catalog, in the
 //!   durable namespace `zoe.text`.

@@ -27,12 +27,11 @@
 //!        | {"tid": tid, "e": error, "why": text}
 //! ```
 //!
-//! With the feature `text`, `split` takes the text clause of ADR 0060,
-//! section 12 (`"k": "t"`, `text::clause`) out of a plan: at most one, kept
-//! apart from the other clauses. The reply then gets `sc`, the score of each rid as a
-//! signed 32-bit big-endian int, when the plan has no sort, and the error
-//! form `e` when the text clause fails. Without the feature, a text clause
-//! is an unknown kind.
+//! `split` takes the text clause of ADR 0060, section 12 (`"k": "t"`,
+//! `text::clause`) out of a plan: at most one, kept apart from the other
+//! clauses. The reply then gets `sc`, the score of each rid as a signed
+//! 32-bit big-endian int, when the plan has no sort, and the error form `e`
+//! when the text clause fails.
 //!
 //! `rows` and `paths` come when the plan names `cols`: one item for each of
 //! the first `rn` rids of `r`. A cell is a msgpack value of `cell`. A row
@@ -48,13 +47,12 @@
 //! against the class of the index of the clause: a clause of another kind
 //! gives the reason `plan`.
 //!
-//! With the feature `vectors`, `split` also takes the vector clause of
-//! ADR 0073, section 6 (`"k": "e"`, `vector`) out of a plan: at most one.
-//! A vector clause of a bad form gives the reason `plan`. The reply then
-//! gets `ps`, the passages of each of its first `rn` rids when the clause
-//! asks for them, `pd`, the pending count in the modes `vector` and
-//! `hybrid`, and `vx`, the reason of a failure of the vector side in the
-//! mode `hybrid`. Without the feature, a vector clause is an unknown kind.
+//! `split` also takes the vector clause of ADR 0073, section 6 (`"k": "e"`,
+//! `vector`) out of a plan: at most one. A vector clause of a bad form
+//! gives the reason `plan`. The reply then gets `ps`, the passages of each
+//! of its first `rn` rids when the clause asks for them, `pd`, the pending
+//! count in the modes `vector` and `hybrid`, and `vx`, the reason of a
+//! failure of the vector side in the mode `hybrid`.
 //!
 //! `decode_ordered` also reads the order clause of the amendment of
 //! ADR 0059 (`order`): the key `o`, whose sort `s` is `[[i, reverse]]` with
@@ -634,7 +632,6 @@ fn decode(
 
 /// Tells if `wire` is a clause of the kind `kind`: a map whose `k` is
 /// `kind`.
-#[cfg(feature = "text")]
 fn is_kind(wire: &Wire, kind: &str) -> bool {
     matches!(wire, Wire::Map(items) if items.iter().any(|(k, v)| {
         matches!(k, Wire::Str(k) if k == "k") && matches!(v, Wire::Str(v) if v == kind)
@@ -646,16 +643,13 @@ fn is_kind(wire: &Wire, kind: &str) -> bool {
 pub struct Split {
     rest: Wire,
     /// The text clause (ADR 0060, section 12).
-    #[cfg(feature = "text")]
     pub text: Option<crate::text::TextClause>,
     /// The vector clause (ADR 0073, section 6), or the reason of its bad
     /// form.
-    #[cfg(feature = "vectors")]
     pub vector: Option<Result<crate::vector::VectorClause, String>>,
 }
 
 /// Takes the clauses of the kind `kind` out of `plan`.
-#[cfg(feature = "text")]
 fn take(plan: &mut Wire, kind: &str) -> Vec<Wire> {
     let mut out = Vec::new();
     if let Wire::Map(items) = plan {
@@ -674,19 +668,14 @@ fn take(plan: &mut Wire, kind: &str) -> Vec<Wire> {
 /// of another form and a second text clause are errors: their text. A
 /// second vector clause is a bad form. A plan of another form stays as it
 /// is, for `Split::query` to refuse.
-pub fn split(plan: Wire) -> Result<Split, String> {
-    #[cfg(feature = "text")]
-    let mut plan = plan;
-    #[cfg(feature = "text")]
+pub fn split(mut plan: Wire) -> Result<Split, String> {
     let mut text = None;
-    #[cfg(feature = "text")]
     for clause in take(&mut plan, "t") {
         if text.is_some() {
             return Err("a plan with two text clauses".to_owned());
         }
         text = Some(crate::text::clause::decode_clause(&clause, true)?);
     }
-    #[cfg(feature = "vectors")]
     let vector = match take(&mut plan, "e").as_slice() {
         [] => None,
         [clause] => Some(crate::vector::decode_clause(clause, text.is_some())),
@@ -694,9 +683,7 @@ pub fn split(plan: Wire) -> Result<Split, String> {
     };
     Ok(Split {
         rest: plan,
-        #[cfg(feature = "text")]
         text,
-        #[cfg(feature = "vectors")]
         vector,
     })
 }
@@ -719,7 +706,6 @@ impl Split {
             Err(PlanError::Malformed(why)) => return Err(why),
             Err(PlanError::Unknown(why)) => return refused(why),
         };
-        #[cfg(feature = "vectors")]
         let vector = match self.vector.transpose() {
             Ok(vector) => vector,
             Err(why) => return refused(why),
@@ -731,9 +717,7 @@ impl Split {
             kinds,
             columns,
             order,
-            #[cfg(feature = "text")]
             text: self.text,
-            #[cfg(feature = "vectors")]
             vector,
             overlay,
         }))
@@ -750,7 +734,6 @@ pub fn encode_reply(tid: u64, answer: &Result<Reply, Fallback>) -> Wire {
         Wire::Bin(tid.to_be_bytes().to_vec()),
     );
     match answer {
-        #[cfg(feature = "text")]
         Ok(Reply {
             error: Some(error), ..
         }) => crate::text::clause::encode_error(tid, error),
@@ -782,23 +765,20 @@ pub fn encode_reply(tid: u64, answer: &Result<Reply, Fallback>) -> Wire {
                 items.push((Wire::Str("rows".into()), Wire::Array(rows)));
                 items.push((Wire::Str("paths".into()), Wire::Array(paths)));
             }
-            #[cfg(feature = "vectors")]
-            {
-                if let Some(passages) = &reply.passages {
-                    items.push((
-                        Wire::Str("ps".into()),
-                        crate::vector::encode_passages(passages),
-                    ));
-                }
-                if let Some(pending) = reply.pending {
-                    items.push((
-                        Wire::Str("pd".into()),
-                        Wire::Int(i64::try_from(pending).unwrap_or(i64::MAX)),
-                    ));
-                }
-                if let Some(vx) = &reply.vx {
-                    items.push((Wire::Str("vx".into()), Wire::Str(vx.clone())));
-                }
+            if let Some(passages) = &reply.passages {
+                items.push((
+                    Wire::Str("ps".into()),
+                    crate::vector::encode_passages(passages),
+                ));
+            }
+            if let Some(pending) = reply.pending {
+                items.push((
+                    Wire::Str("pd".into()),
+                    Wire::Int(i64::try_from(pending).unwrap_or(i64::MAX)),
+                ));
+            }
+            if let Some(vx) = &reply.vx {
+                items.push((Wire::Str("vx".into()), Wire::Str(vx.clone())));
             }
             Wire::Map(items)
         }
@@ -821,7 +801,6 @@ pub type Answer = Result<Reply, (String, String)>;
 /// Reads the reply `value`, in the form that `encode_reply` gives: its tid
 /// and its answer. A key that this version does not know is left out. A
 /// reply of another form is an error: its text.
-#[cfg(feature = "vectors")]
 pub fn decode_reply(value: &rmpv::Value) -> Result<(u64, Answer), String> {
     use crate::text::clause::{TextError, TextErrorKind, rids_of_bin};
     use rmpv::Value;
