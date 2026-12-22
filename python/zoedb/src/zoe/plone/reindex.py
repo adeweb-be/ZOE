@@ -72,7 +72,7 @@ from ZODB.POSException import POSKeyError, StorageError
 from ZODB.utils import oid_repr
 
 import zoe.kv
-from zoe.plone._bases import open_storage
+from zoe.plone._bases import open_connection, open_storage
 from zoe.plone._sites import candidates, catalog_of, load_state, through_mount
 
 __all__ = [
@@ -276,7 +276,7 @@ def _connection(db):
     own, and the machinery of Plone that reads `transaction.get()`, such as
     the indexing queue of CMFCore, joins them. At the end, abort the
     transaction and close the connection."""
-    connection = db.open()
+    connection = open_connection(db)
     try:
         yield connection
     finally:
@@ -668,7 +668,7 @@ def uninstall():
             continue
         try:
             manager = transaction.TransactionManager()
-            connection = db.open(transaction_manager=manager)
+            connection = open_connection(db, manager)
             try:
                 txn = manager.begin()
                 txn.note(NOTE)

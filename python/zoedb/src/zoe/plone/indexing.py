@@ -649,7 +649,7 @@ class Indexer:
         from Acquisition import aq_base
 
         tm = transaction.TransactionManager()
-        connection = self._db.open(transaction_manager=tm)
+        connection = open_connection(self._db, tm)
         context = _Context()
         applied = 0
         try:
@@ -1507,7 +1507,7 @@ class _Service(threading.Thread):
             return
         try:
             tm = transaction.TransactionManager()
-            connection = self._db.open(transaction_manager=tm)
+            connection = open_connection(self._db, tm)
             try:
                 lease = zoe.kv.Namespace(connection, "ephemeral", LEASE)
                 for oid in list(self._held):
@@ -1592,7 +1592,7 @@ class _Service(threading.Thread):
         from Acquisition import aq_base
 
         tm = transaction.TransactionManager()
-        connection = self._root.open(transaction_manager=tm)
+        connection = open_connection(self._root, tm)
         try:
             try:
                 site = connection.root()["Application"].unrestrictedTraverse(path)

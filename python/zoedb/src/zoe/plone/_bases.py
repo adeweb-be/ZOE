@@ -12,7 +12,8 @@
 - `open_storage(db)` gives the storage of an open database, and None for a
   closed one. `closed_databases(db)` names the closed databases of a group.
 - `open_connection(db, manager)` opens a connection, also after another
-  database of the group closed.
+  database of the group closed. The modules of `zoe.plone` open each
+  connection with it.
 - `private_connection(db)` opens a connection with a transaction manager
   of its own.
 
@@ -107,8 +108,9 @@ def closed_databases(db):
     return {name for name, each in group if open_storage(each) is None}
 
 
-def open_connection(db, manager):
-    """Open a connection of `db` with the transaction manager `manager`.
+def open_connection(db, manager=None):
+    """Open a connection of `db` with the transaction manager `manager`, or
+    with the one of the thread.
 
     The close of another database of the group also ends each connection of
     `db` that was joined with a connection of that database. The pool of `db`
@@ -118,8 +120,18 @@ def open_connection(db, manager):
         try:
             return db.open(transaction_manager=manager)
         except AttributeError:
-            continue
+            db._connectionMap(_end_open)
     return db.open(transaction_manager=manager)
+
+
+def _end_open(connection):
+    """End the open of `connection` when it lost its storage.
+
+    That open raises before the transaction manager knows the connection, and
+    leaves it half open. The close of its database then raises `KeyError` on
+    it, and does not close the storage."""
+    if connection._storage is None:
+        connection.opened = connection.transaction_manager = None
 
 
 @contextlib.contextmanager
@@ -129,7 +141,7 @@ def private_connection(db):
     and the manager. At the end, abort the transaction of the manager and
     close the connection."""
     manager = transaction.TransactionManager()
-    connection = db.open(transaction_manager=manager)
+    connection = open_connection(db, manager)
     try:
         yield connection, manager
     finally:
