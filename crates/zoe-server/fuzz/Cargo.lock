@@ -3706,6 +3706,7 @@ dependencies = [
  "qdrant-client",
  "rmpv",
  "roaring",
+ "rustix",
  "rustls",
  "serde_json",
  "tokio",

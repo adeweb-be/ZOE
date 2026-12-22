@@ -11,7 +11,7 @@ use zoe_pickle::{Int, Node, decode_class_key, decode_record};
 
 use crate::walk::OidVersions;
 
-/// A current record of one of the classes of a walk.
+/// A current record whose class a walk looks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClassRecord {
     /// The oid of the record.
@@ -20,15 +20,18 @@ pub struct ClassRecord {
     pub class: String,
 }
 
-/// Return the current records of `store` whose class is one of `classes`,
-/// each as `module.name`, in oid order. A retired record is left out: its
-/// state is a dict with one item, whose key is the int 0. The classes of
-/// `zoe.plone` write this state when their uninstall gives the stock value
-/// back, and no live record of these classes has it.
+/// Return the current records of `store` whose class `wanted` accepts, in
+/// oid order. `wanted` gets each class as `module.name`. A retired record
+/// is left out: its state is a dict with one item, whose key is the int 0.
+/// The classes of `zoe.plone` write this state when their uninstall gives
+/// the stock value back, and no live record of these classes has it.
 ///
 /// A record that does not decode is left out: the conversion and `verify`
 /// report it.
-pub fn records_of_classes(store: &Store, classes: &[&str]) -> zoe_core::Result<Vec<ClassRecord>> {
+pub fn records_of_classes(
+    store: &Store,
+    wanted: impl Fn(&str) -> bool,
+) -> zoe_core::Result<Vec<ClassRecord>> {
     let mut found = Vec::new();
     let mut walk = OidVersions::new(store);
     while let Some(versions) = walk.next()? {
@@ -41,18 +44,18 @@ pub fn records_of_classes(store: &Store, classes: &[&str]) -> zoe_core::Result<V
             Err(ZoeError::NotFound { .. }) => continue,
             Err(error) => return Err(error),
         };
-        if let Some(class) = class_of(&data, classes) {
+        if let Some(class) = class_of(&data, &wanted) {
             found.push(ClassRecord { oid, class });
         }
     }
     Ok(found)
 }
 
-/// Return the class of the record `data` when it is one of `classes` and
-/// the record is not retired.
-fn class_of(data: &[u8], classes: &[&str]) -> Option<String> {
+/// Return the class of the record `data` when `wanted` accepts it and the
+/// record is not retired.
+fn class_of(data: &[u8], wanted: impl Fn(&str) -> bool) -> Option<String> {
     let class = decode_class_key(data).ok()??;
-    if !classes.contains(&class.as_str()) || retired(data) {
+    if !wanted(&class) || retired(data) {
         return None;
     }
     Some(class)
@@ -120,7 +123,7 @@ mod tests {
         // A deleted record has no current record.
         commit(&store, &[(6, None)]);
         let classes = [LIVE, "zoe.plone.history.WorkflowHistory"];
-        let found = records_of_classes(&store, &classes).unwrap();
+        let found = records_of_classes(&store, |class| classes.contains(&class)).unwrap();
         let expect = |oid, class: &str| ClassRecord {
             oid: Oid(oid),
             class: class.to_owned(),
