@@ -2,7 +2,7 @@
 
 use std::io;
 use std::ops::Deref;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -155,6 +155,43 @@ fn relocation(
     };
     let (parent, name) = blob_location(blob_dir)?;
     Ok(Some((open(parent)?, name)))
+}
+
+/// Return the absolute path of `path`, with no `..` and with no symbolic
+/// link in the part of it that exists. The call creates nothing.
+fn resolved(path: &Path) -> Result<PathBuf> {
+    let mut found = PathBuf::new();
+    for part in std::path::absolute(path)?.components() {
+        // The part before a `..` holds no link, so its parent is the folder
+        // that the `..` names.
+        if part == Component::ParentDir {
+            found.pop();
+            continue;
+        }
+        found.push(part);
+        if let Ok(real) = std::fs::canonicalize(&found) {
+            found = real;
+        }
+    }
+    Ok(found)
+}
+
+/// Check that the folder `fork` of a new fork is outside `directories`, the
+/// directories of the bases of the fork, else fail with `Fork`. The check
+/// resolves the symbolic links of each path and writes nothing.
+fn outside_bases(fork: &Path, directories: &[PathBuf]) -> Result<()> {
+    let target = resolved(fork)?;
+    for directory in directories {
+        if target.starts_with(resolved(directory)?) {
+            return Err(ZoeError::Fork(format!(
+                "the folder {} is in {}, a directory of a base of the fork: pick a folder \
+                 outside it",
+                fork.display(),
+                directory.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Return `error`, an error of the open of the store in the folder
@@ -488,6 +525,34 @@ impl Opened {
             branches.extend(link.base.branches());
         }
         branches
+    }
+
+    /// Return the directories that hold the files of this store, whose
+    /// folder is `folder` and whose blob directory is `blob_dir`, then those
+    /// of each base below it, as `Store::directories` does. Without
+    /// `blob_dir`, the blob directory is `blobs` in the folder. A store in
+    /// memory has no folder.
+    fn directories(
+        &self,
+        mut folder: Option<PathBuf>,
+        mut blob_dir: Option<PathBuf>,
+    ) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut level = self;
+        loop {
+            let blobs = blob_dir.or_else(|| Some(folder.as_ref()?.join(BLOB_DIR)));
+            found.extend(folder.clone());
+            found.extend(blobs);
+            let Some(link) = &level.fork else {
+                return found;
+            };
+            // The rows give an empty path for a base in memory, and a
+            // relative path from the folder of the fork.
+            let base = &link.info.base;
+            folder = (!base.as_os_str().is_empty()).then(|| folder.unwrap_or_default().join(base));
+            blob_dir = link.info.base_blob_dir.clone();
+            level = &link.base;
+        }
     }
 }
 
@@ -927,6 +992,12 @@ impl Store {
     /// after F. `base_blob_dir` is the blob directory of the base when it
     /// is not `blobs` in the folder of the base.
     ///
+    /// A `fork` in a directory of the base fails with `Fork`, before the
+    /// call creates a folder: the folder and the blob directory of the base,
+    /// and those of each base below it. A writer open of a store removes
+    /// the files of its `staging/`, and can refuse a blob directory that holds
+    /// other files. The check resolves symbolic links.
+    ///
     /// The call opens the base as the open of a fork does: read-only,
     /// under a shared lock. It writes only the new folder, which must be
     /// missing or empty, and no byte of the base. Its time grows with the
@@ -969,6 +1040,8 @@ impl Store {
         let base_blob_dir = base_blob_dir.map(std::path::absolute).transpose()?;
         let given = key.map_or(Given::Nothing, Given::Key);
         let (opened, next_oid) = Self::open_base(&base, base_blob_dir.clone(), given)?;
+        let directories = opened.directories(Some(base.clone()), base_blob_dir.clone());
+        outside_bases(fork, &directories)?;
         let last = opened.last_tid();
         let (tid, proof) = crate::fork::fork_point(&**opened, at.unwrap_or(last))?;
         // A pack after the fork tid can have removed the transactions at or
@@ -1035,12 +1108,17 @@ impl Store {
     /// The rows name the folder of the store, so the folder of the fork
     /// opens later from its folder, when the store is closed. A folder that
     /// holds a fork of this store opens again: the open checks its rows
-    /// against the store. `options` are the options of the fork; its
+    /// against the store. A new fork in one of the `directories` of this
+    /// store fails with `Fork`, as in `create_fork`, and the call creates
+    /// nothing. `options` are the options of the fork; its
     /// `blob_dir` is the blob directory of the overlay. With `durable`
     /// false, the fork syncs no file and no directory: a crash can leave it
     /// in any state, so only a fork that a test throws away takes it.
     pub fn fork_to(&self, path: impl AsRef<Path>, options: Options, durable: bool) -> Result<Self> {
         let path = path.as_ref();
+        if !Self::exists(path) {
+            outside_bases(path, &self.directories())?;
+        }
         let relocated = relocation(&options, |parent| Ok(Box::new(OsVfs::unlocked(&parent)?)))?;
         let vfs = if durable {
             OsVfs::new(path)?
@@ -1997,24 +2075,8 @@ impl Store {
     /// when they name none. A store in memory has no folder. The call reads
     /// no row, opens nothing and resolves no symbolic link.
     pub fn directories(&self) -> Vec<PathBuf> {
-        let mut found = Vec::new();
-        let mut folder = self.folder.clone();
-        let mut blob_dir = self.blob_dir.clone();
-        let mut level: &Opened = &self.backend;
-        loop {
-            let blobs = blob_dir.or_else(|| Some(folder.as_ref()?.join(BLOB_DIR)));
-            found.extend(folder.clone());
-            found.extend(blobs);
-            let Some(link) = &level.fork else {
-                return found;
-            };
-            // The rows give an empty path for a base in memory, and a
-            // relative path from the folder of the fork.
-            let base = &link.info.base;
-            folder = (!base.as_os_str().is_empty()).then(|| folder.unwrap_or_default().join(base));
-            blob_dir = link.info.base_blob_dir.clone();
-            level = &link.base;
-        }
+        self.backend
+            .directories(self.folder.clone(), self.blob_dir.clone())
     }
 
     /// Tell if the store holds a blob record. A fork counts the blob
@@ -3330,6 +3392,98 @@ pub(crate) mod tests {
         ];
         assert_eq!(store.directories(), expected);
         drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_fork_in_a_directory_of_a_base_is_refused_and_creates_nothing() {
+        let root = fresh_dir("fork-in-base");
+        let (first, second) = (root.join("first"), root.join("second"));
+        let (first_blobs, link) = (root.join("first-blobs"), root.join("link"));
+        // A base without a blob, with its blob directory elsewhere, and a
+        // fork of it, which is a base too.
+        drop(
+            Store::open_with(
+                &first,
+                Options {
+                    blob_dir: Some(first_blobs.clone()),
+                    ..Options::default()
+                },
+            )
+            .unwrap(),
+        );
+        Store::create_fork(&first, &second, None, Some(&first_blobs)).unwrap();
+        for dir in [first.join("staging"), first_blobs.clone()] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink(&first, &link).unwrap();
+
+        let refused = |fork: &Path, directory: &Path, made: Result<()>| match made {
+            Err(ZoeError::Fork(text)) => {
+                for path in [fork, directory] {
+                    let path = path.display().to_string();
+                    assert!(text.contains(&path), "{path} is not in: {text}");
+                }
+            }
+            made => panic!("{}: {made:?}", fork.display()),
+        };
+        // Each folder, and the directory of the base that holds it.
+        let of_first = [
+            (first.join("fork"), &first),
+            (first.join("staging"), &first),
+            (first.join("staging/deep/fork"), &first),
+            (first.join("blobs"), &first),
+            (first_blobs.clone(), &first_blobs),
+            (first_blobs.join("fork"), &first_blobs),
+            (link.join("fork"), &first),
+            (link.join("staging"), &first),
+            (root.join("second/../first/fork"), &first),
+            (root.join("missing/../first/fork"), &first),
+        ];
+        let of_second = [
+            (second.join("fork"), &second),
+            (second.join("staging"), &second),
+            (second.join("blobs"), &second),
+        ];
+        let before = tree(&root);
+        for (fork, directory) in &of_first {
+            let made = Store::create_fork(&first, fork, None, Some(&first_blobs));
+            refused(fork, directory, made.map(drop));
+        }
+        // The directories of the base of the base count too.
+        for (fork, directory) in of_first.iter().chain(&of_second) {
+            let made = Store::create_fork(&second, fork, None, None);
+            refused(fork, directory, made.map(drop));
+        }
+        // The base that the caller names by a link is the same base.
+        let fork = first.join("fork");
+        let made = Store::create_fork(&link, &fork, None, Some(&first_blobs));
+        refused(&fork, &link, made.map(drop));
+        assert_eq!(tree(&root), before);
+
+        // The fork of an open store has the same check.
+        let store = Store::open(&second).unwrap();
+        let before = tree(&root);
+        for (fork, directory) in of_first.iter().chain(&of_second) {
+            for durable in [true, false] {
+                let made = store.fork_to(fork, Options::default(), durable);
+                refused(fork, directory, made.map(drop));
+            }
+        }
+        assert_eq!(tree(&root), before);
+
+        // A fork beside its base works, also when its name starts with the
+        // name of the base. The fork of an open store opens again.
+        for _ in 0..2 {
+            let fork = store.fork_to(root.join("second-open"), Options::default(), true);
+            assert!(fork.unwrap().fork_info().is_some());
+        }
+        drop(store);
+        Store::create_fork(&second, root.join("second-fork"), None, None).unwrap();
+        Store::create_fork(&second, root.join("new/folder/fork"), None, None).unwrap();
+        for fork in ["second-fork", "new/folder/fork"] {
+            drop(Store::open(root.join(fork)).unwrap());
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

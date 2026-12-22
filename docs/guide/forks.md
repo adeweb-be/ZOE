@@ -22,7 +22,7 @@ By default, the fork reads the base as of its last transaction. `--at TID` reads
 zoe fork var/zoe var/before-the-upgrade --at 0x040c7f8a35ed8685
 ```
 
-The folder of the fork must be missing or empty. When the blobs of the base are not in `blobs` in the folder of the base, give their directory with `--base-blob-dir`. The fork records it.
+The folder of the fork must be missing or empty. It must also be outside the folder and the blob directory of the base: a store removes the files that it finds in its `staging` folder. `zoe fork` refuses a folder in the base, and in a base of the base, with exit code 1. `zoe.fork` and `Storage.fork` raise `StorageError`. When the blobs of the base are not in `blobs` in the folder of the base, give their directory with `--base-blob-dir`. The fork records it.
 
 The same call in Python returns the fork tid as 8 bytes:
 
