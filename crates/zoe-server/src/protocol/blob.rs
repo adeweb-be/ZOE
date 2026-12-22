@@ -114,7 +114,6 @@ fn read_error(oid: Oid, tid: Tid, error: io::Error) -> ZoeError {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
@@ -122,18 +121,8 @@ mod tests {
     use zoe_core::Store;
 
     use super::*;
-    use crate::protocol::testing::{Client, TIMEOUT, bytes, decode, fresh_dir};
+    use crate::protocol::testing::{Client, TIMEOUT, bytes, commit_blob, decode, fresh_dir};
     use crate::serve::{ServeOptions, Server, StorageOptions};
-
-    /// Commit a blob that holds `bytes` for `oid`. Return its tid.
-    fn commit_blob(store: &Store, oid: Oid, bytes: &[u8]) -> Tid {
-        let mut file = store.new_blob_file().unwrap();
-        file.write_all(bytes).unwrap();
-        let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
-        txn.store_blob(oid, Tid::ZERO, b"pickle", file).unwrap();
-        txn.vote().unwrap();
-        txn.finish().unwrap()
-    }
 
     /// Check that `frames` are the calls of the download of `bytes`, the
     /// blob of `oid` at `tid`: `receiveBlobStart`, the chunks and

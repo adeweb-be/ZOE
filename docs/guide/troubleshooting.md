@@ -280,7 +280,7 @@ ModuleNotFoundError: No module named 'msgpack'
 4. For a conflict that the resolver of a class refused in the client (the side `client`), add `--python` and run the console script `zoe` of the wheel `zoedb` in the environment of the site, so that the classes import. `--python-script SCRIPT` runs a Python file on the fork before the abort, with `db`, `record` and `raised`.
 5. Open the fork with Loupe or with `zoe.Storage`, then delete its directory. The store keeps its bytes.
 
-A record holds pickles of the site: keep the file as you keep the store, and never send it to a log or a ticket. A replay does not raise again a `TextConflict` or a conflict on a blob. See [The `zoe` command](../reference/cli.md#zoe-replay).
+A record holds pickles of the site: keep the file as you keep the store, and never send it to a log or a ticket. A conflict of a text index, a `ConflictError` on the oid of the catalog, gets no record, and a replay does not raise again a conflict on a blob. See [The `zoe` command](../reference/cli.md#zoe-replay).
 
 ### `--conflict-log refuses an encrypted store`
 

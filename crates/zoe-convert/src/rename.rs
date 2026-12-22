@@ -10,7 +10,12 @@
 //! each change, an undo takes it back, and the old revisions keep the old
 //! names. A record that names an old class in a form that the rename does
 //! not change stays as it is, and the report lists it.
+//!
+//! The walk marks no record that it changed. So a map where a new class is
+//! also an old class is refused: a second run, or a run after a stop, would
+//! rename a changed record again.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -41,10 +46,12 @@ impl ClassMap {
     /// name, separated by the last dot.
     ///
     /// A line with another number of names, a name without a module, an
-    /// old class that comes twice, an old class that is its new class and
-    /// a map without a class are errors. The error gives the line.
+    /// old class that comes twice, an old class that is its new class, a
+    /// new class that is also an old class and a map without a class are
+    /// errors. The error gives the line.
     pub fn parse(text: &str) -> Result<ClassMap, String> {
         let mut pairs: Vec<(String, String)> = Vec::new();
+        let mut numbers = Vec::new();
         let mut renames = Renames::new();
         for (index, line) in text.lines().enumerate() {
             let number = index + 1;
@@ -72,10 +79,12 @@ impl ClassMap {
                 return Err(format!("line {number}: {old} comes twice"));
             }
             pairs.push((old.to_owned(), new.to_owned()));
+            numbers.push(number);
         }
         if pairs.is_empty() {
             return Err("the map names no class".to_owned());
         }
+        refuse_chain(&pairs, &numbers)?;
         Ok(ClassMap { pairs, renames })
     }
 
@@ -84,6 +93,46 @@ impl ClassMap {
     pub fn pairs(&self) -> &[(String, String)] {
         &self.pairs
     }
+}
+
+/// Fail when a new class of `pairs` is also an old class. `numbers` gives
+/// the line of each pair. The error says how to rename with several maps:
+/// the runs in that order give each record the class that the map asks for.
+fn refuse_chain(pairs: &[(String, String)], numbers: &[usize]) -> Result<(), String> {
+    let by_old: HashMap<&str, usize> = pairs
+        .iter()
+        .enumerate()
+        .map(|(at, (old, _))| (old.as_str(), at))
+        .collect();
+    // The pair whose old class is the new class of the pair `at`.
+    let next = |at: usize| by_old.get(pairs[at].1.as_str()).copied();
+    let chained = (0..pairs.len()).find_map(|at| Some((at, next(at)?)));
+    let Some((mut at, mut after)) = chained else {
+        return Ok(());
+    };
+    // Follow the chain to its last pair. That pair can run alone first,
+    // because no other pair renames its new class.
+    for _ in pairs {
+        let Some(then) = next(after) else {
+            return Err(format!(
+                "line {}: the new class {} is also the old class of line {}, so a second run \
+                 would rename a record twice: rename in two runs with two maps, first line {} \
+                 alone, then the other lines",
+                numbers[at], pairs[at].1, numbers[after], numbers[after]
+            ));
+        };
+        (at, after) = (after, then);
+    }
+    // The chain has no last pair, so `at` is in a cycle, such as a swap.
+    // No order of its lines works: a class needs a free name for a time.
+    let (old, new) = &pairs[at];
+    Err(format!(
+        "line {}: the new class {new} is also the old class of line {}, and the lines make a \
+         cycle, so a second run would rename a record twice: rename in three runs with three \
+         maps, first {old} alone to a class name that nothing uses, then the other lines, then \
+         that name to {new}",
+        numbers[at], numbers[after]
+    ))
 }
 
 /// Split a class name `module.name` at its last dot.
@@ -426,6 +475,52 @@ mod tests {
             let found = ClassMap::parse(text).unwrap_err();
             assert!(found.starts_with(error), "{text:?}: {found}");
         }
+    }
+
+    #[test]
+    fn a_map_refuses_a_new_class_that_is_also_an_old_class() {
+        for (text, start, advice) in [
+            // A chain, in both orders of its lines.
+            (
+                "a.A a.B\na.B a.C\n",
+                "line 1: the new class a.B is also the old class of line 2",
+                "first line 2 alone, then the other lines",
+            ),
+            (
+                "a.B a.C\n\na.A a.B\n",
+                "line 3: the new class a.B is also the old class of line 1",
+                "first line 1 alone, then the other lines",
+            ),
+            // A longer chain: the last line runs first.
+            (
+                "a.A a.B\na.B a.C\na.C a.D\n",
+                "line 2: the new class a.C is also the old class of line 3",
+                "first line 3 alone, then the other lines",
+            ),
+            // A swap, and a chain that ends in a swap.
+            (
+                "a.A a.B\na.B a.A\n",
+                "line 1: the new class a.B is also the old class of line 2",
+                "first a.A alone to a class name that nothing uses, then the other lines, \
+                 then that name to a.B",
+            ),
+            (
+                "a.X a.A\na.A a.B\na.B a.A\n",
+                "line 2: the new class a.B is also the old class of line 3",
+                "first a.A alone to a class name that nothing uses, then the other lines, \
+                 then that name to a.B",
+            ),
+        ] {
+            let error = ClassMap::parse(text).unwrap_err();
+            assert!(error.starts_with(start), "{text:?}: {error}");
+            assert!(error.ends_with(advice), "{text:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_map_takes_two_old_classes_with_one_new_class() {
+        let map = map("a.A a.C\na.B a.C\n");
+        assert_eq!(map.pairs().len(), 2);
     }
 
     #[test]

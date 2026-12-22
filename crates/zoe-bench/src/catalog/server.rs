@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use zoe_client::admin::{self, Request};
 use zoe_core::{Flavour, Oid, Store};
 
 /// The durable namespace of the settings of the text indexes.
@@ -18,6 +18,9 @@ pub const TEXT_SETTINGS: &str = "zoe.text";
 /// The longest wait for `zoe serve` to listen, and to stop.
 const START_TIMEOUT: Duration = Duration::from_secs(300);
 const STOP_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The longest wait for each read of `/metrics`.
+const SCRAPE_WAIT: Duration = Duration::from_secs(60);
 
 /// A `zoe serve` that the run started.
 pub struct Server {
@@ -193,14 +196,22 @@ impl Memory {
     }
 }
 
-/// The text of `GET /metrics` of `admin`.
+/// The body of the reply of `GET /metrics` of `admin`, whatever its status.
+/// The request runs on a blocking thread of the runtime.
 pub async fn scrape(admin: SocketAddr) -> std::io::Result<String> {
-    let mut stream = tokio::net::TcpStream::connect(admin).await?;
-    let request = format!("GET /metrics HTTP/1.0\r\nHost: {admin}\r\n\r\n");
-    stream.write_all(request.as_bytes()).await?;
-    let mut text = String::new();
-    stream.read_to_string(&mut text).await?;
-    Ok(text)
+    let scraped = tokio::task::spawn_blocking(move || {
+        let host = admin.to_string();
+        let request = Request {
+            method: "GET",
+            target: "/metrics",
+            host: &host,
+            wait: Some(SCRAPE_WAIT),
+        };
+        admin::call(&host, &request)
+    });
+    let (_, body) = scraped.await.map_err(std::io::Error::other)??;
+    String::from_utf8(body)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
 /// The value of the sample `name` of `text` whose labels hold each of
