@@ -46,7 +46,7 @@ const DRAIN_WAIT: Duration = Duration::from_secs(600);
 /// The value of the header `Host` of each request, whatever the admin
 /// address. The admin port takes it on a loopback address too (ADR 0062,
 /// the third amendment), so any name of that address works.
-const HOST: &str = "zoe";
+pub(crate) const HOST: &str = "zoe";
 
 /// The seconds of a day, for the time of a pack.
 const DAY: f64 = 86_400.0;
