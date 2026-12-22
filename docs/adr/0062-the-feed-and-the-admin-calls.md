@@ -161,6 +161,7 @@ zoe feed --admin HOST:PORT [--storage-name NAME] --after TID
 - `--admin` (`ZOE_ADMIN`) is the admin address of the server. `--storage-name` (`ZOE_STORAGE_NAME`) is the storage name, `1` by default, the name of the store of `zoe serve --path`. `--after` (`ZOE_AFTER`) is the start tid in ZODB form: the `from` of the first request. `--admin` and `--after` are necessary. No other subcommand uses these three names, so their twins mean one thing.
 - It prints each message on a line of stdout, byte for byte as the server sent it, and flushes after each line. It prints no empty line.
 - When the stream ends, or no byte comes for 60 seconds, it connects again from the tid of the last line that it printed. It waits 1 second before a connect, and doubles the wait after each connect that fails or gets 503, up to 30 seconds. A message resets the wait.
+- The first connect that fails, after the start or after a stream, writes one line to stderr, `zoe feed: ` and the reason: the text of the failed connect, or the status and the message of the reply. The next tries write none. The stream that then starts writes one line too.
 - A reply 400, 403, 404 or 410 ends it with 1, and its message on stderr names the error and its keys. A usage error ends it with 2. A reader that closes stdout ends it with 0.
 - It is in the `zoe` binary only. Without the feature `serve`, it fails with 1 and names the `zoe` binary, as `zoe serve` does. This amends ADR 0028.
 
