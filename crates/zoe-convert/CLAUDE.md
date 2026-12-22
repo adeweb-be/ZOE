@@ -11,6 +11,7 @@ Converters between `Data.fs` and ZOE stores, in both directions, the verify, bac
 ## `Data.fs` to ZOE
 
 - The converter runs no interpreter. It reads the `Data.fs` and the blob files itself.
+- `from_datafs` refuses, with `SharedBlobDir`, a blob directory of the file that is the blob directory of the store, that lies in it or that holds it (`separate_blob_dirs` in `src/fsutil.rs`). Both sides give their blob files the same names, so the conversion would replace the files of its source. The open of the store for writes comes before this call, and it creates the store and recovers `tmp/` of the blob directory. So a caller calls `separate_blob_dirs` before it opens the store, as `zoe convert` does.
 - The reader accepts only a regular file. It checks this before the open, because the open of a FIFO waits for a writer. Another path is `Io` with `InvalidInput`.
 - The reader accepts only the magic `FS30`. Another magic is `NotDataFs`, and the store stays unchanged.
 - The reader streams the file through a buffer. It holds one transaction header and one data record at a time. It reads the target of a back pointer and the redundant length with positioned reads, which do not move the buffer.
@@ -52,6 +53,7 @@ Converters between `Data.fs` and ZOE stores, in both directions, the verify, bac
 - The converter looks up a blob for every record that has a pickle, not only for a record whose class is `ZODB.blob.Blob`. So the blob of a subclass of `Blob` is copied too.
 - A blob is copied through the reader of the store, which checks its size and its BLAKE3 hash. A blob that fails the check, or whose file is missing, is not written. This is a problem of the store, not a difference of the file: `Report.problems` names it on every run.
 - A blob goes first into `tmp/` in the blob directory. The file is made read-only, as ZODB makes a committed blob file, and synced. Then it is renamed into place and its directory is synced. A directory that the converter creates is synced into its parent. A read-only temporary blob file that a crash left is removed before the copy.
+- `to_datafs` first calls `outside_open_store` for the `Data.fs` and for its blob directory, before it takes the lock or writes anything. Plain bytes in the place of the sealed blob files of an encrypted store would lose its blobs.
 - The conversion takes the lock of FileStorage, the file with the suffix `.lock`, with `flock`, as ZODB does. When another file handle holds it, the conversion fails with `Locked`. So the converter never writes a file that a FileStorage has open for writing.
 - The conversion writes to the file with the suffix `.new`. It syncs that file, verifies it, renames it to the final name and syncs the directory. So the final name holds the old file or the whole new file, never a part. A failed conversion removes the `.new` file. The next conversion removes a `.new` file that a crash left.
 - Every blob is durable before the rename of the file.
