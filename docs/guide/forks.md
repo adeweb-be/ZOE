@@ -63,7 +63,7 @@ The fork records the absolute path of its base. When you move the base, the fork
 - An undo on the fork can undo a transaction of the base. It writes into the fork. A blob of the base becomes a copy in the fork.
 - A sequence of the fork never gives a value that the base gave before the fork opened.
 - A KV namespace reads from the base until the first commit of the fork that writes it. That commit copies the namespace into the fork.
-- A derivation, such as a scale of `zoe.plone`, reads from the base when the fork has no value under its key. A put, a delete and a drop write into the fork, so a delete or a drop on the fork does not hide a value of the base.
+- A derivation, such as a scale of `zoe.plone`, reads from the base when the fork has no value under its key. A put, a delete and a drop write into the fork, so a delete or a drop on the fork does not hide a value of the base. The vectors of a text follow the same rules. The fork reads both as the base has them now: when the base writes or removes a derivation or a vector of old data after the fork tid, the fork sees that change.
 - A catalog query and a text query on the fork give the answers of the base at the fork tid, then follow the commits of the fork. The fork reads the text index of its base, read-only, when that index holds the texts up to the fork tid or before it: a fork of a store that a server closed cleanly answers its first text query with no rebuild. The first commit of the fork that writes a text starts the build of an index of its own in its folder, and its queries read the index of the base until that index is ready; until then each text query also reads the texts that the fork wrote, and gets slower as they grow. The base commits its text index every half second: a fork made less than half a second after a text commit on its base starts that build at its first commit of any kind. A fork whose base has no such index builds its own when it opens. For a large catalog this takes the time of a rebuild.
 
 ## Pack a fork
@@ -126,7 +126,7 @@ The instance has the eggs of the scenario `zoe` only: the Plone release that `pl
 
 ## When a fork does not open
 
-Each refusal raises `StorageError` in Python and exits with 1 from `zoe`. The text of a refusal of the base names the fork and the base.
+Each refusal raises `StorageError` in Python and exits with 1 from `zoe`. The text of a refusal of the base names the base, and most of them name the fork too.
 
 | The text says | Cause | What to do |
 | --- | --- | --- |
@@ -135,6 +135,7 @@ Each refusal raises `StorageError` in Python and exits with 1 from `zoe`. The te
 | `the base ... was packed at ..., after the fork tid` | A pack of the base removed revisions that the fork reads. | Revert that pack while its [retention window](pack.md#the-retention-window) is open. Else the fork is lost: make a new fork. |
 | `... is not the base of the fork` | The store at the path of the base does not hold the transaction of the fork tid. | Put the right base at the path. |
 | `the base wrote the durable namespace ...` | The base wrote a namespace after the fork tid, and the fork has no copy of it. | Make a new fork. |
+| ``the base ...: ZOE format ...: run `zoe migrate STORE` ...`` | The base has an older format. | Migrate the base with `zoe migrate`, then the fork. |
 | `the store or its blob directory is locked by another open store` | A writer holds the base. | Stop the writer. |
 
 ## What a fork cannot do yet

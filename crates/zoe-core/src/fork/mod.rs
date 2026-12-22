@@ -17,7 +17,13 @@
 //! A value of a derivation of a record at or before F reads from the base
 //! when the overlay has no value under its key (ADR 0064, section 11). A
 //! put goes to the overlay, also for a record of the base. A delete, a
-//! drop and the retention of a put act on the overlay only.
+//! drop and the retention of a put act on the overlay only. The vectors of
+//! a text delta at or before F follow the same rules (ADR 0071, section 9).
+//!
+//! The key of such a value holds the tid of its record or of its text
+//! delta, not the tid of its write. So the fork reads these values as the
+//! base has them now: a value that the base wrote or removed after F
+//! shows through the fork.
 //!
 //! The outbox of a fork is the outbox of the overlay (ADR 0064, section
 //! 11). The overlay starts with no message and no consumer, and a read

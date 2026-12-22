@@ -477,44 +477,14 @@ The checksum does not protect the pages of redb around the frames, and redb does
 
 ### Forks
 
-A fork is an overlay store over a base (F24): a read falls through to the base as of one transaction, the fork tid F, and each write lands in the overlay. It copies no record, so its make takes no longer on a large base, and deleting its folder discards it. It does the work of ZODB's `DemoStorage`: the layers of `plone.app.testing` can stack forks, an upgrade is rehearsed on a fork of a production copy, and `zoe replay` works in one. A fork never merges back: what is kept is made again on the base. ADR 0063 gives the design, and the [guide](../guide/forks.md) the use and each refusal.
+A fork is an overlay store over a base store (F24). It reads the base as of one transaction, the fork tid F, and writes in its own folder only. A new fork copies no record. A fork never merges back. It serves tests, like ZODB's `DemoStorage`, and the rehearsal of an upgrade. See ADR 0063, the [guide](../guide/forks.md) and the [command](../reference/cli.md#zoe-fork).
 
-The `meta` rows of a fork name the folder and the blob directory of its base, F, the branch id of its frames, and a proof of the base, the hash of its transaction at F. The base keeps no trace of its forks, and can be a fork itself.
+- **No write reaches the base**, in any mode and after any crash. A pack removes rows of the overlay only.
+- **No read shows a commit of the base after F.** A read takes the overlay first, then the base. What has no history reads the base as it is now: sequences, ephemeral namespaces, and the derivations and vectors of data up to F. A durable namespace that the base wrote after F fails its reads with `Fork`.
+- **The rest is its own.** Its outbox starts empty. It reads the text index of its base until its own is ready. It refuses marks.
+- **Two ways to make one.** `zoe fork` forks a closed base, also at an older transaction. `zoe.Storage.fork` forks an open storage, which goes on with its commits.
 
-**The rules:**
-
-- **No read shows a commit of the base after F.** A read takes the overlay first, then the base as of F, and a deletion in the overlay hides the object of the base. Only sequences and ephemeral namespaces, which have no history, read the base as of now.
-- **No write reaches the base**, in any mode and after any crash. An undo on the fork can undo a transaction of the base: it writes into the overlay, and a blob becomes a copy.
-- **Every tid of the overlay is after F**, and `new_oid` starts at the next oid of the base.
-
-**What a fork shares with its base, and what starts empty:**
-
-- **Shared as of F**: the records, the blobs, the text deltas, the derivations and the vectors. A value of the overlay hides the value of the base. A delete or a drop of a derivation or of vectors acts on the overlay only, so a value of the base stays visible (ADR 0064, section 11; ADR 0071, section 9).
-- **The outbox** starts with no message and no consumer, and never reads the base.
-- **A KV namespace** reads from the base until the first commit of the fork that writes it, which copies the whole namespace into the overlay. A read of a durable namespace that the base wrote after F fails with `Fork`.
-- **A sequence** starts from the larger of the two ends, so the fork gives no value that the base gave before the fork opened.
-- **The text index** is the index of the base, read-only, while that index stops at F or before. The fork builds its own after its first commit that writes a text of the catalog, or when no index of the base serves (ADR 0063, section 8).
-- **The catalog mirror** is built from the view of the fork. **The marks** are refused with `Fork`.
-
-**The pack** of a fork removes rows of the overlay only (see "Pack"). It keeps the newest record of the overlay of each object that the base holds, and each delta that hides a delta of the base. A pack at F or before removes nothing.
-
-**The open** of a fork opens its base for reads only, under a shared lock. Many forks can hold one base; a writer of it then gets `Locked`, and so does a fork while a writer holds it. The open fails with `Fork` when the base is missing, was not closed cleanly, was packed after F or does not match the proof, and with `Format` when the base has another format.
-
-**Two ways to make a fork.** The folder of the fork is missing or empty, and outside the directories of the base and of each base below it.
-
-- `zoe fork` and `zoe.fork` fork a closed base at its last tid, or at the newest tid at or before `--at`.
-- `zoe.Storage.fork` forks an open storage at its last tid. The base goes on committing, and its packs stop at F while the fork is open. With `durable=False` the overlay syncs nothing, so a crash can leave it in any state: it is for the forks of tests (ADR 0063, section 9).
-
-**The tools** ([reference](../reference/cli.md#zoe-fork)): `zoe verify` reads through the fork and does not verify the base. `zoe scrub` and `zoe pack` act on the overlay alone. `zoe backup` refuses a fork, because a dump of the overlay alone does not restore; `zoe convert --to-data-fs` keeps a fork whole. `zoe migrate` moves a fork after its base, and never writes the base. Loupe and `zoe serve` open a fork folder as any store.
-
-**Known limits:**
-
-- **A running server makes no fork**: this is not built.
-- **A pack of the base after F loses the fork**: its next open fails with `Fork`, unless a revert of the pack sets the pack watermark back. A pack that already runs when `zoe.Storage.fork` makes the fork does the same.
-- **The base has no writer while a fork opened from its folder reads it.** So a rehearsal needs a copy of a live store.
-- **The fork holds the absolute path of its base**, so it does not open while the base is at another path.
-- **The first write of a namespace copies it.** When the base wrote a durable namespace after F, that commit alone fails with `Fork`. A row of the base that does not decode, or a commit of the base to a durable namespace during the copy, halts the store of the fork; no acknowledged commit is lost.
-- **The build of a text index takes time.** A fork made within 500 ms of a text commit on its base starts that build at its first commit, about 255 s on one million documents. Until a build ends, a text query costs more with each text of the fork.
+**Limits.** The base of a fork opened from its folder has no writer, so a rehearsal needs a copy of a live store. A pack of the base after F loses the fork, unless that pack is reverted. The base must stay at its path. A running server makes no fork.
 
 ### Commit forensics, `zoe replay`
 
@@ -1261,31 +1231,23 @@ An agent can store its answer to a question with the passages that it cites. A l
 
 ### Retrieval, `zoe-vectors`
 
-`zoe-vectors` searches the texts of a catalog by meaning, alone or fused with BM25, and gives passages, not pointers (F20, F21). It works on the text deltas of the store, so it needs no Plone. ADR 0071 gives the passages and the follower, ADR 0072 the providers, ADR 0073 the index and the hybrid search. See the [vector clause](../reference/protocol.md#catalog_query) and the [options](../reference/cli.md#zoe-serve) `embed-*`, `vector-*` and `qdrant-*`, and the [guide](../guide/plone.md#the-vectors-and-search) for a site.
+`zoe-vectors` searches the texts of a catalog by meaning, and gives passages, not pointers (F20, F21). It needs no Plone. See ADR 0071, 0072 and 0073, the [guide](../guide/plone.md#the-vectors-and-search), the [vector clause](../reference/protocol.md#catalog_query) and the [options](../reference/cli.md#zoe-serve).
 
-1. **Passages.** A passage is two byte offsets into the text of one text delta, so it is versioned by tid. The policy of a catalog (durable namespace `zoe.vectors`) gives the models, the text indexes, and the size and the overlap of a passage, with overrides for each `portal_type`. The first model answers the queries. A passage is indexed text: it can hold the text of a field that a read permission hides on the view.
-2. **Embedding.** The follower of the vectors is a thread of the process that holds the store. It follows the commits with a named consumer of the feed, cuts each live text and puts a vector for each passage (F34). No commit waits for an embedding, and a failure of the follower fails no commit.
-   - A text that waits for its vectors is pending, also one that the provider refuses. A reply counts these texts. When the provider does not answer, the follower waits, then tries again.
-   - The consumer moves only after the puts, so a crash loses no text. After a change of the cut, the models or the provider, a pass embeds the live texts again.
-   - The default provider is an endpoint with no built-in address, so nothing is embedded until the operator configures one. An endpoint off the loopback is remote: it needs `embed-remote`, the start logs it, and `zoe_vectors_remote_bytes_total` counts its bytes. So a site's content leaves the site owner's server only by a decision. A build with the flag `onnx` can embed in the process (F37).
-   - An encrypted store holds no vector. A read-only store has no follower.
-3. **The index.** One index serves one catalog, one text index and one model, behind the trait `VectorIndex`. The index holder, one thread for each store, follows the commits and the puts.
-   - A query sees the texts that are live at its tid. For a text that changed between the tid of the index and that of the query, the holder scores the live vectors from the store. So no hit is a passage of a deleted or later text. More than 10,000 such texts among the rows of the query fail with `lag`, and a query at or before the pack watermark with `packed`.
-   - An index is a cache: the store and its dumps hold the vectors. A failure stops one index only. The holder tries again by itself, unless the index passes `vector-memory` (N6) or `builtin` finds a damaged row.
-   - After a change of the provider behind a model id, the holder drops the index. Until the pass ends, a search scores the vectors of the store, old and new, up to `lag`. Then the index loads again.
-   - The file of an index and its collection hold a fingerprint of the policy and of the provider of their vectors. An open that finds another one loads the index from the store. A new fork reads the provider of its base, and opens on the file of its base.
+1. **Passages.** A passage is two byte offsets into one text delta, so it is versioned by tid. The policy of a catalog gives its size and the models. A passage can hold the text of a field that a read permission hides on the view.
+2. **Embedding.** The follower of the vectors puts a vector for each passage (F34). No commit waits for it or fails with it. The default provider is an endpoint with no built-in address, so nothing is embedded before the operator gives one. A remote one needs `embed-remote`. A build with `onnx` can embed in the process (F37).
+3. **The index.** One index serves one catalog, text index and model, behind the trait `VectorIndex`. A query sees the texts that are live at its tid, so no hit comes from a deleted or later text. An index too far from that tid fails the query with `lag`. The index caches the vectors of the store, within `vector-memory` (N6). After a change of the provider, searches read the store until the index loads again.
 
-| Backend | What it is | When |
-| --- | --- | --- |
-| `builtin` | in memory, an exact search under `vector-graph-rows` rows and an approximate HNSW graph above; a cache file in `vectors/<oid>/` | the default, in both modes, with no other service |
-| `qdrant` | a Qdrant collection for each index, in `zoe serve` only; each hit passes a check against the rows of the query, so a stale label costs recall, never a refused row | a site that runs Qdrant, or scales the vector search on its own |
-| others | the trait is small enough for pgvector or Milvus | not planned |
+| Backend | What it is |
+| --- | --- |
+| `builtin` | the default, in memory: exact, or approximate for many rows |
+| `qdrant` | a Qdrant collection for each index, in `zoe serve` only |
+| others | not planned |
 
-4. **Hybrid search.** A plan of `catalog_query` takes one vector clause. The mode `vector` ranks a row by the cosine of its best passage, `hybrid` fuses BM25 and the vectors by reciprocal rank, and `bm25` ranks by the text alone. Each mode can give passages. `@search` ("`zoe.plone` and retrieval") and the MCP tools send the clause.
-   - The other clauses of the plan run first, in every mode and with each backend. Only their rows take a rank, give a passage or count as pending. So the caller puts the security clause and `effectiveRange` in the plan. It also checks that the principal sees the seed, a rid whose vectors replace the query text.
-   - The scores of `bm25` and `hybrid` depend on the whole text index, hidden texts included, so a face that serves a principal gives no such score.
-   - When the vector side does not answer or fails with `lag`, `hybrid` gives the hits of the text and the reason, and `vector` fails.
-5. **Rebuild.** [`zoe catalog rebuild-vectors`](../reference/cli.md#zoe-catalog-rebuild-vectors) runs on a store that no process holds, with no Plone. It embeds the live texts again with a new model or provider. The vectors of a model that leaves the policy go only after the new ones are durable. With `--index-only`, it makes the indexes again from the vectors of the store and calls no provider: this is a change of backend.
+4. **Hybrid search.** The mode `vector` ranks by the best passage, `hybrid` fuses BM25 and the vectors by reciprocal rank, `bm25` ranks by the text alone.
+   - The other clauses run first, in every mode and backend. A row that they refuse takes no rank and gives no passage. So the caller gives the security clause and `effectiveRange`, and checks that the principal sees the seed.
+   - The scores of `bm25` and `hybrid` depend on hidden texts too, so no face gives them to a principal.
+   - When the vectors do not answer, `hybrid` gives the hits of the text, and `vector` fails.
+5. **Rebuild.** [`zoe catalog rebuild-vectors`](../reference/cli.md#zoe-catalog-rebuild-vectors) embeds the texts again, or makes the indexes again for a new backend.
 
 ### Metrics of retrieval
 
@@ -1398,34 +1360,21 @@ The space screen reads the store as of its last transaction. On a server, it rea
 
 ### Full CRUD, and what each operation really does
 
-The editor (F16) works in expert mode only, and writes past Plone (see "Application invariants"). The [guide](../guide/loupe.md#edit-an-object) gives the steps, `crates/zoe-loupe/CLAUDE.md` the invariants of the write path.
+The editor (F16) works in expert mode only, and writes past Plone (see "Application invariants"). See the [guide](../guide/loupe.md#edit-an-object).
 
-| Operation | What it does | Guard |
-| --- | --- | --- |
-| Create | stores an object of a class, given by its dotted name, with a typed value as its state, and links it from a container or from none | an object that no container links is reported as garbage; a blob is not created |
-| Read | shows the decoded state and the references in both directions; the inbound ones come from the index (see "The reverse-reference index") | — |
-| Update | sets, adds or removes a value of the state, named by its JSON pointer; what the edit does not touch keeps its bytes. A blob gets a new file, and its record stays | an opaque node is not editable, nor a value that holds one, except a date, which takes only a new date; a value that a memo get uses outside it is not editable; a new blob file must not change after the dry run |
-| Revert | stores the record that the object had at an earlier tid, byte for byte, with its blob file, as a new record | the dry run and the commit of an update; the dry run names each new reference to an object without a current record, and the commit stays possible |
-| Undo | undoes one transaction in one step with the `undo` of the store, after a preview of each object | a transaction at or before the last pack has no undo; an object that the store refuses stops the undo before it writes |
-| Delete | removes the reference from the container (an unlink), and deletes the object with `deleteObject`, or also each object that only deleted objects refer to (a cascade) | a delete and a cascade need the index at the last tid, so a server, which has no index, takes an unlink only; they are refused while an object that stays refers to a deleted one, or while the index holds an object whose references zoe-pickle refuses; the root, `0x00`, is never deleted |
-| Move and copy | a move unlinks the object from its container and links it in the other. A copy stores its record under a new oid and links it: it refers to the same objects as the original | a move into the object itself or below it is refused, and so is a move that Loupe cannot check in a walk of 10,000 objects; with a current index, a move to a target that no path from the root reaches is refused; a blob is not copied |
+| Operation | What it does |
+| --- | --- |
+| Create | stores a new object, linked from a container or from none |
+| Read | shows the decoded state, and the references in both directions |
+| Update | changes a value of the state, or the file of a blob; the rest keeps its bytes |
+| Revert | stores the record of an earlier tid as a new record |
+| Undo | undoes one transaction, after a preview |
+| Delete | unlinks the object, or also deletes it, alone or with what only it refers to; never the root, nor an object with another reference |
+| Move and copy | a move changes the container, never to one below the object; a copy has a new oid and the same references |
 
-**A new reference** needs a target with a current record: a kept revision of an object that a pack removed is not one, and Loupe refuses the edit.
+**The commit.** Each write is one ZODB transaction of the user `loupe:<operating-system user>`, with a description. A dry run comes first, and the commit writes only what it showed. When another transaction changed an object of the plan, the commit writes nothing, and Loupe does not retry. The store merges only what the preview of an undo marks.
 
-**The place of a link.** A raw link is a JSON pointer in the state of the container. A Plone-aware link is an item of a folder with `_tree`, `_count` and `_mt_index`: Loupe changes the three as `_setOb` and `_delOb` of `BTreeFolder2` do, and sets the `id` of the state, when it is a str. The meta type is, in this order, the one that the operator gives, the one of the first folder of a move, the `meta_type` of the state, or the one of the other items of the class. Without one, the insert is refused.
-
-**The commit.** Each write is one ZODB transaction, with the user `loupe:<operating-system user>`, a description that the operator types, and the extension `{"tool": "loupe", "version": …}`. A dry run comes first: it writes nothing and allocates no oid. The commit plans a create, a delete, a move or a copy again, with new oids of the store. Each new plan must be the plan that the dialog showed, with the same actions, oids and serials, else the commit writes nothing.
-
-The commit stores each record over the serial that the window or the plan read, and marks read-current the folder, the BTree nodes that it only reads, and the object of a move or a copy. So a later change of one of them fails the vote. A vote that merges a record fails too, because the operator did not see the merged record. The commit then writes nothing. Loupe resolves nothing and retries nothing: the window shows the new state, and the operator makes the edit again.
-
-**The undo.** The preview gives each object a kind, by the rules of "Undo": `current`, a plain undo; `merge`, an object that a later transaction changed, for the merge tiers; or `fails`. The vote checks that each object still has the serial of the preview, so an object that the preview marks `current` is undone plainly or not at all. The description is `loupe:undo <tid>: <description>`.
-
-**Limits**
-
-- In a Plone folder, Loupe refuses an insert that splits the root or an inner node of a BTree, and a removal that empties the first bucket of an inner node.
-- Loupe does not write the order of a folder of `plone.folder`, so it refuses each Plone-aware write in a folder that keeps one. It does not find an ordered folder whose order Plone did not write yet.
-- On a server, another client can move an ancestor of the target of a move below the object between the plan and the vote, as the paste of Zope can.
-- The preview of an undo lists the records of the transaction, not the text deltas that the undo also puts back.
+**Limits.** Loupe creates and copies no blob. On a server it only unlinks, and another client can move the target of a move below the object. It refuses some changes of a very large Plone folder, and of one that keeps an order.
 
 ### The reverse-reference index
 
