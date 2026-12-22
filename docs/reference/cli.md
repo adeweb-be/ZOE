@@ -487,7 +487,7 @@ Make a fork of a store: a new store in the folder `FORK` that reads the base `BA
 
 The command opens the base read-only, with a shared lock: it writes no byte of the base, and a base that a writer holds (`zoe serve`, a `zoe.Storage`, another tool that writes) fails with 1. Other forks and other readers that take the shared lock can hold the base at the same time. The fork tid is the newest tid of the base at or before `--at`, or the last tid of the base. Each later open of the fork takes the same shared lock of the base and checks that the base still holds the fork tid.
 
-The command fails with 1 and writes nothing in `FORK` when `FORK` holds a file, the base is missing, a writer holds the base or left it open, `--at` is before the first transaction of a base that has one, or the pack watermark of the base is after the fork tid. A tid that is not in ZODB form is a usage error, with 2.
+The command fails with 1 and writes nothing in `FORK` when `FORK` holds a file or is in a directory of the base, the base is missing, a writer holds the base or left it open, `--at` is before the first transaction of a base that has one, or the pack watermark of the base is after the fork tid. A tid that is not in ZODB form is a usage error, with 2.
 
 ```text
 $ zoe fork var/zoe var/fork --at 0x03f6db4f22222222
@@ -497,7 +497,7 @@ $ zoe fork var/zoe var/fork --at 0x03f6db4f22222222
 | Argument or option | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `BASE` | `ZOE_BASE` | necessary | The directory of the base store. |
-| `FORK` | `ZOE_PATH` | necessary | The directory of the new fork. It must be missing or empty. |
+| `FORK` | `ZOE_PATH` | necessary | The directory of the new fork. It must be missing or empty, and outside the folder and the blob directory of `BASE` and of each base below it. The check resolves symbolic links. |
 | `--at TID` | `ZOE_AT` | the last tid of the base | The fork tid is the newest tid of the base at or before this tid, in ZODB form. |
 | `--base-blob-dir DIR` | `ZOE_BASE_BLOB_DIR` | `blobs` in `BASE` | The blob directory of the base, when it is not in the base. The fork records it as an absolute path. |
 | `--encryption-key-file PATH` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds the wrapping key of an encrypted base (see [Keys of an encrypted store](#keys-of-an-encrypted-store)). The fork of an encrypted base is encrypted, with a data key of its own, wrapped by this key. One key then opens the fork and its base. The fork of a plain base is plain. |
@@ -534,7 +534,7 @@ $ zoe replay --path var/zoe --fork var/replay --conflict 0x03f6db4f3a1b2c00 --co
 | `TID` | `ZOE_TID` | none | Replay the committed transaction TID, in ZODB form, on a fork at the transaction before it. |
 | `--path STORE` | `ZOE_PATH` | necessary for a replay | The directory of the store. No process may hold it. |
 | `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store | The blob directory of the store, the key `blob-dir` of the `<zoe>` section. |
-| `--fork DIR` | `ZOE_FORK` | necessary for a replay | The directory of the new fork. It must be missing or empty. |
+| `--fork DIR` | `ZOE_FORK` | necessary for a replay | The directory of the new fork. It must be missing or empty, and outside the directories of the store, as `FORK` of [`zoe fork`](#zoe-fork). |
 | `--conflict ID` | `ZOE_CONFLICT` | none | The id of the record to replay, in ZODB form, as the conflict log and `--list` give it. It needs `--conflict-log`. |
 | `--conflict-log FILE` | `ZOE_CONFLICT_LOG` | none | The conflict log of `zoe serve` or of `zoe.Storage`. |
 | `--list[=BOOL]` | `ZOE_LIST` | `false` | Print one line for each record of `--conflict-log`. |

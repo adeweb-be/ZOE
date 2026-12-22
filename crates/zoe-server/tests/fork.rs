@@ -11,6 +11,9 @@
 //!   missing base, a base that a writer holds, a tid before the first
 //!   transaction of the base, and a base packed after the fork tid. A tid
 //!   that is not in ZODB form and a missing argument exit with 2.
+//! - `zoe fork` and `zoe replay` refuse a folder of the fork in a directory
+//!   of the base with 1. The message names both paths, and no file or
+//!   folder is created.
 //! - The time of `zoe fork` on a base of 100,000 records is under a bound
 //!   that does not grow with the base.
 //! - `zoe serve --path FORK` serves a ZEO client: it loads an object of the
@@ -199,6 +202,41 @@ fn each_refusal_exits_with_1_and_changes_nothing() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("packed"));
     assert!(!fork.exists());
     assert!(files(&base) == before, "a refused fork changed the base");
+}
+
+#[test]
+fn a_fork_in_a_directory_of_its_base_exits_with_1_and_names_both_paths() {
+    let root = fresh_dir("in-base");
+    let base = root.join("base");
+    let (tids, _) = write_base(&base);
+    let staging = base.join("staging");
+    std::fs::create_dir_all(&staging).unwrap();
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&base, &link).unwrap();
+    let before = files(&base);
+
+    let missing = [
+        base.join("fork"),
+        base.join("blobs/fork"),
+        link.join("fork"),
+    ];
+    for fork in missing.iter().chain([&staging]) {
+        let tid = tids[1].hex();
+        let replay = ["replay", "--path", s(&base), "--fork", s(fork), &tid];
+        for args in [&["fork", s(&base), s(fork)][..], &replay[..]] {
+            let output = zoe(args, &[]);
+            assert_exit(&output, 1, "a fork in its base");
+            let message = String::from_utf8_lossy(&output.stderr);
+            let named = format!("{} is in {},", fork.display(), base.display());
+            assert!(message.contains(&named), "{message}");
+        }
+    }
+    assert!(files(&base) == before, "a refused fork changed the base");
+    for fork in &missing {
+        assert!(!fork.exists(), "a refused fork created its folder");
+    }
+    assert!(!base.join("blobs").exists(), "a refused fork made a folder");
+    assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
 }
 
 #[test]
