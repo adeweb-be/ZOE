@@ -24,7 +24,8 @@
 //! report and the fork, takes no path inside the folder of the store or
 //! inside its blob directory, nor inside those of a base below a fork
 //! ([`check_target`]). So a panel that reads never writes over a file of
-//! the store or of its bases.
+//! the store or of its bases. A new dump takes no backup directory there:
+//! `zoe_convert::backup` makes the same check.
 //!
 //! A long call takes a progress function and stops where its library can:
 //! the integrity check after each transaction row and the records of each
@@ -165,20 +166,19 @@ pub fn integrity(
 }
 
 /// Check the blob directory of the store of `folder`, as `zoe verify`
-/// does. A store with blob records whose blob directory has no layout file
-/// fails with `Tool`, whose text names the directory.
+/// does. A store with blob records whose blob directory has no layout file,
+/// or is the one of another store, fails with `Tool`, whose text names the
+/// directory.
 fn check_blob_dir(folder: &Folder) -> Result<()> {
-    match folder.store().check_blob_dir() {
-        Ok(()) => Ok(()),
-        Err(ZoeError::MissingBlobDir { path }) => Err(Error::Tool {
-            message: format!(
-                "{}: {}",
-                folder.path().display(),
-                zoe_convert::missing_blob_dir(&path)
-            ),
-        }),
-        Err(error) => Err(error.into()),
-    }
+    let text = match folder.store().check_blob_dir() {
+        Ok(()) => return Ok(()),
+        Err(ZoeError::MissingBlobDir { path }) => zoe_convert::missing_blob_dir(&path),
+        Err(ZoeError::ForeignBlobDir { path }) => zoe_convert::foreign_blob_dir(&path),
+        Err(error) => return Err(error.into()),
+    };
+    Err(Error::Tool {
+        message: format!("{}: {text}", folder.path().display()),
+    })
 }
 
 /// The report of a scrub, as the scrub panel shows it.
@@ -600,7 +600,8 @@ impl From<Backup> for Dumped {
 ///
 /// The call needs expert mode and the word `dump` in `confirm`. It reads
 /// the store only, so a folder for reads runs it, and it writes only into
-/// `dir`.
+/// `dir`. A `dir` in the folder of the store or in its blob directory fails
+/// with `Tool`, and the call writes nothing.
 pub fn dump(folder: &Folder, dir: &Path, confirm: &str) -> Result<Dumped> {
     check(folder, Write::Dump, confirm)?;
     let backup = zoe_convert::backup(folder.store(), dir).map_err(tool_error)?;
@@ -608,7 +609,7 @@ pub fn dump(folder: &Folder, dir: &Path, confirm: &str) -> Result<Dumped> {
 }
 
 /// The comparison of the dumps of a backup directory with the store, as
-/// `zoe verify --backup --format json` gives it.
+/// `zoe verify --backup --format json` gives it, with the verdict `same`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct BackupState {
     /// The dump files that the copy restored.
@@ -632,9 +633,16 @@ pub struct BackupState {
     pub marks: u64,
     /// The kept revisions of the copy.
     pub kept: u64,
-    /// Each difference between the copy and the store. An empty list
-    /// means that the dumps restore the store up to their last tid.
+    /// Each difference between the copy and the store.
     pub differences: Vec<String>,
+    /// The current records of the store that the dumps lack, because a
+    /// revert of a pack gave them back. They are no difference. Above 0,
+    /// the chain is incomplete: only a new full dump in a new directory
+    /// holds them.
+    pub missing: u64,
+    /// True when the dumps restore the store up to their last tid: there
+    /// is no difference, and the dumps lack no current record.
+    pub same: bool,
 }
 
 impl From<BackupCheck> for BackupState {
@@ -651,7 +659,9 @@ impl From<BackupCheck> for BackupState {
             deltas: restored.deltas,
             marks: restored.marks,
             kept: restored.kept,
+            same: check.differences.is_empty() && check.missing == 0,
             differences: check.differences,
+            missing: check.missing,
         }
     }
 }

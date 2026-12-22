@@ -63,13 +63,13 @@ import pytest
 import ZODB
 import zope.component.event  # noqa: F401  (zope.event dispatches to the registry)
 import zope.event
-from Acquisition import ImplicitAcquisitionWrapper, aq_base
+from Acquisition import aq_base
 from OFS.Application import Application
 from OFS.Folder import Folder
 from OFS.SimpleItem import SimpleItem
 from persistent.mapping import PersistentMapping
 from Products.ZCatalog.Catalog import Catalog as ZCatalogCatalog
-from test_zoe_plone_indexing_failures import TreeFolder
+from test_zoe_plone_indexing_failures import MountPoint, TreeFolder
 from ZODB.Connection import Connection
 from ZODB.POSException import POSKeyError, StorageSystemError
 from ZODB.utils import oid_repr
@@ -811,27 +811,6 @@ def damaged(monkeypatch):
     return damaged
 
 
-class MountPoint(SimpleItem):
-    """The stand-in of the mount point of Products.ZODBMountPoint. It gives
-    the object `mnt` of the application of the database `other`. When this
-    fails, it keeps the error, and gives itself."""
-
-    _isMountedObject = 1
-    _v_connect_error = None
-
-    def __init__(self, id):
-        self.id = id
-
-    def __of__(self, parent):
-        try:
-            jar = (self._p_jar or parent._p_jar).get_connection("other")
-            mounted = jar.root()["Application"].unrestrictedTraverse("/mnt")
-            return aq_base(mounted).__of__(parent)
-        except Exception as error:
-            self._v_connect_error = (type(error), error, "")
-            return ImplicitAcquisitionWrapper(self, parent)
-
-
 @pytest.fixture
 def mounted(tmp_path, monkeypatch):
     """A root database `main` with the site `/site`, and a database `other`
@@ -862,7 +841,7 @@ def mounted(tmp_path, monkeypatch):
     with main.transaction() as conn:
         app = conn.root()["Application"]
         app._setObject("mnt", Folder("mnt"), set_owner=False)
-        app._setOb("mnt", MountPoint("mnt"))
+        app._setOb("mnt", MountPoint("/mnt"))
     monkeypatch.setattr(indexing, "_mount_paths", lambda: [("/mnt", "other")])
     yield main, other
     reindex.uninstall()

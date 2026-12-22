@@ -5,14 +5,17 @@
 //! object, and a view as of its tid reads it with `load_serial`: the view
 //! shows the object as it was at that tid, and a diff against it works.
 //! A view before the first revision of the object still has no record.
-//! An object that has only kept revisions has no current record, and the
-//! dry run of a revert that refers to it names it.
+//! An object that has only kept revisions has no current record: the dry
+//! run of a revert that refers to it names it, and an update and a create
+//! that refer to it are refused.
 
 mod common;
 
+use std::path::Path;
+
 use serde_json::json;
 use zoe_core::{Oid, Store, Tid};
-use zoe_loupe::{Editor, Error, Folder};
+use zoe_loupe::{Action, Edit, Editor, Error, Folder, Link, NewOids, Operation, Place, Typed};
 
 use common::fresh_dir;
 
@@ -166,4 +169,132 @@ fn a_revert_names_an_object_that_has_only_a_kept_revision() {
     let dry = editor.dry_run(&draft, None).unwrap();
     assert_eq!(dry.dangling, [a]);
     assert_eq!(dry.dangling_error, None);
+}
+
+/// The object that only a kept revision holds.
+const KEPT: Oid = Oid(1);
+/// An object with a current record.
+const LIVE: Oid = Oid(2);
+
+/// Write a store into `dir` that a pack removed `KEPT` from, but for its
+/// marked revision, and open it in expert mode. Return the folder, the
+/// serial of that revision and the last tid.
+fn packed(dir: &Path) -> (Folder, Tid, Tid) {
+    let (t1, t2) = {
+        let store = Store::open(dir).unwrap();
+        let t1 = commit(
+            &store,
+            "one",
+            &[
+                (Oid(0), Tid::ZERO, record("root", &[LIVE, KEPT])),
+                (KEPT, Tid::ZERO, record("kept", &[])),
+                (LIVE, Tid::ZERO, record("live", &[])),
+            ],
+            &[(KEPT, None)],
+        );
+        let root = record("root", &[LIVE]);
+        let t2 = commit(&store, "two", &[(Oid(0), t1, root)], &[]);
+        store.pack(t2).unwrap();
+        (t1, t2)
+    };
+    let folder = Folder::open(dir).unwrap().into_writer().unwrap();
+    folder.set_expert(true).unwrap();
+    // The view gives the kept revision, and the store gives no record.
+    assert_eq!(folder.object(KEPT).unwrap().serial, t1);
+    assert!(folder.store().load_before(KEPT, Tid::MAX).is_err());
+    (folder, t1, t2)
+}
+
+/// Check that `result` is the refusal of a reference to `KEPT`.
+fn assert_no_record<T: std::fmt::Debug>(result: Result<T, Error>) {
+    match result {
+        Err(Error::Edit { reason, .. }) => {
+            assert!(reason.contains("oid 0x01: no current record"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn an_update_refuses_a_reference_to_an_object_that_has_only_a_kept_revision() {
+    let dir = fresh_dir("kept-update");
+    let (folder, _, last) = packed(&dir);
+    let editor: &dyn Editor = &folder;
+    let edit = |target: Oid| Edit::Add {
+        at: "/note".into(),
+        value: Typed::Reference(target.repr()),
+    };
+
+    assert_no_record(editor.update(Oid(0), last, &[edit(KEPT)]));
+    assert_eq!(folder.last_tid(), last);
+
+    // The same edit passes with an object that has a current record.
+    let draft = editor.update(Oid(0), last, &[edit(LIVE)]).unwrap();
+    let tid = editor.commit(&draft, "add a reference").unwrap();
+    let root = folder.object(Oid(0)).unwrap();
+    assert_eq!(root.serial, tid);
+    assert_eq!(root.state["note"]["$ref"], json!("0x02"));
+}
+
+#[test]
+fn a_create_refuses_a_reference_to_an_object_that_has_only_a_kept_revision() {
+    let dir = fresh_dir("kept-create");
+    let (folder, _, last) = packed(&dir);
+    let editor: &dyn Editor = &folder;
+    let create = |target: Oid| Operation::Create {
+        class: "m.Item".into(),
+        state: Typed::Dict(vec![(
+            Typed::Str("target".into()),
+            Typed::Reference(target.repr()),
+        )]),
+        link: None,
+    };
+
+    for oids in [NewOids::Provisional, NewOids::Allocate] {
+        assert_no_record(editor.plan(&create(KEPT), None, oids));
+    }
+    assert_eq!(folder.last_tid(), last);
+
+    // The same create passes with an object that has a current record.
+    let plan = editor.plan(&create(LIVE), None, NewOids::Allocate).unwrap();
+    let tid = editor.commit_plan(&plan, "create an item").unwrap();
+    let created = folder.object(plan.created[0]).unwrap();
+    assert_eq!(created.serial, tid);
+    assert_eq!(created.state["target"]["$ref"], json!("0x02"));
+}
+
+#[test]
+fn a_dry_run_gives_no_current_serial_for_an_object_that_has_only_a_kept_revision() {
+    let dir = fresh_dir("kept-dry-run");
+    let (folder, kept, last) = packed(&dir);
+    let editor: &dyn Editor = &folder;
+
+    let edit = Edit::Add {
+        at: "/note".into(),
+        value: Typed::Bool(true),
+    };
+    let draft = editor.update(KEPT, kept, &[edit]).unwrap();
+    let dry = editor.dry_run(&draft, None).unwrap();
+    assert_eq!(dry.current, None);
+    assert!(dry.changed);
+
+    // A copy marks its original read-current.
+    let copy = Operation::Copy {
+        oid: KEPT,
+        serial: kept,
+        to: Link {
+            container: Oid(0),
+            serial: last,
+            place: Place::Attribute { at: "/copy".into() },
+        },
+    };
+    let plan = editor.plan(&copy, None, NewOids::Provisional).unwrap();
+    let dry = editor.dry_run_plan(&plan).unwrap();
+    assert!(dry.changed);
+    let original = dry
+        .objects
+        .iter()
+        .find(|object| object.action == Action::Read)
+        .unwrap();
+    assert_eq!((original.oid, original.current), (KEPT, None));
 }

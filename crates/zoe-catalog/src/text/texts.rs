@@ -644,6 +644,12 @@ fn pass(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, Live>) {
         }
     }
     follow(shared, store, lives);
+    // Each way out of `follow` comes here: a writer that keeps an overdue
+    // delta makes the next pass due at once. After a stop, a writer can hold
+    // a part of a batch, so none commits.
+    if !shared.signal.stopping() {
+        commit_due(shared, store, lives);
+    }
 }
 
 /// Read the registration keys and the settings, when a commit wrote them
@@ -1640,8 +1646,8 @@ fn rebuild_after_pack(
     rebuild(shared, store, lives, catalog, &settings)
 }
 
-/// Apply the commits up to the last hand-off to each index, and commit the
-/// writers that are due. An index whose cap a pack passed rebuilds first.
+/// Apply the commits up to the last hand-off to each index. An index whose
+/// cap a pack passed rebuilds first.
 fn follow(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, Live>) {
     let passed: Vec<u64> = lives
         .iter()
@@ -1663,11 +1669,9 @@ fn follow(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, Live>) {
     let target = shared.signal.target().min(store.last_transaction().0);
     // A commit wrote `zoe.catalog` or `zoe.text` after the read of the
     // settings: no index takes a new tid, and the next pass reads them
-    // first. The writers commit the deltas that they hold: a check of an
-    // earlier pass passed for those, and the commit clears the timer of
-    // the writer, so the thread keeps its wait.
+    // first. A writer can still commit the deltas that it holds: a check of
+    // an earlier pass passed for those.
     if !settings_hold(shared, store) {
-        commit_due(shared, store, lives);
         return;
     }
     replace_lagging(shared, store, lives, target);
@@ -1677,7 +1681,6 @@ fn follow(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, Live>) {
         .map(|l| l.applied)
         .min()
     else {
-        commit_due(shared, store, lives);
         return;
     };
     let changes = match store.text_changed(Tid(from), Tid(target)) {
@@ -1696,7 +1699,6 @@ fn follow(shared: &Arc<Shared>, store: &Store, lives: &mut HashMap<u64, Live>) {
             follow_one(shared, store, lives, catalog, &changes, target)
         });
     }
-    commit_due(shared, store, lives);
 }
 
 /// Apply `changes`, the deltas of every catalog up to `target`, to the

@@ -86,7 +86,7 @@ from ZODB.utils import z64
 
 import zoe.kv
 import zoe.outbox
-from zoe.plone._bases import private_connection
+from zoe.plone._bases import open_storage, private_connection
 
 __all__ = [
     "CONSUMER",
@@ -664,13 +664,14 @@ def _image_fields(obj):
 
 
 def _works_on(db):
-    """Tell if the save stages a message and a worker runs for `db`: its
-    storage keeps derivations, has the outbox and the KV namespaces, and
-    is writable."""
-    storage = db.storage
+    """Tell if the save stages a message and a worker runs for `db`: it is
+    open, and its storage keeps derivations, has the outbox and the KV
+    namespaces, and is writable."""
+    storage = open_storage(db)
     outbox = getattr(storage, "outbox_supported", None)
     return (
-        _usable(db)
+        storage is not None
+        and _usable(db)
         and outbox is not None
         and bool(outbox())
         and zoe.kv._has_namespaces(storage)
@@ -883,8 +884,7 @@ class _Worker(threading.Thread):
         consumer = zoe.outbox.Consumer(self._db.storage, TOPIC, CONSUMER)
         failures = 0
         try:
-            # A closed database has no storage.
-            while not self._stopping.is_set() and hasattr(self._db, "storage"):
+            while not self._stopping.is_set() and open_storage(self._db) is not None:
                 try:
                     busy = self._hold() and self._turn(consumer)
                 except Exception:
@@ -1045,7 +1045,7 @@ def install():
 def uninstall(drop=False):
     """Give the stock adapter back, remove the subscribers and stop the
     workers. With `drop`, also remove the values of `KIND` from the
-    storages of the databases of the process that keep derivations. A
+    storages of the open databases of the process that keep derivations. A
     second call does nothing."""
     from plone.scale.storage import IImageScaleStorage
 
@@ -1068,8 +1068,9 @@ def uninstall(drop=False):
     if not drop or root is None:
         return
     for db in list(root.databases.values()):
-        if _usable(db) and not db.storage.isReadOnly():
-            while db.storage.derivation_drop(KIND, 1000):
+        storage = open_storage(db)
+        if storage is not None and _usable(db) and not storage.isReadOnly():
+            while storage.derivation_drop(KIND, 1000):
                 pass
 
 

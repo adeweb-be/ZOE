@@ -67,14 +67,12 @@ pub mod vector;
 
 pub use mirrors::{Config, Hooks, Mirrors, Opener, Status};
 pub use order::{Order, OrderList};
-#[cfg(feature = "text")]
-pub use plan::split_text;
 #[cfg(feature = "vectors")]
-pub use plan::split_vector;
+pub use plan::decode_reply;
 pub use plan::{
-    ClauseKind, PlanError, Wire, decode_ordered, decode_plan, decode_request, decode_typed,
-    encode_reply,
+    Answer, ClauseKind, PlanError, Split, Wire, decode_ordered, decode_plan, decode_request,
+    decode_typed, encode_reply, split,
 };
-pub use query::{Clause, Columns, Plan, Reply};
+pub use query::{Clause, Columns, Plan, Query, Reply};
 pub use read::{NAMESPACE, Reads};
 pub use reason::{Fallback, Reason};

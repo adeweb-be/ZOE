@@ -23,7 +23,9 @@ use zoe_core::{Oid, Store, Tid, ZoeError};
 use crate::blobs::{BlobDir, LAYOUT_FILE, Layout};
 use crate::compare::{BLOB_SAMPLE_STRIDE, TxnJoin, TxnPair, check_blob, compare_txn, stop_problem};
 use crate::filestorage::Reader;
-use crate::fsutil::{CHUNK, create_dirs, exists, io_error, parent, sibling, sync_dir, try_lock};
+use crate::fsutil::{
+    CHUNK, create_dirs, exists, io_error, outside_open_store, parent, sibling, sync_dir, try_lock,
+};
 use crate::report::Problems;
 use crate::walk::each_durable_row;
 use crate::writer::{Writer, tail};
@@ -53,6 +55,11 @@ const BUSHY: &[u8] = b"bushy";
 /// The blob of each record goes to `blob_dir` in the bushy layout,
 /// read-only, as ZODB writes it. The converter writes no `.index` file:
 /// FileStorage builds the index when it opens the file.
+///
+/// A `data_fs` or a `blob_dir` in a directory of the store fails with
+/// `InStore` before the call writes anything (`outside_open_store`). The
+/// store and the output give their blob files the same names, so an output
+/// there would replace the blob files of the store.
 ///
 /// The conversion resumes after the last tid of an existing `data_fs`.
 /// That tid must be a tid of the store, else the call fails with
@@ -91,6 +98,8 @@ const BUSHY: &[u8] = b"bushy";
 /// retention windows out, and `Report.windows` counts them. It leaves the
 /// vectors of the text deltas out, and `Report.vectors` counts them.
 pub fn to_datafs(source: &Store, data_fs: &Path, blob_dir: &Path) -> Result<Report, Error> {
+    outside_open_store(source, data_fs)?;
+    outside_open_store(source, blob_dir)?;
     let _lock = lock(&sibling(data_fs, LOCK_SUFFIX)?)?;
     let temp = sibling(data_fs, TEMP_SUFFIX)?;
     // A crash can leave the temporary file.
@@ -483,6 +492,9 @@ fn remove_if_exists(path: &Path) -> Result<(), Error> {
 mod tests {
     use std::collections::BTreeMap;
 
+    use zoe_core::Options;
+    use zoe_core::crypt::WrappingKey;
+
     use super::*;
     use crate::compare::read_txn;
     use crate::filestorage::tests::test_dir;
@@ -564,6 +576,43 @@ mod tests {
             txns.push((header.tid, meta, records));
         }
         txns
+    }
+
+    #[test]
+    fn an_output_in_a_directory_of_the_store_is_refused() {
+        for key in [None, Some(WrappingKey::from_bytes([7; 32]))] {
+            let dir = test_dir("exit-inside");
+            let folder = dir.join("store");
+            let options = Options {
+                encryption_key: key,
+                ..Options::default()
+            };
+            let store = Store::open_with(&folder, options).unwrap();
+            let tid = commit(&store, b"a blob", &[(0, b"root")], &[(1, b"a blob")]);
+            let blob = store.blob_path(Oid(1), tid).unwrap();
+            let before = fs::read(&blob).unwrap();
+
+            let (data_fs, blobs) = (dir.join("Data.fs"), dir.join("blobs"));
+            for (data_fs, blobs, inside) in [
+                (&data_fs, &folder.join("blobs"), &folder.join("blobs")),
+                (&folder.join("Data.fs"), &blobs, &folder.join("Data.fs")),
+            ] {
+                let error = to_datafs(&store, data_fs, blobs).unwrap_err();
+                assert!(
+                    matches!(&error, Error::InStore { path, .. } if path == inside),
+                    "{error:?}"
+                );
+            }
+            assert_eq!(fs::read(&blob).unwrap(), before);
+            // No lock file, no file of the output and no blob directory.
+            let names: Vec<_> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            assert_eq!(names, std::slice::from_ref(&folder));
+            assert!(!folder.join("Data.fs.lock").exists());
+            to_datafs(&store, &data_fs, &blobs).unwrap();
+        }
     }
 
     #[test]
