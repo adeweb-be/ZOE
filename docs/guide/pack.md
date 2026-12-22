@@ -29,7 +29,7 @@ The steps make the pack longer. To pack faster, take larger steps or a shorter p
 | `zoe.Storage` | `pack_step=100` and `pack_pause=2` |
 | `zoe serve` | `--pack-step 100` and `--pack-pause 2` for every store, or `pack-step = 100` and `pack-pause = 2` in the table of one store of the configuration file |
 
-`pack-step` is a number of rows, 1 or more. `pack-pause` is a number of milliseconds, 0 to 1,000. A stop of the server, a drain and the close of `zoe.Storage` end a pause at once. Before its steps, a pack reads the whole graph of the objects once, with no lock: the reads and the commits go on during that time. The server counts the steps of the packs of its clients in `zoe_pack_steps_total` (see [Metrics](../reference/metrics.md)).
+`pack-step` is a number of rows, 1 or more. `pack-pause` is a number of milliseconds, 0 to 1,000. A stop of the server, a drain and the close of `zoe.Storage` end a pause at once (see [A stopped pack](#a-stopped-pack)). Before its steps, a pack reads the whole graph of the objects once, with no lock: the reads and the commits go on during that time. The server counts the steps of the packs of its clients in `zoe_pack_steps_total` (see [Metrics](../reference/metrics.md)).
 
 ## Pack a stopped store
 
@@ -138,14 +138,17 @@ Reverted the pack of the store var/zoe at tid 0x040c7f8a35f72679. It gave back:
   deltas   0
   kept     0
   marks    0
+A chain of dumps that started after that pack does not hold these rows: its next zoe backup needs a new directory.
 ```
 
 The revert gives back the records, the transactions, the text deltas, the kept revisions and the marks that the pack removed, and the pack time of the pack before it. The commits after the pack stay. A second revert gives back the pack before, when its window is still open. The revert checks the window first, and changes nothing when the last pack has no open window, when a commit created again an object that the pack removed whole, or when a row or a blob file of the window is damaged or missing.
 
 A revert that stops, such as at a crash, leaves the store in a state that no other process opens: the message names `zoe pack --revert`. Run it again to finish the revert.
 
-`zoe verify` gives each window with its pack time, its close time, its state and its rows. A backup never holds a window, and a conversion to a `Data.fs` leaves the windows out and says so. After a revert, `zoe verify --backup` accepts the rows that came back, also when the chain of dumps started after the pack.
+`zoe verify` gives each window with its pack time, its close time, its state and its rows. A backup never holds a window, and a conversion to a `Data.fs` leaves the windows out and says so.
+
+A chain of dumps that started after the pack does not hold the rows that a revert gives back, so a restore of it gives a store without them. After the revert, the next `zoe backup` into its directory fails: write a new full dump into a new directory (see [A revert and the chain of dumps](backup-restore.md#a-revert-and-the-chain-of-dumps)). A chain that started before the pack holds the rows, and goes on.
 
 ## A stopped pack
 
-A stop of the server stops a pack between two steps. A later pack at the same time removes what the first one left. It reads the graph of the objects again first: a pack keeps nothing of its work across a restart, except what it removed. A record that fails its checksum stops the pack, which then removes nothing more. Check the store, and restore it from a backup when the check finds damage (see [Verify and repair](verify-repair.md)).
+A stop of the server stops a pack between two steps, and so does a drain of its storage. A later pack at the same time removes what the first one left. It reads the graph of the objects again first: a pack keeps nothing of its work across a restart, except what it removed. The close of `zoe.Storage` stops no pack: a pack in progress runs to its end, and holds the store until then. A record that fails its checksum stops the pack, which then removes nothing more. Check the store, and restore it from a backup when the check finds damage (see [Verify and repair](verify-repair.md)).

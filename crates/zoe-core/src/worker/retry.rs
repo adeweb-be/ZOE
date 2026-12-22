@@ -1,6 +1,4 @@
-//! The wait of an index that failed, before its next try. The index holder
-//! of `zoe-vectors` follows the same rule in its own copy, because a build
-//! with the text index alone does not link that crate.
+//! The wait of a work that failed, before its next try.
 
 use std::time::{Duration, Instant};
 
@@ -11,17 +9,18 @@ const FIRST: Duration = Duration::from_secs(1);
 /// The bound of the wait that doubles.
 const LAST: Duration = Duration::from_secs(30);
 
-/// The least wait, as a multiple of the time that the try took. A rebuild
+/// The least wait, as a multiple of the time that the try took. A load
 /// that fails at its end takes at most a fifth of the time of its thread.
 const SHARE: u32 = 4;
 
-/// The tries of one index since it last worked.
+/// The tries of one work, as the pass of a thread or the open of an index,
+/// since it last worked.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Retry {
+pub struct Retry {
     /// When the next try starts. `None` when no try waits.
     at: Option<Instant>,
     /// The wait that the last failure gave, before the share of the time.
-    /// `None` for an index that did not fail.
+    /// `None` for a work that did not fail.
     delay: Option<Duration>,
     /// The time of the opens that worked since the last failure.
     opened: Duration,
@@ -30,7 +29,7 @@ pub(super) struct Retry {
 impl Retry {
     /// Record at `now` a failure after `took` of work. Return the wait
     /// before the next try.
-    pub(super) fn fail(&mut self, now: Instant, took: Duration) -> Duration {
+    pub fn fail(&mut self, now: Instant, took: Duration) -> Duration {
         let delay = self.delay.map_or(FIRST, |last| (last * 2).min(LAST));
         let wait = delay.max((self.opened + took) * SHARE);
         *self = Retry {
@@ -44,7 +43,7 @@ impl Retry {
     /// Record an open that worked after `took`. The open is a part of the
     /// try: a failure before the index takes a new tid counts its time.
     /// Tell if the index failed before.
-    pub(super) fn opened(&mut self, took: Duration) -> bool {
+    pub fn opened(&mut self, took: Duration) -> bool {
         if self.failed() {
             self.opened += took;
         }
@@ -52,17 +51,17 @@ impl Retry {
     }
 
     /// Tell if the index failed since it last worked.
-    pub(super) fn failed(&self) -> bool {
+    pub fn failed(&self) -> bool {
         self.delay.is_some()
     }
 
     /// Tell if the wait ended at `now`. It tells it once for each failure.
-    pub(super) fn due(&mut self, now: Instant) -> bool {
+    pub fn due(&mut self, now: Instant) -> bool {
         self.at.take_if(|at| *at <= now).is_some()
     }
 
     /// The rest of the wait at `now`, zero when no try waits.
-    pub(super) fn rest(&self, now: Instant) -> Duration {
+    pub fn rest(&self, now: Instant) -> Duration {
         self.at
             .map_or(Duration::ZERO, |at| at.saturating_duration_since(now))
     }

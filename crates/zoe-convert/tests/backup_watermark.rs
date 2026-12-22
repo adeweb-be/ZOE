@@ -142,20 +142,39 @@ fn a_sealed_dump_gives_the_pack_watermark() {
 fn a_revert_after_the_full_dump_does_not_lower_the_watermark_of_a_restore() {
     let dir = fresh_dir("revert");
     let (dumps, target) = (dir.join("dumps"), dir.join("target"));
+    let earlier = dir.join("earlier");
     let options = Options {
         pack_retention: 7,
         ..Options::default()
     };
     let store = Store::open_with(dir.join("source"), options).unwrap();
     let last = two_revisions(&store);
+    // A chain that starts before the pack, with the same last tid.
+    backup(&store, &earlier).unwrap();
     store.pack(last).unwrap();
     backup(&store, &dumps).unwrap();
     // The revert gives the first revision of X back to the store. The full
-    // dump does not hold it, and the next dump does not either.
+    // dump of `dumps` does not hold it, so the backup refuses that chain.
     store.pack_revert().unwrap();
     assert_eq!(store.pack_watermark().unwrap(), Tid::ZERO);
     let later = commit(&store, OTHER, Tid::ZERO, 3);
-    backup(&store, &dumps).unwrap();
+    let written = files(&dumps);
+    match backup(&store, &dumps) {
+        Err(Error::BackupReverted {
+            path,
+            dumps: packed,
+            watermark,
+        }) => assert_eq!((path, packed, watermark), (dumps.clone(), last, Tid::ZERO)),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(files(&dumps), written);
+    // `backup` never writes a chain whose last dump has a lower watermark
+    // than its full dump. A restore of such a chain still takes the higher
+    // one, so the test makes it: the next dump comes from the other chain,
+    // whose dumps have the watermark 0.
+    backup(&store, &earlier).unwrap();
+    let next = files(&earlier).remove(1);
+    std::fs::copy(&next, dumps.join(next.file_name().unwrap())).unwrap();
 
     restore(&dumps, &target).unwrap();
     let copy = Store::open(&target).unwrap();
