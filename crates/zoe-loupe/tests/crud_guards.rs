@@ -181,6 +181,38 @@ fn a_delete_refuses_an_index_with_records_whose_references_zoe_pickle_refuses() 
 }
 
 #[test]
+fn a_move_and_a_copy_of_a_record_past_the_node_budget_are_refused() {
+    let dir = common::fresh_dir("crud-guard-nodes");
+    let mut ints = b"](".to_vec();
+    ints.extend(b"K\x01".repeat(zoe_pickle::NODE_BUDGET));
+    ints.extend(b"e");
+    let folder = prepare(
+        &dir,
+        &[
+            (0, root(&[("a", strong(1)), ("b", strong(2))])),
+            (1, item(&[("ints", ints)])),
+            (2, item(&[])),
+        ],
+    );
+    let editor: &dyn Editor = &folder;
+    let moved = Operation::Move {
+        oid: Oid(1),
+        serial: serial(&folder, 1),
+        from: root_key(&folder, "a"),
+        to: attribute(&folder, 2, "inner"),
+    };
+    let refused = editor.plan(&moved, None, NewOids::Provisional);
+    assert!(refused_with(&refused, "cannot read"), "{refused:?}");
+    let copied = Operation::Copy {
+        oid: Oid(1),
+        serial: serial(&folder, 1),
+        to: attribute(&folder, 2, "inner"),
+    };
+    let refused = editor.plan(&copied, None, NewOids::Provisional);
+    assert!(refused_with(&refused, "nodes"), "{refused:?}");
+}
+
+#[test]
 fn a_move_into_the_object_or_below_it_is_refused() {
     let dir = common::fresh_dir("crud-guard-move");
     // The root holds 1, 3 and the holder 5. The object 1 holds 2. The

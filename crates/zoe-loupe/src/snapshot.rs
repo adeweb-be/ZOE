@@ -176,11 +176,23 @@ impl Snapshot<'_> {
     }
 }
 
+/// Return the oids of [`strong_references`], or the refusal of zoe-pickle
+/// as text. The first decode has the default node budget, and it bounds
+/// the second one. The tree of the first decode is dropped at once.
+pub(crate) fn bounded_references(record: &[u8]) -> std::result::Result<Vec<Oid>, String> {
+    zoe_pickle::decode_record(record).map_err(|error| error.to_string())?;
+    strong_references(record)
+}
+
 /// Return the oids of the strong persistent references of `record`, in
 /// pickle order, as pack reads them. Weak references, references to
 /// another database and the other lists that ZODB's `referencesf` skips
 /// are not in the list. An oid that is not 8 bytes is an error, as it is
 /// for pack.
+///
+/// The decode has a node budget of the length of the record. So call it
+/// only on a record that `decode_record` accepted, else call
+/// [`bounded_references`].
 pub(crate) fn strong_references(record: &[u8]) -> std::result::Result<Vec<Oid>, String> {
     let ids = zoe_pickle::persistent_ids(record)
         .map_err(|e| format!("the references do not decode: {e}"))?;
