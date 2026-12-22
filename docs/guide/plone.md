@@ -115,11 +115,23 @@ With `indexing`, each Zope process starts a thread that applies the queue of eac
 
 | Field | Meaning |
 | --- | --- |
-| `pending` | the operations in the queue |
+| `pending` | the operations in the queue, with those that wait for their next try |
 | `oldest_age` | the age of the oldest operation, in seconds |
-| `failed` | the operations that failed 5 times. They wait in a namespace of their own. |
+| `failed` | the operations that failed 5 times. They stay in a namespace of their own until you put them back. |
 | `lease` | true when a process applies the queue |
 | `delays` | the count, p50, p95 and maximum of the delays of the operations that this process applied |
+
+An operation that fails, for example because a service that an indexer calls does not answer, waits before its next try: 2, 8, 32, then 128 seconds. The other operations do not wait for it. After 5 failures it leaves the queue with an ERROR event, and the catalog keeps the old values of the object. When the cause is gone, put the failed operations of a site back into its queue. Run this in a script of the instance, and commit:
+
+```python
+import transaction
+from zoe.plone import indexing
+
+indexing.retry_failed(site)
+transaction.commit()
+```
+
+`retry_failed` returns the number of operations that it put back.
 
 A direct call of the catalog, such as `clearFindAndRebuild` or an upgrade step, still writes the catalog in its own transaction.
 

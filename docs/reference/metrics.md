@@ -106,6 +106,8 @@ The buckets of a histogram in seconds have the upper bounds 0.0001, 0.00025, 0.0
 
 `deploy/grafana/zoe.json` is a Grafana dashboard of these metrics.
 
+`zoe_pack_steps_total` counts the steps of the close of the retention windows at the start of a pack too.
+
 ## Logs
 
 The logs go to stderr, from the level INFO on.
