@@ -17,7 +17,7 @@
 //! and the reply of `tpc_finish`, then the end of the connection, never a
 //! reset.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,6 +25,7 @@ use std::time::Duration;
 
 mod common;
 
+use common::frames::{self, decode, framed};
 use common::{
     Conn, MAX, Server, Value, begin, bytes_of, commit, fresh_dir, load, new_oids, p64, record, s,
     u64_of,
@@ -45,44 +46,13 @@ const PAUSE: Duration = Duration::from_millis(20);
 /// Read one frame in pieces of `PIECE` bytes, with a pause of `PAUSE`
 /// after each piece.
 fn read_frame_slowly(conn: &Conn) -> io::Result<Vec<u8>> {
-    let mut stream = conn.stream();
-    let mut len = [0u8; 4];
-    stream.read_exact(&mut len)?;
-    let mut bytes = vec![0u8; u32::from_be_bytes(len) as usize];
-    for piece in bytes.chunks_mut(PIECE) {
-        stream.read_exact(piece)?;
-        std::thread::sleep(PAUSE);
-    }
-    Ok(bytes)
-}
-
-/// Decode a message: its id, its flags, its method and its arguments.
-fn decode(bytes: &[u8]) -> (Value, Value, String, Value) {
-    let value = rmpv::decode::read_value(&mut &bytes[..]).unwrap();
-    let Value::Array(mut parts) = value else {
-        panic!("a message is not an array: {value:?}");
-    };
-    let args = parts.pop().unwrap();
-    let method = parts.pop().unwrap().as_str().unwrap().to_owned();
-    let flags = parts.pop().unwrap();
-    let id = parts.pop().unwrap();
-    (id, flags, method, args)
+    frames::read_frame_slowly(conn, PIECE, PAUSE)
 }
 
 /// Return the frame of a heartbeat of a stock client: a reply with the id
 /// -1.
 fn heartbeat() -> Vec<u8> {
-    let message = Value::Array(vec![
-        Value::from(-1),
-        Value::from(0),
-        Value::from(".reply"),
-        Value::Array(vec![]),
-    ]);
-    let mut bytes = Vec::new();
-    rmpv::encode::write_value(&mut bytes, &message).unwrap();
-    let mut frame = u32::try_from(bytes.len()).unwrap().to_be_bytes().to_vec();
-    frame.extend_from_slice(&bytes);
-    frame
+    framed(&frames::heartbeat())
 }
 
 #[test]

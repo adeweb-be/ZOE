@@ -15,15 +15,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use common::frames::{HEARTBEAT, call_frame, encode, framed};
+use common::process::peak_kib;
 use common::{
     MAX, Server, TIMEOUT, Value, begin, bytes_of, commit, fresh_dir, items, load, new_oids, p64,
-    record, s, u64_of,
+    record, records, s, u64_of,
 };
-
-/// The heartbeat of ZEO 6.2: `[-1, 0, ".reply", nil]`.
-const HEARTBEAT: [u8; 11] = [
-    0x94, 0xff, 0x00, 0xa6, b'.', b'r', b'e', b'p', b'l', b'y', 0xc0,
-];
 
 #[test]
 fn a_heartbeat_keeps_the_connection_and_its_transaction() {
@@ -81,8 +78,7 @@ fn label_call(id: i64, len: usize) -> Vec<u8> {
             Value::from("set_client_label"),
             Value::Array(vec![Value::from("x".repeat(size))]),
         ]);
-        let mut bytes = Vec::new();
-        rmpv::encode::write_value(&mut bytes, &call).unwrap();
+        let bytes = encode(&call);
         if bytes.len() == len {
             return bytes;
         }
@@ -121,12 +117,8 @@ fn a_frame_longer_than_the_limit_closes_its_connection_and_the_server_stays_up()
 /// Return a record of a `PersistentMapping` whose state holds `len` bytes
 /// under the key `v`.
 fn large_record(len: usize) -> Vec<u8> {
-    let mut pickle = b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.".to_vec();
-    pickle.extend_from_slice(b"\x80\x03}q\x00X\x01\x00\x00\x00vq\x01B");
-    pickle.extend_from_slice(&u32::try_from(len).unwrap().to_le_bytes());
-    pickle.extend((0..len).map(|n| n as u8));
-    pickle.extend_from_slice(b"q\x02s.");
-    pickle
+    let value: Vec<u8> = (0..len).map(|n| n as u8).collect();
+    records::large_record(&value)
 }
 
 #[test]
@@ -140,17 +132,6 @@ fn the_default_limit_takes_a_record_larger_than_zodb_warns_about() {
     let data = large_record(20 << 20);
     let tid = commit(&mut conn, 1, &[(oid, 0, data.clone())]).unwrap();
     assert!(load(&mut conn, oid).unwrap() == (data, tid));
-}
-
-/// The peak resident memory of the process `pid`, in KiB.
-fn peak_kib(pid: u32) -> u64 {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix("VmHWM:"))
-        .and_then(|value| value.split_whitespace().next())
-        .and_then(|kib| kib.parse().ok())
-        .unwrap()
 }
 
 #[test]
@@ -190,26 +171,6 @@ fn a_frame_of_many_small_values_closes_its_connection_and_takes_little_memory() 
         after < before + 32 * 1024,
         "the peak resident memory grew from {before} KiB to {after} KiB"
     );
-}
-
-/// The frame of the call `id` of `method` with `args`.
-fn call_frame(id: u32, method: &str, args: Vec<Value>) -> Vec<u8> {
-    let message = Value::Array(vec![
-        Value::from(id),
-        Value::Boolean(false),
-        Value::from(method),
-        Value::Array(args),
-    ]);
-    let mut payload = Vec::new();
-    rmpv::encode::write_value(&mut payload, &message).unwrap();
-    framed(&payload)
-}
-
-/// `payload` after its 4-byte big-endian length.
-fn framed(payload: &[u8]) -> Vec<u8> {
-    let mut frame = u32::try_from(payload.len()).unwrap().to_be_bytes().to_vec();
-    frame.extend_from_slice(payload);
-    frame
 }
 
 /// The frame of the call `id` of `ping` with `chains` arguments. Each

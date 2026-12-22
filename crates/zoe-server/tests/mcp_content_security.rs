@@ -31,7 +31,13 @@
 //! `get_document` or a seed of `similar` whose row exists and that the
 //! principal does not see.
 
+#[path = "common/catalog.rs"]
+mod catalog;
 mod common;
+#[path = "common/runtime.rs"]
+mod runtime;
+#[path = "common/security.rs"]
+mod security;
 #[path = "mcp_content/site.rs"]
 mod site;
 // The watch of the tests of `zoe-vectors`: a test past its bound ends the
@@ -48,13 +54,10 @@ use zoe_server::serve::{Principal, ServeOptions, Server, StorageOptions};
 
 use common::{fresh_dir, spawn_lock};
 use site::{
-    Agent, ENTRIES, MARKERS, MEMBER, WAIT, commit, entry, holds_key, paths, prepare, runtime,
-    sample, settle, stub, writer,
+    Agent, ENTRIES, MARKERS, MEMBER, MISSING, WAIT, commit, entry, holds_key, operation, paths,
+    prepare, queue_key, runtime, sample, settle, stub, writer,
 };
 use watch::watchdog;
-
-/// A path with no row.
-const MISSING: &str = "/site/nothing-here";
 
 /// The modes of `search`, and the default.
 const MODES: [Option<&str>; 4] = [None, Some("bm25"), Some("vector"), Some("hybrid")];
@@ -274,21 +277,6 @@ fn denied(admin: SocketAddr, reason: &str) -> u64 {
         "zoe_mcp_denied_total",
         &format!("storage=\"1\",reason=\"{reason}\""),
     )
-}
-
-/// The key of an operation of the indexing queue.
-fn queue_key(n: u32) -> Vec<u8> {
-    let mut key = 1_700_000_000_000_000u64.to_be_bytes().to_vec();
-    key.extend([7; 8]);
-    key.extend(n.to_be_bytes());
-    key
-}
-
-/// The value of an operation of the indexing queue on `path`.
-fn operation(path: &str) -> Vec<u8> {
-    json!({"idxs": [], "metadata": false, "op": "reindex", "path": path})
-        .to_string()
-        .into_bytes()
 }
 
 #[test]

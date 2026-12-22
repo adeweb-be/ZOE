@@ -24,15 +24,15 @@
 //! ADR 0030 gives the layout of a dump.
 
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
 
-use zoe_core::{Oid, Store, Tid, TxnInfo};
+use zoe_core::{Oid, Store, Tid};
 
 mod common;
 
+use common::deltas::transactions;
+use common::files::files as files_of;
+use common::records::BLOB_RECORD;
 use common::{assert_exit, fresh_dir, open_store, record, s, zoe};
-
-const BLOB_RECORD: &[u8] = b"\x80\x03cZODB.blob\nBlob\nq\x00.\x80\x03N.";
 
 /// Commit one round of changes: new objects, a change, a deletion and a
 /// blob. Return the oids that it wrote.
@@ -70,15 +70,6 @@ fn round(store: &Store, n: u8) -> Vec<Oid> {
     vec![a, b, c]
 }
 
-/// Every transaction of a store, with its records.
-fn transactions(store: &Store) -> Vec<TxnInfo> {
-    store
-        .iterator(None, None)
-        .unwrap()
-        .map(|item| item.unwrap())
-        .collect()
-}
-
 fn blob_bytes(store: &Store, oid: Oid, tid: Tid) -> Vec<u8> {
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut store.open_blob(oid, tid).unwrap(), &mut bytes).unwrap();
@@ -105,24 +96,6 @@ fn blobs_of(store: &Store, oids: &[Oid]) -> Vec<(Oid, Tid)> {
                 .map(move |entry| (*oid, entry.tid))
         })
         .collect()
-}
-
-fn files_of(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
-    let mut files = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(path) = stack.pop() {
-        for entry in std::fs::read_dir(&path).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                stack.push(path);
-            } else {
-                let bytes = std::fs::read(&path).unwrap();
-                files.push((path, bytes));
-            }
-        }
-    }
-    files.sort();
-    files
 }
 
 #[test]

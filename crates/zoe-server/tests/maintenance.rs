@@ -29,14 +29,13 @@ use serde_json::{Value as Json, json};
 
 mod common;
 
-use common::{
-    Conn, Fault, Server, Value, assert_exit, begin, commit, fresh_dir, load, new_oids, p64, record,
-    s, u64_of, zoe,
+use common::admin::{
+    admin, get_status as get, id_of, json_of, request, try_request as try_http, value,
 };
-
-/// The class of the error of a `tpc_begin` and of a `register` that a
-/// drain refuses: the class of the error that a stop gives.
-const STORAGE_ERROR: &str = "ZODB.POSException.StorageError";
+use common::{
+    Conn, Fault, STORAGE_ERROR, Server, Value, assert_exit, begin, commit, fresh_dir, load,
+    new_oids, record, s, stage, u64_of, wait_until, zoe,
+};
 
 /// The writers that commit while the storage drains.
 const WRITERS: usize = 4;
@@ -68,63 +67,17 @@ fn serve(dir: &Path, shutdown_timeout: u64) -> Server {
     )
 }
 
-/// The admin address of `server`.
-fn admin(server: &Server) -> SocketAddr {
-    server.admin.expect("the server has an admin port")
-}
-
-/// Send a request without a body to the admin port, and return the
-/// status, the head and the body of the reply, or `None` when the
-/// connection ends without a reply.
-fn try_http(admin: SocketAddr, method: &str, target: &str) -> Option<(u16, String, String)> {
-    let mut stream = TcpStream::connect_timeout(&admin, WAIT).unwrap();
-    stream.set_read_timeout(Some(WAIT)).unwrap();
-    write!(
-        stream,
-        "{method} {target} HTTP/1.1\r\nHost: zoe\r\nConnection: close\r\n\r\n"
-    )
-    .unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).ok()?;
-    let (head, body) = response.split_once("\r\n\r\n")?;
-    let status = head.split_whitespace().nth(1)?.parse().ok()?;
-    Some((status, head.to_owned(), body.to_owned()))
-}
-
-/// Send a request without a body to the admin port, and return the status
-/// and the body of the reply.
-fn http(admin: SocketAddr, method: &str, target: &str) -> (u16, String) {
-    let (status, _, body) =
-        try_http(admin, method, target).unwrap_or_else(|| panic!("no reply to {method} {target}"));
-    (status, body)
-}
-
-fn get(admin: SocketAddr, path: &str) -> (u16, String) {
-    http(admin, "GET", path)
-}
-
 /// Send a call to the admin port. Return the status and the JSON object of
 /// the reply, after a check of its content type.
 fn post(admin: SocketAddr, target: &str) -> (u16, Json) {
-    let (status, head, body) =
-        try_http(admin, "POST", target).unwrap_or_else(|| panic!("no reply to POST {target}"));
-    assert!(
-        head.lines()
-            .any(|line| line.eq_ignore_ascii_case("content-type: application/json")),
-        "{head}"
-    );
-    let json = serde_json::from_str(&body).unwrap_or_else(|error| panic!("{error}: {body:?}"));
-    (status, json)
+    let (status, head, body) = request(admin, "POST", target);
+    (status, json_of(&head, &body))
 }
 
 /// Return the value of the gauge `name` of the storage `storage` in the
 /// text of `/metrics`.
 fn gauge(metrics: &str, name: &str, storage: &str) -> Option<f64> {
-    let prefix = format!("{name}{{storage=\"{storage}\"}} ");
-    metrics
-        .lines()
-        .find_map(|line| line.strip_prefix(&prefix))
-        .map(|value| value.parse().unwrap())
+    value(metrics, name, &format!("storage=\"{storage}\""))
 }
 
 /// Wait until `/readyz` holds the line `line`. Return its status and its
@@ -141,37 +94,6 @@ fn wait_for_line(admin: SocketAddr, line: &str) -> (u16, String) {
     }
 }
 
-/// Wait until `done` is true.
-fn wait_until(what: &str, done: impl Fn() -> bool) {
-    let started = Instant::now();
-    while !done() {
-        assert!(started.elapsed() < WAIT, "{what}: not within {WAIT:?}");
-        thread::sleep(Duration::from_millis(10));
-    }
-}
-
-/// Return `n` in ZODB form: `0x`, then the hex digits of its big-endian
-/// bytes without the leading zero bytes, at least one byte.
-fn repr(n: u64) -> String {
-    let bytes = n.to_be_bytes();
-    let first = bytes.iter().position(|&byte| byte != 0).unwrap_or(7);
-    let digits: String = bytes[first..]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    format!("0x{digits}")
-}
-
-/// Read an id in ZODB form, and check that it has that form.
-fn id_of(text: &str) -> u64 {
-    let hex = text
-        .strip_prefix("0x")
-        .unwrap_or_else(|| panic!("not an id in ZODB form: {text:?}"));
-    let id = u64::from_str_radix(hex, 16).unwrap();
-    assert_eq!(text, repr(id), "not an id in ZODB form");
-    id
-}
-
 /// Read the messages of `conn` until its end. Return how it ended:
 /// `UnexpectedEof` after a FIN, `ConnectionReset` after a reset.
 fn end_of(conn: &mut Conn) -> io::ErrorKind {
@@ -186,15 +108,7 @@ fn end_of(conn: &mut Conn) -> io::ErrorKind {
 /// and vote. Return the reply of the vote.
 fn vote(conn: &mut Conn, txn: i64, oid: u64, value: &[u8]) -> Result<Value, Fault> {
     begin(conn, txn);
-    conn.send_async(
-        "storea",
-        vec![
-            p64(oid),
-            p64(0),
-            Value::Binary(record(value)),
-            Value::from(txn),
-        ],
-    );
+    stage(conn, txn, oid, 0, record(value));
     conn.call("vote", vec![Value::from(txn)])
 }
 

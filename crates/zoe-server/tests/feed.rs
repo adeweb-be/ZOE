@@ -34,9 +34,11 @@ use serde_json::{Value as Json, json};
 
 mod common;
 
+use common::admin::{admin, id_of, repr, sample};
+use common::records::{LIST, MAPPING, TREE, instance};
 use common::{
-    Conn, Server, Value, assert_exit, fresh_dir, new_oids, p64, s, spawn_lock, spawn_until_output,
-    u64_of, zoe, zoe_command,
+    Conn, Server, Txn, Value, assert_exit, commit_txn, fresh_dir, new_oids, s, spawn_lock,
+    spawn_until_output, zoe, zoe_command,
 };
 
 /// The longest time that a test waits for a line of a feed.
@@ -51,49 +53,9 @@ const MAX_FEEDS: usize = 32;
 /// The durable namespace that the tests write.
 const NAMESPACE: &str = "feed.test";
 
-/// The class of `common::record` and of `instance(MAPPING, ...)`.
-const MAPPING: (&str, &str) = ("persistent.mapping", "PersistentMapping");
-const TREE: (&str, &str) = ("BTrees.OOBTree", "OOBTree");
-const LIST: (&str, &str) = ("persistent.list", "PersistentList");
-
 /// Return `module.name` of a class.
 fn class((module, name): (&str, &str)) -> Option<String> {
     Some(format!("{module}.{name}"))
-}
-
-/// Return `n` in ZODB form: `0x`, then the hex digits of its big-endian
-/// bytes without the leading zero bytes, at least one byte.
-fn repr(n: u64) -> String {
-    let bytes = n.to_be_bytes();
-    let first = bytes.iter().position(|&byte| byte != 0).unwrap_or(7);
-    let digits: String = bytes[first..]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    format!("0x{digits}")
-}
-
-/// Read an id in ZODB form, and check that it has that form.
-fn id_of(text: &str) -> u64 {
-    let hex = text
-        .strip_prefix("0x")
-        .unwrap_or_else(|| panic!("not an id in ZODB form: {text:?}"));
-    let id = u64::from_str_radix(hex, 16).unwrap();
-    assert_eq!(text, repr(id), "not an id in ZODB form");
-    id
-}
-
-/// A record of an instance of `class` whose state is a dict that holds
-/// `value` under the key `v`.
-fn instance((module, name): (&str, &str), value: &[u8]) -> Vec<u8> {
-    assert!(value.len() < 256);
-    let mut pickle = b"\x80\x03c".to_vec();
-    pickle.extend_from_slice(format!("{module}\n{name}\n").as_bytes());
-    pickle.extend_from_slice(b"q\x00.\x80\x03}q\x00X\x01\x00\x00\x00vq\x01C");
-    pickle.push(value.len() as u8);
-    pickle.extend_from_slice(value);
-    pickle.extend_from_slice(b"q\x02s.");
-    pickle
 }
 
 /// Start `zoe serve` on the store in `dir`, with an admin port.
@@ -101,40 +63,10 @@ fn serve(dir: &Path) -> Server {
     Server::start(&["--path", s(dir), "--admin-listen", "127.0.0.1:0"], &[])
 }
 
-/// The admin address of `server`.
-fn admin(server: &Server) -> SocketAddr {
-    server.admin.expect("the server has an admin port")
-}
-
 /// Connect to `server` and register with the storage `name`. The
 /// connection declares the extension `kv`.
 fn client(server: &Server, name: &str) -> Conn {
-    let mut conn = server.connect();
-    conn.call(
-        "register",
-        vec![
-            Value::from(name),
-            Value::Boolean(false),
-            Value::Array(vec![Value::from("kv")]),
-        ],
-    )
-    .unwrap();
-    conn
-}
-
-/// A transaction that a test commits.
-#[derive(Clone, Default)]
-struct Txn {
-    user: Vec<u8>,
-    description: Vec<u8>,
-    /// The extension, as a msgpack map.
-    extension: Vec<(Value, Value)>,
-    /// Each `(oid, serial, record)` to store.
-    stores: Vec<(u64, u64, Vec<u8>)>,
-    /// Each `(oid, serial)` to delete.
-    deletes: Vec<(u64, u64)>,
-    /// Each `(key, value)` to write in the durable namespace `NAMESPACE`.
-    writes: Vec<(Vec<u8>, Vec<u8>)>,
+    Conn::open_with(server.addr, name, false, &["kv"])
 }
 
 /// A transaction that stores `record` for `oid` over `serial`.
@@ -148,46 +80,7 @@ fn store(oid: u64, serial: u64, record: Vec<u8>) -> Txn {
 /// Commit `txn` through `conn`, which declared the extension `kv`. Return
 /// its tid.
 fn commit(conn: &mut Conn, txn: &Txn) -> u64 {
-    let id = Value::from(1);
-    conn.send_async(
-        "tpc_begin",
-        vec![
-            id.clone(),
-            Value::Binary(txn.user.clone()),
-            Value::Binary(txn.description.clone()),
-            Value::Map(txn.extension.clone()),
-            Value::Nil,
-            Value::from(" "),
-        ],
-    );
-    for (oid, serial, record) in &txn.stores {
-        conn.send_async(
-            "storea",
-            vec![
-                p64(*oid),
-                p64(*serial),
-                Value::Binary(record.clone()),
-                id.clone(),
-            ],
-        );
-    }
-    for (oid, serial) in &txn.deletes {
-        conn.send_async("deleteObject", vec![p64(*oid), p64(*serial), id.clone()]);
-    }
-    for (key, value) in &txn.writes {
-        conn.send_async(
-            "kv_set",
-            vec![
-                Value::from("durable"),
-                Value::from(NAMESPACE),
-                Value::Binary(key.clone()),
-                Value::Binary(value.clone()),
-                Value::Nil,
-            ],
-        );
-    }
-    conn.call("vote", vec![id.clone()]).unwrap();
-    u64_of(&conn.call("tpc_finish", vec![id]).unwrap())
+    commit_txn(conn, txn, NAMESPACE)
 }
 
 /// Commit `n` transactions that each store a new revision of `oid`, from
@@ -247,13 +140,7 @@ fn send(admin: SocketAddr, head: &str) -> (u16, Vec<(String, String)>, Vec<u8>) 
 
 /// The value of the sample `name{storage="STORAGE"}` of `/metrics`.
 fn metric(admin: SocketAddr, name: &str, storage: &str) -> Option<f64> {
-    let (status, _, body) = send(admin, "GET /metrics HTTP/1.1\r\nHost: zoe\r\n\r\n");
-    assert_eq!(status, 200);
-    let prefix = format!("{name}{{storage=\"{storage}\"}} ");
-    String::from_utf8(body)
-        .unwrap()
-        .lines()
-        .find_map(|line| line.strip_prefix(&prefix).map(|v| v.parse().unwrap()))
+    sample(admin, name, &format!("storage=\"{storage}\""))
 }
 
 /// A refusal of the admin port: its status, its headers and the JSON

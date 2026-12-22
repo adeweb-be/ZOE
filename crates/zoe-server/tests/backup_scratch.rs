@@ -24,9 +24,9 @@ use zoe_core::{Store, Tid};
 
 mod common;
 
+use common::files::files as files_of;
+use common::records::BLOB_RECORD;
 use common::{Fresh, assert_exit, fresh_dir, open_store, record, s, zoe};
-
-const BLOB_RECORD: &[u8] = b"\x80\x03cZODB.blob\nBlob\nq\x00.\x80\x03N.";
 
 /// Commit `n` transactions of one new object each, then one blob.
 fn commit(store: &Store, n: u8) {
@@ -46,25 +46,6 @@ fn commit(store: &Store, n: u8) {
     txn.store_blob(oid, Tid(0), BLOB_RECORD, file).unwrap();
     txn.vote().unwrap();
     txn.finish().unwrap();
-}
-
-/// The bytes of every file under `dir`, by path.
-fn files_of(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
-    let mut files = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(path) = stack.pop() {
-        for entry in std::fs::read_dir(&path).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                stack.push(path);
-            } else {
-                let bytes = std::fs::read(&path).unwrap();
-                files.push((path, bytes));
-            }
-        }
-    }
-    files.sort();
-    files
 }
 
 /// The number of entries in the directory `dir`.

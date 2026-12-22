@@ -12,17 +12,12 @@
 
 mod common;
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::net::SocketAddr;
 
 use serde_json::{Value as Json, json};
 use zoe_loupe::admin::Admin;
 
-use common::{Fresh, Server, assert_exit, commit, fresh_dir, new_oids, record, s, zoe};
-
-/// The longest wait of a test for the server.
-const WAIT: Duration = Duration::from_secs(60);
+use common::{Fresh, Server, admin, assert_exit, commit, fresh_dir, new_oids, record, s, zoe};
 
 /// The paths of the port that read, each with 200 on a server that serves.
 const READS: [&str; 6] = [
@@ -47,16 +42,8 @@ fn serve(name: &str, address: &str) -> (Fresh, Server, SocketAddr) {
 /// Send `method target` with the header lines `headers`, each with its
 /// line end. Return the status and the body of the reply.
 fn send(admin: SocketAddr, method: &str, target: &str, headers: &str) -> (u16, String) {
-    let mut stream = TcpStream::connect_timeout(&admin, WAIT).unwrap();
-    stream.set_read_timeout(Some(WAIT)).unwrap();
-    write!(stream, "{method} {target} HTTP/1.1\r\n{headers}\r\n").unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
-    let (head, body) = response
-        .split_once("\r\n\r\n")
-        .unwrap_or_else(|| panic!("no reply to {method} {target}: {response:?}"));
-    let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
-    (status, body.to_owned())
+    let (status, _, body) = admin::send(admin, method, target, headers);
+    (status, body)
 }
 
 /// Check that `reply` is the refusal of a request of a page.

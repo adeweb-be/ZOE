@@ -4,11 +4,12 @@
 
 use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
-use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 mod common;
 
+use common::process::wait;
 use common::{Conn, MAX, Server, Value, begin, commit, fresh_dir, new_oids, p64, record, s};
 
 /// Start `zoe serve` with `args` on a free port of 127.0.0.1. No `ZOE_*`
@@ -30,22 +31,6 @@ fn spawn(args: &[&str]) -> (Child, SocketAddr, BufReader<ChildStdout>) {
         if let Some(addr) = line.trim_end().strip_prefix("listening ") {
             return (child, addr.parse().unwrap(), stdout);
         }
-    }
-}
-
-/// Wait at most `timeout` for the end of `child`. Return its exit status.
-fn wait(child: &mut Child, timeout: Duration) -> ExitStatus {
-    let started = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            return status;
-        }
-        if started.elapsed() > timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("zoe serve did not stop within {timeout:?}");
-        }
-        std::thread::sleep(Duration::from_millis(10));
     }
 }
 

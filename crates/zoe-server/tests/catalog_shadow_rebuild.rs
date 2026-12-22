@@ -22,18 +22,18 @@ use zoe_catalog::testing::{self, CatalogModel, IndexKind};
 use zoe_catalog::value::Val;
 use zoe_server::serve::{ServeOptions, Server};
 
+#[path = "common/catalog.rs"]
+mod catalog;
 mod common;
 
-use common::{Conn, Fault, Value, fresh_dir, open_store, p64, u64_of};
+use catalog::{QUERY, TYPES, answer, keys, map, plan_of as plan, query, s};
+use common::admin::metrics;
+use common::{Conn, Value, fresh_dir, open_store};
 
 /// The longest wait of a test for the server.
 const WAIT: Duration = Duration::from_secs(30);
 
-const TYPES: [&str; 3] = ["Document", "Folder", "News Item"];
-
 const STATES: [&str; 2] = ["published", "private"];
-
-const DECLARED: &[&str] = &["kv", "catalog_query"];
 
 /// A catalog with a FieldIndex `portal_type`, a BooleanIndex `is_folderish`
 /// and the column `getId`. The entry `i` has the rid `1000 + 2 i`, the type
@@ -48,16 +48,8 @@ struct Catalog {
 
 impl Catalog {
     fn new(n: usize) -> Catalog {
-        let model = CatalogModel::new(
-            10,
-            &[
-                ("portal_type", IndexKind::Field),
-                ("is_folderish", IndexKind::Boolean),
-            ],
-            &["getId"],
-        );
         let mut catalog = Catalog {
-            model,
+            model: catalog::model(10),
             shift: 0,
             rows: HashMap::new(),
         };
@@ -103,37 +95,9 @@ impl Catalog {
     }
 }
 
-fn s(text: &str) -> Value {
-    Value::from(text)
-}
-
-fn map(items: Vec<(&str, Value)>) -> Value {
-    Value::Map(items.into_iter().map(|(k, v)| (s(k), v)).collect())
-}
-
-/// The plan of one clause, without sort and without rows.
-fn plan(clause: Value) -> Value {
-    map(vec![
-        ("c", Value::Array(vec![clause])),
-        ("s", Value::Array(vec![])),
-        ("l", Value::Nil),
-        ("bs", Value::from(0)),
-        ("bz", Value::Nil),
-        ("cols", Value::Nil),
-        ("rn", Value::from(0)),
-    ])
-}
-
 /// The plan `index == key` on a FieldIndex.
 fn field(index: &str, key: &str) -> Value {
-    plan(map(vec![
-        ("k", s("v")),
-        ("i", s(index)),
-        ("q", Value::Array(vec![s(key)])),
-        ("and", Value::Boolean(false)),
-        ("r", Value::Nil),
-        ("not", Value::Array(vec![])),
-    ]))
+    plan(keys(index, &[key]))
 }
 
 /// The plan `is_folderish == true`.
@@ -145,52 +109,8 @@ fn folderish() -> Value {
     ]))
 }
 
-/// Connect to `addr` and register with the storage `1`, declaring the
-/// extensions.
 fn client(addr: SocketAddr) -> Conn {
-    let mut conn = Conn::open(addr);
-    conn.call(
-        "register",
-        vec![
-            s("1"),
-            Value::Boolean(false),
-            Value::Array(DECLARED.iter().map(|e| s(e)).collect()),
-        ],
-    )
-    .unwrap();
-    conn
-}
-
-fn query(conn: &mut Conn, catalog: u64, tid: u64, plan: &Value) -> Result<Value, Fault> {
-    conn.call(
-        "catalog_query",
-        vec![p64(catalog), p64(tid), plan.clone(), Value::Nil],
-    )
-}
-
-fn get<'a>(reply: &'a Value, key: &str) -> Option<&'a Value> {
-    reply
-        .as_map()
-        .expect("a reply is a map")
-        .iter()
-        .find(|(k, _)| k.as_str() == Some(key))
-        .map(|(_, v)| v)
-}
-
-/// The rids of a native reply, or the reason of a fallback.
-fn answer(reply: &Value) -> Result<Vec<i32>, String> {
-    if let Some(reason) = get(reply, "f") {
-        return Err(reason.as_str().unwrap().to_owned());
-    }
-    let Some(Value::Binary(bytes)) = get(reply, "r") else {
-        panic!("a reply without r: {reply:?}");
-    };
-    Ok(bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| i32::from_be_bytes(*c))
-        .collect())
+    Conn::open_with(addr, "1", false, QUERY)
 }
 
 /// Query until the reply passes `done`, at most `WAIT`. Return the last
@@ -212,30 +132,10 @@ fn until(
     }
 }
 
-/// Commit `records` through `conn`. `serials` gives the serial of each oid,
-/// and takes the tid of the commit. Return the tid. A commit returns while
-/// the gate holds the shadow rebuild, so it does not wait for it.
+/// Commit `records` through `conn`, with `serials` the serial of each oid.
+/// Return the tid.
 fn commit(conn: &mut Conn, serials: &mut HashMap<u64, u64>, records: &[(u64, Vec<u8>)]) -> u64 {
-    let id = Value::from(1);
-    common::begin(conn, 1);
-    for (oid, data) in records {
-        let serial = serials.get(oid).copied().unwrap_or(0);
-        conn.send_async(
-            "storea",
-            vec![
-                p64(*oid),
-                p64(serial),
-                Value::Binary(data.clone()),
-                id.clone(),
-            ],
-        );
-    }
-    conn.call("vote", vec![id.clone()]).unwrap();
-    let tid = u64_of(&conn.call("tpc_finish", vec![id]).unwrap());
-    for (oid, _) in records {
-        serials.insert(*oid, tid);
-    }
-    tid
+    catalog::commit(conn, serials, records, vec![])
 }
 
 /// A hook that holds its caller while it is on, tells each call that it
@@ -315,18 +215,6 @@ fn expected(catalog: &Catalog, tid: u64) -> Expected {
         folderish: catalog.rids(|row| row.2),
         published: catalog.rids(|row| row.1 == "published"),
     }
-}
-
-/// The text of `GET /metrics` on the admin port `admin`.
-fn metrics(admin: SocketAddr) -> String {
-    use std::io::{Read, Write};
-    let mut stream = std::net::TcpStream::connect(admin).unwrap();
-    stream
-        .write_all(b"GET /metrics HTTP/1.1\r\nHost: zoe\r\nConnection: close\r\n\r\n")
-        .unwrap();
-    let mut text = String::new();
-    stream.read_to_string(&mut text).unwrap();
-    text
 }
 
 /// One case: `change` writes the stale commit into the catalog; `changed`

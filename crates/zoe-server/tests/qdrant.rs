@@ -69,22 +69,19 @@ mod watch;
 
 use watch::watchdog;
 
-const VARIABLE: &str = "ZOE_TEST_QDRANT_URL";
+mod common;
+#[path = "common/security.rs"]
+mod security;
+
+use common::qdrant::{VARIABLE, url};
+use common::random::Rng;
+use security::{s as val, tuple};
+
 const CATALOG: u64 = 0x100;
 const INDEX: &str = "SearchableText";
 const MODEL: &str = "model-a";
 const POLICY: &str = r#"{"models": ["model-a"]}"#;
 const WAIT: Duration = Duration::from_secs(120);
-
-/// The gRPC address of the Qdrant of the tests.
-fn url() -> String {
-    std::env::var(VARIABLE).unwrap_or_else(|_| {
-        panic!(
-            "{VARIABLE} is not set: start Qdrant with `just qdrant`, then run the tests with \
-             {VARIABLE}=http://127.0.0.1:6334"
-        )
-    })
-}
 
 /// The socket address of the Qdrant of the tests.
 fn address() -> SocketAddr {
@@ -97,33 +94,6 @@ fn address() -> SocketAddr {
         .unwrap_or_else(|e| panic!("{VARIABLE}: {url}: {e}"))
         .next()
         .unwrap_or_else(|| panic!("{VARIABLE}: {url} gives no address"))
-}
-
-/// A generator with a fixed seed: splitmix64.
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
-    }
-
-    fn unit(&mut self) -> f32 {
-        (self.next() >> 40) as f32 / (1u64 << 24) as f32
-    }
-
-    fn normal(&mut self) -> f32 {
-        let u = self.unit().max(1e-7);
-        let v = self.unit();
-        (-2.0 * u.ln()).sqrt() * (std::f32::consts::TAU * v).cos()
-    }
 }
 
 /// Clustered unit vectors of `dim` components.
@@ -1282,14 +1252,6 @@ const PRIVATE: std::ops::RangeInclusive<i32> = 9_001..=9_020;
 const DOC: i32 = 9_001;
 /// A public row with the vectors of `DOC`: the seed of the queries.
 const TWIN: i32 = 21;
-
-fn val(text: &str) -> Val {
-    Val::Str(text.into())
-}
-
-fn tuple(items: Vec<Val>) -> Val {
-    Val::Tuple(items.into())
-}
 
 /// The inputs of one object, as `zoe.plone.security` writes them: the
 /// kind of its permission setting ("" acquires, "t" a tuple), its roles,

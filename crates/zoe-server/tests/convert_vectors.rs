@@ -6,7 +6,7 @@
 //! byte, and its report and its warning count the vectors, with no text and
 //! no component. `zoe convert --from-data-fs` makes no vector.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use zoe_core::{Oid, Passage, Store, Tid, VectorEncoding};
 
@@ -17,20 +17,14 @@ mod common;
 #[path = "../../zoe-vectors/tests/watch/mod.rs"]
 mod watch;
 
+use common::commands::convert_to_data_fs as convert;
+use common::deltas::{BASE, CATALOG, INDEX, SECRET};
+use common::streams::streams;
 use common::{assert_exit, fresh_dir, open_store, record, s, zoe};
 use watch::watchdog;
 
-const CATALOG: Oid = Oid(1);
-const INDEX: &str = "SearchableText";
-
-/// The words of each text. No output may hold them.
-const SECRET: &str = "confidential-words";
-
 /// A component of each vector. No output and no file may hold it.
 const COMPONENT: f32 = 1_234.567_8;
-
-/// The first tid of the stores.
-const BASE: u64 = 0x03f6_db4f_2222_2222;
 
 /// The number of vectors that `build` puts.
 const VECTORS: u64 = 5;
@@ -96,35 +90,6 @@ fn build(dir: &Path, vectors: bool) {
     assert!(check.findings.is_empty(), "{check:?}");
     let passages: u64 = check.totals.values().map(|totals| totals.passages).sum();
     assert_eq!(passages, VECTORS);
-}
-
-/// Convert the store in `dir` into `dir/Data.fs`. Return the output and
-/// the path of the file.
-fn convert(dir: &Path) -> (std::process::Output, PathBuf) {
-    let data_fs = dir.join("Data.fs");
-    let blobs = dir.join("blobs.fs");
-    let output = zoe(
-        &[
-            "convert",
-            "--path",
-            s(&dir.join("store")),
-            "--to-data-fs",
-            s(&data_fs),
-            "--data-fs-blob-dir",
-            s(&blobs),
-        ],
-        &[],
-    );
-    (output, data_fs)
-}
-
-/// The text of both streams of `output`.
-fn streams(output: &std::process::Output) -> String {
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )
 }
 
 /// Tell if `haystack` holds `needle`.

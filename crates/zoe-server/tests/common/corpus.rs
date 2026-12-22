@@ -47,18 +47,19 @@
 
 use std::path::Path;
 
-use zoe_catalog::testing::{self, CatalogModel, IndexKind, TextOp};
-use zoe_catalog::text::{CatalogSettings, IndexSettings};
+use zoe_catalog::testing::{self, CatalogModel, TextOp};
 use zoe_catalog::value::Val;
-use zoe_core::{Flavour, Oid, Tid};
+use zoe_core::{Oid, Tid};
+use zoe_pickle::testing::text;
 
-use crate::common::{Conn, Value, begin, load, open_store, p64, u64_of};
-
-/// The text index of the passages.
-pub const TEXT: &str = "SearchableText";
-
-/// The policy of the vectors of the catalog.
-pub const POLICY: &str = r#"{"models": ["stub-8"], "size": 60, "overlap": 10}"#;
+use crate::catalog::{
+    POLICY, commit_over_current, kv_delete, kv_set, set_policy, settings, text_set, text_unindex,
+};
+use crate::common::{Conn, last_tid, open_store};
+use crate::security::{
+    self, COLUMNS, INDEXES, LENT_TOKENS, PRIVATE, PRIVATE_TOKENS, Perm, TEXT, record, reference, s,
+    store_application, strs, tuple,
+};
 
 /// The tokens of Anonymous.
 pub const ANONYMOUS: &str = "Anonymous";
@@ -85,38 +86,8 @@ const SITE: &str = "/site";
 /// The path of the pile, a container that the catalog does not hold.
 const PILE_PATH: &str = "/site/pile";
 
-/// The roles of a private object.
-const PRIVATE: &[&str] = &[
-    "Contributor",
-    "Editor",
-    "Manager",
-    "Owner",
-    "Reader",
-    "Site Administrator",
-];
-
 /// The tokens of a published object.
 const PUBLIC_TOKENS: &[&str] = &["Anonymous"];
-
-/// The tokens that CMFPlone gives a private object: its roles without
-/// `Owner`.
-const PRIVATE_TOKENS: &[&str] = &[
-    "Contributor",
-    "Editor",
-    "Manager",
-    "Reader",
-    "Site Administrator",
-];
-
-/// The tokens of a private object with the local role of `member`.
-const LENT_TOKENS: &[&str] = &[
-    "Contributor",
-    "Editor",
-    "Manager",
-    "Reader",
-    "Site Administrator",
-    "user:member",
-];
 
 /// The tokens of a private object with the local role of the group
 /// `staff`.
@@ -156,20 +127,6 @@ pub enum Dates {
     Expired,
     /// Its effective date is to come.
     Future,
-}
-
-/// The setting of the permission "Access contents information" of an
-/// object.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Perm {
-    /// No setting: the object acquires it.
-    Missing,
-    /// A tuple of roles: no acquisition.
-    Tuple(&'static [&'static str]),
-    /// A list of roles: with acquisition.
-    List(&'static [&'static str]),
-    /// The role Anonymous.
-    Anonymous,
 }
 
 /// Where a document is, and its security, at a state.
@@ -448,11 +405,6 @@ pub fn doc(id: &str) -> &'static Doc {
         .unwrap_or_else(|| panic!("no document {id}"))
 }
 
-/// The parent of `path`: `""` for `/site`.
-fn parent_of(path: &str) -> &str {
-    path.rsplit_once('/').map_or("", |(parent, _)| parent)
-}
-
 /// Tell if `principal`, a list of tokens separated by commas, holds one of
 /// `tokens`.
 fn allows(principal: &str, tokens: &[&str]) -> bool {
@@ -604,40 +556,13 @@ impl Reference {
     }
 }
 
-/// The text of a pickle.
-fn pickle_text(s: &str) -> Vec<u8> {
-    let mut out = vec![b'X'];
-    out.extend(u32::try_from(s.len()).unwrap().to_le_bytes());
-    out.extend(s.as_bytes());
-    out
-}
-
-/// A persistent reference to `oid`.
-fn reference(oid: u64) -> Vec<u8> {
-    [&b"C\x08"[..], &oid.to_be_bytes(), b"cm\nC\n\x86Q"].concat()
-}
-
-/// A record of the class `module.name` whose state is a dict of `items`.
-fn record(module: &str, name: &str, items: &[(&str, Vec<u8>)]) -> Vec<u8> {
-    let mut out = b"\x80\x03c".to_vec();
-    out.extend(format!("{module}\n{name}\n.").as_bytes());
-    out.extend(b"\x80\x03}");
-    for (key, value) in items {
-        out.extend(pickle_text(key));
-        out.extend(value);
-        out.push(b's');
-    }
-    out.push(b'.');
-    out
-}
-
 /// The oid of the object of the site.
 const SITE_OID: u64 = 2;
 
 /// The record of the object at `path` at `phase`: a title, and a reference
 /// to each child.
 fn content(path: &str, title: &str, phase: Phase) -> Vec<u8> {
-    let mut items = vec![("title", pickle_text(title))];
+    let mut items = vec![("title", text(title))];
     for child in DOCS {
         if child.place(phase).is_some_and(|p| p.parent == path) {
             items.push((child.id, reference(child.oid())));
@@ -657,57 +582,6 @@ fn objects(phase: Phase) -> Vec<(u64, Vec<u8>)> {
     out
 }
 
-fn s(text: &str) -> Val {
-    Val::Str(text.into())
-}
-
-fn tuple(items: Vec<Val>) -> Val {
-    Val::Tuple(items.into())
-}
-
-fn strs(items: &[&str]) -> Val {
-    let mut items: Vec<&str> = items.to_vec();
-    items.sort_unstable();
-    tuple(items.into_iter().map(s).collect())
-}
-
-/// The permission, the local roles and the block of an object, as
-/// `ZoeSecurityIndex` writes the inputs of one node.
-fn node(perm: Perm, local: &[(&str, &[&str])], block: bool) -> Vec<Val> {
-    let (kind, roles): (&str, &[&str]) = match perm {
-        Perm::Missing => ("", &[]),
-        Perm::Tuple(roles) => ("t", roles),
-        Perm::List(roles) => ("l", roles),
-        Perm::Anonymous => ("a", &[]),
-    };
-    vec![
-        s(kind),
-        strs(roles),
-        tuple(
-            local
-                .iter()
-                .map(|(principal, roles)| tuple(vec![s(principal), strs(roles)]))
-                .collect(),
-        ),
-        Val::Bool(block),
-    ]
-}
-
-/// The containers that the catalog does not hold: the Zope root, with the
-/// default of its class, the site root and the pile.
-fn container(path: &str) -> Vec<Val> {
-    match path {
-        "" => node(Perm::Tuple(&["Anonymous", "Manager"]), &[], false),
-        SITE => node(
-            Perm::List(&["Contributor", "Editor", "Reader", "Site Administrator"]),
-            &[],
-            false,
-        ),
-        PILE_PATH => node(Perm::Missing, &[], false),
-        other => panic!("no container {other}"),
-    }
-}
-
 /// Tell if the catalog holds a row at `path` at `phase`.
 fn catalogued(path: &str, phase: Phase) -> bool {
     DOCS.iter()
@@ -719,28 +593,10 @@ fn catalogued(path: &str, phase: Phase) -> bool {
 /// catalog holds, or the value of the indexer for an opaque object.
 fn inputs(place: &Place, phase: Phase) -> Val {
     if place.opaque {
-        return tuple(vec![
-            s("v"),
-            strs(place.tokens),
-            tuple(vec![]),
-            Val::Bool(false),
-            tuple(vec![]),
-        ]);
+        return security::opaque_inputs(place.tokens);
     }
-    let mut items = node(place.perm, place.local, place.block);
-    let mut chain = Vec::new();
-    let mut at = Some(place.parent);
-    while let Some(path) = at {
-        if catalogued(path, phase) {
-            break;
-        }
-        let mut item = vec![s(path)];
-        item.extend(container(path));
-        chain.push(tuple(item));
-        at = (!path.is_empty()).then(|| parent_of(path));
-    }
-    items.push(tuple(chain));
-    tuple(items)
+    let node = security::node(place.perm, place.local, place.block);
+    security::inputs(node, place.parent, |path| catalogued(path, phase))
 }
 
 /// The values of the catalog of an object with `id`, `title` and `kind`
@@ -884,56 +740,15 @@ fn pile_values(n: i32) -> Vec<(&'static str, Val)> {
 /// settings of the text index, and the policy of the vectors.
 pub fn prepare(path: &Path) -> Corpus {
     let store = open_store(path);
-    let root = [
-        &b"\x80\x03cpersistent.mapping\nPersistentMapping\n.\x80\x03}"[..],
-        &pickle_text("data"),
-        b"}",
-        &pickle_text("Application"),
-        &reference(1),
-        b"ss.",
-    ]
-    .concat();
     let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
-    txn.store(Oid(0), Tid(0), &root).unwrap();
-    txn.store(
-        Oid(1),
-        Tid(0),
-        &record("m", "App", &[("site", reference(SITE_OID))]),
-    )
-    .unwrap();
+    store_application(&mut txn, SITE_OID);
     for (oid, data) in objects(Phase::Old) {
         txn.store(Oid(oid), Tid(0), &data).unwrap();
     }
     txn.vote().unwrap();
     txn.finish().unwrap();
 
-    let mut model = CatalogModel::new(
-        1_000,
-        &[
-            ("allowedRolesAndUsers", IndexKind::Security),
-            (
-                "effectiveRange",
-                IndexKind::DateRange("effective", "expires"),
-            ),
-            ("path", IndexKind::Path),
-            ("getId", IndexKind::Field),
-            ("portal_type", IndexKind::Field),
-            ("review_state", IndexKind::Field),
-            ("UID", IndexKind::Uuid),
-            ("Subject", IndexKind::Keyword),
-        ],
-        &[
-            "Title",
-            "Description",
-            "portal_type",
-            "review_state",
-            "modified",
-            "effective",
-            "Subject",
-            "Language",
-            "UID",
-        ],
-    );
+    let mut model = CatalogModel::new(1_000, &INDEXES, &COLUMNS);
     for d in DOCS {
         let path = d.path(Phase::Old).unwrap();
         let rid = d.rid(Phase::Old).unwrap();
@@ -957,113 +772,33 @@ pub fn prepare(path: &Path) -> Corpus {
             text: d.text,
         })
         .collect();
-    let mut settings = CatalogSettings::default();
-    settings
-        .indexes
-        .insert(TEXT.into(), IndexSettings::enhanced(&["en"]));
-    testing::commit_text(&store, catalog, &ops, Some(&settings), false).unwrap();
-    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
-    txn.kv_set(
-        Flavour::Durable,
-        zoe_vectors::policy::NAMESPACE,
-        &catalog.to_be_bytes(),
-        POLICY.as_bytes(),
-        None,
-    )
-    .unwrap();
-    txn.vote().unwrap();
-    txn.finish().unwrap();
+    testing::commit_text(&store, catalog, &ops, Some(&settings(TEXT)), false).unwrap();
+    set_policy(&store, catalog, POLICY);
     Corpus { model }
 }
 
 /// Connect to the ZEO port of `addr` and register with the storage `1`,
 /// with the extensions `kv`, `text` and `catalog_query`.
 pub fn connect(addr: std::net::SocketAddr) -> Conn {
-    let mut conn = Conn::open(addr);
-    conn.call(
-        "register",
-        vec![
-            Value::from("1"),
-            Value::Boolean(false),
-            Value::Array(vec![
-                Value::from("kv"),
-                Value::from("text"),
-                Value::from("catalog_query"),
-            ]),
-        ],
-    )
-    .unwrap();
-    conn
-}
-
-/// The last tid of the storage of `conn`.
-pub fn last_tid(conn: &mut Conn) -> u64 {
-    u64_of(&conn.call("lastTransaction", vec![]).unwrap())
+    Conn::open_with(addr, "1", false, &["kv", "text", "catalog_query"])
 }
 
 /// Commit `writes` to the catalog `catalog` through `conn`, in one
 /// transaction. Return the tid.
 pub fn commit(conn: &mut Conn, catalog: u64, writes: &Writes) -> u64 {
     let before = last_tid(conn) + 1;
-    let mut stores = Vec::new();
-    for (oid, data) in &writes.records {
-        let serial = load(conn, *oid).map_or(0, |(_, serial)| serial);
-        stores.push((*oid, serial, data.clone()));
-    }
-    let id = Value::from(1);
-    begin(conn, 1);
-    for (oid, serial, data) in stores {
-        conn.send_async(
-            "storea",
-            vec![p64(oid), p64(serial), Value::Binary(data), id.clone()],
-        );
-    }
+    let mut calls = Vec::new();
     for text in &writes.texts {
-        match text {
-            TextWrite::Set(rid, text) => conn.send_async(
-                "text_set",
-                vec![
-                    p64(catalog),
-                    Value::from(TEXT),
-                    Value::from(*rid),
-                    Value::from("en"),
-                    Value::from(*text),
-                    p64(before),
-                ],
-            ),
-            TextWrite::Unindex(rid) => conn.send_async(
-                "text_unindex",
-                vec![
-                    p64(catalog),
-                    Value::from(TEXT),
-                    Value::from(*rid),
-                    p64(before),
-                ],
-            ),
-        }
+        calls.push(match text {
+            TextWrite::Set(rid, text) => text_set(catalog, TEXT, *rid, text, before),
+            TextWrite::Unindex(rid) => text_unindex(catalog, TEXT, *rid, before),
+        });
     }
     for (namespace, key, value) in &writes.set {
-        conn.send_async(
-            "kv_set",
-            vec![
-                Value::from("durable"),
-                Value::from(namespace.as_str()),
-                Value::Binary(key.clone()),
-                Value::Binary(value.clone()),
-                Value::Nil,
-            ],
-        );
+        calls.push(kv_set(namespace, key, value));
     }
     for (namespace, key) in &writes.delete {
-        conn.send_async(
-            "kv_delete",
-            vec![
-                Value::from("durable"),
-                Value::from(namespace.as_str()),
-                Value::Binary(key.clone()),
-            ],
-        );
+        calls.push(kv_delete(namespace, key));
     }
-    conn.call("vote", vec![id.clone()]).unwrap();
-    u64_of(&conn.call("tpc_finish", vec![id]).unwrap())
+    commit_over_current(conn, &writes.records, calls)
 }

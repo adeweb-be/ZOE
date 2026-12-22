@@ -18,25 +18,28 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use zoe_catalog::testing::{self, CatalogModel, IndexKind, TextOp};
-use zoe_catalog::text::{CatalogSettings, IndexSettings};
+use zoe_catalog::text::CatalogSettings;
+use zoe_catalog::text::index::directory;
 use zoe_catalog::value::Val;
 use zoe_core::{Store, Tid};
-use zoe_server::serve::{ServeOptions, Server};
 
+#[path = "common/catalog.rs"]
+mod catalog;
 mod common;
 
-use common::{Conn, Value, fresh_dir, open_store, p64, spawn_lock, u64_of};
+use catalog::{
+    QUERY_AND_TEXT, TYPES, answer_or_error as answer, atom, options, plan_of, rids_of_type, s,
+    start, text_query_clause,
+};
+use common::files::files;
+use common::{Conn, Value, fresh_dir, last_tid, open_store, p64};
 
 /// The longest wait of a test for the server.
 const WAIT: Duration = Duration::from_secs(30);
-
-const DECLARED: &[&str] = &["kv", "catalog_query", "text"];
-
-const TYPES: [&str; 3] = ["Document", "Folder", "News Item"];
 
 /// The entries of the base at the fork tid.
 const ENTRIES: usize = 12;
@@ -97,14 +100,7 @@ impl Catalog {
 
     /// The rids of the entries of the type `kind`, in ascending order.
     fn rids(&self, kind: &str) -> Vec<i32> {
-        let mut rids: Vec<i32> = self
-            .types
-            .iter()
-            .filter(|(_, t)| **t == kind)
-            .map(|(r, _)| *r)
-            .collect();
-        rids.sort_unstable();
-        rids
+        rids_of_type(&self.types, kind)
     }
 
     /// The rids whose text holds `word`, in ascending order.
@@ -131,10 +127,7 @@ impl Catalog {
 
 /// The settings of the text index `Title`, in English.
 fn settings() -> CatalogSettings {
-    let mut out = CatalogSettings::default();
-    out.indexes
-        .insert("Title".into(), IndexSettings::enhanced(&["en"]));
-    out
+    catalog::settings("Title")
 }
 
 /// Write the catalog, its registration, its settings and its texts into
@@ -154,103 +147,18 @@ fn prepare(store: &Store, catalog: &mut Catalog) -> (u64, u64) {
     (first, last)
 }
 
-fn s(text: &str) -> Value {
-    Value::from(text)
-}
-
-fn map(items: Vec<(&str, Value)>) -> Value {
-    Value::Map(items.into_iter().map(|(k, v)| (s(k), v)).collect())
-}
-
 /// The plan `portal_type == kind`, without sort and without rows.
 fn of_type(kind: &str) -> Value {
-    map(vec![
-        (
-            "c",
-            Value::Array(vec![map(vec![
-                ("k", s("v")),
-                ("i", s("portal_type")),
-                ("q", Value::Array(vec![s(kind)])),
-                ("and", Value::Boolean(false)),
-                ("r", Value::Nil),
-                ("not", Value::Array(vec![])),
-            ])]),
-        ),
-        ("s", Value::Array(vec![])),
-        ("l", Value::Nil),
-        ("bs", Value::from(0)),
-        ("bz", Value::Nil),
-        ("cols", Value::Nil),
-        ("rn", Value::from(0)),
-    ])
+    plan_of(catalog::of_type(kind))
 }
 
 /// The text clause of `text_query` on `Title` for the word `word`.
 fn word(word: &str) -> Value {
-    map(vec![
-        ("i", s("Title")),
-        (
-            "q",
-            map(vec![("n", s("atom")), ("w", Value::Array(vec![s(word)]))]),
-        ),
-        ("lg", Value::Nil),
-        ("cl", Value::Array(vec![])),
-        ("st", Value::Array(vec![])),
-        ("set", Value::Nil),
-    ])
+    text_query_clause("Title", atom(&[word]))
 }
 
-fn options(path: &Path) -> ServeOptions {
-    ServeOptions::new(path).admin_listen(SocketAddr::from(([127, 0, 0, 1], 0)))
-}
-
-/// Start the server of `options` in the process. The start opens the
-/// store, so it holds the mutex of the spawns, as `open_store` does.
-fn start(options: ServeOptions) -> Server {
-    let _spawn = spawn_lock();
-    Server::start(options).unwrap()
-}
-
-/// Connect to `addr` and register with the storage `1`.
 fn client(addr: SocketAddr) -> Conn {
-    let mut conn = Conn::open(addr);
-    conn.call(
-        "register",
-        vec![
-            s("1"),
-            Value::Boolean(false),
-            Value::Array(DECLARED.iter().map(|e| s(e)).collect()),
-        ],
-    )
-    .unwrap();
-    conn
-}
-
-fn get<'a>(reply: &'a Value, key: &str) -> Option<&'a Value> {
-    reply
-        .as_map()
-        .expect("a reply is a map")
-        .iter()
-        .find(|(k, _)| k.as_str() == Some(key))
-        .map(|(_, v)| v)
-}
-
-/// The rids of a native reply, or the reason of a fallback or an error.
-fn answer(reply: &Value) -> Result<Vec<i32>, String> {
-    for key in ["f", "e"] {
-        if let Some(reason) = get(reply, key) {
-            return Err(reason.as_str().unwrap_or("?").to_owned());
-        }
-    }
-    let Some(Value::Binary(bytes)) = get(reply, "r") else {
-        panic!("a reply without r: {reply:?}");
-    };
-    Ok(bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| i32::from_be_bytes(*c))
-        .collect())
+    Conn::open_with(addr, "1", false, QUERY_AND_TEXT)
 }
 
 /// Call `method` until its reply is an answer, at most `WAIT`. Return the
@@ -291,10 +199,6 @@ fn expected(catalog: &Catalog) -> Vec<Vec<i32>> {
     out
 }
 
-fn last_tid(conn: &mut Conn) -> u64 {
-    u64_of(&conn.call("lastTransaction", vec![]).unwrap())
-}
-
 /// Commit `records`, with the serials of `serials`, and the text calls
 /// `texts` through `conn` in one transaction. Return the tid.
 fn commit(
@@ -303,46 +207,7 @@ fn commit(
     records: &[(u64, Vec<u8>)],
     texts: Vec<(&str, Vec<Value>)>,
 ) -> u64 {
-    let id = Value::from(1);
-    common::begin(conn, 1);
-    for (oid, data) in records {
-        let serial = serials.get(oid).copied().unwrap_or(0);
-        conn.send_async(
-            "storea",
-            vec![
-                p64(*oid),
-                p64(serial),
-                Value::Binary(data.clone()),
-                id.clone(),
-            ],
-        );
-    }
-    for (method, args) in texts {
-        conn.send_async(method, args);
-    }
-    conn.call("vote", vec![id.clone()]).unwrap();
-    let tid = u64_of(&conn.call("tpc_finish", vec![id]).unwrap());
-    for (oid, _) in records {
-        serials.insert(*oid, tid);
-    }
-    tid
-}
-
-/// Return the bytes of each file under `dir`, by path.
-fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    let mut found = BTreeMap::new();
-    let mut todo = vec![dir.to_path_buf()];
-    while let Some(next) = todo.pop() {
-        for entry in std::fs::read_dir(&next).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                todo.push(path);
-            } else {
-                found.insert(path.clone(), std::fs::read(&path).unwrap());
-            }
-        }
-    }
-    found
+    catalog::commit(conn, serials, records, texts)
 }
 
 #[test]
@@ -475,8 +340,6 @@ fn a_fork_answers_as_its_base_at_the_fork_tid_then_as_a_mirror_of_the_fork() {
 // index of its own only after its first text write, or when the index of
 // the base is after the fork tid.
 
-use zoe_catalog::text::index::directory;
-
 /// The plan `portal_type == kind` with the text clause `Title: text`,
 /// without sort and without rows.
 fn of_type_with(kind: &str, text: &str) -> Value {
@@ -536,25 +399,12 @@ fn all_expected(catalog: &Catalog) -> Vec<Vec<i32>> {
 /// The call `text_set` of the text `text` of `rid` in `Title`, read before
 /// `before`.
 fn text_set_call(catalog: u64, rid: i32, text: &str, before: u64) -> (&'static str, Vec<Value>) {
-    (
-        "text_set",
-        vec![
-            p64(catalog),
-            s("Title"),
-            Value::from(rid),
-            s("en"),
-            s(text),
-            p64(before),
-        ],
-    )
+    catalog::text_set(catalog, "Title", rid, text, before)
 }
 
 /// The call `text_unindex` of `rid` in `Title`, read before `before`.
 fn text_unindex_call(catalog: u64, rid: i32, before: u64) -> (&'static str, Vec<Value>) {
-    (
-        "text_unindex",
-        vec![p64(catalog), s("Title"), Value::from(rid), p64(before)],
-    )
+    catalog::text_unindex(catalog, "Title", rid, before)
 }
 
 /// Tell if `test` holds within `WAIT`.

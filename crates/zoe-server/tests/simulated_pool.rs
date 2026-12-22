@@ -45,19 +45,17 @@
 
 use zoe_server::sim::{Faults, Report, Simulation};
 
+mod common;
+
+use common::simulated;
+
 /// The sizes of the pool that each seed runs. With 1, one connection
 /// commits and the listener delivers.
 const POOLS: [usize; 2] = [1, 4];
 
+/// The seeds that a test runs, 100 by default.
 fn seeds() -> Vec<u64> {
-    if let Ok(seed) = std::env::var("ZOE_SIM_SEED") {
-        return vec![seed.parse().unwrap()];
-    }
-    let n: u64 = std::env::var("ZOE_SIM_SEEDS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(100);
-    (0..n).collect()
+    simulated::seeds(100)
 }
 
 fn check(report: &Report, seed: u64, pool: usize) {

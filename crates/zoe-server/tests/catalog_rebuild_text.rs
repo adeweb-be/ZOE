@@ -20,13 +20,18 @@ use std::time::Duration;
 
 use zoe_catalog::testing::{self, TextOp};
 use zoe_catalog::text::rebuild::{self, Step};
-use zoe_catalog::text::{CatalogSettings, IndexSettings, TextConfig, engine};
-use zoe_catalog::{Config, Hooks, Mirrors, Opener, Reads, Wire};
+use zoe_catalog::text::{CatalogSettings, IndexSettings, engine};
+use zoe_catalog::{Config, Hooks, Mirrors, Wire};
 use zoe_core::{Options, Store};
 
+#[path = "common/catalog.rs"]
+mod catalog;
 mod common;
 
-use common::{assert_exit, fresh_dir, open_store, s, zoe};
+use catalog::{WORDS, atom, map, mirrors, strs, text_config, text_query_clause, wire_of};
+use common::files::{copy_dir, files_below as files};
+use common::streams::assert_holds_none;
+use common::{Value, assert_exit, fresh_dir, open_store, s, zoe};
 
 /// The longest wait of a test for an index.
 const WAIT: Duration = Duration::from_secs(30);
@@ -37,37 +42,13 @@ const FIRST: u64 = 0x10;
 /// The second catalog: the index `Title`, in two languages.
 const SECOND: u64 = 0x20;
 
-/// The words of the texts. No report may hold one.
-const WORDS: [&str; 6] = [
-    "zelkova", "quillon", "marram", "tussock", "ferrule", "gambrel",
-];
-
 /// The variables of the child process of the kills.
 const CHILD_STORE: &str = "REBUILD_TEXT_CHILD_STORE";
 const CHILD_STEP: &str = "REBUILD_TEXT_CHILD_STEP";
 
-fn w(v: &str) -> Wire {
-    Wire::Str(v.into())
-}
-
-fn map(items: Vec<(&str, Wire)>) -> Wire {
-    Wire::Map(items.into_iter().map(|(k, v)| (w(k), v)).collect())
-}
-
-fn strs(words: &[&str]) -> Wire {
-    Wire::Array(words.iter().map(|x| w(x)).collect())
-}
-
 /// The text clause of `text_query` on `index` with the node `q`.
-fn clause(index: &str, q: Wire) -> Wire {
-    map(vec![
-        ("i", w(index)),
-        ("q", q),
-        ("lg", Wire::Nil),
-        ("cl", strs(&[])),
-        ("st", Wire::Array(vec![])),
-        ("set", Wire::Nil),
-    ])
+fn clause(index: &str, q: Value) -> Wire {
+    wire_of(&text_query_clause(index, q))
 }
 
 /// The queries of the test: each word alone, and two phrases, on each
@@ -80,11 +61,10 @@ fn queries() -> Vec<(u64, &'static str, Wire)> {
         (SECOND, "Title"),
     ] {
         for word in WORDS {
-            let q = map(vec![("n", w("atom")), ("w", strs(&[word]))]);
-            out.push((catalog, index, clause(index, q)));
+            out.push((catalog, index, clause(index, atom(&[word]))));
         }
         for pair in [["zelkova", "quillon"], ["marram", "tussock"]] {
-            let q = map(vec![("n", w("phrase")), ("w", strs(&pair))]);
+            let q = map(vec![("n", catalog::s("phrase")), ("w", strs(&pair))]);
             out.push((catalog, index, clause(index, q)));
         }
     }
@@ -130,18 +110,13 @@ fn text_of(rid: i32) -> String {
 /// Start the mirrors of `store`, with the text indexes in `dir`, and the
 /// hook `hooks`.
 fn start(store: &Arc<Store>, dir: &Path, hooks: Hooks) -> Mirrors {
-    let weak = Arc::downgrade(store);
-    let open: Opener = Arc::new(move || weak.upgrade().map(|s| s as Arc<dyn Reads>));
     let config = Config {
         wait: Duration::from_secs(5),
         hooks,
-        text: TextConfig {
-            dir: Some(dir.to_owned()),
-            read_only: false,
-        },
+        text: text_config(dir),
         ..Config::default()
     };
-    Mirrors::start(open, store.last_transaction().0, config)
+    mirrors(store, config)
 }
 
 /// Hooks that count the rebuilds of the text indexes.
@@ -293,33 +268,8 @@ fn index_dir(dir: &Path, catalog: u64) -> PathBuf {
     dir.join("text").join(format!("{catalog:016x}"))
 }
 
-/// Each file below `dir` with its bytes, by its path from `dir`, outside
-/// the directories `skip`.
-fn files(dir: &Path, skip: &[&str]) -> BTreeMap<PathBuf, Vec<u8>> {
-    let mut out = BTreeMap::new();
-    let mut todo = vec![dir.to_owned()];
-    while let Some(at) = todo.pop() {
-        let Ok(entries) = std::fs::read_dir(&at) else {
-            continue;
-        };
-        for entry in entries {
-            let path = entry.unwrap().path();
-            let rel = path.strip_prefix(dir).unwrap().to_owned();
-            if skip.iter().any(|s| rel == Path::new(s)) {
-                continue;
-            }
-            if path.is_dir() {
-                todo.push(path);
-            } else {
-                out.insert(rel, std::fs::read(&path).unwrap());
-            }
-        }
-    }
-    out
-}
-
 /// The tables of the store `dir`: each file outside `text/`.
-fn tables(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+fn tables(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     files(dir, &["text"])
 }
 
@@ -360,14 +310,7 @@ fn rebuild_text(dir: &Path, args: &[&str]) -> Output {
 
 /// Assert that `output` holds no word of a text.
 fn assert_no_text(output: &Output) {
-    let all = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    for word in WORDS {
-        assert!(!all.contains(word), "a word of a text in:\n{all}");
-    }
+    assert_holds_none(output, &WORDS);
 }
 
 /// Open the store `dir` with its mirrors, wait until each index of
@@ -491,20 +434,6 @@ fn a_registered_catalog_with_no_delta_gets_an_empty_index() {
     let (_, builds, counts) = reopen(&dir, &[FIRST]);
     assert_eq!(builds, 0);
     assert_eq!(counts[&FIRST], 0);
-}
-
-/// Copy the directory `from` into the new directory `to`.
-fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_dir(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), target).unwrap();
-        }
-    }
 }
 
 /// Run the rebuild of each catalog in a child process that kills itself

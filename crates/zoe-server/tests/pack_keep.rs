@@ -15,14 +15,16 @@
 //! pack` moves them, and `zoe pack --keep=false` removes every mark and
 //! every kept revision.
 
-use std::sync::Arc;
-
-use zoe_client::{Client, Error, Options, Tokio};
+use zoe_client::{Client, Error};
 use zoe_core::{Oid, Store, Tid};
 
 mod common;
+#[path = "common/native.rs"]
+mod native;
 
+use common::streams::line;
 use common::{Server, Value, assert_exit, fresh_dir, record, s, zoe};
+use native::{class_of, commit};
 
 /// The extension of the marks.
 const MARKS: &str = "marks";
@@ -33,31 +35,7 @@ const OWNER: &str = "versions";
 /// Open a native client of the storage `1` of `server` that declares
 /// `extensions`, read-only when `read_only` is true.
 async fn open(server: &Server, extensions: &[&str], read_only: bool) -> Client {
-    let options = Options {
-        extensions: extensions.iter().map(|name| name.to_string()).collect(),
-        read_only,
-        ..Options::default()
-    };
-    Client::open(Arc::new(Tokio), server.addr, "1", &options)
-        .await
-        .unwrap()
-}
-
-/// The class of the exception of a server error, or a panic.
-fn class_of<T: std::fmt::Debug>(result: Result<T, Error>) -> String {
-    match result {
-        Err(Error::Server { class, .. }) => class,
-        other => panic!("not an error of the server: {other:?}"),
-    }
-}
-
-/// Commit `value` for `oid` over `serial` through `client`, and return the
-/// tid of the commit.
-async fn commit(client: &Client, oid: Oid, serial: Tid, value: &[u8]) -> Tid {
-    let mut txn = client.begin(b"", b"", b"").await.unwrap();
-    txn.store(oid, serial, &record(value)).await.unwrap();
-    txn.vote().await.unwrap();
-    txn.finish().await.unwrap()
+    native::open(server.addr, extensions, read_only).await
 }
 
 /// Pack the store of `client` at its last published tid.
@@ -192,15 +170,6 @@ fn commit_in(store: &Store, oid: Oid, serial: Tid, value: &[u8], keeps: &[Tid]) 
     }
     txn.vote().unwrap();
     txn.finish().unwrap()
-}
-
-/// Return the line of `report` that starts with `head`, after its spaces.
-fn line<'a>(report: &'a str, head: &str) -> &'a str {
-    report
-        .lines()
-        .map(str::trim_start)
-        .find(|line| line.starts_with(head))
-        .unwrap_or_else(|| panic!("no line {head:?} in {report}"))
 }
 
 #[test]

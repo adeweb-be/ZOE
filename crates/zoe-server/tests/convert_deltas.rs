@@ -8,23 +8,15 @@
 //! iterator, as `copyTransactionsFrom` makes it, gives every record of
 //! such a store, no delta and no error.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use zoe_core::{Oid, Store, Tid, TxnInfo};
+use zoe_core::{Oid, Tid};
 
 mod common;
 
-use common::{assert_exit, fresh_dir, open_store, record, s, zoe};
-
-const CATALOG: Oid = Oid(1);
-const INDEX: &str = "SearchableText";
-const TITLE: &str = "Title";
-
-/// The words of each text. No output may hold them.
-const SECRET: &str = "confidential-words";
-
-/// The first tid of the stores.
-const BASE: u64 = 0x03f6_db4f_2222_2222;
+use common::commands::convert_to_data_fs as convert;
+use common::deltas::{BASE, CATALOG, INDEX, SECRET, TITLE, transactions};
+use common::{assert_exit, fresh_dir, open_store, record};
 
 /// The number of deltas that `build` writes.
 const DELTAS: u64 = 7;
@@ -76,35 +68,6 @@ fn build(dir: &Path, deltas: bool) {
     txn.finish().unwrap();
     let written = store.text_changed(Tid::ZERO, Tid::MAX).unwrap().len() as u64;
     assert_eq!(written, if deltas { DELTAS } else { 0 });
-}
-
-/// Convert the store in `dir` into `dir/Data.fs`. Return the output and
-/// the path of the file.
-fn convert(dir: &Path) -> (std::process::Output, PathBuf) {
-    let data_fs = dir.join("Data.fs");
-    let blobs = dir.join("blobs.fs");
-    let output = zoe(
-        &[
-            "convert",
-            "--path",
-            s(&dir.join("store")),
-            "--to-data-fs",
-            s(&data_fs),
-            "--data-fs-blob-dir",
-            s(&blobs),
-        ],
-        &[],
-    );
-    (output, data_fs)
-}
-
-/// Every transaction of a store, with its records.
-fn transactions(store: &Store) -> Vec<TxnInfo> {
-    store
-        .iterator(None, None)
-        .unwrap()
-        .map(|txn| txn.unwrap())
-        .collect()
 }
 
 #[test]

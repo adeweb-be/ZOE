@@ -17,8 +17,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{BufRead, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::io::{BufRead, Write};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -29,7 +29,12 @@ use zoe_core::{Compression, Flavour, Oid, Options, Store, Tid};
 
 mod common;
 
-use common::{ZOE, assert_exit, fresh_dir, record, s, spawn_lock, zoe};
+use common::admin::get;
+use common::deltas::INDEX;
+use common::files::files as digest;
+use common::records::BLOB_RECORD as BLOB_PICKLE;
+use common::streams::texts;
+use common::{ZOE, assert_exit, fresh_dir, process, record, s, spawn_lock, zoe};
 
 /// The longest time that a test waits for the server.
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -45,9 +50,6 @@ const MARKS: [&str; 5] = [
 ];
 
 const CATALOG: Oid = Oid(9);
-const INDEX: &str = "SearchableText";
-const BLOB_PICKLE: &[u8] = b"\x80\x03cZODB.blob\nBlob\nq\x00.\x80\x03N.";
-
 /// The places of a store that the tests damage.
 struct Corpus {
     record: (Oid, Tid),
@@ -145,37 +147,11 @@ fn damage(dir: &Path, corpus: &Corpus) {
     std::fs::write(&path, flipped(&bytes)).unwrap();
 }
 
-/// Return the bytes of each file under `dir`, by path.
-fn digest(dir: &Path) -> Vec<(String, Vec<u8>)> {
-    let mut files = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(path) = stack.pop() {
-        for entry in std::fs::read_dir(&path).unwrap() {
-            let entry = entry.unwrap().path();
-            if entry.is_dir() {
-                stack.push(entry);
-            } else {
-                files.push((entry.display().to_string(), std::fs::read(&entry).unwrap()));
-            }
-        }
-    }
-    files.sort();
-    files
-}
-
 /// Check that `text` holds no mark of a payload.
 fn assert_no_payload(text: &str, what: &str) {
     for mark in MARKS.iter().chain(&["BLOB-MARK"]) {
         assert!(!text.contains(mark), "{what} holds {mark}:\n{text}");
     }
-}
-
-/// Return the text of stdout and of stderr of `output`.
-fn texts(output: &std::process::Output) -> (String, String) {
-    (
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
 }
 
 #[test]
@@ -276,23 +252,6 @@ fn scrub_of_a_sound_store_exits_with_0_and_changes_no_byte() {
     assert_exit(&output, 2, "zoe scrub with an unknown format");
 }
 
-/// GET `path` on the admin port `addr`. Return the body of a 200 reply.
-fn get(addr: SocketAddr, path: &str) -> String {
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    write!(
-        stream,
-        "GET {path} HTTP/1.1\r\nHost: zoe\r\nConnection: close\r\n\r\n"
-    )
-    .unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
-    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-    response.split_once("\r\n\r\n").unwrap().1.to_string()
-}
-
 /// The value of each sample of the storage `1`, by its name.
 fn scrub_samples(admin: SocketAddr) -> BTreeMap<String, u64> {
     get(admin, "/metrics")
@@ -370,25 +329,8 @@ impl Serving {
 
     /// Send SIGTERM and wait for the exit. Return its status.
     fn terminate(mut self) -> ExitStatus {
-        let sent = {
-            let _spawn = spawn_lock();
-            Command::new("kill")
-                .args(["-TERM", &self.child.id().to_string()])
-                .status()
-                .unwrap()
-        };
-        assert!(sent.success());
-        let start = Instant::now();
-        loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                return status;
-            }
-            if start.elapsed() > TIMEOUT {
-                let _ = self.child.kill();
-                panic!("zoe serve did not stop");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        process::terminate(&self.child);
+        process::wait(&mut self.child, TIMEOUT)
     }
 }
 

@@ -24,7 +24,13 @@
 //!   the principal of the listener need `--mcp-listen` and
 //!   `--mcp-principal`.
 
+#[path = "common/catalog.rs"]
+mod catalog;
 mod common;
+#[path = "common/runtime.rs"]
+mod runtime;
+#[path = "common/security.rs"]
+mod security;
 #[path = "mcp_content/site.rs"]
 mod site;
 // The watch of the tests of `zoe-vectors`: a test past its bound ends the
@@ -40,11 +46,8 @@ use zoe_core::Oid;
 use zoe_server::serve::{ServeOptions, Server, StorageOptions};
 
 use common::{assert_exit, fresh_dir, s, spawn_lock, zoe};
-use site::{Agent, ORDER, entry, keys, paths, prepare, runtime, settle, stub};
+use site::{Agent, CONTENT, ORDER, entry, keys, paths, prepare, runtime, settle, stub};
 use watch::watchdog;
-
-/// The content tools, sorted.
-const CONTENT: [&str; 4] = ["get_document", "list_children", "search", "similar"];
 
 /// The properties and the required properties of each content tool.
 const SCHEMAS: [(&str, &[&str], &[&str]); 4] = [

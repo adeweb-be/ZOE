@@ -29,17 +29,18 @@
 #![allow(deprecated)]
 
 mod common;
+#[path = "common/runtime.rs"]
+mod runtime;
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{Arc, OnceLock};
+use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ClientInfo, ErrorData, GetPromptRequestParams,
-    GetPromptResult, JsonObject, Prompt, ProtocolVersion, ReadResourceRequestParams,
+    GetPromptResult, Prompt, ProtocolVersion, ReadResourceRequestParams,
     ResourceUpdatedNotificationParam, SubscribeRequestParams, Tool,
 };
 use rmcp::service::{NotificationContext, RunningService};
@@ -54,16 +55,17 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use zoe_core::{Store, Tid};
 
-use common::mcp::{Session, feed_lines, store};
+use common::admin::get;
+use common::files::copy_dir;
+use common::mcp::{COMMIT_BOUND, Session, failed, feed_lines, store};
+use common::tls::certs;
 use common::{
     Server as Serve, assert_exit, commit, fresh_dir, new_oids, record, s, spawn_lock, zoe,
 };
+use runtime::{object, runtime};
 
 /// The longest time that a test waits for an answer or a notification.
 const WAIT: Duration = Duration::from_secs(30);
-
-/// The longest time that a commit may take beside the MCP sessions.
-const COMMIT_BOUND: Duration = Duration::from_secs(5);
 
 /// The most lines of the resource `tail`.
 const TAIL: usize = 100;
@@ -94,16 +96,6 @@ impl ClientHandler for Client {
 /// A session of the client of rmcp over streamable HTTP.
 type Http = RunningService<RoleClient, Client>;
 
-/// A runtime for the client of rmcp. Its threads run the session while the
-/// test waits for other things.
-fn runtime() -> Runtime {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap()
-}
-
 /// Open a session on the MCP listener of `serve`. Return it with the
 /// receiver of its notifications.
 fn connect(rt: &Runtime, serve: &Serve) -> (Http, UnboundedReceiver<String>) {
@@ -129,14 +121,6 @@ fn typed<T: Serialize + DeserializeOwned>(value: &Json) -> Json {
 /// The JSON of `value`.
 fn json_of<T: Serialize>(value: &T) -> Json {
     serde_json::to_value(value).unwrap()
-}
-
-/// Return `value`, a JSON object, as the arguments of a call.
-fn object(value: Json) -> JsonObject {
-    match value {
-        Json::Object(map) => map,
-        other => panic!("not an object: {other}"),
-    }
 }
 
 /// Call `tool` with `arguments` over HTTP. Return the result as JSON.
@@ -176,11 +160,6 @@ fn stdio_prompt(session: &mut Session, name: &str, arguments: Json) -> Json {
     }
 }
 
-/// Tell if a result of a tool is an error.
-fn failed(result: &Json) -> bool {
-    result["isError"].as_bool().unwrap_or(false)
-}
-
 /// Read the resource `uri` over HTTP. Return its text, after a check of
 /// its URI and its MIME type.
 fn read_tail(rt: &Runtime, client: &Http, uri: &str) -> String {
@@ -214,20 +193,6 @@ fn update(rt: &Runtime, updates: &mut UnboundedReceiver<String>, wait: Duration)
             .ok()
             .flatten()
     })
-}
-
-/// Copy the directory `from` and everything in it to `to`.
-fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_dir(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), &target).unwrap();
-        }
-    }
 }
 
 /// The calls of a test of one store, whose tids are `first` and `second`:
@@ -605,18 +570,6 @@ fn fifty_tool_calls_beside_sixteen_zeo_writers_delay_no_commit_past_the_bound() 
     }
 }
 
-/// Send `GET PATH` to the admin port `admin`. Return the body of the reply.
-fn get(admin: SocketAddr, path: &str) -> String {
-    let mut stream = TcpStream::connect_timeout(&admin, WAIT).unwrap();
-    stream.set_read_timeout(Some(WAIT)).unwrap();
-    write!(stream, "GET {path} HTTP/1.1\r\nHost: zoe\r\n\r\n").unwrap();
-    let mut reply = String::new();
-    stream.read_to_string(&mut reply).unwrap();
-    let (head, body) = reply.split_once("\r\n\r\n").unwrap();
-    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-    body.to_owned()
-}
-
 #[test]
 fn a_non_loopback_address_without_a_client_ca_is_a_usage_error() {
     let certs = certs();
@@ -816,119 +769,3 @@ fn exchange(stream: &mut impl ReadWrite, addr: SocketAddr) -> io::Result<String>
 trait ReadWrite: Read + Write {}
 
 impl<T: Read + Write> ReadWrite for T {}
-
-/// Run `openssl` with `args` in `dir`. Fail the test when it fails.
-fn openssl(dir: &Path, args: &[&str]) {
-    let mut command = Command::new("openssl");
-    command
-        .args(args)
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let output = {
-        let _spawn = spawn_lock();
-        command.output().unwrap()
-    };
-    assert!(
-        output.status.success(),
-        "openssl {args:?}\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-/// The arguments of a new P-256 key without a password.
-const NEW_KEY: &[&str] = &[
-    "-newkey",
-    "ec",
-    "-pkeyopt",
-    "ec_paramgen_curve:prime256v1",
-    "-nodes",
-];
-
-/// Make a self-signed CA certificate `NAME.pem` with its key `NAME.key`.
-fn self_signed(dir: &Path, name: &str) {
-    let subject = format!("/CN={name}");
-    let (key, cert) = (format!("{name}.key"), format!("{name}.pem"));
-    let mut args = vec!["req", "-x509", "-days", "2", "-subj", &subject];
-    args.extend_from_slice(NEW_KEY);
-    args.extend_from_slice(&["-keyout", &key, "-out", &cert]);
-    args.extend_from_slice(&[
-        "-addext",
-        "basicConstraints = critical, CA:TRUE",
-        "-addext",
-        "keyUsage = critical, keyCertSign, cRLSign, digitalSignature",
-    ]);
-    openssl(dir, &args);
-}
-
-/// Make the certificate `NAME.pem` with the extensions `extensions` and
-/// its key `NAME.key`, signed by the key of the CA `ca`.
-fn signed(dir: &Path, name: &str, ca: &str, extensions: &str) {
-    let subject = format!("/CN={name}");
-    let (key, request) = (format!("{name}.key"), format!("{name}.csr"));
-    let (ext, cert) = (format!("{name}.ext"), format!("{name}.pem"));
-    let (ca_cert, ca_key, serial) = (
-        format!("{ca}.pem"),
-        format!("{ca}.key"),
-        format!("{ca}.srl"),
-    );
-    let mut args = vec!["req", "-subj", &subject];
-    args.extend_from_slice(NEW_KEY);
-    args.extend_from_slice(&["-keyout", &key, "-out", &request]);
-    openssl(dir, &args);
-    std::fs::write(dir.join(&ext), extensions).unwrap();
-    openssl(
-        dir,
-        &[
-            "x509",
-            "-req",
-            "-in",
-            &request,
-            "-CA",
-            &ca_cert,
-            "-CAkey",
-            &ca_key,
-            "-CAserial",
-            &serial,
-            "-CAcreateserial",
-            "-days",
-            "2",
-            "-extfile",
-            &ext,
-            "-out",
-            &cert,
-        ],
-    );
-}
-
-/// Return the directory of the certificates of the test. The first call
-/// makes them.
-///
-/// - `server-ca` signs `server`, valid for 127.0.0.1.
-/// - `client-ca` signs `writer`, a client certificate.
-/// - `read-only-ca` signs `reader`, a read-only client certificate.
-fn certs() -> &'static Path {
-    static CERTS: OnceLock<PathBuf> = OnceLock::new();
-    CERTS.get_or_init(|| {
-        let dir = fresh_dir("mcp-http-certs");
-        for name in ["server-ca", "client-ca", "read-only-ca"] {
-            self_signed(&dir, name);
-        }
-        signed(
-            &dir,
-            "server",
-            "server-ca",
-            "basicConstraints = critical, CA:FALSE\n\
-             extendedKeyUsage = serverAuth\n\
-             subjectAltName = IP:127.0.0.1\n",
-        );
-        let client = "basicConstraints = critical, CA:FALSE\n\
-                      extendedKeyUsage = clientAuth\n";
-        signed(&dir, "writer", "client-ca", client);
-        signed(&dir, "reader", "read-only-ca", client);
-        // Each test of this binary can use the certificates. So the
-        // directory stays after the tests.
-        dir.keep()
-    })
-}

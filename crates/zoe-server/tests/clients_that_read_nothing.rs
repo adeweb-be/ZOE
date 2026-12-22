@@ -10,24 +10,10 @@ use std::time::{Duration, Instant};
 
 mod common;
 
+use common::frames::call_frame as frame;
 use common::{
     Conn, MAX, Server, Value, begin, commit, fresh_dir, new_oids, p64, record, s, u64_of,
 };
-
-/// The frame of the call `id` of `method` with `args`.
-fn frame(id: i64, method: &str, args: Vec<Value>) -> Vec<u8> {
-    let call = Value::Array(vec![
-        Value::from(id),
-        Value::Boolean(false),
-        Value::from(method),
-        Value::Array(args),
-    ]);
-    let mut message = Vec::new();
-    rmpv::encode::write_value(&mut message, &call).unwrap();
-    let mut frame = u32::try_from(message.len()).unwrap().to_be_bytes().to_vec();
-    frame.extend_from_slice(&message);
-    frame
-}
 
 /// The number of threads of the process `pid`.
 fn threads(pid: u32) -> u64 {

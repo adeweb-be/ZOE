@@ -136,6 +136,8 @@ zoe-server = { workspace = true, features = ["sim"] }
 zoe-catalog = { workspace = true, features = ["testing"] }
 # The core with the test hooks that damage a store on purpose.
 zoe-core = { workspace = true, features = ["testing"] }
+# The builders of records.
+zoe-pickle = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

@@ -19,84 +19,19 @@
 mod common;
 
 use std::net::{SocketAddr, TcpListener};
-use std::path::Path;
 use std::time::{Duration, Instant};
 
-use zoe_core::{Oid, Store, Tid};
+use zoe_core::{Oid, Tid};
 use zoe_loupe::admin::Admin;
 use zoe_loupe::{
     Action, Editor, Link, NewOids, Object, Operation, Place, Server, Settings, Source, Typed,
 };
 
-use common::{Conn, Server as Serve, Value, fresh_dir, load, p64, s, spawn_lock};
-
-/// The fixture of the zoe-loupe tests: the transactions of a small site,
-/// which `fixture/generate.py` of zoe-loupe wrote with ZODB.
-const FIXTURE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../zoe-loupe/tests/fixture/records.txt"
-);
+use common::loupe::{DOC, begin, hold, serve};
+use common::{Conn, Server as Serve, Value, p64};
 
 /// The folder that the move goes into.
 const FOLDER: &str = "/plone/folder";
-
-/// The document of the folder. The note is in its attribute `note` first.
-const DOC: &str = "/plone/folder/doc";
-
-fn hex_bytes(field: &str) -> Vec<u8> {
-    let hex = field.strip_prefix('x').unwrap();
-    (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-        .collect()
-}
-
-/// Write the transactions of the fixture to a new store in `dir`, with
-/// their tids, and close the store.
-fn generate(dir: &Path) {
-    let text = std::fs::read_to_string(FIXTURE).unwrap();
-    let _spawn = spawn_lock();
-    let store = Store::open(dir).unwrap();
-    let mut txn: Option<zoe_core::Txn<&Store>> = None;
-    for line in text.lines() {
-        let fields: Vec<&str> = line.split(' ').collect();
-        match fields[..] {
-            ["txn", tid, user, description, extension] => {
-                if let Some(mut copy) = txn.take() {
-                    copy.vote().unwrap();
-                    copy.finish().unwrap();
-                }
-                let tid = Tid(u64::from_str_radix(tid, 16).unwrap());
-                let (user, description) = (hex_bytes(user), hex_bytes(description));
-                txn = Some(
-                    store
-                        .tpc_begin_restore(tid, &user, &description, &hex_bytes(extension))
-                        .unwrap(),
-                );
-            }
-            ["rec", oid, data] => {
-                let oid = Oid(u64::from_str_radix(oid, 16).unwrap());
-                let data = hex_bytes(data);
-                txn.as_mut().unwrap().restore(oid, Some(&data)).unwrap();
-            }
-            _ => {}
-        }
-    }
-    let mut copy = txn.unwrap();
-    copy.vote().unwrap();
-    copy.finish().unwrap();
-}
-
-/// Serve a new store of the fixture with an admin port. Return the
-/// server and its admin address.
-fn serve(name: &str) -> (common::Fresh, Serve, SocketAddr) {
-    let dir = fresh_dir(name);
-    let store = dir.join("store");
-    generate(&store);
-    let server = Serve::start(&["--path", s(&store), "--admin-listen", "127.0.0.1:0"], &[]);
-    let admin = server.admin.expect("the server has an admin port");
-    (dir, server, admin)
-}
 
 /// Connect Loupe to `server` with the admin address `admin`, in expert
 /// mode.
@@ -107,40 +42,6 @@ fn loupe(server: &Serve, admin: &str) -> Server {
     let editor: &dyn Editor = &loupe;
     editor.set_expert(true).unwrap();
     loupe
-}
-
-/// Open a connection with the label `label`, and begin the transaction 1.
-/// Return the connection and the current record of `oid` with its serial.
-fn begin(addr: SocketAddr, label: &str, oid: Oid) -> (Conn, Vec<u8>, u64) {
-    let mut conn = Conn::open(addr);
-    conn.register("1", false).unwrap();
-    conn.send_async("set_client_label", vec![Value::from(label)]);
-    let (data, serial) = load(&mut conn, oid.0).unwrap();
-    conn.send_async(
-        "tpc_begin",
-        vec![
-            Value::from(1),
-            Value::Binary(b"holder".to_vec()),
-            Value::Binary(b"hold a lock".to_vec()),
-            Value::Map(vec![]),
-            Value::Nil,
-            Value::from(" "),
-        ],
-    );
-    (conn, data, serial)
-}
-
-/// Open a connection with the label `label`, and vote a transaction that
-/// stores the current record of `oid` again, so it holds the exclusive
-/// lock of `oid` until it ends.
-fn hold(addr: SocketAddr, label: &str, oid: Oid) -> Conn {
-    let (mut conn, data, serial) = begin(addr, label, oid);
-    conn.send_async(
-        "storea",
-        vec![p64(oid.0), p64(serial), Value::Binary(data), Value::from(1)],
-    );
-    conn.call("vote", vec![Value::from(1)]).unwrap();
-    conn
 }
 
 /// Open a connection with the label `label`, and vote a transaction that

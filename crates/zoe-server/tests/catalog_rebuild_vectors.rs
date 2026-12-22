@@ -32,7 +32,6 @@ use std::process::Output;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use zoe_core::crypt::WrappingKey;
 use zoe_core::{ConsumerState, Flavour, LiveVectors, Oid, Options, Store, Tid};
 use zoe_server::qdrant::{Client, Qdrant};
 use zoe_vectors::builtin::{GRAPH_ROWS, Settings, file};
@@ -40,6 +39,8 @@ use zoe_vectors::index::{
     External, Holder, HolderConfig, IndexId, Labels, LabelsOf, Opener, StoreRef, VectorIndex,
 };
 
+#[path = "common/catalog.rs"]
+mod catalog;
 mod common;
 
 // The watch of the tests of `zoe-vectors`: a test past its bound ends the
@@ -47,7 +48,11 @@ mod common;
 #[path = "../../zoe-vectors/tests/watch/mod.rs"]
 mod watch;
 
-use common::{assert_exit, fresh_dir, open_store, s, spawn_lock, zoe};
+use catalog::{WORDS, policy};
+use common::files::files_below;
+use common::keys::key;
+use common::streams::assert_holds_none;
+use common::{assert_exit, fresh_dir, open_store, qdrant, s, spawn_lock, zoe};
 use watch::watchdog;
 
 /// The catalog of the tests.
@@ -59,21 +64,8 @@ const INDEX: &str = "SearchableText";
 /// The rids of the texts.
 const RIDS: std::ops::RangeInclusive<i32> = 1..=12;
 
-/// The words of the texts. No report may hold one.
-const WORDS: [&str; 6] = [
-    "zelkova", "quillon", "marram", "tussock", "ferrule", "gambrel",
-];
-
 /// The longest wait of a test for an index.
 const WAIT: Duration = Duration::from_secs(120);
-
-/// The variable of the address of the Qdrant of the tests.
-const QDRANT: &str = "ZOE_TEST_QDRANT_URL";
-
-/// The JSON text of a policy of `model`.
-fn policy(model: &str) -> String {
-    format!(r#"{{"models": ["{model}"], "size": 60, "overlap": 10}}"#)
-}
 
 /// The text of `rid`: three sentences of the words of `WORDS`.
 fn text_of(rid: i32) -> String {
@@ -197,14 +189,12 @@ fn closed_endpoint() -> Vec<String> {
 
 /// Assert that `output` holds no word of a text.
 fn assert_no_text(output: &Output) {
-    let all = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    for word in WORDS {
-        assert!(!all.contains(word), "a word of a text in:\n{all}");
-    }
+    assert_holds_none(output, &WORDS);
+}
+
+/// Each file below `dir` with its bytes, by its path from `dir`.
+fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    files_below(dir, &[])
 }
 
 /// The line of the catalog in the report of `output`.
@@ -215,27 +205,6 @@ fn line_of(output: &Output) -> String {
         .find(|l| l.contains(&format!("catalog {CATALOG:#018x}")))
         .unwrap_or_else(|| panic!("no line of the catalog in:\n{report}"))
         .to_owned()
-}
-
-/// Each file below `dir` with its bytes, by its path from `dir`.
-fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    let mut out = BTreeMap::new();
-    let mut todo = vec![dir.to_owned()];
-    while let Some(at) = todo.pop() {
-        let Ok(entries) = std::fs::read_dir(&at) else {
-            continue;
-        };
-        for entry in entries {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                todo.push(path);
-            } else {
-                let rel = path.strip_prefix(dir).unwrap().to_owned();
-                out.insert(rel, std::fs::read(&path).unwrap());
-            }
-        }
-    }
-    out
 }
 
 /// The id of the index of `model`.
@@ -446,12 +415,7 @@ struct Service {
 
 impl Service {
     fn new() -> Service {
-        let url = std::env::var(QDRANT).unwrap_or_else(|_| {
-            panic!(
-                "{QDRANT} is not set: start Qdrant with `just qdrant`, then run the tests with \
-                 {QDRANT}=http://127.0.0.1:6334"
-            )
-        });
+        let url = qdrant::url();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -560,24 +524,6 @@ fn a_held_store_fails_with_1_and_nothing_changes() {
         assert_eq!(files(&dir), before, "a file changed");
     }
     drop(store);
-}
-
-/// A new key text: 64 hexadecimal digits from the clock and the process.
-fn key() -> WrappingKey {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos() as u64;
-    let mut state = nanos ^ u64::from(std::process::id());
-    let hex: String = (0..32)
-        .map(|_| {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            format!("{:02x}", (state >> 56) as u8)
-        })
-        .collect();
-    WrappingKey::parse(hex.as_bytes()).unwrap()
 }
 
 #[test]

@@ -31,19 +31,27 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zoe_catalog::testing::{self as catalog_testing, CatalogModel, IndexKind, TextOp};
 use zoe_catalog::value::Val;
 use zoe_core::crypt::WrappingKey;
-use zoe_core::{Flavour, Oid, Options, Store, Tid};
-use zoe_server::serve::{ServeOptions, Server, StorageOptions};
+use zoe_core::{Oid, Options, Store, Tid};
+use zoe_server::serve::{Server, StorageOptions};
 use zoe_vectors::Settings;
 use zoe_vectors::chunk::passages;
 use zoe_vectors::stub::Stub;
 
+#[path = "common/catalog.rs"]
+mod catalog;
 mod common;
 // The watch of the tests of `zoe-vectors`: a test past its bound ends the
 // process with the names of its threads.
 #[path = "../../zoe-vectors/tests/watch/mod.rs"]
 mod watch;
 
-use common::{Conn, Value, fresh_dir, open_store, p64, spawn_lock, u64_of};
+use catalog::{
+    commit_over_current, kind, kv_set, policy, set_policy, start_storage, stub, text_of as text,
+    text_set, text_unindex,
+};
+use common::admin::{self, get as admin};
+use common::keys::{key, open_encrypted};
+use common::{Conn, Value, fresh_dir, last_tid, open_store, spawn_lock, u64_of};
 use watch::watchdog;
 
 /// The longest wait of a test for the server.
@@ -54,48 +62,12 @@ const STUB: &str = "stub-8";
 const GATE: &str = "gate-8";
 const RIDS: std::ops::Range<i32> = 1000..1006;
 
-/// The policy of the tests: passages of 60 characters, 10 shared.
-fn policy(model: &str) -> String {
-    format!(r#"{{"models": ["{model}"], "size": 60, "overlap": 10}}"#)
-}
-
-/// The type of `rid`: Document for an even rid, Folder for an odd one.
-fn kind(rid: i32) -> &'static str {
-    if rid % 2 == 0 { "Document" } else { "Folder" }
-}
-
-/// The text of `rid` in its version `version`: three sentences.
-fn text(rid: i32, version: u32) -> String {
-    format!(
-        "Item {rid} in version {version} holds a first line of words. It holds a second \
-         line of words too. The third line ends the text of item {rid}."
-    )
-}
-
-/// The keys of the stub provider.
-fn stub() -> Settings {
-    let mut settings = Settings::default();
-    settings.set("embed-provider", "stub").unwrap();
-    settings.set("embed-dimension", "8").unwrap();
-    settings
-}
-
 /// Make the store in `path`: the catalog, a text of each rid of `RIDS` and
 /// the policy `policy`. Return the oid of the catalog.
 fn prepare(path: &Path, policy: &str, key: Option<&WrappingKey>) -> u64 {
     let store = match key {
         None => open_store(path),
-        Some(key) => {
-            let _spawn = spawn_lock();
-            Store::open_with(
-                path,
-                Options {
-                    encryption_key: Some(key.clone()),
-                    ..Options::default()
-                },
-            )
-            .unwrap()
-        }
+        Some(key) => open_encrypted(path, key),
     };
     let mut model = CatalogModel::new(10, &[("portal_type", IndexKind::Field)], &["getId"]);
     for rid in RIDS {
@@ -121,17 +93,7 @@ fn prepare(path: &Path, policy: &str, key: Option<&WrappingKey>) -> u64 {
         })
         .collect();
     catalog_testing::commit_text(&store, catalog, &ops, None, false).unwrap();
-    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
-    txn.kv_set(
-        Flavour::Durable,
-        "zoe.vectors",
-        &catalog.to_be_bytes(),
-        policy.as_bytes(),
-        None,
-    )
-    .unwrap();
-    txn.vote().unwrap();
-    txn.finish().unwrap();
+    set_policy(&store, catalog, policy);
     catalog
 }
 
@@ -145,27 +107,9 @@ fn start(path: &Path, embedding: Settings, key: Option<&WrappingKey>) -> Server 
     start_storage(storage)
 }
 
-/// Start the server of the storage `storage`.
-fn start_storage(storage: StorageOptions) -> Server {
-    let options =
-        ServeOptions::with_storages([storage]).admin_listen(SocketAddr::from(([127, 0, 0, 1], 0)));
-    let _spawn = spawn_lock();
-    Server::start(options).unwrap()
-}
-
 /// Connect to the server and register with the storage `1`.
 fn client(server: &Server) -> Conn {
-    let mut conn = Conn::open(server.addr());
-    conn.call(
-        "register",
-        vec![
-            Value::from("1"),
-            Value::Boolean(false),
-            Value::Array(vec![Value::from("kv"), Value::from("text")]),
-        ],
-    )
-    .unwrap();
-    conn
+    Conn::open_with(server.addr(), "1", false, &["kv", "text"])
 }
 
 /// One write of a transaction.
@@ -180,86 +124,37 @@ enum Op<'a> {
 
 /// Commit `ops` on `catalog` in one transaction of `conn`. Return the tid.
 fn commit(conn: &mut Conn, catalog: u64, ops: &[Op<'_>]) -> u64 {
-    let before = u64_of(&conn.call("lastTransaction", vec![]).unwrap()) + 1;
-    common::begin(conn, 1);
-    for op in ops {
-        match *op {
-            Op::Text(rid, text) => conn.send_async(
-                "text_set",
-                vec![
-                    p64(catalog),
-                    Value::from(INDEX),
-                    Value::from(rid),
-                    Value::from("en"),
-                    Value::from(text),
-                    p64(before),
-                ],
-            ),
-            Op::Unindex(rid) => conn.send_async(
-                "text_unindex",
-                vec![
-                    p64(catalog),
-                    Value::from(INDEX),
-                    Value::from(rid),
-                    p64(before),
-                ],
-            ),
-            Op::Policy(policy) => conn.send_async(
-                "kv_set",
-                vec![
-                    Value::from("durable"),
-                    Value::from("zoe.vectors"),
-                    Value::Binary(catalog.to_be_bytes().to_vec()),
-                    Value::Binary(policy.as_bytes().to_vec()),
-                    Value::Nil,
-                ],
-            ),
-        }
-    }
-    conn.call("vote", vec![Value::from(1)]).unwrap();
-    u64_of(&conn.call("tpc_finish", vec![Value::from(1)]).unwrap())
-}
-
-/// Send `METHOD PATH` to the admin port `admin`, and return the body.
-fn admin(admin: SocketAddr, path: &str) -> String {
-    let mut stream = TcpStream::connect_timeout(&admin, WAIT).unwrap();
-    stream.set_read_timeout(Some(WAIT)).unwrap();
-    write!(
-        stream,
-        "GET {path} HTTP/1.1\r\nHost: zoe\r\nConnection: close\r\n\r\n"
-    )
-    .unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
-    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-    response.split_once("\r\n\r\n").unwrap().1.to_owned()
+    let before = last_tid(conn) + 1;
+    let calls = ops
+        .iter()
+        .map(|op| match *op {
+            Op::Text(rid, text) => text_set(catalog, INDEX, rid, text, before),
+            Op::Unindex(rid) => text_unindex(catalog, INDEX, rid, before),
+            Op::Policy(policy) => kv_set("zoe.vectors", &catalog.to_be_bytes(), policy.as_bytes()),
+        })
+        .collect();
+    commit_over_current(conn, &[], calls)
 }
 
 /// The value of the sample of `name` for `catalog` and `model` in the
 /// metrics of the server.
 fn sample(server: &Server, name: &str, catalog: u64, model: &str) -> Option<f64> {
-    let head = format!("{name}{{storage=\"1\",catalog=\"{catalog:016x}\",model=\"{model}\"}} ");
-    admin(server.admin_addr().unwrap(), "/metrics")
-        .lines()
-        .find_map(|line| line.strip_prefix(&head)?.parse().ok())
+    let labels = format!("storage=\"1\",catalog=\"{catalog:016x}\",model=\"{model}\"");
+    admin::sample(server.admin_addr().unwrap(), name, &labels)
 }
 
 /// The value of `zoe_vector_index_tid_lag` of `catalog`.
 fn index_lag(server: &Server, catalog: u64) -> Option<f64> {
-    let head = format!("zoe_vector_index_tid_lag{{storage=\"1\",catalog=\"{catalog:016x}\"}} ");
-    admin(server.admin_addr().unwrap(), "/metrics")
-        .lines()
-        .find_map(|line| line.strip_prefix(&head)?.parse().ok())
+    let labels = format!("storage=\"1\",catalog=\"{catalog:016x}\"");
+    let admin = server.admin_addr().unwrap();
+    admin::sample(admin, "zoe_vector_index_tid_lag", &labels)
 }
 
 /// The value of `zoe_vectors_puts_total` for `model` and `outcome`.
 fn puts(server: &Server, model: &str, outcome: &str) -> u64 {
-    let head =
-        format!("zoe_vectors_puts_total{{storage=\"1\",model=\"{model}\",outcome=\"{outcome}\"}} ");
-    admin(server.admin_addr().unwrap(), "/metrics")
-        .lines()
-        .find_map(|line| line.strip_prefix(&head)?.parse().ok())
-        .unwrap_or(0)
+    let labels = format!("storage=\"1\",model=\"{model}\",outcome=\"{outcome}\"");
+    let admin = server.admin_addr().unwrap();
+    admin::sample(admin, "zoe_vectors_puts_total", &labels).map_or(0, |puts| puts as u64)
 }
 
 /// Wait until a live consumer of the follower for `catalog` and `model`,
@@ -647,24 +542,6 @@ fn the_lag_rises_under_the_commits_and_returns_to_0() {
     );
     assert!(puts(&server, GATE, "put") >= RIDS.len() as u64 + 4);
     server.stop();
-}
-
-/// A new key text: 64 hexadecimal digits from the clock and the process.
-fn key() -> WrappingKey {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos() as u64;
-    let mut state = nanos ^ u64::from(std::process::id());
-    let hex: String = (0..32)
-        .map(|_| {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            format!("{:02x}", (state >> 56) as u8)
-        })
-        .collect();
-    WrappingKey::parse(hex.as_bytes()).unwrap()
 }
 
 #[test]

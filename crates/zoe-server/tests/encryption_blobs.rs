@@ -20,27 +20,29 @@
 //!   `zoe catalog rebuild-text` fails with 1, with the key or without it,
 //!   and writes nothing.
 
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use zoe_catalog::testing::{self as catalog_testing, CatalogModel, IndexKind, TextOp};
 use zoe_catalog::text::{CatalogSettings, IndexSettings};
 use zoe_catalog::value::Val;
 use zoe_core::crypt::WrappingKey;
-use zoe_core::{Oid, Options, Store, Tid};
+use zoe_core::{Oid, Tid};
 use zoe_server::serve::{ServeOptions, Server as InProcess, StorageOptions};
 
+#[path = "common/catalog.rs"]
+mod catalog;
 mod common;
 
+use catalog::{UNSUPPORTED, answer_or_error as answer, map, of_type};
+use common::files::files_in_use as files;
+use common::keys::{key_text, open_encrypted, write_key};
+use common::records::BLOB_RECORD as BLOB_PICKLE;
 use common::{
     Conn, Server, Value, assert_exit, begin, fresh_dir, new_oids, p64, record, s, spawn_lock,
     u64_of, zoe,
 };
-
-/// The pickle of each blob record.
-const BLOB_PICKLE: &[u8] = b"\x80\x03cZODB.blob\nBlob\nq\x00.\x80\x03N.";
 
 /// The plain bytes of one chunk of a sealed blob file.
 const CHUNK: usize = 65_536;
@@ -56,32 +58,6 @@ const MARKER: &[u8] = b"encryption-blob-marker-of-the-test";
 
 /// The text of the text delta of each test. It is a needle of the scans.
 const TEXT: &str = "encryption-text-marker-of-the-test";
-
-/// The class of the exception `Unsupported`.
-const UNSUPPORTED: &str = "ZODB.POSException.Unsupported";
-
-/// Return a new key text: 64 hexadecimal digits, made at run time from the
-/// clock, the process and `n`.
-fn key_text(n: u8) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos() as u64;
-    let mut state = nanos ^ u64::from(std::process::id()) ^ (u64::from(n) << 56);
-    (0..32)
-        .map(|_| {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            format!("{:02x}", (state >> 56) as u8)
-        })
-        .collect()
-}
-
-/// Write the key text `hex` with a line feed in the file `path`.
-fn write_key(path: &Path, hex: &str) {
-    std::fs::write(path, format!("{hex}\n")).unwrap();
-}
 
 /// Return the key of the key text `hex`.
 fn key_of(hex: &str) -> WrappingKey {
@@ -100,26 +76,6 @@ fn content(seed: u64, len: usize) -> Vec<u8> {
             (state >> 24) as u8
         })
         .collect()
-}
-
-/// Return the bytes of every file under `dir`, by path.
-fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    let mut found = BTreeMap::new();
-    let mut todo = vec![dir.to_path_buf()];
-    while let Some(next) = todo.pop() {
-        let Ok(entries) = std::fs::read_dir(&next) else {
-            continue;
-        };
-        for entry in entries {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                todo.push(path);
-            } else if let Ok(bytes) = std::fs::read(&path) {
-                found.insert(path, bytes);
-            }
-        }
-    }
-    found
 }
 
 /// Return the windows of `blob` that the scans look for: one at each 4 KiB
@@ -219,19 +175,6 @@ fn temp_files(store: &Path) -> Vec<(PathBuf, u64)> {
         })
         .filter(|(path, _)| !path.ends_with("layout.tmp"))
         .collect()
-}
-
-/// Open the store in `dir` with `key`, under the lock of the spawns.
-fn open_encrypted(dir: &Path, key: &WrappingKey) -> Store {
-    let _spawn = spawn_lock();
-    Store::open_with(
-        dir,
-        Options {
-            encryption_key: Some(key.clone()),
-            ..Options::default()
-        },
-    )
-    .unwrap()
 }
 
 #[test]
@@ -494,38 +437,9 @@ fn catalog_model() -> (CatalogModel, Vec<i32>) {
     (model, documents)
 }
 
-fn map(items: Vec<(&str, Value)>) -> Value {
-    Value::Map(
-        items
-            .into_iter()
-            .map(|(k, v)| (Value::from(k), v))
-            .collect(),
-    )
-}
-
 /// The plan of `clauses`, without sort and without rows.
 fn plan(clauses: Vec<Value>) -> Value {
-    map(vec![
-        ("c", Value::Array(clauses)),
-        ("s", Value::Array(vec![])),
-        ("l", Value::Nil),
-        ("bs", Value::from(0)),
-        ("bz", Value::Nil),
-        ("cols", Value::Nil),
-        ("rn", Value::from(0)),
-    ])
-}
-
-/// The clause `portal_type == kind`.
-fn of_type(kind: &str) -> Value {
-    map(vec![
-        ("k", Value::from("v")),
-        ("i", Value::from("portal_type")),
-        ("q", Value::Array(vec![Value::from(kind)])),
-        ("and", Value::Boolean(false)),
-        ("r", Value::Nil),
-        ("not", Value::Array(vec![])),
-    ])
+    catalog::plan(clauses, None, 0)
 }
 
 /// The text clause on `Title` for the word `word`, without the key `k`.
@@ -544,35 +458,6 @@ fn word(word: &str) -> Vec<(&'static str, Value)> {
         ("st", Value::Array(vec![])),
         ("set", Value::Nil),
     ]
-}
-
-/// The value of `key` in the map `reply`.
-fn get<'a>(reply: &'a Value, key: &str) -> Option<&'a Value> {
-    reply
-        .as_map()
-        .expect("a reply is a map")
-        .iter()
-        .find(|(k, _)| k.as_str() == Some(key))
-        .map(|(_, v)| v)
-}
-
-/// The rids of a native reply of `catalog_query`, or the reason of a
-/// fallback.
-fn answer(reply: &Value) -> Result<Vec<i32>, String> {
-    for key in ["f", "e"] {
-        if let Some(reason) = get(reply, key) {
-            return Err(reason.as_str().unwrap_or("?").to_owned());
-        }
-    }
-    let Some(Value::Binary(bytes)) = get(reply, "r") else {
-        panic!("a reply without r: {reply:?}");
-    };
-    Ok(bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| i32::from_be_bytes(*c))
-        .collect())
 }
 
 #[test]

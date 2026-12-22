@@ -28,8 +28,6 @@
 //! state reverting opens only for the revert. No command changes a byte
 //! of the store.
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -43,8 +41,14 @@ use zoe_core::vfs::OsVfs;
 use zoe_core::{Oid, Store, Tid, WindowState, ZoeError};
 
 mod common;
+#[path = "common/native.rs"]
+mod native;
 
+use common::admin::pack_steps;
+use common::files::files as tree;
+use common::streams::line;
 use common::{Server, Value, assert_exit, fresh_dir, record, s, zoe};
+use native::commit;
 
 /// Commit `value` for `oid` over `serial` in `store`, and return the tid of
 /// the commit.
@@ -53,15 +57,6 @@ fn commit_in(store: &Store, oid: Oid, serial: Tid, value: &[u8]) -> Tid {
     txn.store(oid, serial, &record(value)).unwrap();
     txn.vote().unwrap();
     txn.finish().unwrap()
-}
-
-/// Return the line of `report` that starts with `head`, after its spaces.
-fn line<'a>(report: &'a str, head: &str) -> &'a str {
-    report
-        .lines()
-        .map(str::trim_start)
-        .find(|line| line.starts_with(head))
-        .unwrap_or_else(|| panic!("no line {head:?} in {report}"))
 }
 
 /// Return the bytes of each file of the store in `dir`, by name.
@@ -219,26 +214,6 @@ fn zoe_pack_reverts_its_window_with_its_exit_codes() {
     assert_exit(&pack(&["--revert"], &[]), 1, "a second revert");
 }
 
-/// Return the bytes of each file under `dir`, at any depth, by its path
-/// under `dir`.
-fn tree(dir: &Path) -> Vec<(String, Vec<u8>)> {
-    let mut files = Vec::new();
-    let mut dirs = vec![dir.to_path_buf()];
-    while let Some(next) = dirs.pop() {
-        for entry in std::fs::read_dir(&next).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                dirs.push(path);
-            } else {
-                let name = path.strip_prefix(dir).unwrap().display().to_string();
-                files.push((name, std::fs::read(&path).unwrap()));
-            }
-        }
-    }
-    files.sort();
-    files
-}
-
 /// Make a store in `path` with three revisions of an object that no reader
 /// reaches, and pack it with a retention of 7 days: the revisions go into
 /// the window. Return the oid, the tids of the revisions and the pack tid.
@@ -392,15 +367,6 @@ fn a_header_in_the_state_reverting_opens_only_for_the_revert() {
     assert!(store.pack_windows().unwrap().is_empty());
 }
 
-/// Commit `value` for `oid` over `serial` through `client`, and return the
-/// tid of the commit.
-async fn commit(client: &Client, oid: Oid, serial: Tid, value: &[u8]) -> Tid {
-    let mut txn = client.begin(b"", b"", b"").await.unwrap();
-    txn.store(oid, serial, &record(value)).await.unwrap();
-    txn.vote().await.unwrap();
-    txn.finish().await.unwrap()
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pack_of_a_zeo_client_moves_into_the_window_of_zoe_serve() {
     let dir = fresh_dir("pack-retention-serve");
@@ -442,25 +408,6 @@ async fn a_pack_of_a_zeo_client_moves_into_the_window_of_zoe_serve() {
     assert_eq!(store.load_serial(oid, first).unwrap(), record(b"1"));
     assert_eq!(store.load_serial(oid, second).unwrap(), record(b"2"));
     assert!(store.pack_windows().unwrap().is_empty());
-}
-
-/// Return the steps that `/metrics` counts for the storage `1` on the
-/// admin port `admin`.
-fn pack_steps(admin: SocketAddr) -> u64 {
-    let mut stream = TcpStream::connect(admin).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    stream
-        .write_all(b"GET /metrics HTTP/1.1\r\nHost: zoe\r\nConnection: close\r\n\r\n")
-        .unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
-    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-    response
-        .lines()
-        .find_map(|line| line.strip_prefix("zoe_pack_steps_total{storage=\"1\"} "))
-        .map_or(0, |value| value.parse().unwrap())
 }
 
 #[test]

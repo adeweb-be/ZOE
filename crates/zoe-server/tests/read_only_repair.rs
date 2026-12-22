@@ -24,7 +24,6 @@
 
 mod common;
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
@@ -35,9 +34,10 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
-
-use common::{Conn, Server, ZOE, commit, fresh_dir, load, record, s};
 use zoe_core::{Oid, Store, ZoeError};
+
+use common::files::{copy_dir as copy_store, entries as tree};
+use common::{Conn, Server, ZOE, commit, fresh_dir, load, process, record, s};
 
 /// The longest run of one command.
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -106,40 +106,6 @@ fn killed_store(root: &Path) -> (PathBuf, u64) {
         strict.err()
     );
     (path, last)
-}
-
-/// Copy the store directory `from` to `to`, with every file under it.
-fn copy_store(from: &Path, to: &Path) {
-    fs::create_dir_all(to).unwrap();
-    for entry in fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_store(&entry.path(), &target);
-        } else {
-            fs::copy(entry.path(), &target).unwrap();
-        }
-    }
-}
-
-/// Return every entry under `dir`, by path: the bytes of a file, `None`
-/// for a directory.
-fn tree(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
-    let mut entries = BTreeMap::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                stack.push(path.clone());
-                entries.insert(path, None);
-            } else {
-                let bytes = fs::read(&path).unwrap();
-                entries.insert(path, Some(bytes));
-            }
-        }
-    }
-    entries
 }
 
 /// Give each file under `dir` the mode `file`, and each directory, `dir`
@@ -284,26 +250,8 @@ impl ReadOnlyServer {
     /// Stop the server with SIGTERM. Return its exit status and its
     /// stderr.
     fn stop(mut self) -> (ExitStatus, String) {
-        let sent = {
-            let _spawn = common::spawn_lock();
-            Command::new("kill")
-                .args(["-TERM", &self.child.id().to_string()])
-                .status()
-                .unwrap()
-        };
-        assert!(sent.success());
-        let started = Instant::now();
-        let status = loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                break status;
-            }
-            if started.elapsed() > TIMEOUT {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-                panic!("zoe serve --read-only did not stop within {TIMEOUT:?}");
-            }
-            thread::sleep(Duration::from_millis(20));
-        };
+        process::terminate(&self.child);
+        let status = process::wait(&mut self.child, TIMEOUT);
         (status, fs::read_to_string(&self.stderr).unwrap())
     }
 }

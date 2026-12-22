@@ -11,45 +11,18 @@
 //! version 2, and `zoe restore` refuses such a dump. A damaged dump fails
 //! the restore before anything is restored.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use zoe_core::testing;
 use zoe_core::{Oid, Store, TextChange, TextDelta, Tid};
 
 mod common;
 
+use common::commands::{backup, dump_files, verify_backup as verify};
+use common::deltas::{CATALOG, INDEX, ROOT, SECRET, TITLE, snapshot};
+use common::records::references as record;
+use common::streams::streams as text;
 use common::{assert_exit, fresh_dir, open_store, s, zoe};
-
-const ROOT: Oid = Oid(0);
-const CATALOG: Oid = Oid(1);
-const INDEX: &str = "SearchableText";
-const TITLE: &str = "Title";
-
-/// The words of each text. No output may hold them.
-const SECRET: &str = "confidential-words";
-
-/// Return a record of class `m.C` whose state is a dict that holds a
-/// reference to each oid of `refs`.
-fn record(refs: &[Oid]) -> Vec<u8> {
-    let mut p = b"\x80\x03cm\nC\nq\x00.\x80\x03}".to_vec();
-    if !refs.is_empty() {
-        p.push(b'(');
-        for (i, oid) in refs.iter().enumerate() {
-            p.extend_from_slice(b"K");
-            p.push(u8::try_from(i).unwrap());
-            p.extend_from_slice(b"C\x08");
-            p.extend_from_slice(&oid.0.to_be_bytes());
-            p.extend_from_slice(b"h\x00\x86Q");
-        }
-        p.push(b'u');
-    }
-    p.push(b'.');
-    p
-}
-
-fn snapshot(store: &Store) -> Tid {
-    Tid(store.last_transaction().0 + 1)
-}
 
 /// Commit the root and the catalog, with the texts of rids 1 and 2.
 fn create(store: &Store) -> Tid {
@@ -112,40 +85,8 @@ fn keys(store: &Store) -> Vec<TextChange> {
     store.text_keys(None, usize::MAX).unwrap()
 }
 
-fn backup(source: &Path, dumps: &Path, what: &str) {
-    assert_exit(
-        &zoe(&["backup", "--path", s(source), "--to", s(dumps)], &[]),
-        0,
-        what,
-    );
-}
-
 fn restore(dumps: &Path, target: &Path) -> std::process::Output {
     zoe(&["restore", "--from", s(dumps), "--path", s(target)], &[])
-}
-
-fn verify(source: &Path, dumps: &Path) -> std::process::Output {
-    zoe(&["verify", "--path", s(source), "--backup", s(dumps)], &[])
-}
-
-/// The text of both streams of `output`.
-fn text(output: &std::process::Output) -> String {
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )
-}
-
-/// The dump files of `dir`, in order.
-fn dump_files(dir: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "zoedump"))
-        .collect();
-    files.sort();
-    files
 }
 
 /// Give the dump `path` the version byte 2. The header comes first: the

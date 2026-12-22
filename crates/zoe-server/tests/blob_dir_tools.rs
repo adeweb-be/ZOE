@@ -25,10 +25,10 @@ use zoe_core::{Oid, Options, Store, Tid};
 
 mod common;
 
+use common::files::files;
+use common::records::BLOB_RECORD;
+use common::streams::{stderr, stdout};
 use common::{Fresh, assert_exit, fresh_dir, s, spawn_lock, zoe};
-
-/// The record of a `ZODB.blob.Blob`.
-const BLOB_RECORD: &[u8] = b"\x80\x03cZODB.blob\nBlob\nq\x00.\x80\x03N.";
 
 /// The oid of the blob of the corpus, and the bytes of its two revisions.
 /// Each has 11 bytes.
@@ -144,25 +144,6 @@ fn blob(store: &Store, tid: Tid) -> Vec<u8> {
     found
 }
 
-/// The bytes of every file under `dir`, by path.
-fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
-    let mut files = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(path) = stack.pop() {
-        for entry in std::fs::read_dir(&path).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                stack.push(path);
-            } else {
-                let bytes = std::fs::read(&path).unwrap();
-                files.push((path, bytes));
-            }
-        }
-    }
-    files.sort();
-    files
-}
-
 /// Copy the tree `from` to `to`, which does not exist.
 fn copy_tree(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
@@ -171,14 +152,6 @@ fn copy_tree(from: &Path, to: &Path) {
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
         std::fs::write(target, bytes).unwrap();
     }
-}
-
-fn stdout(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
-fn stderr(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
 /// Return the values of the line `name` of the report of `output`.

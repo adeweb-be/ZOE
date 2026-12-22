@@ -15,7 +15,6 @@
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
 
 use rustls::pki_types::pem::PemObject;
@@ -26,113 +25,8 @@ use zoe_server::serve::{ServeOptions, Server, TlsOptions};
 
 mod common;
 
-use common::{Fresh, PROTOCOL, TIMEOUT, Value, fresh_dir, spawn_lock};
-
-/// The extensions of a self-signed CA certificate.
-const CA: &[&str] = &[
-    "-addext",
-    "basicConstraints = critical, CA:TRUE",
-    "-addext",
-    "keyUsage = critical, keyCertSign, cRLSign, digitalSignature",
-];
-
-/// Run `openssl` with `args` in `dir`. Fail the test when it fails.
-fn openssl(dir: &Path, args: &[&str]) {
-    let mut command = Command::new("openssl");
-    command
-        .args(args)
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let output = {
-        let _spawn = spawn_lock();
-        command.output().unwrap()
-    };
-    assert!(
-        output.status.success(),
-        "openssl {args:?}\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-/// Make a self-signed CA certificate `NAME.pem` with its key `NAME.key`.
-fn self_signed(dir: &Path, name: &str, period: &[&str]) {
-    let subject = format!("/CN={name}");
-    let key = format!("{name}.key");
-    let cert = format!("{name}.pem");
-    let mut args = vec![
-        "req",
-        "-x509",
-        "-newkey",
-        "ec",
-        "-pkeyopt",
-        "ec_paramgen_curve:prime256v1",
-        "-nodes",
-        "-subj",
-        &subject,
-        "-keyout",
-        &key,
-        "-out",
-        &cert,
-    ];
-    args.extend_from_slice(CA);
-    args.extend_from_slice(period);
-    openssl(dir, &args);
-}
-
-/// Make the certificate `NAME.pem` with the extensions `extensions` and
-/// its key `NAME.key`, signed by the key of the CA `ca`.
-fn signed(dir: &Path, name: &str, ca: &str, extensions: &str) {
-    let subject = format!("/CN={name}");
-    let key = format!("{name}.key");
-    let request = format!("{name}.csr");
-    let ext = format!("{name}.ext");
-    let cert = format!("{name}.pem");
-    let ca_cert = format!("{ca}.pem");
-    let ca_key = format!("{ca}.key");
-    let serial = format!("{ca}.srl");
-    openssl(
-        dir,
-        &[
-            "req",
-            "-newkey",
-            "ec",
-            "-pkeyopt",
-            "ec_paramgen_curve:prime256v1",
-            "-nodes",
-            "-subj",
-            &subject,
-            "-keyout",
-            &key,
-            "-out",
-            &request,
-        ],
-    );
-    std::fs::write(dir.join(&ext), extensions).unwrap();
-    openssl(
-        dir,
-        &[
-            "x509",
-            "-req",
-            "-in",
-            &request,
-            "-CA",
-            &ca_cert,
-            "-CAkey",
-            &ca_key,
-            "-CAserial",
-            &serial,
-            "-CAcreateserial",
-            "-days",
-            "2",
-            "-extfile",
-            &ext,
-            "-out",
-            &cert,
-        ],
-    );
-}
+use common::tls::{self_signed_for as self_signed, signed};
+use common::{Fresh, PROTOCOL, TIMEOUT, Value, fresh_dir};
 
 /// Return the directory of the certificates of the test. The first call
 /// makes them, before any server of the test starts.

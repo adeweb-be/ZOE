@@ -12,15 +12,14 @@
 //! pack goes on to the end. `zoe_pack_steps_total` counts the steps. The
 //! stop wakes the pause, so a pack in a pause of 1 second ends at once.
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use zoe_core::Tid;
 
 mod common;
 
+use common::admin::pack_steps;
 use common::{Server, Value, fresh_dir, load, record, s};
-use zoe_core::Tid;
 
 /// The objects that no reader reaches. The pack removes them all, in
 /// steps of 100 records by default.
@@ -94,29 +93,6 @@ fn sigterm_stops_a_running_pack_between_two_batches() {
     for oid in [oids[1], last] {
         assert!(load(&mut conn, oid).is_err(), "oid {oid} is still there");
     }
-}
-
-/// Return the body of `GET /metrics` on the admin port `admin`.
-fn metrics(admin: SocketAddr) -> String {
-    let mut stream = TcpStream::connect(admin).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    stream
-        .write_all(b"GET /metrics HTTP/1.1\r\nHost: zoe\r\nConnection: close\r\n\r\n")
-        .unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
-    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-    response.split_once("\r\n\r\n").unwrap().1.to_string()
-}
-
-/// Return the steps that `/metrics` counts for the storage `1`.
-fn pack_steps(admin: SocketAddr) -> u64 {
-    metrics(admin)
-        .lines()
-        .find_map(|line| line.strip_prefix("zoe_pack_steps_total{storage=\"1\"} "))
-        .map_or(0, |value| value.parse().unwrap())
 }
 
 #[test]

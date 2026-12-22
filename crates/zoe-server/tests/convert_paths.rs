@@ -16,12 +16,13 @@
 //!   missing folder and `..`, and does not create the folder.
 //! - Separate directories convert, also beside each other.
 
-use std::collections::BTreeMap;
 use std::os::unix::fs::symlink;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 mod common;
 
+use common::commands::data_fs_fixture as fixture;
+use common::files::entries;
 use common::{assert_exit, fresh_dir, s, zoe};
 
 /// The text of a wrapping key.
@@ -29,30 +30,6 @@ const KEY: &str = "0707070707070707070707070707070707070707070707070707070707070
 
 /// The variables of a plain store, then those of an encrypted one.
 const KEYS: [&[(&str, &str)]; 2] = [&[], &[("ZOE_ENCRYPTION_KEY", KEY)]];
-
-/// The `Data.fs` fixture of the zoe-convert tests.
-fn fixture() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../zoe-convert/tests/data-fs")
-}
-
-/// The bytes of each file under `dir`, by path. A directory has no bytes.
-fn entries(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
-    let mut found = BTreeMap::new();
-    let mut todo = vec![dir.to_path_buf()];
-    while let Some(next) = todo.pop() {
-        for entry in std::fs::read_dir(&next).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() && !path.is_symlink() {
-                todo.push(path.clone());
-                found.insert(path, None);
-            } else {
-                let bytes = std::fs::read(&path).unwrap_or_default();
-                found.insert(path, Some(bytes));
-            }
-        }
-    }
-    found
-}
 
 /// Return the arguments of a conversion in the direction `direction`, with
 /// the store in `path` and its blob directory `blob_dir`.

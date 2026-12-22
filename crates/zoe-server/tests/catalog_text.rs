@@ -10,96 +10,35 @@
 //! the process, so a test hook can hold a rebuild; the test of the threads
 //! runs in a process of its own.
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use zoe_catalog::testing::{self, CatalogModel, IndexKind, TextOp};
-use zoe_catalog::text::{CatalogSettings, IndexSettings, TextConfig};
+use zoe_catalog::text::CatalogSettings;
 use zoe_catalog::value::Val;
-use zoe_catalog::{Config, Hooks, Mirrors, Opener, Reads, Wire};
+use zoe_catalog::{Config, Hooks, Mirrors, Wire};
 use zoe_core::Store;
-use zoe_server::serve::{ServeOptions, Server};
 
+#[path = "common/catalog.rs"]
+mod catalog;
 mod common;
 
-use common::{Conn, Value, fresh_dir, open_store, p64, spawn_lock, u64_of};
+use catalog::{
+    QUERY_AND_TEXT as DECLARED, atom, commit_over_current, get, ints, mirrors, of_type, options,
+    plan, s, start, text_clause as plan_clause, text_config, text_query_clause as clause, value_of,
+    wire_of,
+};
+use common::admin::metrics;
+use common::{Conn, Value, fresh_dir, last_tid, open_store, p64};
 
 /// The longest wait of a test for the server.
 const WAIT: Duration = Duration::from_secs(30);
 
-const DECLARED: &[&str] = &["kv", "catalog_query", "text"];
-
-fn s(text: &str) -> Value {
-    Value::from(text)
-}
-
-fn map(items: Vec<(&str, Value)>) -> Value {
-    Value::Map(items.into_iter().map(|(k, v)| (s(k), v)).collect())
-}
-
-fn strs(words: &[&str]) -> Value {
-    Value::Array(words.iter().map(|w| s(w)).collect())
-}
-
-fn atom(words: &[&str]) -> Value {
-    map(vec![("n", s("atom")), ("w", strs(words))])
-}
-
-/// The text clause of `text_query` on `index` with the node `q`.
-fn clause(index: &str, q: Value) -> Value {
-    map(vec![
-        ("i", s(index)),
-        ("q", q),
-        ("lg", Value::Nil),
-        ("cl", Value::Array(vec![])),
-        ("st", Value::Array(vec![])),
-        ("set", Value::Nil),
-    ])
-}
-
-/// The same clause in a plan: with `"k": "t"`.
-fn plan_clause(index: &str, q: Value) -> Value {
-    let Value::Map(mut items) = clause(index, q) else {
-        unreachable!()
-    };
-    items.insert(0, (s("k"), s("t")));
-    Value::Map(items)
-}
-
-/// A plan with `clauses`, no sort, and the columns `cols` for `rn` rows.
-fn plan(clauses: Vec<Value>, cols: Option<&[&str]>, rn: i64) -> Value {
-    map(vec![
-        ("c", Value::Array(clauses)),
-        ("s", Value::Array(vec![])),
-        ("l", Value::Nil),
-        ("bs", Value::from(0)),
-        ("bz", Value::Nil),
-        ("cols", cols.map_or(Value::Nil, strs)),
-        ("rn", Value::from(rn)),
-    ])
-}
-
-/// The clause `portal_type == kind`.
-fn of_type(kind: &str) -> Value {
-    map(vec![
-        ("k", s("v")),
-        ("i", s("portal_type")),
-        ("q", Value::Array(vec![s(kind)])),
-        ("and", Value::Boolean(false)),
-        ("r", Value::Nil),
-        ("not", Value::Array(vec![])),
-    ])
-}
-
 /// The settings of the text index `Title`, in English.
 fn settings() -> CatalogSettings {
-    let mut out = CatalogSettings::default();
-    out.indexes
-        .insert("Title".into(), IndexSettings::enhanced(&["en"]));
-    out
+    catalog::settings("Title")
 }
 
 /// A catalog of `n` entries of the types Document and Folder, with the
@@ -140,52 +79,10 @@ fn prepare(path: &Path, n: i32, cell: usize, register: bool) -> (CatalogModel, u
     (model, tid)
 }
 
-fn options(path: &Path) -> ServeOptions {
-    ServeOptions::new(path).admin_listen(SocketAddr::from(([127, 0, 0, 1], 0)))
-}
-
-/// Start the server of `options` in the process. The start opens the
-/// store, so it holds the mutex of the spawns, as `open_store` does.
-fn start(options: ServeOptions) -> Server {
-    let _spawn = spawn_lock();
-    Server::start(options).unwrap()
-}
-
 /// Connect to `addr` and register with the storage `1`, declaring
 /// `extensions`.
 fn client(addr: SocketAddr, extensions: &[&str]) -> Conn {
-    let mut conn = Conn::open(addr);
-    conn.call(
-        "register",
-        vec![
-            s("1"),
-            Value::Boolean(false),
-            Value::Array(extensions.iter().map(|e| s(e)).collect()),
-        ],
-    )
-    .unwrap();
-    conn
-}
-
-fn get<'a>(reply: &'a Value, key: &str) -> Option<&'a Value> {
-    reply
-        .as_map()
-        .expect("a reply is a map")
-        .iter()
-        .find(|(k, _)| k.as_str() == Some(key))
-        .map(|(_, v)| v)
-}
-
-fn ints(value: Option<&Value>) -> Vec<i32> {
-    match value {
-        Some(Value::Binary(bytes)) => bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| i32::from_be_bytes(*c))
-            .collect(),
-        other => panic!("not ints: {other:?}"),
-    }
+    Conn::open_with(addr, "1", false, extensions)
 }
 
 /// `text_query` at `tid` with no filter.
@@ -209,33 +106,14 @@ fn answered(conn: &mut Conn, catalog: u64, tid: u64, clause: &Value) -> Value {
     }
 }
 
-fn last_tid(conn: &mut Conn) -> u64 {
-    u64_of(&conn.call("lastTransaction", vec![]).unwrap())
-}
-
 /// Commit the text deltas `calls`, each a method and its arguments, in one
 /// transaction of `conn`. Return the tid.
 fn commit_texts(conn: &mut Conn, calls: Vec<(&str, Vec<Value>)>) -> u64 {
-    common::begin(conn, 1);
-    for (method, args) in calls {
-        conn.send_async(method, args);
-    }
-    conn.call("vote", vec![Value::from(1)]).unwrap();
-    u64_of(&conn.call("tpc_finish", vec![Value::from(1)]).unwrap())
+    commit_over_current(conn, &[], calls)
 }
 
 fn text_set(catalog: u64, rid: i32, text: &str, before: u64) -> (&'static str, Vec<Value>) {
-    (
-        "text_set",
-        vec![
-            p64(catalog),
-            s("Title"),
-            Value::from(rid),
-            s("en"),
-            s(text),
-            p64(before),
-        ],
-    )
+    catalog::text_set(catalog, "Title", rid, text, before)
 }
 
 #[test]
@@ -368,57 +246,11 @@ fn a_connection_that_did_not_declare_text_gets_value_error() {
 /// Start the mirrors of `store` in the process, with its text indexes in
 /// `dir`.
 fn in_process(store: &Arc<Store>, dir: &Path) -> Mirrors {
-    let weak = Arc::downgrade(store);
-    let open: Opener = Arc::new(move || weak.upgrade().map(|s| s as Arc<dyn Reads>));
     let config = Config {
-        text: TextConfig {
-            dir: Some(dir.to_owned()),
-            read_only: false,
-        },
+        text: text_config(dir),
         ..Config::default()
     };
-    Mirrors::start(open, store.last_transaction().0, config)
-}
-
-/// The msgpack value of the wire value `wire`.
-fn value_of(wire: Wire) -> Value {
-    match wire {
-        Wire::Nil => Value::Nil,
-        Wire::Bool(b) => Value::Boolean(b),
-        Wire::Int(i) => Value::from(i),
-        Wire::Float(f) => Value::F64(f),
-        Wire::Str(s) => Value::from(s),
-        Wire::Bin(b) => Value::Binary(b),
-        Wire::Array(items) => Value::Array(items.into_iter().map(value_of).collect()),
-        Wire::Map(items) => Value::Map(
-            items
-                .into_iter()
-                .map(|(k, v)| (value_of(k), value_of(v)))
-                .collect(),
-        ),
-        Wire::Ext(kind, data) => Value::Ext(kind, data),
-    }
-}
-
-/// The wire value of the msgpack value `value`.
-fn wire_of(value: &Value) -> Wire {
-    match value {
-        Value::Nil => Wire::Nil,
-        Value::Boolean(b) => Wire::Bool(*b),
-        Value::Integer(n) => Wire::Int(n.as_i64().unwrap()),
-        Value::F64(f) => Wire::Float(*f),
-        Value::F32(f) => Wire::Float(f64::from(*f)),
-        Value::String(s) => Wire::Str(s.as_str().unwrap().to_owned()),
-        Value::Binary(b) => Wire::Bin(b.clone()),
-        Value::Array(items) => Wire::Array(items.iter().map(wire_of).collect()),
-        Value::Map(items) => Wire::Map(
-            items
-                .iter()
-                .map(|(k, v)| (wire_of(k), wire_of(v)))
-                .collect(),
-        ),
-        Value::Ext(kind, data) => Wire::Ext(*kind, data.clone()),
-    }
+    mirrors(store, config)
 }
 
 #[test]
@@ -637,17 +469,6 @@ fn a_reply_over_16_mib_gets_too_large() {
         .unwrap();
     assert_eq!(get(&reply, "e").and_then(Value::as_str), Some("too_large"));
     server.stop();
-}
-
-/// The text of `GET /metrics` on the admin port `admin`.
-fn metrics(admin: SocketAddr) -> String {
-    let mut stream = TcpStream::connect(admin).unwrap();
-    stream
-        .write_all(b"GET /metrics HTTP/1.1\r\nHost: zoe\r\nConnection: close\r\n\r\n")
-        .unwrap();
-    let mut text = String::new();
-    stream.read_to_string(&mut text).unwrap();
-    text
 }
 
 #[test]

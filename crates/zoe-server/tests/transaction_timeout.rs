@@ -13,29 +13,17 @@ use std::time::{Duration, Instant};
 
 mod common;
 
+use common::frames::HEARTBEAT;
 use common::{
     Conn, Server, TIMEOUT, Value, ZOE, begin, commit, fresh_dir, load, new_oids, p64, record, s,
-    u64_of,
+    stage, status, u64_of,
 };
-
-/// The heartbeat of ZEO 6.2: `[-1, 0, ".reply", nil]`.
-const HEARTBEAT: [u8; 11] = [
-    0x94, 0xff, 0x00, 0xa6, b'.', b'r', b'e', b'p', b'l', b'y', 0xc0,
-];
 
 /// Begin the transaction `txn` on `conn`, store `data` over `serial` for
 /// `oid`, and vote. Return the reply of the vote.
 fn store_and_vote(conn: &mut Conn, txn: i64, oid: u64, serial: u64, data: &[u8]) -> Value {
     begin(conn, txn);
-    conn.send_async(
-        "storea",
-        vec![
-            p64(oid),
-            p64(serial),
-            Value::Binary(record(data)),
-            Value::from(txn),
-        ],
-    );
+    stage(conn, txn, oid, serial, record(data));
     conn.call("vote", vec![Value::from(txn)]).unwrap()
 }
 
@@ -46,18 +34,6 @@ fn beat_until(conn: &mut Conn, until: Instant) {
         conn.write_frame(&HEARTBEAT).unwrap();
         std::thread::sleep(Duration::from_millis(300));
     }
-}
-
-/// Return the value of `key` in the status of the storage of `conn`.
-fn status(conn: &mut Conn, key: &str) -> Value {
-    let Value::Map(entries) = conn.call("server_status", vec![]).unwrap() else {
-        panic!("the status is not a map");
-    };
-    entries
-        .into_iter()
-        .find(|(k, _)| k.as_str() == Some(key))
-        .map(|(_, v)| v)
-        .unwrap_or_else(|| panic!("no {key} in the status"))
 }
 
 #[test]

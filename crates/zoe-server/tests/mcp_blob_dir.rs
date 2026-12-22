@@ -19,10 +19,8 @@ use zoe_core::{Oid, Options, Store, Tid};
 mod common;
 
 use common::mcp::Session;
+use common::records::BLOB_RECORD as BLOB;
 use common::{ZOE, fresh_dir, s, spawn_lock};
-
-/// The class pickle of `ZODB.blob.Blob`, then the state `None`.
-const BLOB: &[u8] = b"\x80\x03cZODB.blob\nBlob\nq\x00.\x80\x03N.";
 
 /// A `PersistentMapping` with an empty state.
 const MAPPING: &[u8] = b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.\x80\x03}q\x01.";

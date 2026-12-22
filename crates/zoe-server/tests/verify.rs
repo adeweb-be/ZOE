@@ -40,20 +40,11 @@ use zoe_core::{Compression, Oid, Options, Store, Tid};
 
 mod common;
 
+use common::commands::verify_report;
+use common::files::files as digest;
+use common::random::noise;
+use common::records::mapping;
 use common::{Fresh, fresh_dir, open_store, s, spawn_lock, zoe};
-
-/// A `PersistentMapping` record whose state holds references to `refs`.
-fn mapping(refs: &[u64]) -> Vec<u8> {
-    let mut pickle = b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.".to_vec();
-    pickle.extend_from_slice(b"\x80\x03}X\x04\x00\x00\x00refs]");
-    for oid in refs {
-        pickle.extend_from_slice(b"(C\x08");
-        pickle.extend_from_slice(&oid.to_be_bytes());
-        pickle.extend_from_slice(b"cpersistent.mapping\nPersistentMapping\ntQa");
-    }
-    pickle.extend_from_slice(b"s.");
-    pickle
-}
 
 /// A record of a class that no module provides, holding `payload`.
 fn thing(payload: &[u8]) -> Vec<u8> {
@@ -63,19 +54,6 @@ fn thing(payload: &[u8]) -> Vec<u8> {
     pickle.extend_from_slice(payload);
     pickle.extend_from_slice(b"s.");
     pickle
-}
-
-/// Bytes that zstd does not shrink, so the store keeps them as they are.
-fn noise(seed: u64, len: usize) -> Vec<u8> {
-    let mut x = seed | 1;
-    (0..len)
-        .map(|_| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x as u8
-        })
-        .collect()
 }
 
 struct Corpus {
@@ -130,34 +108,7 @@ fn corpus(name: &str) -> Corpus {
 }
 
 fn report(dir: &Path, extra: &[&str]) -> (i32, serde_json::Value) {
-    let mut args = vec!["verify", "--path", s(dir), "--format", "json"];
-    args.extend_from_slice(extra);
-    let output = zoe(&args, &[]);
-    let json = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
-        panic!(
-            "no JSON report\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        )
-    });
-    (output.status.code().unwrap(), json)
-}
-
-fn digest(dir: &Path) -> Vec<(String, Vec<u8>)> {
-    let mut files = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(path) = stack.pop() {
-        for entry in std::fs::read_dir(&path).unwrap() {
-            let entry = entry.unwrap().path();
-            if entry.is_dir() {
-                stack.push(entry);
-            } else {
-                files.push((entry.display().to_string(), std::fs::read(&entry).unwrap()));
-            }
-        }
-    }
-    files.sort();
-    files
+    verify_report(dir, extra, &[])
 }
 
 #[test]

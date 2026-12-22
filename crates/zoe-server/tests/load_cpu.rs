@@ -28,13 +28,15 @@
 //!
 //! The tests always check that each load gives the record of its oid.
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::thread;
 use std::time::{Duration, Instant};
 
 mod common;
 
+use common::admin::metrics;
+use common::process::cpu;
+use common::records::large_record;
 use common::{
     Conn, Fresh, MAX, Server, Value, ZOE, bytes_of, commit, fresh_dir, items, new_oids, p64, s,
 };
@@ -115,57 +117,15 @@ fn bytes(seed: u64, len: usize, text: bool) -> Vec<u8> {
 /// Return the record of `oid`: a `PersistentMapping` whose state holds the
 /// bytes of `records` under the key `v`.
 fn record(records: Records, oid: u64) -> Vec<u8> {
-    let mut pickle = b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.".to_vec();
-    pickle.extend_from_slice(b"\x80\x03}q\x00X\x01\x00\x00\x00vq\x01B");
-    pickle.extend_from_slice(&u32::try_from(records.size).unwrap().to_le_bytes());
-    pickle.extend(bytes(oid, records.size, records.text));
-    pickle.extend_from_slice(b"q\x02s.");
-    pickle
-}
-
-/// The clock ticks of `/proc` in one second.
-fn clock_ticks() -> u64 {
-    let output = {
-        let _spawn = common::spawn_lock();
-        std::process::Command::new("getconf")
-            .arg("CLK_TCK")
-            .output()
-            .unwrap()
-    };
-    String::from_utf8(output.stdout)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap()
-}
-
-/// The CPU time of the process `pid`, user and system, its threads that
-/// ended included.
-fn cpu(pid: u32) -> Duration {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-    // The name of the command is in parentheses and can hold spaces.
-    let rest = &stat[stat.rfind(')').unwrap() + 2..];
-    let fields: Vec<&str> = rest.split(' ').collect();
-    // `utime` and `stime` are the fields 14 and 15 of the line, so 11 and
-    // 12 after the state, in clock ticks.
-    let ticks: u64 = fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap();
-    Duration::from_nanos(ticks * 1_000_000_000 / clock_ticks())
+    large_record(&bytes(oid, records.size, records.text))
 }
 
 /// The sum in seconds and the count of `zoe_load_latency_seconds` of the
 /// admin port at `admin`.
 fn load_latency(admin: SocketAddr) -> (f64, f64) {
-    let mut stream = TcpStream::connect(admin).unwrap();
-    write!(
-        stream,
-        "GET /metrics HTTP/1.1\r\nHost: zoe\r\nConnection: close\r\n\r\n"
-    )
-    .unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
+    let text = metrics(admin);
     let value = |name: &str| {
-        response
-            .lines()
+        text.lines()
             .find(|line| line.starts_with(name))
             .and_then(|line| line.rsplit_once(' '))
             .map_or(0.0, |(_, value)| value.parse().unwrap())

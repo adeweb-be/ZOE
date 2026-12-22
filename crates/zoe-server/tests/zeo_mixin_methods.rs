@@ -16,11 +16,9 @@
 mod common;
 
 use common::{
-    Conn, Fault, Server, Value, begin, commit, fresh_dir, load, new_oids, p64, record, u64_of,
+    CONFLICT_ERROR, Conn, Fault, POS_KEY_ERROR, Server, Value, begin, commit, fresh_dir, load,
+    new_oids, p64, record, u64_of,
 };
-
-const POS_KEY_ERROR: &str = "ZODB.POSException.POSKeyError";
-const CONFLICT_ERROR: &str = "ZODB.POSException.ConflictError";
 
 /// Commit one transaction that stores `data` for `oid` with a nil serial,
 /// as a stock client sends a store of ZODB's mixins. Return the tid of the

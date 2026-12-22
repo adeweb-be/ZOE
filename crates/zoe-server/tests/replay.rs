@@ -10,8 +10,7 @@
 //! holds no pickle byte. The base keeps its bytes. An unknown id exits with
 //! 1 and makes no fork.
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,6 +20,8 @@ use zoe_core::{Oid, Tid};
 
 mod common;
 
+use common::files::files;
+use common::keys::base64;
 use common::{Server, Value, assert_exit, begin, commit, fresh_dir, p64, record, s, zoe};
 
 /// The class of the records of `common::record`.
@@ -28,23 +29,6 @@ const MAPPING: &str = "persistent.mapping.PersistentMapping";
 
 /// The key of the read set in the transaction extension.
 const READ_SET: &str = "zoe.read_set";
-
-/// Return every file under `dir` with its bytes.
-fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    let mut found = BTreeMap::new();
-    let mut todo = vec![dir.to_path_buf()];
-    while let Some(next) = todo.pop() {
-        for entry in std::fs::read_dir(&next).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                todo.push(path);
-            } else {
-                found.insert(path.clone(), std::fs::read(&path).unwrap());
-            }
-        }
-    }
-    found
-}
 
 /// Return the records of the conflict log `path`.
 fn records(path: &Path) -> Vec<Json> {
@@ -77,26 +61,6 @@ fn extension(bytes: &[u8]) -> Vec<u8> {
     let map = Value::Map(vec![(Value::from(READ_SET), Value::Binary(bytes.to_vec()))]);
     let mut out = Vec::new();
     rmpv::encode::write_value(&mut out, &map).unwrap();
-    out
-}
-
-/// Return the standard base64 of `bytes`, with its padding.
-fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let n = chunk
-            .iter()
-            .enumerate()
-            .fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(ALPHABET[(n >> (18 - 6 * i)) as usize & 63] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
     out
 }
 

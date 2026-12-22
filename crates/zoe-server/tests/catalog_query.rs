@@ -11,24 +11,27 @@
 //! a test hook can hold the apply of the mirror.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use zoe_catalog::testing::{self, CatalogModel, IndexKind};
-use zoe_catalog::value::Val;
+use zoe_catalog::testing::{self, CatalogModel};
 use zoe_server::serve::{ServeOptions, Server, StorageOptions};
 
+#[path = "common/catalog.rs"]
+mod catalog;
 mod common;
 
-use common::{Conn, Fault, Value, fresh_dir, open_store, p64, u64_of};
+use catalog::{
+    Hold, QUERY as DECLARED, TYPES, add_item, answer, get, kv_delete, kv_set, map, of_type,
+    options, plan_of as plan, query, rids_of_type, s,
+};
+use common::admin::{metrics, sample};
+use common::{Conn, Value, fresh_dir, open_store, p64, u64_of};
 
 /// The longest wait of a test for the server.
 const WAIT: Duration = Duration::from_secs(30);
-
-const TYPES: [&str; 3] = ["Document", "Folder", "News Item"];
 
 /// A catalog of `n` entries whose objects take oids from `first_oid`: a
 /// FieldIndex `portal_type`, a BooleanIndex `is_folderish` and the column
@@ -43,16 +46,8 @@ struct Catalog {
 
 impl Catalog {
     fn new(first_oid: u64, n: usize, shift: usize) -> Catalog {
-        let model = CatalogModel::new(
-            first_oid,
-            &[
-                ("portal_type", IndexKind::Field),
-                ("is_folderish", IndexKind::Boolean),
-            ],
-            &["getId"],
-        );
         let mut catalog = Catalog {
-            model,
+            model: catalog::model(first_oid),
             types: HashMap::new(),
             shift,
         };
@@ -67,15 +62,7 @@ impl Catalog {
         let rid = 1000 + 2 * i as i32;
         let kind = TYPES[(i + self.shift) % 3];
         self.types.insert(rid, kind);
-        self.model.catalog(
-            rid,
-            &format!("/site/item-{i}"),
-            &[
-                ("portal_type", Val::Str(kind.into())),
-                ("is_folderish", Val::Bool(i.is_multiple_of(2))),
-                ("getId", Val::Str(format!("item-{i}").into())),
-            ],
-        );
+        add_item(&mut self.model, i as i32, kind);
     }
 
     fn oid(&self) -> u64 {
@@ -84,14 +71,7 @@ impl Catalog {
 
     /// The rids of the entries of the type `kind`, in ascending order.
     fn rids(&self, kind: &str) -> Vec<i32> {
-        let mut rids: Vec<i32> = self
-            .types
-            .iter()
-            .filter(|(_, t)| **t == kind)
-            .map(|(r, _)| *r)
-            .collect();
-        rids.sort_unstable();
-        rids
+        rids_of_type(&self.types, kind)
     }
 }
 
@@ -108,86 +88,10 @@ fn prepare(path: &Path, catalogs: &mut [&mut Catalog]) -> u64 {
     testing::commit(&store, &records, &keys, &[]).unwrap()
 }
 
-fn s(text: &str) -> Value {
-    Value::from(text)
-}
-
-fn map(items: Vec<(&str, Value)>) -> Value {
-    Value::Map(items.into_iter().map(|(k, v)| (s(k), v)).collect())
-}
-
-/// The plan of one clause, without sort and without rows.
-fn plan(clause: Value) -> Value {
-    map(vec![
-        ("c", Value::Array(vec![clause])),
-        ("s", Value::Array(vec![])),
-        ("l", Value::Nil),
-        ("bs", Value::from(0)),
-        ("bz", Value::Nil),
-        ("cols", Value::Nil),
-        ("rn", Value::from(0)),
-    ])
-}
-
-/// The plan `portal_type == kind`.
-fn of_type(kind: &str) -> Value {
-    plan(map(vec![
-        ("k", s("v")),
-        ("i", s("portal_type")),
-        ("q", Value::Array(vec![s(kind)])),
-        ("and", Value::Boolean(false)),
-        ("r", Value::Nil),
-        ("not", Value::Array(vec![])),
-    ]))
-}
-
 /// Connect to `addr` and register with the storage `name`, declaring
 /// `extensions`.
 fn client(addr: SocketAddr, name: &str, read_only: bool, extensions: &[&str]) -> Conn {
-    let mut conn = Conn::open(addr);
-    conn.call(
-        "register",
-        vec![
-            s(name),
-            Value::Boolean(read_only),
-            Value::Array(extensions.iter().map(|e| s(e)).collect()),
-        ],
-    )
-    .unwrap();
-    conn
-}
-
-/// Call `catalog_query` with a nil overlay.
-fn query(conn: &mut Conn, catalog: u64, tid: u64, plan: &Value) -> Result<Value, Fault> {
-    conn.call(
-        "catalog_query",
-        vec![p64(catalog), p64(tid), plan.clone(), Value::Nil],
-    )
-}
-
-fn get<'a>(reply: &'a Value, key: &str) -> Option<&'a Value> {
-    reply
-        .as_map()
-        .expect("a reply is a map")
-        .iter()
-        .find(|(k, _)| k.as_str() == Some(key))
-        .map(|(_, v)| v)
-}
-
-/// The rids of a native reply, or the reason of a fallback.
-fn answer(reply: &Value) -> Result<Vec<i32>, String> {
-    if let Some(reason) = get(reply, "f") {
-        return Err(reason.as_str().unwrap().to_owned());
-    }
-    let Some(Value::Binary(bytes)) = get(reply, "r") else {
-        panic!("a reply without r: {reply:?}");
-    };
-    Ok(bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| i32::from_be_bytes(*c))
-        .collect())
+    Conn::open_with(addr, name, read_only, extensions)
 }
 
 /// Query until the reply is not `not_registered` or `not_ready`, at most
@@ -234,36 +138,10 @@ fn commit(
     register: &[[u8; 8]],
     unregister: &[[u8; 8]],
 ) -> u64 {
-    let id = Value::from(1);
-    common::begin(conn, 1);
-    for (oid, data) in records {
-        let serial = serials.get(oid).copied().unwrap_or(0);
-        conn.send_async(
-            "storea",
-            vec![
-                p64(*oid),
-                p64(serial),
-                Value::Binary(data.clone()),
-                id.clone(),
-            ],
-        );
-    }
-    let namespace =
-        |key: &[u8; 8]| vec![s("durable"), s("zoe.catalog"), Value::Binary(key.to_vec())];
-    for key in register {
-        let mut args = namespace(key);
-        args.extend([Value::Binary(Vec::new()), Value::Nil]);
-        conn.send_async("kv_set", args);
-    }
-    for key in unregister {
-        conn.send_async("kv_delete", namespace(key));
-    }
-    conn.call("vote", vec![id.clone()]).unwrap();
-    let tid = u64_of(&conn.call("tpc_finish", vec![id]).unwrap());
-    for (oid, _) in records {
-        serials.insert(*oid, tid);
-    }
-    tid
+    let namespace = "zoe.catalog";
+    let set = register.iter().map(|key| kv_set(namespace, key, b""));
+    let delete = unregister.iter().map(|key| kv_delete(namespace, key));
+    catalog::commit(conn, serials, records, set.chain(delete).collect())
 }
 
 /// The serials of the records of a store that `prepare` wrote at `tid`.
@@ -271,36 +149,11 @@ fn serials_of(records: &[(u64, Vec<u8>)], tid: u64) -> HashMap<u64, u64> {
     records.iter().map(|(oid, _)| (*oid, tid)).collect()
 }
 
-/// The text of `GET /metrics` on the admin port `admin`.
-fn metrics(admin: SocketAddr) -> String {
-    let mut stream = TcpStream::connect(admin).unwrap();
-    stream
-        .write_all(b"GET /metrics HTTP/1.1\r\nHost: zoe\r\nConnection: close\r\n\r\n")
-        .unwrap();
-    let mut text = String::new();
-    stream.read_to_string(&mut text).unwrap();
-    text
-}
-
-/// The value of the sample `name{labels}` of `/metrics`.
-fn sample(admin: SocketAddr, name: &str, labels: &str) -> Option<f64> {
-    let prefix = format!("{name}{{{labels}}} ");
-    metrics(admin)
-        .lines()
-        .find_map(|line| line.strip_prefix(&prefix).map(|v| v.parse().unwrap()))
-}
-
 /// The labels of the gauges of the mirror of `catalog` in the storage
 /// `name`.
 fn mirror(name: &str, catalog: u64) -> String {
     format!("storage=\"{name}\",catalog=\"{catalog:016x}\"")
 }
-
-fn options(path: &Path) -> ServeOptions {
-    ServeOptions::new(path).admin_listen(SocketAddr::from(([127, 0, 0, 1], 0)))
-}
-
-const DECLARED: &[&str] = &["kv", "catalog_query"];
 
 #[test]
 fn the_server_builds_a_registered_catalog_after_its_open() {
@@ -445,24 +298,6 @@ fn a_client_gets_an_answer_at_the_tid_of_each_invalidation_within_catalog_wait()
 fn prepare_records(path: &Path, records: &[(u64, Vec<u8>)], key: [u8; 8]) -> u64 {
     let store = open_store(path);
     testing::commit(&store, records, &[key], &[]).unwrap()
-}
-
-/// A hook that holds the apply of the mirror while it is on.
-#[derive(Clone, Default)]
-struct Hold(Arc<(Mutex<bool>, Condvar)>);
-
-impl Hold {
-    fn set(&self, on: bool) {
-        *self.0.0.lock().unwrap() = on;
-        self.0.1.notify_all();
-    }
-
-    fn wait(&self) {
-        let mut held = self.0.0.lock().unwrap();
-        while *held {
-            held = self.0.1.wait(held).unwrap();
-        }
-    }
 }
 
 #[test]

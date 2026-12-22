@@ -17,10 +17,10 @@
 //! such a dump.
 
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use zoe_core::crypt::{SealedDumpReader, WrappingKey};
-use zoe_core::{DeltaVectors, Oid, Options, Passage, Store, Tid, VectorEncoding};
+use zoe_core::{DeltaVectors, Passage, Store, Tid, VectorEncoding};
 
 mod common;
 
@@ -29,46 +29,21 @@ mod common;
 #[path = "../../zoe-vectors/tests/watch/mod.rs"]
 mod watch;
 
-use common::{assert_exit, fresh_dir, open_store, s, spawn_lock, zoe};
+use common::commands::{backup, dump_files, verify_backup as verify};
+use common::deltas::{CATALOG, INDEX, ROOT, SECRET, snapshot};
+use common::records::references as record;
+use common::streams::streams;
+use common::{assert_exit, fresh_dir, keys, open_store, s, zoe};
 use watch::watchdog;
 
-const ROOT: Oid = Oid(0);
-const CATALOG: Oid = Oid(1);
-const INDEX: &str = "SearchableText";
 const MODEL: &str = "model-a";
 const OTHER_MODEL: &str = "model-b";
-
-/// The words of each text. No output may hold them.
-const SECRET: &str = "confidential-words";
 
 /// A component of each vector. No output may hold its digits.
 const COMPONENT: f32 = 0.123_456_78;
 
 /// The bytes of the wrapping key of the encrypted stores.
 const KEY: [u8; 32] = [0x5a; 32];
-
-/// Return a record of class `m.C` whose state is a dict that holds a
-/// reference to each oid of `refs`.
-fn record(refs: &[Oid]) -> Vec<u8> {
-    let mut p = b"\x80\x03cm\nC\nq\x00.\x80\x03}".to_vec();
-    if !refs.is_empty() {
-        p.push(b'(');
-        for (i, oid) in refs.iter().enumerate() {
-            p.extend_from_slice(b"K");
-            p.push(u8::try_from(i).unwrap());
-            p.extend_from_slice(b"C\x08");
-            p.extend_from_slice(&oid.0.to_be_bytes());
-            p.extend_from_slice(b"h\x00\x86Q");
-        }
-        p.push(b'u');
-    }
-    p.push(b'.');
-    p
-}
-
-fn snapshot(store: &Store) -> Tid {
-    Tid(store.last_transaction().0 + 1)
-}
 
 /// The text of `rid` in its version `n`.
 fn text(rid: i32, n: u32) -> String {
@@ -154,33 +129,12 @@ fn count(models: &[DeltaVectors]) -> usize {
     models.iter().map(|model| model.rows.len()).sum()
 }
 
-fn backup(source: &Path, dumps: &Path, what: &str) {
-    assert_exit(
-        &zoe(&["backup", "--path", s(source), "--to", s(dumps)], &[]),
-        0,
-        what,
-    );
-}
-
 fn restore(dumps: &Path, target: &Path, key: Option<&Path>) -> std::process::Output {
     let mut args = vec!["restore", "--from", s(dumps), "--path", s(target)];
     if let Some(key) = key {
         args.extend(["--encryption-key-file", s(key)]);
     }
     zoe(&args, &[])
-}
-
-fn verify(source: &Path, dumps: &Path) -> std::process::Output {
-    zoe(&["verify", "--path", s(source), "--backup", s(dumps)], &[])
-}
-
-/// The text of both streams of `output`.
-fn streams(output: &std::process::Output) -> String {
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )
 }
 
 /// Check that `all` holds no text and no component.
@@ -192,17 +146,6 @@ fn assert_no_content(all: &str) {
     );
 }
 
-/// The dump files of `dir`, in order.
-fn dump_files(dir: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "zoedump"))
-        .collect();
-    files.sort();
-    files
-}
-
 /// Write the key file of `KEY` into `path`: 64 hexadecimal digits.
 fn write_key(path: &Path) {
     let hex: String = KEY.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -211,12 +154,7 @@ fn write_key(path: &Path) {
 
 /// Open the encrypted store in `dir` under `KEY`, or make a new one there.
 fn open_encrypted(dir: &Path) -> Store {
-    let _spawn = spawn_lock();
-    let options = Options {
-        encryption_key: Some(WrappingKey::from_bytes(KEY)),
-        ..Options::default()
-    };
-    Store::open_with(dir, options).unwrap()
+    keys::open_encrypted(dir, &WrappingKey::from_bytes(KEY))
 }
 
 /// The deltas of the texts of `store` at each tid.

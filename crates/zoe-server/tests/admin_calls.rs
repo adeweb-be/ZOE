@@ -33,7 +33,7 @@ use std::path::Path;
 use std::process::Output;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::Value as Json;
 use zoe_core::{Oid, testing};
@@ -43,8 +43,11 @@ use zoe_server::serve::{ServeOptions, Server, StorageOptions};
 
 mod common;
 
+use common::admin::{self, json_of, repr};
+use common::streams::text;
 use common::{
-    Conn, Value, assert_exit, commit, fresh_dir, new_oids, p64, record, spawn_lock, u64_of, zoe,
+    Conn, Value, assert_exit, begin_with, commit, finish, fresh_dir, new_oids, p64, record,
+    spawn_lock, stage, u64_of, wait_until, zoe,
 };
 
 /// The longest wait of a test for the server.
@@ -71,20 +74,7 @@ fn start(name: &str, path: &Path) -> Server {
 /// Send `GET target` to the admin port. Return the status, the head and
 /// the body of the reply.
 fn get(admin: SocketAddr, target: &str) -> (u16, String, String) {
-    let mut stream = TcpStream::connect_timeout(&admin, WAIT).unwrap();
-    stream.set_read_timeout(Some(WAIT)).unwrap();
-    write!(
-        stream,
-        "GET {target} HTTP/1.1\r\nHost: zoe\r\nConnection: close\r\n\r\n"
-    )
-    .unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
-    let (head, body) = response
-        .split_once("\r\n\r\n")
-        .unwrap_or_else(|| panic!("no reply to GET {target}: {response:?}"));
-    let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
-    (status, head.to_owned(), body.to_owned())
+    admin::request(admin, "GET", target)
 }
 
 /// Send `GET target` to the admin port, and return the JSON object of a
@@ -93,13 +83,8 @@ fn get(admin: SocketAddr, target: &str) -> (u16, String, String) {
 fn read(admin: SocketAddr, target: &str) -> Json {
     let (status, head, body) = get(admin, target);
     assert_eq!(status, 200, "{target}: {head}\n{body}");
-    assert!(
-        head.lines()
-            .any(|line| line.eq_ignore_ascii_case("content-type: application/json")),
-        "{head}"
-    );
     assert_private(&body);
-    serde_json::from_str(&body).unwrap_or_else(|error| panic!("{error}: {body:?}"))
+    json_of(&head, &body)
 }
 
 /// Check that `text` holds none of the texts of the transactions of the
@@ -155,24 +140,6 @@ fn state(client: &Json) -> Option<&str> {
     }
 }
 
-/// Wait until `done` is true. Check it again after each pause of 10 ms,
-/// for at most `WAIT`.
-fn wait_until(what: &str, done: impl Fn() -> bool) {
-    let started = Instant::now();
-    while !done() {
-        assert!(started.elapsed() < WAIT, "{what}: not within {WAIT:?}");
-        thread::sleep(Duration::from_millis(10));
-    }
-}
-
-/// Return `n` in ZODB form.
-fn repr(n: u64) -> String {
-    let bytes = n.to_be_bytes();
-    let first = bytes.iter().position(|&byte| byte != 0).unwrap_or(7);
-    let digits: String = bytes[first..].iter().map(|b| format!("{b:02x}")).collect();
-    format!("0x{digits}")
-}
-
 /// Open a connection to `addr`, register it with `storage` and give it
 /// the label `label`. A call with a reply follows the label, so the label
 /// holds when the call returns.
@@ -187,31 +154,14 @@ fn connect(addr: SocketAddr, storage: &str, label: &str) -> Conn {
 /// Begin the transaction `txn` with the user, the description and the
 /// extension of the tests.
 fn begin(conn: &mut Conn, txn: i64) {
-    conn.send_async(
-        "tpc_begin",
-        vec![
-            Value::from(txn),
-            Value::Binary(USER.to_vec()),
-            Value::Binary(DESCRIPTION.to_vec()),
-            Value::Map(vec![(Value::from("note"), Value::from(EXTENSION))]),
-            Value::Nil,
-            Value::from(" "),
-        ],
-    );
+    let extension = vec![(Value::from("note"), Value::from(EXTENSION))];
+    begin_with(conn, txn, USER, DESCRIPTION, extension);
 }
 
 /// Stage a record of the pickle of the tests for `oid` over `serial` in
 /// the transaction `txn`.
 fn store(conn: &mut Conn, txn: i64, oid: u64, serial: u64) {
-    conn.send_async(
-        "storea",
-        vec![
-            p64(oid),
-            p64(serial),
-            Value::Binary(record(PICKLE)),
-            Value::from(txn),
-        ],
-    );
+    stage(conn, txn, oid, serial, record(PICKLE));
 }
 
 /// Commit a new object through `conn`. Return its oid and its serial.
@@ -219,9 +169,7 @@ fn create(conn: &mut Conn, txn: i64) -> (u64, u64) {
     let oid = new_oids(conn, 1)[0];
     begin(conn, txn);
     store(conn, txn, oid, 0);
-    conn.call("vote", vec![Value::from(txn)]).unwrap();
-    let tid = conn.call("tpc_finish", vec![Value::from(txn)]).unwrap();
-    (oid, u64_of(&tid))
+    (oid, finish(conn, txn).unwrap())
 }
 
 #[test]
@@ -490,11 +438,6 @@ fn a_read_held_in_the_middle_of_its_walk_delays_no_commit() {
     server.stop();
 }
 
-/// Return the text of a stream of a command.
-fn text(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
-}
-
 /// Return the JSON object that `zoe admin` printed on stdout, after a
 /// check of its text: no user, description, extension or pickle bytes.
 fn printed(output: &Output) -> Json {
@@ -717,16 +660,7 @@ fn modes(reply: &Json) -> Vec<(String, String)> {
 /// extension `server_writes`: its vote may write records that it did not
 /// store (ADR 0049).
 fn connect_writing(addr: SocketAddr, storage: &str, label: &str) -> Conn {
-    let mut conn = Conn::open(addr);
-    conn.call(
-        "register",
-        vec![
-            Value::from(storage),
-            Value::Boolean(false),
-            Value::Array(vec![Value::from("server_writes")]),
-        ],
-    )
-    .unwrap();
+    let mut conn = Conn::open_with(addr, storage, false, &["server_writes"]);
     conn.send_async("set_client_label", vec![Value::from(label)]);
     conn.call("lastTransaction", vec![]).unwrap();
     conn

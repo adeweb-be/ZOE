@@ -7,12 +7,11 @@
 
 mod common;
 
-use std::path::Path;
-
-use serde_json::{Value as Json, json};
 use zoe_core::{Oid, Store, Tid};
 use zoe_loupe::{Error, Folder, Server, Settings, Source};
 
+use common::files::copy_dir;
+use common::loupe::json;
 use common::{Server as Serve, fresh_dir, record, spawn_lock};
 
 /// Commit a new revision of the root over `serial`, with `value` in its
@@ -27,29 +26,6 @@ fn commit(store: &Store, user: &str, serial: Tid, value: &[u8], keep: bool) -> T
     }
     txn.vote().unwrap();
     txn.finish().unwrap()
-}
-
-/// Copy the directory `from` and everything in it to `to`.
-fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_dir(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), &target).unwrap();
-        }
-    }
-}
-
-/// The JSON of an answer of Loupe. An error gives its text, so errors
-/// compare too.
-fn json<T: serde::Serialize>(answer: zoe_loupe::Result<T>) -> Json {
-    match answer {
-        Ok(value) => serde_json::to_value(value).unwrap(),
-        Err(error) => json!({ "error": error.to_string() }),
-    }
 }
 
 #[test]

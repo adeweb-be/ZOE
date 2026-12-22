@@ -32,9 +32,11 @@ use parquet::basic::{LogicalType, Repetition, TimeUnit, Type as Physical};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::record::Field;
 use zoe_core::{Oid, Options, Store, Tid};
+use zoe_pickle::testing;
 
 mod common;
 
+use common::files::files as files_of;
 use common::{assert_exit, fresh_dir, open_store, s, spawn_lock, zoe};
 
 const ITEM: &str = "fixture.items.Item";
@@ -100,10 +102,7 @@ fn float(value: f64) -> V {
 }
 
 fn text(value: &str) -> V {
-    let mut out = b"X".to_vec();
-    out.extend_from_slice(&(value.len() as u32).to_le_bytes());
-    out.extend_from_slice(value.as_bytes());
-    V(out)
+    V(testing::text(value))
 }
 
 fn bytes(value: &[u8]) -> V {
@@ -350,25 +349,6 @@ fn export(store: &Path, file: &Path, extra: &[&str]) -> std::process::Output {
     args.extend(NAMED);
     args.extend(extra);
     zoe(&args, &[])
-}
-
-/// Return each file under `dir` with its bytes, in path order.
-fn files_of(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
-    let mut files = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(path) = stack.pop() {
-        for entry in std::fs::read_dir(&path).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                stack.push(path);
-            } else {
-                let bytes = std::fs::read(&path).unwrap();
-                files.push((path, bytes));
-            }
-        }
-    }
-    files.sort();
-    files
 }
 
 fn contains(haystack: &[u8], needle: &str) -> bool {

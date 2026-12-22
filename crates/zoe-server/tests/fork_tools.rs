@@ -18,7 +18,6 @@
 //!   with 1 and names the base.
 //! - No command changes a byte of the base.
 
-use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -28,9 +27,10 @@ use zoe_core::{Oid, Store, Tid, ZoeError};
 
 mod common;
 
+use common::files::files;
+use common::records::BLOB_RECORD as BLOB_PICKLE;
+use common::streams::texts;
 use common::{assert_exit, fresh_dir, open_store, record, s, zoe};
-
-const BLOB_PICKLE: &[u8] = b"\x80\x03cZODB.blob\nBlob\nq\x00.\x80\x03N.";
 
 /// The root: a pickle that refers to each oid of `refs`.
 fn root(refs: &[Oid]) -> Vec<u8> {
@@ -63,31 +63,6 @@ fn commit(store: &Store, records: &[(Oid, Vec<u8>)], blob: Option<(Oid, &[u8])>)
     }
     txn.vote().unwrap();
     txn.finish().unwrap()
-}
-
-/// Return the bytes of each file under `dir`, by path.
-fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    let mut found = BTreeMap::new();
-    let mut todo = vec![dir.to_path_buf()];
-    while let Some(next) = todo.pop() {
-        for entry in std::fs::read_dir(&next).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                todo.push(path);
-            } else {
-                found.insert(path.clone(), std::fs::read(&path).unwrap());
-            }
-        }
-    }
-    found
-}
-
-/// Return the text of stdout and of stderr of `output`.
-fn texts(output: &std::process::Output) -> (String, String) {
-    (
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
 }
 
 /// The current record of each oid of `oids` in the store in `dir`, and

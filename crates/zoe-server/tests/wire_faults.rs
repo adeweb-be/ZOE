@@ -9,12 +9,12 @@
 //! `--client-queue-size` messages (`ZOE_CLIENT_QUEUE_SIZE`, 1,000 by
 //! default) wait for it, and the other clients do not notice.
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 mod common;
 
+use common::admin::metrics;
 use common::{
     Conn, MAX, Server, Value, begin, commit, fresh_dir, load, new_oids, p64, record, s, u64_of,
 };
@@ -34,19 +34,7 @@ fn commit_promptly(server: &Server, oid: u64, serial: u64) -> u64 {
 /// The value of `zoe_clients_connected` on the admin port `admin`: the
 /// connections that registered.
 fn clients_connected(admin: SocketAddr) -> f64 {
-    let mut stream = TcpStream::connect_timeout(&admin, Duration::from_secs(10)).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    write!(
-        stream,
-        "GET /metrics HTTP/1.1\r\nHost: zoe\r\nConnection: close\r\n\r\n"
-    )
-    .unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
-    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-    response
+    metrics(admin)
         .lines()
         .filter(|line| line.split('{').next() == Some("zoe_clients_connected"))
         .map(|line| line.rsplit_once(' ').unwrap().1.parse::<f64>().unwrap())
