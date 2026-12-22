@@ -31,6 +31,11 @@ This directory holds the reference baseline: a harness that runs [zodbshootout](
 | `just bench vectors prepare` | the fixtures of the retrieval benchmark: downloads the model of the runs and the stand-in set into `target/bench/vectors`, loads the set as the documents of a synthetic site with `ZoeTextIndex` and the policy of the vectors, gives a copy of the B5 fixture `small` the same profiles, and embeds both (see [The retrieval benchmark of the vectors](#the-retrieval-benchmark-of-the-vectors)) |
 | `just bench vectors` | prepares the fixtures that are missing, then runs `agree` (G2 of ADR 0073), `lag` (G4) and `asof` (G5) through `zoe serve`; `just bench vectors SCENARIO` runs one of them |
 | `just bench pack` | `zoe-bench pack`: the p50 and the p99 of the reads and of the commits during a full pack and during a pack in steps, on a store of its own (F26); writes `target/bench/zoe-bench/pack-<started>.json` (see [The pack benchmark](#the-pack-benchmark)) |
+| `just bench load` | `zoe-bench load`: clients against `zoe serve` on a new store; gives the throughput, the latency of `loadBefore` and the contention, and writes `target/bench/zoe-bench/load-<started>.json` |
+| `just bench saturate` | `zoe-bench saturate`: adds clients step by step until the p99 of `loadBefore` passes a ceiling, on `zoe serve` with a new store; writes `target/bench/zoe-bench/saturate-<started>.json` |
+| `just bench replay RUN` | the log replay (B6): the transactions of a B5 run that kept its store, at 1x, 4x and 16x against ZEO and against `zoe serve`, with the conflicts of each stack; writes `target/bench/replay/<started>.json` (see [The log replay](#the-log-replay)) |
+| `just bench replay report FILE` | the rows of a result of the log replay and its ratio |
+| `just bench replay conflicts` | the stand-in of G6 (ADR 0068): a B5 run with the conflict log, then `zoe replay --conflict` for each record |
 | `just bench showcase` | the publishable set in one command: the builds, B5 on `small` and `medium`, a B5 summary per fixture, the native gate and the client benchmark on CPython 3.13 and 3.14t; writes `target/bench/showcase/<started>/` (see [The showcase](#the-showcase)) |
 | `just bench showcase --plan` | each run of the set with its estimate; runs nothing |
 
