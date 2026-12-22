@@ -30,26 +30,13 @@ use zoe_catalog::{Config, Hooks, Mirrors, Opener, Reads, Wire};
 use zoe_core::testing::{TempDir, fresh_dir};
 use zoe_core::{Oid, Store, Tid};
 
-const WAIT: Duration = Duration::from_secs(30);
+mod common;
 
-/// The oid of the catalog object of the tests without a mirror.
-const CATALOG: u64 = 0x100;
-
-fn s(v: &str) -> Wire {
-    Wire::Str(v.into())
-}
-
-fn map(items: Vec<(&str, Wire)>) -> Wire {
-    Wire::Map(items.into_iter().map(|(k, v)| (s(k), v)).collect())
-}
-
-fn strs(words: &[&str]) -> Wire {
-    Wire::Array(words.iter().map(|w| s(w)).collect())
-}
-
-fn atom(words: &[&str]) -> Wire {
-    map(vec![("n", s("atom")), ("w", strs(words))])
-}
+use common::mirrors::{mirrors, opener};
+use common::text::{
+    CATALOG, WAIT, atom, clause_of, clause_with, counted, field_clause, map, or, plan_clause,
+    ready_at, s, set, start, strs,
+};
 
 fn phrase(words: &[&str]) -> Wire {
     map(vec![("n", s("phrase")), ("w", strs(words))])
@@ -67,10 +54,6 @@ fn and(items: Vec<Wire>, nots: Vec<Wire>) -> Wire {
     ])
 }
 
-fn or(items: Vec<Wire>) -> Wire {
-    map(vec![("n", s("or")), ("items", Wire::Array(items))])
-}
-
 /// A staged text for `st`.
 fn staged(index: &str, rid: i32, text: Option<&str>) -> Wire {
     Wire::Array(vec![
@@ -79,31 +62,6 @@ fn staged(index: &str, rid: i32, text: Option<&str>) -> Wire {
         s("en"),
         text.map_or(Wire::Nil, s),
     ])
-}
-
-/// The text clause of `text_query` on `index` with `q`.
-fn clause_of(index: &str, q: Wire) -> Wire {
-    clause_with(index, q, vec![], vec![], Wire::Nil)
-}
-
-fn clause_with(index: &str, q: Wire, cl: Vec<&str>, st: Vec<Wire>, set: Wire) -> Wire {
-    map(vec![
-        ("i", s(index)),
-        ("q", q),
-        ("lg", Wire::Nil),
-        ("cl", strs(&cl)),
-        ("st", Wire::Array(st)),
-        ("set", set),
-    ])
-}
-
-/// The clause of a plan of `catalog_query`: the clause with `"k": "t"`.
-fn plan_clause(index: &str, q: Wire) -> Wire {
-    let Wire::Map(mut items) = clause_of(index, q) else {
-        unreachable!()
-    };
-    items.insert(0, (s("k"), s("t")));
-    Wire::Map(items)
 }
 
 /// The settings of the stock indexes of Plone: `SearchableText` with the
@@ -195,13 +153,7 @@ impl Site {
 
     /// Wait until the index holds the deltas up to `tid`.
     fn ready_at(&self, tid: u64) {
-        let texts = self.mirrors.texts().expect("the text indexes");
-        assert!(
-            texts.wait_for(self.catalog, WAIT, |c| c
-                .is_some_and(|c| c.ready && c.tid >= tid)),
-            "the index reaches {tid:#x}: {:?}",
-            texts.counts()
-        );
+        ready_at(&self.mirrors, self.catalog, tid, WAIT);
     }
 
     /// `text_query` at the exclusive tid `tid`.
@@ -253,8 +205,6 @@ impl Site {
     /// `rebase_rows` rows of overrides.
     fn restart_rebasing(&mut self, rebase_rows: usize) {
         self.mirrors.stop();
-        let weak = Arc::downgrade(&self.store);
-        let open: Opener = Arc::new(move || weak.upgrade().map(|s| s as Arc<dyn Reads>));
         let config = Config {
             rebase_rows,
             text: TextConfig {
@@ -263,7 +213,7 @@ impl Site {
             },
             ..Config::default()
         };
-        self.mirrors = Mirrors::start(open, self.store.last_transaction().0, config);
+        self.mirrors = mirrors(&self.store, config);
     }
 
     /// Stop the mirrors, then start them again with the hand-offs up to
@@ -271,8 +221,6 @@ impl Site {
     /// hands it one.
     fn restart_at(&mut self, hooks: Hooks, published: u64) {
         self.mirrors.stop();
-        let weak = Arc::downgrade(&self.store);
-        let open: Opener = Arc::new(move || weak.upgrade().map(|s| s as Arc<dyn Reads>));
         let config = Config {
             wait: Duration::from_secs(1),
             hooks,
@@ -282,7 +230,7 @@ impl Site {
             },
             ..Config::default()
         };
-        self.mirrors = Mirrors::start(open, published, config);
+        self.mirrors = Mirrors::start(opener(&self.store), published, config);
     }
 
     fn text_dir(&self) -> PathBuf {
@@ -290,31 +238,6 @@ impl Site {
             .path()
             .join("text")
             .join(format!("{:016x}", self.catalog))
-    }
-}
-
-/// Start the mirrors of `store`, with its text indexes in `dir`.
-fn start(store: &Arc<Store>, dir: &Path, read_only: bool, wait: Duration, hooks: Hooks) -> Mirrors {
-    let weak = Arc::downgrade(store);
-    let open: Opener = Arc::new(move || weak.upgrade().map(|s| s as Arc<dyn Reads>));
-    let config = Config {
-        wait,
-        hooks,
-        text: TextConfig {
-            dir: Some(dir.to_owned()),
-            read_only,
-        },
-        ..Config::default()
-    };
-    Mirrors::start(open, store.last_transaction().0, config)
-}
-
-fn set<'a>(index: &'a str, rid: i32, text: &'a str) -> TextOp<'a> {
-    TextOp::Set {
-        index,
-        rid,
-        language: "en",
-        text,
     }
 }
 
@@ -1142,18 +1065,6 @@ fn sorted_plan(
     ])
 }
 
-/// A clause on the FieldIndex `index` with the keys `keys`.
-fn field_clause(index: &str, keys: Vec<Wire>) -> Wire {
-    map(vec![
-        ("k", s("v")),
-        ("i", s(index)),
-        ("q", Wire::Array(keys)),
-        ("and", Wire::Bool(false)),
-        ("r", Wire::Nil),
-        ("not", Wire::Array(vec![])),
-    ])
-}
-
 fn bin_ints(wire: &Wire) -> Vec<i32> {
     match wire {
         Wire::Bin(b) => b
@@ -1831,14 +1742,7 @@ fn a_text_index_caps_a_pack_at_its_tid() {
 
 /// Count the rebuilds of the text indexes.
 fn counting() -> (Arc<AtomicUsize>, Hooks) {
-    let builds = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&builds);
-    let hooks = Hooks {
-        before_text_build: Some(Arc::new(move |_| {
-            counter.fetch_add(1, Ordering::SeqCst);
-        })),
-        ..Hooks::default()
-    };
+    let (hooks, builds) = counted();
     (builds, hooks)
 }
 

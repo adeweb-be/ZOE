@@ -8,230 +8,24 @@
 //! the mirror. `tests/data/path.py` writes it.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde_json::Value as Json;
 use zoe_catalog::build::build;
 use zoe_catalog::query::View;
 use zoe_catalog::testing::{
-    self, CatalogModel, II, II_SET, IO, IndexKind, Item, OI, OO, PathOids, TreeRecord,
-    bucket_record, extended_path_index_record, index_record, length_record, tree_record,
+    CatalogModel, IndexKind, PathOids, extended_path_index_record, index_record, length_record,
 };
 use zoe_catalog::value::Val;
-use zoe_catalog::{
-    Config, Mirrors, Opener, Plan, PlanError, Reads, Reason, Reply, Wire, decode_plan,
-};
+use zoe_catalog::{Config, Mirrors, Plan, PlanError, Reason, decode_plan};
 use zoe_core::Store;
-use zoe_core::vfs::MemVfs;
-use zoe_pickle::btrees::{self, TreeState};
-use zoe_pickle::python::{Heap, Object, Value};
+use zoe_pickle::python::Value;
 
-const WAIT: Duration = Duration::from_secs(20);
+mod common;
 
-fn data(name: &str) -> Json {
-    let path = format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"));
-    let text = std::fs::read_to_string(path).expect("the test data");
-    serde_json::from_str(&text).expect("JSON")
-}
-
-fn hex(text: &str) -> Vec<u8> {
-    (0..text.len() / 2)
-        .map(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).expect("hex"))
-        .collect()
-}
-
-fn records(json: &Json) -> Vec<(u64, Vec<u8>)> {
-    json.as_object()
-        .expect("records")
-        .iter()
-        .map(|(oid, data)| {
-            (
-                u64::from_str_radix(oid, 16).expect("an oid"),
-                hex(data.as_str().expect("hex")),
-            )
-        })
-        .collect()
-}
-
-fn wire(json: &Json) -> Wire {
-    match json {
-        Json::Null => Wire::Nil,
-        Json::Bool(b) => Wire::Bool(*b),
-        Json::Number(n) => match n.as_i64() {
-            Some(i) => Wire::Int(i),
-            None => Wire::Float(n.as_f64().expect("a number")),
-        },
-        Json::String(s) => Wire::Str(s.clone()),
-        Json::Array(items) => Wire::Array(items.iter().map(wire).collect()),
-        Json::Object(map) => Wire::Map(
-            map.iter()
-                .map(|(k, v)| (Wire::Str(k.clone()), wire(v)))
-                .collect(),
-        ),
-    }
-}
-
-fn plan(json: &Json) -> Plan {
-    decode_plan(&wire(json)).expect("a plan")
-}
-
-fn store() -> Arc<Store> {
-    Arc::new(Store::open_vfs(MemVfs::new()).expect("a store"))
-}
-
-fn mirrors(store: &Arc<Store>, config: Config) -> Mirrors {
-    let weak = Arc::downgrade(store);
-    let open: Opener = Arc::new(move || weak.upgrade().map(|s| s as Arc<dyn Reads>));
-    Mirrors::start(open, store.last_transaction().0, config)
-}
-
-fn commit(
-    store: &Store,
-    mirrors: Option<&Mirrors>,
-    records: &[(u64, Vec<u8>)],
-    keys: &[[u8; 8]],
-) -> u64 {
-    let tid = testing::commit(store, records, keys, &[]).expect("a commit");
-    if let Some(mirrors) = mirrors {
-        mirrors.committed(tid);
-    }
-    tid
-}
-
-fn ready_at(mirrors: &Mirrors, catalog: u64, tid: u64) -> bool {
-    mirrors.wait_for(catalog, WAIT, |s| {
-        s.is_some_and(|s| s.state == "ready" && s.applied >= Some(tid))
-    })
-}
-
-/// Checks a reply, or a refusal, against an answer of the test data.
-fn same_answer(got: &Result<Reply, Reason>, expected: &Json, what: &str) {
-    if let Some(reason) = expected["f"].as_str() {
-        assert_eq!(
-            got.as_ref().map_err(|r| r.name()).err(),
-            Some(reason),
-            "{what}: the refusal"
-        );
-        return;
-    }
-    let reply = got
-        .as_ref()
-        .unwrap_or_else(|r| panic!("{what}: refused with {}", r.name()));
-    let rids: Vec<i32> = expected["r"]
-        .as_array()
-        .expect("rids")
-        .iter()
-        .map(|r| r.as_i64().expect("a rid") as i32)
-        .collect();
-    assert_eq!(reply.rids, rids, "{what}: the rids");
-    assert_eq!(Some(reply.len), expected["n"].as_i64(), "{what}: len()");
-    assert_eq!(
-        Some(reply.actual),
-        expected["a"].as_i64(),
-        "{what}: actual_result_count"
-    );
-}
-
-/// The oid and the class of a persistent reference.
-fn reference(heap: &Heap, value: Value) -> (u64, String, String) {
-    let r = heap.reference(value).expect("a reference");
-    let oid = u64::from_be_bytes(r.oid.as_slice().try_into().unwrap());
-    let parts = heap.tuple(r.data).unwrap();
-    let (module, name) = heap.class(parts[1]).unwrap();
-    (oid, module.to_owned(), name.to_owned())
-}
-
-fn leak(text: String) -> &'static str {
-    Box::leak(text.into_boxed_str())
-}
-
-/// The items of a bucket state, or of the inline bucket of a tree.
-fn items(heap: &Heap, set: bool, state: Value) -> Vec<(Val, Item)> {
-    let state = btrees::bucket_state(heap, state, !set).unwrap();
-    let step = if set { 1 } else { 2 };
-    state
-        .items
-        .chunks(step)
-        .map(|pair| {
-            let key = Val::read(heap, pair[0]).unwrap();
-            let value = if set {
-                Item::Val(Val::None)
-            } else {
-                match heap.object(pair[1]) {
-                    Some(Object::Reference(_)) => {
-                        let (oid, module, name) = reference(heap, pair[1]);
-                        Item::Ref(oid, leak(module), leak(name))
-                    }
-                    _ => Item::Val(Val::read(heap, pair[1]).unwrap()),
-                }
-            };
-            (key, value)
-        })
-        .collect()
-}
-
-/// Tells if the value holds a str object twice.
-fn shares(heap: &Heap, value: Value) -> bool {
-    let mut seen = std::collections::HashSet::new();
-    let mut todo = vec![value];
-    while let Some(v) = todo.pop() {
-        let Value::Object(id) = v else { continue };
-        match heap.get(id) {
-            Object::Str(_) if !seen.insert(id) => return true,
-            Object::Tuple(items) | Object::List(items) => todo.extend(items.iter().copied()),
-            _ => {}
-        }
-    }
-    false
-}
-
-/// The record of a tree or a bucket as the writers of `testing` give it,
-/// or `None` for another class or a record whose values share an object.
-fn tree_or_bucket(record: &zoe_catalog::read::Record) -> Option<Vec<u8>> {
-    let heap = &record.heap;
-    let family = [IO, II, OI, OO, II_SET].into_iter().find(|f| {
-        f.module == record.module && (f.tree == record.name || f.bucket == record.name)
-    })?;
-    if shares(heap, record.state) {
-        return None;
-    }
-    if family.tree == record.name {
-        let state = match btrees::tree_state(heap, record.state).unwrap() {
-            TreeState::Empty => TreeRecord::Empty,
-            TreeState::Inline(bucket) => TreeRecord::Inline(items(heap, family.set, bucket)),
-            TreeState::Split => {
-                let whole = heap.tuple(record.state).unwrap();
-                let parts = heap.tuple(whole[0]).unwrap();
-                TreeRecord::Split {
-                    first: reference(heap, whole[1]).0,
-                    children: parts
-                        .iter()
-                        .step_by(2)
-                        .map(|c| {
-                            let (oid, _, name) = reference(heap, *c);
-                            (oid, name == family.tree)
-                        })
-                        .collect(),
-                    keys: parts
-                        .iter()
-                        .skip(1)
-                        .step_by(2)
-                        .map(|k| Val::read(heap, *k).unwrap())
-                        .collect(),
-                }
-            }
-        };
-        Some(tree_record(family, &state))
-    } else {
-        let state = btrees::bucket_state(heap, record.state, !family.set).unwrap();
-        let next = state.next.map(|n| reference(heap, n).0);
-        Some(bucket_record(
-            family,
-            &items(heap, family.set, record.state),
-            next,
-        ))
-    }
-}
+use common::data::{check_answers, data, data_store, plan, records, same_answer, wire};
+use common::mirrors::{WAIT, commit, mirrors, ready_at, store};
+use common::model::{self, s};
+use common::trees::tree_or_bucket;
 
 #[test]
 fn testing_writes_the_records_of_an_extendedpathindex_that_zcatalog_writes() {
@@ -302,34 +96,10 @@ fn testing_writes_the_records_of_an_extendedpathindex_that_zcatalog_writes() {
     }
 }
 
-/// A store with the base of `path.json`, its mirrors, the catalog and the
-/// tid of the base.
+/// A store with the base of `path.json`, its mirrors, the catalog, the tid
+/// of the base and the data.
 fn path_store(config: Config) -> (Arc<Store>, Mirrors, u64, u64, Json) {
-    let data = data("path.json");
-    let store = store();
-    let catalog = u64::from_str_radix(data["catalog"].as_str().unwrap(), 16).unwrap();
-    let tid = commit(
-        &store,
-        None,
-        &records(&data["base"]),
-        &[catalog.to_be_bytes()],
-    );
-    let mirrors = mirrors(&store, config);
-    assert!(ready_at(&mirrors, catalog, tid));
-    (store, mirrors, catalog, tid, data)
-}
-
-fn check_answers(mirrors: &Mirrors, catalog: u64, tid: u64, data: &Json, at: usize, what: &str) {
-    for (name, plan_json) in data["plans"].as_object().unwrap() {
-        let got = mirrors
-            .query(catalog, tid + 1, &plan(plan_json))
-            .map_err(|f| f.reason);
-        same_answer(
-            &got,
-            &data["answers"][name][at],
-            &format!("{name} at {at}, {what}"),
-        );
-    }
+    data_store("path.json", config)
 }
 
 #[test]
@@ -583,10 +353,6 @@ fn a_depth_below_minus_one_a_negative_navtree_start_and_a_sort_on_path_are_refus
 const KINDS: [(&str, IndexKind); 2] =
     [("path", IndexKind::Path), ("portal_type", IndexKind::Field)];
 
-fn s(text: &str) -> Val {
-    Val::Str(text.into())
-}
-
 /// Catalogs the entry at `path` of a model with a rid of its own.
 fn add(m: &mut CatalogModel, path: &str) {
     let mut h: i64 = 17;
@@ -668,21 +434,7 @@ fn model_plans() -> Vec<Plan> {
 /// Checks each plan of the model at `tid` against a mirror built from
 /// scratch at `tid`.
 fn check_like_fresh(store: &Store, mirrors: &Mirrors, catalog: u64, tid: u64, what: &str) {
-    let built = build(store, catalog, tid, 2, &|_| true).expect("a build");
-    let over = Default::default();
-    let view = View::new(&built.base, &over);
-    for (i, plan) in model_plans().iter().enumerate() {
-        let strip = |r: Result<Reply, Reason>| {
-            r.map(|mut reply| {
-                reply.trace = Default::default();
-                reply
-            })
-        };
-        let expected = strip(view.query(plan).map_err(|f| f.reason));
-        let got = strip(mirrors.query(catalog, tid + 1, plan).map_err(|f| f.reason));
-        assert_eq!(got, expected, "{what}: plan {i}");
-        assert!(expected.is_ok(), "{what}: plan {i}: {expected:?}");
-    }
+    model::check_like_fresh(store, mirrors, catalog, tid, &model_plans(), what);
 }
 
 #[test]

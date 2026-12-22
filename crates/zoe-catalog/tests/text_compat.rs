@@ -22,7 +22,6 @@
 //! filters under each strategy of the search.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,13 +29,16 @@ use serde_json::Value as Json;
 use zoe_catalog::testing::{self, TextOp};
 use zoe_catalog::text::clause::{self, TextHits};
 use zoe_catalog::text::{
-    CatalogSettings, IndexSettings, Mode, Query, Strategy, TextConfig, TextErrorKind, Want, engine,
+    CatalogSettings, IndexSettings, Mode, Query, Strategy, TextErrorKind, Want, engine,
 };
-use zoe_catalog::{Config, Hooks, Mirrors, Opener, Reads, Wire};
+use zoe_catalog::{Hooks, Mirrors, Wire};
 use zoe_core::Store;
 use zoe_core::testing::{TempDir, fresh_dir};
 
-const WAIT: Duration = Duration::from_secs(60);
+mod common;
+
+use common::data::wire;
+use common::text::{LONG_WAIT as WAIT, atom, clause_with, ready_at, s, start};
 
 /// The oid of the catalog.
 const CATALOG: u64 = 0x297;
@@ -44,8 +46,7 @@ const CATALOG: u64 = 0x297;
 const INDEXES: [&str; 3] = ["SearchableText", "Title", "Description"];
 
 fn data() -> Json {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/text_compat.json");
-    serde_json::from_slice(&std::fs::read(path).expect("the test data")).expect("JSON")
+    common::data::data("text_compat.json")
 }
 
 /// The settings of the three indexes in the mode `compat`.
@@ -63,38 +64,10 @@ fn settings() -> CatalogSettings {
     out
 }
 
-/// A JSON value of the plan as a msgpack value of the wire.
-fn wire(json: &Json) -> Wire {
-    match json {
-        Json::Null => Wire::Nil,
-        Json::Bool(b) => Wire::Bool(*b),
-        Json::Number(n) => Wire::Int(n.as_i64().expect("an int")),
-        Json::String(s) => Wire::Str(s.clone()),
-        Json::Array(items) => Wire::Array(items.iter().map(wire).collect()),
-        Json::Object(items) => Wire::Map(
-            items
-                .iter()
-                .map(|(k, v)| (Wire::Str(k.clone()), wire(v)))
-                .collect(),
-        ),
-    }
-}
-
-fn s(v: &str) -> Wire {
-    Wire::Str(v.into())
-}
-
 /// The text clause of `text_query` on `index` with the node `q` and the
 /// staged texts `st`.
 fn clause_of(index: &str, q: Wire, st: Vec<Wire>) -> Wire {
-    Wire::Map(vec![
-        (s("i"), s(index)),
-        (s("q"), q),
-        (s("lg"), Wire::Nil),
-        (s("cl"), Wire::Array(vec![])),
-        (s("st"), Wire::Array(st)),
-        (s("set"), Wire::Nil),
-    ])
+    clause_with(index, q, vec![], st, Wire::Nil)
 }
 
 /// The operations of a state as deltas.
@@ -163,18 +136,8 @@ impl Site {
         let dir = fresh_dir(name);
         let store = Arc::new(Store::open(dir.path()).unwrap());
         testing::commit_text(&store, CATALOG, &[], Some(&settings()), true).unwrap();
-        let weak = Arc::downgrade(&store);
-        let open: Opener = Arc::new(move || weak.upgrade().map(|s| s as Arc<dyn Reads>));
-        let config = Config {
-            wait: Duration::from_secs(5),
-            hooks: Hooks::default(),
-            text: TextConfig {
-                dir: Some(dir.path().to_owned()),
-                read_only: false,
-            },
-            ..Config::default()
-        };
-        let mirrors = Mirrors::start(open, store.last_transaction().0, config);
+        let wait = Duration::from_secs(5);
+        let mirrors = start(&store, dir.path(), false, wait, Hooks::default());
         Site {
             mirrors,
             store,
@@ -193,13 +156,7 @@ impl Site {
     }
 
     fn ready_at(&self, tid: u64) {
-        let texts = self.mirrors.texts().expect("the text indexes");
-        assert!(
-            texts.wait_for(CATALOG, WAIT, |c| c
-                .is_some_and(|c| c.ready && c.tid >= tid)),
-            "the index reaches {tid:#x}: {:?}",
-            texts.counts()
-        );
+        ready_at(&self.mirrors, CATALOG, tid, WAIT);
     }
 
     /// `text_query` at the exclusive tid `tid`.
@@ -241,7 +198,7 @@ impl Site {
 /// a query with no plan, which matches every document.
 fn node_of(query: &Json) -> Wire {
     match &query["plan"] {
-        Json::Null => Wire::Map(vec![(s("n"), s("atom")), (s("w"), Wire::Array(vec![]))]),
+        Json::Null => atom(&[]),
         plan => wire(plan),
     }
 }

@@ -14,119 +14,28 @@ use serde_json::Value as Json;
 use zoe_catalog::build::build;
 use zoe_catalog::query::View;
 use zoe_catalog::testing::{
-    self, CatalogModel, II_SET, IO, IndexKind, Item, OI, OO, Pickle, Py, TreeRecord, bucket_record,
+    CatalogModel, II_SET, IO, IndexKind, Item, OI, OO, Pickle, Py, TreeRecord, bucket_record,
     catalog_record, index_record, length_record, tree_record,
 };
 use zoe_catalog::value::Val;
-use zoe_catalog::{
-    Config, Hooks, Mirrors, Opener, Plan, PlanError, Reads, Reason, Reply, Wire, decode_plan,
-};
+use zoe_catalog::{Config, Hooks, Mirrors, Plan, PlanError, Reason, Reply, decode_plan};
 use zoe_core::Store;
-use zoe_core::vfs::MemVfs;
 use zoe_pickle::btrees::{self, TreeState};
 use zoe_pickle::python::{Heap, Object, ObjectId, Value};
 
-const WAIT: Duration = Duration::from_secs(20);
+mod common;
+
+use common::data::{data_store, plan, records, same_reply as same_answer, wire};
+use common::mirrors::{WAIT, commit_keys as commit, mirrors, ready_at, store};
+use common::model::{TYPES, clause, plan_of, s, strip};
+use common::trees::{items, reference, shares};
 
 fn data() -> Json {
-    let text = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/data/zcatalog.json"
-    ))
-    .expect("the test data");
-    serde_json::from_str(&text).expect("JSON")
-}
-
-fn hex(text: &str) -> Vec<u8> {
-    (0..text.len() / 2)
-        .map(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).expect("hex"))
-        .collect()
-}
-
-fn records(json: &Json) -> Vec<(u64, Vec<u8>)> {
-    json.as_object()
-        .expect("records")
-        .iter()
-        .map(|(oid, data)| {
-            (
-                u64::from_str_radix(oid, 16).expect("an oid"),
-                hex(data.as_str().expect("hex")),
-            )
-        })
-        .collect()
-}
-
-fn wire(json: &Json) -> Wire {
-    match json {
-        Json::Null => Wire::Nil,
-        Json::Bool(b) => Wire::Bool(*b),
-        Json::Number(n) => match n.as_i64() {
-            Some(i) => Wire::Int(i),
-            None => Wire::Float(n.as_f64().expect("a number")),
-        },
-        Json::String(s) => Wire::Str(s.clone()),
-        Json::Array(items) => Wire::Array(items.iter().map(wire).collect()),
-        Json::Object(map) => Wire::Map(
-            map.iter()
-                .map(|(k, v)| (Wire::Str(k.clone()), wire(v)))
-                .collect(),
-        ),
-    }
-}
-
-fn plan(json: &Json) -> Plan {
-    decode_plan(&wire(json)).expect("a plan")
-}
-
-fn store() -> Arc<Store> {
-    Arc::new(Store::open_vfs(MemVfs::new()).expect("a store"))
-}
-
-fn mirrors(store: &Arc<Store>, config: Config) -> Mirrors {
-    let weak = Arc::downgrade(store);
-    let open: Opener = Arc::new(move || weak.upgrade().map(|s| s as Arc<dyn Reads>));
-    Mirrors::start(open, store.last_transaction().0, config)
-}
-
-/// Commits `records` and the keys, and hands the commit to the mirrors.
-fn commit(
-    store: &Store,
-    mirrors: Option<&Mirrors>,
-    records: &[(u64, Vec<u8>)],
-    register: &[[u8; 8]],
-    unregister: &[[u8; 8]],
-) -> u64 {
-    let tid = testing::commit(store, records, register, unregister).expect("a commit");
-    if let Some(mirrors) = mirrors {
-        mirrors.committed(tid);
-    }
-    tid
-}
-
-fn ready_at(mirrors: &Mirrors, catalog: u64, tid: u64) -> bool {
-    mirrors.wait_for(catalog, WAIT, |s| {
-        s.is_some_and(|s| s.state == "ready" && s.applied >= Some(tid))
-    })
+    common::data::data("zcatalog.json")
 }
 
 fn state_is(mirrors: &Mirrors, catalog: u64, state: &str) -> bool {
     mirrors.wait_for(catalog, WAIT, |s| s.is_some_and(|s| s.state == state))
-}
-
-fn same_answer(reply: &Reply, expected: &Json, what: &str) {
-    let rids: Vec<i32> = expected["r"]
-        .as_array()
-        .expect("rids")
-        .iter()
-        .map(|r| r.as_i64().expect("a rid") as i32)
-        .collect();
-    assert_eq!(reply.rids, rids, "{what}: the rids");
-    assert_eq!(Some(reply.len), expected["n"].as_i64(), "{what}: len()");
-    assert_eq!(
-        Some(reply.actual),
-        expected["a"].as_i64(),
-        "{what}: actual_result_count"
-    );
 }
 
 /// The answer of a mirror built from scratch at `tid`.
@@ -139,29 +48,11 @@ fn fresh(store: &Store, catalog: u64, tid: u64, plan: &Plan) -> Result<Reply, Re
 }
 
 fn field_plan(clauses: &[(&str, Vec<Val>)], sort: &[(&str, bool)], limit: Option<i64>) -> Plan {
-    Plan {
-        clauses: clauses
-            .iter()
-            .map(|(index, keys)| zoe_catalog::Clause {
-                index: (*index).to_owned(),
-                keys: keys.clone(),
-                and: false,
-                range: None,
-                not: Vec::new(),
-            })
-            .collect(),
-        sort: sort
-            .iter()
-            .map(|(i, r)| ((*i).to_owned(), Some(*r)))
-            .collect(),
-        limit,
-        b_start: 0,
-        b_size: None,
-    }
-}
-
-fn s(text: &str) -> Val {
-    Val::Str(text.into())
+    let clauses = clauses
+        .iter()
+        .map(|(index, keys)| clause(index, keys.clone()))
+        .collect();
+    plan_of(clauses, sort, limit)
 }
 
 /// A catalog of the model with `n` entries.
@@ -193,7 +84,6 @@ fn model_with(first_oid: u64, n: i32, fanout: Option<usize>) -> CatalogModel {
     m
 }
 
-const TYPES: [&str; 3] = ["Document", "Folder", "News Item"];
 const STATES: [&str; 3] = ["private", "pending", "published"];
 
 /// Catalogs the entry `i` of a model, with values that change with `turn`.
@@ -269,15 +159,9 @@ fn check_like_fresh(store: &Store, mirrors: &Mirrors, catalog: u64, tid: u64, wh
     let over = Default::default();
     let view = View::new(&built.base, &over);
     for (i, plan) in model_plans().iter().enumerate() {
-        let expected = view.query(plan).map_err(|f| f.reason);
-        let got = mirrors.query(catalog, tid + 1, plan).map_err(|f| f.reason);
-        let strip = |r: Result<Reply, Reason>| {
-            r.map(|mut reply| {
-                reply.trace = Default::default();
-                reply
-            })
-        };
-        assert_eq!(strip(got), strip(expected), "{what}: plan {i}");
+        let expected = strip(view.query(plan));
+        let got = strip(mirrors.query(catalog, tid + 1, plan));
+        assert_eq!(got, expected, "{what}: plan {i}");
     }
 }
 
@@ -486,59 +370,6 @@ fn to_py(heap: &Heap, value: Value, p: &mut Pickle, seen: &mut HashMap<ObjectId,
     py
 }
 
-/// Tells if the value holds a str object twice.
-fn shares(heap: &Heap, value: Value) -> bool {
-    let mut seen = std::collections::HashSet::new();
-    let mut todo = vec![value];
-    while let Some(v) = todo.pop() {
-        let Value::Object(id) = v else { continue };
-        match heap.get(id) {
-            Object::Str(_) if !seen.insert(id) => return true,
-            Object::Tuple(items) | Object::List(items) => todo.extend(items.iter().copied()),
-            _ => {}
-        }
-    }
-    false
-}
-
-/// The oid and the class of a persistent reference.
-fn reference(heap: &Heap, value: Value) -> (u64, &'static str, &'static str) {
-    let r = heap.reference(value).expect("a reference");
-    let oid = u64::from_be_bytes(r.oid.as_slice().try_into().unwrap());
-    let parts = heap.tuple(r.data).unwrap();
-    let (module, name) = heap.class(parts[1]).unwrap();
-    (oid, leak(module), leak(name))
-}
-
-fn leak(text: &str) -> &'static str {
-    Box::leak(text.to_owned().into_boxed_str())
-}
-
-/// The items of a bucket state, or of the inline bucket of a tree.
-fn items(heap: &Heap, set: bool, state: Value) -> Vec<(Val, Item)> {
-    let state = btrees::bucket_state(heap, state, !set).unwrap();
-    let step = if set { 1 } else { 2 };
-    state
-        .items
-        .chunks(step)
-        .map(|pair| {
-            let key = Val::read(heap, pair[0]).unwrap();
-            let value = if set {
-                Item::Val(Val::None)
-            } else {
-                match heap.object(pair[1]) {
-                    Some(Object::Reference(_)) => {
-                        let (oid, module, name) = reference(heap, pair[1]);
-                        Item::Ref(oid, module, name)
-                    }
-                    _ => Item::Val(Val::read(heap, pair[1]).unwrap()),
-                }
-            };
-            (key, value)
-        })
-        .collect()
-}
-
 #[test]
 fn a_store_with_a_registration_key_builds_its_catalog_after_the_open() {
     let store = store();
@@ -730,19 +561,7 @@ fn a_query_at_a_tid_after_later_commits_gives_the_result_of_that_tid() {
 
 /// Loads the base of the test data, and starts the mirrors.
 fn zcatalog_store(config: Config) -> (Arc<Store>, Mirrors, u64, u64, Json) {
-    let data = data();
-    let store = store();
-    let catalog = u64::from_str_radix(data["catalog"].as_str().unwrap(), 16).unwrap();
-    let tid = commit(
-        &store,
-        None,
-        &records(&data["base"]),
-        &[catalog.to_be_bytes()],
-        &[],
-    );
-    let mirrors = mirrors(&store, config);
-    assert!(ready_at(&mirrors, catalog, tid));
-    (store, mirrors, catalog, tid, data)
+    data_store("zcatalog.json", config)
 }
 
 fn check_answers(mirrors: &Mirrors, catalog: u64, tid: u64, data: &Json, at: usize) {

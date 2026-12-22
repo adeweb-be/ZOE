@@ -13,19 +13,19 @@
 //! roles up to a block.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
-use std::time::Duration;
 
 use zoe_catalog::build::build;
 use zoe_catalog::change::{Overrides, Slot, read_records};
 use zoe_catalog::query::View;
-use zoe_catalog::testing::{self, CatalogModel, IndexKind};
+use zoe_catalog::testing::{CatalogModel, IndexKind};
 use zoe_catalog::value::Val;
-use zoe_catalog::{Clause, Config, Mirrors, Opener, Plan, Reads, Reason};
+use zoe_catalog::{Clause, Config, Mirrors, Plan, Reason};
 use zoe_core::Store;
-use zoe_core::vfs::MemVfs;
 
-const WAIT: Duration = Duration::from_secs(20);
+mod common;
+
+use common::mirrors::{WAIT, commit, mirrors, ready_at, store};
+use common::model::s;
 
 /// The rids of each token.
 type Postings = BTreeMap<String, BTreeSet<i32>>;
@@ -87,10 +87,6 @@ fn parent(path: &str) -> Option<&str> {
         return None;
     }
     Some(path.rsplit_once('/').map_or("", |(a, _)| a))
-}
-
-fn s(text: &str) -> Val {
-    Val::Str(text.into())
 }
 
 fn tuple(items: Vec<Val>) -> Val {
@@ -334,35 +330,6 @@ impl World {
     fn records(&mut self) -> Vec<(u64, Vec<u8>)> {
         self.model.records()
     }
-}
-
-fn store() -> Arc<Store> {
-    Arc::new(Store::open_vfs(MemVfs::new()).expect("a store"))
-}
-
-fn mirrors(store: &Arc<Store>, config: Config) -> Mirrors {
-    let weak = Arc::downgrade(store);
-    let open: Opener = Arc::new(move || weak.upgrade().map(|s| s as Arc<dyn Reads>));
-    Mirrors::start(open, store.last_transaction().0, config)
-}
-
-fn commit(
-    store: &Store,
-    mirrors: Option<&Mirrors>,
-    records: &[(u64, Vec<u8>)],
-    keys: &[[u8; 8]],
-) -> u64 {
-    let tid = testing::commit(store, records, keys, &[]).expect("a commit");
-    if let Some(mirrors) = mirrors {
-        mirrors.committed(tid);
-    }
-    tid
-}
-
-fn ready_at(mirrors: &Mirrors, catalog: u64, tid: u64) -> bool {
-    mirrors.wait_for(catalog, WAIT, |s| {
-        s.is_some_and(|s| s.state == "ready" && s.applied >= Some(tid))
-    })
 }
 
 fn plan(keys: &[&str], and: bool) -> Plan {

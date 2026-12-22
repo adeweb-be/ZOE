@@ -10,7 +10,6 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use zoe_catalog::build::{BuildError, build};
 use zoe_catalog::read::Commit;
@@ -18,7 +17,10 @@ use zoe_catalog::testing::{self, CatalogModel, IndexKind};
 use zoe_catalog::value::Val;
 use zoe_catalog::{Config, Mirrors, Opener, Reads};
 use zoe_core::Store;
-use zoe_core::vfs::MemVfs;
+
+mod common;
+
+use common::mirrors::{WAIT, store};
 
 // The watch of the tests of `zoe-vectors`: a test past its bound ends the
 // process with the names of its threads.
@@ -26,8 +28,6 @@ use zoe_core::vfs::MemVfs;
 mod watch;
 
 use watch::watchdog;
-
-const WAIT: Duration = Duration::from_secs(20);
 
 /// The threads of each walk. The walk needs more than one thread to have
 /// threads that wait.
@@ -72,10 +72,6 @@ impl Reads for Panicky {
     fn store(&self) -> Option<&Store> {
         Some(&self.store)
     }
-}
-
-fn store() -> Arc<Store> {
-    Arc::new(Store::open_vfs(MemVfs::new()).expect("a store"))
 }
 
 /// A catalog of 50 rows whose objects take oids from `first_oid`.

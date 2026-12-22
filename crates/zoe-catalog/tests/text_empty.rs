@@ -2,40 +2,20 @@
 //! (ADR 0060, section 14): `text_info` counts it, in the index and among
 //! the documents that changed after the tid of the index.
 
-use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
+use zoe_catalog::Mirrors;
 use zoe_catalog::testing::{self, TextOp};
-use zoe_catalog::text::{CatalogSettings, IndexSettings, TextConfig, engine};
-use zoe_catalog::{Config, Mirrors, Opener, Reads};
+use zoe_catalog::text::{CatalogSettings, IndexSettings, engine};
 use zoe_core::Store;
 use zoe_core::testing::fresh_dir;
 
-const CATALOG: u64 = 0x100;
-const WAIT: Duration = Duration::from_secs(30);
+mod common;
 
-fn start(store: &Arc<Store>, dir: &Path) -> Mirrors {
-    let weak = Arc::downgrade(store);
-    let open: Opener = Arc::new(move || weak.upgrade().map(|s| s as Arc<dyn Reads>));
-    let config = Config {
-        wait: WAIT,
-        text: TextConfig {
-            dir: Some(dir.to_owned()),
-            read_only: false,
-        },
-        ..Config::default()
-    };
-    Mirrors::start(open, store.last_transaction().0, config)
-}
+use common::text::{CATALOG, WAIT, start_plain as start};
 
 fn set(rid: i32, text: &str) -> TextOp<'_> {
-    TextOp::Set {
-        index: "Title",
-        rid,
-        language: "en",
-        text,
-    }
+    common::text::set("Title", rid, text)
 }
 
 fn docs(mirrors: &Mirrors, store: &Store) -> u64 {
