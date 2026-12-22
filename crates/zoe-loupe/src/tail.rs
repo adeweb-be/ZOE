@@ -31,8 +31,8 @@
 //! the feed from `0x00` and drops each message up to its last tid, so it
 //! still shows each commit after it that the store holds. After a pause or
 //! a lost stream during that replay, the next stream starts after the last
-//! message of the replay, not at `0x00` again. A reply 400 or 404 stops
-//! the tail with the error, and a resume tries again.
+//! message of the replay, not at `0x00` again. A reply 400, 403 or 404
+//! stops the tail with the error, and a resume tries again.
 //!
 //! The tail also counts the writes on GET of its commits, as the report of
 //! a range counts them ([`WritesOnGet`]). A message whose extension is
@@ -47,6 +47,7 @@ use serde::{Deserialize, Serialize};
 use zoe_client::admin::{Connection, HEAD_WAIT, Request, Stop, form_encode};
 use zoe_core::{Oid, Tid};
 
+use crate::admin::HOST;
 use crate::ids::{serialize_oid, serialize_tid};
 use crate::model::note;
 use crate::report::{REQUEST_METHOD, WritesOnGet, is_get};
@@ -386,7 +387,7 @@ enum Outcome {
     /// The connect failed, or the server refused it for a time, as with
     /// 503. The tail tries again after a wait.
     Again(String),
-    /// The server refused the request for good, as with 400 or 404.
+    /// The server refused the request for good, as with 400, 403 or 404.
     Refused(String),
 }
 
@@ -490,7 +491,7 @@ fn read_feed(shared: &Shared, from: &mut Tid, wait: &mut Duration) -> Outcome {
     let request = Request {
         method: "GET",
         target: &target,
-        host: &shared.admin,
+        host: HOST,
         wait: Some(HEAD_WAIT),
     };
     let reply = match connection.send(&request) {
@@ -502,7 +503,7 @@ fn read_feed(shared: &Shared, from: &mut Tid, wait: &mut Duration) -> Outcome {
         let error = refusal(status, &reply.refusal());
         return match status {
             410 => Outcome::Packed,
-            400 | 404 | 405 => Outcome::Refused(error),
+            400 | 403 | 404 | 405 => Outcome::Refused(error),
             _ => Outcome::Again(error),
         };
     }
@@ -818,6 +819,32 @@ mod tests {
             error.contains("404 unknown_storage: no storage x"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_403_stops_the_tail_with_its_message_and_the_request_names_zoe() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") && reader.read_line(&mut head).unwrap() > 0 {}
+            let body = "{\"error\":\"forbidden\",\"message\":\"not this name\"}";
+            write!(
+                reader.into_inner(),
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            head
+        });
+        let tail = Tail::start(&address, "1", Tid(0)).unwrap();
+        let state = follow(&tail, |state| state.status == TailStatus::Failed);
+        let error = state.error.unwrap();
+        assert!(error.contains("403 forbidden: not this name"), "{error}");
+        let head = server.join().unwrap();
+        assert!(head.contains("\r\nHost: zoe\r\n"), "{head}");
     }
 
     #[test]
