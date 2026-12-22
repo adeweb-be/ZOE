@@ -9,12 +9,17 @@
 //!   holds no pack while it waits, then comes back.
 //! - A panic of a pass outside the work on one index stops no index for
 //!   good.
+//! - A read of the settings of a catalog that fails once costs a wait, with
+//!   no commit and no restart, also in a read-only open, which writes
+//!   nothing. The indexes of the other catalogs go on. Settings that do not
+//!   parse give no next try.
+//! - A writer that does not open once costs a wait, and no rebuild.
 
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use zoe_catalog::testing::{self, TextOp};
 use zoe_catalog::text::clause;
@@ -22,8 +27,10 @@ use zoe_catalog::text::{
     CatalogSettings, IndexSettings, TextConfig, TextError, TextErrorKind, TextState, engine, index,
 };
 use zoe_catalog::{Config, Hooks, Mirrors, Opener, Reads, Wire};
-use zoe_core::testing::{Captured, capture_events, events, fresh_dir};
-use zoe_core::{Oid, Options, Store, Tid};
+use zoe_core::testing::{
+    Captured, capture_events, events, fresh_dir, kv_row_key, read_kv_frame, write_kv_frame,
+};
+use zoe_core::{Flavour, Oid, Options, Store, Tid};
 
 const WAIT: Duration = Duration::from_secs(60);
 
@@ -53,6 +60,12 @@ fn set(rid: i32) -> TextOp<'static> {
 
 /// Start the mirrors of `store`, with its text indexes in `dir`.
 fn start(store: &Arc<Store>, dir: &Path, hooks: Hooks) -> Mirrors {
+    start_as(store, dir, hooks, false)
+}
+
+/// Start the mirrors as `start` does, with a read-only open of the text
+/// indexes for `read_only`.
+fn start_as(store: &Arc<Store>, dir: &Path, hooks: Hooks, read_only: bool) -> Mirrors {
     let weak = Arc::downgrade(store);
     let open: Opener = Arc::new(move || weak.upgrade().map(|s| s as Arc<dyn Reads>));
     let config = Config {
@@ -60,7 +73,7 @@ fn start(store: &Arc<Store>, dir: &Path, hooks: Hooks) -> Mirrors {
         hooks,
         text: TextConfig {
             dir: Some(dir.to_owned()),
-            read_only: false,
+            read_only,
         },
         ..Config::default()
     };
@@ -111,6 +124,71 @@ fn lines(catalog: u64, words: &str) -> Vec<Captured> {
         .into_iter()
         .filter(|e| e.message().contains(&catalog) && e.message().contains(words))
         .collect()
+}
+
+/// Wait until `done` is true.
+fn until(what: &str, done: impl Fn() -> bool) {
+    let end = Instant::now() + WAIT;
+    while !done() {
+        assert!(Instant::now() < end, "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The failures of the index of `catalog` that name a next try.
+fn tries(catalog: u64) -> usize {
+    lines(catalog, "the next try is in").len()
+}
+
+/// The row of the settings of `catalog`, damaged until `repair`.
+struct Damaged {
+    row: Vec<u8>,
+    frame: Vec<u8>,
+}
+
+impl Damaged {
+    fn settings(store: &Store, catalog: u64) -> Damaged {
+        let row = kv_row_key(b"zoe.text", &catalog.to_be_bytes());
+        let frame = read_kv_frame(store, Flavour::Durable, &row).unwrap();
+        let mut bad = frame.clone();
+        *bad.last_mut().unwrap() ^= 0x55;
+        write_kv_frame(store, Flavour::Durable, &row, Some(&bad)).unwrap();
+        Damaged { row, frame }
+    }
+
+    fn repair(&self, store: &Store) {
+        write_kv_frame(store, Flavour::Durable, &self.row, Some(&self.frame)).unwrap();
+    }
+}
+
+/// The hook that counts the builds of the text indexes, and its count.
+fn counted() -> (Hooks, Arc<AtomicUsize>) {
+    let builds = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&builds);
+    let hooks = Hooks {
+        before_text_build: Some(Arc::new(move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+        })),
+        ..Hooks::default()
+    };
+    (hooks, builds)
+}
+
+/// The files under `dir`, each with its size and the time of its last
+/// write.
+fn files(dir: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let meta = path.metadata().unwrap();
+        if meta.is_dir() {
+            out.extend(files(&path));
+        } else {
+            out.push((path, meta.len(), meta.modified().unwrap()));
+        }
+    }
+    out.sort();
+    out
 }
 
 /// A gate that holds a thread until the test opens it, at most `WAIT`. The
@@ -393,4 +471,147 @@ fn a_panic_of_a_pass_stops_no_index_for_good() {
         .collect();
     assert_eq!(shown.len(), 1, "{shown:?}");
     mirrors.stop();
+}
+
+#[test]
+fn a_read_of_the_settings_that_fails_once_needs_no_commit_and_no_restart() {
+    const FAILS: u64 = 0x150;
+    const OTHER: u64 = 0x151;
+    const UNPARSED: u64 = 0x152;
+    capture_events();
+    let dir = fresh_dir("text-retry-settings");
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    register(&store, FAILS);
+    register(&store, OTHER);
+    register(&store, UNPARSED);
+    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+    let key = UNPARSED.to_be_bytes();
+    txn.kv_set(Flavour::Durable, "zoe.text", &key, b"not json", None)
+        .unwrap();
+    txn.vote().unwrap();
+    txn.finish().unwrap();
+    commit(&store, FAILS, &[set(1)]);
+    let last = commit(&store, OTHER, &[set(4)]);
+    let row = Damaged::settings(&store, FAILS);
+    let mirrors = start(&store, dir.path(), Hooks::default());
+    ready_at(&mirrors, OTHER, last);
+    until("the read of the settings fails", || tries(FAILS) > 0);
+    let e = rids(&mirrors, &store, FAILS).unwrap_err();
+    assert_eq!(e.kind, TextErrorKind::Unavailable, "{}", e.why);
+    assert!(e.why.contains("the settings of zoe.text"), "{}", e.why);
+
+    // The next try of the one reads the settings of each catalog. The index
+    // of the other goes on when its row does not read then.
+    let other = Damaged::settings(&store, OTHER);
+    let seen = tries(FAILS);
+    until("the next tries fail", || tries(FAILS) > seen + 1);
+    let texts = mirrors.texts().unwrap();
+    assert_eq!(texts.state(OTHER), Some(TextState::Ready));
+    assert_eq!(rids(&mirrors, &store, OTHER).unwrap(), vec![4]);
+    other.repair(&store);
+
+    row.repair(&store);
+    ready_at(&mirrors, FAILS, last);
+    assert_eq!(rids(&mirrors, &store, FAILS).unwrap(), vec![1]);
+    until("the log tells that it answers", || {
+        !lines(FAILS, "answers again").is_empty()
+    });
+    assert_eq!(store.last_transaction(), Tid(last), "no commit came");
+    // Settings that do not parse had no next try.
+    let e = rids(&mirrors, &store, UNPARSED).unwrap_err();
+    assert_eq!(e.kind, TextErrorKind::Unavailable, "{}", e.why);
+    assert_eq!((tries(UNPARSED), tries(OTHER)), (0, 0));
+    mirrors.stop();
+}
+
+#[test]
+fn a_read_only_open_reads_the_settings_again_and_writes_nothing() {
+    const CATALOG: u64 = 0x160;
+    capture_events();
+    let dir = fresh_dir("text-retry-read-only");
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    register(&store, CATALOG);
+    let last = commit(&store, CATALOG, &[set(1)]);
+    let mirrors = start(&store, dir.path(), Hooks::default());
+    ready_at(&mirrors, CATALOG, last);
+    mirrors.stop();
+
+    let text = dir.path().join("text");
+    let before = files(&text);
+    let row = Damaged::settings(&store, CATALOG);
+    let (hooks, builds) = counted();
+    let mirrors = start_as(&store, dir.path(), hooks, true);
+    until("the read of the settings fails", || tries(CATALOG) > 0);
+    row.repair(&store);
+    ready_at(&mirrors, CATALOG, last);
+    assert_eq!(rids(&mirrors, &store, CATALOG).unwrap(), vec![1]);
+    mirrors.stop();
+    assert_eq!(builds.load(Ordering::SeqCst), 0);
+    assert_eq!(files(&text), before);
+}
+
+#[test]
+fn a_writer_that_does_not_open_once_costs_no_rebuild() {
+    const CATALOG: u64 = 0x170;
+    capture_events();
+    let dir = fresh_dir("text-retry-writer");
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    register(&store, CATALOG);
+    let last = commit(&store, CATALOG, &[set(1)]);
+    let mirrors = start(&store, dir.path(), Hooks::default());
+    ready_at(&mirrors, CATALOG, last);
+    mirrors.stop();
+
+    // A directory in the place of the lock of the writer: the writer does
+    // not open, and the index is sound.
+    let lock = index::directory(dir.path(), CATALOG).join(".tantivy-writer.lock");
+    let _ = std::fs::remove_file(&lock);
+    std::fs::create_dir(&lock).unwrap();
+    let (hooks, builds) = counted();
+    let mirrors = start(&store, dir.path(), hooks);
+    until("the open of the writer fails", || {
+        assert_eq!(builds.load(Ordering::SeqCst), 0, "the index builds again");
+        tries(CATALOG) > 0
+    });
+    let e = rids(&mirrors, &store, CATALOG).unwrap_err();
+    assert_eq!(e.kind, TextErrorKind::Unavailable, "{}", e.why);
+    std::fs::remove_dir(&lock).unwrap();
+    ready_at(&mirrors, CATALOG, last);
+    assert_eq!(rids(&mirrors, &store, CATALOG).unwrap(), vec![1]);
+
+    // The writer follows the commits, in the directory of the first build.
+    let next = commit(&store, CATALOG, &[set(2)]);
+    mirrors.committed(next);
+    ready_at(&mirrors, CATALOG, next);
+    assert_eq!(rids(&mirrors, &store, CATALOG).unwrap(), vec![1, 2]);
+    assert_eq!(builds.load(Ordering::SeqCst), 0);
+    mirrors.stop();
+}
+
+#[test]
+fn a_damaged_directory_still_builds_again() {
+    const CATALOG: u64 = 0x180;
+    capture_events();
+    let dir = fresh_dir("text-retry-damaged");
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    register(&store, CATALOG);
+    let last = commit(&store, CATALOG, &[set(1)]);
+    let folder = index::directory(dir.path(), CATALOG);
+    let mirrors = start(&store, dir.path(), Hooks::default());
+    ready_at(&mirrors, CATALOG, last);
+    mirrors.stop();
+    let damages: [fn(&Path); 2] = [
+        |meta| std::fs::write(meta, b"{").unwrap(),
+        |meta| std::fs::remove_file(meta).unwrap(),
+    ];
+    for damage in damages {
+        damage(&folder.join("meta.json"));
+        let (hooks, builds) = counted();
+        let mirrors = start(&store, dir.path(), hooks);
+        ready_at(&mirrors, CATALOG, last);
+        assert_eq!(rids(&mirrors, &store, CATALOG).unwrap(), vec![1]);
+        mirrors.stop();
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+    }
+    assert_eq!(tries(CATALOG), 0, "the build comes at once");
 }

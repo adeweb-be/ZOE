@@ -16,7 +16,10 @@
 //!   that started before these two still run.
 //! - The calls of the transaction run in order on one thread, from
 //!   `tpc_begin` to the end of the transaction (`Lane`). A vote that waits
-//!   for a lock stops only the calls of the transaction behind it.
+//!   for a lock stops only the calls of the transaction behind it. At most
+//!   `TRANSACTIONS` transactions of all the connections hold a thread at
+//!   once (`Places`). A transaction that did not begin, or that an error
+//!   ended, holds no thread: it waits in the lane for its vote.
 //! - `sendBlob` and `pack` run on a thread of their own, because they wait
 //!   for the client or run for a long time. A download keeps its slot until
 //!   it ends, and gives back its room after its first frame.
@@ -30,9 +33,11 @@
 //! before it starts, never on a thread of the read pool.
 //!
 //! A connection with no call that runs and no open transaction holds no
-//! thread. The calls reach their tasks and their threads through the
-//! `Runtime` of the connection, and a thread waits only through
-//! `runtime::block_on`, so the simulator runs the same code.
+//! thread. `blocking_threads` counts the threads that the server needs, so
+//! the open transactions never take the threads of the read pool. The calls
+//! reach their tasks and their threads through the `Runtime` of the
+//! connection, and a thread waits only through `runtime::block_on`, so the
+//! simulator runs the same code.
 //!
 //! Each call runs in a `connection` span of its own, with the client and
 //! the storage that the session has when the call starts, and inside it in
@@ -110,6 +115,62 @@ impl Pool {
             work();
         }));
         Ok(())
+    }
+}
+
+/// The most transactions that hold a thread at once, for all the
+/// connections together. A transaction that stages, votes or holds intent
+/// locks holds the thread that began it until it ends.
+pub(crate) const TRANSACTIONS: usize = 384;
+
+/// The threads of the blocking pool for the work that takes no place and
+/// runs on no pool: the downloads, the packs and the other calls with a
+/// thread of their own, the calls of the transactions that did not begin,
+/// the calls of the MCP listener and of the admin port, the sweep, and the
+/// names that the server looks up.
+const OTHERS: usize = 128;
+
+/// Return the most blocking threads of the runtime of `zoe serve`, whose
+/// read pool has `reads` threads. It is the sum of four parts:
+/// `TRANSACTIONS`, the read pool, the compression pool and `OTHERS`.
+pub(crate) fn blocking_threads(reads: NonZeroUsize) -> usize {
+    (TRANSACTIONS + OTHERS)
+        .saturating_add(reads.get())
+        .saturating_add(Pool::cores().get())
+        .min(Semaphore::MAX_PERMITS)
+}
+
+/// The places of the transactions that hold a thread. All the connections
+/// share them. A transaction takes its place without a wait, or fails.
+#[derive(Clone)]
+pub(crate) struct Places {
+    free: Arc<Semaphore>,
+    most: usize,
+}
+
+/// The place of the thread of one transaction. Its drop gives it back.
+pub(crate) struct Place {
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Places {
+    /// Return `most` places.
+    pub(crate) fn new(most: usize) -> Self {
+        Self {
+            free: Arc::new(Semaphore::new(most)),
+            most,
+        }
+    }
+
+    /// Take a place, or return `None` when none is free.
+    pub(crate) fn take(&self) -> Option<Place> {
+        let permit = Arc::clone(&self.free).try_acquire_owned().ok()?;
+        Some(Place { _permit: permit })
+    }
+
+    /// The number of places, the taken ones included.
+    pub(crate) fn most(&self) -> usize {
+        self.most
     }
 }
 
@@ -265,7 +326,9 @@ enum Next {
     Call(Box<(Call, Ticket)>),
     /// The time of `Lane::next` passed with no call.
     Late,
-    /// End the thread.
+    /// No call waits, and the transaction needs no thread.
+    Idle,
+    /// The reader gives no more calls, and none waits.
     End,
 }
 
@@ -285,6 +348,9 @@ struct LaneState {
     /// The reader gives no more calls. The thread runs the calls that wait,
     /// then ends, and that aborts the open transaction.
     ended: bool,
+    /// The transaction that waits without a thread: it did not begin, or an
+    /// error ended it. The next thread takes it.
+    failed: Option<Transaction>,
 }
 
 impl Lane {
@@ -294,6 +360,7 @@ impl Lane {
                 calls: VecDeque::new(),
                 running: false,
                 ended: false,
+                failed: None,
             }),
             ready: Notify::new(),
         }
@@ -318,21 +385,44 @@ impl Lane {
         start
     }
 
-    /// Return the next call. Wait for it while a transaction is open
-    /// (`open`). Return `End` when no call waits and no transaction is
-    /// open, or at the end: then the thread ends. With `within`, wait at
-    /// most that time on the clock of its runtime, and return `Late` when
-    /// no call came.
-    fn next(&self, open: bool, within: Option<(Duration, &dyn Runtime)>) -> Next {
+    /// Take the transaction that waits without a thread.
+    fn take_failed(&self) -> Option<Transaction> {
+        self.lock().failed.take()
+    }
+
+    /// End the thread of `transaction`, which needs no thread. A
+    /// transaction that failed stays in the lane until its next call. When
+    /// a call arrived, return `transaction`: the thread goes on.
+    fn leave(&self, transaction: Transaction) -> Option<Transaction> {
+        let mut state = self.lock();
+        if !state.calls.is_empty() {
+            return Some(transaction);
+        }
+        state.running = false;
+        if transaction.is_open() && !state.ended {
+            state.failed = Some(transaction);
+        }
+        None
+    }
+
+    /// Return the next call. While the transaction holds its thread
+    /// (`holds`), wait for it. Otherwise return `Idle` when no call waits.
+    /// Return `End` when no call waits at the end: then the thread ends.
+    /// With `within`, wait at most that time on the clock of its runtime,
+    /// and return `Late` when no call came.
+    fn next(&self, holds: bool, within: Option<(Duration, &dyn Runtime)>) -> Next {
         loop {
             {
                 let mut state = self.lock();
                 if let Some(next) = state.calls.pop_front() {
                     return Next::Call(Box::new(next));
                 }
-                if !open || state.ended {
+                if state.ended {
                     state.running = false;
                     return Next::End;
+                }
+                if !holds {
+                    return Next::Idle;
                 }
             }
             // A notice that comes after the check and before the wait is
@@ -356,10 +446,16 @@ impl Lane {
         }
     }
 
-    /// The reader gives no more calls.
+    /// The reader gives no more calls. A transaction that waits without a
+    /// thread ends here: its core transaction is gone.
     fn end(&self) {
-        self.lock().ended = true;
+        let failed = {
+            let mut state = self.lock();
+            state.ended = true;
+            state.failed.take()
+        };
         self.ready.notify_one();
+        drop(failed);
     }
 
     /// Drop the calls that wait, and run no more calls.
@@ -375,10 +471,11 @@ impl Lane {
 }
 
 /// Run the calls of the transaction of `session` that wait in `lane`, in
-/// order, until no transaction is open and no call waits. The drop of the
-/// state at the end aborts a transaction that is still open, in the span
-/// of the connection, so its log lines name the client and the storage.
-fn run_lane(session: &Arc<Session>, lane: &Lane, ended: &Ended, peer: &str, compress: Compress) {
+/// order, until no transaction needs the thread and no call waits. The drop
+/// of the state at the end aborts a transaction that is still open, in the
+/// span of the connection, so its log lines name the client and the
+/// storage.
+fn run_lane(session: &Arc<Session>, lane: &Lane, ended: &Ended, peer: &str, needs: Needs) {
     /// The end of the thread on a panic: the connection ends.
     struct Guard<'a>(&'a Lane, &'a Ended);
 
@@ -392,9 +489,16 @@ fn run_lane(session: &Arc<Session>, lane: &Lane, ended: &Ended, peer: &str, comp
     }
 
     let _guard = Guard(lane, ended);
-    let (compressor, runtime) = compress;
-    let mut transaction =
-        Transaction::new(Arc::clone(session)).compressing(compressor, Arc::clone(&runtime));
+    let Needs {
+        compressor,
+        places,
+        runtime,
+    } = needs;
+    let mut transaction = lane.take_failed().unwrap_or_else(|| {
+        Transaction::new(Arc::clone(session))
+            .compressing(compressor, Arc::clone(&runtime))
+            .within(places)
+    });
     // The time on the clock of the runtime when the open transaction
     // passed its vote, while the transaction timeout is on.
     let mut voted_at: Option<Duration> = None;
@@ -409,7 +513,10 @@ fn run_lane(session: &Arc<Session>, lane: &Lane, ended: &Ended, peer: &str, comp
             (Some(intent), Some(voted)) => Some(intent.min(voted)),
             (intent, voted) => intent.or(voted),
         };
-        let next = lane.next(transaction.is_open(), within.map(|left| (left, &*runtime)));
+        let next = lane.next(
+            transaction.holds_thread(),
+            within.map(|left| (left, &*runtime)),
+        );
         if let (Some(timeout), Some(at)) = (transaction.voted_timeout(), voted_at)
             && !matches!(next, Next::End)
             && runtime.now().saturating_sub(at) >= timeout
@@ -443,6 +550,19 @@ fn run_lane(session: &Arc<Session>, lane: &Lane, ended: &Ended, peer: &str, comp
                 }
                 continue;
             }
+            Next::Idle => {
+                {
+                    let _entered = session.span(peer).entered();
+                    transaction.release_thread();
+                }
+                match lane.leave(transaction) {
+                    Some(back) => {
+                        transaction = back;
+                        continue;
+                    }
+                    None => return,
+                }
+            }
             Next::End => break,
         };
         if ended.is_set() {
@@ -466,8 +586,13 @@ fn run_lane(session: &Arc<Session>, lane: &Lane, ended: &Ended, peer: &str, comp
     drop(transaction);
 }
 
-/// The compression pool and the runtime of the jobs of a transaction.
-type Compress = (Compressor, Arc<dyn Runtime>);
+/// What the thread of a transaction needs from the server: the compression
+/// pool, the places of the transactions, and the runtime of the jobs.
+struct Needs {
+    compressor: Compressor,
+    places: Places,
+    runtime: Arc<dyn Runtime>,
+}
 
 /// Run a call that is not a call of the transaction, in the span of the
 /// connection, and put its reply. A panic ends the connection.
@@ -500,6 +625,8 @@ pub(crate) struct Calls {
     pool: Pool,
     /// The compression pool of the transactions.
     compressor: Compressor,
+    /// The places of the transactions that hold a thread.
+    places: Places,
     /// The tasks and the threads of the calls.
     runtime: Arc<dyn Runtime>,
     /// The client, as the log lines name it until it gives a label.
@@ -534,6 +661,7 @@ impl Calls {
         Self {
             pool: storages.pool.clone(),
             compressor: storages.compressor.clone(),
+            places: storages.places.clone(),
             storages: Some(storages),
             session: None,
             sending,
@@ -709,10 +837,14 @@ impl Calls {
         if lane == method::Lane::Transaction {
             if self.lane.push(call, ticket) {
                 let lane = Arc::clone(&self.lane);
-                let compress = (self.compressor.clone(), Arc::clone(&self.runtime));
+                let needs = Needs {
+                    compressor: self.compressor.clone(),
+                    places: self.places.clone(),
+                    runtime: Arc::clone(&self.runtime),
+                };
                 self.runtime.spawn_blocking(Box::new(move || {
                     let _mark = mark;
-                    run_lane(&session, &lane, &ended, &peer, compress);
+                    run_lane(&session, &lane, &ended, &peer, needs);
                 }));
             }
         } else if lane == method::Lane::Own {
@@ -835,18 +967,26 @@ mod tests {
     use zoe_wire::p64;
 
     use super::*;
-    use crate::protocol::testing::never_stops;
+    use crate::protocol::sending::{Closing, Inbox};
+    use crate::protocol::testing::{TIMEOUT, decode, never_stops};
     use crate::protocol::{NamedStorage, Queues};
     use crate::runtime::Tokio;
 
     /// Return the storages of a new store for the test `name`.
     fn storages(name: &str) -> (Arc<Storages>, Arc<Store>) {
+        storages_with(name, TRANSACTIONS)
+    }
+
+    /// Return the storages of a new store for the test `name`, with a read
+    /// pool of one thread. `places` transactions hold a thread at most.
+    fn storages_with(name: &str, places: usize) -> (Arc<Storages>, Arc<Store>) {
         let dir = std::env::temp_dir().join(format!("zoe-pipeline-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = Arc::new(Store::open(&dir).unwrap());
         let storage = NamedStorage::new("1", &dir, Arc::clone(&store), Queues::DEFAULT);
         let storages = Storages::new(vec![Arc::new(storage)], Queues::DEFAULT.client)
-            .with_pool(Pool::new(NonZeroUsize::MIN));
+            .with_pool(Pool::new(NonZeroUsize::MIN))
+            .with_places(Places::new(places));
         (Arc::new(storages), store)
     }
 
@@ -1219,5 +1359,259 @@ mod tests {
         });
         assert_eq!(store.last_transaction(), Tid::ZERO);
         assert!(store.lock_table_is_empty());
+    }
+
+    /// A client of the storage "1", and what the server sends to it.
+    struct Peer {
+        calls: Calls,
+        inbox: Inbox,
+        _closing: Closing,
+        next: i64,
+    }
+
+    impl Peer {
+        /// Register a client of `storages`, which declares `lock_intent`.
+        async fn connect(storages: &Arc<Storages>, read_only: bool) -> Self {
+            let (sending, inbox, closing) = Sending::new(100, 100);
+            let calls = Calls::new(
+                Arc::clone(storages),
+                sending,
+                Arc::new(Tokio),
+                "test".into(),
+                never_stops(),
+            );
+            let mut peer = Self {
+                calls,
+                inbox,
+                _closing: closing,
+                next: 1,
+            };
+            let extensions = Value::Array(vec![Value::from("lock_intent")]);
+            let args = vec![Value::from("1"), Value::Boolean(read_only), extensions];
+            assert!(peer.ask("register", args).await.is_ok());
+            peer
+        }
+
+        /// Send `calls`, which have no reply.
+        async fn send(&mut self, calls: Vec<Call>) {
+            start(&mut self.calls, calls).await;
+        }
+
+        /// Send a call of `method`. Return its result, or the class and the
+        /// args of its error.
+        async fn ask(&mut self, method: &str, args: Vec<Value>) -> Result<Value, (String, Value)> {
+            let id = self.next;
+            self.next += 1;
+            start(&mut self.calls, vec![call(id, method, args)]).await;
+            loop {
+                let frame = tokio::time::timeout(TIMEOUT, self.inbox.recv())
+                    .await
+                    .expect("no reply")
+                    .expect("the connection ended");
+                let (got, flags, _, args) = decode(&frame.to_vec());
+                frame.sent();
+                if got != Value::from(id) {
+                    continue;
+                }
+                if flags == Value::from(0) {
+                    return Ok(args);
+                }
+                let Value::Array(mut error) = args else {
+                    panic!("not an error: {args:?}");
+                };
+                let args = error.pop().unwrap();
+                return Err((error[0].as_str().unwrap().to_owned(), args));
+            }
+        }
+
+        /// Vote the transaction `txn`. Return the class of its error.
+        async fn vote(&mut self, txn: i64) -> Result<Value, String> {
+            let voted = self.ask("vote", vec![Value::from(txn)]).await;
+            voted.map_err(|(class, _)| class)
+        }
+
+        /// Store `oid` in the transaction `txn`, and commit it.
+        async fn commit(&mut self, oid: u64, txn: i64) {
+            self.send(vec![begin(txn), storea(oid, txn)]).await;
+            assert!(self.vote(txn).await.is_ok());
+            let finished = self.ask("tpc_finish", vec![Value::from(txn)]).await;
+            assert!(finished.is_ok(), "{finished:?}");
+        }
+
+        /// Wait until no thread runs the calls of the transaction.
+        async fn no_thread(&self) {
+            let lane = Arc::clone(&self.calls.lane);
+            wait_until("the thread of the transaction runs", || {
+                !lane.lock().running
+            })
+            .await;
+        }
+    }
+
+    /// The transactions of the storage that are open for their clients.
+    fn open_transactions(storages: &Storages) -> u64 {
+        let stats = &storages.get("1").unwrap().stats;
+        stats.active_txns.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn the_open_transactions_leave_a_thread_to_the_calls_that_read() {
+        const PLACES: usize = 2;
+        // The threads: the places, the read pool, and one for the calls of
+        // the transactions that did not begin.
+        const THREADS: usize = PLACES + 2;
+        let (storages, _store) = storages_with("last-threads", PLACES);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .max_blocking_threads(THREADS)
+            .build()
+            .unwrap();
+        let test = async {
+            let mut other = Peer::connect(&storages, false).await;
+            other.commit(1, 1).await;
+            other.no_thread().await;
+            let max = p64(u64::MAX >> 1);
+
+            // Each transaction of a read-only client fails at once.
+            let mut readers = Vec::new();
+            for _ in 0..THREADS {
+                let mut reader = Peer::connect(&storages, true).await;
+                reader.send(vec![begin(7)]).await;
+                readers.push(reader);
+            }
+            let load = other.ask("loadBefore", vec![p64(1), max.clone()]).await;
+            assert!(load.is_ok(), "{load:?}");
+            for reader in &mut readers {
+                let voted = reader.vote(7).await;
+                assert_eq!(voted, Err("ZODB.POSException.ReadOnlyError".into()));
+                reader.no_thread().await;
+            }
+
+            // The first writers take the places.
+            let mut writers = Vec::new();
+            for open in 1..=THREADS as u64 {
+                let mut writer = Peer::connect(&storages, false).await;
+                writer.send(vec![begin(7), storea(10 + open, 7)]).await;
+                wait_until("a tpc_begin did not run", || {
+                    open_transactions(&storages) == open
+                })
+                .await;
+                writers.push(writer);
+            }
+            let load = other.ask("loadBefore", vec![p64(1), max]).await;
+            assert!(load.is_ok(), "{load:?}");
+            let mut late = writers.split_off(PLACES);
+            for writer in &mut late {
+                let voted = writer.vote(7).await;
+                assert_eq!(voted, Err("ZODB.POSException.StorageError".into()));
+            }
+            for writer in &mut writers {
+                assert_eq!(writer.vote(7).await, Ok(Value::Array(Vec::new())));
+                let aborted = writer.ask("tpc_abort", vec![Value::from(7)]).await;
+                assert!(aborted.is_ok(), "{aborted:?}");
+                writer.no_thread().await;
+            }
+            // The places are free again, and the refused clients kept their
+            // connections.
+            for (writer, oid) in late.iter_mut().zip(20..) {
+                writer.commit(oid, 8).await;
+            }
+        };
+        runtime.block_on(async {
+            tokio::time::timeout(TIMEOUT, test)
+                .await
+                .expect("the open transactions hold every thread");
+        });
+    }
+
+    #[test]
+    fn a_transaction_that_an_error_ended_waits_for_its_vote_without_a_thread() {
+        let (storages, store) = storages_with("failed-parks", 1);
+        runtime().block_on(async {
+            let mut peer = Peer::connect(&storages, false).await;
+            // The data of a store is not bytes, so the store fails.
+            let wrong = vec![p64(1), p64(0), Value::from(5), Value::from(7)];
+            peer.send(vec![begin(7), call(0, "storea", wrong)]).await;
+            peer.no_thread().await;
+            assert_eq!(open_transactions(&storages), 1);
+            // The transaction holds no place: another one takes it.
+            let mut other = Peer::connect(&storages, false).await;
+            other.commit(2, 7).await;
+            other.no_thread().await;
+            // The calls after the error do nothing, each on a new thread.
+            peer.send(vec![storea(1, 7)]).await;
+            peer.no_thread().await;
+            peer.send(vec![call(0, "undoa", vec![Value::Nil, Value::from(7)])])
+                .await;
+            peer.no_thread().await;
+            // The vote gives the first error, and ends the transaction.
+            assert_eq!(peer.vote(7).await, Err("builtins.TypeError".into()));
+            peer.no_thread().await;
+            assert_eq!(open_transactions(&storages), 0);
+            assert!(store.load(zoe_core::Oid(1)).is_err());
+            peer.commit(1, 8).await;
+        });
+    }
+
+    #[test]
+    fn a_transaction_that_a_drain_refused_ends_with_its_connection() {
+        let (storages, _store) = storages("drain-parks");
+        runtime().block_on(async {
+            let mut peers = Vec::new();
+            for _ in 0..2 {
+                peers.push(Peer::connect(&storages, false).await);
+            }
+            let maintenance = &storages.get("1").unwrap().maintenance;
+            maintenance.enter(Duration::ZERO, Duration::ZERO);
+            for peer in &mut peers {
+                peer.send(vec![begin(7)]).await;
+            }
+            wait_until("a tpc_begin did not run", || {
+                open_transactions(&storages) == 2
+            })
+            .await;
+            for peer in &peers {
+                peer.no_thread().await;
+            }
+            // One connection ends its calls. The task of the other drops.
+            let last = peers.pop().unwrap();
+            last.calls.finish().await;
+            assert_eq!(open_transactions(&storages), 1);
+            drop(peers);
+            assert_eq!(open_transactions(&storages), 0);
+        });
+    }
+
+    #[test]
+    fn the_intent_locks_of_a_session_take_the_place_of_its_transaction() {
+        let (storages, store) = storages_with("intent-place", 1);
+        let oids = |oid| vec![Value::Array(vec![p64(oid)])];
+        runtime().block_on(async {
+            let mut first = Peer::connect(&storages, false).await;
+            let mut second = Peer::connect(&storages, false).await;
+            assert!(first.ask("lock_intent", oids(1)).await.is_ok());
+            let refused = second.ask("lock_intent", oids(2)).await;
+            assert_eq!(
+                refused.map_err(|(class, _)| class),
+                Err("ZODB.POSException.StorageError".into())
+            );
+            // The transaction adopts the locks and keeps the place.
+            first.commit(1, 7).await;
+            first.no_thread().await;
+            assert!(second.ask("lock_intent", oids(2)).await.is_ok());
+            assert!(second.ask("unlock_intent", Vec::new()).await.is_ok());
+            second.no_thread().await;
+        });
+        assert!(store.lock_table_is_empty());
+    }
+
+    #[test]
+    fn the_blocking_pool_has_threads_beside_the_transactions_and_the_read_pool() {
+        for reads in [1, 8, 2 * TRANSACTIONS] {
+            let threads = blocking_threads(NonZeroUsize::new(reads).unwrap());
+            assert!(threads >= TRANSACTIONS + reads + OTHERS, "{reads}");
+        }
+        // Tokio adds its worker threads to the number.
+        assert!(blocking_threads(NonZeroUsize::MAX) < usize::MAX / 2);
     }
 }
