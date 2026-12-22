@@ -6,11 +6,11 @@
 //! their policies before the first write.
 //!
 //! - [`embed`] embeds the live texts of a catalog again with one provider,
-//!   as a pass of the follower does, with no skip and no copy. The new
-//!   vectors are durable before the drop of the vectors of the models that
-//!   the policy does not list. It removes the files of `vectors/` of the
-//!   catalog first, so the next open of the index holder loads the indexes
-//!   from the store.
+//!   as a pass of the follower does, with no skip. The new vectors are
+//!   durable before the drop of the vectors of the models that the policy
+//!   does not list. It removes the files of `vectors/` of the catalog
+//!   first, so the next open of the index holder loads the indexes from the
+//!   store.
 //! - [`index_builtin`] writes the files of the backend `builtin` of a
 //!   catalog again from the vectors of the store, with their graphs.
 //!   [`index_external`] makes the indexes of a backend outside the process
