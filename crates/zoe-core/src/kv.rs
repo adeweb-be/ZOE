@@ -483,18 +483,18 @@ impl Store {
     /// Write `rows`, durable rows of a dump or of a copy, generation rows
     /// included, in one backend write of its own, with a sync. A row of a
     /// key that has one already replaces it. A read-only store fails with
-    /// `ReadOnly`.
+    /// `ReadOnly`, and a halted store with `Halted`.
     ///
     /// The call holds the commit sequencer from its wait for an empty
     /// backlog of the log to its write (ADR 0056, section 18). So no older
     /// write of the log lands over a restored row.
     pub fn kv_restore_durable(&self, rows: &[DurableRow]) -> Result<()> {
         self.writable()?;
+        let sequencer = self.lock_sequencer();
+        let last = (*sequencer).ok_or(ZoeError::Halted)?;
         if rows.is_empty() {
             return Ok(());
         }
-        let sequencer = self.lock_sequencer();
-        let last = (*sequencer).unwrap_or_else(|| self.last_transaction());
         self.backend.fold(last.max(self.last_transaction()))?;
         let mut write = self.backend.begin_write()?;
         for row in rows {
@@ -686,6 +686,22 @@ pub(crate) fn namespace_end(name: &[u8]) -> Bound<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vfs::MemVfs;
+
+    #[test]
+    fn a_halted_store_refuses_the_durable_rows_of_a_restore() {
+        let store = Store::open_vfs(MemVfs::new()).unwrap();
+        *store.lock_sequencer() = None;
+        let row = DurableRow {
+            name: "registry".to_owned(),
+            key: b"key".to_vec(),
+            payload: b"value".to_vec(),
+        };
+        let refused = store.kv_restore_durable(&[row]);
+        assert!(matches!(refused, Err(ZoeError::Halted)), "{refused:?}");
+        let (rows, _) = store.kv_durable_rows(None, 1).unwrap();
+        assert!(rows.is_empty(), "{rows:?}");
+    }
 
     #[test]
     fn a_flavour_has_a_name() {
