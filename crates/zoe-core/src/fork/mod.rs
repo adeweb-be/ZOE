@@ -318,6 +318,12 @@ impl ForkBackend {
     /// namespace. An ephemeral row keeps its expiry and gets its key in the
     /// index of the expiries. Then the copy of an ephemeral namespace
     /// writes the marker.
+    ///
+    /// Each page is a read of its own, so a commit of the base can come
+    /// between two pages. A commit that changes a durable namespace raises
+    /// its generation in the same write. So the copy reads the generation
+    /// again after the last page: at or before F, each page gave the rows
+    /// at F. Else the copy fails with `Fork`, and the caller drops `write`.
     fn copy_namespace(
         &self,
         write: &mut dyn WriteTxn,
@@ -354,11 +360,15 @@ impl ForkBackend {
             if !full {
                 break;
             }
+            #[cfg(test)]
+            tests::page_copied();
         }
-        if flavour == Flavour::Ephemeral {
-            write.put_kv(flavour, &fork::marker_key(name), &fork::marker_payload())?;
+        match flavour {
+            Flavour::Durable => self.check_generation(name),
+            Flavour::Ephemeral => {
+                write.put_kv(flavour, &fork::marker_key(name), &fork::marker_payload())
+            }
         }
-        Ok(())
     }
 
     /// Tell if a part of a value of the base, under `key`, reads through
@@ -1656,5 +1666,76 @@ pub(crate) fn new_branch(taken: &[u32]) -> u32 {
         if branch != format::MAIN_BRANCH && !taken.contains(&branch) {
             return branch;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+    use crate::clock::SystemClock;
+    use crate::store::Options;
+    use crate::vfs::MemVfs;
+
+    thread_local! {
+        /// The function that the next `page_copied` of this thread calls.
+        static PAGE_COPIED: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    /// Call the function that a test set for this thread, once. The copy of
+    /// a namespace calls this between two pages.
+    pub(super) fn page_copied() {
+        if let Some(hook) = PAGE_COPIED.take() {
+            hook();
+        }
+    }
+
+    const NAME: &str = "queue";
+
+    /// Return the key of the row `n`. The keys are in the order of `n`.
+    fn key(n: usize) -> [u8; 8] {
+        (n as u64).to_be_bytes()
+    }
+
+    /// Commit `value` for each row of `rows` in the durable namespace
+    /// `NAME`.
+    fn set(store: &Store, rows: impl IntoIterator<Item = usize>, value: &[u8]) -> Result<Tid> {
+        let mut txn = store.tpc_begin(b"", b"", b"")?;
+        for n in rows {
+            txn.kv_set(Flavour::Durable, NAME, &key(n), value, None)?;
+        }
+        txn.vote()?;
+        txn.finish()
+    }
+
+    #[test]
+    fn a_base_that_writes_a_namespace_between_two_pages_fails_its_copy() {
+        let base = Arc::new(Store::open_vfs(MemVfs::new()).unwrap());
+        // The last row is alone in the second page.
+        set(&base, 0..=COPY_CHUNK, b"at the fork tid").unwrap();
+        let vfs = MemVfs::new();
+        let open = || {
+            base.fork_in(vfs.clone(), SystemClock, Options::default())
+                .unwrap()
+        };
+        let store = open();
+        let writer = Arc::clone(&base);
+        PAGE_COPIED.set(Some(Box::new(move || {
+            set(&writer, [COPY_CHUNK], b"after the fork tid").unwrap();
+        })));
+        let written = set(&store, [0], b"of the fork");
+        assert!(PAGE_COPIED.take().is_none(), "the copy has one page");
+        assert!(matches!(written, Err(ZoeError::Fork(_))), "{written:?}");
+        drop(store);
+
+        let store = open();
+        let overlay = store.backend.overlay().unwrap();
+        let rows = overlay
+            .kv_rows(Flavour::Durable, Unbounded, Unbounded, 1)
+            .unwrap();
+        assert!(rows.is_empty(), "the overlay holds a row of the copy");
+        let read = store.kv_get(Flavour::Durable, NAME, &key(COPY_CHUNK));
+        assert!(matches!(read, Err(ZoeError::Fork(_))), "{read:?}");
     }
 }
