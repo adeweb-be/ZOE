@@ -11,8 +11,9 @@
 //! and the command then fails after it wrote the file.
 //!
 //! The command writes no file in the directory of the store or in its blob
-//! directory. `zoe_convert::outside_store` checks the path of the file
-//! before the export creates it.
+//! directory, nor in those of a base below a fork.
+//! `zoe_convert::outside_open_store` checks the path of the file before the
+//! export creates it.
 //!
 //! The console script of the wheel has no Parquet writer: its extension
 //! is built without the feature `parquet`. There, the command fails with
@@ -116,8 +117,7 @@ pub(super) fn run(args: &ExportArgs, out: &mut dyn std::io::Write) -> Result<(),
         let _ = writeln!(stderr, "{}", repair_line(path));
         let _ = stderr.flush();
     }
-    let blob_dir = folder.options().blob_dir.as_deref();
-    let exported = zoe_convert::outside_store(path, blob_dir, &args.parquet)
+    let exported = zoe_convert::outside_open_store(folder.store(), &args.parquet)
         .and_then(|()| {
             zoe_convert::export_parquet(
                 &folder,

@@ -12,6 +12,8 @@
 //!   reference;
 //! - `Folder::base` names the base and the fork tid, for the window; the
 //!   reference is not a fork and gives none;
+//! - a panel that writes a file or a folder refuses a path in the base, and
+//!   in the base of a base;
 //! - Loupe changes no byte of the base.
 
 mod common;
@@ -20,7 +22,7 @@ use std::ops::ControlFlow;
 use std::path::Path;
 
 use zoe_core::{Store, Tid};
-use zoe_loupe::{Base, Folder};
+use zoe_loupe::{Base, Error, Folder, operations};
 
 use common::{Fixture, files, fixture, fresh_dir, write_store};
 
@@ -138,4 +140,41 @@ fn the_browser_the_history_and_the_space_of_a_fork_are_those_of_the_same_records
     }
     drop(forked);
     assert!(files(&base) == before, "Loupe changed the base");
+}
+
+#[test]
+fn a_panel_on_a_fork_writes_nothing_in_the_folders_of_its_bases() {
+    let dir = fresh_dir("fork-targets");
+    let (base, fork, second) = (dir.join("base"), dir.join("fork"), dir.join("second"));
+    write_fork(&base, &fork, &fixture());
+    Store::create_fork(&fork, &second, None, None).unwrap();
+    let before = files(&dir);
+
+    let folder = Folder::open(&second).unwrap();
+    let refused = |result: zoe_loupe::Result<()>, target: &Path| {
+        assert!(
+            matches!(result, Err(Error::Tool { .. })),
+            "{target:?}: {result:?}"
+        );
+    };
+    let class = "app.content.Document";
+    let attributes = ["title".to_owned()];
+    for store in [&second, &fork, &base] {
+        for target in [store.join("zoe.redb"), store.join("blobs").join("new")] {
+            let export = operations::export(&folder, &target, class, &attributes, None);
+            refused(export.map(|_| ()), &target);
+            refused(operations::check_target(&folder, &target), &target);
+        }
+        let target = store.join("new");
+        refused(operations::check_fork_target(&folder, &target), &target);
+    }
+    assert!(files(&dir) == before, "a refused panel changed a file");
+
+    // A path beside the stores.
+    operations::check_fork_target(&folder, &dir.join("new")).unwrap();
+    let out = dir.join("export.parquet");
+    operations::export(&folder, &out, class, &attributes, None).unwrap();
+    drop(folder);
+    std::fs::remove_file(&out).unwrap();
+    assert!(files(&dir) == before, "an export changed a store");
 }
