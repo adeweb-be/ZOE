@@ -34,6 +34,10 @@
 //!   the query, no body, a JSON object as the reply.
 //! - Each other path gives 404. A probe with a method other than `GET` or
 //!   `HEAD` gives 405, and a call with another method than its own too.
+//! - A request that a web page can send gives 403 (`refusal_of_a_page`,
+//!   ADR 0062, the third amendment): a request for `/feed` or under
+//!   `/admin/` with a header `Origin`, and, on a loopback address, a
+//!   request for any path whose `Host` names another address.
 //!
 //! The body of the probes is plain text, one line for each storage. A reply to `HEAD`
 //! has no body, whatever its status. The server reads one request on each
@@ -57,12 +61,14 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use zoe_core::{ConsumerState, Store, Tid, ZoeError};
+use zoe_vectors::endpoint::is_loopback;
 
 use crate::feed::{self, Feeds};
 use crate::protocol::maintenance::{Phase, Report, Unsettled};
 use crate::protocol::metrics::{self, Exported};
 use crate::protocol::{self, Pool};
 use crate::runtime::{Runtime, Tokio};
+use crate::serve::failures::AcceptFailures;
 
 /// The longest request head, in bytes, with the empty line at its end. A
 /// longer head gets 431.
@@ -98,6 +104,9 @@ pub(crate) struct Health {
     feeds: OnceLock<Arc<Feeds>>,
     /// What the admin calls act on. It is empty until every store is open.
     calls: OnceLock<Calls>,
+    /// True when the port listens on a loopback address. It is empty until
+    /// `serve` starts, and in the simulator.
+    loopback: OnceLock<bool>,
 }
 
 /// What the admin calls act on.
@@ -130,6 +139,7 @@ impl Health {
             stopping,
             feeds: OnceLock::new(),
             calls: OnceLock::new(),
+            loopback: OnceLock::new(),
         })
     }
 
@@ -141,6 +151,16 @@ impl Health {
     /// Record what the admin calls act on, once every store is open.
     pub(crate) fn calls(&self, calls: Calls) {
         let _ = self.calls.set(calls);
+    }
+
+    /// Record the address of the port, before its first connection. An
+    /// address that does not read counts as loopback, so the check of the
+    /// `Host` runs.
+    fn listens(&self, listener: &TcpListener) {
+        let loopback = listener
+            .local_addr()
+            .map_or(true, |addr| addr.ip().to_canonical().is_loopback());
+        let _ = self.loopback.set(loopback);
     }
 
     /// Return the phase of the maintenance mode of the storage `name`, or
@@ -225,6 +245,7 @@ fn lines(stores: &[StoreHealth], mut state: impl FnMut(&StoreHealth) -> &'static
 pub(crate) enum Status {
     Ok,
     BadRequest,
+    Forbidden,
     NotFound,
     MethodNotAllowed,
     Conflict,
@@ -239,6 +260,7 @@ impl Status {
         match self {
             Self::Ok => (200, "OK"),
             Self::BadRequest => (400, "Bad Request"),
+            Self::Forbidden => (403, "Forbidden"),
             Self::NotFound => (404, "Not Found"),
             Self::MethodNotAllowed => (405, "Method Not Allowed"),
             Self::Conflict => (409, "Conflict"),
@@ -388,9 +410,63 @@ fn path_of(target: &str) -> &str {
     target.split_once('?').map_or(target, |(path, _)| path)
 }
 
+/// The `Host` that Loupe sends to the port, whatever the address. It has no
+/// port, and a browser gives the port of each address but port 80. So a page
+/// at a site of this name does not pass.
+const LOUPE_HOST: &str = "zoe";
+
+/// Tell if `host`, the value of a header `Host`, names a loopback address:
+/// `localhost` in any case, an address of `127.0.0.0/8` or `[::1]`, each
+/// with or without a port. The name that Loupe sends passes too.
+fn is_loopback_host(host: &str) -> bool {
+    let name = host
+        .rsplit_once(':')
+        .filter(|(_, port)| port.bytes().all(|byte| byte.is_ascii_digit()))
+        .map_or(host, |(name, _)| name);
+    host == LOUPE_HOST || is_loopback(host) || is_loopback(name)
+}
+
+/// Return the refusal of the request head `head` when a web page in the
+/// browser of an operator can send it, or `None`. The port has no
+/// authentication, so it takes no request of a page.
+///
+/// - A browser puts `Origin` in each `POST` of a page, and in each request
+///   to another site whose reply the page can read. `/feed` and the calls
+///   under `/admin/` refuse each request with this header. The probes and
+///   `/metrics` change nothing and allow no other site to read them, so
+///   they answer it.
+/// - A page can also give its own name the address of the port (DNS
+///   rebinding), and then reads each reply. Its requests hold its name in
+///   `Host`. So on a loopback address, every path refuses a `Host` that
+///   does not name a loopback address. A browser always sends `Host`, so a
+///   request without one passes. On another address, the server does not
+///   know the names of the port, and checks no `Host`.
+fn refusal_of_a_page(health: &Health, head: &[u8]) -> Option<Reply> {
+    let (_, target) = request_line(head)?;
+    let path = path_of(target);
+    let call = path == "/feed" || path.starts_with("/admin/");
+    let loopback = health.loopback.get().copied().unwrap_or(false);
+    let hosts = feed::header_values(head, "host");
+    let message = if loopback && !hosts.iter().all(|host| is_loopback_host(host)) {
+        "the header Host does not name a loopback address, and the admin port listens on one"
+    } else if call && !feed::header_values(head, "origin").is_empty() {
+        "the request has a header Origin: the admin port takes no request of a web page"
+    } else {
+        return None;
+    };
+    Some(if call {
+        feed::refusal(Status::Forbidden, "forbidden", message, Json::Null)
+    } else {
+        Reply::text(Status::Forbidden, format!("{message}\n"))
+    })
+}
+
 /// Return what the port does with the request head `head`. `more` tells
 /// if bytes came after the head.
 fn route(health: &Health, head: &[u8], more: bool) -> Answer {
+    if let Some(reply) = refusal_of_a_page(health, head) {
+        return Answer::Reply(reply);
+    }
     match request_line(head) {
         Some((method, target)) if path_of(target) == "/feed" => {
             match feed::request(method, target, head, more) {
@@ -1057,9 +1133,12 @@ fn scan(head: &[u8], from: usize) -> Scan {
     }
 }
 
-/// Serve the admin port on `listener` until the runtime stops.
+/// Serve the admin port on `listener` until the runtime stops. After an
+/// accept that fails, the loop waits (`AcceptFailures`).
 pub(crate) async fn serve(listener: TcpListener, health: Arc<Health>) {
+    health.listens(&listener);
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let mut failures = AcceptFailures::new("admin");
     let runtime: Arc<dyn Runtime> = Arc::new(Tokio);
     loop {
         let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
@@ -1067,6 +1146,7 @@ pub(crate) async fn serve(listener: TcpListener, health: Arc<Health>) {
         };
         match listener.accept().await {
             Ok((stream, peer)) => {
+                failures.passed();
                 tokio::spawn(connection(
                     stream,
                     peer.to_string(),
@@ -1075,10 +1155,7 @@ pub(crate) async fn serve(listener: TcpListener, health: Arc<Health>) {
                     Some(permit),
                 ));
             }
-            Err(error) => {
-                tracing::warn!("admin accept failed: {error}");
-                tokio::task::yield_now().await;
-            }
+            Err(error) => failures.failed(&error).await,
         }
     }
 }
@@ -1473,6 +1550,86 @@ mod tests {
             };
             assert_eq!((code(&reply), reply.headers), (405, allow), "{head:?}");
         }
+    }
+
+    #[test]
+    fn a_host_is_a_loopback_name_in_any_case_with_or_without_a_port() {
+        for host in [
+            "localhost",
+            "LOCALHOST:8101",
+            "localhost:",
+            "127.0.0.1",
+            "127.255.0.9:80",
+            "[::1]",
+            "[::1]:8101",
+            // `zoe admin --admin ::1:8101` sends this one.
+            "::1:8101",
+            "[::ffff:127.0.0.1]:8101",
+            // Loupe sends this one.
+            "zoe",
+        ] {
+            assert!(is_loopback_host(host), "{host}");
+        }
+        for host in [
+            "",
+            ":8101",
+            "zoe:8101",
+            "zoe.example.org",
+            "localhost.example.org:8101",
+            "localhost:80:80",
+            "localhost@example.org",
+            "example.org:127.0.0.1",
+            "0.0.0.0:8101",
+            "10.0.0.1",
+            "[::2]:8101",
+            "127.0.0.1.example.org",
+        ] {
+            assert!(!is_loopback_host(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn a_request_of_a_web_page_is_forbidden() {
+        let status = |health: &Health, request: &str, headers: &str| {
+            let head = format!("{request} HTTP/1.1\r\n{headers}\r\n");
+            match route(health, head.as_bytes(), false) {
+                Answer::Reply(reply) => code(&reply),
+                Answer::Feed(_) | Answer::Call(_) => 0,
+            }
+        };
+        let calls = [
+            "POST /admin/drain",
+            "GET /admin/clients?storage=1",
+            "GET /feed?storage=1&from=0x00",
+        ];
+        let page = "Host: example.org:8101\r\n";
+        // An address that is not loopback checks the `Origin` of the calls
+        // and of the feed only.
+        let (_stop, other) = health(&[true]);
+        // A loopback address also checks the `Host` of every path.
+        let (_stop, loopback) = health(&[true]);
+        loopback.loopback.set(true).unwrap();
+        for request in calls {
+            for health in [&other, &loopback] {
+                assert_eq!(status(health, request, ""), 0, "{request}");
+                for origin in ["Origin: http://example.org\r\n", "origin: null\r\n"] {
+                    assert_eq!(status(health, request, origin), 403, "{request}");
+                }
+            }
+            assert_eq!(status(&other, request, page), 0, "{request}");
+            assert_eq!(status(&loopback, request, page), 403, "{request}");
+        }
+        for request in ["GET /healthz", "HEAD /readyz"] {
+            let origin = "Host: localhost\r\nOrigin: http://example.org\r\n";
+            assert_eq!(status(&other, request, page), 200, "{request}");
+            assert_eq!(status(&loopback, request, origin), 200, "{request}");
+            assert_eq!(status(&loopback, request, page), 403, "{request}");
+        }
+        // The path of the call does not count.
+        assert_eq!(
+            status(&other, "GET /admin/none", "Origin: http://example.org\r\n"),
+            403
+        );
     }
 
     #[test]

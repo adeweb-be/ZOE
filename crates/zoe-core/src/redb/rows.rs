@@ -32,7 +32,7 @@ use super::{
 };
 use crate::clock::{Clock, Waiter};
 use crate::error::{Result, ZoeError};
-use crate::format::{self, KeySpace};
+use crate::format::{self, Frames, KeySpace};
 
 /// The name of the thread of the walk.
 const WALK_THREAD: &str = "zoe-count";
@@ -144,9 +144,10 @@ impl Rows {
         self.writing.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// Start the walk of the tables of `db` on a thread of `clock`, once.
-    /// A thread that does not start makes the walk fail.
-    pub(super) fn start(self: &Arc<Self>, db: &Db, clock: &Arc<dyn Clock>) {
+    /// Start the walk of the tables of `db`, whose frames `frames` read, on
+    /// a thread of `clock`, once. A thread that does not start makes the
+    /// walk fail.
+    pub(super) fn start(self: &Arc<Self>, db: &Db, frames: &Frames, clock: &Arc<dyn Clock>) {
         let started = self.state.compare_exchange(
             Walk::Idle.value(),
             Walk::Walking.value(),
@@ -159,7 +160,8 @@ impl Rows {
         let ended = clock.waiter();
         let _ = self.ended.set(Arc::clone(&ended));
         let (rows, db, thread_clock) = (Arc::clone(self), db.clone(), Arc::clone(clock));
-        let work = Box::new(move || run(&rows, db, &*thread_clock, &*ended));
+        let frames = frames.clone();
+        let work = Box::new(move || run(&rows, db, &frames, &*thread_clock, &*ended));
         if let Err(error) = clock.spawn(WALK_THREAD, work) {
             tracing::warn!(%error, "the count of the stored bytes did not start");
             self.state.store(Walk::Failed.value(), Ordering::Release);
@@ -213,8 +215,8 @@ fn to_i64(bytes: u64) -> i64 {
 }
 
 /// Run the walk of `db` on its thread, then wake `ended`.
-fn run(rows: &Rows, db: Db, clock: &dyn Clock, ended: &dyn Waiter) {
-    let counted = count(rows, &db, clock);
+fn run(rows: &Rows, db: Db, frames: &Frames, clock: &dyn Clock, ended: &dyn Waiter) {
+    let counted = count(rows, &db, frames, clock);
     drop(db);
     match counted {
         Ok(base) => {
@@ -235,9 +237,12 @@ fn run(rows: &Rows, db: Db, clock: &dyn Clock, ended: &dyn Waiter) {
 
 /// Count the tables of `db` in one snapshot. Return the count less the
 /// change of the tables that the snapshot holds. A stop gives `Closed`.
-fn count(rows: &Rows, db: &Db, clock: &dyn Clock) -> Result<i64> {
+fn count(rows: &Rows, db: &Db, frames: &Frames, clock: &dyn Clock) -> Result<i64> {
     let (txn, tables) = snapshot(rows, db, clock)?;
-    let walk = Walker { stop: &rows.stop };
+    let walk = Walker {
+        stop: &rows.stop,
+        frames,
+    };
     let mut bytes = 0;
     bytes += walk.table(&txn, RECORDS)?;
     bytes += walk.table(&txn, TXN_OIDS)?;
@@ -253,6 +258,8 @@ fn count(rows: &Rows, db: &Db, clock: &dyn Clock) -> Result<i64> {
     bytes += walk.table(&txn, super::declared::tables::DERIVATIONS)?;
     bytes += walk.table(&txn, super::declared::tables::OUTBOX)?;
     bytes += walk.table(&txn, super::declared::tables::OUTBOX_CONSUMERS)?;
+    bytes += walk.table(&txn, super::declared::tables::VECTORS)?;
+    bytes += walk.table(&txn, super::declared::tables::PACK_WINDOW)?;
     bytes += walk.table(&txn, super::declared::tables::PACK_MARKS)?;
     bytes += walk.table(&txn, super::declared::tables::PACK_KEPT)?;
     Ok(to_i64(bytes).saturating_sub(tables))
@@ -281,6 +288,8 @@ fn snapshot(rows: &Rows, db: &Db, clock: &dyn Clock) -> Result<(ReadTransaction,
 /// The walk of the tables of one snapshot.
 struct Walker<'a> {
     stop: &'a AtomicBool,
+    /// How the store reads its blob records.
+    frames: &'a Frames,
 }
 
 impl Walker<'_> {
@@ -330,7 +339,7 @@ impl Walker<'_> {
             self.check(rows)?;
             let (key, value) = entry.map_err(backend)?;
             let (key, value) = (key.value(), value.value());
-            bytes += row(key.len(), value.len()) + blob_size(key, value);
+            bytes += row(key.len(), value.len()) + blob_size(key, value, self.frames);
         }
         Ok(bytes)
     }
@@ -359,16 +368,13 @@ pub(super) fn removed(key: usize, old: Option<usize>) -> i64 {
 }
 
 /// Return the size of the blob file that the frame `frame` of the blob
-/// record under `key` records. A frame that does not decode records 0
-/// bytes, in the walk and in each write alike. The size counts only for
-/// the quota, so the call takes the branch id of the frame as it is: the
-/// walk and the writes of an overlay give the same size. A sealed frame
-/// does not decode here: an encrypted store has no blob.
-pub(crate) fn blob_size(key: &[u8], frame: &[u8]) -> u64 {
-    let branch = frame.get(4..8).map_or(format::MAIN_BRANCH, |bytes| {
-        u32::from_le_bytes(bytes.try_into().unwrap())
-    });
-    format::decode_frame_in(KeySpace::Blobs, key, frame, branch)
+/// record under `key` records, as `frames`, the frames of the store, read
+/// it. A frame that does not decode records 0 bytes, in the walk and in
+/// each write alike. An encrypted store opened without its key reads no
+/// blob record, so it counts no blob file.
+pub(crate) fn blob_size(key: &[u8], frame: &[u8], frames: &Frames) -> u64 {
+    frames
+        .decode(KeySpace::Blobs, key, frame)
         .ok()
         .and_then(|frame| format::blob::decode_blob(&frame.data).ok())
         .map_or(0, |blob| blob.size)
