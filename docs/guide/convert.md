@@ -46,7 +46,7 @@ Converted var/filestorage/Data.fs into the store var/zoe
   ```
 
 - `--blob-dir` sets the blob directory of the store. Without it, the blobs go to `blobs` in the store directory, as in the example. Give the same directory to `<zoe>` or to `zoe serve` later.
-- Never give the store the blob directory of the `Data.fs`, such as `var/blobstorage`. The store writes its new blobs there, and a pack of the store removes blob files there. The `Data.fs` and its blob directory are your way back: keep them as they are.
+- Never give the store the blob directory of the `Data.fs`, such as `var/blobstorage`. The store writes its new blobs there, and a pack of the store removes blob files there. The command refuses it: `--blob-dir` and `--data-fs-blob-dir` must name separate directories, and neither may lie in the other. The `Data.fs` and its blob directory are your way back: keep them as they are.
 - A conversion that stops resumes: run the same command again. It copies the transactions after the last transaction of the store.
 - The store keeps the last pack of the `Data.fs`: it refuses the undo of a transaction at or before that pack, and its undo log does not list one, as in FileStorage. The command writes the time of that pack at its end. So when a conversion stopped, run it to its end before you use the store.
 - The conversion makes the store durable once per batch of at most 1,000 transactions or 64 MiB of pickles and blobs. The blob files of a batch wait in `tmp/` of the blob directory of the store, without a sync, until the end of the batch. Then they all go into their place with two syncs of the blob directory, and the database syncs. A crash or a kill during a batch loses only that batch: the store ends at the last transaction of the batch before, and its blob directory can hold temporary files and blob files of the lost batch. The next open of the store removes them, and the next run copies the batch again. An error of the disk while the blobs of a batch go into their place, such as a full disk, also loses the batch: the command fails, and the next run copies it again.
@@ -61,6 +61,9 @@ The command checks its input before it writes anything:
 
 - `--from-data-fs` must name a regular file that starts with the magic `FS30` of FileStorage. Another file creates no store.
 - `--to-data-fs` needs `--data-fs-blob-dir`, and the store must exist. The directory of the `Data.fs` must exist too.
+- A conversion never mixes its files with those of its source, also through a symbolic link. The message names both paths, and the command exits with 1:
+  - `--from-data-fs` refuses one blob directory for the store and the `Data.fs`, and one inside the other. It then creates no store.
+  - `--to-data-fs` refuses a `Data.fs` and a blob directory in the store directory or in the blob directory of the store. For a fork, it also refuses those of each base.
 - When the store has blobs, its blob directory must hold the layout file of its blobs. A wrong `--blob-dir` fails the command before it writes anything.
 - `--to-data-fs` refuses a store that holds data of `zoe.plone` that a `Data.fs` cannot hold:
   - a registry that the backend `registry` moved into a namespace of the store;
