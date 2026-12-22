@@ -157,7 +157,7 @@ The command changes the current records only, in transactions with the user `zoe
 
 A record that names an old class in a form that the command does not change stays as it is, for example a class in the arguments of a `__reduce__`. The report lists each such record by its oid, and the command exits with 1 after it renamed the other records. Rename these records with zodbupdate, or keep the old class importable.
 
-The command reads the blob files in `blobs` in the store directory.
+The command reads the blob files in `blobs` in the store directory. `--blob-dir` names another directory.
 
 ## Export a class to Parquet
 

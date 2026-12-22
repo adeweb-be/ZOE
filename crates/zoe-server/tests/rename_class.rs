@@ -407,6 +407,42 @@ fn a_renamed_blob_record_keeps_its_blob_file() {
 }
 
 #[test]
+fn a_rename_on_a_fork_makes_no_link_to_a_blob_file_of_the_base() {
+    let dir = fresh_dir("blob-fork");
+    let (base_dir, fork_dir) = (dir.join("base"), dir.join("fork"));
+    let content = vec![7u8; 100_000];
+    let tid = {
+        let store = open(&base_dir);
+        let mut txn = store.tpc_begin(b"test", b"blob", b"").unwrap();
+        let mut file = store.new_blob_file().unwrap();
+        file.write_all(&content).unwrap();
+        let data = record("app.old", "File", b"N");
+        txn.store_blob(Oid(1), Tid(0), &data, file).unwrap();
+        txn.vote().unwrap();
+        txn.finish().unwrap()
+    };
+    Store::create_fork(&base_dir, &fork_dir, None, None).unwrap();
+    let map = map_file(&dir, "app.old.File app.new.File\n");
+
+    let (output, report) = rename(&fork_dir, &map, &[]);
+    assert_exit(&output, 0, "a rename of a blob record of the base");
+    assert_eq!(report["rewritten"], 1, "{report}");
+
+    let store = open(&fork_dir);
+    let (now, renamed) = store.load(Oid(1)).unwrap();
+    assert_eq!(now, record("app.new", "File", b"N"));
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut store.open_blob(Oid(1), renamed).unwrap(), &mut bytes).unwrap();
+    assert_eq!(bytes, content);
+    let file = |at: Tid| {
+        let path = store.blob_path(Oid(1), at).unwrap();
+        std::fs::metadata(path).unwrap()
+    };
+    assert_ne!(file(renamed).ino(), file(tid).ino());
+    assert_eq!(file(tid).nlink(), 1, "the blob file of the base has a link");
+}
+
+#[test]
 fn a_map_that_does_not_read_fails_before_the_store_opens() {
     let dir = fresh_dir("bad-map");
     let store_dir = dir.join("zoe");
