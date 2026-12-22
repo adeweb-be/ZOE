@@ -23,7 +23,7 @@ Set these values in the files:
 
 - the image of the StatefulSet: the image that you pushed to your registry, with a release tag (see [Install](install.md#push-the-image-to-your-registry)). The file names `ghcr.io/adeweb-be/zoe:latest`, which is not published yet;
 - the storage class of the volume claim template, to an SSD class of your cluster. The fsync latency of the class sets the write throughput, so measure the class before you choose it;
-- the size of the volume claim, 20 GiB in the file, and the resources of the container;
+- the size of the volume claim, 20 GiB in the file, and the resources of the container. [The memory of the server](deploy-host.md#the-memory-of-the-server) gives the parts of its memory limit, 2 GiB in the file;
 - the labels of the ServiceMonitor that the `serviceMonitorSelector` of your Prometheus selects. The ServiceMonitor needs the CRDs of the Prometheus Operator. Without them, do not apply `servicemonitor.yaml`;
 - the source of Prometheus in the NetworkPolicy: the namespace of your Prometheus, `monitoring` in the file, and the labels of its pods. With other values, Prometheus cannot read the metrics.
 
