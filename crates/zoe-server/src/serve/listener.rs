@@ -17,7 +17,7 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream, UnixListener, UnixStream};
 use super::Address;
 use super::failures::AcceptFailures;
 use crate::protocol::newcomer::{self, Newcomer, Newcomers};
-use crate::protocol::{self, Connection, Stopping, Storages};
+use crate::protocol::{self, Connection, Counted, Stopping, Storages};
 use crate::runtime::{Runtime, Tokio};
 use crate::tls::Tls;
 
@@ -167,10 +167,10 @@ pub(super) fn bind_tcp(addr: SocketAddr) -> io::Result<TcpListener> {
 
 /// Accept clients until `stopping` tells that the server stops. Then drop
 /// the listener, so the server accepts no more connections. Each connection
-/// takes frames of at most
-/// `max_frame_size` bytes, closes after `idle_timeout` without a frame and
-/// without a call that runs, and
-/// counts in `tasks` while it runs. With `tls`, each connection on TCP
+/// takes frames of at most `max_frame_size` bytes, closes after
+/// `idle_timeout` without a frame and without a call that runs, or without
+/// a byte that its socket takes while a frame waits, and counts in `tasks`
+/// while it runs. With `tls`, each connection on TCP
 /// starts with the TLS handshake. `protocol::newcomer` bounds the
 /// connections that did not register. After an accept that fails, the loop
 /// waits (`AcceptFailures`), and a stop ends the wait.
@@ -297,6 +297,9 @@ async fn serve_tls(
     mut stopping: Stopping,
 ) {
     let peer = connection.peer.as_str();
+    // The count is under TLS: it holds the bytes that the socket takes.
+    let stream = Counted::new(stream);
+    let taken = stream.taken();
     let handshake = tokio::select! {
         biased;
         () = stopping.wait() => return,
@@ -319,7 +322,10 @@ async fn serve_tls(
     };
     let connection = connection.read_only(read_only);
     let (reader, writer) = tokio::io::split(stream);
-    protocol::serve_newcomer(reader, writer, connection, newcomer, storages, stopping).await;
+    protocol::serve_counted(
+        reader, writer, taken, connection, newcomer, storages, stopping,
+    )
+    .await;
 }
 
 /// The count of the tasks that serve: the accept loop and one task for

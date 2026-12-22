@@ -103,7 +103,7 @@ The Python of the command needs the `zoedb` wheel. The wheel has no server, so `
 | `--max-record-size BYTES`, `--max-transaction-size BYTES`, `--max-blob-size BYTES` | refuse a record, a transaction or a blob over this size, such as `16MB`: the vote fails with `StorageError`, which names the key. No limit by default |
 | `--staging-memory BYTES` | change how many bytes of pickles one transaction keeps in memory before a spill file, 16 MiB by default |
 | `--quota BYTES` | refuse the votes that store into the store of `--path` while it holds this many bytes or more, such as `50GB`; see [Quotas](#quotas). No quota by default |
-| `--shutdown-timeout SECONDS` | change the longest time of a stop, 30 seconds by default |
+| `--shutdown-timeout SECONDS` | change the longest wait of a stop for the calls and the connections, 30 seconds by default; the stores close after it |
 
 A boolean option alone means `true`. To give `false`, write it with `=`: `--pack-gc=false`. `--pack-gc false` is a usage error, and the command exits with 2.
 
@@ -119,11 +119,11 @@ path = "var/catalog"
 quota = "50GB"
 ```
 
-When the store holds its quota or more, a vote that stores a record or a blob fails with `StorageError`. The text names the storage and `quota`. The vote writes nothing and holds no lock, and the connection stays open. The other storages of the server do not see it. A read, a pack and an undo never check the quota, so a pack frees room, and the next commits pass.
+When the store holds its quota or more, a vote that stores a record or a blob fails with `StorageError`. The text names the storage and `quota`. The vote writes nothing and holds no lock, and the connection stays open. The other storages of the server do not see it. A read, a pack, an undo and a put of a derivation never check the quota, so a pack frees room, and the next commits pass.
 
 The quota counts the bytes of the rows of the store: the keys and the values, the commits of the write-ahead log as the rows that they become, and the blob files. This number is below the disk use of the store by the overhead of redb: its branch pages, the free space in its pages and its free pages. The overhead is large: in a measure, a store of 1.1 GB of rows had a `zoe.redb` of 2.2 GB. So give the disk room for the quota and that overhead. `zoe_store_bytes` gives the number of each storage, and `zoe_quota_bytes` its quota: watch the two on the [metrics](../reference/metrics.md) to act before the votes fail.
 
-At the start, a thread counts the rows of each store with a quota. The start does not wait for it. Until the count ends, the length of `zoe.redb` stands in for the rows, so a store near its quota can refuse votes for that time.
+At the start, a thread counts the rows of each store with a quota. The start does not wait for it. Until the count ends, the length of `zoe.redb` stands in for the rows, so a store near its quota can refuse votes for that time. Meanwhile, redb reuses no page that the writes free, so the file can grow.
 
 ## A unix domain socket
 
@@ -203,6 +203,6 @@ SIGTERM and SIGINT stop the server. At a stop, the server:
 3. aborts the other transactions;
 4. closes the connections and the stores.
 
-The stop takes at most `--shutdown-timeout`, 30 seconds by default, and the command exits with 0. Give your supervisor a longer wait before it sends SIGKILL: the units of [Deploy on a host](deploy-host.md) wait 45 seconds.
+`--shutdown-timeout`, 30 seconds by default, bounds the wait for the calls and the connections, not the close of the stores after it. The command exits with 0. Give your supervisor a longer wait before it sends SIGKILL: the units of [Deploy on a host](deploy-host.md) wait 45 seconds.
 
 A SIGKILL loses no commit that a client saw complete: `tpc_finish` replies only after the commit is durable. The next start repairs the database file, and takes longer on a large store.

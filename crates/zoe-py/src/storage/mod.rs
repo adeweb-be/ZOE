@@ -1805,7 +1805,8 @@ impl Storage {
     /// 0060, section 8). `catalog` and `before` are 8 bytes; `before` is the
     /// snapshot of the transaction, exclusive. The vote checks the delta. A
     /// bad index id, language or rid raises `ValueError`; a delta over a
-    /// limit `StorageError`. The call releases the GIL.
+    /// limit `StorageError`. The call keeps the GIL when no other call uses
+    /// the transaction.
     #[allow(clippy::too_many_arguments)]
     fn text_set(
         &self,

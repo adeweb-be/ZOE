@@ -64,7 +64,7 @@ use zoe_core::{ConsumerState, Store, Tid, ZoeError};
 use zoe_vectors::endpoint::is_loopback;
 
 use crate::feed::{self, Feeds};
-use crate::protocol::maintenance::{Phase, Report, Unsettled};
+use crate::protocol::maintenance::{Drain, Phase, Report, Unsettled};
 use crate::protocol::metrics::{self, Exported};
 use crate::protocol::{self, Pool};
 use crate::runtime::{Runtime, Tokio};
@@ -687,15 +687,15 @@ async fn drain(
     let now = runtime.now();
     // A storage that is drained already gives its report again, and logs
     // nothing.
-    let draining: Vec<bool> = storages
+    let drains: Vec<(Drain, bool)> = storages
         .iter()
-        .map(|storage| storage.maintenance.enter(now, timeout).is_none())
+        .map(|storage| {
+            let drain = storage.maintenance.enter(now, timeout);
+            let runs = drain.report().is_none();
+            (drain, runs)
+        })
         .collect();
-    for (storage, _) in storages
-        .iter()
-        .zip(&draining)
-        .filter(|(_, draining)| **draining)
-    {
+    for (storage, _) in storages.iter().zip(&drains).filter(|(_, (_, runs))| *runs) {
         tracing::info!(
             storage = storage.name.as_str(),
             timeout_s = timeout.as_secs(),
@@ -703,14 +703,14 @@ async fn drain(
         );
     }
     let mut states = Vec::with_capacity(storages.len());
-    for (storage, draining) in storages.iter().zip(draining) {
+    for (storage, (drain, runs)) in storages.iter().zip(&drains) {
         let settled = storage
             .maintenance
-            .settle(&storage.store, &calls.pool, runtime, stop)
+            .settle(drain, &storage.store, &calls.pool, runtime, stop)
             .await;
         match settled {
             Ok(report) => {
-                if draining {
+                if *runs {
                     tracing::info!(
                         storage = storage.name.as_str(),
                         connections_closed = report.connections_closed,
@@ -1655,7 +1655,8 @@ mod tests {
             timeout: Duration::from_secs(1),
         });
         let maintenance = &health.calls.get().unwrap().storages[1].maintenance;
-        assert_eq!(maintenance.enter(Duration::ZERO, Duration::ZERO), None);
+        let drain = maintenance.enter(Duration::ZERO, Duration::ZERO);
+        assert_eq!(drain.report(), None);
         let ready = get(&health, "/readyz");
         assert_eq!(
             (code(&ready), ready.body.as_str()),

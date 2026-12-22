@@ -1,6 +1,8 @@
 //! The tests of a client over TLS that reads late: it gets each reply
 //! whole, with no other frame on the connection after it. And of a client
-//! that reads nothing: a close of its connection does not wait for it.
+//! that reads nothing: a close of its connection does not wait for it, and
+//! the idle timeout ends its download. A client that reads slowly keeps
+//! its connection.
 //!
 //! The TLS session is real: rustls encrypts on both sides, through
 //! tokio-rustls, as on the ZEO port. Under it, a stream in memory holds
@@ -14,11 +16,11 @@
 //! no certificate and start no `openssl` command: a child process keeps the
 //! lock of the stores of the other tests for a moment.
 
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use rmpv::Value;
@@ -36,9 +38,12 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use zoe_core::{Oid, Store, Tid};
 use zoe_wire::p64;
 
-use super::testing::{TIMEOUT, bytes, call_bytes, decode, fresh_dir, never_stops};
-use super::{Connection, NamedStorage, PROTOCOL, Queues, Storages, frame, serve_stream};
-use crate::runtime::Tokio;
+use super::newcomer::Newcomer;
+use super::testing::{
+    Clock, TIMEOUT, bytes, call_bytes, commit_blob, decode, fresh_dir, never_stops,
+};
+use super::{Connection, Counted, NamedStorage, PROTOCOL, Queues, Storages, frame, serve_counted};
+use crate::runtime::{Runtime, Tokio};
 
 /// The bytes that the stream under TLS holds in each direction.
 const SOCKET: usize = 4 * 1024;
@@ -168,9 +173,53 @@ impl AsyncWrite for Socket {
     }
 }
 
+/// The stream of the client under TLS. While `slow` holds a clock and a
+/// step, each read takes at most 1 KiB, then moves the clock by the step.
+struct Paced {
+    stream: DuplexStream,
+    slow: Option<(Clock, Duration)>,
+}
+
+impl AsyncRead for Paced {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let Some((clock, step)) = self.slow.clone() else {
+            return Pin::new(&mut self.stream).poll_read(cx, buf);
+        };
+        let mut piece = [0; 1024];
+        let most = buf.remaining().min(piece.len());
+        let mut piece = ReadBuf::new(&mut piece[..most]);
+        ready!(Pin::new(&mut self.stream).poll_read(cx, &mut piece))?;
+        buf.put_slice(piece.filled());
+        clock.advance(step);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for Paced {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
 /// A client over TLS that is registered with the storage `1`.
 struct Client {
-    stream: TlsStream<DuplexStream>,
+    stream: TlsStream<Paced>,
     /// True while the server waits for the client to read.
     full: watch::Receiver<bool>,
 }
@@ -178,33 +227,44 @@ struct Client {
 impl Client {
     /// Serve `storages` to a new client, on the current runtime.
     async fn connect(storages: Arc<Storages>) -> Self {
-        Self::connect_with(storages, None).await.0
+        Self::connect_with(storages, Arc::new(Tokio), None).await.0
     }
 
-    /// Serve `storages` to a new client, as `connect` does, with
-    /// `idle_timeout`. Also return the task of the connection.
+    /// Serve `storages` to a new client, as `connect` does, on `runtime`
+    /// with `idle_timeout`. Also return the task of the connection.
     async fn connect_with(
         storages: Arc<Storages>,
+        runtime: Arc<dyn Runtime>,
         idle_timeout: Option<Duration>,
     ) -> (Self, JoinHandle<()>) {
         let (near, far) = tokio::io::duplex(SOCKET);
         let (full, watched) = watch::channel(false);
         let (acceptor, connector) = tls();
         let served = tokio::spawn(async move {
-            let socket = Socket { stream: far, full };
+            let socket = Counted::new(Socket { stream: far, full });
+            let taken = socket.taken();
             let stream = acceptor.accept(socket).await.unwrap();
             let (reader, writer) = tokio::io::split(stream);
+            let newcomer = Newcomer::uncounted(runtime.now());
             let connection = Connection {
                 peer: "test".to_owned(),
-                runtime: Arc::new(Tokio),
+                runtime,
                 max_frame_size: crate::serve::DEFAULT_MAX_FRAME_SIZE.get(),
                 idle_timeout,
                 read_only: false,
                 socket: None,
             };
-            serve_stream(reader, writer, connection, storages, never_stops()).await;
+            let stopping = never_stops();
+            serve_counted(
+                reader, writer, taken, connection, newcomer, storages, stopping,
+            )
+            .await;
         });
         let name = ServerName::try_from("localhost").unwrap();
+        let near = Paced {
+            stream: near,
+            slow: None,
+        };
         let mut client = Self {
             stream: connector.connect(name, near).await.unwrap(),
             full: watched,
@@ -225,6 +285,21 @@ impl Client {
     async fn read(&mut self) -> Vec<u8> {
         let frame = frame::read(&mut self.stream, u32::MAX).await;
         frame.unwrap().expect("the server closed the connection")
+    }
+
+    /// Read the next frame of the download of the call 2. Return the bytes
+    /// of its chunk, which are none in the first and the last frame of the
+    /// blob, or `None` at the reply.
+    async fn read_blob_chunk(&mut self) -> Option<Vec<u8>> {
+        let (id, flags, method, args) = decode(&self.read().await);
+        match method.as_str() {
+            "receiveBlobChunk" => Some(bytes(&args[2]).to_vec()),
+            ".reply" => {
+                assert_eq!((id, flags, args), (2.into(), 0.into(), Value::Nil));
+                None
+            }
+            _ => Some(Vec::new()),
+        }
     }
 
     /// Wait until the server wrote all that it can while the client reads
@@ -286,7 +361,8 @@ fn ends_without_its_client(
         .build()
         .unwrap();
     let ended = runtime.block_on(async {
-        let (mut client, served) = Client::connect_with(storages, idle_timeout).await;
+        let (mut client, served) =
+            Client::connect_with(storages, Arc::new(Tokio), idle_timeout).await;
         let args = vec![p64(1), p64(u64::MAX >> 1)];
         client.send(2, "loadBefore", args).await;
         client.wait_until_full().await;
@@ -340,28 +416,80 @@ fn a_client_over_tls_that_reads_late_gets_a_large_blob_whole() {
     let dir = fresh_dir("late-blob");
     let store = Store::open(&dir).unwrap();
     let blob = large();
-    let mut file = store.new_blob_file().unwrap();
-    file.write_all(&blob).unwrap();
-    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
-    txn.store_blob(Oid(1), Tid::ZERO, b"pickle", file).unwrap();
-    txn.vote().unwrap();
-    let tid = txn.finish().unwrap();
+    let tid = commit_blob(&store, Oid(1), &blob);
 
     run(&dir, store, async |mut client: Client| {
         client.send(2, "sendBlob", vec![p64(1), p64(tid.0)]).await;
         client.wait_until_full().await;
         let mut got = Vec::new();
-        loop {
-            let (id, flags, method, args) = decode(&client.read().await);
-            match method.as_str() {
-                "receiveBlobChunk" => got.extend_from_slice(bytes(&args[2])),
-                ".reply" => {
-                    assert_eq!((id, flags, args), (2.into(), 0.into(), Value::Nil));
-                    break;
-                }
-                _ => {}
-            }
+        while let Some(chunk) = client.read_blob_chunk().await {
+            got.extend(chunk);
         }
         assert!(got == blob, "another blob of {} bytes", got.len());
     });
+}
+
+/// The idle timeout of the tests on a `Clock`.
+const IDLE: Duration = Duration::from_secs(300);
+
+/// Serve a store with a large blob to a client over TLS, on `clock` with the
+/// idle timeout `IDLE`. The client asks for the blob. Run `test` with the
+/// client, the task of its connection and the blob, on one thread.
+fn download(name: &str, clock: &Clock, test: impl AsyncFnOnce(Client, JoinHandle<()>, Vec<u8>)) {
+    let dir = fresh_dir(name);
+    let store = Store::open(&dir).unwrap();
+    let blob = large();
+    let tid = commit_blob(&store, Oid(1), &blob);
+    let storage = NamedStorage::new("1", &dir, Arc::new(store), Queues::DEFAULT);
+    let storages = Arc::new(Storages::new(
+        vec![Arc::new(storage)],
+        Queues::DEFAULT.client,
+    ));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let runtime = Arc::new(clock.clone());
+        let (mut client, served) = Client::connect_with(storages, runtime, Some(IDLE)).await;
+        client.send(2, "sendBlob", vec![p64(1), p64(tid.0)]).await;
+        test(client, served, blob).await;
+    });
+}
+
+#[test]
+fn the_idle_timeout_ends_a_download_over_tls_whose_client_reads_nothing() {
+    let clock = Clock::new();
+    download(
+        "unread-blob",
+        &clock,
+        async |mut client: Client, served, _| {
+            client.wait_until_full().await;
+            clock.pass(IDLE, served).await.unwrap();
+        },
+    );
+}
+
+#[test]
+fn a_client_over_tls_that_reads_slowly_gets_its_whole_blob() {
+    let clock = Clock::new();
+    download(
+        "slow-blob",
+        &clock,
+        async |mut client: Client, _served, blob| {
+            // The client reads 1 KiB in each nine tenths of the idle timeout.
+            // One chunk of 64 KiB takes many idle timeouts. rustls takes a
+            // large part of a chunk at once, then sends it in small pieces.
+            client.stream.get_mut().0.slow = Some((clock.clone(), IDLE / 10 * 9));
+            let mut got = Vec::new();
+            while got.len() < 3 * 64 * 1024 {
+                got.extend(client.read_blob_chunk().await.unwrap());
+            }
+            client.stream.get_mut().0.slow = None;
+            while let Some(chunk) = client.read_blob_chunk().await {
+                got.extend(chunk);
+            }
+            assert!(got == blob, "another blob of {} bytes", got.len());
+        },
+    );
 }
