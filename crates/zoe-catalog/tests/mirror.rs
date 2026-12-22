@@ -990,6 +990,54 @@ fn past_rebase_rows_the_mirror_rebases_and_each_query_equals_a_fresh_build() {
 }
 
 #[test]
+fn the_bytes_of_a_mirror_hold_the_copy_of_a_running_rebase() {
+    let store = store();
+    let mut m = model(10, 300);
+    let first = commit(&store, None, &m.records(), &[m.key()], &[]);
+    // The same commits go to a mirror that never rebases.
+    let plain = mirrors(
+        &store,
+        Config {
+            rebase_rows: usize::MAX,
+            ..Config::default()
+        },
+    );
+    let (gate, reached) = Gate::new();
+    let config = Config {
+        rebase_rows: 40,
+        hooks: Hooks {
+            before_swap: Some(gate.hook()),
+            ..Hooks::default()
+        },
+        ..Config::default()
+    };
+    let mirrors = mirrors(&store, config);
+    assert!(ready_at(&plain, m.oid(), first) && ready_at(&mirrors, m.oid(), first));
+    for i in 0..300 {
+        add(&mut m, i, 1);
+    }
+    let last = commit(&store, Some(&mirrors), &m.records(), &[], &[]);
+    plain.committed(last);
+    assert_eq!(reached.recv_timeout(WAIT), Ok(m.oid()));
+    assert!(ready_at(&plain, m.oid(), last) && ready_at(&mirrors, m.oid(), last));
+    let bytes = |mirrors: &Mirrors| mirrors.status(m.oid()).unwrap().bytes;
+    let built = build(&*store, m.oid(), last, 1, &|_| true).expect("a build");
+    let index = built.base.by_name["sortable_title"];
+    let copy = built.base.indexes[index].index.heap_bytes();
+    let (during, without) = (bytes(&mirrors), bytes(&plain));
+    assert!(
+        during >= without + copy,
+        "{during} bytes during the rebase, {without} without it, {copy} for one index"
+    );
+    gate.release();
+    assert!(mirrors.wait_for(m.oid(), WAIT, |s| {
+        s.is_some_and(|s| s.rebases == 1 && s.bytes < during)
+    }));
+    plain.stop();
+    mirrors.stop();
+}
+
+#[test]
 fn a_tid_outside_the_window_is_refused_and_the_last_tid_of_an_idle_store_is_served() {
     let store = store();
     let mut m = model(10, 100);
