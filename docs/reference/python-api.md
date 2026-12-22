@@ -315,6 +315,8 @@ The merge policy of a store (ADR 0046) is the persistent object `root['zoe.merge
 
 A policy is a dict with the key `classes` and, as switches, `structural_merges`, `posting_dicts`, `split_merges` and `folder_orders`. A switch of the policy wins over the key of the same name of the store. `split_merges` and `folder_orders` are off without the switch.
 
+The mode of tier 1 for a class is the `tier1` of its entry, else `structural-merge-class`, else the `structural_merges` of the policy, else `structural-merges`. A class whose entry has `"blocked": True` never merges in tier 2. A policy that does not read counts as no policy, with one warning for each serial of it. A policy that sets a shadow mode on a store without `resolution-log` gives one warning for that version.
+
 ## `zoe.zodb`
 
 | Name | What it is |
