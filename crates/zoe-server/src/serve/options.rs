@@ -283,7 +283,8 @@ impl ServeOptions {
     /// ZEO. Listen on a free port of 127.0.0.1, with frames of at most
     /// [`DEFAULT_MAX_FRAME_SIZE`] bytes. The invalidation queue covers
     /// 100,000 transactions, and 1,000 invalidations can wait for one
-    /// client. A stop takes at most [`DEFAULT_SHUTDOWN_TIMEOUT`]. A
+    /// client. A stop waits at most [`DEFAULT_SHUTDOWN_TIMEOUT`] for the
+    /// calls and the connections, then closes the stores. A
     /// connection that sends no frame for [`DEFAULT_IDLE_TIMEOUT`], while
     /// no call of the connection runs, closes.
     /// The calls that read run on as many threads as the machine has
@@ -532,7 +533,8 @@ impl ServeOptions {
         self
     }
 
-    /// Let a stop of the server take at most `timeout`. A stop first waits
+    /// Let a stop of the server wait at most `timeout` for the calls and
+    /// the connections. The stores close after it. A stop first waits
     /// for each connection to end by itself. At the end of the timeout less
     /// 1 second, or less half the timeout when that is shorter, it drops
     /// the connections that remain. Then it waits for their sessions until
@@ -550,10 +552,12 @@ impl ServeOptions {
     /// protocol of the client. Then it counts from the later of two times:
     /// the last frame that the server read, a heartbeat included, and the
     /// end of the last call of the connection. A call runs until it puts
-    /// its reply, and a download until it ends. The close stops
-    /// the writer at once, as a close of the hub does. The calls that
-    /// arrived run, up to the first reply that cannot be queued, then the
-    /// open transaction aborts. A timeout of 0 closes no connection.
+    /// its reply, and a download until it ends. Also close a connection
+    /// when a frame waits for the client and its socket takes no byte for
+    /// `timeout`, whether a call runs or not. The close stops the writer at
+    /// once, as a close of the hub does. The calls that arrived run, up to
+    /// the first reply that cannot be queued, then the open transaction
+    /// aborts. A timeout of 0 closes no connection.
     #[must_use]
     pub fn idle_timeout(mut self, timeout: Duration) -> Self {
         self.idle_timeout = timeout;

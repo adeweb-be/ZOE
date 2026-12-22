@@ -40,12 +40,11 @@
 //! transaction without the mark, in [`WritesOnGet::unread`].
 
 use std::collections::{BTreeSet, VecDeque};
-use std::io::{BufRead, BufReader, Read, Write as _};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use zoe_client::admin::{Connection, HEAD_WAIT, Request, Stop, form_encode};
 use zoe_core::{Oid, Tid};
 
 use crate::ids::{serialize_oid, serialize_tid};
@@ -70,21 +69,11 @@ pub const CLASS_LIMIT: usize = 64;
 /// decode or names no class.
 const UNKNOWN_CLASS: &str = "<unknown>";
 
-/// The longest time that a connect to the admin port waits.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// The longest time without a byte of the stream. The server sends an
-/// empty line after 15 seconds without a message.
-const READ_TIMEOUT: Duration = Duration::from_secs(60);
-
 /// The wait before the first connect after a lost stream.
 const FIRST_WAIT: Duration = Duration::from_millis(500);
 
 /// The longest wait before a connect.
 const LAST_WAIT: Duration = Duration::from_secs(10);
-
-/// The most bytes of the head of a reply, and of the body of an error.
-const MAX_HEAD: u64 = 64 * 1024;
 
 /// What a tail does now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -211,7 +200,7 @@ struct Inner {
     pauses: u64,
     stopped: bool,
     /// A handle of the open stream, so that a pause or a stop closes it.
-    stream: Option<TcpStream>,
+    stream: Option<Stop>,
 }
 
 impl Inner {
@@ -225,7 +214,7 @@ impl Inner {
     /// Close the open stream, so that its read ends.
     fn close_stream(&mut self) {
         if let Some(stream) = self.stream.take() {
-            let _ = stream.shutdown(Shutdown::Both);
+            stream.stop();
         }
     }
 }
@@ -474,11 +463,11 @@ fn follow(shared: &Shared) {
 /// it ends. Add each new commit to the tail. Set `from` to the tid of each
 /// message that the stream gives. A commit resets `wait`.
 fn read_feed(shared: &Shared, from: &mut Tid, wait: &mut Duration) -> Outcome {
-    let stream = match connect(&shared.admin) {
-        Ok(stream) => stream,
-        Err(error) => return Outcome::Again(error),
+    let connection = match Connection::open(&shared.admin) {
+        Ok(connection) => connection,
+        Err(error) => return Outcome::Again(error.to_string()),
     };
-    let Ok(handle) = stream.try_clone() else {
+    let Ok(handle) = connection.stop_handle() else {
         return Outcome::Again("the stream does not open".to_owned());
     };
     // From here, a pause or a stop closes the stream, so it also ends the
@@ -493,28 +482,34 @@ fn read_feed(shared: &Shared, from: &mut Tid, wait: &mut Duration) -> Outcome {
     if !registered {
         return Outcome::Ended(None);
     }
-    let request = format!(
-        "GET /feed?storage={}&from={} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+    let target = format!(
+        "/feed?storage={}&from={}",
         form_encode(&shared.storage),
-        from.repr(),
-        shared.admin
+        from.repr()
     );
-    if let Err(error) = (&stream).write_all(request.as_bytes()) {
-        return Outcome::Again(format!("the request does not go out: {error}"));
-    }
-    let mut reader = BufReader::new(stream);
-    let head = match read_head(&mut reader) {
-        Ok(head) => head,
-        Err(error) => return Outcome::Again(error),
+    let request = Request {
+        method: "GET",
+        target: &target,
+        host: &shared.admin,
+        wait: Some(HEAD_WAIT),
     };
-    if head.status != 200 {
-        let error = refusal(&mut reader, &head);
-        return match head.status {
+    let reply = match connection.send(&request) {
+        Ok(reply) => reply,
+        Err(error) => return Outcome::Again(error.to_string()),
+    };
+    let status = reply.status;
+    if status != 200 {
+        let error = refusal(status, &reply.refusal());
+        return match status {
             410 => Outcome::Packed,
             400 | 404 | 405 => Outcome::Refused(error),
             _ => Outcome::Again(error),
         };
     }
+    let mut lines = match reply.lines() {
+        Ok(lines) => lines,
+        Err(error) => return Outcome::Again(format!("the stream does not open: {error}")),
+    };
     let started = shared.update(|inner| {
         if inner.paused || inner.stopped {
             return false;
@@ -526,22 +521,12 @@ fn read_feed(shared: &Shared, from: &mut Tid, wait: &mut Duration) -> Outcome {
     if !started {
         return Outcome::Ended(None);
     }
-    let mut line = Vec::new();
     loop {
-        line.clear();
-        match reader.read_until(b'\n', &mut line) {
-            Ok(0) => return Outcome::Ended(None),
-            Ok(_) => {}
+        let text = match lines.next_line() {
+            Ok(Some(line)) => line.trim_ascii_end(),
+            Ok(None) => return Outcome::Ended(None),
             Err(error) => return Outcome::Ended(Some(format!("the stream failed: {error}"))),
-        }
-        // A cut line at the end of the stream is not a message.
-        let Some(text) = line.strip_suffix(b"\n") else {
-            return Outcome::Ended(None);
         };
-        // An empty line is a heartbeat.
-        if text.is_empty() {
-            continue;
-        }
         let message = match serde_json::from_slice::<Message>(text) {
             Ok(message) => message,
             Err(error) => {
@@ -685,80 +670,16 @@ impl Message {
     }
 }
 
-/// Connect to the first address of the admin address `admin` that takes
-/// the connect. A name such as `localhost` can resolve to an IPv6 and an
-/// IPv4 address, and the server listens on one of them only.
-pub(crate) fn connect(admin: &str) -> std::result::Result<TcpStream, String> {
-    let addresses = admin
-        .to_socket_addrs()
-        .map_err(|error| format!("{admin}: the address does not resolve: {error}"))?;
-    let mut failure = format!("{admin}: the address does not resolve");
-    for address in addresses {
-        match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
-            Ok(stream) => {
-                stream
-                    .set_read_timeout(Some(READ_TIMEOUT))
-                    .and_then(|()| stream.set_write_timeout(Some(CONNECT_TIMEOUT)))
-                    .map_err(|error| format!("{admin}: {error}"))?;
-                return Ok(stream);
-            }
-            Err(error) => failure = format!("{admin}: the connect to {address} failed: {error}"),
-        }
-    }
-    Err(failure)
-}
-
-/// The status line and the headers of a reply of the admin port.
-pub(crate) struct Head {
-    pub(crate) status: u16,
-    /// The value of the header `Content-Length`, if any.
-    pub(crate) length: Option<u64>,
-}
-
-/// Read the status line and the headers of a reply.
-pub(crate) fn read_head(reader: &mut BufReader<TcpStream>) -> std::result::Result<Head, String> {
-    let mut head = reader.by_ref().take(MAX_HEAD);
-    let mut line = String::new();
-    let failed = |error: std::io::Error| format!("the reply does not read: {error}");
-    head.read_line(&mut line).map_err(failed)?;
-    let status = line
-        .split(' ')
-        .nth(1)
-        .and_then(|code| code.parse().ok())
-        .ok_or_else(|| format!("not an HTTP reply: {:?}", line.trim_end()))?;
-    let mut length = None;
-    loop {
-        line.clear();
-        if head.read_line(&mut line).map_err(failed)? == 0 {
-            return Err("the head of the reply is cut".to_owned());
-        }
-        let field = line.trim_end();
-        if field.is_empty() {
-            return Ok(Head { status, length });
-        }
-        if let Some((name, value)) = field.split_once(':')
-            && name.trim().eq_ignore_ascii_case("content-length")
-        {
-            length = value.trim().parse().ok();
-        }
-    }
-}
-
-/// Return the text of a refusal of the admin port: its status and the
-/// `error` and `message` of its JSON body. Read the body up to its
-/// `Content-Length`, or to the end of the stream.
-fn refusal(reader: &mut BufReader<TcpStream>, head: &Head) -> String {
-    let status = head.status;
-    let mut body = Vec::new();
-    let limit = head.length.unwrap_or(MAX_HEAD).min(MAX_HEAD);
-    let _ = reader.by_ref().take(limit).read_to_end(&mut body);
+/// Return the text of a refusal of the admin port with `status`: the
+/// `error` and `message` of its JSON body.
+fn refusal(status: u16, body: &[u8]) -> String {
     let text = |json: &serde_json::Value, key: &str| {
         json.get(key)
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
             .to_owned()
     };
-    match serde_json::from_slice::<serde_json::Value>(&body) {
+    match serde_json::from_slice::<serde_json::Value>(body) {
         Ok(json) => format!(
             "the feed refused the request with {status} {}: {}",
             text(&json, "error"),
@@ -768,23 +689,10 @@ fn refusal(reader: &mut BufReader<TcpStream>, head: &Head) -> String {
     }
 }
 
-/// Return `text` in the form encoding of a query: each byte that is not a
-/// letter, a digit or one of `-._~` as `%XX`.
-pub(crate) fn form_encode(text: &str) -> String {
-    let mut out = String::new();
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
-    use std::net::TcpListener;
+    use std::io::{BufRead, BufReader, Write as _};
+    use std::net::{Shutdown, TcpListener};
     use std::sync::mpsc;
 
     use super::*;
@@ -1132,12 +1040,5 @@ mod tests {
             ]
         );
         assert_eq!(tail.state().received, 1);
-    }
-
-    #[test]
-    fn a_storage_name_is_form_encoded() {
-        assert_eq!(form_encode("1"), "1");
-        assert_eq!(form_encode("a b&c=d"), "a%20b%26c%3Dd");
-        assert_eq!(form_encode("é"), "%C3%A9");
     }
 }

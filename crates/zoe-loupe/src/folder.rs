@@ -290,24 +290,28 @@ fn no_store(path: &Path, error: ZoeError) -> Error {
     }
 }
 
-impl Source for Folder {
+/// An open store as a source: a folder, or a store that the process holds
+/// open.
+///
+/// A method of `Store` comes before the method of the trait with the same
+/// name, so each call on `self` reads the store.
+impl Source for Store {
     fn last_transaction(&self) -> Result<Tid> {
-        Ok(self.last_tid())
+        Ok(self.last_transaction())
     }
 
     fn load_before(&self, oid: Oid, before: Tid) -> Result<Option<(Vec<u8>, Tid)>> {
         Ok(self
-            .store
             .load_before(oid, before)?
             .map(|record| (record.data, record.serial)))
     }
 
     fn load_serial(&self, oid: Oid, serial: Tid) -> Result<Vec<u8>> {
-        Ok(self.store.load_serial(oid, serial)?)
+        Ok(self.load_serial(oid, serial)?)
     }
 
     fn revisions(&self, oid: Oid, size: usize) -> Result<Vec<Revision>> {
-        let entries = self.store.history(oid, size)?;
+        let entries = self.history(oid, size)?;
         Ok(entries
             .into_iter()
             .map(|entry| Revision {
@@ -320,11 +324,11 @@ impl Source for Folder {
     }
 
     fn record_iternext(&self, next: Option<Oid>) -> Result<Option<CurrentRecord>> {
-        Ok(self.store.record_iternext(next)?)
+        Ok(self.record_iternext(next)?)
     }
 
     fn transactions(&self, stop: Tid) -> Result<Transactions<'_>> {
-        let transactions = self.store.iterator(None, Some(stop))?;
+        let transactions = self.iterator(None, Some(stop))?;
         Ok(Box::new(transactions.map(|txn| {
             let txn = txn?;
             let bytes = txn
@@ -340,11 +344,11 @@ impl Source for Folder {
     }
 
     fn blob_size(&self, oid: Oid, tid: Tid, _record: &[u8]) -> Result<Option<u64>> {
-        space::blob_size(&self.store, oid, tid)
+        space::blob_size(self, oid, tid)
     }
 
     fn commits(&self, start: Option<Tid>, stop: Option<Tid>) -> Result<Commits<'_>> {
-        let transactions = self.store.iterator(start, stop)?;
+        let transactions = self.iterator(start, stop)?;
         Ok(Box::new(transactions.map(|txn| {
             let txn = txn?;
             Ok(Commit {
@@ -354,6 +358,41 @@ impl Source for Folder {
                 records: txn.records,
             })
         })))
+    }
+}
+
+/// The folder reads its store.
+impl Source for Folder {
+    fn last_transaction(&self) -> Result<Tid> {
+        Source::last_transaction(&self.store)
+    }
+
+    fn load_before(&self, oid: Oid, before: Tid) -> Result<Option<(Vec<u8>, Tid)>> {
+        Source::load_before(&self.store, oid, before)
+    }
+
+    fn load_serial(&self, oid: Oid, serial: Tid) -> Result<Vec<u8>> {
+        Source::load_serial(&self.store, oid, serial)
+    }
+
+    fn revisions(&self, oid: Oid, size: usize) -> Result<Vec<Revision>> {
+        self.store.revisions(oid, size)
+    }
+
+    fn record_iternext(&self, next: Option<Oid>) -> Result<Option<CurrentRecord>> {
+        Source::record_iternext(&self.store, next)
+    }
+
+    fn transactions(&self, stop: Tid) -> Result<Transactions<'_>> {
+        self.store.transactions(stop)
+    }
+
+    fn blob_size(&self, oid: Oid, tid: Tid, record: &[u8]) -> Result<Option<u64>> {
+        self.store.blob_size(oid, tid, record)
+    }
+
+    fn commits(&self, start: Option<Tid>, stop: Option<Tid>) -> Result<Commits<'_>> {
+        self.store.commits(start, stop)
     }
 }
 
