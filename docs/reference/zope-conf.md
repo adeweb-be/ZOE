@@ -31,7 +31,7 @@ Each key has an environment twin: `ZOE_` and the key in upper case, with `_` for
 | `backend` | `ZOE_BACKEND` | `redb` | The backend of the store. `redb` is the only backend. Another value raises `ValueError`. |
 | `lock-timeout` | `ZOE_LOCK_TIMEOUT` | the default of the store, 10 seconds | The longest time that a vote waits for the lock of an object, in whole seconds, 0 or more, such as `10`, `10s` or `2m`. A longer wait raises `ConflictError`. |
 | `early-locks` | `ZOE_EARLY_LOCKS` | `false` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If true, an object of a class of `early-lock-classes` takes its early write-intent lock when its state loads (ADR 0044, part B). A second writer then waits for the lock, and reads the commit of the first one. |
-| `early-lock-classes` | `ZOE_EARLY_LOCK_CLASSES` | none: no lock | The hot classes of `early-locks`, each as `module.name`, separated by spaces or commas. A hot class must be a leaf record, whose state refers to no other persistent object. A class of tier 1 raises an error. |
+| `early-lock-classes` | `ZOE_EARLY_LOCK_CLASSES` | none: no lock | The hot classes of `early-locks`, each as `module.name`, separated by spaces or commas. A hot class must be a leaf record, whose state refers to no other persistent object. A class of tier 1 raises `ValueError`. |
 | `read-only` | `ZOE_READ_ONLY` | `false` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If true, the storage refuses writes and does not create a missing directory. |
 | `pack-gc` | `ZOE_PACK_GC` | `true` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If false, a pack removes old revisions only, as the `pack-gc` of FileStorage does. The store does not record it. |
 | `pack-retention` | `ZOE_PACK_RETENTION` | `0` | The days of the retention window of each pack that the storage runs, 0 or more. Above 0, a pack moves the rows that it removes into a window, and `zoe pack --revert` gives them back, with the storage closed, until the window closes, this number of days after the pack. The storage closes each window that is due once a minute. The store does not record it. |
@@ -62,7 +62,7 @@ Each key has an environment twin: `ZOE_` and the key in upper case, with `_` for
 | `encryption-key-file` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds the wrapping key of an encrypted store (ADR 0065): 64 hexadecimal digits or the base64 of 32 bytes. A leading `~` is the home directory. A new store with a key is encrypted. An encrypted store opens only with its key, and a plain store refuses a key: both raise `zoe.EncryptionKeyError`. See [Encryption at rest](../guide/encryption.md). |
 | `encryption-key-command` | `ZOE_ENCRYPTION_KEY_COMMAND` | none | A command that prints the wrapping key, run with no shell at each open. It does not go with `encryption-key-file`. |
 | `plain-blob-dir` | `ZOE_PLAIN_BLOB_DIR` | `XDG_RUNTIME_DIR` | The directory in which an encrypted store makes its plain blob directory (ADR 0065, section 8): a new directory of mode `0700` for the plain copies of its blobs that ZODB opens and for the `temporaryDirectory()` of ZODB. It stays after the close of the storage, and goes when Python frees the storage. Put it on a file system in memory: it holds plain blob bytes. A leading `~` is the home directory. A directory in the store folder or in the blob directory raises `StorageError`. Without a place, an encrypted store with blobs raises `StorageError`. See [Blobs in the process](../guide/encryption.md#blobs-in-the-process). |
-| `plain-blob-cache-size` | `ZOE_PLAIN_BLOB_CACHE_SIZE` | `256MB` | The bound of the plain copies of the blobs of an encrypted store, as a byte size such as `256MB`. The oldest copies go first, but not a copy that `loadBlob` gave in the last minute. |
+| `plain-blob-cache-size` | `ZOE_PLAIN_BLOB_CACHE_SIZE` | `256MB` | The bound of the plain copies of the blobs of an encrypted store, as a byte size such as `256MB`, 0 or more. The oldest copies go first, but not a copy that `loadBlob` gave in the last minute. |
 | `embed-provider` | `ZOE_EMBED_PROVIDER` | `endpoint` | The embedding provider of the store (ADR 0072): `endpoint`, `onnx` in a build with the feature `onnx` only, or `stub`, whose vectors come from the words of a text and carry no meaning. Without an `embed-*` key, the store has no provider, and nothing is embedded. |
 | `embed-model` | `ZOE_EMBED_MODEL` | none | The model id that the provider answers for, 1 to 200 bytes. Necessary with `endpoint` and `onnx`. The stub refuses it: its model id is `stub-DIMENSION`. |
 | `embed-endpoint` | `ZOE_EMBED_ENDPOINT` | none: no built-in address | The URL of the embeddings route of the endpoint, `http` or `https`, such as `http://127.0.0.1:8080/v1/embeddings`. A host that is not a loopback address (`localhost`, `127.0.0.0/8`, `::1`) is remote: it needs `https` and `embed-remote`. A URL with a user or a password is refused. |
@@ -96,7 +96,7 @@ The `embed-*` keys give the embedding provider of the store (ADR 0072). `zoe.Sto
 
 A client of a ZOE server: `zoe.zeo.ClientStorage`, a subclass of `ZEO.ClientStorage` (see [Python API](python-api.md)). It extends `<zeoclient>` of ZODB, so it takes every key of `<zeoclient>` with the same values. It declares the ZOE extensions to the server (see [Protocol](protocol.md)), and works as a `<zeoclient>` against a stock ZEO server. `prefetch-references`, `read-sets` and `read-sets-limit` have an environment twin, `ZOE_PREFETCH_REFERENCES`, `ZOE_READ_SETS` and `ZOE_READ_SETS_LIMIT`; the other keys have none, as `<zeoclient>` has none, `native-reader` included.
 
-The keys of `<zeoclient>`: `server` (one for each address), `storage`, `cache-size`, `name`, `client`, `var`, `min-disconnect-poll`, `max-disconnect-poll`, `wait`, `read-only`, `read-only-fallback`, `drop-cache-rather-verify`, `username`, `password`, `realm`, `blob-dir`, `shared-blob-dir`, `blob-cache-size`, `blob-cache-size-check` and `client-label`. The keys that `<zoeclient>` adds:
+The keys of `<zeoclient>`: `server` (one for each address), `storage`, `cache-size`, `name`, `client`, `var`, `min-disconnect-poll`, `max-disconnect-poll`, `wait`, `read-only`, `read-only-fallback`, `drop-cache-rather-verify`, `username`, `password`, `realm`, `blob-dir`, `shared-blob-dir`, `blob-cache-size`, `blob-cache-size-check` and `client-label`. `min-disconnect-poll`, `max-disconnect-poll`, `drop-cache-rather-verify`, `username`, `password` and `realm` change nothing, as in ZEO 6. `cache-size` is 20 MB by default, and `0` turns the client cache of the native client off. With `client`, that cache is the file `<client>-<storage>.zoec` in `var`, which one client at a time can open. [The native client](python-api.md#the-native-client) gives the rules of each value and the errors. The keys that `<zoeclient>` adds:
 
 | Key | Default | Value |
 | --- | --- | --- |
@@ -111,7 +111,7 @@ The keys of `<zeoclient>`: `server` (one for each address), `storage`, `cache-si
 
 ### `<ssl>`
 
-The TLS of a `<zoeclient>` section, with the keys of the `<ssl>` section of ZEO's `<clientstorage>`. The native client reads the files itself. ZEO's client gets the context that ZEO makes from them.
+The TLS of a `<zoeclient>` section, with the keys of the `<ssl>` section of ZEO's `<clientstorage>`. The native client reads the files itself, refuses a v1 certificate of the server, and never connects without TLS when a check fails. ZEO's client gets the context that ZEO makes from them.
 
 ZEO's component also declares a section type `ssl`, so ZConfig refuses a configuration that imports `zoe` and `ZEO` together. In such a configuration, use `<zoeclient>` with `native false` and this `<ssl>` section in place of `<clientstorage>`: it opens ZEO's client with the same TLS.
 
@@ -120,8 +120,8 @@ ZEO's component also declares a section type `ssl`, so ZConfig refuses a configu
 | `certificate` | necessary | The PEM file of the certificate of the client. It holds the private key too when `key` is not set. |
 | `key` | none | The PEM file of the private key of the certificate. |
 | `password-function` | none | The dotted name of a function that returns the password of the key. Only ZEO's client reads an encrypted key: the native client refuses this key. |
-| `authenticate` | the CA certificates of the system | The PEM file or the directory of the CA certificates that the certificate of the server must chain to. In a directory, the native client reads every file. Without this key, keep `check-hostname` true. |
-| `check-hostname` | `true` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If true, the certificate of the server must be valid for the name of the server. |
+| `authenticate` | the CA certificates of the system | The PEM file or the directory of the CA certificates that the certificate of the server must chain to. A certificate of the server that is itself one of these certificates is valid too, in its validity period. In a directory, the native client reads every file. For the CA certificates of the system, it reads `SSL_CERT_FILE` and `SSL_CERT_DIR` when one is set, else the default paths of OpenSSL. Without this key, keep `check-hostname` true. |
+| `check-hostname` | `true` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If true, the certificate of the server must be valid for the name of the server. On a unix domain socket, the native client then needs `server-hostname`. |
 | `server-hostname` | the host of the address | The name of the server for TLS. |
 
 ## `<zoe-server>`
@@ -201,7 +201,7 @@ An unknown key, a bad boolean, a storage without a path and a storage name that 
 | `compression` | `--compression` | `none`, `zstd` or `zstd:LEVEL`. The default is `none`. |
 | `lock-timeout` | `--lock-timeout` | The longest lock wait of a vote, in whole seconds. |
 | `max-frame-size` | `--max-frame-size` | The longest frame that a client can send, in bytes. |
-| `shutdown-timeout` | `--shutdown-timeout` | The longest time of a stop, in whole seconds. |
+| `shutdown-timeout` | `--shutdown-timeout` | The longest wait of a stop for the calls and the connections, in whole seconds. The stores close after it. |
 | `idle-timeout` | `--idle-timeout` | The longest idle time of a connection, in whole seconds. 0 closes no idle connection. |
 | `transaction-timeout` | `--transaction-timeout` | The longest time of a transaction after its vote, in whole seconds. 0 turns it off. |
 | `scrub-interval` | `--scrub-interval` | The time between two walks of the scrub of each store, in whole seconds. 0, the default, runs no walk. |

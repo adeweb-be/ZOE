@@ -76,7 +76,7 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_TRANSACTION_WARN` | `zoe serve` | log each transaction open longer than this |
 | `ZOE_LOG_FORMAT` | `zoe serve` | `text` or `json` |
 | `ZOE_MAX_FRAME_SIZE` | `zoe serve` | the longest frame that a client can send |
-| `ZOE_SHUTDOWN_TIMEOUT` | `zoe serve` | the longest time of a stop |
+| `ZOE_SHUTDOWN_TIMEOUT` | `zoe serve` | the longest wait of a stop for the calls and the connections; the stores close after it |
 | `ZOE_IDLE_TIMEOUT` | `zoe serve` | the longest idle time of a connection |
 | `ZOE_TRANSACTION_TIMEOUT` | `zoe serve` | the longest time of a transaction after its vote |
 | `ZOE_SCRUB_INTERVAL` | `zoe serve` | the time between two walks of the scrub of each store; `0`, no walk, when not set |
