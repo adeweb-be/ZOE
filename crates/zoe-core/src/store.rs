@@ -15,6 +15,7 @@ use crate::crypt::{self, Given, WrappingKey};
 use crate::error::{Result, ZoeError};
 use crate::fork::{ForkBackend, ForkInfo, ForkLink};
 use crate::format::Compression;
+use crate::format::blob::BLOB_DIR;
 use crate::guard::Guardrails;
 use crate::lock::LockManager;
 use crate::merge::StructuralMerges;
@@ -1986,6 +1987,36 @@ impl Store {
         self.blobs().check_present(&**self.backend)
     }
 
+    /// Return the directories that hold the files of this store, as
+    /// absolute paths: its folder and its blob directory, then those of
+    /// each base below it, the nearest first. A tool that writes a file of
+    /// its own keeps it out of each one.
+    ///
+    /// The blob directory of this store is the one of the open, and the one
+    /// of a base is the one that the fork rows name: `blobs` in the folder
+    /// when they name none. A store in memory has no folder. The call reads
+    /// no row, opens nothing and resolves no symbolic link.
+    pub fn directories(&self) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut folder = self.folder.clone();
+        let mut blob_dir = self.blob_dir.clone();
+        let mut level: &Opened = &self.backend;
+        loop {
+            let blobs = blob_dir.or_else(|| Some(folder.as_ref()?.join(BLOB_DIR)));
+            found.extend(folder.clone());
+            found.extend(blobs);
+            let Some(link) = &level.fork else {
+                return found;
+            };
+            // The rows give an empty path for a base in memory, and a
+            // relative path from the folder of the fork.
+            let base = &link.info.base;
+            folder = (!base.as_os_str().is_empty()).then(|| folder.unwrap_or_default().join(base));
+            blob_dir = link.info.base_blob_dir.clone();
+            level = &link.base;
+        }
+    }
+
     /// Tell if the store holds a blob record. A fork counts the blob
     /// records of its overlay and of each base below it, also those after
     /// its fork tid. This reads no blob file.
@@ -3224,6 +3255,81 @@ pub(crate) mod tests {
             assert!(!store.has_blob_file(oid, tid).unwrap());
         }
         assert_eq!(tree(&root), before);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_directories_of_a_fork_are_its_own_and_those_of_each_base() {
+        let root = fresh_dir("directories");
+        let (first, second) = (root.join("first"), root.join("second"));
+        let (third, moved) = (root.join("third"), root.join("moved"));
+        let (first_blobs, own_blobs) = (root.join("first-blobs"), root.join("own-blobs"));
+        let of_first = [first.clone(), first_blobs.clone()];
+        let with = |blob_dir: &Path| Options {
+            blob_dir: Some(blob_dir.to_path_buf()),
+            ..Options::default()
+        };
+
+        // A store with its blob directory elsewhere, and a fork of it in
+        // memory, which has no folder.
+        {
+            let store = Store::open_with(&first, with(&first_blobs)).unwrap();
+            assert_eq!(store.directories(), of_first);
+            let fork = store
+                .fork_in(MemVfs::new(), SystemClock, Options::default())
+                .unwrap();
+            assert_eq!(fork.directories(), of_first);
+        }
+
+        // A fork of a fork, with a blob directory of its own.
+        Store::create_fork(&first, &second, None, Some(&first_blobs)).unwrap();
+        Store::create_fork(&second, &third, None, None).unwrap();
+        for (options, blobs) in [
+            (Options::default(), third.join("blobs")),
+            (with(&own_blobs), own_blobs.clone()),
+        ] {
+            let store = Store::open_read_only_with(&third, options).unwrap();
+            let expected = [
+                third.clone(),
+                blobs,
+                second.clone(),
+                second.join("blobs"),
+                first.clone(),
+                first_blobs.clone(),
+            ];
+            assert_eq!(store.directories(), expected);
+        }
+
+        // A relative path of a base counts from the folder of its fork.
+        let (base, next_oid) = Store::open_base(&second, None, Given::Nothing).unwrap();
+        let (tid, base_txn) = crate::fork::fork_point(&**base, base.last_tid()).unwrap();
+        let new = NewOverlay {
+            info: ForkInfo {
+                base: PathBuf::from("../second"),
+                tid,
+                base_txn,
+                branch: crate::fork::new_branch(&base.branches()),
+                base_blob_dir: None,
+            },
+            next_oid,
+            count: 0,
+        };
+        let given = Shared { base, cap: None };
+        let vfs = OsVfs::new(&moved).unwrap();
+        let options = Options::default();
+        drop(Store::open_overlay(vfs, SystemClock, options, None, Some(new), Some(given)).unwrap());
+        let store = Store::open_read_only(&moved).unwrap();
+        let up = moved.join("../second");
+        let expected = [
+            moved.clone(),
+            moved.join("blobs"),
+            up.clone(),
+            up.join("blobs"),
+            first,
+            first_blobs,
+        ];
+        assert_eq!(store.directories(), expected);
+        drop(store);
         let _ = std::fs::remove_dir_all(&root);
     }
 
