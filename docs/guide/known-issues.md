@@ -49,12 +49,14 @@ The store and the server:
 - a backup of a store that a server holds, a continuous backup, and dumps to a bucket;
 - servers with replicas and a failover, a Helm chart, and a backup job in the manifests for Kubernetes;
 - blobs in an object store, such as S3;
+- a fork of a store that a server holds;
 - a converter from RelStorage;
 - the reload of a TLS certificate without a restart.
 
 MCP:
 
-- tools that change content.
+- tools that write, such as a pack or a backup;
+- a login with the account and the permissions of a Plone user.
 
 Loupe:
 
