@@ -2271,7 +2271,7 @@ impl Storage {
     ///
     /// An undo that the core refuses raises `UndoError`: a transaction at
     /// or before the last pack, or one that the store does not have, or a
-    /// later change that tier 1 refuses. A read-only storage refuses the
+    /// later change that a tier refuses. A read-only storage refuses the
     /// call.
     #[pyo3(name = "_undo")]
     fn undo<'py>(
@@ -2650,7 +2650,7 @@ impl Storage {
         Some(oids.into_iter().map(|oid| p64(py, oid.0)).collect())
     }
 
-    /// Return the oids that tier 1 of the core merged in the last vote of
+    /// Return the oids that the tiers of the core merged in the last vote of
     /// `transaction` that took the locks and passed: the vote stored each
     /// merged record over the committed serial. An empty list for a
     /// transaction that this storage does not know, or that ended.
@@ -2758,7 +2758,7 @@ impl Storage {
                 let store = store;
                 let read = entry.with(|txn| {
                     let voted = txn.vote_resolving();
-                    // The vote that takes the locks runs tier 1: log its
+                    // The vote that takes the locks runs the tiers: log their
                     // results, also when the vote failed.
                     if let Some(log) = &log {
                         log_failure = log.write(txn);

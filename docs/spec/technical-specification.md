@@ -176,7 +176,7 @@ Every requirement has a test that decides it; the [test plan](testing.md) says w
 | N17 | Traces: OpenTelemetry spans per request, lock wait, fsync and pack step; a `trace_context` extension carries the client's traceparent so a slow Plone request and its server work share one trace | should (phase 2) | a Plone request trace shows its server spans in Jaeger or Tempo |
 | N18 | Deterministic simulation: zoe-core, zoe-server and zoe-client written against clock, I/O and network traits; a simulator drives a whole cluster with seeded schedules and fault injection; every phase gate from phase 2 runs under it | should (traits phase 1; simulator phase 2) | the kill loop and the Tier 2 failover test run inside the simulator; a failing seed reproduces deterministically |
 | N19 | Format room: every record carries a codec byte, a branch id and a typed-field-slot header, every blob record its BLAKE3 hash, from the first store written; the fields stay unused until their feature ships, so no format migration when it does | must (phase 1) | a store opens under every later phase's build, after the migration tool of its format: `zoe migrate` moves a store of `ZOE format 5`, `ZOE format 4` or `ZOE format 3` to `ZOE format 6` (ADR 0060, ADR 0067, ADR 0071); conformance green on it |
-| N20 | Dead clients: `zoe serve` closes a connection that sends no frame for `--idle-timeout` (300 s by default; 0 turns it off) while no call of the connection runs, a connection whose socket takes no byte of a frame that waits for that time, and a connection whose transaction stays open for longer than `--transaction-timeout` (off by default), the `transaction-timeout` of ZEO, after a vote that passed; the close aborts the transaction and releases its locks. A stock client sends a heartbeat every 60 s and keeps its connection, and the transaction timeout closes no connection without a voted transaction (see "Wire contract" and "End of a connection") | must (phase 2) | a client that stalls after its vote loses its locks after the timeout, also when it reads none of its replies; a voted transaction that stays open past `--transaction-timeout` loses its connection, also when its client sends heartbeats, and the next connection of the client stays open while it has no voted transaction; a client that sends only heartbeats keeps its connection and its transaction; a client that waits for the reply of a call that runs longer than the timeout keeps its connection; a client that reads its replies too slowly to free room within the timeout is closed, also when it sends heartbeats; a client that votes, then reads nothing of a download, loses its connection and its locks after the timeout, and one that takes a few bytes within each timeout gets its whole blob |
+| N20 | Dead clients: `zoe serve` closes a connection that sends no frame for `--idle-timeout` (300 s by default; 0 turns it off) while no call of the connection runs, a connection whose socket takes no byte of a frame that waits for that time, and a connection whose transaction stays open for longer than `--transaction-timeout` (off by default), the `transaction-timeout` of ZEO, after a vote that passed or that listed conflicts; the close aborts the transaction and releases its locks. A stock client sends a heartbeat every 60 s and keeps its connection, and the transaction timeout closes no connection without a voted transaction (see "Wire contract" and "End of a connection") | must (phase 2) | a client that stalls after its vote loses its locks after the timeout, also when it reads none of its replies; a voted transaction that stays open past `--transaction-timeout` loses its connection, also when its client sends heartbeats, and the next connection of the client stays open while it has no voted transaction; a client that sends only heartbeats keeps its connection and its transaction; a client that waits for the reply of a call that runs longer than the timeout keeps its connection; a client that reads its replies too slowly to free room within the timeout is closed, also when it sends heartbeats; a client that votes, then reads nothing of a download, loses its connection and its locks after the timeout, and one that takes a few bytes within each timeout gets its whole blob |
 
 ## Architecture overview
 
@@ -293,7 +293,7 @@ Begin ──storea*──▶ Staged ──vote──▶ Locked ──tpc_finish�
 
 ### Lock manager
 
-A `HashMap<oid, LockState>` with a wait queue per oid, protected by one mutex (contention on the map is negligible against disk time; a sharded map is a later optimisation). Locks are acquired in ascending oid order, so two transactions cannot deadlock on each other; a transaction that must wait releases nothing and queues once. Shared locks (readCurrent) and exclusive locks (writes) follow the usual compatibility matrix. A lock-wait timeout (default 10 s) turns a wait into a `ConflictError`, so a stuck client cannot stall the store.
+A `HashMap<oid, LockState>` with a wait queue per oid, protected by one mutex (contention on the map is negligible against disk time; a sharded map is a later optimisation). Locks are acquired in ascending oid order, so two transactions cannot deadlock on each other; a transaction that must wait releases nothing and queues once. A vote that adopted early locks is the exception: when it must wait, it first releases those above the lowest oid that it needs, then takes them again. Shared locks (readCurrent) and exclusive locks (writes) follow the usual compatibility matrix. A lock-wait timeout (default 10 s) turns a wait into a `ConflictError`, so a stuck client cannot stall the store.
 
 ### Early write-intent locks (extension, ADR 0044)
 
@@ -415,7 +415,7 @@ Every `(oid, tid)` record stays until a pack, so the undo of a transaction T (F1
 
 **What fails with `UndoError`:** a merge that refuses, a transaction that cleared a text index, and a creation, a deletion or a blob that a later transaction changed. For the blob, FileStorage gives the earlier one back. Nothing is undoable at or before the last pack: the undo, its vote and its finish check it.
 
-**The locks.** The undo takes no lock: the vote locks its oids and checks their serials as for `store`, and its texts with `TextConflict`. A blob undo links the earlier file, or copies it where the filesystem cannot link. `crates/zoe-core/CLAUDE.md` gives the steps.
+**The locks.** The undo takes no lock: the vote locks its oids and checks their serials as for `store`, and its texts with `TextConflict`. A blob undo links the earlier file, or copies it where the filesystem cannot link. `crates/zoe-core/src/undo/mod.rs` gives the rules.
 
 **The undo log.** `undoLog` and `undoInfo` give the transactions after the last pack, newest first, with the [keys of FileStorage](../reference/python-api.md#zoestorage). `size` is the length of the record that FileStorage writes for the same transaction. It costs a read of each record of the transaction.
 
@@ -606,7 +606,7 @@ The events of the core, of the catalog mirrors and of the vectors reach the `log
 
 ### Errors
 
-Core errors arrive as the exceptions of ZODB: `NotFound` as `POSKeyError(oid)`; `Conflict` as `ConflictError` and `ReadConflict` as `ReadConflictError`, both with `oid` and, for a stale serial, `serials == (current, read)`; a `ConflictError` on a stored object also gets the stored pickle as `data`; a conflict that `_p_resolveConflict` does not resolve raises the `ConflictError` of `tryToResolveConflict`; `Protocol` and `LockOrder` as `StorageTransactionError`; `WrongThread` as `zoe.WrongThread`; `Halted`, `CorruptRecord`, `CorruptTxn` and `Backend` as `StorageSystemError`; `Locked`, `Closed`, `Format`, `Fork`, `TooLarge` and a call on a closed storage as `StorageError`; `Io` as `OSError`.
+Core errors arrive as the exceptions of ZODB, or as those of ZOE that [the reference](../reference/python-api.md) gives. `crates/zoe-py/src/errors.rs` maps each error. The main ones: `NotFound` as `POSKeyError(oid)`; `Conflict` as `ConflictError` and `ReadConflict` as `ReadConflictError`, both with `oid` and, for a stale serial, `serials == (current, read)`; a `ConflictError` on a stored object also gets the stored pickle as `data`; a conflict that `_p_resolveConflict` does not resolve raises the `ConflictError` of `tryToResolveConflict`; `Protocol` and `LockOrder` as `StorageTransactionError`; `WrongThread` as `zoe.WrongThread`; `Halted`, `CorruptRecord`, `CorruptTxn` and `Backend` as `StorageSystemError`; `Locked`, `Closed`, `Format`, `Fork`, `TooLarge` and a call on a closed storage as `StorageError`; `Io` as `OSError`.
 
 ### Configuration
 
@@ -697,7 +697,7 @@ One process serves any number of stores, as ZEO does: `zoe serve --storage main=
 **Maintenance** (F27). A drain takes the clients off one storage, or every storage, while the process and the other storages go on. See the [guide](../guide/server.md#maintenance-mode) and the [protocol](../reference/protocol.md#the-admin-calls).
 
 1. The storage refuses each `register`, each new transaction and each first vote with `StorageError`.
-2. The drain waits for the transactions whose first vote passed, until its timeout.
+2. The drain waits for the transactions whose first vote started, until its timeout.
 3. It closes each connection as a stop does (see "Stop"): a received `tpc_finish` commits and gets its reply, an open transaction aborts, and a pack stops between two batches.
 4. With no connection and no lock left, it folds the log and gives its report.
 
@@ -1016,7 +1016,7 @@ Async code uses an explicit `TransactionManager` per task (`db.open(transaction_
 ### Free-threading in one process
 
 - The extension declares `Py_mod_gil_not_used`; on 3.14t the GIL stays off when `zoe` loads.
-- The core is `Send + Sync`; the lock manager, group commit, the pack state and the sequence counters are its only shared mutable state, behind mutexes sized for disk latency.
+- The core is `Send + Sync`. Its shared mutable state is behind mutexes sized for disk latency, or in atomics: the lock manager, group commit and the commit sequencer, the write-ahead log, the pack state, the sequence counters, the merge policy, the text reservations, the derivations, the outbox and the blob store.
 - Two worker threads in `tpc_finish` at once hold their per-OID locks, join one commit batch and share one fsync, where `FileStorage` takes one storage-wide commit lock. With the GIL off, two threads can also resolve conflicts at the same time.
 
 ### Thread-safety invariants the core enforces

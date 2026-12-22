@@ -2,7 +2,8 @@
 //! (`ZOE_CONFIG`) names.
 //!
 //! The top-level keys are the options of `zoe serve` without `--`, except
-//! `config` and `storage`. A key takes a string, an integer or a boolean,
+//! `config`, `storage` and `structural-merge-class`.
+//! A key takes a string, an integer or a boolean,
 //! with the syntax of its option. Each `[storages.NAME]` table adds a store
 //! that the server serves under the storage name NAME. Its keys are `path`,
 //! which is necessary, `blob-dir`, `read-only`, the keys of
@@ -20,8 +21,10 @@
 //! `"BTrees.IOBTree.IOBucket" = "shadow"`.
 //!
 //! An option on the command line or in its twin wins over the file. So the
-//! file gives only the options that neither of them gives. The stores of
-//! the file add to the stores of `--path` and `--storage`.
+//! file gives only the options that neither of them gives. The source of
+//! the key of a store is an exception: `encryption-key-file` or
+//! `encryption-key-command` of the file wins over the variables of the key.
+//! The stores of the file add to the stores of `--path` and `--storage`.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

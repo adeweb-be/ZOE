@@ -30,7 +30,7 @@ The `blobs` key space has the `(oid, tid)` key of `records`. Its value is a fram
 
 ### Finish
 
-`store_blob` computes the hash while the client writes the temporary file, then syncs the file. After finish allocates the tid, and before the backend commit, it writes and syncs the intent file `blobs/tmp/0x<16 hex digits of the tid>.intent` and syncs `blobs/tmp/`. The intent file is a frame under the tid key (tag 4) whose payload is the oids of the blobs, 8 big-endian bytes each. Then it creates the missing oid directories, each synced into its parent, and makes each blob file read-only, renames it into place and syncs its directory. Last, it commits and removes the intent file without a sync.
+`store_blob` computes the hash while the client writes the temporary file, then syncs the file. After finish allocates the tid, and before the backend commit, it writes and syncs the intent file `blobs/tmp/0x<16 hex digits of the tid>.intent` and syncs `blobs/tmp/`. The intent file is a frame under the tid key (tag 4) whose payload is the oids of the blobs, 8 big-endian bytes each. Then it creates the missing oid directories, each synced into its parent, and renames each blob file into place, makes it read-only and syncs its directory. Last, it commits and removes the intent file without a sync.
 
 ### Recovery
 

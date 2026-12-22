@@ -32,8 +32,8 @@
 //! on the server.
 //!
 //! A drain of the storage refuses `register` and each new transaction,
-//! lets the voted transactions finish, then closes each connection of the
-//! storage as at a stop (`maintenance`, F27).
+//! lets each transaction whose first vote started finish, then closes each
+//! connection of the storage as at a stop (`maintenance`, F27).
 //!
 //! `fault` holds the exceptions for the client, `session` the calls that
 //! run on many threads, `derivations` the calls of the derivations,

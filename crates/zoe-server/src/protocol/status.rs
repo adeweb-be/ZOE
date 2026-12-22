@@ -352,9 +352,10 @@ impl Showing {
         self.shown.state.store(VOTING, Ordering::Release);
     }
 
-    /// Show that a vote passed: the transaction holds its locks until it
-    /// ends. The first call sets the time, and a later vote keeps it. The
-    /// lock table of the core holds the locks, so the call writes no list.
+    /// Show that a vote passed or listed conflicts: the transaction holds
+    /// its locks until it ends. The first call sets the time, and a later
+    /// vote keeps it. The lock table of the core holds the locks, so the
+    /// call writes no list.
     pub(crate) fn voted(&self) {
         let _ = self.shown.voted.set(SystemTime::now());
         self.shown.state.store(VOTED, Ordering::Release);
@@ -384,8 +385,8 @@ impl Shown {
     }
 
     /// Return the holder of the locks of the transaction and the time at
-    /// which its vote passed, while it is voted. Another transaction gives
-    /// `None`.
+    /// which its vote passed or listed conflicts, while it is voted.
+    /// Another transaction gives `None`.
     pub(crate) fn voted(&self) -> Option<(LockHolder, SystemTime)> {
         if self.state.load(Ordering::Acquire) != VOTED {
             return None;

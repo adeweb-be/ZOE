@@ -16,9 +16,10 @@ use super::SharedTxn;
 use crate::logs;
 
 /// The resolution log of ADR 0042: a file of JSON lines, one for each
-/// result of tier 1 in a vote. It is opened in append mode, each vote
-/// writes its lines in one write, and it is never synced. Its lines hold
-/// users, descriptions and keys of the store, so a new file has the mode 0600.
+/// result of a tier in a vote or an undo. It is opened in append mode,
+/// each vote and each undo writes its lines in one write, and it is never
+/// synced. Its lines hold users, descriptions and keys of the store, so a
+/// new file has the mode 0600.
 pub(super) struct ResolutionLog {
     file: Mutex<File>,
     /// True after a write failed: the storage warns at the first one.

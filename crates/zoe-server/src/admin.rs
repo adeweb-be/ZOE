@@ -343,9 +343,9 @@ enum Ask {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Call {
     /// `POST /admin/drain`: put the storage, or each storage when it is
-    /// `None`, into maintenance mode. The voted transactions may finish
-    /// for `timeout`, or for the shutdown timeout of the server when it is
-    /// `None`.
+    /// `None`, into maintenance mode. The transactions whose first vote
+    /// started may finish for `timeout`, or for the shutdown timeout of the
+    /// server when it is `None`.
     Drain {
         storage: Option<String>,
         timeout: Option<Duration>,
@@ -675,8 +675,8 @@ async fn run(health: &Health, call: Call, runtime: &dyn Runtime) -> Reply {
 }
 
 /// Put each of `storages` into maintenance mode, with `timeout` for the
-/// voted transactions, then wait until each one is quiet. Return the
-/// state of each, or the refusal of the call.
+/// transactions whose first vote started, then wait until each one is
+/// quiet. Return the state of each, or the refusal of the call.
 async fn drain(
     storages: &[&Exported],
     calls: &Calls,

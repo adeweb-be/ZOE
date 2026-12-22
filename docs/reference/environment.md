@@ -101,7 +101,7 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_AFTER` | `zoe feed`, `zoe admin subscribe` | the tid after which the feed starts, or the position of a new named consumer of the feed |
 | `ZOE_CONSUMER` | `zoe feed`, `zoe admin subscribe`, `acknowledge`, `unsubscribe` | the name of the named consumer of the feed |
 | `ZOE_TID` | `zoe admin acknowledge`, `zoe replay` | the tid of the last transaction that the named consumer handled; the committed transaction that `zoe replay` replays |
-| `ZOE_TIMEOUT` | `zoe admin drain` | the time that the voted transactions of a drain have to finish; the shutdown timeout of the server when not set |
+| `ZOE_TIMEOUT` | `zoe admin drain` | the time that the transactions whose first vote started have to finish in a drain; the shutdown timeout of the server when not set |
 | `ZOE_MAP` | `zoe rename-class` | the map of the old and the new class names |
 | `ZOE_PARQUET` | `zoe export` | the Parquet file to write |
 | `ZOE_CLASS` | `zoe export` | the class of the records to export, as `module.name` |

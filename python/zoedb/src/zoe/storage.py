@@ -237,13 +237,13 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
     `undo` undoes a transaction in the transaction of the call: for each
     object of the undone transaction, it stores the state before it. When a
     later transaction changed an object, the undo is a three-way merge: the
-    core merges the classes of tier 1, and `_p_resolveConflict` of the class
-    resolves the others in Python, as in FileStorage. An undo that does not
-    merge raises `UndoError`, and so does an undo of a transaction at or
-    before the last pack. A blob undo gives the blob file of the state
-    before, by a hard link: no blob file is copied. `undoLog` and
-    `undoInfo` give the transactions after the last pack, newest first. An
-    undo id is the base64 text of the tid, as in FileStorage.
+    core merges the classes of tiers 1 and 2, and `_p_resolveConflict` of the
+    class resolves the others in Python, as in FileStorage. An undo that does
+    not merge raises `UndoError`, and so does an undo of a transaction at or
+    before the last pack. A blob undo gives the blob file of the state before,
+    by a hard link: no blob file is copied. `undoLog` and `undoInfo` give the
+    transactions after the last pack, newest first. An undo id is the base64
+    text of the tid, as in FileStorage.
 
     `sequence(name).next()` returns the next value of the sequence `name` of
     the store: an `int`, unique and strictly increasing per store and per
@@ -474,14 +474,14 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
         """Vote on `transaction`, and resolve its conflicts.
 
         The vote locks the objects of the transaction. The core merges the
-        conflicts of BTree buckets, sets and `Length` in Rust (tier 1), and
-        a refusal of tier 1 raises `ConflictError`. Then, for each other
-        object that another transaction changed, `tryToResolveConflict`
-        runs the `_p_resolveConflict` method of its class. The vote keeps
-        the locks while the method runs. It stores the resolved state over
-        the committed serial and votes again. Return the oids of the
-        resolved objects: those that the core merged, then those that
-        Python resolved.
+        conflicts of BTree buckets, sets and `Length` (tier 1) and of the
+        classes that the merge policy names (tier 2) in Rust, and a refusal
+        of a tier raises `ConflictError`. Then, for each other object that
+        another transaction changed, `tryToResolveConflict` runs the
+        `_p_resolveConflict` method of its class. The vote keeps the locks
+        while the method runs. It stores the resolved state over the committed
+        serial and votes again. Return the oids of the resolved objects: those
+        that the core merged, then those that Python resolved.
 
         An object that does not resolve raises `ConflictError`. The error
         names the class of the object. A read-current object is never

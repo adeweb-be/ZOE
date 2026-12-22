@@ -540,8 +540,9 @@ fn run_lane(session: &Arc<Session>, lane: &Lane, ended: &Ended, peer: &str, need
             .compressing(compressor, Arc::clone(&runtime))
             .within(places)
     });
-    // The time on the clock of the runtime when the open transaction
-    // passed its vote, while the transaction timeout is on.
+    // The time on the clock of the runtime when a vote of the open
+    // transaction passed or listed conflicts, while the transaction timeout
+    // is on.
     let mut voted_at: Option<Duration> = None;
     loop {
         // Intent locks without a `tpc_begin` last at most a bound. A voted

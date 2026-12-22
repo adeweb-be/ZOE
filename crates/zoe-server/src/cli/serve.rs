@@ -127,7 +127,9 @@ pub(super) struct ServeArgs {
     /// pack-step, pack-pause, encryption-key-file, encryption-key-command,
     /// the embed-* keys of its provider and the vector-* and qdrant-* keys
     /// of its vector index. An option on the command line or in its twin
-    /// wins over the file. An unknown key is an error.
+    /// wins over the file, but encryption-key-file or
+    /// encryption-key-command of the file wins over the variables of the
+    /// key. An unknown key is an error.
     #[arg(long, env = "ZOE_CONFIG", value_name = "FILE")]
     config: Option<PathBuf>,
 
@@ -152,8 +154,10 @@ pub(super) struct ServeArgs {
     /// probes. GET /healthz gives 200 while every store is open. GET
     /// /readyz gives 200 when every store is open and ready, and 503
     /// before and from a stop on. GET /metrics gives the metrics in the
-    /// Prometheus text format. The port does not speak ZEO. A port of 0
-    /// takes a free port. Without it, the server opens no admin port.
+    /// Prometheus text format, and GET /feed the change feed. The paths
+    /// below /admin/ are the admin calls. The port does not speak ZEO. A
+    /// port of 0 takes a free port. Without it, the server opens no admin
+    /// port.
     #[arg(long, env = "ZOE_ADMIN_LISTEN", value_name = "HOST:PORT")]
     admin_listen: Option<SocketAddr>,
 
@@ -216,12 +220,11 @@ pub(super) struct ServeArgs {
 
     /// The most bytes of each answer cache of the MCP listener, with a
     /// suffix KB, MB or GB as --cache-size. With --mcp-principal, each
-    /// storage with a catalog has one cache in memory, and the sessions get
-    /// the tools answer_lookup and answer_store. A lookup gives an answer
-    /// only while its cited rows, objects and passages hold. Past the
-    /// bound, the entries used least recently go. A restart empties the
-    /// caches. 0 turns the caches and their tools off. The default is
-    /// 64MB (67108864 bytes).
+    /// storage has one cache in memory, and the sessions get the tools
+    /// answer_lookup and answer_store. A lookup gives an answer only while
+    /// its cited rows, objects and passages hold. Past the bound, the
+    /// entries used least recently go. A restart empties the caches. 0 turns
+    /// the caches and their tools off. The default is 64MB (67108864 bytes).
     #[arg(
         long,
         env = "ZOE_MCP_ANSWERS_MEMORY",

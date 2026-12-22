@@ -100,6 +100,10 @@ impl<S: Deref<Target = Store>> Txn<S> {
     /// A failed vote releases every lock that it took. On a read-only store
     /// the vote fails with `ReadOnly` and takes no lock.
     ///
+    /// Tiers 1 and 2 merge a stale written oid of their classes. A refusal
+    /// of a tier fails the vote with `Conflict`, and so does a stale oid
+    /// that no tier merges.
+    ///
     /// After `vote_resolving` gave conflicts, `vote` takes no lock. It
     /// checks every serial again with the locks that `vote_resolving` took.
     /// An oid that is still stale fails the vote, and the vote releases the
@@ -110,7 +114,7 @@ impl<S: Deref<Target = Store>> Txn<S> {
             return Err(ZoeError::Protocol("vote twice"));
         }
         self.conflict = None;
-        // Only the vote that takes the locks runs tier 1. The vote after
+        // Only the vote that takes the locks runs the tiers. The vote after
         // `vote_resolving` checks the serials again.
         let native = !self.locked();
         if native {
@@ -160,17 +164,17 @@ impl<S: Deref<Target = Store>> Txn<S> {
         }
     }
 
-    /// Vote as `vote` does, but keep the locks when the vote finds stale
+    /// Vote as `vote` does, but keep the locks when the tiers leave stale
     /// written oids that the caller can resolve. Return each such oid with
     /// its committed record. An empty list means that the vote succeeded.
     ///
     /// The caller can resolve a stale written oid when `store` staged it
     /// with a serial other than `Tid::ZERO`, and its committed record holds
     /// a pickle. Any other stale written oid fails the vote with
-    /// `Conflict`. Then a stale read-current oid fails the vote with
-    /// `ReadConflict`, unless rule 1 of the split merge lets it through: a
-    /// read-current oid is never resolved. A failed vote releases every
-    /// lock that it took.
+    /// `Conflict`, and so does a refusal of a tier. Then a stale
+    /// read-current oid fails the vote with `ReadConflict`, unless rule 1
+    /// of the split merge lets it through: a read-current oid is never
+    /// resolved. A failed vote releases every lock that it took.
     ///
     /// After a list of conflicts, the transaction keeps its locks and is
     /// not voted. For each oid of the list, the caller stores the resolved
@@ -286,10 +290,10 @@ impl<S: Deref<Target = Store>> Txn<S> {
     /// Check the serials with the locks held. Return the stale written oids
     /// that the caller can resolve, with their committed records. When
     /// `resolve` is false, the caller can resolve none. When `native` is
-    /// true, tier 1 runs first on each stale written oid of its classes, and
-    /// the check stages the records that it merged.
+    /// true, tiers 1 and 2 run first on each stale written oid of their
+    /// classes, and the check stages the records that they merged.
     ///
-    /// A stale serial that the caller cannot resolve, a refusal of tier 1,
+    /// A stale serial that the caller cannot resolve, a refusal of a tier,
     /// or an error, fails the check and releases the locks.
     fn check(&mut self, resolve: bool, native: bool) -> Result<Vec<(Oid, Record)>> {
         if native {
@@ -459,7 +463,7 @@ impl<S: Deref<Target = Store>> Txn<S> {
         requests.into_iter().collect()
     }
 
-    /// Stage the records that tier 1 merged over the serials of the
+    /// Stage the records that the tiers merged over the serials of the
     /// committed records, and mark their entries as applied.
     fn stage_merged(&mut self, merged: Vec<(Oid, Tid, Vec<u8>)>, stored_bytes: u64) -> Result<()> {
         if merged.is_empty() {

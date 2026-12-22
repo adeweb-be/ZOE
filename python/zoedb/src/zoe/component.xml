@@ -1113,9 +1113,8 @@
       <description>
         The most bytes of each answer cache of the MCP listener, such as
         64MB. A listener with mcp-principal has one cache in memory for
-        each storage with a catalog, and its sessions get the tools
-        answer_lookup and answer_store. The default is 64MB. 0 turns the
-        cache and its tools off.
+        each storage, and its sessions get the tools answer_lookup and
+        answer_store. The default is 64MB. 0 turns the cache and its tools off.
       </description>
     </key>
     <key name="feed-connections" datatype="string">

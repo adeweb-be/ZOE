@@ -414,7 +414,7 @@ The backend `catalog` of `zoe.plone` gives a whole search to the stock `Catalog.
 | `too_large` | client | The plan and the overlay pass 50,000 msgpack values or 16 MiB. |
 | `plan` | store | The server does not know a key or a clause of the plan: the client is newer. |
 | `date_range_order` | store | A row of the result has no entry in a DateRangeIndex of the query, or the date is out of its range beside other clauses. The answer of ZCatalog then depends on the order of its plan. |
-| `index_unavailable` | store | The mirror refused the index; the `_length` of a UUIDIndex differs from its rows; the order of the folder does not read; or a path search reads `_index_items`: at the level 0, a depth of 0, `navtree` with a depth of 0, and `navtree` with a depth of 1 on an index with `multi_valued`. |
+| `index_unavailable` | store | The mirror refused the index; the `_length` of a UUIDIndex differs from its rows; the order of the folder does not read; or a path search reads `_index_items`: at the level 0, a depth of 0 on an index without `multi_valued`, `navtree` with a depth of 0, and `navtree` with a depth of 1 on an index with `multi_valued`. |
 | `overlay` | both | The client cannot pickle a changed object without a change to it. Or the mirror cannot use the overlay: a record does not decode, the transaction changed the `Catalog` object or the record of an index, a later commit changed the shape of the same tree, or the overlay does not fit in `catalog-memory`. |
 | `not_ready` | store | The mirror builds, or the store is closed. |
 | `dropped` | store | `catalog-memory` dropped the mirror. |
