@@ -18,10 +18,8 @@ This directory holds the reference baseline: a harness that runs [zodbshootout](
 | `just bench test FILE...` | the tests of those files only |
 | `just bench client` | the client benchmark: `ZEO.ClientStorage` against the native client (see [The client benchmark](#the-client-benchmark)) |
 | `just bench client report FILE` | the rows of a result of the client benchmark and its verdict |
-| `just bench profile COMMAND` | the load path profile: where one load spends its time between the ghost and the client cache, on a hit and on a miss (see [The load path profile](#the-load-path-profile)) |
 | `just bench index DIR` | rewrites `index.json` of a results tree, in version 2 (see [The results repository](#the-results-repository)) |
 | `just bench publish [--main REF] SRC... CHECKOUT` | copies the result documents of every family into a checkout of the results repository and rewrites its `index.json`; it never commits and never pushes (see [Publishing](#publishing)) |
-| `just bench gate DIR` | the parity gate of phase 2: `zoe-server` against `zeo` in each cell of a results tree but `read_hot` (see [The gate](#the-gate)) |
 | `just bench plone COMMAND` | the Plone end-to-end benchmark: Locust against a Plone site on ZEO and on ZOE (see [The Plone end-to-end benchmark](#the-plone-end-to-end-benchmark)) |
 | `just bench catalog prepare [--preset P]` | the catalog fixture: a Plone site whose catalog holds 1,000,000 entries (`catalog-1m`, the default) or 10,000 (`catalog-mini`), in a ZOE store and in a `Data.fs` (see [The catalog fixture](#the-catalog-fixture)) |
 | `just bench catalog fixtures` | the catalog fixtures, with their entries and their digests |
@@ -103,26 +101,6 @@ Each run of one storage gives one JSON document that validates against [`schema/
 
 ## The gate
 
-N4 sets two gates against ZEO 6 through `ZEO.ClientStorage`.
-
-### Phase 2: parity
-
-The phase 2 gate is parity: `zoe-server` at least 1× `zeo` in each zodbshootout cell that reaches the server. `python -m shootout gate`, or `just bench gate DIR`, reads the results tree DIR in the layout below and turns the gate into a pass or a fail per cell:
-
-```sh
-just bench gate target/bench/results
-```
-
-- For each machine, Python build and set (quick or full), it keeps the last result of each storage, by the start of the run. So it compares one machine, one Python build and the same cells, and never a quick run with a full run.
-- For each scenario and cell of the baseline, it prints `ops_per_second` of both storages and their ratio.
-- It checks parity of `ops_per_second` by default and leaves `read_hot` out: zodbshootout's `read_hot` empties the object cache of the connection, then reads the objects from the cache of `ZEO.ClientStorage`, so no read reaches the server. The report prints each cell that it leaves out with the numbers that exist and the verdict `left out`, and says why in a `left out:` line, such as `left out: read_hot at 1 KB, because ...`. Such a cell counts neither as below nor as missing. The summary line names the cells that it leaves out: `each cell but read_hot`. `read_hot` still runs and stays in the results.
-- It exits with 0 when the ratio of each cell that counts is at least the ratio of the gate. It exits with 1 when a ratio is below, when a cell of the baseline has no counterpart in the storage, or when the tree holds no result of the baseline.
-- `--storage zoe-server --baseline zeo` are the defaults. `--ratio` takes any positive value in place of parity.
-- `--python cp314t` counts only the results of that build. The report prints the groups of the other builds after them, marked `does not count`, with their verdicts in lower case. Without `--python`, every build counts.
-- The phase 2 gate counts only the full set of the reference machine. The RelStorage row of N4 counts `relstorage` and `relstorage-hf`.
-
-### Phase 3: the native gate
-
 The phase 3 gate (ADR 0039) asks `zoe-native`, `zoe serve` through the native client, to be faster than `zeo` in every cell of the gate set, and it runs in about a minute. It does not run zodbshootout: `shootout/native.py` drives both storages, and `shootout/nativeworker.py` runs the workers.
 
 ```sh
@@ -167,29 +145,6 @@ just bench client report target/bench/client/<started>.json
 **The disk.** For each server and record size, the work directory holds the load store, the cache files of both clients for one shape, and one commit store: `disk_needed` in `shootout/client.py` bounds it, and the harness checks the free space before it starts. With 1000 objects and records of 100 KB, and 20 commits per worker, that is about 10.1 GB; with records of 1 KB, about 0.7 GB. The native client allocates its whole cache file at the open.
 
 The full run belongs on the reference machine, on CPython 3.14t with the 3.13 run beside it, as for the gate.
-
-## The load path profile
-
-`just bench profile` measures where one load spends its time between the ghost of a ZODB connection and the client cache: the harness of `docs/spikes/load-path.md`, `shootout/loadpath.py`. It is a measure, not a gate, and it writes no file unless `--out` asks for one.
-
-```sh
-just bench profile terms --out target/bench/profile/terms.json     # every row
-just bench profile terms --client native --size 1024 --rounds 10
-devenv --profile profiling shell -- just bench profile loop --kind miss --size 102400 --py-spy target/bench/profile/miss.txt
-just bench profile frames target/bench/profile/miss.txt
-just bench profile scan target/bench/plone/fixtures/<name>/store/filestorage/Data.fs
-devenv --profile profiling shell -- just bench profile plone --py-spy
-just bench profile terms --client native --reader                  # with the reader of ZOE
-just bench profile plone --native-reader off
-just bench profile oracle
-```
-
-- **`terms`.** For each client and record size, a new server on a new store: `zoe serve` for the native client (`zoe.zeo.ClientStorage`), a ZEO 6 server on a FileStorage for `ZEO.ClientStorage`. A `DB` on the client writes the corpus of zodbshootout, a `PersistentMapping` of its `PObject`s (1,000 of 1 KB, or 200 of 100 KB). Both clients get a client cache of 256 MB, which holds the corpus; no other setting of a client or a server changes. A hit round calls `cacheMinimize()`, then reads one attribute of each object, as `read_hot` does, then runs each layer of a load alone over the same objects: `MVCCAdapterInstance.load`, `ClientStorage.loadBefore`, the call of the client cache, `ObjectReader.getState` and its parts, `__setstate__` and the lines of `Connection.setstate` after the decode. A miss round empties the client cache before the read and before each layer that reaches it; on the native client, it also times a prefetch of every oid before the read. Each term is the difference of two layers of the same round, per load, in µs: the median and the range of the rounds (30 at 1 KB, 15 at 100 KB). `terms` also counts the Python calls of one load (`sys.setprofile`), the `persistent_load` callbacks of each record and, against `zoe serve`, the loads that the server counted per miss.
-- **`loop`.** One round, hit or miss, again and again for `--seconds`, for a profiler: `--py-spy FILE` runs the loop under `py-spy record --native` in its raw format, and `--cprofile FILE` under cProfile. py-spy is in the `profiling` profile of the shell, and it reads a process with a GIL only. `frames FILE` prints the share of each frame of a load in the samples under the timed loop, and the frames with the most own samples.
-- **`scan`.** Each current record of a FileStorage, by class: the records, their bytes and their references, which are the `persistent_load` callbacks of one load. It imports only ZODB, so the interpreter of a Plone instance runs the file by path, and `--classes` then says which classes have a `__setstate__` in Python.
-- **`--reader`.** `terms` and `loop` call `zoe.reader.install` on the database before its first connection, so each load decodes its record with the reader of ZOE (ADR 0057). The layers of the unpickler setup and of the class lookup then still time ZODB's Python path, which the load no longer takes, so the term `getState` is the whole decode. Each row records the counts of the reader.
-- **`plone`.** `plonebench/loadpath.py` copies the store of the `small` fixture of B5, starts `zoe serve` on it with the settings of B5, and runs `plonebench/inzope/loadpath.py` in the interpreter of the zoeclient scenario: one Zope thread that sends anonymous requests of a folder listing and of a document view through the publisher of Zope in its own process, 200 by default, with `cacheMinimize()` before each. For each request it records the time, the objects loaded and the loads that the server counted (the misses of the client cache); then it counts the `persistent_load` callbacks and the Python calls of each load, and the classes loaded. `--py-spy` samples the process, and `frames FILE --root _request_folder` (or `_request_document`) reads the samples of one kind. It needs `just plone zoeclient build` and the fixture (`just bench plone prepare`), and writes into `target/bench/plone/loadpath/`. `zoe.plone` gives the connections of the instance the reader of ZOE; `--native-reader off` writes `native-reader off` into its `<zoeclient>` section, so they keep ZODB's `ObjectReader`. The result says whether the connection had the reader, with the counts of the reader.
-- **`oracle`.** `plonebench/inzope/reader_oracle.py`, in the same Zope process as `plone`, opens the FileStorage of the `small` fixture read-only with the class factory of Zope, in two connections: one with the reader of ZOE and one with ZODB's `ObjectReader`. For each current record, both states must pickle to the same bytes, with each persistent object as its oid and its class, and each persistent object of the state of the reader must be the object that the pickle cache of its connection holds for its oid. It writes `oracle.json` (the records, those that the Rust path decoded, those that took the Python path by reason and class, and each mismatch) and fails when a record does not compare equal.
 
 ## The Plone end-to-end benchmark
 
@@ -570,7 +525,7 @@ results/vectors/<machine>/<fixture>/<started>-<commit>.json
 - A result in the layout of version 1, `results/<machine>/<python>/<storage>/<started>-<commit>.json`, is a `shootout` document. It keeps its path.
 - `index.json` of version 2 lists every document, oldest first (by `started`, then by `path`): its `family`, its `path` under the root of the checkout, `machine`, `python` (null for `catalog` and `vectors`), `stacks` (`shootout`: the storage; `native`: the storages of its cells, `zeo` and `zoe-native`; `client`: the clients of its rows; `plone`: its stacks; `catalog` and `vectors`: `zoe`), `fixture` (`plone`, `catalog` and `vectors`, else null), `scenarios` (the scenarios, or the workloads of the client benchmark), `started` and `commit`. `just bench index DIR` rewrites it from each `*.json` file under `results/` of DIR. It does not read the old index, so it reads a tree of either version. An index of version 1 has no family: its documents are `shootout`.
 
-The harness of zodbshootout keeps its own tree under `target/bench/results`: a full run under `results/<machine>/<python>/<storage>/`, and a quick run under `quick/` instead, never published. `just bench gate` reads that tree. Only `publish` writes the layout above.
+The harness of zodbshootout keeps its own tree under `target/bench/results`: a full run under `results/<machine>/<python>/<storage>/`, and a quick run under `quick/` instead, never published. Only `publish` writes the layout above.
 
 ### Publishing
 

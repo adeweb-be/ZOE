@@ -163,6 +163,8 @@ zoe admin locks --admin 127.0.0.1:8101 --storage-name 1
 
 `zoe admin clients` gives each registered connection: its label or its address, whether it is read-only, and its open transaction with its state (`open`, `voting` or `voted`) and its age. `zoe admin locks` gives each lock of a voted transaction: the oid, the mode and the connection that holds it. A vote that waits for a lock shows as `voting` in the clients, and the holder of the lock shows in the locks. Use them before a drain, to see which transactions it waits for. [The admin calls](../reference/protocol.md#the-admin-calls) gives the keys of each reply.
 
+The server takes at most 384 open transactions at once, for all its storages and clients together. A transaction counts from its `tpc_begin` to its end, and so does a client that holds early locks. A client has one open transaction for each connection that commits, so a site stays far below the bound. Past it, a transaction does not begin: its vote fails with `StorageError`, whose text gives the bound, and the client keeps its connection. The loads and the other commits go on. A transaction that a client leaves open counts until the client goes on or its connection ends. `zoe admin clients` shows it with its age, and `--transaction-timeout` closes the connection of a transaction that stays open after its vote.
+
 ## Maintenance mode
 
 A drain empties one storage of its clients while the server and its other storages keep running. Use it before a pack with a full stop, a migration or a restore of that store.

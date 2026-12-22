@@ -6,6 +6,13 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 # The interpreters that the Python tests run on.
 pythons := "3.12 3.13 3.14 3.14t"
 
+# `just test` runs the whole Python suite on `full_pythons`, and the test
+# files of `smoke` on `smoke_pythons`: the import of the extension, the
+# storage, the reader, the configuration and the native client.
+full_pythons := "3.13 3.14t"
+smoke_pythons := "3.12 3.14"
+smoke := "zoedb/tests/test_package.py zoedb/tests/acceptance/test_storage.py zoedb/tests/test_zoe_reader.py zoedb/tests/acceptance/test_config.py zoedb/tests/client/test_native_skeleton.py"
+
 # List the recipes.
 default:
     @just --list
@@ -37,10 +44,14 @@ fmt:
     rustfmt --edition 2024 apps/loupe/src-tauri/build.rs apps/loupe/src-tauri/src/main.rs
     ruff format python ci/src deploy plone bench
 
-# Run the Rust tests, then the Python tests on every interpreter, then the
-# checks of the deployment files.
+# Run the Rust tests, then the Python tests, then the checks of the
+# deployment files. Two interpreters run the whole Python suite, and the two
+# others run a smoke set. `just test-python` runs the whole suite on the four.
 test:
-    cargo test --workspace --locked
+    # The simulated tests of zoe-server run 50 seeds each, unless the caller
+    # sets ZOE_SIM_SEEDS. `just crash` runs the kill loop, the split writers
+    # and the vectors with more seeds.
+    ZOE_SIM_SEEDS="${ZOE_SIM_SEEDS:-50}" cargo test --workspace --locked
     # The tests of the local ONNX provider need the feature onnx. The build
     # of the workspace leaves it off, so the zoe binary of the tests has no
     # ONNX provider.
@@ -50,8 +61,20 @@ test:
     # counts.
     cargo test --release --locked -p zoe-core --test bit_flip_harness -- --show-output
     # The tests of the server run the `zoe` binary that cargo test built.
-    ZOE_BINARY="$(cd "${CARGO_TARGET_DIR:-target}" && pwd)/debug/zoe" just _pytest "{{ pythons }}"
+    ZOE_BINARY="$(cd "${CARGO_TARGET_DIR:-target}" && pwd)/debug/zoe"; \
+    export ZOE_BINARY; \
+    just _pytest "{{ smoke_pythons }}" {{ smoke }}; \
+    just _pytest "{{ full_pythons }}"
     just deploy check
+
+# Run the whole Python suite on each interpreter of `only`, the four of the
+# project by default. The arguments that follow go to pytest:
+# `just test-python 3.12 zoedb/tests/test_zoe_config.py` runs one file on one
+# interpreter.
+test-python only=pythons *args:
+    ZOE_BINARY="$(just _zoe debug)"; \
+    export ZOE_BINARY; \
+    just _pytest "{{ only }}" {{ args }}
 
 # Run the Rust tests of one crate, for the edit-test loop. The arguments
 # that follow go to cargo test: `just test-crate zoe-core --test guardrails`
@@ -60,10 +83,10 @@ test-crate crate *args:
     cargo test --locked -p {{ crate }} {{ args }}
 
 # Run pytest in the uv workspace of python/ on each interpreter of `only`,
-# with the pytest arguments that follow.
+# with the pytest arguments that follow. The heading of each run gives them.
 _pytest only *args:
     for py in {{ only }}; do \
-        echo "== CPython $py"; \
+        echo "== CPython $py" {{ args }}; \
         UV_PROJECT_ENVIRONMENT=.venv-$py uv run --locked --directory python --python $py pytest -q {{ args }}; \
     done
 
@@ -258,8 +281,8 @@ conformance only=pythons *tests="zoedb/tests/conformance":
 # during commits and during the puts of the follower, and the run checks
 # the vectors after each restart. A failing seed prints
 # `ZOE_SIM_SEED=<seed>`, and `ZOE_SIM_SEED` runs that seed alone. `just
-# test` runs the three with their default seeds, and does not collect the
-# process kill loop.
+# test` runs the three with 50 seeds each, and does not collect the process
+# kill loop.
 crash runs="200" seed="" seeds="200" split_seeds="200":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -816,10 +839,8 @@ plone scenario="zoe" command="start" *args:
     esac
 
 # Run the benchmarks. `just bench` runs the zodbshootout baseline into
-# target/bench/results, `just bench run --quick` runs the quick set,
-# `just bench test` runs the tests of the harness and `just bench gate DIR`
-# compares zoe serve with ZEO cell by cell: parity, read_hot left out
-# (phase 2), and `--python cp314t` counts only that build.
+# target/bench/results, `just bench run --quick` runs the quick set and
+# `just bench test` runs the tests of the harness.
 # `just bench native` runs the phase 3 gate (ADR 0039): zoe serve through
 # the native client against ZEO in alternating batches, in the 30 cells of
 # the gate set. It writes target/bench/native/<started>.json, prints the
@@ -844,21 +865,6 @@ plone scenario="zoe" command="start" *args:
 # server. It writes target/bench/client/<started>.json and prints the
 # rows, and builds `zoe` in release first. `just bench client report FILE`
 # prints the rows of a result and its verdict, and builds nothing.
-# `just bench profile COMMAND` runs the load path profile of
-# bench/shootout/src/shootout/loadpath.py: `terms` times each layer of a
-# load through ZODB on the native client and on ZEO.ClientStorage, on a hit
-# and on a miss of the client cache; `loop` repeats one round for a
-# profiler (`--py-spy FILE` needs the profiling profile of the shell);
-# `frames FILE` prints the time per frame of a py-spy file; `scan FILE`
-# counts the references of the records of a FileStorage. It builds `zoe`
-# in release first. `--reader` gives the connections the reader of ZOE.
-# `just bench profile plone` runs plonebench.loadpath: Plone requests in
-# one Zope thread of the stack zoe-native, on a copy of the small fixture
-# (`--py-spy` samples them, `--native-reader off` keeps ZODB's
-# ObjectReader). `just bench profile oracle` runs plonebench.loadpath
-# --oracle: the reader of ZOE against ZODB's ObjectReader on every current
-# record of the small fixture; it fails when a record does not compare
-# equal.
 # `just bench load` and `just bench saturate` build `zoe` and `zoe-bench`
 # in release, start `zoe serve` on a new store in
 # target/bench/work/zoe-bench, with no `ZOE_*` variable of the caller, run
@@ -960,7 +966,7 @@ plone scenario="zoe" command="start" *args:
 # takes it for each of its runs. A child command of a holder takes it
 # through the open file that ZOE_BENCH_LOCK_FD names, so it does not wait
 # for its parent. The tests,
-# the reports, `gate`, `index` and `publish` take no lock.
+# the reports, `index` and `publish` take no lock.
 [positional-arguments]
 bench *args="run":
     #!/usr/bin/env bash
@@ -989,29 +995,12 @@ bench *args="run":
             # environment of bench/plone.
             family=plone
             ;;
-        profile)
-            # `just bench profile plone OPTIONS` runs plonebench.loadpath,
-            # and `just bench profile oracle OPTIONS` its comparison of
-            # the readers.
-            if [ "${2:-}" = plone ]; then
-                family=plone
-                shift 2
-                set -- loadpath "$@"
-            elif [ "${2:-}" = oracle ]; then
-                family=plone
-                shift 2
-                set -- loadpath --oracle "$@"
-            else
-                family=shootout
-            fi
-            ;;
         load | saturate | pack) family=zoe-bench ;;
         *) family=shootout ;;
     esac
     case "$family ${1:-} ${2:-}" in
         "shootout run "* | "shootout client run" | "shootout native run" | zoe-bench\ *) lock=true ;;
-        "shootout profile terms" | "shootout profile loop") lock=true ;;
-        "plone prepare "* | "plone run "* | "plone campaign "* | "plone loadpath "*) lock=true ;;
+        "plone prepare "* | "plone run "* | "plone campaign "*) lock=true ;;
         "plone catalog prepare" | "plone catalog replay" | "plone catalog plans") lock=true ;;
         "plone catalog " | "plone catalog run" | "plone catalog -"*) lock=true ;;
         "plone catalog cold" | "plone catalog intersect" | "plone catalog mix") lock=true ;;
@@ -1052,7 +1041,7 @@ _bench-plone *args:
         exec "${plonebench[@]}" pytest -q "${@:-bench/plone/tests}"
     fi
     case "${1:-} ${2:-}" in
-        "prepare "* | "run "* | "campaign "* | "serve "* | "loadpath "* | "catalog prepare" | "catalog replay")
+        "prepare "* | "run "* | "campaign "* | "serve "* | "catalog prepare" | "catalog replay")
             ZOE_BINARY="${ZOE_BINARY:-$(just _zoe release)}"
             export ZOE_BINARY
             ;;
@@ -1066,10 +1055,6 @@ _bench-plone *args:
             export ZOE_BENCH_BINARY
             ;;
     esac
-    if [ "${1:-}" = loadpath ]; then
-        shift
-        exec "${plonebench[@]}" python -m plonebench.loadpath "$@"
-    fi
     if [ "${1:-}" = catalog ]; then
         shift
         exec "${plonebench[@]}" python -m plonebench.catalog "$@"
@@ -1179,8 +1164,8 @@ _bench-zoe-bench command *args:
     PYTHONPATH=bench/common/src exec python3.13 -m benchcommon.zoebench \
         "$zoe_bench" target/bench/work/zoe-bench target/bench/zoe-bench "$@"
 
-# The zodbshootout baseline, the gate, the native gate, the client
-# benchmark, and the results trees of bench/shootout.
+# The zodbshootout baseline, the native gate, the client benchmark, and
+# the results trees of bench/shootout.
 [positional-arguments]
 _bench-shootout *args:
     #!/usr/bin/env bash
@@ -1196,15 +1181,11 @@ _bench-shootout *args:
     shootout=(uv run --locked --project bench/shootout)
     case "${1:-} ${2:-}" in
         "client report" | "native report") ;;
-        run\ * | test\ * | client\ * | native\ * | "profile terms" | "profile loop")
+        run\ * | test\ * | client\ * | native\ *)
             ZOE_BINARY="${ZOE_BINARY:-$(just _zoe release)}"
             export ZOE_BINARY
             ;;
     esac
-    if [ "${1:-}" = profile ]; then
-        shift
-        exec "${shootout[@]}" python -m shootout.loadpath "$@"
-    fi
     if [ "${1:-}" = test ]; then
         shift
         if [ "$#" -eq 0 ]; then
