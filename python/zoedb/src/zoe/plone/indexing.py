@@ -59,7 +59,7 @@ from ZODB.DemoStorage import DemoStorage
 from ZODB.utils import z64
 
 import zoe.kv
-from zoe.plone._sites import candidates
+from zoe.plone._sites import candidates, is_mount_point, through_mount
 
 __all__ = [
     "BATCH_SIZE",
@@ -946,9 +946,10 @@ def _held_object(root, path):
     Traversal alone does not tell that an object is gone. For a missing id,
     it can acquire an object of another path. A BTreeFolder2 gives an item
     as missing when a record of its tree does not load, but its `hasObject`
-    raises the error. So ask this function when traversal gives no object
-    of the path. An error of the store, `POSKeyError` included, goes to the
-    caller."""
+    raises the error. A mount point whose database fails is itself the item.
+    So ask this function when traversal gives no object of the path. An
+    error of the store, `POSKeyError` and the error that a mount point hides
+    included, goes to the caller."""
     from Acquisition import aq_base
 
     obj = root
@@ -956,8 +957,27 @@ def _held_object(root, path):
         has = getattr(aq_base(obj), "hasObject", None)
         if has is None or not has(name):
             return None
-        obj = obj._getOb(name)
+        # None has no `hasObject`, so the walk ends at the next name.
+        obj = through_mount(obj._getOb(name))
     return obj
+
+
+def _traverse(app, path):
+    """Return the object that traversal finds for `path`, or None. It can be
+    an object of another path. A mount point in the place of its object
+    counts as none: `_held_object` tells why its database gives no object.
+    A read error of the store, `POSKeyError` included, stays an error."""
+    from zExceptions import NotFound
+    from ZODB.POSException import POSKeyError
+
+    try:
+        obj = app.unrestrictedTraverse(path)
+    except (TransientError, POSKeyError):
+        raise
+    except (KeyError, AttributeError, NotFound):
+        # `LocationError` of zope.location is a `KeyError`.
+        return None
+    return None if is_mount_point(obj) else obj
 
 
 def _is_at(obj, path):
@@ -975,16 +995,8 @@ def _resolve(app, path):
     hold the next id (`_held_object`). A read error of the store,
     `POSKeyError` included, stays an error."""
     from Acquisition import aq_base
-    from zExceptions import NotFound
-    from ZODB.POSException import POSKeyError
 
-    try:
-        obj = app.unrestrictedTraverse(path)
-    except (TransientError, POSKeyError):
-        raise
-    except (KeyError, AttributeError, NotFound):
-        # `LocationError` of zope.location is a `KeyError`.
-        obj = None
+    obj = _traverse(app, path)
     if not _is_at(obj, path):
         obj = _held_object(app, path)
         if not _is_at(obj, path):
@@ -1003,18 +1015,8 @@ def _missing(app, path):
     path tell that a name is missing (`_held_object`), so a read error of the
     store stays an error."""
     from Acquisition import aq_base
-    from zExceptions import NotFound
-    from ZODB.POSException import POSKeyError
 
-    def traverse(where):
-        try:
-            return app.unrestrictedTraverse(where)
-        except (TransientError, POSKeyError):
-            raise
-        except (KeyError, AttributeError, NotFound):
-            return None
-
-    obj = traverse(path)
+    obj = _traverse(app, path)
     if obj is not None:
         try:
             if "/".join(obj.getPhysicalPath()) == path:
@@ -1026,7 +1028,7 @@ def _missing(app, path):
     if obj is None:
         return True
     parent, _, name = path.rpartition("/")
-    container = traverse(parent)
+    container = _traverse(app, parent)
     if container is None:
         return True
     base = aq_base(container)

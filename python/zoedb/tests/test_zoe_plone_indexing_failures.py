@@ -10,6 +10,7 @@ keys of the queue themselves.
 
 import collections
 
+import Acquisition
 import pytest
 import ZODB
 from BTrees.OOBTree import OOBTree
@@ -21,7 +22,7 @@ from Products.ZCatalog.Catalog import Catalog as ZCatalogCatalog
 from test_zoe_plone_indexing_security import Site, path_of
 from Testing.makerequest import makerequest
 from ZODB.Connection import Connection
-from ZODB.POSException import POSKeyError
+from ZODB.POSException import POSKeyError, StorageError, StorageSystemError
 
 import zoe
 import zoe.kv
@@ -83,6 +84,44 @@ class TreeFolder(Folder):
         return id in self._tree
 
 
+# The mount point, and a document of its folder.
+ARCHIVE = "/site/archive"
+KEPT = "/site/archive/kept"
+
+
+class Archive(TreeFolder):
+    """A folder that the catalog holds."""
+
+    title = "old"
+
+    def reindexObject(self, idxs=()):
+        raise NotImplementedError
+
+
+class MountPoint(SimpleItem):
+    """The stand-in of the mount point of Products.ZODBMountPoint. It gives
+    the object at the same path in the application of the database `other`.
+    When this fails, it keeps the error, and gives itself."""
+
+    _isMountedObject = 1
+    _v_connect_error = None
+
+    def __init__(self, path):
+        self.id = path.rsplit("/", 1)[1]
+        self._path = path
+
+    def __of__(self, parent):
+        self._v_connect_error = None
+        try:
+            jar = (self._p_jar or parent._p_jar).get_connection("other")
+            app = jar.root()["Application"]
+            folder = app.unrestrictedTraverse(self._path)
+            return Acquisition.aq_base(folder).__of__(parent)
+        except Exception as error:
+            self._v_connect_error = (type(error), error, "")
+            return Acquisition.ImplicitAcquisitionWrapper(self, parent)
+
+
 class Doc(SimpleItem):
     """A content object of the site."""
 
@@ -110,6 +149,29 @@ def db(tmp_path, monkeypatch):
         add(site, "doc")
     yield db
     db.close()
+
+
+@pytest.fixture
+def mounted(db, tmp_path):
+    """Mount the folder `ARCHIVE` of another store in the site of `db`. The
+    folder holds the document `KEPT`, and the catalog holds both. Give the
+    database of the folder."""
+    other = ZODB.DB(
+        zoe.Storage(str(tmp_path / "other")),
+        databases=db.databases,
+        database_name="other",
+    )
+    with db.transaction() as conn:
+        app = conn.get_connection("other").root()["Application"] = Application()
+        app._setObject("site", Folder("site"), set_owner=False)
+        app["site"]._setObject("archive", Archive("archive"), set_owner=False)
+        app["site"]["archive"]._tree["kept"] = Doc("kept")
+        site = site_of(conn)
+        site._setObject("archive", MountPoint(ARCHIVE), set_owner=False)
+        for obj in (site["archive"], site["archive"]["kept"]):
+            site.portal_catalog._indexObject(obj)
+    yield other
+    other.close()
 
 
 def add(site, *names):
@@ -165,19 +227,24 @@ def run(db):
     return indexer.run()
 
 
-def lose_the_tree(db, monkeypatch):
-    """Make each load of the record of the tree of the folder fail."""
-    with db.transaction() as conn:
-        lost = site_of(conn)["folder"]._tree._p_oid
+def lose(db, lost, monkeypatch, error=POSKeyError):
+    """Make each load of the record `lost` of `db` fail with `error`."""
     db.cacheMinimize()
     load = Connection.setstate
 
     def setstate(self, obj):
-        if obj._p_oid == lost:
-            raise POSKeyError(lost)
+        if obj._p_oid == lost and self.db() is db:
+            raise error(lost)
         load(self, obj)
 
     monkeypatch.setattr(Connection, "setstate", setstate)
+
+
+def lose_the_tree(db, monkeypatch):
+    """Make each load of the record of the tree of the folder fail."""
+    with db.transaction() as conn:
+        lost = site_of(conn)["folder"]._tree._p_oid
+    lose(db, lost, monkeypatch)
 
 
 @pytest.mark.parametrize("op", ["reindex", "unindex"])
@@ -203,6 +270,68 @@ def test_a_path_below_a_damaged_tree_is_not_gone(db, monkeypatch, acquired):
         for ask in (indexing._resolve, indexing._missing):
             with pytest.raises(POSKeyError):
                 ask(app, DOC)
+
+
+@pytest.mark.parametrize("error", [POSKeyError, StorageSystemError])
+@pytest.mark.parametrize("name", ["application", "folder"])
+@pytest.mark.parametrize("op", ["index", "reindex", "unindex"])
+@pytest.mark.parametrize("path", [ARCHIVE, KEPT])
+def test_a_mounted_database_that_fails_keeps_its_entries_and_operations(
+    db, mounted, monkeypatch, path, op, name, error
+):
+    """The mount point gives itself in the place of the folder, or the
+    record of the folder does not load."""
+    with db.transaction() as conn:
+        app = conn.get_connection("other").root()["Application"]
+        archive = app["site"]["archive"]
+        lost = (app if name == "application" else archive)._p_oid
+        for obj in (archive, archive["kept"], site_of(conn)["folder"]["doc"]):
+            obj.title = "new"
+    queue(db, op, path, DOC)
+    old = {DOC: "old", ARCHIVE: "old", KEPT: "old"}
+    with monkeypatch.context() as patch:
+        lose(mounted, lost, patch, error)
+        run(db)
+        [value] = values(db)
+        assert (value["op"], value["path"], value["failures"]) == (op, path, 1)
+        assert entries(db) == {**old, DOC: "new"}
+    # The database answers again.
+    run(db)
+    assert values(db) == []
+    assert entries(db) == {**old, DOC: "new", path: "new"}
+
+
+@pytest.mark.parametrize("gone", [[KEPT], [ARCHIVE, KEPT]])
+def test_an_object_that_a_mounted_database_lost_loses_its_entry(db, mounted, gone):
+    with mounted.transaction() as conn:
+        site = conn.root()["Application"]["site"]
+        if ARCHIVE in gone:
+            # The mount point finds no object, and gives itself.
+            site._delObject("archive")
+        else:
+            del site["archive"]._tree["kept"]
+    queue(db, "unindex", *gone)
+    run(db)
+    assert values(db) == []
+    old = {DOC: "old", ARCHIVE: "old", KEPT: "old"}
+    assert entries(db) == {path: old[path] for path in old if path not in gone}
+
+
+def test_a_path_below_a_mount_point_that_fails_is_not_gone(db, mounted, monkeypatch):
+    with db.transaction() as conn:
+        # Traversal of `KEPT` finds this object when the mount point fails.
+        site_of(conn)._setObject("kept", Doc("kept"), set_owner=False)
+        lost = conn.get_connection("other").root()["Application"]._p_oid
+    lose(mounted, lost, monkeypatch)
+    with db.transaction() as conn:
+        app = makerequest(conn.root()["Application"])
+        for ask in (indexing._resolve, indexing._missing):
+            for path in (ARCHIVE, KEPT):
+                with pytest.raises(StorageError):
+                    ask(app, path)
+        # Traversal finds the mount point here too, by acquisition.
+        assert indexing._resolve(app, "/site/folder/archive") is None
+        assert indexing._missing(app, "/site/folder/archive")
 
 
 def test_the_entries_of_gone_objects_go_and_load_each_container_once(db, monkeypatch):
