@@ -316,6 +316,27 @@ pub(crate) struct Metrics {
     vector_failures: [AtomicU64; 6],
 }
 
+/// The most samples of a metric with a label that a client names.
+const MAX_LABELS: usize = 1000;
+
+/// The longest label that a client names, in bytes.
+const MAX_LABEL_LEN: usize = 255;
+
+/// The label that counts the names over these bounds.
+const OTHER: &str = "other";
+
+/// Return the label of `name`, a text of a client, for a metric with
+/// `labels` samples: the name, or `OTHER` for a new name over a bound. So a
+/// client that sends new names does not grow the memory or the reply of
+/// `/metrics` without a bound.
+fn label_of(name: &str, known: bool, labels: usize) -> &str {
+    if known || (labels < MAX_LABELS && name.len() <= MAX_LABEL_LEN) {
+        name
+    } else {
+        OTHER
+    }
+}
+
 impl Metrics {
     /// Give the ways of the backend `qdrant` to the latency of the vector
     /// searches of the store, in the place of the ways of `builtin`.
@@ -341,14 +362,16 @@ impl Metrics {
     }
 
     /// Add `classes`, the records of a commit of a GET or a HEAD request by
-    /// class, to the counts of the report.
+    /// class, to the counts of the report. The names come from a client
+    /// (`label_of`).
     pub(crate) fn add_writes_on_get(&self, classes: BTreeMap<String, u64>) {
         let mut counts = self
             .writes_on_get
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         for (class, n) in classes {
-            *counts.entry(class).or_default() += n;
+            let label = label_of(&class, counts.contains_key(&class), counts.len());
+            *counts.entry(label.to_owned()).or_default() += n;
         }
     }
 
@@ -428,13 +451,15 @@ impl Metrics {
     }
 
     /// Count one call of the derivations of `kind`: `op` is `put`, `hit`
-    /// or `miss`.
+    /// or `miss`. The kind comes from a client (`label_of`).
     pub(crate) fn count_derivation(&self, kind: &str, op: &'static str) {
         let mut counts = self
             .derivations
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        *counts.entry((kind.to_owned(), op)).or_default() += 1;
+        let known = counts.contains_key(&(kind.to_owned(), op));
+        let label = label_of(kind, known, counts.len());
+        *counts.entry((label.to_owned(), op)).or_default() += 1;
     }
 
     /// Return the counts of the derivations.
@@ -1291,6 +1316,34 @@ mod tests {
             maintenance: Arc::default(),
             embedder: None,
         }
+    }
+
+    #[test]
+    fn the_names_of_a_client_make_a_bounded_number_of_samples() {
+        let metrics = Metrics::default();
+        metrics.count_derivation("first", "miss");
+        for n in 0..2 * MAX_LABELS {
+            metrics.count_derivation(&format!("kind-{n}"), "miss");
+            let class = BTreeMap::from([(format!("m.C{n}"), 1)]);
+            metrics.add_writes_on_get(class);
+        }
+        // A known name keeps its own count.
+        metrics.count_derivation("first", "miss");
+        let kinds = metrics.derivations();
+        assert_eq!(kinds.len(), MAX_LABELS + 1);
+        assert_eq!(kinds[&("first".to_owned(), "miss")], 2);
+        assert_eq!(kinds[&(OTHER.to_owned(), "miss")], MAX_LABELS as u64 + 1);
+        let classes = metrics.writes_on_get();
+        assert_eq!(classes.len(), MAX_LABELS + 1);
+        assert_eq!(classes[OTHER], MAX_LABELS as u64);
+        // A name that is too long counts as another one.
+        let metrics = Metrics::default();
+        let long = "m".repeat(MAX_LABEL_LEN + 1);
+        metrics.add_writes_on_get(BTreeMap::from([(long, 3)]));
+        assert_eq!(
+            metrics.writes_on_get(),
+            BTreeMap::from([(OTHER.to_owned(), 3)])
+        );
     }
 
     #[test]
