@@ -119,11 +119,11 @@ path = "var/catalog"
 quota = "50GB"
 ```
 
-When the store holds its quota or more, a vote that stores a record or a blob fails with `StorageError`. The text names the storage and `quota`. The vote writes nothing and holds no lock, and the connection stays open. The other storages of the server do not see it. A read, a pack and an undo never check the quota, so a pack frees room, and the next commits pass.
+When the store holds its quota or more, a vote that stores a record or a blob fails with `StorageError`. The text names the storage and `quota`. The vote writes nothing and holds no lock, and the connection stays open. The other storages of the server do not see it. A read, a pack, an undo and a put of a derivation never check the quota, so a pack frees room, and the next commits pass.
 
 The quota counts the bytes of the rows of the store: the keys and the values, the commits of the write-ahead log as the rows that they become, and the blob files. This number is below the disk use of the store by the overhead of redb: its branch pages, the free space in its pages and its free pages. The overhead is large: in a measure, a store of 1.1 GB of rows had a `zoe.redb` of 2.2 GB. So give the disk room for the quota and that overhead. `zoe_store_bytes` gives the number of each storage, and `zoe_quota_bytes` its quota: watch the two on the [metrics](../reference/metrics.md) to act before the votes fail.
 
-At the start, a thread counts the rows of each store with a quota. The start does not wait for it. Until the count ends, the length of `zoe.redb` stands in for the rows, so a store near its quota can refuse votes for that time.
+At the start, a thread counts the rows of each store with a quota. The start does not wait for it. Until the count ends, the length of `zoe.redb` stands in for the rows, so a store near its quota can refuse votes for that time. Meanwhile, redb reuses no page that the writes free, so the file can grow.
 
 ## A unix domain socket
 

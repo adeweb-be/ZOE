@@ -91,7 +91,7 @@ Each metric but `zoe_mcp_sessions` has the label `storage`, the storage name. A 
 | `zoe_catalog_mirror_build_seconds` | gauge | `storage`, `catalog` | The time of the last build or shadow rebuild of the catalog mirror, in seconds. |
 | `zoe_catalog_mirror_lag_tids` | gauge | `storage`, `catalog` | The published commits that the catalog mirror did not apply yet. |
 | `zoe_catalog_mirror_bytes` | gauge | `storage`, `catalog` | The memory of the catalog mirror, in bytes, the copy of a shadow rebuild included. |
-| `zoe_text_commit_lag_seconds` | gauge | `storage`, `catalog` | The age of the oldest committed text delta that the text index of the catalog does not hold yet, in seconds, and 0 when it holds all (ADR 0060). A catalog that no text index serves, because its settings in `zoe.text` name no index in the enhanced mode or do not parse, has the lag 0. A store whose mirrors did not start has no sample. |
+| `zoe_text_commit_lag_seconds` | gauge | `storage`, `catalog` | The age of the oldest committed text delta that the text index of the catalog does not hold yet, in seconds, and 0 when it holds all (ADR 0060). A catalog that no text index serves, because its settings in `zoe.text` name no text index or do not parse, has the lag 0. A store whose mirrors did not start has no sample. |
 | `zoe_embed_latency_seconds` | histogram | `storage`, `provider`, `model`, `role` | The time of each call of the embedding provider of the store, retries and waits included (ADR 0072). `provider` is `endpoint`, `onnx` or `stub`, `model` the model id, `role` `query` or `passage`. A store without a provider has no sample. |
 | `zoe_vectors_remote_bytes_total` | counter | `storage`, `provider`, `model`, `remote` | The bytes of the bodies of the requests that the embedding provider of the store sent to its endpoint, retries, halves and probes included. `remote` is `true` for a host off the loopback (`embed-remote`). A store without a provider has no sample. |
 | `zoe_vectors_lag_tids` | gauge | `storage`, `catalog`, `model` | The published transactions after the position of the consumer of the follower of the vectors of the catalog (its oid in 16 hexadecimal digits) for the model, as `zoe_outbox_behind` counts them, up to 10,000. During a pass, and while the consumer has no row, it shows 10,000 (ADR 0071, section 11). A store without a provider has no sample. |
@@ -137,6 +137,8 @@ Some lines that an operator looks for:
 | INFO | `a stream of the feed starts` | `storage`, `client`, `from` |
 | INFO | `a stream of the feed ends:` and the reason | `storage`, `client`, `from`, `last_tid`, `messages` |
 | WARN | `the feed cannot read the store:` and the error | `storage` |
+| WARN | `a sweep step dropped a consumer of the outbox: it fell behind by more than outbox-max-age`, once for each consumer | `storage`, `topic` (empty for a named consumer of the feed), `consumer` |
+| WARN | `a subscribe made a dropped consumer of the outbox live again` | `storage`, `topic`, `consumer` |
 | INFO | `the storage drains` | `storage`, `timeout_s` |
 | INFO | `the storage is drained` | `storage`, `connections_closed`, `transactions_finished`, `transactions_aborted`, `last_tid` |
 | WARN | `the drain cannot check the store:` and the error | `storage` |

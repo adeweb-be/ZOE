@@ -36,6 +36,7 @@ mod undo;
 mod vectors;
 pub mod vfs;
 mod wal;
+pub mod worker;
 
 pub use backend::{BlobRecord, Bytes, Record, RecordEncoding, TxnMeta, TxnStatus};
 pub use blob::{BlobFile, BlobReader, CheckedBlob};
