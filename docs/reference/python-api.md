@@ -231,7 +231,21 @@ The merge policy of a store (ADR 0046) is the persistent object `root['zoe.merge
 | `ENTRY_KEYS` | `("tier1", "tier2", "default", "fields", "coupled", "blocked", "options")`, the keys of the entry of a class. |
 | `OPTIONS` | `{"append": ("state",)}`, the options of each strategy. |
 
-A policy is a dict with the key `classes` and, as switches, `structural_merges`, `posting_dicts`, `split_merges` and `folder_orders`. A switch of the policy wins over the key of the same name of the store. `split_merges` and `folder_orders` are off without the switch.
+A policy is a dict with the key `classes` and, as switches, `structural_merges`, `posting_dicts`, `split_merges` and `folder_orders`. A switch of the policy wins over the key of the same name of the store. `split_merges` and `folder_orders` are off without the switch. While `folder_orders` is not `off`, `validate` and `install` raise `ValueError` for an entry that gives `ORDER_CLASS` a `tier2` other than `off`.
+
+The [resolution log](zope-conf.md#zoe) tells what these two switches do. A line of the split merge (ADR 0048) has the field `split`, its rule: 1, 2 or 3. A line of the order merge (ADR 0052) has the field `order`: `list` for the order of a folder, `pos` for a record of its positions. Two lines of the split merge have the outcome `undecided` and a reason:
+
+- `split` 1: the vote failed with `ReadConflictError` on a node of a BTree that rule 1 did not let through. In shadow mode, the field `shadow` holds the reason of rule 1.
+- `split` 3, in mode `on` only: another transaction has the lock of a bucket that rule 3 must write. The vote goes on as without the rule.
+
+### The modes that the sites of a database share
+
+`update_policy` of `zoe.plone.merges` writes the policy at the import of each profile that holds a `zoe-merge-policy.json` (see the [guide](../guide/plone.md#the-merge-policy)), and then at each change of a Dexterity type of the site. The sites of a database share four modes: the switches `folder_orders` and `split_merges`, and the `tier2` of the classes `plone.app.contenttypes.content.Folder` and `Products.CMFPlone.Portal.PloneSite`. The profile `zoe.plone:default` asks for `on` for the four. Every other switch takes the value of the last update that gives one.
+
+- The database keeps the latest mode that each site asked for, by the path of the site, in `root['zoe.plone.folder_orders']`, `root['zoe.plone.split_merges']` and `root['zoe.plone.tier2:CLASS']`. The policy takes the lowest: `off`, then `shadow`, then `on`. So an `off` of one site stays when another site imports the profile.
+- A site whose overrides remove one of the two classes with `null` asks for `off`. A site that imports `zoe.plone:uninstall` asks for `off` for the four modes.
+- Each update of a site that asks for a higher mode than another site logs one warning for each such mode. The warnings end when the other site raises its mode or is removed. An import of `zoe.plone:default` on that site raises it, unless a later profile of the site asks for less. An update drops the modes of a site that is gone (ADR 0052, section 6).
+- To set a mode for the whole database, put it in the overrides of a site. A mode that `zoe.policy.install` writes lasts until the next update, which puts the lowest mode of the sites back. When this raises a mode that no site asked for, the update logs a warning with the name and the replaced mode. When a site raised the lowest mode, it logs at INFO.
 
 ## `zoe.zodb`
 
