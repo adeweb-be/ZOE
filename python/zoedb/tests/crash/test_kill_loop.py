@@ -25,9 +25,10 @@ consumer got each acknowledged message at least once, each message that it
 got is of a transaction of the store, and none is of a transaction that
 aborted.
 
-`just crash` runs this module with `ZOE_KILL_LOOP_RUNS` rounds, 10,000 in
-the nightly job, and the seed `ZOE_KILL_LOOP_SEED`. `just test` does not
-collect it. The phase 2 gate asks for 0 losses.
+`just crash` runs this module with `ZOE_KILL_LOOP_RUNS` rounds, 200 by
+default, and the seed `ZOE_KILL_LOOP_SEED`. The Dagger function `crash`
+gives it 10,000 rounds by default. `just test` does not collect it. The
+phase 2 gate asks for 0 losses.
 """
 
 import json

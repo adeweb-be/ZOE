@@ -26,6 +26,7 @@
 # Specification
 
 - [Technical specification](spec/technical-specification.md)
+- [Test plan](spec/testing.md)
 - [Working methods and roadmap](spec/working-methods.md)
   - [Handoffs](handoffs/README.md)
 
