@@ -285,7 +285,7 @@ The delete of a site removes its registration. When an instance without the back
 An error of the store can hide a site: a record that does not load, of an object at the top of the Zope root, of the catalog or of a container on the path to the site, or a mount point whose database gives no object. The other sites work. The logger `zoe.plone.sites` names what the search does not reach, once, at the level WARNING. Repair the store, or bring the database back (see [Verify a store](verify-repair.md#verify-a-store)). Until then:
 
 - `catalog` keeps the registration of the site, and registers the other sites. A site without a registration gets it at a later start.
-- `indexing` applies the queues of the other sites. A later look for the sites finds the site.
+- `indexing` applies the queues of the other sites. A later look for the sites finds the site. A save fails when the catalog of its site is behind a mount point that gives no object, as it does without the backend.
 - `security` puts the index into the other catalogs. The site gets the index at a later start.
 - `reindex` keeps the paths of the marker, and keeps each oid that is in no site that loads, because the object can be in the hidden site. The thread tries these oids again. It removes the oid of an object without a UID, which no catalog can hold.
 

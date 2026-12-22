@@ -499,7 +499,12 @@ class QueueProcessor:
 
     def _queue(self, obj, op, idxs, metadata):
         """Write the operation to the queue. Return False when the storage
-        of the catalog has no namespaces."""
+        of the catalog has no namespaces.
+
+        A mount point can stand in the place of the catalog, with an oid of
+        its own. No indexer reads a queue of that oid, so an error of the
+        mounted database fails the save. When that database has no object
+        there, return False: the stock processor fails."""
         from Acquisition import aq_base
         from Products.CMFCore.utils import getToolByName
 
@@ -507,6 +512,8 @@ class QueueProcessor:
         if catalog is None:
             # The stock processor does nothing then.
             return True
+        if through_mount(catalog) is None:
+            return False
         base = aq_base(catalog)
         jar = getattr(base, "_p_jar", None)
         oid = getattr(base, "_p_oid", None)
