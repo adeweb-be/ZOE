@@ -489,9 +489,10 @@ impl ServeOptions {
         self
     }
 
-    /// Write one JSON line for each result of tier 1 to the file `path`, in
-    /// append mode (ADR 0042). The start creates the file, and fails when it
-    /// cannot open it. Without this call, the server writes no such line.
+    /// Write one JSON line for each result of tier 1 or tier 2, in a vote or
+    /// in an undo, to the file `path`, in append mode (ADR 0042). The start
+    /// creates the file, and fails when it cannot open it. Without this
+    /// call, the server writes no such line.
     #[must_use]
     pub fn resolution_log(mut self, path: impl AsRef<Path>) -> Self {
         self.resolution_log = Some(path.as_ref().to_path_buf());

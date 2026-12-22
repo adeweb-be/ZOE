@@ -7,15 +7,17 @@
 //! that the server serves under the storage name NAME. Its keys are `path`,
 //! which is necessary, `blob-dir`, `read-only`, the keys of
 //! `settings::TABLE_KEYS`, `encryption-key-file`, `encryption-key-command`,
-//! the `embed-*` keys and the `vector-*` keys. The keys `quota` and
-//! `outbox-max-age` take a string or an integer with the syntax of their
-//! options. A table names one source of the key of its store at most. The
-//! `embed-*` keys of a table give the embedding provider of its store, with
-//! the syntax of their options; a table inherits none of the top-level
-//! `embed-*` keys, which give the provider of the store of `--path` only.
-//! The `vector-*` keys of a table give the vector index of its store, with
-//! the same rule. The table `[structural-merge-classes]` gives the mode of
-//! classes of tier 1, as `"BTrees.IOBTree.IOBucket" = "shadow"`.
+//! the `embed-*` keys, the `vector-*` keys and the `qdrant-*` keys. The
+//! keys `quota` and `outbox-max-age` take a string or an integer with the
+//! syntax of their options. A table names one source of the key of its
+//! store at most. The `embed-*` keys of a table give the embedding provider
+//! of its store, with the syntax of their options; a table inherits none of
+//! the top-level `embed-*` keys, which give the provider of the store of
+//! `--path` only.
+//! The `vector-*` and `qdrant-*` keys of a table give the vector index of
+//! its store, with the same rule. The table `[structural-merge-classes]`
+//! gives the mode of classes of tier 1, as
+//! `"BTrees.IOBTree.IOBucket" = "shadow"`.
 //!
 //! An option on the command line or in its twin wins over the file. So the
 //! file gives only the options that neither of them gives. The stores of

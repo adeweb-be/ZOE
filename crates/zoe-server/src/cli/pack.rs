@@ -40,10 +40,10 @@ pub(super) struct PackArgs {
     /// The blob directory of the store, the key blob-dir of the <zoe>
     /// section. The default is blobs in the store directory.
     ///
-    /// The store does not record its blob directory. A store with blobs
-    /// whose blob directory has no layout file fails the command before
-    /// it changes the store. A dry run reads no blob file and does not
-    /// check the directory.
+    /// The store does not record its blob directory. A store with blobs whose
+    /// blob directory has no layout file, or is the one of another store,
+    /// fails the command before it changes the store. A dry run reads no blob
+    /// file and does not check the directory.
     #[arg(long, env = "ZOE_BLOB_DIR", value_name = "DIR")]
     blob_dir: Option<PathBuf>,
 
@@ -191,9 +191,9 @@ fn days_ago(now: SystemTime, days: u64) -> Tid {
 
 /// Open the existing store in `path` for writes, with `options`. A
 /// directory without a store fails, and the call creates nothing. A store
-/// with blob records whose blob directory has no layout file fails with
-/// the message of `open_with_blobs`: a writer open makes that check
-/// itself.
+/// with blob records whose blob directory has no layout file, or is the one
+/// of another store, fails with the message of `open_with_blobs`: a writer
+/// open makes that check itself.
 pub(super) fn open_existing(path: &Path, options: Options) -> Result<Store, Failure> {
     if !Store::exists(path) {
         return Err(Failure::Message(format!("no store in {}", path.display())));

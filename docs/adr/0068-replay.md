@@ -56,7 +56,7 @@ The read set shows where the extension shows: `undoLog`, `undoInfo`, the iterato
 
 ### 3. The record of a conflict, in the server
 
-With `--conflict-log FILE` (`ZOE_CONFLICT_LOG`, the key `conflict-log` of the configuration file and of `<zoe-server>`), `zoe serve` writes one record for each transaction whose vote raises a conflict, sampled or not:
+With `--conflict-log FILE` (`ZOE_CONFLICT_LOG`, the key `conflict-log` of the configuration file and of `<zoe-server>`), `zoe serve` writes one record for each transaction whose vote raises a conflict, sampled or not. Amendment (ZOE-503): a `TextConflict` (ADR 0060) gets no record. The cases:
 
 - at a first vote that fails with a `ConflictError` or a `ReadConflictError`: a refusal of tier 1 or 2, a stale read-current oid, a stale new object or deletion, a lock-wait timeout. The side is `server`;
 - at a first vote that lists conflicts for the client, the server keeps what the vote saw. It writes the record when the transaction ends before a second vote passes (an abort, a finish without a second vote, the end of the connection): the side `client`. A second vote that fails writes it as the side `server`. A second vote that passes drops it.
@@ -115,7 +115,7 @@ To seal the records is a later choice: each record would be a sealed chunk in th
 
 What a replay cannot raise again:
 
-- a `TextConflict` (ADR 0060): the record holds the pickles, and no text delta;
+- a `TextConflict` (ADR 0060): the record holds the pickles, and no text delta. Amendment (ZOE-503): it has no record (section 3);
 - a conflict on a blob: the record holds the pickle of the blob, not its file, so the replay stores the pickle without the blob;
 - a conflict on a store that a pack passed after F: ADR 0063, section 2, refuses the fork, and `zoe replay` fails with 1;
 - a read of a namespace that the base wrote after F: it fails on the fork (ADR 0063, section 5). A `--python-script` that reads such a namespace fails, for example with a backend of `zoe.plone` that keeps its data in a namespace.

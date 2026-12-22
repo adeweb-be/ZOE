@@ -810,7 +810,7 @@ impl Provider for Endpoint {
             Role::Query => Some(
                 Query::enter(&self.queries, self.config.concurrency.max(1)).ok_or_else(|| {
                     EmbedError::Unavailable(format!(
-                        "busy: {} queries wait for the endpoint",
+                        "busy: {} queries call the endpoint",
                         self.config.concurrency.max(1)
                     ))
                 })?,

@@ -186,7 +186,7 @@ Then the command prints the report, one JSON object, and exits with 0:
 {"storages":[{"storage":"1","state":"drained","connections_closed":12,"transactions_finished":3,"transactions_aborted":1,"last_tid":"0x03f1a2b3c4d5e6f7"}]}
 ```
 
-The storage stays drained: it accepts no client and commits nothing. The server keeps the store open, so no other process opens it. `/readyz` gives 503 with the line `1: drained`, and the metric `zoe_maintenance` is 1. Without `--storage-name`, the drain acts on every storage. To serve again:
+The storage stays drained: it accepts no client and commits no transaction. The work of the server on the store goes on. Once a minute, it removes the expired rows of the ephemeral namespaces, the messages that every consumer passed and the rows of the retention windows that are due. The follower of the vectors still embeds the texts that wait. The server keeps the store open, so no other process opens it. `/readyz` gives 503 with the line `1: drained`, and the metric `zoe_maintenance` is 1. Without `--storage-name`, the drain acts on every storage. To serve again:
 
 ```sh
 zoe admin resume --admin 127.0.0.1:8101 --storage-name 1

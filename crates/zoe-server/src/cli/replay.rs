@@ -78,8 +78,9 @@ pub(super) struct ReplayArgs {
     #[arg(long, env = "ZOE_BLOB_DIR", value_name = "DIR")]
     blob_dir: Option<PathBuf>,
 
-    /// The directory of the new fork. It must be missing or empty. The fork
-    /// stays after the command.
+    /// The directory of the new fork. It must be missing or empty, and
+    /// outside the directories of the store and of each base below it. The
+    /// fork stays after the command.
     #[arg(long, env = "ZOE_FORK", value_name = "DIR")]
     fork: Option<PathBuf>,
 

@@ -76,7 +76,7 @@ The rows of a base are the rids of `paths` in ascending order as signed 32-bit i
 - FieldIndex, DateIndex, UUIDIndex, BooleanIndex: the distinct keys in ascending order (a vector of ints, an arena of strs, or the values), the rows of each key (one row inline, or a roaring bitmap), the rank of the key of each row, and the bitmap of the indexed rows.
 - KeywordIndex: the same keys and postings, and the ranks of each row.
 - DateRangeIndex: `since` and `until` of each row, and the rows sorted by each.
-- ExtendedPathIndex: the components and the rows of each (component, level), the rows that end at each level, the rows of each parent path, the rows sorted by path, and `_depth`. These structures are not a trie.
+- ExtendedPathIndex: the components and the rows of each (component, level), the rows that end at each level, the rows of each parent path, the rows sorted by path, and `_depth`. These structures are not a trie. Amendment (ZOE-503): the base keeps no rows sorted by path.
 - The metadata table: for each column, the code of each row (1, 2 or 4 bytes) and the encoded distinct cells.
 - The path of each row, from `paths`.
 
@@ -135,7 +135,7 @@ A query takes the Python path, whole, with one of these reasons:
 | `not_ready`, `dropped`, `stale` | the mirror is building, was dropped, or met a commit that it cannot follow (section 5) |
 | `outside_window`, `lag` | a commit after the tid of the query has no change set in the mirror, or the mirror did not reach the tid in time |
 
-The client decides the reasons that it sees in the query: `unsupported`, `index`, `option`, `and_range`, `sort`, `transaction` and `too_large`. The server decides the others. `zoe_catalog_fallbacks_total{reason, side}` counts each one, with `side="client"` or `side="server"`. The client counts in its own process, where `zoe.plone` counts (ZOE-286). The table is a contract: the differential suite (ZOE-292) counts each reason.
+The client decides the reasons that it sees in the query: `unsupported`, `index`, `option`, `and_range`, `sort`, `transaction` and `too_large`. The server decides the others. `zoe_catalog_fallbacks_total{reason, side}` counts each one, with `side="client"` or `side="server"`. The client counts in its own process, where `zoe.plone` counts (ZOE-286). The table is a contract: the differential suite (ZOE-292) counts each reason. Amendment (ZOE-503): nothing gives the reason `transaction`, and the reasons `unsupported`, `option`, `and_range`, `sort` and `overlay` come from both sides. [The reasons of the Python path](../reference/python-api.md#the-reasons-of-the-python-path) gives the side of each reason.
 
 ### 8. The plan, the reply and the transaction overlay on the wire
 

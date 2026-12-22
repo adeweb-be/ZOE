@@ -52,7 +52,7 @@ A reader refuses a file that breaks a rule, a blob that does not match its hash,
 
 **Versions.** The last byte of the magic is the version. A change of the layout takes the next version. A build reads only the version that it writes. It refuses a dump of every other version as it refuses a file that is not a dump, version `0x01` included: nothing runs ZOE in production, so no dump of an earlier version needs a reader (#523).
 
-**The commands.** The rules of `zoe backup`, `zoe restore` and `zoe verify --backup`: specification, "Loupe: desktop inspector and editor", "`zoe backup` and `zoe restore`: dumps (N15)". These rules are not in the specification:
+**The commands.** The rules of `zoe backup`, `zoe restore` and `zoe verify --backup`: specification, "Loupe: desktop inspector and editor", "`zoe backup` and `zoe restore`: dumps (N15)". Amendment (ZOE-503): that section is a summary. The rules are in [the guide](../guide/backup-restore.md) and in [the reference](../reference/cli.md#zoe-backup). These rules are not in the specification:
 
 - `zoe backup` creates `DIR` when it is missing, and takes the `flock` on a descriptor of `DIR`, so the lock adds no file. It removes the `.tmp` files of a stopped backup. A chain with a missing dump or an overlap fails the backup. The pack watermark never excuses a last tid of the dumps that the store does not have. The backup syncs the dump, renames it, then syncs `DIR`. A failed backup removes its `.tmp` file.
 - `zoe restore` refuses a target that is not a directory. Its hash pass reads no length, so a damaged length allocates nothing. It fails when the work directory `<STORE>.restore` exists. It restores with `tpc_begin_restore`, `restore` and `restore_blob`, and raises each sequence with `Sequence::restore_end`. It renames the work directory to the target, then syncs the parent directory. A crash leaves the work directory, never a store at the target.
@@ -70,7 +70,7 @@ A reader refuses a file that breaks a rule, a blob that does not match its hash,
 - A damaged store stops every backup until it is repaired.
 - A backup holds one transaction and a 64 KiB blob buffer in memory. A restore holds one record and the same buffer. A blob of 200 MB took 12 MB of memory to back up and restore.
 - The dumps hold no `next_oid`. A restored store gives new oids above every oid of the dumps.
-- `zoe backup` takes the lock of the store, so it cannot back up a store that a server holds. It takes no blob directory option.
+- `zoe backup` takes the lock of the store, so it cannot back up a store that a server holds. It takes no blob directory option. Amendment (ZOE-503): it takes the blob directory of the store with `--blob-dir`.
 - No FileStorage tool reads a dump.
 
 ## Alternatives

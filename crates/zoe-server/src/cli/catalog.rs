@@ -90,9 +90,9 @@ struct RebuildVectorsArgs {
     /// The blob directory of the store, the key blob-dir of the <zoe>
     /// section. The default is blobs in the store directory.
     ///
-    /// The store does not record its blob directory. A store with blobs
-    /// whose blob directory has no layout file fails the command before
-    /// it changes the store.
+    /// The store does not record its blob directory. A store with blobs whose
+    /// blob directory has no layout file, or is the one of another store,
+    /// fails the command before it changes the store.
     #[arg(long, env = "ZOE_BLOB_DIR", value_name = "DIR")]
     blob_dir: Option<PathBuf>,
 

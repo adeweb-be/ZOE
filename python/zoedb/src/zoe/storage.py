@@ -416,7 +416,8 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
     def fork(self, path, *, durable=True):
         """Make a fork of the store of this storage at its last transaction,
         in the new folder `path`, and return the storage of the fork, of the
-        class of this storage (ADR 0063).
+        class of this storage (ADR 0063). `path` must be missing or empty, and
+        outside the directories of this store and of each base below it.
 
         The fork reads this store as of that transaction, the fork tid, and
         writes into `path` only. It shares the open store, so it takes no

@@ -119,13 +119,15 @@ pub(super) struct ServeArgs {
     storage: Vec<Storage>,
 
     /// A TOML file of options. Its top-level keys are the options of zoe
-    /// serve without --, except config and storage, such as listen =
-    /// "127.0.0.1:8100". Each [storages.NAME] table adds a store, with the
-    /// keys path, blob-dir, read-only, pack-gc, quota, outbox-max-age,
-    /// pack-retention, pack-step, pack-pause, encryption-key-file,
-    /// encryption-key-command, the embed-* keys of its provider and the
-    /// vector-* keys of its vector index. An option on the command line or
-    /// in its twin wins over the file. An unknown key is an error.
+    /// serve without --, except config, storage and
+    /// structural-merge-class, such as listen = "127.0.0.1:8100". The table
+    /// [structural-merge-classes] takes the place of the last one. Each
+    /// [storages.NAME] table adds a store, with the keys path, blob-dir,
+    /// read-only, pack-gc, quota, outbox-max-age, pack-retention,
+    /// pack-step, pack-pause, encryption-key-file, encryption-key-command,
+    /// the embed-* keys of its provider and the vector-* and qdrant-* keys
+    /// of its vector index. An option on the command line or in its twin
+    /// wins over the file. An unknown key is an error.
     #[arg(long, env = "ZOE_CONFIG", value_name = "FILE")]
     config: Option<PathBuf>,
 
@@ -595,8 +597,10 @@ pub(super) struct ServeArgs {
     /// whole seconds, such as 604800, 168h or 7d (the default). A sweep
     /// step drops a consumer when the oldest message after its position
     /// is older, and logs a WARN line. Its reads then fail until it
-    /// subscribes again. The key outbox-max-age of a [storages.NAME] table
-    /// sets it for one store.
+    /// subscribes again. 0 does not turn the bound off: the next sweep step
+    /// drops each live consumer with an unread message. To keep a slow
+    /// consumer, set a long time. The key outbox-max-age of a
+    /// [storages.NAME] table sets it for one store.
     #[arg(
         long,
         env = "ZOE_OUTBOX_MAX_AGE",
@@ -699,10 +703,10 @@ pub(super) struct ServeArgs {
     posting_dicts: Mode,
 
     /// The resolution log: a file of JSON lines, one for each result of
-    /// tier 1, with the user and the description of both transactions and
-    /// the keys that it merged (ADR 0042). The server opens it in append
-    /// mode at its start, and never syncs it. Without it, the server writes
-    /// no such line.
+    /// tier 1 or tier 2, with the user and the description of both
+    /// transactions and the keys that it merged (ADR 0042). The server
+    /// opens it in append mode at its start, and never syncs it. Without
+    /// it, the server writes no such line.
     #[arg(long, env = "ZOE_RESOLUTION_LOG", value_name = "FILE")]
     resolution_log: Option<PathBuf>,
 

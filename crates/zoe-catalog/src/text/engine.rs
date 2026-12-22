@@ -611,9 +611,9 @@ pub fn info(
 
 /// Answer the call `text_query(catalog, tid, clause, filter)` (ADR 0060,
 /// section 12): every hit in the filter, in rid order, with its integer
-/// score. A clause or a filter of another form is `Malformed`; the
-/// compatibility mode and an encrypted store are `Unsupported`. A call past
-/// the cap of a call gives `too_large`.
+/// score. A clause or a filter of another form is `Malformed`; an
+/// encrypted store is `Unsupported`. A call past the cap of a call gives
+/// `too_large`.
 pub fn text_query(
     texts: Option<&Texts>,
     store: &Store,

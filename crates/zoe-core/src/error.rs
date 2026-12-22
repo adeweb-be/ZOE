@@ -539,11 +539,12 @@ pub enum ZoeError {
     Unsupported(&'static str),
 
     /// A fork cannot open or cannot do what the call asks (ADR 0063). The
-    /// text names the fork or the base, and the cause: the base is missing,
-    /// was packed after the fork tid, is not the base, or was not closed
-    /// cleanly; a durable namespace of the base changed after the fork tid;
-    /// a fork row is missing or does not decode; the call is a backup of a
-    /// fork; or the call migrates a fork whose base has another format.
+    /// text names the fork or the base, and the cause: the folder of a new
+    /// fork is in a directory of a base; the base is missing, was packed
+    /// after the fork tid, is not the base, or was not closed cleanly; a
+    /// durable namespace of the base changed after the fork tid; a fork row
+    /// is missing or does not decode; the call is a backup of a fork; or
+    /// the call migrates a fork whose base has another format.
     #[error("fork: {0}")]
     Fork(String),
 

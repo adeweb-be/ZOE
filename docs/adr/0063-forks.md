@@ -36,7 +36,7 @@ The facts of the finding (prototype on `spike/ZOE-323`, on the reference machine
 
 A fork is a store folder, the overlay, with all that a store folder holds: the database file `zoe.redb`, the write-ahead log `wal/`, the blob directory (`blobs/`, or the `blob-dir` of its open), `staging/`, the lock file, and `text/` when it has a text index of its own. `meta` of the overlay holds the rows of every store, and five fork rows ("What format 5 declares"):
 
-- `fork_base`: the path of the folder of the base, absolute or relative to the folder of the fork. A relative path lets an operator move the two folders together.
+- `fork_base`: the path of the folder of the base, absolute or relative to the folder of the fork. A relative path lets an operator move the two folders together. Amendment (ZOE-503): the open reads a relative path, but each way to make a fork writes an absolute one.
 - `fork_tid`: the fork tid F. The fork reads the base as of F.
 - `fork_base_txn`: the proof of the base (section 2).
 - `fork_branch`: the branch id of the overlay (section 6).

@@ -55,7 +55,8 @@ no more keys.
 
 The module imports no Plone. It finds a site as a local site of
 zope.component with a `portal_catalog` of its own, at the top of the Zope
-root, and at or just below each mount point.
+root, at or just below each mount point, and at the place that a
+registration key of the backend `catalog` gives.
 """
 
 import atexit

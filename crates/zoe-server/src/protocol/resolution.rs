@@ -1,8 +1,9 @@
 //! The resolution log of ADR 0042: a file of JSON lines, one for each
-//! result of tier 1 in a vote. `--resolution-log` names it.
+//! result of tier 1 or tier 2 in a vote or in an undo. `--resolution-log`
+//! names it.
 //!
 //! The lines hold the user and the description of both transactions, and
-//! the keys that tier 1 merged, so they never go to the server log, and a
+//! the keys that the tier merged, so they never go to the server log, and a
 //! new file has the mode 0600. The file is opened in append mode at the
 //! start, and each vote writes its lines in one write. The file is never
 //! synced: it is not in the store.
