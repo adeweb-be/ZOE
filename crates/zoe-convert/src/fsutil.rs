@@ -5,6 +5,8 @@ use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
+use zoe_core::Store;
+
 use crate::Error;
 
 /// The size of the buffer of a blob copy or a blob comparison.
@@ -66,14 +68,30 @@ pub(crate) fn exists(path: &Path) -> Result<bool, Error> {
 }
 
 /// Check that `target`, a file or a directory that a caller is about to
-/// write, is outside the store directory `store` and outside its blob
-/// directory `blob_dir`, or `blobs` in `store` for `None`. Else fail with
-/// `InStore`. The check resolves the symbolic links of the part of each
-/// path that exists. It writes nothing.
+/// write, is outside each directory of the open store `store`: its folder
+/// and its blob directory, and those of each base below a fork
+/// (`Store::directories`). Else fail with `InStore`. The check resolves the
+/// symbolic links of the part of each path that exists. It writes nothing.
+pub fn outside_open_store(store: &Store, target: &Path) -> Result<(), Error> {
+    outside(&store.directories(), target)
+}
+
+/// Check that `target` is outside the store directory `store` and outside
+/// its blob directory `blob_dir`, or `blobs` in `store` for `None`, as
+/// `outside_open_store` does, for a store that is not open. The check does
+/// not read the store, so it does not know the base of a fork: a caller
+/// with an open store calls `outside_open_store`.
 pub fn outside_store(store: &Path, blob_dir: Option<&Path>, target: &Path) -> Result<(), Error> {
     let blobs = blob_dir.map_or_else(|| store.join("blobs"), Path::to_owned);
+    outside(&[store.to_owned(), blobs], target)
+}
+
+/// Check that `target` is in none of the directories `folders`, else fail
+/// with `InStore`, which names the directory.
+fn outside(folders: &[PathBuf], target: &Path) -> Result<(), Error> {
     let file = resolved(target);
-    for folder in [resolved(store), resolved(&blobs)] {
+    for folder in folders {
+        let folder = resolved(folder);
         if file.starts_with(&folder) {
             return Err(Error::InStore {
                 path: target.to_owned(),
@@ -196,6 +214,35 @@ mod tests {
         // The directory `blobs` of the store is a link.
         symlink(&blobs, store.join("blobs")).unwrap();
         refused(&store, None, &target, &blobs);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_path_in_a_directory_of_an_open_store_is_refused() {
+        let root = fresh_dir("open");
+        let (dir, blobs) = (root.join("store"), root.join("elsewhere"));
+        let options = zoe_core::Options {
+            blob_dir: Some(blobs.clone()),
+            ..zoe_core::Options::default()
+        };
+        let store = Store::open_with(&dir, options).unwrap();
+        fs::create_dir_all(&blobs).unwrap();
+        for (target, folder) in [
+            (dir.join("zoe.redb"), &dir),
+            (dir.join("new"), &dir),
+            (blobs.join("new"), &blobs),
+        ] {
+            let folder = fs::canonicalize(folder).unwrap();
+            match outside_open_store(&store, &target) {
+                Err(Error::InStore {
+                    path,
+                    folder: found,
+                }) => assert_eq!((path, found), (target, folder)),
+                other => panic!("{target:?}: {other:?}"),
+            }
+        }
+        outside_open_store(&store, &root.join("file")).unwrap();
+        drop(store);
         fs::remove_dir_all(&root).unwrap();
     }
 

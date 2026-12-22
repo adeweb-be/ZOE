@@ -19,8 +19,9 @@
 //! serves the resource `zoe://tail/NAME` of its storage over stdio: the
 //! lines of the newest 100 transactions of the feed, oldest first, read
 //! from the stream of the feed (ADR 0062). A client that subscribes to it
-//! gets `notifications/resources/updated` after a commit. On a store
-//! folder there is no tail, and `--admin` needs `--server`.
+//! gets `notifications/resources/updated` after a commit. A read gives the
+//! message of a port that refuses the feed. On a store folder there is no
+//! tail, and `--admin` needs `--server`.
 //!
 //! The store is the fixture of the zoe-loupe tests, a small site with the
 //! shapes of a Plone site, with a deletion and a blob after it. The test
@@ -553,6 +554,24 @@ fn the_tail_over_stdio_follows_the_feed_of_the_admin_port() {
     );
     let reply = folder.request("resources/read", json!({"uri": uri}));
     assert!(reply["error"].is_object(), "{reply}");
+}
+
+#[test]
+fn a_read_of_the_tail_gives_the_message_of_a_403_of_the_admin_port() {
+    let (dir, _generated) = generated("tail-forbidden");
+    let store = dir.join("store");
+    let serve = Serve::start(&["--path", s(&store), "--admin-listen", "127.0.0.1:0"], &[]);
+    // The port listens on 127.0.0.1. A connect to 0.0.0.0 reaches it, but
+    // the port refuses this address in `Host`.
+    let admin = format!("0.0.0.0:{}", serve.admin.unwrap().port());
+    let address = serve.addr.to_string();
+    let mut session = Session::start(&["--server", &address, "--admin", &admin], &[]);
+    let reply = session.request("resources/read", json!({"uri": "zoe://tail/1"}));
+    let message = reply["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("403 forbidden: the header Host"),
+        "{reply}"
+    );
 }
 
 #[test]

@@ -6,47 +6,76 @@ folders: it finds a site in a folder through the registration key of its
 catalog (`zoe.plone.catalog`). The paths of the catalog give the place of
 the site. So a site in a folder whose catalog has no key, or holds no
 path, is not found.
+
+An error of the store can hide a site from the search. The search finds
+the other sites all the same. It logs once what it does not reach, and
+tells it to a caller that asks.
 """
 
-from ZODB.POSException import POSKeyError, Unsupported
+import contextlib
+import logging
+import weakref
+
+from transaction.interfaces import TransientError
+from ZODB.POSException import (
+    MountedStorageError,
+    POSKeyError,
+    StorageError,
+    Unsupported,
+)
+from ZODB.utils import oid_repr
 
 import zoe.kv
 
+logger = logging.getLogger("zoe.plone.sites")
 
-def candidates(app, database=None):
+# The places that `_skipping` logged, by their root database.
+_logged = weakref.WeakKeyDictionary()
+
+
+def candidates(app, database=None, unreached=None):
     """Return the objects of the Zope root `app` that can be sites, each in
     its place: the objects at the top of the root, the object at each mount
     point and the objects just below it, and the site of each registered
     catalog that is at another place. With the name `database`, read only
     this database: the top of the root when it is the root database, its
     mount points, and its registered catalogs. The caller checks that an
-    object is a site. An object can come twice."""
+    object is a site. An object can come twice.
+
+    The search skips an object, a mount point and the site of a registered
+    catalog that an error of the store hides. The dict `unreached`, if any,
+    gets the error, by the name of the database and the oid of the object or
+    the catalog, or the path of the mount point. A `TransientError` goes to
+    the caller. A catalog without a record is gone: it is not in the
+    dict."""
     from Acquisition import aq_base
 
     from zoe.plone.indexing import _mount_paths
 
     jar = aq_base(app)._p_jar
     root = jar.db()
+    if unreached is None:
+        unreached = {}
     found = []
     if database is None or database == root.database_name:
         found.extend(app.objectValues())
     for path, name in _mount_paths():
         if database is not None and database != name:
             continue
-        try:
-            mounted = app.unrestrictedTraverse(path)
-        except (KeyError, AttributeError):
-            continue
-        found.append(mounted)
-        values = getattr(mounted, "objectValues", None)
-        if values is not None:
-            found.extend(values())
-    known = {_place_of(catalog_of(obj)) for obj in found}
+        with _skipping(root, (name, path), unreached):
+            found.extend(_mounted(app, path))
+    known = set()
+    loaded = []
+    for obj in found:
+        with _skipping(root, _place_of(aq_base(obj)), unreached):
+            known.add(_place_of(catalog_of(obj)))
+            loaded.append(obj)
     names = list(root.databases) if database is None else [database]
     for name in names:
         if _has_keys(root.databases.get(name)):
-            found.extend(_registered(app, jar.get_connection(name), known))
-    return found
+            connection = jar.get_connection(name)
+            loaded.extend(_registered(app, root, connection, known, unreached))
+    return loaded
 
 
 def catalog_of(site):
@@ -79,11 +108,20 @@ def load_catalog(connection, oid):
     return catalog
 
 
-def _place_of(catalog):
-    """Return the name of the database of `catalog` and its oid, or None
-    for a catalog that is in no database."""
-    jar = getattr(catalog, "_p_jar", None)
-    return None if jar is None else (jar.db().database_name, catalog._p_oid)
+def text_of(place):
+    """Return the text for the place `place`, a key of the dict `unreached`
+    of `candidates`."""
+    database, where = place
+    if isinstance(where, bytes):
+        where = oid_repr(where)
+    return f"{where} of the database {database!r}"
+
+
+def _place_of(obj):
+    """Return the name of the database of `obj` and its oid, or None for an
+    object that is in no database."""
+    jar = getattr(obj, "_p_jar", None)
+    return None if jar is None else (jar.db().database_name, obj._p_oid)
 
 
 def _has_keys(db):
@@ -97,9 +135,69 @@ def _has_keys(db):
     return True
 
 
-def _registered(app, connection, known):
+@contextlib.contextmanager
+def _skipping(root, place, unreached):
+    """Run a block that reads the object at `place`. At an error of the
+    store, skip the rest of the block, add the error to the dict `unreached`,
+    and log it the first time for the root database `root`. A
+    `TransientError` goes to the caller."""
+    try:
+        yield
+    except TransientError:
+        raise
+    except (POSKeyError, StorageError) as error:
+        # The traceback holds the objects of the connection.
+        unreached[place] = error.with_traceback(None)
+        logged = _logged.setdefault(root, set())
+        if place not in logged:
+            logged.add(place)
+            logger.warning(
+                "sites: the search does not reach %s: %s: %s",
+                text_of(place),
+                type(error).__name__,
+                error,
+            )
+
+
+def _mounted(app, path):
+    """Return the object at the mount point `path` and the objects just
+    below it, or nothing when no object is there."""
+    from zoe.plone.indexing import _held_object
+
+    mounted = _held_object(app, path)
+    if mounted is not None:
+        mounted = _through_mount(mounted)
+    if mounted is None:
+        return []
+    values = getattr(mounted, "objectValues", None)
+    return [mounted, *(values() if values is not None else ())]
+
+
+def _through_mount(obj):
+    """Return `obj`, an item of a container. When its database gives no
+    object, a mount point of Products.ZODBMountPoint hides the error, and
+    is itself the item. Then return None when the database holds no object
+    there, and raise `MountedStorageError` for another error."""
+    from Acquisition import aq_base
+    from zExceptions import NotFound
+
+    base = aq_base(obj)
+    if not getattr(type(base), "_isMountedObject", False):
+        return obj
+    _type, error, _traceback = base._v_connect_error or (None, None, None)
+    missing = isinstance(error, (KeyError, AttributeError, NotFound))
+    if missing and not isinstance(error, POSKeyError):
+        return None
+    raise MountedStorageError(
+        f"the mount point {base.getId()} gives no object:"
+        f" {type(error).__name__}: {error}"
+    )
+
+
+def _registered(app, root, connection, known, unreached):
     """Yield the site of each registered catalog of the database of
-    `connection` whose place is not in `known`."""
+    `connection` whose place is not in `known`. `root` is the root database.
+    An error that hides a site goes to the dict `unreached`."""
     from zoe.plone.catalog import NAMESPACE
 
     name = connection.db().database_name
@@ -108,13 +206,11 @@ def _registered(app, connection, known):
         oid = bytes(key)
         if (name, oid) in known:
             continue
-        catalog = load_catalog(connection, oid)
-        if catalog is None:
-            continue
-        try:
-            site = _site_of(app, catalog)
-        except POSKeyError:
-            continue
+        site = None
+        with _skipping(root, (name, oid), unreached):
+            catalog = load_catalog(connection, oid)
+            if catalog is not None:
+                site = _site_of(app, catalog)
         if site is not None:
             yield site
 
@@ -123,15 +219,21 @@ def _site_of(app, catalog):
     """Return the object below the Zope root `app` whose `portal_catalog`
     holds `catalog`, or None. The first path of the catalog is the path of
     the site or of an object in the site, so the walk of this path meets
-    the site."""
+    the site. An error of the store on the path goes to the caller."""
+    from Acquisition import aq_base
+
     path = next(iter(catalog.uids), None)
     if path is None:
         return None
     found = app
     for name in path.split("/")[1:]:
+        # A BTreeFolder2 gives an item as missing when a record of its tree
+        # does not load, but its `hasObject` raises the error.
+        has = getattr(aq_base(found), "hasObject", None)
+        if has is None or not has(name):
+            return None
         # `_getOb` takes no object by acquisition.
-        get = getattr(found, "_getOb", None)
-        found = get(name, None) if get is not None else None
+        found = _through_mount(found._getOb(name))
         if found is None:
             return None
         if catalog_of(found) is catalog:

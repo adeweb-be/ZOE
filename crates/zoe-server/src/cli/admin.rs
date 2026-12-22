@@ -243,6 +243,8 @@ pub(super) fn run(_args: &AdminArgs, _out: &mut dyn std::io::Write) -> Result<()
 
 #[cfg(feature = "serve")]
 pub(super) mod client {
+    use std::time::Duration;
+
     use serde_json::Value as Json;
     use zoe_client::admin::{self, Error, Request};
 
@@ -261,22 +263,28 @@ pub(super) mod client {
     /// Send `METHOD path` to the admin port `admin`. Return the body of a
     /// reply 200, or fail with the error of another reply.
     pub(super) fn call(admin: &str, method: &str, path: &str) -> Result<Vec<u8>, Failure> {
-        match send(admin, method, path) {
+        // A drain replies when the storage is quiet.
+        match send(admin, method, path, None) {
             Called::Done(body) => Ok(body),
             Called::Refused(_, message) | Called::Failed(message) => Err(Failure::Message(message)),
         }
     }
 
     /// Send `METHOD path` to the admin port `admin`, and return what the
-    /// call gives.
-    pub(in crate::cli) fn send(admin: &str, method: &str, path: &str) -> Called {
+    /// call gives. Each read of the reply waits at most `wait`, or without
+    /// a bound for `None`.
+    pub(in crate::cli) fn send(
+        admin: &str,
+        method: &str,
+        path: &str,
+        wait: Option<Duration>,
+    ) -> Called {
         let fail = |why: &str| Called::Failed(format!("the admin port {admin}: {why}"));
         let request = Request {
             method,
             target: path,
             host: admin,
-            // A drain replies when the storage is quiet.
-            wait: None,
+            wait,
         };
         match admin::call(admin, &request) {
             Ok((200, body)) => Called::Done(body),
