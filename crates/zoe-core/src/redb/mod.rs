@@ -680,8 +680,10 @@ impl RedbBackend {
     /// Keep the database open until the process ends. The close of redb
     /// commits with a sync, which makes the deferred commits durable. After
     /// this call, the drop of the backend does not close the database, so
-    /// those commits stay not durable, and the next open of the store in
-    /// another process ends at the last durable commit.
+    /// those commits stay not durable, and the next open of the store ends
+    /// at the last durable commit. That open can be in this process: the
+    /// lock file of the store drops with the store, redb takes no lock on
+    /// an `OsFile`, and the kept database runs no thread and writes nothing.
     pub(crate) fn keep_open(&self) {
         if let Db::ReadWrite(db) = &self.db {
             std::mem::forget(Arc::clone(db));

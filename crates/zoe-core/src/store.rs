@@ -1618,8 +1618,9 @@ impl Store {
 
     /// Return the merge policy of the store (ADR 0046): the object
     /// `root['zoe.merge_policy']`. The store reads it again when the serial
-    /// of the root or of the policy changed since its last read. Only a vote
-    /// with a conflict calls this.
+    /// of the root or of the policy changed since its last read. A commit
+    /// without a conflict and without a waiter for its locks never calls
+    /// this.
     pub(crate) fn merge_policy(&self) -> Result<Option<Arc<Policy>>> {
         crate::lock(&self.policy).get(&**self.backend, &self.structural_merges)
     }

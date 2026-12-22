@@ -26,11 +26,15 @@ impl<S: Deref<Target = Store>> Txn<S> {
     /// such tid is left, `finish` fails with `Protocol`. A transaction that
     /// undoes a transaction at or before the pack watermark fails with
     /// `Undo`: a pack ran after the undo read its records. A read of the
-    /// watermark for that check that fails gives its error. A blob file
-    /// that cannot go into its place, as without a free descriptor, gives
-    /// the error of that step, unless the step is a sync that failed. Each
-    /// of these errors fails only this commit, not the others of its batch,
-    /// and the store does not halt.
+    /// watermark for that check that fails gives its error. A transaction
+    /// that keeps a revision that a pack removed fails with `NotFound`. A
+    /// transaction that merged onto a commit that got no tid fails with
+    /// `Protocol`. A fork that must copy a durable namespace that the base
+    /// wrote after the fork tid fails with `Fork`. A blob file that
+    /// cannot go into its place, as without a free descriptor, gives the
+    /// error of that step, unless the step is a sync that failed. Each of
+    /// these errors fails only this commit, not the others of its batch, and
+    /// the store does not halt.
     ///
     /// The files of a commit that failed at a blob file stay until the
     /// store is reopened. Until then, a restore under the tid of that
