@@ -284,7 +284,7 @@ pub(crate) async fn idle(runtime: &dyn Runtime, timeout: Option<Duration>) {
 /// and gets its reply. A vote that waits for a lock goes on waiting, while
 /// the other connections abort their transactions. Each other end of the
 /// connection ends the lock wait of its vote at once, so a gone client
-/// holds no lock. A pack that runs stops between two of its batches.
+/// holds no lock. A pack that runs stops between two of its steps.
 /// Then the transaction ends, and that aborts it if it is still open. The
 /// writer sends the frames that wait, and shuts down its side of the
 /// connection. The bytes that the client sends after the stop are read and

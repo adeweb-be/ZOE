@@ -71,8 +71,9 @@ pub(super) struct Open {
     /// The number of conflicts that the last vote listed for the client to
     /// resolve. When it is not 0, the next vote is the second vote.
     pub(super) listed: u64,
-    /// The number of oids that tier 1 merged in the first vote when that
-    /// vote listed conflicts too. The second vote that passes counts them.
+    /// The number of oids that tier 1 or tier 2 merged in the first vote
+    /// when that vote listed conflicts too. The second vote that passes
+    /// counts them.
     pub(super) native: u64,
     /// The blob file that the client uploads, from `storeBlobStart` to
     /// `storeBlobEnd`. The end of the transaction drops it, and that
@@ -407,7 +408,8 @@ impl Transaction {
 
     /// Begin the transaction of the client. `tpc_begin` has no reply, so
     /// an error in it fails the vote of the transaction, and the
-    /// connection stays open.
+    /// connection stays open. A call with no argument names no transaction,
+    /// so it closes the connection.
     ///
     /// A tid in the args begins a restore transaction, which commits under
     /// that tid. As in ZEO, a second `tpc_begin` of the open transaction
@@ -978,7 +980,9 @@ impl Transaction {
     /// Stage the uploaded blob with `data` for `oid` with `Txn::store_blob`,
     /// which syncs the file. A stock client sent `storea` for the oid
     /// before, and this store keeps the pickle and adds the blob. An error
-    /// of the stage fails the vote, as an error of `storea` does.
+    /// of the stage fails the vote, as an error of `storea` does. A blob
+    /// over a stale serial is a conflict as a pickle is: the first vote
+    /// lists it.
     fn store_blob_end(&mut self, args: Args<'_>) -> Result<Value, Fault> {
         let [oid, serial, data, id] = args.exactly::<4>()?;
         let open = self.current(id)?;
@@ -1006,7 +1010,11 @@ impl Transaction {
     ///
     /// The call has no reply. Without `--shared-blob-dir`, a name that the
     /// core refuses, and each other error of the stage fail the vote, as an
-    /// error of `storea` does. Then the file stays in its place.
+    /// error of `storea` does. An error before the rename leaves the file in
+    /// its place. An error after it, as for a blob longer than
+    /// `max-blob-size`, removes the file. A crash before the rename leaves
+    /// the file too, and nothing removes it, as in ZEO. The status counts no
+    /// store for the call, as in ZEO.
     fn store_blob_shared(&mut self, args: Args<'_>) -> Result<Value, Fault> {
         let [oid, serial, data, filename, id] = args.exactly::<5>()?;
         let shared = self.session.storage.shared_blob_dir;

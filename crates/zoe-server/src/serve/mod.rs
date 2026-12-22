@@ -23,12 +23,12 @@
 //! connections, and each connection reads no more calls. The calls that
 //! the server already received run, so a `tpc_finish` that the
 //! server received commits and gets its reply. A running pack stops between
-//! two of its batches. Then the open transaction of
+//! two of its steps. Then the open transaction of
 //! each connection aborts, and each connection sends the frames that wait
 //! and shuts down its side. Each connection reads and drops the bytes that
 //! its client sends after the stop, so its close is not a reset. It closes
-//! when the client closes, or a short time after its last frame. Then the
-//! stores close.
+//! when the client closes, or when the client has every byte that the
+//! server sent. Then the stores close.
 //!
 //! With [`ServeOptions::mcp_listen`], the server also serves the read-only
 //! ops tools of `zoe mcp` and the content tools over MCP with streamable
