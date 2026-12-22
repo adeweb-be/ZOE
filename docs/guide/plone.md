@@ -304,7 +304,7 @@ Import the profile `zoe.plone:vectors`, "ZOE vectors", on the site. It writes th
 $ curl -H 'Accept: application/json' 'https://zoe.example.org/Plone/@search?SearchableText=garden+tools&mode=hybrid&return=passages'
 ```
 
-The response adds `mode` and `pending`, the count of texts that the store has not embedded yet. In the mode `vector`, each item gets `score`, the cosine of its best passage times 10^6. When the mode `hybrid` or `bm25` cannot use the vectors, the response holds the hits of the text search and `degraded` with the reason, for example `unavailable`. In the mode `vector`, the same failure answers 503. `@search` shows each user only what `searchResults` gives that user: the permissions, the local roles and the publication dates filter the content before the ranking, in every mode.
+The response adds `mode` and `pending`, the count of texts that the store has not embedded yet. In the mode `vector`, each item gets `score`, the cosine of its best passage times 10^6. When the mode `hybrid` cannot use the vectors, the response holds the hits of the text search and `degraded` with the reason, for example `unavailable`. So does the mode `bm25` with `return=passages` when the store cannot give the passages. In the mode `vector`, the same failure answers 503. `@search` shows each user only what `searchResults` gives that user: the permissions, the local roles and the publication dates filter the content before the ranking, in every mode.
 
 To go back, import `zoe.plone:vectors-uninstall`. It removes the policy and the browser layer: the store removes the vectors of the catalog, and `@search` is the stock service again.
 
