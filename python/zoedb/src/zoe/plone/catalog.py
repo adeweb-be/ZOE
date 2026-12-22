@@ -194,6 +194,7 @@ import threading
 import transaction
 
 import zoe.kv
+from zoe.plone._bases import again_after_close, open_connection, open_storage
 from zoe.plone._sites import candidates, catalog_of, load_catalog
 
 __all__ = ["MODES", "NAMESPACE", "install", "installed", "uninstall"]
@@ -439,8 +440,8 @@ def _text_index_held():
     """The oid of a catalog of a site of the databases that the process has
     open that holds a `ZoeTextIndex`, as a text, or None."""
     db = _root.get("db")
-    # A closed database has no storage: no catalog of it is open.
-    if db is None or getattr(db, "_mvcc_storage", None) is None:
+    # No catalog of a closed database is open.
+    if open_storage(db) is None:
         return None
     for catalog in _catalogs(db, {}, hidden=True):
         for index in catalog.indexes.values():
@@ -491,13 +492,10 @@ def register(db):
     database `db` and of its mounted databases, in the database of the
     catalog, and remove the keys of the catalogs that are gone. A key whose
     oid loads a catalog stays, also when the search does not find its
-    site. So does the key of a catalog that an error of the store hides."""
-    found = {id(each): set() for each in _databases(db)}
-    unreached = {}
+    site. So does the key of a catalog that an error of the store hides. A
+    closed database keeps its keys."""
     try:
-        for catalog in _catalogs(db, unreached):
-            jar = catalog._p_jar
-            found.setdefault(id(jar.db()), set()).add(catalog._p_oid)
+        found, unreached = again_after_close(db, _find_catalogs, db)
     except Exception:
         logger.exception("catalog mirror: the search of the sites failed")
         return
@@ -506,14 +504,23 @@ def register(db):
         _write_keys(each, found.get(id(each), set()), kept)
 
 
+def _find_catalogs(db):
+    """Return the oids of the catalogs of the sites, by the id of their
+    database, and what an error of the store hides from the search."""
+    found = {}
+    unreached = {}
+    for catalog in _catalogs(db, unreached):
+        jar = catalog._p_jar
+        found.setdefault(id(jar.db()), set()).add(catalog._p_oid)
+    return found, unreached
+
+
 def _databases(db):
     """The root database `db` and its mounted databases that are open, with
     KV namespaces and a writable storage."""
     out = []
     for each in list(db.databases.values()):
-        # A closed database stays in the group. It loses its own `storage`,
-        # and the class of ZODB still has a placeholder of that name.
-        storage = vars(each).get("storage")
+        storage = open_storage(each)
         if storage is None or storage.isReadOnly():
             continue
         try:
@@ -528,9 +535,21 @@ def _write_keys(db, oids, kept=None):
     """Write the missing keys of the oids `oids` to the namespace of `db`
     and remove the other keys, in a transaction of its own. With the set
     `kept`, a key whose oid is in it or loads a catalog stays. An error of
-    the storage changes no key."""
+    the storage changes no key, and neither does the close of `db`: log it,
+    so the caller goes on with the other databases."""
+    try:
+        again_after_close(db, _change_keys, db, oids, kept)
+    except Exception:
+        logger.exception(
+            "catalog mirror: the registration keys of %s were not written",
+            db.database_name,
+        )
+
+
+def _change_keys(db, oids, kept):
+    """Do the work of `_write_keys`. An error goes to the caller."""
     manager = transaction.TransactionManager()
-    connection = db.open(transaction_manager=manager)
+    connection = open_connection(db, manager)
     try:
         keys = zoe.kv.Namespace(connection, "durable", NAMESPACE)
         present = {bytes(k) for k, _ in zoe.kv.scan_all(keys.scan)}
@@ -548,11 +567,6 @@ def _write_keys(db, oids, kept=None):
         for oid in gone:
             keys.delete(oid)
         manager.commit()
-    except Exception:
-        logger.exception(
-            "catalog mirror: the registration keys of %s were not written",
-            db.database_name,
-        )
     finally:
         manager.abort()
         connection.close()
@@ -567,7 +581,7 @@ def _catalogs(db, unreached, hidden=False):
     from Products.CMFCore.interfaces import ISiteRoot
 
     manager = transaction.TransactionManager()
-    connection = db.open(transaction_manager=manager)
+    connection = open_connection(db, manager)
     try:
         seen = set()
         for obj in candidates(connection.root()["Application"], unreached=unreached):

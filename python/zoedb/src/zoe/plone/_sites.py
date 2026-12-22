@@ -7,9 +7,9 @@ catalog (`zoe.plone.catalog`). The paths of the catalog give the place of
 the site. So a site in a folder whose catalog has no key, or holds no
 path, is not found.
 
-An error of the store can hide a site from the search. The search finds
-the other sites all the same. It logs once what it does not reach, and
-tells it to a caller that asks.
+An error of the store can hide a site from the search, and so can a closed
+database of the group. The search finds the other sites all the same. It
+logs once what it does not reach, and tells it to a caller that asks.
 """
 
 import contextlib
@@ -18,6 +18,7 @@ import weakref
 
 from transaction.interfaces import TransientError
 from ZODB.POSException import (
+    ConnectionStateError,
     MountedStorageError,
     POSKeyError,
     StorageError,
@@ -26,6 +27,7 @@ from ZODB.POSException import (
 from ZODB.utils import oid_repr
 
 import zoe.kv
+from zoe.plone._bases import closed_databases, open_storage
 
 logger = logging.getLogger("zoe.plone.sites")
 
@@ -43,11 +45,11 @@ def candidates(app, database=None, unreached=None):
     object is a site. An object can come twice.
 
     The search skips an object, a mount point and the site of a registered
-    catalog that an error of the store hides. The dict `unreached`, if any,
-    gets the error, by the name of the database and the oid of the object or
-    the catalog, or the path of the mount point. A `TransientError` goes to
-    the caller. A catalog without a record is gone: it is not in the
-    dict."""
+    catalog that an error of the store hides. It skips each closed database.
+    The dict `unreached`, if any, gets the error, by the name of the database
+    and the oid of the object or the catalog, the path of the mount point, or
+    None for a closed database. A `TransientError` goes to the caller. A
+    catalog without a record is gone: it is not in the dict."""
     from Acquisition import aq_base
 
     from zoe.plone.indexing import _mount_paths
@@ -56,11 +58,16 @@ def candidates(app, database=None, unreached=None):
     root = jar.db()
     if unreached is None:
         unreached = {}
+    names = list(root.databases) if database is None else [database]
+    closed = closed_databases(root).intersection(names)
+    for name in closed:
+        with _skipping(root, (name, None), unreached):
+            raise MountedStorageError("the database is closed")
     found = []
     if database is None or database == root.database_name:
         found.extend(app.objectValues())
     for path, name in _mount_paths():
-        if database is not None and database != name:
+        if name in closed or (database is not None and database != name):
             continue
         with _skipping(root, (name, path), unreached):
             found.extend(_mounted(app, path))
@@ -70,7 +77,6 @@ def candidates(app, database=None, unreached=None):
         with _skipping(root, _place_of(aq_base(obj)), unreached):
             known.add(_place_of(catalog_of(obj)))
             loaded.append(obj)
-    names = list(root.databases) if database is None else [database]
     for name in names:
         if _has_keys(root.databases.get(name)):
             connection = jar.get_connection(name)
@@ -112,6 +118,8 @@ def text_of(place):
     """Return the text for the place `place`, a key of the dict `unreached`
     of `candidates`."""
     database, where = place
+    if where is None:
+        return f"the database {database!r}"
     if isinstance(where, bytes):
         where = oid_repr(where)
     return f"{where} of the database {database!r}"
@@ -126,13 +134,26 @@ def _place_of(obj):
 
 def _has_keys(db):
     """Tell if the database `db` is open and has KV namespaces."""
-    if getattr(db, "storage", None) is None:
+    if open_storage(db) is None:
         return False
     try:
         zoe.kv._storage_of(db)
     except Unsupported:
         return False
     return True
+
+
+def hides(root, error):
+    """Tell if `error` hides one object of the group of the root database
+    `root`: it is an error of the store. While a database of the group is
+    closed, another error can hide one too: the state of an object that
+    refers to the closed database does not load. The error of a connection
+    that ended hides them all, so it is not such an error."""
+    if isinstance(error, (POSKeyError, StorageError)):
+        return True
+    if isinstance(error, (TransientError, ConnectionStateError)):
+        return False
+    return bool(closed_databases(root))
 
 
 @contextlib.contextmanager
@@ -145,7 +166,9 @@ def _skipping(root, place, unreached):
         yield
     except TransientError:
         raise
-    except (POSKeyError, StorageError) as error:
+    except Exception as error:
+        if not hides(root, error):
+            raise
         # The traceback holds the objects of the connection.
         unreached[place] = error.with_traceback(None)
         logged = _logged.setdefault(root, set())
@@ -183,7 +206,9 @@ def through_mount(obj):
     """Return `obj`, an item of a container. When its database gives no
     object, a mount point of Products.ZODBMountPoint hides the error, and
     is itself the item. Then return None when the database holds no object
-    there, and raise `MountedStorageError` for another error."""
+    there, and raise `MountedStorageError` for another error. The mount of a
+    closed database raises `AttributeError` too. So while a database of the
+    group is closed, no error tells that there is no object."""
     from Acquisition import aq_base
     from zExceptions import NotFound
 
@@ -193,7 +218,9 @@ def through_mount(obj):
     _type, error, _traceback = base._v_connect_error or (None, None, None)
     missing = isinstance(error, (KeyError, AttributeError, NotFound))
     if missing and not isinstance(error, POSKeyError):
-        return None
+        jar = base._p_jar
+        if jar is None or not closed_databases(jar.db()):
+            return None
     raise MountedStorageError(
         f"the mount point {base.getId()} gives no object:"
         f" {type(error).__name__}: {error}"

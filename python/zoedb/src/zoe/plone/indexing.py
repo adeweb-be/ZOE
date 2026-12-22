@@ -65,11 +65,20 @@ import time
 import urllib.parse
 
 import transaction
+from persistent import Persistent
 from transaction.interfaces import TransientError
 from ZODB.DemoStorage import DemoStorage
+from ZODB.POSException import StorageError
 from ZODB.utils import z64
 
 import zoe.kv
+from zoe.plone._bases import (
+    again_after_close,
+    guarded_commit,
+    has_ended,
+    open_connection,
+    open_storage,
+)
 from zoe.plone._sites import candidates, is_mount_point, through_mount
 
 __all__ = [
@@ -648,7 +657,7 @@ class Indexer:
         from Acquisition import aq_base
 
         tm = transaction.TransactionManager()
-        connection = self._db.open(transaction_manager=tm)
+        connection = open_connection(self._db, tm)
         context = _Context()
         applied = 0
         try:
@@ -760,7 +769,7 @@ class Indexer:
         txn = tm.get()
         txn.note(NOTE)
         txn.setUser("System Processes", "")
-        tm.commit()
+        guarded_commit(jar)
         for path in entries:
             self._broken.pop(path, None)
         now = time.time()
@@ -964,7 +973,7 @@ class Indexer:
                     _text(error),
                 )
             tm.get().note(NOTE)
-            tm.commit()
+            guarded_commit(jar)
         except TransientError:
             tm.abort()
 
@@ -1053,9 +1062,20 @@ class Indexer:
                         text,
                     )
             tm.get().note(NOTE)
-            tm.commit()
+            guarded_commit(jar)
         except TransientError:
             tm.abort()
+
+
+def _load(obj):
+    """Load the state of `obj`. An `AttributeError` of the load becomes a
+    `StorageError`, because `getattr` takes it for a missing attribute. The
+    state of an object that refers to a closed database can give one."""
+    if isinstance(obj, Persistent):
+        try:
+            obj._p_activate()
+        except AttributeError as error:
+            raise StorageError(f"an object does not load: {error}") from error
 
 
 def _held_object(root, path):
@@ -1073,7 +1093,9 @@ def _held_object(root, path):
 
     obj = root
     for name in path.split("/")[1:]:
-        has = getattr(aq_base(obj), "hasObject", None)
+        base = aq_base(obj)
+        _load(base)
+        has = getattr(base, "hasObject", None)
         if has is None or not has(name):
             return None
         # None has no `hasObject`, so the walk ends at the next name.
@@ -1216,7 +1238,10 @@ class _Jar:
 
 
 def _storage(db):
-    """Return the namespaces of the storage of `db`, or None."""
+    """Return the namespaces of the storage of `db`, or None. A closed
+    database has none."""
+    if open_storage(db) is None:
+        return None
     try:
         return zoe.kv._storage_of(_Jar(db))
     except Exception:
@@ -1363,8 +1388,8 @@ def request_started(event):
     the indexer applied the operations of the save of the user. Then
     begin the transaction of the request again, so that its snapshot holds
     them. The wait lasts at most `WAIT`, and an operation that waits for its
-    next try does not count. The request expires the cookie, also after a
-    wait that ran out."""
+    next try does not count. The wait ends when the database of the queue
+    closes. The request expires the cookie, also after a wait that ran out."""
     if not _installed:
         return
     request = event.request
@@ -1385,30 +1410,16 @@ def request_started(event):
 
     root = getattr(Zope2, "DB", None)
     db = root.databases.get(name) if root is not None else None
-    storage = _storage(db) if db is not None else None
+    storage = _storage(db)
     if storage is None:
         request.response.expireCookie(COOKIE, path=path)
         return
-    queue = queue_name(oid)
-
-    def scan(start, stop, limit):
-        # As a rule, the first key of the queue is enough.
-        return storage.kv_scan("durable", queue, start, stop, min(limit, BATCH_SIZE))
-
-    deadline = time.monotonic() + WAIT
-    late = False
-    while _any_due(scan, key + b"\x00"):
-        if time.monotonic() > deadline:
-            late = True
-            break
-        time.sleep(0.02)
-    if not late and not isinstance(db.storage, DemoStorage):
-        generation = storage.kv_generation(queue)
-        while db.storage.lastTransaction() < generation:
-            if time.monotonic() > deadline:
-                late = True
-                break
-            time.sleep(0.005)
+    try:
+        late = _late(db, storage, queue_name(oid), key)
+    except Exception:
+        if open_storage(db) is not None:
+            raise
+        late = False
     if late:
         logger.warning(
             "queued indexing: a request waited %.1f s for the indexer and goes on",
@@ -1422,6 +1433,30 @@ def request_started(event):
     report.request_started(event)
 
 
+def _late(db, storage, queue, key):
+    """Wait until the queue `queue` of `storage`, the namespaces of `db`,
+    holds no due operation at or below `key`, and the storage of `db` saw the
+    last commit of the queue. Tell if the wait ran out."""
+
+    def scan(start, stop, limit):
+        # As a rule, the first key of the queue is enough.
+        return storage.kv_scan("durable", queue, start, stop, min(limit, BATCH_SIZE))
+
+    deadline = time.monotonic() + WAIT
+    while _any_due(scan, key + b"\x00"):
+        if time.monotonic() > deadline:
+            return True
+        time.sleep(0.02)
+    if isinstance(db.storage, DemoStorage):
+        return False
+    generation = storage.kv_generation(queue)
+    while db.storage.lastTransaction() < generation:
+        if time.monotonic() > deadline:
+            return True
+        time.sleep(0.005)
+    return False
+
+
 # The root database of the process, from `IDatabaseOpenedWithRoot`.
 _root = {}
 
@@ -1433,7 +1468,8 @@ _services_lock = threading.Lock()
 def database_opened(event):
     """Start a thread for the root database and for each database that
     Zope opened with it, when the backend is installed. Zope opens each
-    database of a mount point before this event."""
+    database of a mount point before this event. A closed database gets no
+    thread."""
     if not _installed:
         return
     _root["db"] = event.database
@@ -1468,7 +1504,8 @@ class _Service(threading.Thread):
     Each thread searches the sites of its own database: the thread of the
     root database at the top of the Zope root, the thread of a mounted
     database at the mount points of that database. It gives each site to
-    the thread of the database of its catalog."""
+    the thread of the database of its catalog. The thread ends when its
+    database closes."""
 
     def __init__(self, db, root):
         super().__init__(name=f"zoe.plone.indexing {db.database_name}", daemon=True)
@@ -1501,7 +1538,7 @@ class _Service(threading.Thread):
             return
         try:
             tm = transaction.TransactionManager()
-            connection = self._db.open(transaction_manager=tm)
+            connection = open_connection(self._db, tm)
             try:
                 lease = zoe.kv.Namespace(connection, "ephemeral", LEASE)
                 for oid in list(self._held):
@@ -1517,7 +1554,7 @@ class _Service(threading.Thread):
 
     def run(self):
         found = None
-        while not self._stopping:
+        while not self._stopping and open_storage(self._db) is not None:
             self._event.wait(POLL)
             self._event.clear()
             if self._stopping:
@@ -1525,7 +1562,7 @@ class _Service(threading.Thread):
             if found is None or time.monotonic() - found > SITES_EVERY:
                 found = time.monotonic()
                 try:
-                    self._find_sites()
+                    again_after_close(self._root, self._find_sites)
                 except Exception:
                     logger.exception("queued indexing: the search of the sites failed")
             for path in list(self._sites):
@@ -1559,7 +1596,7 @@ class _Service(threading.Thread):
         from Products.CMFCore.interfaces import ISiteRoot
 
         tm = transaction.TransactionManager()
-        connection = self._root.open(transaction_manager=tm)
+        connection = open_connection(self._root, tm)
         try:
             app = connection.root()["Application"]
             for obj in candidates(app, self._db.database_name):
@@ -1586,12 +1623,15 @@ class _Service(threading.Thread):
         from Acquisition import aq_base
 
         tm = transaction.TransactionManager()
-        connection = self._root.open(transaction_manager=tm)
+        connection = open_connection(self._root, tm)
         try:
             try:
                 site = connection.root()["Application"].unrestrictedTraverse(path)
                 catalog = aq_base(aq_base(site).portal_catalog)
             except (KeyError, AttributeError):
+                if has_ended(connection):
+                    # The error does not tell that the site is gone.
+                    raise
                 self._drop(path)
                 return
             jar = getattr(catalog, "_p_jar", None)
