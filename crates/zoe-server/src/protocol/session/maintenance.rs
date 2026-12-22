@@ -556,11 +556,11 @@ mod tests {
     use std::collections::VecDeque;
     use std::future::Future;
     use std::num::NonZeroUsize;
-    use std::pin::{Pin, pin};
-    use std::task::{Context, Poll, Waker};
+    use std::pin::pin;
+    use std::task::Poll;
 
     use super::*;
-    use crate::protocol::testing::{Fresh, fresh_dir};
+    use crate::protocol::testing::{Fresh, fresh_dir, poll};
     use crate::runtime::{BoxFuture, Tokio};
 
     #[test]
@@ -728,13 +728,6 @@ mod tests {
         fn now(&self) -> Duration {
             *self.now.borrow()
         }
-    }
-
-    /// Run `future` until it waits.
-    fn poll<F: Future>(future: &mut Pin<&mut F>) -> Poll<F::Output> {
-        future
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
     }
 
     /// A storage on a new store, whose drains run on a `Held` runtime.
