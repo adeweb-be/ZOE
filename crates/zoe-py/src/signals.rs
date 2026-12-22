@@ -7,9 +7,10 @@
 //!
 //! The watcher thread reads the pipe. At a signal, it closes each open
 //! storage of the process, as `close` does, and waits at most `BOUND` for
-//! the calls that hold a store. Then it restores the default action of the
-//! signal and raises the signal again. So the process ends with the status
-//! of the signal, as without the handler.
+//! the calls that hold a store and for the thread of the log lines (`logs`).
+//! Then it restores the default action of the signal and raises the signal
+//! again. So the process ends with the status of the signal, as without the
+//! handler.
 //!
 //! The watcher never attaches to the interpreter: it runs no Python code,
 //! takes no GIL and drops no Python reference.
@@ -34,6 +35,7 @@ use signal_hook::iterator::{Handle, Signals};
 use signal_hook::low_level::emulate_default_handler;
 use zoe_client::lock;
 
+use crate::logs;
 use crate::storage::{Shared, StoreRef};
 
 /// The longest time from a signal to the end of the process, for all the
@@ -158,6 +160,8 @@ fn watch(mut signals: Signals) {
         // A close that fails or panics does not stop the end of the
         // process.
         let _ = panic::catch_unwind(AssertUnwindSafe(|| close_all(deadline)));
+        // The thread of the log lines logs the lines of the close first.
+        logs::current().settle(deadline.saturating_duration_since(Instant::now()));
         // For SIGTERM and SIGHUP, this ends the process.
         let _ = emulate_default_handler(signum);
     }

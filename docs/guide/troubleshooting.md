@@ -85,6 +85,18 @@ In-process, these errors are `zoe.EncryptionKeyError`. A command writes the mess
 
 See [Give the key to a store](encryption.md#give-the-key-to-a-store).
 
+### `the open cut the damaged last entry of the write-ahead log`
+
+```text
+/srv/zoe: the open cut the damaged last entry of the write-ahead log: the commits after 0410f9c02a8b1d33 up to 0410f9c02f51a6ee are lost
+```
+
+The line is at the level ERROR. In-process, it is under the logger `zoe.storage`. `zoe serve` writes it with the name of the storage.
+
+**Cause.** The process or the machine stopped without a close, and the last entry of the write-ahead log does not pass its checksum. The crash stopped a commit during its write, and then no client saw that commit complete. Or the disk damaged commits that were complete. The open cannot tell the two apart.
+
+**Fix.** The store works, and its last commit is the first tid of the line. Check the disk. If a user saw a change that is gone, do that change again.
+
 ### `a finish failed: reopen the store to commit again`
 
 **Cause.** A commit failed at its write to the disk, for example on a full disk. The outcome of that commit is unknown, so the store refuses every later commit. In-process, the error is a `StorageSystemError`.
@@ -227,7 +239,7 @@ zoe serve: cannot listen on 127.0.0.1:8100: Address already in use (os error 98)
 WARN zoe_server::serve::failures: accept failed: Too many open files (os error 24) port="zeo" failures=9
 ```
 
-**Cause.** The server reached its limit of open files. Each connection takes one descriptor, and a Zope process on the native client opens several. The new connections wait, and the server tries again after 1 second at most. A commit that must open a file, such as one with a blob, can fail at the limit.
+**Cause.** The server reached its limit of open files. Each connection takes one descriptor, and a Zope process on the native client opens several. The new connections wait. The server tries again after 100 ms, then after a time that doubles with each failure, up to 1 second. A commit that must open a file, such as one with a blob, can fail at the limit.
 
 **Fix.** The server raises its soft limit to the hard limit at its start, and logs the result as `the limit of open files`. Raise the hard limit to 65,536 or more: `LimitNOFILE=` in the systemd unit, `minfds` in the section `[supervisord]` of supervisor (see [Deploy on a host](deploy-host.md#the-limit-of-open-files)), or the container runtime of the node (see [Deploy on Kubernetes](deploy-kubernetes.md#how-the-pod-runs)). Then restart the server. When the log also holds `too many connections that did not register`, look for the peers that connect and send nothing: limit the ZEO port to the hosts of the instances.
 
