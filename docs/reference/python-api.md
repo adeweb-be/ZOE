@@ -260,6 +260,19 @@ A transaction that began before the loss raises `ClientDisconnected` at its next
 | `loadBefore`, `derivation_drop`, `lock_intent` | waits for a server and runs once more | raises |
 | the others, such as `history`, `undoLog`, `pack` and `loadBlob` | raises | raises |
 
+A call runs once more only when a second run does no harm. A second run of `new_oid` can waste oids, and one of the `next()` of a `Sequence` can skip a value: neither gives one twice. `lock_intent` takes locks on the server, and `loadBefore` raises an error of a connected client at once, so both run once more only while the client has no server.
+
+#### Differences from the client of ZEO
+
+| Case | The native client | The client of ZEO |
+| --- | --- | --- |
+| The loss of the server | calls `invalidateCache()` of the DB at the loss | calls it at each connection |
+| A reconnect with an empty cache | verifies as with a full one, so the DB gets the oids that changed | gives the DB no oid |
+| `disconnect_poll` | is the time between two attempts | ignores it |
+| A cache file, at the first connection, that is ahead of the server or whose verification fails | drops the entries of the file: the DB has no state yet | refuses the server and tries again |
+| A conflict that stays after nine rounds of resolution in `tpc_vote` | raises `ConflictError` | goes on to `tpc_finish` |
+| `restore` | ends the cache entry of its oid | leaves its cache as it is |
+
 ## `zoe.kv`
 
 `Namespace(connection, flavour, name)` is the namespace `name` of `flavour`, `"ephemeral"` or `"durable"`, of the store of the database of `connection`. The store is a `zoe.Storage`, a `zoe.zeo.ClientStorage` whose server accepted `kv`, or a `DemoStorage` whose chain of bases ends at one of them. Another storage raises `Unsupported`. A key is bytes, or a str that the namespace writes as UTF-8. A value is bytes.
