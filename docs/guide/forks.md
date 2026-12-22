@@ -53,7 +53,7 @@ A fork folder opens as any store folder: `zoe.Storage(path)`, read-only too, the
 
 Each open of the fork opens the base for reads only, with a shared lock. So many forks read one base at the same time, and no writer can open the base while a fork is open. A Zope instance or a server of the base must stop while you use a fork of it, or the fork must read a copy of the base.
 
-The fork names its base by the path that you gave. A relative path stays relative to the folder of the fork, so you can move both folders together.
+The fork records the absolute path of its base. When you move the base, the fork does not open until the base is back at that path.
 
 ## What a fork reads and writes
 
@@ -75,7 +75,7 @@ A pack of a fork packs only what the fork wrote: `db.pack()` on a fork, and `zoe
 - `zoe verify --path FORK` checks the fork through its base and reports its fork tid. It does not check the base: run it on the base for that.
 - `zoe scrub --path FORK` checks the bytes that the fork wrote. It does not read the base.
 - `zoe backup` refuses a fork, because a dump of the fork alone does not restore. To keep a fork whole, write it to a `Data.fs` with `zoe convert --to-data-fs FILE --path FORK`: the file holds the history of the base up to the fork tid and the history of the fork.
-- `zoe migrate FORK` changes nothing in a fork. When the base has an older format, it stops and names the base. Migrate the base first: `zoe migrate` never writes the base of a fork.
+- `zoe migrate FORK` moves a fork of an older format after its base, and changes nothing in a fork of the current format. When the base has an older format, it stops and names the base. Migrate the base first: `zoe migrate` never writes the base of a fork.
 - Loupe opens the folder of a fork as it opens a store. The window names the base and the fork tid.
 
 ## Rehearse an upgrade
@@ -130,9 +130,9 @@ Each refusal raises `StorageError` in Python and exits with 1 from `zoe`. The te
 
 | The text says | Cause | What to do |
 | --- | --- | --- |
-| `the base ... is missing` | No store is at the path of the base. | Put the base back at its path, or move both folders together. |
+| `the base ... is missing` | No store is at the path of the base. | Put the base back at its path. |
 | `the base ... was not closed cleanly` | A writer of the base stopped without a clean close. | Open the base once with a writer, then close it. |
-| `the base ... was packed at ..., after the fork tid` | A pack of the base removed revisions that the fork reads. | The fork is lost. Make a new fork. |
+| `the base ... was packed at ..., after the fork tid` | A pack of the base removed revisions that the fork reads. | Revert that pack while its [retention window](pack.md#the-retention-window) is open. Else the fork is lost: make a new fork. |
 | `... is not the base of the fork` | The store at the path of the base does not hold the transaction of the fork tid. | Put the right base at the path. |
 | `the base wrote the durable namespace ...` | The base wrote a namespace after the fork tid, and the fork has no copy of it. | Make a new fork. |
 | `the store or its blob directory is locked by another open store` | A writer holds the base. | Stop the writer. |
@@ -140,5 +140,5 @@ Each refusal raises `StorageError` in Python and exits with 1 from `zoe`. The te
 ## What a fork cannot do yet
 
 - Do not pack the base after the fork tid while you need the fork: the fork then refuses to open. This holds also for a pack that already runs when `Storage.fork` makes the fork.
-- The first commit of a fork that writes a KV namespace copies that namespace of the base. When a row of the base namespace does not read, or the base wrote the namespace after the fork tid, the commit fails and the storage of the fork stops all commits until you open it again.
+- The first commit of a fork that writes a KV namespace copies that namespace of the base. When the base wrote a durable namespace after the fork tid, that commit fails, and the other commits of the fork go on. When a row of the base namespace does not read, or the base writes a durable namespace during the copy, the commit fails and the storage of the fork stops all commits until you open it again. No commit that succeeded is lost.
 - `zoe serve` does not make a fork. Make it with `zoe fork`, then serve its folder.

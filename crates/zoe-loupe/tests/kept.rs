@@ -5,12 +5,14 @@
 //! object, and a view as of its tid reads it with `load_serial`: the view
 //! shows the object as it was at that tid, and a diff against it works.
 //! A view before the first revision of the object still has no record.
+//! An object that has only kept revisions has no current record, and the
+//! dry run of a revert that refers to it names it.
 
 mod common;
 
 use serde_json::json;
 use zoe_core::{Oid, Store, Tid};
-use zoe_loupe::{Error, Folder};
+use zoe_loupe::{Editor, Error, Folder};
 
 use common::fresh_dir;
 
@@ -131,4 +133,37 @@ fn a_view_as_of_a_kept_revision_shows_it() {
         folder.as_of(t1).object(a),
         Err(Error::NoRecordAsOf { oid, tid }) if oid == a && tid == t1
     ));
+}
+
+#[test]
+fn a_revert_names_an_object_that_has_only_a_kept_revision() {
+    let dir = fresh_dir("kept-revert");
+    let a = Oid(1);
+    let (t1, t2) = {
+        let store = Store::open(&dir).unwrap();
+        // A mark on each of the two revisions.
+        let t1 = commit(
+            &store,
+            "one",
+            &[
+                (Oid(0), Tid::ZERO, record("root", &[a])),
+                (a, Tid::ZERO, record("first", &[])),
+            ],
+            &[(Oid(0), None), (a, None)],
+        );
+        let t2 = commit(&store, "two", &[(Oid(0), t1, record("root", &[]))], &[]);
+        // Nothing refers to a: the pack removes it, and keeps its marked
+        // revision.
+        store.pack(t2).unwrap();
+        (t1, t2)
+    };
+    let folder = Folder::open(&dir).unwrap().into_writer().unwrap();
+    folder.set_expert(true).unwrap();
+    assert_eq!(folder.history(a).unwrap().len(), 1);
+
+    let editor: &dyn Editor = &folder;
+    let draft = editor.revert(Oid(0), t2, t1).unwrap();
+    let dry = editor.dry_run(&draft, None).unwrap();
+    assert_eq!(dry.dangling, [a]);
+    assert_eq!(dry.dangling_error, None);
 }
