@@ -4737,6 +4737,7 @@ dependencies = [
  "rmcp",
  "rmpv",
  "roaring",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",

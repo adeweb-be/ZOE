@@ -15,7 +15,7 @@ use super::catalog::Catalog;
 use super::compress::Compressor;
 use super::invalidation::Invalidations;
 use super::metrics::{Exported, Metrics};
-use super::pipeline::Pool;
+use super::pipeline::{Places, Pool, TRANSACTIONS};
 use super::resolution::ResolutionLog;
 use super::session;
 use super::session::maintenance::Maintenance;
@@ -292,20 +292,31 @@ pub(crate) struct Storages {
     pub(super) pool: Pool,
     /// The compression pool of all the connections.
     pub(super) compressor: Compressor,
+    /// The places of the transactions of all the connections that hold a
+    /// thread.
+    pub(super) places: Places,
 }
 
 impl Storages {
     /// Serve `storages`, whose names must differ. At most `client_queue`
     /// invalidations wait for one client. The read pool and the
     /// compression pool each have as many threads as the machine has
-    /// cores.
+    /// cores. At most `TRANSACTIONS` transactions hold a thread.
     pub(crate) fn new(storages: Vec<Arc<NamedStorage>>, client_queue: usize) -> Self {
         Self {
             storages,
             client_queue,
             pool: Pool::new(Pool::cores()),
             compressor: Compressor::new(Pool::cores()),
+            places: Places::new(TRANSACTIONS),
         }
+    }
+
+    /// Give the transactions `places`.
+    #[cfg(test)]
+    pub(crate) fn with_places(mut self, places: Places) -> Self {
+        self.places = places;
+        self
     }
 
     /// Encode the staged pickles on `compressor`.

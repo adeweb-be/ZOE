@@ -1,0 +1,375 @@
+"""Acceptance test of the registration of a site inside a folder (ADR 0059,
+section 1), and of the search of the sites that the backends of `zoe.plone`
+share, without a Plone site.
+
+Plone is not installed in the environment of these tests. The Zope
+application of the store holds sites: OFS folders with the interfaces of a
+site, each with a ZCatalog `portal_catalog`, a lexicon and a text index. A
+stand-in of `Products.CMFCore.interfaces` gives `ISiteRoot`. The test calls
+`site_added` and `site_removed` of the backend `catalog` as the events of
+Plone do.
+
+- A start of an instance keeps the key of a site in a folder, twice in a
+  row and also after the store opens again, and a text search of the site
+  answers.
+- A start that changes no key commits nothing.
+- The key of a deleted site goes: at the delete with the backend, at the
+  first start after a pack without it. A key without a record, a key of
+  another object and a key that is no oid go.
+- An error of the storage removes no key.
+- Each of two databases keeps the keys of its own sites, also when two
+  catalogs have one oid.
+- `uninstall()` refuses while a site in a folder holds a `ZoeTextIndex`,
+  then removes its key.
+- The import of `zoe.plone:text` registers a site that has no key.
+- The backends `security`, `indexing` and `reindex` find a site in a
+  folder.
+"""
+
+import atexit
+import contextlib
+import sys
+import time
+import types
+
+import pytest
+import transaction
+import ZODB
+from OFS.Application import Application
+from OFS.Folder import Folder
+from OFS.SimpleItem import SimpleItem
+from Products.ZCatalog.ZCatalog import ZCatalog
+from Products.ZCTextIndex.Lexicon import CaseNormalizer, Splitter
+from Products.ZCTextIndex.ZCTextIndex import PLexicon, ZCTextIndex
+from support import TIMEOUT, commit_kv
+from ZODB.Connection import Connection
+from ZODB.POSException import StorageError, Unsupported
+from ZODB.utils import u64
+from zope.component.interfaces import ISite
+from zope.interface import Interface, implementer
+from zope.lifecycleevent import ObjectAddedEvent, ObjectRemovedEvent
+from zope.processlifetime import DatabaseOpenedWithRoot
+
+import zoe
+import zoe.kv
+import zoe.storage
+from zoe.plone import catalog as backend
+from zoe.plone import indexing, reindex, security, textindex
+from zoe.plone.textindex import ZoeTextIndex
+
+INDEX = "SearchableText"
+
+
+class ISiteRoot(Interface):
+    """The stand-in of the interface of CMFCore."""
+
+
+@implementer(ISiteRoot, ISite)
+class Site(Folder):
+    """A folder that is a site."""
+
+
+class Document(SimpleItem):
+    """An object of a site, with a text."""
+
+    def __init__(self, id, text):
+        self.id = id
+        self.text = text
+
+    def SearchableText(self):
+        return self.text
+
+
+@pytest.fixture
+def backend_on(monkeypatch):
+    """Install the backend `catalog` for the test, with no root database."""
+    interfaces = types.ModuleType("Products.CMFCore.interfaces")
+    interfaces.ISiteRoot = ISiteRoot
+    package = types.ModuleType("Products.CMFCore")
+    package.__path__ = []
+    package.interfaces = interfaces
+    monkeypatch.setitem(sys.modules, "Products.CMFCore", package)
+    monkeypatch.setitem(sys.modules, "Products.CMFCore.interfaces", interfaces)
+    monkeypatch.setattr(backend, "_root", {})
+    backend.install()
+    yield
+    # The uninstall reads no database of the test.
+    backend._root.clear()
+    backend.uninstall()
+
+
+@contextlib.contextmanager
+def application(db):
+    """Open the Zope application of `db` with the transaction manager of the
+    thread. At the end, abort the transaction."""
+    connection = db.open()
+    try:
+        yield connection.root()["Application"]
+    finally:
+        transaction.abort()
+        connection.close()
+
+
+def create(path, **options):
+    """Create a store in `path` with a Zope application that holds the
+    folder `folder`. Return its database."""
+    db = ZODB.DB(zoe.Storage(str(path)), **options)
+    connection = db.open()
+    app = Application()
+    connection.root()["Application"] = app
+    app._setObject("folder", Folder("folder"), set_owner=False)
+    transaction.commit()
+    connection.close()
+    return db
+
+
+@pytest.fixture
+def db(tmp_path, backend_on):
+    db = create(tmp_path / "store")
+    yield db
+    db.close()
+
+
+@pytest.fixture
+def mounted(tmp_path, backend_on, monkeypatch):
+    """A root database `main`, and a database `other` of its group that
+    holds the folder at the mount point `/mnt`, with a folder in it."""
+    main = create(tmp_path / "main", database_name="main")
+    other = ZODB.DB(
+        zoe.Storage(str(tmp_path / "other")),
+        databases=main.databases,
+        database_name="other",
+    )
+    with application(main) as app:
+        folder = Folder("mnt")
+        app._p_jar.get_connection("other").add(folder)
+        app._setObject("mnt", folder, set_owner=False)
+        app.mnt._setObject("folder", Folder("folder"), set_owner=False)
+        transaction.commit()
+    monkeypatch.setattr(indexing, "_mount_paths", lambda: [("/mnt", "other")])
+    yield main, other
+    main.close()
+    other.close()
+
+
+def add_site(db, path, kind=ZoeTextIndex, text="kalo mite"):
+    """Add a site at `path` with the backend, as Plone does. Its catalog
+    holds a text index of the class `kind`, or none, and the object `doc`
+    with the text `text`, or no object. Return the oid of the catalog."""
+    with application(db) as app:
+        place, name = path.rsplit("/", 1)
+        parent = app.unrestrictedTraverse(place) if place else app
+        parent._setObject(name, Site(name), set_owner=False)
+        site = parent._getOb(name)
+        site._setObject("portal_catalog", ZCatalog("portal_catalog"), set_owner=False)
+        tool = site.portal_catalog
+        lexicon = PLexicon("lexicon", "", Splitter(), CaseNormalizer())
+        tool._setObject("lexicon", lexicon, set_owner=False)
+        backend.site_added(site, ObjectAddedEvent(site, parent, name))
+        transaction.commit()
+        if kind is not None:
+            extra = types.SimpleNamespace(
+                lexicon_id="lexicon", index_type="Okapi BM25 Rank"
+            )
+            tool._catalog.addIndex(INDEX, kind(INDEX, extra, tool))
+        if text is not None:
+            site._setObject("doc", Document("doc", text), set_owner=False)
+            tool.catalog_object(site.doc, f"{path}/doc")
+        transaction.commit()
+        return tool._catalog._p_oid
+
+
+def delete_site(db, path, event):
+    """Delete the site at `path`. With `event`, call the backend as the
+    event of Plone does."""
+    with application(db) as app:
+        site = app.unrestrictedTraverse(path)
+        place, name = path.rsplit("/", 1)
+        parent = app.unrestrictedTraverse(place) if place else app
+        if event:
+            backend.site_removed(site, ObjectRemovedEvent(site, parent, name))
+        parent._delObject(name)
+        transaction.commit()
+
+
+def keys(db):
+    """The registration keys in the store of `db`."""
+    return {bytes(k) for k, _ in db.storage.kv_scan("durable", backend.NAMESPACE)}
+
+
+def search(db, path, word):
+    """The paths that the text search of the site at `path` gives, once the
+    text index of the store answers."""
+    deadline = time.monotonic() + TIMEOUT
+    with application(db) as app:
+        tool = app.unrestrictedTraverse(path).portal_catalog
+        while True:
+            try:
+                return [brain.getPath() for brain in tool.searchResults({INDEX: word})]
+            except zoe.storage.Unavailable:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.05)
+
+
+def test_a_restart_keeps_the_key_of_a_site_in_a_folder(tmp_path, backend_on):
+    db = create(tmp_path / "store")
+    try:
+        nested = add_site(db, "/folder/site")
+        top = add_site(db, "/site")
+        assert keys(db) == {nested, top}
+        backend.register(db)
+        backend.register(db)
+        assert keys(db) == {nested, top}
+        assert search(db, "/folder/site", "kalo") == ["/folder/site/doc"]
+    finally:
+        db.close()
+    db = ZODB.DB(zoe.Storage(str(tmp_path / "store")))
+    try:
+        backend.database_opened(DatabaseOpenedWithRoot(db))
+        assert keys(db) == {nested, top}
+        assert search(db, "/folder/site", "kalo") == ["/folder/site/doc"]
+        assert search(db, "/site", "mite") == ["/site/doc"]
+    finally:
+        db.close()
+
+
+def test_a_start_that_changes_no_key_commits_nothing(db):
+    # The search finds no site for a catalog without a path. Its key stays.
+    oids = {add_site(db, "/folder/site"), add_site(db, "/folder/empty", text=None)}
+    last = db.storage.lastTransaction()
+    backend.register(db)
+    assert db.storage.lastTransaction() == last
+    assert keys(db) == oids
+
+
+def test_the_delete_of_a_site_removes_its_key(db):
+    kept = add_site(db, "/folder/kept", kind=None)
+    add_site(db, "/folder/site", kind=None)
+    delete_site(db, "/folder/site", event=True)
+    backend.register(db)
+    assert keys(db) == {kept}
+
+
+def test_the_key_of_a_site_deleted_without_the_backend_goes_after_a_pack(db):
+    kept = add_site(db, "/folder/kept", kind=None)
+    gone = add_site(db, "/folder/site", kind=None)
+    delete_site(db, "/folder/site", event=False)
+    # The record of the catalog stays in the store until a pack.
+    backend.register(db)
+    assert keys(db) == {kept, gone}
+    db.pack(time.time() + 1)
+    backend.register(db)
+    assert keys(db) == {kept}
+
+
+def test_a_key_that_loads_no_catalog_goes(db):
+    oid = add_site(db, "/folder/site")
+    with application(db) as app:
+        folder = app.folder._p_oid
+    commit_kv(
+        db.storage,
+        *(
+            ("durable", backend.NAMESPACE, key, b"", None)
+            for key in (db.storage.new_oid(), folder, b"short")
+        ),
+    )
+    assert len(keys(db)) == 4
+    backend.register(db)
+    assert keys(db) == {oid}
+
+
+@pytest.mark.parametrize("good", [0, 1])
+def test_an_error_of_the_storage_removes_no_key(db, monkeypatch, good):
+    """The first load of the catalog is in the search of the sites, the
+    second one in the check of the key."""
+    oid = add_site(db, "/folder/site", kind=None)
+    delete_site(db, "/folder/site", event=False)
+    get = Connection.get
+    loads = []
+
+    def failing(self, wanted):
+        if wanted == oid:
+            loads.append(wanted)
+            if len(loads) > good:
+                raise StorageError("the server is gone")
+        return get(self, wanted)
+
+    monkeypatch.setattr(Connection, "get", failing)
+    backend.register(db)
+    assert keys(db) == {oid}
+    assert len(loads) == good + 1
+
+
+def test_each_database_keeps_the_keys_of_its_sites(mounted):
+    main, other = mounted
+    first = add_site(main, "/folder/site")
+    second = add_site(main, "/mnt/folder/site", text="ruso")
+    assert (keys(main), keys(other)) == ({first}, {second})
+    backend.register(main)
+    backend.register(main)
+    assert (keys(main), keys(other)) == ({first}, {second})
+    assert search(main, "/folder/site", "kalo") == ["/folder/site/doc"]
+    assert search(main, "/mnt/folder/site", "ruso") == ["/mnt/folder/site/doc"]
+
+
+def test_two_databases_can_hold_two_catalogs_with_one_oid(mounted):
+    main, other = mounted
+    # Each oid that `main` gives from now on is new in `other` too.
+    floor = u64(other.storage.new_oid()) + 100
+    while u64(main.storage.new_oid()) < floor:
+        pass
+    first = add_site(main, "/site", kind=None)
+    # The next oid of `other` is the oid of the first catalog.
+    while u64(other.storage.new_oid()) < u64(first) - 1:
+        pass
+    assert add_site(main, "/mnt/site", kind=None) == first
+    backend.register(main)
+    assert (keys(main), keys(other)) == ({first}, {first})
+
+
+def test_the_uninstall_sees_a_site_in_a_folder(db):
+    oid = add_site(db, "/folder/site")
+    backend.database_opened(DatabaseOpenedWithRoot(db))
+    with pytest.raises(Unsupported, match="holds a ZoeTextIndex"):
+        backend.uninstall()
+    assert backend.installed()
+    assert keys(db) == {oid}
+    with application(db) as app:
+        app.folder.site.portal_catalog._catalog.delIndex(INDEX)
+        transaction.commit()
+    backend.uninstall()
+    assert keys(db) == set()
+
+
+@pytest.mark.parametrize("kind", [ZCTextIndex, ZoeTextIndex])
+def test_the_text_import_registers_a_site_without_a_key(db, monkeypatch, kind):
+    oid = add_site(db, "/folder/site", kind=kind)
+    commit_kv(db.storage, ("delete", "durable", backend.NAMESPACE, oid))
+    with application(db) as app:
+        site = app.folder.site
+        monkeypatch.setattr(textindex, "_site_of", lambda setup: site)
+        textindex.install_text(None)
+        transaction.commit()
+    assert keys(db) == {oid}
+    assert search(db, "/folder/site", "kalo") == ["/folder/site/doc"]
+
+
+def test_the_other_backends_find_a_site_in_a_folder(mounted, monkeypatch):
+    main, _other = mounted
+    paths = {"/site", "/folder/site", "/mnt/site", "/mnt/folder/site"}
+    for path in paths:
+        add_site(main, path, kind=None)
+    assert {"/".join(path) for path in security._sites(main)} == paths
+    with application(main) as app:
+        assert set(reindex._sites(app)) == paths
+    # Each thread of queued indexing searches its own database.
+    services = [indexing._Service(each, main) for each in mounted]
+    for service in services:
+        atexit.unregister(service.stop)
+        monkeypatch.setitem(indexing._services, id(service._db), service)
+        service._find_sites()
+    assert [{"/".join(path) for path in service._sites} for service in services] == [
+        {"/site", "/folder/site"},
+        {"/mnt/site", "/mnt/folder/site"},
+    ]

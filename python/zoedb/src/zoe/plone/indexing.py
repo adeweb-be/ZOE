@@ -59,6 +59,7 @@ from ZODB.DemoStorage import DemoStorage
 from ZODB.utils import z64
 
 import zoe.kv
+from zoe.plone._sites import candidates
 
 __all__ = [
     "BATCH_SIZE",
@@ -938,11 +939,41 @@ class Indexer:
             tm.abort()
 
 
+def _held_object(root, path):
+    """Return the object that the containers on `path` hold there, or None
+    when one of them does not hold the next id. `root` is the Zope root.
+
+    Traversal alone does not tell that an object is gone. For a missing id,
+    it can acquire an object of another path. A BTreeFolder2 gives an item
+    as missing when a record of its tree does not load, but its `hasObject`
+    raises the error. So ask this function when traversal gives no object
+    of the path. An error of the store, `POSKeyError` included, goes to the
+    caller."""
+    from Acquisition import aq_base
+
+    obj = root
+    for name in path.split("/")[1:]:
+        has = getattr(aq_base(obj), "hasObject", None)
+        if has is None or not has(name):
+            return None
+        obj = obj._getOb(name)
+    return obj
+
+
+def _is_at(obj, path):
+    """Tell if the physical path of `obj` is `path`."""
+    try:
+        return "/".join(obj.getPhysicalPath()) == path
+    except AttributeError:
+        return False
+
+
 def _resolve(app, path):
     """Return the object at `path` that the catalog can index, or None.
     The object is found without acquisition: its physical path is the
-    path. Only the errors of a missing path give None. A read error of the
-    store, `POSKeyError` included, stays an error."""
+    path. An object is missing only when a container on the path does not
+    hold the next id (`_held_object`). A read error of the store,
+    `POSKeyError` included, stays an error."""
     from Acquisition import aq_base
     from zExceptions import NotFound
     from ZODB.POSException import POSKeyError
@@ -953,24 +984,24 @@ def _resolve(app, path):
         raise
     except (KeyError, AttributeError, NotFound):
         # `LocationError` of zope.location is a `KeyError`.
-        return None
-    try:
-        if "/".join(obj.getPhysicalPath()) != path:
+        obj = None
+    if not _is_at(obj, path):
+        obj = _held_object(app, path)
+        if not _is_at(obj, path):
             return None
-    except AttributeError:
-        return None
     if getattr(aq_base(obj), "reindexObject", None) is None:
         return None
     return obj
 
 
 def _missing(app, path):
-    """Tell if traversal finds no object at `path`: a missing name, or an
-    object of another path that traversal reached by acquisition. An
-    object that its container holds under the last id of `path` is not
-    missing, whatever its physical path, and neither is an object that
-    the catalog cannot index, as a conversation of plone.app.discussion. A
-    read error of the store stays an error."""
+    """Tell if no object is at `path`: a missing name, or an object of
+    another path that traversal reached by acquisition. An object that its
+    container holds under the last id of `path` is not missing, whatever
+    its physical path, and neither is an object that the catalog cannot
+    index, as a conversation of plone.app.discussion. The containers on the
+    path tell that a name is missing (`_held_object`), so a read error of the
+    store stays an error."""
     from Acquisition import aq_base
     from zExceptions import NotFound
     from ZODB.POSException import POSKeyError
@@ -984,13 +1015,16 @@ def _missing(app, path):
             return None
 
     obj = traverse(path)
+    if obj is not None:
+        try:
+            if "/".join(obj.getPhysicalPath()) == path:
+                return False
+        except AttributeError:
+            return False
+    if _held_object(app, path) is not None:
+        return False
     if obj is None:
         return True
-    try:
-        if "/".join(obj.getPhysicalPath()) == path:
-            return False
-    except AttributeError:
-        return False
     parent, _, name = path.rpartition("/")
     container = traverse(parent)
     if container is None:
@@ -1361,10 +1395,12 @@ class _Service(threading.Thread):
                     self._failures.pop(path, None)
 
     def _find_sites(self):
-        """Search the sites of the database of the thread: at the top of
-        the Zope root for the root database, at or just below each mount
-        point of the database for a mounted database. Give each site to
-        the thread of the database of its catalog."""
+        """Search the sites of the database of the thread
+        (`zoe.plone._sites`): at the top of the Zope root for the root
+        database, at or just below each mount point of the database for a
+        mounted database, and the site of each registered catalog of the
+        database. Give each site to the thread of the database of its
+        catalog."""
         from Acquisition import aq_base
         from Products.CMFCore.interfaces import ISiteRoot
 
@@ -1372,21 +1408,7 @@ class _Service(threading.Thread):
         connection = self._root.open(transaction_manager=tm)
         try:
             app = connection.root()["Application"]
-            candidates = []
-            if self._db is self._root:
-                candidates.extend(app.objectValues())
-            for path, name in _mount_paths():
-                if name != self._db.database_name:
-                    continue
-                try:
-                    mounted = app.unrestrictedTraverse(path)
-                except (KeyError, AttributeError):
-                    continue
-                candidates.append(mounted)
-                values = getattr(mounted, "objectValues", None)
-                if values is not None:
-                    candidates.extend(values())
-            for obj in candidates:
+            for obj in candidates(app, self._db.database_name):
                 base = aq_base(obj)
                 if not ISiteRoot.providedBy(base) or not hasattr(
                     base, "portal_catalog"

@@ -12,7 +12,7 @@ The admin port has no authentication, and it stays plain HTTP when the ZEO port 
 - read the user, the description and the classes of each transaction in the feed (`/feed`);
 - read the clients and their locks, and add, move or remove a consumer of the feed (the other calls of `/admin/`).
 
-So put it on the loopback address or on a private address, never on a public one. Let only the supervisor, Prometheus, and the hosts that run `zoe admin`, `zoe feed`, `zoe mcp --admin` or Loupe reach it. The manifests for Kubernetes put it on the pod network and hold no NetworkPolicy, so each pod can reach it unless your cluster forbids it. [Protocol](../reference/protocol.md#the-admin-calls) lists the calls.
+So put it on the loopback address or on a private address, never on a public one. Let only the supervisor, Prometheus, and the hosts that run `zoe admin`, `zoe feed`, `zoe mcp --admin` or Loupe reach it. The manifests for Kubernetes put it on the pod network, behind a NetworkPolicy that names who reaches it (see [Deploy on Kubernetes](deploy-kubernetes.md#who-reaches-the-ports)). [Protocol](../reference/protocol.md#the-admin-calls) lists the calls.
 
 The admin port takes no request of a web page, so that a page in the browser of an operator cannot drain a storage. It answers 403 in two cases:
 
@@ -65,6 +65,8 @@ Lines to look for:
 | `repaired the store` | the store was not closed cleanly, and the open repaired it |
 | `transaction timeout after the vote: closing the connection` | a client voted and then did not finish within `--transaction-timeout` |
 | `no frame within the idle timeout: closing the connection` | a client sent nothing for `--idle-timeout` |
+| `accept failed` | the server cannot take a new connection, most often because it reached its limit of open files (see [Troubleshooting](troubleshooting.md#accept-failed-too-many-open-files)) |
+| `too many connections that did not register: closing the oldest` | many peers connect to the ZEO port and send no `register`: a port scan, a health check on the wrong port, or an attack |
 | `the shutdown timeout ends: closing the connections that remain` | a stop reached `--shutdown-timeout` |
 
 `--lock-warn` and `--transaction-warn` are off by default. Turn them on to find slow commits.

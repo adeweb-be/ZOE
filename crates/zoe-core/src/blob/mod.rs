@@ -14,6 +14,11 @@
 //! removes the intent file. A deferred commit has no sync, so it keeps its
 //! intent file until a durable commit covers it.
 //!
+//! A placement of a finish that fails keeps what it made: its intent file
+//! and the blob files that it renamed. No blob record names these files,
+//! and the next writer open removes them. `Unplaced` tells if the failure
+//! fails one commit or halts the store.
+//!
 //! A deferred restore can also defer its blobs
 //! (`begin_restore_deferred_blobs`). Its blob files stay in `blobs/tmp/`
 //! without a sync, and its finish places nothing. Before the next durable
@@ -106,9 +111,9 @@ pub(crate) struct Waiting {
     /// The waiting blobs. The holder of this mutex takes only the mutex of
     /// `fresh` or of `kept` under it.
     state: Mutex<WaitingState>,
-    /// The levels of oid directories that `place` created, and whose
-    /// parents it has not synced yet. The holder of this mutex takes no
-    /// other lock.
+    /// The levels of oid directories that a placement created, and whose
+    /// parents it has not synced yet. A finish that fails before that sync
+    /// leaves its level here. The holder of this mutex takes no other lock.
     fresh: Mutex<BTreeSet<String>>,
     /// The intent files of the deferred commits that no durable commit
     /// covers yet. The holder of this mutex takes no other lock.
@@ -127,6 +132,44 @@ struct WaitingState {
     /// good: no call places them, and no commit makes their records
     /// durable.
     failed: bool,
+}
+
+/// The error of a placement of a finish.
+pub(crate) struct Unplaced {
+    pub(crate) error: ZoeError,
+    /// True when a sync failed. The directory entries that it did not make
+    /// durable can be lost, and a later sync can report no error for them.
+    /// Later commits need these directories: each blob goes through
+    /// `blobs/tmp/`, an oid directory holds each revision of its blob, and
+    /// a level of an oid directory holds the levels below it. False when no
+    /// later commit depends on what the placement left.
+    pub(crate) halts: bool,
+}
+
+impl Unplaced {
+    /// Return the error of a sync that failed.
+    fn synced(error: io::Error) -> Self {
+        Self {
+            error: error.into(),
+            halts: true,
+        }
+    }
+}
+
+/// The error of a step that is not a sync.
+impl From<io::Error> for Unplaced {
+    fn from(error: io::Error) -> Self {
+        Self {
+            error: error.into(),
+            halts: false,
+        }
+    }
+}
+
+impl From<Unplaced> for ZoeError {
+    fn from(unplaced: Unplaced) -> Self {
+        unplaced.error
+    }
 }
 
 /// A blob of a deferred commit that waits in `blobs/tmp/`.
@@ -257,17 +300,34 @@ impl BlobStore {
     /// Create the directory `dir` when it does not exist, and make it
     /// durable. Its parent must exist and be durable. A directory that
     /// exists is durable: `make_ready` and `recover` sync the ones that a
-    /// stopped process can leave. A directory that `Waiting::place`
-    /// created and has not made durable yet gets the sync of its parent
-    /// here too.
-    fn create_dir(&self, dir: &str) -> Result<()> {
+    /// stopped process can leave. A fresh level is the exception: another
+    /// placement created it and did not sync its parent, so the call syncs
+    /// the parent.
+    fn create_dir(&self, dir: &str) -> std::result::Result<(), Unplaced> {
         if !self.dir.exists(dir)? {
+            // The level is fresh from before its creation, so each
+            // placement that finds it syncs its parent.
+            self.waiting.lock_fresh().insert(dir.to_owned());
             create_new_dir(&*self.dir, dir)?;
-            self.dir.sync_dir_at(parent(dir))?;
-        } else if self.waiting.is_fresh(dir) {
-            self.dir.sync_dir_at(parent(dir))?;
+        } else if !self.waiting.is_fresh(dir) {
+            return Ok(());
         }
+        self.sync_placed(parent(dir))?;
+        self.waiting.lock_fresh().remove(dir);
         Ok(())
+    }
+
+    /// Sync the directory `dir` for the placement of a finish. Without a
+    /// free descriptor, the call does not open the directory, so the sync
+    /// does not start. The next commit that needs the directory syncs it.
+    fn sync_placed(&self, dir: &str) -> std::result::Result<(), Unplaced> {
+        self.dir.sync_dir_at(dir).map_err(|error| {
+            if no_descriptor(&error) {
+                error.into()
+            } else {
+                Unplaced::synced(error)
+            }
+        })
     }
 
     /// Return a new name for a temporary file in `blobs/tmp/`. The core
@@ -535,18 +595,26 @@ impl BlobStore {
     /// is renamed into its place, then it becomes read-only with the read
     /// bits of its oid directory, as ZODB gives them, then its directory
     /// is synced. So each blob file is durable when this returns.
+    ///
+    /// A step that fails ends the placement, and its files stay. Their
+    /// names hold `tid`, so the caller gives `tid` to no other commit after
+    /// a failure. A failed sync of the intent file halts the store too: some
+    /// filesystems sync `blobs/tmp/` with a new file in it.
     pub(crate) fn place(
         &self,
         tid: Tid,
         blobs: &mut BTreeMap<Oid, PendingBlob>,
-    ) -> Result<Option<String>> {
+    ) -> std::result::Result<Option<String>, Unplaced> {
         if blobs.is_empty() {
             return Ok(None);
         }
         let intent = intent_name(tid);
         let oids: Vec<Oid> = blobs.keys().copied().collect();
-        self.write_synced(&intent, &encode_intent_in(tid, &oids, &self.frames))?;
-        self.dir.sync_dir_at(TMP_DIR)?;
+        let mut file = self.dir.create_file(&intent)?;
+        file.write_all(&encode_intent_in(tid, &oids, &self.frames))?;
+        file.sync().map_err(Unplaced::synced)?;
+        drop(file);
+        self.sync_placed(TMP_DIR)?;
 
         for (&oid, blob) in blobs.iter_mut() {
             let dir = oid_dir(oid);
@@ -563,7 +631,7 @@ impl BlobStore {
             if !blob.linked {
                 self.dir.set_read_only(&name)?;
             }
-            self.dir.sync_dir_at(&dir)?;
+            self.sync_placed(&dir)?;
         }
         Ok(Some(intent))
     }
@@ -904,7 +972,7 @@ impl Waiting {
         format!("{TMP_DIR}/{n}.tmp")
     }
 
-    /// Tell if `dir` is a level that `place` created and has not made
+    /// Tell if `dir` is a level that a placement created and has not made
     /// durable yet.
     fn is_fresh(&self, dir: &str) -> bool {
         self.lock_fresh().contains(dir)
@@ -1001,9 +1069,11 @@ impl Waiting {
                     // until the sync below.
                     self.lock_fresh().insert(level.clone());
                     create_new_dir(&*self.dir, &level)?;
-                    dirs.insert(parent(&level).to_owned());
-                    created.push(level);
+                } else if !self.is_fresh(&level) {
+                    continue;
                 }
+                dirs.insert(parent(&level).to_owned());
+                created.push(level);
             }
             let name = blob_name(blob.oid, blob.tid);
             self.dir.rename(&blob.temp, &name)?;
@@ -1099,6 +1169,13 @@ fn create_new_dir(dir: &dyn Dir, name: &str) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         other => other,
     }
+}
+
+/// Tell if `error`, of the sync of a directory, says that the process or
+/// the system has no free descriptor. The open of the directory gives this
+/// error. fsync(2) opens no file, so it does not give it.
+fn no_descriptor(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(code) if code == libc::EMFILE || code == libc::ENFILE)
 }
 
 /// Tell if `error`, of a hard link, says that the filesystem cannot link

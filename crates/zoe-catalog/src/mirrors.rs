@@ -589,47 +589,10 @@ impl Mirrors {
         )
     }
 
-    /// Answers a plan as `query_typed` does, with the order clause `order`
-    /// that `decode_ordered` read.
-    #[allow(clippy::too_many_arguments)]
-    pub fn query_ordered(
-        &self,
-        catalog: u64,
-        tid: u64,
-        plan: &Plan,
-        columns: &Columns,
-        kinds: &[ClauseKind],
-        overlay: Option<&[(u64, Vec<u8>)]>,
-        order: Option<&Order>,
-    ) -> Result<Reply, Fallback> {
-        self.query_full(
-            catalog, tid, plan, columns, kinds, overlay, None, None, order,
-        )
-    }
-
-    /// Answers a plan as `query_ordered` does, with the text clause `text`
-    /// of ADR 0060, section 12, which `split_text` took out of the plan.
-    #[cfg(feature = "text")]
-    #[allow(clippy::too_many_arguments)]
-    pub fn query_with_text(
-        &self,
-        catalog: u64,
-        tid: u64,
-        plan: &Plan,
-        columns: &Columns,
-        kinds: &[ClauseKind],
-        overlay: Option<&[(u64, Vec<u8>)]>,
-        text: Option<&crate::text::TextClause>,
-        order: Option<&Order>,
-    ) -> Result<Reply, Fallback> {
-        self.query_full(
-            catalog, tid, plan, columns, kinds, overlay, text, None, order,
-        )
-    }
-
-    /// Answers a plan as `query_with_text` does, with the vector clause
-    /// `vector` of ADR 0073, section 6, which `split_vector` took out of the
-    /// plan.
+    /// Answers a plan as `query_typed` does, with three clauses that the
+    /// caller took out of it: the text clause `text` of ADR 0060, section
+    /// 12 (`split_text`), the vector clause `vector` of ADR 0073, section 6
+    /// (`split_vector`), and the order clause `order` (`decode_ordered`).
     #[cfg(feature = "vectors")]
     #[allow(clippy::too_many_arguments)]
     pub fn query_with_clauses(
@@ -986,12 +949,6 @@ impl Mirrors {
                 )),
             },
         )
-    }
-
-    /// Counts a query that the host of the mirrors refused before the
-    /// mirrors read it, with its reason.
-    pub fn count_fallback(&self, reason: Reason) {
-        self.shared.counters.python(reason, Duration::ZERO);
     }
 
     /// The state of the mirror of `catalog`, or `None` when the store has
