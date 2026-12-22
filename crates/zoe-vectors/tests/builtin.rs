@@ -705,6 +705,7 @@ impl Gate {
         });
         HolderHooks {
             before_graph: Some(hook),
+            ..HolderHooks::default()
         }
     }
 

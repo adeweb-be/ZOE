@@ -4,6 +4,7 @@
 
 #![allow(dead_code)]
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
@@ -17,14 +18,24 @@ pub fn fresh_dir(name: &str) -> TempDir {
     zoe_core::testing::fresh_dir(&format!("{}-{name}", env!("CARGO_CRATE_NAME")))
 }
 
+thread_local! {
+    /// True on a thread that a `CountingClock` started.
+    static STARTED: Cell<bool> = const { Cell::new(false) };
+}
+
 /// A clock of the system that counts the waiters that it gives and the
 /// waits on them. Each wait of the core gets its waiter from the clock of
 /// the store, so the counts tell when a vote waits.
+///
+/// The fold of the store waits between its slices, at a time that no test
+/// controls. So the clock does not count the waits of the threads that it
+/// starts.
 #[derive(Clone, Default)]
 pub struct CountingClock {
     /// The number of waiters that the clock gave.
     pub waiters: Arc<AtomicUsize>,
-    /// The number of waits on these waiters.
+    /// The number of waits on these waiters, without those of the threads
+    /// that the clock started.
     pub waits: Arc<AtomicUsize>,
 }
 
@@ -40,6 +51,14 @@ impl Clock for CountingClock {
             waits: Arc::clone(&self.waits),
         })
     }
+
+    fn spawn(&self, name: &str, work: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+        let work = move || {
+            STARTED.set(true);
+            work();
+        };
+        SystemClock.spawn(name, Box::new(work))
+    }
 }
 
 /// A waiter of `CountingClock`.
@@ -50,7 +69,9 @@ struct Counted {
 
 impl Waiter for Counted {
     fn wait(&self, timeout: Duration) {
-        self.waits.fetch_add(1, Ordering::SeqCst);
+        if !STARTED.get() {
+            self.waits.fetch_add(1, Ordering::SeqCst);
+        }
         self.inner.wait(timeout);
     }
 

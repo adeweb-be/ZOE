@@ -35,17 +35,27 @@ pub(super) struct Entry {
     /// for the tid of the commit. The drop of the entry removes those that
     /// `tpc_finish` did not take.
     pub(super) held: Mutex<HashMap<Oid, PathBuf>>,
+    /// True for a restore transaction with the status `"p"`: `tpc_finish`
+    /// raises the pack watermark to its tid.
+    pub(super) packed: bool,
 }
 
 impl Entry {
     /// Return a new entry of `transaction` with the transaction of the
-    /// core `txn` and the notes of its conflicts.
-    pub(super) fn new(transaction: Py<PyAny>, txn: SharedTxn, notes: Option<Mutex<Notes>>) -> Self {
+    /// core `txn` and the notes of its conflicts. `packed` tells if it
+    /// copies a transaction with the status `"p"`.
+    pub(super) fn new(
+        transaction: Py<PyAny>,
+        txn: SharedTxn,
+        notes: Option<Mutex<Notes>>,
+        packed: bool,
+    ) -> Self {
         Self {
             _transaction: transaction,
             txn: Mutex::new(Some(txn)),
             notes,
             held: Mutex::default(),
+            packed,
         }
     }
 
