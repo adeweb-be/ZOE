@@ -137,12 +137,22 @@ impl State {
         Ok(epoch)
     }
 
-    /// Keep `ready` as a spare, or remove its file when two spares wait.
+    /// Keep `ready` as a spare. When more than two spares wait, remove the
+    /// file of the lowest epoch.
+    ///
+    /// So a file with the greatest epoch stays in `wal/`, and the next open
+    /// gives a greater one to each new use. A removal has no sync, so a
+    /// power loss can bring the file back. The replay reads the uses in
+    /// epoch order: with a greater epoch, the old file would come after a
+    /// new use, and the open would fail.
     fn keep(&mut self, ready: Ready) {
-        if self.spares.len() < SPARES {
-            self.spares.push_back(ready);
-        } else {
-            self.doomed.push(ready.seg);
+        self.spares.push_back(ready);
+        if self.spares.len() > SPARES {
+            let epochs = self.spares.iter().map(|spare| spare.header.epoch);
+            let lowest = epochs.enumerate().min_by_key(|&(_, epoch)| epoch);
+            if let Some(spare) = lowest.and_then(|(at, _)| self.spares.remove(at)) {
+                self.doomed.push(spare.seg);
+            }
         }
     }
 }
@@ -619,5 +629,44 @@ impl Segments {
         state.spares = spares;
         drop(state);
         self.remove_doomed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use redb::backends::InMemoryBackend;
+
+    use super::*;
+
+    #[test]
+    fn the_spares_have_the_greatest_epochs_whatever_their_order() {
+        for order in [[1, 2, 3, 4], [4, 3, 2, 1], [2, 4, 1, 3]] {
+            let mut state = State {
+                next_number: 5,
+                max_epoch: 4,
+                current: None,
+                spares: VecDeque::new(),
+                used: VecDeque::new(),
+                doomed: Vec::new(),
+                growing: Vec::new(),
+                grow_waiters: Vec::new(),
+            };
+            for epoch in order {
+                let file = Box::new(InMemoryBackend::new());
+                state.keep(Ready {
+                    seg: Arc::new(Seg::new(epoch, file, 0)),
+                    header: SegmentHeader {
+                        state: SegmentState::InUse,
+                        epoch,
+                    },
+                });
+            }
+            let mut kept: Vec<u64> = state.spares.iter().map(|s| s.header.epoch).collect();
+            kept.sort_unstable();
+            assert_eq!(kept, [3, 4], "{order:?}");
+            let mut removed: Vec<u64> = state.doomed.iter().map(|seg| seg.number).collect();
+            removed.sort_unstable();
+            assert_eq!(removed, [1, 2], "{order:?}");
+        }
     }
 }
