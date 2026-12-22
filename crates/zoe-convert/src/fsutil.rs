@@ -3,7 +3,7 @@
 
 use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use zoe_core::Store;
 
@@ -72,6 +72,7 @@ pub(crate) fn exists(path: &Path) -> Result<bool, Error> {
 /// and its blob directory, and those of each base below a fork
 /// (`Store::directories`). Else fail with `InStore`. The check resolves the
 /// symbolic links of the part of each path that exists. It writes nothing.
+/// A path that does not resolve, such as a loop of links, fails with `Io`.
 pub fn outside_open_store(store: &Store, target: &Path) -> Result<(), Error> {
     outside(&store.directories(), target)
 }
@@ -90,7 +91,8 @@ pub fn outside_store(store: &Path, blob_dir: Option<&Path>, target: &Path) -> Re
 /// `store_blobs`, the blob directory of the store that a conversion writes,
 /// share no file: they are not one directory, and neither lies in the other.
 /// Else fail with `SharedBlobDir`. The check resolves the symbolic links of
-/// the part of each path that exists. It writes nothing.
+/// the part of each path that exists. It writes nothing. A path that does
+/// not resolve fails with `Io`, as in `outside_open_store`.
 ///
 /// The store and the `Data.fs` give their blob files the same names. So a
 /// conversion into a shared directory replaces the files of its source.
@@ -98,7 +100,7 @@ pub fn outside_store(store: &Path, blob_dir: Option<&Path>, target: &Path) -> Re
 /// for writes creates the store and recovers its blob directory, so a
 /// caller that opens the store makes the check first.
 pub fn separate_blob_dirs(blob_dir: &Path, store_blobs: &Path) -> Result<(), Error> {
-    let (source, target) = (resolved(blob_dir), resolved(store_blobs));
+    let (source, target) = (resolved(blob_dir)?, resolved(store_blobs)?);
     if source.starts_with(&target) || target.starts_with(&source) {
         return Err(Error::SharedBlobDir {
             path: blob_dir.to_owned(),
@@ -111,9 +113,9 @@ pub fn separate_blob_dirs(blob_dir: &Path, store_blobs: &Path) -> Result<(), Err
 /// Check that `target` is in none of the directories `folders`, else fail
 /// with `InStore`, which names the directory.
 fn outside(folders: &[PathBuf], target: &Path) -> Result<(), Error> {
-    let file = resolved(target);
+    let file = resolved(target)?;
     for folder in folders {
-        let folder = resolved(folder);
+        let folder = resolved(folder)?;
         if file.starts_with(&folder) {
             return Err(Error::InStore {
                 path: target.to_owned(),
@@ -124,26 +126,31 @@ fn outside(folders: &[PathBuf], target: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// Return `path` as an absolute path, with the symbolic links of its
-/// longest part that exists resolved, and the rest of the path after it.
-fn resolved(path: &Path) -> PathBuf {
-    let Ok(path) = std::path::absolute(path) else {
-        return path.to_path_buf();
-    };
-    let mut rest = Vec::new();
-    let mut part = path.as_path();
-    loop {
-        if let Ok(found) = fs::canonicalize(part) {
-            return rest.iter().rev().fold(found, |path, name| path.join(name));
+/// Return `path` as an absolute path, with no `..` and with no symbolic
+/// link in the part of it that exists. The call creates nothing.
+///
+/// The walk goes forward from the root. A `..` after a missing folder
+/// counts too: a caller that creates the folder can then follow the `..`. A
+/// part that does not resolve for another reason than a missing file fails
+/// with `Io`, because the place of the path is then not known.
+fn resolved(path: &Path) -> Result<PathBuf, Error> {
+    let failed = |source| io_error(path, source);
+    let mut found = PathBuf::new();
+    for part in std::path::absolute(path).map_err(failed)?.components() {
+        // `found` holds no link to a folder, so its parent is the folder
+        // that the `..` names.
+        if part == Component::ParentDir {
+            found.pop();
+            continue;
         }
-        match (part.parent(), part.file_name()) {
-            (Some(parent), Some(name)) => {
-                rest.push(name);
-                part = parent;
-            }
-            _ => return path.clone(),
+        found.push(part);
+        match fs::canonicalize(&found) {
+            Ok(real) => found = real,
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(failed(error)),
         }
     }
+    Ok(found)
 }
 
 /// Take an exclusive `flock` on `file`, which is open at `path`, without a
@@ -295,6 +302,115 @@ mod tests {
         for other in ["blobs2", "new"] {
             separate_blob_dirs(&blobs, &root.join(other)).unwrap();
             separate_blob_dirs(&root.join(other), &blobs).unwrap();
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_parent_step_does_not_lead_into_the_store() {
+        let root = fresh_dir("steps");
+        let (dir, blobs) = (root.join("store"), root.join("elsewhere"));
+        let options = zoe_core::Options {
+            blob_dir: Some(blobs.clone()),
+            ..zoe_core::Options::default()
+        };
+        let store = Store::open_with(&dir, options).unwrap();
+        // The parent of the target of the link is `deep`, not `root`.
+        fs::create_dir_all(&blobs).unwrap();
+        fs::create_dir_all(root.join("deep/folder")).unwrap();
+        symlink(root.join("deep/folder"), root.join("link")).unwrap();
+
+        // Each prefix leads to `root`.
+        for prefix in [
+            "missing/..",
+            "missing/new/../..",
+            "link/../..",
+            "missing/../link/../..",
+            "link/missing/../../..",
+        ] {
+            let prefix = root.join(prefix);
+            for folder in [&dir, &blobs] {
+                let name = folder.file_name().unwrap();
+                for target in [
+                    prefix.join(name),
+                    prefix.join(name).join("new"),
+                    prefix.join(name).join("new/.."),
+                ] {
+                    refused(&dir, Some(&blobs), &target, folder);
+                    let error = outside_open_store(&store, &target).unwrap_err();
+                    assert!(matches!(error, Error::InStore { .. }), "{error:?}");
+                }
+            }
+            for shared in ["elsewhere", "elsewhere/new", ""] {
+                let shared = prefix.join(shared);
+                for (source, target) in [(&blobs, &shared), (&shared, &blobs)] {
+                    let error = separate_blob_dirs(source, target).unwrap_err();
+                    assert!(matches!(error, Error::SharedBlobDir { .. }), "{error:?}");
+                }
+            }
+
+            // The same steps to a path beside the store.
+            let beside = prefix.join("new");
+            outside_store(&dir, Some(&blobs), &beside).unwrap();
+            outside_open_store(&store, &beside).unwrap();
+            separate_blob_dirs(&blobs, &beside).unwrap();
+            separate_blob_dirs(&beside, &blobs).unwrap();
+        }
+        // These paths are in `deep`, beside the store.
+        for beside in ["link/../store/new", "missing/../link/../elsewhere"] {
+            let beside = root.join(beside);
+            outside_store(&dir, Some(&blobs), &beside).unwrap();
+            outside_open_store(&store, &beside).unwrap();
+            separate_blob_dirs(&blobs, &beside).unwrap();
+        }
+        assert!(!root.join("missing").exists());
+        assert!(!root.join("deep/folder/missing").exists());
+        drop(store);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_path_resolves_from_the_root_and_from_the_current_directory() {
+        let current = fs::canonicalize(".").unwrap();
+        for (path, expected) in [
+            ("/", Path::new("/")),
+            ("/..", Path::new("/")),
+            ("/../zoe-missing/..", Path::new("/")),
+            (".", current.as_path()),
+            ("zoe-missing/..", current.as_path()),
+            (
+                "./zoe-missing/../zoe-new",
+                current.join("zoe-new").as_path(),
+            ),
+            ("..", current.parent().unwrap()),
+        ] {
+            assert_eq!(resolved(Path::new(path)).unwrap(), expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_path_that_does_not_resolve_is_refused() {
+        let root = fresh_dir("unresolved");
+        let store = root.join("store");
+        fs::create_dir(&store).unwrap();
+        fs::write(root.join("file"), b"bytes").unwrap();
+        symlink(root.join("loop"), root.join("loop")).unwrap();
+        for target in [
+            root.join("loop"),
+            root.join("loop/../new"),
+            root.join("file/new"),
+            PathBuf::new(),
+        ] {
+            for result in [
+                outside_store(&store, None, &target),
+                separate_blob_dirs(&target, &store),
+                separate_blob_dirs(&store, &target),
+            ] {
+                match result {
+                    Err(Error::Io { path, .. }) => assert_eq!(path, target),
+                    other => panic!("{target:?}: {other:?}"),
+                }
+            }
         }
         fs::remove_dir_all(&root).unwrap();
     }

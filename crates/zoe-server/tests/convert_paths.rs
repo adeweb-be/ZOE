@@ -12,6 +12,8 @@
 //!   of the `Data.fs`, that lies in it or that holds it. It makes no store.
 //! - Each refusal exits with 1, names both paths and changes no file, also
 //!   through a symbolic link, with a key and without one.
+//! - `--to-data-fs` refuses a path that leads into the store through a
+//!   missing folder and `..`, and does not create the folder.
 //! - Separate directories convert, also beside each other.
 
 use std::collections::BTreeMap;
@@ -145,6 +147,35 @@ fn a_conversion_to_a_data_fs_writes_nothing_in_the_directories_of_the_store() {
         assert_exit(&zoe(&args, env), 0, "convert beside the store");
         assert!(entries(&path) == before, "the store changed");
     }
+}
+
+#[test]
+fn a_conversion_to_a_data_fs_follows_a_parent_step_after_a_missing_folder() {
+    let root = fresh_dir("steps");
+    let (path, out, deep) = (root.join("zoe"), root.join("out"), root.join("deep"));
+    std::fs::create_dir(&out).unwrap();
+    std::fs::create_dir_all(deep.join("folder")).unwrap();
+    symlink(deep.join("folder"), root.join("link")).unwrap();
+    store(&path, None, &[]);
+
+    let folder = std::fs::canonicalize(&path).unwrap();
+    let (data_fs, blobs) = (out.join("Data.fs"), out.join("blobs"));
+    for steps in ["missing/..", "link/../..", "missing/../link/../.."] {
+        let inside = root.join(steps).join("zoe/blobs");
+        let args = convert("--to-data-fs", &data_fs, &inside, &path, None);
+        refused(&args, &[], [&inside, &folder], &root);
+        let inside = root.join(steps).join("zoe/Data.fs");
+        let args = convert("--to-data-fs", &inside, &blobs, &path, None);
+        refused(&args, &[], [&inside, &folder], &root);
+    }
+
+    // The same steps to a blob directory beside the store.
+    let before = entries(&path);
+    let beside = root.join("missing/../link/../../blobs");
+    let args = convert("--to-data-fs", &data_fs, &beside, &path, None);
+    assert_exit(&zoe(&args, &[]), 0, "convert beside the store");
+    assert!(root.join("blobs").is_dir());
+    assert!(entries(&path) == before, "the store changed");
 }
 
 #[test]
