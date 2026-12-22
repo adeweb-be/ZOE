@@ -28,9 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::Value as Json;
-use tantivy::directory::error::{
-    DeleteError, LockError, OpenDirectoryError, OpenReadError, OpenWriteError,
-};
+use tantivy::directory::error::{DeleteError, LockError, OpenReadError, OpenWriteError};
 use tantivy::directory::{
     Directory, DirectoryLock, FileHandle, Lock, MmapDirectory, WatchCallback, WatchHandle, WritePtr,
 };
@@ -401,14 +399,6 @@ impl Directory for ReadOnly {
     fn watch(&self, _callback: WatchCallback) -> tantivy::Result<WatchHandle> {
         Ok(WatchHandle::empty())
     }
-}
-
-/// Tell if `error` says that a directory does not exist.
-pub fn is_missing(error: &tantivy::TantivyError) -> bool {
-    matches!(
-        error,
-        tantivy::TantivyError::OpenDirectoryError(OpenDirectoryError::DoesNotExist(_))
-    )
 }
 
 /// The maps of the documents of a reader: the rid of each document of each

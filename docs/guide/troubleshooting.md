@@ -88,7 +88,7 @@ WARN the text index of 0x2a stops: No space left on device (os error 28); the ne
 WARN the vector index does not load: ...; the next try is in 2.0 s catalog="0x2a" index="SearchableText" model="..."
 ```
 
-**Cause.** The text index or a vector index of a catalog failed: a full disk, a read that failed, a Qdrant that does not answer. The searches that need it fail with `unavailable` until the index answers again. A vector index that logs `the vector index stops at its tid` still answers, more slowly after each commit. No data is lost: the store holds each text and each vector.
+**Cause.** The text index or a vector index of a catalog failed: a full disk, no free file descriptor, a read that failed, a Qdrant that does not answer. The searches that need it fail with `unavailable` until the index answers again. A vector index that logs `the vector index stops at its tid` still answers, more slowly after each commit. No data is lost: the store holds each text and each vector.
 
 **Fix.** Remove the cause, for example free space on the disk. No restart is necessary: the index tries again by itself, at the time that the line names. The wait doubles from 1 to 30 seconds after each failure, and is at least four times the time that the try took. The log then holds `answers again` or `steps again`. While it waits, the index holds no pack and keeps no memory for its search, except a vector index that stopped at its tid. When a pack ran meanwhile, the index builds again from the store.
 
@@ -159,14 +159,15 @@ zoe convert: var/export/Data.fs.lock: No such file or directory (os error 2)
 ### `zoe convert: ... the store holds ... of the classes of zoe.plone`
 
 ```text
-zoe convert: var/zoe: the store holds 1 record of the classes of zoe.plone. A client without zoedb loads them as broken objects, so a site of the copy cannot read the properties of its members and groups, or its workflow histories:
-  zoe.plone.history.WorkflowHistory: 1 record (0x000000000000002d)
-Import the profile zoe.plone:uninstall on each site of the store first: it gives the stock values back. Then pack the store with zoe pack, with its GC, at a time after the uninstall: the pack removes the records that no object references, such as those of a deleted member or of deleted content. Then convert. Or give --force (ZOE_FORCE) to convert anyway.
+zoe convert: var/zoe: the store holds 2 records of the classes of zoe.plone. A client without zoedb loads them as broken objects, so a site of the copy fails where it uses them:
+  zoe.plone.security.ZoeSecurityIndex: 1 record (0x0000000000000051): call zoe.plone.security.uninstall() in an instance that has the backend security
+  zoe.plone.history.WorkflowHistory: 1 record (0x000000000000002d): import the profile zoe.plone:uninstall on each site
+Do the step of each class first, in this order: it gives the stock values back. Then pack the store with zoe pack, with its GC, at a time after the last step: the pack removes the records that no object references, such as those of an index that a step replaced, of a deleted member or of deleted content. Then convert. Or give --force (ZOE_FORCE) to convert anyway.
 ```
 
 **Cause.** `--to-data-fs` found records of the classes of `zoe.plone`, which a client without `zoedb` loads as broken objects. A moved registry gives a message of the same kind, which names `move_back`.
 
-**Fix.** Follow the steps of [Uninstall](plone.md#uninstall): move each registry back, import the profile `zoe.plone:uninstall`, then pack the store with garbage collection. Or give `--force` when the copy does not need these data.
+**Fix.** Follow the steps of [Uninstall](plone.md#uninstall): move each registry back, do the step that the message names for each class, then pack the store with garbage collection. When the message still names an index after its step, the store holds the old record of the index: pack it. Or give `--force` when the copy does not need these data.
 
 ### `zoe restore`: the target holds a store
 
@@ -209,6 +210,16 @@ zoe serve: cannot listen on 127.0.0.1:8100: Address already in use (os error 98)
 **Cause.** Another process listens on the address of `--listen` or `--admin-listen`. The server creates no store and exits with 1.
 
 **Fix.** Stop the other process, or give another port. On a unix domain socket, the server removes a socket file on which no process accepts connections, and fails when a process accepts there.
+
+### `accept failed: Too many open files`
+
+```text
+WARN zoe_server::serve::failures: accept failed: Too many open files (os error 24) port="zeo" failures=9
+```
+
+**Cause.** The server reached its limit of open files. Each connection takes one descriptor, and a Zope process on the native client opens several. The new connections wait, and the server tries again after 1 second at most. A commit that must open a file, such as one with a blob, can fail at the limit.
+
+**Fix.** The server raises its soft limit to the hard limit at its start, and logs the result as `the limit of open files`. Raise the hard limit to 65,536 or more: `LimitNOFILE=` in the systemd unit, `minfds` in the section `[supervisord]` of supervisor (see [Deploy on a host](deploy-host.md#the-limit-of-open-files)), or the container runtime of the node (see [Deploy on Kubernetes](deploy-kubernetes.md#how-the-pod-runs)). Then restart the server. When the log also holds `too many connections that did not register`, look for the peers that connect and send nothing: limit the ZEO port to the hosts of the instances.
 
 ### The configuration file
 

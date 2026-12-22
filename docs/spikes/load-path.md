@@ -1,6 +1,6 @@
 # Finding: where a load spends its time between the ghost and the client cache
 
-Card ZOE-275, requirements N4 and F28. The harness is `bench/shootout/src/shootout/loadpath.py` (`just bench profile`), with `bench/plone/src/plonebench/loadpath.py` for the Plone requests. ZOE-273 (the native client prefetches the references of a record) and ZOE-274 (a path in Rust from the ghost to the client cache) read this finding.
+Card ZOE-275, requirements N4 and F28. The harness is `bench/shootout/src/shootout/loadpath.py` (`just bench profile`), with `bench/plone/src/plonebench/loadpath.py` for the Plone requests. `main` holds this harness at [`be0e4682`](https://github.com/adeweb-be/ZOE/tree/be0e4682). ZOE-273 (the native client prefetches the references of a record) and ZOE-274 (a path in Rust from the ghost to the client cache) read this finding.
 
 **Verdict.** On the native client, ZODB and its Python frames take most of a hit, and the server takes most of a miss.
 

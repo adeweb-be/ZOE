@@ -39,6 +39,7 @@
 //! socket, the accept loop and the count of the connections, and `mcp` the
 //! MCP listener.
 
+pub(crate) mod failures;
 mod listener;
 mod mask;
 mod mcp;
@@ -217,7 +218,7 @@ impl Server {
     /// handlers exist.
     pub(crate) fn start_with_signals(options: ServeOptions) -> Result<Self, Error> {
         options.check_storages()?;
-        let runtime = new_runtime()?;
+        let runtime = new_runtime(&options)?;
         let signals = Signals::handle(&runtime).map_err(Error::Runtime)?;
         mask::unblock_stop_signals().map_err(Error::Runtime)?;
         Self::start_on(runtime, Some(signals), options, |_, path, options| {
@@ -233,7 +234,7 @@ impl Server {
         open: impl FnMut(&str, &Path, Options) -> Result<Arc<Store>, Error>,
     ) -> Result<Self, Error> {
         options.check_storages()?;
-        Self::start_on(new_runtime()?, None, options, open)
+        Self::start_on(new_runtime(&options)?, None, options, open)
     }
 
     /// Start in `runtime`, with the signals that the server keeps for
@@ -710,11 +711,13 @@ fn qdrant(
     Ok(Some(client.externals()))
 }
 
-/// Build the multi-thread runtime of a server.
-fn new_runtime() -> Result<Runtime, Error> {
+/// Build the multi-thread runtime of a server with `options`. Its blocking
+/// pool has the threads that `protocol::blocking_threads` counts.
+fn new_runtime(options: &ServeOptions) -> Result<Runtime, Error> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("zoe-serve")
+        .max_blocking_threads(protocol::blocking_threads(options.pool_threads()))
         .build()
         .map_err(Error::Runtime)
 }

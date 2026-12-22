@@ -24,13 +24,15 @@ Tier 1 is one `zoe serve` as a StatefulSet with one replica, and one volume for 
 | `tier1/services.yaml` | the Service `zoe` on the ZEO port, and the headless Service `zoe-admin` on the admin port |
 | `tier1/servicemonitor.yaml` | the ServiceMonitor `zoe`, which scrapes `/metrics` on the admin port |
 | `tier1/poddisruptionbudget.yaml` | the PodDisruptionBudget `zoe` with `maxUnavailable: 0` |
+| `tier1/networkpolicy.yaml` | the NetworkPolicy `zoe`, which opens the ZEO port to every client and the admin port only to Prometheus and to the pods with the label `zoe.dev/admin: "true"` |
 
 Every object has the label `app.kubernetes.io/name: zoe`. Before you apply them, set:
 
 - the image of the StatefulSet, to the image that you built and pushed to your registry (see [Install](../docs/guide/install.md#push-the-image-to-your-registry)). The file names `ghcr.io/adeweb-be/zoe:latest`, which is not published yet;
 - the storage class of the volume claim template, to an SSD class of the cluster. The fsync latency of the class sets the write throughput: benchmark the class before you choose it;
 - the size of the volume claim and the resources of the container;
-- the labels of the ServiceMonitor that the `serviceMonitorSelector` of your Prometheus selects. The ServiceMonitor needs the CRDs of the Prometheus Operator; without them, do not apply `servicemonitor.yaml`.
+- the labels of the ServiceMonitor that the `serviceMonitorSelector` of your Prometheus selects. The ServiceMonitor needs the CRDs of the Prometheus Operator; without them, do not apply `servicemonitor.yaml`;
+- the source of Prometheus in the NetworkPolicy: the namespace of your Prometheus, `monitoring` in the file, and the labels of its pods. The policy needs a network plugin that enforces NetworkPolicy.
 
 Then apply the directory in a namespace:
 
@@ -50,6 +52,8 @@ The server is one static binary, with no Python on the host. Install it as `/usr
 
 - systemd: copy `systemd/zoe.service` to `/etc/systemd/system/`, then run `systemctl daemon-reload` and `systemctl enable --now zoe`. systemd creates `/var/lib/zoe` for the user `zoe`.
 - supervisor: create `/var/lib/zoe` and `/var/log/zoe`, owned by `zoe`, copy `supervisor/zoe.conf` into the include directory of supervisord, then run `supervisorctl update`.
+
+The server needs a hard limit of 65,536 open files or more, and raises its soft limit to it at its start. The systemd unit sets it. With supervisor, set `minfds` in the section `[supervisord]` of the main configuration file. In Tier 1, the container runtime of the node sets it.
 
 Both stop the server with SIGTERM and wait 45 seconds, above `shutdown-timeout`, before they send SIGKILL. Both restart the server when it fails; a stop on SIGTERM exits with 0, and is not a failure.
 
