@@ -70,6 +70,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tantivy::directory::error::{OpenDirectoryError, OpenReadError};
 use tantivy::{Index, IndexReader, IndexWriter, Searcher, TantivyError, Term};
+use zoe_core::worker::Retry;
 use zoe_core::{Flavour, Oid, PackCap, Store, TextChange, Tid, ZoeError};
 
 use crate::counts::TextCounts;
@@ -79,7 +80,6 @@ use crate::read::NAMESPACE as CATALOGS;
 use super::clause::{TextError, TextErrorKind};
 use super::index::{self, Analyzers, Fields, Maps, SegmentRids};
 use super::rebuild::Step;
-use super::retry::Retry;
 use super::settings::{CatalogSettings, Layout, NAMESPACE};
 
 /// The longest time that the writer holds a delta before a commit.

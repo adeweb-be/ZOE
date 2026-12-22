@@ -12,9 +12,13 @@
 //! of the cache of ZEO. A pool of `Pool::with_reconnect` connects again
 //! after a lost connection, and verifies its cache, as `ZEO.ClientStorage`
 //! does.
+//!
+//! [`admin`] is a blocking client of the admin port of `zoe serve`, apart
+//! from the ZEO client.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+pub mod admin;
 mod cache;
 mod client;
 mod endpoint;

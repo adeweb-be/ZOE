@@ -4,12 +4,12 @@ This directory holds the reference baseline: a harness that runs [zodbshootout](
 
 ## Run it
 
-`just bench` is the entry point. Run it inside `devenv shell`.
+`just bench` is the entry point. Run it inside `devenv shell`. A benchmark runs when a person starts it: CI runs none on a pull request.
 
 | Command | What it does |
 | --- | --- |
 | `just bench` | the full set against every storage; writes to `target/bench/results` |
-| `just bench run --quick` | the quick set, the regression gate of a pull request |
+| `just bench run --quick` | the quick set: two cells of the full set, with fewer samples |
 | `just bench run --storage zeo --quick` | one storage only |
 | `just bench native` | the phase 3 gate (ADR 0039): `zoe-native` against `zeo` in the 30 cells of the gate set, in about a minute; writes `target/bench/native/<started>.json` and prints the report (see [The gate](#the-gate)) |
 | `just bench native --cell threads:1:1024 --scenario read_warm` | a part of the phase 3 gate |
@@ -573,7 +573,7 @@ The page requests only cdnjs and its own files. A selector of the machine and of
 - **The native gate.** Each cell and scenario with `ratio`, `low`, `high` and `verdict` as the result holds them, and a dash for a result without them.
 - **The client benchmark.** Each row.
 - **The catalog.** Each scenario with its numbers, and one table for each list of cells of the scenario: the connections, the queries, the answered queries, p50, p99 and the longest latency of the answered queries, the answered queries per second, and the replies `f` and `e` by reason. The memory of `zoe serve` and the gauges of the mirror after each scenario.
-- **zodbshootout.** For each cell, `ops_per_second`, `p50_seconds` or `p99_seconds` of each scenario against the start of the run, over every run, with one line per storage. A point links to its commit. The quick cells are a subset of the full cells, so a regression gate can compare a quick run with the last ten full runs on the same machine.
+- **zodbshootout.** For each cell, `ops_per_second`, `p50_seconds` or `p99_seconds` of each scenario against the start of the run, over every run, with one line per storage. A point links to its commit. The quick cells are a subset of the full cells, so a person can compare a quick run with the full runs on the same machine.
 - **The method** of each document: the machine, Python, the software, the commit, for B5 the fixture with its object counts, the settings and the scenarios, and for the catalog the fixture with its counts, the settings, `zoe serve` and the scrapes of its metrics; and how to reproduce the results with `just bench showcase` and `just bench publish`.
 
 The page computes no number that a document does not hold, except the ratio of a number of a B5 step to the number of `zeo` in the same step. It rounds the numbers to three significant digits and scales their units. `bench/shootout/tests/test_dashboard.py` publishes the samples of `bench/shootout/tests/data/publish`, `bench/shootout/tests/data/catalog` and `bench/shootout/tests/data/dashboard` into an empty checkout, runs `data.js` under node, and compares its data with the documents. It also checks the requests and the dark mode of the page. A test cannot live in `dashboard/`, because `publish` copies each tracked file of that directory.
