@@ -1135,7 +1135,7 @@ The file ends in `.zoec`, so the native client never opens the file of a stock c
 
 A client that loses its listener closes every connection of its pool, and connects again in the background. A transaction that began before the loss never commits on a later connection. Before the client takes a server, it verifies its cache as ZEO does, and refuses a server that is behind it.
 
-A call runs again after a loss only when a second run does no harm. A read changes nothing. A second `new_oids` can waste oids, and never gives an oid twice. `lock_intent` takes locks on the server, so it runs again only while the client has no server. So does `loadBefore`: its acceptance test fixes that an error on a connected client raises at once. A step of a transaction never runs again. [A client without a server](../reference/python-api.md#a-client-without-a-server) lists the calls.
+A call runs again after a loss only when a second run does no harm. A read changes nothing. A second `new_oids` can waste oids, and a second `sequence_next` can skip a value: neither gives one twice. `lock_intent` takes locks on the server, so it runs again only while the client has no server. So does `loadBefore`: its acceptance test fixes that an error on a connected client raises at once. A step of a transaction never runs again. [A client without a server](../reference/python-api.md#a-client-without-a-server) lists the calls.
 
 The differences from the client of ZEO:
 
