@@ -432,7 +432,7 @@ def uninstall():
         if db is None:
             return
         for each in _databases(db):
-            _write_keys(each, set(), keep=False)
+            _write_keys(each, set())
 
 
 def _text_index_held():
@@ -442,7 +442,7 @@ def _text_index_held():
     # A closed database has no storage: no catalog of it is open.
     if db is None or getattr(db, "_mvcc_storage", None) is None:
         return None
-    for catalog in _catalogs(db, hidden=True):
+    for catalog in _catalogs(db, {}, hidden=True):
         for index in catalog.indexes.values():
             if _class_of(index) == _TEXT:
                 return f"the oid {catalog._p_oid.hex()}"
@@ -491,17 +491,19 @@ def register(db):
     database `db` and of its mounted databases, in the database of the
     catalog, and remove the keys of the catalogs that are gone. A key whose
     oid loads a catalog stays, also when the search does not find its
-    site."""
+    site. So does the key of a catalog that an error of the store hides."""
     found = {id(each): set() for each in _databases(db)}
+    unreached = {}
     try:
-        for catalog in _catalogs(db):
+        for catalog in _catalogs(db, unreached):
             jar = catalog._p_jar
             found.setdefault(id(jar.db()), set()).add(catalog._p_oid)
     except Exception:
         logger.exception("catalog mirror: the search of the sites failed")
         return
     for each in _databases(db):
-        _write_keys(each, found.get(id(each), set()), keep=True)
+        kept = {where for name, where in unreached if name == each.database_name}
+        _write_keys(each, found.get(id(each), set()), kept)
 
 
 def _databases(db):
@@ -522,11 +524,11 @@ def _databases(db):
     return out
 
 
-def _write_keys(db, oids, keep):
+def _write_keys(db, oids, kept=None):
     """Write the missing keys of the oids `oids` to the namespace of `db`
-    and remove the other keys, in a transaction of its own. With `keep`, a
-    key whose oid loads a catalog stays. An error of the storage changes no
-    key."""
+    and remove the other keys, in a transaction of its own. With the set
+    `kept`, a key whose oid is in it or loads a catalog stays. An error of
+    the storage changes no key."""
     manager = transaction.TransactionManager()
     connection = db.open(transaction_manager=manager)
     try:
@@ -536,8 +538,8 @@ def _write_keys(db, oids, keep):
         # key that another instance wrote.
         manager.begin()
         gone = present - oids
-        if keep:
-            gone = {oid for oid in gone if load_catalog(connection, oid) is None}
+        if kept is not None:
+            gone = {oid for oid in gone - kept if load_catalog(connection, oid) is None}
         missing = oids - present
         if not missing and not gone:
             return
@@ -556,11 +558,11 @@ def _write_keys(db, oids, keep):
         connection.close()
 
 
-def _catalogs(db, hidden=False):
+def _catalogs(db, unreached, hidden=False):
     """Yield the `Catalog` objects of the sites of the root database `db`
-    and of its mounted databases that `zoe.plone._sites` finds. With
-    `hidden`, yield also each registered catalog whose site does not
-    load."""
+    and of its mounted databases that `zoe.plone._sites` finds. Its dict
+    `unreached` gets what an error of the store hides. With `hidden`, yield
+    also each registered catalog whose site does not load."""
     from Acquisition import aq_base
     from Products.CMFCore.interfaces import ISiteRoot
 
@@ -568,7 +570,6 @@ def _catalogs(db, hidden=False):
     connection = db.open(transaction_manager=manager)
     try:
         seen = set()
-        unreached = {} if hidden else None
         for obj in candidates(connection.root()["Application"], unreached=unreached):
             if not ISiteRoot.providedBy(aq_base(obj)):
                 continue
@@ -581,8 +582,11 @@ def _catalogs(db, hidden=False):
                 continue
             seen.add(place)
             yield catalog
-        for name, oid in unreached or ():
-            catalog = load_catalog(connection.get_connection(name), oid)
+        for name, where in unreached if hidden else ():
+            # A mount point has a path, and no oid.
+            if not isinstance(where, bytes):
+                continue
+            catalog = load_catalog(connection.get_connection(name), where)
             if catalog is not None:
                 yield catalog
     finally:

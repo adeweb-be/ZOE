@@ -36,10 +36,12 @@ it calls `reindexObject` with every index of the catalog, so it does not
 set the modification date itself, deletes the key and commits.
 
 A key whose object is gone, is not at its path in the catalog, or is no
-content of a site, goes with a WARNING event. An error of the store on the
-way to the object or to a site does not tell that, so it is a failure. A
-failure leaves its key: the drain skips the key for a pause that doubles at
-each failure, up to `KEY_BACKOFF` seconds, so the keys after it do not
+content of a site, goes with a WARNING event. So does the key of an object
+without a UID: no catalog can hold it. An error of the store on the way to
+the object or to a site, or in the catalog of a site, does not tell that an
+object is in no site. When no other site holds the object, it is a failure.
+A failure leaves its key: the drain skips the key for a pause that doubles
+at each failure, up to `KEY_BACKOFF` seconds, so the keys after it do not
 wait. It logs the traceback of the first failure, then the count. Two
 instances that take one key reindex the object twice at worst. The drain
 never runs in the transaction of a request.
@@ -314,7 +316,8 @@ def _content(app, sites, jar, key):
     """Return the object of `key` in the connection `jar`, wrapped from
     `app`, and its site. Raise `_Skip` when the object is gone, is not at
     its path in the catalog, or is no content of a site. An error of the
-    store on the path goes to the caller."""
+    store in the catalog of a site or on the path goes to the caller when no
+    other site holds the object."""
     from Acquisition import aq_base
     from zExceptions import NotFound
 
@@ -328,28 +331,43 @@ def _content(app, sites, jar, key):
     except POSKeyError:
         raise _Skip("is gone") from None
     uid = getattr(obj, UID_ATTRIBUTE, None)
+    if not isinstance(uid, str) or getattr(obj, "reindexObject", None) is None:
+        # No catalog holds it, or nothing can reindex it.
+        raise _Skip("is no content of a site")
+
+    def held_by(site):
+        """Yield the object at each of its paths in the catalog of `site`."""
+        for brain in site.portal_catalog.unrestrictedSearchResults(UID=uid):
+            path = brain.getPath()
+            try:
+                found = app.unrestrictedTraverse(path)
+            except (TransientError, POSKeyError):
+                raise
+            except (KeyError, AttributeError, NotFound):
+                found = None
+            if found is None or aq_base(found) is not obj:
+                # The containers tell if the object is not there.
+                found = _held_object(app, path)
+            if found is not None and aq_base(found) is obj:
+                yield found, path
+
     moved = False
-    if isinstance(uid, str) and getattr(obj, "reindexObject", None) is not None:
-        for site in sites.values():
-            for brain in site.portal_catalog.unrestrictedSearchResults(UID=uid):
-                path = brain.getPath()
-                try:
-                    found = app.unrestrictedTraverse(path)
-                except (TransientError, POSKeyError):
-                    raise
-                except (KeyError, AttributeError, NotFound):
-                    found = None
-                if found is None or aq_base(found) is not obj:
-                    # The containers tell if the object is not there.
-                    found = _held_object(app, path)
-                if found is None or aq_base(found) is not obj:
-                    continue
+    failed = None
+    for site in sites.values():
+        try:
+            for found, path in held_by(site):
                 # Traversal finds an object by acquisition at a path that it
                 # left. The physical path tells.
-                if "/".join(found.getPhysicalPath()) != path:
-                    moved = True
-                    continue
-                return found, site
+                if "/".join(found.getPhysicalPath()) == path:
+                    return found, site
+                moved = True
+        except TransientError:
+            raise
+        except (POSKeyError, StorageError) as error:
+            # Another site can hold the object.
+            failed = error
+    if failed is not None:
+        raise failed
     if moved:
         raise _Skip("is not at its path in the catalog")
     raise _NoSite("is no content of a site")
@@ -367,10 +385,9 @@ class _Drain(threading.Thread):
         # `time.monotonic()`, or None before the first search.
         self._paths = []
         self._found = None
-        # Tell if the pass searched the sites.
+        # Tell if the pass searched the sites for a key.
         self._searched = False
-        # The errors of the store that can hide a site, from the last
-        # search and from the paths of the sites.
+        # The errors of the store that hide a site from the last search.
         self._unreached = {}
         # The failures of the keys, by the name of the database and the key:
         # the count and the time of the next try from `time.monotonic()`.
@@ -413,7 +430,6 @@ class _Drain(threading.Thread):
         if self._found is None or time.monotonic() - self._found > SITES_EVERY:
             self._paths = self._mark(stores)
             self._found = time.monotonic()
-            self._searched = True
         work = [(db, keys) for db in stores if (keys := self._scan(db))]
         if not work:
             return
@@ -423,7 +439,9 @@ class _Drain(threading.Thread):
             context = _Context()
             app = context.enter(connection)
             try:
-                sites = _sites_at(app, self._paths, self._unreached)
+                # A key in none of these sites starts a new search, which
+                # tells the errors.
+                sites = _sites_at(app, self._paths, {})
                 for db, keys in work:
                     _wait_for(db.storage, db.storage.kv_generation(NAMESPACE))
                     jar = connection.get_connection(db.database_name)
