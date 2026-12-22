@@ -4,10 +4,55 @@
 //! store and of the blob records, and `text` the keys and the payloads of
 //! the text deltas. This module is a red zone.
 //!
-//! Every record, every blob record, every transaction row, every sequence
-//! row, every row of a KV namespace, every text delta and every intent
-//! file is a frame: a 32-byte header, the typed-field slots, then the
-//! payload. The header fields are little-endian:
+//! Each key space is a table of the backend, except the intent files,
+//! which are files. A value with a tag is a frame. A key space without a
+//! tag is an index: its values are empty.
+//!
+//! | Key space | Tag | Key | Codec | Layout |
+//! | --- | --- | --- | --- | --- |
+//! | `records` | 1 | oid, tid | *z* | `record_key`; the payload is the pickle, empty for a deletion |
+//! | `blobs` | 2 | oid, tid | 0 | `blob` |
+//! | `txns` | 3 | tid | 0 | `txn_key`, `encode_txn` |
+//! | the intent files | 4 | tid | 0 | `blob` |
+//! | `sequences` | 5 | the name of the sequence | 0 | `encode_sequence` |
+//! | `vectors` | 6 | the key of the delta, the model, the number of the passage | 0 | `vectors` |
+//! | `kv_ephemeral` | 7 | the namespace, the key | 0 | `kv_key`, `encode_kv_ephemeral` |
+//! | `kv_durable` | 8 | the namespace, the key | 0 | `kv_key`, `encode_kv_generation` |
+//! | `text_deltas` | 9 | the catalog, the index, the rid, the tid | *z* | `text` |
+//! | `outbox` | 10 | the topic, the tid, the index in the transaction | *z* | `outbox` |
+//! | `outbox_consumers` | 11 | the topic, the consumer | 0 | `outbox` |
+//! | `derivations` | 12 | oid, tid, the kind, the name, the part | *z* | `outbox` |
+//! | `pack_window` | 13 | 0 for the header of a window, or the tag of the key space of the row; the pack tid; the key of the row | 0 | `window` |
+//! | `pack_marks` | 14 | oid, tid, the owner | 0 | `window` |
+//! | `pack_kept` | 15 | oid, tid | 0 | `window` |
+//! | `txn_oids` | none | tid, oid | | `txn_oid_key` |
+//! | `text_txn` | none | the tid, the key of the delta without its tid | | `text` |
+//! | `kv_expiry` | none | the expiry, the key of the ephemeral row | | `kv_expiry_key` |
+//!
+//! *z* is the codec of the setting `compression`, when it makes the
+//! payload smaller, else 0. The previous serial of a record is the tid of
+//! the previous record of the oid. That of a text delta is the tid of the
+//! previous delta of its catalog, index and rid. It is 0 when there is no
+//! previous one, and in every other frame.
+//!
+//! The versions of one object are one range of `records`, in the order of
+//! their tids, as in the history-preserving schema of RelStorage.
+//!
+//! The table `meta` has text keys. Its values are not frames and have no
+//! tag:
+//!
+//! | Row of `meta` | Value |
+//! | --- | --- |
+//! | `format` | `FORMAT_NAME` |
+//! | `last_tid` | the tid of the last commit in the tables; the log holds the commits after it |
+//! | `next_oid` | the next oid that no record in the tables uses |
+//! | `pack_watermark` | the tid of the last pack; no row before the first pack |
+//! | `object_count` | the number of oids with a record in the tables, a deletion included (ADR 0033) |
+//! | `encryption` | the wrapped data key, in an encrypted store only (`seal`) |
+//! | `fork_base`, `fork_tid`, `fork_base_txn`, `fork_branch`, `fork_base_blob_dir` | in a fork only (`fork`) |
+//!
+//! A frame is a 32-byte header, the typed-field slots, then the payload.
+//! The header fields are little-endian:
 //!
 //! | Offset | Size | Field |
 //! | --- | --- | --- |
@@ -41,9 +86,8 @@
 //!
 //! Keys are big-endian, so that the byte order of the keys is the numeric
 //! order of oids and tids. The numbers in the rows of `meta` are 8-byte
-//! big-endian values, as ZODB writes oids and tids. The row `object_count`
-//! of `meta` holds the number of distinct oids that have at least one
-//! record, a deletion included.
+//! big-endian values, as ZODB writes oids and tids. The numbers in the
+//! payloads are little-endian, except the oids of an intent file.
 //!
 //! The transaction index gives the oids of each transaction. It has one
 //! key for each record: the 16 bytes of `txn_oid_key`, the tid then the

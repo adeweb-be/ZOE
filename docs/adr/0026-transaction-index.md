@@ -8,7 +8,7 @@ F1 asks for `IStorageIteration`, and F10 for the iterator that backup, verificat
 
 ## Decision
 
-**The key space.** `txn_oids` is a redb table with one 16-byte key for each record, a deletion included: the tid, then the oid, each a big-endian `u64`. It is the `records` key with its halves swapped. So a range scan over one tid gives its oids in ascending order, and a scan over a tid range gives its transactions in tid order. The value is the unit type `()` of redb, with a fixed width of 0. The row: specification, "Storage core", "Data model".
+**The key space.** `txn_oids` is a redb table with one 16-byte key for each record, a deletion included: the tid, then the oid, each a big-endian `u64`. It is the `records` key with its halves swapped. So a range scan over one tid gives its oids in ascending order, and a scan over a tid range gives its transactions in tid order. The value is the unit type `()` of redb, with a fixed width of 0. The row: the module docs of `crates/zoe-core/src/format/mod.rs`.
 
 **Writes.** `WriteTxn::put_record` stages the record and its index key in one write transaction, for a commit and for a restore, so a crash leaves both or neither. A blob record has no key of its own: the record of the same `(oid, tid)` has it.
 

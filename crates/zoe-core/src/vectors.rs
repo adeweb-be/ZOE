@@ -349,6 +349,10 @@ pub(crate) fn f32_to_f16(value: f32) -> u16 {
 
 /// Return the components of `vector` in `encoding`. A value that is not
 /// finite in the encoding is `InvalidVector`.
+///
+/// The scale s of int8 is the largest absolute component. The stored value
+/// of a component x is x × 127 / s, rounded to the nearest integer, or 0
+/// when s is 0.
 fn encode_components(vector: &[f32], encoding: Encoding) -> Result<Components> {
     if !vector.iter().all(|value| value.is_finite()) {
         return Err(ZoeError::InvalidVector("a component is not finite"));
@@ -563,8 +567,9 @@ impl Store {
     ///
     /// A row that fails its checksum, a payload that does not decode, a
     /// value that is not finite, a missing number and a key out of its
-    /// range raise `CorruptVector`, never an absent vector. A bad index id
-    /// or model id is `InvalidVector`.
+    /// range raise `CorruptVector`, never an absent vector. An encoding, a
+    /// codec or a flag that format 6 does not declare is `Format`. A bad
+    /// index id or model id is `InvalidVector`.
     pub fn vectors(
         &self,
         catalog: Oid,
