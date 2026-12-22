@@ -164,9 +164,66 @@ A subclass of `StorageError`. The text index of a catalog cannot answer a text q
 | `ClientStorage.outbox_supported()` | Return `True` when the server accepted the extension `outbox`; `False` in the asyncio mode, whose outbox methods raise `Unsupported`. |
 | `ClientStorage.keep_revision`, `release_revision` | The native mode only: the marks of `zoe.Storage` through the extension `marks` of `zoe serve` (ADR 0066, section 7), with the same arguments. An owner that is not a str raises `TypeError` at the call; the other errors come at the vote, `ValueError` of a bad owner included. Without the extension, and in the asyncio mode, they raise `ZODB.POSException.Unsupported`. |
 | `Sequence(storage, name)` | A named counter of the store of a `ClientStorage`. `next()` returns the next value. Without the extension `sequences`, `next()` raises `Unsupported`. |
-| `EXTENSIONS` | The extensions that each connection declares: `sequences`, `lock_intent`, `kv`, and `trace_context` when the package `opentelemetry` is installed. The native client also declares `server_writes`. |
+| `EXTENSIONS` | The extensions that each connection declares: `sequences`, `lock_intent`, `kv`, and `trace_context` when the package `opentelemetry` is installed. The native client also declares `server_writes`, `catalog_query`, `text`, `derivations`, `outbox` and `marks`. |
 
 The native client speaks only the msgpack protocol `M5`. A stock ZEO server needs `msgpack true`. When the caller gives no `native` and the open with `wait` finds a stock ZEO server that speaks only `Z5`, the instance takes the asyncio client of ZEO and logs a warning.
+
+### The native client
+
+The native client takes the arguments of `ZEO.ClientStorage` with the meaning that ZEO gives them. These arguments have a rule of their own:
+
+| Argument | Default | Value |
+| --- | --- | --- |
+| `addr` | necessary | A `(host, port)` tuple, the path of a unix domain socket as a str, a port of `127.0.0.1` as an `int`, or a list of tuples and paths. An empty host is `127.0.0.1`. The client connects to all of them at once, keeps the first server that registers, and closes the other connections. |
+| `read_only_fallback` | `False` | With `True`, the client takes a writable server before a read-only one. It takes a read-only server only when every other address ended, so an address that never answers delays the open until the end of `wait_timeout`. On a read-only server, it tries a writable one every `disconnect_poll` seconds, and moves to the first one that registers. |
+| `wait` | `True` | With `True`, the open waits for a server and for the verification of the cache file. With `False`, it returns at once, and the client connects in the background. |
+| `wait_timeout` | `None`: 30 | The longest wait for a server, in seconds, at the open and before a call. |
+| `disconnect_poll` | `None`: 1 | The time between two attempts to connect again, in seconds. The first attempt comes at once after the loss. After the client refused a server that is behind it, the next attempt comes after 9 seconds, or after `disconnect_poll` when it is longer. A negative number raises `ValueError`. `<zoeclient>` has no key for it. |
+| `cache_size` | 20 MiB | The size of the client cache, in bytes. `0` turns the cache off. A size from 1 to 7 raises `ValueError`. |
+| `client`, `var` | `None` | With `client`, the client cache is the file `<client>-<storage>.zoec` in the directory `var`, the current directory by default, and a later open finds its entries. Without `client` and `cache`, the cache is in memory. |
+| `cache` | `None` | The path of the cache file, as a str. The end `.zec` becomes `.zoec`, and a path without either end gets `.zoec`. A cache object raises `Unsupported`. |
+| `ssl`, `ssl_server_hostname` | `None` | An `ssl` context raises `Unsupported`, because it does not give back its files. The TLS comes from the `<ssl>` section of `<zoeclient>` (see [zope.conf sections](zope-conf.md#ssl)). `ssl_server_hostname` wins over the `server-hostname` of that section. |
+| `blob_dir`, `shared_blob_dir` | `None`, `False` | The directory of the blobs. With `shared_blob_dir` false, it is a blob cache in the layout of ZEO: `loadBlob` downloads a blob that it does not hold, and `blob_cache_size` and `blob_cache_size_check` prune it as in ZEO. With `shared_blob_dir` true, the client and the server share it: `storeBlob` sends the name of the file, `loadBlob` raises `POSKeyError` when the file is not there, and `zoe serve` needs `--shared-blob-dir`. |
+| `client_label` | `None` | The name of the client in the log lines and the admin calls of `zoe serve`. Each connection sends it. |
+| `server_sync` | `False` | With `True`, `sync()` asks the server. |
+| `min_disconnect_poll`, `max_disconnect_poll`, `drop_cache_rather_verify`, `credentials`, `username`, `password`, `realm` | as in ZEO | They change nothing, as in ZEO 6. |
+
+These calls have a rule of their own:
+
+| Call | What it does |
+| --- | --- |
+| `tpc_begin` | Up to 64 transactions of a client run at once, each on a connection of its own. One more waits for a free connection. |
+| `tpc_vote` | Resolve the conflicts that the server lists with `tryToResolveConflict`, for at most nine rounds, and return the oids that the server or the client resolved, or `None`. A conflict that stays after the ninth round raises `ConflictError`. An error of the resolution raises as it is, and leaves the transaction to `tpc_abort`. |
+| `lastTransaction()` | Return the last tid whose invalidations the DB got, or whose `tpc_finish` ran its callback. |
+| `prefetch(oids, tid)` | Load into the client cache each oid that it does not hold for `tid`, and return before the replies. Without a cache, load nothing. |
+| `sync()` | Without `server_sync`, do nothing. With it, return when the DB got each commit that the server published before its reply. |
+| `new_addr(addr)` | Give the addresses of the next attempt to connect. The client keeps its server until it loses it. |
+| `len()`, `getSize()` | Return the number of objects and the size that the server sent last. |
+| `iterator()` | After the loss of the server, the next step of the iterator raises `ClientDisconnected`, and the next step of an iterator of the records of one transaction `KeyError`. |
+
+The errors:
+
+| Error | When |
+| --- | --- |
+| `ZEO.Exceptions.ClientDisconnected` | No server opened inside `wait_timeout`, or the client lost its server. A failed check of TLS and a server that does not speak `M5` count as failed connections. When the server speaks `Z5`, the text names `msgpack true` and `native=False`. |
+| `ZODB.POSException.Unsupported` | An `ssl` context, a `password-function`, a cache object, or a call whose extension the server did not accept. |
+| `ValueError` | The cache file is not a cache file of ZOE, and the open changes nothing in it. A file of TLS does not read, `authenticate` or the system has no CA certificate, or `check-hostname` has no name to check on a unix domain socket. The storage name has more than 256 bytes, with a cache file. |
+| `zc.lockfile.LockError` | Another open, in this process or another, holds the cache file. |
+| `RuntimeError` | A child of `os.fork()` calls a client of its parent. Open a client in each child. |
+
+The client logs the events of its connection as ZEO does, under the loggers `ZEO.ClientStorage` and `ZEO.asyncio.client`. A refused server and a dropped cache are critical. When the server does not keep the commits after the cache, the client notifies the event `StaleCache` of ZEO, then drops the cache. The logger `zoe.zeo` gets the fall back to the client of ZEO, the early locks that the server does not take, and the errors of the invalidations.
+
+#### A client without a server
+
+A load that the client cache answers needs no server. The other calls of the server wait for one, at most `wait_timeout` seconds, then raise `ClientDisconnected`. `tpc_begin`, `prefetch`, `sync` and the `next()` of a `Sequence` do not wait: they raise at once.
+
+A transaction that began before the loss raises `ClientDisconnected` at its next step, and leaves no lock on the server. A call outside a transaction that loses its server raises it too, or runs once more:
+
+| Call | The client has no server | The client already has a server again, as after the move from a read-only server to a writable one |
+| --- | --- | --- |
+| `load`, `loadSerial`, `new_oid`, `kv_get`, `kv_scan`, `kv_generation`, `catalog_query`, `derivation_put`, `derivation_get`, `derivation_list`, `derivation_delete`, `outbox_subscribe`, `outbox_read`, `outbox_acknowledge`, `outbox_unsubscribe` | waits for a server and runs once more | runs once more |
+| `loadBefore`, `text_query`, `text_info`, `derivation_drop`, `lock_intent` | waits for a server and runs once more | raises |
+| the others, such as `history`, `undoLog`, `pack` and `loadBlob` | raises | raises |
 
 ## `zoe.kv`
 

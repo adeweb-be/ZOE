@@ -94,7 +94,7 @@ The `embed-*` keys give the embedding provider of the store (ADR 0072). `zoe.Sto
 
 A client of a ZOE server: `zoe.zeo.ClientStorage`, a subclass of `ZEO.ClientStorage` (see [Python API](python-api.md)). It extends `<zeoclient>` of ZODB, so it takes every key of `<zeoclient>` with the same values. It declares the ZOE extensions to the server (see [Protocol](protocol.md)), and works as a `<zeoclient>` against a stock ZEO server. `prefetch-references`, `read-sets` and `read-sets-limit` have an environment twin, `ZOE_PREFETCH_REFERENCES`, `ZOE_READ_SETS` and `ZOE_READ_SETS_LIMIT`; the other keys have none, as `<zeoclient>` has none, `native-reader` included.
 
-The keys of `<zeoclient>`: `server` (one for each address), `storage`, `cache-size`, `name`, `client`, `var`, `min-disconnect-poll`, `max-disconnect-poll`, `wait`, `read-only`, `read-only-fallback`, `drop-cache-rather-verify`, `username`, `password`, `realm`, `blob-dir`, `shared-blob-dir`, `blob-cache-size`, `blob-cache-size-check` and `client-label`. The keys that `<zoeclient>` adds:
+The keys of `<zeoclient>`: `server` (one for each address), `storage`, `cache-size`, `name`, `client`, `var`, `min-disconnect-poll`, `max-disconnect-poll`, `wait`, `read-only`, `read-only-fallback`, `drop-cache-rather-verify`, `username`, `password`, `realm`, `blob-dir`, `shared-blob-dir`, `blob-cache-size`, `blob-cache-size-check` and `client-label`. `min-disconnect-poll`, `max-disconnect-poll`, `drop-cache-rather-verify`, `username`, `password` and `realm` change nothing, as in ZEO 6. `cache-size` is 20 MB by default, and `0` turns the client cache of the native client off. With `client`, that cache is the file `<client>-<storage>.zoec` in `var`, which one client at a time can open. [The native client](python-api.md#the-native-client) gives the rules of each value and the errors. The keys that `<zoeclient>` adds:
 
 | Key | Default | Value |
 | --- | --- | --- |
@@ -109,7 +109,7 @@ The keys of `<zeoclient>`: `server` (one for each address), `storage`, `cache-si
 
 ### `<ssl>`
 
-The TLS of a `<zoeclient>` section, with the keys of the `<ssl>` section of ZEO's `<clientstorage>`. The native client reads the files itself. ZEO's client gets the context that ZEO makes from them.
+The TLS of a `<zoeclient>` section, with the keys of the `<ssl>` section of ZEO's `<clientstorage>`. The native client reads the files itself, refuses a v1 certificate of the server, and never connects without TLS when a check fails. ZEO's client gets the context that ZEO makes from them.
 
 ZEO's component also declares a section type `ssl`, so ZConfig refuses a configuration that imports `zoe` and `ZEO` together. In such a configuration, use `<zoeclient>` with `native false` and this `<ssl>` section in place of `<clientstorage>`: it opens ZEO's client with the same TLS.
 
@@ -118,8 +118,8 @@ ZEO's component also declares a section type `ssl`, so ZConfig refuses a configu
 | `certificate` | necessary | The PEM file of the certificate of the client. It holds the private key too when `key` is not set. |
 | `key` | none | The PEM file of the private key of the certificate. |
 | `password-function` | none | The dotted name of a function that returns the password of the key. Only ZEO's client reads an encrypted key: the native client refuses this key. |
-| `authenticate` | the CA certificates of the system | The PEM file or the directory of the CA certificates that the certificate of the server must chain to. In a directory, the native client reads every file. Without this key, keep `check-hostname` true. |
-| `check-hostname` | `true` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If true, the certificate of the server must be valid for the name of the server. |
+| `authenticate` | the CA certificates of the system | The PEM file or the directory of the CA certificates that the certificate of the server must chain to. A certificate of the server that is itself one of these certificates is valid too, in its validity period. In a directory, the native client reads every file. For the CA certificates of the system, it reads `SSL_CERT_FILE` and `SSL_CERT_DIR` when one is set, else the default paths of OpenSSL. Without this key, keep `check-hostname` true. |
+| `check-hostname` | `true` | A boolean: `true`, `false`, `yes`, `no`, `on` or `off`. If true, the certificate of the server must be valid for the name of the server. On a unix domain socket, the native client then needs `server-hostname`. |
 | `server-hostname` | the host of the address | The name of the server for TLS. |
 
 ## `<zoe-server>`
