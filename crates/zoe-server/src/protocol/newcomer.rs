@@ -222,54 +222,17 @@ mod tests {
 
     use rmpv::Value;
     use tokio::io::{AsyncWriteExt, DuplexStream};
-    use tokio::sync::watch;
     use zoe_core::Store;
 
-    use super::super::testing::{Fresh, TIMEOUT, call_bytes, decode, fresh_dir, never_stops};
+    use super::super::testing::{
+        Clock, Fresh, TIMEOUT, call_bytes, decode, fresh_dir, never_stops,
+    };
     use super::super::{
         Close, Connection, NamedStorage, PROTOCOL, Pool, Queues, RUOK, Storages, frame,
         serve_newcomer,
     };
     use super::*;
     use crate::runtime::Tokio;
-
-    /// A runtime on tokio whose time moves only when the test moves it.
-    #[derive(Clone)]
-    struct Clock(Arc<watch::Sender<Duration>>);
-
-    impl Clock {
-        fn new() -> Self {
-            Self(Arc::new(watch::channel(Duration::from_secs(1_000)).0))
-        }
-
-        fn advance(&self, by: Duration) {
-            self.0.send_modify(|now| *now += by);
-        }
-    }
-
-    impl Runtime for Clock {
-        fn spawn(&self, task: BoxFuture<()>) {
-            Tokio.spawn(task);
-        }
-
-        fn spawn_blocking(&self, work: Box<dyn FnOnce() + Send>) {
-            Tokio.spawn_blocking(work);
-        }
-
-        fn sleep(&self, duration: Duration) -> BoxFuture<()> {
-            let until = self.now() + duration;
-            let mut time = self.0.subscribe();
-            Box::pin(async move {
-                if time.wait_for(|now| *now >= until).await.is_err() {
-                    std::future::pending::<()>().await;
-                }
-            })
-        }
-
-        fn now(&self) -> Duration {
-            *self.0.borrow()
-        }
-    }
 
     /// A connection to a server without an idle timeout, whose client end
     /// is in the hands of the test.

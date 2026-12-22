@@ -150,6 +150,8 @@
   "commit.loading": "Making the dry run.",
   "commit.changed": "Another transaction changed the object since the pane read it: the pane read {serial}, the current record is {current}. The commit will fail with a conflict. Close the dialog, then make the edit again on the new state.",
   "commit.noRecord": "none",
+  "commit.dangling": "The new record refers to objects that have no current record: {oids}. After the commit, Plone raises POSKeyError when it follows one of these references. The commit stays possible.",
+  "commit.danglingError": "The dry run cannot tell if the new record refers to objects that have no current record: {message}",
   "commit.bytes": "Bytes that change: {bytes}. Size of the new record: {size} bytes.",
   "commit.blob": "Size of the new blob file: {size} bytes.",
   "commit.catalogued": "catalogued",

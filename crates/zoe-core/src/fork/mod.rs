@@ -29,16 +29,17 @@
 //! id of the overlay. So each reader checks every frame of a fork with one
 //! branch id.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::hash::{BuildHasher, Hasher};
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
+use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::backend::{
     Back, Backend, BatchPlan, BeforeSync, BlobRecord, Bytes, DerivationWrite, Framed, NewPayload,
-    NewRecord, Record, RecordEncoding, RecordMeta, TxnIter, TxnMeta, TxnRecords, VectorWrite, Walk,
-    Windowed, WriteTxn,
+    NewRecord, Record, RecordEncoding, RecordMeta, Rows, TxnIter, TxnMeta, TxnRecords, VectorWrite,
+    Walk, Windowed, WriteTxn,
 };
 use crate::clock::Clock;
 use crate::commit::Observer;
@@ -238,7 +239,13 @@ impl ForkBackend {
     }
 
     fn base(&self) -> &dyn Backend {
-        &**self.base
+        &**self.opened_base()
+    }
+
+    fn opened_base(&self) -> &Opened {
+        #[cfg(test)]
+        tests::level_read();
+        &self.base
     }
 
     /// Return the bound of a read of the base: the tid after F. A read
@@ -292,6 +299,86 @@ impl ForkBackend {
             )));
         }
         Ok(())
+    }
+
+    /// Return the start of the first namespace of `flavour` that a level
+    /// holds a row of from `from` to `to`, and a key that names it. `from`
+    /// is before that start. A damaged key names no namespace: the call
+    /// gives the key itself.
+    ///
+    /// The call reads the own rows of each level of the chain, and checks
+    /// no generation: the overlay can hold a namespace that a base of the
+    /// chain does not read. `level_rows` makes the check for a namespace
+    /// that the overlay does not hold.
+    fn next_namespace(
+        &self,
+        flavour: Flavour,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+    ) -> Result<Option<(Bound<Bytes>, Bytes)>> {
+        let mut rows = self.overlay.kv_rows(flavour, from, to, 1)?;
+        let mut level = self.opened_base();
+        loop {
+            let own = level.overlay().unwrap_or(&**level);
+            rows.extend(own.kv_rows(flavour, from, to, 1)?);
+            match &level.fork {
+                Some(link) => level = &link.base,
+                None => break,
+            }
+        }
+        let first = rows.into_iter().map(|(key, _)| key).min();
+        Ok(first.map(|key| {
+            let start = match format::split_kv_key(&key) {
+                Some((name, _)) => format::kv_key(name, b""),
+                None => key,
+            };
+            (Included(start.clone()), start)
+        }))
+    }
+
+    /// Return the rows from `from` to `to`, at most `limit`, from the level
+    /// that holds the namespace of `key`. The range is inside that
+    /// namespace. A damaged `key` names no namespace: each level gives its
+    /// row.
+    ///
+    /// The reads take no lock of the store, so a commit can come between
+    /// two of them. The overlay never loses a namespace, so the call first
+    /// asks if the overlay holds it, then reads the rows. The rows of the
+    /// base are then the rows of the fork at the time of the question. The
+    /// generation of a durable namespace, read after its rows, tells if
+    /// they are its rows at F.
+    fn level_rows(
+        &self,
+        flavour: Flavour,
+        key: &[u8],
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        let name = format::split_kv_key(key).map(|(name, _)| name);
+        let owns = || name.map_or(Ok(false), |name| self.owns(flavour, name));
+        if owns()? {
+            return self.overlay.kv_rows(flavour, from, to, limit);
+        }
+        let mut rows = self.base().kv_rows(flavour, from, to, limit)?;
+        if let Some(name) = name.filter(|_| flavour == Flavour::Durable) {
+            self.check_generation(name)?;
+        }
+        for (key, frame) in &mut rows {
+            *frame = self.relabel(flavour.space(), key, std::mem::take(frame));
+        }
+        // An overlay that lost its generation row or its marker, or that
+        // took a restore of durable rows without one, holds rows of a
+        // namespace that it does not hold. A scan gives them too, so
+        // `verify_kv` reports them. Rows of a first write that commits now
+        // are not such rows: the overlay then holds the namespace.
+        let stray = self.overlay.kv_rows(flavour, from, to, limit)?;
+        if !stray.is_empty() && !owns()? {
+            rows.splice(0..0, stray);
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            rows.truncate(limit);
+        }
+        Ok(rows)
     }
 
     /// Return the first oid at or after `from` that has a record at or
@@ -371,58 +458,125 @@ impl ForkBackend {
         }
     }
 
-    /// Tell if a part of a value of the base, under `key`, reads through
-    /// the fork: its record is at or before F, and the overlay holds no
-    /// value under the key of the value. `held` keeps the answer of the
-    /// overlay for each value. A key that does not parse reads, so the
+    /// Return the rows from `from` to `to` of `derivations` or of `vectors`,
+    /// at most `limit`, in the order of the keys, or in the reverse order
+    /// with `reverse`. The last 4 bytes of a key are the number of a part,
+    /// and the bytes before them name its value: a value of a derivation,
+    /// or the vectors of a delta and a model. A value of the overlay hides
+    /// the value of the base with that name. A value of the base after F
+    /// never reads.
+    ///
+    /// `read` reads the rows of one level in one snapshot. `tid_of` gives
+    /// the tid in a key. A key of the base that gives none stays, so the
     /// reader reports it.
-    fn falls_through(&self, key: &[u8], held: &mut HashMap<Bytes, bool>) -> Result<bool> {
-        let Some(parsed) = outbox::split_derivation_key(key) else {
-            return Ok(true);
+    ///
+    /// The reads take no lock of the store, so a write can come between two
+    /// of them. A put and a removal are each one backend write, and both can
+    /// change the level that holds a value. So the call reads the base
+    /// first, then the overlay, and one snapshot of the overlay both tells
+    /// that it holds a value and gives its rows. After a put, that snapshot
+    /// has the whole new value. After a removal it has no row, and the rows
+    /// of the base are the value.
+    ///
+    /// The call never reads again when a level changed. Each pass starts
+    /// after the last key of the pass before it. A pass reads at most
+    /// `limit` rows of each level, and the rows of the overlay for a value
+    /// that an end of the pass cuts. Without a limit there is one pass. With
+    /// a limit, a value that two passes cut can come from two snapshots.
+    fn part_rows(
+        &self,
+        space: KeySpace,
+        range: (Bound<&[u8]>, Bound<&[u8]>),
+        reverse: bool,
+        limit: usize,
+        read: impl Fn(&dyn Backend, Bound<&[u8]>, Bound<&[u8]>, usize) -> Result<Rows>,
+        tid_of: impl Fn(&[u8]) -> Option<Tid>,
+    ) -> Result<Rows> {
+        // Tell if a scan that ended at the key `end` read `key`.
+        let reached = |end: &Option<Bytes>, key: &[u8]| match end.as_deref() {
+            Some(end) if reverse => key >= end,
+            Some(end) => key <= end,
+            None => true,
         };
-        if parsed.tid > self.tid {
-            return Ok(false);
-        }
-        let value = &key[..key.len() - 4];
-        if let Some(&found) = held.get(value) {
-            return Ok(!found);
-        }
-        let (start, end) = (part_key(value, 0), part_key(value, u32::MAX));
-        let found = !self
-            .overlay
-            .derivation_rows(Included(&start), Included(&end), false, 1)?
-            .is_empty();
-        held.insert(value.to_vec(), found);
-        Ok(!found)
-    }
+        let mut out = Rows::new();
+        let (mut from, mut to) = (to_owned(range.0), to_owned(range.1));
+        while out.len() < limit {
+            let left = limit - out.len();
+            let range = (as_slice(&from), as_slice(&to));
+            let base = read(self.base(), range.0, range.1, left)?;
+            #[cfg(test)]
+            tests::level_read();
+            let overlay = read(&*self.overlay, range.0, range.1, left)?;
+            // A full page holds every row of the range up to its last key.
+            // So the merge is whole up to the first of these keys.
+            let last = |rows: &Rows| match rows.last() {
+                Some((key, _)) if rows.len() == left => Some(key.clone()),
+                _ => None,
+            };
+            let overlay_end = last(&overlay);
+            let end = match (last(&base), overlay_end.clone()) {
+                (Some(a), Some(b)) => Some(if reverse { a.max(b) } else { a.min(b) }),
+                (a, b) => a.or(b),
+            };
 
-    /// Tell if the row of `vectors` of the base under `key` falls through
-    /// the fork: its delta is at or before F, and the overlay holds no row
-    /// of its delta and its model. `held` keeps the answer for each delta
-    /// and model. A key that does not parse falls through, so the reader
-    /// reports it.
-    fn vector_falls_through(&self, key: &[u8], held: &mut HashMap<Bytes, bool>) -> Result<bool> {
-        let Some(parsed) = format::vectors::split_key(key) else {
-            return Ok(true);
-        };
-        if parsed.tid > self.tid {
-            return Ok(false);
+            let held: HashSet<&[u8]> = overlay.iter().map(|(key, _)| value_of(key)).collect();
+            let mut rows = Rows::new();
+            // The value of the last row of the base, and if it reads.
+            let mut value: (Bytes, bool) = (Bytes::new(), false);
+            for (key, frame) in base {
+                if !reached(&end, &key) {
+                    break;
+                }
+                let reads = match tid_of(&key) {
+                    None => true,
+                    Some(tid) if tid > self.tid => false,
+                    Some(_) if value.0 == value_of(&key) => value.1,
+                    Some(_) => {
+                        let name = value_of(&key);
+                        let (first, last) = (part_key(name, 0), part_key(name, u32::MAX));
+                        let whole = [&first, &last].into_iter().all(|part| {
+                            range.contains(part.as_slice()) && reached(&overlay_end, part)
+                        });
+                        let reads = if held.contains(name) {
+                            false
+                        } else if whole {
+                            true
+                        } else {
+                            // The page of the overlay does not tell if it
+                            // holds a value that the page cuts.
+                            #[cfg(test)]
+                            tests::level_read();
+                            let (first, last) = (Included(&first[..]), Included(&last[..]));
+                            let mut parts = read(&*self.overlay, first, last, usize::MAX)?;
+                            let reads = parts.is_empty();
+                            parts.retain(|(key, _)| range.contains(key.as_slice()));
+                            rows.append(&mut parts);
+                            reads
+                        };
+                        value = (name.to_vec(), reads);
+                        reads
+                    }
+                };
+                if reads {
+                    let frame = self.relabel(space, &key, frame);
+                    rows.push((key, frame));
+                }
+            }
+            rows.extend(overlay);
+            rows.retain(|(key, _)| reached(&end, key));
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            if reverse {
+                rows.reverse();
+            }
+            rows.truncate(left);
+            out.append(&mut rows);
+            match end {
+                Some(end) if reverse => to = Excluded(end),
+                Some(end) => from = Excluded(end),
+                None => break,
+            }
         }
-        let prefix = &key[..key.len() - 4];
-        if let Some(&found) = held.get(prefix) {
-            return Ok(!found);
-        }
-        let end = crate::vectors::after(prefix);
-        let found = !self
-            .overlay
-            .vector_rows(
-                Included(prefix),
-                end.as_deref().map_or(Unbounded, Excluded),
-                1,
-            )?
-            .is_empty();
-        held.insert(prefix.to_vec(), found);
-        Ok(!found)
+        Ok(out)
     }
 
     /// Return the key without the number of the part of each value of
@@ -471,6 +625,12 @@ impl ForkBackend {
             }
         }
     }
+}
+
+/// Return `key`, a key of `derivations` or of `vectors`, without the number
+/// of its part.
+fn value_of(key: &[u8]) -> &[u8] {
+    &key[..key.len().saturating_sub(4)]
 }
 
 /// Return the key of the part `part` of the value whose key without the
@@ -1059,13 +1219,11 @@ impl Backend for ForkBackend {
         if self.owns(flavour, name)? {
             return self.overlay.kv_row(flavour, row);
         }
+        let frame = self.base().kv_row(flavour, row)?;
         if flavour == Flavour::Durable {
             self.check_generation(name)?;
         }
-        Ok(self
-            .base()
-            .kv_row(flavour, row)?
-            .map(|frame| self.relabel(flavour.space(), row, frame)))
+        Ok(frame.map(|frame| self.relabel(flavour.space(), row, frame)))
     }
 
     fn kv_rows(
@@ -1075,77 +1233,59 @@ impl Backend for ForkBackend {
         to: Bound<&[u8]>,
         limit: usize,
     ) -> Result<Vec<(Bytes, Bytes)>> {
-        // The overlay holds only the namespaces that it owns, whole. The
-        // base gives the rows of the other namespaces.
         let mut out = Vec::new();
-        let mut overlay: VecDeque<(Bytes, Bytes)> = VecDeque::new();
-        let mut base: VecDeque<(Bytes, Bytes)> = VecDeque::new();
-        let (mut overlay_from, mut base_from) = (to_owned(from), to_owned(from));
-        let (mut overlay_done, mut base_done) = (false, false);
-        // Whether the overlay owns each namespace that the base gave.
-        let mut owned: BTreeMap<Vec<u8>, bool> = BTreeMap::new();
-        while out.len() < limit {
-            if overlay.is_empty() && !overlay_done {
-                let rows = self
-                    .overlay
-                    .kv_rows(flavour, as_slice(&overlay_from), to, limit)?;
-                overlay_done = rows.len() < limit;
-                if let Some((last, _)) = rows.last() {
-                    overlay_from = Excluded(last.clone());
-                }
-                overlay.extend(rows);
+        if limit == 0 {
+            return Ok(out);
+        }
+        // The start of a pass, and a key that names its namespace. A key
+        // that starts the range names one, also when the namespace has no
+        // row in the range.
+        let mut pass = match from {
+            Included(key) | Excluded(key) if format::split_kv_key(key).is_some() => {
+                Some((to_owned(from), key.to_vec()))
             }
-            if base.is_empty() && !base_done {
-                let rows = self
-                    .base()
-                    .kv_rows(flavour, as_slice(&base_from), to, limit)?;
-                base_done = rows.len() < limit;
-                if let Some((last, _)) = rows.last() {
-                    base_from = Excluded(last.clone());
-                }
-                for (row, bytes) in rows {
-                    let name = format::split_kv_key(&row).map(|(name, _)| name.to_vec());
-                    let own = match &name {
-                        None => false,
-                        Some(name) => match owned.get(name) {
-                            Some(&own) => own,
-                            None => {
-                                let own = self.owns(flavour, name)?;
-                                if !own && flavour == Flavour::Durable {
-                                    self.check_generation(name)?;
-                                }
-                                owned.insert(name.clone(), own);
-                                own
-                            }
-                        },
-                    };
-                    if !own {
-                        let bytes = self.relabel(flavour.space(), &row, bytes);
-                        base.push_back((row, bytes));
-                    }
-                }
-                if base.is_empty() && !base_done {
-                    continue;
-                }
-            }
-            let take_overlay = match (overlay.front(), base.front()) {
-                (Some(o), Some(b)) => o.0 <= b.0,
-                (Some(_), None) => true,
-                (None, Some(_)) => false,
-                (None, None) => break,
+            _ => self.next_namespace(flavour, from, to)?,
+        };
+        // Each pass reads the rows of one namespace, from one level.
+        while let Some((from, key)) = pass {
+            let end = match format::split_kv_key(&key) {
+                Some((name, _)) => kv::namespace_end(name),
+                // The pass reads a damaged key alone.
+                None => Excluded([&key[..], &[0]].concat()),
             };
-            let next = if take_overlay {
-                overlay.pop_front()
-            } else {
-                base.pop_front()
+            // The end of the pass, when the range goes on after it.
+            let next = match (end, to) {
+                (Excluded(end), Included(to)) if end.as_slice() <= to => Some(end),
+                (Excluded(end), Excluded(to)) if end.as_slice() < to => Some(end),
+                (Excluded(end), Unbounded) => Some(end),
+                _ => None,
             };
-            out.extend(next);
+            let stop = next.as_deref().map_or(to, Excluded);
+            let left = limit - out.len();
+            out.extend(self.level_rows(flavour, &key, as_slice(&from), stop, left)?);
+            pass = match next {
+                Some(next) if out.len() < limit => {
+                    self.next_namespace(flavour, Included(&next), to)?
+                }
+                _ => None,
+            };
         }
         Ok(out)
     }
 
+    /// The level that holds the namespace of the row answers. The overlay
+    /// also answers for a namespace that it does not hold: a scan gives the
+    /// rows that it has of one (`level_rows`).
     fn kv_expiry_has(&self, key: &[u8]) -> Result<bool> {
-        Ok(self.overlay.kv_expiry_has(key)? || self.base().kv_expiry_has(key)?)
+        let owns =
+            match format::split_kv_expiry_key(key).and_then(|(_, row)| format::split_kv_key(row)) {
+                Some((name, _)) => self.owns(Flavour::Ephemeral, name)?,
+                None => false,
+            };
+        if !owns && self.base().kv_expiry_has(key)? {
+            return Ok(true);
+        }
+        self.overlay.kv_expiry_has(key)
     }
 
     fn has_kv(&self, flavour: Flavour) -> Result<bool> {
@@ -1309,67 +1449,14 @@ impl Backend for ForkBackend {
         reverse: bool,
         limit: usize,
     ) -> Result<Vec<(Bytes, Bytes)>> {
-        let mut out = Vec::new();
-        let mut overlay: VecDeque<(Bytes, Bytes)> = VecDeque::new();
-        let mut base: VecDeque<(Bytes, Bytes)> = VecDeque::new();
-        let mut overlay_range = (to_owned(from), to_owned(to));
-        let mut base_range = (to_owned(from), to_owned(to));
-        let (mut overlay_done, mut base_done) = (limit == 0, limit == 0);
-        let mut held: HashMap<Bytes, bool> = HashMap::new();
-        // Each read moves its range past the last key that it gave: the
-        // start of a forward scan, the end of a reverse scan.
-        let next = |range: &mut (Bound<Vec<u8>>, Bound<Vec<u8>>), last: &[u8]| {
-            if reverse {
-                range.1 = Excluded(last.to_vec());
-            } else {
-                range.0 = Excluded(last.to_vec());
-            }
-        };
-        while out.len() < limit {
-            if overlay.is_empty() && !overlay_done {
-                let (start, end) = &overlay_range;
-                let rows =
-                    self.overlay
-                        .derivation_rows(as_slice(start), as_slice(end), reverse, limit)?;
-                overlay_done = rows.len() < limit;
-                if let Some((last, _)) = rows.last() {
-                    next(&mut overlay_range, last);
-                }
-                overlay.extend(rows);
-            }
-            if base.is_empty() && !base_done {
-                let (start, end) = &base_range;
-                let rows =
-                    self.base()
-                        .derivation_rows(as_slice(start), as_slice(end), reverse, limit)?;
-                base_done = rows.len() < limit;
-                if let Some((last, _)) = rows.last() {
-                    next(&mut base_range, last);
-                }
-                for (key, frame) in rows {
-                    if self.falls_through(&key, &mut held)? {
-                        let frame = self.relabel(KeySpace::Derivations, &key, frame);
-                        base.push_back((key, frame));
-                    }
-                }
-                if base.is_empty() && !base_done {
-                    continue;
-                }
-            }
-            let take_overlay = match (overlay.front(), base.front()) {
-                (Some(o), Some(b)) => (o.0 <= b.0) != reverse,
-                (Some(_), None) => true,
-                (None, Some(_)) => false,
-                (None, None) => break,
-            };
-            let row = if take_overlay {
-                overlay.pop_front()
-            } else {
-                base.pop_front()
-            };
-            out.extend(row);
-        }
-        Ok(out)
+        self.part_rows(
+            KeySpace::Derivations,
+            (from, to),
+            reverse,
+            limit,
+            |level, from, to, limit| level.derivation_rows(from, to, reverse, limit),
+            |key| outbox::split_derivation_key(key).map(|parsed| parsed.tid),
+        )
     }
 
     /// The table of the overlay: a fork that took no put has none, also
@@ -1408,33 +1495,14 @@ impl Backend for ForkBackend {
         to: Bound<&[u8]>,
         limit: usize,
     ) -> Result<Vec<(Bytes, Bytes)>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let mut rows: Vec<(Bytes, Bytes)> = Vec::new();
-        let mut held: HashMap<Bytes, bool> = HashMap::new();
-        let mut at = to_owned(from);
-        while rows.len() < limit {
-            let page = self.base().vector_rows(as_slice(&at), to, limit)?;
-            let full = page.len() == limit;
-            let Some((last, _)) = page.last() else {
-                break;
-            };
-            at = Excluded(last.clone());
-            for (key, frame) in page {
-                if self.vector_falls_through(&key, &mut held)? {
-                    let frame = self.relabel(KeySpace::Vectors, &key, frame);
-                    rows.push((key, frame));
-                }
-            }
-            if !full {
-                break;
-            }
-        }
-        rows.extend(self.overlay.vector_rows(from, to, limit)?);
-        rows.sort_by(|a, b| a.0.cmp(&b.0));
-        rows.truncate(limit);
-        Ok(rows)
+        self.part_rows(
+            KeySpace::Vectors,
+            (from, to),
+            false,
+            limit,
+            |level, from, to, limit| level.vector_rows(from, to, limit),
+            |key| format::vectors::split_key(key).map(|parsed| parsed.tid),
+        )
     }
 
     fn has_vectors(&self) -> Result<bool> {
@@ -1672,10 +1740,13 @@ pub(crate) fn new_branch(taken: &[u32]) -> u32 {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::time::Duration;
 
     use super::*;
     use crate::clock::SystemClock;
+    use crate::format::vectors::Encoding;
     use crate::store::Options;
+    use crate::vectors::Passage;
     use crate::vfs::MemVfs;
 
     thread_local! {
@@ -1688,6 +1759,45 @@ mod tests {
     pub(super) fn page_copied() {
         if let Some(hook) = PAGE_COPIED.take() {
             hook();
+        }
+    }
+
+    type Hook = Box<dyn FnOnce()>;
+
+    thread_local! {
+        /// A function that a read of a level calls, and the number of these
+        /// reads that this thread makes before that read.
+        static LEVEL_READ: RefCell<Option<(usize, Hook)>> = const { RefCell::new(None) };
+    }
+
+    /// Call the function that a test set for this read of a level. A fork
+    /// calls this before each read of its base, and before each read of its
+    /// overlay in `part_rows`.
+    pub(super) fn level_read() {
+        let due = LEVEL_READ.with_borrow_mut(|next| match next {
+            Some((0, _)) => next.take(),
+            Some((left, _)) => {
+                *left -= 1;
+                None
+            }
+            None => None,
+        });
+        if let Some((_, hook)) = due {
+            hook();
+        }
+    }
+
+    /// Call `case` once for each read of a level that it makes (`level_read`).
+    /// `case` gives a function to its argument, then reads. The function runs
+    /// before the first of these reads in the first call, before the second
+    /// one in the second call, and so on.
+    fn at_each_level_read(case: impl Fn(&dyn Fn(Hook))) {
+        for n in 0.. {
+            case(&|hook| LEVEL_READ.set(Some((n, hook))));
+            if LEVEL_READ.take().is_some() {
+                assert!(n > 0, "the case reads no level");
+                return;
+            }
         }
     }
 
@@ -1737,5 +1847,371 @@ mod tests {
         assert!(rows.is_empty(), "the overlay holds a row of the copy");
         let read = store.kv_get(Flavour::Durable, NAME, &key(COPY_CHUNK));
         assert!(matches!(read, Err(ZoeError::Fork(_))), "{read:?}");
+    }
+
+    fn store() -> Arc<Store> {
+        Arc::new(Store::open_vfs(MemVfs::new()).unwrap())
+    }
+
+    fn fork_of(base: &Store) -> Arc<Store> {
+        let fork = base.fork_in(MemVfs::new(), SystemClock, Options::default());
+        Arc::new(fork.unwrap())
+    }
+
+    /// Commit `value` for each key of `keys` in the namespace `name`, or
+    /// the removal of the key.
+    fn write(store: &Store, flavour: Flavour, name: &str, keys: &[u8], value: Option<&[u8]>) {
+        let ttl = (flavour == Flavour::Ephemeral).then_some(Duration::from_secs(3600));
+        let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+        for key in keys.chunks(1) {
+            match value {
+                Some(value) => txn.kv_set(flavour, name, key, value, ttl),
+                None => txn.kv_delete(flavour, name, key),
+            }
+            .unwrap();
+        }
+        txn.vote().unwrap();
+        txn.finish().unwrap();
+    }
+
+    /// Return the keys of `NAME`, one byte each.
+    fn keys(store: &Store, flavour: Flavour) -> Vec<u8> {
+        let rows = store.kv_scan(flavour, NAME, None, None, 10).unwrap();
+        rows.into_iter().flat_map(|(key, _)| key).collect()
+    }
+
+    #[test]
+    fn a_read_of_a_row_gives_no_value_that_the_base_wrote_meanwhile() {
+        at_each_level_read(|meanwhile| {
+            let base = store();
+            write(&base, Flavour::Durable, NAME, b"a", Some(b"at"));
+            let store = fork_of(&base);
+            let writer = Arc::clone(&base);
+            meanwhile(Box::new(move || {
+                write(&writer, Flavour::Durable, NAME, b"a", Some(b"after"));
+            }));
+            match store.kv_get(Flavour::Durable, NAME, b"a") {
+                Ok(value) => assert_eq!(value.as_deref(), Some(&b"at"[..])),
+                Err(error) => assert!(matches!(error, ZoeError::Fork(_)), "{error}"),
+            }
+        });
+    }
+
+    #[test]
+    fn a_scan_gives_no_row_that_the_base_wrote_meanwhile() {
+        // The first six rows of the base are the generation row and the
+        // three keys of `m`, then the generation row and the first key of
+        // `n`. The fork holds `m` with no key, so its first six rows end
+        // after those of the base.
+        const ROWS: usize = 6;
+        at_each_level_read(|meanwhile| {
+            let base = store();
+            write(&base, Flavour::Durable, "m", b"abc", Some(b"at"));
+            write(&base, Flavour::Durable, "n", b"abc", Some(b"at"));
+            let store = fork_of(&base);
+            write(&store, Flavour::Durable, "m", b"abc", None);
+            let (at, _) = store.kv_durable_rows(None, ROWS).unwrap();
+            assert_eq!(at.len(), 5);
+            let writer = Arc::clone(&base);
+            meanwhile(Box::new(move || {
+                write(&writer, Flavour::Durable, "n", b"c", Some(b"after"));
+            }));
+            match store.kv_durable_rows(None, ROWS) {
+                Ok((rows, _)) => assert_eq!(rows, at),
+                Err(error) => assert!(matches!(error, ZoeError::Fork(_)), "{error}"),
+            }
+        });
+    }
+
+    #[test]
+    fn a_scan_beside_the_first_write_of_the_fork_gives_every_row() {
+        for flavour in [Flavour::Durable, Flavour::Ephemeral] {
+            at_each_level_read(|meanwhile| {
+                let base = store();
+                write(&base, flavour, NAME, b"abc", Some(b"at"));
+                let store = fork_of(&base);
+                let writer = Arc::clone(&store);
+                meanwhile(Box::new(move || {
+                    write(&writer, flavour, NAME, b"d", Some(b"of the fork"));
+                }));
+                let keys = keys(&store, flavour);
+                assert!(keys == b"abc" || keys == b"abcd", "{flavour:?}: {keys:?}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_copy_beside_the_first_write_of_the_fork_below_gets_every_row() {
+        let flavour = Flavour::Ephemeral;
+        at_each_level_read(|meanwhile| {
+            let root = store();
+            write(&root, flavour, NAME, b"abc", Some(b"at"));
+            let base = fork_of(&root);
+            let store = fork_of(&base);
+            let writer = Arc::clone(&base);
+            meanwhile(Box::new(move || {
+                write(&writer, flavour, NAME, b"d", Some(b"of the base"));
+            }));
+            write(&store, flavour, NAME, b"e", Some(b"of the fork"));
+            let keys = keys(&store, flavour);
+            assert!(keys == b"abce" || keys == b"abcde", "{keys:?}");
+        });
+    }
+
+    #[test]
+    fn a_scan_gives_the_rows_of_an_overlay_without_their_generation_row() {
+        let base = store();
+        let store = fork_of(&base);
+        let row = kv::DurableRow {
+            name: NAME.to_owned(),
+            key: b"a".to_vec(),
+            payload: b"restored".to_vec(),
+        };
+        store.kv_restore_durable(&[row]).unwrap();
+        assert_eq!(keys(&store, Flavour::Durable), b"a");
+        let check = store.verify_kv().unwrap();
+        assert_eq!(check.durable_keys, 1);
+        assert_eq!(check.findings.len(), 1, "{:?}", check.findings);
+    }
+
+    #[test]
+    fn a_scan_steps_over_a_namespace_that_only_the_overlay_can_read() {
+        let flavour = Flavour::Durable;
+        let root = store();
+        write(&root, flavour, NAME, b"ab", Some(b"at"));
+        write(&root, flavour, "registry", b"c", Some(b"at"));
+        let base = fork_of(&root);
+        let store = fork_of(&base);
+        write(&store, flavour, NAME, b"b", Some(b"of the fork"));
+        write(&root, flavour, NAME, b"a", Some(b"after"));
+        let read = base.kv_get(flavour, NAME, b"a");
+        assert!(matches!(read, Err(ZoeError::Fork(_))), "{read:?}");
+
+        let (rows, _) = store.kv_durable_rows(None, 10).unwrap();
+        let rows: Vec<_> = rows
+            .iter()
+            .filter(|row| !row.key.is_empty())
+            .map(|row| (row.name.as_str(), &row.key[..], &row.payload[..]))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (NAME, &b"a"[..], &b"at"[..]),
+                (NAME, b"b", b"of the fork"),
+                ("registry", b"c", b"at"),
+            ]
+        );
+        let check = store.verify_kv().unwrap();
+        assert_eq!(check.durable_keys, 3);
+        assert!(check.findings.is_empty(), "{:?}", check.findings);
+
+        // The overlay does not hold this namespace.
+        write(&root, flavour, "registry", b"c", Some(b"after"));
+        let read = store.kv_durable_rows(None, 10);
+        assert!(matches!(read, Err(ZoeError::Fork(_))), "{read:?}");
+    }
+
+    const CATALOG: Oid = Oid(7);
+    const KIND: &str = "preview";
+
+    /// Commit a text and a record in one transaction. Return the oid and
+    /// the tid.
+    fn text_and_record(store: &Store) -> (Oid, Tid) {
+        let oid = store.new_oid().unwrap();
+        let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+        txn.store(oid, Tid::ZERO, b"a record").unwrap();
+        txn.text_set(CATALOG, "title", 1, "en", "a b c d", Tid(1))
+            .unwrap();
+        txn.vote().unwrap();
+        (oid, txn.finish().unwrap())
+    }
+
+    /// Put `count` vectors, each of the value `count`, for the text of
+    /// `text_and_record`.
+    fn put_vectors(store: &Store, tid: Tid, count: u32) {
+        let vector = [count as f32];
+        let passages: Vec<Passage<'_>> = (0..count)
+            .map(|n| Passage {
+                start: 2 * n,
+                end: 2 * n + 1,
+                vector: &vector,
+            })
+            .collect();
+        store
+            .vector_put(
+                CATALOG,
+                "title",
+                1,
+                tid,
+                "a model",
+                &passages,
+                Encoding::Float32,
+            )
+            .unwrap();
+    }
+
+    /// Check that `vectors` is one put of `put_vectors`, and return its
+    /// count.
+    fn whole(vectors: &[crate::Vector]) -> usize {
+        for vector in vectors {
+            assert_eq!(vector.components.to_f32(), [vectors.len() as f32]);
+        }
+        vectors.len()
+    }
+
+    #[test]
+    fn a_read_of_vectors_beside_a_write_of_the_fork_gives_one_put() {
+        // The vectors of the fork before the read and after the write in
+        // the middle of the read.
+        for (before, after) in [(None, Some(3)), (Some(3), None), (Some(3), Some(1))] {
+            for as_of in [false, true] {
+                at_each_level_read(|meanwhile| {
+                    let base = store();
+                    let (_, tid) = text_and_record(&base);
+                    put_vectors(&base, tid, 2);
+                    let store = fork_of(&base);
+                    if let Some(count) = before {
+                        put_vectors(&store, tid, count);
+                    }
+                    let writer = Arc::clone(&store);
+                    meanwhile(Box::new(move || match after {
+                        Some(count) => put_vectors(&writer, tid, count),
+                        None => {
+                            writer.vector_drop(CATALOG, &[], &[], None, 10).unwrap();
+                        }
+                    }));
+                    let mut found = Vec::new();
+                    if as_of {
+                        store
+                            .vectors_as_of(CATALOG, "title", "a model", Tid::MAX, |live| {
+                                found.push(whole(&live.vectors));
+                            })
+                            .unwrap();
+                    } else {
+                        let vectors = store.vectors(CATALOG, "title", 1, tid, "a model");
+                        found.push(whole(&vectors.unwrap()));
+                    }
+                    let counts = [before.unwrap_or(2), after.unwrap_or(2)];
+                    assert_eq!(found.len(), 1);
+                    assert!(counts.contains(&(found[0] as u32)), "{found:?} {counts:?}");
+                });
+            }
+        }
+    }
+
+    /// Return a value of `parts` parts.
+    fn value(parts: usize) -> Vec<u8> {
+        vec![parts as u8; parts * outbox::PART_LEN]
+    }
+
+    fn derive(store: &Store, oid: Oid, tid: Tid, name: &str, parts: usize) {
+        store
+            .derivation_put(oid, tid, KIND, name, &value(parts), None)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_read_of_a_derivation_beside_a_write_of_the_fork_gives_one_value() {
+        // The parts of the value of the fork before the read and after the
+        // write in the middle of the read.
+        for (before, after) in [(None, Some(3)), (Some(3), None), (Some(3), Some(1))] {
+            for list in [false, true] {
+                at_each_level_read(|meanwhile| {
+                    let base = store();
+                    let (oid, tid) = text_and_record(&base);
+                    derive(&base, oid, tid, "small", 2);
+                    let store = fork_of(&base);
+                    if let Some(parts) = before {
+                        derive(&store, oid, tid, "small", parts);
+                    }
+                    let writer = Arc::clone(&store);
+                    meanwhile(Box::new(move || match after {
+                        Some(parts) => derive(&writer, oid, tid, "small", parts),
+                        None => writer.derivation_delete(oid, tid, KIND, "small").unwrap(),
+                    }));
+                    let lengths: Vec<usize> = if list {
+                        let found = store.derivation_list(oid, KIND).unwrap();
+                        found.iter().map(|found| found.length as usize).collect()
+                    } else {
+                        let found = store.derivation_get(oid, tid, KIND, "small").unwrap();
+                        found.iter().map(Vec::len).collect()
+                    };
+                    let either = [before.unwrap_or(2), after.unwrap_or(2)];
+                    let either = either.map(|parts| parts * outbox::PART_LEN);
+                    assert_eq!(lengths.len(), 1);
+                    assert!(either.contains(&lengths[0]), "{lengths:?} {either:?}");
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_scan_of_the_parts_in_pages_gives_the_rows_of_a_scan_without_a_limit() {
+        let base = store();
+        let (oid, tid) = text_and_record(&base);
+        for (name, parts) in [("a", 3), ("b", 2), ("c", 1)] {
+            derive(&base, oid, tid, name, parts);
+        }
+        let store = fork_of(&base);
+        let mut txn = base.tpc_begin(b"", b"", b"").unwrap();
+        txn.store(oid, tid, b"a record after the fork tid").unwrap();
+        txn.vote().unwrap();
+        let later = txn.finish().unwrap();
+        derive(&base, oid, later, "a", 3);
+        for (name, parts) in [("a", 1), ("c", 3), ("d", 2)] {
+            derive(&store, oid, tid, name, parts);
+        }
+
+        let key = |name: &str, part: u32| {
+            outbox::derivation_key(outbox::DerivationKey {
+                oid,
+                tid,
+                kind: KIND,
+                name,
+                part,
+            })
+            .unwrap()
+        };
+        let expected: Vec<Bytes> = [("a", 1), ("b", 2), ("c", 3), ("d", 2)]
+            .into_iter()
+            .flat_map(|(name, parts)| (0..parts).map(move |part| (name, part)))
+            .map(|(name, part)| key(name, part))
+            .collect();
+        let whole = store
+            .backend
+            .derivation_rows(Unbounded, Unbounded, false, usize::MAX)
+            .unwrap();
+        let found: Vec<&Bytes> = whole.iter().map(|(key, _)| key).collect();
+        assert_eq!(found, expected.iter().collect::<Vec<_>>());
+        for reverse in [false, true] {
+            for limit in 1..=whole.len() + 1 {
+                let mut rows = Rows::new();
+                loop {
+                    let last = rows.last().map(|(key, _)| Excluded(key.clone()));
+                    let last = last.unwrap_or(Unbounded);
+                    let (from, to) = match reverse {
+                        true => (Unbounded, as_slice(&last)),
+                        false => (as_slice(&last), Unbounded),
+                    };
+                    let page = store.backend.derivation_rows(from, to, reverse, limit);
+                    let page = page.unwrap();
+                    let full = page.len() == limit;
+                    rows.extend(page);
+                    if !full {
+                        break;
+                    }
+                }
+                if reverse {
+                    rows.reverse();
+                }
+                assert!(rows == whole, "limit {limit}, reverse {reverse}");
+            }
+        }
+        // The overlay hides each part of a value that it holds, also a part
+        // that its own value does not have.
+        let hidden = key("a", 2);
+        let at = Included(&hidden[..]);
+        let rows = store.backend.derivation_rows(at, at, false, 1).unwrap();
+        assert!(rows.is_empty());
     }
 }
