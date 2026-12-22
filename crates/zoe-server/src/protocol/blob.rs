@@ -12,10 +12,10 @@
 //! `receiveBlobStop`, then the reply. The client needs the file before the
 //! reply, so this order is part of the protocol.
 
-use std::io::{self, Read};
+use std::io;
 
 use rmpv::Value;
-use zoe_core::{BlobReader, Oid, Tid, ZoeError};
+use zoe_core::{BlobReader, Oid, Tid, ZoeError, fill};
 use zoe_wire::p64;
 
 use super::message;
@@ -85,21 +85,6 @@ impl Download {
     }
 }
 
-/// Read from `reader` until `buf` is full or the reader is at its end.
-/// Return the number of bytes read.
-fn fill(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        match reader.read(&mut buf[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(filled)
-}
-
 /// Return the error of a failed read of the blob of `oid` at `tid`. A
 /// reader fails with `InvalidData` when the file does not match the blob
 /// record.
@@ -114,6 +99,7 @@ fn read_error(oid: Oid, tid: Tid, error: io::Error) -> ZoeError {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};

@@ -18,11 +18,11 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 use rmpv::Value;
-use zoe_core::{HeldLock, LockHolder, LockKind, Oid, Tid};
+use zoe_core::{HeldLock, LockHolder, LockKind, Oid, Tid, lock};
 
 use super::clock;
 
@@ -300,12 +300,6 @@ impl Clients {
         held();
         drop(states);
     }
-}
-
-/// Lock `mutex`. A poisoned mutex still gives its value: each change
-/// under it is one assignment or one change of a list.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The place of a registered connection in the table of its storage. Its

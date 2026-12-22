@@ -22,6 +22,8 @@ use zoe_catalog::counts::{Counts, LATENCY_BUCKETS};
 use zoe_catalog::overlay::Records;
 use zoe_catalog::{Answer, Fallback, Reply, Status, Wire};
 
+use crate::logs;
+
 /// The deepest plan that `wire` reads.
 const DEPTH: usize = 64;
 
@@ -587,10 +589,7 @@ pub(crate) fn log(py: Python<'_>, events: Vec<String>) {
     if events.is_empty() {
         return;
     }
-    let Ok(logger) = py
-        .import("logging")
-        .and_then(|logging| logging.call_method1("getLogger", ("zoe.catalog",)))
-    else {
+    let Ok(logger) = logs::get_logger(py, "zoe.catalog") else {
         return;
     };
     for event in events {

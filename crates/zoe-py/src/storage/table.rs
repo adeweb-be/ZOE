@@ -11,12 +11,12 @@ use std::thread;
 use std::time::Duration;
 
 use pyo3::prelude::*;
-use zoe_client::lock;
-use zoe_core::{Oid, Store, ZoeError};
+use zoe_core::{Oid, Store, ZoeError, lock};
 
 use super::conflicts::Notes;
 use super::{Owned, SetOnDrop, SharedTxn, StoreRef};
 use crate::errors::Failure;
+use crate::logs::Watch;
 
 /// One open transaction.
 pub(super) struct Entry {
@@ -176,11 +176,13 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    pub(super) fn new(store: Store) -> Self {
+    /// Share `store`. `log` counts it for the thread of the log lines.
+    pub(super) fn new(store: Store, log: Watch) -> Self {
         let database_closed = Arc::new(AtomicBool::new(false));
         let store = StoreRef(Arc::new(Owned {
             store,
             _closed: SetOnDrop(Arc::clone(&database_closed)),
+            _log: log,
         }));
         Self {
             store: RwLock::new(Some(store)),

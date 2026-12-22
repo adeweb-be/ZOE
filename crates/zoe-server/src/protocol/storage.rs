@@ -89,6 +89,9 @@ pub(crate) struct NamedStorage {
     pub(super) catalog: Catalog,
     /// The maintenance mode of the storage: a drain and a resume (F27).
     pub(super) maintenance: Arc<Maintenance>,
+    /// The place of the packs of the clients. The store runs one pack at a
+    /// time, so one pack holds a thread and the next ones wait for it.
+    pub(super) packs: Places,
     /// The embedding provider of the store, when its keys give one (ADR
     /// 0072).
     pub(super) embedder: Option<Arc<zoe_vectors::Embedder>>,
@@ -128,6 +131,7 @@ impl NamedStorage {
             intent_hold: session::INTENT_HOLD,
             transaction_timeout: None,
             maintenance: Arc::new(maintenance),
+            packs: Places::new(1),
             embedder: None,
             #[cfg(feature = "sim")]
             in_memory: false,

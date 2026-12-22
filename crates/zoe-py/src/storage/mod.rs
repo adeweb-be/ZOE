@@ -66,6 +66,10 @@
 //! steps closes each window whose close time passed. It starts at the open
 //! of a store with a window, or at a pack that opens one.
 //!
+//! The thread of the sweep steps gives its errors as events of `tracing`.
+//! They reach the logger `zoe.storage` as the events of the core reach
+//! theirs (see `logs`).
+//!
 //! `table` holds the table of the open transactions and the part of the
 //! storage that the watcher shares. `resolution_log` holds the resolution
 //! log, and `blob` the take of a blob file.
@@ -94,10 +98,9 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyInt, PyString};
 use zoe_catalog::{Config as CatalogConfig, Mirrors, Opener, Reads};
-use zoe_client::lock;
 use zoe_core::{
     Compression, Flavour, IntentLocks, MAX_PACK_PAUSE, Mode, Oid, Options, PackWaker,
-    SWEEP_INTERVAL, SWEEP_LIMIT, Store, Tid, Txn, ZoeError,
+    SWEEP_INTERVAL, SWEEP_LIMIT, Store, Tid, Txn, ZoeError, lock,
 };
 use zoe_server::conflicts::{
     ConflictLog, DEFAULT_SIZE as CONFLICT_LOG_SIZE, Listed, READ_SET, Raised,
@@ -108,6 +111,7 @@ use crate::catalog;
 use crate::derivation;
 use crate::errors::{self, Failure, p64, u64_of};
 use crate::kv;
+use crate::logs::{self, Watch};
 use crate::outbox;
 use crate::publish::{Publication, Published};
 use crate::sequence::Sequence;
@@ -133,6 +137,9 @@ struct Owned {
     /// set after the store drops. A read through a weak handle of the core,
     /// such as an iterator, can still hold the database then.
     _closed: SetOnDrop,
+    /// The thread of the log lines runs until the store dropped, so it logs
+    /// the lines of the close too.
+    _log: Watch,
 }
 
 /// A flag that its drop sets.
@@ -240,17 +247,18 @@ struct Sweeper {
 
 impl Sweeper {
     /// Start the thread of `store`, which keeps the consumers that it
-    /// drops in `dropped`. Return `None` when the system gives no thread:
-    /// the expired keys and the passed messages then stay until a later
-    /// open.
-    fn start(store: &StoreRef, dropped: &Dropped) -> Option<Self> {
+    /// drops in `dropped`. Its log lines name `path`, the path of the
+    /// store. Return `None` when the system gives no thread: the expired
+    /// keys and the passed messages then stay until a later open.
+    fn start(store: &StoreRef, path: &str, dropped: &Dropped) -> Option<Self> {
         let weak = Arc::downgrade(&store.0);
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let signal = Arc::clone(&stop);
         let dropped = Arc::clone(dropped);
+        let path = path.to_owned();
         let thread = thread::Builder::new()
             .name("zoe-sweep".to_owned())
-            .spawn(move || sweep(&weak, &signal, &dropped))
+            .spawn(move || sweep(&weak, &path, &signal, &dropped))
             .ok()?;
         Some(Self {
             stop,
@@ -293,6 +301,7 @@ impl Drop for Sweeper {
 /// steps, until `stop`.
 fn sweep(
     store: &Weak<Owned>,
+    path: &str,
     stop: &(Mutex<bool>, Condvar),
     dropped: &Mutex<Vec<(String, String)>>,
 ) {
@@ -312,13 +321,7 @@ fn sweep(
             let Some(owned) = store.upgrade() else {
                 return;
             };
-            let full = match owned.store.sweep(SWEEP_LIMIT) {
-                Ok(swept) => {
-                    lock(dropped).extend(swept.dropped.iter().cloned());
-                    swept.full(SWEEP_LIMIT)
-                }
-                Err(_) => false,
-            };
+            let full = sweep_once(&owned.store, path, dropped);
             // A close during the step leaves the last share here, so the
             // database closes on this thread.
             drop(owned);
@@ -329,10 +332,41 @@ fn sweep(
         let Some(owned) = store.upgrade() else {
             return;
         };
-        // The close runs in steps, and the stop ends it between two
-        // steps. A failed or a stopped close goes on at the next minute.
-        let _ = owned.store.close_windows_until(is_stopped);
+        close_windows(&owned.store, path, is_stopped);
         drop(owned);
+    }
+}
+
+/// Run one sweep step of `store`, and keep each consumer that it drops in
+/// `dropped`. Tell if the next step runs at once. Log an error with `path`,
+/// the path of the store, but no line for a halted store: the event of the
+/// halt is in the log.
+fn sweep_once(store: &Store, path: &str, dropped: &Mutex<Vec<(String, String)>>) -> bool {
+    match store.sweep(SWEEP_LIMIT) {
+        Ok(swept) => {
+            lock(dropped).extend(swept.dropped.iter().cloned());
+            swept.full(SWEEP_LIMIT)
+        }
+        Err(ZoeError::Halted) => false,
+        Err(error) => {
+            tracing::warn!(target: logs::STORAGE, storage = path, %error, "a sweep step failed");
+            false
+        }
+    }
+}
+
+/// Close the retention windows of `store` that are due. The close runs in
+/// steps, and `stop` ends it between two steps. A failed or a stopped close
+/// goes on at the next minute. Log an error as `sweep_once` does.
+fn close_windows(store: &Store, path: &str, stop: impl FnMut() -> bool) {
+    match store.close_windows_until(stop) {
+        Ok(_) | Err(ZoeError::Halted | ZoeError::Closed) => {}
+        Err(error) => tracing::warn!(
+            target: logs::STORAGE,
+            storage = path,
+            %error,
+            "the close of the retention windows failed"
+        ),
     }
 }
 
@@ -532,7 +566,7 @@ impl Storage {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         if let Some(store) = &store {
-            *sweeper = Sweeper::start(store, &self.dropped);
+            *sweeper = Sweeper::start(store, &self.path, &self.dropped);
         }
         drop(sweeper);
         // The share drops without the GIL, as each share of a call does.
@@ -720,7 +754,10 @@ impl Storage {
     ///
     /// The open installs the handlers of SIGTERM and SIGHUP that close the
     /// stores of the process, each only when its action is the default
-    /// (see `signals`).
+    /// (see `signals`). It starts the thread that logs the events of the
+    /// core (see `logs`). When it cut a damaged last entry of the
+    /// write-ahead log, it logs the tids of the lost commits at ERROR under
+    /// the logger `zoe.storage` before it returns.
     #[new]
     #[pyo3(signature = (
         path, *, read_only = false, lock_timeout = None, blob_dir = None, pack_gc = true,
@@ -945,6 +982,8 @@ impl Storage {
             None => None,
         };
         let bound = plain_blob_cache_size.unwrap_or(plain::DEFAULT_BOUND);
+        let log = Watch::new(py)?;
+        let mut cut = None;
         let opened = py
             .detach(|| {
                 // The key comes before anything on disk: from the file or
@@ -986,6 +1025,7 @@ impl Storage {
                 };
                 let last = store.last_transaction();
                 let path = fs::canonicalize(&path)?;
+                cut = store.cut_at_open().map(|tids| (path.clone(), tids));
                 let blob_dir = blob_dir.unwrap_or_else(|| path.join("blobs"));
                 // A refusal closes the store here, without the GIL.
                 let plain = match (store.is_encrypted(), plain::parent(plain_blob_dir)) {
@@ -1004,9 +1044,13 @@ impl Storage {
                 };
                 Ok::<_, ZoeError>(Ok((store, last, path, blob_dir, plain)))
             })
-            .map_err(|error| core(py, error))?;
+            .map_err(|error| core(py, error));
+        // The open cut the entry also when the storage refuses the store.
+        if let Some((path, tids)) = &cut {
+            logs::cut_at_open(py, path, *tids);
+        }
         let (store, last, path, blob_dir, plain) =
-            opened.map_err(|refusal| errors::storage_failure(py, refusal))?;
+            opened?.map_err(|refusal| errors::storage_failure(py, refusal))?;
         // A read-only storage votes nothing, so it records nothing and
         // opens no file.
         let conflict_log = match conflict_log {
@@ -1033,7 +1077,7 @@ impl Storage {
         let published = Arc::new(Published::new(last));
         let last_published = Arc::clone(&published);
         store.set_published(Arc::new(move || last_published.last()));
-        let shared = Arc::new(Shared::new(store));
+        let shared = Arc::new(Shared::new(store, log));
         signals::register(&shared);
         if let Err(error) = signals::install(py) {
             // The table is empty, so `shared` holds no Python reference.
@@ -3360,4 +3404,38 @@ pub(crate) fn create_fork<'py>(
         })
         .map_err(|error| core(py, error))?;
     Ok(p64(py, tid.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use tracing::subscriber::with_default;
+
+    use super::*;
+
+    #[test]
+    fn the_sweeper_logs_its_errors_with_the_path_of_the_store() {
+        let dir = std::env::temp_dir().join(format!("zoe-py-sweeper-{}", std::process::id()));
+        drop(Store::open(&dir).unwrap());
+        // A read-only open refuses each write.
+        let store = Store::open_read_only(&dir).unwrap();
+        let (lines, queue) = logs::tests::lines!();
+        with_default(lines, || {
+            assert!(!sweep_once(&store, "/a/store", &Mutex::default()));
+            close_windows(&store, "/a/store", || false);
+        });
+        drop(store);
+        fs::remove_dir_all(&dir).unwrap();
+        let texts: Vec<_> = queue.take().unwrap();
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        for ((logger, level, text), message) in texts.iter().zip([
+            "a sweep step failed",
+            "the close of the retention windows failed",
+        ]) {
+            assert_eq!((logger.as_str(), *level), ("zoe.storage", logs::WARNING));
+            assert!(
+                text.starts_with(&format!("{message} storage=\"/a/store\" error=")),
+                "{text}"
+            );
+        }
+    }
 }

@@ -16,7 +16,7 @@
 //! [`admin`] is a blocking client of the admin port of `zoe serve`, apart
 //! from the ZEO client.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use zoe_core::lock;
 
 pub mod admin;
 mod cache;
@@ -43,9 +43,3 @@ pub use pool::{
 pub use protocol::recycle;
 pub use runtime::{Runtime, Tokio};
 pub use tls::{Tls, TlsOptions};
-
-/// Lock `mutex`. A thread that panicked while it held the mutex left it
-/// poisoned: the lock takes it all the same.
-pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}

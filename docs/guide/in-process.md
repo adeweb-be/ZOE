@@ -103,6 +103,10 @@ db = DB(factory(), **dbkw)
 
 The URI does not read the environment twins. [The zoe:// URI](../reference/zope-conf.md#the-zoe-uri) gives its rules.
 
+## Logs
+
+The storage writes its log lines to the `logging` module of Python, under the loggers `zoe.storage`, `zoe.core`, `zoe.catalog` and `zoe.vectors`. The event log of the instance holds them. A thread, `zoe-log`, writes the lines while a store is open, so a slow handler does not slow a commit. [Monitoring](monitoring.md#the-logs-of-the-in-process-storage) lists the lines to look for.
+
 ## Stop the instance
 
 A stop by SIGTERM or SIGHUP closes the store cleanly. The storage installs a handler of both signals when the process has none. A `tpc_finish` that started before the signal completes. A transaction that has not reached `tpc_finish` aborts. The handler waits at most 5 seconds, then the process ends. SIGINT, Ctrl-C, closes the store too.

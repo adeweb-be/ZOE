@@ -16,7 +16,7 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | Variable | Read by | Value |
 | --- | --- | --- |
 | `ZOE_PATH` | every `zoe` subcommand, `<zoe>` | the directory of the store |
-| `ZOE_BLOB_DIR` | `zoe convert`, `zoe serve`, `zoe mcp`, `zoe verify`, `zoe scrub`, `zoe replay`, `<zoe>` | the blob directory of the store |
+| `ZOE_BLOB_DIR` | `zoe convert`, `zoe serve`, `zoe mcp`, `zoe verify`, `zoe scrub`, `zoe replay`, `zoe backup`, `zoe pack`, `zoe rename-class`, `zoe catalog rebuild-vectors`, `<zoe>` | the blob directory of the store. A command on another store in the same environment needs its own `--blob-dir` |
 | `ZOE_BACKEND` | `<zoe>` | the backend of the store: `redb` |
 | `ZOE_LOCK_TIMEOUT` | `zoe serve`, `<zoe>` | the longest lock wait of a vote, in whole seconds |
 | `ZOE_EARLY_LOCKS` | `<zoe>` | a boolean: early write-intent locks of the hot classes |
@@ -144,7 +144,7 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | `ZOE_EMBED_PASSAGE_PREFIX` | `zoe serve`, `zoe catalog rebuild-vectors`, `<zoe>` | the text before each passage |
 | `ZOE_EMBED_MAX_TOKENS` | `zoe serve`, `zoe catalog rebuild-vectors`, `<zoe>` | the most tokens of one text for the `onnx` provider; 512 when not set |
 | `ZOE_EMBED_DIMENSION` | `zoe serve`, `zoe catalog rebuild-vectors`, `<zoe>` | the dimension of the vectors, 1 to 65535 |
-| `ZOE_VECTOR_BACKEND` | `zoe serve`, `zoe catalog rebuild-vectors --index-only`, `<zoe>` | the backend of the vector indexes, `builtin` |
+| `ZOE_VECTOR_BACKEND` | `zoe serve`, `zoe catalog rebuild-vectors --index-only`, `<zoe>` | the backend of the vector indexes: `builtin`, or `qdrant` for the `zoe` command only |
 | `ZOE_VECTOR_MEMORY` | `zoe serve`, `zoe catalog rebuild-vectors --index-only`, `<zoe>` | the most memory of the vector indexes, as a byte size |
 | `ZOE_VECTOR_GRAPH_ROWS` | `zoe serve`, `zoe catalog rebuild-vectors --index-only`, `<zoe>` | the rows below which a vector index has no graph |
 | `ZOE_QDRANT_URL` | `zoe serve`, `zoe catalog rebuild-vectors --index-only` | the gRPC address of the Qdrant of the vector indexes, with `vector-backend qdrant` |

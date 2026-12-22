@@ -13,6 +13,8 @@ use pyo3::types::{PyBytes, PyDict};
 use zoe_vectors::Embedder;
 use zoe_vectors::follower::{Config, Counts, Level, Model};
 
+use crate::logs;
+
 /// The most lines that the queue holds. A line past it replaces the
 /// oldest one.
 const MOST_LINES: usize = 1_000;
@@ -44,6 +46,9 @@ pub(super) fn config(
     lines: &Arc<Lines>,
 ) -> Option<Config> {
     let embedder = embedder?;
+    if !read_only {
+        logs::followed();
+    }
     let lines = Arc::clone(lines);
     Some(Config {
         models: vec![Model::of(embedder)],
@@ -59,10 +64,7 @@ pub(super) fn log(py: Python<'_>, lines: &Lines) {
     if lines.is_empty() {
         return;
     }
-    let Ok(logger) = py
-        .import("logging")
-        .and_then(|logging| logging.call_method1("getLogger", ("zoe.vectors",)))
-    else {
+    let Ok(logger) = logs::get_logger(py, "zoe.vectors") else {
         return;
     };
     for (level, text) in lines {

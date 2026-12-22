@@ -1228,6 +1228,21 @@ fn oid_levels(oid: Oid) -> Vec<String> {
         .collect()
 }
 
+/// Read from `reader`, for example a blob, until `buf` is full or the
+/// reader is at its end. Return the number of bytes read.
+pub fn fill(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(filled)
+}
+
 /// Return the error of `error`, of a read of the bytes of the blob of `oid`
 /// at `tid`. Bytes that do not match the blob, and a file that ends too
 /// soon, are a corrupt blob.

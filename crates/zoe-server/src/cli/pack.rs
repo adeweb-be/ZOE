@@ -14,6 +14,9 @@
 //! retention window that closes N days after the pack. `--revert` gives
 //! back the window of the pack at the pack watermark (ADR 0066, section
 //! 3).
+//!
+//! A pack removes the blob files of the records that it removes, so the
+//! command takes the blob directory of the store.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -22,7 +25,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use clap::Args;
 use zoe_core::{Clock, Options, PackReport, PackRevert, Store, Tid, timestamp};
 
-use super::{Boolish, Failure, KeyArgs, open_read_only, store_failure};
+use super::{Boolish, Failure, KeyArgs, blob_dir_failure, open_read_only, store_failure};
 
 /// The seconds in a day.
 const DAY: u64 = 86_400;
@@ -33,6 +36,16 @@ pub(super) struct PackArgs {
     /// The directory of the store.
     #[arg(long, env = "ZOE_PATH", value_name = "STORE")]
     path: PathBuf,
+
+    /// The blob directory of the store, the key blob-dir of the <zoe>
+    /// section. The default is blobs in the store directory.
+    ///
+    /// The store does not record its blob directory. A store with blobs
+    /// whose blob directory has no layout file fails the command before
+    /// it changes the store. A dry run reads no blob file and does not
+    /// check the directory.
+    #[arg(long, env = "ZOE_BLOB_DIR", value_name = "DIR")]
+    blob_dir: Option<PathBuf>,
 
     #[command(flatten)]
     key: KeyArgs,
@@ -119,6 +132,7 @@ pub(super) fn run(args: &PackArgs, clock: &dyn Clock, out: &mut dyn Write) -> Re
     if args.revert {
         let options = Options {
             pack_revert: true,
+            blob_dir: args.blob_dir.clone(),
             ..args.key.options()?
         };
         let store = open_existing(path, options)?;
@@ -137,6 +151,7 @@ pub(super) fn run(args: &PackArgs, clock: &dyn Clock, out: &mut dyn Write) -> Re
         pack_gc: args.pack_gc,
         pack_keep: args.keep,
         pack_retention: args.pack_retention,
+        blob_dir: args.blob_dir.clone(),
         ..args.key.options()?
     };
     let (report, title) = if args.dry_run {
@@ -175,12 +190,15 @@ fn days_ago(now: SystemTime, days: u64) -> Tid {
 }
 
 /// Open the existing store in `path` for writes, with `options`. A
-/// directory without a store fails, and the call creates nothing.
+/// directory without a store fails, and the call creates nothing. A store
+/// with blob records whose blob directory has no layout file fails with
+/// the message of `open_with_blobs`: a writer open makes that check
+/// itself.
 pub(super) fn open_existing(path: &Path, options: Options) -> Result<Store, Failure> {
     if !Store::exists(path) {
         return Err(Failure::Message(format!("no store in {}", path.display())));
     }
-    Store::open_with(path, options).map_err(|e| store_failure(path, e))
+    Store::open_with(path, options).map_err(|e| blob_dir_failure(path, e))
 }
 
 /// Write the report of a pack: the totals, then a line for each class.

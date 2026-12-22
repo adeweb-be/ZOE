@@ -9,7 +9,8 @@
 //! calls it through `zoe.__main__`.
 //!
 //! The open of a store installs the handlers of SIGTERM and SIGHUP that
-//! close the stores of the process (`signals`).
+//! close the stores of the process (`signals`). It also starts the thread
+//! that gives the events of the core to the `logging` module (`logs`).
 //!
 //! `Client` is the native client of `zoe.zeo.ClientStorage` (`client`).
 //! Its tokio runtime starts when the first client opens, never at the
@@ -36,6 +37,7 @@ mod client;
 mod derivation;
 mod errors;
 mod kv;
+mod logs;
 mod outbox;
 mod publish;
 mod reader;
