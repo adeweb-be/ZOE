@@ -1,5 +1,5 @@
 //! The vector clause of a plan and the passages of its reply (ADR 0073,
-//! sections 6 and 7), behind the feature `vectors`.
+//! sections 6 and 7).
 //!
 //! ```text
 //! clause  = {"k": "e", "i": index | nil, "q": text | nil, "seed": rid | nil,

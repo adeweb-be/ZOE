@@ -45,10 +45,10 @@
 //! can close between two passes, and a build takes a share for each read.
 //! `stop` stops the thread and the builds, and waits for them.
 //!
-//! With the feature `vectors` and a provider in `Config::vectors`, the
-//! mirrors also start the follower of the vectors of the store (ADR 0071,
-//! section 6), and hand it each commit. The follower reads the
-//! `portal_type` of a rid in the mirror of its catalog.
+//! With a provider in `Config::follower`, the mirrors also start the
+//! follower of the vectors of the store (ADR 0071, section 6), and hand it
+//! each commit. The follower reads the `portal_type` of a rid in the mirror
+//! of its catalog.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -105,16 +105,13 @@ pub struct Config {
     pub hooks: Hooks,
     /// Where the text indexes of the store live (ADR 0060). A store with
     /// no directory has no text index.
-    #[cfg(feature = "text")]
     pub text: crate::text::TextConfig,
     /// The settings of the vector indexes of the store (ADR 0073), or
     /// `None` for no vector index. The mirrors give it `wait` and the
     /// one-build lock of the process.
-    #[cfg(feature = "vectors")]
     pub vectors: Option<zoe_vectors::index::HolderConfig>,
     /// The follower of the vectors of the store (ADR 0071, section 6): its
     /// providers. `None` starts no follower.
-    #[cfg(feature = "vectors")]
     pub follower: Option<zoe_vectors::follower::Config>,
 }
 
@@ -128,11 +125,8 @@ impl Default for Config {
             wait: Duration::from_secs(1),
             threads: thread::available_parallelism().map_or(4, |n| n.get()),
             hooks: Hooks::default(),
-            #[cfg(feature = "text")]
             text: crate::text::TextConfig::default(),
-            #[cfg(feature = "vectors")]
             vectors: None,
-            #[cfg(feature = "vectors")]
             follower: None,
         }
     }
@@ -155,25 +149,20 @@ pub struct Hooks {
     pub before_overlay: Option<Hook>,
     /// Before a rebuild of a text index reads the deltas, with the oid of
     /// the catalog.
-    #[cfg(feature = "text")]
     pub before_text_build: Option<Hook>,
     /// Before the open of a text index takes its cap of pack, after it
     /// checked the index, with the oid of the catalog.
-    #[cfg(feature = "text")]
     pub before_text_cap: Option<Hook>,
     /// Before a text index checks its cap of pack, at a commit of its
     /// writer or at an advance of its tid, with the oid of the catalog.
-    #[cfg(feature = "text")]
     pub before_text_check: Option<Hook>,
     /// After a text index read the settings and before it follows the
     /// commits, with the oid of the catalog of each index that follows
     /// them.
-    #[cfg(feature = "text")]
     pub before_text_follow: Option<Hook>,
     /// Before the index holder asks the mirror for the rows whose tokens
     /// changed, with the oid of the catalog. It runs in the thread of the
     /// holder.
-    #[cfg(feature = "vectors")]
     pub before_relabel: Option<Hook>,
     /// Before a query, with the oid of the catalog and the index of each
     /// clause of its plan. A clause for which it gives true leaves the
@@ -404,14 +393,11 @@ pub struct Mirrors {
     worker: Option<Worker>,
     /// The text indexes, when the store has a directory and is not
     /// encrypted (ADR 0060, ADR 0065).
-    #[cfg(feature = "text")]
     texts: Option<crate::text::Texts>,
     /// The vector indexes, when the config gives their settings.
-    #[cfg(feature = "vectors")]
     vectors: Option<Arc<zoe_vectors::index::Holder>>,
     /// The follower of the vectors, when `Config::follower` names a
     /// provider.
-    #[cfg(feature = "vectors")]
     follower: Option<zoe_vectors::follower::Follower>,
 }
 
@@ -431,7 +417,6 @@ impl Mirrors {
         config: Config,
         counters: Arc<Counters>,
     ) -> Mirrors {
-        #[cfg(feature = "text")]
         let texts = (config.text.dir.is_some() && !encrypted(&open)).then(|| {
             crate::text::Texts::start(
                 Arc::clone(&open),
@@ -464,38 +449,30 @@ impl Mirrors {
                 .events
                 .push("the thread of the catalog mirrors did not start".into());
         }
-        #[cfg(feature = "vectors")]
         let vectors = vectors::holder(&shared, published);
-        #[cfg(feature = "vectors")]
         let follower = vectors::start(&shared, published, vectors.as_ref());
         Mirrors {
             shared,
             worker,
-            #[cfg(feature = "text")]
             texts,
-            #[cfg(feature = "vectors")]
             vectors,
-            #[cfg(feature = "vectors")]
             follower,
         }
     }
 
     /// The vector indexes of the store, when the config gives their
     /// settings.
-    #[cfg(feature = "vectors")]
     pub fn vectors(&self) -> Option<&zoe_vectors::index::Holder> {
         self.vectors.as_deref()
     }
 
     /// The follower of the vectors of the store, when a provider starts it.
-    #[cfg(feature = "vectors")]
     pub fn follower(&self) -> Option<&zoe_vectors::follower::Follower> {
         self.follower.as_ref()
     }
 
     /// The text indexes of the store, when it has a directory and is not
     /// encrypted.
-    #[cfg(feature = "text")]
     pub fn texts(&self) -> Option<&crate::text::Texts> {
         self.texts.as_ref()
     }
@@ -510,15 +487,12 @@ impl Mirrors {
         }
         drop(inner);
         self.shared.signal.committed(tid);
-        #[cfg(feature = "text")]
         if let Some(texts) = &self.texts {
             texts.committed(tid);
         }
-        #[cfg(feature = "vectors")]
         if let Some(vectors) = &self.vectors {
             vectors.committed(tid);
         }
-        #[cfg(feature = "vectors")]
         if let Some(follower) = &self.follower {
             follower.committed(tid);
         }
@@ -726,7 +700,6 @@ impl Mirrors {
             if let Some(list) = &list {
                 view = view.ordered(list);
             }
-            #[cfg(feature = "text")]
             if query.searches() {
                 return self.answer_search(&view, query);
             }
@@ -738,7 +711,6 @@ impl Mirrors {
 
     /// Answers `query`, which has a text clause or a vector clause, on
     /// `view` (ADR 0060, section 12, and ADR 0073, section 6).
-    #[cfg(feature = "text")]
     fn answer_search(&self, view: &View<'_>, query: &Query) -> Result<Reply, Fallback> {
         use crate::text::{Failure, Filter, Want, engine};
         let Some(reads) = (self.shared.open)() else {
@@ -761,7 +733,6 @@ impl Mirrors {
             };
             engine::run_in(self.texts.as_ref(), store, &text, Some(filter)).map(|a| a.found)
         };
-        #[cfg(feature = "vectors")]
         if let Some(clause) = &query.vector {
             let follower = self.shared.config.follower.as_ref();
             let sides = crate::vector::Sides {
@@ -824,7 +795,6 @@ impl Mirrors {
             })
             .collect();
         drop(inner);
-        #[cfg(feature = "text")]
         if let Some(texts) = &self.texts {
             counts.texts = texts.counts();
         }
@@ -843,15 +813,12 @@ impl Mirrors {
         if let Some(worker) = &self.worker {
             worker.signal_stop();
         }
-        #[cfg(feature = "text")]
         if let Some(texts) = &self.texts {
             texts.signal_stop();
         }
-        #[cfg(feature = "vectors")]
         if let Some(follower) = &self.follower {
             follower.signal_stop();
         }
-        #[cfg(feature = "vectors")]
         if let Some(vectors) = &self.vectors {
             vectors.signal_stop();
         }
@@ -863,19 +830,15 @@ impl Mirrors {
             worker.signal_stop();
         }
         // The call of a provider in flight ends at its next check.
-        #[cfg(feature = "vectors")]
         if let Some(follower) = &self.follower {
             follower.signal_stop();
         }
-        #[cfg(feature = "text")]
         if let Some(texts) = &self.texts {
             texts.stop();
         }
-        #[cfg(feature = "vectors")]
         if let Some(follower) = &self.follower {
             follower.stop();
         }
-        #[cfg(feature = "vectors")]
         if let Some(vectors) = &self.vectors {
             vectors.stop();
         }
@@ -1081,16 +1044,13 @@ impl Weakly<'_> {
 /// gets no text index: its `text/` would hold the words of the texts in
 /// plain bytes (ADR 0065, section 10). The catalog mirror stays: it lives
 /// in memory.
-#[cfg(feature = "text")]
 fn encrypted(open: &Opener) -> bool {
     open().is_some_and(|reads| reads.store().is_some_and(zoe_core::Store::is_encrypted))
 }
 
 /// The store of a share that `Reads` gives, for the vector indexes.
-#[cfg(feature = "vectors")]
 struct VectorStore(Arc<dyn Reads>);
 
-#[cfg(feature = "vectors")]
 impl zoe_vectors::index::StoreRef for VectorStore {
     fn store(&self) -> &zoe_core::Store {
         // `vector_opener` gives only a share that holds a store.
@@ -1100,7 +1060,6 @@ impl zoe_vectors::index::StoreRef for VectorStore {
 
 /// The opener of the vector indexes: the store of `open`, while `open`
 /// gives a share that holds one.
-#[cfg(feature = "vectors")]
 fn vector_opener(open: &Opener) -> zoe_vectors::index::Opener {
     let open = Arc::clone(open);
     Arc::new(move || {
@@ -1987,7 +1946,6 @@ fn fall_back(shared: &Shared, inner: &mut Inner, catalog: u64, why: &str) {
 
 /// The start of the follower of the vectors and of the index holder, and
 /// their reads of the type and of the tokens of a rid in a mirror.
-#[cfg(feature = "vectors")]
 mod vectors {
     use std::sync::{Arc, Mutex, PoisonError, Weak};
 

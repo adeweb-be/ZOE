@@ -101,21 +101,17 @@ pub struct Query {
     /// The order clause of the plan.
     pub order: Option<Order>,
     /// The text clause of the plan (ADR 0060, section 12).
-    #[cfg(feature = "text")]
     pub text: Option<crate::text::TextClause>,
     /// The vector clause of the plan (ADR 0073, section 6).
-    #[cfg(feature = "vectors")]
     pub vector: Option<crate::vector::VectorClause>,
     /// The transaction overlay: the query reads the version at `tid` with
     /// these records.
     pub overlay: Option<Records>,
 }
 
-#[cfg(feature = "text")]
 impl Query {
     /// Tells if the query has a text clause or a vector clause.
     pub(crate) fn searches(&self) -> bool {
-        #[cfg(feature = "vectors")]
         if self.vector.is_some() {
             return true;
         }
@@ -145,18 +141,14 @@ pub struct Reply {
     pub scores: Option<Vec<i32>>,
     /// The error of the text clause or of the vector clause, which the
     /// reply gives in place of the answer.
-    #[cfg(feature = "text")]
     pub error: Option<crate::text::TextError>,
     /// The passages of each of the first rids, for a plan whose vector
     /// clause asks for them (ADR 0073, section 6).
-    #[cfg(feature = "vectors")]
     pub passages: Option<Vec<Vec<crate::vector::Passage>>>,
     /// The pending count of a vector clause in the modes `vector` and
     /// `hybrid`.
-    #[cfg(feature = "vectors")]
     pub pending: Option<u64>,
     /// The reason of a failure of the vector side in the mode `hybrid`.
-    #[cfg(feature = "vectors")]
     pub vx: Option<String>,
 }
 
@@ -508,7 +500,6 @@ impl<'a> View<'a> {
     /// The rows of the clauses of `plan`, and every row of the version for a
     /// plan with no clause: the rows that a text clause and a vector clause
     /// search.
-    #[cfg(feature = "text")]
     pub(crate) fn rows_of(
         &self,
         plan: &Plan,
@@ -524,7 +515,6 @@ impl<'a> View<'a> {
     /// with its rid, in rid order: the other rows of a filter of a text
     /// clause (`Filter::Rows`). The first rows of the base ascend with their
     /// rids.
-    #[cfg(feature = "text")]
     pub(crate) fn later_rows(&self, rows: &RoaringBitmap) -> Vec<(i32, u32)> {
         let n = self.base.rows.len() as u32;
         let mut more: Vec<(i32, u32)> = self
@@ -544,14 +534,12 @@ impl<'a> View<'a> {
     }
 
     /// The rid of each first row of the base, in ascending order.
-    #[cfg(feature = "text")]
     pub(crate) fn sorted_rids(&self) -> &[i32] {
         self.base.rows.sorted_rids()
     }
 
     /// The value of the index `index` of the row of `rid` in this version,
     /// when it is a str: the `portal_type` of a row for the cut of a policy.
-    #[cfg(feature = "vectors")]
     pub(crate) fn str_value(&self, index: &str, rid: i32) -> Option<String> {
         let &i = self.base.by_name.get(index)?;
         match value(self.base, self.over, Slot::Index(i), rid) {
@@ -570,7 +558,6 @@ impl<'a> View<'a> {
     /// `weightedIntersection` does. With a sort, the hits are a set with no
     /// score, in the order of the sort. An error of the text clause gives
     /// the reply its error.
-    #[cfg(feature = "text")]
     pub fn query_text(
         &self,
         plan: &Plan,

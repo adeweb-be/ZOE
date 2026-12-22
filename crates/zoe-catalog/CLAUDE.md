@@ -1,6 +1,6 @@
 # zoe-catalog
 
-The catalog mirror keeps the indexes of each registered ZCatalog of a store in memory, and answers queries as of a tid (ADR 0059). With the feature `text`, each catalog also has a native text index on tantivy (ADR 0060). With the feature `vectors`, a plan can hold a vector clause (ADR 0073). Specification: "Catalog acceleration and search". This file holds the rules that you can break without seeing them in the code. The behaviour is in the module docs and the doc comments, and the contract of a query in ADR 0059, sections 7 and 8.
+The catalog mirror keeps the indexes of each registered ZCatalog of a store in memory, and answers queries as of a tid (ADR 0059). Each catalog also has a native text index on tantivy (ADR 0060), and a plan can hold a vector clause (ADR 0073). Specification: "Catalog acceleration and search". This file holds the rules that you can break without seeing them in the code. The behaviour is in the module docs and the doc comments, and the contract of a query in ADR 0059, sections 7 and 8.
 
 ## Layout
 

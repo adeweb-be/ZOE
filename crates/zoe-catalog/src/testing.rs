@@ -26,8 +26,8 @@
 //!   records of the order of a folder of plone.folder, as `DefaultOrdering`
 //!   writes them in the annotations of the folder.
 //! - `commit` writes records and registration keys to a store.
-//! - With the feature `text`, `commit_text` writes the deltas of the text
-//!   indexes of a catalog and the settings of `zoe.text` (ADR 0060).
+//! - `commit_text` writes the deltas of the text indexes of a catalog and
+//!   the settings of `zoe.text` (ADR 0060).
 
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
@@ -2254,7 +2254,6 @@ pub fn commit(
 }
 
 /// A delta of a text index, for `commit_text`.
-#[cfg(feature = "text")]
 #[derive(Clone, Debug)]
 pub enum TextOp<'a> {
     /// The text of `rid` in `index`, in `language`.
@@ -2286,7 +2285,6 @@ pub enum TextOp<'a> {
 /// transaction, with the snapshot of the last tid. `settings` writes the
 /// settings of the text indexes of the catalog in `zoe.text`, and
 /// `register` its registration key in `zoe.catalog`. Returns the tid.
-#[cfg(feature = "text")]
 pub fn commit_text(
     store: &Store,
     catalog: u64,

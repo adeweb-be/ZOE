@@ -80,7 +80,7 @@ zoe-core.workspace = true
 # catalog (ADR 0060), the follower of its vectors (ADR 0071) and its
 # vector index (ADR 0073): `zoe serve` and `zoe catalog rebuild-text`, in
 # the binary and in the console script.
-zoe-catalog = { workspace = true, features = ["text", "vectors"] }
+zoe-catalog.workspace = true
 # The transaction extension, a pickle in the store and a msgpack map on the
 # wire: `zoe serve`, and the read set that `zoe replay` reads in every
 # build (ADR 0068).
