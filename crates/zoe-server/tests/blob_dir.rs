@@ -25,12 +25,15 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Output;
 
 use zoe_core::{Oid, Options, Store, Tid};
 
 mod common;
 
+use common::commands::verify_report as report;
+use common::files::files;
+use common::records::{BLOB_RECORD, mapping};
+use common::streams::stderr;
 use common::{Fresh, assert_exit, fresh_dir, s, spawn_lock, zoe};
 
 /// Open the store in `dir` with its blob files in `blobs`.
@@ -42,62 +45,6 @@ fn open(dir: &Path, blobs: &Path) -> Store {
     };
     Store::open_with(dir, options).unwrap()
 }
-
-fn stderr(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
-}
-
-/// Run `zoe verify --format json` on the store `dir` with the extra
-/// arguments `extra` and the variables `env`. Return the exit code and
-/// the report.
-fn report(dir: &Path, extra: &[&str], env: &[(&str, &str)]) -> (i32, serde_json::Value) {
-    let mut args = vec!["verify", "--path", s(dir), "--format", "json"];
-    args.extend_from_slice(extra);
-    let output = zoe(&args, env);
-    let json = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
-        panic!(
-            "no JSON report\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            stderr(&output)
-        )
-    });
-    (output.status.code().unwrap(), json)
-}
-
-/// The bytes of every file under `dir`, by path.
-fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
-    let mut files = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(path) = stack.pop() {
-        for entry in std::fs::read_dir(&path).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                stack.push(path);
-            } else {
-                let bytes = std::fs::read(&path).unwrap();
-                files.push((path, bytes));
-            }
-        }
-    }
-    files.sort();
-    files
-}
-
-/// A `PersistentMapping` record whose state holds references to `refs`.
-fn mapping(refs: &[u64]) -> Vec<u8> {
-    let mut pickle = b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.".to_vec();
-    pickle.extend_from_slice(b"\x80\x03}X\x04\x00\x00\x00refs]");
-    for oid in refs {
-        pickle.extend_from_slice(b"(C\x08");
-        pickle.extend_from_slice(&oid.to_be_bytes());
-        pickle.extend_from_slice(b"cpersistent.mapping\nPersistentMapping\ntQa");
-    }
-    pickle.extend_from_slice(b"s.");
-    pickle
-}
-
-/// The record of a `ZODB.blob.Blob`.
-const BLOB_RECORD: &[u8] = b"\x80\x03cZODB.blob\nBlob\nq\x00.\x80\x03N.";
 
 /// The bytes of the two blobs of the corpus. Each has 11 bytes.
 const FIRST: &[u8] = b"first blob.";

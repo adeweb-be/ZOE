@@ -20,47 +20,44 @@
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use zoe_catalog::testing::{self, CatalogModel, IndexKind, TextOp};
-use zoe_catalog::text::{CatalogSettings, IndexSettings, TextConfig};
 use zoe_catalog::value::Val;
-use zoe_catalog::{Config, Mirrors, Opener, Reads, Wire};
-use zoe_client::{Client, Error, Options as ClientOptions, Tokio};
+use zoe_catalog::{Hooks, Mirrors};
+use zoe_client::{Client, Error};
 use zoe_core::crypt::WrappingKey;
-use zoe_core::{Flavour, Oid, Options, Store, Tid};
-use zoe_server::serve::{ServeOptions, Server, StorageOptions};
-use zoe_vectors::Settings;
-use zoe_vectors::follower::{self, Model};
-use zoe_vectors::index::HolderConfig;
+use zoe_core::{Oid, Store, Tid};
+use zoe_server::serve::{Server, StorageOptions};
 
+#[path = "common/catalog.rs"]
+mod catalog;
 mod common;
+#[path = "common/native.rs"]
+mod native;
 
 // The watch of the tests of `zoe-vectors`: a test past its bound ends the
 // process with the names of its threads.
 #[path = "../../zoe-vectors/tests/watch/mod.rs"]
 mod watch;
 
-use common::{Conn, Value, fresh_dir, open_store, p64, spawn_lock, u64_of};
+use catalog::{
+    POLICY, QUERY_AND_TEXT, SECURITY, UNSUPPORTED, atom, get, keys, kind, map,
+    mirrors_with_vectors, rids_of, s, set_policy, sorted_plan, start_storage, stub, value_of,
+    wire_of,
+};
+use common::keys::{key, open_encrypted};
+use common::{Conn, Value, fresh_dir, open_store, p64, u64_of};
 use watch::watchdog;
 
 /// The longest wait of a test for the server.
 const WAIT: Duration = Duration::from_secs(60);
 
-const DECLARED: &[&str] = &["kv", "catalog_query", "text"];
 const INDEX: &str = "SearchableText";
-const SECURITY: &str = "allowedRolesAndUsers";
 const RIDS: std::ops::Range<i32> = 1000..1012;
-
-/// The class of the exception `Unsupported`.
-const UNSUPPORTED: &str = "ZODB.POSException.Unsupported";
 
 fn allowed(rid: i32) -> bool {
     rid % 3 != 0
-}
-
-fn kind(rid: i32) -> &'static str {
-    if rid % 2 == 0 { "Document" } else { "Folder" }
 }
 
 /// The text of `rid`: three sentences, with words of the queries in some.
@@ -77,50 +74,12 @@ fn text(rid: i32) -> String {
     )
 }
 
-/// The keys of the stub provider.
-fn stub() -> Settings {
-    let mut settings = Settings::default();
-    settings.set("embed-provider", "stub").unwrap();
-    settings.set("embed-dimension", "8").unwrap();
-    settings
-}
-
-fn s(text: &str) -> Value {
-    Value::from(text)
-}
-
-fn map(items: Vec<(&str, Value)>) -> Value {
-    Value::Map(items.into_iter().map(|(k, v)| (s(k), v)).collect())
-}
-
-fn keys(index: &str, values: &[&str]) -> Value {
-    map(vec![
-        ("k", s("v")),
-        ("i", s(index)),
-        ("q", Value::Array(values.iter().map(|v| s(v)).collect())),
-        ("and", Value::Boolean(false)),
-        ("r", Value::Nil),
-        ("not", Value::Array(vec![])),
-    ])
-}
-
 fn security() -> Value {
     keys(SECURITY, &["Anonymous"])
 }
 
 fn text_clause(word: &str) -> Value {
-    map(vec![
-        ("k", s("t")),
-        ("i", s(INDEX)),
-        (
-            "q",
-            map(vec![("n", s("atom")), ("w", Value::Array(vec![s(word)]))]),
-        ),
-        ("lg", Value::Nil),
-        ("cl", Value::Array(vec![])),
-        ("st", Value::Array(vec![])),
-        ("set", Value::Nil),
-    ])
+    catalog::text_clause(INDEX, atom(&[word]))
 }
 
 /// A vector clause with the keys `items` over `k`.
@@ -133,18 +92,7 @@ fn vector(items: Vec<(&str, Value)>) -> Value {
 /// A plan with `clauses`, the sort `sort`, the batch size `bz` and the
 /// columns `getId` of the first `rn` rids.
 fn plan(clauses: Vec<Value>, sort: Option<&str>, bz: Option<i64>, rn: i64) -> Value {
-    let sort = sort.map_or(vec![], |index| {
-        vec![Value::Array(vec![s(index), Value::Boolean(false)])]
-    });
-    map(vec![
-        ("c", Value::Array(clauses)),
-        ("s", Value::Array(sort)),
-        ("l", Value::Nil),
-        ("bs", Value::from(0)),
-        ("bz", bz.map_or(Value::Nil, Value::from)),
-        ("cols", Value::Array(vec![s("getId")])),
-        ("rn", Value::from(rn)),
-    ])
+    sorted_plan(clauses, sort, bz, Some(&["getId"]), rn)
 }
 
 /// The plans that each path answers, in each mode.
@@ -258,17 +206,7 @@ fn bad_plans() -> Vec<Value> {
 fn prepare(path: &Path, key: Option<&WrappingKey>) -> u64 {
     let store = match key {
         None => open_store(path),
-        Some(key) => {
-            let _spawn = spawn_lock();
-            Store::open_with(
-                path,
-                Options {
-                    encryption_key: Some(key.clone()),
-                    ..Options::default()
-                },
-            )
-            .unwrap()
-        }
+        Some(key) => open_encrypted(path, key),
     };
     let mut model = CatalogModel::new(
         10,
@@ -302,23 +240,9 @@ fn prepare(path: &Path, key: Option<&WrappingKey>) -> u64 {
             text,
         })
         .collect();
-    let mut settings = CatalogSettings::default();
-    settings
-        .indexes
-        .insert(INDEX.into(), IndexSettings::enhanced(&["en"]));
+    let settings = catalog::settings(INDEX);
     testing::commit_text(&store, catalog, &ops, Some(&settings), false).unwrap();
-    let policy = r#"{"models": ["stub-8"], "size": 60, "overlap": 10}"#;
-    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
-    txn.kv_set(
-        Flavour::Durable,
-        zoe_vectors::policy::NAMESPACE,
-        &catalog.to_be_bytes(),
-        policy.as_bytes(),
-        None,
-    )
-    .unwrap();
-    txn.vote().unwrap();
-    txn.finish().unwrap();
+    set_policy(&store, catalog, POLICY);
     catalog
 }
 
@@ -328,58 +252,16 @@ fn start(path: &Path, key: Option<&WrappingKey>) -> Server {
     if let Some(key) = key {
         storage = storage.encryption_key(key.clone());
     }
-    let options =
-        ServeOptions::with_storages([storage]).admin_listen(SocketAddr::from(([127, 0, 0, 1], 0)));
-    let _spawn = spawn_lock();
-    Server::start(options).unwrap()
+    start_storage(storage)
 }
 
-/// Connect to `addr` and register with the storage `1`, declaring the
-/// extensions of the tests.
 fn client(addr: SocketAddr) -> Conn {
-    let mut conn = Conn::open(addr);
-    conn.call(
-        "register",
-        vec![
-            s("1"),
-            Value::Boolean(false),
-            Value::Array(DECLARED.iter().map(|e| s(e)).collect()),
-        ],
-    )
-    .unwrap();
-    conn
+    Conn::open_with(addr, "1", false, QUERY_AND_TEXT)
 }
 
 /// Open a client of `zoe-client` on the storage `1` of `addr`.
 async fn native(addr: SocketAddr) -> Client {
-    let options = ClientOptions {
-        extensions: DECLARED.iter().map(|name| name.to_string()).collect(),
-        ..ClientOptions::default()
-    };
-    Client::open(Arc::new(Tokio), addr, "1", &options)
-        .await
-        .unwrap()
-}
-
-fn get<'a>(reply: &'a Value, key: &str) -> Option<&'a Value> {
-    reply
-        .as_map()
-        .expect("a reply is a map")
-        .iter()
-        .find(|(k, _)| k.as_str() == Some(key))
-        .map(|(_, v)| v)
-}
-
-fn rids_of(reply: &Value) -> Vec<i32> {
-    match get(reply, "r") {
-        Some(Value::Binary(bytes)) => bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| i32::from_be_bytes(*c))
-            .collect(),
-        other => panic!("no rids: {other:?} in {reply:?}"),
-    }
+    native::open(addr, QUERY_AND_TEXT, false).await
 }
 
 /// Tell if `reply` answers the first plan of `plans` with each allowed rid
@@ -391,70 +273,11 @@ fn settled(reply: &Value) -> bool {
         && rids_of(reply).len() == RIDS.filter(|r| allowed(*r)).count()
 }
 
-/// The msgpack value of the wire value `wire`.
-fn value_of(wire: Wire) -> Value {
-    match wire {
-        Wire::Nil => Value::Nil,
-        Wire::Bool(b) => Value::Boolean(b),
-        Wire::Int(i) => Value::from(i),
-        Wire::Float(f) => Value::F64(f),
-        Wire::Str(s) => Value::from(s),
-        Wire::Bin(b) => Value::Binary(b),
-        Wire::Array(items) => Value::Array(items.into_iter().map(value_of).collect()),
-        Wire::Map(items) => Value::Map(
-            items
-                .into_iter()
-                .map(|(k, v)| (value_of(k), value_of(v)))
-                .collect(),
-        ),
-        Wire::Ext(kind, data) => Value::Ext(kind, data),
-    }
-}
-
-/// The wire value of the msgpack value `value`.
-fn wire_of(value: &Value) -> Wire {
-    match value {
-        Value::Nil => Wire::Nil,
-        Value::Boolean(b) => Wire::Bool(*b),
-        Value::Integer(n) => Wire::Int(n.as_i64().unwrap()),
-        Value::F64(f) => Wire::Float(*f),
-        Value::F32(f) => Wire::Float(f64::from(*f)),
-        Value::String(s) => Wire::Str(s.as_str().unwrap().to_owned()),
-        Value::Binary(b) => Wire::Bin(b.clone()),
-        Value::Array(items) => Wire::Array(items.iter().map(wire_of).collect()),
-        Value::Map(items) => Wire::Map(
-            items
-                .iter()
-                .map(|(k, v)| (wire_of(k), wire_of(v)))
-                .collect(),
-        ),
-        Value::Ext(kind, data) => Wire::Ext(*kind, data.clone()),
-    }
-}
-
 /// Start the mirrors of `store` in the process, with the text index, the
 /// index holder and the follower with the stub provider, as `zoe serve`
 /// starts them.
 fn in_process(store: &Arc<Store>, dir: &Path) -> Mirrors {
-    let weak = Arc::downgrade(store);
-    let open: Opener = Arc::new(move || weak.upgrade().map(|s| s as Arc<dyn Reads>));
-    let embedder = Arc::new(stub().open().unwrap().unwrap());
-    let config = Config {
-        text: TextConfig {
-            dir: Some(dir.to_owned()),
-            read_only: false,
-        },
-        vectors: Some(HolderConfig {
-            dir: Some(dir.to_owned()),
-            ..HolderConfig::default()
-        }),
-        follower: Some(follower::Config {
-            models: vec![Model::of(&embedder)],
-            ..follower::Config::default()
-        }),
-        ..Config::default()
-    };
-    Mirrors::start(open, store.last_transaction().0, config)
+    mirrors_with_vectors(store, dir, Hooks::default())
 }
 
 /// The value of `catalog_query` through `conn` until `done` holds for it,
@@ -587,24 +410,6 @@ fn zoe_serve_and_zoe_client_give_the_replies_of_the_process() {
         assert_eq!(get(&reply, "f").and_then(Value::as_str), Some("plan"));
     }
     mirrors.stop();
-}
-
-/// A new key text: 64 hexadecimal digits from the clock and the process.
-fn key() -> WrappingKey {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos() as u64;
-    let mut state = nanos ^ u64::from(std::process::id());
-    let hex: String = (0..32)
-        .map(|_| {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            format!("{:02x}", (state >> 56) as u8)
-        })
-        .collect();
-    WrappingKey::parse(hex.as_bytes()).unwrap()
 }
 
 #[test]

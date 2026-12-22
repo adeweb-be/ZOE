@@ -21,86 +21,18 @@
 
 mod common;
 
-use std::io::{BufRead, Read, Write as _};
-use std::net::{SocketAddr, TcpStream};
-use std::path::Path;
-use std::time::Duration;
+use std::io::{BufRead, Write as _};
+use std::net::SocketAddr;
 
 use serde_json::Value as Json;
-use zoe_core::{Oid, Store, Tid};
+use zoe_core::{Oid, Tid};
 use zoe_loupe::admin::{self, Admin, Maintenance};
 use zoe_loupe::operations::Write;
 use zoe_loupe::{Edit, Editor, Error, Server, Settings, Source, Typed};
 
-use common::{Conn, Server as Serve, Value, fresh_dir, load, p64, s, spawn_lock};
-
-/// The fixture of the zoe-loupe tests: the transactions of a small site,
-/// which `fixture/generate.py` of zoe-loupe wrote with ZODB.
-const FIXTURE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../zoe-loupe/tests/fixture/records.txt"
-);
-
-/// The path of the object that the tests edit and lock.
-const DOC: &str = "/plone/folder/doc";
-
-/// The longest wait of a test for the server.
-const WAIT: Duration = Duration::from_secs(60);
-
-fn hex_bytes(field: &str) -> Vec<u8> {
-    let hex = field.strip_prefix('x').unwrap();
-    (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-        .collect()
-}
-
-/// Write the transactions of the fixture to a new store in `dir`, with
-/// their tids, and close the store.
-fn generate(dir: &Path) {
-    let text = std::fs::read_to_string(FIXTURE).unwrap();
-    let _spawn = spawn_lock();
-    let store = Store::open(dir).unwrap();
-    let mut txn: Option<zoe_core::Txn<&Store>> = None;
-    for line in text.lines() {
-        let fields: Vec<&str> = line.split(' ').collect();
-        match fields[..] {
-            ["txn", tid, user, description, extension] => {
-                if let Some(mut copy) = txn.take() {
-                    copy.vote().unwrap();
-                    copy.finish().unwrap();
-                }
-                let tid = Tid(u64::from_str_radix(tid, 16).unwrap());
-                let (user, description) = (hex_bytes(user), hex_bytes(description));
-                txn = Some(
-                    store
-                        .tpc_begin_restore(tid, &user, &description, &hex_bytes(extension))
-                        .unwrap(),
-                );
-            }
-            ["rec", oid, data] => {
-                let oid = Oid(u64::from_str_radix(oid, 16).unwrap());
-                let data = hex_bytes(data);
-                txn.as_mut().unwrap().restore(oid, Some(&data)).unwrap();
-            }
-            _ => {}
-        }
-    }
-    let mut copy = txn.unwrap();
-    copy.vote().unwrap();
-    copy.finish().unwrap();
-}
-
-/// Serve a new store of the fixture with an admin port. Return the
-/// server and its admin address.
-fn serve(name: &str) -> (common::Fresh, Serve, SocketAddr) {
-    let dir = fresh_dir(name);
-    let store = dir.join("store");
-    generate(&store);
-    let server = Serve::start(&["--path", s(&store), "--admin-listen", "127.0.0.1:0"], &[]);
-    let admin = server.admin.expect("the server has an admin port");
-    (dir, server, admin)
-}
+use common::admin::get_status as get;
+use common::loupe::{DOC, hold, serve};
+use common::{Conn, Server as Serve, Value, p64};
 
 /// Connect Loupe to `server`, read-only when `read_only` is true, with
 /// the admin address `admin`.
@@ -112,54 +44,11 @@ fn loupe(server: &Serve, admin: SocketAddr, read_only: bool) -> Server {
         .with_admin(Admin::new(admin.to_string(), "1"))
 }
 
-/// Send `GET target` to the admin port. Return the status and the body.
-fn get(admin: SocketAddr, target: &str) -> (u16, String) {
-    let mut stream = TcpStream::connect_timeout(&admin, WAIT).unwrap();
-    stream.set_read_timeout(Some(WAIT)).unwrap();
-    write!(
-        stream,
-        "GET {target} HTTP/1.1\r\nHost: zoe\r\nConnection: close\r\n\r\n"
-    )
-    .unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
-    let (head, body) = response.split_once("\r\n\r\n").unwrap();
-    let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
-    (status, body.to_owned())
-}
-
 /// Return the JSON reply of `GET target`, which must give 200.
 fn json(admin: SocketAddr, target: &str) -> Json {
     let (status, body) = get(admin, target);
     assert_eq!(status, 200, "{target}: {body}");
     serde_json::from_str(&body).unwrap()
-}
-
-/// Open a connection with the label `label`, and vote a transaction that
-/// stores the current record of `oid` again, so it holds the lock of
-/// `oid` until it ends.
-fn hold(addr: SocketAddr, label: &str, oid: Oid) -> Conn {
-    let mut conn = Conn::open(addr);
-    conn.register("1", false).unwrap();
-    conn.send_async("set_client_label", vec![Value::from(label)]);
-    let (data, serial) = load(&mut conn, oid.0).unwrap();
-    conn.send_async(
-        "tpc_begin",
-        vec![
-            Value::from(1),
-            Value::Binary(b"holder".to_vec()),
-            Value::Binary(b"hold a lock".to_vec()),
-            Value::Map(vec![]),
-            Value::Nil,
-            Value::from(" "),
-        ],
-    );
-    conn.send_async(
-        "storea",
-        vec![p64(oid.0), p64(serial), Value::Binary(data), Value::from(1)],
-    );
-    conn.call("vote", vec![Value::from(1)]).unwrap();
-    conn
 }
 
 /// The oid of the object at `path`.

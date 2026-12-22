@@ -22,10 +22,19 @@ use std::time::{Duration, Instant};
 
 pub use rmpv::Value;
 
-use super::{ZOE, clear_zoe_env, s, spawn_lock, spawn_until_output};
+use super::frames::{decode, encode};
+use super::{ZOE, clear_zoe_env, process, s, spawn_until_output};
 
 /// The longest time that a test waits for the server.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The class of the error of an oid or a revision that is not there.
+pub const POS_KEY_ERROR: &str = "ZODB.POSException.POSKeyError";
+/// The class of the error of a conflict.
+pub const CONFLICT_ERROR: &str = "ZODB.POSException.ConflictError";
+/// The class of the error of a size limit, and of a call that a drain or a
+/// stop refuses.
+pub const STORAGE_ERROR: &str = "ZODB.POSException.StorageError";
 
 /// The protocol of ZEO 6 with msgpack.
 pub const PROTOCOL: &[u8] = b"M5";
@@ -186,26 +195,10 @@ impl Server {
     pub fn terminate(&mut self, timeout: Duration) -> (ExitStatus, Duration) {
         let mut child = self.child.take().expect("the server does not run");
         let started = Instant::now();
-        let sent = {
-            let _spawn = spawn_lock();
-            Command::new("kill")
-                .args(["-TERM", &child.id().to_string()])
-                .status()
-                .unwrap()
-        };
-        assert!(sent.success());
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                self.stdout = None;
-                return (status, started.elapsed());
-            }
-            if started.elapsed() > timeout {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("zoe serve did not stop within {timeout:?} after SIGTERM");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        process::terminate(&child);
+        let status = process::wait(&mut child, timeout);
+        self.stdout = None;
+        (status, started.elapsed())
     }
 
     /// Open a connection to the server and answer its protocol.
@@ -285,6 +278,22 @@ impl Conn {
         conn
     }
 
+    /// Connect to `addr` and register with the storage `name`, with the
+    /// extensions `extensions`.
+    pub fn open_with(addr: SocketAddr, name: &str, read_only: bool, extensions: &[&str]) -> Conn {
+        let mut conn = Conn::open(addr);
+        conn.call(
+            "register",
+            vec![
+                Value::from(name),
+                Value::Boolean(read_only),
+                Value::Array(extensions.iter().map(|e| Value::from(*e)).collect()),
+            ],
+        )
+        .unwrap();
+        conn
+    }
+
     /// Connect to `addr` and read the protocol, but do not answer it.
     pub fn open_silent(addr: SocketAddr) -> Conn {
         let stream = TcpStream::connect_timeout(&addr, TIMEOUT).unwrap();
@@ -325,9 +334,7 @@ impl Conn {
     /// `method` and the arguments `args`.
     pub fn send(&mut self, id: Value, flags: Value, method: &str, args: Vec<Value>) {
         let message = Value::Array(vec![id, flags, Value::from(method), Value::Array(args)]);
-        let mut bytes = Vec::new();
-        rmpv::encode::write_value(&mut bytes, &message).unwrap();
-        self.write_frame(&bytes).unwrap();
+        self.write_frame(&encode(&message)).unwrap();
     }
 
     /// Send a call and return its message id. Do not wait for the reply.
@@ -351,16 +358,7 @@ impl Conn {
 
     /// Read one message from the server.
     pub fn recv(&mut self) -> io::Result<Message> {
-        let bytes = self.read_frame()?;
-        let value = rmpv::decode::read_value(&mut bytes.as_slice()).unwrap();
-        let Value::Array(mut parts) = value else {
-            panic!("a message is not an array: {value:?}");
-        };
-        assert_eq!(parts.len(), 4, "a message has four parts: {parts:?}");
-        let args = parts.pop().unwrap();
-        let method = parts.pop().unwrap().as_str().unwrap().to_string();
-        let flags = parts.pop().unwrap();
-        let id = parts.pop().unwrap();
+        let (id, flags, method, args) = decode(&self.read_frame()?);
         Ok(Message {
             id,
             flags,
@@ -504,41 +502,120 @@ pub fn items(value: &Value) -> Vec<Value> {
     }
 }
 
+/// Return the value of `key` in the status of the storage of `conn`.
+pub fn status(conn: &mut Conn, key: &str) -> Value {
+    let Value::Map(entries) = conn.call("server_status", vec![]).unwrap() else {
+        panic!("the status is not a map");
+    };
+    entries
+        .into_iter()
+        .find(|(k, _)| k.as_str() == Some(key))
+        .map(|(_, v)| v)
+        .unwrap_or_else(|| panic!("no {key} in the status"))
+}
+
+/// Return the last tid of the storage of `conn`.
+pub fn last_tid(conn: &mut Conn) -> u64 {
+    u64_of(&conn.call("lastTransaction", vec![]).unwrap())
+}
+
 /// Begin the transaction `txn` as a stock client does: `tpc_begin` has no
 /// reply.
 pub fn begin(conn: &mut Conn, txn: i64) {
+    begin_with(conn, txn, b"user", b"description", vec![]);
+}
+
+/// Begin the transaction `txn` as `begin` does, with the user, the
+/// description and the extension of the caller.
+pub fn begin_with(
+    conn: &mut Conn,
+    txn: i64,
+    user: &[u8],
+    description: &[u8],
+    extension: Vec<(Value, Value)>,
+) {
     conn.send_async(
         "tpc_begin",
         vec![
             Value::from(txn),
-            Value::Binary(b"user".to_vec()),
-            Value::Binary(b"description".to_vec()),
-            Value::Map(vec![]),
+            Value::Binary(user.to_vec()),
+            Value::Binary(description.to_vec()),
+            Value::Map(extension),
             Value::Nil,
             Value::from(" "),
         ],
     );
 }
 
+/// Store `data` for `oid` over `serial` in the open transaction `txn`:
+/// `storea` has no reply.
+pub fn stage(conn: &mut Conn, txn: i64, oid: u64, serial: u64, data: Vec<u8>) {
+    conn.send_async(
+        "storea",
+        vec![p64(oid), p64(serial), Value::Binary(data), Value::from(txn)],
+    );
+}
+
+/// Vote the transaction `txn`, then finish it. Return the tid of the
+/// commit.
+pub fn finish(conn: &mut Conn, txn: i64) -> Result<u64, Fault> {
+    conn.call("vote", vec![Value::from(txn)])?;
+    let tid = conn.call("tpc_finish", vec![Value::from(txn)])?;
+    Ok(u64_of(&tid))
+}
+
 /// Commit one transaction that stores each `(oid, serial, data)` of
 /// `stores` through `conn`. Return the tid of the commit.
 pub fn commit(conn: &mut Conn, txn: i64, stores: &[(u64, u64, Vec<u8>)]) -> Result<u64, Fault> {
-    let id = Value::from(txn);
     begin(conn, txn);
     for (oid, serial, data) in stores {
+        stage(conn, txn, *oid, *serial, data.clone());
+    }
+    finish(conn, txn)
+}
+
+/// The writes and the metadata of a transaction for `commit_txn`.
+#[derive(Clone, Default)]
+pub struct Txn {
+    /// The user.
+    pub user: Vec<u8>,
+    /// The description.
+    pub description: Vec<u8>,
+    /// The extension, as a msgpack map.
+    pub extension: Vec<(Value, Value)>,
+    /// Each `(oid, serial, record)` to store.
+    pub stores: Vec<(u64, u64, Vec<u8>)>,
+    /// Each `(oid, serial)` to delete.
+    pub deletes: Vec<(u64, u64)>,
+    /// Each `(key, value)` to write in a durable namespace.
+    pub writes: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+/// Commit `txn` through `conn`, which declared the extension `kv`, with
+/// its key-value writes in the durable namespace `namespace`. Return its
+/// tid.
+pub fn commit_txn(conn: &mut Conn, txn: &Txn, namespace: &str) -> u64 {
+    begin_with(conn, 1, &txn.user, &txn.description, txn.extension.clone());
+    for (oid, serial, record) in &txn.stores {
+        stage(conn, 1, *oid, *serial, record.clone());
+    }
+    for (oid, serial) in &txn.deletes {
+        let args = vec![p64(*oid), p64(*serial), Value::from(1)];
+        conn.send_async("deleteObject", args);
+    }
+    for (key, value) in &txn.writes {
         conn.send_async(
-            "storea",
+            "kv_set",
             vec![
-                p64(*oid),
-                p64(*serial),
-                Value::Binary(data.clone()),
-                id.clone(),
+                Value::from("durable"),
+                Value::from(namespace),
+                Value::Binary(key.clone()),
+                Value::Binary(value.clone()),
+                Value::Nil,
             ],
         );
     }
-    conn.call("vote", vec![id.clone()])?;
-    let tid = conn.call("tpc_finish", vec![id])?;
-    Ok(u64_of(&tid))
+    finish(conn, 1).unwrap()
 }
 
 /// Ask the server for `n` new oids.

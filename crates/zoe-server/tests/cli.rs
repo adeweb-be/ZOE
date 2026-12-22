@@ -13,29 +13,22 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use zoe_convert::from_datafs;
 use zoe_core::{Oid, Store, Tid, ZoeError, timestamp};
+use zoe_pickle::testing::{record_with_put, reference, text};
 
 mod common;
 
+use common::commands::data_fs_fixture as fixture;
+use common::streams::stdout;
 use common::{assert_exit, fresh_dir, s, zoe};
 
 /// The subcommands that this test covers, as the naming table of the
 /// specification names them.
 const SUBCOMMANDS: [&str; 2] = ["convert", "pack"];
-
-/// The `Data.fs` fixture of the zoe-convert tests.
-fn fixture() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../zoe-convert/tests/data-fs")
-}
-
-fn stdout(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
 
 /// One record of a store: the oid, the pickle and the blob.
 type Record = (Oid, Option<Vec<u8>>, Option<Vec<u8>>);
@@ -373,28 +366,16 @@ fn days_ago(days: u64) -> Tid {
     timestamp(SystemTime::now() - Duration::from_secs(days * DAY))
 }
 
-fn text(p: &mut Vec<u8>, s: &str) {
-    p.push(b'X');
-    p.extend_from_slice(&(s.len() as u32).to_le_bytes());
-    p.extend_from_slice(s.as_bytes());
-}
-
 /// A protocol-3 record of `module.name` with a dict state: a title, and a
 /// `(oid, class)` reference for each of `refs`.
 fn record(module: &str, name: &str, title: &str, refs: &[(&str, Oid)]) -> Vec<u8> {
-    let mut p = b"\x80\x03c".to_vec();
-    p.extend_from_slice(format!("{module}\n{name}\n").as_bytes());
-    p.extend_from_slice(b"q\x00.\x80\x03}(");
-    text(&mut p, "title");
-    text(&mut p, title);
+    let mut state = [&b"}("[..], &text("title"), &text(title)].concat();
     for &(key, oid) in refs {
-        text(&mut p, key);
-        p.extend_from_slice(b"C\x08");
-        p.extend_from_slice(&oid.0.to_be_bytes());
-        p.extend_from_slice(b"capp.content\nDocument\n\x86Q");
+        state.extend(text(key));
+        state.extend(reference(oid.0, "app.content", "Document"));
     }
-    p.extend_from_slice(b"u.");
-    p
+    state.push(b'u');
+    record_with_put(module, name, &state)
 }
 
 fn mapping(refs: &[(&str, Oid)]) -> Vec<u8> {

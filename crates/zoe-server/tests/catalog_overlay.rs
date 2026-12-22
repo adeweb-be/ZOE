@@ -13,37 +13,28 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use zoe_catalog::overlay::{PROVISIONAL, is_provisional};
-use zoe_catalog::testing::{self, CatalogModel, IndexKind};
-use zoe_catalog::value::Val;
-use zoe_catalog::{Config, Mirrors, Opener, Reads, Wire, decode_request, encode_reply};
+use zoe_catalog::testing::{self, CatalogModel};
+use zoe_catalog::{Config, Wire, decode_request, encode_reply};
 use zoe_server::serve::{ServeOptions, Server};
 
+#[path = "common/catalog.rs"]
+mod catalog;
 mod common;
 
-use common::{Conn, Fault, Value, fresh_dir, open_store, p64, u64_of};
+use catalog::{Hold, QUERY, TYPES, add_item, get, mirrors, plan, s};
+use common::{Conn, Fault, Value, fresh_dir, open_store, p64};
 
 /// The longest wait of a test for the server or the mirror.
 const WAIT: Duration = Duration::from_secs(30);
 
-const TYPES: [&str; 3] = ["Document", "Folder", "News Item"];
-
-const DECLARED: &[&str] = &["kv", "catalog_query"];
-
 /// A catalog of `n` entries: a FieldIndex `portal_type`, a BooleanIndex
 /// `is_folderish` and the column `getId`.
 fn model(n: i32) -> CatalogModel {
-    let mut m = CatalogModel::new(
-        10,
-        &[
-            ("portal_type", IndexKind::Field),
-            ("is_folderish", IndexKind::Boolean),
-        ],
-        &["getId"],
-    );
+    let mut m = catalog::model(10);
     for i in 0..n {
         add(&mut m, i, 0);
     }
@@ -52,17 +43,7 @@ fn model(n: i32) -> CatalogModel {
 
 /// Catalog the entry `i`, of a type that changes with `turn`.
 fn add(m: &mut CatalogModel, i: i32, turn: i32) {
-    let rid = 1000 + 2 * i;
-    let kind = TYPES[((i + turn) % 3) as usize];
-    m.catalog(
-        rid,
-        &format!("/site/item-{i}"),
-        &[
-            ("portal_type", Val::Str(kind.into())),
-            ("is_folderish", Val::Bool(i % 2 == 0)),
-            ("getId", Val::Str(format!("item-{i}").into())),
-        ],
-    );
+    add_item(m, i, TYPES[((i + turn) % 3) as usize]);
 }
 
 /// The changes of a transaction: edits, new entries that split buckets and
@@ -83,29 +64,9 @@ fn change(m: &mut CatalogModel) -> Vec<(u64, Vec<u8>)> {
     records
 }
 
-fn s(text: &str) -> Value {
-    Value::from(text)
-}
-
 /// The plan `portal_type == kind`, with the rows of `getId`.
 fn of_type(kind: &str) -> Value {
-    let clause = Value::Map(vec![
-        (s("k"), s("v")),
-        (s("i"), s("portal_type")),
-        (s("q"), Value::Array(vec![s(kind)])),
-        (s("and"), Value::Boolean(false)),
-        (s("r"), Value::Nil),
-        (s("not"), Value::Array(vec![])),
-    ]);
-    Value::Map(vec![
-        (s("c"), Value::Array(vec![clause])),
-        (s("s"), Value::Array(vec![])),
-        (s("l"), Value::Nil),
-        (s("bs"), Value::from(0)),
-        (s("bz"), Value::Nil),
-        (s("cols"), Value::Array(vec![s("getId")])),
-        (s("rn"), Value::from(30)),
-    ])
+    plan(vec![catalog::of_type(kind)], Some(&["getId"]), 30)
 }
 
 /// The overlay `records` as the wire gives it.
@@ -119,17 +80,7 @@ fn overlay(records: &[(u64, Vec<u8>)]) -> Value {
 }
 
 fn client(addr: SocketAddr) -> Conn {
-    let mut conn = Conn::open(addr);
-    conn.call(
-        "register",
-        vec![
-            s("1"),
-            Value::Boolean(false),
-            Value::Array(DECLARED.iter().map(|e| s(e)).collect()),
-        ],
-    )
-    .unwrap();
-    conn
+    Conn::open_with(addr, "1", false, QUERY)
 }
 
 fn query(
@@ -146,12 +97,7 @@ fn query(
 }
 
 fn reason(reply: &Value) -> Option<&str> {
-    reply
-        .as_map()
-        .expect("a reply is a map")
-        .iter()
-        .find(|(k, _)| k.as_str() == Some("f"))
-        .and_then(|(_, v)| v.as_str())
+    get(reply, "f").and_then(Value::as_str)
 }
 
 /// Query without an overlay until the mirror answers, at most `WAIT`.
@@ -179,9 +125,7 @@ fn in_process(
     records: &[(u64, Vec<u8>)],
 ) -> Value {
     let store = Arc::new(open_store(path));
-    let weak = Arc::downgrade(&store);
-    let open: Opener = Arc::new(move || weak.upgrade().map(|s| s as Arc<dyn Reads>));
-    let mirrors = Mirrors::start(open, store.last_transaction().0, Config::default());
+    let mirrors = mirrors(&store, Config::default());
     assert!(mirrors.wait_for(catalog, WAIT, |s| s.is_some_and(|s| s.state == "ready")));
     let (plan, columns) = decode_request(&Wire::from_value(plan).unwrap()).unwrap();
     let answer = mirrors.query_overlay(catalog, tid, &plan, &columns, records);
@@ -250,47 +194,10 @@ fn a_malformed_overlay_gets_value_error_and_the_connection_stays_open() {
     server.stop();
 }
 
-/// A hook that holds the apply of the mirror while it is on.
-#[derive(Clone, Default)]
-struct Hold(Arc<(Mutex<bool>, Condvar)>);
-
-impl Hold {
-    fn set(&self, on: bool) {
-        *self.0.0.lock().unwrap() = on;
-        self.0.1.notify_all();
-    }
-
-    fn wait(&self) {
-        let mut held = self.0.0.lock().unwrap();
-        while *held {
-            held = self.0.1.wait(held).unwrap();
-        }
-    }
-}
-
 /// Commit `records` through `conn`, with `serials` the serial of each oid.
 /// Return the tid.
 fn commit(conn: &mut Conn, serials: &mut HashMap<u64, u64>, records: &[(u64, Vec<u8>)]) -> u64 {
-    let id = Value::from(1);
-    common::begin(conn, 1);
-    for (oid, data) in records {
-        let serial = serials.get(oid).copied().unwrap_or(0);
-        conn.send_async(
-            "storea",
-            vec![
-                p64(*oid),
-                p64(serial),
-                Value::Binary(data.clone()),
-                id.clone(),
-            ],
-        );
-    }
-    conn.call("vote", vec![id.clone()]).unwrap();
-    let tid = u64_of(&conn.call("tpc_finish", vec![id]).unwrap());
-    for (oid, _) in records {
-        serials.insert(*oid, tid);
-    }
-    tid
+    catalog::commit(conn, serials, records, vec![])
 }
 
 #[test]

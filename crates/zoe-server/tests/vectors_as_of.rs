@@ -23,12 +23,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use zoe_catalog::testing::{self, CatalogModel, IndexKind, TextOp};
-use zoe_catalog::text::{CatalogSettings, IndexSettings};
 use zoe_catalog::value::Val;
-use zoe_core::Flavour;
-use zoe_server::serve::{ServeOptions, Server, StorageOptions};
-use zoe_vectors::Settings;
+use zoe_server::serve::{Server, StorageOptions};
 
+#[path = "common/catalog.rs"]
+mod catalog;
 mod common;
 
 // The watch of the tests of `zoe-vectors`: a test past its bound ends the
@@ -36,7 +35,11 @@ mod common;
 #[path = "../../zoe-vectors/tests/watch/mod.rs"]
 mod watch;
 
-use common::{Conn, Value, fresh_dir, open_store, p64, spawn_lock, u64_of};
+use catalog::{
+    POLICY, QUERY_AND_TEXT, atom, get, map, rids_of, s, set_policy, start_storage, stub,
+    text_clause, text_of as text, text_set, text_unindex,
+};
+use common::{Conn, Value, fresh_dir, last_tid, open_store, p64};
 use watch::watchdog;
 
 /// The longest wait of a test for the server.
@@ -52,14 +55,6 @@ const READERS: usize = 2;
 /// The text of the vector queries.
 const QUERY: &str = "second line of words";
 
-/// The text of `rid` in its version `version`: three sentences.
-fn text(rid: i32, version: u32) -> String {
-    format!(
-        "Item {rid} in version {version} holds a first line of words. It holds a second \
-         line of words too. The third line ends the text of item {rid}."
-    )
-}
-
 /// The rids and the live texts of a snapshot.
 #[derive(Clone, Debug, Default)]
 struct Snapshot {
@@ -70,30 +65,11 @@ struct Snapshot {
 /// The snapshot of each tid that the test made, in tid order.
 type History = Arc<Mutex<Vec<(u64, Snapshot)>>>;
 
-fn s(text: &str) -> Value {
-    Value::from(text)
-}
-
-fn map(items: Vec<(&str, Value)>) -> Value {
-    Value::Map(items.into_iter().map(|(k, v)| (s(k), v)).collect())
-}
-
 /// A plan in the mode `mode`, with each passage of each rid.
 fn plan(mode: &str) -> Value {
     let mut clauses = Vec::new();
     if mode == "hybrid" {
-        clauses.push(map(vec![
-            ("k", s("t")),
-            ("i", s(INDEX)),
-            (
-                "q",
-                map(vec![("n", s("atom")), ("w", Value::Array(vec![s("item")]))]),
-            ),
-            ("lg", Value::Nil),
-            ("cl", Value::Array(vec![])),
-            ("st", Value::Array(vec![])),
-            ("set", Value::Nil),
-        ]));
+        clauses.push(text_clause(INDEX, atom(&["item"])));
     }
     clauses.push(map(vec![
         ("k", s("e")),
@@ -101,44 +77,7 @@ fn plan(mode: &str) -> Value {
         ("m", s(mode)),
         ("ps", Value::from(16)),
     ]));
-    map(vec![
-        ("c", Value::Array(clauses)),
-        ("s", Value::Array(vec![])),
-        ("l", Value::Nil),
-        ("bs", Value::from(0)),
-        ("bz", Value::Nil),
-        ("cols", Value::Nil),
-        ("rn", Value::from(1000)),
-    ])
-}
-
-fn get<'a>(reply: &'a Value, key: &str) -> Option<&'a Value> {
-    reply
-        .as_map()
-        .expect("a reply is a map")
-        .iter()
-        .find(|(k, _)| k.as_str() == Some(key))
-        .map(|(_, v)| v)
-}
-
-fn rids_of(reply: &Value) -> Vec<i32> {
-    match get(reply, "r") {
-        Some(Value::Binary(bytes)) => bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| i32::from_be_bytes(*c))
-            .collect(),
-        other => panic!("no rids: {other:?}"),
-    }
-}
-
-/// The keys of the stub provider.
-fn stub() -> Settings {
-    let mut settings = Settings::default();
-    settings.set("embed-provider", "stub").unwrap();
-    settings.set("embed-dimension", "8").unwrap();
-    settings
+    catalog::plan(clauses, None, 1000)
 }
 
 /// The writer: the catalog model, the serial of each record and the
@@ -178,23 +117,9 @@ impl Writer {
                 text,
             })
             .collect();
-        let mut settings = CatalogSettings::default();
-        settings
-            .indexes
-            .insert(INDEX.into(), IndexSettings::enhanced(&["en"]));
+        let settings = catalog::settings(INDEX);
         testing::commit_text(&store, catalog, &ops, Some(&settings), false).unwrap();
-        let policy = r#"{"models": ["stub-8"], "size": 60, "overlap": 10}"#;
-        let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
-        txn.kv_set(
-            Flavour::Durable,
-            zoe_vectors::policy::NAMESPACE,
-            &catalog.to_be_bytes(),
-            policy.as_bytes(),
-            None,
-        )
-        .unwrap();
-        txn.vote().unwrap();
-        let tid = txn.finish().unwrap().0;
+        let tid = set_policy(&store, catalog, POLICY);
         let writer = Writer {
             model,
             catalog,
@@ -208,25 +133,16 @@ impl Writer {
     /// One round of writes: an edit, and in some rounds a move and a
     /// removal, in one transaction of `conn`. Return the tid.
     fn round(&mut self, conn: &mut Conn, round: u32) -> u64 {
-        let before = u64_of(&conn.call("lastTransaction", vec![]).unwrap()) + 1;
+        let before = last_tid(conn) + 1;
         let live: Vec<i32> = self.now.rids.iter().copied().collect();
         let catalog = self.catalog;
-        let set = |rid: i32, text: &str| {
-            vec![
-                p64(catalog),
-                s(INDEX),
-                Value::from(rid),
-                s("en"),
-                s(text),
-                p64(before),
-            ]
-        };
-        let unindex = |rid: i32| vec![p64(catalog), s(INDEX), Value::from(rid), p64(before)];
+        let set = |rid: i32, text: &str| text_set(catalog, INDEX, rid, text, before);
+        let unindex = |rid: i32| text_unindex(catalog, INDEX, rid, before);
         let mut calls: Vec<(&str, Vec<Value>)> = Vec::new();
         // The edit of a text.
         let edited = live[round as usize % live.len()];
         let edit = text(edited, round + 1);
-        calls.push(("text_set", set(edited, &edit)));
+        calls.push(set(edited, &edit));
         self.now.texts.insert(edited, edit);
         // The move of a document: a new rid with the same text.
         if round % 3 == 1 {
@@ -239,8 +155,8 @@ impl Writer {
                 self.next_rid += 1;
                 add(&mut self.model, rid);
                 self.now.rids.insert(rid);
-                calls.push(("text_unindex", unindex(moved)));
-                calls.push(("text_set", set(rid, &text)));
+                calls.push(unindex(moved));
+                calls.push(set(rid, &text));
                 self.now.texts.insert(rid, text);
             }
         }
@@ -251,32 +167,11 @@ impl Writer {
                 self.model.uncatalog(&path_of(removed));
                 self.now.rids.remove(&removed);
                 self.now.texts.remove(&removed);
-                calls.push(("text_unindex", unindex(removed)));
+                calls.push(unindex(removed));
             }
         }
         let records = self.model.records();
-        common::begin(conn, 1);
-        for (oid, data) in &records {
-            let serial = self.serials.get(oid).copied().unwrap_or(0);
-            conn.send_async(
-                "storea",
-                vec![
-                    p64(*oid),
-                    p64(serial),
-                    Value::Binary(data.clone()),
-                    Value::from(1),
-                ],
-            );
-        }
-        for (method, args) in calls {
-            conn.send_async(method, args);
-        }
-        conn.call("vote", vec![Value::from(1)]).unwrap();
-        let tid = u64_of(&conn.call("tpc_finish", vec![Value::from(1)]).unwrap());
-        for (oid, _) in &records {
-            self.serials.insert(*oid, tid);
-        }
-        tid
+        catalog::commit(conn, &mut self.serials, &records, calls)
     }
 }
 
@@ -296,25 +191,11 @@ fn add(model: &mut CatalogModel, rid: i32) {
 }
 
 fn start(path: &Path) -> Server {
-    let storage = StorageOptions::new("1", path).embedding(stub());
-    let options =
-        ServeOptions::with_storages([storage]).admin_listen(SocketAddr::from(([127, 0, 0, 1], 0)));
-    let _spawn = spawn_lock();
-    Server::start(options).unwrap()
+    start_storage(StorageOptions::new("1", path).embedding(stub()))
 }
 
 fn client(addr: SocketAddr) -> Conn {
-    let mut conn = Conn::open(addr);
-    conn.call(
-        "register",
-        vec![
-            s("1"),
-            Value::Boolean(false),
-            Value::Array(vec![s("kv"), s("catalog_query"), s("text")]),
-        ],
-    )
-    .unwrap();
-    conn
+    Conn::open_with(addr, "1", false, QUERY_AND_TEXT)
 }
 
 fn query(conn: &mut Conn, catalog: u64, tid: u64, mode: &str) -> Value {

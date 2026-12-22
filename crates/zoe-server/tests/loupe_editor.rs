@@ -24,74 +24,20 @@
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::Duration;
 
 use rmpv::Value;
 use serde_json::Value as Json;
-use zoe_core::{Flavour, Oid, Store, Tid};
+use zoe_core::{Flavour, Oid, Tid};
 use zoe_loupe::{
     Edit, Editor, Error, Link, NewOids, Operation, Place, REINDEX_MARKER, REINDEX_NAMESPACE,
     ReindexQueue, Server, Settings, Source, Typed, UndoKind, VERSION, commit_user,
     undo_description,
 };
 
-use common::{Conn, Server as Serve, bytes_of, fresh_dir, items, load, p64, spawn_lock, u64_of};
-
-/// The fixture of the zoe-loupe tests: the transactions of a small site,
-/// which `fixture/generate.py` of zoe-loupe wrote with ZODB.
-const FIXTURE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../zoe-loupe/tests/fixture/records.txt"
-);
-
-fn hex_bytes(field: &str) -> Vec<u8> {
-    let hex = field.strip_prefix('x').unwrap();
-    (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-        .collect()
-}
-
-/// Write the transactions of the fixture to a new store in `dir`, with
-/// their tids, and close the store.
-fn generate(dir: &Path) {
-    let text = std::fs::read_to_string(FIXTURE).unwrap();
-    let _spawn = spawn_lock();
-    let store = Store::open(dir).unwrap();
-    let mut txn: Option<zoe_core::Txn<&Store>> = None;
-    for line in text.lines() {
-        let fields: Vec<&str> = line.split(' ').collect();
-        match fields[..] {
-            ["txn", tid, user, description, extension] => {
-                if let Some(mut copy) = txn.take() {
-                    copy.vote().unwrap();
-                    copy.finish().unwrap();
-                }
-                let tid = Tid(u64::from_str_radix(tid, 16).unwrap());
-                let (user, description) = (hex_bytes(user), hex_bytes(description));
-                txn = Some(
-                    store
-                        .tpc_begin_restore(tid, &user, &description, &hex_bytes(extension))
-                        .unwrap(),
-                );
-            }
-            ["rec", oid, data] => {
-                let oid = Oid(u64::from_str_radix(oid, 16).unwrap());
-                let data = hex_bytes(data);
-                txn.as_mut().unwrap().restore(oid, Some(&data)).unwrap();
-            }
-            _ => {}
-        }
-    }
-    let mut copy = txn.unwrap();
-    copy.vote().unwrap();
-    copy.finish().unwrap();
-}
+use common::loupe::{Proxy, generate};
+use common::{Conn, Server as Serve, bytes_of, fresh_dir, items, load, open_store, p64, u64_of};
 
 fn set(at: &str, value: Typed) -> Edit {
     Edit::Set {
@@ -346,8 +292,7 @@ const MARKER: &[u8] = br#"{"sites":["/plone"]}"#;
 /// Write the marker of the reindex queue into the store in `dir`, in a
 /// transaction of its own, and close the store.
 fn mark(dir: &Path) {
-    let _spawn = spawn_lock();
-    let store = Store::open(dir).unwrap();
+    let store = open_store(dir);
     let mut txn = store.tpc_begin(b"System Processes", b"", b"").unwrap();
     txn.kv_set(
         Flavour::Durable,
@@ -363,14 +308,7 @@ fn mark(dir: &Path) {
 
 /// A client of the storage `1` that declares the extension `kv`.
 fn kv_client(serve: &Serve) -> Conn {
-    let mut conn = serve.connect();
-    let declaration = Value::Array(vec![Value::from("kv")]);
-    conn.call(
-        "register",
-        vec![Value::from("1"), Value::Boolean(false), declaration],
-    )
-    .unwrap();
-    conn
+    Conn::open_with(serve.addr, "1", false, &["kv"])
 }
 
 /// The keys of the reindex queue, without the marker: the oid and the
@@ -515,13 +453,6 @@ fn without_the_marker_no_commit_through_the_server_stages_a_key() {
     assert_eq!(generation(&mut reader), Tid(0));
 }
 
-/// A proxy between Loupe and the server. It gives the method and the
-/// arguments of each call of Loupe to its rewrite, and keeps the method.
-struct Proxy {
-    addr: SocketAddr,
-    methods: Arc<Mutex<Vec<String>>>,
-}
-
 /// Take the extension `kv` out of the declaration of `register`.
 fn undeclare_kv(method: &str, args: &mut [Value]) {
     if method == "register"
@@ -535,57 +466,6 @@ fn undeclare_kv(method: &str, args: &mut [Value]) {
 fn break_kv_get(method: &str, args: &mut [Value]) {
     if method == "kv_get" {
         args[0] = Value::from("nowhere");
-    }
-}
-
-impl Proxy {
-    fn start(server: SocketAddr, rewrite: fn(&str, &mut [Value])) -> Proxy {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let methods = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&methods);
-        thread::spawn(move || {
-            let (mut client, _) = listener.accept().unwrap();
-            let mut up = TcpStream::connect(server).unwrap();
-            let mut down = up.try_clone().unwrap();
-            let mut back = client.try_clone().unwrap();
-            thread::spawn(move || std::io::copy(&mut down, &mut back));
-            // The first frame is the protocol, not a message.
-            let mut first = true;
-            loop {
-                let mut length = [0; 4];
-                if client.read_exact(&mut length).is_err() {
-                    break;
-                }
-                let mut bytes = vec![0; u32::from_be_bytes(length) as usize];
-                if client.read_exact(&mut bytes).is_err() {
-                    break;
-                }
-                if !first {
-                    let mut message = rmpv::decode::read_value(&mut &bytes[..]).unwrap();
-                    let Value::Array(parts) = &mut message else {
-                        panic!("a message is an array: {message:?}");
-                    };
-                    let method = parts[2].as_str().unwrap().to_owned();
-                    if let Value::Array(args) = &mut parts[3] {
-                        rewrite(&method, args);
-                    }
-                    seen.lock().unwrap().push(method);
-                    bytes.clear();
-                    rmpv::encode::write_value(&mut bytes, &message).unwrap();
-                }
-                first = false;
-                let length = u32::try_from(bytes.len()).unwrap().to_be_bytes();
-                if up.write_all(&length).is_err() || up.write_all(&bytes).is_err() {
-                    break;
-                }
-            }
-        });
-        Proxy { addr, methods }
-    }
-
-    fn methods(&self) -> Vec<String> {
-        self.methods.lock().unwrap().clone()
     }
 }
 

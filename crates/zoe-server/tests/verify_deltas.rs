@@ -17,14 +17,10 @@ use zoe_core::{Oid, Options, Store, Tid};
 
 mod common;
 
+use common::deltas::{INDEX, SECRET};
 use common::{fresh_dir, open_store, record, s, spawn_lock, zoe};
 
 const CATALOG: Oid = Oid(0x2a);
-const INDEX: &str = "SearchableText";
-
-/// The words of each text. No output may hold them.
-const SECRET: &str = "confidential-words";
-
 /// Commit the text of `rid` with `SECRET` in it. Return the tid.
 fn set(store: &Store, rid: i32) -> Tid {
     let before = Tid(store.last_transaction().0 + 1);

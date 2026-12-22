@@ -56,9 +56,17 @@
 //! `python/zoedb/tests/test_zoe_retrieval_security.py`, and `@search` in
 //! `python/zoedb/src/zoe/plone/tests/test_retrieval_security.py`.
 
+#[path = "common/catalog.rs"]
+mod catalog;
 mod common;
 #[path = "common/corpus.rs"]
 mod corpus;
+#[path = "common/native.rs"]
+mod native;
+#[path = "common/runtime.rs"]
+mod runtime;
+#[path = "common/security.rs"]
+mod security;
 #[path = "mcp_content/site.rs"]
 mod site;
 // The watch of the tests that start a holder or a follower of the vectors:
@@ -76,30 +84,27 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value as Json, json};
 use tokio::runtime::Runtime;
-use zoe_catalog::text::TextConfig;
-use zoe_catalog::{Config, Hooks, Mirrors, Opener, Reads, Wire};
-use zoe_client::{Client, Options as ClientOptions, Tokio};
-use zoe_core::{Oid, Store, Tid};
+use zoe_catalog::Hooks;
+use zoe_client::Client;
+use zoe_core::{Oid, Tid};
 use zoe_server::qdrant::QdrantKeys;
 use zoe_server::serve::{Principal, ServeOptions, Server, StorageOptions};
-use zoe_vectors::follower::{self, Model};
-use zoe_vectors::index::{HolderConfig, IndexKeys};
-use zoe_vectors::provider::cosine;
-use zoe_vectors::stub::Stub;
+use zoe_vectors::index::IndexKeys;
 
-use common::{Conn, Value, fresh_dir, open_store, p64, spawn_lock};
-use corpus::{ANONYMOUS, DOCS, MEMBER, Phase, Reference, TEXT, Writes, commit, connect, doc};
-use site::{Agent, holds_key, paths, runtime, stub};
+use catalog::{
+    QUERY_AND_TEXT, SECURITY, atom, get, ints, map, mirrors_with_vectors as in_process, s,
+    value_of, wire_of,
+};
+use common::{Conn, Value, fresh_dir, last_tid, open_store, p64, qdrant, spawn_lock};
+use corpus::{ANONYMOUS, DOCS, MEMBER, Phase, Reference, Writes, commit, connect, doc};
+use security::TEXT;
+use site::{
+    Agent, MISSING, cite, holds_key, operation, paths, questions, queue_key, runtime, stub,
+};
 use watch::watchdog;
 
 /// The longest wait of the suite for the server.
 const WAIT: Duration = Duration::from_secs(120);
-
-/// The variable that gives the gRPC address of the Qdrant of the tests.
-const VARIABLE: &str = "ZOE_TEST_QDRANT_URL";
-
-/// The security index.
-const SECURITY: &str = "allowedRolesAndUsers";
 
 /// The modes of a vector clause.
 const MODES: [&str; 3] = ["bm25", "vector", "hybrid"];
@@ -127,9 +132,6 @@ const QUERIES: [&str; 15] = [
     "public budget",
 ];
 
-/// A path with no row.
-const MISSING: &str = "/site/nothing-here";
-
 /// The folders of the sweep of `list_children`.
 const FOLDERS: [&str; 6] = [
     "/site",
@@ -139,23 +141,6 @@ const FOLDERS: [&str; 6] = [
     "/site/vault-box",
     MISSING,
 ];
-
-/// The questions of the answer cache. The suite takes those whose vectors
-/// of the stub are far apart.
-const CANDIDATES: [&str; 8] = [
-    "What does the open note say about the budget?",
-    "Which child of the open box is short?",
-    "How many parks and roads does the town have?",
-    "Where are the notes of the year kept?",
-    "Who keeps the plain words of the third part?",
-    "When does the small budget close?",
-    "Why is the alpha child published?",
-    "Which folder holds more budget?",
-];
-
-/// The highest cosine of the stub between two questions that the suite
-/// takes as far apart: well below the threshold of a hit.
-const APART: f32 = 0.6;
 
 /// The changes of the security of `flip-note` by the writer: an even
 /// count, so it ends published.
@@ -240,12 +225,7 @@ struct Collections {
 
 impl Collections {
     fn new() -> Collections {
-        let url = std::env::var(VARIABLE).unwrap_or_else(|_| {
-            panic!(
-                "{VARIABLE} is not set: start Qdrant with `just qdrant`, then run the tests \
-                 with {VARIABLE}=http://127.0.0.1:6334"
-            )
-        });
+        let url = qdrant::url();
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -322,20 +302,7 @@ fn start(path: &Path, qdrant: Option<&Collections>, tokens: &str, hooks: Hooks) 
 
 /// Open a client of `zoe-client` on the storage `1` of `addr`.
 fn native(rt: &Runtime, addr: SocketAddr) -> Client {
-    let options = ClientOptions {
-        extensions: ["kv", "catalog_query", "text"].map(str::to_owned).to_vec(),
-        ..ClientOptions::default()
-    };
-    rt.block_on(Client::open(Arc::new(Tokio), addr, "1", &options))
-        .unwrap()
-}
-
-fn s(text: &str) -> Value {
-    Value::from(text)
-}
-
-fn map(items: Vec<(&str, Value)>) -> Value {
-    Value::Map(items.into_iter().map(|(k, v)| (s(k), v)).collect())
+    rt.block_on(native::open(addr, QUERY_AND_TEXT, false))
 }
 
 /// The minutes since the epoch.
@@ -370,27 +337,18 @@ fn principal_clauses(tokens: &str) -> Vec<Value> {
 
 /// The text clause of the words of `query`: one atom, or any of them.
 fn text_clause(query: &str) -> Value {
-    let atom = |w: &str| map(vec![("n", s("atom")), ("w", Value::Array(vec![s(w)]))]);
     let words: Vec<&str> = query.split_whitespace().collect();
     let node = match words.as_slice() {
-        [one] => atom(one),
+        [one] => atom(&[one]),
         _ => map(vec![
             ("n", s("or")),
             (
                 "items",
-                Value::Array(words.iter().map(|w| atom(w)).collect()),
+                Value::Array(words.iter().map(|w| atom(&[w])).collect()),
             ),
         ]),
     };
-    map(vec![
-        ("k", s("t")),
-        ("i", s(TEXT)),
-        ("q", node),
-        ("lg", Value::Nil),
-        ("cl", Value::Array(vec![])),
-        ("st", Value::Array(vec![])),
-        ("set", Value::Nil),
-    ])
+    catalog::text_clause(TEXT, node)
 }
 
 /// The vector clause of `query` or of the seed `seed` in `mode`, with two
@@ -412,15 +370,7 @@ fn vector_clause(mode: &str, query: Option<&str>, seed: Option<i32>) -> Value {
 /// A plan of `clauses` with the columns `Title` and `UID` of the first 50
 /// rids.
 fn plan(clauses: Vec<Value>) -> Value {
-    map(vec![
-        ("c", Value::Array(clauses)),
-        ("s", Value::Array(vec![])),
-        ("l", Value::Nil),
-        ("bs", Value::from(0)),
-        ("bz", Value::Nil),
-        ("cols", Value::Array(vec![s("Title"), s("UID")])),
-        ("rn", Value::from(50)),
-    ])
+    catalog::plan(clauses, Some(&["Title", "UID"]), 50)
 }
 
 /// The plan of `query` in `mode` for a principal with `tokens`.
@@ -460,22 +410,9 @@ fn plans(tokens: &str, phase: Phase) -> Vec<(String, Value)> {
     out
 }
 
-fn get<'a>(reply: &'a Value, key: &str) -> Option<&'a Value> {
-    reply
-        .as_map()?
-        .iter()
-        .find(|(k, _)| k.as_str() == Some(key))
-        .map(|(_, v)| v)
-}
-
 fn rids_of(reply: &Value) -> Vec<i32> {
     match get(reply, "r") {
-        Some(Value::Binary(bytes)) => bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| i32::from_be_bytes(*c))
-            .collect(),
+        rids @ Some(Value::Binary(_)) => ints(rids),
         _ => Vec::new(),
     }
 }
@@ -576,7 +513,7 @@ fn sweep_catalog(
 
 /// The `before` tid of the last transaction of the storage of `conn`.
 fn before(conn: &mut Conn) -> u64 {
-    corpus::last_tid(conn) + 1
+    last_tid(conn) + 1
 }
 
 /// Wait until `catalog_query` through `conn` gives, for each principal in
@@ -822,30 +759,6 @@ fn sweep_tools(findings: &mut Findings, agent: &Agent, seen: &Reference, as_of: 
     }
 }
 
-/// The vector of `text` that the stub of the corpus gives.
-fn vector(text: &str) -> Vec<f32> {
-    Stub::new(8).vector(text).expect("a question with words")
-}
-
-/// `N` questions of `CANDIDATES` whose vectors are far apart.
-fn questions<const N: usize>() -> [&'static str; N] {
-    let mut chosen: Vec<&'static str> = Vec::new();
-    for candidate in CANDIDATES {
-        let v = vector(candidate);
-        if chosen.iter().all(|q| cosine(&vector(q), &v) < APART) {
-            chosen.push(candidate);
-        }
-    }
-    assert!(chosen.len() >= N, "only {} questions apart", chosen.len());
-    chosen.truncate(N);
-    chosen.try_into().unwrap()
-}
-
-/// The citation of the row at `path`, from `get_document` of `agent`.
-fn cite(agent: &Agent, path: &str) -> Json {
-    agent.ok("get_document", json!({"path": path}))["citation"].clone()
-}
-
 /// Store an answer to `question` with `citations` through `agent`. Return
 /// the error of a refusal, or `None`.
 fn store(agent: &Agent, question: &str, citations: &[&Json]) -> Option<String> {
@@ -882,21 +795,6 @@ fn lookup(findings: &mut Findings, agent: &Agent, question: &str, seen: &Referen
     true
 }
 
-/// The key of an operation of the indexing queue.
-fn queue_key(n: u32) -> Vec<u8> {
-    let mut key = 1_700_000_000_000_000u64.to_be_bytes().to_vec();
-    key.extend([7; 8]);
-    key.extend(n.to_be_bytes());
-    key
-}
-
-/// The value of an operation of the indexing queue on `path`.
-fn operation(path: &str) -> Vec<u8> {
-    json!({"idxs": [], "metadata": false, "op": "reindex", "path": path})
-        .to_string()
-        .into_bytes()
-}
-
 /// The operations of the indexing queue of the catalog `catalog`: the
 /// namespace, the key and the value of each.
 fn operations(catalog: u64) -> Vec<(String, Vec<u8>, Vec<u8>)> {
@@ -926,73 +824,6 @@ fn wait_paths(agent: &Agent, seen: &Reference) {
         assert!(Instant::now() < deadline, "{got:?}, not {:?}", seen.paths());
         std::thread::sleep(Duration::from_millis(100));
     }
-}
-
-/// The msgpack value of the wire value `wire`.
-fn value_of(wire: Wire) -> Value {
-    match wire {
-        Wire::Nil => Value::Nil,
-        Wire::Bool(b) => Value::Boolean(b),
-        Wire::Int(i) => Value::from(i),
-        Wire::Float(f) => Value::F64(f),
-        Wire::Str(s) => Value::from(s),
-        Wire::Bin(b) => Value::Binary(b),
-        Wire::Array(items) => Value::Array(items.into_iter().map(value_of).collect()),
-        Wire::Map(items) => Value::Map(
-            items
-                .into_iter()
-                .map(|(k, v)| (value_of(k), value_of(v)))
-                .collect(),
-        ),
-        Wire::Ext(kind, data) => Value::Ext(kind, data),
-    }
-}
-
-/// The wire value of the msgpack value `value`.
-fn wire_of(value: &Value) -> Wire {
-    match value {
-        Value::Nil => Wire::Nil,
-        Value::Boolean(b) => Wire::Bool(*b),
-        Value::Integer(n) => Wire::Int(n.as_i64().unwrap()),
-        Value::F64(f) => Wire::Float(*f),
-        Value::F32(f) => Wire::Float(f64::from(*f)),
-        Value::String(s) => Wire::Str(s.as_str().unwrap().to_owned()),
-        Value::Binary(b) => Wire::Bin(b.clone()),
-        Value::Array(items) => Wire::Array(items.iter().map(wire_of).collect()),
-        Value::Map(items) => Wire::Map(
-            items
-                .iter()
-                .map(|(k, v)| (wire_of(k), wire_of(v)))
-                .collect(),
-        ),
-        Value::Ext(kind, data) => Wire::Ext(*kind, data.clone()),
-    }
-}
-
-/// Start the mirrors of `store` in the process, with the text index, the
-/// index holder, the follower with the stub provider and `hooks`, as `zoe
-/// serve` starts them.
-fn in_process(store: &Arc<Store>, dir: &Path, hooks: Hooks) -> Mirrors {
-    let weak = Arc::downgrade(store);
-    let open: Opener = Arc::new(move || weak.upgrade().map(|s| s as Arc<dyn Reads>));
-    let embedder = Arc::new(stub().open().unwrap().unwrap());
-    let config = Config {
-        text: TextConfig {
-            dir: Some(dir.to_owned()),
-            read_only: false,
-        },
-        vectors: Some(HolderConfig {
-            dir: Some(dir.to_owned()),
-            ..HolderConfig::default()
-        }),
-        follower: Some(follower::Config {
-            models: vec![Model::of(&embedder)],
-            ..follower::Config::default()
-        }),
-        hooks,
-        ..Config::default()
-    };
-    Mirrors::start(open, store.last_transaction().0, config)
 }
 
 /// The changes of the writer to the security of `flip-note`: the tid of

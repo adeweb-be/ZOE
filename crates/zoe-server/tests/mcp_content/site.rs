@@ -36,7 +36,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ClientConfig, ErrorData, JsonObject, ProtocolVersion,
+    CallToolRequestParams, CallToolResult, ClientConfig, ErrorData, ProtocolVersion,
     ServerPeerInfo, Tool,
 };
 use rmcp::service::{RunningService, ServiceError};
@@ -47,17 +47,25 @@ use tokio::runtime::Runtime;
 use zoe_catalog::testing::{
     self, CatalogModel, IndexKind, TextOp, annotations_record, order_record, positions_record,
 };
-use zoe_catalog::text::{CatalogSettings, IndexSettings};
 use zoe_catalog::value::Val;
-use zoe_core::{Flavour, Oid, Tid};
+use zoe_core::{Oid, Tid};
+use zoe_pickle::testing::text;
+use zoe_vectors::provider::cosine;
+use zoe_vectors::stub::Stub;
 
-use crate::common::{Conn, Value, ZOE, begin, clear_zoe_env, load, open_store, spawn_lock, u64_of};
+use crate::catalog::{self, POLICY, set_policy, settings};
+use crate::common::{Conn, ZOE, admin, clear_zoe_env, open_store, spawn_lock};
+use crate::security::{
+    self, COLUMNS, INDEXES, LENT_TOKENS, PRIVATE, PRIVATE_TOKENS, Perm, record, reference, s,
+    store_application, strs, tuple,
+};
+
+pub use crate::catalog::stub;
+pub use crate::runtime::object;
+pub use crate::security::TEXT;
 
 /// The longest time that a test waits for the server.
 pub const WAIT: Duration = Duration::from_secs(60);
-
-/// The text index of the passages.
-pub const TEXT: &str = "SearchableText";
 
 /// The tokens of a member of the site.
 pub const MEMBER: &str = "Anonymous,Authenticated,Member,user:member";
@@ -65,58 +73,11 @@ pub const MEMBER: &str = "Anonymous,Authenticated,Member,user:member";
 /// The words that only the restricted entries hold.
 pub const MARKERS: [&str; 5] = ["hush", "lent", "walled", "murky", "stale"];
 
-/// The roles of a private object.
-const PRIVATE: &[&str] = &[
-    "Contributor",
-    "Editor",
-    "Manager",
-    "Owner",
-    "Reader",
-    "Site Administrator",
-];
-
-/// The tokens that CMFPlone gives a private object: its roles without
-/// `Owner`.
-const PRIVATE_TOKENS: &[&str] = &[
-    "Contributor",
-    "Editor",
-    "Manager",
-    "Reader",
-    "Site Administrator",
-];
-
-/// The tokens of a private object with the local role of `member`.
-const LENT_TOKENS: &[&str] = &[
-    "Contributor",
-    "Editor",
-    "Manager",
-    "Reader",
-    "Site Administrator",
-    "user:member",
-];
-
 /// The value of the indexer of the opaque entry.
 const OPAQUE: &[&str] = &["Reader", "user:opaque-murky-note"];
 
 /// The tokens of the GopipIndex.
 pub const GOPIP: &str = "getObjPositionInParent";
-
-/// The policy of the vectors of the catalog.
-pub const POLICY: &str = r#"{"models": ["stub-8"], "size": 60, "overlap": 10}"#;
-
-/// The setting of the permission "Access contents information" of an
-/// object.
-#[derive(Clone, Copy)]
-enum Perm {
-    /// No setting: the object acquires it.
-    Missing,
-    /// A tuple of roles: no acquisition.
-    Tuple(&'static [&'static str]),
-    /// A list of roles: with acquisition.
-    List(&'static [&'static str]),
-    /// The role Anonymous.
-    Anonymous,
-}
 
 /// An object of the site.
 pub struct Entry {
@@ -348,33 +309,6 @@ pub const ORDER: [&str; 3] = ["open-child", "hush-child", "alpha-child"];
 /// `open-box`.
 const ANNOTATIONS: (u64, u64, u64) = (50, 51, 52);
 
-/// The text of a pickle.
-fn text(s: &str) -> Vec<u8> {
-    let mut out = vec![b'X'];
-    out.extend(u32::try_from(s.len()).unwrap().to_le_bytes());
-    out.extend(s.as_bytes());
-    out
-}
-
-/// A persistent reference to `oid`.
-fn reference(oid: u64) -> Vec<u8> {
-    [&b"C\x08"[..], &oid.to_be_bytes(), b"cm\nC\n\x86Q"].concat()
-}
-
-/// A record of the class `module.name` whose state is a dict of `items`.
-fn record(module: &str, name: &str, items: &[(&str, Vec<u8>)]) -> Vec<u8> {
-    let mut out = b"\x80\x03c".to_vec();
-    out.extend(format!("{module}\n{name}\n.").as_bytes());
-    out.extend(b"\x80\x03}");
-    for (key, value) in items {
-        out.extend(text(key));
-        out.extend(value);
-        out.push(b's');
-    }
-    out.push(b'.');
-    out
-}
-
 /// The record of the object at `path`: a title, and a reference to each
 /// child. `open-box` also refers to its annotations.
 fn content(path: &str, title: &str) -> Vec<u8> {
@@ -388,83 +322,17 @@ fn content(path: &str, title: &str) -> Vec<u8> {
     record("m", "Item", &items)
 }
 
-fn s(text: &str) -> Val {
-    Val::Str(text.into())
-}
-
-fn tuple(items: Vec<Val>) -> Val {
-    Val::Tuple(items.into())
-}
-
-fn strs(items: &[&str]) -> Val {
-    let mut items: Vec<&str> = items.to_vec();
-    items.sort_unstable();
-    tuple(items.into_iter().map(s).collect())
-}
-
-/// The permission, the local roles and the block of an object, as
-/// `ZoeSecurityIndex` writes the inputs of one node.
-fn node(perm: Perm, local: &[(&str, &[&str])], block: bool) -> Vec<Val> {
-    let (kind, roles): (&str, &[&str]) = match perm {
-        Perm::Missing => ("", &[]),
-        Perm::Tuple(roles) => ("t", roles),
-        Perm::List(roles) => ("l", roles),
-        Perm::Anonymous => ("a", &[]),
-    };
-    vec![
-        s(kind),
-        strs(roles),
-        tuple(
-            local
-                .iter()
-                .map(|(principal, roles)| tuple(vec![s(principal), strs(roles)]))
-                .collect(),
-        ),
-        Val::Bool(block),
-    ]
-}
-
-/// The containers of the site that the catalog does not hold: the Zope
-/// root, with the default of its class, and the site root.
-fn container(path: &str) -> Vec<Val> {
-    match path {
-        "" => node(Perm::Tuple(&["Anonymous", "Manager"]), &[], false),
-        "/site" => node(
-            Perm::List(&["Contributor", "Editor", "Reader", "Site Administrator"]),
-            &[],
-            false,
-        ),
-        other => panic!("no container {other}"),
-    }
-}
-
 /// The inputs of `entry` in the `ZoeSecurityIndex`, with the permission
 /// `perm`: its node and the chain of its containers up to one that the
 /// catalog holds, or the value of the indexer for an opaque entry.
 fn inputs(entry: &Entry, perm: Perm) -> Val {
     if entry.opaque {
-        return tuple(vec![
-            s("v"),
-            strs(entry.tokens),
-            tuple(vec![]),
-            Val::Bool(false),
-            tuple(vec![]),
-        ]);
+        return security::opaque_inputs(entry.tokens);
     }
-    let mut items = node(perm, entry.local, entry.block);
-    let mut chain = Vec::new();
-    let mut at = Some(entry.parent());
-    while let Some(path) = at {
-        if ENTRIES.iter().any(|e| e.path == path) {
-            break;
-        }
-        let mut item = vec![s(path)];
-        item.extend(container(path));
-        chain.push(tuple(item));
-        at = (!path.is_empty()).then(|| path.rsplit_once('/').map_or("", |(p, _)| p));
-    }
-    items.push(tuple(chain));
-    tuple(items)
+    let node = security::node(perm, entry.local, entry.block);
+    security::inputs(node, entry.parent(), |path| {
+        ENTRIES.iter().any(|e| e.path == path)
+    })
 }
 
 /// The values of the catalog of `entry`, with the inputs `security`.
@@ -517,23 +385,8 @@ impl Site {
 /// policy of the vectors.
 pub fn prepare(path: &Path) -> Site {
     let store = open_store(path);
-    let root = [
-        &b"\x80\x03cpersistent.mapping\nPersistentMapping\n.\x80\x03}"[..],
-        &text("data"),
-        b"}",
-        &text("Application"),
-        &reference(1),
-        b"ss.",
-    ]
-    .concat();
     let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
-    txn.store(Oid(0), Tid(0), &root).unwrap();
-    txn.store(
-        Oid(1),
-        Tid(0),
-        &record("m", "App", &[("site", reference(2))]),
-    )
-    .unwrap();
+    store_application(&mut txn, 2);
     txn.store(Oid(2), Tid(0), &content("/site", "Site"))
         .unwrap();
     for entry in ENTRIES {
@@ -555,37 +408,12 @@ pub fn prepare(path: &Path) -> Site {
     txn.vote().unwrap();
     txn.finish().unwrap();
 
-    let mut model = CatalogModel::new(
-        1_000,
-        &[
-            ("allowedRolesAndUsers", IndexKind::Security),
-            (
-                "effectiveRange",
-                IndexKind::DateRange("effective", "expires"),
-            ),
-            ("path", IndexKind::Path),
-            ("getId", IndexKind::Field),
-            ("portal_type", IndexKind::Field),
-            ("review_state", IndexKind::Field),
-            ("UID", IndexKind::Uuid),
-            ("Subject", IndexKind::Keyword),
-            (
-                GOPIP,
-                IndexKind::Other("plone.folder.nogopip", "GopipIndex"),
-            ),
-        ],
-        &[
-            "Title",
-            "Description",
-            "portal_type",
-            "review_state",
-            "modified",
-            "effective",
-            "Subject",
-            "Language",
-            "UID",
-        ],
-    );
+    let mut indexes = INDEXES.to_vec();
+    indexes.push((
+        GOPIP,
+        IndexKind::Other("plone.folder.nogopip", "GopipIndex"),
+    ));
+    let mut model = CatalogModel::new(1_000, &indexes, &COLUMNS);
     for entry in ENTRIES {
         model.catalog(
             entry.rid(),
@@ -604,47 +432,15 @@ pub fn prepare(path: &Path) -> Site {
             text: e.text,
         })
         .collect();
-    let mut settings = CatalogSettings::default();
-    settings
-        .indexes
-        .insert(TEXT.into(), IndexSettings::enhanced(&["en"]));
-    testing::commit_text(&store, catalog, &ops, Some(&settings), false).unwrap();
-    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
-    txn.kv_set(
-        Flavour::Durable,
-        zoe_vectors::policy::NAMESPACE,
-        &catalog.to_be_bytes(),
-        POLICY.as_bytes(),
-        None,
-    )
-    .unwrap();
-    txn.vote().unwrap();
-    txn.finish().unwrap();
+    testing::commit_text(&store, catalog, &ops, Some(&settings(TEXT)), false).unwrap();
+    set_policy(&store, catalog, POLICY);
     Site { model }
-}
-
-/// The keys of the stub provider.
-pub fn stub() -> zoe_vectors::Settings {
-    let mut settings = zoe_vectors::Settings::default();
-    settings.set("embed-provider", "stub").unwrap();
-    settings.set("embed-dimension", "8").unwrap();
-    settings
 }
 
 /// Connect to the ZEO port `addr` and register with the storage `1`, with
 /// the extension `kv`.
 pub fn writer(addr: SocketAddr) -> Conn {
-    let mut conn = Conn::open(addr);
-    conn.call(
-        "register",
-        vec![
-            Value::from("1"),
-            Value::Boolean(false),
-            Value::Array(vec![Value::from("kv")]),
-        ],
-    )
-    .unwrap();
-    conn
+    Conn::open_with(addr, "1", false, &["kv"])
 }
 
 /// Commit `records` and the durable keys `keys` of the namespace of each
@@ -654,38 +450,11 @@ pub fn commit(
     records: &[(u64, Vec<u8>)],
     keys: &[(&str, Vec<u8>, Vec<u8>)],
 ) -> Tid {
-    let mut stores = Vec::new();
-    for (oid, data) in records {
-        let serial = load(conn, *oid).map_or(0, |(_, serial)| serial);
-        stores.push((*oid, serial, data.clone()));
-    }
-    let id = Value::from(1);
-    begin(conn, 1);
-    for (oid, serial, data) in stores {
-        conn.send_async(
-            "storea",
-            vec![
-                crate::common::p64(oid),
-                crate::common::p64(serial),
-                Value::Binary(data),
-                id.clone(),
-            ],
-        );
-    }
-    for (namespace, key, value) in keys {
-        conn.send_async(
-            "kv_set",
-            vec![
-                Value::from("durable"),
-                Value::from(*namespace),
-                Value::Binary(key.clone()),
-                Value::Binary(value.clone()),
-                Value::Nil,
-            ],
-        );
-    }
-    conn.call("vote", vec![id.clone()]).unwrap();
-    Tid(u64_of(&conn.call("tpc_finish", vec![id]).unwrap()))
+    let calls = keys
+        .iter()
+        .map(|(namespace, key, value)| catalog::kv_set(namespace, key, value))
+        .collect();
+    Tid(catalog::commit_over_current(conn, records, calls))
 }
 
 /// The client of rmcp of the tests.
@@ -708,13 +477,7 @@ pub struct Agent {
 
 /// A runtime for the client of rmcp.
 pub fn runtime() -> Arc<Runtime> {
-    Arc::new(
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap(),
-    )
+    Arc::new(crate::runtime::runtime())
 }
 
 impl Agent {
@@ -844,14 +607,6 @@ impl Drop for Agent {
     }
 }
 
-/// Return `value`, a JSON object, as the arguments of a call.
-pub fn object(value: Json) -> JsonObject {
-    match value {
-        Json::Object(map) => map,
-        other => panic!("not an object: {other}"),
-    }
-}
-
 /// Wait until `agent` answers a search with `pending` 0: the catalog
 /// mirror is ready and the follower put the vector of each text. Return the
 /// last published tid of that answer.
@@ -909,19 +664,67 @@ pub fn holds_key(value: &Json, key: &str) -> bool {
 /// The value of the sample `name{labels}` of the metrics of the admin port
 /// `admin`, or 0 when it has none.
 pub fn sample(admin: SocketAddr, name: &str, labels: &str) -> u64 {
-    use std::io::{Read, Write};
-    let mut stream = std::net::TcpStream::connect_timeout(&admin, WAIT).unwrap();
-    stream.set_read_timeout(Some(WAIT)).unwrap();
-    write!(
-        stream,
-        "GET /metrics HTTP/1.1\r\nHost: zoe\r\nConnection: close\r\n\r\n"
-    )
-    .unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
-    let head = format!("{name}{{{labels}}} ");
-    response
-        .lines()
-        .find_map(|line| line.strip_prefix(&head)?.parse().ok())
-        .unwrap_or(0)
+    admin::sample(admin, name, labels).map_or(0, |value| value as u64)
+}
+
+/// The content tools, sorted.
+pub const CONTENT: [&str; 4] = ["get_document", "list_children", "search", "similar"];
+
+/// A path with no row.
+pub const MISSING: &str = "/site/nothing-here";
+
+/// The questions of the answer cache. A test takes those whose vectors of
+/// the stub are far apart.
+const CANDIDATES: [&str; 8] = [
+    "What does the open note say about the budget?",
+    "Which child of the open box is short?",
+    "How many parks and roads does the town have?",
+    "Where are the notes of the year kept?",
+    "Who keeps the plain words of the third part?",
+    "When does the small budget close?",
+    "Why is the alpha child published?",
+    "Which folder holds more budget?",
+];
+
+/// The highest cosine of the stub between two questions that the test
+/// takes as far apart: well below the threshold of a hit.
+const APART: f32 = 0.6;
+
+/// The vector of `text` that the stub of the site gives.
+pub fn vector(text: &str) -> Vec<f32> {
+    Stub::new(8).vector(text).expect("a question with words")
+}
+
+/// `N` questions of `CANDIDATES` whose vectors are far apart.
+pub fn questions<const N: usize>() -> [&'static str; N] {
+    let mut chosen: Vec<&'static str> = Vec::new();
+    for candidate in CANDIDATES {
+        let v = vector(candidate);
+        if chosen.iter().all(|q| cosine(&vector(q), &v) < APART) {
+            chosen.push(candidate);
+        }
+    }
+    assert!(chosen.len() >= N, "only {} questions apart", chosen.len());
+    chosen.truncate(N);
+    chosen.try_into().unwrap()
+}
+
+/// The citation of the row at `path`, from `get_document`.
+pub fn cite(agent: &Agent, path: &str) -> Json {
+    agent.ok("get_document", json!({"path": path}))["citation"].clone()
+}
+
+/// The key of an operation of the indexing queue.
+pub fn queue_key(n: u32) -> Vec<u8> {
+    let mut key = 1_700_000_000_000_000u64.to_be_bytes().to_vec();
+    key.extend([7; 8]);
+    key.extend(n.to_be_bytes());
+    key
+}
+
+/// The value of an operation of the indexing queue on `path`.
+pub fn operation(path: &str) -> Vec<u8> {
+    json!({"idxs": [], "metadata": false, "op": "reindex", "path": path})
+        .to_string()
+        .into_bytes()
 }

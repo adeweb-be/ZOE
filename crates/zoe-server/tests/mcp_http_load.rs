@@ -9,8 +9,7 @@
 
 mod common;
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -23,6 +22,8 @@ use rmcp::{RoleClient, ServiceExt};
 use tokio::runtime::Runtime;
 use zoe_core::{Oid, Store, Tid};
 
+use common::admin::sample;
+use common::mcp::COMMIT_BOUND;
 use common::{Server as Serve, commit, fresh_dir, new_oids, open_store, record, s, spawn_lock};
 
 /// The objects of the store: enough for a `verify` that takes a while.
@@ -33,9 +34,6 @@ const SESSIONS: usize = 4;
 
 /// The `verify` calls of each session that run or wait at once.
 const CALLS: usize = 64;
-
-/// The longest time that a commit may take beside the MCP calls.
-const COMMIT_BOUND: Duration = Duration::from_secs(5);
 
 /// The longest time that the test waits for the server.
 const WAIT: Duration = Duration::from_secs(60);
@@ -73,16 +71,8 @@ fn connect(rt: &Runtime, mcp: SocketAddr) -> Client {
 /// Return the count of the `verify` calls that the metrics of the admin
 /// port `admin` give.
 fn verify_calls(admin: SocketAddr) -> usize {
-    let mut stream = TcpStream::connect_timeout(&admin, WAIT).unwrap();
-    stream.set_read_timeout(Some(WAIT)).unwrap();
-    write!(stream, "GET /metrics HTTP/1.1\r\nHost: zoe\r\n\r\n").unwrap();
-    let mut reply = String::new();
-    stream.read_to_string(&mut reply).unwrap();
-    let sample = "zoe_mcp_calls_total{storage=\"1\",tool=\"verify\"} ";
-    reply
-        .lines()
-        .find_map(|line| line.strip_prefix(sample))
-        .map_or(0, |count| count.parse().unwrap())
+    let labels = "storage=\"1\",tool=\"verify\"";
+    sample(admin, "zoe_mcp_calls_total", labels).map_or(0, |count| count as usize)
 }
 
 #[test]

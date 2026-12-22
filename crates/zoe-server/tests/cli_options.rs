@@ -5,6 +5,8 @@ use std::process::Output;
 
 mod common;
 
+use common::admin::metrics;
+use common::records::references as record;
 use common::{assert_exit, fresh_dir, zoe, zoe_command};
 
 /// Make an empty store in `dir`.
@@ -30,21 +32,6 @@ fn dry_run_on_the_command_line_wins_over_its_twin() {
     assert!(pack("--dry-run", "false").starts_with("A pack"));
     assert!(pack("--dry-run=true", "false").starts_with("A pack"));
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// A record of class `m.C` whose state is a dict that holds a reference
-/// to each oid of `refs`.
-fn record(refs: &[zoe_core::Oid]) -> Vec<u8> {
-    let mut p = b"\x80\x03cm\nC\nq\x00.\x80\x03}(".to_vec();
-    for (i, oid) in refs.iter().enumerate() {
-        p.push(b'K');
-        p.push(u8::try_from(i).unwrap());
-        p.extend_from_slice(b"C\x08");
-        p.extend_from_slice(&oid.0.to_be_bytes());
-        p.extend_from_slice(b"h\x00\x86Q");
-    }
-    p.extend_from_slice(b"u.");
-    p
 }
 
 /// Make a store in `dir` whose root holds an object, then drops it. Return
@@ -409,7 +396,7 @@ fn a_remote_endpoint_without_the_opt_in_is_a_usage_error_that_names_embed_remote
 /// Start `zoe serve` with `args` and an admin port, read the metrics, stop
 /// it and return its stderr and the metrics.
 fn serve_and_stop(args: &[&str]) -> (String, String) {
-    use std::io::{BufRead, Read, Write};
+    use std::io::{BufRead, Read};
 
     let mut all = vec![
         "serve",
@@ -442,14 +429,7 @@ fn serve_and_stop(args: &[&str]) -> (String, String) {
             break;
         }
     }
-    let mut stream = std::net::TcpStream::connect(admin.unwrap()).unwrap();
-    write!(
-        stream,
-        "GET /metrics HTTP/1.1\r\nHost: zoe\r\nConnection: close\r\n\r\n"
-    )
-    .unwrap();
-    let mut metrics = String::new();
-    stream.read_to_string(&mut metrics).unwrap();
+    let metrics = metrics(admin.unwrap().parse().unwrap());
     let _ = child.kill();
     let _ = child.wait();
     let mut stderr = String::new();

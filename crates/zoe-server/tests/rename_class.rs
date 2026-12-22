@@ -20,9 +20,11 @@ use std::process::Output;
 
 use serde_json::Value;
 use zoe_core::{Oid, Store, Tid, TxnInfo};
+use zoe_pickle::testing::{self, record_with_put as record, text};
 
 mod common;
 
+use common::files::files;
 use common::{assert_exit, fresh_dir, s, zoe};
 
 /// The map of the tests: one old class and its new name.
@@ -30,21 +32,6 @@ const MAP: &str = "app.old.Item app.new.Item\n";
 
 /// The user of the transactions of a rename.
 const USER: &[u8] = b"zoe:rename-class";
-
-/// A record: the class pickle of `module.name` with the memo put 0, then
-/// a state pickle with `state` between PROTO 3 and STOP.
-fn record(module: &str, name: &str, state: &[u8]) -> Vec<u8> {
-    [
-        b"\x80\x03c",
-        module.as_bytes(),
-        b"\n",
-        name.as_bytes(),
-        b"\nq\x00.\x80\x03",
-        state,
-        b".",
-    ]
-    .concat()
-}
 
 /// A record of the old class.
 fn item(state: &[u8]) -> Vec<u8> {
@@ -61,12 +48,6 @@ fn dict(value: &[u8]) -> Vec<u8> {
     [&b"}X\x01\x00\x00\x00v"[..], value, b"s"].concat()
 }
 
-/// A str of protocol 3.
-fn text(value: &str) -> Vec<u8> {
-    let len = u32::try_from(value.len()).unwrap().to_le_bytes();
-    [&b"X"[..], &len, value.as_bytes()].concat()
-}
-
 /// The oid of a persistent reference: SHORT_BINBYTES of 8 bytes.
 fn oid(oid: u64) -> Vec<u8> {
     [&b"C\x08"[..], &oid.to_be_bytes()].concat()
@@ -75,14 +56,13 @@ fn oid(oid: u64) -> Vec<u8> {
 /// A persistent reference `(oid, class)` whose class hint is the class of
 /// the record: a memo get of the put 0, as ZODB writes it.
 fn hinted(to: u64) -> Vec<u8> {
-    [&oid(to)[..], b"h\x00\x86Q"].concat()
+    testing::reference_to_put(to)
 }
 
 /// A persistent reference `(oid, class)` whose class hint is the global
 /// `module.name`.
 fn hinted_by(to: u64, module: &str, name: &str) -> Vec<u8> {
-    let global = format!("c{module}\n{name}\n");
-    [&oid(to)[..], global.as_bytes(), b"\x86Q"].concat()
+    testing::reference(to, module, name)
 }
 
 /// A persistent reference by its oid alone, without a class hint.
@@ -144,25 +124,6 @@ fn map_file(dir: &Path, text: &str) -> PathBuf {
     let path = dir.join("classes.map");
     std::fs::write(&path, text).unwrap();
     path
-}
-
-/// The bytes of every file under `dir`, by path.
-fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
-    let mut files = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(path) = stack.pop() {
-        for entry in std::fs::read_dir(&path).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                stack.push(path);
-            } else {
-                let bytes = std::fs::read(&path).unwrap();
-                files.push((path, bytes));
-            }
-        }
-    }
-    files.sort();
-    files
 }
 
 /// Every transaction of the store after `after`, with its records.

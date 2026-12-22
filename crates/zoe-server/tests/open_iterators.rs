@@ -10,7 +10,10 @@
 
 mod common;
 
-use common::{Conn, Server, Value, bytes_of, commit, fresh_dir, items, new_oids, p64, u64_of};
+use common::process::peak_kib;
+use common::{
+    Conn, Server, Value, bytes_of, commit, fresh_dir, items, new_oids, p64, records, u64_of,
+};
 
 /// The size of the pickle of each transaction.
 const RECORD: usize = 8 << 20;
@@ -26,23 +29,8 @@ const GROWTH_KIB: u64 = 64 * 1024;
 /// Return a record of a `PersistentMapping` whose state holds `len` bytes
 /// under the key `v`. `seed` makes the bytes of each record differ.
 fn large_record(len: usize, seed: u8) -> Vec<u8> {
-    let mut pickle = b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.".to_vec();
-    pickle.extend_from_slice(b"\x80\x03}q\x00X\x01\x00\x00\x00vq\x01B");
-    pickle.extend_from_slice(&u32::try_from(len).unwrap().to_le_bytes());
-    pickle.extend((0..len).map(|n| (n as u8).wrapping_add(seed)));
-    pickle.extend_from_slice(b"q\x02s.");
-    pickle
-}
-
-/// The peak resident memory of the process `pid`, in KiB.
-fn peak_kib(pid: u32) -> u64 {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix("VmHWM:"))
-        .and_then(|value| value.split_whitespace().next())
-        .and_then(|kib| kib.parse().ok())
-        .unwrap()
+    let value: Vec<u8> = (0..len).map(|n| (n as u8).wrapping_add(seed)).collect();
+    records::large_record(&value)
 }
 
 /// Call `method` with the iterator id `id`, and return its reply.

@@ -5,7 +5,37 @@
 //!   record.
 //! - `wire`: the `zoe serve` process and a raw client of the ZEO 6 msgpack
 //!   protocol. This module exports its items.
+//! - `admin`: requests to the admin port, and its metrics.
+//! - `collector`: a collector of traces over HTTP.
+//! - `commands`: the commands of `zoe` on a store.
+//! - `deltas`: stores with text deltas and vectors.
+//! - `files`: the files of a directory and the copy of a directory.
+//! - `frames`: the frames of the protocol as bytes.
+//! - `keys`: the keys of encrypted stores.
+//! - `loupe`: the store that the tests of Loupe read.
 //! - `mcp`: a client of `zoe mcp` over its stdio.
+//! - `process`: the memory, the CPU time and the end of a process.
+//! - `qdrant`: the address of the Qdrant of the tests.
+//! - `random`: generators of numbers and of bytes.
+//! - `records`: records that `record` does not give.
+//! - `simulated`: the seeds of the simulated tests.
+//! - `streams`: the text of the output of a command.
+//! - `tls`: certificates that `openssl` makes.
+//!
+//! # The helpers that use a large crate
+//!
+//! A test binary links each crate that its modules name, and a binary with
+//! the server or the catalog is about seven times larger. So these modules
+//! are not a part of this module. A test file that uses one declares it
+//! with `#[path]`:
+//!
+//! - `catalog.rs`: the catalog of a storage over the protocol, and the
+//!   start of a server in the test process.
+//! - `corpus.rs`: the site of `retrieval_security.rs`.
+//! - `native.rs`: a native client of a server.
+//! - `runtime.rs`: what a client of rmcp needs.
+//! - `security.rs`: the objects of the retrieval tests and the inputs of
+//!   their security.
 //!
 //! # The mutex of the spawns
 //!
@@ -28,7 +58,22 @@
 // Each test binary uses a part of the helpers.
 #![allow(dead_code)]
 
+pub mod admin;
+pub mod collector;
+pub mod commands;
+pub mod deltas;
+pub mod files;
+pub mod frames;
+pub mod keys;
+pub mod loupe;
 pub mod mcp;
+pub mod process;
+pub mod qdrant;
+pub mod random;
+pub mod records;
+pub mod simulated;
+pub mod streams;
+pub mod tls;
 mod wire;
 
 // Some test binaries use no item of `wire`.
@@ -42,6 +87,7 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Output, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use zoe_core::Store;
 
@@ -166,6 +212,21 @@ pub fn fresh_dir(name: &str) -> Fresh {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     Fresh(dir)
+}
+
+/// Wait until `done` is true. Check it again after each pause of 10 ms,
+/// for at most 60 seconds. `what` names the event in the message of a
+/// failure.
+pub fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !done() {
+        let waited = started.elapsed();
+        assert!(
+            waited < Duration::from_secs(60),
+            "{what}: not in {waited:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Return the text of a path.

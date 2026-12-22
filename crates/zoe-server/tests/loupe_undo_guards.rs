@@ -14,17 +14,8 @@ use std::path::Path;
 use zoe_core::{Oid, Tid};
 use zoe_loupe::{Editor, Error, Server, Settings, Source, UndoKind, UndoPreview};
 
+use common::loupe::bucket;
 use common::{Server as Serve, commit, fresh_dir, load, open_store};
-
-/// The record of an `IIBucket` of `items`, as ZODB's pickler writes it.
-fn bucket(items: &[(u8, u8)]) -> Vec<u8> {
-    let mut record = b"\x80\x03cBTrees.IIBTree\nIIBucket\nq\x00.\x80\x03(".to_vec();
-    for (key, value) in items {
-        record.extend([b'K', *key, b'K', *value]);
-    }
-    record.extend(b"tq\x01\x85q\x02.");
-    record
-}
 
 /// The record of an object of the class `m.C` whose state is the int `n`.
 fn plain(n: u8) -> Vec<u8> {

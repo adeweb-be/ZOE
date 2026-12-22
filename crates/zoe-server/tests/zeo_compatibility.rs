@@ -11,10 +11,11 @@
 
 mod common;
 
-use common::{Conn, Fault, Server, Value, begin, commit, fresh_dir, load, new_oids, p64, record};
+use common::{
+    CONFLICT_ERROR, Conn, Fault, POS_KEY_ERROR, Server, Value, begin, commit, fresh_dir, load,
+    new_oids, p64, record,
+};
 
-const CONFLICT_ERROR: &str = "ZODB.POSException.ConflictError";
-const POS_KEY_ERROR: &str = "ZODB.POSException.POSKeyError";
 const TYPE_ERROR: &str = "builtins.TypeError";
 const KEY_ERROR: &str = "builtins.KeyError";
 

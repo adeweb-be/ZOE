@@ -23,25 +23,20 @@
 //! `zoe_quota_bytes` its quota, 0 without a quota, for each storage.
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 mod common;
 
+use common::records::BLOB_RECORD as BLOB_PICKLE;
 use common::{
-    Conn, Fault, Server, Value, assert_exit, begin, commit, fresh_dir, load, new_oids, p64, s, zoe,
+    Conn, Fault, STORAGE_ERROR, Server, Value, admin, assert_exit, begin, commit, fresh_dir, load,
+    new_oids, p64, s, zoe,
 };
 
 /// The class pickle of every record of this test.
 const CLASS: &[u8] = b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.";
-
-/// The pickle of a blob record.
-const BLOB_PICKLE: &[u8] = b"\x80\x03cZODB.blob\nBlob\nq\x00.\x80\x03N.";
-
-/// The class name of the error of a size limit.
-const STORAGE_ERROR: &str = "ZODB.POSException.StorageError";
 
 /// A pickle of exactly `len` bytes: the class pickle, then a text.
 fn pickle(len: usize) -> Vec<u8> {
@@ -240,34 +235,10 @@ fn a_size_that_does_not_parse_is_a_usage_error() {
     }
 }
 
-/// Return the body of the reply to `GET path` on the admin port `addr`.
-fn get(addr: SocketAddr, path: &str) -> String {
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    write!(
-        stream,
-        "GET {path} HTTP/1.1\r\nHost: zoe\r\nConnection: close\r\n\r\n"
-    )
-    .unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
-    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-    response.split_once("\r\n\r\n").unwrap().1.to_string()
-}
-
 /// Return the value of each sample of the metrics of the server, by its
 /// name and labels.
 fn samples(addr: SocketAddr) -> BTreeMap<String, f64> {
-    get(addr, "/metrics")
-        .lines()
-        .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
-        .map(|line| {
-            let (name, value) = line.rsplit_once(' ').unwrap();
-            (name.to_string(), value.parse().unwrap())
-        })
-        .collect()
+    admin::samples(&admin::metrics(addr))
 }
 
 /// Wait until the sample `name` of the storage `storage` is below

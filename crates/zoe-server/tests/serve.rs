@@ -21,14 +21,11 @@ use zoe_server::serve::{ServeOptions, Server as InProcess};
 
 mod common;
 
+use common::streams::text;
 use common::{
     Conn, MAX, Server, Value, ZERO, assert_exit, bytes_of, commit, fresh_dir, items, load,
     new_oids, open_store, p64, record, s, u64_of, zoe,
 };
-
-fn text(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
-}
 
 #[test]
 fn the_command_has_a_serve_subcommand_with_its_options_and_twins() {

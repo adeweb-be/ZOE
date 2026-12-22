@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 mod common;
 
+use common::process::cpu;
 use common::{Conn, Server, ZOE, commit, load, new_oids, s};
 
 /// The objects of each transaction.
@@ -54,35 +55,6 @@ fn record(oid: u64, size: usize) -> Vec<u8> {
     }
     data.truncate(size);
     data
-}
-
-/// The clock ticks of `/proc` in one second.
-fn clock_ticks() -> u64 {
-    let output = {
-        let _spawn = common::spawn_lock();
-        std::process::Command::new("getconf")
-            .arg("CLK_TCK")
-            .output()
-            .unwrap()
-    };
-    String::from_utf8(output.stdout)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap()
-}
-
-/// The CPU time of the process `pid`, user and system, its threads that
-/// ended included.
-fn cpu(pid: u32) -> Duration {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-    // The name of the command is in parentheses and can hold spaces.
-    let rest = &stat[stat.rfind(')').unwrap() + 2..];
-    let fields: Vec<&str> = rest.split(' ').collect();
-    // `utime` and `stime` are the fields 14 and 15 of the line, so 11 and
-    // 12 after the state, in clock ticks.
-    let ticks: u64 = fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap();
-    Duration::from_nanos(ticks * 1_000_000_000 / clock_ticks())
 }
 
 /// The minor page faults of the process `pid`, its threads that ended

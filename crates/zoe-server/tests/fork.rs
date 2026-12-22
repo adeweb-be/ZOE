@@ -22,8 +22,7 @@
 //!   and names the base, the fork tid and the branch id. On a fork whose
 //!   base is gone, it exits with 1.
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use serde_json::Value as Json;
@@ -31,6 +30,8 @@ use zoe_core::{Oid, Store, Tid};
 
 mod common;
 
+use common::files::files;
+use common::streams::stdout;
 use common::{Server, assert_exit, commit, fresh_dir, load, open_store, record, s, zoe};
 
 /// The longest time of `zoe fork`, whatever the size of the base.
@@ -67,28 +68,6 @@ fn write_base(dir: &Path) -> (Vec<Tid>, Oid) {
     }
     drop(store);
     (tids, oid)
-}
-
-/// Return the bytes of each file under `dir`, by path.
-fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    let mut found = BTreeMap::new();
-    let mut todo = vec![dir.to_path_buf()];
-    while let Some(next) = todo.pop() {
-        for entry in std::fs::read_dir(&next).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                todo.push(path);
-            } else {
-                found.insert(path.clone(), std::fs::read(&path).unwrap());
-            }
-        }
-    }
-    found
-}
-
-/// Return the text of the standard output of a command.
-fn stdout(output: &std::process::Output) -> String {
-    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 /// Return the value of `oid` in the store of `dir` and its serial.

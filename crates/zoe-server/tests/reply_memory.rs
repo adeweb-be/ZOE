@@ -15,9 +15,11 @@ use std::time::{Duration, Instant};
 
 mod common;
 
+use common::process::peak_kib;
+use common::random::noise;
 use common::{
     Conn, MAX, Server, TIMEOUT, Value, bytes_of, commit, fresh_dir, items, load, new_oids, p64,
-    u64_of,
+    records, u64_of,
 };
 
 /// The size of the pickle that each load reads.
@@ -39,30 +41,7 @@ const GROWTH_KIB: u64 = 256 * 1024;
 /// under the key `v`. The bytes do not compress, so the store keeps them
 /// as they are.
 fn large_record(len: usize) -> Vec<u8> {
-    let mut pickle = b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.".to_vec();
-    pickle.extend_from_slice(b"\x80\x03}q\x00X\x01\x00\x00\x00vq\x01B");
-    pickle.extend_from_slice(&u32::try_from(len).unwrap().to_le_bytes());
-    // A xorshift generator gives the bytes.
-    let mut state: u64 = 0x2545_f491_4f6c_dd1d;
-    pickle.extend((0..len).map(|_| {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        state as u8
-    }));
-    pickle.extend_from_slice(b"q\x02s.");
-    pickle
-}
-
-/// The peak resident memory of the process `pid`, in KiB.
-fn peak_kib(pid: u32) -> u64 {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix("VmHWM:"))
-        .and_then(|value| value.split_whitespace().next())
-        .and_then(|kib| kib.parse().ok())
-        .unwrap()
+    records::large_record(&noise(0x2545_f491_4f6c_dd1d, len))
 }
 
 /// Send a load of the current record of `oid`, and do not read its reply.

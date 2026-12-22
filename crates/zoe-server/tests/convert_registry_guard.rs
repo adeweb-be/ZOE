@@ -3,30 +3,18 @@
 //! `convert_moved_registry.rs`: a marker of another layout, `--force=false`
 //! against its twin, and `--force` with `--from-data-fs`.
 
-use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::path::Path;
 
 use zoe_core::{Flavour, Oid};
 
 mod common;
 
-use common::{assert_exit, fresh_dir, s, zoe};
+use common::commands::data_fs_fixture as fixture;
+use common::streams::{stderr, stdout};
+use common::{assert_exit, fresh_dir, s, zoe as run, zoe};
 
 /// The namespace of a moved registry.
 const NAMESPACE: &str = "zoe.plone.registry:0123456789abcdef0123456789abcdef";
-
-/// The `Data.fs` fixture of the zoe-convert tests.
-fn fixture() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../zoe-convert/tests/data-fs")
-}
-
-fn stdout(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
-fn stderr(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
-}
 
 /// Make a store in `dir` with a root and the marker `marker` in the
 /// namespace of a registry.
@@ -56,11 +44,6 @@ fn to_data_fs(store: &Path, dir: &Path, extra: &[&str]) -> Vec<String> {
     ];
     args.extend_from_slice(extra);
     args.iter().map(|arg| (*arg).to_owned()).collect()
-}
-
-fn run(args: &[String], env: &[(&str, &str)]) -> Output {
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    zoe(&args, env)
 }
 
 #[test]

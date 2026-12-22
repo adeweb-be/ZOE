@@ -9,6 +9,7 @@
 
 mod common;
 
+use common::frames::encode;
 use common::{Conn, MAX, Server, Value, begin, commit, fresh_dir, items, new_oids, p64, u64_of};
 
 /// The sizes of the records: around 255 and 65,535 bytes, the limits of
@@ -52,9 +53,7 @@ fn reply_frame(id: &Value, result: Value) -> Vec<u8> {
         Value::from(".reply"),
         result,
     ]);
-    let mut bytes = Vec::new();
-    rmpv::encode::write_value(&mut bytes, &message).unwrap();
-    bytes
+    encode(&message)
 }
 
 /// Load the record of `oid` before `tid` and return the raw frame of the

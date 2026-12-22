@@ -18,8 +18,6 @@
 //! `ZOE_LARGE_STORE_MB=102400`, `ZOE_CACHE_SIZE_MB=1024` and
 //! `ZOE_RSS_LIMIT_MB=2048`, the numbers of N6 and N7.
 
-use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -28,6 +26,9 @@ use zoe_core::{Compression, Oid, Options, Store, Tid};
 
 mod common;
 
+use common::admin::try_request;
+use common::process::status_kib;
+use common::random::noise;
 use common::{Server, ZOE, fresh_dir, load, s, spawn_lock};
 
 fn env_mb(name: &str, default: u64) -> u64 {
@@ -35,19 +36,6 @@ fn env_mb(name: &str, default: u64) -> u64 {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
-}
-
-/// Bytes that do not compress.
-fn noise(seed: u64, len: usize) -> Vec<u8> {
-    let mut x = seed | 1;
-    (0..len)
-        .map(|_| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x as u8
-        })
-        .collect()
 }
 
 /// A record of about `size` bytes.
@@ -88,27 +76,8 @@ fn generate(dir: &std::path::Path, mb: u64) -> u64 {
     objects
 }
 
-fn status_kib(pid: u32, key: &str) -> u64 {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix(key))
-        .and_then(|value| value.split_whitespace().next())
-        .and_then(|kib| kib.parse().ok())
-        .unwrap()
-}
-
 fn ready(admin: std::net::SocketAddr) -> bool {
-    let Ok(mut stream) = TcpStream::connect(admin) else {
-        return false;
-    };
-    let _ = write!(
-        stream,
-        "GET /readyz HTTP/1.1\r\nHost: zoe\r\nConnection: close\r\n\r\n"
-    );
-    let mut response = String::new();
-    let _ = stream.read_to_string(&mut response);
-    response.starts_with("HTTP/1.1 200")
+    try_request(admin, "GET", "/readyz").is_some_and(|(status, ..)| status == 200)
 }
 
 #[test]

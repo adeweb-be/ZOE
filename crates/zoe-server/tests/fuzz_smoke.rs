@@ -21,30 +21,10 @@ use std::time::Duration;
 
 mod common;
 
+use common::frames::encode;
+use common::process::status_kib;
+use common::random::Rng;
 use common::{Conn, MAX, Server, Value, commit, fresh_dir, load, new_oids, p64, record, s};
-
-/// The splitmix64 generator: small, fast and the same on every machine.
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    fn below(&mut self, n: usize) -> usize {
-        (self.next() % n as u64) as usize
-    }
-}
-
-fn encode(message: &Value) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    rmpv::encode::write_value(&mut bytes, message).unwrap();
-    bytes
-}
 
 /// Valid messages of a stock client, before mutation.
 fn seeds(oid: u64) -> Vec<Value> {
@@ -129,13 +109,7 @@ fn mutate(rng: &mut Rng, seed: &Value) -> Vec<u8> {
 }
 
 fn rss_kib(pid: u32) -> u64 {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix("VmRSS:"))
-        .and_then(|value| value.split_whitespace().next())
-        .and_then(|kib| kib.parse().ok())
-        .unwrap()
+    status_kib(pid, "VmRSS:")
 }
 
 /// Check that the server still serves: a new client registers and loads.

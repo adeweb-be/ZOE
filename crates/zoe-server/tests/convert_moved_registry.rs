@@ -23,13 +23,15 @@
 //! takes both forms.
 
 use std::path::Path;
-use std::process::Output;
 
 use zoe_core::{Flavour, Oid, Store, Tid};
+use zoe_pickle::testing::record_with_put;
 
 mod common;
 
-use common::{assert_exit, fresh_dir, s, zoe};
+use common::commands::{Case, data_fs_files};
+use common::streams::{stderr, stdout};
+use common::{assert_exit, fresh_dir, s, zoe as run, zoe};
 
 /// The prefix of the namespace of a moved registry.
 const PREFIX: &str = "zoe.plone.registry:";
@@ -49,18 +51,6 @@ const SECOND_ID: &str = "fedcba9876543210fedcba9876543210";
 /// value. `None` deletes the key.
 type Row<'a> = (&'a str, &'a [u8], Option<&'a [u8]>);
 
-/// A way to give an option: its name in the messages, the arguments and
-/// the variables.
-type Case<'a> = (&'a str, &'a [&'a str], &'a [(&'a str, &'a str)]);
-
-fn stdout(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
-fn stderr(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
-}
-
 /// Tell if `text` names `oid` in one of the two forms of the module
 /// documentation.
 fn names_oid(text: &str, oid: Oid) -> bool {
@@ -78,10 +68,7 @@ fn marker(oid: Oid, counter: u64) -> Vec<u8> {
 
 /// Return a small pickle of an object of the class `module.name`.
 fn pickle(module: &str, name: &str) -> Vec<u8> {
-    let mut data = b"\x80\x03c".to_vec();
-    data.extend_from_slice(format!("{module}\n{name}\n").as_bytes());
-    data.extend_from_slice(b"q\x00.\x80\x03}.");
-    data
+    record_with_put(module, name, b"}")
 }
 
 /// Commit one transaction to `store` with the records `records` and the
@@ -158,23 +145,6 @@ fn to_data_fs<'a>(store: &'a Path, dir: &'a Path, extra: &[&'a str]) -> Vec<Stri
     .collect();
     args.extend(extra.iter().map(|arg| (*arg).to_owned()));
     args
-}
-
-fn run(args: &[String], env: &[(&str, &str)]) -> Output {
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    zoe(&args, env)
-}
-
-/// The names of the entries of `dir` that start with `Data.fs`: the
-/// target, its temporary file and its lock file.
-fn data_fs_files(dir: &Path) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with("Data.fs"))
-        .collect();
-    names.sort();
-    names
 }
 
 #[test]

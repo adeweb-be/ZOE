@@ -34,7 +34,13 @@
 //!   `zoe_mcp_answers_entries` and `zoe_mcp_answers_bytes`, and
 //!   `zoe_mcp_denied_total{reason="citation"}` count each case.
 
+#[path = "common/catalog.rs"]
+mod catalog;
 mod common;
+#[path = "common/runtime.rs"]
+mod runtime;
+#[path = "common/security.rs"]
+mod security;
 #[path = "mcp_content/site.rs"]
 mod site;
 // The watch of the tests that start a holder or a follower of the vectors:
@@ -49,12 +55,17 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value as Json, json};
 use zoe_core::{Oid, Tid};
+use zoe_pickle::testing::text;
 use zoe_server::serve::{Principal, ServeOptions, Server, StorageOptions};
 use zoe_vectors::provider::cosine;
-use zoe_vectors::stub::Stub;
 
-use common::{Conn, Value, begin, fresh_dir, p64, spawn_lock, u64_of};
-use site::{Agent, MEMBER, WAIT, commit, entry, prepare, runtime, sample, settle, stub};
+use catalog::{commit_over_current, kv_delete, text_set};
+use common::{Conn, fresh_dir, last_tid, spawn_lock};
+use security::record;
+use site::{
+    Agent, CONTENT, MEMBER, WAIT, cite, commit, entry, operation, prepare, questions, queue_key,
+    runtime, sample, settle, stub, vector,
+};
 use watch::watchdog;
 
 /// The tools of a session of the listener with a principal and a cache.
@@ -66,9 +77,6 @@ const TOOLS: [&str; 6] = [
     "search",
     "similar",
 ];
-
-/// The content tools, sorted.
-const CONTENT: [&str; 4] = ["get_document", "list_children", "search", "similar"];
 
 /// The outcomes of `zoe_mcp_answers_total`.
 const OUTCOMES: [&str; 7] = [
@@ -97,47 +105,11 @@ const CITED: [&str; 10] = [
     "catalog", "end", "index", "oid", "passage", "path", "rid", "serial", "start", "uid",
 ];
 
-/// The questions of the tests. The test takes those whose vectors of the
-/// stub are far apart.
-const CANDIDATES: [&str; 8] = [
-    "What does the open note say about the budget?",
-    "Which child of the open box is short?",
-    "How many parks and roads does the town have?",
-    "Where are the notes of the year kept?",
-    "Who keeps the plain words of the third part?",
-    "When does the small budget close?",
-    "Why is the alpha child published?",
-    "Which folder holds more budget?",
-];
-
-/// The highest cosine of the stub between two questions that the test
-/// takes as far apart: well below the threshold of a hit.
-const APART: f32 = 0.6;
-
 /// The paths of the cited rows.
 const OPEN_NOTE: &str = "/site/open-note";
 const OPEN_BOX: &str = "/site/open-box";
 const OPEN_CHILD: &str = "/site/open-box/open-child";
 const ALPHA_CHILD: &str = "/site/open-box/alpha-child";
-
-/// The vector of `text` that the stub of the site gives.
-fn vector(text: &str) -> Vec<f32> {
-    Stub::new(8).vector(text).expect("a question with words")
-}
-
-/// `N` questions of `CANDIDATES` whose vectors are far apart.
-fn questions<const N: usize>() -> [&'static str; N] {
-    let mut chosen: Vec<&'static str> = Vec::new();
-    for candidate in CANDIDATES {
-        let v = vector(candidate);
-        if chosen.iter().all(|q| cosine(&vector(q), &v) < APART) {
-            chosen.push(candidate);
-        }
-    }
-    assert!(chosen.len() >= N, "only {} questions apart", chosen.len());
-    chosen.truncate(N);
-    chosen.try_into().unwrap()
-}
 
 /// `question` with its words in the reverse order and in upper case: the
 /// same words, so the same vector of the stub.
@@ -170,17 +142,7 @@ fn start(path: &Path, memory: Option<usize>) -> Server {
 /// Connect to the ZEO port `addr` and register with the storage `1`, with
 /// the extensions `kv` and `text`.
 fn connect(addr: SocketAddr) -> Conn {
-    let mut conn = Conn::open(addr);
-    conn.call(
-        "register",
-        vec![
-            Value::from("1"),
-            Value::Boolean(false),
-            Value::Array(vec![Value::from("kv"), Value::from("text")]),
-        ],
-    )
-    .unwrap();
-    conn
+    Conn::open_with(addr, "1", false, &["kv", "text"])
 }
 
 /// A write of a transaction that holds no record.
@@ -193,68 +155,21 @@ enum Write<'a> {
 
 /// Commit `writes` through `conn` in one transaction. Return the tid.
 fn commit_writes(conn: &mut Conn, writes: &[Write<'_>]) -> Tid {
-    let before = u64_of(&conn.call("lastTransaction", vec![]).unwrap()) + 1;
-    begin(conn, 1);
-    for write in writes {
-        match write {
-            Write::Text(catalog, rid, text) => conn.send_async(
-                "text_set",
-                vec![
-                    p64(*catalog),
-                    Value::from(site::TEXT),
-                    Value::from(*rid),
-                    Value::from("en"),
-                    Value::from(*text),
-                    p64(before),
-                ],
-            ),
-            Write::Unkey(namespace, key) => conn.send_async(
-                "kv_delete",
-                vec![
-                    Value::from("durable"),
-                    Value::from(*namespace),
-                    Value::Binary(key.clone()),
-                ],
-            ),
-        }
-    }
-    conn.call("vote", vec![Value::from(1)]).unwrap();
-    Tid(u64_of(
-        &conn.call("tpc_finish", vec![Value::from(1)]).unwrap(),
-    ))
+    let before = last_tid(conn) + 1;
+    let calls = writes
+        .iter()
+        .map(|write| match write {
+            Write::Text(catalog, rid, text) => text_set(*catalog, site::TEXT, *rid, text, before),
+            Write::Unkey(namespace, key) => kv_delete(namespace, key),
+        })
+        .collect();
+    Tid(commit_over_current(conn, &[], calls))
 }
 
 /// The pickle of an object of the site without children, with the title
 /// `title`, as the site writes it.
 fn item(title: &str) -> Vec<u8> {
-    let mut out = b"\x80\x03cm\nItem\n.\x80\x03}".to_vec();
-    for text in ["title", title] {
-        out.push(b'X');
-        out.extend(u32::try_from(text.len()).unwrap().to_le_bytes());
-        out.extend(text.as_bytes());
-    }
-    out.extend(b"s.");
-    out
-}
-
-/// The key of an operation of the indexing queue.
-fn queue_key(n: u32) -> Vec<u8> {
-    let mut key = 1_700_000_000_000_000u64.to_be_bytes().to_vec();
-    key.extend([7; 8]);
-    key.extend(n.to_be_bytes());
-    key
-}
-
-/// The value of an operation of the indexing queue on `path`.
-fn operation(path: &str) -> Vec<u8> {
-    json!({"idxs": [], "metadata": false, "op": "reindex", "path": path})
-        .to_string()
-        .into_bytes()
-}
-
-/// The citation of the row at `path`, from `get_document`.
-fn cite(agent: &Agent, path: &str) -> Json {
-    agent.ok("get_document", json!({"path": path}))["citation"].clone()
+    record("m", "Item", &[("title", text(title))])
 }
 
 /// Store `answer` to `question` with `citations`, which must hold. Return

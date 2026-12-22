@@ -13,17 +13,18 @@
 //! value, gives the values and the bytes of each kind, and names a damaged
 //! value by its oid, its tid, its kind and its name, never by its bytes.
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::sync::Arc;
 use std::time::Duration;
 
-use zoe_client::{Client, Error, Options, Tokio};
+use zoe_client::{Client, Error};
 use zoe_core::{Oid, Tid, testing};
 
 mod common;
+#[path = "common/native.rs"]
+mod native;
 
+use common::admin::{self, metrics};
 use common::{Server, Value, fresh_dir, open_store, record, s, zoe};
+use native::{class_of, open};
 
 /// The longest wait of a test for the server.
 const WAIT: Duration = Duration::from_secs(30);
@@ -49,19 +50,6 @@ fn value(len: usize) -> Vec<u8> {
     bytes
 }
 
-/// Open a native client of the storage `1` of `addr` that declares
-/// `extensions`, read-only or not.
-async fn open(addr: SocketAddr, extensions: &[&str], read_only: bool) -> Client {
-    let options = Options {
-        read_only,
-        extensions: extensions.iter().map(|name| name.to_string()).collect(),
-        ..Options::default()
-    };
-    Client::open(Arc::new(Tokio), addr, "1", &options)
-        .await
-        .unwrap()
-}
-
 /// Commit `data` for a new oid through `client`. Return the oid and the
 /// tid of the commit.
 async fn commit_new(client: &Client, data: &[u8]) -> (Oid, Tid) {
@@ -72,36 +60,11 @@ async fn commit_new(client: &Client, data: &[u8]) -> (Oid, Tid) {
     (oid, txn.finish().await.unwrap())
 }
 
-/// The class of the exception of a server error, or a panic.
-fn class_of<T: std::fmt::Debug>(result: Result<T, Error>) -> String {
-    match result {
-        Err(Error::Server { class, .. }) => class,
-        other => panic!("not an error of the server: {other:?}"),
-    }
-}
-
-/// Return the body of `GET /metrics` on the admin port `admin`.
-fn metrics(admin: SocketAddr) -> String {
-    let mut stream = TcpStream::connect_timeout(&admin, WAIT).unwrap();
-    stream.set_read_timeout(Some(WAIT)).unwrap();
-    write!(
-        stream,
-        "GET /metrics HTTP/1.1\r\nHost: zoe\r\nConnection: close\r\n\r\n"
-    )
-    .unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
-    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-    response.split_once("\r\n\r\n").unwrap().1.to_string()
-}
-
 /// The value of the sample `zoe_derivations_total` of the storage `1`
 /// with `kind` and `op`, or 0 when the text has none.
 fn derivations_total(text: &str, kind: &str, op: &str) -> u64 {
-    let sample = format!("zoe_derivations_total{{storage=\"1\",kind=\"{kind}\",op=\"{op}\"}} ");
-    text.lines()
-        .find_map(|line| line.strip_prefix(&sample))
-        .map_or(0, |n| n.parse().unwrap())
+    let labels = format!("storage=\"1\",kind=\"{kind}\",op=\"{op}\"");
+    admin::value(text, "zoe_derivations_total", &labels).map_or(0, |n| n as u64)
 }
 
 #[tokio::test(flavor = "multi_thread")]

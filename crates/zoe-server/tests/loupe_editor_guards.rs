@@ -7,26 +7,14 @@
 
 mod common;
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
-use std::thread;
+use std::net::SocketAddr;
 
 use rmpv::Value;
 use zoe_core::{Oid, Store, Tid};
 use zoe_loupe::{Draft, Edit, Editor, Error, Server, Settings, Source, Typed};
 
+use common::loupe::{self, bucket};
 use common::{Server as Serve, begin, commit, fresh_dir, items, p64, spawn_lock};
-
-/// The record of an `IIBucket` of `items`, as ZODB's pickler writes it.
-fn bucket(items: &[(u8, u8)]) -> Vec<u8> {
-    let mut record = b"\x80\x03cBTrees.IIBTree\nIIBucket\nq\x00.\x80\x03(".to_vec();
-    for (key, value) in items {
-        record.extend([b'K', *key, b'K', *value]);
-    }
-    record.extend(b"tq\x01\x85q\x02.");
-    record
-}
 
 /// Write a new store in `dir` with the bucket `{1: 1, 2: 2}` at the oid 1,
 /// close it, and return the tid of the bucket.
@@ -87,53 +75,12 @@ fn a_vote_that_lists_a_resolved_oid_is_a_conflict_and_commits_nothing() {
     assert!(loupe.is_connected());
 }
 
-/// A proxy of one connection that lists the methods that the client
-/// sends to the server.
-struct Proxy {
-    addr: SocketAddr,
-    methods: Arc<Mutex<Vec<String>>>,
-}
+/// Starts the proxy of the tests: it changes no message.
+struct Proxy;
 
 impl Proxy {
-    fn start(server: SocketAddr) -> Proxy {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let methods = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&methods);
-        thread::spawn(move || {
-            let (mut client, _) = listener.accept().unwrap();
-            let upstream = TcpStream::connect(server).unwrap();
-            let mut down = upstream.try_clone().unwrap();
-            let mut back = client.try_clone().unwrap();
-            thread::spawn(move || std::io::copy(&mut down, &mut back));
-            let mut up = upstream;
-            let mut first = true;
-            loop {
-                let mut length = [0; 4];
-                if client.read_exact(&mut length).is_err() {
-                    break;
-                }
-                let mut bytes = vec![0; u32::from_be_bytes(length) as usize];
-                if client.read_exact(&mut bytes).is_err() {
-                    break;
-                }
-                // The first frame is the protocol, not a message.
-                if !first {
-                    let message = rmpv::decode::read_value(&mut &bytes[..]).unwrap();
-                    let method = message.as_array().unwrap()[2].as_str().unwrap();
-                    seen.lock().unwrap().push(method.to_owned());
-                }
-                first = false;
-                if up.write_all(&length).is_err() || up.write_all(&bytes).is_err() {
-                    break;
-                }
-            }
-        });
-        Proxy { addr, methods }
-    }
-
-    fn methods(&self) -> Vec<String> {
-        self.methods.lock().unwrap().clone()
+    fn start(server: SocketAddr) -> loupe::Proxy {
+        loupe::Proxy::listing(server)
     }
 }
 

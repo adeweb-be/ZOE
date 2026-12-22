@@ -12,6 +12,14 @@ use zoe_core::{Oid, Tid};
 
 use super::{ZOE, clear_zoe_env, open_store, s, spawn_lock};
 
+/// The longest time that a commit may take beside the MCP calls.
+pub const COMMIT_BOUND: Duration = Duration::from_secs(5);
+
+/// Tell if a result of a tool is an error.
+pub fn failed(result: &Value) -> bool {
+    result["isError"].as_bool().unwrap_or(false)
+}
+
 /// A `PersistentMapping` with a title and references to `refs`.
 pub fn mapping(title: &str, refs: &[u64]) -> Vec<u8> {
     let mut pickle = b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.".to_vec();

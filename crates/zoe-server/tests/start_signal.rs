@@ -12,31 +12,16 @@
 //! in each step of the start.
 
 use std::os::unix::process::ExitStatusExt;
-use std::process::{Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 mod common;
 
+use common::process::wait;
 use common::{ZOE, fresh_dir, s, spawn_lock};
 
 /// The number of the signal SIGTERM on Linux.
 const SIGTERM: i32 = 15;
-
-/// Wait at most `timeout` for the end of `child`. Return its status.
-fn wait(child: &mut std::process::Child, timeout: Duration) -> ExitStatus {
-    let started = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            return status;
-        }
-        if started.elapsed() > timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("zoe serve did not stop within {timeout:?} after SIGTERM");
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
 
 #[test]
 fn a_sigterm_during_the_start_leaves_a_store_or_nothing() {

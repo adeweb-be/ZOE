@@ -37,13 +37,13 @@ use std::path::Path;
 use std::process::Output;
 
 use zoe_core::{Flavour, Oid, Store, Tid};
+use zoe_pickle::testing::record_with_put;
 
 mod common;
 
+use common::commands::{Case, data_fs_files};
+use common::streams::{stderr, stdout};
 use common::{assert_exit, fresh_dir, s, zoe};
-
-/// A way to give `--force`: a name, the arguments and the variables.
-type Case<'a> = (&'a str, &'a [&'a str], &'a [(&'a str, &'a str)]);
 
 /// The class of the properties of a member or a group.
 const PROPERTIES: &str = "zoe.plone.properties.PrincipalProperties";
@@ -95,24 +95,11 @@ fn convert(store: &Path, target: &Path, extra: &[&str], env: &[(&str, &str)]) ->
     zoe(&args, env)
 }
 
-fn stdout(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
-fn stderr(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
-}
-
 /// Return a pickle of an object of the class `class`, whose state is the
 /// pickle `state` of a dict.
 fn pickle(class: &str, state: &[u8]) -> Vec<u8> {
     let (module, name) = class.rsplit_once('.').unwrap();
-    let mut data = b"\x80\x03c".to_vec();
-    data.extend_from_slice(format!("{module}\n{name}\n").as_bytes());
-    data.extend_from_slice(b"q\x00.\x80\x03");
-    data.extend_from_slice(state);
-    data.push(b'.');
-    data
+    record_with_put(module, name, state)
 }
 
 /// The state `{"fullname": "x"}`, with a memo put, as ZODB writes it.
@@ -147,16 +134,6 @@ fn store_with_plone_classes(dir: &Path) -> Store {
         ],
     );
     store
-}
-
-fn data_fs_files(dir: &Path) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with("Data.fs"))
-        .collect();
-    names.sort();
-    names
 }
 
 #[test]

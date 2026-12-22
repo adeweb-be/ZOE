@@ -12,14 +12,10 @@ use std::time::{Duration, Instant};
 
 mod common;
 
+use common::frames::HEARTBEAT;
 use common::{
     Conn, Server, TIMEOUT, Value, begin, commit, fresh_dir, load, new_oids, p64, record, s,
 };
-
-/// The heartbeat of ZEO 6.2: `[-1, 0, ".reply", nil]`.
-const HEARTBEAT: [u8; 11] = [
-    0x94, 0xff, 0x00, 0xa6, b'.', b'r', b'e', b'p', b'l', b'y', 0xc0,
-];
 
 /// The time between two heartbeats of the holder.
 const BEAT: Duration = Duration::from_millis(500);

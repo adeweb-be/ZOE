@@ -19,10 +19,8 @@ use zoe_core::{Oid, Tid};
 
 mod common;
 
+use common::records::BLOB_RECORD as BLOB;
 use common::{fresh_dir, record, s, zoe};
-
-/// The class pickle of `ZODB.blob.Blob`, then the state `None`.
-const BLOB: &[u8] = b"\x80\x03cZODB.blob\nBlob\nq\x00.\x80\x03N.";
 
 /// The number of blob records whose files are missing.
 const MISSING: u64 = 150;

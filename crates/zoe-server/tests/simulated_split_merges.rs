@@ -41,15 +41,13 @@
 
 use zoe_server::sim::{Faults, Report, Simulation};
 
+mod common;
+
+use common::simulated;
+
+/// The seeds that a test runs, 50 by default.
 fn seeds() -> Vec<u64> {
-    if let Ok(seed) = std::env::var("ZOE_SIM_SEED") {
-        return vec![seed.parse().unwrap()];
-    }
-    let n: u64 = std::env::var("ZOE_SIM_SEEDS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(50);
-    (0..n).collect()
+    simulated::seeds(50)
 }
 
 /// Check what each run must keep.

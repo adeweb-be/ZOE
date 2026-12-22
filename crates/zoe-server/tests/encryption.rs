@@ -26,20 +26,22 @@
 //! process that `python -m zoe.serve` starts.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::io::{BufRead, BufReader};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Output, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use zoe_core::crypt::WrappingKey;
 use zoe_core::{Oid, Options, Store, Tid};
 
 mod common;
 
+use common::files::files_in_use;
+use common::keys::{base64, key_text, write_key};
+use common::streams::stderr;
 use common::{
-    Conn, Server, ZOE, assert_exit, clear_zoe_env, commit, fresh_dir, load, new_oids, record, s,
-    spawn_lock, spawn_until_output, zoe,
+    Conn, Server, ZOE, admin, assert_exit, clear_zoe_env, commit, fresh_dir, load, new_oids,
+    process, record, s, spawn_lock, spawn_until_output, zoe,
 };
 
 /// The value that each test commits. It is the needle of the byte scans.
@@ -51,49 +53,11 @@ const CLASS: &[u8] = b"persistent.mapping";
 /// The description of each transaction of the raw client.
 const DESCRIPTION: &[u8] = b"description";
 
-/// Return a new key text: 64 hexadecimal digits, made at run time from the
-/// clock, the process and `n`.
-fn key_text(n: u8) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos() as u64;
-    let mut state = nanos ^ u64::from(std::process::id()) ^ (u64::from(n) << 56);
-    (0..32)
-        .map(|_| {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            format!("{:02x}", (state >> 56) as u8)
-        })
-        .collect()
-}
-
 /// Return the 32 bytes of the key text `hex`.
 fn key_bytes(hex: &str) -> Vec<u8> {
     (0..32)
         .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
         .collect()
-}
-
-/// Return the standard base64 of `bytes`, with its padding.
-fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut text = String::new();
-    for chunk in bytes.chunks(3) {
-        let n = chunk
-            .iter()
-            .enumerate()
-            .fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
-        for i in 0..4 {
-            if i <= chunk.len() {
-                text.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                text.push('=');
-            }
-        }
-    }
-    text
 }
 
 /// Return each form of the key text `hex` that a leak can take: the hex
@@ -128,26 +92,11 @@ fn assert_no_key(text: &[u8], keys: &[&str], what: &str) {
     }
 }
 
-/// Write the key text `hex` with a line feed in the file `path`.
-fn write_key(path: &Path, hex: &str) {
-    std::fs::write(path, format!("{hex}\n")).unwrap();
-}
-
-/// Return the bytes of every file under `dir`, with their paths.
+/// Return the bytes of every file under `dir`, which must exist, with
+/// their paths.
 fn files_of(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
-    let mut files = Vec::new();
-    let mut todo = vec![dir.to_path_buf()];
-    while let Some(dir) = todo.pop() {
-        for entry in std::fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                todo.push(path);
-            } else if let Ok(bytes) = std::fs::read(&path) {
-                files.push((path, bytes));
-            }
-        }
-    }
-    files
+    assert!(dir.is_dir(), "no directory {dir:?}");
+    files_in_use(dir)
 }
 
 /// Return the paths of the files under `dir` that hold `needle`.
@@ -245,14 +194,7 @@ impl Logged {
 
     /// Stop the server with SIGTERM, so that it closes its stores cleanly.
     fn stop(mut self) {
-        let sent = {
-            let _spawn = spawn_lock();
-            Command::new("kill")
-                .args(["-TERM", &self.child.id().to_string()])
-                .status()
-                .unwrap()
-        };
-        assert!(sent.success());
+        process::terminate(&self.child);
         let status = self.child.wait().unwrap();
         assert!(status.success(), "zoe serve stopped with {status}");
     }
@@ -265,31 +207,17 @@ impl Drop for Logged {
     }
 }
 
-/// Return the body of `GET path` on the admin port `addr`.
+/// Return the head and the body of `GET path` on the admin port `addr`,
+/// which must give 200.
 fn get(addr: SocketAddr, path: &str) -> Vec<u8> {
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    write!(
-        stream,
-        "GET {path} HTTP/1.1\r\nHost: zoe\r\nConnection: close\r\n\r\n"
-    )
-    .unwrap();
-    let mut response = Vec::new();
-    stream.read_to_end(&mut response).unwrap();
-    assert!(response.starts_with(b"HTTP/1.1 200"), "GET {path} failed");
-    response
+    let (status, head, body) = admin::send(addr, "GET", path, admin::HEADERS);
+    assert_eq!(status, 200, "GET {path} failed");
+    [head, body].concat().into_bytes()
 }
 
 /// Return the stdout and the stderr of `output`.
 fn streams(output: &Output) -> Vec<u8> {
     [output.stdout.as_slice(), output.stderr.as_slice()].concat()
-}
-
-/// Return the stderr of `output` as text.
-fn stderr(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
 /// Make an encrypted store in `store` with the key file `key_file`, with

@@ -22,18 +22,21 @@ use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value as Json;
-use zoe_client::{Client, Error, Options, Tokio};
+use zoe_client::{Client, Error};
 use zoe_core::{Oid, Tid};
 
 mod common;
+#[path = "common/native.rs"]
+mod native;
 
+use common::admin::{self, metrics};
 use common::{
     Server, Value, assert_exit, fresh_dir, record, s, spawn_until_output, zoe, zoe_command,
 };
+use native::class_of;
 
 /// The longest wait of a test for the server.
 const WAIT: Duration = Duration::from_secs(30);
@@ -47,13 +50,7 @@ const TOPIC: &[u8] = b"jobs";
 /// Open a native client of the storage `1` of `addr` that declares
 /// `extensions`.
 async fn open(addr: SocketAddr, extensions: &[&str]) -> Client {
-    let options = Options {
-        extensions: extensions.iter().map(|name| name.to_string()).collect(),
-        ..Options::default()
-    };
-    Client::open(Arc::new(Tokio), addr, "1", &options)
-        .await
-        .unwrap()
+    native::open(addr, extensions, false).await
 }
 
 /// Commit a record of `oid` over `serial` with the messages `payloads` on
@@ -93,14 +90,6 @@ async fn read_all(client: &Client, consumer: &[u8]) -> Vec<(Tid, Vec<u8>)> {
         };
         messages.extend(read.into_iter().map(|(tid, _, payload)| (tid, payload)));
         after = Some(last);
-    }
-}
-
-/// The class of the exception of a server error, or a panic.
-fn class_of<T: std::fmt::Debug>(result: Result<T, Error>) -> String {
-    match result {
-        Err(Error::Server { class, .. }) => class,
-        other => panic!("not an error of the server: {other:?}"),
     }
 }
 
@@ -276,33 +265,9 @@ async fn a_connection_without_the_extension_gets_value_error() {
 /// Send `METHOD PATH` to the admin port `admin`. Return the status and the
 /// JSON body.
 fn admin_call(admin: SocketAddr, method: &str, path: &str) -> (u16, Json) {
-    let mut stream = TcpStream::connect_timeout(&admin, WAIT).unwrap();
-    stream.set_read_timeout(Some(WAIT)).unwrap();
-    write!(
-        stream,
-        "{method} {path} HTTP/1.1\r\nHost: zoe\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
-    )
-    .unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
-    let (head, body) = response.split_once("\r\n\r\n").unwrap();
-    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
-    (status, serde_json::from_str(body).unwrap())
-}
-
-/// Return the body of `GET /metrics` on the admin port `admin`.
-fn metrics(admin: SocketAddr) -> String {
-    let mut stream = TcpStream::connect_timeout(&admin, WAIT).unwrap();
-    stream.set_read_timeout(Some(WAIT)).unwrap();
-    write!(
-        stream,
-        "GET /metrics HTTP/1.1\r\nHost: zoe\r\nConnection: close\r\n\r\n"
-    )
-    .unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
-    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-    response.split_once("\r\n\r\n").unwrap().1.to_string()
+    let headers = format!("{}Content-Length: 0\r\n", admin::HEADERS);
+    let (status, _, body) = admin::send(admin, method, path, &headers);
+    (status, serde_json::from_str(&body).unwrap())
 }
 
 /// Return `tid` in ZODB form, as the admin port gives it.

@@ -21,15 +21,13 @@
 
 use zoe_server::sim::{Faults, Simulation};
 
+mod common;
+
+use common::simulated;
+
+/// The seeds that a test runs, 200 by default.
 fn seeds() -> Vec<u64> {
-    if let Ok(seed) = std::env::var("ZOE_SIM_SEED") {
-        return vec![seed.parse().unwrap()];
-    }
-    let n: u64 = std::env::var("ZOE_SIM_SEEDS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(200);
-    (0..n).collect()
+    simulated::seeds(200)
 }
 
 #[test]

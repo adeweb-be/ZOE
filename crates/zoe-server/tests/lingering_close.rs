@@ -15,12 +15,13 @@
 //! of `tpc_finish`, then the end of the connection, never a reset. The
 //! commit is durable, under the tid of the reply.
 
-use std::io::{self, Read};
+use std::io::{self};
 use std::process::Command;
 use std::time::Duration;
 
 mod common;
 
+use common::frames::{self, decode};
 use common::{
     Conn, MAX, Server, Value, begin, bytes_of, commit, fresh_dir, load, new_oids, p64, record, s,
     u64_of,
@@ -34,28 +35,7 @@ const LARGE: usize = 8_000_000;
 /// slow client reads. So the socket of the server stays full while the
 /// server sends its last frames.
 fn read_frame_slowly(conn: &Conn) -> io::Result<Vec<u8>> {
-    let mut stream = conn.stream();
-    let mut len = [0u8; 4];
-    stream.read_exact(&mut len)?;
-    let mut bytes = vec![0u8; u32::from_be_bytes(len) as usize];
-    for piece in bytes.chunks_mut(64 * 1024) {
-        stream.read_exact(piece)?;
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    Ok(bytes)
-}
-
-/// Decode a message: its id, its flags, its method and its arguments.
-fn decode(bytes: &[u8]) -> (Value, Value, String, Value) {
-    let value = rmpv::decode::read_value(&mut &bytes[..]).unwrap();
-    let Value::Array(mut parts) = value else {
-        panic!("a message is not an array: {value:?}");
-    };
-    let args = parts.pop().unwrap();
-    let method = parts.pop().unwrap().as_str().unwrap().to_owned();
-    let flags = parts.pop().unwrap();
-    let id = parts.pop().unwrap();
-    (id, flags, method, args)
+    frames::read_frame_slowly(conn, 64 * 1024, Duration::from_millis(2))
 }
 
 #[test]
