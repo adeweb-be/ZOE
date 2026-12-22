@@ -13,7 +13,7 @@ The durable namespace of ADR 0043 commits or aborts with the transaction and tak
 
 ## Decision
 
-The specification holds the mechanics of each part: "Server mode", "`zoe.plone` and queued indexing". Each section below keeps the rules that the specification does not state.
+The docstrings of `zoe.plone.indexing` hold the mechanics of each part. Each section below keeps the rules.
 
 ### 1. The option
 

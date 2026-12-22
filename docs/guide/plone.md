@@ -109,7 +109,9 @@ You can turn `locking` on and off while checkouts are open.
 
 ### Queued indexing
 
-With `indexing`, each Zope process starts a thread that applies the queue of each site. One process holds the lease of a site at a time. A commit wakes the thread. A save shows in the navigation, the folder views and the searches after its batch. The user who saved waits for the batch at the next request, at most 2 seconds, so that user sees the save.
+With `indexing`, each Zope process starts a thread for each of its databases. The thread applies the queue of each site whose catalog is in that database. One process holds the lease of a site at a time. A commit wakes the thread. A save shows in the navigation, the folder views, the collections, the searches and `uuidToObject` after its batch. A page that reads the object shows the save at once. The user who saved waits for the batch at the next request, at most 2 seconds, so that user sees the save.
+
+The session cookie `zoe.indexing` tells that request what to wait for. It holds the oid of the catalog, the key of the last operation, the name of the database and the path of the site, and no data of the user. It has the attributes `HttpOnly` and `SameSite=Lax`, and the next request expires it.
 
 In the Plone end-to-end benchmark on the small fixture, at 4 and 16 users, each edit succeeded at its first attempt, against 80 to 85 % on ZEO. The indexer applied each operation within 0.53 seconds of its save.
 
@@ -121,7 +123,7 @@ In the Plone end-to-end benchmark on the small fixture, at 4 and 16 users, each 
 | `oldest_age` | the age of the oldest operation, in seconds |
 | `failed` | the operations that failed 5 times. They stay in a namespace of their own until you put them back. |
 | `lease` | true when a process applies the queue |
-| `delays` | the count, p50, p95 and maximum of the delays of the operations that this process applied |
+| `delays` | the count, p50, p95 and maximum of the delays of the operations that this process applied. With the form value `since`, a time in seconds since the Unix epoch, only those of the batches that committed at or after it. |
 
 An operation that fails, for example because a service that an indexer calls does not answer, waits before its next try: 2, 8, 32, then 128 seconds. The other operations do not wait for it. After 5 failures it leaves the queue with an ERROR event, and the catalog keeps the old values of the object. When the cause is gone, put the failed operations of a site back into its queue. Run this in a script of the instance, and commit:
 
@@ -135,7 +137,12 @@ transaction.commit()
 
 `retry_failed` returns the number of operations that it put back.
 
-A direct call of the catalog, such as `clearFindAndRebuild` or an upgrade step, still writes the catalog in its own transaction.
+A direct call of the catalog, such as `clearFindAndRebuild` or an upgrade step, still writes the catalog in its own transaction. Code that changes an object and searches the catalog in the same transaction does not find the change.
+
+Two acts leave the catalog out of date:
+
+- An undo of a save changes neither the catalog nor the queue. Reindex the objects of the undone transaction.
+- A copy through the ZODB iterator, or to a `Data.fs`, leaves the queue out. When the queue was not empty, rebuild the catalog of the copy. `zoe backup` and `zoe restore` keep the queue.
 
 A site can hold a mount point of another database. While that database gives no object, the catalog keeps the entries of the mounted folder and of the objects below it. Their operations fail and are tried again, and after 5 failures they count in `failed`. The indexer applies the other operations of the site.
 

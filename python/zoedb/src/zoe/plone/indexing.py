@@ -794,7 +794,10 @@ class Indexer:
 
     def _apply(self, app, site, entries):
         """Apply the entries to the catalog: the removals first, then the
-        index or the reindex of each path that has an object. With a
+        index or the reindex of each path that has an object. A removal is a
+        path without an object, a path whose object has another UID than its
+        entry, or a path that the UID index holds for the UID of an object of
+        the batch and that no longer holds that object. With a
         `ZoeSecurityIndex`, the paths go in path order: an entry reads the
         entries of its containers, so each container comes first. The
         entries below a path without an object go too, and the inputs of
@@ -890,6 +893,8 @@ class Indexer:
         return tops
 
     def _update(self, catalog, uids, removals, updates):
+        """Remove the entries of `removals`, then index or reindex each path of
+        `updates` with the calls of the stock processor."""
         done = set()
         for path in removals:
             if path not in done and uids.get(path) is not None:
@@ -1377,7 +1382,7 @@ def request_started(event):
     begin the transaction of the request again, so that its snapshot holds
     them. The wait lasts at most `WAIT`, and an operation that waits for its
     next try does not count. The request expires the cookie, also after a
-    wait that ran out."""
+    wait that ran out, which logs a WARN event."""
     if not _installed:
         return
     request = event.request
@@ -1456,8 +1461,9 @@ def database_opened(event):
 
 def _service_for(db):
     """Return the thread of `db`, and start it when the database is part of
-    the databases of the root database and has KV namespaces. Return None
-    for another database, or before the root database opened."""
+    the databases of the root database and has KV namespaces. So a database
+    that joins them later gets its thread at the first commit of a key.
+    Return None for another database, or before the root database opened."""
     with _services_lock:
         service = _services.get(id(db))
         if service is not None:
@@ -1480,8 +1486,12 @@ class _Service(threading.Thread):
     the database. It finds the site through the root database `root`.
     Each thread searches the sites of its own database: the thread of the
     root database at the top of the Zope root, the thread of a mounted
-    database at the mount points of that database. It gives each site to
-    the thread of the database of its catalog."""
+    database at the mount points of that database. So the thread of a
+    mounted store under a root without namespaces finds its sites, and
+    applies the keys that a restart left. A thread gives each site to the
+    thread of the database of its catalog. After a failure of a site, it
+    waits before it serves that site again (`BACKOFF`), and serves the
+    other sites meanwhile."""
 
     def __init__(self, db, root):
         super().__init__(name=f"zoe.plone.indexing {db.database_name}", daemon=True)
