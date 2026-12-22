@@ -22,7 +22,7 @@
 //! | `outbox` | 10 | the topic, the tid, the index in the transaction | *z* | `outbox` |
 //! | `outbox_consumers` | 11 | the topic, the consumer | 0 | `outbox` |
 //! | `derivations` | 12 | oid, tid, the kind, the name, the part | *z* | `outbox` |
-//! | `pack_window` | 13 | the pack tid, then the key of the row | 0 | `window` |
+//! | `pack_window` | 13 | 0 for the header of a window, or the tag of the key space of the row; the pack tid; the key of the row | 0 | `window` |
 //! | `pack_marks` | 14 | oid, tid, the owner | 0 | `window` |
 //! | `pack_kept` | 15 | oid, tid | 0 | `window` |
 //! | `txn_oids` | none | tid, oid | | `txn_oid_key` |
