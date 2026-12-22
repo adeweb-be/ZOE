@@ -605,6 +605,123 @@ fn a_backup_takes_the_lock_of_its_directory() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Return each entry under `dir`, by path, with the bytes of a file, or
+/// `None` for a directory.
+fn entries(dir: &Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(next) = todo.pop() {
+        for entry in fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                found.insert(path.clone(), None);
+                todo.push(path);
+            } else {
+                let bytes = fs::read(&path).unwrap();
+                found.insert(path, Some(bytes));
+            }
+        }
+    }
+    found
+}
+
+/// Check that a backup of `store` into `target` is refused, with a message
+/// that names `target` and the directory `folder` of the store.
+fn refused_inside(store: &Store, target: &Path, folder: &Path) {
+    let error = backup(store, target).unwrap_err();
+    assert!(
+        matches!(error, Error::InStore { .. }),
+        "{target:?}: {error}"
+    );
+    let message = error.to_string();
+    let folder = fs::canonicalize(folder).unwrap();
+    for path in [target, &folder] {
+        let path = path.to_str().unwrap();
+        assert!(message.contains(path), "{path}: {message}");
+    }
+}
+
+#[test]
+fn a_backup_writes_nothing_in_the_directories_of_the_store() {
+    use std::os::unix::fs::symlink;
+    let dir = test_dir("backup-inside");
+    let (source, dumps, moved) = (dir.join("source"), dir.join("dumps"), dir.join("moved"));
+    let links = dir.join("links");
+    fs::create_dir(&links).unwrap();
+    drop(sample(&source));
+    // A directory in the store that exists, and links to the directories.
+    let existing = source.join("existing");
+    fs::create_dir(&existing).unwrap();
+    symlink(&source, links.join("store")).unwrap();
+    symlink(&existing, links.join("existing")).unwrap();
+    symlink(source.join("blobs"), links.join("blobs")).unwrap();
+    let store = Store::open_read_only(&source).unwrap();
+    let before = entries(&source);
+    for target in [
+        source.clone(),
+        existing.clone(),
+        source.join("new"),
+        source.join("new").join("dumps"),
+        source.join("blobs"),
+        source.join("blobs").join("new"),
+        links.join("store"),
+        links.join("store").join("new"),
+        links.join("existing"),
+        links.join("blobs"),
+    ] {
+        refused_inside(&store, &target, &source);
+        assert!(entries(&source) == before, "{target:?}: the store changed");
+    }
+
+    // A directory beside the store takes the dump.
+    let full = backup(&store, &dumps).unwrap();
+    assert!(full.dump.is_some());
+    assert!(entries(&source) == before, "a backup changed the store");
+    drop(store);
+
+    // A chain whose directory lies in the store is refused, and goes on
+    // after a move of the directory out of the store.
+    fs::remove_dir(&existing).unwrap();
+    fs::rename(&dumps, &existing).unwrap();
+    let store = Store::open(&source).unwrap();
+    commit(&store, 300, &[W::Data(4, b"four")]);
+    refused_inside(&store, &existing, &source);
+    assert_eq!(dump_files(&existing).len(), 1);
+    fs::rename(&existing, &moved).unwrap();
+    let next = backup(&store, &moved).unwrap();
+    assert_eq!((next.after, next.last), (Tid(200), Tid(300)));
+    let target = dir.join("target");
+    restore(&moved, &target).unwrap();
+    let copy = Store::open(&target).unwrap();
+    assert_eq!(transactions(&copy), transactions(&store));
+}
+
+#[test]
+fn a_backup_writes_nothing_in_a_blob_directory_elsewhere() {
+    let dir = test_dir("backup-inside-blobs");
+    let (source, blobs, dumps) = (dir.join("source"), dir.join("blobs"), dir.join("dumps"));
+    fs::create_dir(&blobs).unwrap();
+    let options = || Options {
+        blob_dir: Some(blobs.clone()),
+        ..Options::default()
+    };
+    let store = Store::open_with(&source, options()).unwrap();
+    commit(&store, 100, &[W::Data(1, b"one")]);
+    let before = entries(&blobs);
+    for target in [blobs.clone(), blobs.join("new")] {
+        refused_inside(&store, &target, &blobs);
+        assert!(entries(&blobs) == before, "{target:?}: a file is new");
+    }
+    backup(&store, &dumps).unwrap();
+    drop(store);
+
+    // The store has no blob yet. The next open for writes takes its blob
+    // directory, and a blob goes there.
+    let store = Store::open_with(&source, options()).unwrap();
+    commit(&store, 200, &[W::Blob(2, b"a blob")]);
+    assert_eq!(blob(&store, 2, 200), b"a blob");
+}
+
 #[test]
 fn a_target_whose_database_entry_is_a_directory_or_a_dangling_link_holds_a_store() {
     let dir = test_dir("backup-target-entry");

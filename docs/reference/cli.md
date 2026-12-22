@@ -625,7 +625,7 @@ An encrypted store needs its key, as in the other commands: without it, the comm
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. The command opens it read-only. |
-| `--to DIR` | `ZOE_TO` | necessary | The backup directory. The command creates it when it is missing. It never changes a dump. |
+| `--to DIR` | `ZOE_TO` | necessary | The backup directory. The command creates it when it is missing. It never changes a dump. A path in the directory of the store or in its blob directory, also through a symbolic link, fails the command with 1 before it writes, and the message names both paths. [The guide](../guide/backup-restore.md#the-place-of-the-backup-directory) says how to move dumps that are there. The command has no option for the blob directory, so it does not know a blob directory of the store in another place. |
 | `--encryption-key-file PATH` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds the wrapping key of an encrypted store (see [Keys of an encrypted store](#keys-of-an-encrypted-store)). The dumps of an encrypted store are sealed under a dump key that it wraps. |
 | `--encryption-key-command COMMAND` | `ZOE_ENCRYPTION_KEY_COMMAND` | none | A command that prints the wrapping key of the store. It does not go with `--encryption-key-file`. |
 
