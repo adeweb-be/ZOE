@@ -3,13 +3,13 @@
 //! A storage serves, drains or is drained. From the start of a drain, the
 //! storage refuses each `register` and each new transaction: a
 //! `tpc_begin`, and the first vote of a transaction that began before the
-//! drain, fail with `StorageError`. A transaction whose first vote passed
-//! before the drain may finish until the deadline of the drain. Then the
-//! drain closes each connection of the storage as a stop of the server
-//! closes it: the connection reads no more calls, the calls that it read
-//! run, and the client gets its last frame, then a FIN. The open
-//! transactions abort. A connection that did not end `GRACE` after its
-//! close drops, as at the stop of the runtime.
+//! drain, fail with `StorageError`. A transaction whose first vote started
+//! before the drain may finish until the deadline of the drain, also when
+//! that vote still waits for a lock. Then the drain closes each connection
+//! of the storage as a stop of the server closes it: the connection reads
+//! no more calls, the calls that it read run, and the client gets its last
+//! frame, then a FIN. The open transactions abort. A connection that did
+//! not end `GRACE` after its close drops, as at the stop of the runtime.
 //!
 //! The storage is quiet when it has no connection. Then it has no open
 //! transaction and no lock. The drain folds the log of the store, checks
@@ -124,7 +124,7 @@ struct State {
     mode: Mode,
     /// The number of the last drain. It only goes forward.
     drains: u64,
-    /// The transactions whose first vote passed and that did not end.
+    /// The transactions whose first vote started and that did not end.
     voted: usize,
     /// The registered connections of the storage, by their place, each
     /// with the signal that closes it.
@@ -500,7 +500,7 @@ impl Drop for Joined {
 }
 
 /// The mark of a transaction that began while the storage served. A drain
-/// waits for each marked transaction whose first vote passed, and counts
+/// waits for each marked transaction whose first vote started, and counts
 /// each marked transaction that ends during it.
 pub(crate) struct Mark {
     maintenance: Arc<Maintenance>,
