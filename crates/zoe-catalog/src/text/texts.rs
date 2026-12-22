@@ -1143,7 +1143,7 @@ fn borrow(
             };
             refused.is_none()
         })
-        .map_err(|e| e.to_string())?;
+        .map_err(Refused::Check)?;
     if let Some(why) = refused {
         return Err(format!("{why}: {}", path.display()).into());
     }
@@ -1156,12 +1156,12 @@ fn borrow(
         )
         .into());
     }
-    let cleared = clears(store, catalog, layout, tid).map_err(|e| e.to_string())?;
+    let cleared = clears(store, catalog, layout, tid).map_err(Refused::Check)?;
     // A base that a process shares with the fork can commit its index
     // meanwhile. The reader must read the commit whose tid the open read,
     // and it never reloads (see `publish`).
     let seen = commit_of(&index);
-    let reader = index::reader(&index).map_err(|e| e.to_string())?;
+    let reader = index::reader(&index).map_err(|e| self::refused("no reader of it opens", &e))?;
     if seen.is_none()
         || commit_of(&index) != seen
         || seen
