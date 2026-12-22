@@ -29,8 +29,8 @@ use crate::security::SecurityIndex;
 use crate::table::{Grid, Table, TablePart};
 use crate::value::{StrArena, Val};
 
-/// The most values that a thread of the walk of an index keeps before it
-/// hands them over.
+/// A thread of the walk of an index hands its values over when it keeps
+/// this many or more. It counts them after each bucket.
 const HAND_OVER: usize = 1 << 16;
 
 /// The class of the catalog object.

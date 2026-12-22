@@ -1706,7 +1706,10 @@ fn union(a: Option<RoaringBitmap>, b: Option<RoaringBitmap>) -> Option<RoaringBi
 /// takes the Python path.
 const BEYOND: &str = "a level or a depth whose sum passes the ints of 64 bits";
 
-/// Why a query that reads `_index_items` takes the Python path.
+/// Why a query that reads `_index_items` takes the Python path. Such a
+/// query searches at the level 0: with a depth of 0 and no `multi_valued`,
+/// with a `navtree` of depth 0, or with a `navtree` of depth 1 and
+/// `multi_valued`.
 const INDEX_ITEMS: &str = "a lookup of _index_items, which the mirror does not read: it keeps one \
      rid for each path and loses it when any row of the path leaves";
 
