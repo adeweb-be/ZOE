@@ -20,12 +20,16 @@
 //!   as current and changes no byte.
 //! - A new store of format 6 holds no table `vectors`.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+mod common;
+
+use std::collections::BTreeSet;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
+use common::files::tree;
+use common::pickles::PICKLE;
+use common::stores::{READ_ONLY, plain};
 use redb::{ReadableDatabase, TableHandle};
 use zoe_core::testing::format::vectors::{
     self, Components, Encoding, PayloadError, Vector, VectorKey,
@@ -37,9 +41,6 @@ use zoe_core::testing::format::{
 use zoe_core::testing::{self, commit, new_oid};
 use zoe_core::vfs::MemVfs;
 use zoe_core::{Flavour, Mechanism, Migrated, Oid, Options, Store, StoredFormat, Tid};
-
-const PICKLE: &[u8] =
-    b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.\x80\x03}q\x01X\x04\x00\x00\x00datag\x01s.";
 
 /// Every key space of format 6, with its tag as ADR 0029, ADR 0067 and
 /// ADR 0071 give it.
@@ -60,14 +61,6 @@ const SPACES: [(KeySpace, u8); 15] = [
     (KeySpace::PackMarks, 14),
     (KeySpace::PackKept, 15),
 ];
-
-/// The format of a store that holds no declaration.
-fn plain() -> Option<StoredFormat> {
-    Some(StoredFormat {
-        name: "ZOE format 6".to_owned(),
-        held: Vec::new(),
-    })
-}
 
 /// Write records, a blob, namespace rows, a sequence and a text delta into
 /// `store`. Return the key of the text delta in `text_deltas`.
@@ -111,25 +104,6 @@ fn table_names(dir: &Path) -> BTreeSet<String> {
         .unwrap()
         .map(|table| table.name().to_owned())
         .collect()
-}
-
-/// Return every entry under `dir`, by path: the bytes of a file, `None`
-/// for a directory.
-fn tree(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
-    let mut entries = BTreeMap::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                stack.push(path.clone());
-                entries.insert(path, None);
-            } else {
-                entries.insert(path.clone(), Some(fs::read(&path).unwrap()));
-            }
-        }
-    }
-    entries
 }
 
 #[test]
@@ -569,23 +543,6 @@ fn no_two_key_spaces_share_a_tag() {
     assert_eq!(Mechanism::Vectors.format(), FORMAT_NAME);
     assert!(Mechanism::Vectors.built());
 }
-
-/// An open of the store in a directory.
-type Open = fn(&Path) -> zoe_core::Result<Store>;
-
-/// The read-only opens, which change no byte.
-const READ_ONLY: [(&str, Open); 4] = [
-    ("read-only", |dir| Store::open_read_only(dir)),
-    ("read-only with options", |dir| {
-        Store::open_read_only_with(dir, Options::default())
-    }),
-    ("tables", |dir| {
-        Store::open_read_only_tables(dir, Options::default())
-    }),
-    ("repairing", |dir| {
-        Store::open_read_only_repairing(dir, Options::default())
-    }),
-];
 
 /// Tell if `format` names the table `vectors`.
 fn holds_vectors(format: &Option<StoredFormat>) -> bool {

@@ -15,62 +15,18 @@
 //! `restore_text` and `restore_clear`. Each acknowledged delta survives a
 //! crash, and no delta of an unacknowledged commit appears.
 
+mod common;
+
+use common::pickles::PICKLE;
+use common::stores::{held, options};
+use common::texts::{
+    CATALOG, INDEX, clear, live_in as live, set, snapshot, text_before as text, unindex,
+};
 use zoe_core::testing::{self, commit};
 use zoe_core::vfs::MemVfs;
 use zoe_core::{
-    LiveText, Oid, Options, SizeLimit, Store, TextChange, Tid, Txn, WriteLog, ZoeError, check_rid,
+    Oid, Options, SizeLimit, Store, TextChange, Tid, Txn, WriteLog, ZoeError, check_rid,
 };
-
-const CATALOG: Oid = Oid(42);
-const INDEX: &str = "SearchableText";
-
-const PICKLE: &[u8] =
-    b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.\x80\x03}q\x01X\x04\x00\x00\x00datag\x01s.";
-
-/// Return the snapshot of a transaction that begins now: the tid after the
-/// last tid.
-fn snapshot(store: &Store) -> Tid {
-    Tid(store.last_transaction().0 + 1)
-}
-
-fn live(language: &str, text: &str) -> Option<LiveText> {
-    Some(LiveText {
-        language: language.to_owned(),
-        text: text.to_owned(),
-    })
-}
-
-/// Return the live text of `rid` in `INDEX` before `tid`.
-fn text(store: &Store, rid: i32, tid: Tid) -> Option<LiveText> {
-    store.text_before(CATALOG, INDEX, rid, tid).unwrap()
-}
-
-/// Commit the text `value` of `rid` in `INDEX`. Return the tid.
-fn set(store: &Store, rid: i32, value: &str) -> Tid {
-    let before = snapshot(store);
-    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
-    txn.text_set(CATALOG, INDEX, rid, "en", value, before)
-        .unwrap();
-    txn.vote().unwrap();
-    txn.finish().unwrap()
-}
-
-/// Commit an unindex of `rid` in `INDEX`. Return the tid.
-fn unindex(store: &Store, rid: i32) -> Tid {
-    let before = snapshot(store);
-    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
-    txn.text_unindex(CATALOG, INDEX, rid, before).unwrap();
-    txn.vote().unwrap();
-    txn.finish().unwrap()
-}
-
-/// Commit a clear delta of `INDEX`. Return the tid.
-fn clear(store: &Store) -> Tid {
-    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
-    txn.text_clear(CATALOG, INDEX).unwrap();
-    txn.vote().unwrap();
-    txn.finish().unwrap()
-}
 
 fn after(tid: Tid) -> Tid {
     Tid(tid.0 + 1)
@@ -219,22 +175,6 @@ fn check_history(store: &Store, tids: &[Tid]) {
             (tids[4], Some(9)),
         ]
     );
-}
-
-fn held() -> WriteLog {
-    WriteLog {
-        fold_bytes: 1 << 40,
-        fold_age: std::time::Duration::from_secs(3600),
-        backlog_bytes: 1 << 41,
-        ..WriteLog::default()
-    }
-}
-
-fn options(write_log: WriteLog) -> Options {
-    Options {
-        write_log,
-        ..Options::default()
-    }
 }
 
 #[test]

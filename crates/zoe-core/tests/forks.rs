@@ -21,10 +21,13 @@
 //!   `CorruptRecord`. A flipped bit of a fork row of `meta` fails the open
 //!   of the fork.
 
-use std::collections::BTreeMap;
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+mod common;
 
+use std::io::{Read, Write};
+use std::path::Path;
+
+use common::files::files;
+use common::stores::held_options as held;
 use zoe_core::testing::format::fork;
 use zoe_core::testing::{self, Key, commit, commit_as, new_oid};
 use zoe_core::vfs::{CrashImage, MemVfs};
@@ -37,23 +40,6 @@ fn pickle(n: u8) -> Vec<u8> {
     data.push(n);
     data.extend_from_slice(b"ss.");
     data
-}
-
-/// Return the bytes of every file under `dir`, by path.
-fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                walk(&path, out);
-            } else {
-                out.insert(path.clone(), std::fs::read(&path).unwrap());
-            }
-        }
-    }
-    let mut out = BTreeMap::new();
-    walk(dir, &mut out);
-    out
 }
 
 /// What a base holds: each oid with the tids of its records, and the tid
@@ -675,19 +661,6 @@ fn a_fork_of_a_fork_reads_through_both() {
     assert!((files(&base_dir), files(&one_dir)) == before);
     let one = Store::open(&one_dir).unwrap();
     assert_eq!(one.load(a).unwrap(), (pickle(50), in_one));
-}
-
-/// Settings under which no fold starts by itself.
-fn held() -> Options {
-    Options {
-        write_log: zoe_core::WriteLog {
-            fold_bytes: 1 << 40,
-            fold_age: std::time::Duration::from_secs(3600),
-            backlog_bytes: 1 << 41,
-            ..zoe_core::WriteLog::default()
-        },
-        ..Options::default()
-    }
 }
 
 #[test]

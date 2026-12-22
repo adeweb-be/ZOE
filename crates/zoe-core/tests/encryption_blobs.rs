@@ -28,21 +28,20 @@
 //!   of a file, and finds no other file: the same files as a comparison of
 //!   each window at each offset.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
-use redb::StorageBackend;
+use common::blobs::read_blob;
+use common::files::{files, mem_files_by_path as mem_files};
+use common::frames::scrub;
+use common::pickles::BLOB_PICKLE as PICKLE;
 use zoe_core::crypt::WrappingKey;
 use zoe_core::testing::{self, new_oid};
 use zoe_core::vfs::MemVfs;
-use zoe_core::{
-    Oid, Options, Row, ScrubReport, Scrubbed, Space, Store, SystemClock, Tid, ZoeError,
-};
-
-/// The pickle of each blob record.
-const PICKLE: &[u8] = b"\x80\x03cZODB.blob\nBlob\nq\x00.\x80\x03N.";
+use zoe_core::{Oid, Options, Row, Space, Store, SystemClock, Tid, ZoeError};
 
 /// The plain bytes of one chunk of a sealed blob file.
 const CHUNK: usize = 65_536;
@@ -205,39 +204,6 @@ fn filter_bit(key: u64) -> usize {
     (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - FILTER_BITS)) as usize
 }
 
-/// Return the bytes of every file under `dir`, by path.
-fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                walk(&path, out);
-            } else {
-                out.insert(path.clone(), std::fs::read(&path).unwrap());
-            }
-        }
-    }
-    let mut out = BTreeMap::new();
-    walk(dir, &mut out);
-    out
-}
-
-/// Return the bytes of every file of `vfs`, by name.
-fn mem_files(vfs: &MemVfs) -> BTreeMap<PathBuf, Vec<u8>> {
-    vfs.names()
-        .into_iter()
-        .map(|name| {
-            let file = vfs.file(&name);
-            let mut bytes = vec![0; usize::try_from(file.len().unwrap()).unwrap()];
-            file.read(0, &mut bytes).unwrap();
-            (PathBuf::from(name), bytes)
-        })
-        .collect()
-}
-
 /// Write `bytes` into a new blob file of `store`, in pieces of 10,000
 /// bytes, and commit it for `oid` over `serial`. Return the tid.
 fn commit_blob(store: &Store, oid: Oid, serial: Tid, bytes: &[u8]) -> Tid {
@@ -256,17 +222,6 @@ fn read_from(store: &Store, oid: Oid, tid: Tid, offset: u64) -> Vec<u8> {
     let mut bytes = Vec::new();
     store
         .open_blob_from(oid, tid, offset)
-        .unwrap()
-        .read_to_end(&mut bytes)
-        .unwrap();
-    bytes
-}
-
-/// Read the whole blob of `oid` at `tid`.
-fn read_blob(store: &Store, oid: Oid, tid: Tid) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    store
-        .open_blob(oid, tid)
         .unwrap()
         .read_to_end(&mut bytes)
         .unwrap();
@@ -299,14 +254,6 @@ fn read_is_corrupt(store: &Store, oid: Oid, tid: Tid) -> bool {
 fn writable(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
-}
-
-/// Scrub `store` to the end and return the report.
-fn scrub(store: &Store) -> ScrubReport {
-    match store.scrub(&mut |_| ControlFlow::Continue(())) {
-        Scrubbed::Done(report) => report,
-        Scrubbed::Stopped(_) => panic!("nothing stopped the walk"),
-    }
 }
 
 #[test]

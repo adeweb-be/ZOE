@@ -12,32 +12,26 @@
 //! commit, the test reads the store: the order holds each id once, and the
 //! positions are `{id: index}` of the order.
 
+mod common;
 mod support;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::thread;
-use std::time::Duration;
 
+use common::gate::Gate;
+use common::trees::{oid_of, reference};
 use support::CountingClock;
 use zoe_core::testing::{commit_txn, new_oid, record, root, wait_until};
 use zoe_core::vfs::MemVfs;
 use zoe_core::{
-    Clock, Mode, Observer, Oid, Options, Reason, Resolved, Store, SystemClock, Tid, Txn, ZoeError,
+    Clock, Mode, Oid, Options, Reason, Resolved, Store, SystemClock, Tid, Txn, ZoeError,
 };
 use zoe_pickle::btrees::{TreeState, bucket_state, new_bucket_state, tree_state};
 use zoe_pickle::python::{Heap, Object, Value};
 
 // The records.
-
-/// Returns a reference to `oid` of the class `module.name`.
-fn reference(heap: &mut Heap, oid: Oid, module: &str, name: &str) -> Value {
-    let bytes = heap.new_bytes(&oid.0.to_be_bytes());
-    let class = heap.new_class(module, name);
-    let data = heap.new_tuple(vec![bytes, class]);
-    heap.new_reference(data).unwrap()
-}
 
 /// The record of a folder whose annotations are `annotations`.
 fn folder(annotations: Oid, date: i128) -> Vec<u8> {
@@ -326,11 +320,6 @@ fn load(store: &Store, oid: Oid) -> (Heap, Value, Value, Tid) {
     let tree = zoe_pickle::decode_record(&data).unwrap();
     let (class, state) = heap.load(&tree).unwrap();
     (heap, class, state, serial)
-}
-
-fn oid_of(heap: &Heap, value: Value) -> Oid {
-    let reference = heap.reference(value).unwrap();
-    Oid(u64::from_be_bytes(reference.oid[..].try_into().unwrap()))
 }
 
 fn items_of(heap: &Heap, bucket: Value) -> Vec<(String, i128)> {
@@ -1493,27 +1482,6 @@ fn a_rename_on_create_on_the_committed_side_in_buckets_gives_no_answer() {
 }
 
 // A commit in flight.
-
-/// An observer that stops the finish after the sync of its batch, while
-/// the gate is armed, until the test opens it. The commit of that finish
-/// stays in flight.
-#[derive(Default)]
-struct Gate {
-    armed: AtomicBool,
-    held: AtomicBool,
-    open: AtomicBool,
-}
-
-impl Observer for Gate {
-    fn batch_synced(&self, _: usize) {
-        if self.armed.load(Ordering::SeqCst) {
-            self.held.store(true, Ordering::SeqCst);
-            while !self.open.load(Ordering::SeqCst) {
-                thread::sleep(Duration::from_millis(1));
-            }
-        }
-    }
-}
 
 #[test]
 fn a_record_of_the_positions_merged_onto_a_commit_in_flight_gives_no_answer() {

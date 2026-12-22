@@ -13,9 +13,11 @@
 //!
 //! A blob takes an encrypted store to its quota.
 
-use std::io::Write;
-use std::time::Duration;
+mod common;
 
+use common::blobs::commit_blob_as;
+use common::pickles::BLOB_PICKLE as PICKLE;
+use common::stores::DAY;
 use zoe_core::crypt::WrappingKey;
 use zoe_core::testing::{self, ManualClock};
 use zoe_core::vfs::MemVfs;
@@ -24,13 +26,9 @@ use zoe_core::{Oid, Options, Passage, Store, Tid, VectorEncoding, WriteLog, ZoeE
 const BLOB: Oid = Oid(1);
 const OTHER: Oid = Oid(2);
 const CATALOG: Oid = Oid(3);
-const DAY: Duration = Duration::from_secs(86_400);
 
 /// The size of each blob.
 const SIZE: u64 = 100_000;
-
-/// The pickle of a blob record.
-const PICKLE: &[u8] = b"\x80\x03cZODB.blob\nBlob\nq\x00.\x80\x03N.";
 
 /// A store in memory that a test closes and opens again.
 struct Files {
@@ -77,12 +75,8 @@ fn number(store: &Store) -> u64 {
 
 /// Commit a new blob of `SIZE` bytes. Return its serial.
 fn put_blob(store: &Store) -> Tid {
-    let mut file = store.new_blob_file().unwrap();
-    file.write_all(&vec![5; SIZE as usize]).unwrap();
-    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
-    txn.store_blob(BLOB, Tid::ZERO, PICKLE, file).unwrap();
-    txn.vote().unwrap();
-    txn.finish().unwrap()
+    let bytes = vec![5; SIZE as usize];
+    commit_blob_as(store, b"", BLOB, Tid::ZERO, PICKLE, &bytes)
 }
 
 /// Commit the deletion of the blob, then pack at its tid.

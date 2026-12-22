@@ -31,27 +31,29 @@
 //!   declared rows. Its name is `ZOE format 6`: format 5 with the table
 //!   `vectors` (ADR 0071), which `tests/format_6.rs` tests.
 
-use std::collections::{BTreeMap, BTreeSet};
+mod common;
+
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
+use common::files::tree;
+use common::frames;
+use common::pickles::PICKLE;
+use common::stores::{READ_ONLY, held_options as held, plain};
 use redb::StorageBackend;
-use xxhash_rust::xxh3::{Xxh3, xxh3_64};
+use xxhash_rust::xxh3::xxh3_64;
 use zoe_core::testing::format::{
-    FLAG_SEALED, FORMAT_NAME, FrameError, HEADER_LEN, KeySpace, MAIN_BRANCH, declared,
-    decode_frame, encode_frame, fork, kv_key, outbox, record_key, seal, txn_key, window,
+    FLAG_SEALED, FORMAT_NAME, FrameError, KeySpace, MAIN_BRANCH, declared, decode_frame,
+    encode_frame, fork, kv_key, outbox, record_key, seal, txn_key, window,
 };
 use zoe_core::testing::{self, Key, commit, new_oid};
 use zoe_core::vfs::MemVfs;
 use zoe_core::{
-    Declared, Flavour, Held, Mechanism, Migrated, Oid, Options, Store, StoredFormat, SystemClock,
-    Tid, WriteLog, ZoeError,
+    Declared, Flavour, Held, Mechanism, Migrated, Oid, Options, Store, SystemClock, Tid, ZoeError,
 };
-
-const PICKLE: &[u8] =
-    b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.\x80\x03}q\x01X\x04\x00\x00\x00datag\x01s.";
 
 /// Every key space of format 5, with its tag as ADR 0029 and ADR 0067
 /// give it.
@@ -91,29 +93,10 @@ const DECLARATIONS: [(Held, &str, &str); 13] = [
     (Held::Table, "pack_kept", "the kept revisions"),
 ];
 
-/// A write-ahead log that keeps its commits until the close.
-fn held() -> Options {
-    Options {
-        write_log: WriteLog {
-            fold_bytes: 1 << 40,
-            fold_age: Duration::from_secs(3600),
-            backlog_bytes: 1 << 41,
-            ..WriteLog::default()
-        },
-        ..Options::default()
-    }
-}
-
 /// Write the checksum of `frame`, the frame of the row `key` of `space`
 /// without typed-field slots, again.
 fn reseal(space: KeySpace, key: &[u8], frame: &mut [u8]) {
-    let mut hasher = Xxh3::new();
-    hasher.update(&[space.tag()]);
-    hasher.update(key);
-    hasher.update(&frame[..24]);
-    hasher.update(&frame[HEADER_LEN..]);
-    let checksum = hasher.digest();
-    frame[24..32].copy_from_slice(&checksum.to_le_bytes());
+    frames::seal(space.tag(), key, frame);
 }
 
 /// Return `frame` with header bytes `at` set to `bytes`, sealed again.
@@ -122,25 +105,6 @@ fn with_header(space: KeySpace, key: &[u8], frame: &[u8], at: usize, bytes: &[u8
     frame[at..at + bytes.len()].copy_from_slice(bytes);
     reseal(space, key, &mut frame);
     frame
-}
-
-/// Return every entry under `dir`, by path: the bytes of a file, `None`
-/// for a directory.
-fn tree(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
-    let mut entries = BTreeMap::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                stack.push(path.clone());
-                entries.insert(path, None);
-            } else {
-                entries.insert(path.clone(), Some(fs::read(&path).unwrap()));
-            }
-        }
-    }
-    entries
 }
 
 /// Write every file of `vfs` under `dir`.
@@ -185,15 +149,6 @@ fn fill(store: &Store) {
     txn.vote().unwrap();
     txn.finish().unwrap();
     store.sequence("intids").next().unwrap();
-}
-
-/// The format of a store that holds no declaration: the name of this
-/// build, `ZOE format 6`.
-fn plain() -> Option<StoredFormat> {
-    Some(StoredFormat {
-        name: "ZOE format 6".to_owned(),
-        held: Vec::new(),
-    })
 }
 
 #[test]
@@ -812,23 +767,6 @@ fn declare(store: &Store, held: Held, name: &str) {
 fn refused(error: &ZoeError, name: &str, mechanism: &str) -> bool {
     matches!(error, ZoeError::Format(text) if text.contains(name) && text.contains(mechanism) && text.contains("ZOE format 5"))
 }
-
-/// An open of the store in a directory.
-type Open = fn(&Path) -> zoe_core::Result<Store>;
-
-/// The read-only opens, which change no byte.
-const READ_ONLY: [(&str, Open); 4] = [
-    ("read-only", |dir| Store::open_read_only(dir)),
-    ("read-only with options", |dir| {
-        Store::open_read_only_with(dir, Options::default())
-    }),
-    ("tables", |dir| {
-        Store::open_read_only_tables(dir, Options::default())
-    }),
-    ("repairing", |dir| {
-        Store::open_read_only_repairing(dir, Options::default())
-    }),
-];
 
 /// Check that every kind of open of the store in `dir` fails with the
 /// refusal of `name` and `mechanism`, that the read-only opens and `zoe

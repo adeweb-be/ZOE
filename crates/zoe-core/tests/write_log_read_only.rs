@@ -10,55 +10,22 @@
 //! that store for the log alone. A refused open of a store of format 2
 //! creates nothing.
 
+mod common;
 mod support;
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use common::files::{assert_only_the_database_changed as only_the_database_changed, tree};
+use common::stores::held_options as held;
 use support::fresh_dir;
 use xxhash_rust::xxh3::xxh3_64;
 use zoe_core::testing::{self, commit, new_oid, try_commit};
 use zoe_core::vfs::{DirLock, OsFile, OsVfs, Vfs, WriteFile};
-use zoe_core::{Options, Store, SystemClock, Tid, WriteLog, ZoeError};
-
-/// The database file of a store.
-const DATABASE: &str = "zoe.redb";
-
-/// Settings under which no fold starts by itself.
-fn held() -> Options {
-    Options {
-        write_log: WriteLog {
-            fold_bytes: 1 << 40,
-            fold_age: std::time::Duration::from_secs(3600),
-            backlog_bytes: 1 << 41,
-            ..WriteLog::default()
-        },
-        ..Options::default()
-    }
-}
-
-/// Return every entry under `dir`, by path: the bytes of a file, `None`
-/// for a directory.
-fn tree(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
-    let mut entries = BTreeMap::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                stack.push(path.clone());
-                entries.insert(path, None);
-            } else {
-                entries.insert(path.clone(), Some(fs::read(&path).unwrap()));
-            }
-        }
-    }
-    entries
-}
+use zoe_core::{Options, Store, SystemClock, Tid, ZoeError};
 
 /// Copy every file and directory under `from` to `to`.
 fn copy_tree(from: &Path, to: &Path) {
@@ -92,25 +59,6 @@ fn segment_state(path: &Path) -> Option<u32> {
         return None;
     }
     Some(u32::from_le_bytes(header[12..16].try_into().unwrap()))
-}
-
-/// Check that only `zoe.redb` differs between `before` and `after`.
-fn only_the_database_changed(
-    dir: &Path,
-    before: &BTreeMap<PathBuf, Option<Vec<u8>>>,
-    after: &BTreeMap<PathBuf, Option<Vec<u8>>>,
-) {
-    assert_eq!(
-        before.keys().collect::<Vec<_>>(),
-        after.keys().collect::<Vec<_>>(),
-        "the open added or removed an entry"
-    );
-    let database = dir.join(DATABASE);
-    for (path, bytes) in before {
-        if *path != database {
-            assert_eq!(bytes, &after[path], "{} changed", path.display());
-        }
-    }
 }
 
 #[test]

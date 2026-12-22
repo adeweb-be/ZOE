@@ -31,58 +31,26 @@
 //! The generated stores run on a `ManualClock`, so two stores of one
 //! history have the same tids and the same headers of windows.
 
+mod common;
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use common::blobs::store_blob;
+use common::frames::Walk;
+use common::pickles::record;
+use common::stores::{DAY, ROOT};
+use common::texts::{INDEX as TEXT, TITLE};
 use support::Rng;
 use zoe_core::testing::format::{KeySpace, decode_frame, window};
 use zoe_core::testing::{self, ManualClock, StepKind};
-use zoe_core::vfs::{MemVfs, Vfs};
-use zoe_core::{Flavour, Oid, Options, PackReport, Store, Tid, Txn, ZoeError};
+use zoe_core::vfs::MemVfs;
+use zoe_core::{Flavour, Oid, Options, PackReport, Store, Tid, ZoeError};
 
-const ROOT: Oid = Oid(0);
-const TEXT: &str = "SearchableText";
-const TITLE: &str = "Title";
 const OWNER: &str = "versions";
-const DAY: Duration = Duration::from_secs(86_400);
-
-fn global(p: &mut Vec<u8>, module: &str, name: &str) {
-    p.push(b'c');
-    p.extend_from_slice(module.as_bytes());
-    p.push(b'\n');
-    p.extend_from_slice(name.as_bytes());
-    p.push(b'\n');
-}
-
-fn text(p: &mut Vec<u8>, s: &str) {
-    p.push(b'X');
-    p.extend_from_slice(&(s.len() as u32).to_le_bytes());
-    p.extend_from_slice(s.as_bytes());
-}
-
-/// Return a protocol-3 record of a mapping whose state holds `title` and a
-/// reference to each oid of `refs`.
-fn record(title: &str, refs: &[Oid]) -> Vec<u8> {
-    let mut p = b"\x80\x03".to_vec();
-    global(&mut p, "persistent.mapping", "PersistentMapping");
-    p.extend_from_slice(b".\x80\x03}(");
-    text(&mut p, "title");
-    text(&mut p, title);
-    for (i, oid) in refs.iter().enumerate() {
-        text(&mut p, &format!("ref{i}"));
-        p.extend_from_slice(b"C\x08");
-        p.extend_from_slice(&oid.0.to_be_bytes());
-        global(&mut p, "app.content", "Item");
-        p.extend_from_slice(b"\x86Q");
-    }
-    p.extend_from_slice(b"u.");
-    p
-}
 
 /// Return the oids that a record of `record` refers to. The titles hold
 /// no `C\x08`, so each one starts a reference.
@@ -96,20 +64,6 @@ fn refs_of(data: &[u8]) -> Vec<Oid> {
         at = start + 8;
     }
     refs
-}
-
-/// The pickle of a blob record.
-fn blob_record() -> Vec<u8> {
-    let mut p = b"\x80\x03".to_vec();
-    global(&mut p, "ZODB.blob", "Blob");
-    p.extend_from_slice(b".\x80\x03}.");
-    p
-}
-
-fn store_blob(store: &Store, txn: &mut Txn<&Store>, oid: Oid, serial: Tid, bytes: &[u8]) {
-    let mut file = store.new_blob_file().unwrap();
-    file.write_all(bytes).unwrap();
-    txn.store_blob(oid, serial, &blob_record(), file).unwrap();
 }
 
 fn options(gc: bool, days: u64, step: usize, pause: Duration) -> Options {
@@ -416,60 +370,18 @@ fn build_with(shape: Shape, commits: [usize; 3]) -> Built {
     }
 }
 
-/// The names of the blob files of `vfs`, outside `blobs/tmp/`.
-fn blob_files(vfs: &MemVfs) -> Vec<String> {
-    vfs.names()
-        .into_iter()
-        .filter(|name| {
-            name.starts_with("blobs/") && name.ends_with(".blob") && !name.starts_with("blobs/tmp/")
-        })
-        .collect()
-}
-
-fn file_bytes(vfs: &MemVfs, name: &str) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    vfs.read_file(name)
-        .unwrap()
-        .read_to_end(&mut bytes)
-        .unwrap();
-    bytes
-}
-
-/// A walk of a store: every frame of its tables, as stored, the rows of
-/// the windows included; the keys of its two indexes; the blob files with
-/// their bytes; the object count, the pack watermark and the last tid.
-#[derive(Debug, PartialEq, Eq)]
-struct Walk {
-    frames: Vec<(u8, Vec<u8>, Vec<u8>)>,
-    index: Vec<Vec<u8>>,
-    blobs: BTreeMap<String, Vec<u8>>,
-    objects: Option<u64>,
-    watermark: Tid,
-    last: Tid,
-}
-
+/// Return the walk of `store` with every frame of its tables, the rows of
+/// the windows included, each as `without_oid_count` gives it.
 fn walk(store: &Store, vfs: &MemVfs) -> Walk {
-    Walk {
-        frames: testing::stored_frames(store)
-            .unwrap()
-            .into_iter()
-            .map(|frame| {
-                let bytes = without_oid_count(frame.space, &frame.key, frame.frame);
-                (frame.space.tag(), frame.key, bytes)
-            })
-            .collect(),
-        index: testing::index_keys(store).unwrap(),
-        blobs: blob_files(vfs)
-            .into_iter()
-            .map(|name| {
-                let bytes = file_bytes(vfs, &name);
-                (name, bytes)
-            })
-            .collect(),
-        objects: store.object_count(),
-        watermark: store.pack_watermark().unwrap(),
-        last: store.last_transaction(),
-    }
+    let frames = testing::stored_frames(store)
+        .unwrap()
+        .into_iter()
+        .map(|frame| {
+            let bytes = without_oid_count(frame.space, &frame.key, frame.frame);
+            (frame.space.tag(), frame.key, bytes)
+        })
+        .collect();
+    Walk::new(store, vfs, frames)
 }
 
 /// Return the frame of a row as `walk` compares it: a transaction row of a

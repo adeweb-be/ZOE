@@ -4,23 +4,13 @@
 //! transaction adopts, and the end of a transaction that takes its locks
 //! from the read.
 
-use zoe_core::testing::{commit_txn, new_oid, record, root};
-use zoe_core::vfs::MemVfs;
-use zoe_core::{
-    HeldLock, IntentLocks, LockHolder, LockKind, Oid, Options, Store, SystemClock, Tid, Txn,
-};
-use zoe_pickle::btrees::new_bucket_state;
-use zoe_pickle::python::{Heap, Value};
+mod common;
 
-const PICKLE: &[u8] =
-    b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.\x80\x03}q\x01X\x04\x00\x00\x00datag\x01s.";
-
-/// The module of the BTrees of the tests: keys and values of C ints.
-const MODULE: &str = "BTrees.IIBTree";
-
-fn open() -> Store {
-    Store::open_full(MemVfs::new(), SystemClock, Options::default()).unwrap()
-}
+use common::pickles::PICKLE;
+use common::stores::store as open;
+use common::trees::{self, bucket, node};
+use zoe_core::testing::{commit_txn, new_oid, root};
+use zoe_core::{HeldLock, IntentLocks, LockHolder, LockKind, Oid, Store, Tid, Txn};
 
 /// Commit `count` new objects and return their oids with the tid of the
 /// commit.
@@ -160,56 +150,9 @@ fn adopted_intent_locks_show_with_the_transaction_that_adopts_them() {
     assert_eq!(store.lock_table(), []);
 }
 
-/// Return a reference to `oid` of the class `name`.
-fn reference(heap: &mut Heap, oid: Oid, name: &str) -> Value {
-    let bytes = heap.new_bytes(&oid.0.to_be_bytes());
-    let class = heap.new_class(MODULE, name);
-    let data = heap.new_tuple(vec![bytes, class]);
-    heap.new_reference(data).unwrap()
-}
-
-/// Return the record of a bucket of `keys`, each with the value 1, and its
-/// next bucket.
-fn bucket(keys: &[i128], next: Option<Oid>) -> Vec<u8> {
-    let mut heap = Heap::with_instances();
-    let class = heap.new_class(MODULE, "IIBucket");
-    let items = keys
-        .iter()
-        .flat_map(|&key| [Value::Int(key), Value::Int(1)])
-        .collect();
-    let next = next.map(|oid| reference(&mut heap, oid, "IIBucket"));
-    let state = new_bucket_state(&mut heap, items, next);
-    record(&heap, class, state)
-}
-
-/// Return the record of a node whose children are buckets: its first
-/// child, then each separator and its child.
-fn node(first: Oid, children: &[(i128, Oid)]) -> Vec<u8> {
-    let mut heap = Heap::with_instances();
-    let class = heap.new_class(MODULE, "IIBTree");
-    let mut items = vec![reference(&mut heap, first, "IIBucket")];
-    for &(separator, oid) in children {
-        items.push(Value::Int(separator));
-        items.push(reference(&mut heap, oid, "IIBucket"));
-    }
-    let children = heap.new_tuple(items);
-    let first = reference(&mut heap, first, "IIBucket");
-    let state = heap.new_tuple(vec![children, first]);
-    record(&heap, class, state)
-}
-
 /// Return the record of a merge policy that turns the split merge on.
 fn policy() -> Vec<u8> {
-    let mut heap = Heap::new();
-    let class = heap.new_class("zoe.policy", "MergePolicy");
-    let classes = heap.new_dict(Vec::new());
-    let items = vec![
-        (heap.new_str("version"), Value::Int(1)),
-        (heap.new_str("classes"), classes),
-        (heap.new_str("split_merges"), heap.new_str("on")),
-    ];
-    let state = heap.new_dict(items);
-    record(&heap, class, state)
+    trees::policy(Some("on"), &[])
 }
 
 /// Begin a transaction that stores `writes`, for a client that takes the

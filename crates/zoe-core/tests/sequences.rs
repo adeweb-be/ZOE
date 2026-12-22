@@ -5,6 +5,7 @@
 //! leaves a gap of at most 100 values. An allocation takes no per-OID lock
 //! and is not part of a transaction.
 
+mod common;
 mod support;
 
 use std::collections::BTreeSet;
@@ -12,15 +13,13 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
+use common::pickles::PICKLE;
 use support::fresh_dir;
 use zoe_core::vfs::MemVfs;
 use zoe_core::{Oid, Store, Tid};
 
 /// The largest number of values that a crash can skip.
 const MAX_GAP: u64 = 100;
-
-const PICKLE: &[u8] =
-    b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.\x80\x03}q\x01X\x04\x00\x00\x00datag\x01s.";
 
 fn next(store: &Store, name: &str) -> u64 {
     store.sequence(name).next().unwrap()

@@ -112,6 +112,7 @@
 //! and `ZOE_FLIPS` sets the number of flips of each run, for a longer
 //! search.
 
+mod common;
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -126,9 +127,14 @@ use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
+use common::commits::triples;
+use common::files::mem_files as files;
+use common::frames::{self, flip, kept_key};
+use common::pickles::BLOB_PICKLE;
+use common::stores::{READ_ONLY, zstd};
 use redb::StorageBackend;
 use support::Rng;
-use xxhash_rust::xxh3::{Xxh3, xxh3_64};
+use xxhash_rust::xxh3::xxh3_64;
 use zoe_core::crypt::WrappingKey;
 use zoe_core::testing::format::vectors::{self, Components, Vector};
 use zoe_core::testing::format::{
@@ -181,8 +187,6 @@ fn spawns() -> MutexGuard<'static, ()> {
 /// The tid of the first transaction. Its high byte is not 0, as with every
 /// tid that the clock gives.
 const FIRST_TID: u64 = 0x03f0_0000_0000_0000;
-
-const BLOB_PICKLE: &[u8] = b"\x80\x03cZODB.blob\nBlob\nq\x00.\x80\x03N.";
 
 /// Return the seed of the flips: `ZOE_FLIP_SEED`, in hex with `0x` or in
 /// decimal, or `SEED`.
@@ -467,11 +471,7 @@ fn blob_bytes(oid: Oid, tid: Tid) -> Vec<u8> {
 /// Open the store in `vfs` with zstd at level 3. So the store writes
 /// records of both codecs.
 fn open_vfs(vfs: MemVfs) -> zoe_core::Result<Store> {
-    let options = Options {
-        compression: Compression::Zstd { level: 3 },
-        ..Options::default()
-    };
-    Store::open_full(vfs, SystemClock, options)
+    Store::open_full(vfs, SystemClock, zstd())
 }
 
 /// The wrapping key of the encrypted store of the harness.
@@ -614,19 +614,6 @@ fn frame_bytes(file: &[u8], frames: &[Vec<u8>]) -> BTreeSet<usize> {
         }
     }
     inside
-}
-
-/// Return the files of `vfs`.
-fn files(vfs: &MemVfs) -> BTreeMap<String, Vec<u8>> {
-    vfs.names()
-        .into_iter()
-        .map(|name| {
-            let file = vfs.file(&name);
-            let mut bytes = vec![0; file.len().unwrap() as usize];
-            file.read(0, &mut bytes).unwrap();
-            (name, bytes)
-        })
-        .collect()
 }
 
 /// Return a filesystem with `files`, the database file replaced by
@@ -951,13 +938,6 @@ impl Fixture {
     fn database(&self) -> &[u8] {
         &self.files["zoe.redb"]
     }
-}
-
-/// Return `bytes` with the bit `bit` of the byte `byte` flipped.
-fn flip(bytes: &[u8], byte: usize, bit: usize) -> Vec<u8> {
-    let mut flipped = bytes.to_vec();
-    flipped[byte] ^= 1 << bit;
-    flipped
 }
 
 /// Run `check` on a check thread. A check that does not end in time is a
@@ -1556,12 +1536,7 @@ const RECORDS_TAG: u8 = 1;
 /// Seal `frame` again: write the checksum of its bytes as a record under
 /// `key`. The frame has no typed-field slots.
 fn seal(key: &[u8], frame: &mut [u8]) {
-    let mut hasher = Xxh3::new();
-    hasher.update(&[RECORDS_TAG]);
-    hasher.update(key);
-    hasher.update(&frame[..24]);
-    hasher.update(&frame[32..]);
-    frame[24..32].copy_from_slice(&hasher.digest().to_le_bytes());
+    frames::seal(RECORDS_TAG, key, frame);
 }
 
 /// The record key of `oid` at `tid`: both big-endian.
@@ -2419,13 +2394,6 @@ fn names_row(error: &ZoeError, row: &OutboxRow) -> bool {
     }
 }
 
-/// Return the messages of `read` as triples.
-fn triples(read: Vec<zoe_core::Message>) -> Vec<(Tid, u32, Vec<u8>)> {
-    read.into_iter()
-        .map(|message| (message.tid, message.index, message.payload))
-        .collect()
-}
-
 /// Check every read of the outbox of `store`: each read that meets the
 /// row `damaged` gives its error, and every other read gives the exact
 /// messages and positions. `what` names the damage for a failure.
@@ -2719,14 +2687,6 @@ fn mark_rows_in(store: &Store, blobs: bool) -> (Vec<MarkRow>, Vec<KeptValue>) {
         });
     }
     (rows, values)
-}
-
-/// Return the key of the kept revision of `oid` at `tid`: the key of its
-/// record.
-fn kept_key(oid: Oid, tid: Tid) -> Vec<u8> {
-    let mut key = oid.0.to_be_bytes().to_vec();
-    key.extend_from_slice(&tid.0.to_be_bytes());
-    key
 }
 
 /// One flip of a row of the marks: the row, the byte and the bit.
@@ -3558,23 +3518,6 @@ fn refuses_for(error: &ZoeError, mechanism: &str) -> bool {
         _ => false,
     }
 }
-
-/// An open of a store in a directory.
-type Open = fn(&Path) -> zoe_core::Result<Store>;
-
-/// The read-only opens, which change no byte.
-const READ_ONLY: [(&str, Open); 4] = [
-    ("read-only", |dir| Store::open_read_only(dir)),
-    ("read-only with options", |dir| {
-        Store::open_read_only_with(dir, Options::default())
-    }),
-    ("tables", |dir| {
-        Store::open_read_only_tables(dir, Options::default())
-    }),
-    ("repairing", |dir| {
-        Store::open_read_only_repairing(dir, Options::default())
-    }),
-];
 
 /// Check that every kind of open of the store of `vfs` fails with a
 /// refusal that names `mechanism`, and that the read-only opens and `zoe

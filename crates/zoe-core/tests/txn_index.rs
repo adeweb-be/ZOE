@@ -19,6 +19,10 @@
 //! one index key and keeps its record, and `remove_record_for_test`
 //! removes one record and keeps its index key.
 
+mod common;
+
+use common::commits::new_oids;
+use common::pickles::small;
 use zoe_core::vfs::MemVfs;
 use zoe_core::{Oid, RecordInfo, Store, Tid, TxnInfo, ZoeError};
 
@@ -38,17 +42,7 @@ const RESULT_RECORDS: usize = 8;
 /// The pickle of a record of `oid`, version `version`. Its size is near
 /// the size of a small content object.
 fn pickle(oid: Oid, version: u64) -> Vec<u8> {
-    let mut data = b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.\x80\x03X".to_vec();
-    let text = format!("{:0>200}-{version}", oid.0);
-    data.extend_from_slice(&(text.len() as u32).to_le_bytes());
-    data.extend_from_slice(text.as_bytes());
-    data.push(b'.');
-    data
-}
-
-/// Return `n` new oids.
-fn new_oids(store: &Store, n: usize) -> Vec<Oid> {
-    (0..n).map(|_| store.new_oid().unwrap()).collect()
+    small(&format!("{:0>200}-{version}", oid.0))
 }
 
 /// Commit a normal transaction that stores a first version of each oid of

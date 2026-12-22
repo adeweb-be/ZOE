@@ -3,19 +3,20 @@
 //! generation of a durable namespace, the sweep step, a crash, and the
 //! checks of `zoe verify`.
 
+mod common;
+
 use std::sync::Arc;
 use std::time::Duration;
 
+use common::commits::commit_kv;
+use common::pickles::PICKLE;
+use common::stores::DAY;
 use zoe_core::testing;
 use zoe_core::testing::ManualClock;
 use zoe_core::vfs::MemVfs;
 use zoe_core::{Flavour, Oid, Options, Store, Tid, Txn, ZoeError};
 
-const PICKLE: &[u8] =
-    b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.\x80\x03}q\x01X\x04\x00\x00\x00datag\x01s.";
-
 const MINUTE: Duration = Duration::from_secs(60);
-const DAY: Duration = Duration::from_secs(86_400);
 
 fn open() -> (Store, ManualClock, MemVfs) {
     open_with(Options::default())
@@ -31,21 +32,13 @@ fn open_with(options: Options) -> (Store, ManualClock, MemVfs) {
 /// Commit one ephemeral write of `value` for `key` in `sessions`, with
 /// `ttl`. Return the tid.
 fn set_session(store: &Store, key: &[u8], value: &[u8], ttl: Duration) -> Tid {
-    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
-    txn.kv_set(Flavour::Ephemeral, "sessions", key, value, Some(ttl))
-        .unwrap();
-    txn.vote().unwrap();
-    txn.finish().unwrap()
+    commit_kv(store, Flavour::Ephemeral, "sessions", key, value, Some(ttl))
 }
 
 /// Commit one durable write of `value` for `key` in `registry`. Return the
 /// tid.
 fn set_registry(store: &Store, key: &[u8], value: &[u8]) -> Tid {
-    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
-    txn.kv_set(Flavour::Durable, "registry", key, value, None)
-        .unwrap();
-    txn.vote().unwrap();
-    txn.finish().unwrap()
+    commit_kv(store, Flavour::Durable, "registry", key, value, None)
 }
 
 fn session(store: &Store, key: &[u8]) -> Option<Vec<u8>> {

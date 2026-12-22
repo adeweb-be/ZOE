@@ -6,12 +6,14 @@
 //! `temporaryDirectory()` of each ZEO client, so a restart of the server
 //! keeps the files of the clients.
 
+mod common;
 mod support;
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 
+use common::files::file_bytes as read;
 use support::fresh_dir;
 use zoe_core::vfs::{MemVfs, Vfs};
 use zoe_core::{Options, Store};
@@ -76,16 +78,6 @@ fn sorted(names: &[&str]) -> Vec<String> {
     let mut names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
     names.sort();
     names
-}
-
-/// Read the file `name` of `vfs`.
-fn read(vfs: &MemVfs, name: &str) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    Vfs::read_file(vfs, name)
-        .unwrap()
-        .read_to_end(&mut bytes)
-        .unwrap();
-    bytes
 }
 
 #[test]

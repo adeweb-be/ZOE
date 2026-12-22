@@ -9,45 +9,20 @@
 //! their blob files: the intent file of each deferred commit stays in
 //! `blobs/tmp/` until a durable commit covers it.
 
-use std::io::{Read, Write};
+mod common;
 
+use common::blobs::{self, BASE, Deferred, assert_blob, base_store};
+use common::files::{blob_files, tmp_files};
+use common::pickles::{BLOB_PICKLE as BLOB, PICKLE};
 use zoe_core::testing::CountingVfs;
 use zoe_core::vfs::MemVfs;
 use zoe_core::{Oid, Store, SystemClock, Tid, ZoeError};
 
-/// A `PersistentMapping` record.
-const PICKLE: &[u8] =
-    b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.\x80\x03}q\x01X\x04\x00\x00\x00datag\x01s.";
-
-/// The record of a blob: the class pickle of `ZODB.blob.Blob`, then the
-/// state `None`.
-const BLOB: &[u8] = b"\x80\x03cZODB.blob\nBlob\nq\x00.\x80\x03N.";
-
-/// The tid of the durable restore that each test starts with.
-const BASE: Tid = Tid(10);
-
-/// The bytes of the blob of `oid`.
-fn blob_bytes(oid: Oid) -> Vec<u8> {
-    format!("the blob of oid {}", oid.0).into_bytes()
-}
-
 /// Restore one blob record of `oid` under `tid`. A deferred restore
 /// commits without a sync.
 fn restore_blob(store: &Store, tid: Tid, oid: Oid, deferred: bool) {
-    let mut file = store.new_blob_file().unwrap();
-    file.write_all(&blob_bytes(oid)).unwrap();
-    let mut txn = if deferred {
-        store
-            .tpc_begin_restore_deferred(tid, b"copier", b"deferred", b"")
-            .unwrap()
-    } else {
-        store
-            .tpc_begin_restore(tid, b"copier", b"durable", b"")
-            .unwrap()
-    };
-    txn.restore_blob(oid, BLOB, file).unwrap();
-    txn.vote().unwrap();
-    assert_eq!(txn.finish().unwrap(), tid);
+    let deferred = deferred.then_some(Deferred::Commit);
+    blobs::restore_blob(store, tid, oid, deferred);
 }
 
 /// Restore one record of `oid` under `tid` without a sync.
@@ -58,41 +33,6 @@ fn restore_deferred(store: &Store, tid: Tid, oid: Oid) {
     txn.restore(oid, Some(PICKLE)).unwrap();
     txn.vote().unwrap();
     assert_eq!(txn.finish().unwrap(), tid);
-}
-
-/// Return the blob files of the store in `vfs`.
-fn blob_files(vfs: &MemVfs) -> Vec<String> {
-    let mut names = vfs.names();
-    names.retain(|name| name.starts_with("blobs/") && name.ends_with(".blob"));
-    names
-}
-
-/// Return the files in `blobs/tmp/` of the store in `vfs`.
-fn tmp_files(vfs: &MemVfs) -> Vec<String> {
-    let mut names = vfs.names();
-    names.retain(|name| name.starts_with("blobs/tmp/"));
-    names
-}
-
-/// Read the blob of `oid` at `tid` and check its bytes, its size and its
-/// hash.
-fn assert_blob(store: &Store, oid: Oid, tid: Tid) {
-    let mut bytes = Vec::new();
-    store
-        .open_blob(oid, tid)
-        .unwrap()
-        .read_to_end(&mut bytes)
-        .unwrap();
-    assert_eq!(bytes, blob_bytes(oid));
-    store.verify_blob(oid, tid).unwrap();
-}
-
-/// Open a store in `vfs` with one durable blob restore under `BASE`, for
-/// the oid 1.
-fn base_store(vfs: &MemVfs) -> Store {
-    let store = Store::open_vfs(vfs.clone()).unwrap();
-    restore_blob(&store, BASE, Oid(1), false);
-    store
 }
 
 #[test]

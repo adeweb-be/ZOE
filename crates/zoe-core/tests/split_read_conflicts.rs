@@ -13,72 +13,23 @@
 //! `zoe_pickle::python`: a node is `((child, key, child, ...), first)`, a
 //! bucket `(items,)` or `(items, next)`, and a reference `(oid, class)`.
 
+mod common;
+
 use std::time::SystemTime;
 
-use zoe_core::testing::{commit_txn, new_oid, record, root};
+use common::trees::{self, bucket, node, oid_of, stock as writing};
+use zoe_core::testing::{commit_txn, new_oid, root};
 use zoe_core::vfs::MemVfs;
 use zoe_core::{Mode, Oid, Options, Resolution, Resolved, Store, SystemClock, Tid, Txn, ZoeError};
-use zoe_pickle::btrees::{BucketState, TreeState, bucket_state, new_bucket_state, tree_state};
+use zoe_pickle::btrees::{BucketState, TreeState, bucket_state, tree_state};
 use zoe_pickle::python::{Heap, Value};
 
-const MODULE: &str = "BTrees.IIBTree";
-const BUCKET: &str = "IIBucket";
-const TREE: &str = "IIBTree";
 const TREE_CLASS: &str = "BTrees.IIBTree.IIBTree";
-
-/// Returns a reference to `oid` of the class `name`.
-fn reference(heap: &mut Heap, oid: Oid, name: &str) -> Value {
-    let bytes = heap.new_bytes(&oid.0.to_be_bytes());
-    let class = heap.new_class(MODULE, name);
-    let data = heap.new_tuple(vec![bytes, class]);
-    heap.new_reference(data).unwrap()
-}
-
-/// Returns the record of an `IIBucket` of `keys`, each with the value 1,
-/// with its next bucket.
-fn bucket(keys: &[i128], next: Option<Oid>) -> Vec<u8> {
-    let mut heap = Heap::with_instances();
-    let class = heap.new_class(MODULE, BUCKET);
-    let items = keys
-        .iter()
-        .flat_map(|&key| [Value::Int(key), Value::Int(1)])
-        .collect();
-    let next = next.map(|oid| reference(&mut heap, oid, BUCKET));
-    let state = new_bucket_state(&mut heap, items, next);
-    record(&heap, class, state)
-}
-
-/// Returns the record of an `IIBTree` node whose children are buckets: its
-/// first child, then each separator and its child.
-fn node(first: Oid, children: &[(i128, Oid)]) -> Vec<u8> {
-    let mut heap = Heap::with_instances();
-    let class = heap.new_class(MODULE, TREE);
-    let mut items = vec![reference(&mut heap, first, BUCKET)];
-    for &(separator, oid) in children {
-        items.push(Value::Int(separator));
-        items.push(reference(&mut heap, oid, BUCKET));
-    }
-    let children = heap.new_tuple(items);
-    let first = reference(&mut heap, first, BUCKET);
-    let state = heap.new_tuple(vec![children, first]);
-    record(&heap, class, state)
-}
 
 /// Returns the record of a policy that sets `split_merges` to `mode`, when
 /// it is given.
 fn policy(mode: Option<&str>) -> Vec<u8> {
-    let mut heap = Heap::new();
-    let class = heap.new_class("zoe.policy", "MergePolicy");
-    let classes = heap.new_dict(Vec::new());
-    let mut items = vec![
-        (heap.new_str("version"), Value::Int(1)),
-        (heap.new_str("classes"), classes),
-    ];
-    if let Some(mode) = mode {
-        items.push((heap.new_str("split_merges"), heap.new_str(mode)));
-    }
-    let state = heap.new_dict(items);
-    record(&heap, class, state)
+    trees::policy(mode, &[])
 }
 
 /// Opens a store with the resolution log on. With `mode`, its policy sets
@@ -96,21 +47,6 @@ fn open(mode: Option<&str>) -> Store {
     commit_txn(writing(&store, &[(oid, Tid::ZERO, policy(mode))]));
     commit_txn(writing(&store, &[(Oid(0), Tid::ZERO, root(oid))]));
     store
-}
-
-/// Begins a transaction that stores `writes`, each with the serial that
-/// it read.
-fn writing<'s>(store: &'s Store, writes: &[(Oid, Tid, Vec<u8>)]) -> Txn<&'s Store> {
-    let mut txn = store.tpc_begin(b"user", b"split", b"").unwrap();
-    for (oid, serial, data) in writes {
-        txn.store(*oid, *serial, data).unwrap();
-    }
-    txn
-}
-
-fn oid_of(heap: &Heap, value: Value) -> Oid {
-    let oid = &heap.reference(value).unwrap().oid;
-    Oid(u64::from_be_bytes(oid[..].try_into().unwrap()))
 }
 
 /// Returns the buckets of the committed tree of the node `root` in order,

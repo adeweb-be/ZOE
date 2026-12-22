@@ -16,44 +16,14 @@
 //!   records and the kept revisions of its base up to the fork tid.
 //! - An oid with no record and no kept revision is `NotFound`.
 
+mod common;
+
+use common::pickles::record;
+use common::stores::ROOT;
 use zoe_core::vfs::MemVfs;
 use zoe_core::{HistoryEntry, Oid, Options, Store, SystemClock, Tid, WriteLog, ZoeError};
 
-const ROOT: Oid = Oid(0);
 const OWNER: &str = "versions/a";
-
-fn global(p: &mut Vec<u8>, module: &str, name: &str) {
-    p.push(b'c');
-    p.extend_from_slice(module.as_bytes());
-    p.push(b'\n');
-    p.extend_from_slice(name.as_bytes());
-    p.push(b'\n');
-}
-
-fn text(p: &mut Vec<u8>, s: &str) {
-    p.push(b'X');
-    p.extend_from_slice(&(s.len() as u32).to_le_bytes());
-    p.extend_from_slice(s.as_bytes());
-}
-
-/// Return a protocol-3 record of a mapping whose state holds `title` and a
-/// reference to each oid of `refs`.
-fn record(title: &str, refs: &[Oid]) -> Vec<u8> {
-    let mut p = b"\x80\x03".to_vec();
-    global(&mut p, "persistent.mapping", "PersistentMapping");
-    p.extend_from_slice(b".\x80\x03}(");
-    text(&mut p, "title");
-    text(&mut p, title);
-    for (i, oid) in refs.iter().enumerate() {
-        text(&mut p, &format!("ref{i}"));
-        p.extend_from_slice(b"C\x08");
-        p.extend_from_slice(&oid.0.to_be_bytes());
-        global(&mut p, "app.content", "Item");
-        p.extend_from_slice(b"\x86Q");
-    }
-    p.extend_from_slice(b"u.");
-    p
-}
 
 fn open(gc: bool, log: bool) -> Store {
     let options = Options {

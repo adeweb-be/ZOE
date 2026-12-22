@@ -6,11 +6,12 @@
 //! comparison with a Python reference of each strategy is the acceptance
 //! test `test_field_merges.py`.
 
+mod common;
+
+use common::pickles::length;
+use common::stores::store as open;
 use zoe_core::testing::{commit, new_oid, root};
-use zoe_core::vfs::MemVfs;
-use zoe_core::{
-    Mode, Oid, Options, Reason, Resolution, Resolved, Store, SystemClock, Tid, ZoeError,
-};
+use zoe_core::{Mode, Oid, Reason, Resolution, Resolved, Store, Tid, ZoeError};
 use zoe_pickle::python::{Heap, Instance, Made, Pickler, Value};
 
 /// A value of a field of a test record.
@@ -140,10 +141,6 @@ fn policy(version: i128, classes: &[(&str, Entry)]) -> Vec<u8> {
     pickler.dump(class).unwrap();
     pickler.dump(state).unwrap();
     pickler.into_bytes()
-}
-
-fn open() -> Store {
-    Store::open_full(MemVfs::new(), SystemClock, Options::default()).unwrap()
 }
 
 /// Opens a store whose policy has an entry of `m.Document`. Returns the
@@ -809,16 +806,6 @@ fn an_undo_of_a_field_that_a_later_transaction_changed_again_fails() {
         txn.undo(undone),
         Err(ZoeError::Undo { oid: Some(found), .. }) if found == oid
     ));
-}
-
-/// Returns the record of a `Length` of `value`.
-fn length(value: i128) -> Vec<u8> {
-    let mut heap = Heap::new();
-    let class = heap.new_class("BTrees.Length", "Length");
-    let mut pickler = Pickler::new(&heap);
-    pickler.dump(class).unwrap();
-    pickler.dump(Value::Int(value)).unwrap();
-    pickler.into_bytes()
 }
 
 #[test]

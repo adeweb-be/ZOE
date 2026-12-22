@@ -22,30 +22,22 @@
 //!   and a read gives whole transactions only, from the tables and from
 //!   the backlog of the log (the amendment of ADR 0064).
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
 
+use common::commits::triples;
+use common::pickles::MAPPING_PICKLE as PICKLE;
+use common::stores::{held, open, options};
 use zoe_core::testing::{ManualClock, commit, fresh_dir, new_oid};
 use zoe_core::vfs::MemVfs;
 use zoe_core::{
-    ConsumerState, Message, Options, READ_LIMIT, SWEEP_LIMIT, Scrubbed, Store, SystemClock, Tid,
-    WriteLog, ZoeError,
+    ConsumerState, Options, READ_LIMIT, SWEEP_LIMIT, Scrubbed, Store, SystemClock, Tid, WriteLog,
+    ZoeError,
 };
-
-const PICKLE: &[u8] =
-    b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.\x80\x03}q\x01X\x04\x00\x00\x00dataq\x02}q\x03s.";
-
-/// A write-ahead log that keeps its commits until the close.
-fn held() -> WriteLog {
-    WriteLog {
-        fold_bytes: 1 << 40,
-        fold_age: Duration::from_secs(3600),
-        backlog_bytes: 1 << 41,
-        ..WriteLog::default()
-    }
-}
 
 /// No write-ahead log: each commit batch is a direct batch.
 fn direct() -> WriteLog {
@@ -61,17 +53,6 @@ fn paths() -> [(&'static str, WriteLog); 2] {
     [("the log", held()), ("direct batches", direct())]
 }
 
-fn options(write_log: WriteLog) -> Options {
-    Options {
-        write_log,
-        ..Options::default()
-    }
-}
-
-fn open(vfs: &MemVfs, write_log: WriteLog) -> Store {
-    Store::open_full(vfs.clone(), SystemClock, options(write_log)).unwrap()
-}
-
 /// Commit one transaction that stages `messages`, in this order, and
 /// return its tid.
 fn send(store: &Store, messages: &[(&str, &[u8])]) -> Tid {
@@ -81,14 +62,6 @@ fn send(store: &Store, messages: &[(&str, &[u8])]) -> Tid {
     }
     txn.vote().unwrap();
     txn.finish().unwrap()
-}
-
-/// Return each message as `(tid, index, payload)`.
-fn triples(messages: Vec<Message>) -> Vec<(Tid, u32, Vec<u8>)> {
-    messages
-        .into_iter()
-        .map(|message| (message.tid, message.index, message.payload))
-        .collect()
 }
 
 /// Return every message of `topic` that the store holds, from the start.

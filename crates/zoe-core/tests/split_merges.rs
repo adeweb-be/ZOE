@@ -9,14 +9,17 @@
 //! the order of its keys and the chain of its next buckets. The Python
 //! test `test_zoe_split_merges.py` does the same merges on real BTrees.
 
+mod common;
 mod support;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
+use common::gate::Gate;
+use common::trees::{self, oid_of, policy, stock};
 use support::CountingClock;
 use zoe_core::testing::{commit_txn, new_oid, record, root, wait_until};
 use zoe_core::vfs::MemVfs;
@@ -141,10 +144,7 @@ fn key_int(heap: &Heap, key: Value) -> i128 {
 
 /// Returns a reference to `oid` of the class `name` of `family`.
 fn reference(heap: &mut Heap, family: Family, oid: Oid, name: &str) -> Value {
-    let bytes = heap.new_bytes(&oid.0.to_be_bytes());
-    let class = heap.new_class(family.module, name);
-    let data = heap.new_tuple(vec![bytes, class]);
-    heap.new_reference(data).unwrap()
+    trees::reference(heap, oid, family.module, name)
 }
 
 /// Returns the items of `keys`, each with its value in `family`.
@@ -210,29 +210,6 @@ fn ints(ints: &[i128]) -> Vec<Key> {
     ints.iter().map(|&int| Key::Int(int)).collect()
 }
 
-/// Returns the record of a policy that sets `split_merges` to `mode`, when
-/// it is given, and the mode of tier 1 of each class of `tier1`.
-fn policy(mode: Option<&str>, tier1: &[(&str, &str)]) -> Vec<u8> {
-    let mut heap = Heap::new();
-    let class = heap.new_class("zoe.policy", "MergePolicy");
-    let mut entries = Vec::new();
-    for (name, mode) in tier1 {
-        let entry = vec![(heap.new_str("tier1"), heap.new_str(mode))];
-        let entry = heap.new_dict(entry);
-        entries.push((heap.new_str(name), entry));
-    }
-    let classes = heap.new_dict(entries);
-    let mut items = vec![
-        (heap.new_str("version"), Value::Int(1)),
-        (heap.new_str("classes"), classes),
-    ];
-    if let Some(mode) = mode {
-        items.push((heap.new_str("split_merges"), heap.new_str(mode)));
-    }
-    let state = heap.new_dict(items);
-    record(&heap, class, state)
-}
-
 /// Opens a store. With `mode`, its policy sets `split_merges` to it.
 fn open(mode: Option<&str>) -> Store {
     open_with(mode, &[])
@@ -268,16 +245,6 @@ fn open_on(clock: impl Clock + 'static, mode: Option<&str>, tier1: &[(&str, &str
 fn writing<'s>(store: &'s Store, writes: &[(Oid, Tid, Vec<u8>)]) -> Txn<&'s Store> {
     let mut txn = stock(store, writes);
     txn.set_server_writes(true);
-    txn
-}
-
-/// Begins a transaction that stores `writes`, for a client that takes only
-/// the records that it stored, as a stock `ZEO.ClientStorage`.
-fn stock<'s>(store: &'s Store, writes: &[(Oid, Tid, Vec<u8>)]) -> Txn<&'s Store> {
-    let mut txn = store.tpc_begin(b"user", b"split", b"").unwrap();
-    for (oid, serial, data) in writes {
-        txn.store(*oid, *serial, data).unwrap();
-    }
     txn
 }
 
@@ -396,11 +363,6 @@ fn walk(store: &Store, root: Oid) -> (Vec<Oid>, Vec<i128>) {
         );
     }
     (buckets, keys)
-}
-
-fn oid_of(heap: &Heap, value: Value) -> Oid {
-    let oid = &heap.reference(value).unwrap().oid;
-    Oid(u64::from_be_bytes(oid[..].try_into().unwrap()))
 }
 
 /// Returns the oids of `oids` as a set.
@@ -1734,26 +1696,6 @@ fn an_undo_that_runs_with_the_merge_is_never_lost() {
     let keys = walk(&store, tree.root).1;
     assert_eq!(keys, [10, 20, 30, 40, 50, 60, 70]);
     assert!(store.lock_table_is_empty());
-}
-
-/// A point where the thread of a finish stops while the gate is armed,
-/// until the test opens it.
-#[derive(Default)]
-struct Gate {
-    armed: AtomicBool,
-    held: AtomicBool,
-    open: AtomicBool,
-}
-
-impl Gate {
-    fn pass(&self) {
-        if self.armed.load(Ordering::SeqCst) {
-            self.held.store(true, Ordering::SeqCst);
-            while !self.open.load(Ordering::SeqCst) {
-                thread::sleep(Duration::from_millis(1));
-            }
-        }
-    }
 }
 
 /// An observer that stops the finish after the sync of its batch, and

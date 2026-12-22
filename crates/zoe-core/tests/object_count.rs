@@ -18,8 +18,10 @@
 //! crash image of commits and of a pack. It checks the refusal of a store
 //! of format 1 on every crash image of the refused open.
 
+mod common;
 mod support;
 
+use common::stores::ROOT;
 use support::fresh_dir;
 use zoe_core::testing;
 use zoe_core::testing::commit_txn;
@@ -29,8 +31,6 @@ use zoe_core::{Oid, Store, Tid, Txn, ZoeError};
 /// A `PersistentMapping` record with no reference.
 const PICKLE: &[u8] =
     b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.\x80\x03}q\x01X\x04\x00\x00\x00datah\x01s.";
-
-const ROOT: Oid = Oid(0);
 
 /// Return the number of oids that have a record in `store`, deletions
 /// included, from the keys of `records`.

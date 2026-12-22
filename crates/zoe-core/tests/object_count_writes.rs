@@ -2,6 +2,9 @@
 //! the vote and the finish of a commit, a pack without garbage collection,
 //! the writes that change no record, and the opens that refuse a store.
 
+mod common;
+
+use common::stores::ROOT;
 use zoe_core::testing;
 use zoe_core::testing::commit_txn;
 use zoe_core::vfs::MemVfs;
@@ -9,8 +12,6 @@ use zoe_core::{Oid, Options, Store, SystemClock, Tid, Txn, ZoeError};
 
 /// A `PersistentMapping` record with no reference.
 const PICKLE: &[u8] = b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.\x80\x03}q\x01.";
-
-const ROOT: Oid = Oid(0);
 
 /// Return the number of oids that have a record in `store`.
 fn oids_with_records(store: &Store) -> u64 {

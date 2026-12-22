@@ -12,51 +12,19 @@
 //! - The crash simulation at each point of a put: the value is whole or
 //!   absent.
 
+mod common;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use common::pickles::{MAPPING_PICKLE as PICKLE, seeded_noise as noise};
+use common::stores::{DAY, held_options as held, store};
 use zoe_core::testing::{self, ManualClock, commit, new_oid};
 use zoe_core::vfs::MemVfs;
-use zoe_core::{Derived, Oid, Options, Store, SystemClock, Tid, WriteLog, ZoeError};
-
-const PICKLE: &[u8] =
-    b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.\x80\x03}q\x01X\x04\x00\x00\x00dataq\x02}q\x03s.";
-
-/// A day, the retention of the scales of plone.scale.
-const DAY: Duration = Duration::from_secs(86_400);
-
-/// The bytes of a value of `len` bytes that no codec shrinks.
-fn noise(len: usize, seed: u64) -> Vec<u8> {
-    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-    (0..len)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state as u8
-        })
-        .collect()
-}
-
-/// A write-ahead log that keeps its commits until the close.
-fn held() -> Options {
-    Options {
-        write_log: WriteLog {
-            fold_bytes: 1 << 40,
-            fold_age: Duration::from_secs(3600),
-            backlog_bytes: 1 << 41,
-            ..WriteLog::default()
-        },
-        ..Options::default()
-    }
-}
-
-fn store() -> Store {
-    Store::open_vfs(MemVfs::new()).unwrap()
-}
+use zoe_core::{Derived, Oid, Options, Store, SystemClock, Tid, ZoeError};
 
 #[test]
 fn a_value_reads_back_under_its_key_and_under_no_other() {

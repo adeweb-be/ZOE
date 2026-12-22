@@ -11,38 +11,20 @@
 //! - A pack with a retention window removes the vectors for good: the
 //!   window holds none, and a revert gives the deltas back without them.
 
+mod common;
+
 use std::sync::{Arc, Mutex};
 
+use common::stores::ROOT;
+use common::texts::{self, INDEX as TEXT, MODEL, live_vectors};
 use zoe_core::testing::{self, StepKind};
 use zoe_core::vfs::MemVfs;
 use zoe_core::{Oid, Options, Passage, Store, SystemClock, Tid, VectorEncoding};
 
-const ROOT: Oid = Oid(0);
 /// The catalog that the root reaches.
 const CATALOG: Oid = Oid(1);
 /// A catalog that no record reaches.
 const ORPHAN: Oid = Oid(9);
-const TEXT: &str = "SearchableText";
-const MODEL: &str = "model-a";
-
-/// Return a record of class `m.C` whose state is a dict that holds a
-/// reference to each oid of `refs`.
-fn record(refs: &[Oid]) -> Vec<u8> {
-    let mut p = b"\x80\x03cm\nC\nq\x00.\x80\x03}".to_vec();
-    if !refs.is_empty() {
-        p.push(b'(');
-        for (i, oid) in refs.iter().enumerate() {
-            p.extend_from_slice(b"K");
-            p.push(u8::try_from(i).unwrap());
-            p.extend_from_slice(b"C\x08");
-            p.extend_from_slice(&oid.0.to_be_bytes());
-            p.extend_from_slice(b"h\x00\x86Q");
-        }
-        p.push(b'u');
-    }
-    p.push(b'.');
-    p
-}
 
 /// One write of a transaction.
 enum Write {
@@ -56,22 +38,15 @@ enum Write {
 
 /// Commit `writes` in one transaction. Return the tid.
 fn commit(store: &Store, writes: &[Write]) -> Tid {
-    let before = Tid(store.last_transaction().0 + 1);
-    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
-    for write in writes {
-        match *write {
-            Write::Record(oid, refs) => {
-                let serial = store.load(oid).map_or(Tid::ZERO, |(_, serial)| serial);
-                txn.store(oid, serial, &record(refs)).unwrap();
-            }
-            Write::Text(catalog, rid, text) => txn
-                .text_set(catalog, TEXT, rid, "en", text, before)
-                .unwrap(),
-            Write::Unindex(catalog, rid) => txn.text_unindex(catalog, TEXT, rid, before).unwrap(),
-        }
-    }
-    txn.vote().unwrap();
-    txn.finish().unwrap()
+    let writes: Vec<_> = writes
+        .iter()
+        .map(|write| match *write {
+            Write::Record(oid, refs) => texts::Write::Record(oid, refs),
+            Write::Text(catalog, rid, text) => texts::Write::Text(catalog, TEXT, rid, text),
+            Write::Unindex(catalog, rid) => texts::Write::Unindex(catalog, TEXT, rid),
+        })
+        .collect();
+    texts::commit(store, &writes)
 }
 
 /// Put `passages` passages of 3 bytes each for the delta of `rid` in
@@ -106,13 +81,7 @@ fn rows(store: &Store, catalog: Oid, rid: i32, tid: Tid) -> usize {
 /// Return the rid, the tid and the number of vectors of each live text of
 /// `CATALOG` at the last tid.
 fn live(store: &Store) -> Vec<(i32, Tid, usize)> {
-    let mut out = Vec::new();
-    store
-        .vectors_as_of(CATALOG, TEXT, MODEL, Tid::MAX, |live| {
-            out.push((live.rid, live.tid, live.vectors.len()))
-        })
-        .unwrap();
-    out
+    live_vectors(store, CATALOG, TEXT, MODEL, Tid::MAX)
 }
 
 /// Check that no row of the vectors of `store` lacks its delta.

@@ -21,66 +21,22 @@
 //! - The crash simulation of a set, of a clear and of a pack.
 //! - A store without a mark packs row for row as before.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Write};
+mod common;
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+
+use common::blobs::try_read_blob as read_blob;
+use common::files::blob_files;
+use common::pickles::{blob_record, record};
+use common::stores::{ROOT, open_gc as open};
 use zoe_core::vfs::MemVfs;
 use zoe_core::{Oid, Options, Store, SystemClock, Tid, Txn, WriteLog, ZoeError};
 
-const ROOT: Oid = Oid(0);
 const OWNER: &str = "versions";
 const OTHER: &str = "legal hold";
 const FIRST: &[u8] = b"the first revision of the blob";
 const SECOND: &[u8] = b"the second revision of the blob";
-
-fn global(p: &mut Vec<u8>, module: &str, name: &str) {
-    p.push(b'c');
-    p.extend_from_slice(module.as_bytes());
-    p.push(b'\n');
-    p.extend_from_slice(name.as_bytes());
-    p.push(b'\n');
-}
-
-fn text(p: &mut Vec<u8>, s: &str) {
-    p.push(b'X');
-    p.extend_from_slice(&(s.len() as u32).to_le_bytes());
-    p.extend_from_slice(s.as_bytes());
-}
-
-/// Return a protocol-3 record of a mapping whose state holds `title` and a
-/// reference to each oid of `refs`.
-fn record(title: &str, refs: &[Oid]) -> Vec<u8> {
-    let mut p = b"\x80\x03".to_vec();
-    global(&mut p, "persistent.mapping", "PersistentMapping");
-    p.extend_from_slice(b".\x80\x03}(");
-    text(&mut p, "title");
-    text(&mut p, title);
-    for (i, oid) in refs.iter().enumerate() {
-        text(&mut p, &format!("ref{i}"));
-        p.extend_from_slice(b"C\x08");
-        p.extend_from_slice(&oid.0.to_be_bytes());
-        global(&mut p, "app.content", "Item");
-        p.extend_from_slice(b"\x86Q");
-    }
-    p.extend_from_slice(b"u.");
-    p
-}
-
-/// The pickle of a blob record.
-fn blob_record() -> Vec<u8> {
-    let mut p = b"\x80\x03".to_vec();
-    global(&mut p, "ZODB.blob", "Blob");
-    p.extend_from_slice(b".\x80\x03}.");
-    p
-}
-
-fn open(vfs: &MemVfs, gc: bool) -> Store {
-    let options = Options {
-        pack_gc: gc,
-        ..Options::default()
-    };
-    Store::open_full(vfs.clone(), SystemClock, options).unwrap()
-}
 
 /// One write of a commit.
 enum Step {
@@ -133,21 +89,6 @@ impl Serials {
             }
         }
     }
-}
-
-fn read_blob(store: &Store, oid: Oid, tid: Tid) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
-    let mut reader = store.open_blob(oid, tid).map_err(|e| e.to_string())?;
-    reader.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    Ok(bytes)
-}
-
-/// The blob files of the store in `vfs`.
-fn blob_files(vfs: &MemVfs) -> Vec<String> {
-    vfs.names()
-        .into_iter()
-        .filter(|name| name.starts_with("blobs/") && name.ends_with(".blob"))
-        .collect()
 }
 
 fn is_gone(store: &Store, oid: Oid, tid: Tid) -> bool {

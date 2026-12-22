@@ -3,19 +3,13 @@
 //! iteration and `restore`. They are what ZODB's MVCC adapter,
 //! `zodbconvert` and the backup tools call.
 
+mod common;
 mod support;
 
+use common::pickles::small as pickle;
 use support::fresh_dir;
 use zoe_core::testing::commit_as;
 use zoe_core::{Oid, Store, Tid, ZoeError};
-
-fn pickle(text: &str) -> Vec<u8> {
-    let mut data = b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.\x80\x03X".to_vec();
-    data.extend_from_slice(&(text.len() as u32).to_le_bytes());
-    data.extend_from_slice(text.as_bytes());
-    data.push(b'.');
-    data
-}
 
 #[test]
 fn load_before_returns_the_revision_and_the_next_serial() {

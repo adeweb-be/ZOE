@@ -35,23 +35,23 @@
 //!   the refusal makes no blob directory. `tests/encryption_blobs.rs`
 //!   tests the sealed blob files.
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use redb::StorageBackend;
+use common::files::{files, mem_files_by_path as mem_files};
+use common::stores::held;
+use common::texts::INDEX;
 use zoe_core::crypt::WrappingKey;
 use zoe_core::testing::format::{FLAG_SEALED, HEADER_LEN, KeySpace};
 use zoe_core::testing::{self, commit, new_oid};
 use zoe_core::vfs::{CrashImage, MemVfs};
-use zoe_core::{
-    Compression, Flavour, LiveText, Oid, Options, Store, SystemClock, Tid, WriteLog, ZoeError,
-};
+use zoe_core::{Compression, Flavour, LiveText, Oid, Options, Store, SystemClock, Tid, ZoeError};
 
 /// The catalog of the text deltas.
 const CATALOG: Oid = Oid(0x7a7a);
-/// The index of the text deltas.
-const INDEX: &str = "SearchableText";
 /// The kind of the derivations.
 const KIND: &str = "summary";
 /// The topic of the messages of the outbox.
@@ -83,17 +83,6 @@ fn canonical(path: &Path) -> PathBuf {
 /// other file content holds them by chance.
 fn marker(what: &str, n: usize) -> String {
     format!("zq-{what}-{n:03}-plain-canary-7f3")
-}
-
-/// Settings under which no fold starts by itself, so that the commits stay
-/// in the log until the test folds or closes the store.
-fn held() -> WriteLog {
-    WriteLog {
-        fold_bytes: 1 << 40,
-        fold_age: Duration::from_secs(3600),
-        backlog_bytes: 1 << 41,
-        ..WriteLog::default()
-    }
 }
 
 /// Return the options of a store with the key `key`, or of a plain store
@@ -337,36 +326,6 @@ fn check_reads(store: &Store, expected: &Expected) {
     }
     let kept = store.kept_revisions(None, 1000).unwrap();
     assert_eq!(kept.len(), expected.kept.len());
-}
-
-/// Return the bytes of every file under `dir`, by path.
-fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                walk(&path, out);
-            } else {
-                out.insert(path.clone(), std::fs::read(&path).unwrap());
-            }
-        }
-    }
-    let mut out = BTreeMap::new();
-    walk(dir, &mut out);
-    out
-}
-
-/// Return the bytes of every file of `vfs`, by name.
-fn mem_files(vfs: &MemVfs) -> BTreeMap<PathBuf, Vec<u8>> {
-    vfs.names()
-        .into_iter()
-        .map(|name| {
-            let file = vfs.file(&name);
-            let mut bytes = vec![0; usize::try_from(file.len().unwrap()).unwrap()];
-            file.read(0, &mut bytes).unwrap();
-            (PathBuf::from(name), bytes)
-        })
-        .collect()
 }
 
 /// Return each of `markers` that a file of `files` holds, with the file.

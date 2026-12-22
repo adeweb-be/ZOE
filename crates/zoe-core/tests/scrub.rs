@@ -26,6 +26,7 @@
 //! delta, its model and its number. A row of the vectors without its delta
 //! is a fault.
 
+mod common;
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,6 +37,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
+use common::frames::{flip, kept_key, scrub};
+use common::pickles::BLOB_PICKLE;
+use common::stores::zstd;
+use common::texts::INDEX;
 use redb::StorageBackend;
 use support::Rng;
 use xxhash_rust::xxh3::xxh3_64;
@@ -55,9 +60,7 @@ const SEED: u64 = 0x5c2b_0b1e_d00d_f00d;
 const ROUNDS: usize = 24;
 
 const CATALOG: Oid = Oid(7);
-const INDEX: &str = "SearchableText";
 const SEQUENCES: [&str; 2] = ["intids", "uids"];
-const BLOB_PICKLE: &[u8] = b"\x80\x03cZODB.blob\nBlob\nq\x00.\x80\x03N.";
 
 /// A pickle of `len` bytes, different for each `oid` and `tid`.
 fn pickle(oid: Oid, tid: Tid, len: usize) -> Vec<u8> {
@@ -75,11 +78,7 @@ fn blob_bytes(oid: Oid, tid: Tid) -> Vec<u8> {
 
 /// Open the store of `vfs`, with zstd so that some records have codec 1.
 fn open(vfs: &MemVfs) -> Store {
-    let options = Options {
-        compression: Compression::Zstd { level: 3 },
-        ..Options::default()
-    };
-    Store::open_full(vfs.clone(), SystemClock, options).unwrap()
+    Store::open_full(vfs.clone(), SystemClock, zstd()).unwrap()
 }
 
 /// A place where a test flips a bit, and the fault that the scrub gives
@@ -515,14 +514,6 @@ fn send(store: &Store) -> Vec<Target> {
     targets
 }
 
-/// Return the key of the kept revision of `oid` at `tid`: the key of its
-/// record.
-fn kept_key(oid: Oid, tid: Tid) -> Vec<u8> {
-    let mut key = oid.0.to_be_bytes().to_vec();
-    key.extend_from_slice(&tid.0.to_be_bytes());
-    key
-}
-
 /// Commit 3 revisions of each of 6 new oids in `store`, with a blob for the
 /// first 2 oids. Mark the first revision of each oid, the second revision
 /// of every other oid under a second owner, and the last revision of the
@@ -617,14 +608,6 @@ fn window_row(key: &[u8]) -> Row {
     }
 }
 
-/// Scrub `store` to the end and return the report.
-fn scrub(store: &Store) -> zoe_core::ScrubReport {
-    match store.scrub(&mut |_| ControlFlow::Continue(())) {
-        Scrubbed::Done(report) => report,
-        Scrubbed::Stopped(_) => panic!("nothing stopped the walk"),
-    }
-}
-
 /// Return the key space and the row of each fault of `report`, and check
 /// that each comes once.
 fn faults(report: &zoe_core::ScrubReport) -> BTreeSet<(Space, Row)> {
@@ -640,13 +623,6 @@ fn faults(report: &zoe_core::ScrubReport) -> BTreeSet<(Space, Row)> {
         report.faults
     );
     set
-}
-
-/// Flip bit `bit` of byte `byte` of `bytes`.
-fn flip(bytes: &[u8], byte: usize, bit: usize) -> Vec<u8> {
-    let mut flipped = bytes.to_vec();
-    flipped[byte] ^= 1 << bit;
-    flipped
 }
 
 #[test]

@@ -15,24 +15,24 @@
 //! them before its locks, so a vote that the end of a commit wakes finds
 //! its key free. A finish never fails for a delta.
 
+mod common;
 mod support;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 
+use common::gate::Gate;
+use common::pickles::PICKLE;
+use common::texts::{CATALOG, INDEX, live, snapshot, text};
 use support::{CountingClock, MeteredVfs};
 use zoe_core::testing::{self, commit, new_oid, wait_until};
 use zoe_core::vfs::MemVfs;
-use zoe_core::{LiveText, Observer, Oid, Options, Store, Tid, Txn, ZoeError};
-
-const CATALOG: Oid = Oid(42);
-const INDEX: &str = "SearchableText";
+use zoe_core::{Options, Store, Tid, Txn, ZoeError};
 
 /// A `PersistentMapping` record: no tier merges it.
-const MAPPING: &[u8] =
-    b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.\x80\x03}q\x01X\x04\x00\x00\x00datag\x01s.";
+const MAPPING: &[u8] = PICKLE;
 
 /// A record of `BTrees.Length.Length` with the value `value`: tier 1
 /// merges it, so a finish hands its lock off.
@@ -41,21 +41,6 @@ fn length(value: u8) -> Vec<u8> {
     record.push(value);
     record.push(b'.');
     record
-}
-
-fn snapshot(store: &Store) -> Tid {
-    Tid(store.last_transaction().0 + 1)
-}
-
-fn live(text: &str) -> Option<LiveText> {
-    Some(LiveText {
-        language: "en".to_owned(),
-        text: text.to_owned(),
-    })
-}
-
-fn text(store: &Store, rid: i32) -> Option<LiveText> {
-    store.text_before(CATALOG, INDEX, rid, Tid::MAX).unwrap()
 }
 
 /// Begin a transaction that stages the text `value` of `rid` with the
@@ -161,31 +146,6 @@ fn a_vote_that_stages_a_key_of_a_transaction_in_flight_fails_at_once() {
     third.finish().unwrap();
     assert_eq!(text(&store, 1), live("first"));
     assert_eq!(text(&store, 2), live("third"));
-}
-
-/// A point where the leader of a batch stops after its sync while the gate
-/// is armed, until the test opens it, and a count of the hand-offs.
-#[derive(Default)]
-struct Gate {
-    armed: AtomicBool,
-    held: AtomicBool,
-    open: AtomicBool,
-    handed_off: AtomicUsize,
-}
-
-impl Observer for Gate {
-    fn batch_synced(&self, _: usize) {
-        if self.armed.load(Ordering::SeqCst) {
-            self.held.store(true, Ordering::SeqCst);
-            while !self.open.load(Ordering::SeqCst) {
-                thread::sleep(Duration::from_millis(1));
-            }
-        }
-    }
-
-    fn locks_handed_off(&self, locks: usize) {
-        self.handed_off.fetch_add(locks, Ordering::SeqCst);
-    }
 }
 
 #[test]

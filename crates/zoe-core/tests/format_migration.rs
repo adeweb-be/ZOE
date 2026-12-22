@@ -41,13 +41,15 @@
 //! of format 5 with `zoe_core::testing::write_meta`, which writes the name
 //! of its format.
 
+mod common;
+
 use std::collections::BTreeMap;
-use std::fs;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use redb::StorageBackend;
+use common::files::{mem_files as files, tree};
+use common::pickles::PICKLE;
+use common::stores::{Open, held_options as held};
 use zoe_core::crypt::WrappingKey;
 use zoe_core::testing::format::{
     FORMAT_4_NAME, FORMAT_5_NAME, KeySpace, MAIN_BRANCH, encode_frame, outbox, vectors,
@@ -56,11 +58,8 @@ use zoe_core::testing::{self, commit, new_oid};
 use zoe_core::vfs::MemVfs;
 use zoe_core::{
     Consumer, Declared, Flavour, KeptRevision, Mark, Message, Migrated, Oid, Options, PackWindow,
-    Store, StoredFormat, SystemClock, TextChange, Tid, TxnInfo, WriteLog, ZoeError,
+    Store, StoredFormat, SystemClock, TextChange, Tid, TxnInfo, ZoeError,
 };
-
-const PICKLE: &[u8] =
-    b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.\x80\x03}q\x01X\x04\x00\x00\x00datag\x01s.";
 
 const OTHER: &[u8] =
     b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.\x80\x03}q\x01X\x05\x00\x00\x00otherg\x01s.";
@@ -71,19 +70,6 @@ struct Original {
     blob: (Oid, Tid),
     tids: Vec<Tid>,
     sequence: u64,
-}
-
-/// A write-ahead log that keeps its commits until the close.
-fn held() -> Options {
-    Options {
-        write_log: WriteLog {
-            fold_bytes: 1 << 40,
-            fold_age: std::time::Duration::from_secs(3600),
-            backlog_bytes: 1 << 41,
-            ..WriteLog::default()
-        },
-        ..Options::default()
-    }
 }
 
 /// Write records, a blob, a sequence and namespace rows into a new store in
@@ -476,38 +462,6 @@ fn refused_format_4(error: &ZoeError) -> bool {
     matches!(error, ZoeError::Format(text) if text.contains("ZOE format 4") && text.contains("zoe migrate"))
 }
 
-/// Return the files of `vfs` with their bytes.
-fn files(vfs: &MemVfs) -> BTreeMap<String, Vec<u8>> {
-    vfs.names()
-        .into_iter()
-        .map(|name| {
-            let file = vfs.file(&name);
-            let mut bytes = vec![0; file.len().unwrap() as usize];
-            file.read(0, &mut bytes).unwrap();
-            (name, bytes)
-        })
-        .collect()
-}
-
-/// Return every entry under `dir`, by path: the bytes of a file, `None`
-/// for a directory.
-fn tree(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
-    let mut entries = BTreeMap::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                stack.push(path.clone());
-                entries.insert(path, None);
-            } else {
-                entries.insert(path.clone(), Some(fs::read(&path).unwrap()));
-            }
-        }
-    }
-    entries
-}
-
 #[test]
 fn a_store_of_format_4_is_refused_and_moves_with_the_tool() {
     let vfs = MemVfs::new();
@@ -534,9 +488,6 @@ fn a_store_of_format_4_is_refused_and_moves_with_the_tool() {
     let store = Store::open_vfs(vfs).unwrap();
     check_4(&store, &original);
 }
-
-/// An open of the store in a directory.
-type Open = fn(&Path) -> zoe_core::Result<Store>;
 
 #[test]
 fn every_open_of_a_store_of_format_4_is_refused_and_names_the_tool() {

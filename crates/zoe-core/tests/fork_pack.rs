@@ -23,32 +23,17 @@
 //! - the hash of every file of the base does not change, and the fork opens
 //!   again after the pack.
 
-use std::collections::BTreeMap;
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+mod common;
 
+use std::io::{Read, Write};
+use std::path::Path;
+
+use common::blobs::commit_blob_as;
+use common::commits;
+use common::files::files;
+use common::stores::ROOT;
 use zoe_core::testing::{self, commit, commit_all};
 use zoe_core::{Flavour, Oid, Options, PackReport, Store, Tid, ZoeError};
-
-/// The oid of the root object.
-const ROOT: Oid = Oid(0);
-
-/// Return the bytes of every file under `dir`, by path.
-fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                walk(&path, out);
-            } else {
-                out.insert(path.clone(), std::fs::read(&path).unwrap());
-            }
-        }
-    }
-    let mut out = BTreeMap::new();
-    walk(dir, &mut out);
-    out
-}
 
 /// Return a protocol-3 record of the class `m.C` whose state holds the
 /// number `n` and a reference to each oid of `refs`.
@@ -69,22 +54,13 @@ fn record(n: u8, refs: &[Oid]) -> Vec<u8> {
 /// Commit a blob record of `oid` over `serial` with the pickle `data` and
 /// the bytes `bytes`. Return the tid.
 fn commit_blob(store: &Store, oid: Oid, serial: Tid, data: &[u8], bytes: &[u8]) -> Tid {
-    let mut file = store.new_blob_file().unwrap();
-    file.write_all(bytes).unwrap();
-    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
-    txn.store_blob(oid, serial, data, file).unwrap();
-    txn.vote().unwrap();
-    txn.finish().unwrap()
+    commit_blob_as(store, b"", oid, serial, data, bytes)
 }
 
 /// Commit one write of the durable namespace `ns` and no record. Return
 /// the tid.
 fn commit_kv(store: &Store, value: &[u8]) -> Tid {
-    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
-    txn.kv_set(Flavour::Durable, "ns", b"key", value, None)
-        .unwrap();
-    txn.vote().unwrap();
-    txn.finish().unwrap()
+    commits::commit_kv(store, Flavour::Durable, "ns", b"key", value, None)
 }
 
 /// Return the tids of the transactions of `store` after `after`.

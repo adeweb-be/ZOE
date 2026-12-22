@@ -31,10 +31,17 @@
 //! The stores of a test run on a `ManualClock`, so two stores with the same
 //! history have the same tids.
 
-use std::collections::BTreeMap;
-use std::io::{Read, Write};
+mod common;
+
+use std::io::Write;
 use std::time::Duration;
 
+use common::blobs::try_read_blob as read_blob;
+use common::files::blob_files;
+use common::frames::{Walk, all_frames};
+use common::pickles::{blob_record, record};
+use common::stores::{DAY, ROOT};
+use common::texts::INDEX as TEXT;
 use zoe_core::crypt::WrappingKey;
 use zoe_core::testing::format::{self, KeySpace, window};
 use zoe_core::testing::{self, ManualClock};
@@ -44,17 +51,14 @@ use zoe_core::{
     WindowState, ZoeError,
 };
 
-const ROOT: Oid = Oid(0);
 const A: Oid = Oid(1);
 const B: Oid = Oid(2);
 const C: Oid = Oid(3);
 const CAT: Oid = Oid(4);
 const D: Oid = Oid(5);
-const TEXT: &str = "SearchableText";
 const OWNER: &str = "versions";
 const FIRST: &[u8] = b"the first revision of the blob";
 const SECOND: &[u8] = b"the second revision of the blob";
-const DAY: Duration = Duration::from_secs(86_400);
 const DAY_MILLIS: u64 = 86_400_000;
 
 /// The tag of `pack_window`.
@@ -62,47 +66,6 @@ const WINDOW_TAG: u8 = KeySpace::PackWindow.tag();
 
 /// A test that tells if an error is the refusal of a damaged row.
 type Refusal = fn(&ZoeError) -> bool;
-
-fn global(p: &mut Vec<u8>, module: &str, name: &str) {
-    p.push(b'c');
-    p.extend_from_slice(module.as_bytes());
-    p.push(b'\n');
-    p.extend_from_slice(name.as_bytes());
-    p.push(b'\n');
-}
-
-fn text(p: &mut Vec<u8>, s: &str) {
-    p.push(b'X');
-    p.extend_from_slice(&(s.len() as u32).to_le_bytes());
-    p.extend_from_slice(s.as_bytes());
-}
-
-/// Return a protocol-3 record of a mapping whose state holds `title` and a
-/// reference to each oid of `refs`.
-fn record(title: &str, refs: &[Oid]) -> Vec<u8> {
-    let mut p = b"\x80\x03".to_vec();
-    global(&mut p, "persistent.mapping", "PersistentMapping");
-    p.extend_from_slice(b".\x80\x03}(");
-    text(&mut p, "title");
-    text(&mut p, title);
-    for (i, oid) in refs.iter().enumerate() {
-        text(&mut p, &format!("ref{i}"));
-        p.extend_from_slice(b"C\x08");
-        p.extend_from_slice(&oid.0.to_be_bytes());
-        global(&mut p, "app.content", "Item");
-        p.extend_from_slice(b"\x86Q");
-    }
-    p.extend_from_slice(b"u.");
-    p
-}
-
-/// The pickle of a blob record.
-fn blob_record() -> Vec<u8> {
-    let mut p = b"\x80\x03".to_vec();
-    global(&mut p, "ZODB.blob", "Blob");
-    p.extend_from_slice(b".\x80\x03}.");
-    p
-}
 
 fn options(days: u64) -> Options {
     Options {
@@ -221,76 +184,12 @@ fn scenario(store: &Store) -> [Tid; 6] {
     [t1, t2, t3, t4, t5, t6]
 }
 
-/// The names of the blob files of `vfs`, outside `blobs/tmp/`.
-fn blob_files(vfs: &MemVfs) -> Vec<String> {
-    vfs.names()
-        .into_iter()
-        .filter(|name| {
-            name.starts_with("blobs/") && name.ends_with(".blob") && !name.starts_with("blobs/tmp/")
-        })
-        .collect()
-}
-
-/// The bytes of the file `name` of `vfs`.
-fn file_bytes(vfs: &MemVfs, name: &str) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    vfs.read_file(name)
-        .unwrap()
-        .read_to_end(&mut bytes)
-        .unwrap();
-    bytes
-}
-
-/// A walk of a store: every frame of its tables, as stored, but the rows
-/// of `pack_window`; the keys of its two indexes; the blob files with
-/// their bytes; the object count, the pack watermark and the last tid.
-#[derive(Debug, PartialEq, Eq)]
-struct Walk {
-    frames: Vec<(u8, Vec<u8>, Vec<u8>)>,
-    index: Vec<Vec<u8>>,
-    blobs: BTreeMap<String, Vec<u8>>,
-    objects: Option<u64>,
-    watermark: Tid,
-    last: Tid,
-}
-
+/// Return the walk of `store` with every frame of its tables, as stored,
+/// but the rows of `pack_window`.
 fn walk(store: &Store, vfs: &MemVfs) -> Walk {
-    let frames = testing::stored_frames(store)
-        .unwrap()
-        .into_iter()
-        .filter(|frame| frame.space.tag() != WINDOW_TAG)
-        .map(|frame| (frame.space.tag(), frame.key, frame.frame))
-        .collect();
-    Walk {
-        frames,
-        index: testing::index_keys(store).unwrap(),
-        blobs: blob_files(vfs)
-            .into_iter()
-            .map(|name| {
-                let bytes = file_bytes(vfs, &name);
-                (name, bytes)
-            })
-            .collect(),
-        objects: store.object_count(),
-        watermark: store.pack_watermark().unwrap(),
-        last: store.last_transaction(),
-    }
-}
-
-/// Every frame of the tables of `store`, `pack_window` included.
-fn all_frames(store: &Store) -> Vec<(u8, Vec<u8>, Vec<u8>)> {
-    testing::stored_frames(store)
-        .unwrap()
-        .into_iter()
-        .map(|frame| (frame.space.tag(), frame.key, frame.frame))
-        .collect()
-}
-
-fn read_blob(store: &Store, oid: Oid, tid: Tid) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
-    let mut reader = store.open_blob(oid, tid).map_err(|e| e.to_string())?;
-    reader.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    Ok(bytes)
+    let mut frames = all_frames(store);
+    frames.retain(|(tag, _, _)| *tag != WINDOW_TAG);
+    Walk::new(store, vfs, frames)
 }
 
 /// What the reads of `store` give for the oids of the scenario at each tid

@@ -10,12 +10,14 @@
 //! a pack pass. A pack that frees room lets the next commit pass. The
 //! number after a reopen equals the number before the close.
 
+mod common;
 mod support;
 
 use std::io::Write;
-use std::path::Path;
 use std::time::Duration;
 
+use common::files::count_blob_files as blob_files;
+use common::pickles::{BLOB_PICKLE, content};
 use support::fresh_dir;
 use tracing::Level;
 use zoe_core::testing::TempDir;
@@ -28,9 +30,6 @@ const MARKER: &str = "pickle-marker-5f2e";
 
 /// The class pickle of every record of this test.
 const CLASS: &[u8] = b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.";
-
-/// The pickle of a blob record.
-const BLOB_PICKLE: &[u8] = b"\x80\x03cZODB.blob\nBlob\nq\x00.\x80\x03N.";
 
 /// A pickle of exactly `len` bytes. Its state is a text that starts with
 /// the marker.
@@ -45,26 +44,6 @@ fn pickle(len: usize) -> Vec<u8> {
     data.push(b'.');
     assert_eq!(data.len(), len);
     data
-}
-
-fn content(len: usize) -> Vec<u8> {
-    (0..len).map(|i| (i * 7 + 3) as u8).collect()
-}
-
-fn blob_files(dir: &Path) -> usize {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    entries
-        .map(|entry| entry.unwrap().path())
-        .map(|path| {
-            if path.is_dir() {
-                blob_files(&path)
-            } else {
-                usize::from(path.extension().is_some_and(|ext| ext == "blob"))
-            }
-        })
-        .sum()
 }
 
 fn assert_not_found(store: &Store, oid: Oid) {

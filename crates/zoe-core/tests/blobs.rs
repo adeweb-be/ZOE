@@ -3,30 +3,18 @@
 //! BLAKE3 hash in the blob record. The blob file and its record become
 //! durable together.
 
+mod common;
 mod support;
 
 use std::io::{Read, Write};
 use std::path::Path;
 
+use common::blobs::commit_blob;
+use common::files::count_blob_files as blob_files;
+use common::pickles::{BLOB_PICKLE as PICKLE, content};
 use support::fresh_dir;
 use zoe_core::vfs::MemVfs;
 use zoe_core::{Oid, Store, Tid, ZoeError};
-
-const PICKLE: &[u8] = b"\x80\x03cZODB.blob\nBlob\nq\x00.\x80\x03N.";
-
-fn content(len: usize) -> Vec<u8> {
-    (0..len).map(|i| (i * 7 + 3) as u8).collect()
-}
-
-/// Commit one blob for `oid` and return the tid.
-fn commit_blob(store: &Store, oid: Oid, serial: Tid, bytes: &[u8]) -> Tid {
-    let mut file = store.new_blob_file().unwrap();
-    file.write_all(bytes).unwrap();
-    let mut txn = store.tpc_begin(b"", b"blob", b"").unwrap();
-    txn.store_blob(oid, serial, PICKLE, file).unwrap();
-    txn.vote().unwrap();
-    txn.finish().unwrap()
-}
 
 fn read_blob(store: &Store, oid: Oid, tid: Tid) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -171,20 +159,4 @@ fn flip_byte(path: &Path, offset: usize) {
     let mut bytes = std::fs::read(path).unwrap();
     bytes[offset] ^= 0x01;
     std::fs::write(path, bytes).unwrap();
-}
-
-fn blob_files(dir: &Path) -> usize {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    entries
-        .map(|entry| entry.unwrap().path())
-        .map(|path| {
-            if path.is_dir() {
-                blob_files(&path)
-            } else {
-                usize::from(path.extension().is_some_and(|ext| ext == "blob"))
-            }
-        })
-        .sum()
 }

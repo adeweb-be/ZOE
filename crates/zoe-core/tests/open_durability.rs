@@ -4,21 +4,16 @@
 //! earlier process before its sync. An open of an existing store writes no
 //! other file.
 
+mod common;
+
+use common::commits;
+use common::pickles::PICKLE;
 use zoe_core::vfs::MemVfs;
 use zoe_core::{Oid, Store, Tid, ZoeError};
 
-/// A protocol-3 ZODB record: the class pickle, then the state pickle.
-const PICKLE: &[u8] =
-    b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.\x80\x03}q\x01X\x04\x00\x00\x00datag\x01s.";
-
 /// Commit one new object and return its oid and the tid of the commit.
 fn commit_one(store: &Store) -> (Oid, Tid) {
-    let oid = store.new_oid().unwrap();
-    let mut txn = store.tpc_begin(b"user", b"open durability", b"").unwrap();
-    txn.store(oid, Tid::ZERO, PICKLE).unwrap();
-    txn.vote().unwrap();
-    let tid = txn.finish().unwrap();
-    (oid, tid)
+    commits::commit_one(store, b"open durability")
 }
 
 /// Open the store in `vfs` and kill the process at the next sync of the
