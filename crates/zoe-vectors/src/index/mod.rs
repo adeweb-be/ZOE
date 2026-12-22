@@ -176,8 +176,9 @@ pub trait VectorIndex: Send + Sync {
     fn backend(&self) -> &'static str;
 
     /// The tid up to which the index holds the live texts, and the
-    /// fingerprint of the policy of its vectors. `None` before the first
-    /// load.
+    /// fingerprint of the policy and of the provider of its vectors
+    /// (`policy::index_fingerprint`), 0 before the pass of the follower
+    /// ends. `None` before the first load.
     fn state(&self) -> Option<(u64, u64)>;
 
     /// Replace every vector of each rid.

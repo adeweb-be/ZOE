@@ -249,6 +249,20 @@ pub fn provider_of(name: &str, catalog: u64, model: &str, fingerprint: u64) -> O
     u32::from_str_radix(provider, 16).ok()
 }
 
+/// The fingerprint of an index with the vectors of the provider `provider`
+/// for the policy of the fingerprint `policy`, as the file of `builtin` and
+/// a backend outside the process keep it (ADR 0073): the xxh3-64 hash, seed
+/// 0, of the fingerprint of the policy in 8 bytes, then that of the provider
+/// in 4 bytes, both big-endian. With no known provider, the 4 bytes are not
+/// there.
+pub fn index_fingerprint(policy: u64, provider: Option<u32>) -> u64 {
+    let mut bytes = policy.to_be_bytes().to_vec();
+    if let Some(provider) = provider {
+        bytes.extend_from_slice(&provider.to_be_bytes());
+    }
+    xxh3_64(&bytes)
+}
+
 fn strings(value: &Json, key: &str, most: usize) -> Result<Vec<String>, String> {
     let Json::Array(items) = value else {
         return Err(format!("{key}: not a list"));
@@ -326,6 +340,20 @@ mod tests {
         assert_eq!(provider_of(&name, 7, "n", 9), None);
         assert_eq!(provider_of(&consumer(7, "m", 9), 7, "m", 9), None);
         assert_eq!(provider_of(&format!("{name}0"), 7, "m", 9), None);
+    }
+
+    #[test]
+    fn the_fingerprint_of_an_index_tells_its_policy_and_its_provider() {
+        let all = [
+            index_fingerprint(9, Some(1)),
+            index_fingerprint(9, Some(2)),
+            index_fingerprint(8, Some(1)),
+            index_fingerprint(9, None),
+            9,
+        ];
+        for (n, a) in all.iter().enumerate() {
+            assert!(all[n + 1..].iter().all(|b| a != b), "{all:x?}");
+        }
     }
 
     #[test]

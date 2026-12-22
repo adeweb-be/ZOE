@@ -29,7 +29,7 @@ pub struct Head {
     /// The target of the last step that started: the index can hold some
     /// texts at this tid. Equal to `tid` after the step.
     pub target: u64,
-    /// The fingerprint of the policy of its vectors.
+    /// The fingerprint of the policy and of the provider of its vectors.
     pub fingerprint: u64,
     /// The model of its vectors.
     pub model: String,

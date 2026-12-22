@@ -16,6 +16,9 @@
 //! - An index that opens in the middle of a pass reads the vectors of the
 //!   store, and loads after the pass, also with two dimensions.
 //! - An index that two dimensions made unavailable loads after the pass.
+//! - An index does not open on the file of the old provider when the process
+//!   ended before the holder took a put of the new one. A rebuild of the
+//!   index with no holder writes the same file as the holder.
 //!
 //! Each text is one passage, except where a test gives another cut. Each
 //! vector has one component of 1, at the axis of its provider, so a vector
@@ -29,10 +32,13 @@ use std::time::Duration;
 use zoe_core::testing::fresh_dir;
 use zoe_core::vfs::MemVfs;
 use zoe_core::{Flavour, Oid, Passage, Store, Tid, VectorEncoding};
+use zoe_vectors::builtin::file;
 use zoe_vectors::follower::{Config, Engine, MARKS, Model, Name};
 use zoe_vectors::index::{
     Answer, Hints, Holder, HolderConfig, IndexCounts, Opener, Prefilter, Put, Query, StoreRef, Want,
 };
+use zoe_vectors::policy::Policy;
+use zoe_vectors::rebuild::{self, Catalog};
 use zoe_vectors::{EmbedError, Outcome, Provider, Refusal, Role, Stop};
 
 mod watch;
@@ -443,16 +449,20 @@ fn a_crash_at_any_moment_of_a_pass_mixes_no_provider_after_the_next_pass() {
     assert!(stopped > 0, "no image in the middle of the pass");
 }
 
+/// The settings of a holder on the store directory `dir`.
+fn config(dir: &Path) -> HolderConfig {
+    HolderConfig {
+        dir: Some(dir.to_owned()),
+        wait: WAIT,
+        ..HolderConfig::default()
+    }
+}
+
 /// Start a holder on `store`, as the start of a process does.
 fn start(store: &Arc<Store>, dir: &Path) -> Arc<Holder> {
     let weak = Arc::downgrade(store);
     let open: Opener = Arc::new(move || weak.upgrade().map(|s| s as Arc<dyn StoreRef>));
-    let config = HolderConfig {
-        dir: Some(dir.to_owned()),
-        wait: WAIT,
-        ..HolderConfig::default()
-    };
-    Arc::new(Holder::start(open, store.last_transaction().0, config))
+    Arc::new(Holder::start(open, store.last_transaction().0, config(dir)))
 }
 
 /// Wait until the index of `holder` passes `test`.
@@ -597,4 +607,42 @@ fn an_index_that_two_dimensions_made_unavailable_loads_after_the_pass() {
     });
     finds(&store, &holder, &b, all, "after the pass");
     holder.stop();
+}
+
+#[test]
+fn an_index_does_not_open_on_the_file_of_the_old_provider_after_the_pass_of_the_new_one() {
+    let _watch = watchdog();
+    let dir = fresh_dir("vectors-old-file");
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    fill(&store, TEXTS);
+    let all = TEXTS as usize;
+    let ready = |c: &IndexCounts| c.state == "ready" && c.rids == all;
+    let a = Arc::new(Axis::new(0, 4, 4));
+    run(&store, &a);
+    let holder = start(&store, dir.path());
+    wait_for(&holder, "the open with A", ready);
+    finds(&store, &holder, &a, all, "the open with A");
+    holder.stop();
+    let path = file::path(dir.path(), CATALOG, INDEX, MODEL);
+    assert!(path.exists(), "the clean close writes the file");
+
+    // The pass of B ends, and no holder takes its puts.
+    let b = Arc::new(Axis::new(1, 4, 4));
+    run(&store, &b);
+    ended(&store, &b, "the pass of B");
+    let holder = start(&store, dir.path());
+    wait_for(&holder, "the open with B", ready);
+    finds(&store, &holder, &b, all, "the open with B");
+    holder.stop();
+
+    // The next open takes the file of a rebuild, as it takes that of the
+    // holder: the two are equal.
+    let written = std::fs::read(&path).unwrap();
+    let catalog = Catalog {
+        catalog: CATALOG,
+        policy: Policy::parse(POLICY.as_bytes()).unwrap(),
+    };
+    let last = store.last_transaction();
+    rebuild::index_builtin(&store, &config(dir.path()), &catalog, last).unwrap();
+    assert!(std::fs::read(&path).unwrap() == written, "another file");
 }
