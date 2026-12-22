@@ -23,6 +23,8 @@ use std::time::Duration;
 
 use clap::{Args, Subcommand};
 
+#[cfg(feature = "serve")]
+use zoe_client::admin::form_encode;
 use zoe_core::Tid;
 
 use super::Failure;
@@ -169,7 +171,7 @@ fn target(command: &AdminCommand) -> (String, &str) {
     };
     let mut parameters = Vec::new();
     if let Some(storage) = &target.storage_name {
-        parameters.push(format!("storage={}", super::feed::client::encode(storage)));
+        parameters.push(format!("storage={}", form_encode(storage)));
     }
     if let Some(timeout) = timeout {
         parameters.push(format!("timeout={}", timeout.as_secs()));
@@ -186,7 +188,7 @@ fn target(command: &AdminCommand) -> (String, &str) {
 /// `target`, and the address of the admin port.
 #[cfg(feature = "serve")]
 fn read<'a>(name: &str, target: &'a StorageTarget) -> (String, &'a str) {
-    let storage = super::feed::client::encode(&target.storage_name);
+    let storage = form_encode(&target.storage_name);
     (format!("/admin/{name}?storage={storage}"), &target.admin)
 }
 
@@ -198,12 +200,10 @@ fn consumer_call<'a>(
     target: &'a ConsumerTarget,
     more: Option<(&str, String)>,
 ) -> (String, &'a str) {
-    use super::feed::client::encode;
-
     let mut path = format!(
         "/admin/{name}?storage={}&consumer={}",
-        encode(&target.storage.storage_name),
-        encode(&target.consumer)
+        form_encode(&target.storage.storage_name),
+        form_encode(&target.consumer)
     );
     if let Some((parameter, value)) = more {
         path.push_str(&format!("&{parameter}={value}"));
@@ -243,12 +243,12 @@ pub(super) fn run(_args: &AdminArgs, _out: &mut dyn std::io::Write) -> Result<()
 
 #[cfg(feature = "serve")]
 pub(super) mod client {
-    use std::io::{Read, Write};
+    use std::time::Duration;
 
     use serde_json::Value as Json;
+    use zoe_client::admin::{self, Error, Request};
 
     use super::super::Failure;
-    use super::super::feed::client::open;
 
     /// What a call of the admin port gives.
     pub(in crate::cli) enum Called {
@@ -263,48 +263,39 @@ pub(super) mod client {
     /// Send `METHOD path` to the admin port `admin`. Return the body of a
     /// reply 200, or fail with the error of another reply.
     pub(super) fn call(admin: &str, method: &str, path: &str) -> Result<Vec<u8>, Failure> {
-        match send(admin, method, path) {
+        // A drain replies when the storage is quiet.
+        match send(admin, method, path, None) {
             Called::Done(body) => Ok(body),
             Called::Refused(_, message) | Called::Failed(message) => Err(Failure::Message(message)),
         }
     }
 
     /// Send `METHOD path` to the admin port `admin`, and return what the
-    /// call gives.
-    pub(in crate::cli) fn send(admin: &str, method: &str, path: &str) -> Called {
+    /// call gives. Each read of the reply waits at most `wait`, or without
+    /// a bound for `None`.
+    pub(in crate::cli) fn send(
+        admin: &str,
+        method: &str,
+        path: &str,
+        wait: Option<Duration>,
+    ) -> Called {
         let fail = |why: &str| Called::Failed(format!("the admin port {admin}: {why}"));
-        let Some(mut stream) = open(admin) else {
-            return fail("the connect failed");
+        let request = Request {
+            method,
+            target: path,
+            host: admin,
+            wait,
         };
-        // A drain replies when the storage is quiet.
-        if let Err(error) = stream.set_read_timeout(None) {
-            return fail(&error.to_string());
+        match admin::call(admin, &request) {
+            Ok((200, body)) => Called::Done(body),
+            Ok((status, body)) => Called::Refused(status, refusal(status, &body)),
+            Err(Error::Connect { .. }) => fail("the connect failed"),
+            Err(Error::Send(error) | Error::ReadHead(error) | Error::ReadBody(error)) => {
+                fail(&error.to_string())
+            }
+            Err(Error::Head(_)) => fail("the reply is not HTTP"),
+            Err(Error::Body(why)) => fail(&why),
         }
-        let request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {admin}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        );
-        if let Err(error) = stream.write_all(request.as_bytes()) {
-            return fail(&error.to_string());
-        }
-        let mut reply = Vec::new();
-        if let Err(error) = stream.read_to_end(&mut reply) {
-            return fail(&error.to_string());
-        }
-        let Some((status, body)) = parse(&reply) else {
-            return fail("the reply is not HTTP");
-        };
-        if status == 200 {
-            return Called::Done(body.to_vec());
-        }
-        Called::Refused(status, refusal(status, body))
-    }
-
-    /// Return the status and the body of the HTTP reply `reply`.
-    fn parse(reply: &[u8]) -> Option<(u16, &[u8])> {
-        let end = reply.windows(4).position(|window| window == b"\r\n\r\n")?;
-        let head = std::str::from_utf8(&reply[..end]).ok()?;
-        let status = head.split(' ').nth(1)?.parse().ok()?;
-        Some((status, &reply[end + 4..]))
     }
 
     /// Return the message of a refusal with `status`: its error and its
@@ -332,10 +323,7 @@ pub(super) mod client {
         use super::*;
 
         #[test]
-        fn a_reply_gives_its_status_and_its_body() {
-            let reply = b"HTTP/1.1 409 Conflict\r\nContent-Length: 2\r\n\r\n{}";
-            assert_eq!(parse(reply), Some((409, &b"{}"[..])));
-            assert_eq!(parse(b"HTTP/1.1 200 OK\r\n"), None);
+        fn a_refusal_gives_its_status_its_error_and_its_message() {
             assert_eq!(
                 refusal(
                     404,
