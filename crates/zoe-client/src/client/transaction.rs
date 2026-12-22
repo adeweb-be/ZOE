@@ -1,12 +1,12 @@
 //! An open transaction of a client: `store`, then `vote`, then `finish`.
 
-use std::io::{self, Read};
+use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use rmpv::Value;
 use tokio::sync::OwnedMutexGuard;
-use zoe_core::{Flavour, Oid, Tid};
+use zoe_core::{Flavour, Oid, Tid, fill};
 use zoe_wire::extension::{KV, MARKS, OUTBOX, TEXT};
 use zoe_wire::{p64, u64_of};
 
@@ -582,19 +582,4 @@ fn listed(value: &Value) -> Option<Listed> {
         read: Tid(u64_of(read)?),
         data,
     })
-}
-
-/// Read from `reader` until `buf` is full or the reader is at its end.
-/// Return the number of bytes read.
-fn fill(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        match reader.read(&mut buf[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(filled)
 }

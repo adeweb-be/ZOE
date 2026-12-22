@@ -26,12 +26,20 @@
 //! holder (`handed`), after its write. After each step, the thread takes
 //! the queue, reads the policies again, and drains the puts: a put of the
 //! live delta of a pending key upserts its vectors. While the fingerprint
-//! of an index is not that of its policy, each put of a live delta
-//! upserts. The index takes the fingerprint of the policy after a drain,
-//! once the consumer of the follower for that fingerprint has its row. The
-//! thread reads the consumers before the drain, so the index then holds
-//! each put of the pass that ended. A load, and an index that steps again
-//! after a stop, read the vectors of the pending keys from the store.
+//! of an index is not that of its policy and its provider, each put of a
+//! live delta upserts. The index takes that fingerprint after a drain, once
+//! the consumer of the follower for the policy has its row. The thread
+//! reads the consumers before the drain, so the index then holds each put
+//! of the pass that ended. A load, and an index that steps again after a
+//! stop, read the vectors of the pending keys from the store.
+//!
+//! **The fingerprint.** The fingerprint of an index is a hash of that of
+//! its policy and that of the provider of its vectors
+//! (`policy::index_fingerprint`). The file of `builtin` and a backend
+//! outside the process keep it. An open that finds another one there loads
+//! the index from the store. It is 0, which no open takes, before the pass
+//! of the follower ends, and while the rows of the follower name more than
+//! one provider.
 //!
 //! **A change of the provider.** Each index records the provider of its
 //! vectors: the provider of the live consumer of the follower for its
@@ -96,12 +104,15 @@
 //! a graph and at a clean close, never at each step. A read-only open
 //! reads a file that serves and loads in memory otherwise, with no write.
 //! A fork with no file of its own reads the file of its nearest base whose
-//! tid is at or before the fork tid, and writes only its own folder.
+//! tid is at or before the fork tid, and writes only its own folder. A
+//! fork with no row of the follower takes the provider from the rows of its
+//! bases (`Store::fork_base_consumers`), and the index records it. A base
+//! that did not end its pass gives none, so its file does not serve.
 //!
 //! **A backend outside the process.** With `HolderConfig::external`, each
 //! index lives in a backend outside the process, as `qdrant` in `zoe
 //! serve`. The open reads the head of the index in the backend: a head of
-//! the model and the fingerprint of the policy, with a tid that the store
+//! the model and the fingerprint of the index, with a tid that the store
 //! holds after the pack watermark, steps from its tid; another head, or
 //! none, rebuilds the index from the vectors of the store. Each step first
 //! records its target in the backend. A call that fails stops the index and
@@ -176,6 +187,9 @@ const PANICKED: &str = "the thread of the vector indexes panicked";
 
 /// Why an index loads again after a pack.
 const PACKED: &str = "a pack passed the vector index";
+
+/// Why a file or a backend with another fingerprint does not serve.
+const OTHER: &str = "its vectors are of another policy or of another provider";
 
 /// The store of the holder.
 pub trait StoreRef: Send + Sync {
@@ -480,6 +494,14 @@ struct Life {
     /// failure or a panic that made the thread empty the index: the index
     /// holds no vector until it loads again from the store.
     dropped: bool,
+}
+
+impl Life {
+    /// The fingerprint of an index with the vectors of the recorded provider
+    /// for the policy.
+    fn fingerprint(&self) -> u64 {
+        policy::index_fingerprint(self.policy.fingerprint, self.provider)
+    }
 }
 
 /// The backend of an index.
@@ -1687,33 +1709,28 @@ fn own_path(config: &HolderConfig, id: &IndexId) -> Option<PathBuf> {
         .map(|dir| file::path(dir, id.catalog, &id.index, &id.model))
 }
 
-/// The fingerprint of an index that loads from the vectors of the store:
-/// that of `policy` when the follower ended its pass for it, else 0. The
-/// caller reads it before the vectors.
-pub(crate) fn fingerprint(store: &Store, id: &IndexId, policy: &Policy) -> u64 {
-    let consumers = store.outbox_consumers().unwrap_or_default();
-    if ended(&consumers, id, policy) {
-        policy.fingerprint
-    } else {
-        0
-    }
-}
-
-/// Tell if the follower ended its pass for the model of `id` and the
-/// fingerprint of `policy`: its consumer for them is live among
-/// `consumers`.
-fn ended(consumers: &[Consumer], id: &IndexId, policy: &Policy) -> bool {
-    consumers.iter().any(|c| {
+/// The fingerprint of the index `id` with the vectors of the store: that of
+/// `policy` and of the provider of its live consumer among `consumers`, which
+/// tells that the pass of the follower ended. 0 with no such consumer, and
+/// while the rows of the follower name more than one provider of the model:
+/// the store can hold vectors of each of them. The caller reads `consumers`
+/// before the vectors.
+pub(crate) fn fingerprint(consumers: &[Consumer], id: &IndexId, policy: &Policy) -> u64 {
+    let ended = consumers.iter().any(|c| {
         c.topic.is_empty()
             && c.state == ConsumerState::Live
             && policy::is_consumer(&c.name, id.catalog, &id.model, policy.fingerprint)
-    })
+    });
+    if !ended || marks::providers(consumers, id.catalog, &id.model).len() > 1 {
+        return 0;
+    }
+    policy::index_fingerprint(policy.fingerprint, followed(consumers, id, policy))
 }
 
-/// Give the index of `entry` the fingerprint of its policy, when the
-/// follower ended its pass for it. The caller read `consumers` before the
-/// drain, so the index holds each put of the pass. An index that is stopped
-/// can miss a put, and waits.
+/// Give the index of `entry` the fingerprint of its policy and its provider,
+/// when the follower ended its pass for them. The caller read `consumers`
+/// before the drain, so the index holds each put of the pass. An index that
+/// is stopped can miss a put, and waits.
 fn take_fingerprint(entry: &Entry, consumers: &[Consumer]) {
     let policy = {
         let life = entry.life();
@@ -1724,10 +1741,11 @@ fn take_fingerprint(entry: &Entry, consumers: &[Consumer]) {
     };
     let index = entry.index.get();
     let held = index.state().map_or(0, |(_, fp)| fp);
-    if held == policy.fingerprint || !ended(consumers, &entry.id, &policy) {
+    let now = fingerprint(consumers, &entry.id, &policy);
+    if now == 0 || held == now {
         return;
     }
-    if let Err(e) = index.advance(entry.pair().at, policy.fingerprint) {
+    if let Err(e) = index.advance(entry.pair().at, now) {
         fail(entry, Failed::Other(e.to_string()));
     }
 }
@@ -1762,6 +1780,24 @@ fn loaded(consumers: &[Consumer], id: &IndexId, policy: &Policy) -> Option<u32> 
     })
 }
 
+/// The fingerprint that the file of each base of a fork must have for the
+/// index `id`, and the provider that it names, in the order of
+/// `Store::fork_bases`. The caller asks for a fork whose own rows name no
+/// provider. The fork reads the vectors of every base above a base too. So
+/// the rows of these bases count with those of the base, and two providers
+/// among them give 0, as in `fingerprint`.
+fn named_by_bases(store: &Store, id: &IndexId, policy: &Policy) -> Vec<(u64, Option<u32>)> {
+    let mut rows = Vec::new();
+    let bases = store.fork_base_consumers().unwrap_or_default();
+    bases
+        .into_iter()
+        .map(|consumers| {
+            rows.extend(consumers);
+            (fingerprint(&rows, id, policy), followed(&rows, id, policy))
+        })
+        .collect()
+}
+
 /// Open the index of `entry`: from its file, or from the store at
 /// `target`. Then read the vectors of its pending keys, and take a cap of
 /// pack.
@@ -1777,18 +1813,19 @@ fn open(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> Resu
     };
     let config = &shared.config;
     let id = &entry.id;
-    let (policy, dropped) = {
+    let (wanted, dropped, policy, mut provider) = {
         let life = entry.life();
-        (life.policy.clone(), life.dropped)
+        let policy = life.policy.clone();
+        (life.fingerprint(), life.dropped, policy, life.provider)
     };
     let watermark = store.pack_watermark()?.0;
     let last = store.last_transaction().0;
     let others = used(shared).saturating_sub(index.bytes());
     let room = config.memory.saturating_sub(others);
-    let accept = |bound: u64| {
+    let accept = |wanted: u64, bound: u64| {
         move |head: &file::Head| -> Result<(), String> {
-            if head.fingerprint != policy.fingerprint {
-                return Err("another fingerprint than the policy".to_owned());
+            if wanted == 0 || head.fingerprint != wanted {
+                return Err(OTHER.to_owned());
             }
             if head.tid > last || head.tid > bound {
                 return Err(format!("its tid {:#x} is after the store", head.tid));
@@ -1811,7 +1848,7 @@ fn open(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> Resu
     let mut loaded = None;
     // The file of a dropped index can hold vectors of another provider.
     if !dropped && let Some(path) = own_path(config, id) {
-        match file::load(&path, accept(u64::MAX)) {
+        match file::load(&path, accept(wanted, u64::MAX)) {
             Ok(found) => loaded = Some(found),
             Err(Refused::Missing) => {}
             Err(why) => tracing::info!(
@@ -1825,10 +1862,17 @@ fn open(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> Resu
         && store.fork_info().is_some()
         && let Some(dir) = &config.dir
     {
-        for (folder, bound) in store.fork_bases() {
+        let bases = store.fork_bases();
+        // The rows of the fork itself tell its provider when it has some.
+        let named = match provider {
+            Some(_) => vec![(wanted, provider); bases.len()],
+            None => named_by_bases(store, id, &policy),
+        };
+        for ((folder, bound), (wanted, named)) in bases.into_iter().zip(named) {
             let path = file::path(&dir.join(folder), id.catalog, &id.index, &id.model);
-            if let Ok(found) = file::load(&path, accept(bound.0)) {
+            if let Ok(found) = file::load(&path, accept(wanted, bound.0)) {
                 loaded = Some(found);
+                provider = named;
                 break;
             }
         }
@@ -1860,6 +1904,7 @@ fn open(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> Resu
                 life.pending = found.pending;
                 life.cleared = cleared;
                 life.stopped = None;
+                life.provider = provider;
             }
             entry.set_pair(Pair {
                 at: tid,
@@ -1891,9 +1936,9 @@ fn open_external(
         ));
     }
     let id = &entry.id;
-    let (policy, dropped) = {
+    let (policy, wanted, dropped) = {
         let life = entry.life();
-        (life.policy.clone(), life.dropped)
+        (life.policy.clone(), life.fingerprint(), life.dropped)
     };
     let watermark = store.pack_watermark()?.0;
     let last = store.last_transaction().0;
@@ -1901,7 +1946,7 @@ fn open_external(
     let refused = match &head {
         None => Some("the backend holds no whole index".to_owned()),
         Some(_) if dropped => Some("the index dropped the vectors of another provider".to_owned()),
-        Some(head) => refuse_head(store, id, &policy, index, head, watermark, last),
+        Some(head) => refuse_head(store, id, wanted, index, head, watermark, last),
     };
     match (head, refused) {
         (Some(head), None) => {
@@ -1941,13 +1986,13 @@ fn open_external(
 }
 
 /// Why the head of an index outside the process does not serve: another
-/// model or fingerprint than the policy, a tid after the last tid of the
+/// model, another fingerprint than `wanted`, a tid after the last tid of the
 /// store or at the pack watermark, vectors of another dimension than the
 /// store. `None` when it serves.
 fn refuse_head(
     store: &Store,
     id: &IndexId,
-    policy: &Policy,
+    wanted: u64,
     index: &dyn External,
     head: &super::external::Head,
     watermark: u64,
@@ -1956,8 +2001,8 @@ fn refuse_head(
     if head.model != id.model {
         return Some(format!("another model, {}", head.model));
     }
-    if head.fingerprint != policy.fingerprint {
-        return Some("another fingerprint than the policy".to_owned());
+    if head.fingerprint != wanted {
+        return Some(OTHER.to_owned());
     }
     if head.tid > last || head.target > last {
         return Some(format!("its tid {:#x} is after the store", head.target));
@@ -2039,8 +2084,9 @@ fn load_from_store(
 ) -> Result<(), Failed> {
     let id = &entry.id;
     let policy = entry.life().policy.clone();
-    let provider = loaded(&store.outbox_consumers().unwrap_or_default(), id, &policy);
-    let held = fingerprint(store, id, &policy);
+    let consumers = store.outbox_consumers().unwrap_or_default();
+    let provider = loaded(&consumers, id, &policy);
+    let held = fingerprint(&consumers, id, &policy);
     match &entry.index {
         Index::Builtin(index) => load_builtin(store, id, index, target, held, room)?,
         Index::External(index) => {
@@ -2737,13 +2783,13 @@ fn drain(shared: &Arc<Shared>, store: &Store) {
 /// stopped takes none: it reads its pending keys again when it steps again,
 /// and `missed` tells it of any other put.
 fn drain_put(shared: &Shared, store: &Store, entry: &Entry, put: &Put) {
-    let (ready, stopped, policy, other) = {
+    let (ready, stopped, wanted, other) = {
         let life = entry.life();
         let ready = life.state == IndexState::Ready && !life.dropped;
         (
             ready,
             life.stopped.is_some(),
-            life.policy.clone(),
+            life.fingerprint(),
             ready && life.provider.is_some_and(|p| p != put.provider),
         )
     };
@@ -2761,7 +2807,7 @@ fn drain_put(shared: &Shared, store: &Store, entry: &Entry, put: &Put) {
     let k = key(put.rid);
     let held = entry.index.get().state().map_or(0, |(_, fp)| fp);
     let pending = entry.life().pending.contains(k);
-    if held == policy.fingerprint && !pending {
+    if held == wanted && !pending {
         return;
     }
     if !stopped {

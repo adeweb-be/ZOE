@@ -169,10 +169,11 @@ pub fn index_builtin(
     };
     remove(&file::folder(dir, catalog.catalog))
         .map_err(|e| format!("the files of {} do not go: {e}", file::DIRECTORY))?;
+    let consumers = store.outbox_consumers().unwrap_or_default();
     let mut out = Vec::new();
     for id in ids(catalog) {
         let index = Builtin::new(config.settings);
-        let fingerprint = holder::fingerprint(store, &id, &catalog.policy);
+        let fingerprint = holder::fingerprint(&consumers, &id, &catalog.policy);
         holder::load_builtin(store, &id, &index, last.0, fingerprint, config.memory)
             .map_err(|failed| refused(&id, failed))?;
         if let Some(job) = index.plan(false)
@@ -211,11 +212,12 @@ pub fn index_external(
     let Some(externals) = &config.external else {
         return Err("no backend outside the process".into());
     };
+    let consumers = store.outbox_consumers().unwrap_or_default();
     let mut out = Vec::new();
     for id in ids(catalog) {
         let labels = holder::labels_of(config, Arc::new(Mutex::default()));
         let index = externals(&id, labels);
-        let fingerprint = holder::fingerprint(store, &id, &catalog.policy);
+        let fingerprint = holder::fingerprint(&consumers, &id, &catalog.policy);
         let (texts, passages) =
             holder::load_external(store, &id, index.as_ref(), last.0, fingerprint)
                 .map_err(|failed| refused(&id, failed))?;

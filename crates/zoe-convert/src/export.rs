@@ -44,7 +44,7 @@ use parquet::file::writer::{
 };
 use parquet::schema::types::{Type, TypePtr};
 use serde_json::Value as Json;
-use zoe_core::{Oid, Store, Tid, ZoeError};
+use zoe_core::{Oid, Store, Tid, ZoeError, days_from_civil};
 use zoe_pickle::python::{Heap, Made, Object, Value};
 use zoe_pickle::{ByteString, Float, Limits, Node, Resolver, Tree, Unicode};
 
@@ -605,7 +605,9 @@ fn local_micros(heap: &Heap, fields: Value) -> Option<i64> {
     if !valid {
         return None;
     }
-    let seconds = days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second;
+    // The month and the day are 1 or more here.
+    let days = days_from_civil(year, month as u64, day as u64);
+    let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second;
     Some(seconds * 1_000_000 + micro)
 }
 
@@ -643,17 +645,6 @@ fn offset(heap: &Heap, zone: Value) -> Option<i64> {
         }
         _ => None,
     }
-}
-
-/// Return the days from 1970-01-01 to a date of the proleptic Gregorian
-/// calendar.
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let of_era = year - era * 400;
-    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
-    let of_cycle = of_era * 365 + of_era / 4 - of_era / 100 + of_year;
-    era * 146_097 + of_cycle - 719_468
 }
 
 /// Return the days of `month` in `year`.

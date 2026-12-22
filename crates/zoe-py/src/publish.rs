@@ -15,8 +15,7 @@
 use std::cell::RefCell;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
-use zoe_client::lock;
-use zoe_core::Tid;
+use zoe_core::{Tid, lock};
 
 /// The last published tid of a store.
 pub(crate) struct Published {

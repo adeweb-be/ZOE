@@ -775,11 +775,13 @@ async fn drain(
             biased;
             () = closing.wait() => return,
             () = &mut deadline => return,
-            () = runtime.sleep(DRAIN_PAUSE) => return,
+            // Before the pause: a busy server can poll late, when both are
+            // ready, and a close with bytes that wait is a reset.
             read = reader.read(&mut dropped) => match read {
                 Ok(n) if n > 0 => {}
                 _ => return,
             },
+            () = runtime.sleep(DRAIN_PAUSE) => return,
         }
     }
 }
@@ -1276,6 +1278,23 @@ mod tests {
         assert!(client.take_error().unwrap().is_none());
         drop(client);
         drop(runtime);
+    }
+
+    #[test]
+    fn a_drain_that_is_polled_late_reads_the_bytes_that_wait() {
+        let clock = testing::Clock::new();
+        let (mut client, mut reader) = tokio::io::duplex(1024);
+        let (_sending, _inbox, mut closing) = Sending::new(1, 1);
+        let mut drained = pin!(drain(&mut reader, &clock, &mut closing));
+        assert!(testing::poll(&mut drained).is_pending());
+        // The bytes come within the pause, and the poll after it.
+        let mut write = pin!(tokio::io::AsyncWriteExt::write_all(&mut client, b"ping"));
+        assert!(testing::poll(&mut write).is_ready());
+        clock.advance(DRAIN_PAUSE);
+        assert!(testing::poll(&mut drained).is_pending());
+        // The client is quiet from now on.
+        clock.advance(DRAIN_PAUSE);
+        assert!(testing::poll(&mut drained).is_ready());
     }
 
     #[test]

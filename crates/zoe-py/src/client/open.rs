@@ -12,8 +12,10 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString, PyTuple};
 use zoe_client::{
     Address, Connect, Dropping, Endpoint, Error, Options, REFUSED_POLL, Tls, TlsOptions, Tokio,
-    lock,
 };
+use zoe_core::lock;
+
+use crate::logs;
 
 /// The time between two attempts to open a client, until `wait_timeout`.
 const RETRY: Duration = Duration::from_millis(100);
@@ -443,9 +445,7 @@ pyo3::create_exception!(
 /// server as bytes. Without a Python interpreter, log nothing.
 fn log_other_protocol(theirs: &[u8]) {
     let _ = Python::try_attach(|py| -> PyResult<()> {
-        let logger = py
-            .import("logging")?
-            .call_method1("getLogger", ("ZEO.asyncio.client",))?;
+        let logger = logs::get_logger(py, "ZEO.asyncio.client")?;
         let protocol = PyBytes::new(py, theirs);
         logger.call_method1(
             "error",

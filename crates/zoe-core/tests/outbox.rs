@@ -14,6 +14,7 @@
 //! - A fork starts with no message and no consumer, never reads the
 //!   outbox of its base, and keeps its own messages and consumers in
 //!   frames that its fold, its check and its scrub take.
+//! - A fork gives the consumers of each of its bases in a call of its own.
 //! - The crash simulation at each point of a commit and of an
 //!   acknowledgement: no message of an acknowledged commit is lost, and
 //!   none of an aborted commit appears.
@@ -26,7 +27,7 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
 
-use zoe_core::testing::{ManualClock, commit, new_oid};
+use zoe_core::testing::{ManualClock, commit, fresh_dir, new_oid};
 use zoe_core::vfs::MemVfs;
 use zoe_core::{
     ConsumerState, Message, Options, READ_LIMIT, SWEEP_LIMIT, Scrubbed, Store, SystemClock, Tid,
@@ -257,6 +258,65 @@ fn a_fork_starts_with_no_message_and_no_consumer_and_never_reads_the_base() {
         assert!(all(&fork, "jobs", "mailer").is_empty(), "{path}");
         assert_eq!(all(&base, "jobs", "mailer").len(), 2, "{path}");
     }
+}
+
+#[test]
+fn a_fork_gives_the_consumers_of_each_base_apart_from_its_own() {
+    // The bases are in memory, so they have consumers and no folder.
+    let base = open(&MemVfs::new(), held());
+    base.outbox_subscribe("jobs", "mailer").unwrap();
+    send(&base, &[("jobs", b"of the base")]);
+    assert!(base.fork_base_consumers().unwrap().is_empty());
+    let one = base
+        .fork_in(MemVfs::new(), SystemClock, options(held()))
+        .unwrap();
+    one.feed_subscribe("indexer", None).unwrap();
+    let two = one
+        .fork_in(MemVfs::new(), SystemClock, options(direct()))
+        .unwrap();
+    // The base goes on after the fork.
+    base.feed_subscribe("later", None).unwrap();
+    let of_base = base.outbox_consumers().unwrap();
+    assert_eq!(of_base.len(), 2);
+    assert!(of_base.iter().any(|c| c.name == "mailer" && c.behind == 1));
+    let of_one = one.outbox_consumers().unwrap();
+    assert_eq!(of_one.len(), 1);
+    assert_eq!(two.fork_base_consumers().unwrap(), [of_one, of_base]);
+    assert!(two.fork_bases().is_empty());
+    assert!(two.outbox_consumers().unwrap().is_empty());
+
+    // Each base in a folder has its place in `fork_bases`.
+    let root = fresh_dir("fork-base-consumers");
+    let dirs = ["base", "one", "two"].map(|name| root.join(name));
+    let names = ["of-base", "of-one"];
+    {
+        let base = Store::open(&dirs[0]).unwrap();
+        commit(&base, new_oid(&base), Tid::ZERO, PICKLE);
+        base.feed_subscribe(names[0], None).unwrap();
+    }
+    Store::create_fork(&dirs[0], &dirs[1], None, None).unwrap();
+    {
+        let one = Store::open(&dirs[1]).unwrap();
+        one.feed_subscribe(names[1], None).unwrap();
+    }
+    Store::create_fork(&dirs[1], &dirs[2], None, None).unwrap();
+    let two = Store::open(&dirs[2]).unwrap();
+    let found: Vec<_> = two
+        .fork_bases()
+        .into_iter()
+        .zip(two.fork_base_consumers().unwrap())
+        .map(|((folder, _), rows)| {
+            let names: Vec<String> = rows.into_iter().map(|c| c.name).collect();
+            (folder.file_name().unwrap().to_owned(), names)
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("one".into(), vec![names[1].to_owned()]),
+            ("base".into(), vec![names[0].to_owned()]),
+        ]
+    );
 }
 
 #[test]

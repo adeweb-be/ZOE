@@ -75,7 +75,7 @@ pub struct Head {
     pub groups: usize,
     /// The tid up to which the index holds the live texts.
     pub tid: u64,
-    /// The fingerprint of the policy of its vectors.
+    /// The fingerprint of the policy and of the provider of its vectors.
     pub fingerprint: u64,
     /// The pending keys.
     pub pending: usize,
