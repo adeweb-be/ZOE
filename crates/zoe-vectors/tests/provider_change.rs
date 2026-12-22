@@ -24,6 +24,9 @@
 //!   of another provider drops the index. It takes no file of another
 //!   provider, no file during a pass of the base, and no file below a base
 //!   of another provider.
+//! - The first pass of a fork embeds every text again when a row of a base
+//!   names another provider, and writes to the fork alone. With the provider
+//!   of the base, it embeds only the texts that the fork changed.
 //!
 //! Each text is one passage, except where a test gives another cut. Each
 //! vector has one component of 1, at the axis of its provider, so a vector
@@ -734,6 +737,7 @@ fn a_new_fork_opens_on_the_file_of_its_base_and_a_put_of_another_provider_drops_
     wait_for(&holder, "after the pass of B", |c| {
         c.state == "ready" && c.rids == all && c.graph_rows == 0
     });
+    finds(&store, &holder, &b, all, "after the pass of B");
     holder.stop();
 }
 
@@ -783,4 +787,86 @@ fn a_fork_takes_no_file_below_a_base_of_another_provider() {
     assert!(holder.counts().iter().all(|c| c.graph_rows == 0));
     finds(&store, &holder, &b, all, "the open");
     holder.stop();
+}
+
+/// A closed store in `dir` with `TEXTS` texts, the vectors of `a`, and then a
+/// pass of `b`, if given.
+fn base_of(dir: &Path, a: &Arc<Axis>, b: Option<&Arc<Axis>>) {
+    let store = Store::open(dir).unwrap();
+    fill(&store, TEXTS);
+    run(&store, a);
+    ended(&store, a, "the pass of A in the base");
+    if let Some(b) = b {
+        run(&store, b);
+    }
+}
+
+#[test]
+fn a_fork_with_another_provider_than_its_base_embeds_every_text_again() {
+    let _watch = watchdog();
+    let root = fresh_dir("vectors-fork-provider");
+    let [base, one, two, three] =
+        ["base", "one", "two", "three"].map(|name| root.path().join(name));
+    let all = TEXTS as usize;
+    base_of(&base, &Arc::new(Axis::new(0, 4, 4)), None);
+
+    let store = fork(&base, &one);
+    let b = Arc::new(Axis::new(1, 4, 4));
+    run(&store, &b);
+    ended(&store, &b, "the pass of B in the fork");
+    assert_eq!(b.embedded(), all);
+    let holder = start(&store, &one);
+    wait_for(&holder, "the open", |c| c.state == "ready" && c.rids == all);
+    finds(&store, &holder, &b, all, "the open");
+    holder.stop();
+    drop(holder);
+    // The next round steps from the consumer of the fork.
+    run(&store, &b);
+    assert_eq!(b.embedded(), all);
+    drop(store);
+
+    // The rows of each base count: the nearest one here has none.
+    drop(fork(&base, &two));
+    let store = fork(&two, &three);
+    run(&store, &b);
+    ended(&store, &b, "the pass of B in the fork of a fork");
+    assert_eq!(count(&axes(&store, TEXTS), 1), all);
+    drop(store);
+
+    let store = Store::open(&base).unwrap();
+    assert_eq!(count(&axes(&store, TEXTS), 0), all, "the base");
+}
+
+#[test]
+fn a_fork_with_the_provider_of_its_base_embeds_only_the_texts_that_it_changed() {
+    let root = fresh_dir("vectors-fork-same");
+    let (base, dir) = (root.path().join("base"), root.path().join("fork"));
+    base_of(&base, &Arc::new(Axis::new(0, 4, 4)), None);
+
+    let store = fork(&base, &dir);
+    set_text(&store, "another text");
+    let a = Arc::new(Axis::new(0, 4, 4));
+    run(&store, &a);
+    ended(&store, &a, "the pass of A in the fork");
+    assert_eq!(a.embedded(), 1);
+    assert_eq!(count(&axes(&store, TEXTS), 0), TEXTS as usize);
+}
+
+#[test]
+fn a_fork_made_in_the_middle_of_a_pass_of_its_base_embeds_every_text_again() {
+    let all = TEXTS as usize;
+    for axis in [0, 1] {
+        let root = fresh_dir(&format!("vectors-fork-middle-{axis}"));
+        let (base, dir) = (root.path().join("base"), root.path().join("fork"));
+        let stops = Arc::new(Axis::new(1, 4, 4).stop_after(1));
+        base_of(&base, &Arc::new(Axis::new(0, 4, 4)), Some(&stops));
+
+        let store = fork(&base, &dir);
+        assert_eq!(count(&axes(&store, TEXTS), 1), 4);
+        let next = Arc::new(Axis::new(axis, 4, 4));
+        run(&store, &next);
+        ended(&store, &next, "the pass of the fork");
+        assert_eq!(next.embedded(), all, "the provider {axis}");
+        assert_eq!(count(&axes(&store, TEXTS), axis), all);
+    }
 }

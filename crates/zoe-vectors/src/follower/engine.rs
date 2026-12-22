@@ -16,7 +16,10 @@
 //! live consumer tells that its pass ended. The marks go after the subscribe
 //! at the end of the pass, that of the pass last. So a pass that stops
 //! leaves the marks. The next pass skips the texts whose vectors match their
-//! cut only when the rows of the follower name its own provider alone.
+//! cut only when the rows of the follower name its own provider alone. In a
+//! fork, the rows of the follower in each base count too for the marks and
+//! for the skip: the fork reads the vectors of its bases. They do not count
+//! for the choice between a step and a pass.
 //!
 //! The texts of a step or of a pass go in chunks: the follower reads the
 //! live texts of a chunk, cuts them, embeds the passages in calls of
@@ -735,7 +738,11 @@ impl Engine {
         // vector does not tell its provider: the pass embeds every text
         // again, with no skip. The mark of the pass comes last, so it never
         // stands without those of the other providers.
-        let mut providers = marks::providers(&store.outbox_consumers()?, catalog, model);
+        // A fork reads the vectors of its bases too, and only the rows of the
+        // bases name their providers.
+        let mut consumers = store.outbox_consumers()?;
+        consumers.extend(store.fork_base_consumers()?.into_iter().flatten());
+        let mut providers = marks::providers(&consumers, catalog, model);
         providers.remove(&name.provider);
         let mut walk = Walk {
             skip: !fresh && providers.is_empty(),
