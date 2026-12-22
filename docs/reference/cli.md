@@ -502,6 +502,15 @@ $ zoe fork var/zoe var/fork --at 0x03f6db4f22222222
 | `--encryption-key-file PATH` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds the wrapping key of an encrypted base (see [Keys of an encrypted store](#keys-of-an-encrypted-store)). The fork of an encrypted base is encrypted, with a data key of its own, wrapped by this key. One key then opens the fork and its base. The fork of a plain base is plain. |
 | `--encryption-key-command COMMAND` | `ZOE_ENCRYPTION_KEY_COMMAND` | none | A command that prints the wrapping key of the store. It does not go with `--encryption-key-file`. |
 
+The other commands take the folder of a fork as a store:
+
+- `zoe verify` checks the fork through its base (see [`zoe verify`](#zoe-verify)).
+- `zoe scrub` walks the frames, the blob files and the write-ahead log of the fork alone.
+- `zoe pack`, with `--dry-run` too, removes and reports rows of the fork alone. A pack time at or before the fork tid removes nothing.
+- `zoe convert --to-data-fs` writes the history of the base up to the fork tid, then the history of the fork, into one file.
+- `zoe backup` fails with 1 before it creates or reads anything in the backup directory, because a dump of the fork alone does not restore.
+- `zoe migrate` moves a fork after its base (see [`zoe migrate`](#zoe-migrate)).
+
 ## `zoe replay`
 
 Raise a recorded conflict again on a fork of a store, or replay a committed transaction there, and print what the vote does (ADR 0068). The command takes one of `--conflict ID`, `TID` and `--list`. It makes the fork as [`zoe fork`](#zoe-fork) does: no process may hold the store, the command writes no byte of it, and the fork stays in `--fork` for the operator, who deletes it. The [troubleshooting guide](../guide/troubleshooting.md#a-conflict-that-happened-once) tells how to record a conflict and replay it.
