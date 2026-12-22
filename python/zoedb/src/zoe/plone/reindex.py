@@ -16,14 +16,18 @@ database whose storage has KV namespaces and takes writes. Every
 `SITES_EVERY` seconds, and at its start, it finds the sites and writes the
 marker of each store whose marker does not hold them. When the object of a
 key is in no site that it knows, it finds the sites again at once, at most
-once a pass, and tries the key again. Every `POLL` seconds,
-it reads at most `BATCH` keys of each queue. It opens a connection only
-when a key waits. For each key, in a transaction of its own on the thread,
-it loads the object by its oid. It finds the site whose catalog holds the
-UID of the object at the physical path of the object. It marks the object
-read-current and joins its connection to the transaction, so a later edit
-of the object fails the commit with a conflict and its key stays, also
-when the transaction writes nothing in the database of the object. With
+once a pass, and tries the key again. While an error of the store can hide
+a site from that search, the drain does not decide that an object is in no
+site, and the marker keeps the paths that it held.
+
+Every `POLL` seconds, the drain reads at most `BATCH` keys of each queue.
+It opens a connection only when a key waits. For each key, in a
+transaction of its own on the thread, it loads the object by its oid. It
+finds the site whose catalog holds the UID of the object at the physical
+path of the object. It marks the object read-current and joins its
+connection to the transaction, so a later edit of the object fails the
+commit with a conflict and its key stays, also when the transaction writes
+nothing in the database of the object. With
 `ZOE_PLONE_REINDEX_EVENT=1` (`EVENT`), it sends `ObjectModifiedEvent` for
 the object: its subscribers run as for a save, and in Plone,
 `reindexOnModify` of plone.dexterity reindexes every index and sets the
@@ -32,13 +36,15 @@ it calls `reindexObject` with every index of the catalog, so it does not
 set the modification date itself, deletes the key and commits.
 
 A key whose object is gone, is not at its path in the catalog, or is no
-content of a site, goes with a WARNING event. An error of the store on the
-way to the object does not tell that, so it is a failure. A failure leaves
-its key: the drain skips the key for a pause that doubles at each failure,
-up to `KEY_BACKOFF` seconds, so the keys after it do not wait. It logs the
-traceback of the first failure, then the count. Two instances that take
-one key reindex the object twice at worst. The drain never runs in the
-transaction of a request.
+content of a site, goes with a WARNING event. So does the key of an object
+without a UID: no catalog can hold it. An error of the store on the way to
+the object or to a site, or in the catalog of a site, does not tell that an
+object is in no site. When no other site holds the object, it is a failure.
+A failure leaves its key: the drain skips the key for a pause that doubles
+at each failure, up to `KEY_BACKOFF` seconds, so the keys after it do not
+wait. It logs the traceback of the first failure, then the count. Two
+instances that take one key reindex the object twice at worst. The drain
+never runs in the transaction of a request.
 
 `install()` registers the subscriber of the open of a database and starts
 the drain of the database that opened before; `reindex.zcml` and
@@ -62,11 +68,11 @@ import time
 
 import transaction
 from transaction.interfaces import TransientError
-from ZODB.POSException import POSKeyError
+from ZODB.POSException import POSKeyError, StorageError
 from ZODB.utils import oid_repr
 
 import zoe.kv
-from zoe.plone._sites import candidates
+from zoe.plone._sites import candidates, catalog_of
 
 __all__ = [
     "MARKER",
@@ -192,6 +198,15 @@ def _stores(root):
     return out
 
 
+class _Sites(dict):
+    """The sites that a search found, by their paths. The dict `unreached`
+    holds the errors of the store that can hide another site."""
+
+    def __init__(self):
+        super().__init__()
+        self.unreached = {}
+
+
 def _sites(app):
     """Return the sites of the Zope root `app` that `zoe.plone._sites`
     finds, by their paths: each local site with a `portal_catalog` of its
@@ -199,8 +214,8 @@ def _sites(app):
     from Acquisition import aq_base
     from zope.component.interfaces import ISite
 
-    sites = {}
-    for obj in candidates(app):
+    sites = _Sites()
+    for obj in candidates(app, unreached=sites.unreached):
         base = aq_base(obj)
         if not ISite.providedBy(base) or getattr(base, "portal_catalog", None) is None:
             continue
@@ -208,15 +223,28 @@ def _sites(app):
     return sites
 
 
-def _sites_at(app, paths):
+def _sites_at(app, paths, unreached):
     """Return the sites at the paths `paths` of the Zope root `app`, by
-    their paths. A path without a site gives none."""
+    their paths. A path without a site gives none. Neither does a path
+    where the site or its catalog does not load: its error goes to the dict
+    `unreached`."""
     from Acquisition import aq_base
+
+    from zoe.plone.indexing import _held_object
 
     sites = {}
     for path in paths:
-        site = app.unrestrictedTraverse(path, None)
-        if site is None or getattr(aq_base(site), "portal_catalog", None) is None:
+        try:
+            site = _held_object(app, path)
+            if getattr(aq_base(site), "portal_catalog", None) is None:
+                continue
+            catalog = catalog_of(site)
+            if catalog is not None:
+                catalog._p_activate()
+        except TransientError:
+            raise
+        except (POSKeyError, StorageError) as error:
+            unreached[path] = error.with_traceback(None)
             continue
         sites[path] = site
     return sites
@@ -225,6 +253,18 @@ def _sites_at(app, paths):
 def _marker(paths):
     """Return the value of the marker for the site paths `paths`."""
     return json.dumps({"sites": paths}, separators=(",", ":")).encode()
+
+
+def _marked(stores):
+    """Return the site paths of the markers of `stores`. A marker with
+    another form gives none."""
+    paths = set()
+    for db in stores:
+        value = db.storage.kv_get("durable", NAMESPACE, MARKER)
+        if value is not None:
+            with contextlib.suppress(ValueError, LookupError, TypeError):
+                paths.update(json.loads(bytes(value))["sites"])
+    return paths
 
 
 @contextlib.contextmanager
@@ -267,11 +307,17 @@ class _NoSite(_Skip):
     """The object of a key is in no site that the drain knows."""
 
 
+class _Unreached(Exception):
+    """The object of a key can be in a site that does not load: the key
+    stays."""
+
+
 def _content(app, sites, jar, key):
     """Return the object of `key` in the connection `jar`, wrapped from
     `app`, and its site. Raise `_Skip` when the object is gone, is not at
     its path in the catalog, or is no content of a site. An error of the
-    store on the path goes to the caller."""
+    store in the catalog of a site or on the path goes to the caller when no
+    other site holds the object."""
     from Acquisition import aq_base
     from zExceptions import NotFound
 
@@ -285,28 +331,43 @@ def _content(app, sites, jar, key):
     except POSKeyError:
         raise _Skip("is gone") from None
     uid = getattr(obj, UID_ATTRIBUTE, None)
+    if not isinstance(uid, str) or getattr(obj, "reindexObject", None) is None:
+        # No catalog holds it, or nothing can reindex it.
+        raise _Skip("is no content of a site")
+
+    def held_by(site):
+        """Yield the object at each of its paths in the catalog of `site`."""
+        for brain in site.portal_catalog.unrestrictedSearchResults(UID=uid):
+            path = brain.getPath()
+            try:
+                found = app.unrestrictedTraverse(path)
+            except (TransientError, POSKeyError):
+                raise
+            except (KeyError, AttributeError, NotFound):
+                found = None
+            if found is None or aq_base(found) is not obj:
+                # The containers tell if the object is not there.
+                found = _held_object(app, path)
+            if found is not None and aq_base(found) is obj:
+                yield found, path
+
     moved = False
-    if isinstance(uid, str) and getattr(obj, "reindexObject", None) is not None:
-        for site in sites.values():
-            for brain in site.portal_catalog.unrestrictedSearchResults(UID=uid):
-                path = brain.getPath()
-                try:
-                    found = app.unrestrictedTraverse(path)
-                except (TransientError, POSKeyError):
-                    raise
-                except (KeyError, AttributeError, NotFound):
-                    found = None
-                if found is None or aq_base(found) is not obj:
-                    # The containers tell if the object is not there.
-                    found = _held_object(app, path)
-                if found is None or aq_base(found) is not obj:
-                    continue
+    failed = None
+    for site in sites.values():
+        try:
+            for found, path in held_by(site):
                 # Traversal finds an object by acquisition at a path that it
                 # left. The physical path tells.
-                if "/".join(found.getPhysicalPath()) != path:
-                    moved = True
-                    continue
-                return found, site
+                if "/".join(found.getPhysicalPath()) == path:
+                    return found, site
+                moved = True
+        except TransientError:
+            raise
+        except (POSKeyError, StorageError) as error:
+            # Another site can hold the object.
+            failed = error
+    if failed is not None:
+        raise failed
     if moved:
         raise _Skip("is not at its path in the catalog")
     raise _NoSite("is no content of a site")
@@ -324,8 +385,10 @@ class _Drain(threading.Thread):
         # `time.monotonic()`, or None before the first search.
         self._paths = []
         self._found = None
-        # Tell if the pass searched the sites.
+        # Tell if the pass searched the sites for a key.
         self._searched = False
+        # The errors of the store that hide a site from the last search.
+        self._unreached = {}
         # The failures of the keys, by the name of the database and the key:
         # the count and the time of the next try from `time.monotonic()`.
         self._failures = {}
@@ -367,7 +430,6 @@ class _Drain(threading.Thread):
         if self._found is None or time.monotonic() - self._found > SITES_EVERY:
             self._paths = self._mark(stores)
             self._found = time.monotonic()
-            self._searched = True
         work = [(db, keys) for db in stores if (keys := self._scan(db))]
         if not work:
             return
@@ -377,7 +439,9 @@ class _Drain(threading.Thread):
             context = _Context()
             app = context.enter(connection)
             try:
-                sites = _sites_at(app, self._paths)
+                # A key in none of these sites starts a new search, which
+                # tells the errors.
+                sites = _sites_at(app, self._paths, {})
                 for db, keys in work:
                     _wait_for(db.storage, db.storage.kv_generation(NAMESPACE))
                     jar = connection.get_connection(db.database_name)
@@ -391,13 +455,14 @@ class _Drain(threading.Thread):
     def _mark(self, stores):
         """Find the sites, and write their paths in the marker of each store
         of `stores` whose marker does not hold them. A store gets no marker
-        when there is no site. Return the paths."""
+        when there is no path. Return the paths."""
         from zoe.plone.indexing import _Context
 
         with _connection(self.root) as connection:
             context = _Context()
             try:
-                paths = sorted(_sites(context.enter(connection)))
+                known = _marked(stores).union(self._paths)
+                paths = self._search(context.enter(connection), known)[1]
             finally:
                 context.exit()
             value = _marker(paths) if paths else None
@@ -414,6 +479,21 @@ class _Drain(threading.Thread):
                     queue.set(MARKER, value)
                 transaction.commit()
         return paths
+
+    def _search(self, app, known):
+        """Search the sites of the Zope root `app`. Return those that load,
+        by their paths, and the paths for the marker, sorted: the path of
+        each site, and also the paths `known` while an error of the store
+        can hide a site."""
+        found = _sites(app)
+        self._unreached = found.unreached
+        paths = known.union(found)
+        # The search does not tell that the catalog of a site has no record.
+        loaded = _sites_at(app, paths, self._unreached)
+        if not self._unreached:
+            paths = found
+        sites = {path: loaded[path] for path in found if path in loaded}
+        return sites, sorted(paths)
 
     def _scan(self, db):
         """Return at most `BATCH` keys of the queue of `db`, without the
@@ -459,10 +539,9 @@ class _Drain(threading.Thread):
             if self._searched:
                 raise
         self._searched = True
-        found = _sites(app)
+        found, paths = self._search(app, set(self._paths))
         sites.clear()
         sites.update(found)
-        paths = sorted(found)
         if paths == self._paths:
             self._found = time.monotonic()
         else:
@@ -484,6 +563,10 @@ class _Drain(threading.Thread):
             try:
                 obj, site = self._content(app, sites, jar, key)
             except _Skip as skip:
+                if isinstance(skip, _NoSite) and self._unreached:
+                    raise _Unreached(
+                        "the object can be in a site that does not load"
+                    ) from next(iter(self._unreached.values()))
                 queue.delete(key)
                 transaction.commit()
                 logger.warning(

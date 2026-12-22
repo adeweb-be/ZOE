@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use zoe_core::{Store, Tid, ZoeError};
 
 use super::chain::{DumpFile, Kind, chain, dump_name, parse_name};
-use super::dump::write_dump;
+use super::dump::{DumpReader, write_dump};
 use crate::Error;
 use crate::fsutil::{create_dirs, io_error, sibling, sync_dir, try_lock};
 
@@ -67,7 +67,11 @@ pub struct Backup {
 /// call fails with `BackupDiverged` and writes nothing. When the store was
 /// packed after that tid, it fails with `BackupPacked` and writes nothing.
 /// A pack at that tid removes only history that the dumps hold, so the
-/// backup goes on. Both errors ask for a new full dump in a new directory.
+/// backup goes on. When a revert gave back rows of a pack that ran before
+/// the first dump, the dumps do not hold them: the call fails with
+/// `BackupReverted` and writes nothing, also when the store has no
+/// transaction after the dumps. The three errors ask for a new full dump in
+/// a new directory.
 ///
 /// For an exact dump, no writer changes the store during the call. A
 /// read-only open makes sure of this.
@@ -124,12 +128,15 @@ pub fn backup(store: &Store, dir: &Path) -> Result<Backup, Error> {
         kept: 0,
         vectors: 0,
     };
-    if let Some(dump) = dumps.last() {
+    if let (Some(full), Some(dump)) = (dumps.first(), dumps.last()) {
         same_kind(store, dir, dump)?;
+        if last != after {
+            continues(store, dir, after, last)?;
+        }
+        not_reverted(store, dir, full)?;
         if last == after {
             return Ok(report);
         }
-        continues(store, dir, after, last)?;
     }
 
     let path = dir.join(dump_name(after, last));
@@ -175,6 +182,28 @@ fn continues(store: &Store, dir: &Path, after: Tid, last: Tid) -> Result<(), Err
         return Err(Error::BackupPacked {
             path: dir.to_owned(),
             last: after,
+            watermark,
+        });
+    }
+    Ok(())
+}
+
+/// Check that no revert of a pack gave back rows that the chain of the
+/// full dump `full` lacks.
+///
+/// Only a revert lowers the pack watermark. The full dump lacks what a pack
+/// at or before its watermark removed, and the later dumps hold only their
+/// range. A chain that started before the pack holds the rows: the
+/// watermark of its full dump is at or before the one that the revert gives
+/// back. Neither the store nor a dump tells whether the pack removed
+/// something, so the revert of an empty pack refuses too.
+fn not_reverted(store: &Store, dir: &Path, full: &DumpFile) -> Result<(), Error> {
+    let dumps = DumpReader::open(full, store.wrapping_key())?.watermark;
+    let watermark = store.pack_watermark()?;
+    if watermark < dumps {
+        return Err(Error::BackupReverted {
+            path: dir.to_owned(),
+            dumps,
             watermark,
         });
     }

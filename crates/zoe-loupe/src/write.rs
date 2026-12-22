@@ -11,7 +11,8 @@
 //!    pane read.
 //! 2. `dry_run` or `dry_run_file` gives the diff of the decoded states,
 //!    the bytes that change, whether another transaction changed the
-//!    object since the pane read it, and the catalog of the object.
+//!    object since the pane read it, the new references to objects without
+//!    a current record, and the catalog of the object.
 //! 3. `commit` or `commit_file` writes the draft in one transaction with
 //!    the user `loupe:<user>`, the description of the operator and the
 //!    extension `{"tool": "loupe", "version": VERSION}`.
@@ -50,6 +51,7 @@
 //!   fails with `Conflict` too. The undo merges only the objects that the
 //!   preview marked as a merge. A refusal of the undo fails with `Undo`.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -65,6 +67,7 @@ use crate::diff::{self, Change};
 use crate::edit::{self, Edit, Field};
 use crate::ids::{serialize_oid, serialize_tid};
 use crate::reindex::{self, REINDEX_MARKER, REINDEX_NAMESPACE, ReindexQueue};
+use crate::snapshot::strong_references;
 use crate::source::Source;
 use crate::undo::{UndoPreview, undo_description};
 use crate::{Error, Folder, Result, Server, path};
@@ -273,6 +276,17 @@ pub struct DryRun {
     /// The BLAKE3 hash of the new blob file in hex, for a blob. The commit
     /// of an [`Upload`] checks the file against it.
     pub hash: Option<String>,
+    /// The objects that the new record refers to and the current record
+    /// does not, and that have no current record, in oid order: deleted
+    /// objects, and objects that a pack removed. Only strong references
+    /// count. The commit writes the references as they are. Empty when
+    /// `dangling_error` holds an error.
+    #[serde(serialize_with = "serialize_oids")]
+    pub dangling: Vec<Oid>,
+    /// Why the dry run cannot tell the objects of `dangling`: zoe-pickle
+    /// refuses the references of a record, or the read of an object
+    /// failed. The dry run itself does not fail.
+    pub dangling_error: Option<String>,
     /// The catalog that indexes the object, when the dry run has its path.
     pub catalog: Option<Catalogued>,
     /// The locks that the voted transactions of the server hold on the
@@ -566,7 +580,13 @@ impl dyn Editor + '_ {
         );
         let source: &dyn Source = self;
         let view = source.latest()?;
-        let current = view.record(draft.oid)?.map(|(_, serial)| serial);
+        let current = view.record(draft.oid)?;
+        let record = current.as_ref().map(|(record, _)| &record[..]);
+        let (dangling, dangling_error) = match self.dangling(&draft.record, record, view.tid()) {
+            Ok(oids) => (oids, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
+        let current = current.map(|(_, serial)| serial);
         let catalog = match path {
             Some(path) => path::catalog(&view, path)?.map(|found| Catalogued {
                 catalog: found.tool,
@@ -588,12 +608,43 @@ impl dyn Editor + '_ {
             size: draft.record.len() as u64,
             blob,
             hash,
+            dangling,
+            dangling_error,
             catalog,
             locks,
             locks_error,
             reindex,
             reindex_error,
         })
+    }
+
+    /// Return the oids that the record `new` refers to and the record
+    /// `current` does not, and that have no current record at the last tid
+    /// `last`, in oid order. Return the reason as text when zoe-pickle
+    /// refuses the references of one of the records, or when the read of an
+    /// object fails.
+    fn dangling(
+        &self,
+        new: &[u8],
+        current: Option<&[u8]>,
+        last: Tid,
+    ) -> std::result::Result<Vec<Oid>, String> {
+        let known = match current {
+            Some(record) => references(record)?,
+            None => BTreeSet::new(),
+        };
+        // `load_before` gives no kept revision. A view gives one for an
+        // object that a pack removed.
+        let before = Tid(last.0.saturating_add(1));
+        let mut dangling = Vec::new();
+        for &oid in references(new)?.difference(&known) {
+            match self.load_before(oid, before) {
+                Ok(Some(_)) => {}
+                Ok(None) | Err(Error::Store(ZoeError::NotFound { .. })) => dangling.push(oid),
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        Ok(dangling)
     }
 
     /// Commit `draft` in one transaction with the description
@@ -621,6 +672,16 @@ pub(crate) fn is_blob(record: &[u8]) -> bool {
         .ok()
         .flatten()
         .is_some_and(|(module, name)| (module.as_str(), name.as_str()) == BLOB_CLASS)
+}
+
+/// Return the oids of the strong references of `record`, or the refusal of
+/// zoe-pickle as text.
+fn references(record: &[u8]) -> std::result::Result<BTreeSet<Oid>, String> {
+    // `persistent_ids` runs only after `decode_record` accepts the record,
+    // so its own decode stays inside the default node budget. The tree of
+    // the first decode is dropped at once.
+    zoe_pickle::decode_record(record).map_err(|error| error.to_string())?;
+    Ok(strong_references(record)?.into_iter().collect())
 }
 
 /// Return the number of bytes between the longest common start and the

@@ -161,7 +161,8 @@ zoe feed --admin HOST:PORT [--storage-name NAME] --after TID
 - `--admin` (`ZOE_ADMIN`) is the admin address of the server. `--storage-name` (`ZOE_STORAGE_NAME`) is the storage name, `1` by default, the name of the store of `zoe serve --path`. `--after` (`ZOE_AFTER`) is the start tid in ZODB form: the `from` of the first request. `--admin` and `--after` are necessary. No other subcommand uses these three names, so their twins mean one thing.
 - It prints each message on a line of stdout, byte for byte as the server sent it, and flushes after each line. It prints no empty line.
 - When the stream ends, or no byte comes for 60 seconds, it connects again from the tid of the last line that it printed. It waits 1 second before a connect, and doubles the wait after each connect that fails or gets 503, up to 30 seconds. A message resets the wait.
-- A reply 400, 404 or 410 ends it with 1, and its message on stderr names the error and its keys. A usage error ends it with 2. A reader that closes stdout ends it with 0.
+- The first connect that fails, after the start or after a stream, writes one line to stderr, `zoe feed: ` and the reason: the text of the failed connect, or the status and the message of the reply. The next tries write none. The stream that then starts writes one line too.
+- A reply 400, 403, 404 or 410 ends it with 1, and its message on stderr names the error and its keys. A usage error ends it with 2. A reader that closes stdout ends it with 0.
 - It is in the `zoe` binary only. Without the feature `serve`, it fails with 1 and names the `zoe` binary, as `zoe serve` does. This amends ADR 0028.
 
 ### 11. Metrics and logs
@@ -350,7 +351,7 @@ The port has no authentication (rule 12), so an operator keeps it on a private a
 
 The refusal of `/feed` and of a path under `/admin/` is the object of section 5, with the code `forbidden`. The refusal of another path is one line of text. The two checks come before the method, the parameters and the state of the stores.
 
-**The name `zoe`.** Loupe sends `Host: zoe` with its calls, whatever the address. So the value `zoe`, without a port, passes too. A browser gives the port in `Host` for each port but 80, so a page at a site of the name `zoe` does not pass on another port. `zoe` is not a public domain, so only the resolver of the operator can give the name an address.
+**The name `zoe`.** Loupe sends `Host: zoe` with its calls and with the request of its live tail, whatever the address. So the value `zoe`, without a port, passes too. A browser gives the port in `Host` for each port but 80, so a page at a site of the name `zoe` does not pass on another port. `zoe` is not a public domain, so only the resolver of the operator can give the name an address.
 
 ### Another address
 
@@ -358,6 +359,6 @@ On an address that is not loopback, the port checks no `Host`. It does not know 
 
 ### Consequences of the amendment
 
-- `zoe admin`, `zoe feed`, `zoe mcp --admin`, Loupe, Prometheus, the probes of Kubernetes, `curl`, a tunnel of SSH and `kubectl port-forward` go on. Each sends no `Origin`. On a loopback address each sends a loopback name, or, for the calls of Loupe, the name `zoe`.
-- A name of the operator for a loopback address, such as a line of `/etc/hosts`, gets 403. The operator gives `localhost` or `127.0.0.1` in its place.
+- `zoe admin`, `zoe feed`, `zoe mcp --admin`, Loupe, Prometheus, the probes of Kubernetes, `curl`, a tunnel of SSH and `kubectl port-forward` go on. Each sends no `Origin`. On a loopback address each sends a loopback name, or, for Loupe, the name `zoe`.
+- A name of the operator for a loopback address, such as a line of `/etc/hosts`, gets 403, but for Loupe. The operator gives `localhost` or `127.0.0.1` in its place.
 - A page of the operator that calls the port gets 403. It goes through a program that sends no `Origin`.
