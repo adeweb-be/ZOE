@@ -1,6 +1,6 @@
 # Spike: the log of a B5 run, and how the replay rebuilds its concurrency
 
-Card ZOE-208, step 1; B6 of section 11 of the specification and the success criterion on `ConflictError`s. The harness is `bench/replay`; `bench/README.md` ("The log replay") describes it.
+Card ZOE-208, step 1; B6 of the [test plan](../spec/testing.md) and the success criterion on `ConflictError`s. The harness is `bench/replay`; `bench/README.md` ("The log replay") describes it.
 
 **Verdict.** The probe records of a B5 run give the start of every transaction of its kept store: in the run of this spike, each of the 1,720 transactions after the fixture matched the request that committed it. A transaction starts at the start of its request and commits at its tid. At 1× on `zeo`, the replay then refuses 164 commits, and in the run 168 of the same 1,720 transactions needed more than one attempt: by these totals, the replay rebuilds the first-attempt failures of the run, without the retries of Zope; the finding does not match each refused tid with a retried request. On `main`, both stacks raise 95.3 `ConflictError`s per 1,000 transactions. Two properties limit what the replay measures, and the second one needs the human. First, a vote that refuses one oid hides the oids that it resolved before the refusal, on both stacks. Second, the schedule of the acceptance test scales every event by the speed, so the order of the events, and every overlap, is the same at 1×, 4× and 16×: the counts do not change with the speed.
 
