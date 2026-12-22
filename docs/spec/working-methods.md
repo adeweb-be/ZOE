@@ -26,7 +26,7 @@ Two loops. The inner loop, on a laptop or in an agent session, is `devenv shell`
 | zc.buildout | the Plone instances the suites and benchmarks run against, under `plone/`: one `buildout.cfg` per scenario (in-process `<zoe>`, `<zeoclient>` against `zoe serve`, `FileStorage` and ZEO as baselines), `versions.cfg` pinned to a Plone release, `zoedb` from the wheel `uv build` just produced, installed into `target/plone/zoedb` and linked as a develop egg so that each build takes the current code, `plone.recipe.zope2instance` writing `zope.conf` and `bin/test`; no mxdev | buildout owns Plone, uv owns the project's own packages, nothing crosses that line; the Plone suites run from `bin/test` (zope.testrunner); the eggs and download caches are Dagger cache volumes |
 | pytest | the runner for the project's own Python tests: `zoedb`, `zoe.plone` and the ZODB and ZEO conformance suites (unittest-based, collected unchanged); `pytest-xdist` where the suites allow; each pull request runs the whole suite on 3.13 and 3.14t and a smoke set on 3.12 and 3.14, and `just test-python` runs the whole suite on the four (ADR 0006), Linux x86-64 | new Python tests are plain pytest; a card's Python-side acceptance tests are pytest files named on the card; the Plone suites are the one exception and stay on `bin/test` |
 | Dagger | CI as code in `ci/`: a Dagger module written in Python with the functions `check`, `test`, `docs`, `tsan`, `fuzz`, `conformance`, `plone`, `bench`, `crash`, `loupe-e2e`, `zoe-binary`, `server-image` and `release`, each running in containers built from the same `devenv` definition; one cache shared by the runners | CI logic lives here and nowhere else; reviewed like code; `just ci` runs it locally when a CI failure needs reproducing, never for the edit-test loop |
-| GitHub Actions | thin workflows, one per event (pull request, merge queue, nightly, release), each a few lines that call the Dagger module | a workflow holds no logic; one exception: a first step frees the disk of a hosted runner before Dagger runs; a workflow change is a human-only change |
+| GitHub Actions | thin workflows, one per event (pull request, merge queue, release), each a few lines that call the Dagger module; the workflow `nightly`, which names the long suites and the baseline, is disabled: a person starts them | a workflow holds no logic; one exception: a first step frees the disk of a hosted runner before Dagger runs; a workflow change is a human-only change |
 | GitHub | the repository, Issues as cards, the Projects board, pull requests, Releases, Pages for the dashboard, `CODEOWNERS`, branch protection, secret scanning, Dependabot | the board holds the state of every card |
 
 Inner loop: `devenv shell`, then `just <recipe>`, which runs `cargo`, `uv run pytest` or `bin/buildout` natively, incremental, seconds per run (minutes for a fresh Plone instance, cached after). CI: a workflow calls `dagger call <function>`, containerised, reproducible, cached. An agent session lives in the inner loop and runs recipes only; it reaches Dagger through `just ci` and `just release` and nothing else.
@@ -56,11 +56,11 @@ Every card cites a requirement id of the specification.
 
 ## Roadmap
 
-Eleven phases, each closed by a measurable gate from the specification's testing harness; the in-process storage ships first because it needs no server and already proves the core. There are no durations: the work is done by agents, and a phase starts as soon as the gates it needs are green, so phases 3 to 7 run in parallel once the server gate is passed. Phase 7 has three slices, 7a, 7b and 7c: its gate closes on 7a, and the cards of 7b and 7c close on their own acceptance tests.
+Eleven phases, each closed by a measurable gate from the [test plan](testing.md); the in-process storage ships first because it needs no server and already proves the core. There are no durations: the work is done by agents, and a phase starts as soon as the gates it needs are green, so phases 3 to 7 run in parallel once the server gate is passed. Phase 7 has three slices, 7a, 7b and 7c: its gate closes on 7a, and the cards of 7b and 7c close on their own acceptance tests.
 
 &#91;embedded content: roadmap · eleven phases and their gates\]
 
-Each diamond is a gate from the testing harness; nothing moves to the next band until its gate is green.
+Each diamond is a gate from the test plan; nothing moves to the next band until its gate is green.
 
 | Phase | Scope | Gate | Needs |
 | --- | --- | --- | --- |

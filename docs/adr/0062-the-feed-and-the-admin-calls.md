@@ -86,7 +86,7 @@ A consumer that sees the end of a stream, or no byte for 60 seconds, connects ag
 One JSON object on one line, with these keys in this order:
 
 ```
-{"tid":"0x03f1a2b3c4d5e6f7","user":"admin","description":"/site/front-page","extension":{"zoe.request_method":"POST"},"objects":[["0x00","persistent.mapping.PersistentMapping"],["0x1f",null]]}
+{"tid":"0x03f1a2b3c4d5e6f7","user":"admin","description":"/site/front-page","extension":{"zoe.request_method":"GET"},"objects":[["0x00","persistent.mapping.PersistentMapping"],["0x1f",null]]}
 ```
 
 - `tid`: the tid of the transaction, in ZODB form (`Tid::repr`).

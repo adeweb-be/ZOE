@@ -30,6 +30,9 @@ The test checks:
   entry at another path;
 - a reindex that fails leaves its key for a later pass, which reindexes
   the object and deletes the key;
+- a container on the path of an object whose record does not load, or a
+  record of its tree, is such a failure, and the log names the error;
+- the key of an object that its container does not hold any more goes;
 - a key whose reindex fails waits for a pause that grows, so the keys
   after it pass; the log gives the traceback once, then the count;
 - an edit of an object that commits during its reindex keeps its key, also
@@ -55,6 +58,9 @@ from OFS.Application import Application
 from OFS.Folder import Folder
 from OFS.SimpleItem import SimpleItem
 from persistent.mapping import PersistentMapping
+from test_zoe_plone_indexing_failures import TreeFolder
+from ZODB.Connection import Connection
+from ZODB.POSException import POSKeyError
 from ZODB.utils import oid_repr
 from zope.component import getGlobalSiteManager
 from zope.component.interfaces import ISite
@@ -570,3 +576,82 @@ def test_a_pass_with_many_keys_outside_the_sites_searches_the_sites_once(
     assert len(searches) == 2
     time.sleep(0.3)
     assert len(searches) == 2
+
+
+@pytest.fixture
+def lost(db, monkeypatch):
+    """The oids whose records do not load, which a test changes. The site
+    has the folder `folder`, which keeps its items in a tree, with the
+    content `doc-4`."""
+    with db.transaction() as conn:
+        site = conn.root()["Application"]["site"]
+        site._setObject("folder", TreeFolder("folder"), set_owner=False)
+        site["folder"]._tree["doc-4"] = Content("doc-4", "uid-4")
+        site.portal_catalog.uids["uid-4"] = "/site/folder/doc-4"
+    lost = set()
+    load = Connection.setstate
+
+    def setstate(self, obj):
+        if obj._p_oid in lost:
+            raise POSKeyError(obj._p_oid)
+        load(self, obj)
+
+    monkeypatch.setattr(Connection, "setstate", setstate)
+    return lost
+
+
+def lose(db, lost, name):
+    """Make the record of the folder, or of its tree, not load."""
+    with db.transaction() as conn:
+        folder = conn.root()["Application"]["site"]["folder"]
+        lost.add((folder if name == "folder" else folder._tree)._p_oid)
+    db.cacheMinimize()
+
+
+@pytest.mark.parametrize("name", ["tree", "folder"])
+def test_a_container_that_does_not_load_keeps_the_key(db, lost, caplog, name):
+    caplog.set_level(logging.WARNING, logger="zoe.plone.reindex")
+    (oid,) = stage(db, "site/folder/doc-4")
+    lose(db, lost, name)
+    start(db)
+    wait_for(lambda: logged(caplog, oid_repr(oid)), "log the key")
+    record = next(r for r in caplog.records if oid_repr(oid) in r.getMessage())
+    assert "its key stays" in record.getMessage()
+    assert isinstance(record.exc_info[1], POSKeyError)
+    wait_for(lambda: logged(caplog, oid_repr(oid), "failed 2 times"), "try again")
+    assert queued(db) == {oid}
+    assert CALLS == []
+    # The store is repaired: a later pass reindexes the object.
+    lost.clear()
+    wait_for(lambda: not queued(db), "empty the queue")
+    assert CALLS == [("/site/folder/doc-4", ("Title", "UID"))]
+
+
+def test_the_key_of_an_object_that_its_container_does_not_hold_goes(db, lost, caplog):
+    caplog.set_level(logging.WARNING, logger="zoe.plone.reindex")
+    (oid,) = stage(db, "site/folder/doc-4")
+    with db.transaction() as conn:
+        del conn.root()["Application"]["site"]["folder"]._tree["doc-4"]
+    start(db)
+    wait_for(lambda: not queued(db), "empty the queue")
+    assert CALLS == []
+    wait_for(
+        lambda: logged(caplog, oid_repr(oid), "no content of a site"), "log the key"
+    )
+
+
+def test_an_object_that_left_a_container_that_does_not_load_is_moved(db, lost, caplog):
+    caplog.set_level(logging.WARNING, logger="zoe.plone.reindex")
+    # The traversal of the old path finds `doc-3` by acquisition.
+    with db.transaction() as conn:
+        site = conn.root()["Application"]["site"]
+        site.portal_catalog.uids["uid-3"] = "/site/folder/doc-3"
+    (oid,) = stage(db, "site/doc-3")
+    lose(db, lost, "tree")
+    start(db)
+    wait_for(lambda: not queued(db), "empty the queue")
+    assert CALLS == []
+    wait_for(
+        lambda: logged(caplog, oid_repr(oid), "not at its path in the catalog"),
+        "log the key",
+    )
