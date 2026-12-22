@@ -419,6 +419,16 @@ export function CommitDialog({
                     })}
                   </p>
                 )}
+                {dry.dangling.length > 0 && (
+                  <p className="error" data-testid="dry-dangling">
+                    {t("commit.dangling", { oids: dry.dangling.join(", ") })}
+                  </p>
+                )}
+                {dry.dangling_error !== null && (
+                  <p className="note" data-testid="dry-dangling-error">
+                    {t("commit.danglingError", { message: dry.dangling_error })}
+                  </p>
+                )}
                 <p data-testid="dry-bytes">
                   {t("commit.bytes", { bytes: dry.bytes, size: dry.size })}
                 </p>
