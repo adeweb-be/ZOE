@@ -32,7 +32,8 @@ it calls `reindexObject` with every index of the catalog, so it does not
 set the modification date itself, deletes the key and commits.
 
 A key whose object is gone, is not at its path in the catalog, or is no
-content of a site, goes with a WARNING event. A reindex that fails leaves
+content of a site, goes with a WARNING event. An error of the store on the
+way to the object does not tell that, so it is a failure. A failure leaves
 its key: the drain skips the key for a pause that doubles at each failure,
 up to `KEY_BACKOFF` seconds, so the keys after it do not wait. It logs the
 traceback of the first failure, then the count. Two instances that take
@@ -269,8 +270,12 @@ class _NoSite(_Skip):
 def _content(app, sites, jar, key):
     """Return the object of `key` in the connection `jar`, wrapped from
     `app`, and its site. Raise `_Skip` when the object is gone, is not at
-    its path in the catalog, or is no content of a site."""
+    its path in the catalog, or is no content of a site. An error of the
+    store on the path goes to the caller."""
     from Acquisition import aq_base
+    from zExceptions import NotFound
+
+    from zoe.plone.indexing import _held_object
 
     if len(key) != 8:
         raise _Skip("is no oid")
@@ -285,7 +290,15 @@ def _content(app, sites, jar, key):
         for site in sites.values():
             for brain in site.portal_catalog.unrestrictedSearchResults(UID=uid):
                 path = brain.getPath()
-                found = app.unrestrictedTraverse(path, None)
+                try:
+                    found = app.unrestrictedTraverse(path)
+                except (TransientError, POSKeyError):
+                    raise
+                except (KeyError, AttributeError, NotFound):
+                    found = None
+                if found is None or aq_base(found) is not obj:
+                    # The containers tell if the object is not there.
+                    found = _held_object(app, path)
                 if found is None or aq_base(found) is not obj:
                     continue
                 # Traversal finds an object by acquisition at a path that it

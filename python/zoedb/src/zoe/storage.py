@@ -87,10 +87,12 @@ class Unavailable(StorageError):
 class WrongThread(StorageTransactionError):
     """A thread that did not begin a transaction called a method of it.
 
-    Only the thread that calls `tpc_begin` can call `store`,
-    `checkCurrentSerialInTransaction` and `tpc_vote` in the transaction. Any
-    thread can call `tpc_finish` and `tpc_abort`. A refused call changes
-    nothing.
+    Only the thread that calls `tpc_begin` can stage in the transaction and
+    vote: `store`, `deleteObject`, `undo`, `restore`, `storeBlob`,
+    `restoreBlob`, `checkCurrentSerialInTransaction`, `tpc_vote`, and each
+    call that stages a write of a KV namespace, of the text index, of the
+    outbox or of a mark. Any thread can call `tpc_finish` and `tpc_abort`. A
+    refused call changes nothing.
     """
 
 
@@ -120,18 +122,15 @@ _CHANGED_LATER = "Some data were modified by a later transaction"
 class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
     """A ZODB storage in the directory `path`, in this process.
 
-    `Storage(path, *, read_only=False, lock_timeout=None, blob_dir=None,
-    pack_gc=True, pack_retention=0, pack_step=None, pack_pause=None,
-    compression=None, structural_merges=None,
-    structural_merge_classes=None, posting_dicts=None,
-    resolution_log=None)` opens the store in `path` and creates the
-    directory when it is missing.
+    `Storage(path, **options)` opens the store in `path` and creates the
+    directory when it is missing. `docs/reference/python-api.md` lists the
+    options, which are keyword arguments.
     `lock_timeout` is the longest time, in seconds, that a vote waits for the
     lock of an object. A longer wait raises `ConflictError`. `None` keeps the
-    default of the store. A read-only storage refuses `tpc_begin`, `new_oid`,
-    `store`, `pack`, `restore`, `storeBlob`, `restoreBlob` and
-    `temporaryDirectory` with `ReadOnlyError`, and it does not create a
-    missing directory.
+    default of the store. A read-only storage refuses each write with
+    `ReadOnlyError`, `tpc_begin`, `new_oid`, `pack` and
+    `temporaryDirectory` among them, and it does not create a missing
+    directory.
 
     `blob_dir` is the directory of the blob files, in ZODB's BushyLayout;
     `None` is `path/blobs`. The store does not record it, so each open must
@@ -155,13 +154,18 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
     file. An encrypted store copies each file (see below). `loadBlob`,
     `openCommittedBlobFile` and `temporaryDirectory()` work after `close`,
     as on ZODB's blob storages: they read only the blob directory, and a
-    missing blob file raises `POSKeyError`. Every other call of a closed
-    storage raises `StorageError`.
+    missing blob file raises `POSKeyError`. `len()` of a closed storage
+    gives 0. `getName`, `sortKey`, `isReadOnly`, `getSize` and the calls
+    whose name ends with `_supported` still answer, and `tpc_abort` does
+    nothing. Every other call that reads or writes the store raises
+    `StorageError`.
 
     All the connections of a process share one storage. The thread that
     begins a transaction stores and votes in it; another thread gets
-    `WrongThread`. The storage releases the GIL in every call into the
-    store.
+    `WrongThread`. A call into the store releases the GIL. Only `store` and
+    the calls that stage a write of a KV namespace, of the text index, of
+    the outbox or of a mark keep it, when no other call uses the
+    transaction.
 
     The vote resolves a conflict in this process, through the
     `_p_resolveConflict` method of the class of the object, as ZODB's
