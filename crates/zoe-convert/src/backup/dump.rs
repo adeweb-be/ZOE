@@ -801,8 +801,8 @@ impl DumpReader {
     }
 
     /// Read a mark, after its tag at offset `at`. The marks come in key
-    /// order: by oid, then tid, then the bytes of the owner, each mark
-    /// after the mark before it.
+    /// order: by oid, then tid, then the length of the owner, then its
+    /// bytes, each mark after the mark before it.
     fn mark(&mut self, at: u64) -> Result<Entry, Error> {
         let oid = Oid(self.u64("a mark")?);
         let tid = Tid(self.u64("a mark")?);

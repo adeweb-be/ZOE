@@ -46,15 +46,16 @@ use zoe_pickle::{decode_class_key, persistent_ids};
 
 use crate::walk::OidVersions;
 
-/// A frame that does not read: a record, a blob record, a transaction row,
-/// a sequence row, a row of a KV namespace or a text delta.
+/// A frame or a row that does not read: a record, a blob record, or a row
+/// of another key space of the store.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrameProblem {
-    /// The oid of the record or of the blob record. A transaction row and
-    /// a sequence row have none.
+    /// The oid of the record, of the blob record, of the derivation, of the
+    /// mark or of the kept revision. A row of another key space has none.
     pub oid: Option<Oid>,
-    /// The tid of the frame, when the store gives it. A sequence row has
-    /// none.
+    /// The tid of the frame, when the store gives it. For a retention
+    /// window, it is the tid of the pack. A sequence row and a row of a
+    /// namespace have none.
     pub tid: Option<Tid>,
     /// What is wrong. For a sequence row, the text names the sequence. For
     /// a row of a namespace, it names the flavour, the namespace and the
@@ -676,8 +677,8 @@ fn windows(store: &Store, report: &mut Verification) {
 /// What the walk of the records keeps for the check of the references.
 #[derive(Default)]
 struct Walk {
-    /// The oids with a current record, in ascending order. An oid whose
-    /// newest record does not read is here too: it exists.
+    /// The oids with a current record, in ascending order, 8 bytes each. An
+    /// oid whose newest record does not read is here too: it exists.
     current: Vec<Oid>,
     /// The references to an oid after the oid of the record, which the
     /// walk did not reach yet: the oid that the reference names, then the

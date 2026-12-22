@@ -15,7 +15,9 @@ const ROW_CHUNK: usize = 1024;
 /// The record keys of a store, one oid at a time, in ascending oid order.
 /// The walk reads `KEY_CHUNK` keys at a time, and no frame. A read of the
 /// store gives all the keys of each oid in it, so the keys of an oid are
-/// never in two reads.
+/// never in two reads. Each read starts after the last oid of the read
+/// before it. So the walk never gives a record that the caller writes of
+/// an oid that the walk gave.
 pub(crate) struct OidVersions<'a> {
     store: &'a Store,
     /// The keys of the last read.
