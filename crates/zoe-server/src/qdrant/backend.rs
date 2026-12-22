@@ -5,11 +5,11 @@
 //! the store, the oid of the catalog as 16 hexadecimal digits, and the
 //! xxh3-64 hash of the text index and the model, the name of the file of
 //! `builtin`. Its metadata holds the head of the index: the tid, the target
-//! of the step that runs, the fingerprint of the policy, the model and the
-//! dimension. The distance is the dot product, the graph has 16 links and
-//! 100 candidates at the build, and a search asks for 64 candidates. A
-//! collection exists from the first upsert of an index; an index with no
-//! text has none.
+//! of the step that runs, the fingerprint of the policy and of the provider
+//! of its vectors, the model and the dimension. The distance is the dot
+//! product, the graph has 16 links and 100 candidates at the build, and a
+//! search asks for 64 candidates. A collection exists from the first upsert
+//! of an index; an index with no text has none.
 //!
 //! **A point** is one passage. Its id is the key of the rid in the high 32
 //! bits and the number of the passage in the low 32 bits. Its payload holds

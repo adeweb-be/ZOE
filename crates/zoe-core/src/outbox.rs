@@ -47,7 +47,7 @@ use crate::format::outbox::{
 };
 use crate::format::{Frames, KeySpace};
 use crate::guard::SizeLimit;
-use crate::store::Store;
+use crate::store::{Opened, Store};
 use crate::types::Tid;
 
 /// The most messages that one read gives, when its first transaction does
@@ -737,17 +737,16 @@ impl Store {
         }
     }
 
-    /// Return the messages of `topic` after `after` and at or before
+    /// Return the messages of `topic` in `level` after `after` and at or before
     /// `until`, up to `BEHIND_LIMIT`, and the tid of the oldest. The empty
     /// topic counts the transaction rows.
-    fn behind(&self, topic: &str, after: Tid, until: Tid) -> Result<(u64, Option<Tid>)> {
+    fn behind(level: &Opened, topic: &str, after: Tid, until: Tid) -> Result<(u64, Option<Tid>)> {
         if after >= until {
             return Ok((0, None));
         }
         let (mut count, mut oldest) = (0, None);
         if topic.is_empty() {
-            for row in self
-                .backend
+            for row in level
                 .iter_txns(Tid(after.0 + 1), until)
                 .take(BEHIND_LIMIT as usize)
             {
@@ -761,9 +760,7 @@ impl Store {
         let mut from: Bound<Vec<u8>> = Included(message_key(topic, Tid(after.0 + 1), 0)?);
         while count < BEHIND_LIMIT {
             let chunk = KEY_CHUNK.min((BEHIND_LIMIT - count) as usize);
-            let rows = self
-                .backend
-                .outbox_rows(borrowed(&from), Included(&last), chunk, false)?;
+            let rows = level.outbox_rows(borrowed(&from), Included(&last), chunk, false)?;
             let full = rows.len() == chunk;
             for (key, _) in &rows {
                 if oldest.is_none() {
@@ -779,15 +776,15 @@ impl Store {
         Ok((count, oldest))
     }
 
-    /// Return every row of `outbox_consumers`, in key order.
-    fn consumer_rows(&self) -> Result<Vec<(Bytes, Bytes)>> {
+    /// Return every row of `outbox_consumers` of `level`, in key order.
+    fn consumer_rows(level: &Opened) -> Result<Vec<(Bytes, Bytes)>> {
         let mut rows: Vec<(Bytes, Bytes)> = Vec::new();
         loop {
             let from = match rows.last() {
                 Some((key, _)) => Excluded(key.as_slice()),
                 None => Unbounded,
             };
-            let chunk = self.backend.consumer_rows(from, Unbounded, KEY_CHUNK)?;
+            let chunk = level.consumer_rows(from, Unbounded, KEY_CHUNK)?;
             let full = chunk.len() == KEY_CHUNK;
             rows.extend(chunk);
             if !full {
@@ -801,13 +798,40 @@ impl Store {
     /// one (ADR 0064, section 5). A row that does not read is
     /// `CorruptConsumer`.
     pub fn outbox_consumers(&self) -> Result<Vec<Consumer>> {
-        let until = self.published();
+        Self::consumers(&self.backend, self.published())
+    }
+
+    /// Return the consumers of each base of this fork, the nearest first: the
+    /// rows of that base as they are now, also after the fork tid. A store
+    /// that is not a fork has no base.
+    ///
+    /// The bases are in the order of `fork_bases`: entry `n` of each list is
+    /// the same base. A base in memory has consumers and no folder. So this
+    /// list goes on where `fork_bases` stops, and can be longer.
+    ///
+    /// `outbox_consumers` of a fork gives the consumers of the overlay alone,
+    /// and never falls through to a base (ADR 0064, section 11). This call
+    /// is for a caller that asks who wrote the data that the fork reads from
+    /// a base.
+    pub fn fork_base_consumers(&self) -> Result<Vec<Vec<Consumer>>> {
+        let mut bases = Vec::new();
+        let mut level: &Opened = &self.backend;
+        while let Some(link) = &level.fork {
+            level = &link.base;
+            bases.push(Self::consumers(level, level.last_tid())?);
+        }
+        Ok(bases)
+    }
+
+    /// Return every consumer of `level`, in key order, with the messages at
+    /// or before `until` after the position of each live one.
+    fn consumers(level: &Opened, until: Tid) -> Result<Vec<Consumer>> {
         let mut consumers = Vec::new();
-        for (key, bytes) in self.consumer_rows()? {
+        for (key, bytes) in Self::consumer_rows(level)? {
             let (topic, name) = split_consumer_key(&key).ok_or_else(|| corrupt_consumer(&key))?;
-            let (position, state) = decode_row(&key, &bytes, self.backend.frames())?;
+            let (position, state) = decode_row(&key, &bytes, level.frames())?;
             let (behind, oldest) = match state {
-                ConsumerState::Live => self.behind(topic, position, until)?,
+                ConsumerState::Live => Self::behind(level, topic, position, until)?,
                 ConsumerState::Dropped => (0, None),
             };
             consumers.push(Consumer {
@@ -831,7 +855,7 @@ impl Store {
     pub(crate) fn stale_consumers(&self, now: SystemTime, until: Tid) -> Result<Vec<(Bytes, Tid)>> {
         let bound = timestamp(now.checked_sub(self.outbox.max_age).unwrap_or(UNIX_EPOCH));
         let mut stale = Vec::new();
-        for (key, bytes) in self.consumer_rows()? {
+        for (key, bytes) in Self::consumer_rows(&self.backend)? {
             let Some((topic, _)) = split_consumer_key(&key) else {
                 continue;
             };
@@ -932,7 +956,7 @@ impl Store {
         let until = self.published();
         let frames = self.backend.frames();
         let mut live: BTreeMap<String, Tid> = BTreeMap::new();
-        match self.consumer_rows() {
+        match Self::consumer_rows(&self.backend) {
             Ok(rows) => {
                 let mut previous: Option<&[u8]> = None;
                 for (key, bytes) in &rows {
@@ -969,7 +993,7 @@ impl Store {
                             live.entry(topic.to_owned())
                                 .and_modify(|floor| *floor = (*floor).min(position))
                                 .or_insert(position);
-                            self.behind(topic, position, until).unwrap_or((0, None))
+                            Self::behind(&self.backend, topic, position, until).unwrap_or((0, None))
                         }
                         ConsumerState::Dropped => (0, None),
                     };
