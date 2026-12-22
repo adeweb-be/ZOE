@@ -9,7 +9,7 @@ from pathlib import Path
 import jsonschema
 from benchcommon import files
 
-from shootout import client, gate, native, publish, run
+from shootout import client, native, publish, run
 from shootout.layout import result_path, write_index
 from shootout.storages import STORAGES
 
@@ -85,31 +85,6 @@ def main(argv: list[str] | None = None) -> int:
     publish_cmd.add_argument(
         "checkout", metavar="CHECKOUT", help="a checkout of the results repository"
     )
-
-    gate_cmd = commands.add_parser(
-        "gate",
-        help="compare the last results of a storage and a baseline, cell by cell",
-    )
-    gate_cmd.add_argument(
-        "--storage",
-        default="zoe-server",
-        help="the storage under test (default: %(default)s)",
-    )
-    gate_cmd.add_argument(
-        "--baseline", default="zeo", help="the baseline (default: %(default)s)"
-    )
-    gate_cmd.add_argument(
-        "--ratio",
-        type=_ratio,
-        help=f"the smallest ratio of ops/s in each cell that counts "
-        f"(default: {gate.PARITY:g}, parity)",
-    )
-    gate_cmd.add_argument(
-        "--python",
-        help="count only the results of this Python build, such as cp314t, "
-        "and print the others beside them (default: every build counts)",
-    )
-    gate_cmd.add_argument("root", type=Path, help="the root of a results tree")
 
     # The options of a run of the client benchmark or of the native gate.
     family = argparse.ArgumentParser(add_help=False)
@@ -212,11 +187,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "publish":
         return publish.publish(args.sources, args.checkout, args.main)
-    if args.command == "gate":
-        ratio = args.ratio or gate.PARITY
-        return gate.report(
-            args.root, args.storage, args.baseline, ratio, sys.stdout, args.python
-        )
 
     storages = args.storage or [
         s for s in STORAGES if args.dsn or not STORAGES[s].needs_dsn
@@ -324,13 +294,6 @@ def _positive(text: str) -> int:
     value = int(text)
     if value < 1:
         raise argparse.ArgumentTypeError(f"the value must be positive: {text}")
-    return value
-
-
-def _ratio(text: str) -> float:
-    value = float(text)
-    if not value > 0:
-        raise argparse.ArgumentTypeError(f"the ratio must be positive: {text}")
     return value
 
 

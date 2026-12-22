@@ -103,7 +103,7 @@ The Python of the command needs the `zoedb` wheel. The wheel has no server, so `
 | `--max-record-size BYTES`, `--max-transaction-size BYTES`, `--max-blob-size BYTES` | refuse a record, a transaction or a blob over this size, such as `16MB`: the vote fails with `StorageError`, which names the key. No limit by default |
 | `--staging-memory BYTES` | change how many bytes of pickles one transaction keeps in memory before a spill file, 16 MiB by default |
 | `--quota BYTES` | refuse the votes that store into the store of `--path` while it holds this many bytes or more, such as `50GB`; see [Quotas](#quotas). No quota by default |
-| `--shutdown-timeout SECONDS` | change the longest time of a stop, 30 seconds by default |
+| `--shutdown-timeout SECONDS` | change the longest wait of a stop for the calls and the connections, 30 seconds by default; the stores close after it |
 
 A boolean option alone means `true`. To give `false`, write it with `=`: `--pack-gc=false`. `--pack-gc false` is a usage error, and the command exits with 2.
 
@@ -163,6 +163,8 @@ zoe admin locks --admin 127.0.0.1:8101 --storage-name 1
 
 `zoe admin clients` gives each registered connection: its label or its address, whether it is read-only, and its open transaction with its state (`open`, `voting` or `voted`) and its age. `zoe admin locks` gives each lock of a voted transaction: the oid, the mode and the connection that holds it. A vote that waits for a lock shows as `voting` in the clients, and the holder of the lock shows in the locks. Use them before a drain, to see which transactions it waits for. [The admin calls](../reference/protocol.md#the-admin-calls) gives the keys of each reply.
 
+The server takes at most 384 open transactions at once, for all its storages and clients together. A transaction counts from its `tpc_begin` to its end, and so does a client that holds early locks. A client has one open transaction for each connection that commits, so a site stays far below the bound. Past it, a transaction does not begin: its vote fails with `StorageError`, whose text gives the bound, and the client keeps its connection. The loads and the other commits go on. A transaction that a client leaves open counts until the client goes on or its connection ends. `zoe admin clients` shows it with its age, and `--transaction-timeout` closes the connection of a transaction that stays open after its vote.
+
 ## Maintenance mode
 
 A drain empties one storage of its clients while the server and its other storages keep running. Use it before a pack with a full stop, a migration or a restore of that store.
@@ -201,6 +203,6 @@ SIGTERM and SIGINT stop the server. At a stop, the server:
 3. aborts the other transactions;
 4. closes the connections and the stores.
 
-The stop takes at most `--shutdown-timeout`, 30 seconds by default, and the command exits with 0. Give your supervisor a longer wait before it sends SIGKILL: the units of [Deploy on a host](deploy-host.md) wait 45 seconds.
+`--shutdown-timeout`, 30 seconds by default, bounds the wait for the calls and the connections, not the close of the stores after it. The command exits with 0. Give your supervisor a longer wait before it sends SIGKILL: the units of [Deploy on a host](deploy-host.md) wait 45 seconds.
 
 A SIGKILL loses no commit that a client saw complete: `tpc_finish` replies only after the commit is durable. The next start repairs the database file, and takes longer on a large store.
