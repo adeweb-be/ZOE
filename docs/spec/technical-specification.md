@@ -1314,7 +1314,7 @@ An agent can store its answer to a question with the passages that it cites. A l
    - A query sees the texts that are live at its tid. For a text that changed between the tid of the index and that of the query, the holder scores the live vectors from the store. So no hit is a passage of a deleted or later text. More than 10,000 such texts among the rows of the query fail with `lag`, and a query at or before the pack watermark with `packed`.
    - An index is a cache: the store and its dumps hold the vectors. A failure stops one index only. The holder tries again by itself, unless the index passes `vector-memory` (N6) or `builtin` finds a damaged row.
    - After a change of the provider behind a model id, the holder drops the index. Until the pass ends, a search scores the vectors of the store, old and new, up to `lag`. Then the index loads again.
-   - The file of an index and its collection hold a fingerprint of the policy and of the provider of their vectors. An open that finds another one loads the index from the store. A new fork cannot tell the provider of its base, so it loads from the store too.
+   - The file of an index and its collection hold a fingerprint of the policy and of the provider of their vectors. An open that finds another one loads the index from the store. A new fork reads the provider of its base, and opens on the file of its base.
 
 | Backend | What it is | When |
 | --- | --- | --- |

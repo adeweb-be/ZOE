@@ -19,6 +19,11 @@
 //! - An index does not open on the file of the old provider when the process
 //!   ended before the holder took a put of the new one. A rebuild of the
 //!   index with no holder writes the same file as the holder.
+//! - A new fork opens on the file of its base with no load from the store,
+//!   when the file has the provider that the rows of the base name, and a put
+//!   of another provider drops the index. It takes no file of another
+//!   provider, no file during a pass of the base, and no file below a base
+//!   of another provider.
 //!
 //! Each text is one passage, except where a test gives another cut. Each
 //! vector has one component of 1, at the axis of its provider, so a vector
@@ -29,13 +34,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use roaring::RoaringBitmap;
 use zoe_core::testing::fresh_dir;
 use zoe_core::vfs::MemVfs;
 use zoe_core::{Flavour, Oid, Passage, Store, Tid, VectorEncoding};
-use zoe_vectors::builtin::file;
+use zoe_vectors::builtin::{Settings, file};
 use zoe_vectors::follower::{Config, Engine, MARKS, Model, Name};
 use zoe_vectors::index::{
-    Answer, Hints, Holder, HolderConfig, IndexCounts, Opener, Prefilter, Put, Query, StoreRef, Want,
+    Answer, Hints, Holder, HolderConfig, IndexCounts, Opener, Prefilter, Put, Query, StoreRef,
+    Want, key,
 };
 use zoe_vectors::policy::Policy;
 use zoe_vectors::rebuild::{self, Catalog};
@@ -476,6 +483,11 @@ fn wait_for(holder: &Holder, what: &str, test: impl Fn(&IndexCounts) -> bool) {
 
 /// Search every text with the query vector of `provider`.
 fn search(store: &Store, holder: &Holder, provider: &Axis) -> Answer {
+    search_in(store, holder, provider, Prefilter::All)
+}
+
+/// Search the texts of `prefilter` with the query vector of `provider`.
+fn search_in(store: &Store, holder: &Holder, provider: &Axis, prefilter: Prefilter<'_>) -> Answer {
     holder
         .search(&Query {
             catalog: CATALOG,
@@ -486,7 +498,7 @@ fn search(store: &Store, holder: &Holder, provider: &Axis) -> Answer {
                 k: 100,
                 passages: 1,
             },
-            prefilter: Prefilter::All,
+            prefilter,
             hints: Hints::default(),
             before: store.last_transaction().0 + 1,
         })
@@ -645,4 +657,130 @@ fn an_index_does_not_open_on_the_file_of_the_old_provider_after_the_pass_of_the_
     let last = store.last_transaction();
     rebuild::index_builtin(&store, &config(dir.path()), &catalog, last).unwrap();
     assert!(std::fs::read(&path).unwrap() == written, "another file");
+}
+
+/// Write the file of the index of `store` in `dir` again from the store,
+/// with a graph. A holder with the settings of `config` builds no graph for
+/// so few rows. So the graph of an index tells that it opened on this file.
+fn write_file_with_graph(store: &Store, dir: &Path) {
+    let catalog = Catalog {
+        catalog: CATALOG,
+        policy: Policy::parse(POLICY.as_bytes()).unwrap(),
+    };
+    let config = HolderConfig {
+        settings: Settings {
+            graph_rows: 0,
+            ..Settings::default()
+        },
+        ..config(dir)
+    };
+    let done = rebuild::index_builtin(store, &config, &catalog, store.last_transaction()).unwrap();
+    assert_eq!(done[0].graph, Some(true));
+}
+
+/// A closed store in `dir` with `TEXTS` texts, the vectors of `a`, and a file
+/// of its index with a graph.
+fn base_with_file(dir: &Path, a: &Arc<Axis>) {
+    let store = Store::open(dir).unwrap();
+    fill(&store, TEXTS);
+    run(&store, a);
+    ended(&store, a, "the pass of the base");
+    write_file_with_graph(&store, dir);
+}
+
+/// Make a fork of the closed store `base` in `dir`, and open it.
+fn fork(base: &Path, dir: &Path) -> Arc<Store> {
+    Store::create_fork(base, dir, None, None).unwrap();
+    Arc::new(Store::open(dir).unwrap())
+}
+
+/// The count of the texts whose vector is of `provider`, by an exact search
+/// of every text. A prefilter of few rows never walks the graph.
+fn count_of(store: &Store, holder: &Holder, provider: &Axis) -> usize {
+    let every: RoaringBitmap = (1..=TEXTS).map(key).collect();
+    let answer = search_in(store, holder, provider, Prefilter::Rids(&every));
+    answer.hits.iter().filter(|hit| hit.score > 0.99).count()
+}
+
+#[test]
+fn a_new_fork_opens_on_the_file_of_its_base_and_a_put_of_another_provider_drops_it() {
+    let _watch = watchdog();
+    let root = fresh_dir("vectors-fork-file");
+    let (base, dir) = (root.path().join("base"), root.path().join("fork"));
+    let all = TEXTS as usize;
+    let a = Arc::new(Axis::new(0, 4, 4));
+    base_with_file(&base, &a);
+
+    let store = fork(&base, &dir);
+    let holder = start(&store, &dir);
+    wait_for(&holder, "the open of the fork", |c| {
+        c.state == "ready" && c.rids == all && c.graph_rows == all
+    });
+    assert_eq!(count_of(&store, &holder, &a), all, "the open of the fork");
+    assert!(store.outbox_consumers().unwrap().is_empty());
+    holder.stop();
+    drop(holder);
+
+    // The follower of the fork puts a vector of B. The index drops the file
+    // of A, and loads from the store after the pass.
+    set_text(&store, "another text");
+    let holder = start(&store, &dir);
+    wait_for(&holder, "the next open of the fork", |c| {
+        c.state == "ready" && c.rids == all - 1 && c.graph_rows == all
+    });
+    let b = Arc::new(Axis::new(1, 4, 4));
+    follower(&b, Some(&holder)).round(&store, store.last_transaction());
+    ended(&store, &b, "the pass of B in the fork");
+    wait_for(&holder, "after the pass of B", |c| {
+        c.state == "ready" && c.rids == all && c.graph_rows == 0
+    });
+    holder.stop();
+}
+
+#[test]
+fn a_new_fork_takes_no_file_of_another_provider_than_the_rows_of_its_base_name() {
+    let _watch = watchdog();
+    let all = TEXTS as usize;
+    // The pass of B in the base ends, or it stops after 4 texts.
+    for (name, calls, of_b) in [("ended", usize::MAX, all), ("stopped", 1, 4)] {
+        let root = fresh_dir(&format!("vectors-fork-other-{name}"));
+        let (base, dir) = (root.path().join("base"), root.path().join("fork"));
+        let a = Arc::new(Axis::new(0, 4, 4));
+        base_with_file(&base, &a);
+        let b = Arc::new(Axis::new(1, 4, 4).stop_after(calls));
+        run(&Store::open(&base).unwrap(), &b);
+        assert!(file::path(&base, CATALOG, INDEX, MODEL).exists());
+
+        let store = fork(&base, &dir);
+        let holder = start(&store, &dir);
+        wait_for(&holder, name, |c| c.state == "ready" && c.rids == all);
+        assert!(holder.counts().iter().all(|c| c.graph_rows == 0), "{name}");
+        assert_eq!(count_of(&store, &holder, &b), of_b, "{name}");
+        holder.stop();
+    }
+}
+
+#[test]
+fn a_fork_takes_no_file_below_a_base_of_another_provider() {
+    let _watch = watchdog();
+    let root = fresh_dir("vectors-fork-below");
+    let [base, one, two] = ["base", "one", "two"].map(|name| root.path().join(name));
+    let all = TEXTS as usize;
+    let a = Arc::new(Axis::new(0, 4, 4));
+    base_with_file(&base, &a);
+    let b = Arc::new(Axis::new(1, 4, 4));
+    {
+        // The fork between them holds a vector of B for every text.
+        let store = fork(&base, &one);
+        run(&store, &a);
+        run(&store, &b);
+        ended(&store, &b, "the pass of B in the first fork");
+        assert_eq!(count(&axes(&store, TEXTS), 1), all);
+    }
+    let store = fork(&one, &two);
+    let holder = start(&store, &two);
+    wait_for(&holder, "the open", |c| c.state == "ready" && c.rids == all);
+    assert!(holder.counts().iter().all(|c| c.graph_rows == 0));
+    finds(&store, &holder, &b, all, "the open");
+    holder.stop();
 }

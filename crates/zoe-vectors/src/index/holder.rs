@@ -104,9 +104,10 @@
 //! a graph and at a clean close, never at each step. A read-only open
 //! reads a file that serves and loads in memory otherwise, with no write.
 //! A fork with no file of its own reads the file of its nearest base whose
-//! tid is at or before the fork tid, and writes only its own folder. The
-//! rows of the follower in the fork must name the provider of that file. A
-//! new fork has no such row, and loads from the store.
+//! tid is at or before the fork tid, and writes only its own folder. A
+//! fork with no row of the follower takes the provider from the rows of its
+//! bases (`Store::fork_base_consumers`), and the index records it. A base
+//! that did not end its pass gives none, so its file does not serve.
 //!
 //! **A backend outside the process.** With `HolderConfig::external`, each
 //! index lives in a backend outside the process, as `qdrant` in `zoe
@@ -1779,6 +1780,24 @@ fn loaded(consumers: &[Consumer], id: &IndexId, policy: &Policy) -> Option<u32> 
     })
 }
 
+/// The fingerprint that the file of each base of a fork must have for the
+/// index `id`, and the provider that it names, in the order of
+/// `Store::fork_bases`. The caller asks for a fork whose own rows name no
+/// provider. The fork reads the vectors of every base above a base too. So
+/// the rows of these bases count with those of the base, and two providers
+/// among them give 0, as in `fingerprint`.
+fn named_by_bases(store: &Store, id: &IndexId, policy: &Policy) -> Vec<(u64, Option<u32>)> {
+    let mut rows = Vec::new();
+    let bases = store.fork_base_consumers().unwrap_or_default();
+    bases
+        .into_iter()
+        .map(|consumers| {
+            rows.extend(consumers);
+            (fingerprint(&rows, id, policy), followed(&rows, id, policy))
+        })
+        .collect()
+}
+
 /// Open the index of `entry`: from its file, or from the store at
 /// `target`. Then read the vectors of its pending keys, and take a cap of
 /// pack.
@@ -1794,17 +1813,18 @@ fn open(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> Resu
     };
     let config = &shared.config;
     let id = &entry.id;
-    let (wanted, dropped) = {
+    let (wanted, dropped, policy, mut provider) = {
         let life = entry.life();
-        (life.fingerprint(), life.dropped)
+        let policy = life.policy.clone();
+        (life.fingerprint(), life.dropped, policy, life.provider)
     };
     let watermark = store.pack_watermark()?.0;
     let last = store.last_transaction().0;
     let others = used(shared).saturating_sub(index.bytes());
     let room = config.memory.saturating_sub(others);
-    let accept = |bound: u64| {
+    let accept = |wanted: u64, bound: u64| {
         move |head: &file::Head| -> Result<(), String> {
-            if head.fingerprint != wanted {
+            if wanted == 0 || head.fingerprint != wanted {
                 return Err(OTHER.to_owned());
             }
             if head.tid > last || head.tid > bound {
@@ -1828,7 +1848,7 @@ fn open(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> Resu
     let mut loaded = None;
     // The file of a dropped index can hold vectors of another provider.
     if !dropped && let Some(path) = own_path(config, id) {
-        match file::load(&path, accept(u64::MAX)) {
+        match file::load(&path, accept(wanted, u64::MAX)) {
             Ok(found) => loaded = Some(found),
             Err(Refused::Missing) => {}
             Err(why) => tracing::info!(
@@ -1842,10 +1862,17 @@ fn open(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> Resu
         && store.fork_info().is_some()
         && let Some(dir) = &config.dir
     {
-        for (folder, bound) in store.fork_bases() {
+        let bases = store.fork_bases();
+        // The rows of the fork itself tell its provider when it has some.
+        let named = match provider {
+            Some(_) => vec![(wanted, provider); bases.len()],
+            None => named_by_bases(store, id, &policy),
+        };
+        for ((folder, bound), (wanted, named)) in bases.into_iter().zip(named) {
             let path = file::path(&dir.join(folder), id.catalog, &id.index, &id.model);
-            if let Ok(found) = file::load(&path, accept(bound.0)) {
+            if let Ok(found) = file::load(&path, accept(wanted, bound.0)) {
                 loaded = Some(found);
+                provider = named;
                 break;
             }
         }
@@ -1877,6 +1904,7 @@ fn open(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> Resu
                 life.pending = found.pending;
                 life.cleared = cleared;
                 life.stopped = None;
+                life.provider = provider;
             }
             entry.set_pair(Pair {
                 at: tid,
