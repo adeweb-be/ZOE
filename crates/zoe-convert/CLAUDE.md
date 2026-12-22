@@ -102,7 +102,7 @@ The converters between a `Data.fs` and a store in both directions, the check of 
 
 ## Known limits
 
-- `from_datafs` takes only a record of the class `ZODB.blob.Blob` itself for a blob record, as ZODB does. The record of a subclass goes over without its blob file, and the report does not name it.
+- `from_datafs` takes only a record of the class `ZODB.blob.Blob` itself for a blob record, as ZODB does. ZODB makes no object of a subclass: `Blob.__init__` refuses it. A record of a subclass that some other code wrote goes over without its blob file, and the report does not name it.
 - `verify` does not check a blob record without its record: no read of the store lists the blob records. `zoe scrub` walks them.
 
 ## Tests
