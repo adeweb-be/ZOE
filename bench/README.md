@@ -1,6 +1,6 @@
 # Benchmarks
 
-This directory holds the reference baseline: a harness that runs [zodbshootout](https://pypi.org/project/zodbshootout/) against FileStorage, ZEO 6 and RelStorage on PostgreSQL, with history (`relstorage`) and without (`relstorage-hf`), and the JSON schema of its results. The same harness measures ZOE in-process, the storage `zoe`, through the `<zoe>` stanza, and ZOE server twice: the storage `zoe-server`, a stock ZEO client of `zoe serve` through the `<zeoclient>` section, and the storage `zoe-native`, the native client of `zoe serve` through the `<zoeclient>` section with `native true`. The phase 3 gate does not run zodbshootout: it has a driver of its own, the native gate (see [The gate](#the-gate)). `zoe-bench` (contention and server saturation) and the criterion microbenchmarks live in `crates/`.
+This directory holds the reference baseline: a harness that runs [zodbshootout](https://pypi.org/project/zodbshootout/) against FileStorage, ZEO 6 and RelStorage on PostgreSQL, with history (`relstorage`) and without (`relstorage-hf`), and the JSON schema of its results. The same harness measures ZOE in-process, the storage `zoe`, through the `<zoe>` stanza, and ZOE server twice: the storage `zoe-server`, a stock ZEO client of `zoe serve` through the `<zeoclient>` section, and the storage `zoe-native`, the native client of `zoe serve` through the `<zoeclient>` section with `native true`. The phase 3 gate does not run zodbshootout: it has a driver of its own, the native gate (see [The gate](#the-gate)). `zoe-bench` (contention and server saturation) lives in `crates/zoe-bench`. The test plan, `docs/spec/testing.md`, lists every benchmark, also those that are not built.
 
 ## Run it
 
@@ -148,7 +148,7 @@ The full run belongs on the reference machine, on CPython 3.14t with the 3.13 ru
 
 ## The Plone end-to-end benchmark
 
-B5 of the specification: Locust against a Plone 6.1 site, ZEO against ZOE, same Plone, same hardware. zodbshootout and the client benchmark measure the storage; this benchmark measures what a Plone user gets: completed pages and saves per second, their latency, and what conflicts cost. The harness is the uv project `bench/plone` (package `plonebench`). The findings of the last campaign are in [`docs/findings/plone-end-to-end.md`](../docs/findings/plone-end-to-end.md).
+B5 of the test plan: Locust against a Plone 6.1 site, ZEO against ZOE, same Plone, same hardware. zodbshootout and the client benchmark measure the storage; this benchmark measures what a Plone user gets: completed pages and saves per second, their latency, and what conflicts cost. The harness is the uv project `bench/plone` (package `plonebench`). The findings of the last campaign are in [`docs/findings/plone-end-to-end.md`](../docs/findings/plone-end-to-end.md).
 
 ```sh
 just plone zeo build && just plone zoeclient build && just plone zeoclient build
@@ -239,7 +239,7 @@ The build gives consecutive record ids in the order of the manifest, and a bucke
 
 ## The log replay
 
-B6 of the specification: the transactions of a store that a B5 run kept, replayed against ZEO and against `zoe serve`, with the conflicts that each stack raises and resolves. It measures the success criterion on `ConflictError`s: the `ConflictError`s that reach Zope on `zoe serve`, as a share of ZEO's, with a target of at most 10 %. It is a measure, not a gate: the gate of phase 4 is B5. The log is synthetic: the store of a B5 run on the synthetic site, never production data.
+B6 of the test plan: the transactions of a store that a B5 run kept, replayed against ZEO and against `zoe serve`, with the conflicts that each stack raises and resolves. It measures the success criterion on `ConflictError`s: the `ConflictError`s that reach Zope on `zoe serve`, as a share of ZEO's, with a target of at most 10 %. It is a measure, not a gate: a replay of the records of a log cannot show a mechanism that changes what a save writes. The gate of phase 4 is B5. The log is synthetic: the store of a B5 run on the synthetic site, never production data.
 
 ```sh
 just bench plone run --stack zeo --scenario edit --steps 4:60,16:60 --keep-store
