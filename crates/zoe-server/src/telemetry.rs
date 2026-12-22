@@ -15,8 +15,9 @@
 //! after the method of the call (`otel.name`). `request` puts the name of
 //! the storage in the OpenTelemetry context of that span. Each span under it
 //! gets that context, the spans of the core too. `StorageAttribute` then
-//! gives each span the attribute `zoe.storage`. So the core never names a
-//! storage. A call with a valid W3C traceparent (the extension
+//! gives each of them the attribute `zoe.storage`. So the core never names
+//! a storage. The span `fold` of the write-ahead log is in no call, so it
+//! has no such attribute. A call with a valid W3C traceparent (the extension
 //! `trace_context`) joins the trace of its client: its span gets the trace
 //! id of the traceparent and the span of the client as its parent. Any
 //! other call is the root of its trace.
@@ -194,8 +195,9 @@ impl Extractor for Traceparent<'_> {
 #[derive(Debug)]
 struct StorageName(Arc<str>);
 
-/// The processor that gives each span the attribute `zoe.storage`, from
-/// the storage name in its parent context.
+/// The processor that gives each span inside a call the attribute
+/// `zoe.storage`, from the storage name in its parent context. A span
+/// outside a call has no such name, and gets no attribute.
 #[derive(Debug)]
 struct StorageAttribute;
 

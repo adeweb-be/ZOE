@@ -90,11 +90,17 @@ pub(crate) struct NamedStorage {
     /// The maintenance mode of the storage: a drain and a resume (F27).
     pub(super) maintenance: Arc<Maintenance>,
     /// The place of the packs of the clients. The store runs one pack at a
-    /// time, so one pack holds a thread and the next ones wait for it.
+    /// time, so one pack holds a thread and the next ones wait for it. A
+    /// pack in its place can still wait for the sweep, which holds the lock
+    /// of a pack while it closes the retention windows. That wait has no
+    /// bound in time.
     pub(super) packs: Places,
     /// The place of the writes of the clients outside a transaction
     /// (`method::Lane::Write`). The store takes one write at a time, so one
-    /// write holds a thread and the next ones wait for it.
+    /// write holds a thread and the next ones wait for it. A write in its
+    /// place can still wait for another writer of the store, such as the
+    /// fold, a pack step or a sweep step. It also holds its place for its
+    /// work beside the write, such as the compression of a value.
     pub(super) writes: Places,
     /// The embedding provider of the store, when its keys give one (ADR
     /// 0072).

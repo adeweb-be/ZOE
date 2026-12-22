@@ -14,7 +14,7 @@
 //! connection before it starts: at most `QUEUE` frames. The reader waits
 //! for that room, so at most `QUEUE` calls of a connection run or wait at
 //! once. The invalidations with the frames of each commit wait in the hub
-//! queue, at most `client-queue-size` frames. They never wait: a full queue
+//! queue, at most `client-queue-size` messages. They never wait: a full queue
 //! closes the connection. The writer task sends the frames of both queues
 //! in the order in which they went in.
 
@@ -83,8 +83,9 @@ const RUOK: &[u8] = b"ruok";
 /// before it starts, and the reader waits for that room. While it waits,
 /// it reads no more bytes, so TCP makes the client wait. So a connection
 /// holds at most this many decoded calls and the call that the reader
-/// holds. An upload or a download holds a few chunks in memory, whatever
-/// the size of the blob.
+/// holds. While the reader decodes that call, the connection also holds
+/// the bytes of its frame. An upload or a download holds a few chunks in
+/// memory, whatever the size of the blob.
 ///
 /// The writer task empties the queues of the frames without the reader, so
 /// the reader, the calls and the writer never wait for each other in a
@@ -708,7 +709,7 @@ pub(crate) async fn serve_counted(
     }
     if refused {
         // The calls end and the transaction aborts while the reader drops
-        // the bytes of the client, so the locks go at once. The send queues of
+        // the bytes of the client, so the locks go at once. The `Sending` of
         // the reader keeps the writer open until both end, so the FIN comes
         // after the drain.
         tokio::join!(calls.finish(), drain(&mut reader, &*runtime, &mut closing));

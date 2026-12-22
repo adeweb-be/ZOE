@@ -45,7 +45,8 @@ pub(crate) struct Stats {
     pub(crate) aborts: AtomicU64,
     /// The transactions that began and did not end.
     pub(crate) active_txns: AtomicU64,
-    /// The votes that failed with a conflict.
+    /// The votes that failed with a conflict, the second vote of a
+    /// transaction too.
     pub(crate) conflicts: AtomicU64,
     /// The conflicts that a vote listed and that the second vote then
     /// passed.
