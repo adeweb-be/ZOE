@@ -66,7 +66,7 @@ use crate::runtime::{BoxFuture, Runtime, Tokio};
 
 use newcomer::Newcomer;
 use pipeline::Calls;
-pub(crate) use pipeline::{Pool, blocking_threads};
+pub(crate) use pipeline::{Pool, server_threads};
 pub(crate) use progress::{Counted, Taken};
 pub(crate) use resolution::ResolutionLog;
 use sending::{Closing, Sending};

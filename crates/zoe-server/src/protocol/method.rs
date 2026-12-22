@@ -29,8 +29,10 @@ pub(crate) enum Lane {
     /// A thread of its own, once the call has one of the places of the
     /// downloads: the call waits for its client.
     Download,
-    /// A thread of its own: the call runs long, or waits for the writer of
-    /// the store.
+    /// A thread of its own, once the call has the place of the packs of its
+    /// storage: the store runs one pack at a time.
+    Pack,
+    /// A thread of its own: the call waits for the writer of the store.
     Own,
 }
 
@@ -156,7 +158,7 @@ impl Method {
     }
 }
 
-use Lane::{BeforeNext, Download, Own, Read, ReadBeforeNext, Transaction};
+use Lane::{BeforeNext, Download, Own, Pack, Read, ReadBeforeNext, Transaction};
 
 /// The methods that the server serves. `loadBefore` comes first because a
 /// lookup reads the table in order, and most calls are loads.
@@ -166,7 +168,8 @@ use Lane::{BeforeNext, Download, Own, Read, ReadBeforeNext, Transaction};
 /// for an iterator that it removed fails with `KeyError`. `sendBlob` waits
 /// while its client reads, and `pack` reads the whole store, so each runs
 /// on a thread of its own. `sendBlob` first waits for one of the places of
-/// the downloads. The extension `sequences` adds `sequence_next`,
+/// the downloads, and `pack` for the place of the packs of its storage.
+/// The extension `sequences` adds `sequence_next`,
 /// `lock_intent` adds `lock_intent` and `unlock_intent` (ADR 0045), and
 /// `kv` adds three reads and two writes in the transaction (ADR 0043).
 /// `text` adds three writes in the transaction and two reads of the text
@@ -199,7 +202,7 @@ pub(crate) const METHODS: &[Method] = &[
     Method::new("iterator_record_start", Op::IteratorRecordStart, Read),
     Method::new("iterator_record_next", Op::IteratorRecordNext, Read),
     Method::new("iterator_gc", Op::IteratorGc, ReadBeforeNext).no_reply(),
-    Method::new("pack", Op::Pack, Own),
+    Method::new("pack", Op::Pack, Pack),
     Method::new("sendBlob", Op::SendBlob, Download),
     Method::new("sequence_next", Op::SequenceNext, Read).of(SEQUENCES),
     Method::new("kv_get", Op::KvGet, Read).of(KV),
