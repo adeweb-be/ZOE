@@ -88,9 +88,10 @@ pub enum Place {
         /// The id of the item in the folder.
         id: String,
         /// The meta type of the object, for `_mt_index`. Without it, the
-        /// link reads the `meta_type` of the state of the object, then the
-        /// meta type that the source folder of a move gives, then the meta
-        /// type of an item of the folder with the class of the object.
+        /// link takes the meta type that the source folder of a move gives,
+        /// then the `meta_type` of the state of the object, then the meta
+        /// type of an item of the folder with the class of the object. When
+        /// none gives a meta type, the link is refused.
         #[serde(default)]
         meta_type: Option<String>,
     },
@@ -141,7 +142,9 @@ pub enum Operation {
         /// What the delete does with the object.
         removal: Removal,
     },
-    /// Move an object from a container to a container.
+    /// Move an object from a container to a container. When the plan does
+    /// not store the object, the commit marks it read-current. So a later
+    /// change of the object fails the vote.
     Move {
         /// The oid of the object.
         #[serde(serialize_with = "serialize_oid", deserialize_with = "deserialize_oid")]
@@ -155,7 +158,8 @@ pub enum Operation {
         to: Link,
     },
     /// Copy the record of an object to a new oid, and link the copy from a
-    /// container. The copy refers to the same objects as the original.
+    /// container. The copy refers to the same objects as the original. The
+    /// commit marks the original read-current.
     Copy {
         /// The oid of the object.
         #[serde(serialize_with = "serialize_oid", deserialize_with = "deserialize_oid")]

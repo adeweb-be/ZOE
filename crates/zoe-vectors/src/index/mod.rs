@@ -10,7 +10,8 @@
 //!
 //! The backend `builtin` lives in this crate. A backend outside the
 //! process, as `qdrant` in `zoe serve`, implements `External`, and its host
-//! gives the holder the way to make it (`HolderConfig::external`).
+//! gives the holder the way to make it (`HolderConfig::external`). The
+//! trait is small enough for another service, such as pgvector or Milvus.
 //!
 //! The score of a passage is the dot product of the query vector and the
 //! vector of the passage. The holder makes each vector unit length before
