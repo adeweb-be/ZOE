@@ -17,7 +17,10 @@
 //!    T. The references come from `zoe_pickle::persistent_ids`, never from
 //!    an unpickler. Weak references and references into another database
 //!    keep nothing. A record of the mark that does not decode fails the
-//!    pack before it removes anything.
+//!    pack before it removes anything. So does a store that has records at
+//!    or before T and no root object: `NoRoot`. Without the root object,
+//!    the pack would take the older objects for garbage. A deletion is no
+//!    root object. A record of the root object after T is enough.
 //! 3. The batches: a scan of the record keys in key order selects the next
 //!    records to remove, at most `batch` of them, the oldest record of an
 //!    oid first. One backend write transaction removes them, their blob
@@ -609,7 +612,9 @@ impl Store {
     /// A record that the mark reads and that does not decode fails the
     /// pack with `Format` before the pack removes anything. Such a
     /// record committed during the pack stops the pack before its next
-    /// batch. A halted store refuses the pack with `Halted`, and a
+    /// batch. A store with records at or before the pack tid and without a
+    /// root object fails it with `NoRoot`, unless `Options::pack_gc` is
+    /// false. A halted store refuses the pack with `Halted`, and a
     /// read-only store with `ReadOnly`. A fork packs its overlay, and a
     /// pack of a fork at its fork tid or before does nothing.
     pub fn pack_in_batches(
@@ -779,7 +784,8 @@ impl Store {
     /// report has one entry for each class.
     ///
     /// A record that the mark reads and that does not decode fails the dry
-    /// run with `Format`. A record that fails its checksum fails it with
+    /// run with `Format`, and a store without a root object fails it with
+    /// `NoRoot`, as a pack. A record that fails its checksum fails it with
     /// `CorruptRecord`. A dry run of a fork reports for its overlay, as
     /// its pack packs the overlay.
     pub fn pack_dry_run(&self, at: Tid) -> Result<PackReport> {
@@ -1051,15 +1057,27 @@ impl<'s> Pack<'s> {
         }
     }
 
+    /// Return the bound of a read at T: the tid after T.
+    fn bound(&self) -> Tid {
+        Tid(self.tid.0.saturating_add(1))
+    }
+
     /// Mark the root and each object that a record after T, up to `last`,
     /// refers to, and what they reach. A pack without garbage collection
     /// marks nothing.
+    ///
+    /// Fail with `NoRoot` when a record is at or before T and the root
+    /// object has no state at T or after it, up to `last`.
     fn mark_roots(&mut self, last: Tid) -> Result<()> {
         if !self.gc {
             return Ok(());
         }
         let backend = &self.store.backend;
         let rows = self.rows();
+        let mut has_root = backend
+            .load_before(ROOT, self.bound())?
+            .is_some_and(|record| !record.data.is_empty());
+        let mut has_older = false;
         let mut todo = vec![ROOT];
         let mut from = Some(Oid(0));
         while let Some(start) = from {
@@ -1068,14 +1086,19 @@ impl<'s> Pack<'s> {
                 break;
             };
             for &(oid, tid) in &keys {
+                has_older |= tid <= self.tid;
                 if tid > self.tid
                     && tid <= last
                     && let Some(data) = backend.load_serial(oid, tid)?
                 {
+                    has_root |= oid == ROOT && !data.is_empty();
                     self.references(oid, tid, &data, &mut todo)?;
                 }
             }
             from = end.0.checked_add(1).map(Oid);
+        }
+        if has_older && !has_root {
+            return Err(ZoeError::NoRoot);
         }
         self.mark(todo)
     }
@@ -1083,7 +1106,7 @@ impl<'s> Pack<'s> {
     /// Mark the oids of `todo` and what their newest records at or before
     /// T reach.
     fn mark(&mut self, mut todo: Vec<Oid>) -> Result<()> {
-        let before = Tid(self.tid.0.saturating_add(1));
+        let before = self.bound();
         while let Some(oid) = todo.pop() {
             if !self.reachable.insert(oid) {
                 continue;
@@ -3050,6 +3073,94 @@ mod tests {
 
         let store = Store::open(dir).unwrap();
         assert_eq!(store.pack(last).unwrap(), report);
+    }
+
+    /// Check that a pack of the store in `dir` at `at` and its dry run fail
+    /// with `NoRoot` and change no file.
+    fn assert_no_root(dir: &std::path::Path, at: Tid) {
+        let before = tree(dir);
+        let dry = Store::open_read_only(dir).unwrap().pack_dry_run(at);
+        assert!(matches!(dry, Err(ZoeError::NoRoot)), "{dry:?}");
+        assert!(tree(dir) == before, "the dry run changed a file");
+
+        let store = Store::open(dir).unwrap();
+        let rows = assert_indexed(&store, "before the pack");
+        for error in [store.pack(at), store.pack_full(at)] {
+            assert!(matches!(error, Err(ZoeError::NoRoot)), "{error:?}");
+        }
+        assert_eq!(assert_indexed(&store, "after the pack"), rows);
+        assert_eq!(store.backend.pack_watermark().unwrap(), Tid::ZERO);
+        drop(store);
+        let blobs = |files: BTreeMap<std::path::PathBuf, Vec<u8>>| -> Vec<_> {
+            let blobs = dir.join("blobs");
+            files
+                .into_iter()
+                .filter(|(p, _)| p.starts_with(&blobs))
+                .collect()
+        };
+        assert!(blobs(tree(dir)) == blobs(before), "the pack changed a blob");
+    }
+
+    #[test]
+    fn a_pack_of_a_store_without_a_root_object_fails_and_removes_nothing() {
+        let temp = TempDir::new("no-root");
+        let dir = &temp.0;
+        let (a, f) = (Oid(1), Oid(2));
+        let (t1, t2) = {
+            let store = Store::open(dir).unwrap();
+            commit(&store, &[(a, record(&[f]))]);
+            let t1 = commit_blob(&store, f, &record(&[]), b"first");
+            (t1, commit_blob(&store, f, &record(&[]), b"second"))
+        };
+        assert_no_root(dir, t2);
+        // The records after the pack tid do not name the older objects.
+        assert_no_root(dir, t1);
+
+        // Without garbage collection, the pack removes the old revision
+        // alone.
+        let options = Options {
+            pack_gc: false,
+            ..Options::default()
+        };
+        let store = Store::open_with(dir, options).unwrap();
+        let report = store.pack(t2).unwrap();
+        assert_eq!((report.records, report.objects, report.blobs), (1, 0, 1));
+        assert!(is_removed(&store, f, t1));
+        assert_eq!(store.load(a).unwrap().0, record(&[f]));
+    }
+
+    #[test]
+    fn a_pack_of_a_store_whose_root_object_is_deleted_fails() {
+        let store = Store::open_vfs(MemVfs::new()).unwrap();
+        let a = Oid(1);
+        let t1 = commit(&store, &[(ROOT, record(&[a])), (a, record(&[]))]);
+        let t2 = commit(&store, &[(ROOT, Vec::new())]);
+        for error in [store.pack_dry_run(t2), store.pack(t2)] {
+            assert!(matches!(error, Err(ZoeError::NoRoot)), "{error:?}");
+        }
+        assert_eq!(store.load(a).unwrap().1, t1);
+        // The root object is there at t1.
+        assert_eq!(store.pack(t1).unwrap().records, 0);
+    }
+
+    #[test]
+    fn a_root_object_after_the_pack_tid_is_enough_for_the_pack() {
+        let store = Store::open_vfs(MemVfs::new()).unwrap();
+        let (a, g) = (Oid(1), Oid(2));
+        let t1 = commit(&store, &[(a, record(&[])), (g, record(&[]))]);
+        commit(&store, &[(ROOT, record(&[a]))]);
+        assert_eq!(store.pack(t1).unwrap().records, 1);
+        assert!(is_removed(&store, g, t1));
+        assert_eq!(store.load(a).unwrap().1, t1);
+    }
+
+    #[test]
+    fn a_pack_before_the_first_record_needs_no_root_object() {
+        let store = Store::open_vfs(MemVfs::new()).unwrap();
+        let t1 = commit(&store, &[(Oid(1), record(&[]))]);
+        let report = store.pack(Tid(t1.0 - 1)).unwrap();
+        assert_eq!(report, PackReport::default());
+        assert_eq!(store.load(Oid(1)).unwrap().1, t1);
     }
 
     #[test]

@@ -496,6 +496,16 @@ pub enum ZoeError {
         path: PathBuf,
     },
 
+    /// The store has records at or before the pack tid, and no state of the
+    /// root object at the pack tid or after it. The mark of a pack with
+    /// garbage collection starts at the root object, so such a pack would
+    /// remove the older objects. It changes nothing. A pack with
+    /// `Options::pack_gc` false packs the store.
+    #[error(
+        "the store has no root object (oid 0) at the pack time or after it, so a pack with garbage collection would remove its older objects: check the store, or pack it with pack-gc false"
+    )]
+    NoRoot,
+
     /// The store is not in a format that this code reads. Pack also gives
     /// it for a record whose persistent references it cannot read: the
     /// text then names the oid and the tid of the record.
