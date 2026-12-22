@@ -485,7 +485,9 @@ pub(super) struct ServeArgs {
     /// runs does not count: a client that waits for its reply is not idle.
     /// So a client that stalls between two calls, or a host that dies while
     /// no call runs, holds its locks at most this long. While a call runs,
-    /// the time starts at the end of the call. 0 closes no idle connection.
+    /// the time starts at the end of the call. The server also closes a
+    /// connection that takes no byte of a reply or of a blob for that time.
+    /// 0 closes no idle connection.
     #[arg(
         long,
         env = "ZOE_IDLE_TIMEOUT",

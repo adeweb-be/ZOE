@@ -24,7 +24,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
 use rustls::server::WebPkiClientVerifier;
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, RootCertStore, SignatureScheme};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 use zoe_wire::tls::{Pinned, Validity, certificates, der};
@@ -148,10 +148,10 @@ impl Tls {
 
     /// Run the handshake of the server on `stream`. Return the TLS stream,
     /// and true when the client may register read-only only.
-    pub(crate) async fn accept(
+    pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
-        stream: TcpStream,
-    ) -> io::Result<(TlsStream<TcpStream>, bool)> {
+        stream: S,
+    ) -> io::Result<(TlsStream<S>, bool)> {
         let stream = self.acceptor.accept(stream).await?;
         let read_only = match &self.access {
             Access::AsAsked => false,
