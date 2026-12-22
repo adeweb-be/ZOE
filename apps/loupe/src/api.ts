@@ -974,6 +974,9 @@ export interface BackupState {
   deltas: number;
   marks: number;
   kept: number;
+  vectors: number;
+  /** The vectors of the dumps that the copy leaves out: an encrypted store holds none. */
+  vectors_left_out: number;
   differences: string[];
   /** The current records that a revert of a pack gave back and the dumps lack. */
   missing: number;
