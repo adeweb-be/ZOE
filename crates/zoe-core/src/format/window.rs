@@ -9,14 +9,15 @@
 //! `pack_window` holds the windows, with the tag 13. The key of the header
 //! of the window of the pack at P is the byte 0, then P. Its payload is 25
 //! bytes: the time of the pack in milliseconds since the Unix epoch, the
-//! pack watermark before the pack (0 when there was none), the state (1
-//! byte: 0 open, 1 reverting) and the close time in milliseconds since the
-//! Unix epoch. The key of a row of the window is the tag of the key space
-//! that the row comes from (1 `records`, 3 `txns`, 9 `text_deltas`, 14
-//! `pack_marks`, 15 `pack_kept`), then P, then the key of the row in its
-//! key space. The payload of a record is the length of the record frame
-//! (`u32`), the record frame, then the frame of its blob record or
-//! nothing. The payload of another row is its frame.
+//! pack watermark that a revert sets (0 for none), the state (1 byte: 0
+//! open, 1 reverting) and the close time in milliseconds since the Unix
+//! epoch. That watermark is the one before the pack, or the tid of a later
+//! raise of the watermark. The key of a row of the window is the tag of the
+//! key space that the row comes from (1 `records`, 3 `txns`, 9
+//! `text_deltas`, 14 `pack_marks`, 15 `pack_kept`), then P, then the key of
+//! the row in its key space. The payload of a record is the length of the
+//! record frame (`u32`), the record frame, then the frame of its blob
+//! record or nothing. The payload of another row is its frame.
 //!
 //! `pack_marks` holds the marks, with the tag 14. Its key is the oid, the
 //! tid, the length of the owner (1 byte, 1 to 255) and the owner (UTF-8).
@@ -73,7 +74,8 @@ pub enum WindowState {
 pub struct WindowHeader {
     /// The time of the pack, in milliseconds since the Unix epoch.
     pub time: u64,
-    /// The pack watermark before the pack, or `Tid::ZERO`.
+    /// The pack watermark that a revert sets, or `Tid::ZERO` for none: the
+    /// watermark before the pack, or the tid of a later raise.
     pub watermark: Tid,
     /// The state of the window.
     pub state: WindowState,

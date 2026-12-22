@@ -839,10 +839,8 @@ plone scenario="zoe" command="start" *args:
     esac
 
 # Run the benchmarks. `just bench` runs the zodbshootout baseline into
-# target/bench/results, `just bench run --quick` runs the quick set,
-# `just bench test` runs the tests of the harness and `just bench gate DIR`
-# compares zoe serve with ZEO cell by cell: parity, read_hot left out
-# (phase 2), and `--python cp314t` counts only that build.
+# target/bench/results, `just bench run --quick` runs the quick set and
+# `just bench test` runs the tests of the harness.
 # `just bench native` runs the phase 3 gate (ADR 0039): zoe serve through
 # the native client against ZEO in alternating batches, in the 30 cells of
 # the gate set. It writes target/bench/native/<started>.json, prints the
@@ -867,21 +865,6 @@ plone scenario="zoe" command="start" *args:
 # server. It writes target/bench/client/<started>.json and prints the
 # rows, and builds `zoe` in release first. `just bench client report FILE`
 # prints the rows of a result and its verdict, and builds nothing.
-# `just bench profile COMMAND` runs the load path profile of
-# bench/shootout/src/shootout/loadpath.py: `terms` times each layer of a
-# load through ZODB on the native client and on ZEO.ClientStorage, on a hit
-# and on a miss of the client cache; `loop` repeats one round for a
-# profiler (`--py-spy FILE` needs the profiling profile of the shell);
-# `frames FILE` prints the time per frame of a py-spy file; `scan FILE`
-# counts the references of the records of a FileStorage. It builds `zoe`
-# in release first. `--reader` gives the connections the reader of ZOE.
-# `just bench profile plone` runs plonebench.loadpath: Plone requests in
-# one Zope thread of the stack zoe-native, on a copy of the small fixture
-# (`--py-spy` samples them, `--native-reader off` keeps ZODB's
-# ObjectReader). `just bench profile oracle` runs plonebench.loadpath
-# --oracle: the reader of ZOE against ZODB's ObjectReader on every current
-# record of the small fixture; it fails when a record does not compare
-# equal.
 # `just bench load` and `just bench saturate` build `zoe` and `zoe-bench`
 # in release, start `zoe serve` on a new store in
 # target/bench/work/zoe-bench, with no `ZOE_*` variable of the caller, run
@@ -983,7 +966,7 @@ plone scenario="zoe" command="start" *args:
 # takes it for each of its runs. A child command of a holder takes it
 # through the open file that ZOE_BENCH_LOCK_FD names, so it does not wait
 # for its parent. The tests,
-# the reports, `gate`, `index` and `publish` take no lock.
+# the reports, `index` and `publish` take no lock.
 [positional-arguments]
 bench *args="run":
     #!/usr/bin/env bash
@@ -1012,29 +995,12 @@ bench *args="run":
             # environment of bench/plone.
             family=plone
             ;;
-        profile)
-            # `just bench profile plone OPTIONS` runs plonebench.loadpath,
-            # and `just bench profile oracle OPTIONS` its comparison of
-            # the readers.
-            if [ "${2:-}" = plone ]; then
-                family=plone
-                shift 2
-                set -- loadpath "$@"
-            elif [ "${2:-}" = oracle ]; then
-                family=plone
-                shift 2
-                set -- loadpath --oracle "$@"
-            else
-                family=shootout
-            fi
-            ;;
         load | saturate | pack) family=zoe-bench ;;
         *) family=shootout ;;
     esac
     case "$family ${1:-} ${2:-}" in
         "shootout run "* | "shootout client run" | "shootout native run" | zoe-bench\ *) lock=true ;;
-        "shootout profile terms" | "shootout profile loop") lock=true ;;
-        "plone prepare "* | "plone run "* | "plone campaign "* | "plone loadpath "*) lock=true ;;
+        "plone prepare "* | "plone run "* | "plone campaign "*) lock=true ;;
         "plone catalog prepare" | "plone catalog replay" | "plone catalog plans") lock=true ;;
         "plone catalog " | "plone catalog run" | "plone catalog -"*) lock=true ;;
         "plone catalog cold" | "plone catalog intersect" | "plone catalog mix") lock=true ;;
@@ -1075,7 +1041,7 @@ _bench-plone *args:
         exec "${plonebench[@]}" pytest -q "${@:-bench/plone/tests}"
     fi
     case "${1:-} ${2:-}" in
-        "prepare "* | "run "* | "campaign "* | "serve "* | "loadpath "* | "catalog prepare" | "catalog replay")
+        "prepare "* | "run "* | "campaign "* | "serve "* | "catalog prepare" | "catalog replay")
             ZOE_BINARY="${ZOE_BINARY:-$(just _zoe release)}"
             export ZOE_BINARY
             ;;
@@ -1089,10 +1055,6 @@ _bench-plone *args:
             export ZOE_BENCH_BINARY
             ;;
     esac
-    if [ "${1:-}" = loadpath ]; then
-        shift
-        exec "${plonebench[@]}" python -m plonebench.loadpath "$@"
-    fi
     if [ "${1:-}" = catalog ]; then
         shift
         exec "${plonebench[@]}" python -m plonebench.catalog "$@"
@@ -1202,8 +1164,8 @@ _bench-zoe-bench command *args:
     PYTHONPATH=bench/common/src exec python3.13 -m benchcommon.zoebench \
         "$zoe_bench" target/bench/work/zoe-bench target/bench/zoe-bench "$@"
 
-# The zodbshootout baseline, the gate, the native gate, the client
-# benchmark, and the results trees of bench/shootout.
+# The zodbshootout baseline, the native gate, the client benchmark, and
+# the results trees of bench/shootout.
 [positional-arguments]
 _bench-shootout *args:
     #!/usr/bin/env bash
@@ -1219,15 +1181,11 @@ _bench-shootout *args:
     shootout=(uv run --locked --project bench/shootout)
     case "${1:-} ${2:-}" in
         "client report" | "native report") ;;
-        run\ * | test\ * | client\ * | native\ * | "profile terms" | "profile loop")
+        run\ * | test\ * | client\ * | native\ *)
             ZOE_BINARY="${ZOE_BINARY:-$(just _zoe release)}"
             export ZOE_BINARY
             ;;
     esac
-    if [ "${1:-}" = profile ]; then
-        shift
-        exec "${shootout[@]}" python -m shootout.loadpath "$@"
-    fi
     if [ "${1:-}" = test ]; then
         shift
         if [ "$#" -eq 0 ]; then
