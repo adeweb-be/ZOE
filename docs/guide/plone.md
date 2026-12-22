@@ -147,7 +147,12 @@ registry.move(site.portal_registry)
 transaction.commit()
 ```
 
-`registry.move_back(site.portal_registry)` and a commit give the records back to the registry, with nothing lost. Move the registry back before you leave ZOE, before you copy the site, and before you delete it.
+`registry.move_back(site.portal_registry)` and a commit give the records back to the registry, with nothing lost. Move the registry back before you leave ZOE, before you install an older `zoedb`, before you copy the site, and before you delete it. A `Data.fs`, a zexp and a copy of the site do not hold the records.
+
+- `move`, `copy_rows` and `reset` need the backend in the process of the script. `move_back`, and each read and write of a moved registry, do not.
+- An undo does not change the moved records. Never undo a `move_back`: each request then raises `Unsupported`, until you undo that undo. After the undo of a move, move the registry again. Do not undo the undo: it loses the writes between the two.
+- `zoe backup` and `zoe restore` keep the moved records. A pack never removes them, also after a delete of the site.
+- For a copy that lost its records, see [Troubleshooting](troubleshooting.md#unsupported-on-each-request-from-the-registry).
 
 ### The catalog backend
 
@@ -182,7 +187,7 @@ Stock Plone writes on a GET of a page with images: the information of each new s
 
 - A transaction that saves objects with an image stages one message in the outbox of the store. The message names the objects. One thread of the cluster, the worker, reads the messages and makes the scales of the allowed sizes of the site, `plone.allowed_sizes`, before the first visitor asks for them. Each Zope process runs a worker, and the one that holds the lease works.
 - A message holds at most 1 MiB: about 9,000 objects whose paths have 100 bytes. An import of more images in one transaction still commits. The message then names the first objects only, and the log of `zoe.plone.scales` gives the number of the others at the level INFO.
-- A scale that the worker did not make yet is made at its first GET, and the store keeps it.
+- A scale that the worker did not make yet is made at its first GET, and the store keeps it. When the store does not take it, the GET still answers, the log of `zoe.plone.scales` gives a warning, and a later GET makes the scale again. A read-only store takes no scale.
 - After an edit of the image, the page names new scales. The URL of an old scale, in a page that a cache kept, still answers for one day.
 - A `DemoStorage` keeps no derivation. There, and on a stock `<zeoclient>`, the scales work as in stock Plone. A fork keeps derivations: it reads the scales of its base and keeps its own.
 
@@ -196,13 +201,13 @@ scales.update_image_scales(site)
 
 It computes the metadata `image_scales` of the catalog again for each object with an image, which writes the annotation that stock Plone needs for these URLs. It reindexes nothing, and commits for each 100 entries of the catalog. After a stop, run it again: it writes only what is left. The log gives the path of each object that it cannot read. A URL that the catalog does not name, such as that of an old image in a kept page, stays 404 until the page renders again.
 
-`zoe.plone.scales.uninstall()` gives the stock scales back in one process that runs. `uninstall(drop=True)` also removes the scales from the store; else the pack removes them with the records of their objects.
+`zoe.plone.scales.uninstall()` gives the stock scales back in one process that runs. `uninstall(drop=True)` also removes the scales from the store; else the pack removes them with the records of their objects. The consumer `zoe.plone.scales` of the outbox stays in the store. When it did not read every message, the store drops it after [`outbox-max-age`](../reference/zope-conf.md), and removes the messages.
 
 ### The versioning backend
 
 With `versioning` in each instance, import the profile `zoe.plone:versioning`, "ZOE versioning", on the site. The tools `portal_repository` and `portal_archivist` of the site then take the versions of an object from the history of its records in the store (ADR 0069). The history view, the compare view, a revert and `@history` of plone.restapi work as with CMFEditions.
 
-- A save writes a mark of the version into the object. The record that the commit writes is the version, so a save of a version writes no other record. Two saves of different fields of one Document at the same time both commit.
+- A save writes a mark of the version into the object. The record that the commit writes is the version, so a save of a version writes no other record. Two saves of different fields of one Document at the same time both commit when the merge policy of the site has the class of the Document on (see [The merge policy](#the-merge-policy)). In shadow mode, one of them retries.
 - A pack keeps the records of each version and of the objects that it owns, such as its blobs. A retrieve after a pack gives the version as it was.
 - The purge policy of `portal_purgepolicy` purges the old versions. A purged version keeps its number. The next pack removes its records.
 - A delete of an object releases the records of its versions: the next pack removes them.
@@ -210,7 +215,7 @@ With `versioning` in each instance, import the profile `zoe.plone:versioning`, "
 - On a site with versions of CMFEditions, the history shows those versions first, then the new ones.
 - An instance that holds a tool in its cache at the import can keep the stock class until the tool leaves its cache. Restart each instance after the import.
 - A new import of the toolset step of the profile of CMFEditions gives the site new stock tools. Import `zoe.plone:versioning` again after it.
-- The import refuses a storage that cannot keep the records of the versions through a pack: a `<zeoclient>` of ZEO and `zoe.zeo.ClientStorage` with `native false`. Use `zoe.Storage` or `zoe.zeo.ClientStorage` with the native client. A `DemoStorage` and a fork are accepted with a warning: their writes never reach the base.
+- The import refuses a storage that cannot keep the records of the versions through a pack: a `<zeoclient>` of ZEO and `zoe.zeo.ClientStorage` with `native false`. Use `zoe.Storage` or `zoe.zeo.ClientStorage` with the native client. A `DemoStorage` and a fork of the test layers are accepted with a warning: their writes never reach the base. A fork folder that `<zoe>` opens gives no warning. A fork keeps no mark of a version, so a pack of the fork can remove an old version.
 
 The import step of `zoe.plone:uninstall` gives the stock tools back. The versions of the backend then do not show in the history. Their records stay in the store until `zoe pack --keep=false`.
 

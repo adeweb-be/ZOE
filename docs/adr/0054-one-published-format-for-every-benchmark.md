@@ -10,7 +10,7 @@ The page shows every result as plain tables, and does not apply the rule of the 
 
 ## Decision
 
-The specification states the result ("Performance and testing harness", "Regression tracking"). `bench/README.md`, "The results repository", gives the layout, the index and the steps of `publish`.
+`bench/README.md`, "The results repository", states the result: the layout, the index and the steps of `publish`.
 
 ### 1. The families
 
@@ -115,7 +115,7 @@ Status: accepted. Card ZOE-300, decision Q14 of the plan of phase 6 (#597). It a
 
 ### Consequences of the amendment
 
-- `bench/README.md` ("The results repository"), `bench/dashboard/README.md` and "Regression tracking" of the specification name the fifth family.
+- `bench/README.md` ("The results repository") and `bench/dashboard/README.md` name the fifth family.
 - The acceptance tests: `bench/shootout/tests/test_publish_catalog.py`, the catalog cases of `bench/shootout/tests/test_dashboard.py`, and `crates/zoe-bench/tests/catalog_document.rs`.
 - A checkout without a catalog document gets the same index as before.
 
@@ -149,7 +149,7 @@ Status: accepted. Card ZOE-409, which asks that `just bench publish` know the re
 
 ### Consequences of the amendment
 
-- `bench/README.md` ("The results repository"), `bench/dashboard/README.md` and "Regression tracking" of the specification name the sixth family.
+- `bench/README.md` ("The results repository") and `bench/dashboard/README.md` name the sixth family.
 - The acceptance test: the case of `quality` and `publish` in `bench/vectors/tests/test_harness.py`.
 - A checkout without a vectors document gets the same index as before.
 

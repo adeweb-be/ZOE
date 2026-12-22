@@ -8,6 +8,9 @@
 //! then tells it. With [`Settings::read_only`], the connection registers
 //! read-only at once.
 //!
+//! [`Connection`] is the connection alone, for a caller that declares its
+//! own extensions, such as the content tools of `zoe mcp`.
+//!
 //! The client runs on a tokio runtime of its own, with two threads. Each
 //! read is a task of that runtime, and the caller waits for its result on
 //! a channel. So the calls are synchronous, as the reads of a folder are,
@@ -159,31 +162,30 @@ impl TlsSettings {
     }
 }
 
-/// A connection to a running server. It writes only in expert mode.
-pub struct Server {
+/// An open connection to a storage of a server, on a tokio runtime of its
+/// own. The drop closes the connection.
+pub struct Connection {
     client: Arc<Client>,
     /// The runtime of the client. The drop shuts it down without a wait.
     runtime: Option<Runtime>,
-    /// The address of the settings.
-    address: String,
-    /// Expert mode. It is off at each connect.
-    pub(crate) expert: AtomicBool,
-    /// The admin port of the server, for the storage of the connection,
-    /// or `None` without the admin address.
-    admin: Option<Admin>,
 }
 
-impl Server {
-    /// Connect to the server of `settings`, and register with its storage:
-    /// read-write first, then read-only when the server refuses with
-    /// `ReadOnlyError`. With `Settings::read_only`, register read-only.
+impl Connection {
+    /// Connect to the server of `settings`, and register with its storage
+    /// with `options`. The client runs on `workers` threads with the name
+    /// `thread`.
     ///
     /// The call fails with `Connect` when the address does not resolve,
     /// when a TLS file does not read, when the server does not answer
     /// within 30 seconds, and when the server refuses the connection, the
     /// handshake or the storage. The message names the file or the reason,
     /// never key material.
-    pub fn connect(settings: &Settings) -> Result<Self> {
+    pub fn open(
+        settings: &Settings,
+        options: Options,
+        thread: &str,
+        workers: usize,
+    ) -> Result<Self> {
         let failed = |message: String| Error::Connect {
             address: settings.address.clone(),
             message,
@@ -200,12 +202,11 @@ impl Server {
                 .map_err(|error| failed(error.to_string()))?;
         }
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(WORKERS)
-            .thread_name("loupe-client")
+            .worker_threads(workers)
+            .thread_name(thread)
             .enable_all()
             .build()
             .map_err(|error| failed(error.to_string()))?;
-        let options = client_options(settings);
         let storage = settings.storage.clone();
         let opened = run(&runtime, async move {
             let runtime = Arc::new(zoe_client::Tokio);
@@ -220,18 +221,72 @@ impl Server {
         })
         .unwrap_or_else(|| Err("the runtime of the client stopped".to_owned()));
         match opened {
-            Ok(client) => Ok(Server {
+            Ok(client) => Ok(Connection {
                 client: Arc::new(client),
                 runtime: Some(runtime),
-                address: settings.address.clone(),
-                expert: AtomicBool::new(false),
-                admin: None,
             }),
             Err(message) => {
                 runtime.shutdown_background();
                 Err(failed(message))
             }
         }
+    }
+
+    /// Return the client of the connection.
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
+    /// Run `call` with the client on the runtime of the connection, and
+    /// wait for its result in this thread. Return `None` when the runtime
+    /// drops the task.
+    pub fn call<T, F>(&self, call: impl FnOnce(Arc<Client>) -> F) -> Option<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = T> + Send + 'static,
+    {
+        run(self.runtime.as_ref()?, call(Arc::clone(&self.client)))
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.client.disconnect();
+        // A shutdown without a wait never blocks, so a drop in a task of
+        // another runtime is safe.
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+/// A connection to a running server. It writes only in expert mode.
+pub struct Server {
+    connection: Connection,
+    /// The address of the settings.
+    address: String,
+    /// Expert mode. It is off at each connect.
+    pub(crate) expert: AtomicBool,
+    /// The admin port of the server, for the storage of the connection,
+    /// or `None` without the admin address.
+    admin: Option<Admin>,
+}
+
+impl Server {
+    /// Connect to the server of `settings`, and register with its storage:
+    /// read-write first, then read-only when the server refuses with
+    /// `ReadOnlyError`. With `Settings::read_only`, register read-only.
+    ///
+    /// The call fails with `Connect` as [`Connection::open`] does.
+    pub fn connect(settings: &Settings) -> Result<Self> {
+        let options = client_options(settings);
+        let connection = Connection::open(settings, options, "loupe-client", WORKERS)?;
+        Ok(Server {
+            connection,
+            address: settings.address.clone(),
+            expert: AtomicBool::new(false),
+            admin: None,
+        })
     }
 
     /// Return the address of the settings of the connection.
@@ -279,7 +334,13 @@ impl Server {
     /// its marker. A server that did not accept the extension `kv` has no
     /// queue, and gets no call.
     pub(crate) fn reindex_queue(&self) -> Result<Option<ReindexQueue>> {
-        if !self.client.extensions().iter().any(|name| name == KV) {
+        if !self
+            .connection
+            .client
+            .extensions()
+            .iter()
+            .any(|name| name == KV)
+        {
             return Ok(None);
         }
         let marker = self
@@ -305,31 +366,31 @@ impl Server {
     /// read-write register, for a read-only client certificate or a
     /// read-only store.
     pub fn read_only(&self) -> bool {
-        self.client.read_only()
+        self.connection.client.read_only()
     }
 
     /// Tell if the server is `zoe serve`: it accepted the extension that
     /// the connection declares. Loupe only reads a classic ZEO server.
     pub fn is_zoe(&self) -> bool {
-        !self.client.extensions().is_empty()
+        !self.connection.client.extensions().is_empty()
     }
 
     /// Tell if the connection is open.
     pub fn is_connected(&self) -> bool {
-        self.client.is_connected()
+        self.connection.client.is_connected()
     }
 
     /// Close the connection. Each read that waits, and each later read,
     /// fails with `Disconnected`.
     pub fn disconnect(&self) {
-        self.client.disconnect();
+        self.connection.client.disconnect();
     }
 
     /// Return a future that ends when the connection closes: the server
     /// went away, or [`Server::disconnect`] closed it. Any runtime can poll
     /// it.
     pub fn closed(&self) -> impl Future<Output = ()> + Send + 'static {
-        let client = Arc::clone(&self.client);
+        let client = Arc::clone(&self.connection.client);
         async move { client.closed().await }
     }
 
@@ -340,10 +401,9 @@ impl Server {
         T: Send + 'static,
         F: Future<Output = std::result::Result<T, ClientError>> + Send + 'static,
     {
-        let Some(runtime) = &self.runtime else {
-            return Err(ClientError::Disconnected);
-        };
-        run(runtime, call(Arc::clone(&self.client))).unwrap_or(Err(ClientError::Disconnected))
+        self.connection
+            .call(call)
+            .unwrap_or(Err(ClientError::Disconnected))
     }
 
     /// Return the error of Loupe for the error `error` of the client.
@@ -615,17 +675,6 @@ impl Server {
             Ok(Some(Growth { tid, bytes }))
         })
         .map_err(|error| self.failure(error))
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.client.disconnect();
-        // A shutdown without a wait never blocks, so a drop in a task of
-        // another runtime is safe.
-        if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_background();
-        }
     }
 }
 

@@ -17,8 +17,9 @@ listen = "127.0.0.1:8100"
 # without a password. Put it on a private address, never on a public one.
 admin-listen = "127.0.0.1:8101"
 
-# The stop on SIGTERM ends at this timeout. TimeoutStopSec of the systemd
-# unit and stopwaitsecs of the supervisor program are above it.
+# The longest wait of a stop on SIGTERM for the calls and the connections.
+# The stores close after it. TimeoutStopSec of the systemd unit and
+# stopwaitsecs of the supervisor program are above it.
 shutdown-timeout = "30s"
 
 # One JSON object for each log line on stderr.

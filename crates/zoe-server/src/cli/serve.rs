@@ -14,8 +14,10 @@
 //! accepts connections, so a port of 0 gives a free port. With
 //! `--admin-listen`, it writes the line `admin <address>` before it, and
 //! with `--mcp-listen` the line `mcp <address>`, after the line `admin`.
-//! The logs go to stderr. SIGTERM or SIGINT stops the server within `--shutdown-timeout`:
-//! the command closes the connections and the stores, and exits with 0.
+//! The logs go to stderr. SIGTERM or SIGINT stops the server: the command
+//! closes the connections and the stores, and exits with 0.
+//! `--shutdown-timeout` bounds its wait for the calls and the connections.
+//! The stores close after it.
 //! The command handles both signals before it creates anything on disk. A
 //! signal during the start stops the server when the start ends, so a
 //! store that the start creates is complete and closes cleanly.
@@ -457,14 +459,15 @@ pub(super) struct ServeArgs {
     )]
     max_frame_size: Option<u32>,
 
-    /// The longest time that a stop on SIGTERM or SIGINT takes, in whole
-    /// seconds, such as 30, 30s or 1m. The server stops accepting
-    /// connections, commits each tpc_finish that it received and sends its
-    /// reply, aborts the other transactions, closes each connection and
-    /// closes the stores. Near the end of the time, it closes the
-    /// connections that remain at once. When a call still runs at the end,
-    /// such as a running pack, the store of that session does not close
-    /// cleanly, and the other stores close. The command exits with 0.
+    /// The longest wait of a stop on SIGTERM or SIGINT for the calls and
+    /// the connections, in whole seconds, such as 30, 30s or 1m. The
+    /// stores close after it. The server stops accepting connections,
+    /// commits each tpc_finish that it received and sends its reply,
+    /// aborts the other transactions and closes each connection. Near the
+    /// end of the time, it closes the connections that remain at once.
+    /// When a call still runs at the end, such as a running pack, the
+    /// store of that session does not close cleanly, and the other stores
+    /// close. The command exits with 0.
     #[arg(
         long,
         env = "ZOE_SHUTDOWN_TIMEOUT",
