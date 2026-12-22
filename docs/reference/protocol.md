@@ -133,7 +133,7 @@ A consumer reads, does its work, then acknowledges the tid of the last message t
 
 ### `marks`
 
-The extension `marks` marks a revision `(oid, tid)` for an owner, so that no pack removes it (ADR 0066, section 7). A pack that would remove a marked revision moves it into the kept revisions, where `loadSerial` and `sendBlob` still give it. No other call sees a kept revision. An owner is a str of 1 to 255 bytes of UTF-8.
+The extension `marks` marks a revision `(oid, tid)` for an owner, so that no pack removes it (ADR 0066, section 7). A pack that would remove a marked revision moves it into the kept revisions, where `loadSerial` and `sendBlob` still give it, and `history` lists it. No other call sees a kept revision. An owner is a str of 1 to 255 bytes of UTF-8.
 
 - `keepRevision(oid, tid, owner, id)` has no reply. It stages a mark of `owner` on the revision of `oid` at `tid` into the open transaction `id`, in the lane of the transaction, as `storea` does. `tid` is 8 bytes, or nil for the record that the transaction stores for `oid`. The mark commits or aborts with the transaction. It takes no lock and never conflicts.
 - `releaseRevision(oid, tid, owner, id)` has no reply. It stages the removal of the mark. A removal of a mark that is not there does nothing, and the next pack removes a kept revision that no mark names.
