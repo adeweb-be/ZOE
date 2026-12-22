@@ -40,7 +40,7 @@ Then apply the directory in a namespace:
 
 The probes use the admin port. It has no authentication: a pod that reaches it can drain the server and read the feed of the commits (see [The admin port](../docs/guide/monitoring.md#the-admin-port)). The startup probe waits for `/healthz` while the stores open: an open can take long, for example when it rebuilds the free-space map after a stop that was not clean, and `/healthz` gives 503 until the end of the open. The liveness probe on `/healthz` starts after it. The readiness probe on `/readyz` keeps clients away until the stores are ready, and from SIGTERM on.
 
-On SIGTERM, the server completes the `tpc_finish` calls that it received, aborts the other transactions and closes the stores, in at most `shutdown-timeout` (30 seconds). `terminationGracePeriodSeconds` is 45, above it. If you change `shutdown-timeout` in the ConfigMap, keep the grace period above it.
+On SIGTERM, the server completes the `tpc_finish` calls that it received, aborts the other transactions and closes the stores. `shutdown-timeout` (30 seconds) bounds its wait for the calls and the connections, not the close of the stores after it. `terminationGracePeriodSeconds` is 45, above it. If you change `shutdown-timeout` in the ConfigMap, keep the grace period above it.
 
 The PodDisruptionBudget stops a node drain from evicting the server, because one replica means that an eviction stops all writes. Move the pod in a manual window: delete it, and the StatefulSet starts it again.
 
