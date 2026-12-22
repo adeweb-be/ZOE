@@ -91,17 +91,12 @@ impl<S: Deref<Target = Store>> Txn<S> {
     /// locks.
     pub(super) fn split_plan(&self, rules: &Rules<'_>, stored_bytes: u64) -> Result<Plan> {
         let source = TxnSource::new(self);
-        match self.plan_with(&source, rules, stored_bytes) {
-            Ok(mut plan) => {
-                plan.locked = source.locked.into_inner();
-                Ok(plan)
-            }
-            Err(error) => {
-                // A plan that fails gives its locks back.
-                source.release_from(0);
-                Err(error)
-            }
-        }
+        // A plan that fails gives its locks back.
+        let locks = source.guard();
+        let mut plan = self.plan_with(&source, rules, stored_bytes)?;
+        locks.keep();
+        plan.locked = source.locked.into_inner();
+        Ok(plan)
     }
 
     /// Makes the plan of `split_plan` with the records of `source`.
@@ -181,7 +176,8 @@ impl<S: Deref<Target = Store>> Txn<S> {
                 continue;
             }
             source.shadow.set(node_mode == Mode::Shadow);
-            let kept = source.locked.borrow().len();
+            // Only a group that the vote stages keeps its locks.
+            let locks = source.guard();
             match split::written_node(source, oid)? {
                 Split::Merged { rule, records } => {
                     let group_mode = records.iter().fold(node_mode, |all, record| {
@@ -190,11 +186,9 @@ impl<S: Deref<Target = Store>> Txn<S> {
                     if group_mode == Mode::Off
                         || records.iter().any(|record| claimed.contains(&record.oid))
                     {
-                        source.release_from(kept);
                         continue;
                     }
                     if group_mode == Mode::Shadow {
-                        source.release_from(kept);
                         for record in records
                             .iter()
                             .filter(|record| record.read != record.current)
@@ -213,9 +207,9 @@ impl<S: Deref<Target = Store>> Txn<S> {
                     let Some(size) = records.iter().try_fold(plan.stored_bytes, |size, record| {
                         self.merged_size(record.oid, &record.pickle, size)
                     }) else {
-                        source.release_from(kept);
                         continue;
                     };
+                    locks.keep();
                     plan.stored_bytes = size;
                     for record in records {
                         claimed.insert(record.oid);
@@ -240,7 +234,6 @@ impl<S: Deref<Target = Store>> Txn<S> {
                     oid,
                     class,
                 } => {
-                    source.release_from(kept);
                     // The refusal names the stale record of its range, the
                     // record that the vote reports as in conflict.
                     let Some(&(read, current)) = serials.get(&oid) else {
@@ -269,7 +262,6 @@ impl<S: Deref<Target = Store>> Txn<S> {
                     return Ok(plan);
                 }
                 Split::Undecided(why) => {
-                    source.release_from(kept);
                     // A lock of a bucket of the other side that is not
                     // free gives an entry of rule 3 on the node. The vote
                     // goes on as without the rule.
@@ -281,7 +273,7 @@ impl<S: Deref<Target = Store>> Txn<S> {
                             .push(undecided(oid, &class, 3, why, read, current, rules));
                     }
                 }
-                Split::Passed => source.release_from(kept),
+                Split::Passed => {}
             }
         }
         source.shadow.set(false);
