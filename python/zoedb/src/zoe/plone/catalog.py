@@ -442,7 +442,7 @@ def _text_index_held():
     # A closed database has no storage: no catalog of it is open.
     if db is None or getattr(db, "_mvcc_storage", None) is None:
         return None
-    for catalog in _catalogs(db):
+    for catalog in _catalogs(db, hidden=True):
         for index in catalog.indexes.values():
             if _class_of(index) == _TEXT:
                 return f"the oid {catalog._p_oid.hex()}"
@@ -556,9 +556,11 @@ def _write_keys(db, oids, keep):
         connection.close()
 
 
-def _catalogs(db):
+def _catalogs(db, hidden=False):
     """Yield the `Catalog` objects of the sites of the root database `db`
-    and of its mounted databases that `zoe.plone._sites` finds."""
+    and of its mounted databases that `zoe.plone._sites` finds. With
+    `hidden`, yield also each registered catalog whose site does not
+    load."""
     from Acquisition import aq_base
     from Products.CMFCore.interfaces import ISiteRoot
 
@@ -566,7 +568,8 @@ def _catalogs(db):
     connection = db.open(transaction_manager=manager)
     try:
         seen = set()
-        for obj in candidates(connection.root()["Application"]):
+        unreached = {} if hidden else None
+        for obj in candidates(connection.root()["Application"], unreached=unreached):
             if not ISiteRoot.providedBy(aq_base(obj)):
                 continue
             catalog = catalog_of(obj)
@@ -578,6 +581,10 @@ def _catalogs(db):
                 continue
             seen.add(place)
             yield catalog
+        for name, oid in unreached or ():
+            catalog = load_catalog(connection.get_connection(name), oid)
+            if catalog is not None:
+                yield catalog
     finally:
         manager.abort()
         connection.close()
