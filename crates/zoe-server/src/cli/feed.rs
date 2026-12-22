@@ -16,11 +16,11 @@
 //! the tid of the last line that it printed with
 //! `POST /admin/acknowledge`, at most once a second (`ACK_EVERY`) and at
 //! the end of each stream. An acknowledgement that the server refuses
-//! with 400, 404 or 410 ends the command with 1. One that does not
+//! with 400, 403, 404 or 410 ends the command with 1. One that does not
 //! connect is sent again with the next one.
 //!
-//! A reply 400, 404 or 410 ends the command with 1, and its message names
-//! the error and its keys. A reader that closes stdout ends the command
+//! A reply 400, 403, 404 or 410 ends the command with 1, and its message
+//! names the error and its keys. A reader that closes stdout ends the command
 //! with 0.
 //!
 //! The console script of the wheel has no feed: its extension is built
@@ -159,8 +159,8 @@ pub(super) mod client {
             }
         }
 
-        /// Acknowledge `tid`. A refusal 400, 404 or 410 fails; any other
-        /// failure leaves the tid for the next call.
+        /// Acknowledge `tid`. A final refusal fails; any other failure
+        /// leaves the tid for the next call.
         fn send(&mut self, admin: &str, tid: Tid) -> Result<(), Failure> {
             self.sent = Some(Instant::now());
             match send(admin, "POST", &format!("{}&tid={}", self.path, tid.repr())) {
@@ -168,7 +168,9 @@ pub(super) mod client {
                     self.acked = Some(tid);
                     Ok(())
                 }
-                Called::Refused(400 | 404 | 410, message) => Err(Failure::Message(message)),
+                Called::Refused(status, message) if is_final(status) => {
+                    Err(Failure::Message(message))
+                }
                 Called::Refused(..) | Called::Failed(_) => Ok(()),
             }
         }
@@ -224,6 +226,14 @@ pub(super) mod client {
         )
     }
 
+    /// Tell if a reply with `status` refuses the request for good: a bad
+    /// request, a request that the port forbids, an unknown storage or
+    /// consumer, or a position that a pack removed. The same request gets
+    /// the same reply again.
+    fn is_final(status: u16) -> bool {
+        matches!(status, 400 | 403 | 404 | 410)
+    }
+
     /// What a request for `/feed` gives.
     enum Asked {
         /// The last tid that the hub published when the stream started,
@@ -257,7 +267,7 @@ pub(super) mod client {
                     Err(_) => Asked::Failed,
                 }
             }
-            status @ (400 | 404 | 410) => Asked::Refused(status, refusal(status, &reply.refusal())),
+            status if is_final(status) => Asked::Refused(status, refusal(status, &reply.refusal())),
             _ => Asked::Failed,
         }
     }

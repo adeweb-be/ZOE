@@ -207,6 +207,7 @@ fn backup_to_json(check: &BackupCheck) -> Value {
         "vectors": restored.vectors,
         "vectors_left_out": restored.vectors_left_out,
         "differences": check.differences,
+        "missing": check.missing,
     })
 }
 
@@ -250,6 +251,14 @@ fn write_backup_text(
     writeln!(out, "Differences: {}", check.differences.len())?;
     for difference in &check.differences {
         writeln!(out, "  {difference}")?;
+    }
+    if check.missing > 0 {
+        writeln!(
+            out,
+            "Current records that the dumps lack: {}. A revert of a pack gave them back, and the \
+             chain is incomplete: write a new full dump into a new directory",
+            check.missing
+        )?;
     }
     Ok(())
 }
@@ -766,6 +775,7 @@ mod tests {
                 last_tid: Tid(0x10),
             },
             differences: vec!["the store lacks transaction 0x0000000000000010".to_owned()],
+            missing: 0,
         }
     }
 
@@ -797,6 +807,28 @@ mod tests {
         assert_eq!(json["last_tid"], 16);
         assert_eq!(json["dumps"], 2);
         assert_eq!(json["differences"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn the_comparison_of_an_incomplete_chain_counts_the_records_that_it_lacks() {
+        let report = |missing| {
+            let check = BackupCheck {
+                differences: Vec::new(),
+                missing,
+                ..backup_check()
+            };
+            let mut out = Vec::new();
+            write_backup_text(&mut out, Path::new("store"), Path::new("dumps"), &check).unwrap();
+            assert_eq!(backup_to_json(&check)["missing"], missing);
+            String::from_utf8(out).unwrap()
+        };
+        let text = report(3);
+        assert!(
+            text.contains("Differences: 0\nCurrent records that the dumps lack: 3. "),
+            "{text}"
+        );
+        assert!(text.contains("the chain is incomplete"), "{text}");
+        assert!(report(0).ends_with("Differences: 0\n"));
     }
 
     #[test]

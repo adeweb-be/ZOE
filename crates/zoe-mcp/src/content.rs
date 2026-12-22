@@ -112,6 +112,11 @@ const FAILED: &str = "zoe.plone.indexing.failed:";
 /// The most keys of the indexing queue of a call.
 const QUEUE_BOUND: usize = 10_000;
 
+/// The most rows below the operations of the indexing queue that a ranked
+/// plan leaves out. Each one takes one msgpack value of the plan, and the
+/// server refuses a frame of more than 100,000 values.
+const EXCLUDED_BOUND: usize = 10_000;
+
 /// The most reads of the indexing queue of a call, and the pause before the
 /// second one. Each later pause is twice the one before it, so a call waits
 /// 15 ms at most. A store shows a commit to a scan just before the server
@@ -596,18 +601,20 @@ impl Call<'_> {
             return Err(Fault::from(NO_POLICY));
         }
         let index = text_index(policy.as_ref());
-        let mut clauses = self.principal_clauses();
-        clauses.extend(filters.iter().map(|(_, clause)| clause.clone()));
+        let mut scope = self.principal_clauses();
+        scope.extend(filters.iter().map(|(_, clause)| clause.clone()));
+        let mut ranking = Vec::new();
         if mode != Mode::Vector {
-            clauses.push(text_clause(&index, &words));
+            ranking.push(text_clause(&index, &words));
         }
         if mode != Mode::Bm25 {
-            clauses.push(vector_clause(Some(&query), None, mode));
+            ranking.push(vector_clause(Some(&query), None, mode));
         }
         let names: Vec<&str> = filters.iter().map(|(name, _)| name.as_str()).collect();
         let ranked = Ranked {
             at: &at,
-            clauses,
+            scope,
+            ranking,
             mode,
             k,
             filters: &names,
@@ -634,13 +641,13 @@ impl Call<'_> {
             return Err(self.missing(&at, &path));
         };
         let index = text_index(policy.as_ref());
-        let mut clauses = self.principal_clauses();
-        clauses.extend(filters.iter().map(|(_, clause)| clause.clone()));
-        clauses.push(vector_clause(None, Some(seed.rid), Mode::Vector));
+        let mut scope = self.principal_clauses();
+        scope.extend(filters.iter().map(|(_, clause)| clause.clone()));
         let names: Vec<&str> = filters.iter().map(|(name, _)| name.as_str()).collect();
         let ranked = Ranked {
             at: &at,
-            clauses,
+            scope,
+            ranking: vec![vector_clause(None, Some(seed.rid), Mode::Vector)],
             mode: Mode::Vector,
             k,
             filters: &names,
@@ -659,7 +666,9 @@ impl Call<'_> {
         // The check at the last tid can drop rows, so a call as of an older
         // tid asks for twice its page.
         let rows = if at.older() { 2 * ranked.k } else { ranked.k };
-        let plan = Plan::first(ranked.clauses.clone(), rows);
+        let mut clauses = self.unqueued(ranked)?;
+        clauses.extend(ranked.ranking.iter().cloned());
+        let plan = Plan::first(clauses, rows);
         let (reply, rows) = self.rows(at, &plan, &RESULT_COLUMNS, ranked.filters)?;
         let mut mode = ranked.mode;
         let mut degraded = None;
@@ -677,16 +686,8 @@ impl Call<'_> {
         rows.truncate(k);
         let count = if at.older() {
             Value::Null
-        } else if at.queue.is_empty() {
-            reply.actual.map_or(Value::Null, Value::from)
         } else {
-            let all = Plan {
-                b_size: None,
-                rn: MAX_ROWS,
-                ..Plan::first(without_passages(&ranked.clauses), 0)
-            };
-            let (_, every) = self.rows(at, &all, &[], ranked.filters)?;
-            json!(every.iter().filter(|r| !at.queued(&r.path)).count())
+            reply.actual.map_or(Value::Null, Value::from)
         };
         let mut results = Vec::with_capacity(rows.len());
         for row in &rows {
@@ -721,6 +722,43 @@ impl Call<'_> {
         }
         out.insert("results".to_owned(), Value::Array(results));
         Ok(Value::Object(out))
+    }
+
+    /// Return the clauses of the scope of `ranked` and, when a row of the
+    /// scope waits in the indexing queue, a clause that leaves these rows
+    /// out. So the ranking, the counts and the page of the reply do not
+    /// depend on a queued row.
+    ///
+    /// The clause names the rows by their UID. A queued row without a UID,
+    /// or more than `EXCLUDED_BOUND` queued rows, fail the call with the
+    /// error of a queue that is behind.
+    fn unqueued(&self, ranked: &Ranked<'_>) -> Result<Vec<Mp>, Fault> {
+        let at = ranked.at;
+        let mut clauses = ranked.scope.clone();
+        if at.queue.is_empty() {
+            return Ok(clauses);
+        }
+        let paths: BTreeSet<&str> = at.queue.iter().map(String::as_str).collect();
+        let paths: Vec<&str> = paths.into_iter().collect();
+        clauses.push(path_clause(&paths, -1));
+        // One row more than the bound tells that the bound is passed.
+        let most = i64::try_from(EXCLUDED_BOUND + 1).unwrap_or(i64::MAX);
+        let plan = Plan::first(clauses.clone(), most);
+        clauses.pop();
+        let (reply, rows) = self.rows(at, &plan, &[UID], ranked.filters)?;
+        if reply.rids.len() > EXCLUDED_BOUND {
+            return Err(Fault::from(QUEUE_BEHIND));
+        }
+        let uids: Vec<String> = rows
+            .iter()
+            .filter(|row| at.queued(&row.path))
+            .map(|row| row.text(0))
+            .collect::<Option<_>>()
+            .ok_or(QUEUE_BEHIND)?;
+        if !uids.is_empty() {
+            clauses.push(except_clause(UID, &uids));
+        }
+        Ok(clauses)
     }
 
     /// The passage of the live text of `row` that holds the most distinct
@@ -858,7 +896,7 @@ impl Call<'_> {
         let folder = path.trim_end_matches('/');
         let folder = if folder.is_empty() { "/" } else { folder };
         let mut clauses = self.principal_clauses();
-        clauses.push(path_clause(folder, 1));
+        clauses.push(path_clause(&[folder], 1));
         let listing = |order: Option<(Oid, String)>| Plan {
             order,
             b_size: None,
@@ -940,7 +978,7 @@ impl Call<'_> {
             return Ok(None);
         };
         let mut clauses = self.principal_clauses();
-        clauses.push(path_clause(parent, 1));
+        clauses.push(path_clause(&[parent], 1));
         clauses.push(keys_clause(ID, &[id]));
         let plan = Plan::first(clauses, 2);
         let (_, rows) = self.rows(at, &plan, columns, &[])?;
@@ -958,7 +996,7 @@ impl Call<'_> {
             let plan = Plan {
                 b_size: None,
                 rn: 0,
-                ..Plan::first(vec![path_clause(parent, 1), keys_clause(ID, &[id])], 0)
+                ..Plan::first(vec![path_clause(&[parent], 1), keys_clause(ID, &[id])], 0)
             };
             self.ask(at, &plan.value(None), &[], false)
                 .is_ok_and(|reply| !reply.rids.is_empty())
@@ -1273,7 +1311,10 @@ impl Call<'_> {
 /// A ranked plan of `search` or `similar`, and what its results need.
 struct Ranked<'a> {
     at: &'a At,
-    clauses: Vec<Mp>,
+    /// The clauses of the principal and of the filters.
+    scope: Vec<Mp>,
+    /// The text clause and the vector clause.
+    ranking: Vec<Mp>,
     mode: Mode,
     k: i64,
     filters: &'a [&'a str],
@@ -1342,25 +1383,6 @@ fn passage_of(item: &Mp) -> Option<Passage> {
         end: usize::try_from(end.as_u64()?).ok()?,
         text: text.as_str()?.to_owned(),
     })
-}
-
-/// Return `clauses` with a vector clause that asks for no passage.
-fn without_passages(clauses: &[Mp]) -> Vec<Mp> {
-    clauses
-        .iter()
-        .map(|clause| match clause {
-            Mp::Map(items) if get(clause, "k").and_then(Mp::as_str) == Some("e") => Mp::Map(
-                items
-                    .iter()
-                    .map(|(k, v)| match k.as_str() {
-                        Some("ps") => (k.clone(), Mp::from(0)),
-                        _ => (k.clone(), v.clone()),
-                    })
-                    .collect(),
-            ),
-            other => other.clone(),
-        })
-        .collect()
 }
 
 /// Tell if `plan` holds a vector clause.
@@ -1455,7 +1477,7 @@ impl<'a> Args<'a> {
                 if !path.starts_with('/') {
                     return Err(Fault::from("the filter path starts with /"));
                 }
-                clauses.push((name.clone(), path_clause(path, -1)));
+                clauses.push((name.clone(), path_clause(&[path.as_str()], -1)));
                 continue;
             }
             let values: Vec<&str> = match value {
@@ -1561,12 +1583,28 @@ pub(crate) fn keys_clause(index: &str, values: &[&str]) -> Mp {
     ])
 }
 
-/// The clause `p` of `path` on `path` at the depth `depth`.
-fn path_clause(path: &str, depth: i64) -> Mp {
+/// The clause `v` of every row but those with a value of `values` on
+/// `index`. It keeps a row without a value when a row of the catalog has a
+/// value of `values`. Else it gives only the rows with a value, as
+/// ZCatalog does. So take `values` from rows of the same tid.
+fn except_clause(index: &str, values: &[String]) -> Mp {
+    map(vec![
+        ("k", s("v")),
+        ("i", s(index)),
+        ("q", Mp::Array(vec![])),
+        ("and", Mp::Boolean(false)),
+        ("r", Mp::Nil),
+        ("not", strs(values)),
+    ])
+}
+
+/// The clause `p` of `paths` on `path`, any of them, at the depth `depth`.
+fn path_clause(paths: &[&str], depth: i64) -> Mp {
+    let paths = paths.iter().map(|path| Mp::Array(vec![s(path), Mp::Nil]));
     map(vec![
         ("k", s("p")),
         ("i", s(PATH)),
-        ("q", Mp::Array(vec![Mp::Array(vec![s(path), Mp::Nil])])),
+        ("q", Mp::Array(paths.collect())),
         ("lv", Mp::from(0)),
         ("and", Mp::Boolean(false)),
         ("d", Mp::from(depth)),
@@ -1693,7 +1731,7 @@ fn map(items: Vec<(&str, Mp)>) -> Mp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{CATALOG, FAILED, PAGE, PAGE_UID, Site, WAITING};
+    use crate::testing::{CATALOG, Doc, FAILED, PAGE, PAGE_UID, Site, WAITING};
 
     /// Call the tool `tool` with `arguments` on `site` as `principal`.
     fn call(site: &Site, principal: &Principal, tool: &str, arguments: Value) -> Answer {
@@ -1862,6 +1900,195 @@ mod tests {
         });
         let found = call(&site, &who, SEARCH, older).result.unwrap();
         assert_eq!(found["results"], json!([]));
+    }
+
+    /// A row at `path` with the rid `rid`. Its UID is its path.
+    fn doc(path: &str, rid: i32, embedded: bool) -> Doc {
+        Doc {
+            path: path.to_owned(),
+            uid: Some(path.to_owned()),
+            rid,
+            embedded,
+        }
+    }
+
+    /// A site with a policy of the vectors and the rows `/box`,
+    /// `/box/draft`, the document and `/memo`, in the order of each
+    /// ranking. Only `/box/draft` has no vector.
+    fn library(name: &str) -> Site {
+        let site = Site::new(name);
+        let mut state = site.state();
+        state.policy = true;
+        state.docs.insert(0, doc("/box", 1, true));
+        state.docs.insert(1, doc("/box/draft", 2, false));
+        state.docs.push(doc("/memo", 3, true));
+        drop(state);
+        site
+    }
+
+    /// Commit the operation of `path` in the queue of `site`.
+    fn put_path(site: &Site, path: &str) {
+        let mut state = site.state();
+        state.put_path(path);
+        state.publish();
+    }
+
+    /// The calls of the ranked tools: `search` in each mode, and `similar`
+    /// to the document. Each one takes the arguments of `more` too.
+    fn ranked_calls(more: &Value) -> Vec<(&'static str, Value)> {
+        let mut calls = vec![(SIMILAR, json!({"path": PAGE}))];
+        for mode in ["bm25", "vector", "hybrid"] {
+            calls.push((SEARCH, json!({"query": "budget", "mode": mode})));
+        }
+        for (_, arguments) in &mut calls {
+            let more = more.as_object().unwrap().clone();
+            arguments.as_object_mut().unwrap().extend(more);
+        }
+        calls
+    }
+
+    /// The results of the ranked tools on `site` with the arguments of
+    /// `more`, in the order of `ranked_calls`.
+    fn ranked(site: &Site, more: &Value) -> Vec<Result<Value, String>> {
+        let who = Principal::anonymous();
+        ranked_calls(more)
+            .into_iter()
+            .map(|(tool, arguments)| call(site, &who, tool, arguments).result)
+            .collect()
+    }
+
+    /// The `count`, the `pending` and the paths of each result of `ranked`.
+    fn seen(site: &Site, more: &Value) -> Vec<(Value, Value, Vec<String>)> {
+        ranked(site, more)
+            .into_iter()
+            .map(|found| {
+                let found = found.unwrap();
+                let results = found["results"].as_array().unwrap();
+                let paths = results
+                    .iter()
+                    .map(|r| r["path"].as_str().unwrap().to_owned());
+                (
+                    found["count"].clone(),
+                    found["pending"].clone(),
+                    paths.collect(),
+                )
+            })
+            .collect()
+    }
+
+    /// What `seen` gives for `similar`, `bm25`, `vector` and `hybrid`: the
+    /// `count`, the `pending` and the paths. The mode `bm25` has no
+    /// `pending`.
+    fn expected(rows: [(u64, u64, &[&str]); 4]) -> Vec<(Value, Value, Vec<String>)> {
+        rows.into_iter()
+            .enumerate()
+            .map(|(i, (count, pending, paths))| {
+                let pending = if i == 1 { Value::Null } else { json!(pending) };
+                let paths = paths.iter().map(|p| (*p).to_owned()).collect();
+                (json!(count), pending, paths)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_queued_row_is_in_no_count_and_in_no_pending() {
+        let site = library("queued-counts");
+        let all = json!({});
+        let one = json!({"filters": {"path": "/box/draft"}});
+        let every: &[&str] = &["/box", "/box/draft", PAGE, "/memo"];
+        let vectors: &[&str] = &["/box", PAGE, "/memo"];
+        let near: &[&str] = &["/box", "/memo"];
+        let draft: &[&str] = &["/box/draft"];
+        assert_eq!(
+            seen(&site, &all),
+            expected([(2, 1, near), (4, 0, every), (3, 1, vectors), (4, 1, every)])
+        );
+        assert_eq!(
+            seen(&site, &one),
+            expected([(0, 1, &[]), (1, 0, draft), (0, 1, &[]), (1, 1, draft)])
+        );
+        put_path(&site, "/box/draft");
+        assert_eq!(
+            seen(&site, &all),
+            expected([
+                (2, 0, near),
+                (3, 0, vectors),
+                (3, 0, vectors),
+                (3, 0, vectors)
+            ])
+        );
+        assert_eq!(seen(&site, &one), expected([(0, 0, &[]); 4]));
+    }
+
+    #[test]
+    fn a_queued_row_takes_no_place_of_a_page() {
+        let site = library("queued-page");
+        let first = json!({"k": 1});
+        let folder: &[&str] = &["/box"];
+        assert_eq!(
+            seen(&site, &first),
+            expected([
+                (2, 1, folder),
+                (4, 0, folder),
+                (3, 1, folder),
+                (4, 1, folder)
+            ])
+        );
+        // The operation of the folder hides the row below it too.
+        put_path(&site, "/box");
+        let page: &[&str] = &[PAGE];
+        assert_eq!(
+            seen(&site, &first),
+            expected([(1, 0, &["/memo"]), (2, 0, page), (2, 0, page), (2, 0, page)])
+        );
+    }
+
+    #[test]
+    fn a_queue_with_no_row_of_the_call_changes_no_reply() {
+        let site = library("queue-apart");
+        for (path, more) in [
+            ("/other", json!({})),
+            ("/box", json!({"filters": {"path": "/memo"}})),
+        ] {
+            put_path(&site, path);
+            let with = ranked(&site, &more);
+            site.state().restore();
+            assert!(with.iter().all(Result::is_ok), "{path}: {with:?}");
+            assert_eq!(with, ranked(&site, &more), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_queued_row_without_a_uid_fails_the_call() {
+        let site = library("no-uid");
+        site.state().docs[0].uid = None;
+        // A row without a UID stays while another row waits in the queue.
+        put_path(&site, "/box/draft");
+        for (_, _, paths) in seen(&site, &json!({})) {
+            assert_eq!(paths[0], "/box");
+        }
+        put_path(&site, "/box");
+        for found in ranked(&site, &json!({})) {
+            assert_eq!(found, Err(QUEUE_BEHIND.to_owned()));
+        }
+    }
+
+    #[test]
+    fn more_queued_rows_than_a_plan_leaves_out_fail_the_call() {
+        let site = library("many-rows");
+        let below = i32::try_from(EXCLUDED_BOUND).unwrap() - 2;
+        let more = (0..below).map(|n| doc(&format!("/box/{n}"), 10 + n, true));
+        site.state().docs.extend(more);
+        put_path(&site, "/box");
+        // The folder, its draft and the rows of `more` are the bound.
+        for (_, pending, paths) in seen(&site, &json!({})) {
+            assert!(pending.is_null() || pending == json!(0), "{pending}");
+            assert_eq!(paths.last().unwrap(), "/memo");
+        }
+        site.state().docs.push(doc("/box/last", 4, true));
+        for found in ranked(&site, &json!({})) {
+            assert_eq!(found, Err(QUEUE_BEHIND.to_owned()));
+        }
     }
 
     #[test]

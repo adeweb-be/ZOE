@@ -33,6 +33,11 @@ The test checks:
 - a container on the path of an object whose record does not load, or a
   record of its tree, is such a failure, and the log names the error;
 - the key of an object that its container does not hold any more goes;
+- a site in a folder that does not load is such a failure too: the key
+  stays, the marker keeps the path of the site, and the keys of another
+  site are drained meanwhile;
+- the key of an object that is in no site goes when the store has a
+  registered catalog that loads, and one that is gone;
 - a key whose reindex fails waits for a pause that grows, so the keys
   after it pass; the log gives the traceback once, then the count;
 - an edit of an object that commits during its reindex keeps its key, also
@@ -54,10 +59,12 @@ import pytest
 import ZODB
 import zope.component.event  # noqa: F401  (zope.event dispatches to the registry)
 import zope.event
+from Acquisition import aq_base
 from OFS.Application import Application
 from OFS.Folder import Folder
 from OFS.SimpleItem import SimpleItem
 from persistent.mapping import PersistentMapping
+from Products.ZCatalog.Catalog import Catalog as ZCatalogCatalog
 from test_zoe_plone_indexing_failures import TreeFolder
 from ZODB.Connection import Connection
 from ZODB.POSException import POSKeyError
@@ -70,6 +77,7 @@ from zope.processlifetime import DatabaseOpenedWithRoot
 
 import zoe
 import zoe.kv
+from zoe.plone import catalog as mirror
 from zoe.plone import reindex
 
 # The longest wait of a test for the drain, in seconds.
@@ -654,4 +662,126 @@ def test_an_object_that_left_a_container_that_does_not_load_is_moved(db, lost, c
     wait_for(
         lambda: logged(caplog, oid_repr(oid), "not at its path in the catalog"),
         "log the key",
+    )
+
+
+INNER = "/area/folder/inner"
+
+
+@pytest.fixture
+def inner(db, lost):
+    """The site `inner` in the folder `folder`, which keeps its items in a
+    tree, of the folder `area` at the top of the Zope root. Its catalog has
+    a registration key, and the site holds the content `doc-9`. Return the
+    oids of `doc-9`, of the two folders, of the tree and of the catalog."""
+    path = f"{INNER}/doc-9"
+    with db.transaction() as conn:
+        app = conn.root()["Application"]
+        app._setObject("area", Folder("area"), set_owner=False)
+        app["area"]._setObject("folder", TreeFolder("folder"), set_owner=False)
+        folder = app["area"]["folder"]
+        folder._tree["inner"] = Site("inner")
+        site = folder["inner"]
+        site._setObject("portal_catalog", Catalog("portal_catalog"), set_owner=False)
+        site._setObject("doc-9", Content("doc-9", "uid-9"), set_owner=False)
+        site.portal_catalog.uids["uid-9"] = path
+        catalog = ZCatalogCatalog()
+        catalog.uids[path] = 1
+        catalog.paths[1] = path
+        conn.add(catalog)
+        site.portal_catalog._catalog = catalog
+        conn.add(aq_base(site["doc-9"]))
+        conn.add(aq_base(app["area"]))
+        conn.add(aq_base(folder))
+        conn.add(folder._tree)
+        zoe.kv.Namespace(conn, "durable", mirror.NAMESPACE).set(catalog._p_oid, b"")
+        return {
+            "doc-9": site["doc-9"]._p_oid,
+            "area": app["area"]._p_oid,
+            "folder": folder._p_oid,
+            "tree": folder._tree._p_oid,
+            "catalog": catalog._p_oid,
+        }
+
+
+@pytest.mark.parametrize("name", ["tree", "folder", "area"])
+def test_a_site_in_a_folder_that_does_not_load_keeps_its_keys(
+    db, lost, inner, caplog, name
+):
+    caplog.set_level(logging.WARNING, logger="zoe.plone.reindex")
+    oid = inner["doc-9"]
+    stage(db, "site/doc-1", oids=[oid])
+    lost.add(inner[name])
+    db.cacheMinimize()
+    start(db)
+    wait_for(lambda: logged(caplog, oid_repr(oid), "failed 2 times"), "try again")
+    record = next(r for r in caplog.records if oid_repr(oid) in r.getMessage())
+    assert "its key stays" in record.getMessage()
+    assert isinstance(record.exc_info[1].__cause__, POSKeyError)
+    # The drain reindexed the object of the other site meanwhile.
+    assert queued(db) == {oid}
+    assert CALLS == [("/site/doc-1", ("Title", "UID"))]
+    # The store is repaired: a later pass reindexes the object.
+    lost.clear()
+    wait_for(lambda: not queued(db), "empty the queue")
+    assert CALLS[1:] == [(f"{INNER}/doc-9", ("Title", "UID"))]
+
+
+@pytest.mark.parametrize("name", ["tree", "catalog"])
+def test_the_marker_keeps_the_path_of_a_site_that_does_not_load(
+    db, lost, inner, caplog, monkeypatch, name
+):
+    caplog.set_level(logging.WARNING, logger="zoe.plone.reindex")
+    start(db)
+    wait_for(lambda: marker(db) is not None, "write the marker")
+    assert json.loads(marker(db)) == {"sites": [INNER, "/site"]}
+    # The drain closes its connection, and opens none until a key waits.
+    wait_for(
+        lambda: not any(info["opened"] for info in db.connectionDebugInfo()),
+        "close its connection",
+    )
+    lost.add(inner[name])
+    db.cacheMinimize()
+    # Each pass searches the sites and writes the marker.
+    monkeypatch.setattr(reindex, "SITES_EVERY", 0.0)
+    oid = inner["doc-9"]
+    stage(db, oids=[oid])
+    wait_for(lambda: logged(caplog, oid_repr(oid), "failed 2 times"), "try again")
+    assert queued(db) == {oid}
+    assert json.loads(marker(db)) == {"sites": [INNER, "/site"]}
+    lost.clear()
+    wait_for(lambda: not queued(db), "empty the queue")
+    assert CALLS == [(f"{INNER}/doc-9", ("Title", "UID"))]
+
+
+def test_a_new_drain_keeps_the_path_of_the_marker(db, lost, inner, caplog):
+    caplog.set_level(logging.WARNING, logger="zoe.plone.reindex")
+    # Another process wrote the marker.
+    value = json.dumps({"sites": [INNER, "/site"]}).encode()
+    with db.transaction() as conn:
+        queue = zoe.kv.Namespace(conn, "durable", reindex.NAMESPACE)
+        queue.set(reindex.MARKER, value)
+    oid = inner["doc-9"]
+    stage(db, oids=[oid])
+    lost.add(inner["tree"])
+    db.cacheMinimize()
+    start(db)
+    wait_for(lambda: logged(caplog, oid_repr(oid), "failed 2 times"), "try again")
+    assert json.loads(marker(db)) == {"sites": [INNER, "/site"]}
+
+
+def test_the_key_of_an_object_in_no_site_goes_with_registered_catalogs(
+    db, inner, caplog
+):
+    caplog.set_level(logging.WARNING, logger="zoe.plone.reindex")
+    # The key of a catalog that a pack removed.
+    with db.transaction() as conn:
+        keys = zoe.kv.Namespace(conn, "durable", mirror.NAMESPACE)
+        keys.set(db.storage.new_oid(), b"")
+    (loose,) = stage(db, "loose")
+    start(db)
+    wait_for(lambda: not queued(db), "empty the queue")
+    assert CALLS == []
+    wait_for(
+        lambda: logged(caplog, oid_repr(loose), "no content of a site"), "log the key"
     )

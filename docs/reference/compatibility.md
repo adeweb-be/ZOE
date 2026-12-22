@@ -6,7 +6,7 @@ ADR 0006 records the targets and their reasons.
 | --- | --- |
 | CPython | 3.12, 3.13 and 3.14, and the free-threaded build 3.14t. 3.13t is not a target. 3.15 joins when it ships. |
 | Operating system | Linux x86-64, and macOS on Apple silicon. A test run on either counts. CI runs on Linux. Windows is not a target. |
-| ZODB | 6.0 or later. The wheel requires `ZODB>=6`. ZODB 5 is not a target. On ZODB 6.0, 6.0.1, 6.1, 6.2, 6.3 and 6.4, a ZOE storage fixes the reads in the commit of a connection, and the blobs that a commit stores, when it opens (ADR 0070). On another version, it logs one warning and leaves ZODB as it is. |
+| ZODB | 6.0 or later. The wheel requires `ZODB>=6`. ZODB 5 is not a target. On ZODB 6.0, 6.0.1, 6.1, 6.2, 6.3, 6.4, 6.5 and 6.5.1, a ZOE storage fixes the reads in the commit of a connection, and the blobs that a commit stores, when it opens (ADR 0070). On another version, it logs one warning and leaves ZODB as it is. |
 | ZEO | 6.0 or later, client and server. ZEO 5 is not a target. |
 | Plone | 6.1 or later. The extra `zoedb[plone]` requires `Products.CMFPlone>=6.1`. A site on Plone 6.0 upgrades Plone first. |
 | ZConfig | 4 or later. |

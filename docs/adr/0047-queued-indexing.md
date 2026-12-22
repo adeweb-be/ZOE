@@ -1,6 +1,6 @@
 # 0047. Queued indexing: a save writes its catalog operations to a durable namespace, and one indexer applies them
 
-Status: accepted. It adds an opt-in backend and a public Python API, `zoe.plone.indexing`, to `zoe.plone`. It changes no on-disk format, no wire protocol and no code of the core. Amended by ZOE-455: the rule of the security subtree ("Amendment (ZOE-455)"). Amended by ZOE-452: the waits between the tries of a failed operation, and the way back into the queue ("Amendment (ZOE-452)").
+Status: accepted. It adds an opt-in backend and a public Python API, `zoe.plone.indexing`, to `zoe.plone`. It changes no on-disk format, no wire protocol and no code of the core. Amended by ZOE-455: the rule of the security subtree ("Amendment (ZOE-455)"). Amended by ZOE-452: the waits between the tries of a failed operation, and the way back into the queue ("Amendment (ZOE-452)"). Amended by ZOE-481: the operation of a path that fails without a key in its batch ("Amendment (ZOE-481)").
 
 ## Context
 
@@ -146,3 +146,20 @@ Section 3 counts the failures of an operation and moves it to the failed namespa
 - **The time of the next try in the memory of the thread.** The value keeps its form. But a lease without a batch ends after 30 s, and the thread of another process then tries the operation at once.
 - **A namespace for the operations that wait.** The scan of the queue stays short. But each reader of the pending operations must read a third namespace.
 - **No limit of the tries, with a longer wait.** An operation that can never succeed stays in the queue, and `pending` never comes back to 0.
+
+## Amendment (ZOE-481): a path that fails without a key gets an operation of its own
+
+A batch also works on paths that no key of the batch names: the entries below a folder with a security reindex, the stale path of the UID index, and, with a `ZoeSecurityIndex`, the entries below a path that is gone. When one of them failed, the indexer logged an ERROR event, and the next batch went on without the path and deleted its keys. The entry kept its old `allowedRolesAndUsers`, or stayed in the catalog, and nothing named the path: no further try, no count in `@@zoe-indexing`, no way back with `retry_failed`, and no path for a reader that hides the rows with a pending operation.
+
+1. **The operation.** The indexer writes an operation for the path, with its first failure and the time of its next try, in a transaction of its own. A path below a security reindex gets a reindex of `allowedRolesAndUsers` without metadata. Another path gets an unindex, which removes the entry when no object is there, and reindexes all indexes when one is. From there it is an operation as each other: it waits, it counts its failures, and it goes to the failed namespace after 5. Its value has the form of the others.
+2. **The order.** The batch goes on without the path only after that commit. So a kill at any time leaves the keys of the batch, and with them, or later, that of the path. The operation reads the change that brought the path into the batch, whoever applies it.
+3. **The key.** It has the time and the number of the last key that brought the path into the batch, and 8 bytes of a digest of that key and of the path in the place of the random bytes. So a path that fails again for the same change, after a kill or in another process, keeps its one operation.
+4. **A later security reindex tries the path again.** The run leaves a path out only for the security reindexes that its operation covers. A new security reindex of the folder does not wait for the operation of the entry, and does not remove it.
+5. **The UID of a stale entry.** The UID index holds one entry for a UID. A batch that goes on without a stale path takes the UID from the stale entry, so the index finds the object at its new path, and the later removal of the stale entry does not touch it.
+6. **The end of a run.** A failure stops the batch at one path, so a folder with n failing entries takes n transactions, and n tries of its batch. Such a try does not count toward the most batches of the run of a thread, and its transaction writes the lease again. Else a folder with more failing entries than that number never ends: the next run does not know which paths to leave out.
+
+### Alternatives of the amendment
+
+- **A failure of the folder for each failing entry.** The keys of the folder wait, and no entry below it gets its new value until each one can.
+- **All failures of a batch in one transaction.** A failed reindex can leave the entry half written, so each path needs a savepoint.
+- **Random bytes in the key.** A path that fails again after a kill gets a second operation.
