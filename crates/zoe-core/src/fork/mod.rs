@@ -238,6 +238,8 @@ impl ForkBackend {
     }
 
     fn base(&self) -> &dyn Backend {
+        #[cfg(test)]
+        tests::base_read();
         &**self.base
     }
 
@@ -292,6 +294,73 @@ impl ForkBackend {
             )));
         }
         Ok(())
+    }
+
+    /// Return the start of the first namespace of `flavour` that a level
+    /// holds a row of from `from` to `to`, and a key that names it. `from`
+    /// is before that start. A damaged key names no namespace: the call
+    /// gives the key itself.
+    fn next_namespace(
+        &self,
+        flavour: Flavour,
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+    ) -> Result<Option<(Bound<Bytes>, Bytes)>> {
+        let overlay = self.overlay.kv_rows(flavour, from, to, 1)?;
+        let base = self.base().kv_rows(flavour, from, to, 1)?;
+        let first = overlay.into_iter().chain(base).map(|(key, _)| key).min();
+        Ok(first.map(|key| {
+            let start = match format::split_kv_key(&key) {
+                Some((name, _)) => format::kv_key(name, b""),
+                None => key,
+            };
+            (Included(start.clone()), start)
+        }))
+    }
+
+    /// Return the rows from `from` to `to`, at most `limit`, from the level
+    /// that holds the namespace of `key`. The range is inside that
+    /// namespace. A damaged `key` names no namespace: each level gives its
+    /// row.
+    ///
+    /// The reads take no lock of the store, so a commit can come between
+    /// two of them. The overlay never loses a namespace, so the call first
+    /// asks if the overlay holds it, then reads the rows. The rows of the
+    /// base are then the rows of the fork at the time of the question. The
+    /// generation of a durable namespace, read after its rows, tells if
+    /// they are its rows at F.
+    fn level_rows(
+        &self,
+        flavour: Flavour,
+        key: &[u8],
+        from: Bound<&[u8]>,
+        to: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        let name = format::split_kv_key(key).map(|(name, _)| name);
+        let owns = || name.map_or(Ok(false), |name| self.owns(flavour, name));
+        if owns()? {
+            return self.overlay.kv_rows(flavour, from, to, limit);
+        }
+        let mut rows = self.base().kv_rows(flavour, from, to, limit)?;
+        if let Some(name) = name.filter(|_| flavour == Flavour::Durable) {
+            self.check_generation(name)?;
+        }
+        for (key, frame) in &mut rows {
+            *frame = self.relabel(flavour.space(), key, std::mem::take(frame));
+        }
+        // An overlay that lost its generation row or its marker, or that
+        // took a restore of durable rows without one, holds rows of a
+        // namespace that it does not hold. A scan gives them too, so
+        // `verify_kv` reports them. Rows of a first write that commits now
+        // are not such rows: the overlay then holds the namespace.
+        let stray = self.overlay.kv_rows(flavour, from, to, limit)?;
+        if !stray.is_empty() && !owns()? {
+            rows.splice(0..0, stray);
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            rows.truncate(limit);
+        }
+        Ok(rows)
     }
 
     /// Return the first oid at or after `from` that has a record at or
@@ -1059,13 +1128,11 @@ impl Backend for ForkBackend {
         if self.owns(flavour, name)? {
             return self.overlay.kv_row(flavour, row);
         }
+        let frame = self.base().kv_row(flavour, row)?;
         if flavour == Flavour::Durable {
             self.check_generation(name)?;
         }
-        Ok(self
-            .base()
-            .kv_row(flavour, row)?
-            .map(|frame| self.relabel(flavour.space(), row, frame)))
+        Ok(frame.map(|frame| self.relabel(flavour.space(), row, frame)))
     }
 
     fn kv_rows(
@@ -1075,71 +1142,42 @@ impl Backend for ForkBackend {
         to: Bound<&[u8]>,
         limit: usize,
     ) -> Result<Vec<(Bytes, Bytes)>> {
-        // The overlay holds only the namespaces that it owns, whole. The
-        // base gives the rows of the other namespaces.
         let mut out = Vec::new();
-        let mut overlay: VecDeque<(Bytes, Bytes)> = VecDeque::new();
-        let mut base: VecDeque<(Bytes, Bytes)> = VecDeque::new();
-        let (mut overlay_from, mut base_from) = (to_owned(from), to_owned(from));
-        let (mut overlay_done, mut base_done) = (false, false);
-        // Whether the overlay owns each namespace that the base gave.
-        let mut owned: BTreeMap<Vec<u8>, bool> = BTreeMap::new();
-        while out.len() < limit {
-            if overlay.is_empty() && !overlay_done {
-                let rows = self
-                    .overlay
-                    .kv_rows(flavour, as_slice(&overlay_from), to, limit)?;
-                overlay_done = rows.len() < limit;
-                if let Some((last, _)) = rows.last() {
-                    overlay_from = Excluded(last.clone());
-                }
-                overlay.extend(rows);
+        if limit == 0 {
+            return Ok(out);
+        }
+        // The start of a pass, and a key that names its namespace. A key
+        // that starts the range names one, also when the namespace has no
+        // row in the range.
+        let mut pass = match from {
+            Included(key) | Excluded(key) if format::split_kv_key(key).is_some() => {
+                Some((to_owned(from), key.to_vec()))
             }
-            if base.is_empty() && !base_done {
-                let rows = self
-                    .base()
-                    .kv_rows(flavour, as_slice(&base_from), to, limit)?;
-                base_done = rows.len() < limit;
-                if let Some((last, _)) = rows.last() {
-                    base_from = Excluded(last.clone());
-                }
-                for (row, bytes) in rows {
-                    let name = format::split_kv_key(&row).map(|(name, _)| name.to_vec());
-                    let own = match &name {
-                        None => false,
-                        Some(name) => match owned.get(name) {
-                            Some(&own) => own,
-                            None => {
-                                let own = self.owns(flavour, name)?;
-                                if !own && flavour == Flavour::Durable {
-                                    self.check_generation(name)?;
-                                }
-                                owned.insert(name.clone(), own);
-                                own
-                            }
-                        },
-                    };
-                    if !own {
-                        let bytes = self.relabel(flavour.space(), &row, bytes);
-                        base.push_back((row, bytes));
-                    }
-                }
-                if base.is_empty() && !base_done {
-                    continue;
-                }
-            }
-            let take_overlay = match (overlay.front(), base.front()) {
-                (Some(o), Some(b)) => o.0 <= b.0,
-                (Some(_), None) => true,
-                (None, Some(_)) => false,
-                (None, None) => break,
+            _ => self.next_namespace(flavour, from, to)?,
+        };
+        // Each pass reads the rows of one namespace, from one level.
+        while let Some((from, key)) = pass {
+            let end = match format::split_kv_key(&key) {
+                Some((name, _)) => kv::namespace_end(name),
+                // The pass reads a damaged key alone.
+                None => Excluded([&key[..], &[0]].concat()),
             };
-            let next = if take_overlay {
-                overlay.pop_front()
-            } else {
-                base.pop_front()
+            // The end of the pass, when the range goes on after it.
+            let next = match (end, to) {
+                (Excluded(end), Included(to)) if end.as_slice() <= to => Some(end),
+                (Excluded(end), Excluded(to)) if end.as_slice() < to => Some(end),
+                (Excluded(end), Unbounded) => Some(end),
+                _ => None,
             };
-            out.extend(next);
+            let stop = next.as_deref().map_or(to, Excluded);
+            let left = limit - out.len();
+            out.extend(self.level_rows(flavour, &key, as_slice(&from), stop, left)?);
+            pass = match next {
+                Some(next) if out.len() < limit => {
+                    self.next_namespace(flavour, Included(&next), to)?
+                }
+                _ => None,
+            };
         }
         Ok(out)
     }
@@ -1672,6 +1710,7 @@ pub(crate) fn new_branch(taken: &[u32]) -> u32 {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::time::Duration;
 
     use super::*;
     use crate::clock::SystemClock;
@@ -1688,6 +1727,44 @@ mod tests {
     pub(super) fn page_copied() {
         if let Some(hook) = PAGE_COPIED.take() {
             hook();
+        }
+    }
+
+    type Hook = Box<dyn FnOnce()>;
+
+    thread_local! {
+        /// A function that a read of a base calls, and the number of reads
+        /// of a base that this thread makes before that read.
+        static BASE_READ: RefCell<Option<(usize, Hook)>> = const { RefCell::new(None) };
+    }
+
+    /// Call the function that a test set for this read of a base. A fork
+    /// calls this before each read of its base.
+    pub(super) fn base_read() {
+        let due = BASE_READ.with_borrow_mut(|next| match next {
+            Some((0, _)) => next.take(),
+            Some((left, _)) => {
+                *left -= 1;
+                None
+            }
+            None => None,
+        });
+        if let Some((_, hook)) = due {
+            hook();
+        }
+    }
+
+    /// Call `case` once for each read of a base that it makes. `case` gives
+    /// a function to its argument, then reads. The function runs before the
+    /// first read of a base in the first call, before the second one in the
+    /// second call, and so on.
+    fn at_each_base_read(case: impl Fn(&dyn Fn(Hook))) {
+        for n in 0.. {
+            case(&|hook| BASE_READ.set(Some((n, hook))));
+            if BASE_READ.take().is_some() {
+                assert!(n > 0, "the case reads no base");
+                return;
+            }
         }
     }
 
@@ -1737,5 +1814,130 @@ mod tests {
         assert!(rows.is_empty(), "the overlay holds a row of the copy");
         let read = store.kv_get(Flavour::Durable, NAME, &key(COPY_CHUNK));
         assert!(matches!(read, Err(ZoeError::Fork(_))), "{read:?}");
+    }
+
+    fn store() -> Arc<Store> {
+        Arc::new(Store::open_vfs(MemVfs::new()).unwrap())
+    }
+
+    fn fork_of(base: &Store) -> Arc<Store> {
+        let fork = base.fork_in(MemVfs::new(), SystemClock, Options::default());
+        Arc::new(fork.unwrap())
+    }
+
+    /// Commit `value` for each key of `keys` in the namespace `name`, or
+    /// the removal of the key.
+    fn write(store: &Store, flavour: Flavour, name: &str, keys: &[u8], value: Option<&[u8]>) {
+        let ttl = (flavour == Flavour::Ephemeral).then_some(Duration::from_secs(3600));
+        let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+        for key in keys.chunks(1) {
+            match value {
+                Some(value) => txn.kv_set(flavour, name, key, value, ttl),
+                None => txn.kv_delete(flavour, name, key),
+            }
+            .unwrap();
+        }
+        txn.vote().unwrap();
+        txn.finish().unwrap();
+    }
+
+    /// Return the keys of `NAME`, one byte each.
+    fn keys(store: &Store, flavour: Flavour) -> Vec<u8> {
+        let rows = store.kv_scan(flavour, NAME, None, None, 10).unwrap();
+        rows.into_iter().flat_map(|(key, _)| key).collect()
+    }
+
+    #[test]
+    fn a_read_of_a_row_gives_no_value_that_the_base_wrote_meanwhile() {
+        at_each_base_read(|meanwhile| {
+            let base = store();
+            write(&base, Flavour::Durable, NAME, b"a", Some(b"at"));
+            let store = fork_of(&base);
+            let writer = Arc::clone(&base);
+            meanwhile(Box::new(move || {
+                write(&writer, Flavour::Durable, NAME, b"a", Some(b"after"));
+            }));
+            match store.kv_get(Flavour::Durable, NAME, b"a") {
+                Ok(value) => assert_eq!(value.as_deref(), Some(&b"at"[..])),
+                Err(error) => assert!(matches!(error, ZoeError::Fork(_)), "{error}"),
+            }
+        });
+    }
+
+    #[test]
+    fn a_scan_gives_no_row_that_the_base_wrote_meanwhile() {
+        // The first six rows of the base are the generation row and the
+        // three keys of `m`, then the generation row and the first key of
+        // `n`. The fork holds `m` with no key, so its first six rows end
+        // after those of the base.
+        const ROWS: usize = 6;
+        at_each_base_read(|meanwhile| {
+            let base = store();
+            write(&base, Flavour::Durable, "m", b"abc", Some(b"at"));
+            write(&base, Flavour::Durable, "n", b"abc", Some(b"at"));
+            let store = fork_of(&base);
+            write(&store, Flavour::Durable, "m", b"abc", None);
+            let (at, _) = store.kv_durable_rows(None, ROWS).unwrap();
+            assert_eq!(at.len(), 5);
+            let writer = Arc::clone(&base);
+            meanwhile(Box::new(move || {
+                write(&writer, Flavour::Durable, "n", b"c", Some(b"after"));
+            }));
+            match store.kv_durable_rows(None, ROWS) {
+                Ok((rows, _)) => assert_eq!(rows, at),
+                Err(error) => assert!(matches!(error, ZoeError::Fork(_)), "{error}"),
+            }
+        });
+    }
+
+    #[test]
+    fn a_scan_beside_the_first_write_of_the_fork_gives_every_row() {
+        for flavour in [Flavour::Durable, Flavour::Ephemeral] {
+            at_each_base_read(|meanwhile| {
+                let base = store();
+                write(&base, flavour, NAME, b"abc", Some(b"at"));
+                let store = fork_of(&base);
+                let writer = Arc::clone(&store);
+                meanwhile(Box::new(move || {
+                    write(&writer, flavour, NAME, b"d", Some(b"of the fork"));
+                }));
+                let keys = keys(&store, flavour);
+                assert!(keys == b"abc" || keys == b"abcd", "{flavour:?}: {keys:?}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_copy_beside_the_first_write_of_the_fork_below_gets_every_row() {
+        let flavour = Flavour::Ephemeral;
+        at_each_base_read(|meanwhile| {
+            let root = store();
+            write(&root, flavour, NAME, b"abc", Some(b"at"));
+            let base = fork_of(&root);
+            let store = fork_of(&base);
+            let writer = Arc::clone(&base);
+            meanwhile(Box::new(move || {
+                write(&writer, flavour, NAME, b"d", Some(b"of the base"));
+            }));
+            write(&store, flavour, NAME, b"e", Some(b"of the fork"));
+            let keys = keys(&store, flavour);
+            assert!(keys == b"abce" || keys == b"abcde", "{keys:?}");
+        });
+    }
+
+    #[test]
+    fn a_scan_gives_the_rows_of_an_overlay_without_their_generation_row() {
+        let base = store();
+        let store = fork_of(&base);
+        let row = kv::DurableRow {
+            name: NAME.to_owned(),
+            key: b"a".to_vec(),
+            payload: b"restored".to_vec(),
+        };
+        store.kv_restore_durable(&[row]).unwrap();
+        assert_eq!(keys(&store, Flavour::Durable), b"a");
+        let check = store.verify_kv().unwrap();
+        assert_eq!(check.durable_keys, 1);
+        assert_eq!(check.findings.len(), 1, "{:?}", check.findings);
     }
 }

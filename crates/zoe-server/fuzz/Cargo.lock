@@ -3716,6 +3716,7 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "zoe-catalog",
+ "zoe-client",
  "zoe-convert",
  "zoe-core",
  "zoe-loupe",
