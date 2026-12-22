@@ -1033,9 +1033,10 @@ impl Session {
 
     /// Return the next transaction of the iterator `id`, as `[tid, status,
     /// user, description, extension]`, or nil at its end. The status is
-    /// always `" "`. The extension is the map of the extension bytes that
-    /// the store keeps, because a stock client takes the value of the wire
-    /// as the extension.
+    /// `"p"` for a transaction at or before the pack watermark, as
+    /// FileStorage gives it, and `" "` after it. The extension is the map
+    /// of the extension bytes that the store keeps, because a stock client
+    /// takes the value of the wire as the extension.
     fn iterator_next(&self, args: Args<'_>) -> Result<Value, Fault> {
         let [id] = args.exactly::<1>()?;
         let next = id
@@ -1054,9 +1055,13 @@ impl Session {
                 txn.tid.0
             ))
         })?;
+        // A pack writes its watermark with or before its first removal. So
+        // the watermark after the read covers each record that the read
+        // did not find.
+        let packed = txn.tid <= self.store.pack_watermark()?;
         Ok(Value::Array(vec![
             p64(txn.tid.0),
-            Value::from(" "),
+            Value::from(if packed { "p" } else { " " }),
             Value::Binary(txn.user.clone()),
             Value::Binary(txn.description.clone()),
             extension,

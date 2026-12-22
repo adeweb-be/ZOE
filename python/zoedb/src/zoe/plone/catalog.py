@@ -165,11 +165,14 @@ exits.
 The registration. The backend writes one registration key for the catalog
 of each Plone site to the durable namespace `zoe.catalog` of the store that
 holds the catalog: the 8 bytes of the oid of the `Catalog` object, with an
-empty value. It finds the sites as queued indexing does: at the top of the
-Zope root in the root database, and at or just below each mount point in a
-mounted database. At each `IDatabaseOpenedWithRoot` it writes the missing
-keys and removes the others. A site created later writes its key in the
-transaction that creates it, and a site deleted removes its key. A
+empty value. It finds the sites at the top of the Zope root in the root
+database, and at or just below each mount point in a mounted database
+(`zoe.plone._sites`). At each `IDatabaseOpenedWithRoot` it writes the
+missing keys of these sites, and removes each key whose oid loads no
+catalog. It keeps the key of a site in a folder, and commits nothing when
+no key changes. A site created later writes its key in the transaction that
+creates it, at any place, and a site deleted removes its key. The import of
+`zoe.plone:text` writes the key of its site when it is missing. A
 read-only storage gets no key. On a `DemoStorage` over a ZOE storage, the
 keys go to the overlay of `zoe.kv`. `uninstall()` gives the stock search
 back in the process and removes, in a transaction of its own, the keys of
@@ -191,6 +194,7 @@ import threading
 import transaction
 
 import zoe.kv
+from zoe.plone._sites import candidates, catalog_of, load_catalog
 
 __all__ = ["MODES", "NAMESPACE", "install", "installed", "uninstall"]
 
@@ -428,7 +432,7 @@ def uninstall():
         if db is None:
             return
         for each in _databases(db):
-            _write_keys(each, set())
+            _write_keys(each, set(), keep=False)
 
 
 def _text_index_held():
@@ -475,7 +479,8 @@ def _del_index(self, name):
 
 def database_opened(event):
     """Write the missing registration keys of the databases of the event and
-    remove the others, when the backend is installed."""
+    remove the keys of the catalogs that are gone, when the backend is
+    installed."""
     _root["db"] = event.database
     if _installed:
         register(event.database)
@@ -484,7 +489,9 @@ def database_opened(event):
 def register(db):
     """Write the registration key of the catalog of each site of the root
     database `db` and of its mounted databases, in the database of the
-    catalog, and remove the keys of the catalogs that are gone."""
+    catalog, and remove the keys of the catalogs that are gone. A key whose
+    oid loads a catalog stays, also when the search does not find its
+    site."""
     found = {id(each): set() for each in _databases(db)}
     try:
         for catalog in _catalogs(db):
@@ -494,7 +501,7 @@ def register(db):
         logger.exception("catalog mirror: the search of the sites failed")
         return
     for each in _databases(db):
-        _write_keys(each, found.get(id(each), set()))
+        _write_keys(each, found.get(id(each), set()), keep=True)
 
 
 def _databases(db):
@@ -513,20 +520,28 @@ def _databases(db):
     return out
 
 
-def _write_keys(db, oids):
-    """Make the keys of the namespace of `db` the oids `oids`, in a
-    transaction of its own."""
+def _write_keys(db, oids, keep):
+    """Write the missing keys of the oids `oids` to the namespace of `db`
+    and remove the other keys, in a transaction of its own. With `keep`, a
+    key whose oid loads a catalog stays. An error of the storage changes no
+    key."""
     manager = transaction.TransactionManager()
     connection = db.open(transaction_manager=manager)
     try:
-        manager.begin()
         keys = zoe.kv.Namespace(connection, "durable", NAMESPACE)
         present = {bytes(k) for k, _ in zoe.kv.scan_all(keys.scan)}
-        if present == oids:
+        # Begin after the scan: the snapshot then holds the catalog of each
+        # key that another instance wrote.
+        manager.begin()
+        gone = present - oids
+        if keep:
+            gone = {oid for oid in gone if load_catalog(connection, oid) is None}
+        missing = oids - present
+        if not missing and not gone:
             return
-        for oid in oids - present:
+        for oid in missing:
             keys.set(oid, b"")
-        for oid in present - oids:
+        for oid in gone:
             keys.delete(oid)
         manager.commit()
     except Exception:
@@ -540,42 +555,26 @@ def _write_keys(db, oids):
 
 
 def _catalogs(db):
-    """Yield the `Catalog` objects of the sites that the root database `db`
-    holds at the top of its Zope root, and of the sites at or just below
-    each mount point."""
+    """Yield the `Catalog` objects of the sites of the root database `db`
+    and of its mounted databases that `zoe.plone._sites` finds."""
     from Acquisition import aq_base
     from Products.CMFCore.interfaces import ISiteRoot
-
-    from zoe.plone.indexing import _mount_paths
 
     manager = transaction.TransactionManager()
     connection = db.open(transaction_manager=manager)
     try:
-        app = connection.root()["Application"]
-        candidates = list(app.objectValues())
-        for path, _ in _mount_paths():
-            try:
-                mounted = app.unrestrictedTraverse(path)
-            except (KeyError, AttributeError):
-                continue
-            candidates.append(mounted)
-            values = getattr(mounted, "objectValues", None)
-            if values is not None:
-                candidates.extend(values())
         seen = set()
-        for obj in candidates:
-            base = aq_base(obj)
-            if not ISiteRoot.providedBy(base):
+        for obj in candidates(connection.root()["Application"]):
+            if not ISiteRoot.providedBy(aq_base(obj)):
                 continue
-            tool = getattr(base, "portal_catalog", None)
-            catalog = (
-                aq_base(getattr(aq_base(tool), "_catalog", None))
-                if tool is not None
-                else None
-            )
-            if catalog is None or catalog._p_oid is None or catalog._p_oid in seen:
+            catalog = catalog_of(obj)
+            if catalog is None or catalog._p_oid is None:
                 continue
-            seen.add(catalog._p_oid)
+            # Two databases can hold two catalogs with one oid.
+            place = (id(catalog._p_jar), catalog._p_oid)
+            if place in seen:
+                continue
+            seen.add(place)
             yield catalog
     finally:
         manager.abort()
@@ -593,12 +592,7 @@ def site_added(site, event):
 def _register_new_site(site, parent):
     from Acquisition import aq_base
 
-    tool = getattr(aq_base(site), "portal_catalog", None)
-    if tool is None:
-        return
-    # An attribute of an acquirer comes in a wrapper: the store takes the
-    # object itself.
-    catalog = aq_base(getattr(aq_base(tool), "_catalog", None))
+    catalog = catalog_of(site)
     if catalog is None:
         return
     jar = (
@@ -608,21 +602,25 @@ def _register_new_site(site, parent):
     )
     if jar is None or not zoe.kv._supported(jar) or jar.db().storage.isReadOnly():
         return
+    register_catalog(catalog, jar)
+
+
+def register_catalog(catalog, jar):
+    """Write the registration key of `catalog`, an object of the connection
+    `jar` or a new one, in the current transaction. Write nothing when the
+    catalog has its key."""
     if catalog._p_oid is None:
         jar.add(catalog)
-    zoe.kv.Namespace(jar, "durable", NAMESPACE).set(catalog._p_oid, b"")
+    keys = zoe.kv.Namespace(jar, "durable", NAMESPACE)
+    if keys.get(catalog._p_oid) is None:
+        keys.set(catalog._p_oid, b"")
 
 
 def site_removed(site, event):
     """Remove the key of the catalog of a deleted site."""
     if not _installed or event.newParent is not None:
         return
-    from Acquisition import aq_base
-
-    tool = getattr(aq_base(site), "portal_catalog", None)
-    catalog = (
-        aq_base(getattr(aq_base(tool), "_catalog", None)) if tool is not None else None
-    )
+    catalog = catalog_of(site)
     if catalog is None or catalog._p_oid is None or catalog._p_jar is None:
         return
     jar = catalog._p_jar
