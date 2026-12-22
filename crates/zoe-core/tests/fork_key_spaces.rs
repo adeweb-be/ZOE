@@ -11,6 +11,8 @@
 //!   of its rows, until the first write of the fork. That write copies the
 //!   namespace and writes the ephemeral marker, which no read and no
 //!   sweep gives. An expired key of the base stays absent.
+//!   `zoe verify` reports a copied row without its key in the index of the
+//!   expiries, also when the base has that key.
 //! - The text deltas read as of the fork tid.
 //! - A read of a value of a derivation of a record at or before the fork
 //!   tid falls through to the base when the overlay has no value under the
@@ -28,7 +30,7 @@ use std::time::Duration;
 use zoe_core::testing::format::fork;
 use zoe_core::testing::{self, ManualClock, commit};
 use zoe_core::vfs::MemVfs;
-use zoe_core::{Flavour, Oid, Options, Store, Tid, ZoeError};
+use zoe_core::{Flavour, Oid, Options, Store, SystemClock, Tid, ZoeError};
 
 /// Return the bytes of every file under `dir`, by path.
 fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -324,6 +326,39 @@ fn an_ephemeral_namespace_reads_through_and_its_copy_keeps_the_expiries() {
         store.kv_get(Flavour::Ephemeral, "locks", b"new").unwrap(),
         None
     );
+}
+
+#[test]
+fn a_check_of_a_fork_finds_a_copied_row_without_its_index_key() {
+    let base = Store::open_vfs(MemVfs::new()).unwrap();
+    let set = |store: &Store, key: &[u8]| {
+        let hour = Some(Duration::from_secs(3600));
+        let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+        txn.kv_set(Flavour::Ephemeral, "locks", key, b"v", hour)
+            .unwrap();
+        txn.vote().unwrap();
+        txn.finish().unwrap();
+    };
+    set(&base, b"a");
+    let store = base
+        .fork_in(MemVfs::new(), SystemClock, Options::default())
+        .unwrap();
+    // The row of the base has its index key in the base.
+    assert!(store.verify_kv().unwrap().findings.is_empty());
+    set(&store, b"b");
+    assert!(store.verify_kv().unwrap().findings.is_empty());
+
+    let row = testing::kv_row_key(b"locks", b"a");
+    let frame = testing::read_kv_frame(&store, Flavour::Ephemeral, &row).unwrap();
+    let expiry = u64::from_le_bytes(frame[32..40].try_into().unwrap());
+    testing::write_kv_expiry_key(&store, &testing::kv_expiry_key(expiry, &row), false).unwrap();
+    let check = store.verify_kv().unwrap();
+    let problems: Vec<_> = check.findings.iter().map(|f| f.problem.as_str()).collect();
+    assert_eq!(
+        problems,
+        ["the index of the expiries has no key for the row"]
+    );
+    assert!(base.verify_kv().unwrap().findings.is_empty());
 }
 
 #[test]
