@@ -200,9 +200,9 @@ pub(super) struct ConvertArgs {
     /// section. The default is blobs in the store directory.
     ///
     /// The store does not record its blob directory. With --from-data-fs,
-    /// the blobs of the store go there. With --to-data-fs, a store with
-    /// blobs whose blob directory has no layout file fails the command
-    /// before it writes anything.
+    /// the blobs of the store go there. With --to-data-fs, a store with blobs
+    /// whose blob directory has no layout file, or is the one of another
+    /// store, fails the command before it writes anything.
     #[arg(long, env = "ZOE_BLOB_DIR", value_name = "DIR")]
     blob_dir: Option<PathBuf>,
 

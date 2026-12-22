@@ -111,7 +111,7 @@ Pack a store as of a number of days ago, report what that pack would remove, or 
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. It must hold a store. |
-| `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store. A store with blobs whose blob directory has no layout file fails the command before it changes the store. A pack removes blob files there, and nowhere else. A dry run reads no blob file and does not check the directory. |
+| `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store. A store with blobs whose blob directory has no layout file, or is the one of another store, fails the command before it changes the store. A pack removes blob files there, and nowhere else. A dry run reads no blob file and does not check the directory. |
 | `--days N` | `ZOE_DAYS` | necessary, except with `--revert` | Pack as of N days ago: the time of the clock minus N times 86,400 seconds, as ZODB's `DB.pack(days=N)` computes it. The pack keeps every revision after that time. Of the older revisions, it keeps the newest one of each object that a reader at that time can reach, and removes the others. |
 | `--pack-gc[=BOOL]` | `ZOE_PACK_GC` | `true` | Collect garbage. With `false`, the pack removes old revisions only, as the `pack-gc` of FileStorage does: of the revisions at or before the pack time, it keeps the newest one of each object, also when no reader can reach the object. An object whose newest revision there is a deletion goes. |
 | `--keep[=BOOL]` | `ZOE_KEEP` | `true` | Keep the marked revisions (ADR 0066, section 7): the pack moves each marked revision that it would remove into the kept revisions, where `loadSerial`, `loadBlob` and `history` still read it, and removes each kept revision that no mark names. With `false`, the pack obeys no mark: it removes every mark, every kept revision and every revision that only a mark kept. |
@@ -420,7 +420,7 @@ Renamed the classes of the map classes.map in the store var/zoe:
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. It must hold a store. No process may hold it. |
-| `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store. A store with blobs whose blob directory has no layout file fails the command before it changes the store. A changed record of a blob gets a blob file there with the same content. A dry run reads no blob file and does not check the directory. |
+| `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store. A store with blobs whose blob directory has no layout file, or is the one of another store, fails the command before it changes the store. A changed record of a blob gets a blob file there with the same content. A dry run reads no blob file and does not check the directory. |
 | `--map FILE` | `ZOE_MAP` | necessary | The map of the old and the new class names. |
 | `--dry-run[=BOOL]` | `ZOE_DRY_RUN` | `false` | Report what the rename would change, and change nothing. The report of a dry run gives the counts of the rename that follows it. `--dry-run=false` renames, also when the twin asks for a dry run. |
 | `--encryption-key-file PATH` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds the wrapping key of an encrypted store (see [Keys of an encrypted store](#keys-of-an-encrypted-store)). The rename seals each changed record as a commit does. |
@@ -620,7 +620,7 @@ The vector indexes of the store var/zoe at tid 0x03f6db4f22222222, in the backen
 | Argument or option | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `STORE` | `ZOE_PATH` | necessary | The directory of the store. No process may hold it. |
-| `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store. A store with blobs whose blob directory has no layout file fails the command before it changes the store. The command reads and writes no blob file. |
+| `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store. A store with blobs whose blob directory has no layout file, or is the one of another store, fails the command before it changes the store. The command reads and writes no blob file. |
 | `--catalog OID` | `ZOE_CATALOG` | every catalog with retrieval | Rebuild the vectors or the vector indexes of this catalog only: the oid of its `Catalog` object, as `0x` and 1 to 16 hexadecimal digits. An oid of another form is a usage error. |
 | `--index-only[=BOOL]` | `ZOE_INDEX_ONLY` | `false` | Make the vector indexes of the backend of `--vector-backend` again from the vectors of the store, and call no provider. |
 | `--embed-*` | the twins of `zoe serve` | as in `zoe serve` | The provider of the embed, with the options, the values and the checks of [`zoe serve`](#zoe-serve): `--embed-provider`, `--embed-model`, `--embed-endpoint` and the others. A value out of its range, or keys that do not agree, are a usage error that names the key. A key file that does not read fails the command with 1. |
@@ -640,7 +640,7 @@ An encrypted store needs its key, as in the other commands: without it, the comm
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. The command opens it read-only. |
-| `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store. A store with blobs whose blob directory has no layout file fails the command before it writes anything. |
+| `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store. A store with blobs whose blob directory has no layout file, or is the one of another store, fails the command before it writes anything. |
 | `--to DIR` | `ZOE_TO` | necessary | The backup directory. The command creates it when it is missing. It never changes a dump. A path in the directory of the store or in its blob directory, also through a symbolic link, fails the command with 1 before it writes, and the message names both paths. [The guide](../guide/backup-restore.md#the-place-of-the-backup-directory) says how to move dumps that are there. |
 | `--encryption-key-file PATH` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds the wrapping key of an encrypted store (see [Keys of an encrypted store](#keys-of-an-encrypted-store)). The dumps of an encrypted store are sealed under a dump key that it wraps. |
 | `--encryption-key-command COMMAND` | `ZOE_ENCRYPTION_KEY_COMMAND` | none | A command that prints the wrapping key of the store. It does not go with `--encryption-key-file`. |

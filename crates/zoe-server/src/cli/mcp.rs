@@ -50,8 +50,8 @@ pub(super) struct McpArgs {
     ///
     /// The store does not record its blob directory. The `verify` and
     /// `space` tools read the blob files there. For a store with blobs
-    /// whose blob directory has no layout file, `verify` is a tool error.
-    /// It has no use with --server.
+    /// whose blob directory has no layout file, or is the one of another
+    /// store, `verify` is a tool error. It has no use with --server.
     #[arg(
         long,
         env = "ZOE_BLOB_DIR",
