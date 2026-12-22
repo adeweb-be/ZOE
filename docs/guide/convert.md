@@ -64,7 +64,7 @@ The command checks its input before it writes anything:
 - A conversion never mixes its files with those of its source, also through a symbolic link. The message names both paths, and the command exits with 1:
   - `--from-data-fs` refuses one blob directory for the store and the `Data.fs`, and one inside the other. It then creates no store.
   - `--to-data-fs` refuses a `Data.fs` and a blob directory in the store directory or in the blob directory of the store. For a fork, it also refuses those of each base.
-- When the store has blobs, its blob directory must hold the layout file of its blobs. A wrong `--blob-dir` fails the command before it writes anything.
+- When the store has blobs, its blob directory must hold the layout file of its blobs, and must not be the blob directory of another store. A wrong `--blob-dir` fails the command before it writes anything.
 - `--to-data-fs` refuses a store that holds data of `zoe.plone` that a `Data.fs` cannot hold:
   - a registry that the backend `registry` moved into a namespace of the store;
   - a current record of a class of the package `zoe.plone`, which a client without `zoedb` loads as a broken object:

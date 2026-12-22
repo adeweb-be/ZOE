@@ -38,7 +38,7 @@ _Avoid_: attachment, binary
 
 **Blob directory**:
 The directory that holds the blob files of a store in ZODB's bushy layout: `blobs` in the store directory, or the directory that `blob-dir` gives; the store does not record it, so each open must give the same one.
-_Avoid_: blob store (that is the trait with a directory and an S3 implementation), blob cache
+_Avoid_: blob store (that is the code of the core that reads and writes this directory; an S3 blob store is not built), blob cache
 
 **Backend**:
 The component that keeps the bytes of a store durable under the data model's keys; the core owns everything else.
@@ -167,7 +167,7 @@ A group of fields of a class that tier 2 never merges apart: when both sides cha
 _Avoid_: linked fields, invariant fields
 
 **Split merge**:
-The rules of tier 1 that merge the splits of a BTree where ZODB's resolver refuses (ADR 0048). Rule 1: a read-current node that the other side changed only by splits passes, when the other side split none of the children under which the transaction wrote. Rule 2: splits of different children of one node merge. Rule 3: a bucket that the transaction split once, and that the other side split once or changed without a split, merges the keys of its range. The switch `split_merges` of the merge policy turns it on or into shadow mode; it is off by default.
+The rules of tier 1 that merge the splits of a BTree where ZODB's resolver refuses (ADR 0048). Rule 1: a read-current node that the other side changed only by splits and by replacements of children passes, when the other side split or replaced none of the children under which the transaction wrote. Rule 2: splits of different children of one node merge. Rule 3: a bucket that the transaction split once, and that the other side split once or changed without a split, merges the keys of its range. The switch `split_merges` of the merge policy turns it on or into shadow mode; it is off by default.
 _Avoid_: split resolution, BTree merge
 
 **Anchor**:
@@ -175,7 +175,7 @@ The child of a node that a split cuts in two: it keeps the keys below the new se
 _Avoid_: parent bucket, split source
 
 **Passed node**:
-A node that the transaction marked read-current and did not store, that the other side changed only by splits, and that rule 1 of the split merge lets through the vote, because the other side split none of the children under which the transaction wrote. The vote writes nothing for it, and its locks stay shared. Its line in the resolution log has the outcome `passed`.
+A node that the transaction marked read-current and did not store, that the other side changed only by splits and by replacements of children, and that rule 1 of the split merge lets through the vote, because the other side split or replaced none of the children under which the transaction wrote. The vote writes nothing for it, and its locks stay shared. Its line in the resolution log has the outcome `passed`.
 _Avoid_: merged node (rule 1 writes no record), skipped node
 
 **Verification**:

@@ -107,6 +107,7 @@ On Kubernetes, mount the key from a secret as a file, and give its path. A secre
 | `zoe scrub` | none: it checks the stored bytes of the frames and of the blob files, and opens no seal. Without the key, it checks the outer frame of a kept revision and of a row of a retention window, and does not read the sealed blob file of a kept revision |
 | `zoe migrate` | none: it reads the format of the store first |
 | `zoe catalog rebuild-text` | refused: an encrypted store has no text index |
+| the window of Loupe | takes none, so it does not open the folder of an encrypted store. It can connect to a server that serves the store |
 
 A fork of an encrypted base is encrypted, with a data key of its own that the key of the base wraps. One key opens the fork and its base.
 

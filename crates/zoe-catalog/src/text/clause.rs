@@ -179,8 +179,7 @@ impl TextError {
 pub enum CallError {
     /// The arguments do not have the form of section 12: `ValueError`.
     Malformed(String),
-    /// The mode of the index is not served, or the store is encrypted:
-    /// `Unsupported`.
+    /// The store is encrypted: `Unsupported`.
     Unsupported(String),
 }
 

@@ -6,7 +6,7 @@ Converters between `Data.fs` and ZOE stores, in both directions, the verify, bac
 
 - A conversion copies tids, oids and pickles unchanged.
 - A conversion can resume from a tid.
-- Every conversion verifies the transaction count, the last tid and a sample of records byte for byte, and writes a report.
+- Every conversion verifies the transaction count, the last tid, every pickle byte for byte, and the bytes of the first blob and of one blob in 16, and writes a report.
 
 ## `Data.fs` to ZOE
 

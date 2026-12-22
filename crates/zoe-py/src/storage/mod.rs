@@ -3334,7 +3334,8 @@ fn directory_size(dir: &Path) -> io::Result<u64> {
 /// The call opens `base` read-only with a shared lock, so it writes nothing
 /// there, and a writer that holds `base` fails it. The fork tid is the
 /// newest tid of `base` at or before `at`, 8 bytes, or the last tid of
-/// `base`. `path` must be missing or empty. `base_blob_dir` is the blob
+/// `base`. `path` must be missing or empty, and outside the directories of
+/// `base` and of each base below it. `base_blob_dir` is the blob
 /// directory of `base` when it is not in `base`: the fork records it. The
 /// call copies no record. `zoe.Storage(path)` then opens the fork. The
 /// wrapping key of an encrypted base comes from the environment, as for

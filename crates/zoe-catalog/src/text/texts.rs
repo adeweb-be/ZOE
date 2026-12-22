@@ -442,8 +442,7 @@ impl Texts {
 pub enum Failure {
     /// An error of the reply (`e`).
     Text(TextError),
-    /// The mode of the index is not served, or the store is encrypted:
-    /// `Unsupported`.
+    /// The store is encrypted: `Unsupported`.
     Unsupported(String),
 }
 

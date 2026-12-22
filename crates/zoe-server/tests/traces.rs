@@ -7,8 +7,8 @@
 //! after its method. A wait for a per-OID lock is a span `lock_wait`, the
 //! sync of a commit batch a span `fsync`, and each batch of a pack a span
 //! `pack_batch`, each inside the span of the request that caused it. Every
-//! span has the attribute `zoe.storage`. The server flushes its spans
-//! when it stops.
+//! span inside a request has the attribute `zoe.storage`. The server
+//! flushes its spans when it stops.
 //!
 //! The test runs a small OTLP/HTTP collector that takes the JSON encoding.
 

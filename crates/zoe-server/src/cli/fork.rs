@@ -4,17 +4,19 @@
 //! read-only with a shared lock, so a writer that holds the base fails the
 //! command, and it writes no byte of the base. The fork tid is the newest
 //! tid of the base at or before `--at`, or the last tid of the base. The
-//! command writes the fork rows into the new folder FORK, which must be
-//! missing or empty, and prints the fork tid in ZODB form. It copies no
+//! command writes the fork rows into the new folder FORK, and prints the
+//! fork tid in ZODB form. FORK must be missing or empty, and outside the
+//! directories of the base and of each base below it. The command copies no
 //! record, so its time does not grow with the base. Deleting the folder
 //! discards the fork. A fork of an encrypted base is encrypted: the key of
 //! the base (`KeyArgs`) opens each level of the base, and wraps the data
 //! key of the new fork (ADR 0065, section 5).
 //!
-//! A failure exits with 1. A FORK that holds a file, a missing base, a base
-//! that a writer holds or that a writer left open, a tid before the first
-//! transaction of the base, and a base packed after the fork tid fail
-//! before the command writes anything in FORK.
+//! A failure exits with 1. A FORK that holds a file, a FORK in a directory
+//! of a base, a missing base, a base that a writer holds or that a writer
+//! left open, a tid before the first transaction of the base, and a base
+//! packed after the fork tid fail before the command writes anything in
+//! FORK.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -31,7 +33,9 @@ pub(super) struct ForkArgs {
     #[arg(env = "ZOE_BASE", value_name = "BASE")]
     base: PathBuf,
 
-    /// The directory of the new fork. It must be missing or empty.
+    /// The directory of the new fork. It must be missing or empty, and
+    /// outside the store and blob directories of BASE and of each base
+    /// below it.
     #[arg(env = "ZOE_PATH", value_name = "FORK")]
     fork: PathBuf,
 

@@ -3,11 +3,11 @@
 //! On SIGTERM the server stops accepting connections, lets every
 //! `tpc_finish` that it received complete and answers it, aborts the
 //! transactions that are still staged or locked, closes each client
-//! connection cleanly, closes the stores and exits with 0. All of this
-//! takes at most `--shutdown-timeout` seconds (`ZOE_SHUTDOWN_TIMEOUT`, 30
-//! by default). Under load, every commit that a client saw acknowledged is
-//! in the store after the restart, and nothing of an aborted transaction
-//! is.
+//! connection cleanly, closes the stores and exits with 0. The wait for
+//! the calls and the connections takes at most `--shutdown-timeout`
+//! seconds (`ZOE_SHUTDOWN_TIMEOUT`, 30 by default). The stores close after
+//! it. Under load, every commit that a client saw acknowledged is in the
+//! store after the restart, and nothing of an aborted transaction is.
 
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};

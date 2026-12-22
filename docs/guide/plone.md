@@ -211,7 +211,7 @@ It computes the metadata `image_scales` of the catalog again for each object wit
 
 With `versioning` in each instance, import the profile `zoe.plone:versioning`, "ZOE versioning", on the site. The tools `portal_repository` and `portal_archivist` of the site then take the versions of an object from the history of its records in the store (ADR 0069). The history view, the compare view, a revert and `@history` of plone.restapi work as with CMFEditions.
 
-- A save writes a mark of the version into the object. The record that the commit writes is the version, so a save of a version writes no other record. Two saves of different fields of one Document at the same time both commit when the merge policy of the site has the class of the Document on (see [The merge policy](#the-merge-policy)). In shadow mode, one of them retries.
+- A save writes a mark of the version into the object. The record that the commit writes is the version, so a save of a version writes no other record. Two saves of different fields of one Document at the same time both commit when the merge policy of the site has the class of the Document on (see [The merge policy](#the-merge-policy)) and queued indexing is on. In shadow mode, one of them retries. Without queued indexing, both saves change the entry of the Document in the catalog, and one of them retries.
 - A pack keeps the records of each version and of the objects that it owns, such as its blobs, at most 1,000 of them. A retrieve after a pack gives the version as it was.
 - The purge policy of `portal_purgepolicy` purges the old versions. A purged version keeps its number. The next pack removes its records.
 - A delete of an object releases the records of its versions: the next pack removes them.
@@ -313,7 +313,7 @@ Import the profile `zoe.plone:vectors`, "ZOE vectors", on the site. It writes th
 `@search` then takes two more parameters. A request with neither keeps the stock behaviour and response.
 
 - `mode`: `bm25` (the default) is the text search of the stock service; `vector` ranks the content by the vectors of its passages against the text of `SearchableText`, and needs no word of the query in the text; `hybrid` fuses the text search and the vectors by reciprocal rank. `vector` and `hybrid` need `SearchableText`.
-- `return=passages`: each item gets `passages`, at most 3, the parts of its text that answer the query best, each with `text`, `index`, and `start` and `end`, the byte offsets of the part in the UTF-8 text. A passage is a part of the indexed text: it can hold the text of a field that a read permission hides on the view of the content.
+- `return=passages`: each item gets `passages`, at most 3, the parts of its text that answer the query best, each with `text`, `index`, and `start` and `end`, the byte offsets of the part in the UTF-8 text. A passage is a part of the indexed text: it can hold the text of a field that a read permission hides on the view of the content. `@search` gives it to each user who finds the item, also to an anonymous user. When `SearchableText` holds such a field, leave the field out of `SearchableText`, or do not import the profile `zoe.plone:vectors`, which `return=passages` needs.
 
 ```console
 $ curl -H 'Accept: application/json' 'https://zoe.example.org/Plone/@search?SearchableText=garden+tools&mode=hybrid&return=passages'

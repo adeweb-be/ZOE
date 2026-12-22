@@ -60,6 +60,7 @@ MCP:
 
 Loupe:
 
+- the window takes no key, so it does not open the folder of an encrypted store. It can connect to a server that serves the store;
 - the integrity check does not list the classes that the site does not provide: use `zoe verify --classes`;
 - the live tail shows no lock waits, no conflicts and no sizes;
 - the editor does not undo several transactions in one step, does not create or copy a blob, and does not offer the classes of the store for a create;
