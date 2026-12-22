@@ -91,8 +91,9 @@ pub(super) struct Open {
     /// The transactions whose undo `undoa` queued, in order. The first vote
     /// stages the undos.
     pub(super) undos: Vec<Tid>,
-    /// True after a vote that passed: the transaction holds its locks
-    /// until it ends. The transaction timeout counts from then.
+    /// True after a vote that passed or that listed conflicts: the
+    /// transaction holds its locks until it ends. The transaction timeout
+    /// counts from then.
     pub(super) voted: bool,
     /// True for a copy of a transaction that a pack of the source kept,
     /// with the status `"p"`: its commit raises the pack watermark.
