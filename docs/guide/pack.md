@@ -83,6 +83,8 @@ A pack past the last backup breaks the chain of the dumps: the next `zoe backup`
 
 A pack with garbage collection removes the objects that no object of the store refers to. A Plone site with mount points has references from one database to another, which the pack of one store does not see. So pack each store of such a site without garbage collection. Such a pack removes old revisions only, as the `pack-gc false` of FileStorage does.
 
+A pack with garbage collection needs the root object of the database, where it starts to look for the objects in use. A store that ZODB opened as a database has one. A pack of a store that has older objects and no root object fails and removes nothing (see [Troubleshooting](troubleshooting.md#zoe-pack-the-store-has-no-root-object)).
+
 The store does not record this choice. Give it to the process that packs:
 
 | Where | Setting |

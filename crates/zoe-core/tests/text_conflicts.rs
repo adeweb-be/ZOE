@@ -27,7 +27,7 @@ use common::gate::Gate;
 use common::pickles::PICKLE;
 use common::texts::{CATALOG, INDEX, live, snapshot, text};
 use support::{CountingClock, MeteredVfs};
-use zoe_core::testing::{self, commit, new_oid, wait_until};
+use zoe_core::testing::{self, commit, commit_root, new_oid, wait_until};
 use zoe_core::vfs::MemVfs;
 use zoe_core::{Options, Store, Tid, Txn, ZoeError};
 
@@ -194,6 +194,7 @@ fn a_vote_that_takes_a_hand_off_and_stages_a_key_of_the_holder_fails_at_once() {
 #[test]
 fn a_vote_at_or_before_the_pack_watermark_conflicts() {
     let store = Store::open_vfs(MemVfs::new()).unwrap();
+    commit_root(&store);
     let oid = new_oid(&store);
     let before = snapshot(&store);
     commit(&store, oid, Tid::ZERO, MAPPING);

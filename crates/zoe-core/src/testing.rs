@@ -622,6 +622,14 @@ pub fn commit(store: &Store, oid: Oid, serial: Tid, data: &[u8]) -> Tid {
     commit_all(store, &[(oid, serial, data)])
 }
 
+/// Commit a root object that refers to nothing in a new `store`, and
+/// return the tid. A pack with garbage collection needs a root object, and
+/// it then removes each older object that no later record refers to.
+pub fn commit_root(store: &Store) -> Tid {
+    const MAPPING: &[u8] = b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.\x80\x03}q\x01.";
+    commit(store, Oid(0), Tid::ZERO, MAPPING)
+}
+
 /// Commit `data` as `commit` does. Return the error of the first call that
 /// fails: `tpc_begin`, `store`, `vote` or `finish`.
 pub fn try_commit(store: &Store, oid: Oid, serial: Tid, data: &[u8]) -> Result<Tid> {

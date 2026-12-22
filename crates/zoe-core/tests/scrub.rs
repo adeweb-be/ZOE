@@ -521,6 +521,7 @@ fn send(store: &Store) -> Vec<Target> {
 /// each marked revision moves into `pack_kept`. Return each mark, each
 /// kept revision and the blob file of each kept blob as a place of a flip.
 fn keep(store: &Store) -> Vec<Target> {
+    testing::commit_root(store);
     let mut targets = Vec::new();
     let mut tids: BTreeMap<Oid, Vec<Tid>> = BTreeMap::new();
     for _ in 0..3 {
@@ -945,6 +946,7 @@ fn random_flips_in_the_rows_of_a_retention_window_give_exactly_that_set() {
     // No reader reaches the oids of `build`, so the pack moves every
     // record, blob record, transaction row and text delta before it into
     // its window. The other places come after it.
+    testing::commit_root(&store);
     build(&store);
     let report = store.pack(store.last_transaction()).unwrap();
     assert_eq!(report.window, Some(store.last_transaction()), "{report:?}");

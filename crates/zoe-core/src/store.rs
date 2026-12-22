@@ -2251,7 +2251,7 @@ pub(crate) mod tests {
     use crate::format;
     use crate::format::Codec;
     use crate::kv::{Flavour, Swept};
-    use crate::testing::{fresh_dir, try_commit as commit};
+    use crate::testing::{commit_root, fresh_dir, try_commit as commit};
     use crate::vfs::LOCK;
 
     /// A clock that never moves.
@@ -2782,6 +2782,7 @@ pub(crate) mod tests {
     #[test]
     fn a_failed_pack_write_halts_the_store() {
         let (store, faults) = faulty_store();
+        commit_root(&store);
         let oid = store.new_oid().unwrap();
         let first = commit(&store, oid, Tid::ZERO, b"a").unwrap();
         let second = commit(&store, oid, first, b"b").unwrap();

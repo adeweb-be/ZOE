@@ -371,6 +371,8 @@ def test_load_blob_of_a_kept_revision_copies_its_sealed_file(tmp_path):
         str(store), encryption_key_file=str(key_file), plain_blob_dir=str(plain)
     )
     try:
+        # The pack needs the root object, oid 0.
+        commit(storage, [(ZERO, ZERO, record("root"))])
         oid = storage.new_oid()
         old = store_blob(storage, oid, ZERO, BLOB)
         store_blob(storage, oid, old, b"a later blob")

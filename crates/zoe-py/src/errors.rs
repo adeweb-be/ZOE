@@ -209,7 +209,8 @@ impl Failure {
             | ZoeError::QuotaExceeded { .. }
             | ZoeError::MissingBlobDir { .. }
             | ZoeError::ForeignBlobDir { .. }
-            | ZoeError::NotBlobDir { .. } => message(storage_error(py), &self.error),
+            | ZoeError::NotBlobDir { .. }
+            | ZoeError::NoRoot => message(storage_error(py), &self.error),
             ZoeError::Halted
             | ZoeError::CorruptRecord { .. }
             | ZoeError::CorruptBlob { .. }

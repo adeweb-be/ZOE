@@ -2615,6 +2615,7 @@ fn mark_rows(vfs: &MemVfs) -> (Vec<MarkRow>, Vec<KeptValue>) {
 /// `pack_kept`, and the pack removes the third. Return each row with its
 /// stored bytes, and each kept revision.
 fn mark_rows_in(store: &Store, blobs: bool) -> (Vec<MarkRow>, Vec<KeptValue>) {
+    testing::commit_root(store);
     let mut values = Vec::new();
     let mut marks = Vec::new();
     for (n, oid) in KEPT.into_iter().enumerate() {
@@ -2984,6 +2985,7 @@ fn window_rows(vfs: &MemVfs) -> (Vec<WindowRow>, Vec<WindowValue>) {
         ..Options::default()
     };
     let store = Store::open_full(vfs.clone(), SystemClock, options).unwrap();
+    testing::commit_root(&store);
     let mut values = Vec::new();
     for (n, oid) in WINDOWED.into_iter().enumerate() {
         let mut serial = Tid::ZERO;

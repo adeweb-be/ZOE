@@ -221,13 +221,15 @@ fn streams(output: &Output) -> Vec<u8> {
 }
 
 /// Make an encrypted store in `store` with the key file `key_file`, with
-/// one commit of the marker.
+/// one commit of the marker and the root object, oid 0.
 fn encrypted_store(store: &Path, key_file: &Path) {
     let server = Server::start(
         &["--path", s(store), "--encryption-key-file", s(key_file)],
         &[],
     );
-    commit_marker(&mut server.client("1"), 1);
+    let mut client = server.client("1");
+    commit_marker(&mut client, 1);
+    commit(&mut client, 2, &[(0, 0, record(b"root"))]).unwrap();
 }
 
 #[test]

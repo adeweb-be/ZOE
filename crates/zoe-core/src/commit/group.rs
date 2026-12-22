@@ -840,7 +840,7 @@ pub(super) mod tests {
     use crate::lock::LockCancel;
     use crate::merge::{Resolution, Resolved};
     use crate::store::tests::faulty_store;
-    use crate::testing::{CountingVfs, record, wait_until};
+    use crate::testing::{CountingVfs, commit_root, record, wait_until};
     use crate::vfs::MemVfs;
 
     /// Begin a transaction that writes `data` for the new oid `oid`, and
@@ -1434,6 +1434,8 @@ pub(super) mod tests {
     #[test]
     fn a_finish_that_fails_alone_ends_its_commit_after_its_batch() {
         let store = Store::open_vfs(MemVfs::new()).unwrap();
+        // The pack needs a root object.
+        commit_root(&store);
         // The second transaction undoes the change of `undone`.
         let (undone, serial) = created(&store, &length(0));
         let mut change = writing(&store, undone, serial, &length(1));

@@ -729,7 +729,7 @@ mod tests {
         let mapping = b"\x80\x03cpersistent.mapping\nPersistentMapping\nq\x00.\x80\x03}q\x01.";
         let store = Store::open_vfs(MemVfs::new()).unwrap();
         for tid in [100, 200, 300] {
-            restore(&store, tid, &[(Oid(1), Some(mapping.to_vec()))]);
+            restore(&store, tid, &[(Oid(0), Some(mapping.to_vec()))]);
         }
         assert_eq!(store.pack_watermark().unwrap(), Tid::ZERO);
         store.pack(Tid(250)).unwrap();

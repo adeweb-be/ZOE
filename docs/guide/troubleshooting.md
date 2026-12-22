@@ -191,6 +191,16 @@ Do the step of each class first, in this order: it gives the stock values back. 
 
 **Fix.** Follow the steps of [Uninstall](plone.md#uninstall): move each registry back, do the step that the message names for each class, then pack the store with garbage collection. When the message still names an index after its step, the store holds the old record of the index: pack it. Or give `--force` when the copy does not need these data.
 
+### `zoe pack`: the store has no root object
+
+```text
+zoe pack: var/zoe: the store has no root object (oid 0) at the pack time or after it, so a pack with garbage collection would remove its older objects: check the store, or pack it with pack-gc false
+```
+
+**Cause.** A pack with garbage collection keeps the objects that the root object reaches. This store has none, so each older object would go. The store is damaged or a partial copy, or a program filled it without `ZODB.DB`. The pack and its dry run change nothing. An instance and a client of `zoe serve` get the same text as a `StorageError`.
+
+**Fix.** Check the store with `zoe scrub` and `zoe verify` (see [Verify and repair](verify-repair.md)), and restore a backup when the root object is lost. When the store needs no root object, pack it with `--pack-gc=false`: the pack then removes old revisions only.
+
 ### `zoe restore`: the target holds a store
 
 ```text
