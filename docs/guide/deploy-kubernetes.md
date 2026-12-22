@@ -58,7 +58,7 @@ The NetworkPolicy selects the pod of the server, so it closes each port that it 
 
 ## Stop and move the pod
 
-On SIGTERM, the server completes the commits that it received, aborts the other transactions and closes the store, in at most `shutdown-timeout`, 30 seconds. `terminationGracePeriodSeconds` is 45, above it. If you raise `shutdown-timeout` in the ConfigMap, raise the grace period above it.
+On SIGTERM, the server completes the commits that it received, aborts the other transactions and closes the store. `shutdown-timeout`, 30 seconds, bounds its wait for the calls and the connections, not the close of the store after it. `terminationGracePeriodSeconds` is 45, above it. If you raise `shutdown-timeout` in the ConfigMap, raise the grace period above it.
 
 The PodDisruptionBudget stops a node drain from evicting the server: one replica means that an eviction stops all writes. Move the pod in a planned window: delete it, and the StatefulSet starts it again, on the same volume.
 

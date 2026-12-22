@@ -178,7 +178,7 @@ A dump keeps the key id of its time: a restore of an older dump needs the key th
 
 - **The write-ahead log** holds the frames of the commits byte for byte, so its entries are sealed. The headers of its entries (tids, lengths, the ops and the keys) stay plain. The fold and the replay copy frames, and never open one.
 - **The intent files** are frames: sealed.
-- **The spill files** of a transaction (`staging/<n>.spill`) are never durable and the next open removes them. On an encrypted store, each spill file has a key of 32 random bytes that lives in the memory of its transaction only. Each spilled pickle is sealed with AES-256-GCM under it, with a counter as the nonce. The index in memory keeps the xxh3-64 hash of the plain pickle, as today. The spill file is not part of the format.
+- **The spill files** of a transaction (`staging/<n>.spill`) are never durable and the next open removes them. On an encrypted store, each spill file has a key of 32 random bytes that lives in the memory of its transaction only. Each spilled pickle is sealed with AES-256-GCM under it, with a counter as the nonce. The index in memory keeps the xxh3-64 hash of the plain pickle, as today. The spill file is not part of the format. Amendment (ZOE-502): a spill file also holds the values of the KV namespaces, the texts and the messages of the outbox that do not stay in memory. The store seals and hashes each of them as it does a pickle.
 - **The temp files of an upload** are blob files: sealed from the first byte. A kill of the server during an upload leaves a sealed partial file, which the next open removes.
 - `zoe.redb.new`, the lock file, `blobs/.layout` and `blobs/tmp/layout.tmp` hold no content.
 
