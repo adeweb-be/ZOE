@@ -65,6 +65,8 @@ Lines to look for:
 | `repaired the store` | the store was not closed cleanly, and the open repaired it |
 | `transaction timeout after the vote: closing the connection` | a client voted and then did not finish within `--transaction-timeout` |
 | `no frame within the idle timeout: closing the connection` | a client sent nothing for `--idle-timeout` |
+| `accept failed` | the server cannot take a new connection, most often because it reached its limit of open files (see [Troubleshooting](troubleshooting.md#accept-failed-too-many-open-files)) |
+| `too many connections that did not register: closing the oldest` | many peers connect to the ZEO port and send no `register`: a port scan, a health check on the wrong port, or an attack |
 | `the shutdown timeout ends: closing the connections that remain` | a stop reached `--shutdown-timeout` |
 
 `--lock-warn` and `--transaction-warn` are off by default. Turn them on to find slow commits.

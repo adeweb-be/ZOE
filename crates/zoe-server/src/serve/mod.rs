@@ -39,6 +39,7 @@
 //! socket, the accept loop and the count of the connections, and `mcp` the
 //! MCP listener.
 
+pub(crate) mod failures;
 mod listener;
 mod mask;
 mod mcp;
