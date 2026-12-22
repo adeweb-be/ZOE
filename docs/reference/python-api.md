@@ -61,12 +61,12 @@ A ZODB storage in the directory `path`, in this process. The open creates the di
 | `structural_merges` | `None`, `"on"` | The mode of tier 1: `"on"`, `"shadow"` or `"off"`. |
 | `structural_merge_classes` | `None` | A dict of class, as `module.name`, to its own mode of tier 1. |
 | `posting_dicts` | `None`, `"off"` | The mode of the posting-dict rule and the first-key rule of ADR 0042. |
-| `resolution_log` | `None` | A file that gets one JSON line for each result of tier 1. The storage creates it with the mode 0600, and a file that exists keeps its mode. A shadow mode without it raises `ValueError`. |
+| `resolution_log` | `None` | A file that gets one JSON line for each result of tier 1 and tier 2 (see [`resolution-log`](zope-conf.md#zoe)). The storage creates it with the mode 0600, and a file that exists keeps its mode. A shadow mode without it raises `ValueError`. |
 | `read_sets` | `None`, 0 | The share of the transactions of a Connection that send their read set in the transaction extension, a number from 0 to 1 (ADR 0068). With 0, a transaction does and sends nothing more. A read-only storage sends none. Another value raises `ValueError`. |
 | `read_sets_limit` | `None`, 4,000 | The most pairs of an oid and a serial of one read set, an `int` from 1 to 4,000. A longer read set is not sent. Another value raises `ValueError`. |
 | `conflict_log` | `None` | A file that gets one record for each conflict of a vote of the storage, with the pickles of the transaction, for `zoe replay` (ADR 0068). The storage creates it with the mode 0600, opens it in append mode and never syncs it. A conflict that `_p_resolveConflict` refuses gets a record too. A key source or an encrypted store raises `ValueError`. A read-only storage opens no file. |
 | `conflict_log_size` | `None`, 1 GiB | The most bytes of the file of `conflict_log`, an `int`, 1 or more. A record that would pass it is not written, and the logger `zoe.storage` gets one warning. |
-| `early_locks` | `False` | Turn on the early write-intent locks of ADR 0044, part B, for the classes of `early_lock_classes`. |
+| `early_locks` | `False` | Turn on the early write-intent locks of ADR 0044, part B, for the classes of `early_lock_classes`. A read-only storage takes none. |
 | `early_lock_classes` | `None` | The hot classes, each as `module.name`. Each must be a leaf record. A class of tier 1 raises `ValueError`. |
 | `native_reader` | `True` | With `True`, `zoe.reader.install` and `zoe.plone` give the reader of ZOE to the connections of a database on the storage; with `False`, they give nothing. The storage keeps it as the attribute `native_reader`. |
 | `catalog_memory`, `catalog_window_tids`, `catalog_window_seconds`, `catalog_rebase_rows`, `catalog_wait` | `None` each: the defaults of the keys | The settings of the catalog mirrors of the store (ADR 0059), as the `catalog-*` keys of `<zoe>` (see [`zope.conf`](zope-conf.md)): bytes, change sets, seconds, rows and seconds. `catalog_window_tids` and `catalog_rebase_rows` are each an `int`, 1 or more: 0 raises `ValueError`. |
@@ -118,6 +118,13 @@ It implements `IBlobStorageRestoreable`, `IStorageCurrentRecordIteration`, `ISto
 | `cleanup()` | Close the storage and remove the store directory and the blob directory, as `cleanup` of FileStorage does. |
 
 Use `zoe.kv.Namespace` for the KV namespaces in an application: it joins the transaction of a connection.
+
+`undo` takes the `id` of an entry of `undoLog`, the base64 text of a tid as in FileStorage, or the 8 bytes of the tid. An entry of `undoLog` and of `undoInfo` has the keys `id`, `time`, `user_name`, `size` and `description`, then the keys of the extension of the transaction, which replace a key of the same name. `size` is the length of the record that FileStorage writes for the same transaction in a `Data.fs`, without its last 8 bytes. A blob file, a text delta, a namespace write, a message and a mark add nothing to it. `zoe.Storage` and each client of `zoe serve` give one transaction the same `size`. It differs from FileStorage in two cases:
+
+- the `size` of an undo is larger, because ZOE stores whole pickles where FileStorage writes back pointers;
+- the `size` of a transaction with an extension that a client commits through `zoe serve` can be some bytes smaller, because the server pickles the extension itself.
+
+The read of `size` reads each record of the transaction. So a caller that lists every transaction reads every record since the last pack: the service `@transactions` of plone.restapi does it twice for each request. Through `zoe serve`, such a call holds a thread of the read pool while it reads. A record that fails its checksum fails the call with `StorageSystemError`.
 
 The open installs handlers of SIGTERM and SIGHUP that close the stores of the process, each only when the action of the signal is the default (ADR 0031).
 
@@ -225,11 +232,11 @@ The merge policy of a store (ADR 0046) is the persistent object `root['zoe.merge
 | `read(connection)` | Return the merge policy as a dict, with its `version`, or `None`. |
 | `NAME` | `"zoe.merge_policy"`, the key of the policy in the root. |
 | `MODES` | `("on", "shadow", "off")`. |
-| `STRATEGIES` | `("strict", "lww", "max", "sum", "union", "append", "keys")`. |
+| `STRATEGIES` | `("strict", "lww", "max", "sum", "union", "append", "keys")`: what tier 2 does with a field that both sides changed to different values (ADR 0046, sections 4 and 11). `strict` refuses. `lww` takes the value of the transaction that votes, and refuses in an undo. `max` takes the greater value, and compares two `DateTime`s by their time. `sum` adds the two changes of an int. `union`, for lists, tuples and sets, keeps the old items that neither side removed, then adds the new items of both sides, each once. `append`, for three lists or three tuples, puts the new items after the committed value when the old value is a prefix of both, else it refuses. `keys` merges three dicts key by key: a key that one side changed, added or deleted takes that change, and two different changes of one key refuse. The keys are strs, ints, bytes or tuples of those. A value that `max`, `sum`, `union` or `keys` does not take gives no answer. |
 | `SWITCHES` | `("structural_merges", "posting_dicts", "split_merges", "folder_orders")`, the switches of the policy. |
 | `ORDER_CLASS` | `"persistent.list.PersistentList"`, the class of the order of a folder of plone.folder. |
 | `ENTRY_KEYS` | `("tier1", "tier2", "default", "fields", "coupled", "blocked", "options")`, the keys of the entry of a class. |
-| `OPTIONS` | `{"append": ("state",)}`, the options of each strategy. |
+| `OPTIONS` | `{"append": ("state",)}`, the options of each strategy. With `{"append": {"state": KEY}}`, `append` refuses when an item that the committed side added holds another value under KEY than the last old item. An item without KEY, or an old value without items, gives no answer (ADR 0046, section 12). |
 
 A policy is a dict with the key `classes` and, as switches, `structural_merges`, `posting_dicts`, `split_merges` and `folder_orders`. A switch of the policy wins over the key of the same name of the store. `split_merges` and `folder_orders` are off without the switch.
 
