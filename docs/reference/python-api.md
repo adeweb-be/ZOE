@@ -111,9 +111,9 @@ A ZODB storage in the directory `path`, in this process. The open creates the di
 | `keep_revision(oid, tid, owner, transaction)` | Mark the revision of `oid` at `tid` for `owner` in `transaction`, so that no pack removes it (ADR 0066, section 7). `oid` is 8 bytes, `tid` 8 bytes or `None` for the record that the transaction stores for `oid`, and `owner` a str of 1 to 255 bytes of UTF-8. The mark commits or aborts with the transaction, takes no lock and never conflicts. A pack that would remove a marked revision moves it aside: `loadSerial` and `loadBlob` still give it, `history` lists it, and no other read sees it. The mark keeps the record and its blob, nothing that the record refers to. The vote raises `POSKeyError` when the revision is not there or is a deletion, and `tpc_finish` when a pack removed it after the vote. A bad owner raises `ValueError`, another type `TypeError`, a read-only storage `ReadOnlyError`, and a fork `StorageError`. |
 | `release_revision(oid, tid, owner, transaction)` | Remove the mark of `owner` on the revision of `oid` at `tid` in `transaction`. A release never fails at the vote or at the finish, also for a mark that is not there. The next pack removes a kept revision that no mark names. It refuses the calls that `keep_revision` refuses. |
 | `kv_get(flavour, name, key)` | Return the last committed value of `key` in the namespace `name` of `flavour`, `"ephemeral"` or `"durable"`, or `None`. |
-| `kv_scan(flavour, name, start=None, stop=None, limit=1000)` | Return the pairs `(key, value)` in the byte order of the keys, from `start` (included) to `stop` (excluded), at most `limit` and at most 1,000. A `limit` below 1 raises `ValueError`. |
+| `kv_scan(flavour, name, start=None, stop=None, limit=1000)` | Return the pairs `(key, value)` in the byte order of the keys, from `start` (included) to `stop` (excluded), at most `limit` and at most 1,000. The call stops after the pair that brings the keys and the values to 1 MiB, so only an empty list is the end of the range: call again with a `start` after the last key, as `zoe.kv.scan_all` does. A `limit` below 1 raises `ValueError`. |
 | `kv_generation(name)` | Return the generation of the durable namespace `name`: the 8 bytes of the tid of the last commit that wrote it, 8 zero bytes before the first one. |
-| `kv_set(flavour, name, key, value, ttl, transaction)` | Stage a write in `transaction`, with the rules of `store`. `key` and `value` are bytes. An ephemeral key needs `ttl`, an int or a float of seconds, more than 0 and at most 2^32 - 1. A durable key takes `None`. A bad flavour, name or key and a `ttl` out of its range raise `ValueError`. A `ttl` that is a bool or not a number, and a key or a value that is not bytes, raise `TypeError`. |
+| `kv_set(flavour, name, key, value, ttl, transaction)` | Stage a write in `transaction`, with the rules of `store`. The value counts in `max_record_size`, and the key of its row and the value count in `max_transaction_size` and `staging_memory`. `key` and `value` are bytes. An ephemeral key needs `ttl`, an int or a float of seconds, more than 0 and at most 2^32 - 1. A durable key takes `None`. A bad flavour, name or key and a `ttl` out of its range raise `ValueError`. A `ttl` that is a bool or not a number, and a key or a value that is not bytes, raise `TypeError`. |
 | `kv_delete(flavour, name, key, transaction)` | Stage a delete in `transaction`, with the rules of `kv_set`. |
 | `lock_intent(oids, owner=None)` | Take the early write-intent lock of each oid, in ascending order, and return their current serials. `None` is the owner of the storage. An oid at or below one that the owner holds raises `StorageTransactionError`, and the call takes no lock. A wait past the lock timeout raises `ConflictError`. |
 | `unlock_intent(owner=None)` | Release every early write-intent lock of the owner. |
@@ -259,6 +259,19 @@ A transaction that began before the loss raises `ClientDisconnected` at its next
 | `load`, `loadSerial`, `new_oid`, `sync` with `server_sync`, the `next()` of a `Sequence`, `kv_get`, `kv_scan`, `kv_generation`, `catalog_query`, `text_query`, `text_info`, `derivation_put`, `derivation_get`, `derivation_list`, `derivation_delete`, `outbox_subscribe`, `outbox_read`, `outbox_acknowledge`, `outbox_unsubscribe` | waits for a server and runs once more | runs once more |
 | `loadBefore`, `derivation_drop`, `lock_intent` | waits for a server and runs once more | raises |
 | the others, such as `history`, `undoLog`, `pack` and `loadBlob` | raises | raises |
+
+A call runs once more only when a second run does no harm. A second run of `new_oid` can waste oids, and one of the `next()` of a `Sequence` can skip a value: neither gives one twice. `lock_intent` takes locks on the server, and `loadBefore` raises an error of a connected client at once, so both run once more only while the client has no server.
+
+#### Differences from the client of ZEO
+
+| Case | The native client | The client of ZEO |
+| --- | --- | --- |
+| The loss of the server | calls `invalidateCache()` of the DB at the loss | calls it at each connection |
+| A reconnect with an empty cache | verifies as with a full one, so the DB gets the oids that changed | gives the DB no oid |
+| `disconnect_poll` | is the time between two attempts | ignores it |
+| A cache file, at the first connection, that is ahead of the server or whose verification fails | drops the entries of the file: the DB has no state yet | refuses the server and tries again |
+| A conflict that stays after nine rounds of resolution in `tpc_vote` | raises `ConflictError` | goes on to `tpc_finish` |
+| `restore` | ends the cache entry of its oid | leaves its cache as it is |
 
 ## `zoe.kv`
 

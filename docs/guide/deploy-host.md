@@ -60,6 +60,32 @@ Each connection takes a file descriptor, and so do the files of the stores. A Zo
 - systemd: the unit sets `LimitNOFILE=65536`.
 - supervisor: a program section has no key for it. The server inherits the limit of supervisord. Set `minfds=65536` in the section `[supervisord]` of the main configuration file, then restart supervisord. It can raise its hard limit only when it runs as root.
 
+## The memory of the server
+
+The memory of the server does not grow with the size of its stores, except by about 128 bytes for each MB of a database file. The configuration, the clients and the catalogs bound the rest. Add these parts to choose the memory of the host, or the limit of a container:
+
+| For each | Part | At most |
+| --- | --- | --- |
+| store | the page cache | `cache-size`, 1 GiB by default |
+| store | the writes of the database file that wait | 64 MiB |
+| writable store | the commits of the write-ahead log that the tables do not hold yet | 256 MiB, and the commit batch that the server writes |
+| open transaction | its pickles, their copies and their compressed form | about three times `staging-memory`, 16 MiB by default. At most 384 transactions are open at once |
+| connection | its calls | 5 calls, each of the size of its frame and 16.2 MiB. `max-frame-size` bounds a frame |
+| connection | the replies that wait | 1 MiB, and one reply for each call that runs, 4 at most |
+| connection | the invalidations that wait | `client-queue-size` messages, 1,000 by default, with no bound in bytes |
+| store with a registered catalog | the catalog mirrors | `catalog-memory`, 2 GiB by default. Near its end, the build of a mirror takes about 1.6 to 2 times the bytes of `zoe_catalog_mirror_bytes` |
+| catalog with a text index | the writer and the maps of the documents | 256 MiB, and about 12 MB for 1,000,000 documents. The mode `compat` adds about 4 MB for each index |
+| store with a registered catalog | the vector indexes, with their builds | `vector-memory`, 2 GiB by default |
+| store with a registered catalog | the [answer cache](../reference/mcp.md#the-answer-cache), with `mcp-principal` | `mcp-answers-memory`, 64 MiB by default |
+
+The threads add their stacks, at most 2 MiB each: one runtime thread for each core, and at most 512 blocking threads, plus the threads of `blocking-threads`, plus one more for each core.
+
+A store without a registered catalog has no mirror, no text index and no vector index. So a server with one catalog mirror at the default needs a limit 2 GiB higher than a server without one.
+
+In the process of Zope, a store adds the parts of the store, of its open transactions and of its catalogs, without the answer cache.
+
+The size of the store adds nothing to a start after a clean close, except the read of the same 128 bytes for each MB. After a crash, the server replays the write-ahead log, about 0.4 s for 256 MiB, and [repairs the database file](known-issues.md#a-slow-first-open-after-a-crash), which reads every page.
+
 ## Check the server
 
 ```sh
