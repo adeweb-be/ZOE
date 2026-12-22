@@ -1,6 +1,8 @@
 //! The tests of the reads of records and of the iterators: `history`,
 //! `loadSerial`, `record_iternext`, the iterators and `restorea`.
 
+use zoe_wire::class::STORAGE_ERROR;
+
 use super::*;
 
 #[test]
@@ -394,4 +396,99 @@ fn a_restore_transaction_publishes_its_commit_through_the_hub() {
     assert_eq!(own[1].1, p64(wanted));
     assert_eq!(messages(&mut others), [invalidation(wanted, &[1])]);
     assert_eq!(storage.invalidations.published(), Tid(wanted));
+}
+
+/// Copy a record of the object `oid` under the tid `tid` in the
+/// transaction `id`, with the status `status`. Return the committed tid.
+fn copy(s: &mut Client, id: i64, tid: Value, status: &str, oid: u64) -> u64 {
+    let begin = vec![
+        Value::from(id),
+        Value::Nil,
+        Value::Nil,
+        Value::Map(vec![]),
+        tid,
+        Value::from(status),
+    ];
+    done(call(s, "tpc_begin", begin));
+    store(s, id, oid, 0, MAPPING);
+    vote_and_finish(s, id).unwrap()
+}
+
+/// Return the tid and the status of each transaction of the iterator `iid`.
+fn statuses(s: &mut Client, iid: &Value) -> Vec<(u64, String)> {
+    std::iter::from_fn(|| {
+        let txn = done(call(s, "iterator_next", vec![iid.clone()]));
+        (!txn.is_nil()).then(|| {
+            let status = items(&txn)[1].as_str().unwrap().to_owned();
+            (u64_of(&items(&txn)[0]).unwrap(), status)
+        })
+    })
+    .collect()
+}
+
+#[test]
+fn a_copy_with_the_status_p_raises_the_pack_watermark() {
+    let mut s = registered("copy-packed");
+    let first = s.store.last_transaction().0 + 10;
+    let second = first + 10;
+    assert_eq!(copy(&mut s, 1, p64(first), " ", 1), first);
+    assert_eq!(s.store.pack_watermark().unwrap(), Tid::ZERO);
+    assert_eq!(copy(&mut s, 2, p64(second), "p", 2), second);
+    assert_eq!(s.store.pack_watermark().unwrap(), Tid(second));
+
+    // A normal transaction copies nothing, whatever its status.
+    let third = copy(&mut s, 3, Value::Nil, "p", 3);
+    assert_eq!(s.store.pack_watermark().unwrap(), Tid(second));
+
+    // An abort of a copy raises nothing.
+    let begin = vec![
+        Value::from(4),
+        Value::Nil,
+        Value::Nil,
+        Value::Map(vec![]),
+        p64(third + 10),
+        Value::from("p"),
+    ];
+    done(call(&mut s, "tpc_begin", begin));
+    store(&mut s, 4, 4, 0, MAPPING);
+    done(call(&mut s, "tpc_abort", vec![Value::from(4)]));
+    assert_eq!(s.store.pack_watermark().unwrap(), Tid(second));
+
+    let iid = done(call(&mut s, "iterator_start", vec![Value::Nil, Value::Nil]));
+    let wanted = [(first, "p"), (second, "p"), (third, " ")];
+    assert_eq!(
+        statuses(&mut s, &iid),
+        wanted.map(|(tid, status)| (tid, status.to_owned()))
+    );
+}
+
+#[test]
+fn a_pack_during_an_iteration_gives_the_status_p() {
+    let mut s = registered("iterator-packed");
+    // The root object refers to nothing, so the pack keeps only it.
+    let first = commit_with(&mut s, 1, Value::Map(vec![]), &[(0, 0)], MAPPING);
+    let second = commit_with(&mut s, 2, Value::Map(vec![]), &[(0, first)], MAPPING);
+    let iid = done(call(&mut s, "iterator_start", vec![Value::Nil, Value::Nil]));
+    let txn = done(call(&mut s, "iterator_next", vec![iid.clone()]));
+    assert_eq!(items(&txn)[..2], [p64(first), Value::from(" ")]);
+    s.store.pack(Tid(second)).unwrap();
+    assert_eq!(statuses(&mut s, &iid), [(second, "p".to_owned())]);
+}
+
+#[test]
+fn a_raise_that_fails_gives_its_error_and_publishes_the_commit() {
+    let storage = storage("copy-packed-failure", Queues::DEFAULT);
+    let (mut writer, mut own) = connected(&storage);
+    let (_reader, mut others) = connected(&storage);
+    // A watermark that does not decode fails the raise, not the commit.
+    zoe_core::testing::write_meta(&storage.store, "pack_watermark", b"bad").unwrap();
+    let tid = storage.store.last_transaction().0 + 10;
+    assert_eq!(copy(&mut writer, 1, p64(tid), "p", 1), tid);
+
+    let own = messages(&mut own);
+    let methods: Vec<&str> = own.iter().map(|(method, _)| method.as_str()).collect();
+    assert_eq!(methods, ["info", ".reply"]);
+    assert_eq!(items(&own[1].1)[0], Value::from(STORAGE_ERROR));
+    assert_eq!(messages(&mut others), [invalidation(tid, &[1])]);
+    assert_eq!(storage.invalidations.published(), Tid(tid));
 }
