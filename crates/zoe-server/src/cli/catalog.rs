@@ -18,8 +18,10 @@
 //! of the store, with no provider (ADR 0073, section 3). It runs on a store
 //! folder that no process holds: a read-only open without a key takes the
 //! lock first, and refuses an encrypted store before any write. Then the
-//! command opens the store as its writer. `zoe_vectors::rebuild` does the
-//! work. The report gives counts and times, never a text or a vector.
+//! command opens the store as its writer. It reads no blob file, but the
+//! open of a writer checks the blob directory, so the command takes it.
+//! `zoe_vectors::rebuild` does the work. The report gives counts and
+//! times, never a text or a vector.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -84,6 +86,15 @@ struct RebuildVectorsArgs {
     /// The directory of the store. No process may hold it.
     #[arg(env = "ZOE_PATH", value_name = "STORE")]
     store: PathBuf,
+
+    /// The blob directory of the store, the key blob-dir of the <zoe>
+    /// section. The default is blobs in the store directory.
+    ///
+    /// The store does not record its blob directory. A store with blobs
+    /// whose blob directory has no layout file fails the command before
+    /// it changes the store.
+    #[arg(long, env = "ZOE_BLOB_DIR", value_name = "DIR")]
+    blob_dir: Option<PathBuf>,
 
     /// Rebuild the vectors or the vector indexes of this catalog only: the
     /// oid of its Catalog object, as 0x and 1 to 16 hexadecimal digits.
@@ -209,6 +220,7 @@ fn rebuild_vectors(args: &RebuildVectorsArgs, out: &mut dyn Write) -> Result<(),
     // it before it writes anything (ADR 0065, section 10).
     let options = Options {
         without_key: true,
+        blob_dir: args.blob_dir.clone(),
         ..Options::default()
     };
     let store = open_read_only(path, options)?;
@@ -220,7 +232,11 @@ fn rebuild_vectors(args: &RebuildVectorsArgs, out: &mut dyn Write) -> Result<(),
         )));
     }
     drop(store);
-    let store = open_existing(path, Options::default())?;
+    let options = Options {
+        blob_dir: args.blob_dir.clone(),
+        ..Options::default()
+    };
+    let store = open_existing(path, options)?;
     let fail = |why: String| Failure::Message(format!("{}: {why}", path.display()));
     let catalogs = vectors::catalogs(&store, args.catalog.map(|o| o.0)).map_err(fail)?;
     if catalogs.is_empty() {
