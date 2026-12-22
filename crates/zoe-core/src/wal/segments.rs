@@ -325,9 +325,13 @@ impl Segments {
                 .is_some_and(|current| current.end > self.segment_bytes / 2)
     }
 
-    /// Prepare a new spare: create `wal/<n>.new`, write a spare header with
-    /// a new epoch, grow it and sync it, rename it to `wal/<n>.wal` and sync
-    /// `wal/`. So a `.wal` file always had a valid header on the disk.
+    /// Prepare a new spare, under a new number and with a new epoch.
+    ///
+    /// The file of a preparation that fails is never used: its sync or the
+    /// sync of its name can be the step that failed. It holds no entry, so
+    /// it goes, with no sync of `wal/`. When its removal fails or a crash
+    /// brings it back, the next open removes a `.new` file and reads a
+    /// `.wal` file as the spare that its header says.
     pub(super) fn prepare_spare(&self) -> Result<()> {
         let (number, epoch) = {
             let mut state = self.lock();
@@ -335,6 +339,24 @@ impl Segments {
             state.next_number += 1;
             (number, state.next_epoch()?)
         };
+        match self.create_spare(number, epoch) {
+            Ok(ready) => {
+                self.lock().keep(ready);
+                Ok(())
+            }
+            Err(error) => {
+                for name in [wal::new_name(number), wal::segment_name(number)] {
+                    let _ = self.dir.remove(&name);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Create the spare `number` with `epoch`: create `wal/<n>.new`, write a
+    /// spare header, grow it and sync it, rename it to `wal/<n>.wal` and
+    /// sync `wal/`. So a `.wal` file always had a valid header on the disk.
+    fn create_spare(&self, number: u64, epoch: u64) -> Result<Ready> {
         let (new, name) = (wal::new_name(number), wal::segment_name(number));
         let header = SegmentHeader {
             state: SegmentState::Spare,
@@ -353,8 +375,7 @@ impl Segments {
         // simulated filesystem, so the file opens again.
         let file = self.dir.open_log(&name)?;
         let seg = Arc::new(Seg::new(number, file, len));
-        self.lock().keep(Ready { seg, header });
-        Ok(())
+        Ok(Ready { seg, header })
     }
 
     /// Write `entry`, sealed with its epoch and `previous`, into the

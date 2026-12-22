@@ -27,6 +27,13 @@
 //! serial of the record. A member whose commit in flight got no tid fails
 //! with `Protocol`.
 //!
+//! The blob files of a member go into their place before the first write of
+//! the batch. A member whose files cannot go there fails alone, and the
+//! others commit. Its files stay in the tree under its tid until the next
+//! writer open removes them, so no later member gets that tid. A failed
+//! sync of a placement fails the batch and halts the store
+//! (`blob::Unplaced`).
+//!
 //! The queue mutex is held with no other lock. The leader takes the commit
 //! sequencer after it releases the queue mutex. A finish that waits for the
 //! end of a batch waits on a waiter of the store clock, so a simulator runs
@@ -47,20 +54,22 @@
 //! backend write (`text::Clears`).
 //!
 //! The write of a batch and its sync run in a `tracing` span `fsync`, with
-//! the field `commits`, the number of members that have a tid. The span
-//! is a child of the span of the leader's finish. A batch of deferred
-//! restores commits without a sync, so it has no span `fsync`.
+//! the field `commits`, the number of members that have a tid before their
+//! blob files go into place. The span is a child of the span of the
+//! leader's finish. A batch of deferred restores commits without a sync, so
+//! it has no span `fsync`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::mem;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use super::staging::Staging;
 use super::{Finished, Observer, check_restore_tid, next_tid};
 use crate::backend::{BatchPlan, TxnMeta, TxnStatus, WriteTxn};
-use crate::blob::PendingBlob;
+use crate::blob::{PendingBlob, Unplaced};
 use crate::clock::{Waiter, timestamp};
 use crate::error::{Result, ZoeError};
 use crate::format;
@@ -119,6 +128,10 @@ struct Queue {
 #[derive(Default)]
 pub(crate) struct GroupCommit {
     queue: Mutex<Queue>,
+    /// The last tid that a leader gave to a member. It is after the last
+    /// tid of the store when that member failed at its blob files. A leader
+    /// uses it under the commit sequencer.
+    given: AtomicU64,
     /// The observer of the store. A leader tells it the size of each
     /// batch that it made durable.
     pub(super) observer: OnceLock<Arc<dyn Observer>>,
@@ -253,13 +266,24 @@ impl Drop for Lead<'_> {
 /// undo gives back. A member that fails alone keeps its commit in flight:
 /// the store does not hold the members before it yet, and a vote that
 /// waits for the end of the commit reads the store next. The finish of the
-/// member ends the commit after the batch. The other members go in one
+/// member ends the commit after the batch. A member that merged onto a
+/// commit without a tid fails alone with `Protocol`. A member whose blob
+/// files cannot go into their place fails alone too, unless a sync failed:
+/// that fails the batch and halts the store. The other members go in one
 /// backend write transaction. An error of that write fails each of them,
 /// and the store halts. The write commits without a sync when each of
 /// these members is a deferred restore.
+///
+/// The sequencer is empty while the leader checks and writes the members.
+/// So a panic of the leader halts the store. It can leave a tid in a commit
+/// in flight that no write holds, and no later batch may write that tid as
+/// a previous serial. The last tid goes back into the sequencer in two
+/// cases: no member got a tid, so no write follows, or the write ended
+/// without an error. An error of the write leaves the sequencer empty, and
+/// a store that halted before the batch stays halted.
 fn write_batch(store: &Store, batch: Vec<(u64, Member)>) -> Vec<Outcome> {
     let mut sequencer = store.lock_sequencer();
-    let Some(start) = *sequencer else {
+    let Some(start) = sequencer.take() else {
         return batch
             .into_iter()
             .map(|(_, member)| (Some(member), Err(ZoeError::Halted)))
@@ -270,6 +294,7 @@ fn write_batch(store: &Store, batch: Vec<(u64, Member)>) -> Vec<Outcome> {
     // The expiries of the ephemeral writes of the batch count from here.
     let now_ms = kv::millis(time);
     let mut last = start;
+    let given = Tid(store.group.given.load(Ordering::Relaxed));
     // The number of commits that the sync of the batch made durable.
     let mut synced = 0;
     let mut members: Vec<(Member, Result<Finished>)> = batch
@@ -278,22 +303,9 @@ fn write_batch(store: &Store, batch: Vec<(u64, Member)>) -> Vec<Outcome> {
             let tid = check_undone(store, member.undone)
                 .and_then(|()| super::keep::check_kept(store, &member.staged))
                 .and_then(|()| match member.tid {
-                    Some(tid) => check_restore_tid(tid, last).map(|()| tid),
-                    None => next_tid(now, last),
+                    Some(tid) => check_restore_tid(tid, last.max(given)).map(|()| tid),
+                    None => next_tid(now, last.max(given)),
                 });
-            // A member commits after each commit that it merged onto.
-            let tid = tid.and_then(|tid| {
-                if member.onto.values().all(|commit| commit.tid().is_some()) {
-                    Ok(tid)
-                } else {
-                    Err(ZoeError::Protocol(
-                        "a commit that this commit merged onto failed",
-                    ))
-                }
-            });
-            if let (Some(commit), Ok(tid)) = (&member.commit, &tid) {
-                commit.assign(*tid);
-            }
             let finished = tid.map(|tid| Finished {
                 tid,
                 previous: mem::replace(&mut last, tid),
@@ -301,12 +313,12 @@ fn write_batch(store: &Store, batch: Vec<(u64, Member)>) -> Vec<Outcome> {
             (member, finished)
         })
         .collect();
-    if last != start {
+    if last == start {
+        *sequencer = Some(start);
+    } else {
         let deferred = members
             .iter()
             .all(|(member, finished)| member.deferred || finished.is_err());
-        // The sequencer stays empty if the write below fails.
-        *sequencer = None;
         // Only a batch that syncs gets the span `fsync`.
         let span = if deferred {
             tracing::Span::none()
@@ -314,16 +326,16 @@ fn write_batch(store: &Store, batch: Vec<(u64, Member)>) -> Vec<Outcome> {
             let commits = members.iter().filter(|(_, f)| f.is_ok()).count();
             tracing::info_span!("fsync", commits)
         };
-        let clears = clears_of(&members);
-        if !clears.is_empty() {
-            store.text_clears.begin(&clears);
-        }
+        store.group.given.store(last.0, Ordering::Relaxed);
         let written = span.in_scope(|| write(store, &mut members, deferred, now_ms, start));
-        if !clears.is_empty() {
-            store.text_clears.end();
-        }
         match written {
             Ok(intents) => {
+                // The last tid of the store: the write can hold no member.
+                let committed = members
+                    .iter()
+                    .rev()
+                    .find_map(|(_, finished)| finished.as_ref().ok())
+                    .map_or(start, |finished| finished.tid);
                 if deferred {
                     // A crash before the next durable commit loses this
                     // batch. The intent files let the next open remove
@@ -331,7 +343,7 @@ fn write_batch(store: &Store, batch: Vec<(u64, Member)>) -> Vec<Outcome> {
                     for intent in intents {
                         store.blobs().keep(intent);
                     }
-                } else {
+                } else if committed != start {
                     for intent in intents {
                         store.blobs().finished(intent);
                     }
@@ -349,7 +361,7 @@ fn write_batch(store: &Store, batch: Vec<(u64, Member)>) -> Vec<Outcome> {
                         store.outbox.committed(member.staged.messages().len());
                     }
                 }
-                *sequencer = Some(last);
+                *sequencer = Some(committed);
                 if !deferred {
                     synced = members.iter().filter(|(_, f)| f.is_ok()).count();
                 }
@@ -443,7 +455,7 @@ fn plan(
             };
         }
         for (flavour, key, value, delete) in member.staged.kv_lens() {
-            let (key, value) = (key as u64, value as u64);
+            let (key, value) = (key.len() as u64, value as u64);
             estimate += if delete {
                 1 + 2 + key + 64
             } else {
@@ -467,13 +479,40 @@ fn plan(
     }
 }
 
+/// Tell if the write of the batch of `members` copies a namespace of the
+/// base of a fork: the batch makes the first write of the fork to it (ADR
+/// 0063, section 5). A store that is not a fork reads nothing here. A fork
+/// reads one row of the overlay for each namespace that the batch writes.
+fn copies_namespace(store: &Store, members: &[(Member, Result<Finished>)]) -> Result<bool> {
+    let (Some(link), Some(overlay)) = (&store.backend.fork, store.backend.overlay()) else {
+        return Ok(false);
+    };
+    let mut seen = BTreeSet::new();
+    for (member, finished) in members {
+        if finished.is_err() {
+            continue;
+        }
+        for (flavour, row, _, _) in member.staged.kv_lens() {
+            if let Some((name, _)) = format::split_kv_key(row)
+                && seen.insert((flavour, name))
+                && link.copies(overlay, flavour, name)?
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Write the members that have a tid in one write of the backend and commit
 /// it, without a sync when `deferred` is true. The write appends the batch
 /// to the log, or writes it into the tables, as `Backend::begin_batch`
 /// chooses after its waits. The blob files go into place before the write.
-/// `now_ms` is the time of the write, in milliseconds since the Unix epoch,
-/// and `previous` the last tid of the store before the batch. Return the
-/// intent files of the blobs.
+/// A member that cannot go into the write gets its error here, and the
+/// others go on. With no member left, the call commits nothing. `now_ms` is
+/// the time of the write, in milliseconds since the Unix epoch, and
+/// `previous` the last tid of the store before the batch. Return the intent
+/// files of the blobs.
 fn write(
     store: &Store,
     members: &mut [(Member, Result<Finished>)],
@@ -481,27 +520,83 @@ fn write(
     now_ms: u64,
     previous: Tid,
 ) -> Result<Vec<Option<String>>> {
-    let plan = plan(store, members, deferred, previous);
+    let mut plan = plan(store, members, deferred, previous);
+    if copies_namespace(store, members)? {
+        // The staging does not know the bytes of the copy. The largest
+        // estimate sends the batch into the tables, not into the log.
+        plan.estimate = u64::MAX;
+    }
     let mut write = store.backend.begin_batch(&plan)?;
     let mut intents = Vec::new();
-    // The tid of the newest delta of each key that a member of the batch
-    // wrote.
-    let mut written: HashMap<Vec<u8>, Tid> = HashMap::new();
+    let mut last = previous;
     for (member, finished) in members.iter_mut() {
-        let Ok(finished) = finished else { continue };
+        let Ok(ready) = finished else { continue };
+        // A member commits after each commit that it merged onto.
+        if !member.onto.values().all(|commit| commit.tid().is_some()) {
+            *finished = Err(ZoeError::Protocol(
+                "a commit that this commit merged onto failed",
+            ));
+            continue;
+        }
         if let Some(oid) = member.staged.last_oid() {
             store.raise_next_oid(oid);
         }
         if member.defer_blobs {
             // The blobs wait, and go into their place before the next
             // durable commit.
-            store.blobs().defer(finished.tid, &mut member.blobs);
-            continue;
+            store.blobs().defer(ready.tid, &mut member.blobs);
+        } else {
+            // The blob files are durable in their place before the backend
+            // commit, so a blob record never lacks its file.
+            match store.blobs().place(ready.tid, &mut member.blobs) {
+                Ok(intent) => intents.push(intent),
+                Err(Unplaced { error, halts: true }) => return Err(error),
+                Err(Unplaced { error, .. }) => {
+                    *finished = Err(error);
+                    continue;
+                }
+            }
         }
-        // The blob files are durable in their place before the backend
-        // commit, so a blob record never lacks its file.
-        intents.push(store.blobs().place(finished.tid, &mut member.blobs)?);
+        // From here, only an error of the write fails the member. So a
+        // later member can write this tid as a previous serial.
+        if let Some(commit) = &member.commit {
+            commit.assign(ready.tid);
+        }
+        ready.previous = mem::replace(&mut last, ready.tid);
     }
+    if last == previous {
+        return Ok(intents);
+    }
+    let clears = clears_of(members);
+    if !clears.is_empty() {
+        store.text_clears.begin(&clears);
+    }
+    let written = put_members(store, &mut *write, members, now_ms).and_then(|()| {
+        if deferred {
+            return write.commit_deferred();
+        }
+        // The waiting blobs, those of this batch too, are durable in their
+        // place before the commit makes their records durable.
+        store.blobs().place_waiting()?;
+        write.commit()
+    });
+    if !clears.is_empty() {
+        store.text_clears.end();
+    }
+    written.map(|()| intents)
+}
+
+/// Put the members that have a tid into `write`, in batch order. `now_ms`
+/// is the time of the write, in milliseconds since the Unix epoch.
+fn put_members(
+    store: &Store,
+    write: &mut dyn WriteTxn,
+    members: &mut [(Member, Result<Finished>)],
+    now_ms: u64,
+) -> Result<()> {
+    // The tid of the newest delta of each key that a member of the batch
+    // wrote.
+    let mut written: HashMap<Vec<u8>, Tid> = HashMap::new();
     for (member, finished) in members.iter_mut() {
         let Ok(finished) = finished else { continue };
         let tid = finished.tid;
@@ -535,20 +630,12 @@ fn write(
                 write.put_blob(oid, tid, blob.record())?;
             }
         }
-        write_kv(&mut *write, &member.staged, tid, now_ms)?;
-        write_texts(&mut *write, store, &member.staged, tid, &mut written)?;
-        write_messages(&mut *write, &member.staged, tid)?;
-        write_marks(&mut *write, &member.staged, tid)?;
+        write_kv(write, &member.staged, tid, now_ms)?;
+        write_texts(write, store, &member.staged, tid, &mut written)?;
+        write_messages(write, &member.staged, tid)?;
+        write_marks(write, &member.staged, tid)?;
     }
-    if deferred {
-        write.commit_deferred()?;
-    } else {
-        // The waiting blobs, those of this batch too, are durable in their
-        // place before the commit makes their records durable.
-        store.blobs().place_waiting()?;
-        write.commit()?;
-    }
-    Ok(intents)
+    Ok(())
 }
 
 /// Write the namespace writes of `staged`, the staging of the member with
@@ -684,7 +771,7 @@ fn copy(error: &ZoeError) -> ZoeError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::BTreeSet;
     use std::io;
     use std::sync::Arc;
@@ -702,12 +789,13 @@ mod tests {
     use crate::commit::Txn;
     use crate::lock::LockCancel;
     use crate::merge::{Resolution, Resolved};
+    use crate::store::tests::faulty_store;
     use crate::testing::{CountingVfs, record, wait_until};
     use crate::vfs::MemVfs;
 
     /// Begin a transaction that writes `data` for the new oid `oid`, and
     /// vote.
-    fn voted<'s>(store: &'s Store, oid: Oid, data: &[u8]) -> Txn<&'s Store> {
+    pub(in crate::commit) fn voted<'s>(store: &'s Store, oid: Oid, data: &[u8]) -> Txn<&'s Store> {
         let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
         txn.store(oid, Tid::ZERO, data).unwrap();
         txn.vote().unwrap();
@@ -719,7 +807,7 @@ mod tests {
     /// waits for the sequencer. The others join in the order of `txns`
     /// and wait for the next batch. Call `first` when the first finish
     /// returns. Return the outcomes in the order of `txns`.
-    fn finish_in_two_batches<'s>(
+    pub(in crate::commit) fn finish_in_two_batches<'s>(
         store: &'s Store,
         txns: Vec<Txn<&'s Store>>,
         first: impl FnOnce(),
@@ -945,7 +1033,7 @@ mod tests {
     }
 
     /// Return the record of a `BTrees.Length.Length` of `value`.
-    fn length(value: i128) -> Vec<u8> {
+    pub(in crate::commit) fn length(value: i128) -> Vec<u8> {
         let mut heap = Heap::new();
         let class = heap.new_class("BTrees.Length", "Length");
         record(&heap, class, Value::Int(value))
@@ -979,14 +1067,19 @@ mod tests {
     }
 
     /// Commit `data` as a new object. Return its oid and its serial.
-    fn created(store: &Store, data: &[u8]) -> (Oid, Tid) {
+    pub(in crate::commit) fn created(store: &Store, data: &[u8]) -> (Oid, Tid) {
         let oid = store.new_oid().unwrap();
         let tid = voted(store, oid, data).finish().unwrap();
         (oid, tid)
     }
 
     /// Begin a transaction that writes `data` for `oid`, read at `serial`.
-    fn writing<'s>(store: &'s Store, oid: Oid, serial: Tid, data: &[u8]) -> Txn<&'s Store> {
+    pub(in crate::commit) fn writing<'s>(
+        store: &'s Store,
+        oid: Oid,
+        serial: Tid,
+        data: &[u8],
+    ) -> Txn<&'s Store> {
         let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
         txn.store(oid, serial, data).unwrap();
         txn
@@ -1406,6 +1499,175 @@ mod tests {
         });
     }
 
+    /// Return a cancel that ends each wait at once: a request that must
+    /// wait then fails.
+    fn no_wait() -> LockCancel {
+        let cancel = LockCancel::new();
+        cancel.cancel();
+        cancel
+    }
+
+    /// Vote on a transaction that read `oid` at `read` and writes a new
+    /// object, then abort it. The vote never waits for a lock.
+    fn read_current(store: &Store, oid: Oid, read: Tid) -> Result<()> {
+        let mut txn = writing(store, store.new_oid().unwrap(), Tid::ZERO, &length(7));
+        txn.check_current_serial(oid, read).unwrap();
+        txn.set_lock_cancel(no_wait());
+        txn.vote()
+    }
+
+    #[test]
+    fn a_panic_of_the_leader_settles_its_hand_offs() {
+        let store = Store::open_vfs(MemVfs::new()).unwrap();
+        let (oid, read) = created(&store, &length(0));
+        store.set_observer(Arc::new(Panics));
+        let mut first = writing(&store, oid, read, &length(1));
+        first.vote().unwrap();
+        thread::scope(|scope| {
+            let second = scope.spawn(|| {
+                let mut txn = writing(&store, oid, read, &length(1));
+                txn.vote().map(|()| txn)
+            });
+            wait_until(|| store.locks.waiting(oid) == 1);
+            // The batch is visible when the leader panics.
+            assert!(scope.spawn(move || first.finish()).join().is_err());
+            // The second vote took the lock with the hand-off, and gives
+            // the lock back.
+            second.join().unwrap().unwrap().abort();
+        });
+        let last = store.last_transaction();
+        assert_eq!(store.load(oid).unwrap(), (length(1), last));
+        // A shared request and an intent request do not wait.
+        read_current(&store, oid, last).unwrap();
+        let mut intents = crate::IntentLocks::new(&store);
+        intents.set_lock_cancel(no_wait());
+        assert_eq!(intents.lock(&[oid]).unwrap(), [last]);
+        drop(intents);
+        assert!(store.locks.is_empty());
+    }
+
+    #[test]
+    fn a_panic_of_the_leader_before_its_write_halts_the_store() {
+        let (store, faults) = faulty_store();
+        let (oid, read) = created(&store, &length(0));
+        let (kept, revision) = created(&store, b"kept");
+        let ahead = voted(&store, store.new_oid().unwrap(), b"ahead");
+        let mut first = writing(&store, oid, read, &length(1));
+        first.vote().unwrap();
+        // The leader reads the pack watermark for the mark of this member.
+        let mut marking = store.tpc_begin(b"", b"", b"").unwrap();
+        marking.keep(kept, Some(revision), "owner").unwrap();
+        marking.vote().unwrap();
+        thread::scope(|scope| {
+            let second = scope.spawn(|| {
+                let mut txn = writing(&store, oid, read, &length(1));
+                txn.vote().map(|()| txn)
+            });
+            wait_until(|| store.locks.waiting(oid) == 1);
+            // The leader of an earlier batch waits for the sequencer. So
+            // the first commit and the mark share the next batch, in this
+            // order.
+            let sequencer = store.lock_sequencer();
+            let joined = store.group.joined();
+            let ahead = scope.spawn(move || ahead.finish());
+            wait_until(|| store.group.leading());
+            let first = scope.spawn(move || first.finish());
+            let second = second.join().unwrap().unwrap();
+            assert_eq!(second.natively_resolved(), [oid]);
+            let marking = scope.spawn(move || marking.finish());
+            wait_until(|| store.group.joined() == joined + 3);
+            faults.watermark.store(true, Ordering::Relaxed);
+            drop(sequencer);
+            ahead.join().unwrap().unwrap();
+            // One of the two finishes leads, and panics. The other one gets
+            // an error.
+            let outcomes = [first.join(), marking.join()];
+            assert_eq!(outcomes.iter().filter(|joined| joined.is_err()).count(), 1);
+            for outcome in outcomes.into_iter().flatten() {
+                assert!(matches!(outcome, Err(ZoeError::Backend(_))), "{outcome:?}");
+            }
+            faults.watermark.store(false, Ordering::Relaxed);
+            // The first commit has a tid that no write holds. So the merge
+            // onto it does not commit.
+            let second = second.finish();
+            assert!(matches!(second, Err(ZoeError::Halted)), "{second:?}");
+        });
+        assert_eq!(store.load(oid).unwrap(), (length(0), read));
+        assert!(store.locks.is_empty());
+    }
+
+    thread_local! {
+        /// True on a thread whose waits panic.
+        static WAITS_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// A clock whose waiters panic in a wait of a thread of `WAITS_PANIC`.
+    struct PanickingWaits;
+
+    struct PanickingWaiter(Arc<dyn Waiter>);
+
+    impl crate::clock::Clock for PanickingWaits {
+        fn now(&self) -> std::time::SystemTime {
+            std::time::SystemTime::now()
+        }
+
+        fn waiter(&self) -> Arc<dyn Waiter> {
+            Arc::new(PanickingWaiter(crate::clock::SystemClock.waiter()))
+        }
+    }
+
+    impl Waiter for PanickingWaiter {
+        fn wait(&self, timeout: Duration) {
+            assert!(!WAITS_PANIC.get(), "the wait fails");
+            self.0.wait(timeout);
+        }
+
+        fn wake(&self) {
+            self.0.wake();
+        }
+    }
+
+    #[test]
+    fn a_finish_that_unwinds_in_the_queue_keeps_its_hand_offs() {
+        let store = Store::open_in(MemVfs::new(), PanickingWaits).unwrap();
+        let (oid, read) = created(&store, &length(0));
+        let ahead = voted(&store, store.new_oid().unwrap(), b"ahead");
+        let mut first = writing(&store, oid, read, &length(1));
+        first.vote().unwrap();
+        thread::scope(|scope| {
+            let second = scope.spawn(|| {
+                let mut txn = writing(&store, oid, read, &length(1));
+                txn.vote().map(|()| txn)
+            });
+            wait_until(|| store.locks.waiting(oid) == 1);
+            let sequencer = store.lock_sequencer();
+            let ahead = scope.spawn(move || ahead.finish());
+            wait_until(|| store.group.leading());
+            // The first finish hands off its lock, then its wait for the
+            // batch panics. Its member stays in the queue.
+            let first = scope.spawn(move || {
+                WAITS_PANIC.set(true);
+                first.finish()
+            });
+            assert!(first.join().is_err());
+            second.join().unwrap().unwrap().abort();
+            // The store does not hold the first commit, so a check of the
+            // serial must wait.
+            let voted = read_current(&store, oid, read);
+            assert!(
+                matches!(voted, Err(ZoeError::Conflict { oid: o }) if o == oid),
+                "{voted:?}"
+            );
+            drop(sequencer);
+            ahead.join().unwrap().unwrap();
+        });
+        // The next batch writes the member.
+        voted(&store, store.new_oid().unwrap(), b"next")
+            .finish()
+            .unwrap();
+        assert_eq!(store.load(oid).unwrap().0, length(1));
+    }
+
     #[test]
     fn a_read_current_check_waits_while_a_hand_off_is_in_flight() {
         let store = Store::open_vfs(MemVfs::new()).unwrap();
@@ -1542,6 +1804,64 @@ mod tests {
             );
         });
         assert!(store.locks.is_empty());
+    }
+
+    #[test]
+    fn members_that_first_write_one_namespace_of_a_fork_share_one_copy() {
+        const NAME: &str = "queue";
+        fn voted_kv<'s>(store: &'s Store, writes: &[(&[u8], Option<&[u8]>)]) -> Txn<&'s Store> {
+            let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+            for &(key, value) in writes {
+                match value {
+                    Some(value) => txn.kv_set(Flavour::Durable, NAME, key, value, None),
+                    None => txn.kv_delete(Flavour::Durable, NAME, key),
+                }
+                .unwrap();
+            }
+            txn.vote().unwrap();
+            txn
+        }
+        let base = Store::open_vfs(MemVfs::new()).unwrap();
+        let rows: [(&[u8], Option<&[u8]>); 3] =
+            [(b"a", Some(b"1")), (b"b", Some(b"2")), (b"c", Some(b"3"))];
+        voted_kv(&base, &rows).finish().unwrap();
+        // No fold starts by itself.
+        let options = crate::store::Options {
+            write_log: crate::store::WriteLog {
+                fold_bytes: 1 << 40,
+                fold_age: Duration::from_secs(3600),
+                backlog_bytes: 1 << 41,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let store = base
+            .fork_in(MemVfs::new(), crate::clock::SystemClock, options)
+            .unwrap();
+        let oid = store.new_oid().unwrap();
+        let txns = vec![
+            voted(&store, oid, b"leads a batch of its own"),
+            voted_kv(&store, &[(b"d", Some(b"4"))]),
+            voted_kv(&store, &[(b"a", None)]),
+            voted_kv(&store, &[(b"b", Some(b"5"))]),
+        ];
+        for outcome in finish_in_two_batches(&store, txns, || {}) {
+            outcome.unwrap();
+        }
+        // The batch that copies goes into the tables, after the fold of the
+        // batch before it.
+        assert_eq!(store.backlog_bytes(), 0);
+        let expected: [(&[u8], &[u8]); 3] = [(b"b", b"5"), (b"c", b"3"), (b"d", b"4")];
+        let found = store
+            .kv_scan(Flavour::Durable, NAME, None, None, 10)
+            .unwrap();
+        assert_eq!(
+            found,
+            expected.map(|(key, value)| (key.into(), value.into()))
+        );
+        // The fork holds the namespace, so the next batch goes to the log.
+        voted_kv(&store, &[(b"e", Some(b"6"))]).finish().unwrap();
+        assert!(store.backlog_bytes() > 0);
     }
 
     /// A clock whose `waiter` panics once it is armed.

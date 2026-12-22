@@ -24,6 +24,7 @@ use std::io::{self, Write};
 use std::mem;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rmpv::Value;
 use tokio::io::{AsyncWriteExt, ReadHalf, WriteHalf};
@@ -43,6 +44,10 @@ const OUTGOING: usize = 64;
 /// The number of invalidations that wait for a slow receiver. A receiver
 /// that falls further behind gets `Error::Lagged`.
 const INVALIDATIONS: usize = 1024;
+
+/// The longest time that the writer takes to shut down its side of the
+/// stream after the close of the connection.
+const LINGER: Duration = Duration::from_millis(500);
 
 /// The number of pieces of a download that wait for the download. The
 /// reader waits while the channel is full.
@@ -535,7 +540,14 @@ async fn read(inner: Arc<Inner>, mut stream: ReadHalf<Box<dyn Stream>>, _alive: 
 }
 
 /// The writer task: write the frames of the channel in order until the
-/// close of the connection or an error.
+/// close of the connection or an error. Then shut down the stream, within
+/// `LINGER`.
+///
+/// The shutdown of a TLS stream first writes the bytes that the stream
+/// still holds, up to 64 KiB. So it waits while the server reads nothing.
+/// After `LINGER`, the drop of the stream loses these bytes: the end of a
+/// frame that the close cut. A frame that the writer wrote whole is in the
+/// socket already. The shutdown of a socket never waits.
 async fn write(
     inner: Arc<Inner>,
     mut stream: WriteHalf<Box<dyn Stream>>,
@@ -560,7 +572,12 @@ async fn write(
         }
     }
     inner.shut();
-    let _ = stream.shutdown().await;
+    tokio::select! {
+        biased;
+        _ = stream.shutdown() => {}
+        // The timer starts only when the shutdown waits.
+        () = async { inner.runtime.sleep(LINGER).await } => {}
+    }
 }
 
 /// The heartbeat task: send a heartbeat every `HEARTBEAT_INTERVAL`, busy

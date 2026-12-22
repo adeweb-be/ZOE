@@ -28,6 +28,8 @@ mod catalog;
 #[cfg(feature = "serve")]
 mod config;
 mod convert;
+#[cfg(feature = "serve")]
+mod descriptors;
 mod export;
 mod feed;
 mod fork;

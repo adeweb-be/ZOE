@@ -9,7 +9,7 @@ use super::group::Member;
 use super::{Finished, Txn};
 use crate::error::{Result, ZoeError};
 use crate::guard::Ended;
-use crate::lock::{Handoff, Held, InFlight};
+use crate::lock::{Handoff, Held, InFlight, LockManager};
 use crate::merge;
 use crate::store::Store;
 use crate::types::{Oid, Tid};
@@ -26,13 +26,19 @@ impl<S: Deref<Target = Store>> Txn<S> {
     /// such tid is left, `finish` fails with `Protocol`. A transaction that
     /// undoes a transaction at or before the pack watermark fails with
     /// `Undo`: a pack ran after the undo read its records. A read of the
-    /// watermark for that check that fails gives its error. Each of these
-    /// errors fails only this commit, not the others of its batch, and the
-    /// store does not halt.
+    /// watermark for that check that fails gives its error. A blob file
+    /// that cannot go into its place, as without a free descriptor, gives
+    /// the error of that step, unless the step is a sync that failed. Each
+    /// of these errors fails only this commit, not the others of its batch,
+    /// and the store does not halt.
     ///
-    /// An error other than `Protocol` and `Halted` leaves the outcome of
-    /// the commit unknown until the store is reopened: the commit can be
-    /// on disk or not. After such an error, the store refuses every later
+    /// The files of a commit that failed at a blob file stay until the
+    /// store is reopened. Until then, a restore under the tid of that
+    /// commit fails with `Protocol`.
+    ///
+    /// Another error than these and `Halted` leaves the outcome of the
+    /// commit unknown until the store is reopened: the commit can be on
+    /// disk or not. After such an error, the store refuses every later
     /// finish with `Halted`. Reopen the store to read the outcome and to
     /// commit again.
     pub fn finish(self) -> Result<Tid> {
@@ -66,7 +72,10 @@ impl<S: Deref<Target = Store>> Txn<S> {
         let holder = self.holder;
         let store: &Store = &self.store;
         let held = &mut self.locks;
-        let mut handed = Vec::new();
+        let mut handed = HandedOff {
+            locks: &store.locks,
+            handed: Vec::new(),
+        };
         let empty = handoffs.is_empty();
         // The member is in the queue while `queued` runs, so it calls no
         // code that can panic but the lock manager: the time of the
@@ -80,7 +89,7 @@ impl<S: Deref<Target = Store>> Txn<S> {
         // commit, so the commit of a new owner comes after this one.
         let queued = (!empty).then_some(|| {
             if let Some(held) = held.as_mut() {
-                handed = store.locks.hand_off(handoffs, held);
+                handed.handed = store.locks.hand_off(handoffs, held);
             }
         });
         let (member, finished) = store.group.finish(store, member, queued);
@@ -113,11 +122,10 @@ impl<S: Deref<Target = Store>> Txn<S> {
         if let Some(commit) = &commit {
             commit.end(finished.is_ok());
         }
-        if !handed.is_empty() {
-            store
-                .locks
-                .settle(handed.iter().map(|(lock, handoff)| (lock.oid, handoff)));
-            let locks: Vec<Held> = handed.iter().map(|(lock, _)| *lock).collect();
+        let locks: Vec<Held> = handed.handed.iter().map(|(lock, _)| *lock).collect();
+        // The commit ended, so this settles the hand-offs.
+        drop(handed);
+        if !locks.is_empty() {
             let long = store.guardrails.locks_released(&locks, released);
             if let Some(observer) = store.observer() {
                 observer.locks_handed_off(locks.len());
@@ -217,6 +225,34 @@ impl<S: Deref<Target = Store>> Drop for Txn<S> {
             .transaction_ended(self.began, now, ended);
         if let Some(observer) = self.store.observer().filter(|_| slow) {
             observer.slow_transaction();
+        }
+    }
+}
+
+/// The locks that a finish handed off, with their hand-offs. The drop
+/// settles the hand-offs. So a finish that unwinds after a panic of its
+/// batch leader settles them too, and no request waits for them in vain.
+struct HandedOff<'s> {
+    locks: &'s LockManager,
+    handed: Vec<(Held, Arc<Handoff>)>,
+}
+
+impl Drop for HandedOff<'_> {
+    fn drop(&mut self) {
+        // All the hand-offs of a finish have one commit. A finish can also
+        // unwind while its member waits in the queue. That commit did not
+        // end, and a later batch writes it: its hand-offs stay, so no
+        // request reads the oids from the store before that write.
+        let ended = self
+            .handed
+            .first()
+            .is_some_and(|(_, handoff)| handoff.commit.ended().is_some());
+        if ended {
+            self.locks.settle(
+                self.handed
+                    .iter()
+                    .map(|(lock, handoff)| (lock.oid, handoff)),
+            );
         }
     }
 }
