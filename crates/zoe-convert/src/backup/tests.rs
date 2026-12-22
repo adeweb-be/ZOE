@@ -309,11 +309,11 @@ fn a_restore_refuses_a_dump_of_version_1() {
     let store = sample(&source);
     let full = backup(&store, &dumps).unwrap();
     drop(store);
-    // A dump of version 1 gets the refusal of an unknown version, 6.
+    // A dump of version 1 gets the refusal of an unknown version, 7.
     let path = full.dump.unwrap();
     let good = fs::read(&path).unwrap();
     let mut refusals = Vec::new();
-    for version in [1, 6] {
+    for version in [1, 7] {
         let mut bytes = good.clone();
         bytes[7] = version;
         let end = bytes.len() - HASH;
@@ -1405,6 +1405,42 @@ fn a_restore_refuses_a_dump_of_version_3() {
         "{error}"
     );
     assert!(!target.exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_restore_refuses_a_dump_whose_pack_watermark_breaks_the_layout() {
+    let dir = test_dir("backup-watermark-entry");
+    let (source, dumps, target) = (dir.join("store"), dir.join("dumps"), dir.join("target"));
+    let store = sample(&source);
+    let full = backup(&store, &dumps).unwrap();
+    drop(store);
+    let path = full.dump.unwrap();
+    let good = fs::read(&path).unwrap();
+    // The first entry of a store that was never packed: the tid 0.
+    assert_eq!(good[HEADER..HEADER + 9], [b'W', 0, 0, 0, 0, 0, 0, 0, 0]);
+    let mut second = good.clone();
+    second.splice(HEADER..HEADER, good[HEADER..HEADER + 9].iter().copied());
+    let mut after = good.clone();
+    after[HEADER + 8] = 201;
+    let mut missing = good.clone();
+    missing.drain(HEADER..HEADER + 9);
+    for (mut bytes, part) in [
+        (second, "an unexpected tag 0x57 at offset 33"),
+        (after, "0x00000000000000c9 is after tid 0x00000000000000c8"),
+        (missing, "not the pack watermark"),
+    ] {
+        let end = bytes.len() - HASH;
+        let hash = blake3::hash(&bytes[..end]);
+        bytes[end..].copy_from_slice(hash.as_bytes());
+        fs::write(&path, bytes).unwrap();
+        let error = restore(&dumps, &target).unwrap_err();
+        assert!(
+            matches!(&error, Error::Dump { reason, .. } if reason.contains(part)),
+            "{part}: {error}"
+        );
+        assert_nothing_at(&target);
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 

@@ -25,12 +25,12 @@ use crate::fsutil::{CHUNK, io_error};
 use crate::walk::{each_durable_row, each_kept, each_mark};
 
 /// The first 8 bytes of a dump file: the name of the format, then its
-/// version, 5. A restore refuses a file with other bytes there.
-pub(super) const MAGIC: &[u8; 8] = b"ZOEDUMP\x05";
+/// version, 6. A restore refuses a file with other bytes there.
+pub(super) const MAGIC: &[u8; 8] = b"ZOEDUMP\x06";
 
-/// The versions before 5 that a reader names when it refuses them: 2, 3
-/// and 4. A dump of version 1 is a file that is not a dump.
-const OLD_VERSIONS: [u8; 3] = [2, 3, 4];
+/// The versions before 6 that a reader names when it refuses them: 2, 3,
+/// 4 and 5. A dump of version 1 is a file that is not a dump.
+const OLD_VERSIONS: [u8; 4] = [2, 3, 4, 5];
 
 /// The length of the header: the magic, then two tids.
 pub(super) const HEADER: usize = 24;
@@ -38,6 +38,8 @@ pub(super) const HEADER: usize = 24;
 /// The length of a BLAKE3 hash.
 pub(super) const HASH: usize = 32;
 
+/// The tag of the pack watermark, the first entry of the file.
+const WATERMARK: u8 = b'W';
 /// The tag of the end of a sequence.
 const SEQUENCE: u8 = b'S';
 /// The tag of a durable row of a KV namespace.
@@ -206,6 +208,10 @@ pub(super) fn write_dump(
     out.put(MAGIC)?;
     out.put(&after.0.to_be_bytes())?;
     out.put(&last.0.to_be_bytes())?;
+    // The pack watermark comes first, also when it is 0. So a reader has it
+    // without a read of the rest of the file.
+    out.put(&[WATERMARK])?;
+    out.put(&store.pack_watermark()?.0.to_be_bytes())?;
 
     for name in store.sequence_names()? {
         let Some(end) = store.sequence_end(&name)? else {
@@ -558,6 +564,9 @@ pub(super) struct DumpReader {
     path: PathBuf,
     input: Hashed<Box<dyn Read>>,
     last: Tid,
+    /// The pack watermark of the store when the backup wrote the dump, or
+    /// `Tid::ZERO` for a store that was never packed.
+    pub(super) watermark: Tid,
     state: State,
     /// The tid of the last transaction read, or the last tid of the dump
     /// before.
@@ -584,10 +593,10 @@ pub(super) struct DumpReader {
 }
 
 impl DumpReader {
-    /// Open the dump file `dump` and read its header. A sealed dump opens
-    /// with the wrapping key `key` only: without a key, the call fails with
-    /// `KeyRequired`, and with another key with `WrongKey`, which names the
-    /// dump file.
+    /// Open the dump file `dump`, and read its header and its pack
+    /// watermark. A sealed dump opens with the wrapping key `key` only:
+    /// without a key, the call fails with `KeyRequired`, and with another
+    /// key with `WrongKey`, which names the dump file.
     pub(super) fn open(dump: &DumpFile, key: Option<&WrappingKey>) -> Result<Self, Error> {
         let path = &dump.path;
         let io = |source| io_error(path, source);
@@ -614,6 +623,7 @@ impl DumpReader {
                 pos: 0,
             },
             last: dump.last,
+            watermark: Tid::ZERO,
             state: State::Sequences,
             tid: dump.after,
             blob: None,
@@ -630,7 +640,29 @@ impl DumpReader {
             let reason = "the header names other tids than the file name";
             return Err(reader.damaged(reason.to_owned()));
         }
+        reader.watermark = reader.watermark_entry()?;
         Ok(reader)
+    }
+
+    /// Read the pack watermark, the first entry of the file. A pack never
+    /// goes past the last tid of its store, so the watermark is at or
+    /// before the last tid of the dump.
+    fn watermark_entry(&mut self) -> Result<Tid, Error> {
+        let tag = self.u8("the pack watermark")?;
+        if tag != WATERMARK {
+            let reason = format!("an unexpected tag {tag:#04x}, not the pack watermark");
+            return Err(self.damaged(reason));
+        }
+        let watermark = Tid(self.u64("the pack watermark")?);
+        if watermark > self.last {
+            let reason = format!(
+                "the pack watermark {} is after tid {}",
+                watermark.hex(),
+                self.last.hex()
+            );
+            return Err(self.damaged(reason));
+        }
+        Ok(watermark)
     }
 
     /// Return the next entry. A blob that the caller did not read is read

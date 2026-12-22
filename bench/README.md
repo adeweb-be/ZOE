@@ -1,15 +1,15 @@
 # Benchmarks
 
-This directory holds the reference baseline: a harness that runs [zodbshootout](https://pypi.org/project/zodbshootout/) against FileStorage, ZEO 6 and RelStorage on PostgreSQL, with history (`relstorage`) and without (`relstorage-hf`), and the JSON schema of its results. The same harness measures ZOE in-process, the storage `zoe`, through the `<zoe>` stanza, and ZOE server twice: the storage `zoe-server`, a stock ZEO client of `zoe serve` through the `<zeoclient>` section, and the storage `zoe-native`, the native client of `zoe serve` through the `<zoeclient>` section with `native true`. The phase 3 gate does not run zodbshootout: it has a driver of its own, the native gate (see [The gate](#the-gate)). `zoe-bench` (contention and server saturation) and the criterion microbenchmarks live in `crates/`.
+This directory holds the reference baseline: a harness that runs [zodbshootout](https://pypi.org/project/zodbshootout/) against FileStorage, ZEO 6 and RelStorage on PostgreSQL, with history (`relstorage`) and without (`relstorage-hf`), and the JSON schema of its results. The same harness measures ZOE in-process, the storage `zoe`, through the `<zoe>` stanza, and ZOE server twice: the storage `zoe-server`, a stock ZEO client of `zoe serve` through the `<zeoclient>` section, and the storage `zoe-native`, the native client of `zoe serve` through the `<zoeclient>` section with `native true`. The phase 3 gate does not run zodbshootout: it has a driver of its own, the native gate (see [The gate](#the-gate)). `zoe-bench` (contention and server saturation) lives in `crates/zoe-bench`. The test plan, `docs/spec/testing.md`, lists every benchmark, also those that are not built.
 
 ## Run it
 
-`just bench` is the entry point. Run it inside `devenv shell`.
+`just bench` is the entry point. Run it inside `devenv shell`. A benchmark runs when a person starts it: CI runs none on a pull request.
 
 | Command | What it does |
 | --- | --- |
 | `just bench` | the full set against every storage; writes to `target/bench/results` |
-| `just bench run --quick` | the quick set, the regression gate of a pull request |
+| `just bench run --quick` | the quick set: two cells of the full set, with fewer samples |
 | `just bench run --storage zeo --quick` | one storage only |
 | `just bench native` | the phase 3 gate (ADR 0039): `zoe-native` against `zeo` in the 30 cells of the gate set, in about a minute; writes `target/bench/native/<started>.json` and prints the report (see [The gate](#the-gate)) |
 | `just bench native --cell threads:1:1024 --scenario read_warm` | a part of the phase 3 gate |
@@ -31,6 +31,11 @@ This directory holds the reference baseline: a harness that runs [zodbshootout](
 | `just bench vectors prepare` | the fixtures of the retrieval benchmark: downloads the model of the runs and the stand-in set into `target/bench/vectors`, loads the set as the documents of a synthetic site with `ZoeTextIndex` and the policy of the vectors, gives a copy of the B5 fixture `small` the same profiles, and embeds both (see [The retrieval benchmark of the vectors](#the-retrieval-benchmark-of-the-vectors)) |
 | `just bench vectors` | prepares the fixtures that are missing, then runs `agree` (G2 of ADR 0073), `lag` (G4) and `asof` (G5) through `zoe serve`; `just bench vectors SCENARIO` runs one of them |
 | `just bench pack` | `zoe-bench pack`: the p50 and the p99 of the reads and of the commits during a full pack and during a pack in steps, on a store of its own (F26); writes `target/bench/zoe-bench/pack-<started>.json` (see [The pack benchmark](#the-pack-benchmark)) |
+| `just bench load` | `zoe-bench load`: clients against `zoe serve` on a new store; gives the throughput, the latency of `loadBefore` and the contention, and writes `target/bench/zoe-bench/load-<started>.json` |
+| `just bench saturate` | `zoe-bench saturate`: adds clients step by step until the p99 of `loadBefore` passes a ceiling, on `zoe serve` with a new store; writes `target/bench/zoe-bench/saturate-<started>.json` |
+| `just bench replay RUN` | the log replay (B6): the transactions of a B5 run that kept its store, at 1x, 4x and 16x against ZEO and against `zoe serve`, with the conflicts of each stack; writes `target/bench/replay/<started>.json` (see [The log replay](#the-log-replay)) |
+| `just bench replay report FILE` | the rows of a result of the log replay and its ratio |
+| `just bench replay conflicts` | the stand-in of G6 (ADR 0068): a B5 run with the conflict log, then `zoe replay --conflict` for each record |
 | `just bench showcase` | the publishable set in one command: the builds, B5 on `small` and `medium`, a B5 summary per fixture, the native gate and the client benchmark on CPython 3.13 and 3.14t; writes `target/bench/showcase/<started>/` (see [The showcase](#the-showcase)) |
 | `just bench showcase --plan` | each run of the set with its estimate; runs nothing |
 
@@ -148,7 +153,7 @@ The full run belongs on the reference machine, on CPython 3.14t with the 3.13 ru
 
 ## The Plone end-to-end benchmark
 
-B5 of the specification: Locust against a Plone 6.1 site, ZEO against ZOE, same Plone, same hardware. zodbshootout and the client benchmark measure the storage; this benchmark measures what a Plone user gets: completed pages and saves per second, their latency, and what conflicts cost. The harness is the uv project `bench/plone` (package `plonebench`). The findings of the last campaign are in [`docs/findings/plone-end-to-end.md`](../docs/findings/plone-end-to-end.md).
+B5 of the test plan: Locust against a Plone 6.1 site, ZEO against ZOE, same Plone, same hardware. zodbshootout and the client benchmark measure the storage; this benchmark measures what a Plone user gets: completed pages and saves per second, their latency, and what conflicts cost. The harness is the uv project `bench/plone` (package `plonebench`). The findings of the last campaign are in [`docs/findings/plone-end-to-end.md`](../docs/findings/plone-end-to-end.md).
 
 ```sh
 just plone zeo build && just plone zoeclient build && just plone zeoclient build
@@ -239,7 +244,7 @@ The build gives consecutive record ids in the order of the manifest, and a bucke
 
 ## The log replay
 
-B6 of the specification: the transactions of a store that a B5 run kept, replayed against ZEO and against `zoe serve`, with the conflicts that each stack raises and resolves. It measures the success criterion on `ConflictError`s: the `ConflictError`s that reach Zope on `zoe serve`, as a share of ZEO's, with a target of at most 10 %. It is a measure, not a gate: the gate of phase 4 is B5. The log is synthetic: the store of a B5 run on the synthetic site, never production data.
+B6 of the test plan: the transactions of a store that a B5 run kept, replayed against ZEO and against `zoe serve`, with the conflicts that each stack raises and resolves. It measures the success criterion on `ConflictError`s: the `ConflictError`s that reach Zope on `zoe serve`, as a share of ZEO's, with a target of at most 10 %. It is a measure, not a gate: a replay of the records of a log cannot show a mechanism that changes what a save writes. The gate of phase 4 is B5. The log is synthetic: the store of a B5 run on the synthetic site, never production data.
 
 ```sh
 just bench plone run --stack zeo --scenario edit --steps 4:60,16:60 --keep-store
@@ -568,7 +573,7 @@ The page requests only cdnjs and its own files. A selector of the machine and of
 - **The native gate.** Each cell and scenario with `ratio`, `low`, `high` and `verdict` as the result holds them, and a dash for a result without them.
 - **The client benchmark.** Each row.
 - **The catalog.** Each scenario with its numbers, and one table for each list of cells of the scenario: the connections, the queries, the answered queries, p50, p99 and the longest latency of the answered queries, the answered queries per second, and the replies `f` and `e` by reason. The memory of `zoe serve` and the gauges of the mirror after each scenario.
-- **zodbshootout.** For each cell, `ops_per_second`, `p50_seconds` or `p99_seconds` of each scenario against the start of the run, over every run, with one line per storage. A point links to its commit. The quick cells are a subset of the full cells, so a regression gate can compare a quick run with the last ten full runs on the same machine.
+- **zodbshootout.** For each cell, `ops_per_second`, `p50_seconds` or `p99_seconds` of each scenario against the start of the run, over every run, with one line per storage. A point links to its commit. The quick cells are a subset of the full cells, so a person can compare a quick run with the full runs on the same machine.
 - **The method** of each document: the machine, Python, the software, the commit, for B5 the fixture with its object counts, the settings and the scenarios, and for the catalog the fixture with its counts, the settings, `zoe serve` and the scrapes of its metrics; and how to reproduce the results with `just bench showcase` and `just bench publish`.
 
 The page computes no number that a document does not hold, except the ratio of a number of a B5 step to the number of `zeo` in the same step. It rounds the numbers to three significant digits and scales their units. `bench/shootout/tests/test_dashboard.py` publishes the samples of `bench/shootout/tests/data/publish`, `bench/shootout/tests/data/catalog` and `bench/shootout/tests/data/dashboard` into an empty checkout, runs `data.js` under node, and compares its data with the documents. It also checks the requests and the dark mode of the page. A test cannot live in `dashboard/`, because `publish` copies each tracked file of that directory.
