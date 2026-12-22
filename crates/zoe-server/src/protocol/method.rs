@@ -32,8 +32,9 @@ pub(crate) enum Lane {
     /// A thread of its own, once the call has the place of the packs of its
     /// storage: the store runs one pack at a time.
     Pack,
-    /// A thread of its own: the call waits for the writer of the store.
-    Own,
+    /// A thread of its own, once the call has the place of the writes of its
+    /// storage: the store takes one write at a time.
+    Write,
 }
 
 impl Lane {
@@ -158,7 +159,7 @@ impl Method {
     }
 }
 
-use Lane::{BeforeNext, Download, Own, Pack, Read, ReadBeforeNext, Transaction};
+use Lane::{BeforeNext, Download, Pack, Read, ReadBeforeNext, Transaction, Write};
 
 /// The methods that the server serves. `loadBefore` comes first because a
 /// lookup reads the table in order, and most calls are loads.
@@ -174,12 +175,13 @@ use Lane::{BeforeNext, Download, Own, Pack, Read, ReadBeforeNext, Transaction};
 /// `kv` adds three reads and two writes in the transaction (ADR 0043).
 /// `text` adds three writes in the transaction and two reads of the text
 /// index (ADR 0060). `derivations` adds two reads on the read pool, and
-/// three writes outside the transaction, each on a thread of its own,
-/// because a write waits for the writer of the store (ADR 0064). `outbox`
-/// adds one write in the transaction, one read on the read pool, and three
-/// writes of a consumer outside the transaction, each on a thread of its
-/// own, for the same reason (ADR 0064). `marks` adds two writes in the
-/// transaction, sent as `storea` is sent (ADR 0066, section 7).
+/// three writes outside the transaction (ADR 0064). `outbox` adds one write
+/// in the transaction, one read on the read pool, and three writes of a
+/// consumer outside the transaction (ADR 0064). Each of these six writes
+/// runs on a thread of its own, because it waits for the writer of the
+/// store. It first waits for the place of the writes of its storage.
+/// `marks` adds two writes in the transaction, sent as `storea` is sent
+/// (ADR 0066, section 7).
 pub(crate) const METHODS: &[Method] = &[
     Method::new("loadBefore", Op::LoadBefore, Read),
     Method::new("register", Op::Register, Read),
@@ -213,13 +215,13 @@ pub(crate) const METHODS: &[Method] = &[
     Method::new("text_info", Op::TextInfo, Read).of(TEXT),
     Method::new("derivation_get", Op::DerivationGet, Read).of(DERIVATIONS),
     Method::new("derivation_list", Op::DerivationList, Read).of(DERIVATIONS),
-    Method::new("derivation_put", Op::DerivationPut, Own).of(DERIVATIONS),
-    Method::new("derivation_delete", Op::DerivationDelete, Own).of(DERIVATIONS),
-    Method::new("derivation_drop", Op::DerivationDrop, Own).of(DERIVATIONS),
+    Method::new("derivation_put", Op::DerivationPut, Write).of(DERIVATIONS),
+    Method::new("derivation_delete", Op::DerivationDelete, Write).of(DERIVATIONS),
+    Method::new("derivation_drop", Op::DerivationDrop, Write).of(DERIVATIONS),
     Method::new("outbox_read", Op::OutboxRead, Read).of(OUTBOX),
-    Method::new("outbox_subscribe", Op::OutboxSubscribe, Own).of(OUTBOX),
-    Method::new("outbox_acknowledge", Op::OutboxAcknowledge, Own).of(OUTBOX),
-    Method::new("outbox_unsubscribe", Op::OutboxUnsubscribe, Own).of(OUTBOX),
+    Method::new("outbox_subscribe", Op::OutboxSubscribe, Write).of(OUTBOX),
+    Method::new("outbox_acknowledge", Op::OutboxAcknowledge, Write).of(OUTBOX),
+    Method::new("outbox_unsubscribe", Op::OutboxUnsubscribe, Write).of(OUTBOX),
     Method::new("lock_intent", Op::LockIntent, Transaction).of(LOCK_INTENT),
     Method::new("unlock_intent", Op::UnlockIntent, Transaction).of(LOCK_INTENT),
     Method::new("tpc_begin", Op::TpcBegin, Transaction).no_reply(),

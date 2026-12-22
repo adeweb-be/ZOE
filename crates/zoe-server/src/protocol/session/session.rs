@@ -1211,6 +1211,20 @@ impl Session {
         &self.storage.packs
     }
 
+    /// Tell if the session refuses the write `call`, a call of the lane
+    /// `method::Lane::Write`, before it reads the arguments. Such a call
+    /// fails at once, so it waits for no other write. The method that
+    /// writes checks the arguments, so a wrong argument fails after the
+    /// wait.
+    pub(crate) fn refuses_write(&self, call: &Call) -> bool {
+        self.read_only() || self.undeclared(&call.method).is_some()
+    }
+
+    /// Return the place of the writes of the storage outside a transaction.
+    pub(crate) fn writes(&self) -> &Places {
+        &self.storage.writes
+    }
+
     /// Return the error of a pack that a stop of the server or a drain of
     /// the storage ended, in its wait or between two steps. It does not
     /// wait, so a task can call it.

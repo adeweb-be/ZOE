@@ -41,14 +41,14 @@ use super::method::Method;
 /// and `text_clear` in the transaction, `text_query` and `text_info` on the
 /// read pool. `derivations` adds the calls of the derivations of the
 /// records (ADR 0064): `derivation_get` and `derivation_list` on the read
-/// pool, `derivation_put`, `derivation_delete` and `derivation_drop` each
-/// on a thread of its own, all outside the transaction of the connection.
-/// `outbox` adds the calls of the transactional outbox (ADR 0064):
-/// `outbox_put` in the transaction, `outbox_read` on the read pool, and
-/// `outbox_subscribe`, `outbox_acknowledge` and `outbox_unsubscribe` each on
-/// a thread of its own, outside the transaction. `marks` adds the marks of
-/// the revisions that a pack keeps (ADR 0066, section 7): `keepRevision`
-/// and `releaseRevision` in the transaction.
+/// pool, `derivation_put`, `derivation_delete` and `derivation_drop` in the
+/// lane `method::Lane::Write`, all outside the transaction of the
+/// connection. `outbox` adds the calls of the transactional outbox (ADR
+/// 0064): `outbox_put` in the transaction, `outbox_read` on the read pool,
+/// and `outbox_subscribe`, `outbox_acknowledge` and `outbox_unsubscribe` in
+/// the lane `method::Lane::Write`, outside the transaction. `marks` adds the
+/// marks of the revisions that a pack keeps (ADR 0066, section 7):
+/// `keepRevision` and `releaseRevision` in the transaction.
 pub(crate) const SERVED: &[&str] = &[
     SEQUENCES,
     LOCK_INTENT,
