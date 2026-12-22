@@ -298,7 +298,7 @@ Import the profile `zoe.plone:vectors`, "ZOE vectors", on the site. It writes th
 `@search` then takes two more parameters. A request with neither keeps the stock behaviour and response.
 
 - `mode`: `bm25` (the default) is the text search of the stock service; `vector` ranks the content by the vectors of its passages against the text of `SearchableText`, and needs no word of the query in the text; `hybrid` fuses the text search and the vectors by reciprocal rank. `vector` and `hybrid` need `SearchableText`.
-- `return=passages`: each item gets `passages`, at most 3, the parts of its text that answer the query best, each with `text`, `index`, and `start` and `end`, the byte offsets of the part in the UTF-8 text.
+- `return=passages`: each item gets `passages`, at most 3, the parts of its text that answer the query best, each with `text`, `index`, and `start` and `end`, the byte offsets of the part in the UTF-8 text. A passage is a part of the indexed text: it can hold the text of a field that a read permission hides on the view of the content.
 
 ```console
 $ curl -H 'Accept: application/json' 'https://zoe.example.org/Plone/@search?SearchableText=garden+tools&mode=hybrid&return=passages'
