@@ -16,7 +16,7 @@ One twin can serve several readers. For example, `ZOE_PATH` gives the store of e
 | Variable | Read by | Value |
 | --- | --- | --- |
 | `ZOE_PATH` | every `zoe` subcommand, `<zoe>` | the directory of the store |
-| `ZOE_BLOB_DIR` | `zoe convert`, `zoe serve`, `zoe mcp`, `zoe verify`, `zoe scrub`, `zoe replay`, `<zoe>` | the blob directory of the store |
+| `ZOE_BLOB_DIR` | `zoe convert`, `zoe serve`, `zoe mcp`, `zoe verify`, `zoe scrub`, `zoe replay`, `zoe backup`, `zoe pack`, `zoe rename-class`, `zoe catalog rebuild-vectors`, `<zoe>` | the blob directory of the store. A command on another store in the same environment needs its own `--blob-dir` |
 | `ZOE_BACKEND` | `<zoe>` | the backend of the store: `redb` |
 | `ZOE_LOCK_TIMEOUT` | `zoe serve`, `<zoe>` | the longest lock wait of a vote, in whole seconds |
 | `ZOE_EARLY_LOCKS` | `<zoe>` | a boolean: early write-intent locks of the hot classes |

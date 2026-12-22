@@ -45,6 +45,18 @@ Backed up the store var/zoe into backups/zoe
   vectors       0
 ```
 
+A dump holds the blobs of its transactions. The store does not record its blob directory. When yours is not `blobs` in the store directory, give it with `--blob-dir` (`ZOE_BLOB_DIR`). It is the directory of the key `blob-dir` of the `<zoe>` section:
+
+```sh
+zoe backup --path var/zoe --blob-dir var/blobstorage --to backups/zoe
+```
+
+Without it, a store with blobs fails the command. It writes nothing and exits with 1:
+
+```text
+zoe backup: var/zoe: the store has blobs, but the blob directory var/zoe/blobs has no layout file: give the blob directory of the store with --blob-dir (ZOE_BLOB_DIR)
+```
+
 The backup directory holds one file for each dump, named after its range of tids: `<after>-<last>.zoedump`. The command never changes a dump that it wrote. Copy the whole directory to your backup media. Keep the dumps of a chain together: a restore needs each dump from the full dump on. The dumps are not compressed, and they keep the history that a later pack removes, so a backup directory only grows.
 
 ### The place of the backup directory
@@ -68,8 +80,6 @@ When the dumps lie between the files of the store, move only the files with the 
 mkdir -p backups/zoe
 mv var/zoe/*.zoedump backups/zoe/
 ```
-
-`zoe backup` knows only the blob directory `blobs` in the directory of the store. When yours is in another place, keep the backup directory out of it.
 
 ### A pack and the chain of dumps
 

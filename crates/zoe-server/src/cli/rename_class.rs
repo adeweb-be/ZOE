@@ -5,10 +5,11 @@
 //! before it opens the store, so a map that does not read changes nothing.
 //! A rename opens the store for writes, as `zoe pack` does, so it takes the
 //! lock of the store. A dry run opens the store read-only: it changes no
-//! byte of a store that was closed cleanly, and it takes the lock too. The
-//! command fails when the report lists a record that the rename cannot
-//! change. The report holds class names, oids and counts, never pickle
-//! bytes.
+//! byte of a store that was closed cleanly, and it takes the lock too. A
+//! changed record of a blob gets a blob file with the same content, so the
+//! command takes the blob directory of the store. The command fails when
+//! the report lists a record that the rename cannot change. The report
+//! holds class names, oids and counts, never pickle bytes.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -16,6 +17,7 @@ use std::path::{Path, PathBuf};
 use clap::Args;
 use serde_json::{Value, json};
 use zoe_convert::{ClassMap, RenameReport};
+use zoe_core::Options;
 
 use super::pack::open_existing;
 use super::verify::Format;
@@ -30,6 +32,16 @@ pub(super) struct RenameClassArgs {
     /// The directory of the store.
     #[arg(long, env = "ZOE_PATH", value_name = "STORE")]
     path: PathBuf,
+
+    /// The blob directory of the store, the key blob-dir of the <zoe>
+    /// section. The default is blobs in the store directory.
+    ///
+    /// The store does not record its blob directory. A store with blobs
+    /// whose blob directory has no layout file fails the command before
+    /// it changes the store. A dry run reads no blob file and does not
+    /// check the directory.
+    #[arg(long, env = "ZOE_BLOB_DIR", value_name = "DIR")]
+    blob_dir: Option<PathBuf>,
 
     #[command(flatten)]
     key: KeyArgs,
@@ -66,11 +78,15 @@ pub(super) fn run(args: &RenameClassArgs, out: &mut dyn Write) -> Result<(), Fai
     let path = &args.path;
     // The description of each transaction names the map.
     let description = format!("zoe rename-class --map {}", args.map.display());
+    let options = Options {
+        blob_dir: args.blob_dir.clone(),
+        ..args.key.options()?
+    };
     let renamed = if args.dry_run {
-        let store = open_read_only(path, args.key.options()?)?;
+        let store = open_read_only(path, options)?;
         zoe_convert::rename_classes(&store, &map, &description, true)
     } else {
-        let store = open_existing(path, args.key.options()?)?;
+        let store = open_existing(path, options)?;
         zoe_convert::rename_classes(&store, &map, &description, false)
     };
     let report = renamed.map_err(|e| Failure::Message(format!("{}: {e}", path.display())))?;

@@ -67,6 +67,14 @@ Packed the store var/zoe as of tid 0x040c7f8a35f72679. It removed:
          44   4661  persistent.mapping.PersistentMapping
 ```
 
+A pack removes blob files. The store does not record its blob directory. When yours is not `blobs` in the store directory, give it to the pack and to its revert with `--blob-dir` (`ZOE_BLOB_DIR`). It is the directory of the key `blob-dir` of the `<zoe>` section:
+
+```sh
+zoe pack --path var/zoe --blob-dir var/blobstorage --days 0
+```
+
+Without it, a store with blobs fails the pack, which removes nothing and exits with 1.
+
 `--days N` packs as of N days ago, as `DB.pack(days=N)` of ZODB does. `--days 0` packs as of now, as in the example. Keep some days of history, such as `--days 7`, to undo recent transactions.
 
 A pack past the last backup breaks the chain of the dumps: the next `zoe backup` needs a new full dump in a new directory (see [Back up and restore](backup-restore.md#a-pack-and-the-chain-of-dumps)). So `--days 0` breaks the chain when a commit came after the last backup.
