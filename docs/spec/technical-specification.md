@@ -340,11 +340,11 @@ A `HashMap<oid, LockState>` with a wait queue per oid, protected by one mutex (c
 
 ### Early write-intent locks (extension, ADR 0044)
 
-An intent owner takes exclusive locks before the vote of its transaction, before the transaction reads the oids: `lock_intent(oids)` takes the lock of each oid, in ascending order, and returns the current serial of each one when it holds them all. A competing request waits in the queue of the oid, as a vote waits, within `lock-timeout`; a longer wait, or the end of the connection, fails it with `ConflictError`, and the call keeps no lock that it took. An intent request never takes a lock hand-off: it waits until the store holds the last commit of the oid, so the serial that it returns is the serial of that commit.
+An early write-intent lock makes the second writer of a hot object wait before it reads, not conflict after its work (F7). The client asks for it for hot classes only, off by default, and a stock client never does (see "Lever 3: early write-intent locks (ADR 0044)").
 
-Intent locks come in oid order: a request for an oid at or below an oid that the owner holds fails with `LockOrder` (`StorageTransactionError` for the client) and takes nothing; the client releases its intent locks and asks again for the whole set in order. The next transaction of the owner adopts its locks: the vote counts them as its own and takes its other locks in oid order. When it must wait for an oid below an intent lock that it holds, it first releases the intent locks above that oid, then takes them again in order, and the serial check catches a commit that came in between. The locks are advisory: the vote still checks every serial.
-
-Through `zoe serve`, the session owns them: `lock_intent` and `unlock_intent()` run on the thread of the transaction of the session; the next `tpc_begin` adopts them, a session that holds them 60 s without a `tpc_begin` loses them, with one WARN event, and a `tpc_begin` that fails releases them. In-process mode calls the same core. "Lever 3: early write-intent locks (ADR 0044)" says how the client uses them.
+- [`lock_intent(oids)`](../reference/protocol.md#extensions) waits as a vote waits, and returns the current serials when it holds every lock. It takes no lock hand-off, so the store holds the commit of each serial.
+- The locks come in ascending oid order: a request at or below an oid that the owner holds fails with `LockOrder` and takes nothing. The next transaction of the owner adopts them. A vote that must wait for a lower oid first releases the intent locks above it, then takes them again.
+- The locks are advisory: the vote checks every serial. A lost lock, at the end of the connection or after 60 s without a `tpc_begin`, can cost a `ConflictError`, never a wrong commit.
 
 ### Conflict resolution dispatch
 
@@ -825,44 +825,11 @@ One process serves any number of stores, as ZEO does: `zoe serve --storage main=
 
 ### Configuration file
 
-`--config FILE` reads a TOML file. Its top-level keys are the options of `zoe serve` without `--`, except `config` and `storage`, each with a string, an integer or a boolean in the syntax of its option: the five keys of the catalog mirrors are `catalog-memory`, `catalog-window-tids`, `catalog-window-seconds`, `catalog-rebase-rows` and `catalog-wait`, and the guardrails of each store are `max-record-size`, `max-transaction-size`, `max-blob-size` and `staging-memory`; `quota`, `encryption-key-file` and `encryption-key-command` are for the store of `--path`. Each `[storages.NAME]` table adds a store under the storage name `NAME`, with the keys `path` (necessary), `blob-dir` (`<path>/blobs` by default), `read-only`, `pack-gc`, `pack-retention` (an integer; `--pack-retention` by default), `pack-step` and `pack-pause` (integers; `--pack-step` and `--pack-pause` by default), `quota` (a string or an integer with the syntax of `--quota`; no quota by default) and `outbox-max-age` (with the syntax of `--outbox-max-age`; `--outbox-max-age` by default), and `encryption-key-file` or `encryption-key-command`, one at most:
-
-```toml
-listen = "0.0.0.0:8100"
-lock-timeout = "10s"
-
-[storages.main]
-path = "/var/zoe/main"
-
-[storages.catalog]
-path = "/var/zoe/catalog"
-blob-dir = "/var/zoe/catalog-blobs"
-quota = "50GB"
-```
-
-The stores of the file add to the stores of `--path` and `--storage`, and a relative path is taken from the working directory. A file that does not read or parse, an unknown key, a value of the wrong type, a store without a path and a storage name that comes twice are usage errors (exit code 2), before the command opens or creates anything.
+`--config FILE` reads the options of `zoe serve` from [a TOML file](../reference/config-file.md), and each `[storages.NAME]` table adds a store. The command line wins over the variable, and the variable over the file; the encryption key sources have their own rule (ADR 0065, section 6). The command checks the whole file before it opens or creates anything, so a wrong file changes nothing on disk.
 
 ### The `<zoe-server>` section
 
-`python -m zoe.serve -C FILE` reads the `<zoe-server>` section of a ZConfig file, which `%import zoe` declares, and runs `zoe serve` with its settings, for buildout users (ADR 0028):
-
-```
-%import zoe
-<zoe-server>
-  listen 0.0.0.0:8100
-  lock-timeout 10s
-  <storage main>
-    path /var/zoe/main
-  </storage>
-  <storage catalog>
-    path /var/zoe/catalog
-    blob-dir /var/zoe/catalog-blobs
-    quota 50GB
-  </storage>
-</zoe-server>
-```
-
-The keys of the section are the top-level keys of the configuration file and `binary`. Each `<storage NAME>` subsection is a `[storages.NAME]` table, with its name in lower case, as for `runzeo`. A leading `~` in a path key is the home directory. The section wins over the twins: `zoe.serve` removes from the environment of the server the twin of each key that the section sets, and an empty value counts as not set. The twins of the key sources stay, because they give the key of each store that names none, and a source that the section names wins over them; so the key reaches `zoe serve` as a path, a command or a variable, never as an argument. The binary is the key `binary`, else `ZOE_BINARY`, else the `zoe` binary on the PATH that is not a script, because the wheel ships no server. `zoe.serve` writes the settings as a configuration file that has no name on disk, and replaces itself with `zoe serve --config` on that file (`execve`). So no Python stays in the process of the server, a supervisor stops it with SIGTERM, and no value of the section goes into the arguments of the process. An unknown key, a bad boolean, a storage without a path and a storage name that comes twice are usage errors (exit code 2) before anything starts; a missing binary exits with 1.
+`python -m zoe.serve -C FILE` runs `zoe serve` with [this section](../reference/zope-conf.md#zoe-server) of a ZConfig file, for buildout users (ADR 0028). The command replaces itself with the `zoe` binary, so no Python stays in the server process. The settings go through a file with no name on disk, so no value goes into the arguments. The section wins over the variables. Those of the key sources stay, for the stores that name none.
 
 ### Modes
 
@@ -939,7 +906,13 @@ A `from` before the pack watermark W whose row a pack removed gets 410 `packed`,
 
 ### Blob streaming
 
-A client without a shared blob directory uploads a blob in chunks. `storeBlobStart` needs an open transaction, and creates one upload file in the blob temp directory of the store; `storeBlobChunk` appends to it, and `storeBlobEnd` stages it in the transaction, which takes the file by rename. An error of a blob upload call closes the connection, as in ZEO. Each end of the transaction removes a file that the transaction did not take, and the next writer open of the store removes a file that a crash left. On an encrypted store, the upload file is a sealed blob file from its first byte, and `storeBlobShared` fails (see "Record framing"). `sendBlob` first reads the whole file and checks its size and its BLAKE3 hash, then streams it in chunks of 64 KiB, the plain bytes of an encrypted store. On an encrypted store, it reads the sealed file twice: the check reads it once, checks its stored bytes and opens each chunk; the stream reads it once more, takes only a file with the head that the check read, and opens each chunk before it gives its bytes. The chunks go out as `receiveBlobStart`, one `receiveBlobChunk` per chunk, `receiveBlobStop`, then the reply. A blob that fails the check goes out as an error reply with no chunk, because a stock client keeps a partial file after a download that stops. A missing blob is a `POSKeyError`. An upload or a download holds a few chunks in memory, whatever the size of the blob. S3-backed stores upload at `tpc_finish` and keep a local cache for `sendBlob`.
+A client without a shared blob directory sends and gets a blob [in chunks](../reference/protocol.md#compatibility-matrix). The server holds a few chunks in memory (N6).
+
+- **Upload.** The transaction takes the file of the chunks. The end of a transaction removes a file that it did not take, and the next writer open one that a crash left.
+- **Download.** The server checks the size and the hash, then reads the file again and sends it. A blob that fails this check gives an error and no chunk, because a stock client keeps the partial file of a download that stops. A file that changes between the reads also gives an error, and the client does not take it.
+- A download runs on its own thread, so a commit of another client never waits for it.
+
+An S3 blob store (not built) uploads at `tpc_finish`.
 
 ### Health, metrics, shutdown
 
@@ -991,19 +964,21 @@ SIGTERM and SIGINT stop the server, and the command exits with 0. Each connectio
 
 ### Traces
 
-Every request, lock wait, fsync and pack step is an OpenTelemetry span, exported over OTLP when the variable `ZOE_OTLP_ENDPOINT` is set, with the protocol of `OTEL_EXPORTER_OTLP_PROTOCOL` (`grpc` to the endpoint, or `http/protobuf`, the default, or `http/json` to `<endpoint>/v1/traces`), over plain HTTP; `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` and `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` change nothing, but the exporter still reads the headers (`OTEL_EXPORTER_OTLP_TRACES_HEADERS`, else `OTEL_EXPORTER_OTLP_HEADERS`) and the timeout (`OTEL_EXPORTER_OTLP_TRACES_TIMEOUT`, else `OTEL_EXPORTER_OTLP_TIMEOUT`), so a header that the host sets for another collector also goes to `ZOE_OTLP_ENDPOINT`. Each call is a span named after its method; a lock wait is a span `lock_wait` (with `oid`), the write and sync of a commit batch a span `fsync` (with `commits`) and each batch of a pack a span `pack_batch` (with `records`), each inside the span of the call that caused it, with the attribute `zoe.storage`. The traces take only the spans of the zoe crates, and no attribute holds pickle bytes, user or description. The server flushes its spans when it stops. The service name is `zoe`, unless `OTEL_SERVICE_NAME` gives one.
-
-A client that negotiated the extension `trace_context` sends its W3C traceparent with each request, as the fifth element of the message: a msgpack map whose key `traceparent` holds it; the server ignores its other keys. The span of that call takes the trace id of the traceparent and the span of the client as its parent, so a slow Plone request and the server work it caused, the core included, appear in one trace. A call without a valid traceparent is the root of its trace. A fifth element on a connection that did not get `trace_context`, or that is not a map, closes that connection. With the default sampler, the server samples a call as the client sampled its trace. `zoe.zeo.ClientStorage` declares `trace_context` when the package `opentelemetry` is installed, and each call made inside a span carries its traceparent. The client exports no span of its own: the application configures OpenTelemetry.
+With `ZOE_OTLP_ENDPOINT` set, `zoe serve` exports [its spans](../reference/metrics.md#traces) over OTLP, without TLS (N17). They hold method names, oids, counts and the storage name, and never pickle bytes, a user or a description. With `trace_context`, each call carries the traceparent of its client, so a slow Plone request and the work of the server show in one trace.
 
 ### TLS
 
-TLS uses rustls; ZEO's `ssl` client option works against it. `--tls-cert FILE` and `--tls-key FILE` (PEM, each needs the other) make the ZEO port and the MCP listener of `--mcp-listen` speak TLS; the admin port stays plain HTTP. The MCP listener checks the client certificates as the ZEO port does, and a certificate of the read-only CA gets the same tools there, because no tool writes the store. `--tls-client-ca FILE` requires a client certificate that chains to one of its CA certificates, as the `authenticate` key of ZEO's `<ssl>` section does; a client certificate that is byte for byte one of the certificates of that file is accepted too, also a CA certificate, within its validity period and with the proof of its key in the handshake, as OpenSSL accepts it for `authenticate`; no other CA certificate is accepted as a client certificate, and a certificate of `--tls-read-only-client-ca` never matches by its bytes. `--tls-read-only-client-ca FILE` also accepts the certificates of a second CA, whose holders can only register read-only, as on a read-only store, and get `ReadOnlyError` from `pack`, because a pack deletes data; a connection that registers read-only by its own choice still packs, as in ZEO. With either CA, a client certificate is necessary, and a certificate that chains to both CAs is read-write. This is how Loupe and the MCP server hold a read-write or a read-only certificate. Both CA options need `--tls-cert`. The handshake must end within the idle timeout, and a failed handshake closes only its connection. The server reads the files once, at its start, so a file that does not read fails the start with 1 and creates no store.
+[TLS](../guide/server.md#tls) covers the ZEO port, also for ZEO's `ssl` option, and the MCP listener. Without a client CA, it checks no client: each one that reaches the port can write.
+
+- `--tls-client-ca` makes a client certificate necessary. Its holder registers as it asks, on every storage.
+- `--tls-read-only-client-ca` does so too, but its holder registers read-only and cannot pack, because a pack deletes data. A certificate that chains to both CAs is read-write.
+- The admin port stays plain HTTP, with no authentication: [keep it on a private address](../guide/monitoring.md#the-admin-port).
 
 ### Extension negotiation
 
-A client declares the extensions that it wants as a third argument of `register`, a list of names: `register(storage_id, read_only, ["lock_intent"])`. The server accepts the names that it serves, once each, in order, and leaves out the others without an error; `get_info` gives the accepted names back under the key `extensions`. A third argument that is not a list of strings fails `register` with `TypeError`, and the connection stays open and unregistered. A declaration holds for its connection only. A stock ZEO client declares nothing, so its `get_info` has no `extensions` key, and it gets vote-time locking. A call of an extension that the connection did not declare fails with `ValueError`, and the connection stays open. The extensions are `sequences`, `lock_intent`, `kv`, `trace_context`, `server_writes`, `catalog_query`, `text`, `derivations`, `outbox` and `marks`.
+ZOE adds to the protocol of ZEO only for a client that asks (F13). It declares [extensions](../reference/protocol.md#extensions) in the third argument of `register`, and `get_info` gives back the accepted names, for that connection. A stock client declares nothing, sees no extension, and gets vote-time locking. An undeclared call fails with `ValueError`.
 
-`server_writes` adds no method (ADR 0048, section B4): a connection that declares it promises that, when the reply of its `vote` lists an oid that its transaction did not store, the client ends the current entry of that oid in its cache and gives every Connection of its process one invalidation with every oid of the commit, before `lastTransaction()` gives the tid. Only then can the split merge write in its vote the new bucket of the other side (see "Conflict resolution dispatch"). The native mode of `zoe.zeo.ClientStorage` declares it, and takes the oids of its own commit from the invalidation of its listener; its asyncio mode and a stock client do not. `zoe.zeo.ClientStorage` declares `lock_intent`; the Plone-side piece is `zoe.zodb` (see "Lever 3: early write-intent locks (ADR 0044)").
+`server_writes` adds no call: it is a promise of the native client (ADR 0048, section B4). When a vote lists an oid that the transaction did not store, the client ends its cache entry, and gives every Connection of its process one invalidation with every oid of the commit, before `lastTransaction()` gives the tid. Only then can the split merge write the new bucket of the other side in the vote (see "Conflict resolution dispatch").
 
 ### Sequences over the protocol (F29)
 
@@ -1025,7 +1000,11 @@ A plan can hold one vector clause, `{"k": "e", ...}` (ADR 0073, section 6; see "
 
 ### Text queries over the protocol (F18, ADR 0060)
 
-The extension `text` adds five calls. `text_set(catalog, index, rid, language, text, before)`, `text_unindex(catalog, index, rid, before)` and `text_clear(catalog, index)` have no reply and stage into the open transaction of the connection, in its lane, as `kv_set` does: an error fails the vote, and a rid outside the signed 32-bit range fails it with `ValueError`. `TextConflict` fails the vote with `ConflictError`, the oid of the catalog as its oid. `text_query(catalog, tid, clause, filter)` and `text_info(catalog, index, tid, rid)` run on the read pool, outside the transaction, also on a read-only connection or store. `catalog`, `before` and `tid` are 8 bytes; `filter` is nil or the rids as signed 32-bit big-endian ints in one bin. The reply of `text_query` is `{"tid", "r", "sc"}`, every hit in the filter in rid order with its integer score, both as bins of signed 32-bit big-endian ints; that of `text_info` is `{"tid", "docs", "words", "lang", "text"}`; each can be the error form `{"tid", "e", "why"}`, with `unavailable`, `packed`, `cleared`, `corrupt` or `too_large`. A clause of another form fails the call with `ValueError`, and the connection stays open. A plan of `catalog_query` holds the text clause with `"k": "t"`; its reply gets `sc` when the plan has no sort, and the error form `e` when the text clause fails. A reply holds at most 16 MiB: a larger one is `too_large`. The text indexes start with the mirrors of the store, and their threads follow the hub with the mirrors: a store without a registered catalog starts none, and an encrypted store none at all. On an encrypted store, `text_query`, `text_info` and a `catalog_query` whose plan holds a text clause fail with `Unsupported`, and the connection stays open.
+The extension [`text`](../reference/protocol.md#text) stages the texts of a catalog in the transaction of the connection, and searches them.
+
+- A text commits or aborts with the objects. When two transactions write one document with different texts, the vote of the second fails with `ConflictError`.
+- A query answers at the snapshot of the client, with its staged texts, or gives an error, never a partial result.
+- On an encrypted store, it fails with `Unsupported` (ADR 0065, section 10).
 
 ### Derivations over the protocol (F34, ADR 0064)
 
@@ -1037,7 +1016,10 @@ The extension `marks` adds two calls of the transaction, without a reply, in the
 
 ### The outbox over the protocol (F34, ADR 0064)
 
-The extension `outbox` adds five calls. `outbox_put(topic, payload)` has no reply and stages a message into the open transaction of the connection, in its lane, as `kv_set` does: without an open transaction it fails with `StorageTransactionError` and the connection closes, and its other errors fail the vote, the message past the bounds of a transaction (1,000 messages, 1 MiB of payloads) with `StorageError`. `outbox_subscribe(topic, consumer)` gives the position, 8 bytes; `outbox_read(topic, consumer, after, limit)` gives `[[tid, index, payload], ...]`, in whole transactions only, as "The outbox" says, with `after` nil or 8 bytes; `outbox_acknowledge(topic, consumer, tid)` gives the position; `outbox_unsubscribe(topic, consumer)` gives nil. These four run outside the transaction of the connection, also while a transaction is open: the read on the read pool, the three writes on a thread of their own, because each waits for the writer of the store. `topic`, `consumer` and `payload` are bin; a topic or a name that is not UTF-8, a bad topic or name, a limit below 1, an unknown consumer and a `tid` after the last published tid fail with `ValueError`; a dropped consumer fails with the class `zoe.storage.ConsumerDropped`, a `StorageError`, which names the topic and the consumer. A read-only connection or store fails the writes with `ReadOnlyError`. The connection stays open. A read gives only the commits that the hub published, so a consumer that loads an object after a message sees the commit of the message. The server counts the messages of the commits (`zoe_outbox_messages_total`). The native client declares the extension; the asyncio mode and a stock client have no outbox.
+The extension [`outbox`](../reference/protocol.md#outbox) gives the native client the calls of "The outbox".
+
+- A message commits or aborts with the transaction of the connection. The calls of a consumer run outside it, also while it is open.
+- A read gives only published commits, so a consumer that loads an object after a message sees the commit of the message.
 
 ### `zoe.zeo.ClientStorage`
 

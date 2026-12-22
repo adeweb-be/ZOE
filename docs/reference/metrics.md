@@ -126,6 +126,7 @@ Some lines that an operator looks for:
 | ERROR | `the open cut the damaged last entry of the write-ahead log: the commits after previous_tid up to last_tid are lost` | `storage`, `previous_tid`, `last_tid` |
 | WARN | `the fold could not prepare a spare segment of the write-ahead log: the commits go on while the current segment has room`; the store halts when the segment is full and a new one still cannot be created | `error`, `retry_seconds` (the time to the next try) |
 | ERROR | `transaction timeout after the vote: closing the connection` | `seconds` |
+| WARN | `released the intent locks that a client held without tpc_begin`, 60 seconds after its `lock_intent` | `oids` (their count), `first` (the first oid), `held_ms` |
 | INFO | `no frame within the idle timeout: closing the connection` | `client` |
 | INFO | `the limit of open files`, or `the limit of open files: raised`, once at the start | `limit`, and `before` when the server raised it |
 | WARN | `cannot raise the limit of open files:` and the error | `limit`, `wanted` |
@@ -164,7 +165,8 @@ Some lines that an operator looks for:
 - `OTEL_EXPORTER_OTLP_PROTOCOL` picks the protocol: `grpc`, to the endpoint; `http/protobuf`, the default, or `http/json`, to `<endpoint>/v1/traces`. Another value fails the start with 1. The exporter has no TLS.
 - `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` and `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` change nothing. The exporter still reads the headers, `OTEL_EXPORTER_OTLP_TRACES_HEADERS` else `OTEL_EXPORTER_OTLP_HEADERS`, and the timeout, `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT` else `OTEL_EXPORTER_OTLP_TIMEOUT`. So a header that the host sets for another collector, such as a token, also goes to `ZOE_OTLP_ENDPOINT`.
 - The service name is `zoe`, unless `OTEL_SERVICE_NAME` gives one.
-- Each call of a session is a span named after its method. A lock wait is a span `lock_wait`, with `oid`. The write and sync of a commit batch is a span `fsync`, with `commits`. Each batch of a pack is a span `pack_batch`, with `records`. Each span has the attribute `zoe.storage`.
-- A call of a client that negotiated the extension `trace_context` joins the trace of that client (see [Protocol](protocol.md)). Any other call is the root of its trace.
+- Each call of a session is a span named after its method. A lock wait is a span `lock_wait`, with `oid`. The write and sync of a commit batch is a span `fsync`, with `commits`. Each batch of a pack is a span `pack_batch`, with `records` and `deltas`. Each of these spans is inside the span of the call that caused it, and has the attribute `zoe.storage`.
+- Each slice of the fold of the write-ahead log is a span `fold`, with `commits`. No call causes it, so it is the root of its trace and has no `zoe.storage`.
+- A call of a client that negotiated the extension `trace_context` joins the trace of that client (see [Protocol](protocol.md)). Any other call is the root of its trace. By default, the server samples a call as the client sampled its trace. `zoe.zeo.ClientStorage` sends the traceparent of the current span with each call and exports no span: the application configures OpenTelemetry.
 - The traces take the spans of the ZOE crates only, and no event. No attribute holds pickle bytes, a user or a description.
 - The server flushes its spans when it stops.
