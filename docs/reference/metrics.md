@@ -35,7 +35,7 @@ So a port of 0 gives a free port, and a supervisor reads the address. With a uni
 
 ## Metrics
 
-Each metric but `zoe_mcp_sessions` has the label `storage`, the storage name. A duration is a histogram in seconds, and a counter ends in `_total`. The counters and the histograms of a storage count the work of all its connections. The gauges are read at each scrape.
+Each metric but `zoe_mcp_sessions` has the label `storage`, the storage name. A duration is a histogram in seconds, and a counter ends in `_total`. The counters and the histograms of a storage count the work of all its connections. The gauges are read at each scrape. The server counts a call before its reply goes out, so a client that has the reply reads metrics that count its call.
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
@@ -56,7 +56,7 @@ Each metric but `zoe_mcp_sessions` has the label `storage`, the storage name. A 
 | `zoe_structural_merges_total` | counter | `storage`, `tier`, `mode`, `outcome` | The results of tier 1 and tier 2 in the votes. `tier` is `1` or `2`, `mode` is `on` or `shadow`, `outcome` is `merged`, `refused` or `undecided`. |
 | `zoe_shadow_verifications_total` | counter | `storage`, `tier`, `same` | The merges of shadow mode that a second vote compared with the record of the client. `same` is `true` when the two records are the same. |
 | `zoe_conflicts_raised_total` | counter | `storage` | The transactions that raised a conflict: a vote that failed with a conflict, or a transaction that ended between the two votes, so that the client raised `ConflictError`. |
-| `zoe_writes_on_get_total` | counter | `storage`, `class` | The records that the transactions of GET and HEAD requests committed, by class. `zoe.plone` marks such a transaction with the key `zoe.request_method` of its extension. A deletion and a pickle whose class does not decode count nothing. The metric has no sample before the first such record. |
+| `zoe_writes_on_get_total` | counter | `storage`, `class` | The records that the transactions of GET and HEAD requests committed, by class, the records of new objects included. `zoe.plone` marks such a transaction with the key `zoe.request_method` of its extension, also through a stock `ZEO.ClientStorage`. A deletion, a pickle whose class does not decode and a write of a KV namespace count nothing. The metric has no sample before the first such record. |
 | `zoe_derivations_total` | counter | `storage`, `kind`, `op` | The puts of the derivations of each kind (`op="put"`), and the gets that found a value (`hit`) or none (`miss`) (ADR 0064). The metric has no sample before the first such call. |
 | `zoe_outbox_messages_total` | counter | `storage` | The messages of the outbox that the commits of the store wrote (ADR 0064). |
 | `zoe_outbox_behind` | gauge | `storage`, `topic`, `consumer` | For each live consumer of the outbox, the messages after its position, or the transactions for a named consumer of the feed (`topic=""`), up to 10,000, as the last sweep step read them. A consumer far behind nears `outbox-max-age`. |
@@ -74,7 +74,7 @@ Each metric but `zoe_mcp_sessions` has the label `storage`, the storage name. A 
 | `zoe_mcp_answers_bytes` | gauge | `storage` | The bytes of the entries of the answer cache, at most `--mcp-answers-memory`. |
 | `zoe_backlog_bytes` | gauge | `storage` | The backlog of the write-ahead log, in bytes: the commits that the log holds and the tables do not hold yet. |
 | `zoe_pack_steps_total` | counter | `storage` | The steps of the packs of the clients of the store (`--pack-step`). Each step removes at most `--pack-step` rows in one write. |
-| `zoe_pack_window_bytes` | gauge | `storage` | The bytes of the rows of the retention windows of the store (`--pack-retention`), keys and values, as `zoe verify` counts them. The sweep reads them again when the pack watermark changed or a close removed rows. 0 without a window. |
+| `zoe_pack_window_bytes` | gauge | `storage` | The bytes of the rows of the retention windows of the store (`--pack-retention`), keys and values, as `zoe verify` counts them. The sweep reads them again when the pack watermark changed, a close removed rows, or a pack of a client took a step (`zoe_pack_steps_total`) since its last read. 0 without a window. |
 | `zoe_store_bytes` | gauge | `storage` | The bytes that the store holds, as its quota counts them: the keys and the values of its rows, the commits of the write-ahead log as the rows that they become, and its blob files. The disk use is higher by the overhead of redb. A walk of the tables counts them once after the start, on a thread; until it ends, the length of `zoe.redb` stands in for the tables. |
 | `zoe_quota_bytes` | gauge | `storage` | The quota of the store (`--quota`, the key `quota` of a `[storages.NAME]` table). 0 without a quota. |
 | `zoe_long_locks_total` | counter | `storage` | The locks held longer than `--lock-warn`, counted when a release logs them. 0 without `--lock-warn`. |
@@ -91,7 +91,7 @@ Each metric but `zoe_mcp_sessions` has the label `storage`, the storage name. A 
 | `zoe_catalog_mirror_build_seconds` | gauge | `storage`, `catalog` | The time of the last build or shadow rebuild of the catalog mirror, in seconds. |
 | `zoe_catalog_mirror_lag_tids` | gauge | `storage`, `catalog` | The published commits that the catalog mirror did not apply yet. |
 | `zoe_catalog_mirror_bytes` | gauge | `storage`, `catalog` | The memory of the catalog mirror, in bytes, the copy of a shadow rebuild included. |
-| `zoe_text_commit_lag_seconds` | gauge | `storage`, `catalog` | The age of the oldest committed text delta that the text index of the catalog does not hold yet, in seconds, and 0 when it holds all (ADR 0060). A catalog that no text index serves, because its settings in `zoe.text` name no index in the enhanced mode or do not parse, has the lag 0. A store whose mirrors did not start has no sample. |
+| `zoe_text_commit_lag_seconds` | gauge | `storage`, `catalog` | The age of the oldest committed text delta that the text index of the catalog does not hold yet, in seconds, and 0 when it holds all (ADR 0060). A catalog that no text index serves, because its settings in `zoe.text` name no text index or do not parse, has the lag 0. A store whose mirrors did not start has no sample. |
 | `zoe_embed_latency_seconds` | histogram | `storage`, `provider`, `model`, `role` | The time of each call of the embedding provider of the store, retries and waits included (ADR 0072). `provider` is `endpoint`, `onnx` or `stub`, `model` the model id, `role` `query` or `passage`. A store without a provider has no sample. |
 | `zoe_vectors_remote_bytes_total` | counter | `storage`, `provider`, `model`, `remote` | The bytes of the bodies of the requests that the embedding provider of the store sent to its endpoint, retries, halves and probes included. `remote` is `true` for a host off the loopback (`embed-remote`). A store without a provider has no sample. |
 | `zoe_vectors_lag_tids` | gauge | `storage`, `catalog`, `model` | The published transactions after the position of the consumer of the follower of the vectors of the catalog (its oid in 16 hexadecimal digits) for the model, as `zoe_outbox_behind` counts them, up to 10,000. During a pass, and while the consumer has no row, it shows 10,000 (ADR 0071, section 11). A store without a provider has no sample. |
@@ -105,6 +105,8 @@ Each metric but `zoe_mcp_sessions` has the label `storage`, the storage name. A 
 The buckets of a histogram in seconds have the upper bounds 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10 and `+Inf`. The buckets of `zoe_fsync_batch_size` have the upper bounds 1, 2, 4, 8, 16, 32, 64, 128 and `+Inf`. The buckets of `zoe_catalog_query_latency_seconds` have the upper bounds 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 1 and `+Inf`. The buckets of `zoe_embed_latency_seconds` have the upper bounds 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30 and `+Inf`.
 
 `deploy/grafana/zoe.json` is a Grafana dashboard of these metrics.
+
+`zoe_pack_steps_total` counts the steps of the close of the retention windows at the start of a pack too.
 
 ## Logs
 

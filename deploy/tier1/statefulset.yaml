@@ -24,9 +24,10 @@ spec:
         app.kubernetes.io/name: zoe
         app.kubernetes.io/component: server
     spec:
-      # The stop on SIGTERM takes at most shutdown-timeout (30 seconds in
-      # the ConfigMap). The grace period must be above it. Else the kubelet
-      # sends SIGKILL before the stores close.
+      # A stop on SIGTERM waits at most shutdown-timeout (30 seconds in the
+      # ConfigMap) for the calls and the connections. The stores close
+      # after it. The grace period must be above it. Else the kubelet sends
+      # SIGKILL before the stores close.
       terminationGracePeriodSeconds: 45
       enableServiceLinks: false
       securityContext:
