@@ -96,6 +96,14 @@ missing_docs = "warn"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 
+# The tests spend much of their time in the dependencies: redb, the hashes,
+# zstd. This entry applies to the dependencies only, not to the crates of the
+# workspace. It keeps the debug assertions and the overflow checks. At level 1,
+# rustc still shares the compiled generic code of a dependency with the crates
+# that use it. At level 2 or 3, it does not.
+[profile.dev.package."*"]
+opt-level = 1
+
 # With its debug assertions, redb reads every page of the database at each
 # open. The tests then start a large store slowly, as no release build does.
 [profile.dev.package.redb]
