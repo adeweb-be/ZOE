@@ -955,7 +955,9 @@ pub struct PathIndex {
     /// The rows with a path.
     pub indexed: RoaringBitmap,
     /// `_depth` of the index record: the deepest level that the index met
-    /// since its last `clear`. It does not go down when rows leave.
+    /// since its last `clear`. It does not go down when rows leave. A commit
+    /// that raises it writes the index record, so the mirror goes stale and
+    /// builds the index again.
     pub depth: i64,
     /// `multi_valued` of the index record.
     pub multi_valued: bool,

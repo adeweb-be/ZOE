@@ -834,7 +834,10 @@ fn set_state(shared: &Shared, catalog: u64, state: TextState) {
     shared.signal.publish();
 }
 
-/// Open the index of `catalog`, or rebuild it.
+/// Open the index of `catalog`, or rebuild it. A fork with no index of its
+/// own reads the index of a base (`borrow`). When no base gives an index
+/// that serves, or when its snap fails, a fork that can write builds its
+/// own.
 fn open_index(
     shared: &Arc<Shared>,
     store: &Store,

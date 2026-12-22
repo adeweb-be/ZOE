@@ -921,7 +921,8 @@ fn vector_side(on: &Ranked<'_>, keys: &RoaringBitmap) -> Result<Side, SideError>
 }
 
 /// The vector side, as `vector_side` gives it, with no count of a
-/// failure before the search.
+/// failure before the search. The embedding of the query runs here, on the
+/// thread of the query.
 fn vector_query(on: &Ranked<'_>, keys: &RoaringBitmap) -> Result<Side, SideError> {
     use TextErrorKind::{NoVector, Unavailable};
     let Ranked {
