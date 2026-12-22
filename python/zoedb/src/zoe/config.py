@@ -232,6 +232,16 @@ def window_tids(value):
     return number
 
 
+def rebase_rows(value):
+    """Return the rows past which a mirror rebases: an int, 1 or more."""
+    number = stock_datatypes["integer"](value)
+    if number < 1:
+        raise ValueError(
+            "the catalog rebase rows are 1 or more: 0 would rebase after each commit"
+        )
+    return number
+
+
 def seconds(value):
     """Return seconds, as ZConfig's time-interval gives them, such as 10m
     or 1s. Refuse a negative time."""
@@ -326,7 +336,7 @@ KEYS = {
     "catalog-memory": catalog_memory,
     "catalog-window-tids": window_tids,
     "catalog-window-seconds": seconds,
-    "catalog-rebase-rows": count,
+    "catalog-rebase-rows": rebase_rows,
     "catalog-wait": seconds,
     "encryption-key-file": stock_datatypes["string"],
     "encryption-key-command": stock_datatypes["string"],
