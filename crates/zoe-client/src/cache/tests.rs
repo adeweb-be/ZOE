@@ -1,3 +1,7 @@
+//! The unit tests of `Cache`: the rules of a hit and of a store, the
+//! verification, the commits, the ring and its index, and readers that check
+//! each hit while a writer wraps the ring.
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 

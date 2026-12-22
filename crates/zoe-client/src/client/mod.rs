@@ -154,7 +154,7 @@ impl Client {
     }
 
     /// Connect to the ZEO 6 server at `addr` through `runtime`, and register
-    /// with the storage `storage`.
+    /// with the storage `storage`, for writes and with no extension.
     pub async fn connect_with(
         runtime: Arc<dyn Runtime>,
         addr: SocketAddr,

@@ -303,7 +303,9 @@ fn message(
 }
 
 /// Return the frame of a call that waits for its reply. A stock client
-/// sends `false` as its flags. With a `traceparent`, the call carries it.
+/// sends `false` as its flags. `loadBefore` has an int id too, not the
+/// `[oid, tid]` of a stock client: the server gives any id back. With a
+/// `traceparent`, the call carries it.
 pub(crate) fn call(
     id: i64,
     method: &str,

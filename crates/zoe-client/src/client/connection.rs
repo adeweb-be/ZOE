@@ -88,7 +88,8 @@ pub(super) struct Inner {
     /// The id of the next transaction.
     pub(super) next_txn: AtomicU64,
     /// `true` when the server accepted `trace_context`. Only then does a
-    /// call carry a traceparent.
+    /// call carry a traceparent. The open sets it at its end, so the calls
+    /// of the open carry none.
     pub(super) traces: AtomicBool,
     /// Wakes the downloads that wait for the end of another download of
     /// their blob.
@@ -395,7 +396,7 @@ impl Inner {
                     .and_then(|download| download.pieces.clone());
                 return Ok(pieces.map(|pieces| (pieces, piece)));
             }
-            // `info` and the other calls of the server change nothing here.
+            // The other calls of the server change nothing here.
             Message::Call { .. } | Message::Other => {}
         }
         Ok(None)
