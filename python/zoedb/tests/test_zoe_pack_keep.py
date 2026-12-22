@@ -80,6 +80,8 @@ def pack(storage):
 
 def check_the_calls(storage):
     """Run the calls of the marks on `storage`, and check what a pack keeps."""
+    # The pack needs the root object, oid 0.
+    commit_one(storage, ZERO, ZERO, record("root"))
     # Three revisions of an object and two of a blob, which no reader
     # reaches.
     oid = storage.new_oid()

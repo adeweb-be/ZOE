@@ -55,7 +55,9 @@ async fn a_marked_revision_loads_after_a_pack_and_goes_after_its_release() {
 
     // Three revisions of an object that no reader reaches. The first one
     // gets a mark in a transaction of its own, and the third one gets a
-    // mark in the transaction that writes it.
+    // mark in the transaction that writes it. The pack needs the root
+    // object, oid 0.
+    commit(&client, Oid(0), Tid(0), b"root").await;
     let oid = client.new_oids(1).await.unwrap()[0];
     let first = commit(&client, oid, Tid(0), b"1").await;
     let second = commit(&client, oid, first, b"2").await;
@@ -178,6 +180,7 @@ fn zoe_pack_moves_the_marked_revisions_and_keep_false_removes_them() {
     let path = dir.join("store");
     let (oid, first, second) = {
         let store = common::open_store(&path);
+        zoe_core::testing::commit_root(&store);
         let oid = store.new_oid().unwrap();
         let first = commit_in(&store, oid, Tid(0), b"1", &[]);
         let second = commit_in(&store, oid, first, b"2", &[first]);

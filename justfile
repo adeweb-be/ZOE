@@ -51,20 +51,20 @@ test:
     # The simulated tests of zoe-server run 50 seeds each, unless the caller
     # sets ZOE_SIM_SEEDS. `just crash` runs the kill loop, the split writers
     # and the vectors with more seeds.
-    ZOE_SIM_SEEDS="${ZOE_SIM_SEEDS:-50}" cargo test --workspace --locked --no-fail-fast || true
+    ZOE_SIM_SEEDS="${ZOE_SIM_SEEDS:-50}" cargo test --workspace --locked
     # The tests of the local ONNX provider need the feature onnx. The build
     # of the workspace leaves it off, so the zoe binary of the tests has no
     # ONNX provider.
-    cargo test --locked -p zoe-vectors --features onnx --lib --test onnx || true
+    cargo test --locked -p zoe-vectors --features onnx --lib --test onnx
     # The bit-flip harness runs in release too. The debug assertions of redb
     # change what a damaged database file does. The harness prints its
     # counts.
-    cargo test --release --locked -p zoe-core --test bit_flip_harness -- --show-output || true
+    cargo test --release --locked -p zoe-core --test bit_flip_harness -- --show-output
     # The tests of the server run the `zoe` binary that cargo test built.
     ZOE_BINARY="$(cd "${CARGO_TARGET_DIR:-target}" && pwd)/debug/zoe"; \
     export ZOE_BINARY; \
-    just _pytest "{{ smoke_pythons }}" {{ smoke }} || true; \
-    just _pytest "{{ full_pythons }}" || true
+    just _pytest "{{ smoke_pythons }}" {{ smoke }}; \
+    just _pytest "{{ full_pythons }}"
     just deploy check
 
 # Run the whole Python suite on each interpreter of `only`, the four of the

@@ -1123,6 +1123,8 @@ def present(storage, oid, tid):
 def test_a_closed_or_read_only_storage_refuses_to_pack(tmp_path):
     path = str(tmp_path / "store")
     storage = zoe.Storage(path)
+    # The pack needs the root object, oid 0.
+    commit(storage, ZERO, ZERO, record(0))
     # No object refers to oid, so a pack removes it.
     oid = storage.new_oid()
     tid = commit(storage, oid, ZERO, record(1))
@@ -1255,10 +1257,11 @@ def test_a_pack_at_an_earlier_time_than_the_last_pack_removes_nothing(storage):
 
 
 def add_garbage(storage, count):
-    """Commit count records that no object refers to.
+    """Commit a root object and count records that no object refers to.
 
-    Return their oids and the tid of the last commit.
+    Return the oids of the records and the tid of the last commit.
     """
+    commit(storage, ZERO, ZERO, record(0))
     oids = []
     while len(oids) < count:
         txn = TransactionMetaData()

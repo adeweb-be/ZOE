@@ -244,6 +244,7 @@ mod tests {
         };
         let store = Store::open_full(MemVfs::new(), clock.clone(), options).unwrap();
         let (_signal, stopping) = Stopping::new();
+        zoe_core::testing::commit_root(&store);
         let first = zoe_core::testing::commit(&store, Oid(1), Tid::ZERO, b"one");
         zoe_core::testing::commit(&store, Oid(1), first, b"two");
         let report = store.pack(store.last_transaction()).unwrap();
@@ -285,6 +286,7 @@ mod tests {
         };
         let store = Store::open_full(MemVfs::new(), clock.clone(), options).unwrap();
         let store = Arc::new(store);
+        zoe_core::testing::commit_root(&store);
         // Objects that nothing refers to: the pack moves each of them into
         // its window.
         let mut txn = store.tpc_begin(b"", b"", b"").unwrap();

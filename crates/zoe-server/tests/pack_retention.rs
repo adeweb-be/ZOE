@@ -85,6 +85,7 @@ fn a_revert_option_of_false_is_a_pack_that_needs_its_days() {
     let path = dir.join("store");
     let (oid, first) = {
         let store = common::open_store(&path);
+        testing::commit_root(&store);
         let oid = store.new_oid().unwrap();
         let first = commit_in(&store, oid, Tid(0), b"1");
         commit_in(&store, oid, first, b"2");
@@ -127,6 +128,7 @@ fn zoe_pack_reverts_its_window_with_its_exit_codes() {
     // last tid removes each of them.
     let (oid, revisions) = {
         let store = common::open_store(&path);
+        testing::commit_root(&store);
         let oid = store.new_oid().unwrap();
         let first = commit_in(&store, oid, Tid(0), b"1");
         let second = commit_in(&store, oid, first, b"2");
@@ -220,6 +222,7 @@ fn zoe_pack_reverts_its_window_with_its_exit_codes() {
 fn packed_with_window(path: &Path) -> (Oid, [Tid; 3], Tid) {
     let (oid, revisions) = {
         let store = common::open_store(path);
+        testing::commit_root(&store);
         let oid = store.new_oid().unwrap();
         let first = commit_in(&store, oid, Tid(0), b"1");
         let second = commit_in(&store, oid, first, b"2");
@@ -376,6 +379,8 @@ async fn a_pack_of_a_zeo_client_moves_into_the_window_of_zoe_serve() {
         .await
         .unwrap();
 
+    // The pack needs the root object, oid 0.
+    commit(&client, Oid(0), Tid(0), b"root").await;
     let oid = client.new_oids(1).await.unwrap()[0];
     let first = commit(&client, oid, Tid(0), b"1").await;
     let second = commit(&client, oid, first, b"2").await;
@@ -425,6 +430,7 @@ fn sigterm_during_the_close_of_a_due_window_ends_within_the_shutdown_timeout() {
         };
         let vfs = OsVfs::new(&path).unwrap();
         let store = Store::open_full(vfs, ManualClock::new(), options).unwrap();
+        testing::commit_root(&store);
         let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
         for oid in 1..=2_000 {
             txn.store(Oid(oid), Tid::ZERO, &record(b"garbage")).unwrap();

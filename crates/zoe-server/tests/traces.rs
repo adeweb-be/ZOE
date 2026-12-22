@@ -51,7 +51,9 @@ fn requests_lock_waits_syncs_and_pack_batches_are_spans() {
     let mut holder = server.client("1");
     let mut waiter = server.client("1");
     let oid = new_oids(&mut holder, 1)[0];
-    let first = commit(&mut holder, 1, &[(oid, 0, record(b"a"))]).unwrap();
+    // The pack needs the root object, oid 0.
+    let writes = [(0, 0, record(b"root")), (oid, 0, record(b"a"))];
+    let first = commit(&mut holder, 1, &writes).unwrap();
     load(&mut holder, oid).unwrap();
 
     // A vote that waits for a lock.

@@ -28,10 +28,11 @@ const GARBAGE: usize = 50_000;
 /// The objects that each transaction writes.
 const PER_TXN: usize = 1_000;
 
-/// Write `GARBAGE` objects that nothing refers to into a new store in
-/// `path`. Return their oids, in ascending order.
+/// Write a root object and `GARBAGE` objects that nothing refers to into a
+/// new store in `path`. Return the oids of the garbage, in ascending order.
 fn write_garbage(path: &Path) -> Vec<u64> {
     let store = common::open_store(path);
+    zoe_core::testing::commit_root(&store);
     let mut oids = Vec::with_capacity(GARBAGE);
     for _ in 0..GARBAGE / PER_TXN {
         let mut txn = store.tpc_begin(b"user", b"garbage", b"").unwrap();

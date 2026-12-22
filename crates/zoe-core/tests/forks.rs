@@ -29,7 +29,7 @@ use std::path::Path;
 use common::files::files;
 use common::stores::held_options as held;
 use zoe_core::testing::format::fork;
-use zoe_core::testing::{self, Key, commit, commit_as, new_oid};
+use zoe_core::testing::{self, Key, commit, commit_as, commit_root, new_oid};
 use zoe_core::vfs::{CrashImage, MemVfs};
 use zoe_core::{Oid, Options, Store, SystemClock, Tid, ZoeError};
 
@@ -491,6 +491,8 @@ fn the_base_keeps_every_byte_across_commits_a_pack_and_a_close() {
     let root = testing::fresh_dir("fork-bytes");
     let base_dir = root.join("base");
     let base = write_base(&base_dir);
+    // The pack of the fork reads the root object of the base.
+    commit_root(&Store::open(&base_dir).unwrap());
     let before = files(&base_dir);
     Store::create_fork(&base_dir, root.join("fork"), None, None).unwrap();
     let store = Store::open(root.join("fork")).unwrap();
@@ -550,6 +552,7 @@ fn the_open_of_a_fork_refuses_a_base_that_is_gone_packed_or_another_store() {
     Store::create_fork(&base_dir, root.join("fork"), Some(at), None).unwrap();
     // A base packed after the fork tid.
     let store = Store::open(&base_dir).unwrap();
+    commit_root(&store);
     store.pack(Tid::MAX).unwrap();
     drop(store);
     match Store::open(root.join("fork")) {
@@ -567,8 +570,8 @@ fn the_open_of_a_fork_refuses_a_base_that_is_gone_packed_or_another_store() {
     ));
     // A pack at the fork tid or before removes nothing that the fork reads.
     let base_dir = root.join("base-two");
-    let base = write_base(&base_dir);
-    let last = *base.tids.last().unwrap();
+    write_base(&base_dir);
+    let last = commit_root(&Store::open(&base_dir).unwrap());
     Store::create_fork(&base_dir, root.join("fork-two"), None, None).unwrap();
     Store::open(&base_dir).unwrap().pack(last).unwrap();
     Store::open(root.join("fork-two")).unwrap();

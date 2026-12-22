@@ -15,7 +15,7 @@ import threading
 import msgpack
 import pytest
 import ZODB.interfaces
-from support import TIMEOUT, native, wait_for
+from support import TIMEOUT, native, record, wait_for
 from ZEO.Exceptions import ClientDisconnected
 from ZODB.Connection import TransactionMetaData
 from ZODB.POSException import POSKeyError, StorageTransactionError
@@ -118,12 +118,13 @@ def test_history_record_iternext_and_server_status(storage):
 
 
 def test_a_pack_runs_on_the_server(storage):
+    commit(storage, {z64: (z64, record("root"))})
     oid = storage.new_oid()
     first = commit(storage, {oid: (z64, b"a")})
     second = commit(storage, {oid: (first, b"b")})
     assert storage.loadSerial(oid, first) == b"a"
     storage.pack(None, None)
-    # No root reaches the object, so the pack removes each of its records.
+    # The root does not reach the object, so the pack removes each of its records.
     for serial in (first, second):
         with pytest.raises(POSKeyError):
             storage.loadSerial(oid, serial)

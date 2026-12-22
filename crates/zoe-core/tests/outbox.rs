@@ -32,7 +32,7 @@ use std::time::Duration;
 use common::commits::triples;
 use common::pickles::MAPPING_PICKLE as PICKLE;
 use common::stores::{held, open, options};
-use zoe_core::testing::{ManualClock, commit, fresh_dir, new_oid};
+use zoe_core::testing::{ManualClock, commit, commit_all, commit_root, fresh_dir, new_oid};
 use zoe_core::vfs::MemVfs;
 use zoe_core::{
     ConsumerState, Options, READ_LIMIT, SWEEP_LIMIT, Scrubbed, Store, SystemClock, Tid, WriteLog,
@@ -787,6 +787,7 @@ fn a_message_that_every_consumer_passed_goes_and_one_that_a_consumer_did_not_pas
         let store = open(&vfs, write_log.clone());
         store.outbox_subscribe("events", "a").unwrap();
         store.outbox_subscribe("events", "b").unwrap();
+        commit_root(&store);
         let oid = new_oid(&store);
         let mut serial = commit(&store, oid, Tid::ZERO, PICKLE);
         let first = send(&store, &[("events", b"one"), ("nobody", b"lost")]);
@@ -935,7 +936,11 @@ fn a_named_consumer_of_the_feed_holds_the_transaction_rows_through_a_pack() {
         let second = commit(&store, oid, first, PICKLE);
         // A transaction with no record.
         let empty = send(&store, &[("events", b"m")]);
-        let last = commit(&store, oid, second, PICKLE);
+        // The root object comes in the last transaction, whose row stays.
+        let last = commit_all(
+            &store,
+            &[(oid, second, PICKLE), (zoe_core::Oid(0), Tid::ZERO, PICKLE)],
+        );
         let tids = |store: &Store| -> Vec<Tid> {
             store
                 .iterator(None, None)

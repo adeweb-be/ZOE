@@ -3134,7 +3134,10 @@ mod tests {
         let store = Store::open_vfs(MemVfs::new()).unwrap();
         let a = Oid(1);
         let t1 = commit(&store, &[(ROOT, record(&[a])), (a, record(&[]))]);
-        let t2 = commit(&store, &[(ROOT, Vec::new())]);
+        let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+        txn.delete(ROOT, t1).unwrap();
+        txn.vote().unwrap();
+        let t2 = txn.finish().unwrap();
         for error in [store.pack_dry_run(t2), store.pack(t2)] {
             assert!(matches!(error, Err(ZoeError::NoRoot)), "{error:?}");
         }

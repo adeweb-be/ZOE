@@ -470,6 +470,7 @@ mod tests {
         next(&mut iterators, id).unwrap();
         // The pack removes the records of the first transaction, which are
         // not current.
+        zoe_core::testing::commit_root(&store);
         store.pack(store.last_transaction()).unwrap();
         assert!(matches!(
             store.record_info(Oid(1), first),
