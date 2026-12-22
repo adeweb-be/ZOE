@@ -19,15 +19,19 @@
 //! its vectors, upserts or deletes it, then advances the index to L. A
 //! step reads at most the deltas of 10,000 rids; the next step goes on.
 //! The pending keys are the rids whose live text at I has no vectors and
-//! is cut into passages by the policy.
+//! is cut into passages by the policy. A rid whose vectors came too late
+//! for the load is one too, until the index holds them.
 //!
 //! **The hand-over.** The follower of the vectors hands each put to the
-//! holder (`handed`). After each step, the thread drains the puts: a put
-//! of the live delta of a pending key upserts its vectors. While the
-//! fingerprint of an index is not that of its policy, each put of a live
-//! delta upserts. The index takes the fingerprint of the policy at its
-//! next advance, once the consumer of the follower for that fingerprint
-//! has its row.
+//! holder (`handed`), after its write. After each step, the thread takes
+//! the queue, reads the policies again, and drains the puts: a put of the
+//! live delta of a pending key upserts its vectors. While the fingerprint
+//! of an index is not that of its policy, each put of a live delta
+//! upserts. The index takes the fingerprint of the policy after a drain,
+//! once the consumer of the follower for that fingerprint has its row. The
+//! thread reads the consumers before the drain, so the index then holds
+//! each put of the pass that ended. A load, and an index that steps again
+//! after a stop, read the vectors of the pending keys from the store.
 //!
 //! **A change of the provider.** Each index records the provider of its
 //! vectors: the provider of the live consumer of the follower for its
@@ -169,6 +173,9 @@ pub const MEMORY: usize = 2 << 30;
 /// Why an index that the thread stopped after a panic does not step or does
 /// not answer.
 const PANICKED: &str = "the thread of the vector indexes panicked";
+
+/// Why an index loads again after a pack.
+const PACKED: &str = "a pack passed the vector index";
 
 /// The store of the holder.
 pub trait StoreRef: Send + Sync {
@@ -438,6 +445,10 @@ struct Life {
     /// Why the index stopped at its tid: an upsert past the memory, a call
     /// or a read that failed, or a panic outside the work on one index.
     stopped: Option<String>,
+    /// True after a put that the index did not take while it was stopped,
+    /// for a key that is not pending: the index loads again from the store
+    /// before it steps again.
+    missed: bool,
     policy: Policy,
     pending: RoaringBitmap,
     /// The tid of the newest clear delta that the index holds, 0 for none.
@@ -1125,15 +1136,18 @@ fn pass(shared: &Arc<Shared>, target: u64, last_step: &mut Option<Instant>) -> N
         more |= guard(entry, || step(shared, store, entry, target)).unwrap_or(false);
     }
     *last_step = Some(Instant::now());
-    drain(shared, store);
+    // Before the drain: the queue then holds each put of a pass whose
+    // consumer is live.
     let consumers = if entries.is_empty() {
         Vec::new()
     } else {
         store.outbox_consumers().unwrap_or_default()
     };
+    drain(shared, store);
     for entry in &entries {
         guard(entry, || {
             follow_provider(shared, store, entry, &consumers, target);
+            take_fingerprint(entry, &consumers);
             refresh(shared, entry);
             check_cap(shared, store, entry, target);
             plan_build(shared, entry);
@@ -1325,6 +1339,7 @@ fn read_policies(shared: &Arc<Shared>, store: &Store) {
                     life: Mutex::new(Life {
                         state: IndexState::Loading,
                         stopped: None,
+                        missed: false,
                         policy: p,
                         pending: RoaringBitmap::new(),
                         cleared: 0,
@@ -1570,17 +1585,33 @@ fn wake(shared: &Arc<Shared>, store: &Store, target: u64) {
 }
 
 /// Let the index of `entry`, which stopped at its tid, step again from
-/// there, under a new cap of pack. When a pack passed its tid, the index
-/// loads again from the store.
+/// there, under a new cap of pack. It first takes the vectors of its pending
+/// keys, whose puts can have come while it was stopped. When a pack passed
+/// its tid, or when it missed another put, the index loads again from the
+/// store.
 fn resume(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) {
-    entry.life().stopped = None;
+    let missed = {
+        let mut life = entry.life();
+        life.stopped = None;
+        life.missed
+    };
+    if missed {
+        reload(
+            shared,
+            store,
+            entry,
+            target,
+            "the vector index missed a put",
+        );
+        return;
+    }
     if !shared.config.read_only {
         let at = entry.pair().at;
         let cap = store.pack_cap(Tid(at));
         match store.pack_watermark() {
             Ok(watermark) if watermark.0 > at => {
                 drop(cap);
-                reload(shared, store, entry, target);
+                reload(shared, store, entry, target, PACKED);
                 return;
             }
             Ok(_) => entry.life().cap = Some(cap),
@@ -1589,6 +1620,12 @@ fn resume(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) {
                 return;
             }
         }
+    }
+    if let Err(e) = read_pending(shared, store, entry) {
+        fail(entry, Failed::read("a text", &e));
+    }
+    if entry.life().stopped.is_some() {
+        return;
     }
     tracing::info!(
         catalog = format!("{:#x}", entry.id.catalog),
@@ -1650,17 +1687,49 @@ fn own_path(config: &HolderConfig, id: &IndexId) -> Option<PathBuf> {
         .map(|dir| file::path(dir, id.catalog, &id.index, &id.model))
 }
 
-/// The fingerprint that an index takes: that of `policy` when a live
-/// consumer of the follower for it has its row, else `held`.
-pub(crate) fn fingerprint(store: &Store, id: &IndexId, policy: &Policy, held: u64) -> u64 {
-    let followed = store.outbox_consumers().is_ok_and(|consumers| {
-        consumers.iter().any(|c| {
-            c.topic.is_empty()
-                && c.state == zoe_core::ConsumerState::Live
-                && policy::is_consumer(&c.name, id.catalog, &id.model, policy.fingerprint)
-        })
-    });
-    if followed { policy.fingerprint } else { held }
+/// The fingerprint of an index that loads from the vectors of the store:
+/// that of `policy` when the follower ended its pass for it, else 0. The
+/// caller reads it before the vectors.
+pub(crate) fn fingerprint(store: &Store, id: &IndexId, policy: &Policy) -> u64 {
+    let consumers = store.outbox_consumers().unwrap_or_default();
+    if ended(&consumers, id, policy) {
+        policy.fingerprint
+    } else {
+        0
+    }
+}
+
+/// Tell if the follower ended its pass for the model of `id` and the
+/// fingerprint of `policy`: its consumer for them is live among
+/// `consumers`.
+fn ended(consumers: &[Consumer], id: &IndexId, policy: &Policy) -> bool {
+    consumers.iter().any(|c| {
+        c.topic.is_empty()
+            && c.state == ConsumerState::Live
+            && policy::is_consumer(&c.name, id.catalog, &id.model, policy.fingerprint)
+    })
+}
+
+/// Give the index of `entry` the fingerprint of its policy, when the
+/// follower ended its pass for it. The caller read `consumers` before the
+/// drain, so the index holds each put of the pass. An index that is stopped
+/// can miss a put, and waits.
+fn take_fingerprint(entry: &Entry, consumers: &[Consumer]) {
+    let policy = {
+        let life = entry.life();
+        if life.state != IndexState::Ready || life.stopped.is_some() || life.dropped {
+            return;
+        }
+        life.policy.clone()
+    };
+    let index = entry.index.get();
+    let held = index.state().map_or(0, |(_, fp)| fp);
+    if held == policy.fingerprint || !ended(consumers, &entry.id, &policy) {
+        return;
+    }
+    if let Err(e) = index.advance(entry.pair().at, policy.fingerprint) {
+        fail(entry, Failed::Other(e.to_string()));
+    }
 }
 
 /// The provider of the vectors that the follower puts for the model of
@@ -1971,7 +2040,7 @@ fn load_from_store(
     let id = &entry.id;
     let policy = entry.life().policy.clone();
     let provider = loaded(&store.outbox_consumers().unwrap_or_default(), id, &policy);
-    let held = fingerprint(store, id, &policy, 0);
+    let held = fingerprint(store, id, &policy);
     match &entry.index {
         Index::Builtin(index) => load_builtin(store, id, index, target, held, room)?,
         Index::External(index) => {
@@ -1987,6 +2056,7 @@ fn load_from_store(
         life.pending = pending;
         life.cleared = cleared;
         life.stopped = None;
+        life.missed = false;
         life.labelled = target;
         life.provider = provider;
     }
@@ -2127,8 +2197,8 @@ pub(crate) fn load_builtin(
     Ok(())
 }
 
-/// The keys of the rids of the index of `entry` whose live text at `at`
-/// has no vectors and is cut into passages.
+/// The keys of the rids that the index of `entry` does not hold and whose
+/// live text at `at` has vectors, or is cut into passages.
 fn pending_at(
     shared: &Shared,
     store: &Store,
@@ -2140,10 +2210,12 @@ fn pending_at(
     pending_keys(&shared.config, store, &entry.id, &holds, policy, at)
 }
 
-/// The keys of the rids of the index `id` whose live text at `at` has no
-/// vectors and is cut into passages: a scan of the keys of the deltas of
-/// the index, and a read of the live text of each rid that the index does
-/// not hold (`holds`).
+/// The keys of the rids that the index `id` does not hold (`holds`) and
+/// whose live text at `at` has vectors, or is cut into passages: a scan of
+/// the keys of the deltas of the index, and a read of the live text of each
+/// such rid. A text has vectors here when its put came after the load read
+/// the vectors, or when a crash kept the put from a backend outside the
+/// process.
 pub(crate) fn pending_keys(
     config: &HolderConfig,
     store: &Store,
@@ -2157,9 +2229,12 @@ pub(crate) fn pending_keys(
         if holds(rid) {
             continue;
         }
-        if let Live::Text(text) = live_vectors(store, id, rid, at.saturating_add(1))?
-            && cuts(config, policy, id.catalog, rid, at, &text)
-        {
+        let waits = match live_vectors(store, id, rid, at.saturating_add(1))? {
+            Live::None => false,
+            Live::Text(text) => cuts(config, policy, id.catalog, rid, at, &text),
+            Live::Vectors(..) => true,
+        };
+        if waits {
             pending.insert(key(rid));
         }
     }
@@ -2427,16 +2502,13 @@ fn step(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> bool
         return false;
     }
     if cap_lost(store, entry) {
-        reload(shared, store, entry, target);
+        reload(shared, store, entry, target, PACKED);
         return false;
     }
+    // The puts of the new fingerprint can still wait in the queue: the index
+    // takes it after the drain.
     let held = entry.index.get().state().map_or(0, |(_, fp)| fp);
-    let fp = if held == policy.fingerprint {
-        held
-    } else {
-        fingerprint(store, id, &policy, held)
-    };
-    if let Err(e) = entry.index.get().advance(until, fp) {
+    if let Err(e) = entry.index.get().advance(until, held) {
         fail(entry, Failed::Other(e.to_string()));
         return false;
     }
@@ -2643,6 +2715,11 @@ fn follow_provider(
 /// Drain the puts of the follower.
 fn drain(shared: &Arc<Shared>, store: &Store) {
     let puts: Vec<Put> = shared.lock().handed.drain(..).collect();
+    if puts.is_empty() {
+        return;
+    }
+    // A put can follow a policy that this pass did not read yet.
+    read_policies(shared, store);
     for put in puts {
         let id = IndexId {
             catalog: put.catalog,
@@ -2656,13 +2733,16 @@ fn drain(shared: &Arc<Shared>, store: &Store) {
     }
 }
 
-/// Take one put of the follower in the index of `entry`.
+/// Take one put of the follower in the index of `entry`. An index that is
+/// stopped takes none: it reads its pending keys again when it steps again,
+/// and `missed` tells it of any other put.
 fn drain_put(shared: &Shared, store: &Store, entry: &Entry, put: &Put) {
-    let (ready, policy, other) = {
+    let (ready, stopped, policy, other) = {
         let life = entry.life();
         let ready = life.state == IndexState::Ready && !life.dropped;
         (
-            ready && life.stopped.is_none(),
+            ready,
+            life.stopped.is_some(),
             life.policy.clone(),
             ready && life.provider.is_some_and(|p| p != put.provider),
         )
@@ -2680,17 +2760,24 @@ fn drain_put(shared: &Shared, store: &Store, entry: &Entry, put: &Put) {
     }
     let k = key(put.rid);
     let held = entry.index.get().state().map_or(0, |(_, fp)| fp);
-    if held == policy.fingerprint && !entry.life().pending.contains(k) {
+    let pending = entry.life().pending.contains(k);
+    if held == policy.fingerprint && !pending {
         return;
     }
-    match live_vectors(store, &entry.id, put.rid, at + 1) {
-        Ok(Live::Vectors(tid, vectors)) if tid == put.tid => {
-            if upsert(shared, entry, text_of(put.rid, tid, vectors)) {
-                entry.life().pending.remove(k);
+    if !stopped {
+        match live_vectors(store, &entry.id, put.rid, at + 1) {
+            Ok(Live::Vectors(tid, vectors)) if tid == put.tid => {
+                if upsert(shared, entry, text_of(put.rid, tid, vectors)) {
+                    entry.life().pending.remove(k);
+                }
             }
+            Ok(_) => {}
+            Err(e) => fail(entry, Failed::read("a text", &e)),
         }
-        Ok(_) => {}
-        Err(e) => fail(entry, Failed::read("a text", &e)),
+    }
+    let mut life = entry.life();
+    if life.stopped.is_some() && !pending {
+        life.missed = true;
     }
 }
 
@@ -2731,23 +2818,24 @@ fn check_cap(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) {
     if watermark.0 <= cap_tid {
         return;
     }
-    reload(shared, store, entry, target);
+    reload(shared, store, entry, target, PACKED);
 }
 
-/// Load the index of `entry` again from the store at `target`, after a pack
-/// passed its tid. The queries wait for the load.
-fn reload(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) {
+/// Load the index of `entry` again from the store at `target`: `why` tells
+/// the reason in the log. The queries wait for the load.
+fn reload(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64, why: &str) {
     tracing::warn!(
         catalog = format!("{:#x}", entry.id.catalog),
         index = entry.id.index.as_str(),
         model = entry.id.model.as_str(),
-        "a pack passed the vector index: it loads again from the store"
+        "{why}: it loads again from the store"
     );
     entry.life().state = IndexState::Loading;
     let others = used(shared).saturating_sub(entry.index.bytes());
     let room = shared.config.memory.saturating_sub(others);
     let result = load_from_store(shared, store, entry, target, room)
-        .and_then(|()| take_cap(shared, store, entry, target, room));
+        .and_then(|()| take_cap(shared, store, entry, target, room))
+        .and_then(|()| read_pending(shared, store, entry).map_err(Failed::from));
     match result {
         Ok(()) => entry.life().state = IndexState::Ready,
         Err(failed) => refuse(entry, failed),
