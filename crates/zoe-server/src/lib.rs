@@ -39,6 +39,7 @@ pub mod qdrant;
 mod runtime;
 #[cfg(feature = "serve")]
 pub mod serve;
+pub mod settings;
 #[cfg(feature = "sim")]
 pub mod sim;
 #[cfg(feature = "serve")]
