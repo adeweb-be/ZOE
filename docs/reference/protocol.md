@@ -185,10 +185,10 @@ Zoe-Last-Tid: 0x03f1a2b3c4d5e6f7
 | --- | --- |
 | `tid` | The tid of the transaction, in ZODB form. |
 | `user`, `description` | The user name and the description of the transaction, as text. Each byte sequence that is not UTF-8 becomes U+FFFD. |
-| `extension` | The JSON of the decoded extension dict: `{}` for an empty extension, and `null` for an extension that does not decode. `None` and a float that is not finite become `null`, `bytes` a string with the rule of `user`, a tuple or a list an array, a dict an object. |
+| `extension` | The JSON of the decoded extension dict, without the key `zoe.read_set`, the read set of a sampled transaction (ADR 0068): `{}` for an empty extension, and `null` for an extension that does not decode or that msgpack cannot carry, such as one with an int of more than 64 bits. `None` and a float that is not finite become `null`, `bytes` a string with the rule of `user`, a tuple or a list an array, a dict an object. |
 | `objects` | The pair `[oid, class]` of each record of the transaction that the store holds, in oid order. The class is `module.name`, from the class pickle of the record, never from its state. A deletion has `null`, and a class pickle that names no class or does not decode has `"<unknown>"`. A transaction without a record has `[]`. |
 
-The keys come in this order. A message holds no pickle bytes. A transaction at or before the pack watermark shows the records that the pack left. A later version can add a key, and a consumer ignores a key that it does not know.
+The keys come in this order. A message holds no pickle bytes, and the server does not cut a long message. A transaction at or before the pack watermark shows the records that the pack left. A later version can add a key, and a consumer ignores a key that it does not know.
 
 A consumer that stores the tid of each message in the same transaction as its own effects handles each transaction exactly once, through its own crashes and those of the server. The server sends only the commits that it made durable and published. After a SIGKILL and a restart, a stream from the tid of the consumer replays each commit that the server made durable but did not publish, and no other. A consumer that stores its tid after its effects handles a transaction again after a crash between the two.
 
@@ -198,7 +198,7 @@ An error comes before the head of a stream, as one reply with `Content-Type: app
 
 | Status | `error` | When | Other keys |
 | --- | --- | --- | --- |
-| 400 | `bad_request` | a missing or bad `storage` or `from`, an unknown or a repeated parameter, a request with a body | |
+| 400 | `bad_request` | a missing or bad `storage`, `from` or `consumer`, `from` and `consumer` together, an unknown or a repeated parameter, a request with a body | |
 | 403 | `forbidden` | the request has the header `Origin`, as a request of a web page; or the port listens on a loopback address, and `Host` does not name one | |
 | 404 | `unknown_storage` | `storage` names no storage of the server | |
 | 405 | `method_not_allowed` | a method other than `GET`; the head has `Allow: GET` | |
@@ -206,7 +206,7 @@ An error comes before the head of a stream, as one reply with `Content-Type: app
 | 410 | `packed` | `from` is before the pack watermark, and a pack removed its row | `first`, the oldest tid that the store holds, or `null`; `watermark`, the pack watermark |
 | 410 | `consumer_dropped` | the sweep dropped the named consumer: it fell behind by more than `outbox-max-age` | |
 | 503 | `starting` | the stores are not all open | |
-| 503 | `stopping` | the stop signal came | |
+| 503 | `stopping` | the stop signal came, or the store closed | |
 | 503 | `busy` | `--feed-connections` streams are open; the head has `Retry-After: 1` | |
 | 503 | `unavailable` | the read of the store before the head failed | |
 
@@ -214,7 +214,7 @@ An error comes before the head of a stream, as one reply with `Content-Type: app
 
 ## The admin calls
 
-The admin port also takes calls that change the state of the server, by the rule of ADR 0062, section 12. A call is `POST /admin/NAME`, or `GET /admin/NAME` for a call that reads; another method gets 405 with `Allow`. Its parameters go in the query, with the form encoding of HTML forms; a request has no body, and an unknown or a repeated parameter gets 400 `bad_request`. `storage=NAME` names one storage; without it, a drain and a resume act on every storage of the server, in the order of the configuration, and a call of the consumers, `GET /admin/clients` and `GET /admin/locks` get 400. A reply is one JSON object with `Content-Type: application/json`. An error has the form of the errors of the feed: 400 `bad_request`, 403 `forbidden` for a request with the header `Origin` or, on a loopback address, with a `Host` that does not name one, 404 `unknown_storage`, 409 `conflict` for a call that the state of a storage refuses, 503 `starting` before the stores open, and 503 `stopping` from the stop signal on, also for a drain that waits then. The oids and the tids are in ZODB form. A later version can add a key to a reply, and a consumer ignores a key that it does not know. `zoe admin` calls each of them from the command line (see [The zoe command](cli.md#zoe-admin)): `zoe admin clients` calls `GET /admin/clients`, and `zoe admin locks` calls `GET /admin/locks`.
+The admin port also takes calls that change the state of the server, by the rule of ADR 0062, section 12. A call is `POST /admin/NAME`, or `GET /admin/NAME` for a call that reads; another method gets 405 with `Allow`. Its parameters go in the query, with the form encoding of HTML forms; a request has no body, and an unknown or a repeated parameter gets 400 `bad_request`. `storage=NAME` names one storage; without it, a drain and a resume act on every storage of the server, in the order of the configuration, and a call of the consumers, `GET /admin/clients` and `GET /admin/locks` get 400. A reply is one JSON object with `Content-Type: application/json`. An error has the form of the errors of the feed: 400 `bad_request`, 403 `forbidden` for a request with the header `Origin` or, on a loopback address, with a `Host` that does not name one, 404 `unknown_storage`, 409 `conflict` for a call that the state of a storage refuses, 503 `starting` before the stores open, 503 `stopping` from the stop signal on, also for a drain that waits then, and 503 `unavailable` when the store fails the call. The oids and the tids are in ZODB form. A later version can add a key to a reply, and a consumer ignores a key that it does not know. `zoe admin` calls each of them from the command line (see [The zoe command](cli.md#zoe-admin)): `zoe admin clients` calls `GET /admin/clients`, and `zoe admin locks` calls `GET /admin/locks`.
 
 ```text
 POST /admin/drain?storage=NAME&timeout=SECONDS HTTP/1.1
@@ -249,4 +249,4 @@ $ zoe admin locks --admin 127.0.0.1:8081 --storage-name 1
 
 During a drain and after it, the storage refuses `register` and each new transaction with `StorageError`. A stock client tries to register again later, as while a server is down. [Run a server](../guide/server.md#maintenance-mode) gives the steps of a drain.
 
-A named consumer of the feed keeps the transaction rows after its position from a pack, and the sweep of the server drops it when it falls behind by more than `outbox-max-age`, with a WARN line in the log.
+A named consumer of the feed keeps the transaction rows after its position from a pack, and the sweep of the server drops it when it falls behind by more than `outbox-max-age`, with a WARN line in the log. `POST /admin/acknowledge` and `POST /admin/unsubscribe` write the store, as `POST /admin/subscribe` does, so a read-only storage refuses them too with 409 `read_only`.
