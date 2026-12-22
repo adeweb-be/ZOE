@@ -6,21 +6,42 @@ folders: it finds a site in a folder through the registration key of its
 catalog (`zoe.plone.catalog`). The paths of the catalog give the place of
 the site. So a site in a folder whose catalog has no key, or holds no
 path, is not found.
+
+A record that does not load can hide a site from the search. The search
+logs this once for each catalog, and tells it to a caller that asks.
 """
 
-from ZODB.POSException import POSKeyError, Unsupported
+import logging
+import weakref
+
+from transaction.interfaces import TransientError
+from ZODB.POSException import POSKeyError, StorageError, Unsupported
+from ZODB.utils import oid_repr
 
 import zoe.kv
 
+logger = logging.getLogger("zoe.plone.sites")
 
-def candidates(app, database=None):
+# The oids that `_missed` logged, by their database.
+_logged = weakref.WeakKeyDictionary()
+
+
+def candidates(app, database=None, unreached=None):
     """Return the objects of the Zope root `app` that can be sites, each in
     its place: the objects at the top of the root, the object at each mount
     point and the objects just below it, and the site of each registered
     catalog that is at another place. With the name `database`, read only
     this database: the top of the root when it is the root database, its
     mount points, and its registered catalogs. The caller checks that an
-    object is a site. An object can come twice."""
+    object is a site. An object can come twice.
+
+    An error of the store can hide the site of a registered catalog, or an
+    object at the top of the root. With the dict `unreached`, the search
+    skips it, and adds the error to the dict by the name of the database
+    and the oid of the catalog or the object. Without the dict, the search
+    skips only the site of a catalog, and only for a `POSKeyError`. Another
+    error goes to the caller. A catalog without a record is gone: it is not
+    in the dict."""
     from Acquisition import aq_base
 
     from zoe.plone.indexing import _mount_paths
@@ -41,12 +62,24 @@ def candidates(app, database=None):
         values = getattr(mounted, "objectValues", None)
         if values is not None:
             found.extend(values())
-    known = {_place_of(catalog_of(obj)) for obj in found}
+    known = set()
+    loaded = []
+    for obj in found:
+        try:
+            known.add(_place_of(catalog_of(obj)))
+        except (POSKeyError, StorageError) as error:
+            if unreached is None or isinstance(error, TransientError):
+                raise
+            base = aq_base(obj)
+            _missed(base._p_jar.db(), base._p_oid, error, unreached)
+            continue
+        loaded.append(obj)
     names = list(root.databases) if database is None else [database]
     for name in names:
         if _has_keys(root.databases.get(name)):
-            found.extend(_registered(app, jar.get_connection(name), known))
-    return found
+            connection = jar.get_connection(name)
+            loaded.extend(_registered(app, connection, known, unreached))
+    return loaded
 
 
 def catalog_of(site):
@@ -97,9 +130,30 @@ def _has_keys(db):
     return True
 
 
-def _registered(app, connection, known):
+def _missed(db, oid, error, unreached):
+    """Add to the dict `unreached`, if any, the error of the store that
+    hides the catalog or the object `oid` of the database `db`. Log it the
+    first time."""
+    logged = _logged.setdefault(db, set())
+    if oid not in logged:
+        logged.add(oid)
+        logger.warning(
+            "sites: a record does not load, so the search does not reach the site"
+            " of %s in the database %r: %s: %s",
+            oid_repr(oid),
+            db.database_name,
+            type(error).__name__,
+            error,
+        )
+    if unreached is not None:
+        # The traceback holds the objects of the connection.
+        unreached[db.database_name, oid] = error.with_traceback(None)
+
+
+def _registered(app, connection, known, unreached):
     """Yield the site of each registered catalog of the database of
-    `connection` whose place is not in `known`."""
+    `connection` whose place is not in `known`. `candidates` tells what
+    `unreached` gets."""
     from zoe.plone.catalog import NAMESPACE
 
     name = connection.db().database_name
@@ -108,12 +162,15 @@ def _registered(app, connection, known):
         oid = bytes(key)
         if (name, oid) in known:
             continue
-        catalog = load_catalog(connection, oid)
-        if catalog is None:
-            continue
         try:
-            site = _site_of(app, catalog)
-        except POSKeyError:
+            catalog = load_catalog(connection, oid)
+            site = None if catalog is None else _site_of(app, catalog)
+        except TransientError:
+            raise
+        except (POSKeyError, StorageError) as error:
+            if unreached is None and not isinstance(error, POSKeyError):
+                raise
+            _missed(connection.db(), oid, error, unreached)
             continue
         if site is not None:
             yield site
@@ -123,17 +180,21 @@ def _site_of(app, catalog):
     """Return the object below the Zope root `app` whose `portal_catalog`
     holds `catalog`, or None. The first path of the catalog is the path of
     the site or of an object in the site, so the walk of this path meets
-    the site."""
+    the site. An error of the store on the path goes to the caller."""
+    from Acquisition import aq_base
+
     path = next(iter(catalog.uids), None)
     if path is None:
         return None
     found = app
     for name in path.split("/")[1:]:
-        # `_getOb` takes no object by acquisition.
-        get = getattr(found, "_getOb", None)
-        found = get(name, None) if get is not None else None
-        if found is None:
+        # A BTreeFolder2 gives an item as missing when a record of its tree
+        # does not load, but its `hasObject` raises the error.
+        has = getattr(aq_base(found), "hasObject", None)
+        if has is None or not has(name):
             return None
+        # `_getOb` takes no object by acquisition.
+        found = found._getOb(name)
         if catalog_of(found) is catalog:
             return found
     return None

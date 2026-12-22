@@ -31,12 +31,10 @@ pub(crate) mod marks;
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use zoe_core::worker::{Next, Retry, Signal, Work, Worker};
 use zoe_core::{ConsumerState, Tid};
 
 pub use engine::Engine;
@@ -45,9 +43,6 @@ pub use marks::{MARKS, mark};
 
 use crate::provider::Provider;
 use crate::settings::{Embedder, ReadIdentity};
-
-/// The longest sleep of the thread between two rounds.
-const TICK: Duration = Duration::from_secs(1);
 
 /// The prefix of the name of each consumer of the follower.
 pub const PREFIX: &str = "zoe.vectors/";
@@ -271,24 +266,17 @@ pub(crate) struct Status {
     pub(crate) puts: BTreeMap<String, PutCounts>,
 }
 
-struct Inner {
-    target: u64,
-    dirty: bool,
-    stop: bool,
-}
-
 struct Shared {
-    inner: Mutex<Inner>,
-    changed: Condvar,
+    signal: Signal,
     open: Opener,
-    stop: Arc<AtomicBool>,
     status: Arc<Mutex<Status>>,
     config: Config,
 }
 
 impl Shared {
-    fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    fn engine(&self) -> Engine {
+        let stop = self.signal.stop_flag();
+        Engine::with_status(self.config.clone(), stop, Arc::clone(&self.status))
     }
 }
 
@@ -296,7 +284,7 @@ impl Shared {
 pub struct Follower {
     shared: Option<Arc<Shared>>,
     off: Option<String>,
-    thread: Mutex<Option<JoinHandle<()>>>,
+    worker: Option<Worker>,
 }
 
 impl Follower {
@@ -318,47 +306,36 @@ impl Follower {
             return Follower {
                 shared: None,
                 off: Some(off),
-                thread: Mutex::new(None),
+                worker: None,
             };
         }
         let shared = Arc::new(Shared {
-            inner: Mutex::new(Inner {
-                target: published,
-                dirty: true,
-                stop: false,
-            }),
-            changed: Condvar::new(),
+            signal: Signal::new(published),
             open,
-            stop: Arc::new(AtomicBool::new(false)),
             status: Arc::default(),
             config,
         });
-        let worker = Arc::clone(&shared);
-        let thread = thread::Builder::new()
-            .name("zoe-embed".to_owned())
-            .spawn(move || run(&worker))
-            .ok();
-        let off = thread
+        let rounds = Rounds {
+            engine: shared.engine(),
+            shared: Arc::clone(&shared),
+        };
+        let worker = Worker::start("zoe-embed", &shared.signal, rounds);
+        let off = worker
             .is_none()
             .then(|| "the thread of the follower did not start".to_owned());
         Follower {
             shared: Some(shared),
             off,
-            thread: Mutex::new(thread),
+            worker,
         }
     }
 
     /// Hand the commit `tid` to the thread, after its publication. It
     /// never waits for the follower.
     pub fn committed(&self, tid: u64) {
-        let Some(shared) = &self.shared else {
-            return;
-        };
-        let mut inner = shared.lock();
-        inner.target = inner.target.max(tid);
-        inner.dirty = true;
-        drop(inner);
-        shared.changed.notify_all();
+        if let Some(shared) = &self.shared {
+            shared.signal.committed(tid);
+        }
     }
 
     /// Tell if the thread runs.
@@ -387,77 +364,43 @@ impl Follower {
     /// Tell the thread to stop, and end a call of a provider at its next
     /// check. Do not wait for the thread.
     pub fn signal_stop(&self) {
-        let Some(shared) = &self.shared else {
-            return;
-        };
-        shared.stop.store(true, Ordering::Relaxed);
-        shared.lock().stop = true;
-        shared.changed.notify_all();
+        if let Some(worker) = &self.worker {
+            worker.signal_stop();
+        }
     }
 
     /// Stop the thread and wait for it. The step in flight ends with no
     /// acknowledgement.
     pub fn stop(&self) {
-        self.signal_stop();
-        let thread = self
-            .thread
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(thread) = thread {
-            let _ = thread.join();
+        if let Some(worker) = &self.worker {
+            worker.stop();
         }
     }
 }
 
-impl Drop for Follower {
-    fn drop(&mut self) {
-        self.signal_stop();
-    }
+/// The work of the thread.
+struct Rounds {
+    shared: Arc<Shared>,
+    engine: Engine,
 }
 
-/// The thread of the follower.
-fn run(shared: &Arc<Shared>) {
-    let mut engine = Engine::with_status(
-        shared.config.clone(),
-        Arc::clone(&shared.stop),
-        Arc::clone(&shared.status),
-    );
-    loop {
-        let timeout = engine
-            .next_wake()
-            .map_or(TICK, |at| at.saturating_duration_since(Instant::now()))
-            .min(TICK);
-        let target = {
-            let inner = shared.lock();
-            let (mut inner, _) = shared
-                .changed
-                .wait_timeout_while(inner, timeout, |i| !i.stop && !i.dirty)
-                .unwrap_or_else(PoisonError::into_inner);
-            if inner.stop {
-                break;
-            }
-            inner.dirty = false;
-            inner.target
-        };
-        let Some(reads) = (shared.open)() else {
-            break;
+impl Work for Rounds {
+    fn pass(&mut self, target: u64) -> Next {
+        let Some(reads) = (self.shared.open)() else {
+            return Next::End;
         };
         let store = reads.store();
         let last = Tid(target.min(store.last_transaction().0));
-        let round = catch_unwind(AssertUnwindSafe(|| engine.round(store, last)));
-        if round.is_err() {
-            shared.config.line(
-                Level::Error,
-                "the thread of the follower of the vectors panicked",
-            );
-            engine = Engine::with_status(
-                shared.config.clone(),
-                Arc::clone(&shared.stop),
-                Arc::clone(&shared.status),
-            );
-        }
-        drop(reads);
+        self.engine.round(store, last);
+        self.engine.next_wake().map_or(Next::Commit, Next::By)
+    }
+
+    fn panicked(&mut self, _: &mut Retry, _: Duration) {
+        self.shared.config.line(
+            Level::Error,
+            "the thread of the follower of the vectors panicked",
+        );
+        self.engine = self.shared.engine();
     }
 }
 
