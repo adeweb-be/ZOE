@@ -442,7 +442,7 @@ def _text_index_held():
     # A closed database has no storage: no catalog of it is open.
     if db is None or getattr(db, "_mvcc_storage", None) is None:
         return None
-    for catalog in _catalogs(db):
+    for catalog in _catalogs(db, hidden=True):
         for index in catalog.indexes.values():
             if _class_of(index) == _TEXT:
                 return f"the oid {catalog._p_oid.hex()}"
@@ -505,12 +505,14 @@ def register(db):
 
 
 def _databases(db):
-    """The root database `db` and its mounted databases with KV namespaces
-    and a writable storage."""
+    """The root database `db` and its mounted databases that are open, with
+    KV namespaces and a writable storage."""
     out = []
     for each in list(db.databases.values()):
-        storage = each.storage
-        if storage.isReadOnly():
+        # A closed database stays in the group. It loses its own `storage`,
+        # and the class of ZODB still has a placeholder of that name.
+        storage = vars(each).get("storage")
+        if storage is None or storage.isReadOnly():
             continue
         try:
             zoe.kv._storage_of(each)
@@ -554,9 +556,11 @@ def _write_keys(db, oids, keep):
         connection.close()
 
 
-def _catalogs(db):
+def _catalogs(db, hidden=False):
     """Yield the `Catalog` objects of the sites of the root database `db`
-    and of its mounted databases that `zoe.plone._sites` finds."""
+    and of its mounted databases that `zoe.plone._sites` finds. With
+    `hidden`, yield also each registered catalog whose site does not
+    load."""
     from Acquisition import aq_base
     from Products.CMFCore.interfaces import ISiteRoot
 
@@ -564,7 +568,8 @@ def _catalogs(db):
     connection = db.open(transaction_manager=manager)
     try:
         seen = set()
-        for obj in candidates(connection.root()["Application"]):
+        unreached = {} if hidden else None
+        for obj in candidates(connection.root()["Application"], unreached=unreached):
             if not ISiteRoot.providedBy(aq_base(obj)):
                 continue
             catalog = catalog_of(obj)
@@ -576,6 +581,10 @@ def _catalogs(db):
                 continue
             seen.add(place)
             yield catalog
+        for name, oid in unreached or ():
+            catalog = load_catalog(connection.get_connection(name), oid)
+            if catalog is not None:
+                yield catalog
     finally:
         manager.abort()
         connection.close()
@@ -590,16 +599,20 @@ def site_added(site, event):
 
 
 def _register_new_site(site, parent):
-    from Acquisition import aq_base
+    """Write the key of the catalog of `site`, which the current transaction
+    added below `parent`, in the database that the commit puts it in."""
+    from Acquisition import aq_base, aq_chain, aq_inner
 
     catalog = catalog_of(site)
     if catalog is None:
         return
-    jar = (
-        catalog._p_jar
-        or aq_base(site)._p_jar
-        or getattr(aq_base(parent), "_p_jar", None)
-    )
+    # The commit puts a new object in the database of the nearest container
+    # that has a connection. That container can be in a mounted database.
+    # `parent` can be far above the site, when the transaction adds a folder
+    # that holds the site. So the containers of the site come first.
+    containers = (*aq_chain(aq_inner(site), True), *aq_chain(aq_inner(parent), True))
+    jars = (getattr(aq_base(each), "_p_jar", None) for each in (catalog, *containers))
+    jar = next((jar for jar in jars if jar is not None), None)
     if jar is None or not zoe.kv._supported(jar) or jar.db().storage.isReadOnly():
         return
     register_catalog(catalog, jar)

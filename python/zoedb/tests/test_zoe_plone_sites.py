@@ -19,15 +19,23 @@ Plone do.
 - An error of the storage removes no key.
 - Each of two databases keeps the keys of its own sites, also when two
   catalogs have one oid.
+- A site gets its key when one transaction creates it and the folder that
+  holds it. The key goes to the database that holds the catalog.
+- A closed database of the group stops no registration.
 - `uninstall()` refuses while a site in a folder holds a `ZoeTextIndex`,
   then removes its key.
 - The import of `zoe.plone:text` registers a site that has no key.
 - The backends `security`, `indexing` and `reindex` find a site in a
   folder.
+- The search tells which registered catalogs an error of the store hides,
+  and logs each one once. A catalog that is gone is not one of them.
+- `uninstall()` also refuses while a site that does not load holds a
+  `ZoeTextIndex`.
 """
 
 import atexit
 import contextlib
+import logging
 import sys
 import time
 import types
@@ -42,9 +50,15 @@ from Products.ZCatalog.ZCatalog import ZCatalog
 from Products.ZCTextIndex.Lexicon import CaseNormalizer, Splitter
 from Products.ZCTextIndex.ZCTextIndex import PLexicon, ZCTextIndex
 from support import TIMEOUT, commit_kv
+from test_zoe_plone_indexing_failures import TreeFolder
 from ZODB.Connection import Connection
-from ZODB.POSException import StorageError, Unsupported
-from ZODB.utils import u64
+from ZODB.POSException import (
+    POSKeyError,
+    StorageError,
+    StorageSystemError,
+    Unsupported,
+)
+from ZODB.utils import oid_repr, u64
 from zope.component.interfaces import ISite
 from zope.interface import Interface, implementer
 from zope.lifecycleevent import ObjectAddedEvent, ObjectRemovedEvent
@@ -53,8 +67,8 @@ from zope.processlifetime import DatabaseOpenedWithRoot
 import zoe
 import zoe.kv
 import zoe.storage
+from zoe.plone import _sites, indexing, reindex, security, textindex
 from zoe.plone import catalog as backend
-from zoe.plone import indexing, reindex, security, textindex
 from zoe.plone.textindex import ZoeTextIndex
 
 INDEX = "SearchableText"
@@ -328,6 +342,51 @@ def test_two_databases_can_hold_two_catalogs_with_one_oid(mounted):
     assert (keys(main), keys(other)) == ({first}, {first})
 
 
+@pytest.mark.parametrize(
+    ("place", "holder"), [("/new", "main"), ("/mnt/new", "other"), ("/late", "other")]
+)
+def test_a_site_and_its_folder_in_one_transaction_give_a_key(mounted, place, holder):
+    main, other = mounted
+    with application(main) as app:
+        path, name = place.rsplit("/", 1)
+        parent = app.unrestrictedTraverse(path) if path else app
+        folder = Folder(name)
+        if name == "late":
+            # A new mount point of `other`.
+            app._p_jar.get_connection("other").add(folder)
+        parent._setObject(name, folder, set_owner=False)
+        folder = parent._getOb(name)
+        folder._setObject("site", Site("site"), set_owner=False)
+        site = folder.site
+        site._setObject("portal_catalog", ZCatalog("portal_catalog"), set_owner=False)
+        event = ObjectAddedEvent(site, folder, "site")
+        if name == "late":
+            # The site also gets the event of the add of its folder.
+            event = ObjectAddedEvent(folder, parent, name)
+        backend.site_added(site, event)
+        transaction.commit()
+        catalog = site.portal_catalog._catalog
+        assert catalog._p_jar.db().database_name == holder
+        oid = catalog._p_oid
+    found = {"main": keys(main), "other": keys(other)}
+    assert found == {"main": set(), "other": set(), holder: {oid}}
+
+
+def test_a_closed_database_of_the_group_stops_no_registration(tmp_path, backend_on):
+    main = create(tmp_path / "main", database_name="main")
+    try:
+        storage = zoe.Storage(str(tmp_path / "other"))
+        ZODB.DB(storage, databases=main.databases, database_name="other").close()
+        assert "other" in main.databases
+        oid = add_site(main, "/site", kind=None)
+        commit_kv(main.storage, ("delete", "durable", backend.NAMESPACE, oid))
+        assert keys(main) == set()
+        backend.register(main)
+        assert keys(main) == {oid}
+    finally:
+        main.close()
+
+
 def test_the_uninstall_sees_a_site_in_a_folder(db):
     oid = add_site(db, "/folder/site")
     backend.database_opened(DatabaseOpenedWithRoot(db))
@@ -373,3 +432,76 @@ def test_the_other_backends_find_a_site_in_a_folder(mounted, monkeypatch):
         {"/site", "/folder/site"},
         {"/mnt/site", "/mnt/folder/site"},
     ]
+
+
+@pytest.fixture
+def lost(db, monkeypatch):
+    """The errors of the records that do not load, by their oids, which a
+    test changes. The folder has the folder `tree`, which keeps its items in
+    a tree."""
+    with application(db) as app:
+        app.folder._setObject("tree", TreeFolder("tree"), set_owner=False)
+        transaction.commit()
+    lost = {}
+    load = Connection.setstate
+
+    def setstate(self, obj):
+        if obj._p_oid in lost:
+            raise lost[obj._p_oid]
+        load(self, obj)
+
+    monkeypatch.setattr(Connection, "setstate", setstate)
+    return lost
+
+
+def add_hidden_site(db, lost, error, kind=None):
+    """Add the site `inner` in the folder `tree`, then make the tree of the
+    folder not load, with `error`. Return the oid of the catalog."""
+    with application(db) as app:
+        app.folder.tree._tree["inner"] = Folder("inner")
+        transaction.commit()
+    oid = add_site(db, "/folder/tree/inner/site", kind=kind)
+    with application(db) as app:
+        lost[app.folder.tree._tree._p_oid] = error
+    db.cacheMinimize()
+    return oid
+
+
+@pytest.mark.parametrize("kind", [POSKeyError, StorageSystemError])
+def test_the_search_tells_which_catalogs_do_not_load(db, lost, caplog, kind):
+    caplog.set_level(logging.WARNING, logger="zoe.plone.sites")
+    add_site(db, "/folder/site", kind=None)
+    gone = db.storage.new_oid()
+    commit_kv(db.storage, ("durable", backend.NAMESPACE, gone, b"", None))
+    error = kind(b"\0" * 8)
+    hidden = add_hidden_site(db, lost, error)
+    for _ in range(2):
+        with application(db) as app:
+            unreached = {}
+            found = _sites.candidates(app, unreached=unreached)
+            paths = ["/".join(obj.getPhysicalPath()) for obj in found]
+        assert "/folder/site" in paths
+        assert "/folder/tree/inner/site" not in paths
+        assert unreached == {(db.database_name, hidden): error}
+    # The log names the catalog once.
+    (record,) = [r for r in caplog.records if r.name == "zoe.plone.sites"]
+    assert record.levelno == logging.WARNING
+    assert oid_repr(hidden) in record.getMessage()
+    assert kind.__name__ in record.getMessage()
+    # The records load again: the search finds the site.
+    lost.clear()
+    with application(db) as app:
+        unreached = {}
+        found = _sites.candidates(app, unreached=unreached)
+        paths = ["/".join(obj.getPhysicalPath()) for obj in found]
+    assert "/folder/tree/inner/site" in paths
+    assert not unreached
+
+
+def test_the_uninstall_sees_the_text_index_of_a_site_that_does_not_load(db, lost):
+    oid = add_hidden_site(db, lost, POSKeyError(b"\0" * 8), kind=ZoeTextIndex)
+    backend.database_opened(DatabaseOpenedWithRoot(db))
+    with pytest.raises(Unsupported, match="holds a ZoeTextIndex"):
+        backend.uninstall()
+    assert backend.installed()
+    assert keys(db) == {oid}
