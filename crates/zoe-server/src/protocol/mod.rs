@@ -99,7 +99,9 @@ const QUEUE: usize = 4;
 /// side when it reads the end of the connection, and that ends the wait
 /// sooner. The wait keeps the socket open while the client can still
 /// send. So a byte that the client sends in that time causes no reset,
-/// and the kernel sends every frame that waits.
+/// and the kernel sends every frame that waits. It also bounds the
+/// shutdown of the stream after the server closed the connection (see
+/// `shut_down`).
 const LINGER: Duration = Duration::from_millis(500);
 
 /// The pause between two reads of the send queue of a socket while the
@@ -482,36 +484,37 @@ pub(crate) async fn serve_newcomer(
     let (writer_alive, writer_ended) = oneshot::channel::<()>();
     {
         let mut closing = closing.clone();
+        let clock = Arc::clone(&runtime);
         runtime.spawn(Box::pin(async move {
             let _alive = writer_alive;
             // The writer stops at once when the server closes the
             // connection. Otherwise it sends every frame, until each call
-            // ends.
-            loop {
+            // ends. `closed` is false only after that end.
+            let closed = loop {
                 let frame = tokio::select! {
                     biased;
-                    () = closing.wait() => break,
+                    () = closing.wait() => break true,
                     frame = inbox.recv() => match frame {
                         Some(frame) => frame,
-                        None => break,
+                        None => break false,
                     },
                 };
                 // The parts go to the socket from their own buffers.
                 let parts = frame.parts();
                 let written = tokio::select! {
                     biased;
-                    () = closing.wait() => break,
+                    () = closing.wait() => break true,
                     written = frame::write_parts(&mut writer, &parts) => written,
                 };
                 drop(parts);
                 if written.is_err() {
-                    break;
+                    break true;
                 }
                 frame.sent();
-            }
+            };
             // A call that waits for room in the session queue stops.
             drop(inbox);
-            let _ = tokio::io::AsyncWriteExt::shutdown(&mut writer).await;
+            shut_down(&mut writer, closed.then_some(&*clock)).await;
         }));
     }
 
@@ -688,6 +691,27 @@ pub(crate) async fn serve_newcomer(
         .await;
     } else {
         finished.await;
+    }
+}
+
+/// Shut down the side of the server of `writer`.
+///
+/// The shutdown of a TLS stream first writes the bytes that the stream
+/// still holds, up to 64 KiB. So it waits while the client reads nothing.
+/// `closed` is the runtime of a connection that the server closed: the
+/// shutdown then takes `LINGER` at most, and the drop of the stream loses
+/// the bytes that remain. The shutdown of a socket never waits.
+async fn shut_down(writer: &mut (impl AsyncWrite + Unpin), closed: Option<&dyn Runtime>) {
+    let shutdown = tokio::io::AsyncWriteExt::shutdown(writer);
+    let Some(runtime) = closed else {
+        let _ = shutdown.await;
+        return;
+    };
+    tokio::select! {
+        biased;
+        _ = shutdown => {}
+        // The timer starts only when the shutdown waits.
+        () = async { runtime.sleep(LINGER).await } => {}
     }
 }
 
