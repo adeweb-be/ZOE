@@ -7,7 +7,7 @@
 //! the other records at or before T, with their blob records, and then
 //! their blob files.
 //!
-//! The pack runs in three steps:
+//! The pack runs in four parts:
 //!
 //! 1. Under the commit sequencer, it reads the last tid, and from then on
 //!    each finish notes the oids that it writes.
@@ -602,9 +602,9 @@ impl Store {
     /// Only a second pack or a dry run waits. Readers and commits continue
     /// during the whole pack.
     ///
-    /// The pack packs at the lower of `at` and the last tid. A pack at a
-    /// tid before the last pack does nothing. A batch of 0 is a batch of
-    /// 1.
+    /// The pack packs at the lower of `at` and the last tid. It first
+    /// closes the windows that are due. Then a pack at a tid before the
+    /// last pack does nothing more. A batch of 0 is a batch of 1.
     ///
     /// A record that the mark reads and that does not decode fails the
     /// pack with `Format` before the pack removes anything. Such a

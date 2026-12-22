@@ -70,7 +70,9 @@ impl Pack<'_> {
     }
 
     /// Remove the marks `keys` in one backend write under the commit
-    /// sequencer. A mark that a finish during the pack set stays.
+    /// sequencer. A mark that a finish during the pack set stays. Without
+    /// a window, the write leaves the watermark to the batches of the
+    /// records.
     pub(super) fn remove_marks(&mut self, keys: Vec<Vec<u8>>) -> Result<()> {
         let store = self.store;
         self.mark_written()?;

@@ -111,7 +111,10 @@ pub(crate) struct Waiting {
     /// The number of the next temporary file of the blob store.
     next_temp: AtomicU64,
     /// The waiting blobs. The holder of this mutex takes only the mutex of
-    /// `fresh` or of `kept` under it.
+    /// `fresh` or of `kept` under it. A leader and `Store::sync` take it
+    /// under the commit sequencer, `BeforeSync` inside a durable redb
+    /// commit, and a read of a blob on its own. So its holder never waits
+    /// for the commit sequencer or for the writer of redb.
     state: Mutex<WaitingState>,
     /// The levels of oid directories that a placement created, and whose
     /// parents it has not synced yet. A finish that fails before that sync
@@ -422,8 +425,9 @@ impl BlobStore {
     /// directory is durable before `finish` puts the blob file in it. Then
     /// it takes the file as `take` does: it syncs it, renames it to a new
     /// temporary name in `blobs/tmp/` and computes its BLAKE3 hash. An error
-    /// before the rename leaves the file in its place. After the rename,
-    /// the blob owns the file.
+    /// or a crash before the rename leaves the file in its place, and the
+    /// store never removes it there. After the rename, the blob owns the
+    /// file.
     pub(crate) fn take_shared(
         &self,
         store: Weak<Opened>,
