@@ -24,7 +24,8 @@
 //!    records, and lowers the oid count of their transaction rows or
 //!    removes the rows that keep no record. The row at T stays, with an
 //!    oid count of 0 when the pack removes all its records. The first
-//!    batch also writes `pack_watermark`.
+//!    batch also writes `pack_watermark`: T, or the watermark that the
+//!    store holds then when that one is higher.
 //!
 //! 4. The empty rows: after the last batch of records, the pack removes
 //!    each transaction row before T whose oid count is 0, at most `batch`
@@ -945,7 +946,8 @@ struct Pack<'s> {
     /// The first key that the key scan has not selected or passed. `None`
     /// at the end.
     cursor: Option<(Oid, Tid)>,
-    /// The watermark that the next batch writes, if it must write one.
+    /// The watermark that the next batch writes, if it must write one. The
+    /// batch writes the one of the store when that one is higher.
     watermark: Option<Tid>,
     /// The pack tid of the retention window that the batches move their
     /// rows into, or `None` when they remove the rows for good.
@@ -1261,11 +1263,24 @@ impl<'s> Pack<'s> {
 
     /// Stage the watermark and the header of a new window in `write`, when
     /// they are due: the first batch of a pack writes them.
+    ///
+    /// `Store::restore_pack_watermark` can raise the watermark after the
+    /// start of the pack. The batch never lowers it, and the header keeps
+    /// it for a revert. The caller holds the commit sequencer, as a raise
+    /// does, so no raise comes between the read and the commit.
     fn stage_due(&self, write: &mut dyn WriteTxn) -> Result<()> {
-        if let Some(watermark) = self.watermark {
-            write.put_pack_watermark(watermark)?;
+        if self.watermark.is_none() && self.header.is_none() {
+            return Ok(());
         }
-        if let Some(header) = &self.header {
+        let stored = self.rows().pack_watermark()?;
+        if let Some(watermark) = self.watermark {
+            write.put_pack_watermark(watermark.max(stored))?;
+        }
+        if let Some(header) = self.header {
+            let header = WindowHeader {
+                watermark: header.watermark.max(stored),
+                ..header
+            };
             write.put_window_header(self.tid, &header.encode())?;
         }
         Ok(())
@@ -2554,6 +2569,66 @@ mod tests {
         assert_eq!(store.pack(Tid::MAX).unwrap().records, 1);
         assert_eq!(store.backend.pack_watermark().unwrap(), t3);
         assert!(is_removed(&store, a, t2));
+    }
+
+    /// Raise the watermark of a store after a pack at its third tid chose
+    /// its window and before the first batch of that pack: the batch of
+    /// the marks with `marks`, else the one of the records. `raised` is
+    /// the index of the raised tid. Return the store and its four tids.
+    fn raise_before_the_first_batch(marks: bool, raised: usize) -> (Store, [Tid; 4]) {
+        let options = Options {
+            pack_gc: false,
+            pack_keep: !marks,
+            pack_retention: 1,
+            ..Options::default()
+        };
+        let store = Store::open_full(MemVfs::new(), SystemClock, options).unwrap();
+        let a = Oid(1);
+        let tids = [0; 4].map(|_| commit(&store, &[(a, record(&[]))]));
+        if marks {
+            let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+            txn.keep(a, Some(tids[0]), "owner").unwrap();
+            txn.vote().unwrap();
+            txn.finish().unwrap();
+        }
+        store.fold().unwrap();
+
+        let mut pack = Pack::new(&store, tids[2], Some(tids[2]));
+        let now = millis(store.clock.now());
+        (pack.window, pack.header) = store.window_of_pack(tids[2], Tid::ZERO, now).unwrap();
+        store.restore_pack_watermark(tids[raised]).unwrap();
+        if marks {
+            let keys = pack.plan_marks(BATCH).unwrap();
+            assert_eq!(keys.len(), 1);
+            pack.remove_marks(keys).unwrap();
+        }
+        let removals = pack.plan(BATCH).unwrap();
+        assert_eq!(removals.len(), 2);
+        pack.remove(removals).unwrap();
+        (store, tids)
+    }
+
+    #[test]
+    fn a_raise_after_the_choice_of_the_window_stays_after_the_pack_and_its_revert() {
+        let watermark = |store: &Store| store.backend.pack_watermark().unwrap();
+        for marks in [false, true] {
+            // A raise before the pack tid: the header keeps it.
+            let (store, [_, t2, t3, _]) = raise_before_the_first_batch(marks, 1);
+            assert_eq!(watermark(&store), t3, "marks {marks}");
+            assert_eq!(store.pack_revert().unwrap().pack, t3, "marks {marks}");
+            assert_eq!(watermark(&store), t2, "marks {marks}");
+
+            // A raise past the pack tid: the window is not at the watermark.
+            let (store, [_, _, t3, t4]) = raise_before_the_first_batch(marks, 3);
+            assert_eq!(watermark(&store), t4, "marks {marks}");
+            assert_eq!(store.pack_windows().unwrap()[0].pack, t3, "marks {marks}");
+            let error = store.pack_revert();
+            assert!(
+                matches!(error, Err(ZoeError::Undo { oid: None, .. })),
+                "marks {marks}: {error:?}"
+            );
+            assert_eq!(watermark(&store), t4, "marks {marks}");
+        }
     }
 
     #[test]

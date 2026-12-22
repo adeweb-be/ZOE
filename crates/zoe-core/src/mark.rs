@@ -362,19 +362,6 @@ impl Store {
         Ok(kept)
     }
 
-    /// Return the tid of the pack that moved the revision of `oid` at
-    /// `tid` into `pack_kept`, or `None` when `pack_kept` does not hold it.
-    pub fn kept_pack(&self, oid: Oid, tid: Tid) -> Result<Option<Tid>> {
-        let key = format::record_key(oid, tid);
-        let rows = self.backend.kept_rows(Included(&key), Included(&key), 1)?;
-        match rows.first() {
-            Some((found, bytes)) if *found == key => Ok(Some(
-                decode_kept(oid, tid, bytes, self.backend.frames())?.pack,
-            )),
-            _ => Ok(None),
-        }
-    }
-
     /// Write `marks` and `kept` for a restore of dumps (ADR 0030), in one
     /// backend write under the commit sequencer, and return the number of
     /// kept revisions that it wrote.
