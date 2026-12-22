@@ -30,6 +30,7 @@ use pyo3::ffi;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyList, PyString, PyTuple, PyType};
+use zoe_core::lock;
 use zoe_pickle::opcode as op;
 
 /// The highest memo index that the reader keeps. A record with a higher
@@ -870,10 +871,4 @@ fn intern_in_place(key: Bound<'_, PyAny>) -> Bound<'_, PyAny> {
         ffi::PyUnicode_InternInPlace(&mut ptr);
         Bound::from_owned_ptr(py, ptr)
     }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

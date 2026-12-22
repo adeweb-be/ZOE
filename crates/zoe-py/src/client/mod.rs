@@ -80,9 +80,9 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 use tokio::runtime::Runtime;
 use zoe_client::{
     Address, Cache, Delivery, Error, Event, FileCheck, Open, Options, Pool, PoolIntents, Reconnect,
-    Tokio, Verification, lock, traced,
+    Tokio, Verification, traced,
 };
-use zoe_core::{Oid, Tid};
+use zoe_core::{Oid, Tid, lock};
 use zoe_wire::extension::TRACE_CONTEXT;
 
 use crate::derivation;

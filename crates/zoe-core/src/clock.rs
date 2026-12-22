@@ -137,6 +137,19 @@ pub fn civil_from_days(days: i64) -> (i64, u64, u64) {
     (year, month, day)
 }
 
+/// Return the days from 1970-01-01 to a date of the proleptic Gregorian
+/// calendar: the inverse of `civil_from_days`. The month and the day start
+/// at 1. A date before 1970 gives a negative number.
+pub fn days_from_civil(year: i64, month: u64, day: u64) -> i64 {
+    // The year of the algorithm starts on March 1.
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let yoe = year.rem_euclid(400) as u64;
+    let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
 /// Return the year, the month, the day, the hour and the minute of `tid`,
 /// in UTC, as ZODB's `TimeStamp` holds them. The month and the day start
 /// at 1.
@@ -152,6 +165,15 @@ pub fn civil_from_tid(tid: Tid) -> (u64, u64, u64, u64, u64) {
     let (day, months) = (days % 31 + 1, days / 31);
     let (month, year) = (months % 12 + 1, months / 12 + 1900);
     (year, month, day, hour, minute)
+}
+
+/// Return the time of `tid`, in seconds since 1970-01-01 in UTC.
+pub fn tid_seconds(tid: Tid) -> f64 {
+    let (year, month, day, hour, minute) = civil_from_tid(tid);
+    let days = days_from_civil(year as i64, month, day);
+    let minutes = days * 1_440 + (hour * 60 + minute) as i64;
+    let ticks = (tid.0 & 0xffff_ffff) as f64;
+    (minutes * 60) as f64 + ticks * 60.0 / 4_294_967_296.0
 }
 
 #[cfg(test)]
@@ -184,6 +206,25 @@ mod tests {
             assert_eq!(tid >> 32, zodb >> 32);
             assert!(tid.abs_diff(zodb) <= 1, "{tid:#x} {zodb:#x}");
         }
+    }
+
+    /// The range starts before 1600 and ends after 2400. It holds each kind
+    /// of leap year and of end of a century.
+    #[test]
+    fn days_from_civil_is_the_inverse_of_civil_from_days() {
+        for days in -150_000..160_000 {
+            let (year, month, day) = civil_from_days(days);
+            assert_eq!(days_from_civil(year, month, day), days);
+        }
+        assert_eq!(days_from_civil(1969, 12, 31), -1);
+        assert_eq!(
+            days_from_civil(1900, 2, 28) + 1,
+            days_from_civil(1900, 3, 1)
+        );
+        assert_eq!(
+            days_from_civil(2000, 2, 29) + 1,
+            days_from_civil(2000, 3, 1)
+        );
     }
 
     #[test]

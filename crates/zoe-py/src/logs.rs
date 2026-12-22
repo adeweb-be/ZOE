@@ -42,8 +42,7 @@ use tracing::field::{Field, Visit};
 use tracing::level_filters::LevelFilter;
 use tracing::subscriber::{Interest, set_global_default};
 use tracing::{Event, Level, Metadata, Subscriber, span};
-use zoe_client::lock;
-use zoe_core::Tid;
+use zoe_core::{Tid, lock};
 
 use crate::client::{count_forks, this_process};
 
@@ -253,10 +252,13 @@ pub(crate) fn cut_at_open(py: Python<'_>, path: &Path, (previous, last): (Tid, T
     );
     // The line is for the operator: an error of a handler does not fail the
     // open.
-    let _ = py
-        .import("logging")
-        .and_then(|logging| logging.call_method1("getLogger", ("zoe.storage",)))
-        .and_then(|logger| logger.call_method1("error", ("%s", text)));
+    let _ =
+        get_logger(py, "zoe.storage").and_then(|logger| logger.call_method1("error", ("%s", text)));
+}
+
+/// Return the logger `name` of the module `logging`.
+pub(crate) fn get_logger<'py>(py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyAny>> {
+    py.import("logging")?.call_method1("getLogger", (name,))
 }
 
 /// Note that a storage of the process has a follower of the vectors.

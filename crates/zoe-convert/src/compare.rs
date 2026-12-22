@@ -9,11 +9,10 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, ErrorKind, Read};
 use std::iter::Peekable;
 use std::path::Path;
 
-use zoe_core::{Oid, Store, Tid, TxnInfo, ZoeError};
+use zoe_core::{Oid, Store, Tid, TxnInfo, ZoeError, fill};
 
 use crate::filestorage::{Cut, DataRecord, End, Reader, TxnHeader};
 use crate::fsutil::{CHUNK, io_error};
@@ -309,19 +308,4 @@ pub(crate) fn check_blob(
             return Ok(None);
         }
     }
-}
-
-/// Read from `reader` until `buf` is full or the reader ends. Return the
-/// count of bytes read.
-fn fill(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
-    let mut n = 0;
-    while n < buf.len() {
-        match reader.read(&mut buf[n..]) {
-            Ok(0) => break,
-            Ok(read) => n += read,
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(n)
 }

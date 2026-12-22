@@ -10,6 +10,9 @@
 //! - The last puts of a pass with a new cut wait in the queue while its
 //!   consumer is live already. The holder read the new policy before the
 //!   puts, or not yet.
+//! - A put of another provider drops the index, and the backend outside the
+//!   process does not drop its vectors. The process ends before the load
+//!   after the pass.
 //!
 //! Each text is one passage. The vectors are directions in the plane, so a
 //! search with the vector of a put gives its text the score 1.
@@ -41,6 +44,10 @@ const MODEL: &str = "model-a";
 const POLICY: &str = r#"{"models": ["model-a"]}"#;
 /// A policy with another cut, so with another fingerprint.
 const RECUT: &str = r#"{"models": ["model-a"], "size": 500}"#;
+
+/// The fingerprints of two providers of the model.
+const OLD: u32 = 1;
+const NEW: u32 = 2;
 
 /// The longest wait for the holder.
 const WAIT: Duration = Duration::from_secs(120);
@@ -78,6 +85,12 @@ fn pass_ended(store: &Store, json: &str) {
     let fingerprint = Policy::parse(json.as_bytes()).unwrap().fingerprint;
     let consumer = policy::consumer(CATALOG, MODEL, fingerprint);
     store.feed_subscribe(&consumer, None).unwrap();
+}
+
+/// The consumer of the follower for `POLICY` and the provider `provider`.
+fn consumer_of(provider: u32) -> String {
+    let fingerprint = Policy::parse(POLICY.as_bytes()).unwrap().fingerprint;
+    policy::consumer_of(CATALOG, MODEL, fingerprint, provider)
 }
 
 /// The vector of `rid` in the cut of `POLICY`.
@@ -197,6 +210,10 @@ struct Outside {
     /// Runs once, at the end of the first load: after the holder read the
     /// vectors of the store, and before it reads the pending keys.
     in_load: Mutex<Option<InLoad>>,
+    /// While true, the backend does not drop its vectors.
+    keeps: AtomicBool,
+    /// The drops that the backend made: one at the start of each load.
+    drops: AtomicUsize,
 }
 
 impl Outside {
@@ -205,6 +222,8 @@ impl Outside {
             index: Builtin::new(Settings::default()),
             target: AtomicU64::new(0),
             in_load: Mutex::new(in_load),
+            keeps: AtomicBool::new(false),
+            drops: AtomicUsize::new(0),
         })
     }
 }
@@ -250,6 +269,10 @@ impl VectorIndex for Outside {
         tid: u64,
         fingerprint: u64,
     ) -> Result<(), IndexError> {
+        if self.keeps.load(Ordering::SeqCst) {
+            return Err(IndexError::Unavailable("a failure of the test".to_owned()));
+        }
+        self.drops.fetch_add(1, Ordering::SeqCst);
         self.index.rebuild(texts, tid, fingerprint)
     }
 
@@ -493,4 +516,50 @@ fn the_last_puts_of_a_pass_with_a_new_cut_are_in_the_index() {
         }
         holder.stop();
     }
+}
+
+#[test]
+fn a_backend_whose_drop_failed_gives_the_vectors_of_the_new_provider_alone() {
+    let _watch = watchdog();
+    let dir = fresh_dir("vectors-drop-fails");
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    commit(&store, NAMESPACE, POLICY);
+    let t1 = texts(&store, 1..=3);
+    for rid in 1..=3 {
+        put(&store, rid, t1, vector(rid));
+    }
+    store.feed_subscribe(&consumer_of(OLD), None).unwrap();
+    let outside = Outside::new(None);
+    let holder = start(&store, dir.path(), HolderHooks::default(), Some(&outside));
+    wait_hit(&store, &holder, 3, vector(3), "the old provider");
+
+    // `recut` gives the vectors of the new provider.
+    outside.keeps.store(true, Ordering::SeqCst);
+    holder.handed(Put {
+        provider: NEW,
+        ..put(&store, 1, t1, recut(1))
+    });
+    wait_for(&holder, "the drop", |c| c.state == "dropped");
+    holder.stop();
+    assert_eq!(outside.len(), 3, "the backend keeps the old vectors");
+    for rid in 2..=3 {
+        put(&store, rid, t1, recut(rid));
+    }
+    store.feed_subscribe(&consumer_of(NEW), None).unwrap();
+    store.feed_unsubscribe(&consumer_of(OLD)).unwrap();
+
+    outside.keeps.store(false, Ordering::SeqCst);
+    let holder = start(&store, dir.path(), HolderHooks::default(), Some(&outside));
+    for rid in 1..=3 {
+        wait_hit(&store, &holder, rid, recut(rid), "the new provider");
+    }
+    assert_eq!(outside.len(), 3);
+    holder.stop();
+
+    // The next open takes the vectors of the backend, with no load.
+    let drops = outside.drops.load(Ordering::SeqCst);
+    let holder = start(&store, dir.path(), HolderHooks::default(), Some(&outside));
+    wait_hit(&store, &holder, 3, recut(3), "the next open");
+    holder.stop();
+    assert_eq!(outside.drops.load(Ordering::SeqCst), drops);
 }

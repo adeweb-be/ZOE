@@ -98,10 +98,9 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyInt, PyString};
 use zoe_catalog::{Config as CatalogConfig, Mirrors, Opener, Reads};
-use zoe_client::lock;
 use zoe_core::{
     Compression, Flavour, IntentLocks, MAX_PACK_PAUSE, Mode, Oid, Options, PackWaker,
-    SWEEP_INTERVAL, SWEEP_LIMIT, Store, Tid, Txn, ZoeError,
+    SWEEP_INTERVAL, SWEEP_LIMIT, Store, Tid, Txn, ZoeError, lock,
 };
 use zoe_server::conflicts::{
     ConflictLog, DEFAULT_SIZE as CONFLICT_LOG_SIZE, Listed, READ_SET, Raised,

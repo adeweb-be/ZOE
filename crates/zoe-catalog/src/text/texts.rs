@@ -70,7 +70,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tantivy::directory::error::{OpenDirectoryError, OpenReadError};
 use tantivy::{Index, IndexReader, IndexWriter, Searcher, TantivyError, Term};
 use zoe_core::worker::{Next, Retry, Signal, Work, Worker};
-use zoe_core::{Flavour, Oid, PackCap, Store, TextChange, Tid, ZoeError};
+use zoe_core::{Flavour, Oid, PackCap, Store, TextChange, Tid, ZoeError, tid_seconds};
 
 use crate::counts::TextCounts;
 use crate::mirrors::{Hook, Opener};
@@ -404,7 +404,7 @@ impl Texts {
                     .handed
                     .iter()
                     .find(|t| **t > held)
-                    .map_or(0.0, |t| (now - tid_seconds(*t)).max(0.0)),
+                    .map_or(0.0, |t| (now - tid_seconds(Tid(*t))).max(0.0)),
                 None if e.state == TextState::Ready => 0.0,
                 None => e.since.elapsed().as_secs_f64(),
             }
@@ -468,25 +468,6 @@ fn unix_now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64())
-}
-
-/// The days of the date `y`-`m`-`d` since 1970-01-01.
-fn days_from_civil(y: i64, m: u64, d: u64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400) as u64;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe as i64 - 719_468
-}
-
-/// The time of `tid`, in seconds since the epoch.
-pub fn tid_seconds(tid: u64) -> f64 {
-    let (y, m, d, h, min) = zoe_core::civil_from_tid(Tid(tid));
-    let days = days_from_civil(y as i64, m, d);
-    let secs = (tid & 0xffff_ffff) as f64 * 60.0 / 4_294_967_296.0;
-    (days * 86_400 + (h * 3_600 + min * 60) as i64) as f64 + secs
 }
 
 /// The state of the index of one catalog that the thread keeps.

@@ -17,6 +17,8 @@ use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as Atomic};
 use std::sync::{Mutex, PoisonError};
 
+use zoe_core::lock;
+
 use super::matrix::Rows;
 use super::simd::dot;
 
@@ -135,10 +137,6 @@ struct Building {
     links: Vec<Vec<Mutex<Vec<u32>>>>,
     levels: Vec<u8>,
     entry: Mutex<(u32, u8)>,
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The level of the node `node`: a hash of the node as a uniform value in

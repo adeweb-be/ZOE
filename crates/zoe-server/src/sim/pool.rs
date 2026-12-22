@@ -18,12 +18,12 @@
 //! (`check_logs`).
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::watch;
 use zoe_client::{Client, Connect, Delivery, Error, Finished, Pool, PoolTransaction};
-use zoe_core::{Oid, Tid};
+use zoe_core::{Oid, Tid, lock};
 
 use super::client::record;
 use super::common::{self, ADDR, TRIES};
@@ -88,10 +88,6 @@ impl PoolLog {
         }
         self.entries.push((tid, kind));
     }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// One client of a run with pools.

@@ -35,7 +35,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use zoe_core::worker::{Next, Retry, Signal, Work, Worker};
-use zoe_core::{ConsumerState, Tid};
+use zoe_core::{ConsumerState, Tid, tid_seconds};
 
 pub use engine::Engine;
 pub(crate) use engine::{CATALOGS, scan};
@@ -444,25 +444,6 @@ impl Name {
             provider: u32::from_str_radix(provider, 16).ok()?,
         })
     }
-}
-
-/// The seconds since the Unix epoch of the time of `tid`.
-pub(crate) fn tid_seconds(tid: Tid) -> f64 {
-    let (year, month, day, hour, minute) = zoe_core::civil_from_tid(tid);
-    let days = days_from_civil(year as i64, month, day);
-    let ticks = (tid.0 & 0xffff_ffff) as f64;
-    days as f64 * 86_400.0 + (hour * 3_600 + minute * 60) as f64 + ticks * 60.0 / 4_294_967_296.0
-}
-
-/// The days since 1970-01-01 of a civil date.
-fn days_from_civil(y: i64, m: u64, d: u64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let m = m as i64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
 }
 
 /// The seconds since the Unix epoch of `time`.
