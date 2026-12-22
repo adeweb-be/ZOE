@@ -14,18 +14,18 @@ ZOE (Zope Object Engine) is a ZODB storage written in Rust that Plone can use un
 
 ### Goals
 
-1. Drop-in for Plone 6: the only configuration change is the storage stanza in `zope.conf` (`<zoe>` or a `<zeoclient>` pointed at the Rust server). No change to application code, `persistent`, `BTrees` or `transaction`. A `<zeoclient>` against `zoe serve` needs the `msgpack` package, because the server speaks only the msgpack protocol `M5` (F2); `zoedb[plone]` installs it.
-2. Fastest measured Plone storage: beats `FileStorage`, ZEO and RelStorage on Postgres on the same `zodbshootout` harness, cold, warm and hot.
-3. Async where it pays: the server is fully asynchronous (tokio), handles pipelined requests per connection, and exposes an async storage interface for future async clients. The ZODB object model stays synchronous.
-4. ACID by construction: atomic two-phase commit, durable on `tpc_finish` (fsync or replicated acknowledgement; the one exception is the deferred restore of the `Data.fs` converter, durable at its next batch sync, see "Tids"), snapshot isolation through MVCC keyed by `(oid, tid)`, and crash recovery without a repair step of ZOE: the last durable commit is the state. After a killed writer, the first writer open repairs the file and can take longer, because redb rebuilds its free-space map.
-5. Fewer ConflictErrors under heavy writes: per-OID commit locks, optional early write-intent locks, and conflict resolution in Rust for structures and for fields, with Python only on the client for the long tail.
-6. Two deployment shapes from one crate: in-process (no server) and clustered (server), same on-disk format, switchable by restarting.
-7. Cloud-native on Kubernetes in three tiers: single-replica StatefulSet, leader/follower with automatic failover, stateless fronts over FoundationDB or TiKV.
-8. Free-threading ready: the Python extension declares `Py_mod_gil_not_used` and commits in parallel inside one free-threaded Zope process.
-9. Loupe, a Tauri desktop inspector and editor for ops and developers: browse, time-travel, tail live commits, full CRUD without Python, and converters from `Data.fs` and RelStorage, so ZOE replaces `Data.fs` entirely.
-10. A faster catalog behind the unchanged ZCatalog API: an in-memory mirror answering queries in Rust as of the client's snapshot, a native BM25 text index on tantivy with real multilingual handling, and later a delta-based projection that ends bucket conflicts.
-11. AI-native: an MCP server for ops and content agents with Plone's permissions enforced before ranking, and native retrieval with chunked passages, embeddings from a provider that the operator configures (the default provider is an endpoint with no built-in address, so nothing is embedded until the operator configures one; an endpoint off the loopback needs `embed-remote`), hybrid BM25 and vector search, and a choice of vector backend, ZOE's own index stored in the DB or Qdrant.
-12. Operations as a feature: a checksum on every record, compression and encryption at rest, repozo-style dumps (continuous backup with point-in-time recovery comes after the roadmap), copy-on-write forks, a public change feed, named storages for mount points, and the data tools (verify, rename-class, export) in Rust.
+1. **Drop-in for Plone 6.1 and later.** Only the storage section of `zope.conf` changes, no code: `<zoe>`, or a `<zeoclient>` with `msgpack` on `zoe serve` (F2).
+2. **The fastest storage for Plone**: faster than `FileStorage`, ZEO and RelStorage on Postgres in `zodbshootout`, cold, warm and hot. The published runs compare it with ZEO only.
+3. **Asynchronous where it pays**: the server answers the requests of a connection side by side, and `zoe-client` is asynchronous. ZODB objects load synchronously. The awaitables for Python are not built.
+4. **ACID** (N1, N2): a commit is atomic, and durable when `tpc_finish` returns, except a deferred restore (see "Tids"). Each connection reads a snapshot. After a crash, the last durable commit is the state. The replicated acknowledgement is not built.
+5. **Fewer `ConflictError`s**: a lock for each object, optional early locks, and merges in Rust. Python resolves only the rest, never in the server.
+6. **Two shapes of one store**: in the process of Zope, or behind a server. A restart changes the shape, not the files.
+7. **Kubernetes in three tiers**: one replica; a leader and followers with a failover; stateless fronts over FoundationDB or TiKV. Only the first is built.
+8. **Ready for free-threading** (N8): the threads of one Zope process commit in parallel.
+9. **Loupe**, a desktop app that inspects and edits a store without Python, and converters, so that ZOE replaces `Data.fs`. The converter from RelStorage is not built.
+10. **A faster catalog** behind the ZCatalog API: a mirror that answers in Rust, and a native text index. The projection, which ends the conflicts on buckets, is not built.
+11. **Ready for AI**: an MCP server that applies the permissions of Plone before the ranking, and search over texts and vectors, in ZOE or Qdrant. Nothing is embedded until the operator configures a provider, and a remote one needs `embed-remote`.
+12. **Operations as features**: checksums, compression, encryption, dumps, forks, a change feed, named storages, and tools that verify, rename and export. Continuous backup comes after the roadmap.
 
 ### Non-goals
 
@@ -68,46 +68,28 @@ ZOE, the Zope Object Engine, is the project name: an anagram of ZEO, a first nam
 
 ### Conventions derived from the stem `zoe`
 
-| Thing | Name | Rule |
-| --- | --- | --- |
-| repository | `adeweb-be/ZOE` (the GitHub organisation is `adeweb-be`; the owner is adeweb) | one monorepo: `crates/` for Rust, `python/` for the extension and Python packages, `deploy/` for Helm and manifests |
-| Rust crates | `zoe-core`, `zoe-server`, `zoe-client`, `zoe-py`, `zoe-catalog`, `zoe-vectors`, `zoe-mcp`, `zoe-bench`, `zoe-loupe`, `zoe-pickle`, `zoe-convert`, `zoe-wire` | hyphens in crate names, `snake_case` modules, newtypes `Oid`, `Tid`, errors `ZoeError`; no bare `zoe` crate (taken on crates.io) |
-| Python distribution | `zoedb` on PyPI (`ZOE` pending a PEP 541 transfer) | same version number as the crates; the wheel pins the exact core version |
-| Python import | `zoe` with `zoe.storage`, `zoe.serve`, `zoe.zeo`, `zoe.zodb`, `zoe.kv`, `zoe.derivations`, `zoe.outbox`, `zoe.policy`, `zoe.replay`, `zoe.testing` | no hyphens, PEP 8 inside |
-| CLI | `zoe` with subcommands `serve`, `pack`, `backup`, `restore`, `verify`, `scrub`, `convert`, `fork`, `feed`, `rename-class`, `export`, `admin` (with `drain`, `resume`, `subscribe`, `acknowledge`, `unsubscribe` and `consumers`), `mcp`, `migrate`, `catalog` (with `rebuild-text` and `rebuild-vectors`), `replay` | one binary, one console script of the same name |
-| `zope.conf` stanza | `<zoe>` after `%import zoe`; keys in kebab-case (`lock-timeout`, `early-locks`); `<zoeclient>` for `zoe.zeo.ClientStorage` | `<zoe>` mirrors `<filestorage>`; `<zoeclient>` takes every key of `<zeoclient>`, `wait-timeout`, `native`, `early-locks`, `early-lock-classes`, `read-sets`, `read-sets-limit` and an `<ssl>` section |
-| URI scheme | `zoe://` for `zodburi` | path and query mirror the stanza keys |
-| environment | `ZOE_*` in SCREAMING\_SNAKE | every stanza key has an environment twin |
-| protocol extensions | `sequences`, `kv`, `lock_intent`, `trace_context`, `server_writes`, `catalog_query`, `text`, `derivations`, `outbox` | snake\_case like ZEO method names |
-| metrics | `zoe_*` Prometheus names | histograms in seconds, counters with `_total` |
-| container image | `ghcr.io/adeweb-be/zoe` | tags equal release versions |
-| Kubernetes | `app.kubernetes.io/name: zoe`, and the label `zoe/role` with the value `leader` or `follower` | |
-| on-disk format | `ZOE format 6` in the store header | bumps only with a migration tool: `zoe migrate` moves a store of `ZOE format 5`, `ZOE format 4` or `ZOE format 3` (ADR 0060, ADR 0067, ADR 0071); an open refuses any other name, and the refusal of `ZOE format 5`, `ZOE format 4` or `ZOE format 3` names the tool |
-| product name in prose | ZOE, expanded once per document as Zope Object Engine | code identifiers stay lowercase `zoe` |
-| desktop app | Loupe; crate `zoe-loupe`; bundle identifier dev.adeweb.zoe.loupe; crates `zoe-pickle` and `zoe-convert` beside it | the only second product name; "Loupe" in prose, lowercase in identifiers |
-| Plone integration | `zoe.plone`, an optional extra of the wheel: zoedb\[plone\]; auto-included in Plone through the plone.autoinclude entry point of zoedb, which names the module `zoe.plone` (a z3c.autoinclude entry point would import a module named after the project, `zoedb`) | the wheel itself never imports Plone, only the extra does |
-| tags and versions | v0.3.0 for the Cargo workspace and the zoedb wheel together; loupe-v0.1.0 for Loupe | semantic versioning; the on-disk format version is independent of the release version |
-| licences | Apache-2.0 for everything, the Plone extra included | ADR 0018 |
-| documentation site | GitHub Pages of the adeweb-be/ZOE repository, built with mdBook from docs/ on every merge to trunk | docs/ in git is the source of truth, and nothing is hosted on a private domain (ADR 0013) |
+| Thing | Name |
+| --- | --- |
+| Rust crates | `zoe-core`, `zoe-server`, `zoe-client`, `zoe-py`, `zoe-catalog`, `zoe-vectors`, `zoe-mcp`, `zoe-bench`, `zoe-loupe`, `zoe-pickle`, `zoe-convert`, `zoe-wire` |
+| Python | distribution `zoedb`, extras `plone` and `uri`; import `zoe` and `zoe.plone`, with the modules of the [Python API](../reference/python-api.md) |
+| CLI | `zoe` with `serve`, `pack`, `backup`, `restore`, `verify`, `scrub`, `convert`, `fork`, `feed`, `rename-class`, `export`, `admin`, `mcp`, `migrate`, `catalog` (`rebuild-text`, `rebuild-vectors`), `replay`, `rekey` |
+| `zope.conf` | `%import zoe`, then `<zoe>`, `<zoeclient>` or `<zoe-server>` |
+| URI scheme | `zoe://` |
+| environment | `ZOE_*`: a twin for each key of `<zoe>` and each option of the CLI |
+| protocol extensions | `sequences`, `kv`, `lock_intent`, `trace_context`, `server_writes`, `catalog_query`, `text`, `derivations`, `outbox`, `marks` |
+| metrics | `zoe_*` |
+| container image | `ghcr.io/adeweb-be/zoe` |
+| Kubernetes label | `app.kubernetes.io/name: zoe` |
+| on-disk format | `ZOE format 6`; a new name needs a step of `zoe migrate` |
+| desktop app | Loupe, `dev.adeweb.zoe.loupe` |
 
 ## Context
 
-The ZODB stack is mostly Python; the C lives in three client-side packages, and the upstream projects have started free-threading work.
+A storage plugs into the ZODB through `ZODB.interfaces.IStorage`, as `FileStorage` and RelStorage do. So ZOE replaces the storage, and touches none of the C packages above it: `persistent`, `BTrees` and `zodbpickle`.
 
-| Package | Role | Free-threading status |
-| --- | --- | --- |
-| [ZODB](https://github.com/zopefoundation/ZODB), Python | Connection, DB, FileStorage, MVCC adapter, 2PC | pure Python; one Connection per thread |
-| [ZEO](https://github.com/zopefoundation/ZEO), Python | asyncio client and server, msgpack wire protocol | pure Python |
-| [persistent](https://pypi.org/project/persistent/), C and Python | `Persistent` base class, pickle cache, LRU ring | cp314t wheels; does not declare `Py_mod_gil_not_used` |
-| [BTrees](https://github.com/zopefoundation/BTrees), C and Python | persistent containers, bucket conflict resolution | no free-threading work |
-| [zodbpickle](https://github.com/zopefoundation/zodbpickle), C | `noload`, `binary` shim for py2 data | does not declare `Py_mod_gil_not_used` |
-| [zope.interface](https://pypi.org/project/zope-interface/), C and Python | component architecture | declares `Py_mod_gil_not_used` since 8.3; cache races found ([#384](https://github.com/zopefoundation/zope.interface/issues/384)) |
+On CPython 3.14t, the import of an extension that does not declare `Py_mod_gil_not_used` turns the GIL back on. The releases of these packages do not declare it, nor do eight others that Zope imports ([finding](../spikes/free-threading-upstream.md)). So the threads of Zope run in parallel only when all of them do. [Known issues](../guide/known-issues.md#the-free-threaded-cpython-314t) gives the forks to use.
 
-What this means for the design:
-
-- A storage server or in-process storage touches none of the C above. It plugs in through `ZODB.interfaces.IStorage`, the same seam `FileStorage` and `RelStorage` use.
-- Any extension loaded on 3.14t without `Py_mod_gil_not_used` silently re-enables the GIL. Today `persistent`, `BTrees` and `zodbpickle` all do, so free-threaded parallelism in Zope needs those three declared before ZOE's own declaration matters.
-- `persistent` and `BTrees` ship pure-Python reference implementations with full test suites, which makes a later Rust port of them a differential-testing job rather than a rewrite in the dark.
+`persistent` and `BTrees` have pure-Python references with tests, so a Rust port could be tested against them.
 
 ### Targets
 
@@ -608,28 +590,11 @@ The lock table keeps the hand-off until the store holds the last commit of the o
 
 ### Python surface
 
-The [Python API](../reference/python-api.md#zoestorage) gives each method, its arguments, its rules and its errors.
+`zoe.Storage` implements the interfaces of ZODB for a storage with blobs, undo, iteration, restore and external garbage collection (F1), with the calls of the [Python API](../reference/python-api.md#zoestorage).
 
-| Interface or part | Why `zoe.Storage` has it | Design |
-| --- | --- | --- |
-| `IStorage`, `IBlobStorage` | what Zope and Plone need of a storage | this section, "Blobs" |
-| `IStorageIteration`, `IStorageCurrentRecordIteration`, `IBlobStorageRestoreable` | backup, verification and `zodbconvert` in both directions; a copy keeps the time of the last pack | "Migration from `Data.fs`" |
-| `IStorageUndoable` | undo on top of the merge tiers | "Undo" |
-| `IExternalGC` | an external garbage collector can delete objects | "Data model" |
-| `ConflictResolvingStorage` | tier 3 runs `_p_resolveConflict` in the same process; tiers 1 and 2 run in the core | "Conflict resolution dispatch" |
-| sequences (F29) | unique numbers with no write conflict | ADR 0024 |
-| KV namespaces (F31) | state beside the objects; ZODB has no hook for such writes, so `zoe.kv` gives one | ADR 0043 |
-| the catalog mirror (F17), the native text index (F18) | catalog and text queries in Rust, at the snapshot of the connection | ADR 0059, ADR 0060 |
-| forks (F24) | a sandbox on real data with no copy | ADR 0063 |
-| derivations and the outbox (F34) | computed values and messages for workers, beside the objects | ADR 0064 |
-| the marks of revisions (F36) | a version stays through a pack | ADR 0066, section 7 |
-| early write-intent locks | a writer waits before it reads a hot object | ADR 0044 |
-
-The choices:
-
-- ZOE does not implement `IMVCCStorage`. ZODB then wraps the storage in `MVCCAdapter`, which builds the snapshot of each connection from `loadBefore`, so ZOE does not implement MVCC twice (ADR 0019). `IMVCCStorage` is a later optimisation, if profiling shows the adapter in the way.
-- The core reads the references in the pickles, so a pack never calls `referencesf`.
-- `zoe.zeo.ClientStorage` gives the parts beyond ZODB's interfaces under the same names, each through an extension of the protocol. So `zoe.plone` works in both modes.
+- **Beyond ZODB**: sequences (F29), KV namespaces (F31), the catalog mirror (F17), the text index (F18), forks (F24), derivations and the outbox (F34), marks (F36) and early locks (F7). `zoe.zeo.ClientStorage` has them too, except forks, each through an extension of the protocol. So `zoe.plone` works in both modes.
+- **KV namespaces (F31)**: ZODB has no hook for writes beside the objects, so `zoe.kv` gives one (ADR 0043).
+- **No `IMVCCStorage`**: the `MVCCAdapter` of ZODB builds the snapshots from `loadBefore` (ADR 0019).
 
 ### Opening
 
@@ -1007,30 +972,13 @@ A Python subclass of `ZEO.ClientStorage.ClientStorage`, with the same arguments 
 
 ### The native client (F28)
 
-`zoe.zeo.ClientStorage` runs on the Rust crate `zoe-client`, inside the extension `zoe._zoe`, and not on the asyncio client of ZEO. It is a drop-in, never a requirement: the instance is still a `ZEO.ClientStorage.ClientStorage` with its whole storage API, and a stock client works with the same server.
+`zoe.zeo.ClientStorage` runs on the crate `zoe-client`, in place of the asyncio client of ZEO. See the [Python API](../reference/python-api.md#the-native-client).
 
-| Part | Why ZOE has it | Design |
-| --- | --- | --- |
-| the pool of connections | on one connection, the commits of the threads of a process wait for one another (N4) | ADR 0036 |
-| the client cache | a hit takes no lock and sends nothing (F28) | ADR 0034 |
-| the runtime in the extension | the threads start at the first open, and a call waits without the GIL | ADR 0001 |
-| the trait `Runtime` | the simulator runs the production code of the client (N18) | ADR 0001 |
-| the bytes of the protocol in `zoe-wire` | the client and the server share one definition (F2) | ADR 0055 |
-| the resolution of conflicts in the client | tier 3 needs Python, which the server does not run (F5) | "Conflict resolution dispatch" |
-
-The [Python API](../reference/python-api.md#the-native-client) gives the arguments, the calls, the errors and the loggers, and [zope.conf sections](../reference/zope-conf.md#zoeclient) the keys of `<zoeclient>`. `crates/zoe-client/CLAUDE.md` and `crates/zoe-py/CLAUDE.md` hold the invariants.
-
-The native client is the default, and speaks only the msgpack protocol `M5`. The default must also work with a stock ZEO server that speaks only `Z5`, so an open with `wait` and without `native` then takes the asyncio client of ZEO inside.
-
-With `server_writes`, a vote can write an oid that the transaction did not store. The client gives every Connection of its process each oid of the commit, also with the cache off (see "Extension negotiation").
-
-The limits:
-
-- A client commits on at most 64 connections at once, a constant. One more connection, the listener, orders the invalidations and never commits.
-- The entries of the cache are raw. The layout has a codec for each entry, but no setting turns compression on.
-- One client at a time opens a cache file. One file for the processes of a node is F38.
-- TLS comes from files: no `ssl` context, no encrypted key, and no v1 certificate of a server.
-- A child of `os.fork()` cannot use a client of its parent.
+- **The pool** lets the threads of a process commit side by side, at most 64 at once (N4, ADR 0036).
+- **The cache**: a hit takes no lock and sends nothing (ADR 0034). Not built: the compression of its entries (F28), and one cache for the processes of a node (F38).
+- **Tier 3** runs in the client, because the server runs no Python (F5).
+- **The crates**: `zoe-wire` holds the protocol for both sides (F2, ADR 0055). The simulator runs the code of the client (N18, ADR 0001).
+- **The invalidations**: a vote can write an oid that the transaction did not store. The client gives every Connection of its process each oid of the commit, also with the cache off.
 
 #### The client cache (ADR 0034, stages 1 and 2)
 
@@ -1099,25 +1047,11 @@ The indexing queue of Products.CMFCore gives the catalog operations of a transac
 
 ### `zoe.plone` and the scales (F34)
 
-Stock plone.scale writes on a GET: a page writes the names of new scales, and the first request of a scale writes a blob. The opt-in backend `scales` keeps the scales as derivations of the record of the object (see "Derivations"), so a GET of a page or of a scale commits no record. ADR 0064, section 10, gives the design, and the [guide](../guide/plone.md#the-scales-backend) the operations.
-
-- The scales keep the uids and the URLs of stock plone.scale. The save of an image writes no annotation.
-- When the current record lacks a scale, a GET takes it from an older record, else makes it in memory, and puts it. So the URL of an old scale answers for one day after an edit of the image, as in stock Plone.
-- A transaction that saves images stages one message for each database in the outbox, on the topic `zoe.plone.scales`. It gives, for each object once, its oid, the length of its path in 4 bytes and the path. An object past the bound of 1 MiB gets its scales at its first GET.
-- One worker of the cluster, under a lease, reads the messages and makes the allowed sizes that the record lacks.
-- On a storage without derivations (a stock client, the asyncio mode, a `DemoStorage`), plone.scale works as stock. A fork keeps derivations.
-- **The way back.** `uninstall()` gives the stock adapter back, and a page makes its scales again. But the URLs of the scales that the catalog names answer 404 until `update_image_scales(site)` runs, also in a `Data.fs`, which holds no derivation. The scales go with the pack of their records, or with `uninstall(drop=True)`.
+Stock Plone writes the scales of an image on a GET. With the opt-in backend `scales`, they are derivations of the record of the object, so a GET commits no record. A message of the outbox tells one worker to make them. ADR 0064, section 10, gives the design, and the [guide](../guide/plone.md#the-scales-backend) the way back.
 
 ### `zoe.plone` and the versions (F36)
 
-A save of CMFEditions writes many records, and two saves of one Document from one snapshot conflict. The opt-in backend `versioning` takes the versions from the history of the object in the store. ADR 0069 gives the design, and the [guide](../guide/plone.md#the-versioning-backend) the operations.
-
-- **A version is a record of the object.** A save sets the attribute `_zoe_version` of the object to a marker with a new token, and writes no other record. The first record of a token is the version: a write that does not save, an undo and a copy make none. Its number is its position in the history, after the versions of CMFEditions of a converted site.
-- **The tools.** The profile `zoe.plone:versioning` changes the class of `portal_repository` and `portal_archivist` of a site in place. A retrieved version applies the workflow and the security of today.
-- **Two saves** of different fields of one Document merge and give two versions when the merge policy has its class `on`. In shadow mode, where a derived entry starts, they conflict.
-- **Pack.** A save marks the record of the version and of the objects that it owns, at most 1,000 (see "Marks"), and a pack keeps them. A purge of the version or a delete of the object releases the marks, and the next pack removes the records. A purged version keeps its number through a row of the durable namespace `zoe.plone.versioning`.
-- **A storage without marks.** The profile refuses it (a stock `ClientStorage`, the asyncio client): a pack would lose every version but the last. It accepts a `DemoStorage` and a fork, but a pack of a fork can remove a version.
-- **The way back.** The profile `zoe.plone:uninstall` gives the stock tools back, which show the versions of CMFEditions only. The other versions stay until `zoe pack --keep=false`. A `Data.fs` gets no mark and no version that a pack kept, so a pack of the copy removes the rest. `zoe convert` refuses a store with the tools of the backend unless `--force`.
+With the opt-in backend `versioning`, a version is a record of the object, so a save writes no copy, and two saves of different fields can merge. A mark keeps the record through a pack, so the profile refuses a storage without marks. ADR 0069 gives the design, and the [guide](../guide/plone.md#the-versioning-backend) the limits and the way back.
 
 ### `zoe.plone` and retrieval (ADR 0073, section 8)
 

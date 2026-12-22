@@ -8,9 +8,12 @@ The `zoedb` wheel gives the package `zoe`. The extension module `zoe._zoe` holds
 | `zoe.storage` | the module of `zoe.Storage`, `zoe.WrongThread` and `zoe.EncryptionKeyError` |
 | `zoe.zeo` | `ClientStorage`, `Sequence`, `EXTENSIONS` |
 | `zoe.kv` | `Namespace`, `scan_all`, `SCAN_LIMIT`, `MAX_KEY`, `MAX_TTL` |
+| `zoe.derivations` | `put`, `get`, `list`, `delete`, `drop`: the derivations of a store (ADR 0064) |
+| `zoe.outbox` | `put`, `Consumer`, `MAX_NAME`, `MAX_PAYLOAD`, `READ_LIMIT`: the messages of a transaction (ADR 0064) |
 | `zoe.policy` | `MergePolicy`, `validate`, `install`, `read`, and the constants of a merge policy |
 | `zoe.zodb` | `LockingConnection`, `hot_classes`, `install` |
 | `zoe.reader` | `Reader`, `Connection`, `install`, `counts`: the reader of ZOE (ADR 0057) |
+| `zoe.replay` | `vote`, the vote of `zoe replay --python` (ADR 0068) |
 | `zoe.config` | the ZConfig data types of `<zoe>` and `<zoeclient>`, and `resolve_uri` of the `zoe://` URI (see [zope.conf sections](zope-conf.md)) |
 | `zoe.serve` | `main`, the entry point of `python -m zoe.serve -C FILE` |
 | `zoe.testing` | the test layers and `ZoeServer` |
