@@ -9,9 +9,8 @@
 //! helpers that only the integration tests use.
 //!
 //! The feature `testing` builds this module and the test hooks of
-//! `Store`. Only dev-dependencies turn the feature on: the one of this
-//! crate on itself, and those of zoe-server, zoe-convert and zoe-bench. So
-//! only test builds have the hook. A release build never has it.
+//! `Store`. Only dev-dependencies turn the feature on, so only test builds
+//! have the hook. A release build never has it.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
