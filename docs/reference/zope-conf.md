@@ -199,7 +199,7 @@ An unknown key, a bad boolean, a storage without a path and a storage name that 
 | `compression` | `--compression` | `none`, `zstd` or `zstd:LEVEL`. The default is `none`. |
 | `lock-timeout` | `--lock-timeout` | The longest lock wait of a vote, in whole seconds. |
 | `max-frame-size` | `--max-frame-size` | The longest frame that a client can send, in bytes. |
-| `shutdown-timeout` | `--shutdown-timeout` | The longest time of a stop, in whole seconds. |
+| `shutdown-timeout` | `--shutdown-timeout` | The longest wait of a stop for the calls and the connections, in whole seconds. The stores close after it. |
 | `idle-timeout` | `--idle-timeout` | The longest idle time of a connection, in whole seconds. 0 closes no idle connection. |
 | `transaction-timeout` | `--transaction-timeout` | The longest time of a transaction after its vote, in whole seconds. 0 turns it off. |
 | `scrub-interval` | `--scrub-interval` | The time between two walks of the scrub of each store, in whole seconds. 0, the default, runs no walk. |
