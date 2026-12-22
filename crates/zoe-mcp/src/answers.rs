@@ -950,7 +950,8 @@ impl Follower {
     /// Follow the last published tid of `changes` until `stop`, or until
     /// the gate stops. At each change, when the cache holds an entry, read
     /// through the gate the oids of the commits since the last read, and
-    /// drop the entries that cite one of them.
+    /// drop the entries that cite one of them. After a panic of that read,
+    /// drop every entry.
     pub(crate) async fn run(self, mut changes: watch::Receiver<Tid>, stop: CancellationToken) {
         let mut last = *changes.borrow_and_update();
         loop {

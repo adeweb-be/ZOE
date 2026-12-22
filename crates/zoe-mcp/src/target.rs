@@ -84,7 +84,9 @@ fn upgrade(store: &Weak<Store>) -> zoe_loupe::Result<Arc<Store>> {
         .ok_or(zoe_loupe::Error::Store(ZoeError::Closed))
 }
 
-/// A running server and the settings of its connection.
+/// A running server and the settings of its connection. The connection
+/// declares the extensions `sequences` and `kv`, as Loupe does, and no tool
+/// calls one of their methods.
 pub(crate) struct Remote {
     /// The settings of each connect. They register read-only.
     settings: Settings,

@@ -4,8 +4,10 @@
 //! The reads of a source are synchronous, so the work runs on the blocking
 //! pool of tokio. In `zoe serve`, the ZEO port uses the same pool for the
 //! thread of each transaction, the calls of its own lane and the read
-//! pool. So the work of the MCP sessions holds at most `CALLS` threads of
-//! the pool, whatever the number of sessions, connections and requests.
+//! pool. So this work holds at most `CALLS` threads of the pool, whatever
+//! the number of sessions, connections and requests. The read of the
+//! registered catalogs for the list of the tools of a session takes no
+//! place (`Shared::session_tools`).
 //!
 //! A call takes a place before it starts its thread, and moves the place
 //! into the work. A call that finds no free place waits for one on the
