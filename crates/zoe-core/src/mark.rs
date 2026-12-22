@@ -6,8 +6,9 @@
 //! remove a marked revision moves it into `pack_kept`: the frame of its
 //! record and of its blob record, byte for byte, with the pack tid. Its
 //! blob file stays in place. `load_serial` and `load_blob` read a kept
-//! revision when `records` has no row; no other read sees it. A pack also
-//! removes each kept revision that no mark names, with its blob file.
+//! revision when `records` has no row, and `history` lists it. No other
+//! read sees it. A pack also removes each kept revision that no mark
+//! names, with its blob file.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{self, Excluded, Included, Unbounded};

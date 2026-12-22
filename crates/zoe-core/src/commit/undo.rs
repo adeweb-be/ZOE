@@ -306,7 +306,9 @@ impl<S: Deref<Target = Store>> Txn<S> {
     /// refuses.
     ///
     /// The entry of the merge goes to `resolutions`, before the entries of
-    /// the vote. The merge policy is read only for an undo that merges.
+    /// the vote. A merge in mode `shadow` gets no entry in `verifications`:
+    /// these are for the merges of the vote. The merge policy is read only
+    /// for an undo that merges.
     fn merge_undo(
         &mut self,
         oid: Oid,

@@ -93,9 +93,10 @@ impl<S: Deref<Target = Store>> Txn<S> {
             .collect()
     }
 
-    /// Return the oids that tier 1 merged in the last vote that took the
+    /// Return the oids that the tiers merged in the last vote that took the
     /// locks and passed. Their staged records hold the merged records, over
-    /// the serial of the committed records.
+    /// the serial of the committed records. The merges of the undos are not
+    /// among them.
     pub fn natively_resolved(&self) -> Vec<Oid> {
         // A node that rule 1 of the split merge let through has no merged
         // record: the transaction did not store it.
