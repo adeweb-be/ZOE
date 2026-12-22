@@ -124,14 +124,25 @@ impl Signal {
         }
     }
 
-    /// The flag that a stop sets, for the work that a pass waits for.
+    /// The last published tid. During a pass, it can be after the target of
+    /// the pass.
+    pub fn target(&self) -> u64 {
+        self.lock().target
+    }
+
+    /// The flag that a stop and the end of the thread set, for the work that
+    /// a pass waits for or starts.
     pub fn stop_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.0.stop)
     }
 
-    /// Tell if a stop came.
+    /// Tell if a stop came, or if a pass gave `Next::End`.
     pub fn stopping(&self) -> bool {
         self.0.stop.load(Ordering::Relaxed)
+    }
+
+    fn stop(&self) {
+        self.change(|_| self.0.stop.store(true, Ordering::Relaxed));
     }
 
     /// Wait until the pass `next` is due, or until the end of `pause`.
@@ -180,8 +191,7 @@ impl Worker {
     /// Tell the thread to stop, and do not wait for it. The pass that runs
     /// ends first.
     pub fn signal_stop(&self) {
-        self.signal
-            .change(|_| self.signal.0.stop.store(true, Ordering::Relaxed));
+        self.signal.stop();
     }
 
     /// Stop the thread and wait for it.
@@ -205,6 +215,10 @@ fn run(signal: &Signal, mut work: impl Work) {
     let mut next = Next::Commit;
     loop {
         let target = signal.due(next, pause.rest(Instant::now()));
+        if target.is_none() {
+            // The last work can wait for the work that a pass started.
+            signal.stop();
+        }
         let started = Instant::now();
         match catch_unwind(AssertUnwindSafe(|| match target {
             Some(target) => work.pass(target),
@@ -404,6 +418,14 @@ mod tests {
         assert_eq!(next(&told), Told::Pass(0));
         ends(&told);
         worker.stop();
+    }
+
+    #[test]
+    fn the_last_work_after_the_end_sees_the_stop_flag() {
+        let signal = Signal::new(0);
+        let (_worker, told) = start(&signal, None, |_| Next::End);
+        until(&told, &Told::Last);
+        assert!(signal.stopping());
     }
 
     #[test]
