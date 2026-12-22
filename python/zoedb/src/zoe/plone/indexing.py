@@ -70,7 +70,8 @@ from ZODB.DemoStorage import DemoStorage
 from ZODB.utils import z64
 
 import zoe.kv
-from zoe.plone._sites import candidates, is_mount_point, through_mount
+from zoe.plone._bases import open_connection, open_storage
+from zoe.plone._sites import candidates, is_mount_point, load_state, through_mount
 
 __all__ = [
     "BATCH_SIZE",
@@ -648,7 +649,7 @@ class Indexer:
         from Acquisition import aq_base
 
         tm = transaction.TransactionManager()
-        connection = self._db.open(transaction_manager=tm)
+        connection = open_connection(self._db, tm)
         context = _Context()
         applied = 0
         try:
@@ -1073,7 +1074,9 @@ def _held_object(root, path):
 
     obj = root
     for name in path.split("/")[1:]:
-        has = getattr(aq_base(obj), "hasObject", None)
+        base = aq_base(obj)
+        load_state(base)
+        has = getattr(base, "hasObject", None)
         if has is None or not has(name):
             return None
         # None has no `hasObject`, so the walk ends at the next name.
@@ -1216,7 +1219,10 @@ class _Jar:
 
 
 def _storage(db):
-    """Return the namespaces of the storage of `db`, or None."""
+    """Return the namespaces of the storage of `db`, or None. A closed
+    database has none."""
+    if open_storage(db) is None:
+        return None
     try:
         return zoe.kv._storage_of(_Jar(db))
     except Exception:
@@ -1501,7 +1507,7 @@ class _Service(threading.Thread):
             return
         try:
             tm = transaction.TransactionManager()
-            connection = self._db.open(transaction_manager=tm)
+            connection = open_connection(self._db, tm)
             try:
                 lease = zoe.kv.Namespace(connection, "ephemeral", LEASE)
                 for oid in list(self._held):
@@ -1517,7 +1523,7 @@ class _Service(threading.Thread):
 
     def run(self):
         found = None
-        while not self._stopping:
+        while not self._stopping and open_storage(self._db) is not None:
             self._event.wait(POLL)
             self._event.clear()
             if self._stopping:
@@ -1559,7 +1565,7 @@ class _Service(threading.Thread):
         from Products.CMFCore.interfaces import ISiteRoot
 
         tm = transaction.TransactionManager()
-        connection = self._root.open(transaction_manager=tm)
+        connection = open_connection(self._root, tm)
         try:
             app = connection.root()["Application"]
             for obj in candidates(app, self._db.database_name):
@@ -1586,7 +1592,7 @@ class _Service(threading.Thread):
         from Acquisition import aq_base
 
         tm = transaction.TransactionManager()
-        connection = self._root.open(transaction_manager=tm)
+        connection = open_connection(self._root, tm)
         try:
             try:
                 site = connection.root()["Application"].unrestrictedTraverse(path)
