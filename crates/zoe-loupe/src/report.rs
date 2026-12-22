@@ -13,7 +13,8 @@
 //! The report of a range reads the transactions with the iterator of the
 //! source, through [`Requests`]: a store folder and a server give the same
 //! report for the same range. The live tail counts the same from the
-//! messages of the feed ([`Tail::report`](crate::Tail::report)).
+//! messages of the feed ([`Tail::report`](crate::Tail::report)), and a mark
+//! that is bytes too: the feed gives bytes as a JSON string.
 //!
 //! A transaction whose extension the source cannot read counts as a
 //! transaction without the mark, in [`WritesOnGet::unread`]. The two

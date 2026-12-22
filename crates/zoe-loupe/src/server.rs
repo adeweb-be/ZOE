@@ -362,9 +362,9 @@ impl Server {
             .map_err(|error| self.failure(error))
     }
 
-    /// Tell if the connection is read-only: the server refused a
-    /// read-write register, for a read-only client certificate or a
-    /// read-only store.
+    /// Tell if the connection is read-only: [`Settings::read_only`] asked
+    /// for it, or the server refused a read-write register, for a read-only
+    /// client certificate or a read-only store.
     pub fn read_only(&self) -> bool {
         self.connection.client.read_only()
     }
@@ -451,6 +451,9 @@ impl Server {
     /// `tid` has the undo id of `tid`. The server reads its log from the
     /// newest transaction back to the entry, so the call costs more for an
     /// older transaction.
+    ///
+    /// A key `id` of the extension of a transaction replaces the undo id in
+    /// its entry. The call does not find such a transaction.
     pub(crate) fn in_undo_log(&self, tid: Tid) -> Result<bool> {
         let specification = Value::Map(vec![(
             Value::from("id"),
@@ -796,7 +799,8 @@ fn unread_extension(args: &Value) -> Option<Tid> {
 
 /// The transaction iterator of a server. It reads each transaction with
 /// its function `next`. The drop of an iterator before its end removes it
-/// on the server.
+/// on the server. A record iterator that an error stops stays open on the
+/// server until the connection closes.
 struct ServerTransactions<'a, T> {
     server: &'a Server,
     /// The id of the iterator on the server, or `None` after its end.

@@ -932,6 +932,9 @@ fn stage_keys(
 /// Tell if the store of the server of `client` holds the marker of the
 /// reindex queue. A server that did not accept the extension `kv` holds
 /// none.
+///
+/// Another client can change the marker between this read and the commit.
+/// The commit then stages a key without the marker, or no key with it.
 async fn server_queued(client: &Client) -> std::result::Result<bool, ClientError> {
     if !client.extensions().iter().any(|name| name == KV) {
         return Ok(false);
