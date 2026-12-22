@@ -28,6 +28,7 @@ use zoe_core::{Oid, Store, Tid};
 use zoe_server::conflicts::{ConflictLog, Listed, Raised, Record, Side, Snapshot, Taken, Written};
 
 use super::SharedTxn;
+use crate::logs;
 
 /// What a transaction keeps for the record of its conflict.
 pub(super) struct Notes {
@@ -171,9 +172,7 @@ pub(super) fn warn(py: Python<'_>, warning: Option<String>) {
     let Some(message) = warning else {
         return;
     };
-    let logged = py
-        .import("logging")
-        .and_then(|logging| logging.call_method1("getLogger", ("zoe.storage",)))
+    let logged = logs::get_logger(py, "zoe.storage")
         .and_then(|logger| logger.call_method1("warning", (message,)));
     if let Err(error) = logged {
         error.write_unraisable(py, None);

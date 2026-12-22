@@ -11,6 +11,7 @@ use pyo3::types::{PyDict, PyInt};
 use zoe_vectors::{Embedder, Provider, Refused, Role, Settings};
 
 use crate::errors;
+use crate::logs;
 
 /// The keyword arguments of a provider, as `zoe.Storage` takes them.
 pub(super) struct Args<'py> {
@@ -109,14 +110,11 @@ impl Args<'_> {
                 Refused::Key(text) => PyValueError::new_err(text),
                 Refused::Remote(text) | Refused::Open(text) => errors::storage_failure(py, text),
             })?;
-        if let Some(embedder) = &embedder {
-            let logger = py
-                .import("logging")
-                .and_then(|logging| logging.call_method1("getLogger", ("zoe.storage",)));
-            if let Ok(logger) = logger {
-                let level = if embedder.warns() { "warning" } else { "info" };
-                let _ = logger.call_method1(level, ("%s", embedder.start_line()));
-            }
+        if let Some(embedder) = &embedder
+            && let Ok(logger) = logs::get_logger(py, "zoe.storage")
+        {
+            let level = if embedder.warns() { "warning" } else { "info" };
+            let _ = logger.call_method1(level, ("%s", embedder.start_line()));
         }
         Ok(embedder)
     }

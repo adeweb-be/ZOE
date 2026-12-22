@@ -10,6 +10,7 @@ use pyo3::types::PyBytes;
 use zoe_core::Tid;
 
 use crate::errors::{p64, u64_of};
+use crate::logs;
 
 /// The reply of `outbox_read`: the tid, the index and the payload of each
 /// message, with the tid and the payload as bytes.
@@ -56,10 +57,7 @@ pub(crate) fn read<'py>(py: Python<'py>, messages: Vec<(Tid, u32, Vec<u8>)>) -> 
 /// Log the warning `message` under the logger `zoe.storage`. A failed log
 /// is ignored: the line is for the operator only.
 fn warn(py: Python<'_>, message: &str, args: (&str, &str, &str)) {
-    let logger = py
-        .import("logging")
-        .and_then(|logging| logging.call_method1("getLogger", ("zoe.storage",)));
-    if let Ok(logger) = logger {
+    if let Ok(logger) = logs::get_logger(py, "zoe.storage") {
         let _ = logger.call_method1("warning", (message, args.0, args.1, args.2));
     }
 }

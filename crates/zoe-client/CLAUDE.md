@@ -4,7 +4,7 @@ A Rust client for the ZEO protocol, with the ZOE extensions. `zoe.zeo.ClientStor
 
 ## Layout
 
-- `src/lib.rs`: the exports, and `lock`, the lock of a mutex that a panic poisoned, which `zoe-py` uses too.
+- `src/lib.rs`: the exports.
 - `src/client/`: `mod.rs` holds `Client`, `Options` and `Invalidations`, and the open on several endpoints (`Client::open_first`); `connection.rs` the state of a connection, its calls and its three tasks (reader, writer, heartbeat); `transaction.rs` `Transaction`, `Voted` and `Listed`.
 - `src/pool/`: several transactions at once on a pool of connections, with one listener and one dispatcher (ADR 0036). `mod.rs` holds `Pool`, `Delivery`, `Event`, `Reconnect` and `Verification`, the state of the pool and the lease of a connection; `transaction.rs` `PoolTransaction`, `Finished`, `Turn` and `PoolIntents`; `dispatch.rs` the dispatcher and the loss of the listener; `reconnect.rs` the reconnect, the verification of the cache and the upgrade; `references.rs` the prefetch of the references of a record, with `PREFETCH_REFERENCES` and `PREFETCH_SCAN_LIMIT`; `join.rs` the loads in flight and their join.
 - `src/cache.rs`: `Cache` and `CacheCounts`, the client cache in the layout of ADR 0034: stage 1, one anonymous mapping (`Cache::new`), and stage 2, a file that one process maps (`Cache::open`, in `src/cache/file.rs`). `src/cache/mapping.rs` holds the mapping. `src/cache/tests.rs` holds its unit tests.
