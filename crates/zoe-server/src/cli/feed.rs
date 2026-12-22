@@ -4,7 +4,7 @@
 //! The command sends `GET /feed` to the admin port of the server, and
 //! prints each message of the stream on a line of stdout, byte for byte as
 //! the server sent it. It flushes stdout after each line, and prints no
-//! empty line. When the stream ends, or no byte comes for `QUIET`, it
+//! empty line. When the stream ends, or no byte comes for 60 seconds, it
 //! connects again from the tid of the last line that it printed. It waits
 //! `FIRST_WAIT` before it connects again, and doubles the wait after each
 //! connect that fails or gets 503, up to `LONGEST_WAIT`. A message resets
@@ -16,11 +16,11 @@
 //! the tid of the last line that it printed with
 //! `POST /admin/acknowledge`, at most once a second (`ACK_EVERY`) and at
 //! the end of each stream. An acknowledgement that the server refuses
-//! with 400, 404 or 410 ends the command with 1. One that does not
+//! with 400, 403, 404 or 410 ends the command with 1. One that does not
 //! connect is sent again with the next one.
 //!
-//! A reply 400, 404 or 410 ends the command with 1, and its message names
-//! the error and its keys. A reader that closes stdout ends the command
+//! A reply 400, 403, 404 or 410 ends the command with 1, and its message
+//! names the error and its keys. A reader that closes stdout ends the command
 //! with 0.
 //!
 //! The console script of the wheel has no feed: its extension is built
@@ -103,11 +103,11 @@ pub(super) fn run(_args: &FeedArgs, _out: &mut dyn std::io::Write) -> Result<(),
 
 #[cfg(feature = "serve")]
 pub(super) mod client {
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::{TcpStream, ToSocketAddrs};
+    use std::io::Write;
     use std::time::{Duration, Instant};
 
     use serde_json::Value as Json;
+    use zoe_client::admin::{Connection, HEAD_WAIT, Lines, Request, form_encode};
     use zoe_core::Tid;
 
     use super::super::Failure;
@@ -118,23 +118,11 @@ pub(super) mod client {
     /// while a stream runs.
     const ACK_EVERY: Duration = Duration::from_secs(1);
 
-    /// The longest time without a byte of the stream. Then the command
-    /// connects again. The server sends an empty line after 15 seconds
-    /// without a line.
-    const QUIET: Duration = Duration::from_secs(60);
-
     /// The wait before a connect after the first one.
     const FIRST_WAIT: Duration = Duration::from_secs(1);
 
     /// The longest wait before a connect.
     const LONGEST_WAIT: Duration = Duration::from_secs(30);
-
-    /// The longest time of a connect, and of the read of the head of a
-    /// reply.
-    const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-
-    /// The longest head of a reply that the command reads, in bytes.
-    const MAX_HEAD: u64 = 64 * 1024;
 
     /// What one connect gives.
     enum Connect {
@@ -171,8 +159,8 @@ pub(super) mod client {
             }
         }
 
-        /// Acknowledge `tid`. A refusal 400, 404 or 410 fails; any other
-        /// failure leaves the tid for the next call.
+        /// Acknowledge `tid`. A final refusal fails; any other failure
+        /// leaves the tid for the next call.
         fn send(&mut self, admin: &str, tid: Tid) -> Result<(), Failure> {
             self.sent = Some(Instant::now());
             match send(admin, "POST", &format!("{}&tid={}", self.path, tid.repr())) {
@@ -180,7 +168,9 @@ pub(super) mod client {
                     self.acked = Some(tid);
                     Ok(())
                 }
-                Called::Refused(400 | 404 | 410, message) => Err(Failure::Message(message)),
+                Called::Refused(status, message) if is_final(status) => {
+                    Err(Failure::Message(message))
+                }
                 Called::Refused(..) | Called::Failed(_) => Ok(()),
             }
         }
@@ -193,8 +183,8 @@ pub(super) mod client {
         let mut acks = args.consumer.as_deref().map(|consumer| Acks {
             path: format!(
                 "/admin/acknowledge?storage={}&consumer={}",
-                encode(&args.storage_name),
-                encode(consumer)
+                form_encode(&args.storage_name),
+                form_encode(consumer)
             ),
             acked: None,
             sent: None,
@@ -223,27 +213,63 @@ pub(super) mod client {
 
     /// Return the query of the feed of `storage` after `after`.
     fn query(storage: &str, after: Tid) -> String {
-        format!("storage={}&from={}", encode(storage), after.repr())
+        format!("storage={}&from={}", form_encode(storage), after.repr())
     }
 
     /// Return the query of the feed of `storage` after the position of the
     /// named consumer `consumer`.
     fn consumer_query(storage: &str, consumer: &str) -> String {
-        format!("storage={}&consumer={}", encode(storage), encode(consumer))
+        format!(
+            "storage={}&consumer={}",
+            form_encode(storage),
+            form_encode(consumer)
+        )
     }
 
-    /// Return `value` in the form encoding of a query: each byte other
-    /// than a letter, a digit, `-`, `.`, `_` and `~` as `%XX`.
-    pub(in crate::cli) fn encode(value: &str) -> String {
-        let mut text = String::new();
-        for byte in value.bytes() {
-            if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
-                text.push(char::from(byte));
-            } else {
-                text.push_str(&format!("%{byte:02X}"));
+    /// Tell if a reply with `status` refuses the request for good: a bad
+    /// request, a request that the port forbids, an unknown storage or
+    /// consumer, or a position that a pack removed. The same request gets
+    /// the same reply again.
+    fn is_final(status: u16) -> bool {
+        matches!(status, 400 | 403 | 404 | 410)
+    }
+
+    /// What a request for `/feed` gives.
+    enum Asked {
+        /// The last tid that the hub published when the stream started,
+        /// and the lines of the stream.
+        Lines(Option<Tid>, Lines),
+        /// The server refused the request with this status: the message
+        /// of the refusal.
+        Refused(u16, String),
+        /// The connect failed, the head did not come whole, or the server
+        /// is busy, starting or stopping.
+        Failed,
+    }
+
+    /// Ask `admin` for the feed of `query`.
+    fn ask(admin: &str, query: &str) -> Asked {
+        let request = Request {
+            method: "GET",
+            target: &format!("/feed?{query}"),
+            host: admin,
+            wait: Some(HEAD_WAIT),
+        };
+        let sent = Connection::open(admin).and_then(|connection| connection.send(&request));
+        let Ok(reply) = sent else {
+            return Asked::Failed;
+        };
+        match reply.status {
+            200 => {
+                let last = reply.header("Zoe-Last-Tid").and_then(Tid::parse);
+                match reply.lines() {
+                    Ok(lines) => Asked::Lines(last, lines),
+                    Err(_) => Asked::Failed,
+                }
             }
+            status if is_final(status) => Asked::Refused(status, refusal(status, &reply.refusal())),
+            _ => Asked::Failed,
         }
-        text
     }
 
     /// Connect once, and print the lines of the stream until it ends. Move
@@ -262,48 +288,25 @@ pub(super) mod client {
             (None, Some(after)) => query(&args.storage_name, after),
             (None, None) => return Err(Failure::Message("--after is necessary".to_owned())),
         };
-        let Some(mut stream) = open(&args.admin) else {
-            return Ok(Connect::Failed);
+        let mut lines = match ask(&args.admin, &query) {
+            Asked::Lines(_, lines) => lines,
+            Asked::Refused(_, message) => return Err(Failure::Message(message)),
+            Asked::Failed => return Ok(Connect::Failed),
         };
-        let request = format!(
-            "GET /feed?{query} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-            args.admin
-        );
-        if stream.write_all(request.as_bytes()).is_err() {
-            return Ok(Connect::Failed);
-        }
-        let mut reader = BufReader::new(stream);
-        let Some((status, _)) = read_head(&mut reader) else {
-            return Ok(Connect::Failed);
-        };
-        match status {
-            200 => {}
-            400 | 404 | 410 => return Err(Failure::Message(refusal(status, &mut reader))),
-            _ => return Ok(Connect::Failed),
-        }
-        if reader.get_ref().set_read_timeout(Some(QUIET)).is_err() {
-            return Ok(Connect::Failed);
-        }
         let mut messages = 0;
-        let mut line = Vec::new();
         loop {
-            line.clear();
-            match reader.read_until(b'\n', &mut line) {
-                Ok(_) if line.ends_with(b"\n") => {}
-                // The end of the stream, a line that the end cut, a time
-                // without a byte, or a failed read.
-                Ok(_) | Err(_) => return Ok(Connect::Ended(messages)),
-            }
-            if line == b"\n" {
-                continue;
-            }
-            let tid = tid_of(&line).ok_or_else(|| {
+            // The end of the stream, a line that the end cut, a time
+            // without a byte, or a failed read.
+            let Ok(Some(line)) = lines.next_line() else {
+                return Ok(Connect::Ended(messages));
+            };
+            let tid = tid_of(line).ok_or_else(|| {
                 Failure::Message(format!(
                     "the server sent a line that is not a message: {}",
-                    String::from_utf8_lossy(&line).trim_end()
+                    String::from_utf8_lossy(line).trim_end()
                 ))
             })?;
-            out.write_all(&line)?;
+            out.write_all(line)?;
             out.flush()?;
             *after = Some(tid);
             messages += 1;
@@ -313,50 +316,11 @@ pub(super) mod client {
         }
     }
 
-    /// Connect to the first address of `admin` that takes the connect.
-    pub(in crate::cli) fn open(admin: &str) -> Option<TcpStream> {
-        let addresses = admin.to_socket_addrs().ok()?;
-        for address in addresses {
-            if let Ok(stream) = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
-                stream.set_read_timeout(Some(CONNECT_TIMEOUT)).ok()?;
-                stream.set_write_timeout(Some(CONNECT_TIMEOUT)).ok()?;
-                return Some(stream);
-            }
-        }
-        None
-    }
-
-    /// Read the head of a reply. Return its status and the tid of its
-    /// header `Zoe-Last-Tid`, or `None` when the head does not come whole.
-    fn read_head(reader: &mut BufReader<TcpStream>) -> Option<(u16, Option<Tid>)> {
-        let mut head = reader.by_ref().take(MAX_HEAD);
-        let mut line = String::new();
-        head.read_line(&mut line).ok()?;
-        let status = line.split(' ').nth(1)?.parse().ok()?;
-        let mut last = None;
-        loop {
-            line.clear();
-            if head.read_line(&mut line).ok()? == 0 {
-                return None;
-            }
-            let line = line.trim_end();
-            if line.is_empty() {
-                return Some((status, last));
-            }
-            if let Some((name, value)) = line.split_once(':')
-                && name.eq_ignore_ascii_case("zoe-last-tid")
-            {
-                last = Tid::parse(value.trim());
-            }
-        }
-    }
-
     /// A stream of the feed that the server started.
     pub(in crate::cli) struct Stream {
         /// The last tid that the hub published when the stream started.
         pub(in crate::cli) last: Tid,
-        reader: BufReader<TcpStream>,
-        line: Vec<u8>,
+        lines: Lines,
     }
 
     /// What a request for a stream gives.
@@ -373,68 +337,38 @@ pub(super) mod client {
 
     /// Ask `admin` for the feed of `storage` after `after`.
     pub(in crate::cli) fn stream(admin: &str, storage: &str, after: Tid) -> Opened {
-        let Some(mut stream) = open(admin) else {
-            return Opened::Failed;
-        };
-        let request = format!(
-            "GET /feed?{} HTTP/1.1\r\nHost: {admin}\r\nConnection: close\r\n\r\n",
-            query(storage, after)
-        );
-        if stream.write_all(request.as_bytes()).is_err() {
-            return Opened::Failed;
-        }
-        let mut reader = BufReader::new(stream);
-        match read_head(&mut reader) {
-            Some((200, Some(last))) if reader.get_ref().set_read_timeout(Some(QUIET)).is_ok() => {
-                Opened::Stream(Stream {
-                    last,
-                    reader,
-                    line: Vec::new(),
-                })
-            }
-            Some((status @ (400 | 404 | 410), _)) => {
-                Opened::Refused(status, refusal(status, &mut reader))
-            }
-            _ => Opened::Failed,
+        match ask(admin, &query(storage, after)) {
+            Asked::Lines(Some(last), lines) => Opened::Stream(Stream { last, lines }),
+            Asked::Refused(status, message) => Opened::Refused(status, message),
+            Asked::Lines(None, _) | Asked::Failed => Opened::Failed,
         }
     }
 
     impl Stream {
         /// Return the next message of the stream with its tid, after the
         /// heartbeats. Return `None` at the end of the stream, after a line
-        /// that the end cut, after `QUIET` without a byte and after a failed
+        /// that the end cut, after a time without a byte and after a failed
         /// read. A line that is not a message is an error.
         pub(in crate::cli) fn next(&mut self) -> Option<Result<(Tid, String), String>> {
-            loop {
-                self.line.clear();
-                match self.reader.read_until(b'\n', &mut self.line) {
-                    Ok(_) if self.line.ends_with(b"\n") => {}
-                    Ok(_) | Err(_) => return None,
-                }
-                if self.line == b"\n" {
-                    continue;
-                }
-                let text = String::from_utf8_lossy(&self.line).into_owned();
-                return Some(match tid_of(&self.line) {
-                    Some(tid) => Ok((tid, text)),
-                    None => Err(format!(
-                        "the server sent a line that is not a message: {}",
-                        text.trim_end()
-                    )),
-                });
-            }
+            let line = self.lines.next_line().ok()??;
+            let text = String::from_utf8_lossy(line).into_owned();
+            Some(match tid_of(line) {
+                Some(tid) => Ok((tid, text)),
+                None => Err(format!(
+                    "the server sent a line that is not a message: {}",
+                    text.trim_end()
+                )),
+            })
         }
     }
 
     /// Return the message of a refusal with `status`: its error, its
     /// message and its other keys, from the JSON object of its body.
-    fn refusal(status: u16, reader: &mut BufReader<TcpStream>) -> String {
-        let mut body = Vec::new();
-        let _ = reader.by_ref().take(MAX_HEAD).read_to_end(&mut body);
-        let Ok(Json::Object(object)) = serde_json::from_slice::<Json>(&body) else {
+    fn refusal(status: u16, body: &[u8]) -> String {
+        let Ok(Json::Object(object)) = serde_json::from_slice::<Json>(body) else {
             return format!(
                 "the server refused the feed with {status}: {}",
-                String::from_utf8_lossy(&body).trim_end()
+                String::from_utf8_lossy(body).trim_end()
             );
         };
         let text = |key: &str| match object.get(key) {

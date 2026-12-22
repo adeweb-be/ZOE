@@ -22,11 +22,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use serde::Serialize;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zoe_client::{Client, Error as ClientError, Options, Tokio};
 use zoe_core::{Oid, Tid};
 
 use crate::Error;
+use crate::catalog::server::scrape;
 use crate::load::Report;
 use crate::machine::Run;
 
@@ -281,19 +281,7 @@ async fn write(client: &Client, oid: Oid, settings: &HotSettings) -> Result<Tall
 
 /// Read the counters of the report from `GET /metrics` of `admin`.
 async fn counters(admin: SocketAddr) -> Result<Counters, Error> {
-    let mut stream = tokio::net::TcpStream::connect(admin)
-        .await
-        .map_err(ClientError::Io)?;
-    let request = format!("GET /metrics HTTP/1.0\r\nHost: {admin}\r\n\r\n");
-    stream
-        .write_all(request.as_bytes())
-        .await
-        .map_err(ClientError::Io)?;
-    let mut text = String::new();
-    stream
-        .read_to_string(&mut text)
-        .await
-        .map_err(ClientError::Io)?;
+    let text = scrape(admin).await.map_err(ClientError::Io)?;
     // The first storage of the server is the one of the run.
     let sample = |name: &str| {
         text.lines()

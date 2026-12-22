@@ -60,6 +60,16 @@
 //! pass it stops the index at its tid: it drops its cap, and its queries
 //! take the texts after its tid from the store.
 //!
+//! A load of the index of the first model of a policy that would pass it
+//! first evicts the indexes of the other models of the catalog: each one
+//! drops its vectors and its cap, and its queries fail with `unavailable`.
+//! A search that found such an index before scores the live vectors of the
+//! store, as for a dropped index. An evicted index has no next try and does
+//! not step, so two indexes never evict each other in turn. It loads again
+//! after a commit that changes the order of the models of the policy, after
+//! a change of the provider, in the memory that is left then, and at the
+//! next start.
+//!
 //! **A failure and a panic.** The thread does the work on each index under
 //! a guard, so a failure or a panic stops one index and not the others. An
 //! index that a call or a read stops keeps its tid and its answers, and
@@ -125,15 +135,15 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use roaring::RoaringBitmap;
+use zoe_core::worker::{Next, Retry, Signal, Work, Worker};
 use zoe_core::{Consumer, ConsumerState, Flavour, Oid, PackCap, Store, TextChange, Tid, ZoeError};
 
 use super::external::{External, Externals, Labels, LabelsOf, Relabelled, TokensOf};
-use super::retry::Retry;
 use super::{Hints, Hit, IndexError, Prefilter, Text, VectorIndex, Want};
 use super::{key, live, normalize, order};
 use crate::builtin::file::{self, Refused};
@@ -149,9 +159,6 @@ const STEP_RIDS: usize = 10_000;
 
 /// The most replaced rids that a query scores. Past it, `lag`.
 pub const MAX_REPLACED: usize = 10_000;
-
-/// The longest sleep of the thread.
-const TICK: Duration = Duration::from_secs(1);
 
 /// The keys of one scan of the deltas.
 const SCAN: usize = 1_024;
@@ -212,6 +219,8 @@ pub struct HolderHooks {
     /// In a step of an index, after its upserts and its deletes, before the
     /// index takes its new tid.
     pub before_advance: Option<Fails>,
+    /// In a search, after it found its index and before it reads it.
+    pub before_search: Option<Hook>,
 }
 
 /// The settings of a holder: the keys `vector-memory`, `vector-graph-rows`
@@ -456,9 +465,9 @@ struct Life {
     /// The fingerprint of the provider of the vectors of the index. `None`
     /// when no row of the follower told it before the load.
     provider: Option<u32>,
-    /// True after a put of another provider, and after a failure or a panic
-    /// that made the thread empty the index: the index holds no vector
-    /// until it loads again from the store.
+    /// True after a put of another provider, after an eviction, and after a
+    /// failure or a panic that made the thread empty the index: the index
+    /// holds no vector until it loads again from the store.
     dropped: bool,
 }
 
@@ -561,9 +570,6 @@ impl Entry {
 }
 
 struct Inner {
-    target: u64,
-    stop: bool,
-    dirty: bool,
     /// True after the first read of the policies.
     loaded: bool,
     generation: Option<u64>,
@@ -577,9 +583,12 @@ struct Inner {
 
 struct Shared {
     inner: Mutex<Inner>,
-    changed: Condvar,
+    /// The signals of the thread. A publication tells of a new state of an
+    /// index.
+    signal: Signal,
     open: Opener,
     config: HolderConfig,
+    /// The end of the builds of the graphs.
     cancel: AtomicBool,
 }
 
@@ -587,16 +596,13 @@ impl Shared {
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
-
-    fn notify(&self) {
-        self.changed.notify_all();
-    }
 }
 
 /// The vector indexes of one store, and their thread.
 pub struct Holder {
     shared: Arc<Shared>,
-    thread: Mutex<Option<JoinHandle<()>>>,
+    /// `None` for an encrypted store, and when the thread did not start.
+    worker: Option<Worker>,
 }
 
 impl Holder {
@@ -607,9 +613,6 @@ impl Holder {
         let encrypted = open().is_some_and(|s| s.store().is_encrypted());
         let shared = Arc::new(Shared {
             inner: Mutex::new(Inner {
-                target: published,
-                stop: false,
-                dirty: true,
                 loaded: encrypted,
                 generation: None,
                 policies: BTreeMap::new(),
@@ -618,43 +621,36 @@ impl Holder {
                 published: VecDeque::new(),
                 builds: Vec::new(),
             }),
-            changed: Condvar::new(),
+            signal: Signal::new(published),
             open,
             config,
             cancel: AtomicBool::new(false),
         });
-        let thread = if encrypted {
-            None
-        } else {
-            let worker = Arc::clone(&shared);
-            let thread = thread::Builder::new()
-                .name("zoe-vectors".to_owned())
-                .spawn(move || run(&worker))
-                .ok();
-            if thread.is_none() {
+        let mut worker = None;
+        if !encrypted {
+            let passes = Passes {
+                shared: Arc::clone(&shared),
+                last_step: None,
+            };
+            worker = Worker::start("zoe-vectors", &shared.signal, passes);
+            if worker.is_none() {
                 tracing::warn!("the thread of the vector indexes did not start");
                 shared.lock().loaded = true;
             }
-            thread
-        };
-        Holder {
-            shared,
-            thread: Mutex::new(thread),
         }
+        Holder { shared, worker }
     }
 
     /// Hand the commit `tid` to the thread, after its publication. It
     /// never waits for an index.
     pub fn committed(&self, tid: u64) {
         let mut inner = self.shared.lock();
-        inner.target = inner.target.max(tid);
         inner.published.push_back(tid);
         if inner.published.len() > 100_000 {
             inner.published.pop_front();
         }
-        inner.dirty = true;
         drop(inner);
-        self.shared.notify();
+        self.shared.signal.committed(tid);
     }
 
     /// Hand a put of the follower of the vectors to the thread. It never
@@ -665,9 +661,8 @@ impl Holder {
         if inner.handed.len() > 1_000_000 {
             inner.handed.pop_front();
         }
-        inner.dirty = true;
         drop(inner);
-        self.shared.notify();
+        self.shared.signal.wake();
     }
 
     /// The state of the index `id`, or `None` when the holder has none.
@@ -726,18 +721,16 @@ impl Holder {
     pub fn wait_for(&self, timeout: Duration, test: impl Fn(&[IndexCounts]) -> bool) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
-            if test(&self.counts()) {
+            // Some counts change with no publication, as at the end of a
+            // build.
+            let until = deadline.min(Instant::now() + Duration::from_millis(20));
+            let held = || test(&self.counts()).then_some(());
+            if self.shared.signal.wait(until, held).is_some() {
                 return true;
             }
-            let now = Instant::now();
-            if now >= deadline {
+            if until == deadline {
                 return false;
             }
-            let inner = self.shared.lock();
-            let _ = self
-                .shared
-                .changed
-                .wait_timeout(inner, (deadline - now).min(Duration::from_millis(20)));
         }
     }
 
@@ -780,6 +773,9 @@ impl Holder {
             ));
         }
         let entry = self.entry_for(q)?;
+        if let Some(hook) = &shared.config.hooks.before_search {
+            hook(&entry.id);
+        }
         let watermark = store.pack_watermark().map_err(unavailable)?.0;
         if watermark > 0 && q.before <= watermark {
             return Err(SearchError::Packed(format!(
@@ -916,77 +912,63 @@ impl Holder {
     /// The index of a query, after a wait of at most `catalog-wait` for its
     /// load.
     fn entry_for(&self, q: &Query<'_>) -> Result<Arc<Entry>, SearchError> {
+        let find = || self.find(q).transpose();
         let deadline = Instant::now() + self.shared.config.wait;
-        let mut inner = self.shared.lock();
-        loop {
-            if inner.loaded {
-                let Some(policy) = inner.policies.get(&q.catalog) else {
-                    return Err(SearchError::Unavailable(format!(
-                        "the catalog {:#x} has no policy of vectors",
-                        q.catalog
-                    )));
-                };
-                let id = IndexId {
-                    catalog: q.catalog,
-                    index: q
-                        .index
-                        .or(policy.indexes.first().map(String::as_str))
-                        .unwrap_or_default()
-                        .to_owned(),
-                    model: q.model.unwrap_or(&policy.models[0]).to_owned(),
-                };
-                let Some(entry) = inner.entries.get(&id).cloned() else {
-                    return Err(SearchError::Unavailable(format!(
-                        "no vector index of {} for the model {}",
-                        id.index, id.model
-                    )));
-                };
-                let state = entry.life().state.clone();
-                match state {
-                    IndexState::Ready => return Ok(entry),
-                    IndexState::Unavailable(why) => return Err(SearchError::Unavailable(why)),
-                    IndexState::Loading => {}
-                }
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(SearchError::Unavailable(
-                    "the vector index loads past catalog-wait".to_owned(),
-                ));
-            }
-            inner = self
-                .shared
-                .changed
-                .wait_timeout(inner, deadline - now)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+        self.shared.signal.wait(deadline, find).unwrap_or_else(|| {
+            Err(SearchError::Unavailable(
+                "the vector index loads past catalog-wait".to_owned(),
+            ))
+        })
+    }
+
+    /// The index of a query, or `None` while it loads.
+    fn find(&self, q: &Query<'_>) -> Result<Option<Arc<Entry>>, SearchError> {
+        let inner = self.shared.lock();
+        if !inner.loaded {
+            return Ok(None);
+        }
+        let Some(policy) = inner.policies.get(&q.catalog) else {
+            return Err(SearchError::Unavailable(format!(
+                "the catalog {:#x} has no policy of vectors",
+                q.catalog
+            )));
+        };
+        let id = IndexId {
+            catalog: q.catalog,
+            index: q
+                .index
+                .or(policy.indexes.first().map(String::as_str))
+                .unwrap_or_default()
+                .to_owned(),
+            model: q.model.unwrap_or(&policy.models[0]).to_owned(),
+        };
+        let Some(entry) = inner.entries.get(&id).cloned() else {
+            return Err(SearchError::Unavailable(format!(
+                "no vector index of {} for the model {}",
+                id.index, id.model
+            )));
+        };
+        let state = entry.life().state.clone();
+        match state {
+            IndexState::Ready => Ok(Some(entry)),
+            IndexState::Unavailable(why) => Err(SearchError::Unavailable(why)),
+            IndexState::Loading => Ok(None),
         }
     }
 
     /// Tell the thread and the builds to stop, and do not wait for them.
     pub fn signal_stop(&self) {
-        let mut inner = self.shared.lock();
-        inner.stop = true;
-        drop(inner);
+        if let Some(worker) = &self.worker {
+            worker.signal_stop();
+        }
         self.shared.cancel.store(true, Ordering::Relaxed);
-        self.shared.notify();
     }
 
     /// Stop the thread and the builds and wait for them. The thread writes
     /// the file of each index first.
     pub fn stop(&self) {
-        {
-            let mut inner = self.shared.lock();
-            inner.stop = true;
-        }
-        self.shared.notify();
-        let thread = self
-            .thread
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(thread) = thread {
-            let _ = thread.join();
+        if let Some(worker) = &self.worker {
+            worker.stop();
         }
         self.shared.cancel.store(true, Ordering::Relaxed);
         let builds = std::mem::take(&mut self.shared.lock().builds);
@@ -1100,76 +1082,42 @@ fn text_of(rid: i32, tid: u64, vectors: Vec<(u32, u32, Vec<f32>)>) -> Text {
     }
 }
 
-fn run(shared: &Arc<Shared>) {
-    let mut last_step: Option<Instant> = None;
-    let mut pause = Retry::default();
-    loop {
-        let rest = pause.rest(Instant::now());
-        let (target, stop) = {
-            let mut inner = shared.lock();
-            if !rest.is_zero() {
-                // After a pass that panicked, no commit wakes the thread
-                // before its next try.
-                inner = shared
-                    .changed
-                    .wait_timeout_while(inner, rest, |i| !i.stop)
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0;
-            } else if !inner.dirty && !inner.stop {
-                inner = shared
-                    .changed
-                    .wait_timeout(inner, TICK)
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0;
-            }
-            inner.dirty = false;
-            (inner.target, inner.stop)
-        };
-        let started = Instant::now();
-        match catch_unwind(AssertUnwindSafe(|| {
-            pass(shared, target, stop, &mut last_step)
-        })) {
-            Ok(()) => pause = Retry::default(),
-            Err(_) => stop_all(shared, &mut pause, started.elapsed()),
-        }
-        if stop {
-            break;
+/// The work of the thread.
+struct Passes {
+    shared: Arc<Shared>,
+    last_step: Option<Instant>,
+}
+
+impl Work for Passes {
+    fn pass(&mut self, target: u64) -> Next {
+        pass(&self.shared, target, &mut self.last_step)
+    }
+
+    fn last(&mut self) {
+        if let Some(held) = (self.shared.open)() {
+            save_all(&self.shared, held.store(), true);
         }
     }
-    shared.notify();
+
+    fn panicked(&mut self, pause: &mut Retry, took: Duration) {
+        stop_all(&self.shared, pause, took);
+    }
 }
 
 /// One pass of the thread: the policies, the loads, the steps up to
-/// `target`, the puts of the follower and the files. With `stop` true, the
-/// pass only writes the files.
-fn pass(shared: &Arc<Shared>, target: u64, stop: bool, last_step: &mut Option<Instant>) {
+/// `target`, the puts of the follower and the files.
+fn pass(shared: &Arc<Shared>, target: u64, last_step: &mut Option<Instant>) -> Next {
     let Some(held) = (shared.open)() else {
-        return;
+        return Next::Commit;
     };
     let store = held.store();
-    if stop {
-        save_all(shared, store, true);
-        return;
-    }
     read_policies(shared, store);
     wake(shared, store, target);
     load_entries(shared, store, target);
     if let Some(at) = *last_step
         && at.elapsed() < STEP_EVERY
     {
-        let rest = STEP_EVERY.saturating_sub(at.elapsed());
-        // Keep one guard: a second lock of `inner` in this thread
-        // never returns.
-        let mut inner = shared.lock();
-        if !inner.stop {
-            inner = shared
-                .changed
-                .wait_timeout(inner, rest)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
-        inner.dirty = true;
-        return;
+        return Next::By(at + STEP_EVERY);
     }
     let entries: Vec<Arc<Entry>> = shared.lock().entries.values().cloned().collect();
     let mut more = false;
@@ -1194,9 +1142,10 @@ fn pass(shared: &Arc<Shared>, target: u64, stop: bool, last_step: &mut Option<In
     save_all(shared, store, false);
     shared.lock().loaded = true;
     if more {
-        shared.lock().dirty = true;
+        Next::By(Instant::now())
+    } else {
+        Next::Commit
     }
-    shared.notify();
 }
 
 /// Do `work` on the index of `entry`, and give its result. A panic stops
@@ -1272,7 +1221,6 @@ fn stop_all(shared: &Shared, pause: &mut Retry, took: Duration) {
             life.retry.fail(now, took);
         }
     }
-    shared.notify();
 }
 
 /// The words of a log line on the wait before the next try.
@@ -1528,11 +1476,11 @@ fn load_entries(shared: &Arc<Shared>, store: &Store, target: u64) {
     }
     waiting.sort_by_key(|e| rank(e));
     for entry in waiting {
-        if shared.cancel.load(Ordering::Relaxed) || shared.lock().stop {
+        if shared.signal.stopping() {
             return;
         }
         guard(&entry, || load(shared, store, &entry, target));
-        shared.notify();
+        shared.signal.publish();
     }
 }
 
@@ -1650,9 +1598,14 @@ fn resume(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) {
     );
 }
 
-/// Drop the indexes of the other models of the catalog of `entry`, whose
-/// model answers the queries, to free their memory. Tell if it dropped
+/// Evict the indexes of the other models of the catalog of `entry`, whose
+/// model answers the queries, to free their memory. Tell if it evicted
 /// one.
+///
+/// A search holds the pair of its index while it reads the vectors, so they
+/// go after it ends. A search that takes the pair later finds the mark
+/// `dropped`, and scores the live vectors of the store. The file of an
+/// evicted index stays, for the next start.
 fn evict(shared: &Shared, entry: &Entry) -> bool {
     let others: Vec<Arc<Entry>> = shared
         .lock()
@@ -1661,24 +1614,32 @@ fn evict(shared: &Shared, entry: &Entry) -> bool {
         .filter(|e| e.id.catalog == entry.id.catalog && e.id.model != entry.id.model)
         .cloned()
         .collect();
-    let mut dropped = false;
+    let mut evicted = false;
     for other in others {
-        if rank(&other).0 == 0 || other.index.bytes() == 0 {
+        let Some(index) = other.index.builtin() else {
+            continue;
+        };
+        if rank(&other).0 == 0 || index.bytes() == 0 {
             continue;
         }
-        if let Some(index) = other.index.builtin() {
-            let _ = index.rebuild(&mut std::iter::empty(), 0, 0);
+        let _pair = other.pair.write().unwrap_or_else(PoisonError::into_inner);
+        {
+            let mut life = other.life();
+            life.state = IndexState::Unavailable(
+                "vector-memory holds the index of the model that answers the queries".to_owned(),
+            );
+            life.stopped = None;
+            life.cap = None;
+            life.pending.clear();
+            life.save_due = false;
+            // A new try would take the memory again.
+            life.retry = Retry::default();
+            life.dropped = true;
         }
-        let mut life = other.life();
-        life.state = IndexState::Unavailable(
-            "vector-memory holds the index of the model that answers the queries".to_owned(),
-        );
-        life.cap = None;
-        life.pending.clear();
-        life.retry = Retry::default();
-        dropped = true;
+        let _ = index.rebuild(&mut std::iter::empty(), 0, 0);
+        evicted = true;
     }
-    dropped
+    evicted
 }
 
 /// The path of the file of `id` in the store directory of the holder.
@@ -1779,7 +1740,7 @@ fn open(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> Resu
         }
     };
     let mut loaded = None;
-    // A dropped index holds vectors of another provider in its file.
+    // The file of a dropped index can hold vectors of another provider.
     if !dropped && let Some(path) = own_path(config, id) {
         match file::load(&path, accept(u64::MAX)) {
             Ok(found) => loaded = Some(found),
@@ -2582,14 +2543,7 @@ fn drop_index(shared: &Shared, entry: &Entry) {
              vectors of the store"
         );
     }
-    if entry.index.builtin().is_some()
-        && !shared.config.read_only
-        && let Some(path) = own_path(&shared.config, &entry.id)
-        && let Err(e) = std::fs::remove_file(&path)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::warn!(path = %path.display(), "the file of the vector index does not go: {e}");
-    }
+    remove_file(shared, entry);
     if let Err(e) = entry.index.get().rebuild(&mut std::iter::empty(), 0, 0) {
         tracing::warn!(
             catalog = format!("{:#x}", entry.id.catalog),
@@ -2597,6 +2551,19 @@ fn drop_index(shared: &Shared, entry: &Entry) {
             model = entry.id.model.as_str(),
             "the vector index does not drop its vectors in its backend: {e}"
         );
+    }
+}
+
+/// Remove the file of the index of `entry` in `builtin`, whose vectors can
+/// be of another provider.
+fn remove_file(shared: &Shared, entry: &Entry) {
+    if entry.index.builtin().is_some()
+        && !shared.config.read_only
+        && let Some(path) = own_path(&shared.config, &entry.id)
+        && let Err(e) = std::fs::remove_file(&path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(path = %path.display(), "the file of the vector index does not go: {e}");
     }
 }
 
@@ -2649,7 +2616,11 @@ fn follow_provider(
         "the pass of the follower ended, and the store holds the vectors of one provider: the \
          vector index loads again from the store"
     );
-    if !entry.life().dropped {
+    if entry.life().dropped {
+        // An eviction or a failure keeps the file, with the vectors of the
+        // provider that the index records.
+        remove_file(shared, entry);
+    } else {
         drop_index(shared, entry);
     }
     {
@@ -2847,8 +2818,7 @@ impl Drop for Building {
     fn drop(&mut self) {
         self.entry.life().reserved = 0;
         self.entry.building.store(false, Ordering::Relaxed);
-        self.shared.lock().dirty = true;
-        self.shared.notify();
+        self.shared.signal.wake();
     }
 }
 

@@ -1,20 +1,27 @@
 //! The helpers that the unit tests of the server share: a stop signal
-//! that never stops, a new directory that the test removes at its end, and
-//! two raw clients of the ZEO 6 msgpack protocol. The functions over a
+//! that never stops, a clock that the test moves, a new directory that the
+//! test removes at its end, and two raw clients of the ZEO 6 msgpack
+//! protocol. The functions over a
 //! `TcpStream` send a call with an id of their choice. `Client` numbers
 //! its calls and reads their replies.
 
+use std::future::Future;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::pin::{Pin, pin};
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use rmpv::Value;
-use zoe_core::{Oid, Tid};
+use tokio::sync::watch;
+use zoe_core::{Oid, Store, Tid};
 use zoe_wire::p64;
 
 use super::{PROTOCOL, Stopping, frame};
+use crate::runtime::{BoxFuture, Runtime, Tokio};
 
 /// The longest time that a raw client waits for the server.
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
@@ -22,6 +29,79 @@ pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
 /// Return a signal that never tells a stop: its sender is gone.
 pub(crate) fn never_stops() -> Stopping {
     Stopping::new().1
+}
+
+/// A runtime on tokio whose time moves only when the test moves it.
+#[derive(Clone)]
+pub(crate) struct Clock(Arc<watch::Sender<Duration>>);
+
+impl Clock {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(watch::channel(Duration::from_secs(1_000)).0))
+    }
+
+    pub(crate) fn advance(&self, by: Duration) {
+        self.0.send_modify(|now| *now += by);
+    }
+
+    /// Wait for the end of `future` while the time goes forward in steps of
+    /// `step`. Fail when it does not end within `TIMEOUT` of real time.
+    pub(crate) async fn pass<F: Future>(&self, step: Duration, future: F) -> F::Output {
+        let mut future = pin!(future);
+        let steps = async {
+            loop {
+                tokio::select! {
+                    biased;
+                    output = &mut future => return output,
+                    () = tokio::time::sleep(Duration::from_millis(10)) => self.advance(step),
+                }
+            }
+        };
+        tokio::time::timeout(TIMEOUT, steps)
+            .await
+            .expect("no end while the time goes forward")
+    }
+}
+
+impl Runtime for Clock {
+    fn spawn(&self, task: BoxFuture<()>) {
+        Tokio.spawn(task);
+    }
+
+    fn spawn_blocking(&self, work: Box<dyn FnOnce() + Send>) {
+        Tokio.spawn_blocking(work);
+    }
+
+    fn sleep(&self, duration: Duration) -> BoxFuture<()> {
+        let until = self.now() + duration;
+        let mut time = self.0.subscribe();
+        Box::pin(async move {
+            if time.wait_for(|now| *now >= until).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        })
+    }
+
+    fn now(&self) -> Duration {
+        *self.0.borrow()
+    }
+}
+
+/// Run `future` until it waits.
+pub(crate) fn poll<F: Future>(future: &mut Pin<&mut F>) -> Poll<F::Output> {
+    future
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+}
+
+/// Commit a blob that holds `bytes` for `oid`. Return its tid.
+pub(crate) fn commit_blob(store: &Store, oid: Oid, bytes: &[u8]) -> Tid {
+    let mut file = store.new_blob_file().unwrap();
+    file.write_all(bytes).unwrap();
+    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+    txn.store_blob(oid, Tid::ZERO, b"pickle", file).unwrap();
+    txn.vote().unwrap();
+    txn.finish().unwrap()
 }
 
 /// A path for one test, in the temporary directory. The drop removes the
