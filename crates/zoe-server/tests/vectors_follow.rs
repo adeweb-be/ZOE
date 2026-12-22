@@ -343,6 +343,10 @@ fn a_commit_gets_the_vectors_of_its_cut_under_the_key_of_its_delta() {
     let catalog = prepare(&path, &policy(STUB), None);
     let server = start(&path, stub(), None);
     let mut conn = client(&server);
+    // The first pass embeds the live texts at its start, so it must end
+    // before the edit.
+    let first = u64_of(&conn.call("lastTransaction", vec![]).unwrap());
+    followed(&server, catalog, STUB, first, None);
     let edit = text(1001, 1);
     let tid = commit(&mut conn, catalog, &[Op::Text(1001, &edit)]);
     followed(&server, catalog, STUB, tid, None);
