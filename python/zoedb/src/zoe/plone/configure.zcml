@@ -23,8 +23,9 @@
       />
 
   <!-- The backends that ZOE_PLONE_BACKENDS names: locking, indexing,
-       registry, catalog. They are opt-in. They install when the ZCML loads, so an
-       instance, its scripts and bin/instance run see the same backends. -->
+       registry, catalog, security, scales, versioning, reindex. They are
+       opt-in. They install when the ZCML loads, so an instance, its
+       scripts and bin/instance run see the same backends. -->
   <include
       package="z3c.zcmlhook"
       file="meta.zcml"

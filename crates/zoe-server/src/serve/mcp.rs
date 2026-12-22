@@ -52,6 +52,7 @@ use zoe_mcp::{Catalogs, Http, HttpSettings, Observer, OpenStorage, Pairs, Princi
 use zoe_vectors::Provider;
 
 use super::Error;
+use super::failures::AcceptFailures;
 use crate::feed::tail::Tails;
 use crate::protocol::Stopping;
 use crate::protocol::metrics::{Exported, Metrics};
@@ -207,6 +208,10 @@ impl Catalogs for Hosted {
             .map_err(|e| e.to_string())
     }
 
+    fn kv_generation(&self, name: &str) -> Result<Tid, String> {
+        self.store()?.kv_generation(name).map_err(|e| e.to_string())
+    }
+
     fn embed_question(&self, model: &str, text: &str) -> Option<Result<Vec<f32>, String>> {
         let embedder = self.0.embedder.as_deref()?;
         (embedder.model() == model).then(|| zoe_vectors::embed_query(embedder, text))
@@ -256,7 +261,8 @@ pub(super) fn http(
 /// clients of the listener until `stopping` tells that the server stops.
 /// Then end the sessions and the followers of `http` and drop the
 /// listener. With `tls`, each connection starts with the TLS handshake. At
-/// most `CONNECTIONS` connections are open at once.
+/// most `CONNECTIONS` connections are open at once. After an accept that
+/// fails, the loop waits (`AcceptFailures`), and a stop ends the wait.
 pub(super) async fn serve(
     listener: TcpListener,
     http: Arc<Http>,
@@ -265,6 +271,7 @@ pub(super) async fn serve(
 ) {
     http.follow();
     let places = Arc::new(Semaphore::new(CONNECTIONS));
+    let mut failures = AcceptFailures::new("mcp");
     loop {
         let place = tokio::select! {
             biased;
@@ -280,14 +287,16 @@ pub(super) async fn serve(
         };
         match accepted {
             Ok((stream, peer)) => {
+                failures.passed();
                 let _ = stream.set_nodelay(true);
                 let http = Arc::clone(&http);
                 tokio::spawn(connection(stream, peer, http, tls.clone(), place));
             }
-            Err(error) => {
-                tracing::warn!("MCP: accept failed: {error}");
-                tokio::task::yield_now().await;
-            }
+            Err(error) => tokio::select! {
+                biased;
+                () = stopping.wait() => break,
+                () = failures.failed(&error) => {}
+            },
         }
     }
     http.stop();

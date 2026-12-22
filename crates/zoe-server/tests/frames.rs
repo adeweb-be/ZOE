@@ -59,7 +59,9 @@ fn a_frame_nested_too_deep_closes_its_connection_and_the_server_stays_up() {
     let mut server = Server::path(&dir.join("store"));
     let mut other = server.client("1");
 
-    let mut conn = server.connect();
+    // A client that registered: the server takes a frame of this length
+    // from it.
+    let mut conn = server.client("1");
     let mut deep = vec![0x91; 100_000];
     deep.push(0xc0);
     conn.write_frame(&deep).unwrap();
@@ -176,7 +178,7 @@ fn a_frame_of_many_small_values_closes_its_connection_and_takes_little_memory() 
         arrays.extend_from_slice(&[0xc0; 15]);
     }
     for frame in [nils, arrays] {
-        let mut conn = server.connect();
+        let mut conn = server.client("1");
         conn.write_frame(&frame).unwrap();
         assert!(conn.closed_within(TIMEOUT));
     }

@@ -1,6 +1,6 @@
 # 0047. Queued indexing: a save writes its catalog operations to a durable namespace, and one indexer applies them
 
-Status: accepted. It adds an opt-in backend and a public Python API, `zoe.plone.indexing`, to `zoe.plone`. It changes no on-disk format, no wire protocol and no code of the core.
+Status: accepted. It adds an opt-in backend and a public Python API, `zoe.plone.indexing`, to `zoe.plone`. It changes no on-disk format, no wire protocol and no code of the core. Amended by ZOE-455: the rule of the security subtree ("Amendment (ZOE-455)").
 
 ## Context
 
@@ -37,14 +37,14 @@ The processor writes one key for each operation in `zoe.plone.indexing:<oid of t
 - Another `Exception` on a path: abort, add 1 to `failures` of its keys in a transaction of its own, and apply the batch without them. A key with 5 failures moves to `zoe.plone.indexing.failed:<oid>` with the error, and an ERROR event.
 - A `BaseException` that is not an `Exception`: abort and raise at once.
 - **Convergence.** The catalog equals a reindex from scratch when each change of an indexed value queued an operation, as the stock catalog assumes.
-- **The security subtree.** `reindexObjectSecurity` in a save misses the objects still in the queue. The indexer adds the catalog subtree of each security reindex, so a new document in a folder made private loses `Anonymous`.
+- **The security subtree.** `reindexObjectSecurity` in a save misses the objects still in the queue. The indexer adds the catalog subtree of each security reindex, so a new document in a folder made private loses `Anonymous`. The amendment tells which operations count as a security reindex.
 - Two indexers on one key write the same buckets, so one vote fails and retries.
 - The batch size 100, the scan every 0.2 s, the lease of 30 s and the wait of 2 s are module constants, not keys of `zope.conf`.
 
 ### 4. The thread, and one indexer for each site
 
 - A thread takes a free lease: it writes its token in a commit with no record, reads the key again, and goes on only when it holds its token. It reads the lease before each batch, so two holders overlap by one batch at most, which costs conflicts, not a wrong catalog. After a crash, another process takes the lease within 30 s.
-- A thread reads only the mount points of its own database (`listMountPaths()` of the `dbtab`), so a search does not grow with the number of databases.
+- A thread reads only the mount points of its own database (`listMountPaths()` of the `dbtab`), so a search does not grow with the number of databases. Amendment (ZOE-446): it also finds the site of each catalog of its database that has a registration key (ADR 0059, section 1), so a site inside a folder is served after a restart when the backend `catalog` registered it.
 - The thread finds the catalog as an attribute of the site, not as a local utility.
 
 ### 5. What stays synchronous
@@ -114,3 +114,19 @@ To switch off, empty each queue, then remove the option from every instance. An 
 - **No search by the thread of a mounted database.** A restart leaves its keys until a save.
 - **Solr or another search engine.** Another service.
 - **The catalog projection of phase 10.** It needs the mirror of phase 6.
+
+## Amendment (ZOE-455): the security reindex that another reindex hides
+
+Section 3 adds the catalog subtree of a path whose operation names only `allowedRolesAndUsers`. The indexing queue of CMFCore merges the operations of an object before the processor sees them (`IndexQueue.optimize`): `allowedRolesAndUsers` with `review_state` gives one operation with both, and a security reindex with a reindex of all indexes gives one operation that names no index. Stock Plone does the second in "Change state" of the folder contents (`doActionFor`, then `reindexObject()`), and at each save of the Sharing page and of `@sharing` (`reindexObjectSecurity()`, then `LocalrolesModifiedEvent`, which reindexes all indexes of the object). The indexer then added no subtree, and a new item in the folder kept the security of before the change.
+
+1. **An entry keeps its mark.** An operation that names `allowedRolesAndUsers`, alone or with other indexes, is a security reindex. The entry of its path adds the subtree, whatever the other operations of the path.
+2. **The processor sees through the merge.** `install()` replaces `IndexQueue.optimize` of CMFCore in the process, and `uninstall()` gives the stock method back. The new method notes the paths with a security reindex, then calls the stock method, whose result does not change. When the merged operation of such a path does not name `allowedRolesAndUsers`, the processor writes a second key: a reindex of `allowedRolesAndUsers` without metadata.
+3. **An object that the catalog does not hold yet.** `reindexObjectSecurity` walks the catalog, so it queues nothing for an object whose index still waits in the queue. A batch in progress can then add the object, and the objects below it, with the security of before the save. So a reindex of an object that the catalog does not hold, in the snapshot of the save, also writes the second key. An object that the save itself creates does not: no batch read it before.
+
+An unindex and the index of a new object add no subtree, and neither does a catalog with a `ZoeSecurityIndex` (ADR 0061, section 4). The values of the queue keep their form, so instances with and without this rule can share a queue.
+
+### Alternatives of the amendment
+
+- **A subtree for each reindex of all indexes of a container that the catalog holds.** It needs no hook in CMFCore. But each add, delete or rename in a folder sends `ContainerModifiedEvent`, and plone.dexterity then reindexes all indexes of the folder. So each add reindexes the security of every entry below the folder, and an add at the top of the site that of the whole site. The indexer took 120 to 128 s for the 50,004 entries of ADR 0061.
+- **A subtree when the value of the container changes.** The indexer compares the value of `allowedRolesAndUsers` of the container before and after the reindex. The value of an entry below can change when that of the container does not: a published folder has the value `Anonymous` whatever its local roles, and a private item in it has a token for each of them. A share that goes away then stays in the searches.
+- **A comparison of the permission setting and of the local roles of the object with its state before the save.** It does not see a local role provider of an add-on.
