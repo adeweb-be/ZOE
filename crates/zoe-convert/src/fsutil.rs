@@ -8,6 +8,8 @@ use std::path::{Component, Path, PathBuf};
 use zoe_core::Store;
 
 use crate::Error;
+#[cfg(feature = "parquet")]
+use crate::blobs::LAYOUT_FILE;
 
 /// The size of the buffer of a blob copy or a blob comparison.
 pub(crate) const CHUNK: usize = 1 << 16;
@@ -85,6 +87,25 @@ pub fn outside_open_store(store: &Store, target: &Path) -> Result<(), Error> {
 pub fn outside_store(store: &Path, blob_dir: Option<&Path>, target: &Path) -> Result<(), Error> {
     let blobs = blob_dir.map_or_else(|| store.join("blobs"), Path::to_owned);
     outside(&[store.to_owned(), blobs], target)
+}
+
+/// Check that `target`, a file that a caller is about to write, is in no
+/// blob directory: no directory above it holds a layout file. Else fail
+/// with `InBlobDir`. A store does not record its blob directory, so a
+/// caller that does not get it finds it so. The check resolves the paths
+/// as `outside_open_store` does. It writes nothing.
+#[cfg(feature = "parquet")]
+pub(crate) fn outside_blob_dirs(target: &Path) -> Result<(), Error> {
+    let file = resolved(target)?;
+    for folder in file.ancestors().skip(1) {
+        if exists(&folder.join(LAYOUT_FILE))? {
+            return Err(Error::InBlobDir {
+                path: target.to_owned(),
+                folder: folder.to_owned(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Check that `blob_dir`, the blob directory of a `Data.fs`, and

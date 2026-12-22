@@ -13,8 +13,8 @@
 //! The command writes no file in the directory of the store or in its blob
 //! directory, nor in those of a base below a fork.
 //! `zoe_convert::outside_open_store` checks the path of the file before the
-//! export creates it. The command has no `--blob-dir`, so it does not know
-//! a blob directory of the store in another place.
+//! export creates it. The command has no `--blob-dir`: `export_parquet`
+//! refuses a file in each blob directory, also in one in another place.
 //!
 //! The console script of the wheel has no Parquet writer: its extension
 //! is built without the feature `parquet`. There, the command fails with

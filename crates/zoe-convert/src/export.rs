@@ -49,6 +49,7 @@ use zoe_pickle::python::{Heap, Made, Object, Value};
 use zoe_pickle::{ByteString, Float, Limits, Node, Resolver, Tree, Unicode};
 
 use crate::Error;
+use crate::fsutil::outside_blob_dirs;
 use crate::walk::OidVersions;
 
 /// The most rows of a row group.
@@ -157,7 +158,7 @@ pub struct Exported {
 /// `source`, as of `as_of` or the last tid, into the Parquet file `out`.
 /// The file has the columns `oid` and `tid`, then one column for each of
 /// `attributes`. It replaces a file that exists, and the call syncs it
-/// before it returns.
+/// before it returns. A path in a blob directory fails with `InBlobDir`.
 ///
 /// An `as_of` before the pack watermark fails with `PackedAfter`: a pack
 /// removed records of that view. A store error, and a failed write of the
@@ -169,6 +170,7 @@ pub fn export_parquet(
     attributes: &[String],
     as_of: Option<Tid>,
 ) -> Result<Exported, Error> {
+    outside_blob_dirs(out)?;
     let store = source.store();
     let last = store.last_transaction();
     let tid = as_of.map_or(last, |tid| tid.min(last));
