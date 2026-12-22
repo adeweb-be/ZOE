@@ -4713,6 +4713,7 @@ dependencies = [
  "rmpv",
  "signal-hook",
  "tokio",
+ "tracing",
  "zoe-catalog",
  "zoe-client",
  "zoe-core",

@@ -438,7 +438,11 @@ def threads():
     """The names of the threads of this process."""
     names = []
     for task in os.listdir("/proc/self/task"):
-        with open(f"/proc/self/task/{task}/comm") as comm:
+        # A thread can end after the listing.
+        with (
+            contextlib.suppress(FileNotFoundError, ProcessLookupError),
+            open(f"/proc/self/task/{task}/comm") as comm,
+        ):
             names.append(comm.read().strip())
     return names
 
