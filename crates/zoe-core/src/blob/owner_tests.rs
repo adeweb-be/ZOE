@@ -242,7 +242,7 @@ fn a_store_that_lost_its_blob_files_opens() {
 
     // Other files say nothing about the store.
     let dir = oid_dir(Oid(1));
-    for name in ["notes.txt", "0x01.blob", "0x03F0000000000010.blob"] {
+    for name in ["notes.txt", "0x1.blob", "0x03F0000000000010.blob"] {
         write(&vfs, &format!("{dir}/{name}"), b"another file");
     }
     write(&vfs, &format!("{BLOB_DIR}/0x1/file.blob"), b"another file");
