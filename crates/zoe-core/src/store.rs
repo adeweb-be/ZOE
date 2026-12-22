@@ -199,7 +199,7 @@ pub struct Options {
     /// configuration.
     pub lock_timeout: Duration,
     /// How the store writes new records. The default is `None`: the records
-    /// are raw (ADR 0041).
+    /// are raw (ADR 0020, section 6).
     /// The store reads records of every codec, whatever this option.
     pub compression: Compression,
     /// The most bytes of staged pickles that one transaction keeps in
