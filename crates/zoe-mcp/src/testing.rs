@@ -1,8 +1,9 @@
 //! A site for the unit tests of the content tools and of the answer cache:
 //! a store with one document, and a catalog with its row and its indexing
-//! queue. A test runs commits of the indexer between the reads of a call.
+//! queue. A test runs commits of the indexer between the reads of a call,
+//! and adds rows and a policy of the vectors to the catalog.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -33,8 +34,46 @@ pub(crate) const FAILED: usize = 1;
 /// The key of the operation of the document in the indexing queue.
 const KEY: &[u8] = b"key";
 
+/// A row of the catalog. Its text is `PAGE_TEXT`, which matches each text
+/// clause.
+pub(crate) struct Doc {
+    pub(crate) path: String,
+    pub(crate) uid: Option<String>,
+    pub(crate) rid: i32,
+    /// True when the text of the row has its vector.
+    pub(crate) embedded: bool,
+}
+
+impl Doc {
+    /// The value of the row in the index `index`, or `None`.
+    fn value(&self, index: &str) -> Option<&str> {
+        match index {
+            "UID" => self.uid.as_deref(),
+            "getId" => self.path.rsplit('/').next(),
+            _ => None,
+        }
+    }
+
+    /// Tell if the row is at the depth `depth` below `top`: 1 for its
+    /// children, -1 for the row itself and each row below it.
+    fn is_below(&self, top: &str, depth: i64) -> bool {
+        match self.path.strip_prefix(top.trim_end_matches('/')) {
+            Some("") => depth == -1,
+            Some(rest) => {
+                rest.starts_with('/')
+                    && (depth == -1 || !rest.trim_start_matches('/').contains('/'))
+            }
+            None => false,
+        }
+    }
+}
+
 /// The catalog and its indexing queue as they are now.
 pub(crate) struct State {
+    /// The rows of the catalog, in the order of each ranking.
+    pub(crate) docs: Vec<Doc>,
+    /// True when the catalog has a policy of the vectors.
+    pub(crate) policy: bool,
     /// The last published tid.
     published: Tid,
     /// The tid of the last commit that a scan sees.
@@ -104,8 +143,13 @@ impl State {
 
     /// Commit an operation of another path.
     pub(crate) fn put_other(&mut self) {
+        self.put_path("/other");
+    }
+
+    /// Commit an operation of the path `path`.
+    pub(crate) fn put_path(&mut self, path: &str) {
         let key = self.last.0.to_be_bytes().to_vec();
-        self.queues[WAITING].insert(key, "/other".to_owned());
+        self.queues[WAITING].insert(key, path.to_owned());
         self.commit(&[WAITING]);
     }
 }
@@ -150,6 +194,13 @@ impl Site {
         let serial = txn.finish().unwrap();
         Self {
             state: Mutex::new(State {
+                docs: vec![Doc {
+                    path: PAGE.to_owned(),
+                    uid: Some(PAGE_UID.to_owned()),
+                    rid: PAGE_RID,
+                    embedded: true,
+                }],
+                policy: false,
                 published: serial,
                 last: serial,
                 queues: Default::default(),
@@ -201,50 +252,117 @@ fn get<'a>(value: &'a Mp, key: &str) -> Option<&'a Mp> {
     found.map(|(_, v)| v)
 }
 
+/// The str of `key` in the map `value`.
+fn str_of<'a>(value: &'a Mp, key: &str) -> Option<&'a str> {
+    get(value, key).and_then(Mp::as_str)
+}
+
+/// The strs of the list `key` in the map `value`.
+fn strs_of<'a>(value: &'a Mp, key: &str) -> Vec<&'a str> {
+    let items = get(value, key).and_then(Mp::as_array);
+    items.into_iter().flatten().filter_map(Mp::as_str).collect()
+}
+
+/// Keep the rows of `rows` that the clause of keys `clause` gives, as the
+/// mirror does on a catalog with the rows `docs`. A clause with `not`
+/// alone keeps a row without a value, when a row of the catalog has a
+/// value of `not`.
+fn keep_values(rows: &mut Vec<&Doc>, docs: &[Doc], clause: &Mp, index: &str) {
+    let keys = strs_of(clause, "q");
+    let not: HashSet<&str> = strs_of(clause, "not").into_iter().collect();
+    let excluded = |doc: &Doc| doc.value(index).is_some_and(|value| not.contains(value));
+    if keys.is_empty() && !not.is_empty() {
+        let some = docs.iter().any(excluded);
+        rows.retain(|doc| !excluded(doc) && (some || doc.value(index).is_some()));
+    } else {
+        rows.retain(|doc| {
+            let value = doc.value(index);
+            value.is_some_and(|value| keys.contains(&value)) && !excluded(doc)
+        });
+    }
+}
+
+/// Keep the rows of `rows` that the clause `clause` on the path gives.
+fn keep_paths(rows: &mut Vec<&Doc>, clause: &Mp) {
+    let depth = get(clause, "d").and_then(Mp::as_i64).unwrap();
+    let items = get(clause, "q").and_then(Mp::as_array).unwrap();
+    let tops: Vec<&str> = items.iter().filter_map(|item| item[0].as_str()).collect();
+    rows.retain(|doc| tops.iter().any(|top| doc.is_below(top, depth)));
+}
+
 impl Catalogs for Site {
     fn published(&self) -> Result<Tid, String> {
         Ok(self.state().published)
     }
 
-    /// Give the row of the document. A plan with the clause of the
-    /// principal gives no row from the commit that withdrew it.
+    /// Give the rows of the clauses on the UID, on the id and on the path,
+    /// in the order of the catalog. A plan with the clause of the principal
+    /// gives no row from the commit that withdrew it. A vector clause gives
+    /// the count of the rows without a vector, and no such row in the mode
+    /// `vector`.
     fn query(&self, catalog: Oid, before: Tid, plan: Mp) -> Result<Mp, String> {
         assert_eq!(catalog, CATALOG);
         let clauses = get(&plan, "c").and_then(Mp::as_array).unwrap();
-        let secured = clauses
-            .iter()
-            .any(|c| get(c, "i").and_then(Mp::as_str) == Some("allowedRolesAndUsers"));
-        let withdrawn = self.state().withdrawn;
-        let rids = if secured && withdrawn.is_some_and(|tid| tid < before) {
-            Vec::new()
-        } else {
-            vec![PAGE_RID]
-        };
-        let cell = |column: &Mp| match column.as_str() {
-            Some("UID") => Mp::from(PAGE_UID),
+        let state = self.state();
+        let mut rows: Vec<&Doc> = state.docs.iter().collect();
+        for clause in clauses {
+            match (str_of(clause, "k"), str_of(clause, "i")) {
+                (Some("v"), Some("allowedRolesAndUsers")) => {
+                    if state.withdrawn.is_some_and(|tid| tid < before) {
+                        rows.clear();
+                    }
+                }
+                (Some("v"), Some(index)) => keep_values(&mut rows, &state.docs, clause, index),
+                (Some("p"), _) => keep_paths(&mut rows, clause),
+                _ => {}
+            }
+        }
+        let vector = clauses.iter().find(|c| str_of(c, "k") == Some("e"));
+        let pending = vector.map_or(Mp::Nil, |clause| {
+            let seed = get(clause, "seed").and_then(Mp::as_i64);
+            rows.retain(|doc| seed != Some(i64::from(doc.rid)));
+            let pending = rows.iter().filter(|doc| !doc.embedded).count();
+            if str_of(clause, "m") == Some("vector") {
+                rows.retain(|doc| doc.embedded);
+            }
+            Mp::from(pending)
+        });
+        let actual = rows.len();
+        if let Some(size) = get(&plan, "bz").and_then(Mp::as_u64) {
+            rows.truncate(size as usize);
+        }
+        let cell = |doc: &Doc, column: &Mp| match column.as_str() {
+            Some("UID") => doc.uid.as_deref().map_or(Mp::Nil, Mp::from),
             Some("Title") => Mp::from("The page"),
             Some("portal_type") => Mp::from("Page"),
             _ => Mp::Nil,
         };
         let columns = get(&plan, "cols").and_then(Mp::as_array);
-        let row = Mp::Array(columns.into_iter().flatten().map(cell).collect());
-        let each = |value: Mp| Mp::Array(rids.iter().map(|_| value.clone()).collect());
-        let bytes = rids.iter().flat_map(|rid| rid.to_be_bytes()).collect();
+        let columns: Vec<&Mp> = columns.into_iter().flatten().collect();
+        let cells = |doc: &&Doc| Mp::Array(columns.iter().map(|c| cell(doc, c)).collect());
+        let bytes = rows.iter().flat_map(|doc| doc.rid.to_be_bytes()).collect();
+        let paths = rows.iter().map(|doc| Mp::from(doc.path.as_str())).collect();
         Ok(Mp::Map(vec![
             (Mp::from("r"), Mp::Binary(bytes)),
-            (Mp::from("a"), Mp::from(rids.len())),
-            (Mp::from("paths"), each(Mp::from(PAGE))),
-            (Mp::from("rows"), each(row)),
+            (Mp::from("a"), Mp::from(actual)),
+            (Mp::from("pd"), pending),
+            (Mp::from("paths"), Mp::Array(paths)),
+            (
+                Mp::from("rows"),
+                Mp::Array(rows.iter().map(cells).collect()),
+            ),
         ]))
     }
 
     fn text(&self, _: Oid, _: &str, rid: i32, _: Tid) -> Result<Option<String>, String> {
-        Ok((rid == PAGE_RID).then(|| PAGE_TEXT.to_owned()))
+        let held = self.state().docs.iter().any(|doc| doc.rid == rid);
+        Ok(held.then(|| PAGE_TEXT.to_owned()))
     }
 
-    /// No catalog has a policy of the vectors.
+    /// Give the policy of the vectors, when the catalog has one.
     fn kv_get(&self, _: &str, _: &[u8]) -> Result<Option<Vec<u8>>, String> {
-        Ok(None)
+        let policy = self.state().policy;
+        Ok(policy.then(|| json!({"models": ["m"]}).to_string().into_bytes()))
     }
 
     fn kv_scan(&self, name: &str, start: Option<&[u8]>, limit: u64) -> Result<Pairs, String> {
