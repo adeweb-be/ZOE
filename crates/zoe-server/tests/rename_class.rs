@@ -421,7 +421,10 @@ fn a_rename_on_a_fork_makes_no_link_to_a_blob_file_of_the_base() {
         txn.vote().unwrap();
         txn.finish().unwrap()
     };
-    Store::create_fork(&base_dir, &fork_dir, None, None).unwrap();
+    {
+        let _spawn = common::spawn_lock();
+        Store::create_fork(&base_dir, &fork_dir, None, None).unwrap();
+    }
     let map = map_file(&dir, "app.old.File app.new.File\n");
 
     let (output, report) = rename(&fork_dir, &map, &[]);
