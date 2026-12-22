@@ -81,9 +81,9 @@ pub(crate) struct NamedStorage {
     /// `tpc_begin` (ADR 0045).
     pub(crate) intent_hold: std::time::Duration,
     /// The longest time that a transaction stays open after a vote that
-    /// passed, as the `transaction-timeout` of ZEO. Past it, the server
-    /// closes the connection, and the transaction aborts. `None` closes
-    /// no connection for this reason.
+    /// passed or that listed conflicts, as the `transaction-timeout` of
+    /// ZEO. Past it, the server closes the connection, and the transaction
+    /// aborts. `None` closes no connection for this reason.
     pub(crate) transaction_timeout: Option<Duration>,
     /// The host of the catalog mirrors of the store (ADR 0059).
     pub(super) catalog: Catalog,

@@ -42,9 +42,9 @@ pub(super) struct AdminArgs {
 #[derive(Debug, Subcommand)]
 enum AdminCommand {
     /// Put a storage, or every storage, into maintenance mode: refuse new
-    /// clients and new transactions, let the voted transactions finish,
-    /// close each connection, and print the report when the storage is
-    /// quiet.
+    /// clients and new transactions, let each transaction whose first vote
+    /// started finish, close each connection, and print the report when the
+    /// storage is quiet.
     Drain(DrainArgs),
     /// End the maintenance mode of a storage, or of every storage.
     Resume(Target),
@@ -142,9 +142,9 @@ struct DrainArgs {
     #[command(flatten)]
     target: Target,
 
-    /// The time that the voted transactions have to finish, in whole
-    /// seconds, with the suffix s, m, h or d or none. Then they abort. The
-    /// default is the shutdown timeout of the server.
+    /// The time that the transactions whose first vote started have to
+    /// finish, in whole seconds, with the suffix s, m, h or d or none. Then
+    /// they abort. The default is the shutdown timeout of the server.
     #[arg(long, env = "ZOE_TIMEOUT", value_name = "SECONDS", value_parser = whole_seconds)]
     timeout: Option<Duration>,
 }

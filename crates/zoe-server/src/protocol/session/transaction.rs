@@ -214,8 +214,9 @@ impl Transaction {
         Ok(())
     }
 
-    /// Return the transaction timeout of the storage when the open
-    /// transaction passed a vote and holds its locks, or `None`.
+    /// Return the transaction timeout of the storage when a vote of the
+    /// open transaction passed or listed conflicts, so that the transaction
+    /// holds its locks, or `None`.
     pub(crate) fn voted_timeout(&self) -> Option<Duration> {
         if self
             .open

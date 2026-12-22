@@ -684,7 +684,7 @@ pub fn verify_backup(folder: &Folder, dir: &Path, scratch: &Path) -> Result<Back
 }
 
 /// Make a fork of the store in the folder `base` at `at`, in the new
-/// folder `target`, with `Store::create_fork`, as `zoe fork` does, and
+/// folder `target`, with `Store::create_fork_with`, as `zoe fork` does, and
 /// return its fork tid: the newest tid of the base at or before `at`.
 /// `options` are the options of the open of the base: its blob directory
 /// and its key.

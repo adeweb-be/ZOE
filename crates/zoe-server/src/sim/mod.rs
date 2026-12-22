@@ -82,8 +82,8 @@ const DEFAULT_DELAY: Duration = Duration::from_millis(2);
 /// up after the clients end.
 const CATCH_UP: Duration = Duration::from_secs(600);
 
-/// The time that the voted transactions have to finish in a drain: the
-/// default shutdown timeout of `zoe serve`.
+/// The time that the transactions whose first vote started have to finish
+/// in a drain: the default shutdown timeout of `zoe serve`.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The directory of the store, as the status of the server names it. It

@@ -1349,8 +1349,8 @@ impl Store {
     /// of its tables alone. A store that a writer left open fails with
     /// `NotClosedCleanly`.
     ///
-    /// Only `zoe verify` calls it: when the log is damaged, it reports the
-    /// damage and verifies the tables with this open.
+    /// `zoe verify` and `zoe scrub` call it: when the log is damaged, they
+    /// report the damage and check the tables with this open.
     pub fn open_read_only_tables(dir: impl AsRef<Path>, options: Options) -> Result<Self> {
         Self::open_reader(dir.as_ref(), options, Reader::Tables)
     }

@@ -216,8 +216,8 @@ impl Catalogs for Hosted {
 /// Return the MCP server of the storages of `exported`, in their order.
 /// Take any `Host` header when `loopback` is false: the client CA then
 /// guards the listener. With `principal`, each session runs as it, and
-/// each storage with a catalog gets an answer cache of at most
-/// `answers_memory` bytes, when it is above 0.
+/// each storage gets an answer cache of at most `answers_memory` bytes,
+/// when it is above 0.
 pub(super) fn http(
     exported: Vec<Exported>,
     loopback: bool,

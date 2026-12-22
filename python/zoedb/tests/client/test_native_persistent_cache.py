@@ -2,10 +2,9 @@
 
 `just test` runs this module. With `client` (and `var` for its directory),
 the cache of the native client lives in one file, mapped in memory, with
-compressed entries. The name of the file follows ZEO's,
-`<client>-<storage>` and an extension, in `var`. The file survives a
-restart of the process. At open, the client verifies it against the
-server, as after a reconnect:
+raw entries. The name of the file follows ZEO's, `<client>-<storage>` and
+an extension, in `var`. The file survives a restart of the process. At
+open, the client verifies it against the server, as after a reconnect:
 
 - an up-to-date file serves every load, and no load reaches the server;
 - after commits of other clients, only the oids of those commits reach
@@ -21,9 +20,9 @@ fails as ZEO does, with `zc.lockfile.LockError`. The file never grows past
 `cache_size` and a header.
 
 The server counts each `loadBefore` in `zoe_loads_total` on the admin port
-(`--admin-listen`). The records are random bytes, so a compressor keeps
-them as they are, and a test finds the data of an entry in the file. The
-tests open the native client through `zoe.testing.native_client`.
+(`--admin-listen`). The entries are raw and the records are random bytes,
+so a test finds the data of an entry in the file, once. The tests open the
+native client through `zoe.testing.native_client`.
 """
 
 import os

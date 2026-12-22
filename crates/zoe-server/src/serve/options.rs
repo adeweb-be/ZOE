@@ -264,8 +264,9 @@ impl ServeOptions {
     }
 
     /// Open the admin port on `addr`: an HTTP port with `/healthz`,
-    /// `/readyz`, `/metrics` and `/feed`. A port of 0 takes a free port. Without this call, the
-    /// server opens no admin port.
+    /// `/readyz`, `/metrics`, `/feed` and the admin calls of `/admin/`. A
+    /// port of 0 takes a free port. Without this call, the server opens no
+    /// admin port.
     #[must_use]
     pub fn admin_listen(mut self, addr: SocketAddr) -> Self {
         self.admin_listen = Some(addr);
@@ -299,8 +300,8 @@ impl ServeOptions {
 
     /// Bound each answer cache of the MCP listener to `bytes` (ADR 0074,
     /// section 11). A listener with a principal has one cache for each
-    /// storage with a catalog. 0 turns the caches and their tools off.
-    /// Without this call, the bound is 64 MiB.
+    /// storage. 0 turns the caches and their tools off. Without this call,
+    /// the bound is 64 MiB.
     #[must_use]
     pub fn mcp_answers_memory(mut self, bytes: usize) -> Self {
         self.mcp_answers_memory = bytes;
@@ -411,10 +412,10 @@ impl ServeOptions {
     }
 
     /// Close the connection of a transaction that stays open for longer
-    /// than `timeout` after a vote that passed, as the key
-    /// `transaction-timeout` of ZEO does. The transaction holds its locks
-    /// from that vote until it ends. The close aborts it and releases its
-    /// locks, and the server logs one ERROR line. The calls of the
+    /// than `timeout` after a vote that passed or that listed conflicts, as
+    /// the key `transaction-timeout` of ZEO does. The transaction holds its
+    /// locks from that vote until it ends. The close aborts it and releases
+    /// its locks, and the server logs one ERROR line. The calls of the
     /// transaction that wait do not run. A connection without a voted
     /// transaction stays open, whatever its idle time. A timeout of 0, the
     /// default, closes no connection for this reason.

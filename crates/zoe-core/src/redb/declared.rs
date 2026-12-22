@@ -118,7 +118,8 @@ pub(super) fn refuse_sealed_vectors(txn: &ReadTransaction) -> Result<()> {
         .any(|table| table.name() == vectors::VECTORS);
     if held {
         return Err(ZoeError::Format(format!(
-            "the store holds the table `{}`, and an encrypted store takes no vector:              format 6 declares no vector with encryption at rest",
+            "the store holds the table `{}`, and an encrypted store takes no vector: \
+             format 6 declares no vector with encryption at rest",
             vectors::VECTORS
         )));
     }

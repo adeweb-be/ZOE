@@ -69,7 +69,7 @@ zoe serve --config zoe.toml
 
 Each `[storages.NAME]` table adds a store under the storage name `NAME`, with its own `path`, `blob-dir`, `read-only`, `pack-gc` and `quota`.
 
-For each option, the command line wins over the environment twin, `ZOE_*`, and the twin wins over the file. [The configuration file of zoe serve](../reference/config-file.md) gives the rules and a file with named stores.
+For each option, the command line wins over the environment twin, `ZOE_*`, and the twin wins over the file. The source of an encryption key is [an exception](../reference/config-file.md#precedence). [The configuration file of zoe serve](../reference/config-file.md) gives the rules and a file with named stores.
 
 ## A `<zoe-server>` section, for buildout users
 
@@ -176,7 +176,7 @@ zoe admin drain --admin 127.0.0.1:8101 --storage-name 1 --timeout 60
 During the drain, the server:
 
 1. refuses each new client and each new transaction of the storage, with `StorageError`; a stock client tries again later;
-2. lets each transaction whose vote passed finish, for `--timeout` at most, the `--shutdown-timeout` of the server by default;
+2. lets each transaction whose first vote started finish, for `--timeout` at most, the `--shutdown-timeout` of the server by default;
 3. closes each connection of the storage as at a stop: the client gets the reply of each `tpc_finish` that the server received, then a clean close;
 4. checks that the store holds no lock and folds its log.
 

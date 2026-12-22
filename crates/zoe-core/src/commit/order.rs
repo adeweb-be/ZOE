@@ -195,7 +195,7 @@ impl<S: Deref<Target = Store>> Txn<S> {
     /// Renumbers the ids of each order that `plan` merges in the records of
     /// its positions that the vote stages, and adds the merged list.
     ///
-    /// `merged` holds the records that tier 1 and the split merge merged.
+    /// `merged` holds the records that the tiers and the split merge merged.
     /// The records of the positions that the transaction stored and that
     /// are not stale join it when the renumbering changes them. Returns the
     /// order of the first merge without an answer, with its serials: the

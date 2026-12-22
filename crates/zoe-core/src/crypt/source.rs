@@ -61,7 +61,7 @@ pub const CURRENT: EnvNames = EnvNames {
     command: "ZOE_ENCRYPTION_KEY_COMMAND",
 };
 
-/// The variables of the new key of `zoe rekey`.
+/// The variables of the new key of `zoe rekey` and `zoe restore`.
 pub const NEW: EnvNames = EnvNames {
     key: "ZOE_NEW_ENCRYPTION_KEY",
     file: "ZOE_NEW_ENCRYPTION_KEY_FILE",

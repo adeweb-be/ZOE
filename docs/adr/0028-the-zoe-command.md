@@ -122,7 +122,7 @@ Status: accepted. ADR 0074, sections 1, 2 and 14, decides it. It adds options, t
 
 Status: accepted. ADR 0074, sections 11 and 14, decides it. It adds one option of `zoe serve`, its twin and its key of the configuration file and of `<zoe-server>`. It changes no exit code, no report and no other option.
 
-1. **`zoe serve`.** `--mcp-answers-memory BYTES` (`ZOE_MCP_ANSWERS_MEMORY`, the key `mcp-answers-memory`) bounds each answer cache of the MCP listener, with the units of `--cache-size`, 64 MiB by default. A listener with `--mcp-principal` has one cache for each storage with a catalog, and its sessions get the tools `answer_lookup` and `answer_store`. 0 turns the caches and their tools off. A value that is not a byte size is a usage error.
+1. **`zoe serve`.** `--mcp-answers-memory BYTES` (`ZOE_MCP_ANSWERS_MEMORY`, the key `mcp-answers-memory`) bounds each answer cache of the MCP listener, with the units of `--cache-size`, 64 MiB by default. A listener with `--mcp-principal` has one cache for each storage, and its sessions get the tools `answer_lookup` and `answer_store`. 0 turns the caches and their tools off. A value that is not a byte size is a usage error.
 2. **The roles.** The ops role and `zoe mcp --server` have no cache, so their sessions list no tool of the cache.
 
 ## Amendment (ZOE-404): `zoe catalog rebuild-vectors`

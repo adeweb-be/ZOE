@@ -289,7 +289,7 @@ The longest time that a connection may send no frame, `--idle-timeout`; at its e
 _Avoid_: lock timeout (that bounds a lock wait), keepalive
 
 **Transaction timeout**:
-The longest time that a transaction may stay open after a vote that passed, `--transaction-timeout`, as the `transaction-timeout` of ZEO; at its end the server closes the connection of the transaction, which aborts it and releases its locks. It closes no connection without a voted transaction.
+The longest time that a transaction may stay open after a vote that passed or that listed conflicts, `--transaction-timeout`, as the `transaction-timeout` of ZEO; at its end the server closes the connection of the transaction, which aborts it and releases its locks. It closes no connection without a voted transaction.
 _Avoid_: idle timeout (that closes a silent connection), lock timeout
 
 ## Client
@@ -479,7 +479,7 @@ The time from the commit of a save to the commit of the batch that applies it; m
 _Avoid_: lag, delay (the delay of a key runs from the time in the key to the commit of its batch)
 
 **Cookie wait**:
-The wait of a request that carries the session cookie `zoe.indexing`: at `PubStart`, at most 2 s, until the queue holds no key at or below the last key of the save of that browser, so the user who saved reads a catalog that holds the save.
+The wait of a request that carries the session cookie `zoe.indexing`: at `PubStart`, at most 2 s, until the queue holds no key at or below the last key of the save of that browser, so the user who saved reads a catalog that holds the save. A key that waits for its next try does not count.
 _Avoid_: sticky session, read-your-writes
 
 **Inputs**:

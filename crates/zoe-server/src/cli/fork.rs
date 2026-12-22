@@ -1,6 +1,6 @@
 //! `zoe fork`: make a fork of a store (ADR 0063, sections 2 and 12).
 //!
-//! `zoe_core::Store::create_fork` does the work. It opens the base
+//! `zoe_core::Store::create_fork_with` does the work. It opens the base
 //! read-only with a shared lock, so a writer that holds the base fails the
 //! command, and it writes no byte of the base. The fork tid is the newest
 //! tid of the base at or before `--at`, or the last tid of the base. The

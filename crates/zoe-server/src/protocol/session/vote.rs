@@ -24,15 +24,15 @@ impl Transaction {
     /// vote passed.
     ///
     /// The first vote is `vote_resolving` of the core. It takes the locks
-    /// once, in oid order, and runs tier 1 on each stale oid of a class of
-    /// BTrees or `Length`: the reply gives each oid that tier 1 merged as a
-    /// bare oid, as a ZEO 6 server gives an oid that it resolved, and a
-    /// refusal of tier 1 fails the vote with `ConflictError`. Another stale
-    /// written oid that the client can resolve does not fail it: the reply
-    /// lists the oid, and the transaction keeps its locks. The client
-    /// resolves each conflict, stores the resolved pickle over the
-    /// committed serial and votes again. The second vote takes no lock and
-    /// checks every serial again. No Python runs on the server.
+    /// once, in oid order, and runs tiers 1 and 2 on each stale oid of their
+    /// classes: the reply gives each oid that a tier merged as a bare oid,
+    /// as a ZEO 6 server gives an oid that it resolved, and a refusal of a
+    /// tier fails the vote with `ConflictError`. Another stale written oid
+    /// that the client can resolve does not fail it: the reply lists the
+    /// oid, and the transaction keeps its locks. The client resolves each
+    /// conflict, stores the resolved pickle over the committed serial and
+    /// votes again. The second vote takes no lock and checks every serial
+    /// again. No Python runs on the server.
     ///
     /// Before it takes a lock, the first vote stages the undos that `undoa`
     /// queued, in order. The reply gives each oid of an undone transaction
@@ -104,8 +104,8 @@ impl Transaction {
                     voted.undone = undone.into_iter().map(|oid| p64(oid.0)).collect();
                     Ok(voted)
                 });
-                // The vote that takes the locks runs tier 1: log and count
-                // its results, also when the vote failed.
+                // The vote that takes the locks runs the tiers: log and count
+                // their results, also when the vote failed.
                 storage.metrics.count_resolutions(txn.resolutions());
                 if let Some(log) = &storage.resolution_log
                     && !txn.resolutions().is_empty()
@@ -136,7 +136,7 @@ impl Transaction {
                     showing.voted();
                 }
                 // A vote that passes counts the conflicts that the client
-                // resolved and the oids that tier 1 merged. A first vote
+                // resolved and the oids that the tiers merged. A first vote
                 // that lists conflicts keeps its merged oids for the
                 // second vote.
                 if conflicts.is_empty() {
@@ -180,7 +180,7 @@ fn attach(txn: &mut Txn<Arc<Store>>, jobs: Vec<Job>) -> Result<(), Fault> {
 struct Voted {
     /// The oids of the undone transactions, each as a bare oid.
     undone: Vec<Value>,
-    /// The oids that tier 1 merged, each as a bare oid.
+    /// The oids that the tiers merged, each as a bare oid.
     native: Vec<Value>,
     /// The conflicts that the client resolves.
     conflicts: Vec<Value>,
@@ -219,7 +219,7 @@ fn undo(txn: &mut Txn<Arc<Store>>, ids: &[Value]) -> Result<(Vec<Oid>, HashSet<O
     Ok((oids, seen))
 }
 
-/// Vote with `vote_resolving` of the core. Return each oid that tier 1
+/// Vote with `vote_resolving` of the core. Return each oid that a tier
 /// merged, and each stale written oid that the client can resolve, as ZEO 6
 /// lists a conflict in the reply of `vote`: `{oid, serials: [committed,
 /// read], data}`. `data` is the pickle that the transaction stored. The
