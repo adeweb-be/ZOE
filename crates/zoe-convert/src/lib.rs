@@ -29,8 +29,8 @@
 //! With the feature `parquet`, `export_parquet` writes the current records
 //! of one class, with the attributes that the caller names, as a Parquet
 //! file. The `zoe` binary and zoe-loupe turn the feature on. The caller
-//! calls [`outside_store`] first, which refuses a file in the directories
-//! of the store.
+//! calls [`outside_open_store`] first, which refuses a file in the
+//! directories of the store and of each base below it.
 
 use std::path::PathBuf;
 
@@ -63,7 +63,7 @@ pub use classes::{ClassRecord, records_of_classes};
 pub use datafs::from_datafs;
 #[cfg(feature = "parquet")]
 pub use export::{ColumnType, ExportSource, Exported, export_parquet};
-pub use fsutil::outside_store;
+pub use fsutil::{outside_open_store, outside_store};
 pub use rename::{
     ClassCounts, ClassMap, RENAME_BATCH, RENAME_USER, RenameReport, UnchangedRecord,
     UnreadableRecord, rename_classes,
@@ -317,7 +317,8 @@ pub enum Error {
     },
 
     /// The file or the directory that a caller is about to write is in the
-    /// store directory or in the blob directory of the store.
+    /// store directory or in the blob directory of the store, or in one of
+    /// a base below it.
     #[error(
         "{}: the path is in {}, a folder of the open store; pick a path outside it",
         path.display(),
