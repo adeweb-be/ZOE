@@ -397,6 +397,39 @@ Test support. It needs the test extra of ZODB, and ZEO for the layers of the ser
 | `native_client(address, **kw)` | Open a `zoe.zeo.ClientStorage` with the native client inside. |
 | `NATIVE_LAYER`, `NativeLayer` | A layer in which `ZEO.ClientStorage.ClientStorage` and `<zoeclient>` open the native client. |
 
+## The reasons of the Python path
+
+The backend `catalog` of `zoe.plone` gives a whole search to the stock `Catalog.search` of ZCatalog, the Python path, for one of the reasons below (ADR 0059, section 7). The client decides a reason from the query, before the call. The store decides a reason from the mirror, and its reply gives the reason with a text, `why`, which names indexes, oids and rids, never a value of the query. `zoe_catalog_fallbacks_total` counts the reasons of a server. `ZOE_PLONE_CATALOG_COUNTS` gives the reasons of a process, with both sides.
+
+| Reason | Side | When |
+| --- | --- | --- |
+| `unsupported` | both | The storage does not serve `catalog_query`: a stock ZEO client, `native false`, a test storage, an older server. Also a call that fails with `Unsupported` or another `StorageError`, and a text clause on an encrypted store. |
+| `not_registered` | store | The store has no registration key for the catalog. |
+| `refused` | store | The build refused the catalog, or the query panicked. |
+| `index` | client | An index of the query is of a class that the mirror does not serve, or the query has two text clauses. |
+| `option` | both | An option or a value that the plan does not carry: `usage`; a key that the conversion of the index refuses; `not` alone with the operator `and`; a range or `not` on a `ZoeSecurityIndex`; a bound or a key of `not` that the index does not order; on a path, a `depth` below -1, a negative `navtree_start` with `navtree`, or a level or a depth whose sum passes the ints of 64 bits. |
+| `and_range` | both | A range with the operator `and`. |
+| `sort` | both | A sort on an index that is not a FieldIndex, a DateIndex, a UUIDIndex or the `GopipIndex` alone; `merge=False`; a limit of 0; several sort indexes where ZCatalog iterates the first one, which only the size of the result decides. |
+| `transaction` | none | A reserved name. The client sends the changes of a transaction as the overlay, so nothing gives this reason. |
+| `too_large` | client | The plan and the overlay pass 50,000 msgpack values or 16 MiB. |
+| `plan` | store | The server does not know a key or a clause of the plan: the client is newer. |
+| `date_range_order` | store | A row of the result has no entry in a DateRangeIndex of the query, or the date is out of its range beside other clauses. The answer of ZCatalog then depends on the order of its plan. |
+| `index_unavailable` | store | The mirror refused the index; the `_length` of a UUIDIndex differs from its rows; the order of the folder does not read; or a path search reads `_index_items`: at the level 0, a depth of 0, `navtree` with a depth of 0, and `navtree` with a depth of 1 on an index with `multi_valued`. |
+| `overlay` | both | The client cannot pickle a changed object without a change to it. Or the mirror cannot use the overlay: a record does not decode, the transaction changed the `Catalog` object or the record of an index, a later commit changed the shape of the same tree, or the overlay does not fit in `catalog-memory`. |
+| `not_ready` | store | The mirror builds, or the store is closed. |
+| `dropped` | store | `catalog-memory` dropped the mirror. |
+| `stale` | store | A commit changed a structure that the query reads, and the rebuild did not end. |
+| `outside_window` | store | The snapshot is older than the mirror window, or older than a shadow rebuild of a structure that the query reads. |
+| `lag` | store | The mirror did not reach the snapshot in `catalog-wait`. |
+
+A native answer gives these brains and values:
+
+- The reply holds the rows of the first rids: `b_size` of them, and at most 50,000 cells in all. The brain of one of these rids loads no bucket of the catalog. Each other brain comes from `Catalog.__getitem__`. So does each brain of a search with an overlay, each brain whose row holds a value with no cell (a list, a `datetime`, a set, an instance), and each brain made after the Connection changed an object or moved to another snapshot.
+- Two cells never share a `DateTime`. The process keeps the parsed values of at most 16,384 states of `DateTime`, so an equal cell costs no parse.
+- A search that the hook sorts itself, a sort on the `GopipIndex` over several folders, counts as native, and once more as `client_sort`.
+
+On the Python path, a `ZoeSecurityIndex` resolves the rows of the query, and keeps the values of the two newest snapshots of each index in the process. A Connection with changes does not use these values. A query with `not`, a range or `usage` gets the answer of a `KeywordIndex` with the value of every entry, which is slower.
+
 ## `zoe.plone`
 
 The Plone integration, with the extra `zoedb[plone]`. Plone loads its `configure.zcml` through the `plone.autoinclude` entry point of the wheel. The profiles are `zoe.plone:default` and `zoe.plone:uninstall`, `zoe.plone:text` and `zoe.plone:text-uninstall` of the text index, `zoe.plone:vectors` and `zoe.plone:vectors-uninstall` of the vectors, and `zoe.plone:versioning` of the versioning backend. The behaviour `zoe.plone.history` gives a type the append-only workflow history. The view `@@zoe-indexing` on the site gives the status of the queue of queued indexing. The view `@@zoe-catalog-repair` on the site, for a Manager, gives the dry run of the repair of the catalog on a GET, and repairs it on a POST with `repair=1` and the token of plone.protect. The profile `zoe.plone:vectors` writes the policy of the vectors of `portal_catalog` from the file `zoe-vectors.json` of the profile that a site imports (ADR 0071, section 2): `models`, 1 to 4 ids of 1 to 200 bytes, necessary; `indexes`, `["SearchableText"]` by default; `size`, 1000, and `overlap`, 200, in characters; `encoding`, `f32`, `f16` (the default) or `i8`; `types`, the overrides of each `portal_type`, `null` or an object with `size` and `overlap`. Its import step writes the policy, with the defaults filled in, as compact JSON with sorted keys, to the durable namespace `zoe.vectors` under the 8 bytes of the oid of the `Catalog` object, in the transaction of the step; it raises `ZODB.POSException.Unsupported`, and writes nothing, without the backend `catalog`, on a storage without the extension `text`, on an encrypted store, and for a catalog without a `ZoeTextIndex` for each index of the policy, and `ValueError` for a policy that ADR 0071 refuses. `zoe.plone:vectors-uninstall` removes the policy. With the browser layer of the profile, `@search` of plone.restapi takes `mode`, `bm25` (the default), `vector` or `hybrid`, and `return=passages` (ADR 0073, section 8): a request with neither gets the stock service; `vector` and `hybrid` take the text of `SearchableText`; each item gets at most 3 passages, each with `index`, `start`, `end`, `text` and the `score` of its vector, and `score` in the mode `vector`; the response adds `mode`, `pending` and `degraded`, and a failure of the mode `vector` answers 503. See [The vectors and `@search`](../guide/plone.md#the-vectors-and-search). The module `zoe.plone.vectors` holds their code.
