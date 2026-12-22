@@ -1229,23 +1229,11 @@ impl Session {
     /// the storage ended, in its wait or between two steps. It does not
     /// wait, so a task can call it.
     pub(crate) fn pack_stopped(&self) -> Fault {
-        Fault::storage(format!("pack stopped: {}", self.stop_cause()))
-    }
-
-    /// Return the error of a write outside a transaction that a stop of the
-    /// server or a drain of the storage ended in its wait. It does not wait,
-    /// so a task can call it.
-    pub(crate) fn write_stopped(&self) -> Fault {
-        Fault::storage(format!("the write did not run: {}", self.stop_cause()))
-    }
-
-    /// Tell what stopped a call of the session.
-    fn stop_cause(&self) -> &'static str {
         if self.storage.maintenance.serves() {
-            "the server stops"
+            Fault::of_pack(&ZoeError::Closed)
         } else {
             // A drain closed the connection, and the server goes on.
-            "the storage drains"
+            Fault::storage("pack stopped: the storage drains")
         }
     }
 }

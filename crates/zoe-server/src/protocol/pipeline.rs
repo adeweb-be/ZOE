@@ -65,7 +65,7 @@ use super::compress::Compressor;
 use super::message::Call;
 use super::method;
 use super::sending::{Room, Sending, Turn};
-use super::session::{self, Fault, Outcome, Reply, Session, Transaction};
+use super::session::{self, Outcome, Reply, Session, Transaction};
 use super::{QUEUE, Stopping, Storages};
 use crate::runtime::{Runtime, block_on};
 
@@ -672,10 +672,6 @@ fn answer(
     }
 }
 
-/// Gives the error of a call that a stop of the server or a drain of the
-/// storage ended in the wait for its place.
-type StopFault = fn(&Session) -> Fault;
-
 /// The calls of one connection.
 pub(crate) struct Calls {
     /// The storages, until `register` selects one.
@@ -904,18 +900,13 @@ impl Calls {
             return;
         }
         let mark = self.running.start();
-        // The places of the lane, and the error of a call that a stop ended
-        // in the wait. A download gets no error. A call that the session
-        // refuses waits for no place.
-        let (places, stopped): (_, Option<StopFault>) = match lane {
-            method::Lane::Download => (Some(&self.downloads), None),
-            method::Lane::Pack if !session.refuses_pack(&call) => {
-                (Some(session.packs()), Some(Session::pack_stopped))
-            }
-            method::Lane::Write if !session.refuses_write(&call) => {
-                (Some(session.writes()), Some(Session::write_stopped))
-            }
-            _ => (None, None),
+        let places = match lane {
+            method::Lane::Download => Some(&self.downloads),
+            // A pack or a write that the session refuses waits for no other
+            // one.
+            method::Lane::Pack if !session.refuses_pack(&call) => Some(session.packs()),
+            method::Lane::Write if !session.refuses_write(&call) => Some(session.writes()),
+            _ => None,
         };
         if lane == method::Lane::Transaction {
             if self.lane.push(call, ticket) {
@@ -935,24 +926,29 @@ impl Calls {
             // that wait. So the places go in the order of arrival.
             let mut place = Box::pin(places.wait());
             let first = poll_fn(|cx| Poll::Ready(place.as_mut().poll(cx))).await;
+            let packs = lane == method::Lane::Pack;
             let stopping = self.stopping.clone();
             let work = move |place: Option<Place>| {
                 let _mark = mark;
-                if let Some(_place) = place {
-                    run_call(&session, &call, ticket, &ended, &peer);
-                } else if let Some(stopped) = stopped
-                    && stopping.is_set()
-                {
-                    answer(&session, &call, ticket, &ended, &peer, |_| {
-                        Outcome::Failed(stopped(&session))
-                    });
+                match place {
+                    Some(_place) => run_call(&session, &call, ticket, &ended, &peer),
+                    None if packs && stopping.is_set() => {
+                        answer(&session, &call, ticket, &ended, &peer, |_| {
+                            Outcome::Failed(session.pack_stopped())
+                        });
+                    }
+                    // A download or a write gets no reply. After a stop, the
+                    // connection closes, so its client does not wait.
+                    None => {}
                 }
             };
             match first {
                 // The mark of a pack does not stop, so no pack starts after
                 // a stop. No write starts then either, so no write passes
                 // one that the stop ended.
-                Poll::Ready(_) if stopped.is_some() && self.stopping.is_set() => work(None),
+                Poll::Ready(_) if lane != method::Lane::Download && self.stopping.is_set() => {
+                    work(None);
+                }
                 Poll::Ready(place) => self
                     .runtime
                     .spawn_blocking(Box::new(move || work(Some(place)))),
@@ -2186,19 +2182,6 @@ mod tests {
         }
     }
 
-    /// Fail when `reply` is not the error of a write that `why` ended in its
-    /// wait.
-    #[track_caller]
-    fn assert_did_not_run(reply: &Result<Value, (String, Value)>, why: &str) {
-        let Err((class, args)) = reply else {
-            panic!("the write ran: {reply:?}");
-        };
-        assert_eq!(class, "ZODB.POSException.StorageError");
-        let text = args.to_string();
-        let want = format!("the write did not run: {why}");
-        assert!(text.contains(&want), "{text}");
-    }
-
     #[test]
     fn the_writes_that_wait_run_in_order_and_leave_a_thread_to_the_calls_that_read() {
         // The threads: the write that has the place, and the read pool.
@@ -2288,18 +2271,20 @@ mod tests {
             let connect = || Peer::writer(&storages, false, stopping.clone());
             let (mut one, mut two, mut late) = (connect().await, connect().await, connect().await);
             let runs = one.acknowledge(second).await;
-            let waits = two.put(third, "a").await;
+            two.put(third, "a").await;
             stop.send(true).unwrap();
-            assert_did_not_run(&two.reply(waits).await.0, "the server stops");
+            // The stop ends the wait, and the client gets no reply.
+            two.calls.quiet().await;
             two.calls.finish().await;
+            assert!(two.inbox.recv().await.is_none());
             // The write that has the place runs, and gets its reply.
             release();
             assert_eq!(one.reply(runs).await.0, Ok(p64(second.0)));
             one.calls.finish().await;
             // The place is free, and no write starts after the stop.
-            let id = late.put(third, "a").await;
-            assert_did_not_run(&late.reply(id).await.0, "the server stops");
+            late.put(third, "a").await;
             late.calls.finish().await;
+            assert!(late.inbox.recv().await.is_none());
         });
         let puts = store.derivation_list(zoe_core::Oid(0), "k").unwrap();
         assert_eq!(puts, []);
@@ -2318,14 +2303,16 @@ mod tests {
             let connect = || Peer::writer(&storages, false, never_stops().connection());
             let (mut one, mut two) = (connect().await, connect().await);
             let runs = one.acknowledge(second).await;
-            let waits = two.acknowledge(third).await;
+            two.acknowledge(third).await;
             let maintenance = &storages.get("1").unwrap().maintenance;
             let drain = maintenance.enter(Duration::ZERO, Duration::ZERO);
             let weak = Arc::downgrade(&store);
             let (_server, mut stop) = watch::channel(false);
             let clients = async {
-                assert_did_not_run(&two.reply(waits).await.0, "the storage drains");
+                // The drain ends the wait, and the client gets no reply.
+                two.calls.quiet().await;
                 two.calls.finish().await;
+                assert!(two.inbox.recv().await.is_none());
                 release();
                 assert_eq!(one.reply(runs).await.0, Ok(p64(second.0)));
                 one.calls.finish().await;

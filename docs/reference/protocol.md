@@ -42,7 +42,7 @@ The calls of one connection run concurrently, so a reply can come before the rep
 | the open transactions, and the connections that hold early locks | 384 for the server | The transaction does not begin: its later calls do nothing, and its vote fails with `StorageError`. A `lock_intent` fails with it at once. |
 | the downloads (`sendBlob`) | 64 for the server | The download waits for its turn, in the order of arrival. The client gets no error. |
 | the packs (`pack`) | 1 for each storage | The pack waits for its turn, in the order of arrival. The client gets no error, except at a drain or a stop: then the pack does not run, and fails with `StorageError`. |
-| the writes outside a transaction: `derivation_put`, `derivation_delete`, `derivation_drop`, `outbox_subscribe`, `outbox_acknowledge` and `outbox_unsubscribe` | 1 for each storage, for the six together | The write waits for its turn, in the order of arrival. The client gets no error, except at a drain or a stop: then the write does not run, and fails with `StorageError`. |
+| the writes outside a transaction: `derivation_put`, `derivation_delete`, `derivation_drop`, `outbox_subscribe`, `outbox_acknowledge` and `outbox_unsubscribe` | 1 for each storage, for the six together | The write waits for its turn, in the order of arrival. The client gets no error. At a drain or a stop, the write does not run and gets no reply. The connection closes, and the native client [calls again when it has a server](python-api.md#a-client-without-a-server). |
 
 Only the two limits with an option can change.
 

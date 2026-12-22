@@ -155,7 +155,8 @@ impl Fault {
 
     /// Return the exception of ZODB for an error of a pack, as
     /// `zoe.Storage.pack` raises it. A record that fails its checksum or
-    /// does not decode stops the pack with `StorageSystemError`.
+    /// does not decode stops the pack with `StorageSystemError`. A pack
+    /// that the stop of the server stopped fails with `StorageError`.
     pub(super) fn of_pack(error: &ZoeError) -> Self {
         match error {
             ZoeError::CorruptRecord { .. } => {
@@ -164,6 +165,7 @@ impl Fault {
             ZoeError::Format(text) => {
                 Self::new(STORAGE_SYSTEM_ERROR, format!("pack stopped: {text}"))
             }
+            ZoeError::Closed => Self::storage("pack stopped: the server stops"),
             _ => Self::of(error),
         }
     }
