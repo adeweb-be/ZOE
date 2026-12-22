@@ -12,8 +12,8 @@
 //! (`ZOE_MAX_FRAME_SIZE`). The resident memory of the server stays small.
 //!
 //! `ZOE_FUZZ_ROUNDS` sets the number of inputs (500 by default) and
-//! `ZOE_FUZZ_SEED` the seed. The cargo-fuzz targets of `fuzz/` run the
-//! same decoder for an hour each night.
+//! `ZOE_FUZZ_SEED` the seed. The fuzz targets of `fuzz/` run the same
+//! decoder for longer, when a person starts `just fuzz`.
 
 use std::io::Write;
 use std::net::TcpStream;

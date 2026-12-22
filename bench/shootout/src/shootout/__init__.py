@@ -82,11 +82,11 @@ def _cells(modes, concurrencies, sizes):
     )
 
 
-# The quick set is the regression gate of every pull request.
+# The quick set is two cells of the full set, with fewer samples.
 QUICK = Profile(cells=_cells(["threads"], [1, 16], [KB]), processes=1, values=5)
 
-# The full set is the nightly baseline. Concurrency 1 runs only in the
-# threads mode: one process with one thread.
+# The full set is the baseline. Concurrency 1 runs only in the threads
+# mode: one process with one thread.
 FULL = Profile(
     cells=_cells(["threads"], [1, 4, 16, 64], [KB, 100 * KB])
     + _cells(["processes"], [4, 16, 64], [KB, 100 * KB]),
