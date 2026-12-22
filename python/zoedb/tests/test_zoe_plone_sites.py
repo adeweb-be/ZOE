@@ -19,6 +19,9 @@ Plone do.
 - An error of the storage removes no key.
 - Each of two databases keeps the keys of its own sites, also when two
   catalogs have one oid.
+- A site gets its key when one transaction creates it and the folder that
+  holds it. The key goes to the database that holds the catalog.
+- A closed database of the group stops no registration.
 - `uninstall()` refuses while a site in a folder holds a `ZoeTextIndex`,
   then removes its key.
 - The import of `zoe.plone:text` registers a site that has no key.
@@ -326,6 +329,51 @@ def test_two_databases_can_hold_two_catalogs_with_one_oid(mounted):
     assert add_site(main, "/mnt/site", kind=None) == first
     backend.register(main)
     assert (keys(main), keys(other)) == ({first}, {first})
+
+
+@pytest.mark.parametrize(
+    ("place", "holder"), [("/new", "main"), ("/mnt/new", "other"), ("/late", "other")]
+)
+def test_a_site_and_its_folder_in_one_transaction_give_a_key(mounted, place, holder):
+    main, other = mounted
+    with application(main) as app:
+        path, name = place.rsplit("/", 1)
+        parent = app.unrestrictedTraverse(path) if path else app
+        folder = Folder(name)
+        if name == "late":
+            # A new mount point of `other`.
+            app._p_jar.get_connection("other").add(folder)
+        parent._setObject(name, folder, set_owner=False)
+        folder = parent._getOb(name)
+        folder._setObject("site", Site("site"), set_owner=False)
+        site = folder.site
+        site._setObject("portal_catalog", ZCatalog("portal_catalog"), set_owner=False)
+        event = ObjectAddedEvent(site, folder, "site")
+        if name == "late":
+            # The site also gets the event of the add of its folder.
+            event = ObjectAddedEvent(folder, parent, name)
+        backend.site_added(site, event)
+        transaction.commit()
+        catalog = site.portal_catalog._catalog
+        assert catalog._p_jar.db().database_name == holder
+        oid = catalog._p_oid
+    found = {"main": keys(main), "other": keys(other)}
+    assert found == {"main": set(), "other": set(), holder: {oid}}
+
+
+def test_a_closed_database_of_the_group_stops_no_registration(tmp_path, backend_on):
+    main = create(tmp_path / "main", database_name="main")
+    try:
+        storage = zoe.Storage(str(tmp_path / "other"))
+        ZODB.DB(storage, databases=main.databases, database_name="other").close()
+        assert "other" in main.databases
+        oid = add_site(main, "/site", kind=None)
+        commit_kv(main.storage, ("delete", "durable", backend.NAMESPACE, oid))
+        assert keys(main) == set()
+        backend.register(main)
+        assert keys(main) == {oid}
+    finally:
+        main.close()
 
 
 def test_the_uninstall_sees_a_site_in_a_folder(db):
