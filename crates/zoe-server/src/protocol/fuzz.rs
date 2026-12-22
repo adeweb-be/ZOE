@@ -63,13 +63,8 @@ pub fn read_plan(data: &[u8]) -> bool {
     let _ = zoe_catalog::text::clause::decode_filter(&wire);
     let _ = zoe_catalog::text::clause::too_large(&wire);
     let _ = zoe_catalog::vector::decode_clause(&wire, false);
-    let read = match zoe_catalog::split_text(&wire) {
-        Ok((rest, text)) => {
-            let (rest, vector) = zoe_catalog::split_vector(&rest, text.is_some());
-            zoe_catalog::decode_typed(&rest).is_ok() && !matches!(vector, Some(Err(_)))
-        }
-        Err(_) => false,
-    };
+    let read = zoe_catalog::split(wire).and_then(|plan| plan.query(0, 0, None));
+    let read = matches!(read, Ok(Ok(_)));
     if overlay.is_empty() {
         return read;
     }

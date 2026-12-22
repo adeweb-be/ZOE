@@ -27,7 +27,7 @@
 //!        | {"tid": tid, "e": error, "why": text}
 //! ```
 //!
-//! With the feature `text`, `split_text` takes the text clause of ADR 0060,
+//! With the feature `text`, `split` takes the text clause of ADR 0060,
 //! section 12 (`"k": "t"`, `text::clause`) out of a plan: at most one, kept
 //! apart from the other clauses. The reply then gets `sc`, the score of each rid as a
 //! signed 32-bit big-endian int, when the plan has no sort, and the error
@@ -48,7 +48,7 @@
 //! against the class of the index of the clause: a clause of another kind
 //! gives the reason `plan`.
 //!
-//! With the feature `vectors`, `split_vector` takes the vector clause of
+//! With the feature `vectors`, `split` also takes the vector clause of
 //! ADR 0073, section 6 (`"k": "e"`, `vector`) out of a plan: at most one.
 //! A vector clause of a bad form gives the reason `plan`. The reply then
 //! gets `ps`, the passages of each of its first `rn` rids when the clause
@@ -65,7 +65,8 @@
 use crate::base::Kind;
 use crate::cell;
 use crate::order::Order;
-use crate::query::{Clause, Columns, Plan, Reply};
+use crate::overlay::Records;
+use crate::query::{Clause, Columns, Plan, Query, Reply};
 use crate::reason::{Fallback, Reason};
 use crate::value::Val;
 
@@ -201,16 +202,6 @@ pub enum PlanError {
     /// The plan has a key or a kind of clause that this version does not
     /// know.
     Unknown(String),
-}
-
-impl PlanError {
-    /// The fallback of an unknown key or kind, `None` for a malformed plan.
-    pub fn fallback(&self) -> Option<Fallback> {
-        match self {
-            PlanError::Unknown(why) => Some(Fallback::new(Reason::Plan, why.clone())),
-            PlanError::Malformed(_) => None,
-        }
-    }
 }
 
 fn malformed<T>(why: impl Into<String>) -> Result<T, PlanError> {
@@ -641,86 +632,112 @@ fn decode(
     Ok((plan, columns, kinds, order))
 }
 
-/// Tells if `wire` is a text clause: a map whose `k` is `t`.
+/// Tells if `wire` is a clause of the kind `kind`: a map whose `k` is
+/// `kind`.
 #[cfg(feature = "text")]
-fn is_text(wire: &Wire) -> bool {
+fn is_kind(wire: &Wire, kind: &str) -> bool {
     matches!(wire, Wire::Map(items) if items.iter().any(|(k, v)| {
-        matches!(k, Wire::Str(k) if k == "k") && matches!(v, Wire::Str(v) if v == "t")
+        matches!(k, Wire::Str(k) if k == "k") && matches!(v, Wire::Str(v) if v == kind)
     }))
 }
 
-/// Takes the text clause out of the plan `wire` (ADR 0060, section 12):
-/// the plan without it, and the clause. A plan holds at most one text
-/// clause. A text clause of another form is `Malformed`. A plan of another
-/// form comes back as it is, for `decode_typed` to refuse.
-#[cfg(feature = "text")]
-pub fn split_text(wire: &Wire) -> Result<(Wire, Option<crate::text::TextClause>), PlanError> {
-    let Wire::Map(items) = wire else {
-        return Ok((wire.clone(), None));
-    };
-    let mut text = None;
-    let mut out = Vec::with_capacity(items.len());
-    for (k, v) in items {
-        match (k, v) {
-            (Wire::Str(name), Wire::Array(clauses)) if name == "c" => {
-                let mut kept = Vec::with_capacity(clauses.len());
-                for c in clauses {
-                    if is_text(c) {
-                        if text.is_some() {
-                            return malformed("a plan with two text clauses");
-                        }
-                        text = Some(
-                            crate::text::clause::decode_clause(c, true)
-                                .map_err(PlanError::Malformed)?,
-                        );
-                    } else {
-                        kept.push(c.clone());
-                    }
-                }
-                out.push((k.clone(), Wire::Array(kept)));
-            }
-            _ => out.push((k.clone(), v.clone())),
-        }
-    }
-    Ok((Wire::Map(out), text))
+/// A plan off the wire, with its text clause and its vector clause apart
+/// from the rest, which `query` reads.
+pub struct Split {
+    rest: Wire,
+    /// The text clause (ADR 0060, section 12).
+    #[cfg(feature = "text")]
+    pub text: Option<crate::text::TextClause>,
+    /// The vector clause (ADR 0073, section 6), or the reason of its bad
+    /// form.
+    #[cfg(feature = "vectors")]
+    pub vector: Option<Result<crate::vector::VectorClause, String>>,
 }
 
-/// Takes the vector clauses out of the plan `wire` (ADR 0073, section 6):
-/// the plan without them, and the clause or the reason of its bad form. A
-/// plan holds at most one vector clause; `has_text` tells if it holds a
-/// text clause. A clause of a bad form, and two vector clauses, give the
-/// reply `f: plan`, as a server that does not know the clause gives. A
-/// plan of another form comes back as it is, for `decode_typed` to refuse.
-#[cfg(feature = "vectors")]
-pub fn split_vector(
-    wire: &Wire,
-    has_text: bool,
-) -> (Wire, Option<Result<crate::vector::VectorClause, String>>) {
-    let Wire::Map(items) = wire else {
-        return (wire.clone(), None);
-    };
-    let mut vector = None;
-    let mut out = Vec::with_capacity(items.len());
-    for (k, v) in items {
-        match (k, v) {
-            (Wire::Str(name), Wire::Array(clauses)) if name == "c" => {
-                let mut kept = Vec::with_capacity(clauses.len());
-                for c in clauses {
-                    if crate::vector::is_vector(c) {
-                        vector = Some(match vector {
-                            None => crate::vector::decode_clause(c, has_text),
-                            Some(_) => Err("a plan with two vector clauses".to_owned()),
-                        });
-                    } else {
-                        kept.push(c.clone());
-                    }
-                }
-                out.push((k.clone(), Wire::Array(kept)));
+/// Takes the clauses of the kind `kind` out of `plan`.
+#[cfg(feature = "text")]
+fn take(plan: &mut Wire, kind: &str) -> Vec<Wire> {
+    let mut out = Vec::new();
+    if let Wire::Map(items) = plan {
+        for (key, v) in items {
+            if let (Wire::Str(key), Wire::Array(clauses)) = (key, v)
+                && key == "c"
+            {
+                out.extend(clauses.extract_if(.., |c| is_kind(c, kind)));
             }
-            _ => out.push((k.clone(), v.clone())),
         }
     }
-    (Wire::Map(out), vector)
+    out
+}
+
+/// Takes the text clause and the vector clause out of `plan`. A text clause
+/// of another form and a second text clause are errors: their text. A
+/// second vector clause is a bad form. A plan of another form stays as it
+/// is, for `Split::query` to refuse.
+pub fn split(plan: Wire) -> Result<Split, String> {
+    #[cfg(feature = "text")]
+    let mut plan = plan;
+    #[cfg(feature = "text")]
+    let mut text = None;
+    #[cfg(feature = "text")]
+    for clause in take(&mut plan, "t") {
+        if text.is_some() {
+            return Err("a plan with two text clauses".to_owned());
+        }
+        text = Some(crate::text::clause::decode_clause(&clause, true)?);
+    }
+    #[cfg(feature = "vectors")]
+    let vector = match take(&mut plan, "e").as_slice() {
+        [] => None,
+        [clause] => Some(crate::vector::decode_clause(clause, text.is_some())),
+        _ => Some(Err("a plan with two vector clauses".to_owned())),
+    };
+    Ok(Split {
+        rest: plan,
+        #[cfg(feature = "text")]
+        text,
+        #[cfg(feature = "vectors")]
+        vector,
+    })
+}
+
+impl Split {
+    /// Reads the rest of the plan, and gives the query of the catalog
+    /// `catalog` at the exclusive tid `tid` over `overlay`. A malformed plan
+    /// is an error: its text. A key or a kind of clause that this version
+    /// does not know gives the reason `plan`, and so does a vector clause of
+    /// a bad form.
+    pub fn query(
+        self,
+        catalog: u64,
+        tid: u64,
+        overlay: Option<Records>,
+    ) -> Result<Result<Query, Fallback>, String> {
+        let refused = |why| Ok(Err(Fallback::new(Reason::Plan, why)));
+        let (plan, columns, kinds, order) = match decode_ordered(&self.rest) {
+            Ok(decoded) => decoded,
+            Err(PlanError::Malformed(why)) => return Err(why),
+            Err(PlanError::Unknown(why)) => return refused(why),
+        };
+        #[cfg(feature = "vectors")]
+        let vector = match self.vector.transpose() {
+            Ok(vector) => vector,
+            Err(why) => return refused(why),
+        };
+        Ok(Ok(Query {
+            catalog,
+            tid,
+            plan,
+            kinds,
+            columns,
+            order,
+            #[cfg(feature = "text")]
+            text: self.text,
+            #[cfg(feature = "vectors")]
+            vector,
+            overlay,
+        }))
+    }
 }
 
 /// The reply to a query at `tid`, as section 8 gives it on the wire, with
@@ -728,7 +745,7 @@ pub fn split_vector(
 /// passages `ps`, the pending count `pd` and the reason `vx` of a vector
 /// clause (ADR 0073, section 6).
 pub fn encode_reply(tid: u64, answer: &Result<Reply, Fallback>) -> Wire {
-    let tid = (
+    let tid_item = (
         Wire::Str("tid".into()),
         Wire::Bin(tid.to_be_bytes().to_vec()),
     );
@@ -736,14 +753,10 @@ pub fn encode_reply(tid: u64, answer: &Result<Reply, Fallback>) -> Wire {
         #[cfg(feature = "text")]
         Ok(Reply {
             error: Some(error), ..
-        }) => Wire::Map(vec![
-            tid,
-            (Wire::Str("e".into()), Wire::Str(error.kind.name().into())),
-            (Wire::Str("why".into()), Wire::Str(error.why.clone())),
-        ]),
+        }) => crate::text::clause::encode_error(tid, error),
         Ok(reply) => {
             let mut items = vec![
-                tid,
+                tid_item,
                 (
                     Wire::Str("r".into()),
                     Wire::Bin(reply.rids.iter().flat_map(|r| r.to_be_bytes()).collect()),
@@ -790,7 +803,7 @@ pub fn encode_reply(tid: u64, answer: &Result<Reply, Fallback>) -> Wire {
             Wire::Map(items)
         }
         Err(fallback) => Wire::Map(vec![
-            tid,
+            tid_item,
             (
                 Wire::Str("f".into()),
                 Wire::Str(fallback.reason.name().into()),
@@ -798,4 +811,77 @@ pub fn encode_reply(tid: u64, answer: &Result<Reply, Fallback>) -> Wire {
             (Wire::Str("why".into()), Wire::Str(fallback.why.clone())),
         ]),
     }
+}
+
+/// An answer off the wire: the reply, or the name of the reason of a
+/// fallback and its text. A newer server can give a name that `Reason` does
+/// not have.
+pub type Answer = Result<Reply, (String, String)>;
+
+/// Reads the reply `value`, in the form that `encode_reply` gives: its tid
+/// and its answer. A key that this version does not know is left out. A
+/// reply of another form is an error: its text.
+#[cfg(feature = "vectors")]
+pub fn decode_reply(value: &rmpv::Value) -> Result<(u64, Answer), String> {
+    use crate::text::clause::{TextError, TextErrorKind, rids_of_bin};
+    use rmpv::Value;
+    /// The value of the key `name`, as `read` gives it. A nil is no value.
+    fn item<T>(
+        items: &[(Value, Value)],
+        name: &str,
+        read: impl FnOnce(&Value) -> Option<T>,
+    ) -> Result<Option<T>, String> {
+        let bad = || format!("a catalog reply with the key {name:?} of another form");
+        items
+            .iter()
+            .find(|(k, v)| k.as_str() == Some(name) && !v.is_nil())
+            .map(|(_, v)| read(v).ok_or_else(bad))
+            .transpose()
+    }
+    let Value::Map(items) = value else {
+        return Err("a catalog reply of another form".to_owned());
+    };
+    let without = |name: &str| format!("a catalog reply without {name}");
+    let text = |v: &Value| v.as_str().map(str::to_owned);
+    let ints = |v: &Value| rids_of_bin(v.as_slice()?);
+    let row = |v: &Value| match v {
+        Value::Nil => Some(None),
+        Value::Array(_) => {
+            let mut bytes = Vec::new();
+            rmpv::encode::write_value(&mut bytes, v).ok()?;
+            Some(Some(bytes))
+        }
+        _ => None,
+    };
+    let path = |v: &Value| match v {
+        Value::Nil => Some(None),
+        v => text(v).map(Some),
+    };
+    let tid = item(items, "tid", |v| v.as_slice()?.try_into().ok())?;
+    let tid = u64::from_be_bytes(tid.ok_or_else(|| without("tid"))?);
+    let why = item(items, "why", text)?.unwrap_or_default();
+    if let Some(reason) = item(items, "f", text)? {
+        return Ok((tid, Err((reason, why))));
+    }
+    let kind = item(items, "e", |v| TextErrorKind::from_name(v.as_str()?))?;
+    let reply = if let Some(kind) = kind {
+        Reply {
+            error: Some(TextError::new(kind, why)),
+            ..Reply::default()
+        }
+    } else {
+        Reply {
+            rids: item(items, "r", ints)?.ok_or_else(|| without("r"))?,
+            scores: item(items, "sc", ints)?,
+            len: item(items, "n", Value::as_i64)?.ok_or_else(|| without("n"))?,
+            actual: item(items, "a", Value::as_i64)?.ok_or_else(|| without("a"))?,
+            rows: item(items, "rows", |v| v.as_array()?.iter().map(row).collect())?,
+            paths: item(items, "paths", |v| v.as_array()?.iter().map(path).collect())?,
+            passages: item(items, "ps", crate::vector::decode_passages)?,
+            pending: item(items, "pd", Value::as_u64)?,
+            vx: item(items, "vx", text)?,
+            ..Reply::default()
+        }
+    };
+    Ok((tid, Ok(reply)))
 }

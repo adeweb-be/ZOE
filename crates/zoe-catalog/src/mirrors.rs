@@ -64,10 +64,10 @@ use crate::build::{BuildError, Built, build};
 use crate::change::{ChangeSet, Shapes, Unfollowed, read_records};
 use crate::counts::{Counters, Counts, MirrorCounts};
 use crate::mirror::{Snapshot, Versions, rebase};
-use crate::order::{self as order_clause, Order};
+use crate::order as order_clause;
 use crate::overlay;
-use crate::plan::{ClauseKind, PlanError, Wire, decode_ordered};
-use crate::query::{Columns, Plan, Reply, View};
+use crate::plan::{Wire, split};
+use crate::query::{Columns, Plan, Query, Reply, View};
 use crate::read::{Commit, Reads};
 use crate::reason::{Fallback, Reason};
 use crate::shadow::{self, Changed, Job, Shadow, ShadowError};
@@ -396,22 +396,6 @@ impl Drop for Held<'_> {
 /// tid up to which the version holds the commits.
 type Version = (Snapshot, Option<Arc<RwLock<Maint>>>, u64);
 
-/// The text clause of a plan (ADR 0060, section 12), with the feature
-/// `text`.
-#[cfg(feature = "text")]
-type TextPart = crate::text::TextClause;
-/// No text clause without the feature `text`.
-#[cfg(not(feature = "text"))]
-type TextPart = ();
-
-/// The vector clause of a plan (ADR 0073, section 6), with the feature
-/// `vectors`.
-#[cfg(feature = "vectors")]
-type VectorPart = crate::vector::VectorClause;
-/// No vector clause without the feature `vectors`.
-#[cfg(not(feature = "vectors"))]
-type VectorPart = ();
-
 /// The mirrors of one store, and the text indexes of its catalogs.
 pub struct Mirrors {
     shared: Arc<Shared>,
@@ -540,12 +524,13 @@ impl Mirrors {
     }
 
     /// Answers `plan` on the catalog `catalog` as of the snapshot that ends
-    /// before `tid`, as the tid of `loadBefore`.
+    /// before `tid`, as `answer` does. For the tests.
     pub fn query(&self, catalog: u64, tid: u64, plan: &Plan) -> Result<Reply, Fallback> {
         self.query_rows(catalog, tid, plan, &Columns::default())
     }
 
-    /// Answers `plan` as `query` does, with the rows of `columns`.
+    /// Answers `plan` as `query` does, with the rows of `columns`. For the
+    /// tests.
     pub fn query_rows(
         &self,
         catalog: u64,
@@ -553,12 +538,17 @@ impl Mirrors {
         plan: &Plan,
         columns: &Columns,
     ) -> Result<Reply, Fallback> {
-        self.query_typed(catalog, tid, plan, columns, &[], None)
+        self.answer(&Query {
+            catalog,
+            tid,
+            plan: plan.clone(),
+            columns: columns.clone(),
+            ..Query::default()
+        })
     }
 
     /// Answers `plan` as `query_rows` does, over the transaction overlay
-    /// `records`: the version at `tid` with the records, for this query
-    /// only. A record that does not read gives the reason `overlay`.
+    /// `records`. For the tests.
     pub fn query_overlay(
         &self,
         catalog: u64,
@@ -567,166 +557,18 @@ impl Mirrors {
         columns: &Columns,
         records: &[(u64, Vec<u8>)],
     ) -> Result<Reply, Fallback> {
-        self.query_typed(catalog, tid, plan, columns, &[], Some(records))
+        self.answer(&Query {
+            catalog,
+            tid,
+            plan: plan.clone(),
+            columns: columns.clone(),
+            overlay: Some(records.to_vec()),
+            ..Query::default()
+        })
     }
 
-    /// Answers a plan that `decode_typed` read, as `query_overlay` does,
-    /// after a check of the kind of each clause (`kinds`) against the class
-    /// of its index. A clause whose kind does not read the class of its
-    /// index gives the reason `plan`. Without `overlay`, the query reads
-    /// the version at `tid` alone.
-    pub fn query_typed(
-        &self,
-        catalog: u64,
-        tid: u64,
-        plan: &Plan,
-        columns: &Columns,
-        kinds: &[ClauseKind],
-        overlay: Option<&[(u64, Vec<u8>)]>,
-    ) -> Result<Reply, Fallback> {
-        self.query_full(
-            catalog, tid, plan, columns, kinds, overlay, None, None, None,
-        )
-    }
-
-    /// Answers a plan as `query_typed` does, with the order clause `order`
-    /// that `decode_ordered` read.
-    #[allow(clippy::too_many_arguments)]
-    pub fn query_ordered(
-        &self,
-        catalog: u64,
-        tid: u64,
-        plan: &Plan,
-        columns: &Columns,
-        kinds: &[ClauseKind],
-        overlay: Option<&[(u64, Vec<u8>)]>,
-        order: Option<&Order>,
-    ) -> Result<Reply, Fallback> {
-        self.query_full(
-            catalog, tid, plan, columns, kinds, overlay, None, None, order,
-        )
-    }
-
-    /// Answers a plan as `query_ordered` does, with the text clause `text`
-    /// of ADR 0060, section 12, which `split_text` took out of the plan.
-    #[cfg(feature = "text")]
-    #[allow(clippy::too_many_arguments)]
-    pub fn query_with_text(
-        &self,
-        catalog: u64,
-        tid: u64,
-        plan: &Plan,
-        columns: &Columns,
-        kinds: &[ClauseKind],
-        overlay: Option<&[(u64, Vec<u8>)]>,
-        text: Option<&crate::text::TextClause>,
-        order: Option<&Order>,
-    ) -> Result<Reply, Fallback> {
-        self.query_full(
-            catalog, tid, plan, columns, kinds, overlay, text, None, order,
-        )
-    }
-
-    /// Answers a plan as `query_with_text` does, with the vector clause
-    /// `vector` of ADR 0073, section 6, which `split_vector` took out of the
-    /// plan.
-    #[cfg(feature = "vectors")]
-    #[allow(clippy::too_many_arguments)]
-    pub fn query_with_clauses(
-        &self,
-        catalog: u64,
-        tid: u64,
-        plan: &Plan,
-        columns: &Columns,
-        kinds: &[ClauseKind],
-        overlay: Option<&[(u64, Vec<u8>)]>,
-        text: Option<&crate::text::TextClause>,
-        vector: Option<&crate::vector::VectorClause>,
-        order: Option<&Order>,
-    ) -> Result<Reply, Fallback> {
-        self.query_full(
-            catalog, tid, plan, columns, kinds, overlay, text, vector, order,
-        )
-    }
-
-    /// Answers a plan as `query_typed` does, with its text clause `text`,
-    /// its vector clause `vector` and its order clause `order`.
-    #[allow(clippy::too_many_arguments)]
-    fn query_full(
-        &self,
-        catalog: u64,
-        tid: u64,
-        plan: &Plan,
-        columns: &Columns,
-        kinds: &[ClauseKind],
-        overlay: Option<&[(u64, Vec<u8>)]>,
-        text: Option<&TextPart>,
-        vector: Option<&VectorPart>,
-        order: Option<&Order>,
-    ) -> Result<Reply, Fallback> {
-        let started = Instant::now();
-        #[cfg(feature = "testing")]
-        let kept = self.drop_clauses(catalog, plan, kinds);
-        #[cfg(feature = "testing")]
-        let (plan, kinds) = match &kept {
-            Some((plan, kinds)) => (plan, kinds.as_slice()),
-            None => (plan, kinds),
-        };
-        if let Some(records) = overlay {
-            self.shared.counters.overlay(records.len());
-        }
-        let overlay = overlay.filter(|records| !records.is_empty());
-        let answer = self.answer(
-            catalog, tid, plan, columns, kinds, overlay, text, vector, order,
-        );
-        match &answer {
-            Ok(_) => self.shared.counters.native(started.elapsed()),
-            Err(f) => self.shared.counters.python(f.reason, started.elapsed()),
-        }
-        answer
-    }
-
-    /// The plan `plan` and the kinds `kinds` of its clauses without the
-    /// clauses that the hook `drop_clause` drops, or `None` when it drops
-    /// none.
-    #[cfg(feature = "testing")]
-    fn drop_clauses(
-        &self,
-        catalog: u64,
-        plan: &Plan,
-        kinds: &[ClauseKind],
-    ) -> Option<(Plan, Vec<ClauseKind>)> {
-        let drop = self.shared.config.hooks.drop_clause.as_ref()?;
-        let gone: Vec<bool> = plan
-            .clauses
-            .iter()
-            .map(|clause| drop(catalog, &clause.index))
-            .collect();
-        if !gone.contains(&true) {
-            return None;
-        }
-        let mut kept = plan.clone();
-        kept.clauses = plan
-            .clauses
-            .iter()
-            .zip(&gone)
-            .filter(|(_, gone)| !**gone)
-            .map(|(clause, _)| clause.clone())
-            .collect();
-        let kinds = kinds
-            .iter()
-            .zip(&gone)
-            .filter(|(_, gone)| !**gone)
-            .map(|(kind, _)| *kind)
-            .collect();
-        Some((kept, kinds))
-    }
-
-    /// Answers the plan `plan` in the form of section 8, with its rows, as
-    /// `query_rows` does. A plan of another form is an error: its text. A
-    /// key or a kind of clause that this version does not know gives the
-    /// reason `plan`, and so does a clause whose kind does not read the
-    /// class of its index.
+    /// Answers the plan `plan` in the form of section 8. A malformed plan is
+    /// an error: its text. For the tests.
     pub fn query_wire(
         &self,
         catalog: u64,
@@ -737,7 +579,7 @@ impl Mirrors {
     }
 
     /// Answers the plan `plan` as `query_wire` does, over the transaction
-    /// overlay `overlay` when it is given.
+    /// overlay `overlay` when it is given. For the tests.
     pub fn query_wire_overlay(
         &self,
         catalog: u64,
@@ -745,68 +587,68 @@ impl Mirrors {
         plan: &Wire,
         overlay: Option<&[(u64, Vec<u8>)]>,
     ) -> Result<Result<Reply, Fallback>, String> {
-        #[cfg(feature = "text")]
-        let (rest, text) = match crate::plan::split_text(plan) {
-            Ok(split) => split,
-            Err(PlanError::Malformed(why) | PlanError::Unknown(why)) => return Err(why),
-        };
-        #[cfg(feature = "text")]
-        let plan = &rest;
-        #[cfg(not(feature = "text"))]
-        let text: Option<TextPart> = None;
-        #[cfg(feature = "vectors")]
-        let (rest, vector) = crate::plan::split_vector(plan, text.is_some());
-        #[cfg(feature = "vectors")]
-        let plan = &rest;
-        #[cfg(not(feature = "vectors"))]
-        let vector: Option<Result<VectorPart, String>> = None;
-        match decode_ordered(plan) {
-            Ok((plan, columns, kinds, order)) => {
-                let vector = match vector {
-                    Some(Err(why)) => {
-                        self.shared.counters.python(Reason::Plan, Duration::ZERO);
-                        return Ok(Err(Fallback::new(Reason::Plan, why)));
-                    }
-                    Some(Ok(v)) => Some(v),
-                    None => None,
-                };
-                Ok(self.query_full(
-                    catalog,
-                    tid,
-                    &plan,
-                    &columns,
-                    &kinds,
-                    overlay,
-                    text.as_ref(),
-                    vector.as_ref(),
-                    order.as_ref(),
-                ))
-            }
-            Err(PlanError::Malformed(why)) => Err(why),
-            Err(PlanError::Unknown(why)) => {
-                self.shared.counters.python(Reason::Plan, Duration::ZERO);
-                Ok(Err(Fallback::new(Reason::Plan, why)))
+        let query = split(plan.clone())?.query(catalog, tid, overlay.map(<[_]>::to_vec))?;
+        Ok(self.answer_read(query))
+    }
+
+    /// Answers a query as `Split::query` read it. A query that it refused
+    /// gives its reason, and counts too.
+    pub fn answer_read(&self, query: Result<Query, Fallback>) -> Result<Reply, Fallback> {
+        match query {
+            Ok(query) => self.answer(&query),
+            Err(refused) => {
+                self.shared.counters.python(refused.reason, Duration::ZERO);
+                Err(refused)
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn answer(
-        &self,
-        catalog: u64,
-        tid: u64,
-        plan: &Plan,
-        columns: &Columns,
-        kinds: &[ClauseKind],
-        overlay: Option<&[(u64, Vec<u8>)]>,
-        text: Option<&TextPart>,
-        vector: Option<&VectorPart>,
-        order: Option<&Order>,
-    ) -> Result<Reply, Fallback> {
-        #[cfg(not(feature = "text"))]
-        let _ = text;
-        #[cfg(not(feature = "vectors"))]
-        let _ = vector;
+    /// Answers `query`, and counts it. A clause whose kind does not read the
+    /// class of its index gives the reason `plan`. A record of the overlay
+    /// that does not read gives the reason `overlay`.
+    pub fn answer(&self, query: &Query) -> Result<Reply, Fallback> {
+        let started = Instant::now();
+        #[cfg(feature = "testing")]
+        let kept = self.drop_clauses(query);
+        #[cfg(feature = "testing")]
+        let query = kept.as_ref().unwrap_or(query);
+        if let Some(records) = &query.overlay {
+            self.shared.counters.overlay(records.len());
+        }
+        let answer = self.answer_uncounted(query);
+        match &answer {
+            Ok(_) => self.shared.counters.native(started.elapsed()),
+            Err(f) => self.shared.counters.python(f.reason, started.elapsed()),
+        }
+        answer
+    }
+
+    /// The query `query` without the clauses that the hook `drop_clause`
+    /// drops, or `None` when it drops none.
+    #[cfg(feature = "testing")]
+    fn drop_clauses(&self, query: &Query) -> Option<Query> {
+        let drop = self.shared.config.hooks.drop_clause.as_ref()?;
+        let clauses = &query.plan.clauses;
+        let gone: Vec<bool> = clauses
+            .iter()
+            .map(|clause| drop(query.catalog, &clause.index))
+            .collect();
+        if !gone.contains(&true) {
+            return None;
+        }
+        let mut kept = query.clone();
+        let mut at = gone.iter();
+        kept.plan.clauses.retain(|_| at.next() == Some(&false));
+        let mut at = gone.iter();
+        kept.kinds.retain(|_| at.next() == Some(&false));
+        Some(kept)
+    }
+
+    /// Answers `query` as `answer` does, and does not count it.
+    fn answer_uncounted(&self, query: &Query) -> Result<Reply, Fallback> {
+        let (catalog, tid) = (query.catalog, query.tid);
+        let (plan, columns) = (&query.plan, &query.columns);
+        let overlay = query.overlay.as_deref().filter(|r| !r.is_empty());
         let shared = &self.shared;
         let v = tid.saturating_sub(1);
         let Some(store) = (shared.open)() else {
@@ -826,7 +668,7 @@ impl Mirrors {
         let mut held = Held { shared, bytes: 0 };
         let answer = catch_unwind(AssertUnwindSafe(|| {
             let (base, over) = snapshot.resolve();
-            View::new(&base, &over).check_kinds(plan, kinds)?;
+            View::new(&base, &over).check_kinds(plan, &query.kinds)?;
             let over = match (overlay, &maint) {
                 (None, _) => over,
                 (Some(records), Some(maint)) => {
@@ -870,7 +712,7 @@ impl Mirrors {
                 }
             };
             // The order of an order clause, read at each query.
-            let list = match order {
+            let list = match &query.order {
                 Some(order) => {
                     let Some(reads) = (shared.open)() else {
                         return Err(Fallback::new(Reason::NotReady, "the store is closed"));
@@ -883,13 +725,9 @@ impl Mirrors {
             if let Some(list) = &list {
                 view = view.ordered(list);
             }
-            #[cfg(feature = "vectors")]
-            if let Some(clause) = vector {
-                return self.answer_vector(&view, catalog, tid, plan, text, clause, columns);
-            }
             #[cfg(feature = "text")]
-            if let Some(clause) = text {
-                return self.answer_text(&view, catalog, tid, plan, clause, columns);
+            if query.searches() {
+                return self.answer_search(&view, query);
             }
             view.query_rows(plan, columns)
         }));
@@ -897,101 +735,42 @@ impl Mirrors {
         answer.unwrap_or_else(|_| Err(Fallback::new(Reason::Refused, "the query panicked")))
     }
 
-    /// Answers `plan` with its text clause `clause` on `view`.
+    /// Answers `query`, which has a text clause or a vector clause, on
+    /// `view` (ADR 0060, section 12, and ADR 0073, section 6).
     #[cfg(feature = "text")]
-    fn answer_text(
-        &self,
-        view: &View<'_>,
-        catalog: u64,
-        tid: u64,
-        plan: &Plan,
-        clause: &crate::text::TextClause,
-        columns: &Columns,
-    ) -> Result<Reply, Fallback> {
+    fn answer_search(&self, view: &View<'_>, query: &Query) -> Result<Reply, Fallback> {
+        use crate::text::{Failure, Filter, Want, engine};
         let Some(reads) = (self.shared.open)() else {
             return Err(Fallback::new(Reason::NotReady, "the store is closed"));
         };
         let Some(store) = reads.store() else {
             return Err(Fallback::new(Reason::NotReady, "the store gives no deltas"));
         };
-        view.query_text(plan, columns, &mut |filter, want| {
-            let query = crate::text::Query {
-                catalog,
-                tid,
+        let mut search = |filter: Filter<'_>, want: Want| {
+            let Some(clause) = &query.text else {
+                return Err(Failure::unavailable("the plan has no text clause"));
+            };
+            let text = crate::text::Query {
+                catalog: query.catalog,
+                tid: query.tid,
                 clause,
                 filter: None,
                 want,
                 forced: None,
             };
-            crate::text::engine::run_in(self.texts.as_ref(), store, &query, Some(filter))
-                .map(|a| a.found)
-        })
-    }
-
-    /// Answers `plan` with its vector clause `clause` and its text clause
-    /// `text` on `view` (ADR 0073, section 6).
-    #[cfg(feature = "vectors")]
-    #[allow(clippy::too_many_arguments)]
-    fn answer_vector(
-        &self,
-        view: &View<'_>,
-        catalog: u64,
-        tid: u64,
-        plan: &Plan,
-        text: Option<&crate::text::TextClause>,
-        clause: &crate::vector::VectorClause,
-        columns: &Columns,
-    ) -> Result<Reply, Fallback> {
-        let Some(reads) = (self.shared.open)() else {
-            return Err(Fallback::new(Reason::NotReady, "the store is closed"));
+            engine::run_in(self.texts.as_ref(), store, &text, Some(filter)).map(|a| a.found)
         };
-        let Some(store) = reads.store() else {
-            return Err(Fallback::new(Reason::NotReady, "the store gives no deltas"));
-        };
-        let models = self
-            .shared
-            .config
-            .follower
-            .as_ref()
-            .map_or(&[][..], |f| f.models.as_slice());
-        let sides = crate::vector::Sides {
-            store,
-            holder: self.vectors.as_deref(),
-            models,
-            catalog,
-            tid,
-        };
-        let texts = self.texts.as_ref();
-        crate::vector::answer(
-            view,
-            plan,
-            columns,
-            text,
-            clause,
-            &sides,
-            &mut |filter, want| match text {
-                Some(clause) => {
-                    let query = crate::text::Query {
-                        catalog,
-                        tid,
-                        clause,
-                        filter: None,
-                        want,
-                        forced: None,
-                    };
-                    crate::text::engine::run_in(texts, store, &query, Some(filter)).map(|a| a.found)
-                }
-                None => Err(crate::text::Failure::unavailable(
-                    "the plan has no text clause",
-                )),
-            },
-        )
-    }
-
-    /// Counts a query that the host of the mirrors refused before the
-    /// mirrors read it, with its reason.
-    pub fn count_fallback(&self, reason: Reason) {
-        self.shared.counters.python(reason, Duration::ZERO);
+        #[cfg(feature = "vectors")]
+        if let Some(clause) = &query.vector {
+            let follower = self.shared.config.follower.as_ref();
+            let sides = crate::vector::Sides {
+                store,
+                holder: self.vectors.as_deref(),
+                models: follower.map_or(&[][..], |f| f.models.as_slice()),
+            };
+            return crate::vector::answer(view, query, clause, &sides, &mut search);
+        }
+        view.query_text(&query.plan, &query.columns, &mut search)
     }
 
     /// The state of the mirror of `catalog`, or `None` when the store has

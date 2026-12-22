@@ -46,7 +46,7 @@ use std::time::Duration;
 use rmpv::Value;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use zoe_catalog::{Wire, encode_reply, split_text, split_vector};
+use zoe_catalog::{Wire, encode_reply, split};
 use zoe_core::{Flavour, Oid, Store, Tid};
 use zoe_mcp::{Catalogs, Http, HttpSettings, Observer, OpenStorage, Pairs, Principal};
 use zoe_vectors::Provider;
@@ -163,19 +163,14 @@ impl Catalogs for Hosted {
     }
 
     fn query(&self, catalog: Oid, before: Tid, plan: Value) -> Result<Value, String> {
-        let plan = Wire::from_value(&plan)?;
-        if self.store()?.is_encrypted() {
-            // An encrypted store has no text index and no vector index.
-            let (rest, text) = split_text(&plan).map_err(|e| format!("{e:?}"))?;
-            let (_, vector) = split_vector(&rest, text.is_some());
-            if text.is_some() || vector.is_some() {
-                return Err("an encrypted store has no text index and no vector index".to_owned());
-            }
+        let plan = split(Wire::from_value(&plan)?)?;
+        if self.store()?.is_encrypted() && (plan.text.is_some() || plan.vector.is_some()) {
+            return Err("an encrypted store has no text index and no vector index".to_owned());
         }
         let Some(mirrors) = self.0.hub.follower() else {
             return Err("the store has no registration key".to_owned());
         };
-        let answer = mirrors.query_wire(catalog.0, before.0, &plan)?;
+        let answer = mirrors.answer_read(plan.query(catalog.0, before.0, None)?);
         crate::protocol::catalog::log(mirrors);
         Ok(encode_reply(before.0, &answer).into_value())
     }
