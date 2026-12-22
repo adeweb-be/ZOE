@@ -344,6 +344,10 @@ impl Reader {
 
     /// Read the data record at `pos` of the transaction at `txn`, which
     /// ends at `end`. Return the record and its length.
+    ///
+    /// A record that leaves its transaction fails with `Corrupt`. So does a
+    /// header with version data, or with another tid or another offset than
+    /// those of its transaction.
     fn read_record(
         &mut self,
         tid: Tid,

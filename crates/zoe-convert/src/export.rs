@@ -156,7 +156,8 @@ pub struct Exported {
 /// Write the current records of `class` (`module.name`) in the store of
 /// `source`, as of `as_of` or the last tid, into the Parquet file `out`.
 /// The file has the columns `oid` and `tid`, then one column for each of
-/// `attributes`. It replaces a file that exists.
+/// `attributes`. It replaces a file that exists, and the call syncs it
+/// before it returns.
 ///
 /// An `as_of` before the pack watermark fails with `PackedAfter`: a pack
 /// removed records of that view. A store error, and a failed write of the

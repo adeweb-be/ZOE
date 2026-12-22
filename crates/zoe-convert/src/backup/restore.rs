@@ -108,9 +108,9 @@ pub fn restore(dir: &Path, target: &Path) -> Result<Restored, Error> {
 /// encrypted store.
 ///
 /// Sealed dumps need the key that seals them. Without a key, the call
-/// fails with `KeyRequired` before it reads a dump. With another key, it
-/// fails with `WrongKey`, which names the full dump, after the check of
-/// the hashes. Both come before the call writes anything.
+/// fails with `KeyRequired` before the check of the hashes. With another
+/// key, it fails with `WrongKey`, which names the full dump, after that
+/// check. Both come before the call writes anything.
 ///
 /// The call is [`restore_with_keys`] without a new key.
 pub fn restore_with(

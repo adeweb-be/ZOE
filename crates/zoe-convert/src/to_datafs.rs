@@ -66,9 +66,10 @@ const BUSHY: &[u8] = b"bushy";
 /// `DataFsDiverged` and changes nothing. A file that does not end with a
 /// whole transaction fails with `Corrupt`. The conversion never changes
 /// the bytes of an existing file: it only adds transactions after them. A
-/// resumed file is the file that one run writes. A `data_fs` that is a
-/// symbolic link, and a read-only file that needs new transactions, fail
-/// with `Io`.
+/// resumed file is the file that one run writes. A resume that adds
+/// transactions copies the whole file first, so it needs free space of the
+/// size of the file. A `data_fs` that is a symbolic link, and a read-only
+/// file that needs new transactions, fail with `Io`.
 ///
 /// The conversion takes the lock of FileStorage, `data_fs` with the suffix
 /// `.lock`. A lock that another process holds fails with `Locked`. The
