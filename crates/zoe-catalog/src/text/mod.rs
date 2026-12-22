@@ -17,6 +17,7 @@
 //! - `compat`: the search of the compatibility mode: the score of
 //!   `OkapiIndex` over the index and the text overlay.
 //! - `texts`: the text indexes of a store and their thread.
+//! - `retry`: the wait of an index that failed, before its next open.
 //! - `engine`: the answer of a text clause and of `text_info`.
 //! - `rebuild`: the rebuild of `zoe catalog rebuild-text`, in
 //!   `text/<oid>.new`, and its two renames.
@@ -35,6 +36,7 @@ pub mod lexicon;
 pub mod overlay;
 mod plone_table;
 pub mod rebuild;
+mod retry;
 pub mod search;
 pub mod settings;
 pub mod texts;

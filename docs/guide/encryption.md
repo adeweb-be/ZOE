@@ -65,6 +65,7 @@ encryption-key-command /usr/local/bin/zoe-key main
 - It runs at each open of the store, and once at the start of `zoe serve`, with the environment of the process and the standard input closed.
 - Its standard error is the standard error of the process, so the messages of the tool reach the logs. A command must never print the key there.
 - An exit status other than 0, a run of more than 30 seconds, an output of more than 4 KiB, or an output that is not a key text fails the open. The message names the program and the status, never the output.
+- The 30 seconds also cover the read of the output. A process that the command leaves behind can keep the output open: when the command ended with the status 0 and printed a key text, the open takes the key and does not wait for that process.
 
 ### The errors
 

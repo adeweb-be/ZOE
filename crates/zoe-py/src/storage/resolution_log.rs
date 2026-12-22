@@ -1,7 +1,7 @@
 //! The resolution log of ADR 0042: a file of JSON lines, one for each
 //! result of a tier in a vote or an undo.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::Mutex;
@@ -10,12 +10,14 @@ use std::time::SystemTime;
 
 use pyo3::prelude::*;
 use zoe_client::lock;
+use zoe_server::conflicts::private_append;
 
 use super::SharedTxn;
 
 /// The resolution log of ADR 0042: a file of JSON lines, one for each
 /// result of tier 1 in a vote. It is opened in append mode, each vote
-/// writes its lines in one write, and it is never synced.
+/// writes its lines in one write, and it is never synced. Its lines hold
+/// users, descriptions and keys of the store, so a new file has the mode 0600.
 pub(super) struct ResolutionLog {
     file: Mutex<File>,
     /// True after a write failed: the storage warns at the first one.
@@ -23,11 +25,10 @@ pub(super) struct ResolutionLog {
 }
 
 impl ResolutionLog {
+    /// Opens the file `path` in append mode, and creates it with the mode
+    /// 0600 if necessary. A file that exists keeps its mode.
     pub(super) fn open(path: &Path) -> io::Result<Self> {
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
+        let file = private_append().open(path)?;
         Ok(ResolutionLog {
             file: Mutex::new(file),
             failed: AtomicBool::new(false),

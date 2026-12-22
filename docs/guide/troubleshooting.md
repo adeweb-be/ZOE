@@ -81,6 +81,31 @@ See [Give the key to a store](encryption.md#give-the-key-to-a-store).
 
 **Fix.** Free space on the disk, then restart the instance or the server. The open of the store gives the last durable commit.
 
+### `the text index of 0x… stops` or `the vector index does not load`
+
+```text
+WARN the text index of 0x2a stops: No space left on device (os error 28); the next try is in 8.0 s
+WARN the vector index does not load: ...; the next try is in 2.0 s catalog="0x2a" index="SearchableText" model="..."
+```
+
+**Cause.** The text index or a vector index of a catalog failed: a full disk, a read that failed, a Qdrant that does not answer. The searches that need it fail with `unavailable` until the index answers again. A vector index that logs `the vector index stops at its tid` still answers, more slowly after each commit. No data is lost: the store holds each text and each vector.
+
+**Fix.** Remove the cause, for example free space on the disk. No restart is necessary: the index tries again by itself, at the time that the line names. The wait doubles from 1 to 30 seconds after each failure, and is at least four times the time that the try took. The log then holds `answers again` or `steps again`. While it waits, the index holds no pack and keeps no memory for its search, except a vector index that stopped at its tid. When a pack ran meanwhile, the index builds again from the store.
+
+An index that logs a line with no next try waits for another event:
+
+| Line | Fix |
+| --- | --- |
+| `a text delta fails its checksum: the text index of the catalog stops` | The store is damaged. See [Verify and repair](verify-repair.md). |
+| `the vector index does not load`, or `stops at its tid`, with a row that fails its checksum | As above. |
+| `the vector index does not load`, or `stops at its tid`, with `vector-memory` | Give a larger `vector-memory`, then restart the process. |
+
+### `the thread of the text indexes panicked` or `the thread of the vector indexes panicked`
+
+**Cause.** A fault of ZOE in the work on an index. The line is at ERROR. The panic itself is on stderr, just before.
+
+**Fix.** The index tries again by itself, as after a failure, and the other indexes go on. When the line comes back, report the fault with the lines of stderr. Read them first: the message of a panic can hold a piece of a text of the site.
+
 ## The command line
 
 ### `error: unexpected argument 'false' found`
