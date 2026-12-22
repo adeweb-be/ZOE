@@ -88,6 +88,8 @@ Each key has an environment twin: `ZOE_` and the key in upper case, with `_` for
 
 The store reads the twins of the two key sources itself, and the key text in `ZOE_ENCRYPTION_KEY`, when the section names no source. It reads `ZOE_PLAIN_BLOB_DIR` itself too, when the section names no `plain-blob-dir`. So they apply to the URI too. Two sources raise `zoe.EncryptionKeyError`.
 
+A value of `pack-retention`, `pack-step` or `pack-pause` out of its range raises `ValueError`, from the section, from the URI and from a twin.
+
 The `embed-*` keys give the embedding provider of the store (ADR 0072). `zoe.Storage` checks them before it opens the store, and sends no request: a value out of its range and keys that do not agree raise `ValueError`, which names the key; an endpoint off the loopback without `embed-remote` or without `https`, a key file or a model directory that does not read and an `https` endpoint with no certificate raise `StorageError`. `embed-provider onnx` needs a build of the extension with the feature `onnx`; the default wheel refuses it with `ValueError`, which names the feature. The open logs one line under the logger `zoe.storage`: the provider, the model id, and for an endpoint its host and port and `loopback` or `remote (embed-remote)`, with no path, query or token; at WARNING for the stub. ZConfig strips the spaces at the end of a value, so a prefix that ends with a space comes only through the URI, as `embed-query-prefix=query%3A%20`.
 
 ## `<zoeclient>`
