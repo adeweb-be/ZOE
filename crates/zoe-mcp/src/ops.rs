@@ -26,7 +26,8 @@
 //!
 //! The growth of `space`, the findings of `verify` and the objects of
 //! `explain_conflict` have a limit, and the result gives their full count.
-//! `history` gives the newest `HISTORY_LIMIT` revisions, without a count.
+//! `history` gives the newest `HISTORY_LIMIT` revisions, and `more` tells
+//! if the store has more.
 //! The lists of `object_get`, `diff` and `references` are those of Loupe.
 //! No result holds pickle bytes. Only `object_get` and `diff` give a
 //! state, the decoded one of Loupe.
@@ -50,7 +51,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use zoe_convert::{IdForm, Verification};
 use zoe_core::{Store, ZoeError};
-use zoe_loupe::{Source, oid_repr, parse_oid, parse_tid, tid_repr};
+use zoe_loupe::{HISTORY_LIMIT, Source, oid_repr, parse_oid, parse_tid, tid_repr};
 
 use crate::gate::Gate;
 use crate::target::Target;
@@ -265,7 +266,8 @@ impl Ops {
     #[tool(
         description = "List the revisions of an object, newest first: the tid, the user and \
                        the description of the transaction, and the size of the record. A \
-                       deletion has size 0. A revision that a pack kept for a mark has an \
+                       deletion has size 0. The result holds at most 4096 revisions: more tells \
+                       if the object has older ones. A revision that a pack kept for a mark has an \
                        empty user and description when the pack removed its transaction; \
                        object_get with as_of and diff read it.",
         annotations(read_only_hint = true, open_world_hint = false)
@@ -393,8 +395,12 @@ fn object_json(source: &dyn Source, args: &ObjectGetArgs) -> Result<Value, ToolE
 /// Return the revisions of the object of `args`, newest first.
 fn history_json(source: &dyn Source, args: &OidArgs) -> Result<Value, ToolError> {
     let oid = parse_oid(&args.oid)?;
-    let revisions = serde_json::to_value(source.history(oid)?)?;
-    Ok(json!({"oid": oid_repr(oid), "revisions": revisions}))
+    let (revisions, more) = txn::newest_revisions(source, oid, HISTORY_LIMIT)?;
+    Ok(json!({
+        "oid": oid_repr(oid),
+        "revisions": serde_json::to_value(revisions)?,
+        "more": more,
+    }))
 }
 
 /// Return the changes of the object of `args` from `tid_a` to `tid_b`.
@@ -647,6 +653,7 @@ mod tests {
         assert_eq!(history["oid"], "0x02");
         let expected = serde_json::to_value(folder.history(Oid(2)).unwrap()).unwrap();
         assert_eq!(history["revisions"], expected);
+        assert_eq!(history["more"], false);
         let tids: Vec<&Value> = history["revisions"]
             .as_array()
             .unwrap()
