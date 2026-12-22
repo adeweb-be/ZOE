@@ -10,6 +10,10 @@
 //! delete reads the reverse-reference index, which must be at the last tid
 //! of the store: it never leaves a reference that the index knew without
 //! its object.
+//!
+//! A revert of the container after a delete gives such a reference back.
+//! Its dry run names the objects without a current record, and the revert
+//! stays possible.
 
 mod common;
 
@@ -19,7 +23,7 @@ use std::path::Path;
 
 use zoe_core::{Oid, Store, Tid, ZoeError};
 use zoe_loupe::{
-    Editor, Error, Folder, INDEX_DIR, Link, NewOids, Operation, Place, Progress, Removal,
+    Edit, Editor, Error, Folder, INDEX_DIR, Link, NewOids, Operation, Place, Progress, Removal,
     ReverseIndex, Source, Typed, commit_user,
 };
 use zoe_pickle::testing::{record, reference, text};
@@ -362,6 +366,110 @@ fn a_delete_with_an_inbound_reference_is_refused_and_one_without_removes_the_obj
     // The object 1 is still there, with its sources.
     let scan = scan(&folder);
     assert_eq!(sources_of(&scan, Oid(1)), BTreeSet::from([Oid(0), Oid(5)]));
+}
+
+/// Delete the object 14 together with its link in the root, in one
+/// transaction, and return its tid.
+fn delete_fourteen(folder: &Folder, dir: &Path) -> Tid {
+    let editor: &dyn Editor = folder;
+    let index = index(folder, dir);
+    let operation = Operation::Delete {
+        oid: Oid(14),
+        serial: serial(folder, 14),
+        link: Some(root_key(folder, "d")),
+        removal: Removal::Delete,
+    };
+    let plan = editor
+        .plan(&operation, Some(&index), NewOids::Allocate)
+        .unwrap();
+    editor.commit_plan(&plan, "delete fourteen").unwrap()
+}
+
+#[test]
+fn the_dry_run_of_a_revert_names_the_references_to_objects_without_a_current_record() {
+    let dir = common::fresh_dir("crud-revert-dangling");
+    let folder = prepare(&dir);
+    let editor: &dyn Editor = &folder;
+    let before = folder.last_tid();
+    let deleted = delete_fourteen(&folder, &dir);
+
+    // The record of the root before the delete refers to the object 14.
+    // Its other references are in the current record too.
+    let link = editor.revert(Oid(0), deleted, before).unwrap();
+    let dry = editor.dry_run(&link, None).unwrap();
+    assert_eq!(dry.dangling, [Oid(14)]);
+    assert_eq!(dry.dangling_error, None);
+    let json = serde_json::to_value(&dry).unwrap();
+    assert_eq!(json["dangling"], serde_json::json!(["0x0e"]));
+
+    // After a revert of the object 14, the same dry run names nothing.
+    let object = editor.revert(Oid(14), deleted, before).unwrap();
+    editor.commit(&object, "put fourteen back").unwrap();
+    let dry = editor.dry_run(&link, None).unwrap();
+    assert!(dry.dangling.is_empty());
+    assert_eq!(dry.dangling_error, None);
+}
+
+#[test]
+fn a_revert_that_gives_a_reference_to_a_deleted_object_back_commits() {
+    let dir = common::fresh_dir("crud-revert-commits");
+    let folder = prepare(&dir);
+    let editor: &dyn Editor = &folder;
+    let before = folder.last_tid();
+    let deleted = delete_fourteen(&folder, &dir);
+
+    let link = editor.revert(Oid(0), deleted, before).unwrap();
+    assert_eq!(editor.dry_run(&link, None).unwrap().dangling, [Oid(14)]);
+    let tid = editor.commit(&link, "put the link back").unwrap();
+    one_transaction(&folder, deleted, tid, "put the link back");
+    let root = folder.object(Oid(0)).unwrap();
+    assert_eq!(root.state["data"]["d"]["$ref"], "0x0e");
+}
+
+#[test]
+fn the_dry_run_of_an_update_of_a_value_that_is_not_a_reference_names_no_object() {
+    let dir = common::fresh_dir("crud-update-dangling");
+    let folder = prepare(&dir);
+    let editor: &dyn Editor = &folder;
+    // The object 6 refers to the object 99, which has no record. The
+    // current record holds that reference already.
+    let title = Edit::Add {
+        at: "/title".into(),
+        value: str("six"),
+    };
+    let draft = editor.update(Oid(6), serial(&folder, 6), &[title]);
+    let dry = editor.dry_run(&draft.unwrap(), None).unwrap();
+    assert_eq!(dry.changes.len(), 1);
+    assert!(dry.dangling.is_empty());
+    assert_eq!(dry.dangling_error, None);
+}
+
+#[test]
+fn a_record_whose_references_do_not_read_gives_the_error_and_no_object() {
+    let dir = common::fresh_dir("crud-revert-unreadable");
+    let folder = prepare(&dir);
+    let editor: &dyn Editor = &folder;
+    // The persistent id of the first record is an int, which zoe-pickle
+    // decodes and which is no reference. The second record has none.
+    let write = |serial, record: &[u8]| {
+        let store = folder.store();
+        let mut txn = store.tpc_begin(b"someone", b"a write", b"").unwrap();
+        txn.store(Oid(13), serial, record).unwrap();
+        txn.vote().unwrap();
+        txn.finish().unwrap()
+    };
+    let odd = object("Leaf", &[("odd", [&small(5)[..], b"Q"].concat())]);
+    let first = write(serial(&folder, 13), &odd);
+    let second = write(first, &object("Leaf", &[]));
+
+    let draft = editor.revert(Oid(13), second, first).unwrap();
+    let dry = editor.dry_run(&draft, None).unwrap();
+    assert!(dry.dangling.is_empty());
+    let error = dry.dangling_error.unwrap();
+    assert!(error.contains("references"), "{error}");
+    // The revert stays possible.
+    let tid = editor.commit(&draft, "put the odd leaf back").unwrap();
+    assert_eq!(folder.store().load_serial(Oid(13), tid).unwrap(), odd);
 }
 
 #[test]
