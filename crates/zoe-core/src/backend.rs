@@ -598,8 +598,9 @@ pub trait Backend: Send + Sync {
     }
 
     /// Return the format of the store: the name in the row `format`, and
-    /// the declarations of format 5 that the store holds (ADR 0067). The
-    /// default gives `None`: a backend without the row.
+    /// the declarations of format 5 and of format 6 that the store holds
+    /// (ADR 0067, ADR 0071). The default gives `None`: a backend without
+    /// the row.
     fn stored_format(&self) -> Result<Option<StoredFormat>> {
         Ok(None)
     }

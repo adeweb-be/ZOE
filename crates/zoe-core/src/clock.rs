@@ -1,8 +1,8 @@
 //! The clock that tids come from, and the durations of `lock-warn` and
 //! `transaction-warn`.
 //!
-//! The core reads the time only through `Clock`, so a test or a simulator
-//! can give its own time.
+//! An open store reads the time only through `Clock`, so a test or a
+//! simulator can give its own time.
 
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -31,10 +31,11 @@ pub trait Clock: Send + Sync {
     }
 
     /// Start a thread named `name` that runs `work`. The fold of the
-    /// write-ahead log runs on such a thread (ADR 0056). The default starts
-    /// a thread of the operating system. A simulator gives its own, so the
-    /// work runs under its control. The caller waits for the end of the
-    /// work on a waiter, never on a join handle.
+    /// write-ahead log (ADR 0056) and the walk that counts the stored bytes
+    /// run on such threads. The default starts a thread of the operating
+    /// system. A simulator gives its own, so the work runs under its
+    /// control. The caller waits for the end of the work on a waiter, never
+    /// on a join handle.
     fn spawn(&self, name: &str, work: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
         std::thread::Builder::new()
             .name(name.to_owned())

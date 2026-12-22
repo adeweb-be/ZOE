@@ -1,7 +1,8 @@
 //! The directory of a store, and the simulated filesystem of the crash
 //! tests.
 //!
-//! The core reaches the files of a store only through the `Vfs` trait.
+//! A writer reaches the files of its store only through the `Vfs` trait. A
+//! read-only open reads the database file and the log from their paths.
 //! `OsVfs` is a directory of the operating system. `MemVfs` keeps its
 //! files and directories in memory and records every write, length change,
 //! sync and directory change. `MemVfs::crash_images` replays that record

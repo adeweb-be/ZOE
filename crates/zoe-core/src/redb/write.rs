@@ -39,7 +39,8 @@ pub(super) enum Mode {
     /// Without a sync. The write marks the tables unsynced, so the next
     /// durable commit runs the hook `BeforeSync` first.
     Deferred,
-    /// Without a sync, and without the mark: a write of the derivations.
+    /// Without a sync, and without the mark: a write of the derivations or
+    /// of the vectors.
     Lazy,
 }
 

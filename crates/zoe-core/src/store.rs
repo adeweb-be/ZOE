@@ -267,10 +267,12 @@ pub struct Options {
     /// `max-blob-size` in the configuration.
     pub max_blob_size: Option<u64>,
     /// The most bytes that the store holds, as `Store::stored_bytes`
-    /// counts them. A vote that stores a record or a blob while the store
-    /// holds this many bytes or more fails with `QuotaExceeded`. A read, a
-    /// pack and an undo never check it. `None`, the default, sets no quota.
-    /// This is `quota` in the configuration.
+    /// counts them. While the store holds this many bytes or more, a vote
+    /// that stores a record or a blob fails with `QuotaExceeded`, also in
+    /// a restore transaction, and so does a put of vectors. Nothing else
+    /// checks it: not a read, a deletion, an undo, a namespace write, a
+    /// text delta, a put of a derivation, a pack or a sweep. `None`, the
+    /// default, sets no quota. This is `quota` in the configuration.
     pub quota: Option<u64>,
     /// A lock held longer than this is logged when it is released, with
     /// its oid and the time that it was held. `None`, the default, logs no
@@ -1330,7 +1332,8 @@ impl Store {
     }
 
     /// Open the existing store in the directory `dir` for reads only, with
-    /// `options`, as `open_read_only` does.
+    /// `options`, as `open_read_only` does. `options.cache_size` bounds the
+    /// page cache of the read-only database too.
     ///
     /// With `options.blob_dir`, the store reads its blob files in that
     /// directory. The call changes no byte and creates nothing in the blob
