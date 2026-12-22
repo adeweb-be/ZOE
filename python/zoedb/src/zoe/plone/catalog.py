@@ -529,7 +529,7 @@ def _write_keys(db, oids, kept=None):
     `kept`, a key whose oid is in it or loads a catalog stays. An error of
     the storage changes no key."""
     manager = transaction.TransactionManager()
-    connection = db.open(transaction_manager=manager)
+    connection = open_connection(db, manager)
     try:
         keys = zoe.kv.Namespace(connection, "durable", NAMESPACE)
         present = {bytes(k) for k, _ in zoe.kv.scan_all(keys.scan)}

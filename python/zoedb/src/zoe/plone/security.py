@@ -1043,7 +1043,7 @@ class _Lease:
 
     def _write(self, delete=False):
         manager = transaction.TransactionManager()
-        connection = self._db.open(transaction_manager=manager)
+        connection = open_connection(self._db, manager)
         try:
             manager.begin()
             lease = zoe.kv.Namespace(connection, "ephemeral", self._name)
@@ -1105,7 +1105,7 @@ def _swap(db, path, change):
     from zoe.plone.indexing import _Context
 
     manager = transaction.TransactionManager()
-    connection = db.open(transaction_manager=manager)
+    connection = open_connection(db, manager)
     context = _Context()
     lease = None
     try:
