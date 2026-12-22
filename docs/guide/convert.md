@@ -62,9 +62,17 @@ The command checks its input before it writes anything:
 - When the store has blobs, its blob directory must hold the layout file of its blobs. A wrong `--blob-dir` fails the command before it writes anything.
 - `--to-data-fs` refuses a store that holds data of `zoe.plone` that a `Data.fs` cannot hold:
   - a registry that the backend `registry` moved into a namespace of the store;
-  - records of the classes `zoe.plone.properties.PrincipalProperties`, `zoe.plone.history.WorkflowHistory`, `zoe.plone.versioning.HistoryRepositoryTool` and `zoe.plone.versioning.HistoryArchivistTool`, which a client without `zoedb` loads as broken objects.
+  - a current record of a class of the package `zoe.plone`, which a client without `zoedb` loads as a broken object:
 
-  The message names each registry and each class, and says what to do: move each registry back, import the profile `zoe.plone:uninstall`, then pack the store with garbage collection (see [Plone](plone.md#uninstall)). The command exits with 1.
+    | Class | What a site of the copy loses | The way back |
+    | --- | --- | --- |
+    | `zoe.plone.textindex.ZoeTextIndex` | the text searches | the profile `zoe.plone:text-uninstall` |
+    | `zoe.plone.security.ZoeSecurityIndex` | every search of the catalog | `zoe.plone.security.uninstall()` |
+    | `zoe.plone.properties.PrincipalProperties` | the properties of the members and groups | the profile `zoe.plone:uninstall` |
+    | `zoe.plone.history.WorkflowHistory` | the workflow histories | the profile `zoe.plone:uninstall` |
+    | `zoe.plone.versioning.HistoryRepositoryTool`, `zoe.plone.versioning.HistoryArchivistTool` | the versioning of its content | the profile `zoe.plone:uninstall` |
+
+  The message names each registry, and each class with its way back. Do these steps, then pack the store with garbage collection (see [Plone](plone.md#uninstall)): an index that a step replaced stays in the store until the pack, and the command refuses it until then. The command exits with 1. A record in the history alone does not refuse.
 
 `--force` converts such a store anyway, and writes a warning that names each registry and each class. Use it only when the copy does not need these data. `--force=false` refuses, also when `ZOE_FORCE` is set.
 
