@@ -252,8 +252,9 @@ struct Entry {
     /// shadow rebuild laid.
     fresh: Vec<(u64, Changed)>,
     shadow: Shadowing,
-    /// The bytes that a running shadow rebuild holds.
-    shadow_bytes: usize,
+    /// The bytes that the build, the rebase or the shadow rebuild that runs
+    /// for the mirror holds. At most one of them runs.
+    work_bytes: usize,
     swaps: u64,
     /// The order of the last answer of the mirror; 0 for none.
     last_answer: u64,
@@ -283,14 +284,14 @@ impl Entry {
             cancel.store(true, AtomicOrdering::Relaxed);
         }
         self.shadow = Shadowing::Idle;
-        self.shadow_bytes = 0;
+        self.work_bytes = 0;
         self.marks.clear();
         self.fresh.clear();
     }
 
     /// The bytes that the bound counts for the mirror.
     fn held(&self) -> usize {
-        self.bytes + self.shadow_bytes
+        self.bytes + self.work_bytes
     }
 
     fn new() -> Entry {
@@ -301,7 +302,7 @@ impl Entry {
             marks: Vec::new(),
             fresh: Vec::new(),
             shadow: Shadowing::Idle,
-            shadow_bytes: 0,
+            work_bytes: 0,
             swaps: 0,
             last_answer: 0,
             build_seconds: 0.0,
@@ -1030,6 +1031,21 @@ impl Shared {
         }
     }
 
+    /// Tells if the bound has room for the `bytes` that the work of the
+    /// mirror `catalog` holds: its build, its rebase or its shadow rebuild.
+    /// The entry then keeps them, so the other work of the store counts
+    /// them. The install of the result takes them back.
+    fn work_room(&self, inner: &mut Inner, catalog: u64, bytes: usize) -> bool {
+        if let Some(e) = inner.entries.get_mut(&catalog) {
+            e.work_bytes = 0;
+        }
+        let fits = self.room(inner, Some(catalog), bytes);
+        if fits && let Some(e) = inner.entries.get_mut(&catalog) {
+            e.work_bytes = bytes;
+        }
+        fits
+    }
+
     fn drop_mirror(&self, inner: &mut Inner, catalog: u64) {
         if let Some(e) = inner.entries.get_mut(&catalog) {
             e.last_bytes = e.bytes;
@@ -1222,9 +1238,12 @@ fn pass(shared: &Arc<Shared>, store: &dyn Reads, workers: &mut Vec<JoinHandle<()
             .name("zoe-catalog-rebase".to_owned())
             .spawn(move || {
                 let shared = worker;
+                // A dropped or stale mirror needs no rebase.
                 let room = |bytes: usize| {
                     let mut inner = shared.lock();
-                    !shared.signal.stopping() && shared.room(&mut inner, Some(catalog), bytes)
+                    !shared.signal.stopping()
+                        && inner.entries.get(&catalog).is_some_and(|e| e.rebasing)
+                        && shared.work_room(&mut inner, catalog, bytes)
                 };
                 let result = catch_unwind(AssertUnwindSafe(|| rebase(&base, &head, tid, &room)))
                     .unwrap_or_else(|_| Err("the rebase panicked".into()));
@@ -1322,6 +1341,7 @@ fn install_build(shared: &Arc<Shared>) {
     let Some(e) = inner.entries.get_mut(&catalog) else {
         return;
     };
+    e.work_bytes = 0;
     if !matches!(e.state, State::Building) {
         return;
     }
@@ -1400,7 +1420,7 @@ fn start_build(shared: &Arc<Shared>, workers: &mut Vec<JoinHandle<()>>) {
                 }
                 let room = |bytes: usize| {
                     let mut inner = shared.lock();
-                    !shared.signal.stopping() && shared.room(&mut inner, Some(catalog), bytes)
+                    !shared.signal.stopping() && shared.work_room(&mut inner, catalog, bytes)
                 };
                 let reads = Weakly(&shared.open);
                 let built = if cancelled() {
@@ -1671,6 +1691,7 @@ fn install_rebases(shared: &Arc<Shared>) {
             continue;
         }
         e.rebasing = false;
+        e.work_bytes = 0;
         let State::Ready(v) = &mut e.state else {
             continue;
         };
@@ -1782,20 +1803,9 @@ fn run_shadow(shared: &Arc<Shared>, cancel: &AtomicBool, job: Job) -> Result<Sha
     if let Some(hook) = &shared.config.hooks.before_build {
         hook(catalog);
     }
-    // The bound counts the bytes that the shadow holds as the mirror's own.
     let room = |bytes: usize| {
         let mut inner = shared.lock();
-        if cancelled() {
-            return false;
-        }
-        if let Some(e) = inner.entries.get_mut(&catalog) {
-            e.shadow_bytes = 0;
-        }
-        let fits = shared.room(&mut inner, Some(catalog), bytes);
-        if fits && let Some(e) = inner.entries.get_mut(&catalog) {
-            e.shadow_bytes = bytes;
-        }
-        fits
+        !cancelled() && shared.work_room(&mut inner, catalog, bytes)
     };
     let reads = Weakly(&shared.open);
     let mut shadow = shadow::build(&reads, job, shared.config.threads, &room)?;
@@ -1879,7 +1889,7 @@ fn install_shadows(shared: &Arc<Shared>, store: &dyn Reads) {
                 Shadowing::Running { id: j, again, .. } if *j == id => *again,
                 _ => continue,
             };
-            e.shadow_bytes = 0;
+            e.work_bytes = 0;
             if again {
                 e.shadow = Shadowing::Due;
                 continue;
