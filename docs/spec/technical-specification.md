@@ -213,17 +213,16 @@ One Rust crate implements the storage; two thin skins expose it, in-process and 
 
 ### One write, clustered mode
 
-1. A worker thread changes objects; on commit, `ClientStorage` sends `tpc_begin`, one `storea` per changed pickle, then `vote`.
-2. The protocol layer decodes each frame and hands it to the coordinator, which stages the pickles for that transaction in a per-transaction buffer.
-3. On `vote`, the lock manager acquires per-OID locks for the written oids in oid order. A second transaction on the same oids queues; transactions on disjoint oids proceed in parallel.
-4. For each staged oid whose current serial is newer than the serial the client saw, resolution runs in Rust: a structural merge for BTree buckets, sets and `Length`, then a field-level three-way merge where the merge policy allows it. What neither tier resolves goes back in the vote reply, as ZEO 6 lists a conflict for the client to resolve; the client runs the class's own `_p_resolveConflict` locally, re-stores and votes again, with the locks still held; a class that does not resolve raises `ConflictError` in the client.
-5. On `tpc_finish`, the coordinator allocates the tid, writes all records under one backend transaction, fsyncs (group commit coalesces concurrent finishers), releases the locks, acknowledges the client, and broadcasts one invalidation message per other client with the oid list. A lock of an oid that tier 1 merges passes to the vote that waits for it when the finish starts, before the fsync ("The lock hand-off (ADR 0044)").
+1. The client sends `tpc_begin`, one `storea` for each changed object, then `vote`.
+2. The vote locks the written oids in oid order. Transactions on disjoint oids go on in parallel (F4).
+3. For an oid with a newer serial than the client saw, tier 1, then tier 2 where the merge policy allows it, merge in Rust. The vote reply lists the oids that neither resolves. The client runs the `_p_resolveConflict` of their classes, stores the results and votes again, with the locks still held, or raises `ConflictError`.
+4. `tpc_finish` allocates the tid and joins a commit batch (see "Group commit"). Once the commit is durable, the client gets its reply, and each other client one invalidation message.
 
 ### One read
 
-`loadBefore(oid, tid)` → protocol layer → core → backend range lookup on `(oid, < tid)` → the pickle and its serial, written to the socket without an intermediate copy. In simple mode the same call is a Python method into the core with no wire.
+`loadBefore(oid, tid)` gives the newest record of `oid` before `tid`, through the server or in the process. It waits for no lock of a writer.
 
-In the process of ZODB, `Connection.setstate` of a ghost loads the record through ZODB's MVCC adapter and the storage, from the client cache of the native client or from the core, then the reader of the connection decodes the record into the state of the ghost. With a ZOE storage, the reader is the reader of ZOE (ADR 0057): it decodes the class pickle and the state pickle in Rust, as the C unpickler of zodbpickle does for the opcodes that ZODB writes at protocol 3, finds each class once through the class factory of the database, resolves each persistent reference with `cPickleCache.get` or a new ghost, and calls `__setstate__`. A record that it does not decode, such as a weak reference, a reference into another database or a class that the factory gives as `Broken`, goes to ZODB's `ObjectReader` whole, so the state is always the state of `ObjectReader`. `zoe.plone` gives the reader to each connection of the main database of Zope when its storage is `zoe.Storage` or `zoe.zeo.ClientStorage`, the connection that the pool holds from the start included; outside Zope, `zoe.reader.install(db)` gives it. The key `native-reader off` of `<zoe>` or `<zoeclient>` keeps ZODB's `ObjectReader`. `zoe.reader.counts()` gives the records that the reader decoded and those of `ObjectReader`, by reason.
+In the process of ZODB, the reader of ZOE then decodes the record in Rust (ADR 0057). ZODB's `ObjectReader` gets each record that the reader does not decode, so the state is the same. [`zoe.reader`](../reference/python-api.md#zoereader) says which connections have the reader. `native-reader off` turns it off.
 
 ### Where async lives
 
@@ -262,9 +261,12 @@ The key spaces above are the tables. Beside them, the directory `wal/` of the st
 
 ### KV namespaces (F31, ADR 0043)
 
-A namespace holds keys and values beside the object graph: the ephemeral flavour gives each key a TTL, for sessions and locks, and the durable flavour keeps a key until a delete, for the registry. `Txn::kv_set(flavour, name, key, value, ttl)` and `Txn::kv_delete(flavour, name, key)` stage a write between the begin and the vote, from the thread that drives the transaction, in the staging of the pickles: a value counts in `max-record-size`, and the key of its row and the value count in `staging-memory` and `max-transaction-size`. A later write of a key replaces the staged one, and a restore transaction refuses them. A write takes no lock, and the vote checks nothing for it: of two transactions that write one key, the later tid wins. The leader of the commit batch writes the namespace writes of each member after its records, in the backend write of the batch, so they commit or abort with the transaction and are as durable as its records. A transaction with only namespace writes commits without a record: a tid, and a transaction row with an oid count of 0.
+A namespace holds keys and values beside the object graph. An ephemeral key has a TTL, for sessions and locks. A durable key stays until a delete, for the registry.
 
-A read gives the last committed value, not the value at a snapshot, and an expired key reads as absent. A scan gives keys in byte order, at most 1,000 pairs a call, and stops after the pair that brings its keys and values to 1 MiB: a reader scans again from after its last key until a reply is empty. A sweep step is a backend write of its own, outside the commit sequencer, with a sync, that removes expired keys without a pack. `zoe serve` runs a step for each writable store with the ephemeral table once a minute, and `zoe.Storage` on a thread of the extension, from the open of such a store or its first ephemeral write; a step that takes 1,000 keys is followed by another at once. A store that never writes a namespace has none of the three tables. `zoe verify` reads every row; its findings name the namespace and the xxh3-64 hash of the key, never the key. A namespace of a fork reads from the base until the first write of the fork to it copies it into the overlay (see "Forks").
+- **Staging.** `kv_set` and `kv_delete` stage a write in the transaction. It takes no lock: of two transactions that write one key, the later tid wins.
+- **Finish.** The commit batch writes the staged writes after the records, so they commit with the transaction and are as durable (N1). A transaction with only namespace writes commits with a tid and a transaction row with an oid count of 0.
+- **Reads** give the last committed value, not the value at a snapshot. An expired key reads as absent.
+- **The sweep step** removes at most 1,000 expired keys. `zoe serve` and `zoe.Storage` run it once a minute for each writable store, and at once after a full step.
 
 ### Derivations (F34, ADR 0064)
 
@@ -325,14 +327,12 @@ A deferred restore can also defer its blobs (`Store::tpc_begin_restore_deferred_
 
 ```
 Begin ──storea*──▶ Staged ──vote──▶ Locked ──tpc_finish──▶ Durable ──▶ Invalidated
-   │                 │                │
-   └── tpc_abort ────┴── tpc_abort ───┴── tpc_abort (locks released, staging dropped)
 ```
 
-- `Staged`: the pickles sit in a buffer of the transaction: in memory up to `staging-memory` bytes, and beyond it in a spill file of the transaction under `staging/` in the store directory. `staging-memory` is `Options::staging_memory` of the core, 16 MiB by default, and a key of `<zoe>` and of `zoe serve` (see "Guardrails"). A spill file is never durable data: nothing syncs it, the transaction removes it at its end, and a writer open removes the spill files that a crash left. Nothing is visible. A staged record can carry its payload, encoded before the finish on another thread, when the length and the hash of the pickle and the compression of the store match; a later store of the oid drops it.
-- `Locked`: per-OID locks held for every written oid and every oid passed to `checkCurrentSerialInTransaction` (shared lock). Conflict detection and resolution happen here, so a failed vote releases locks before any disk write.
-- `Durable`: one backend write transaction holds the records, their keys in the transaction index, the txn row with status `committed`, and the meta update; it is fsynced before the client is acknowledged, except for a deferred restore (see "Tids"). A crash before the fsync leaves nothing; a crash after it leaves a complete transaction. No repair step of ZOE exists because there is nothing half-written to find. After a killed writer, the first writer open repairs the file and can take longer, because redb rebuilds its free-space map.
-- `Invalidated`: after acknowledgement, the oid list is pushed to every other client (server skin) or applied to the in-process invalidation queue.
+- `Staged`: the pickles are in memory up to `staging-memory`, and beyond it in a spill file, which is never durable data.
+- `Locked`: the vote holds an exclusive lock on each written oid, and a shared lock on each oid of `checkCurrentSerialInTransaction`. It resolves the conflicts here, so a vote that fails has written nothing to the tables or the log.
+- `Durable`: the transaction is durable before `tpc_finish` returns, except for a deferred restore (see "Tids"). A crash leaves all of it or nothing.
+- `Invalidated`: the other Connections or clients get the oids, never before the commit is durable (see "Commit publication" and "Invalidations").
 
 ### Lock manager
 
@@ -455,9 +455,12 @@ A stop or a crash leaves the store as the last batch left it, and the next pack 
 
 ### Blobs
 
-The blob store is a trait with two implementations: a directory tree beside the store, and an S3-compatible store with a local LRU cache. The directory tree is `blobs/` in ZODB's `BushyLayout`, or the directory of the `blob-dir` option (ADR 0023), so existing tools understand it: `blobs/.layout` holds `bushy`, and the file of `(oid, tid)` is one directory per big-endian byte of the oid, then the tid as ZODB's `tid_repr` writes it, for example `blobs/0x00/0x00/0x00/0x00/0x00/0x00/0x12/0x34/0x03f6db4f24444444.blob`. A committed blob file is read-only and immutable: it has no write bit and has the read bits of its directory, as ZODB's `set_not_writable` gives them, so a file of the mode 0600 in a directory of the mode 0755 ends at 0444. `storeBlob` writes into a temp file in `blobs/tmp/`, computes its BLAKE3 hash on the way, and syncs it.
+The blob store is the directory `blobs/`, or that of `blob-dir`, in ZODB's `BushyLayout`, so existing tools understand it (ADR 0023). A committed file is read-only and never changes. The S3 blob store of F38 is not built.
 
-`tpc_finish` places the files before the backend commit: it writes and syncs an intent file in `blobs/tmp/` that names the tid and the oids, renames each file into place, makes it read-only and syncs its directory. The backend write transaction then holds each blob record (hash and size) next to its record, and the intent file is removed; for a deferred restore, only when a durable commit covers it. A deferred restore with deferred blobs places its files before the next durable commit instead (see "Tids"). So a crash never leaves a blob record without its file, and a lost deferred restore leaves no blob file. A file that cannot go into its place, as at the limit of open files, fails only its own commit: the other commits of the batch go on, the store does not halt, and no commit gets the tid of the failed one before the next open, which removes its files. A failed sync of a placement halts the store, because later commits need the directories that it left in an unknown state. A crash can leave a file without its record: the next open reads only `blobs/tmp/` and removes the files that an intent file names and that have no blob record, in the store or in an open retention window. In `blobs/tmp/` a writer open removes only the files whose names the server owns: `<digits>.tmp`, the intent files and `layout.tmp`. With a shared blob directory, `blobs/tmp/` is the `temporaryDirectory()` of each ZEO client, so a restart of the server keeps the files of the clients, as with ZEO's server. On an encrypted store, each blob file is a sealed blob file from its first byte, and an encrypted store refuses a shared blob directory (see "Record framing"). Every read through the core checks the size and the hash at the end of the file; a mismatch is a distinct `CorruptBlob` error with the oid and tid. `loadBlob` returns a path (simple mode) or streams chunks (server mode). ADR 0023 records the blob record and the crash order.
+- **The order.** The finish syncs an intent file that names the tid and the oids, moves each file into its place, then writes the blob records with the records. So a crash never leaves a blob record without its file.
+- **After a crash**, a writer open removes the files that an intent file names and that have no blob record, in the store or in an open retention window. It keeps the files of the clients of a shared blob directory.
+- **Errors.** A file that cannot go into its place fails only its own commit. A failed sync halts the store.
+- **Reads** through the core check the size and the BLAKE3 hash, and a mismatch is `CorruptBlob` (N13). In the process, `loadBlob` gives a path, and ZODB reads that file with no check.
 
 ### Undo
 
@@ -635,9 +638,13 @@ The deltas of a commit go into the entry as ops of kind 9, after its namespace w
 
 ### The lock hand-off (ADR 0044)
 
-A lock passes from a commit whose finish started to the vote that merges onto it, and the merge commits after it. Once its member is in the queue of group commit, a finish cannot abort, and its staged records are the records that its batch writes. So it hands the lock of each oid that it writes, of a class that tier 1 merges in mode `on`, to the exclusive vote at the head of the queue of the oid, with a copy of its staged record. That vote merges onto the copy at once, and a refusal fails it at once. When tier 1 does not decide, the vote waits until the commit of the holder is durable, within `lock-timeout`, then goes on as without the hand-off. The finish of the new owner starts after the finish of the holder, so its commit lands in the batch of the holder after it, or in a later batch, with the tid of the holder as the previous serial of the merged record. A failed write or sync halts the store, so no commit is durable before the commit that it merged onto, and an acknowledged commit stays durable (N1).
+The votes on a hot object, such as a `Length`, must not wait for one sync each. So a lock passes from a commit whose finish started to the vote that merges onto it.
 
-The lock table keeps the hand-off until the store holds the last commit of the oid: until then, a new owner that aborts or fails passes the lock with the same hand-off to the next exclusive vote, and a shared request (`readCurrent`) waits, so no vote reads a state that the store does not hold. The commits of a hot `Length` then share a batch: A, then B merged onto A, then C merged onto B. `zoe_lock_handoffs_total` counts the hand-offs. When its commit is durable or failed, the finish releases the locks that it did not hand off, then wakes the votes that wait for its commit. A finish can fail alone in its batch: a pack passed the transaction that it undoes or removed a revision that it keeps. Such a finish wakes these votes only when its batch is visible or failed too, so a vote that then reads the store finds the commits before it in the batch. A commit that merged onto the failed commit fails at its finish. A restore never hands off a lock.
+A finish in the queue of group commit cannot abort. It hands the lock of each oid that it writes, of a class that tier 1 merges in mode `on`, to the first exclusive vote in the queue of the oid, with a copy of its staged record. That vote merges onto the copy, or fails at once on a refusal that the split merge cannot take. Else it waits until the commit of the holder is durable, within `lock-timeout`.
+
+- The merged commit comes after the commit of the holder, and a failed write halts the store. So no commit is durable before the one that it merged onto (N1).
+- A shared request waits until the store holds the last commit of the oid.
+- A finish releases the locks that it did not hand off before it wakes the votes that wait for its commit.
 
 ## In-process mode
 
@@ -812,9 +819,17 @@ The server is a single static binary with no Python inside and no Plone eggs bes
 
 ### Memory and startup (N6, N7)
 
-The open of a store reads the free-space map of redb, about 128 bytes for each MB of the file, then a fixed number of pages: the format, the transaction index table, the last tid, the last transaction row and the next oid. It rebuilds no index, so `/readyz` gives 200 soon after the start on a store of any size (N7, after a clean close). After a clean close, the open of the write-ahead log reads 32 bytes of each segment. After a crash, it replays the entries after the folded tid, at most `backlog_bytes` and one entry, and reads the headers of the folded entries of the segments in use: about 0.4 s for a full backlog of 256 MiB (ADR 0056). After a killed writer, the first open repairs the file and can take longer, because redb rebuilds the free-space map from every page of the file (ADR 0028).
+**The start.** After a clean close, the open reads the free-space map of redb and a fixed number of pages. It rebuilds no index, so `/readyz` gives 200 soon on a store of any size (N7). After a crash, the open replays the log, and redb rebuilds the free-space map from every page of the file, which is slow on a large store (ADR 0028).
 
-The size of the stores adds only the free-space map to the resident memory of the server (N6); the configuration and the clients bound the rest: the page cache of each store (`cache-size`); at most 64 MiB of held writes of the database file of each store; the runtime threads, one per core, and the blocking threads of at most 2 MiB of stack: at most 512, plus the threads of the read pool and of the compression pool (see "Connection handling"); for each connection, at most 5 decoded calls of at most `max-frame-size` each, the session queue of 4 replies and the hub queue of at most `client-queue-size` frames, and neither the replies nor the hub frames have a bound in bytes; for each open transaction, about three times `staging-memory`: the pickles, their copies in the compression queue and their encoded payloads. For each writable store, the write-ahead log holds at most `backlog_bytes` of entries and their indexes in memory, 256 MiB by default, plus the entry that the leader of a commit batch writes (ADR 0056). Each store with a registered catalog adds its catalog mirrors, at most `catalog-memory`, 2 GiB by default (ADR 0059, section 6): a server with one mirror at the default needs a limit 2 GiB higher. A build of a mirror holds more than the bytes that the mirror counts: at its peak, near its end, the resident memory grows by about 1.6 to 2 times `zoe_catalog_mirror_bytes`, by the number of build threads (ADR 0059, section 2). Each registered catalog with a text index in `zoe.text` adds its text index (ADR 0060, section 10): the writer, with one indexing thread and a budget of 256 MB, and the maps of its documents, about 12 MB for 1,000,000 documents; the page cache holds its mapped files, as for the tables. Each registered catalog with a policy in `zoe.vectors` adds its vector indexes (ADR 0073, section 4): the indexes of a store, their builds in the background included, hold at most `vector-memory`, 2 GiB by default; a load or a build that would pass it does not start, and an upsert that would pass it stops the index at its tid. A store without a registration key starts no mirror, no text index and no vector index, and adds nothing. An in-process store (`<zoe>`, `zoe.Storage`) adds its page cache to the resident memory of its process: at most `cache-size` of `<zoe>`, or `cache_size` of `zoe.Storage`, 1 GiB by default. The page cache is a term of the resident memory in both modes, and the reads of a mirror build fill it; the mirrors and their builds add the same terms in the process as in a server. `crates/zoe-server/tests/large_store.rs` checks N6 and N7 with a store larger than the bound, read at random from 16 clients; the reference machine runs it with a store of 100 GB, a cache of 1 GB and a bound of 2 GB.
+**The memory.** Only the free-space map grows with the size of a store, by about 128 bytes for each MB of the file. The configuration and the clients bound the rest (N6):
+
+- for each store, the page cache (`cache-size`), the held writes of the database file and the backlog of the log;
+- the stacks of the threads;
+- for each connection, its decoded calls, its replies and its hub queue, which has no bound in bytes;
+- for each open transaction, about three times `staging-memory`;
+- for each store with a registered catalog, the mirrors (`catalog-memory`), the text indexes, the vector indexes (`vector-memory`) and the answer cache (`mcp-answers-memory`).
+
+The guide gives [the numbers](../guide/deploy-host.md#the-memory-of-the-server). `crates/zoe-server/tests/large_store.rs` checks N6 and N7.
 
 ### Named storages
 
@@ -1206,10 +1221,11 @@ Async code uses an explicit `TransactionManager` per task (`db.open(transaction_
 
 ### Thread-safety invariants the core enforces
 
-1. The thread that calls `tpc_begin` drives the transaction: the core records the thread id. From another thread, it refuses `store`, `deleteObject`, `undo`, `restore`, `storeBlob`, `restoreBlob`, `checkCurrentSerialInTransaction`, `tpc_vote`, and each call that stages a write of a KV namespace, of the text index, of the outbox or of a mark. The error is `WrongThread`, which turns a class of silent corruption into an exception. A refused call changes nothing. `tpc_finish` and `tpc_abort` may come from any thread, as ZODB lets them.
-2. Locks are acquired in oid order; a request out of order is refused, never granted.
-3. redb has one writer at a time, so the backend puts its write transactions in order. In an open store, these open one under the commit sequencer: the leader of a direct batch, a pack batch, a batch of the revert of a pack, a write of the close of the retention windows, `Store::sync`, and a restore of durable namespace rows, of marks and kept revisions, or of the pack watermark. These open one outside the sequencer: a slice of the fold of the log, a sequence reservation, a restore of a sequence end, a sweep step, a write of derivations or of vectors, and a write of a consumer of the outbox or of the change feed. A slice writes the commits of the log; the others outside the sequencer write no record, no blob record, no transaction row and no `meta` row. Readers use snapshots and never block them.
-4. `just tsan` runs every test of `zoe-core` under ThreadSanitizer, and the tests of `zoe-server` that a filter names. It runs on demand, as a rule at the end of a phase, and not on a pull request. The lock manager has tests with real threads: its unit tests, one with 8 threads that contend for 4 oids among them, and the tests of the locks in `crates/zoe-core/tests/`. The deterministic simulation (N18) runs its lock waits on simulated time, one thread at a time, in an order that the seed decides.
+1. The thread that begins a transaction drives it. A call from another thread fails with `WrongThread` and changes nothing, except `tpc_finish` and `tpc_abort` (see "Thread model").
+2. Locks are acquired in oid order. A request out of order is refused.
+3. redb has one writer at a time. In an open store, each write of records or `meta` runs under the commit sequencer, except a slice of the fold (`crates/zoe-core/CLAUDE.md` lists the writes). Readers use snapshots and never block the writer.
+
+Tests: `just tsan`, the simulation (N18).
 
 ### What stays on persistent and BTrees
 
@@ -1466,9 +1482,12 @@ On a server, the space screen walks every current record over the connection wit
 
 ### Pickle layer, `zoe-pickle`
 
-A ZODB record is two pickles, class reference and state, written with one memo. The crate decodes both into a generic tree (class path, attributes, persistent references, blob references, primitives, containers), from the opcodes of protocols 0 to 3, so the records that Python 2 wrote decode too. Each node keeps the opcode form that wrote it, and the encoder writes that form back; new values use protocol 3 with ZODB's `persistent_id` convention. Constructs it does not model (custom `__reduce__` callables, extension codes, Python 2 instances) become opaque nodes that re-emit their original bytes, and editing inside one is refused. `rename_record` renames classes in a record for `zoe rename-class`: it replaces the module and the name of each GLOBAL of an old class in the class slot of the record, in a class hint of a persistent reference or in the state, and every other byte stays; a record that names an old class inside an opaque node, or as a pair of strings in a class slot, stays as it is and is reported. Decode then encode must reproduce every record of the conformance corpus and of a production copy byte for byte.
+ZOE never unpickles a record: that runs the code of the application, so a server would need every egg of Plone (ADR 0004). `zoe-pickle` decodes its two pickles, class and state, of protocols 0 to 3, into a generic tree.
 
-The decoder refuses what Python's unpickler refuses as malformed, for example an unknown protocol or a BINSTRING or LONG4 length of 2³¹ or more. It is stricter than Python in a few places: it refuses the opcodes of protocols 4 and 5, PROTO after the start of a pickle, values or a mark left on the stack at STOP, bytes after the state pickle, and text arguments that no pickler writes (for example a memo index with leading zeros, or an INT in octal or hexadecimal). No operation on the tree recurses once per nesting level, so a deep value cannot overflow the stack. Each record has a node budget, a parameter of each call: online readers such as Loupe use the default of 2²⁰ nodes, and pack and the converters pass the length of the record, which refuses nothing the input can hold. For pack and the converters a refusal is a hard error, never a record without references.
+- **The same bytes.** Decode then encode gives a record back byte for byte. So an edit in Loupe or `zoe rename-class` (F25) changes only what it names.
+- **Opaque nodes.** A construct that the tree does not model, such as a custom `__reduce__`, keeps its bytes. An edit inside it is refused, except of a date.
+- **Refusals.** The decoder refuses what Python's unpickler refuses as malformed, and more: PROTO after the start, values left on the stack at STOP, bytes after the state pickle, and text arguments that no pickler writes. For pack and the converters, a refusal is a hard error, never a record without references.
+- **The bound.** The node budget of a record is 2²⁰ for Loupe, and its length for pack and the converters.
 
 ### Screens
 
