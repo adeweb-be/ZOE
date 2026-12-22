@@ -369,13 +369,13 @@ type Rows = HashMap<Bytes, Option<(Tid, ConsumerState)>>;
 
 /// What the removal of a sweep step keeps of each topic: the lowest
 /// position of its live consumers. A topic with a consumer row that does
-/// not read keeps every message.
-fn floors(rows: &Rows) -> BTreeMap<String, Tid> {
+/// not read keeps every message. Return `None` when a key does not parse:
+/// its consumer can hold messages of any topic, so each topic keeps every
+/// message.
+fn floors(rows: &Rows) -> Option<BTreeMap<String, Tid>> {
     let mut floors: BTreeMap<String, Tid> = BTreeMap::new();
     for (key, row) in rows {
-        let Some((topic, _)) = split_consumer_key(key) else {
-            continue;
-        };
+        let (topic, _) = split_consumer_key(key)?;
         let position = match row {
             Some((position, ConsumerState::Live)) => *position,
             Some((_, ConsumerState::Dropped)) => continue,
@@ -386,7 +386,7 @@ fn floors(rows: &Rows) -> BTreeMap<String, Tid> {
             .and_modify(|floor| *floor = (*floor).min(position))
             .or_insert(position);
     }
-    floors
+    Some(floors)
 }
 
 impl Store {
@@ -907,9 +907,9 @@ impl Store {
     /// not fold yet goes at a later step. A topic without a live consumer
     /// keeps no message at or before `until`. A key that does not parse
     /// stays, and so does each message of a topic with a consumer row that
-    /// does not read. Return the number
-    /// of messages that it removed and the topic and the name of each
-    /// consumer that it dropped.
+    /// does not read. With a consumer key that does not parse, the step
+    /// removes no message. Return the number of messages that it removed
+    /// and the topic and the name of each consumer that it dropped.
     pub(crate) fn sweep_outbox(
         &self,
         write: &mut dyn WriteTxn,
@@ -933,7 +933,10 @@ impl Store {
                 dropped.push((topic.to_owned(), name.to_owned()));
             }
         }
-        let removed = remove_passed(write, &floors, until, limit)?;
+        let removed = match floors {
+            Some(floors) => remove_passed(write, &floors, until, limit)?,
+            None => 0,
+        };
         Ok((removed, dropped))
     }
 
@@ -1129,6 +1132,21 @@ fn remove_passed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_consumer_key_that_does_not_parse_keeps_the_messages_of_each_topic() {
+        let key = |topic: &str, name: &str| consumer_key(topic, name).unwrap();
+        let live = |tid: u64| Some((Tid(tid), ConsumerState::Live));
+        let mut rows: Rows = HashMap::new();
+        rows.insert(key("a", "one"), live(7));
+        rows.insert(key("a", "two"), live(5));
+        rows.insert(key("b", "one"), None);
+        let expected = BTreeMap::from([("a".to_owned(), Tid(5)), ("b".to_owned(), Tid::ZERO)]);
+        assert_eq!(floors(&rows), Some(expected));
+        // The length of the topic runs past the end of the key.
+        rows.insert(vec![200, b'a', b'x'], live(9));
+        assert_eq!(floors(&rows), None);
+    }
 
     #[test]
     fn a_transaction_passes_at_its_bounds_and_not_past_them() {
