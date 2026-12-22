@@ -1,7 +1,8 @@
 //! The metrics of `zoe serve` in the Prometheus text format, for
 //! `GET /metrics` on the admin port.
 //!
-//! Each metric has the label `storage`, the storage name. A duration is a
+//! Each metric has the label `storage`, the storage name, but
+//! `zoe_mcp_sessions`: its sessions belong to no storage. A duration is a
 //! histogram in seconds, and a counter ends in `_total`. The counters and
 //! the histograms of a storage are atomics that all its connections
 //! share. The core reports the size of each sync batch, each lock wait,

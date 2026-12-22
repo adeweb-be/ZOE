@@ -221,7 +221,8 @@ impl Session {
     }
 
     /// Return the error of a call to a method of an extension that the
-    /// connection did not declare. The connection stays open.
+    /// connection did not declare. The connection stays open, but a call
+    /// without a reply closes it.
     pub(super) fn undeclared(&self, name: &str) -> Option<Fault> {
         let accepted = self
             .registration

@@ -16,10 +16,10 @@
 //! transaction, the calls of its own lane and the read pool. So the
 //! tools, the prompts and the reads of the tail of all the sessions hold
 //! at most `zoe_mcp::CALLS` threads of the pool at once, and a call past
-//! them waits without a thread. A session takes no mutex of the hub and
-//! no lock of the store, and holds a thread of the pool only while a call
-//! runs. Its reads can still slow the commits a little, as any read of
-//! the disk does.
+//! them waits without a thread. A session takes the mutex of the hub only
+//! to read the last published tid, and no lock of the store. It holds a
+//! thread of the pool only while a call runs. Its reads can still slow the
+//! commits a little, as any read of the disk does.
 //!
 //! With the TLS files of the server, the listener speaks TLS with the same
 //! acceptor as the ZEO port. An address that is not loopback needs TLS with

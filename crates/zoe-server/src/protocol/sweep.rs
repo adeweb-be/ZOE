@@ -27,10 +27,11 @@
 //! more after its sweep steps or its close: a walk reads every row of
 //! every window, and the stop does not wait for it.
 //!
-//! The task keeps only weak references to the stores, so it never keeps a
-//! store open, and `Storages::held` does not count it. It is not a task of
-//! the stop: the stop of the runtime drops it, and a step that runs ends
-//! first.
+//! Between two rounds, the task keeps only weak references to the stores.
+//! A round holds the store of its steps. The task is not a task of the
+//! stop: the stop of the runtime drops it, and waits until the shutdown
+//! timeout for a step that runs. A step that still runs then counts in
+//! `Storages::held`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};

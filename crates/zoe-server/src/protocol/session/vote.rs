@@ -48,7 +48,7 @@ impl Transaction {
     ///
     /// A drain of the storage that started after `tpc_begin` fails the
     /// first vote with `StorageError`. A drain waits for each transaction
-    /// whose first vote passed (`maintenance::Mark::vote`).
+    /// whose first vote started (`maintenance::Mark::vote`).
     pub(super) fn vote(&mut self, args: Args<'_>) -> Result<Value, Fault> {
         let [id] = args.exactly::<1>()?;
         let storage = Arc::clone(&self.session.storage);

@@ -9,8 +9,9 @@
 //! A stock client calls `register` with two arguments. It declares
 //! nothing, and its `get_info` has no `extensions` key, so it never sees an
 //! extension. A declaration holds for its connection only. A call to a
-//! method of an extension that the connection did not accept fails, and
-//! the connection stays open.
+//! method of an extension that the connection did not declare fails with
+//! `ValueError`, and the connection stays open. Such a call without a
+//! reply closes the connection.
 
 use rmpv::Value;
 use zoe_wire::extension::{

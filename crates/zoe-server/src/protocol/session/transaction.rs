@@ -96,7 +96,7 @@ pub(super) struct Open {
     pub(super) packed: bool,
     /// The mark of the transaction in the maintenance state of the
     /// storage, or `None` for a transaction that did not begin. A drain
-    /// waits for a marked transaction whose first vote passed.
+    /// waits for a marked transaction whose first vote started.
     pub(super) mark: Option<Mark>,
     /// What the transaction keeps for the record of a conflict, when the
     /// storage has a conflict log (ADR 0068).
