@@ -557,3 +557,12 @@ fn a_read_only_client_registers_read_only_only_on_a_writable_storage() {
         Outcome::Done(_)
     ));
 }
+
+#[test]
+fn a_log_line_holds_the_start_of_a_long_text_of_a_client() {
+    assert_eq!(logged("a short text"), "a short text");
+    // A character of two bytes at the limit stays out whole.
+    let long = format!("x{}", "é".repeat(5000));
+    assert_eq!(logged(&long).len(), 999);
+    assert!(long.starts_with(logged(&long)));
+}

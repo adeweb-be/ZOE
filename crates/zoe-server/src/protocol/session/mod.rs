@@ -72,6 +72,10 @@ pub(crate) use session::LOADED;
 pub(crate) use session::Session;
 pub(crate) use transaction::{INTENT_HOLD, Transaction};
 
+/// The longest text that a client gives to one field of a log line, in
+/// bytes.
+const MAX_LOGGED: usize = 1000;
+
 /// What a call gives back.
 #[derive(Debug)]
 pub(crate) enum Outcome {
@@ -100,6 +104,13 @@ impl From<Result<Value, Fault>> for Outcome {
             Err(fault) => Self::Failed(fault),
         }
     }
+}
+
+/// Return the start of `text` for a field of a log line, at most
+/// `MAX_LOGGED` bytes. The client gives a part of the text, such as the name
+/// of an unknown method, and that part can be as long as a frame.
+fn logged(text: &str) -> &str {
+    &text[..text.floor_char_boundary(MAX_LOGGED)]
 }
 
 /// The way of the reply of one call to its client: the room that the call
@@ -150,15 +161,15 @@ impl Reply {
             Outcome::Failed(fault) if call.oneway => {
                 let args = fault.args.to_string();
                 tracing::warn!(
-                    method = call.method.as_str(),
+                    method = logged(&call.method),
                     class = fault.class,
-                    args = args.as_str(),
+                    args = logged(&args),
                     "a call without a reply failed: closing the connection"
                 );
                 return false;
             }
             Outcome::Close(why) => {
-                tracing::warn!(reason = why.as_str(), "closing the connection");
+                tracing::warn!(reason = logged(&why), "closing the connection");
                 return false;
             }
             // The call put its reply itself.

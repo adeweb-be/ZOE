@@ -1,6 +1,7 @@
 //! `Transaction`: the open transaction of a connection, and the calls of
 //! the transaction. One thread holds it and runs these calls in order.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,7 +11,7 @@ use zoe_wire::p64;
 
 use super::args::{
     Args, ArgsMut, bin_of, flavour_of, optional_tid, serial_of, store_serial, str_of, text_bytes,
-    ttl_of, u64_of,
+    ttl_of, u64_of, undo_tid_of,
 };
 use super::conflicts::Notes;
 use super::maintenance::Mark;
@@ -79,15 +80,16 @@ pub(super) struct Open {
     /// removes its file.
     pub(super) upload: Option<BlobFile>,
     /// The jobs of the compression pool that encode the staged pickles,
-    /// until the first vote. The end of the transaction drops them, and
-    /// that cancels them.
-    pub(super) jobs: Vec<Job>,
+    /// until the first vote. An oid has at most one, for the last pickle
+    /// that a job took. The end of the transaction drops them, and that
+    /// cancels them.
+    pub(super) jobs: BTreeMap<Oid, Job>,
     /// True for the transaction of a GET or a HEAD request: its commit
     /// counts its records by class in the writes-on-GET report.
     pub(super) of_get: bool,
-    /// The undo ids that `undoa` queued, in order. The first vote stages
-    /// their undos.
-    pub(super) undos: Vec<Value>,
+    /// The transactions whose undo `undoa` queued, in order. The first vote
+    /// stages the undos.
+    pub(super) undos: Vec<Tid>,
     /// True after a vote that passed: the transaction holds its locks
     /// until it ends. The transaction timeout counts from then.
     pub(super) voted: bool,
@@ -192,7 +194,7 @@ impl Transaction {
         self.intents = None;
         if let Some(open) = &mut self.open {
             open.upload = None;
-            open.jobs = Vec::new();
+            open.jobs = BTreeMap::new();
             open.undos = Vec::new();
             open.mark = None;
             open.notes = None;
@@ -460,7 +462,7 @@ impl Transaction {
                 listed: 0,
                 native: 0,
                 upload: None,
-                jobs: Vec::new(),
+                jobs: BTreeMap::new(),
                 of_get: args.values.get(3).is_some_and(of_get),
                 undos: Vec::new(),
                 voted: false,
@@ -611,6 +613,10 @@ impl Transaction {
     /// that listed conflicts: the finish encodes these pickles. A pickle in
     /// the spill file stays out of memory, and the second vote takes its
     /// locks already.
+    ///
+    /// The job of an earlier pickle of `oid` is cancelled. The size limits
+    /// of the core count only the last pickle of an oid, so the jobs of the
+    /// others would use memory that no limit bounds.
     fn queue(&mut self, oid: Oid, data: Vec<u8>) {
         let (Some((compressor, runtime)), Some(open)) = (&self.compress, &mut self.open) else {
             return;
@@ -625,7 +631,9 @@ impl Transaction {
             return;
         }
         let job = compressor.queue(runtime, oid, data, compression);
-        open.jobs.push(job);
+        if let Some(replaced) = open.jobs.insert(oid, job) {
+            replaced.cancel();
+        }
     }
 
     /// Stage a copy of a record in the restore transaction `id`, a
@@ -829,11 +837,15 @@ impl Transaction {
     /// Queue the undo of the transaction of the undo id `trans_id` into the
     /// open transaction `id`. `undoa` has no reply: the first vote stages
     /// the undo, as ZEO's server does, and an error there fails the vote.
+    /// An undo id that names no transaction fails the vote with `UndoError`.
+    /// The call keeps the tid only, never the value of the client.
     fn undoa(&mut self, args: Args<'_>) -> Result<Value, Fault> {
         let [trans_id, id] = args.exactly::<2>()?;
         let open = self.current(id)?;
-        if open.txn.is_ok() {
-            open.undos.push(trans_id.clone());
+        match undo_tid_of(trans_id) {
+            Ok(tid) if open.txn.is_ok() => open.undos.push(tid),
+            Ok(_) => {}
+            Err(fault) => open.stage(|_| Err(fault)),
         }
         Ok(Value::Nil)
     }

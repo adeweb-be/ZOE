@@ -283,6 +283,12 @@ impl Drop for Running {
 }
 
 impl Job {
+    /// Cancel the job, and free the data that waits for a thread. A thread
+    /// that encodes the data at this moment drops its payload.
+    pub(crate) fn cancel(self) {
+        take(&self.slot);
+    }
+
     /// Return the oid and its payload. When no thread of the pool took the
     /// job yet, take it and encode it on this thread. Else wait until the
     /// thread ends the job.
