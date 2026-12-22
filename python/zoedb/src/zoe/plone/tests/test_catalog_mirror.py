@@ -291,6 +291,25 @@ class TestTheCatalogMirror(unittest.TestCase):
             time.sleep(0.05)
         self.assertIsNone(self.storage._catalog_status(other))
 
+    def test_a_site_in_a_folder_keeps_its_key_at_each_start(self):
+        from Products.CMFPlone.factory import addPloneSite
+
+        with opened(self.db, name=None) as app:
+            setSite(None)
+            app._setObject("folder", Folder("folder"))
+            transaction.commit()
+            addPloneSite(app["folder"], "site", setup_content=False)
+            transaction.commit()
+            nested = key_of(app["folder"]["site"])
+        for _ in range(2):
+            notify(DatabaseOpenedWithRoot(self.db))
+            self.assertEqual(keys(self.storage), {self.key, nested})
+        # The delete of the folder deletes the site in it.
+        with opened(self.db, name=None) as app:
+            app.manage_delObjects(["folder"])
+            transaction.commit()
+        self.assertEqual(keys(self.storage), {self.key})
+
     def test_uninstall_gives_the_stock_search_back_and_removes_the_keys(self):
         from Products.ZCatalog.Catalog import Catalog
 

@@ -59,6 +59,7 @@ from ZODB.DemoStorage import DemoStorage
 from ZODB.utils import z64
 
 import zoe.kv
+from zoe.plone._sites import candidates
 
 __all__ = [
     "BATCH_SIZE",
@@ -1361,10 +1362,12 @@ class _Service(threading.Thread):
                     self._failures.pop(path, None)
 
     def _find_sites(self):
-        """Search the sites of the database of the thread: at the top of
-        the Zope root for the root database, at or just below each mount
-        point of the database for a mounted database. Give each site to
-        the thread of the database of its catalog."""
+        """Search the sites of the database of the thread
+        (`zoe.plone._sites`): at the top of the Zope root for the root
+        database, at or just below each mount point of the database for a
+        mounted database, and the site of each registered catalog of the
+        database. Give each site to the thread of the database of its
+        catalog."""
         from Acquisition import aq_base
         from Products.CMFCore.interfaces import ISiteRoot
 
@@ -1372,21 +1375,7 @@ class _Service(threading.Thread):
         connection = self._root.open(transaction_manager=tm)
         try:
             app = connection.root()["Application"]
-            candidates = []
-            if self._db is self._root:
-                candidates.extend(app.objectValues())
-            for path, name in _mount_paths():
-                if name != self._db.database_name:
-                    continue
-                try:
-                    mounted = app.unrestrictedTraverse(path)
-                except (KeyError, AttributeError):
-                    continue
-                candidates.append(mounted)
-                values = getattr(mounted, "objectValues", None)
-                if values is not None:
-                    candidates.extend(values())
-            for obj in candidates:
+            for obj in candidates(app, self._db.database_name):
                 base = aq_base(obj)
                 if not ISiteRoot.providedBy(base) or not hasattr(
                     base, "portal_catalog"
