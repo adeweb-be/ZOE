@@ -13,8 +13,11 @@
 //! The reindex queue of `zoe.plone` ("Application invariants", guard 3):
 //! while the store holds the marker of the queue, a commit, a plan and an
 //! undo of the editor stage one key in the durable namespace of the queue
-//! for each object that they write, in their own transaction. Without the
-//! marker, they stage none. A commit that fails stages none either.
+//! for each object that they write, in their own transaction. They stage a
+//! second key, the security key, for an object whose local roles or
+//! permissions they change, but not for one that they create or delete.
+//! Without the marker, they stage none. A commit that fails stages none
+//! either.
 
 mod common;
 
@@ -26,7 +29,7 @@ use serde_json::Value as Json;
 use zoe_core::{Flavour, Oid, Store, Tid};
 use zoe_loupe::{
     Draft, Edit, Editor, Error, Folder, Link, NewOids, Operation, Place, REINDEX_MARKER,
-    REINDEX_NAMESPACE, ReindexQueue, Typed, VERSION, commit_user,
+    REINDEX_NAMESPACE, ReindexQueue, Typed, UndoKind, VERSION, commit_user,
 };
 
 /// The records of the round-trip corpus of zoe-pickle, by file name.
@@ -668,4 +671,247 @@ fn a_commit_that_fails_stages_no_key() {
     assert!(matches!(failed, Err(Error::Conflict { .. })), "{failed:?}");
     assert!(queued(&folder).is_empty());
     assert_eq!(generation(&folder), marked);
+}
+
+/// The keys of the reindex queue of the store of `folder`, without the
+/// marker. Delete them, as the drain of the backend does.
+fn drain(folder: &Folder) -> BTreeSet<Vec<u8>> {
+    let store = folder.store();
+    let pairs = store
+        .kv_scan(Flavour::Durable, REINDEX_NAMESPACE, None, None, 1000)
+        .unwrap();
+    let mut txn = store.tpc_begin(b"System Processes", b"", b"").unwrap();
+    let mut keys = BTreeSet::new();
+    for (key, value) in pairs {
+        if key == REINDEX_MARKER {
+            continue;
+        }
+        assert_eq!(value.len(), 8, "{key:?} has the value {value:?}");
+        txn.kv_delete(Flavour::Durable, REINDEX_NAMESPACE, &key)
+            .unwrap();
+        keys.insert(key);
+    }
+    txn.vote().unwrap();
+    txn.finish().unwrap();
+    keys
+}
+
+/// The first key of each object of `oids`.
+fn first(oids: &[Oid]) -> BTreeSet<Vec<u8>> {
+    oids.iter().map(|oid| oid.0.to_be_bytes().into()).collect()
+}
+
+/// The two keys of the object `oid`: the oid, and the oid with `s`.
+fn both(oid: Oid) -> BTreeSet<Vec<u8>> {
+    let mut security = oid.0.to_be_bytes().to_vec();
+    security.push(b's');
+    BTreeSet::from([oid.0.to_be_bytes().into(), security])
+}
+
+/// The local roles of an object: one role of one user.
+fn roles() -> Typed {
+    let role = Typed::List(vec![Typed::Str("Reader".into())]);
+    Typed::Dict(vec![(Typed::Str("reader".into()), role)])
+}
+
+/// Commit `edit` of the current record of `oid`, and return the tid.
+fn edited(folder: &Folder, oid: Oid, edit: Edit) -> Tid {
+    let editor: &dyn Editor = folder;
+    let draft = editor.update(oid, serial(folder, oid), &[edit]).unwrap();
+    editor.commit(&draft, "edit one value").unwrap()
+}
+
+/// Undo the transaction `tid`, and return the tid of the undo.
+fn undone(folder: &Folder, tid: Tid) -> Tid {
+    let editor: &dyn Editor = folder;
+    let preview = editor.undo_preview(tid).unwrap();
+    editor.undo(&preview, "put it back").unwrap()
+}
+
+/// Commit the plan of `operation`, and return the new object and the tid.
+fn planned(folder: &Folder, operation: &Operation) -> (Oid, Tid) {
+    let editor: &dyn Editor = folder;
+    let plan = editor.plan(operation, None, NewOids::Allocate).unwrap();
+    assert_eq!(plan.created.len(), 1);
+    let tid = editor.commit_plan(&plan, "make an object").unwrap();
+    (plan.created[0], tid)
+}
+
+/// A create of an item with local roles that the place `at` of `container`
+/// links.
+fn create_with_roles(folder: &Folder, container: Oid, at: &str) -> Operation {
+    Operation::Create {
+        class: "m.Item".into(),
+        state: Typed::Dict(vec![
+            (Typed::Str("title".into()), Typed::Str("item".into())),
+            (Typed::Str("__ac_local_roles__".into()), roles()),
+        ]),
+        link: Some(Link {
+            container,
+            serial: serial(folder, container),
+            place: Place::Attribute { at: at.into() },
+        }),
+    }
+}
+
+#[test]
+fn an_edit_of_the_security_of_an_object_and_its_undo_stage_both_keys() {
+    let (_dir, folder, doc) = writer("editor-reindex-security");
+    mark(&folder);
+    let block = "/__ac_local_roles_block__";
+    let manager = Typed::Tuple(vec![Typed::Str("Manager".into())]);
+    for (at, value) in [
+        ("/__ac_local_roles__", roles()),
+        (block, Typed::Bool(true)),
+        ("/_View_Permission", manager),
+    ] {
+        let at = at.to_owned();
+        let tid = edited(&folder, doc, Edit::Add { at, value });
+        assert_eq!(generation(&folder), tid);
+        assert_eq!(drain(&folder), both(doc));
+        let tid = undone(&folder, tid);
+        assert_eq!(generation(&folder), tid);
+        assert_eq!(drain(&folder), both(doc));
+    }
+
+    // A change inside the local roles, then their removal.
+    let at = "/__ac_local_roles__".to_owned();
+    let value = roles();
+    edited(&folder, doc, Edit::Add { at, value });
+    drain(&folder);
+    let role = Typed::Str("Editor".into());
+    edited(&folder, doc, set("/__ac_local_roles__/reader/0", role));
+    assert_eq!(drain(&folder), both(doc));
+    let at = "/__ac_local_roles__".to_owned();
+    edited(&folder, doc, Edit::Remove { at });
+    assert_eq!(drain(&folder), both(doc));
+}
+
+#[test]
+fn an_edit_of_the_title_and_its_undo_stage_no_security_key() {
+    let (_dir, folder, doc) = writer("editor-reindex-title");
+    mark(&folder);
+    let at = "/__ac_local_roles__".to_owned();
+    let value = roles();
+    edited(&folder, doc, Edit::Add { at, value });
+    drain(&folder);
+
+    let tid = edited(&folder, doc, set("/title", Typed::Str("other".into())));
+    assert_eq!(drain(&folder), first(&[doc]));
+    undone(&folder, tid);
+    assert_eq!(drain(&folder), first(&[doc]));
+}
+
+#[test]
+fn a_later_edit_of_the_title_keeps_the_security_key() {
+    let (_dir, folder, doc) = writer("editor-reindex-later");
+    mark(&folder);
+    let at = "/__ac_local_roles__".to_owned();
+    let value = roles();
+    edited(&folder, doc, Edit::Add { at, value });
+    edited(&folder, doc, set("/title", Typed::Str("other".into())));
+    assert_eq!(drain(&folder), both(doc));
+}
+
+#[test]
+fn without_the_marker_an_edit_of_the_local_roles_stages_no_key() {
+    let (_dir, folder, doc) = writer("editor-no-reindex-security");
+    let at = "/__ac_local_roles__".to_owned();
+    let value = roles();
+    let tid = edited(&folder, doc, Edit::Add { at, value });
+    undone(&folder, tid);
+    assert!(queued(&folder).is_empty());
+    assert_eq!(generation(&folder), Tid(0));
+}
+
+#[test]
+fn a_create_and_a_copy_stage_no_security_key_for_the_new_object() {
+    let (_dir, folder, doc) = writer("editor-reindex-create");
+    mark(&folder);
+    let create = create_with_roles(&folder, doc, "/note");
+    let (item, _) = planned(&folder, &create);
+    assert_eq!(drain(&folder), first(&[doc, item]));
+
+    let copy = Operation::Copy {
+        oid: item,
+        serial: serial(&folder, item),
+        to: Link {
+            container: doc,
+            serial: serial(&folder, doc),
+            place: Place::Attribute { at: "/copy".into() },
+        },
+    };
+    let (copy, copied) = planned(&folder, &copy);
+    assert_eq!(drain(&folder), first(&[doc, copy]));
+    // The undo deletes the copy.
+    undone(&folder, copied);
+    assert_eq!(drain(&folder), first(&[doc, copy]));
+}
+
+#[test]
+fn an_edit_over_a_state_that_does_not_decode_stages_both_keys() {
+    let (_dir, folder, doc) = writer("editor-reindex-unreadable");
+    mark(&folder);
+    let read = serial(&folder, doc);
+    let record = folder.store().load_serial(doc, read).unwrap();
+    let store = folder.store();
+    let mut txn = store.tpc_begin(b"other", b"a bad record", b"").unwrap();
+    txn.store(doc, read, b"\x80\x03cm\nC\n.\x80\x03}").unwrap();
+    txn.vote().unwrap();
+    let bad = txn.finish().unwrap();
+
+    let draft = Draft {
+        oid: doc,
+        serial: bad,
+        record,
+        blob: None,
+    };
+    let editor: &dyn Editor = &folder;
+    editor.commit(&draft, "put the record back").unwrap();
+    assert_eq!(drain(&folder), both(doc));
+}
+
+#[test]
+fn an_undo_that_merges_stages_the_security_key_of_what_it_puts_back() {
+    let (_dir, folder, doc) = writer("editor-reindex-merge");
+    // The merge policy lets tier 2 merge the items by attribute.
+    let text = |text: &str| Typed::Str(text.into());
+    let entry = Typed::Dict(vec![(text("tier2"), text("on"))]);
+    let policy = Operation::Create {
+        class: "zoe.policy.MergePolicy".into(),
+        state: Typed::Dict(vec![
+            (text("version"), Typed::Int("1".into())),
+            (text("classes"), Typed::Dict(vec![(text("m.Item"), entry)])),
+        ]),
+        link: Some(Link {
+            container: Oid(0),
+            serial: serial(&folder, Oid(0)),
+            place: Place::Attribute {
+                at: "/data/zoe.merge_policy".into(),
+            },
+        }),
+    };
+    planned(&folder, &policy);
+    let create = create_with_roles(&folder, doc, "/note");
+    let (item, _) = planned(&folder, &create);
+    mark(&folder);
+
+    let role = set("/__ac_local_roles__/reader/0", text("Editor"));
+    let shared = edited(&folder, item, role);
+    let retitled = edited(&folder, item, set("/title", text("later")));
+    drain(&folder);
+    // The later title stays, and the undo puts the local roles back.
+    let preview = (&folder as &dyn Editor).undo_preview(shared).unwrap();
+    assert_eq!(preview.objects[0].kind, UndoKind::Merge);
+    undone(&folder, shared);
+    let state = folder.object(item).unwrap().state;
+    assert_eq!(state["title"], "later");
+    assert_eq!(state["__ac_local_roles__"]["reader"][0], "Reader");
+    assert_eq!(drain(&folder), both(item));
+    // The undo of the title merges too, and changes no local role.
+    let preview = (&folder as &dyn Editor).undo_preview(retitled).unwrap();
+    assert_eq!(preview.objects[0].kind, UndoKind::Merge);
+    undone(&folder, retitled);
+    assert_eq!(folder.object(item).unwrap().state["title"], "item");
+    assert_eq!(drain(&folder), first(&[item]));
 }

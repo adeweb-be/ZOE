@@ -92,7 +92,7 @@ In `crates/zoe-mcp/src/`:
 - The tools that write, such as a pack and a backup, are not built.
 - `zoe mcp` has no log and no `Observer`. When the catalog of a server fails, nobody gets the reason. No metric counts a refusal there.
 - With a principal, a server that does not accept the extensions of `Link` gives a session without a tool, and no message tells why.
-- The content tools do not read the reindex queue of Loupe (`zoe.plone.reindex`). After an edit in Loupe, a row keeps its old rights until the reindex. The queue reindexes only the object of the edit, not the objects below it.
+- The content tools do not read the reindex queue of Loupe (`zoe.plone.reindex`). After an edit in Loupe, a row keeps its old rights until the reindex. Of the objects below the object of the edit, the queue reindexes only the rights.
 - After a pack, `before` of `explain_conflict` can be null for an object that the transaction did not create.
 - ADR 0074 ("Consequences") gives the limits of the rights.
 

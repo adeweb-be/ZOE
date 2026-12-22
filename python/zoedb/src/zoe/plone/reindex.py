@@ -6,9 +6,11 @@ queue, each commit of the editor of Loupe also stages one key in the
 durable namespace `zoe.plone.reindex` (`NAMESPACE`) of the store for each
 object that it writes, in the transaction of the edit, so the key commits
 or aborts with the edit. The key is the 8 bytes of the oid, and the value
-the time of the commit. The marker is the key `marker` (`MARKER`) of the
-namespace: a JSON object, `{"sites": [...]}`, with the path of each site
-of the process.
+the time of the commit. When the edit changes the local roles or a
+permission of the object, the commit also stages the security key of the
+object: the 8 bytes of the oid, then `s` (`SECURITY`). The marker is the
+key `marker` (`MARKER`) of the namespace: a JSON object, `{"sites":
+[...]}`, with the path of each site of the process.
 
 When a database opens with the backend installed, each process starts one
 thread, `zoe.plone.reindex`: the drain. It takes each database of the root
@@ -33,7 +35,11 @@ the object: its subscribers run as for a save, and in Plone,
 `reindexOnModify` of plone.dexterity reindexes every index and sets the
 modification date. A retry after a conflict sends the event again. Then
 it calls `reindexObject` with every index of the catalog, so it does not
-set the modification date itself, deletes the key and commits.
+set the modification date itself, deletes the key and commits. For a
+security key, it calls `reindexObjectSecurity` in the place of
+`reindexObject`, and sends no event: the catalog then gets the rights of
+the object and of the objects below it. The two keys of an object are two
+transactions.
 
 A key whose object is gone, is not at its path in the catalog, or is no
 content of a site, goes with a WARNING event. So does the key of an object
@@ -91,6 +97,10 @@ NAMESPACE = "zoe.plone.reindex"
 #: The key of the marker of the queue. It is not 8 bytes long, so it is
 #: never the key of an object.
 MARKER = b"marker"
+# The end of a security key, after the 8 bytes of the oid.
+SECURITY = b"s"
+# The names of the two reindexes in the log, by `_split`.
+_KINDS = {False: "reindex", True: "security reindex"}
 # The variable of the setting of the event: `1` sends `ObjectModifiedEvent`
 # before each reindex, `0` or nothing sends none.
 EVENT = "ZOE_PLONE_REINDEX_EVENT"
@@ -315,6 +325,14 @@ class _Unreached(Exception):
     stays."""
 
 
+def _split(key):
+    """Return the oid of `key`, and tell if `key` is a security key. A key
+    of another form gives the key itself, which is no oid."""
+    if len(key) == 9 and key.endswith(SECURITY):
+        return key[:8], True
+    return key, False
+
+
 def _content(app, sites, jar, key):
     """Return the object of `key` in the connection `jar`, wrapped from
     `app`, and its site. Raise `_Skip` when the object is gone, is not at
@@ -326,15 +344,17 @@ def _content(app, sites, jar, key):
 
     from zoe.plone.indexing import _held_object
 
-    if len(key) != 8:
+    oid, security = _split(key)
+    if len(oid) != 8:
         raise _Skip("is no oid")
     try:
-        obj = jar.get(key)
+        obj = jar.get(oid)
         obj._p_activate()
     except POSKeyError:
         raise _Skip("is gone") from None
     uid = getattr(obj, UID_ATTRIBUTE, None)
-    if not isinstance(uid, str) or getattr(obj, "reindexObject", None) is None:
+    method = "reindexObjectSecurity" if security else "reindexObject"
+    if not isinstance(uid, str) or getattr(obj, method, None) is None:
         # No catalog holds it, or nothing can reindex it.
         raise _Skip("is no content of a site")
 
@@ -553,12 +573,14 @@ class _Drain(threading.Thread):
         return _content(app, sites, jar, key)
 
     def _one(self, app, context, sites, name, jar, key):
-        """Reindex the object of `key` of the database `name`, and delete
-        the key, in a transaction of its own."""
+        """Reindex the object of `key` of the database `name`, or its
+        security for a security key, and delete the key, in a transaction
+        of its own."""
         from Acquisition import aq_base
         from zope.event import notify
         from zope.lifecycleevent import ObjectModifiedEvent
 
+        oid, security = _split(key)
         _begin()
         queue = zoe.kv.Namespace(jar, "durable", NAMESPACE)
         try:
@@ -572,7 +594,7 @@ class _Drain(threading.Thread):
                 queue.delete(key)
                 transaction.commit()
                 logger.warning(
-                    "reindex: the key %s goes: the object %s", oid_repr(key), skip
+                    "reindex: the key %s goes: the object %s", oid_repr(oid), skip
                 )
                 self._failures.pop((name, key), None)
                 return
@@ -583,18 +605,22 @@ class _Drain(threading.Thread):
             # can write nothing in its database.
             jar.readCurrent(aq_base(obj))
             jar._register()
-            if self._event:
-                notify(ObjectModifiedEvent(obj))
-            # A list of every index keeps the modification date.
-            obj.reindexObject(idxs=list(site.portal_catalog.indexes()))
+            if security:
+                obj.reindexObjectSecurity()
+            else:
+                if self._event:
+                    notify(ObjectModifiedEvent(obj))
+                # A list of every index keeps the modification date.
+                obj.reindexObject(idxs=list(site.portal_catalog.indexes()))
             queue.delete(key)
             transaction.commit()
         except TransientError:
             transaction.abort()
             logger.info(
-                "reindex: the reindex of %s meets a conflict; its key stays for the"
-                " next pass",
-                oid_repr(key),
+                "reindex: the %s of %s meets a conflict; its key stays for the next"
+                " pass",
+                _KINDS[security],
+                oid_repr(oid),
             )
             return
         except Exception:
@@ -606,20 +632,23 @@ class _Drain(threading.Thread):
     def _failed(self, name, key):
         """Count a failure of the reindex of `key` of the database `name`,
         and give the key its pause. Call it in the handler of the error."""
+        oid, security = _split(key)
         count = self._failures.get((name, key), (0, 0.0))[0] + 1
         pause = min(POLL * 2 ** min(count, 16), KEY_BACKOFF)
         self._failures[(name, key)] = (count, time.monotonic() + pause)
         if count == 1:
             logger.exception(
-                "reindex: the reindex of %s failed; its key stays, and the next"
-                " try is in %.1f s",
-                oid_repr(key),
+                "reindex: the %s of %s failed; its key stays, and the next try is"
+                " in %.1f s",
+                _KINDS[security],
+                oid_repr(oid),
                 pause,
             )
         else:
             logger.warning(
-                "reindex: the reindex of %s failed %d times; the next try is in %.1f s",
-                oid_repr(key),
+                "reindex: the %s of %s failed %d times; the next try is in %.1f s",
+                _KINDS[security],
+                oid_repr(oid),
                 count,
                 pause,
             )

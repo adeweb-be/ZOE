@@ -15,6 +15,12 @@ Within 10 seconds of that commit, a catalog search in the instance finds
 the new title and not the old one. The request that searches writes
 nothing: the drain reindexed the Document in a transaction of its own.
 
+An edit of the local roles of a folder in Loupe also stages the security
+key of the folder. Within the same delay, the catalog search of a user who
+lost the role no longer gives the Document in the folder. No request to
+Plone writes: the drain reindexed the security of the folder and of the
+Document.
+
 `just plone zoe backends -t test_reindex` runs it. The recipe builds
 `loupe_edit` next to the `zoe` binary of `ZOE_BINARY`, in `examples/`.
 """
@@ -27,6 +33,7 @@ import unittest
 
 import transaction
 from Acquisition import aq_base
+from plone.testing import zope as zope_testing
 from Testing.makerequest import makerequest
 from zope.globalrequest import clearRequest, setRequest
 from zope.processlifetime import DatabaseOpenedWithRoot
@@ -44,6 +51,9 @@ WAIT = 30.0
 # A word of the title before the edit, and a word of the title after it.
 OLD = "Lighthouse"
 NEW = "Windmill"
+# The user who reads the folder through a local role.
+READER = "loupe-reader"
+PASSWORD = "secret-of-the-reader"
 
 
 def binary():
@@ -97,25 +107,36 @@ class TestALoupeEditIsReindexedInPlone(unittest.TestCase):
         value = self.storage.kv_get("durable", reindex.NAMESPACE, reindex.MARKER)
         return None if value is None else json.loads(value)
 
+    def keys(self):
+        """Return the keys of the queue, without the marker."""
+        return {
+            key
+            for key, _ in self.storage.kv_scan("durable", reindex.NAMESPACE)
+            if key != reindex.MARKER
+        }
+
     def edit_in_loupe(self):
-        """Change the title of the Document with the editor of Loupe,
-        through the server. Return the tid of the commit, in ZODB form."""
+        """Change the title of the Document with the editor of Loupe.
+        Return the report of `loupe_edit`."""
+        edit = {
+            "op": "set",
+            "at": "/title",
+            "value": {"type": "str", "value": f"{NEW} title"},
+        }
+        return self.loupe(self.oid, "retitle the document", edit)
+
+    def loupe(self, oid, description, edit):
+        """Commit the edit `edit` of the object `oid` with the editor of
+        Loupe, through the server. Return the report of `loupe_edit`."""
         host, port = self.server.address
-        edits = [
-            {
-                "op": "set",
-                "at": "/title",
-                "value": {"type": "str", "value": f"{NEW} title"},
-            }
-        ]
         command = [
             str(binary()),
             "--server",
             f"{host}:{port}",
             "1",
-            f"0x{int.from_bytes(self.oid, 'big'):x}",
-            "retitle the document",
-            json.dumps(edits),
+            f"0x{int.from_bytes(oid, 'big'):x}",
+            description,
+            json.dumps([edit]),
         ]
         result = subprocess.run(command, capture_output=True, text=True, timeout=120)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -141,12 +162,7 @@ class TestALoupeEditIsReindexedInPlone(unittest.TestCase):
             time.sleep(0.1)
 
         # The drain deleted the key of the Document.
-        keys = {
-            key
-            for key, _ in self.storage.kv_scan("durable", reindex.NAMESPACE)
-            if key != reindex.MARKER
-        }
-        self.assertEqual(keys, set())
+        self.assertEqual(self.keys(), set())
 
         # A request that searches writes nothing: the reindex is not its
         # work.
@@ -176,3 +192,49 @@ class TestALoupeEditIsReindexedInPlone(unittest.TestCase):
             self.assertEqual(doc.modified(), self.modified)
             brain = site.portal_catalog.unrestrictedSearchResults(UID=doc.UID())[0]
             self.assertEqual(brain.modified, self.modified)
+
+    def add_shared_folder(self):
+        """Add a folder with a Document, which `READER` reads through a
+        local role of the folder alone. Return the oid of the folder."""
+        with opened(self.db) as site:
+            site.acl_users.userFolderAddUser(READER, PASSWORD, ["Member"], [])
+            site.invokeFactory("Folder", "loupe-folder", title="Shared")
+            folder = site["loupe-folder"]
+            folder.invokeFactory("Document", "below", title="Below")
+            folder.manage_setLocalRoles(READER, ["Reader"])
+            folder.reindexObjectSecurity()
+            transaction.commit()
+            return aq_base(folder)._p_oid
+
+    def remove_shared_folder(self):
+        with opened(self.db) as site:
+            site.manage_delObjects(["loupe-folder"])
+            site.acl_users._doDelUsers([READER])
+            transaction.commit()
+
+    def seen_by_the_reader(self):
+        """Return the ids that a catalog search gives `READER` in the
+        folder. The request aborts its transaction, so it writes nothing."""
+        with opened(self.db) as site:
+            zope_testing.login(site.acl_users, READER)
+            brains = site.portal_catalog.searchResults(path="/plone/loupe-folder")
+            return {brain.getId for brain in brains}
+
+    def test_a_loupe_edit_of_the_local_roles_hides_the_document_below(self):
+        folder = self.add_shared_folder()
+        self.addCleanup(self.remove_shared_folder)
+        self.assertEqual(self.seen_by_the_reader(), {"loupe-folder", "below"})
+
+        at = f"/__ac_local_roles__/{READER}"
+        edit = {"op": "remove", "at": at}
+        report = self.loupe(folder, "take the role of the reader", edit)
+        committed = time.monotonic()
+        self.assertEqual([change["path"] for change in report["changes"]], [at])
+        self.assertTrue(report["queued"])
+
+        # The search of the user no longer gives the folder and the
+        # Document, and the drain deleted the two keys of the folder.
+        while (seen := self.seen_by_the_reader()) or self.keys():
+            if time.monotonic() - committed > DELAY:
+                self.fail(f"after {DELAY} s the user still sees {seen}")
+            time.sleep(0.1)

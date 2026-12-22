@@ -13,7 +13,8 @@
 //! The reindex queue of `zoe.plone` ("Application invariants", guard 3):
 //! while the store holds the marker of the queue, an edit, a plan and an
 //! undo through the server stage one key for each object that they write,
-//! in their own transaction. Without the marker, they stage none. A server
+//! in their own transaction, and a second key for an object whose local
+//! roles they change. Without the marker, they stage none. A server
 //! that did not accept the extension `kv` gets no call of the queue, and
 //! the editor stages no key there. A read of the marker that fails gives
 //! its error in the dry run, and the commit fails before it writes.
@@ -311,9 +312,8 @@ fn kv_client(serve: &Serve) -> Conn {
     Conn::open_with(serve.addr, "1", false, &["kv"])
 }
 
-/// The keys of the reindex queue, without the marker: the oid and the
-/// value of each key.
-fn queued(conn: &mut Conn) -> BTreeMap<Oid, Vec<u8>> {
+/// The keys of the reindex queue and their values, without the marker.
+fn rows(conn: &mut Conn) -> BTreeMap<Vec<u8>, Vec<u8>> {
     let args = vec![
         Value::from("durable"),
         Value::from(REINDEX_NAMESPACE),
@@ -322,15 +322,22 @@ fn queued(conn: &mut Conn) -> BTreeMap<Oid, Vec<u8>> {
         Value::from(1000),
     ];
     let pairs = conn.call("kv_scan", args).unwrap();
+    items(&pairs)
+        .iter()
+        .map(|pair| {
+            let pair = items(pair);
+            (bytes_of(&pair[0]), bytes_of(&pair[1]))
+        })
+        .filter(|(key, _)| key != REINDEX_MARKER)
+        .collect()
+}
+
+/// The keys of the reindex queue, without the marker: the oid and the
+/// value of each key.
+fn queued(conn: &mut Conn) -> BTreeMap<Oid, Vec<u8>> {
     let mut keys = BTreeMap::new();
-    for pair in items(&pairs) {
-        let pair = items(&pair);
-        let key = bytes_of(&pair[0]);
-        if key == REINDEX_MARKER {
-            continue;
-        }
+    for (key, value) in rows(conn) {
         // The value is the time of the commit in microseconds, 8 bytes.
-        let value = bytes_of(&pair[1]);
         assert_eq!(value.len(), 8, "{value:?}");
         keys.insert(Oid(u64::from_be_bytes(key.try_into().unwrap())), value);
     }
@@ -439,6 +446,61 @@ fn with_the_marker_an_edit_a_plan_and_an_undo_through_the_server_stage_their_key
         sites: vec!["/plone".into()],
     };
     edit_plan_and_undo(&loupe, &mut reader, Some(queue));
+}
+
+#[test]
+fn an_edit_of_the_local_roles_through_the_server_stages_a_second_key() {
+    let dir = fresh_dir("loupe-editor-reindex-security");
+    let store = dir.join("store");
+    generate(&store);
+    mark(&store);
+    let serve = Serve::path(&store);
+    let loupe = Server::connect(&Settings::new(serve.addr.to_string())).unwrap();
+    let mut reader = kv_client(&serve);
+    let editor: &dyn Editor = &loupe;
+    let source: &dyn Source = &loupe;
+    let view = source.latest().unwrap();
+    let doc = view.resolve("/plone/folder/doc").unwrap();
+    editor.set_expert(true).unwrap();
+    let first = doc.oid.0.to_be_bytes().to_vec();
+    let mut security = first.clone();
+    security.push(b's');
+
+    // An edit of the title: the first key only.
+    let edits = [set("/title", Typed::Str("Doc, queued".into()))];
+    let draft = editor.update(doc.oid, doc.serial, &edits).unwrap();
+    let titled = editor.commit(&draft, "retitle on the server").unwrap();
+    assert_eq!(rows(&mut reader).into_keys().collect::<Vec<_>>(), [&*first]);
+
+    // An edit of the local roles: both keys, with the time of the commit.
+    let role = Typed::List(vec![Typed::Str("Reader".into())]);
+    let edits = [Edit::Add {
+        at: "/__ac_local_roles__".into(),
+        value: Typed::Dict(vec![(Typed::Str("reader".into()), role)]),
+    }];
+    let draft = editor.update(doc.oid, titled, &edits).unwrap();
+    let shared = editor.commit(&draft, "share on the server").unwrap();
+    assert_eq!(generation(&mut reader), shared);
+    let after_edit = rows(&mut reader);
+    assert_eq!(after_edit.len(), 2);
+    assert_eq!(after_edit[&first], after_edit[&security]);
+
+    // Its undo: both keys again, with a later time.
+    let preview = editor.undo_preview(shared).unwrap();
+    let undone = editor.undo(&preview, "take the role back").unwrap();
+    assert_eq!(generation(&mut reader), undone);
+    let after_undo = rows(&mut reader);
+    assert_eq!(after_undo.len(), 2);
+    assert!(after_undo[&security] > after_edit[&security]);
+    assert_eq!(after_undo[&first], after_undo[&security]);
+
+    // A later edit of the title leaves the security key and its time.
+    let edits = [set("/title", Typed::Str("Doc, again".into()))];
+    let draft = editor.update(doc.oid, undone, &edits).unwrap();
+    editor.commit(&draft, "retitle on the server").unwrap();
+    let after_title = rows(&mut reader);
+    assert_eq!(after_title[&security], after_undo[&security]);
+    assert!(after_title[&first] > after_undo[&first]);
 }
 
 #[test]

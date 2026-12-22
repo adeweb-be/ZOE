@@ -231,6 +231,14 @@ impl Plan {
         let stores = self.stores.iter().map(|stored| stored.oid);
         stores.chain(self.deletes.iter().map(|&(oid, _)| oid))
     }
+
+    /// Return each record that the commit of the plan stores, with its oid
+    /// and the serial under it.
+    pub(crate) fn records(&self) -> impl Iterator<Item = (Oid, Tid, &[u8])> {
+        self.stores
+            .iter()
+            .map(|stored| (stored.oid, stored.serial, &stored.record[..]))
+    }
 }
 
 /// What the operator must know about a plan.
