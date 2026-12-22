@@ -23,7 +23,11 @@ import ZODB
 import ZODB.config
 from persistent.mapping import PersistentMapping
 from ZODB.Connection import TransactionMetaData
-from ZODB.POSException import POSKeyError
+from ZODB.POSException import POSKeyError, StorageError
+from ZODB.serialize import referencesf
+from ZODB.tests.MinPO import MinPO
+from ZODB.tests.StorageTestBase import zodb_pickle
+from ZODB.utils import p64, z64
 
 import zoe
 
@@ -116,6 +120,35 @@ def test_a_pack_without_gc_removes_a_deleted_object(tmp_path):
             storage.loadSerial(oid, second)
     finally:
         db.close()
+
+
+def test_a_pack_without_a_root_object_fails_and_removes_nothing(tmp_path):
+    path = str(tmp_path / "store")
+    oid = p64(1)
+    storage = zoe.Storage(path)
+    try:
+        serial = z64
+        for _ in range(2):
+            txn = TransactionMetaData()
+            storage.tpc_begin(txn)
+            storage.store(oid, serial, zodb_pickle(MinPO(1)), "", txn)
+            storage.tpc_vote(txn)
+            first, serial = serial, storage.tpc_finish(txn)
+        with pytest.raises(StorageError, match="no root object"):
+            storage.pack(time.time() + 1, referencesf)
+        assert storage.load(oid)[1] == serial
+        storage.loadSerial(oid, first)
+    finally:
+        storage.close()
+
+    storage = zoe.Storage(path, pack_gc=False)
+    try:
+        storage.pack(time.time() + 1, referencesf)
+        assert storage.load(oid)[1] == serial
+        with pytest.raises(POSKeyError):
+            storage.loadSerial(oid, first)
+    finally:
+        storage.close()
 
 
 def test_the_key_pack_gc_of_the_zoe_section(tmp_path):

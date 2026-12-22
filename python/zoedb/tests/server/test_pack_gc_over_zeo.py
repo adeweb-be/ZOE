@@ -19,7 +19,12 @@ import transaction
 import ZODB
 from persistent.mapping import PersistentMapping
 from support import TIMEOUT, client
-from ZODB.POSException import POSKeyError
+from ZODB.Connection import TransactionMetaData
+from ZODB.POSException import POSKeyError, StorageError
+from ZODB.serialize import referencesf
+from ZODB.tests.MinPO import MinPO
+from ZODB.tests.StorageTestBase import zodb_pickle
+from ZODB.utils import p64, z64
 
 import zoe
 from zoe.testing import ZoeServer
@@ -88,6 +93,22 @@ def test_zoe_pack_gc_is_the_twin_of_the_option(tmp_path):
     env = {"ZOE_PACK_GC": "false"}
     with ZoeServer(str(tmp_path / "store"), env=env) as server:
         assert kept_after_pack(server)
+
+
+def test_zoe_serve_refuses_a_pack_without_a_root_object(tmp_path):
+    with ZoeServer(str(tmp_path / "store")) as server:
+        storage = client(server)
+        try:
+            txn = TransactionMetaData()
+            storage.tpc_begin(txn)
+            storage.store(p64(1), z64, zodb_pickle(MinPO(1)), "", txn)
+            storage.tpc_vote(txn)
+            serial = storage.tpc_finish(txn)
+            with pytest.raises(StorageError, match="no root object"):
+                storage.pack(time.time() + 1, referencesf)
+            assert storage.load(p64(1))[1] == serial
+        finally:
+            storage.close()
 
 
 def test_the_key_pack_gc_of_a_storages_table(tmp_path):
