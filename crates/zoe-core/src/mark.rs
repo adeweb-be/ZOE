@@ -387,11 +387,16 @@ impl Store {
     ///
     /// An owner of 0 or of more than 255 bytes is `InvalidMark`, and an
     /// empty pickle `Protocol`. A read-only store refuses the call with
-    /// `ReadOnly`, and a fork with `Fork`.
+    /// `ReadOnly`, a fork with `Fork`, and a halted store with `Halted`.
     pub fn restore_marks(&self, marks: &[Mark], kept: Vec<RestoredKept>) -> Result<u64> {
         self.writable()?;
         if self.fork_info().is_some() {
             return Err(ZoeError::Fork("a fork takes no mark".to_owned()));
+        }
+        // A halted store gets no blob file in its place. The store can still
+        // halt before the write, so the check comes again there.
+        if self.lock_sequencer().is_none() {
+            return Err(ZoeError::Halted);
         }
         if marks.is_empty() && kept.is_empty() {
             return Ok(0);
@@ -442,7 +447,7 @@ impl Store {
             intents.push(self.blobs().place(tid, &mut placed)?);
         }
         let sequencer = self.lock_sequencer();
-        let last = (*sequencer).unwrap_or_else(|| self.last_transaction());
+        let last = (*sequencer).ok_or(ZoeError::Halted)?;
         self.backend.fold(last.max(self.last_transaction()))?;
         let mut write = self.backend.begin_write()?;
         for (key, payload) in &rows {
@@ -546,7 +551,45 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
+    use crate::vfs::MemVfs;
+
+    /// The blob files in `vfs`, with the temporary files of the blob store.
+    fn blob_files(vfs: &MemVfs) -> Vec<String> {
+        let mut names = vfs.names();
+        names.retain(|name| name.starts_with("blobs/tmp/") || name.ends_with(".blob"));
+        names
+    }
+
+    #[test]
+    fn a_halted_store_refuses_the_marks_of_a_restore() {
+        let vfs = MemVfs::new();
+        let store = Store::open_vfs(vfs.clone()).unwrap();
+        let mark = Mark {
+            oid: Oid(1),
+            tid: Tid(2),
+            owner: "versions".to_owned(),
+            set: Tid(3),
+        };
+        let mut file = store.new_blob_file().unwrap();
+        file.write_all(b"a blob").unwrap();
+        let kept = RestoredKept {
+            oid: Oid(1),
+            tid: Tid(2),
+            pack: Tid(4),
+            data: b"a pickle".to_vec(),
+            blob: Some(file),
+        };
+        *store.lock_sequencer() = None;
+
+        let refused = store.restore_marks(std::slice::from_ref(&mark), vec![kept]);
+        assert!(matches!(refused, Err(ZoeError::Halted)), "{refused:?}");
+        assert!(store.marks(None, 1).unwrap().is_empty());
+        assert!(store.kept_revisions(None, 1).unwrap().is_empty());
+        assert_eq!(blob_files(&vfs), Vec::<String>::new());
+    }
 
     #[test]
     fn an_owner_has_1_to_255_bytes() {

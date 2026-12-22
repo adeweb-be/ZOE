@@ -213,6 +213,19 @@ pub const FRAME_VERSION: u8 = 1;
 /// The length of the frame header.
 pub const HEADER_LEN: usize = 32;
 
+/// The most bytes of the data of a frame. A whole frame has two limits. Its
+/// length is a `u32` in the log and in a row that holds a frame (`window`).
+/// A frame is also a value of a table, and redb takes a value of at most
+/// 3 GiB (its `MAX_VALUE_LENGTH`). The limit of redb is the lower one, so
+/// the bound comes from it.
+///
+/// The stored payload is never longer than the data, except for the seal.
+/// So the bound leaves room for the header, the longest typed-field slots
+/// and the seal. A frame that this build writes has no slots, and their
+/// room holds the frames around a record in `pack_kept` and in a window.
+pub(crate) const MAX_FRAME_DATA: usize =
+    3 * 1024 * 1024 * 1024 - HEADER_LEN - u16::MAX as usize - seal::SEAL_OVERHEAD;
+
 /// The branch id of the main store. Forks use other ids.
 pub const MAIN_BRANCH: u32 = 0;
 

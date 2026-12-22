@@ -88,10 +88,11 @@ pub struct Restored {
 /// fails the call while it builds the store.
 ///
 /// The restore builds the store in a work directory beside `target`: the
-/// name of `target` with the suffix `.restore`. It renames the work
-/// directory to `target` at the end. When the call fails, it removes the
-/// work directory. A work directory that exists fails the call, because
-/// another restore can be writing into it.
+/// name of `target` with the suffix `.restore`. At the end it makes the
+/// whole store durable with `Store::sync`, then renames the work directory
+/// to `target`. When the call fails, it removes the work directory. A work
+/// directory that exists fails the call, because another restore can be
+/// writing into it.
 pub fn restore(dir: &Path, target: &Path) -> Result<Restored, Error> {
     restore_with(dir, target, None)
 }
@@ -144,6 +145,20 @@ pub fn restore_with_keys(
     key: Option<&WrappingKey>,
     new_key: Option<&WrappingKey>,
 ) -> Result<Restored, Error> {
+    restore_opened(dir, target, key, new_key, |work, options| {
+        Store::open_with(work, options)
+    })
+}
+
+/// Restore as [`restore_with_keys`] does, into the new store that `open`
+/// makes in the work directory with the options that it gets.
+fn restore_opened(
+    dir: &Path,
+    target: &Path,
+    key: Option<&WrappingKey>,
+    new_key: Option<&WrappingKey>,
+    open: impl FnOnce(&Path, Options) -> zoe_core::Result<Store>,
+) -> Result<Restored, Error> {
     check_target(target)?;
     let dumps = chain(dir)?;
     if dumps.is_empty() {
@@ -191,7 +206,13 @@ pub fn restore_with_keys(
         }
         Err(error) => return Err(io_error(&work, error)),
     }
-    let restored = build(&dumps, &work, opener, sealer)
+    let options = Options {
+        encryption_key: sealer.cloned(),
+        ..Options::default()
+    };
+    let restored = open(&work, options)
+        .map_err(Error::Store)
+        .and_then(|store| build(&dumps, store, opener))
         .and_then(|report| {
             fs::rename(&work, target).map_err(|source| io_error(target, source))?;
             Ok(report)
@@ -203,20 +224,14 @@ pub fn restore_with_keys(
     restored
 }
 
-/// Build the store in `work` from `dumps`, which the caller checked. The
-/// wrapping key `opener` opens sealed dumps, and the wrapping key `sealer`
-/// makes the new store encrypted.
+/// Build the new store `store` from `dumps`, which the caller checked, and
+/// close it. The wrapping key `opener` opens sealed dumps. Every write of
+/// the build is durable when the call returns.
 fn build(
     dumps: &[DumpFile],
-    work: &Path,
+    store: Store,
     opener: Option<&WrappingKey>,
-    sealer: Option<&WrappingKey>,
 ) -> Result<Restored, Error> {
-    let options = Options {
-        encryption_key: sealer.cloned(),
-        ..Options::default()
-    };
-    let store = Store::open_with(work, options)?;
     let mut report = Restored {
         dumps: 0,
         transactions: 0,
@@ -326,6 +341,9 @@ fn build(
     // One backend write holds them all.
     store.kv_restore_durable(&rows)?;
     report.durable_rows = rows.len() as u64;
+    // The puts of the vectors make no sync. The close of the store makes
+    // one, but it gives no error.
+    store.sync()?;
     Ok(report)
 }
 
@@ -527,4 +545,224 @@ fn parent_device(path: &Path) -> Result<u64, Error> {
     fs::metadata(parent)
         .map(|meta| meta.dev())
         .map_err(|source| io_error(parent, source))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Read};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use zoe_core::testing::Growth;
+    use zoe_core::vfs::{DirLock, OsFile, OsVfs, Vfs, WriteFile};
+    use zoe_core::{Passage, SystemClock, VectorEncoding};
+
+    use super::*;
+    use crate::filestorage::tests::test_dir;
+
+    /// A directory of the system whose database file fails each sync that
+    /// the store asks for while `fails` is true. A growth sync passes: redb
+    /// makes it when the file becomes longer, also in a write with no sync.
+    struct FailingVfs {
+        vfs: OsVfs,
+        fails: Arc<AtomicBool>,
+    }
+
+    /// A file of `FailingVfs`.
+    #[derive(Debug)]
+    struct FailingFile {
+        file: OsFile,
+        /// The switch of the database file, `None` for another file.
+        fails: Option<Arc<AtomicBool>>,
+        growth: Growth,
+    }
+
+    impl FailingVfs {
+        fn file(&self, name: &str, file: OsFile) -> FailingFile {
+            FailingFile {
+                file,
+                fails: (name == DATABASE).then(|| Arc::clone(&self.fails)),
+                growth: Growth::default(),
+            }
+        }
+    }
+
+    impl redb::StorageBackend for FailingFile {
+        fn len(&self) -> Result<u64, redb::BackendError> {
+            self.file.len()
+        }
+
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), redb::BackendError> {
+            self.file.read(offset, out)
+        }
+
+        fn set_len(&self, len: u64) -> Result<(), redb::BackendError> {
+            self.growth.set_len(self.file.len()?, len);
+            self.file.set_len(len)
+        }
+
+        fn sync_data(&self) -> Result<(), redb::BackendError> {
+            let grown = self.growth.sync();
+            if let Some(fails) = &self.fails
+                && fails.load(Ordering::SeqCst)
+                && !grown
+            {
+                return Err(io::Error::other("an injected sync failure").into());
+            }
+            self.file.sync_data()
+        }
+
+        fn write(&self, offset: u64, data: &[u8]) -> Result<(), redb::BackendError> {
+            self.file.write(offset, data)
+        }
+
+        fn close(&self) -> Result<(), redb::BackendError> {
+            self.file.close()
+        }
+    }
+
+    impl Vfs for FailingVfs {
+        type File = FailingFile;
+
+        fn exists(&self, name: &str) -> io::Result<bool> {
+            self.vfs.exists(name)
+        }
+
+        fn open(&self, name: &str) -> io::Result<FailingFile> {
+            Ok(self.file(name, self.vfs.open(name)?))
+        }
+
+        fn create_new(&self, name: &str) -> io::Result<FailingFile> {
+            Ok(self.file(name, self.vfs.create_new(name)?))
+        }
+
+        fn open_log(&self, name: &str) -> io::Result<FailingFile> {
+            Ok(self.file(name, self.vfs.open_log(name)?))
+        }
+
+        fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+            self.vfs.rename(from, to)
+        }
+
+        fn hard_link(&self, from: &str, to: &str) -> io::Result<()> {
+            self.vfs.hard_link(from, to)
+        }
+
+        fn remove(&self, name: &str) -> io::Result<()> {
+            self.vfs.remove(name)
+        }
+
+        fn sync_dir(&self) -> io::Result<()> {
+            self.vfs.sync_dir()
+        }
+
+        fn sync_dir_at(&self, dir: &str) -> io::Result<()> {
+            self.vfs.sync_dir_at(dir)
+        }
+
+        fn create_dir(&self, name: &str) -> io::Result<()> {
+            self.vfs.create_dir(name)
+        }
+
+        fn list_files(&self, dir: &str) -> io::Result<Vec<String>> {
+            self.vfs.list_files(dir)
+        }
+
+        fn list_entries(&self, dir: &str) -> io::Result<Vec<String>> {
+            self.vfs.list_entries(dir)
+        }
+
+        fn create_file(&self, name: &str) -> io::Result<Box<dyn WriteFile>> {
+            self.vfs.create_file(name)
+        }
+
+        fn read_file(&self, name: &str) -> io::Result<Box<dyn Read + Send>> {
+            self.vfs.read_file(name)
+        }
+
+        fn sync_file(&self, name: &str) -> io::Result<()> {
+            self.vfs.sync_file(name)
+        }
+
+        fn sync_many(&self, files: &[String], dirs: &[String]) -> io::Result<()> {
+            self.vfs.sync_many(files, dirs)
+        }
+
+        fn set_read_only(&self, name: &str) -> io::Result<()> {
+            self.vfs.set_read_only(name)
+        }
+
+        fn lock_dir(&self, name: &str) -> io::Result<DirLock> {
+            self.vfs.lock_dir(name)
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.vfs.path(name)
+        }
+    }
+
+    const CATALOG: Oid = Oid(1);
+    const INDEX: &str = "SearchableText";
+    const TID: Tid = Tid(100);
+
+    /// Write a full dump of one transaction into `dumps`: a text and its
+    /// vector, and no other row that a restore writes with a sync of its
+    /// own.
+    fn dump_a_vector(source: &Path, dumps: &Path) {
+        let store = Store::open(source).unwrap();
+        let mut txn = store.tpc_begin_restore(TID, b"", b"", b"").unwrap();
+        txn.restore(CATALOG, Some(b"a catalog")).unwrap();
+        txn.restore_text(CATALOG, INDEX, 1, "en", Some("a text"))
+            .unwrap();
+        txn.vote().unwrap();
+        txn.finish().unwrap();
+        let passage = Passage {
+            start: 0,
+            end: 6,
+            vector: &[1.0, 0.5],
+        };
+        let encoding = VectorEncoding::Float32;
+        store
+            .vector_put(CATALOG, INDEX, 1, TID, "model", &[passage], encoding)
+            .unwrap();
+        super::super::backup(&store, dumps).unwrap();
+    }
+
+    #[test]
+    fn a_restore_whose_last_sync_fails_fails_and_leaves_no_store() {
+        let dir = test_dir("restore-last-sync");
+        let dumps = dir.join("dumps");
+        dump_a_vector(&dir.join("source"), &dumps);
+        // The commits of the build go to the log, and the put of the vector
+        // makes no sync. So the last sync is the first one of the database
+        // file after the open.
+        let restore_failing = |target: &Path, fail: bool| {
+            restore_opened(&dumps, target, None, None, |work, options| {
+                let fails = Arc::new(AtomicBool::new(false));
+                let vfs = FailingVfs {
+                    vfs: OsVfs::new(work)?,
+                    fails: Arc::clone(&fails),
+                };
+                let store = Store::open_full(vfs, SystemClock, options)?;
+                fails.store(fail, Ordering::SeqCst);
+                Ok(store)
+            })
+        };
+
+        let target = dir.join("failed");
+        let failed = restore_failing(&target, true);
+        assert!(matches!(failed, Err(Error::Store(_))), "{failed:?}");
+        assert!(!target.exists());
+        assert!(!sibling(&target, WORK_SUFFIX).unwrap().exists());
+
+        let target = dir.join("restored");
+        let report = restore_failing(&target, false).unwrap();
+        assert_eq!((report.transactions, report.vectors), (1, 1));
+        let store = Store::open(&target).unwrap();
+        let rows = store.delta_vectors(CATALOG, INDEX, 1, TID).unwrap();
+        assert_eq!(rows.len(), 1);
+        drop(store);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

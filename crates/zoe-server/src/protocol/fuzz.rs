@@ -18,7 +18,8 @@ use super::{PROTOCOL, frame, message};
 /// Read `data` as the server reads the bytes of a client: the protocol
 /// `M5`, then frames of at most `max_frame_size` bytes, each one a message.
 /// Stop where the server closes the connection: at the end of `data`, at a
-/// frame that is too long or cut, or at a frame that is not a message.
+/// frame that is too long or cut, or at a frame that is not a message. Each
+/// frame has the bound of a client that registered.
 ///
 /// Return the number of messages after the protocol, heartbeats included.
 /// The function never panics.

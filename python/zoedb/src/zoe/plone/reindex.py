@@ -65,6 +65,7 @@ from ZODB.POSException import POSKeyError
 from ZODB.utils import oid_repr
 
 import zoe.kv
+from zoe.plone._sites import candidates
 
 __all__ = [
     "MARKER",
@@ -191,26 +192,14 @@ def _stores(root):
 
 
 def _sites(app):
-    """Return the sites of the Zope root `app` by their paths: each local
-    site with a `portal_catalog` of its own, at the top of the root, and at
-    or just below each mount point."""
+    """Return the sites of the Zope root `app` that `zoe.plone._sites`
+    finds, by their paths: each local site with a `portal_catalog` of its
+    own."""
     from Acquisition import aq_base
     from zope.component.interfaces import ISite
 
-    from zoe.plone.indexing import _mount_paths
-
-    candidates = list(app.objectValues())
-    for path, _ in _mount_paths():
-        try:
-            mounted = app.unrestrictedTraverse(path)
-        except (KeyError, AttributeError):
-            continue
-        candidates.append(mounted)
-        values = getattr(mounted, "objectValues", None)
-        if values is not None:
-            candidates.extend(values())
     sites = {}
-    for obj in candidates:
+    for obj in candidates(app):
         base = aq_base(obj)
         if not ISite.providedBy(base) or getattr(base, "portal_catalog", None) is None:
             continue
