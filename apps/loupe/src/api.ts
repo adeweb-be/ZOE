@@ -975,6 +975,10 @@ export interface BackupState {
   marks: number;
   kept: number;
   differences: string[];
+  /** The current records that a revert of a pack gave back and the dumps lack. */
+  missing: number;
+  /** True when the dumps restore the store up to their last tid. */
+  same: boolean;
 }
 
 /** The report of a rename of classes, or of its dry run. */
