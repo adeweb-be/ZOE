@@ -509,8 +509,9 @@ def _databases(db):
     KV namespaces and a writable storage."""
     out = []
     for each in list(db.databases.values()):
-        # A closed database stays in the group and has no storage.
-        storage = getattr(each, "storage", None)
+        # A closed database stays in the group. It loses its own `storage`,
+        # and the class of ZODB still has a placeholder of that name.
+        storage = vars(each).get("storage")
         if storage is None or storage.isReadOnly():
             continue
         try:
