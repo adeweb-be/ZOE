@@ -248,16 +248,19 @@ export function PackPanel({ asOf, expert, onWritten, onError }: Props) {
           ))}
         <Failed failure={reverted.failure} />
         {reverted.result && (
-          <p data-testid="revert-done">
-            {t("ops.pack.reverted", {
-              tid: reverted.result.report.pack,
-              records: reverted.result.report.records,
-              txns: reverted.result.report.txns,
-              texts: reverted.result.report.text_deltas,
-              kept: reverted.result.report.kept,
-              marks: reverted.result.report.marks,
-            })}
-          </p>
+          <>
+            <p data-testid="revert-done">
+              {t("ops.pack.reverted", {
+                tid: reverted.result.report.pack,
+                records: reverted.result.report.records,
+                txns: reverted.result.report.txns,
+                texts: reverted.result.report.text_deltas,
+                kept: reverted.result.report.kept,
+                marks: reverted.result.report.marks,
+              })}
+            </p>
+            <p data-testid="revert-chain">{t("ops.pack.revertedChain")}</p>
+          </>
         )}
       </section>
 
