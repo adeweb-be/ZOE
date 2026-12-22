@@ -14,6 +14,7 @@ use super::Error;
 use crate::defaults;
 use crate::protocol::catalog::CatalogConfig;
 use crate::protocol::{self, Pool, Queues};
+use crate::settings::StoreSettings;
 use crate::tls::TlsOptions;
 
 /// The default of `--max-frame-size`: 256 MiB. A `storea` or `restorea`
@@ -29,24 +30,13 @@ pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = whole_seconds(defaults::SHUTDOWN_
 /// heartbeat every 60 seconds, so it keeps its connection.
 pub const DEFAULT_IDLE_TIMEOUT: Duration = whole_seconds(defaults::IDLE_TIMEOUT);
 
-/// The default of `--outbox-max-age`: 604,800 seconds, 7 days.
-pub const DEFAULT_OUTBOX_MAX_AGE: Duration = whole_seconds(defaults::OUTBOX_MAX_AGE);
-
 /// Return the time of `text`, a whole number of seconds without a unit.
 /// It reads the defaults that the command line shares.
 const fn whole_seconds(text: &str) -> Duration {
-    let digits = text.as_bytes();
-    let mut seconds = 0;
-    let mut i = 0;
-    while i < digits.len() {
-        assert!(
-            digits[i].is_ascii_digit(),
-            "a default time is whole seconds"
-        );
-        seconds = seconds * 10 + (digits[i] - b'0') as u64;
-        i += 1;
+    match u64::from_str_radix(text, 10) {
+        Ok(seconds) => Duration::from_secs(seconds),
+        Err(_) => panic!("a default time is whole seconds"),
     }
-    Duration::from_secs(seconds)
 }
 
 /// The address of the ZEO port.
@@ -83,13 +73,8 @@ pub struct StorageOptions {
     pub(super) path: PathBuf,
     pub(super) blob_dir: Option<PathBuf>,
     pub(super) read_only: bool,
-    pub(super) pack_gc: bool,
-    pub(super) quota: Option<u64>,
+    pub(crate) settings: StoreSettings,
     pub(super) encryption_key: Option<WrappingKey>,
-    pub(super) outbox_max_age: Option<Duration>,
-    pub(super) pack_retention: Option<u64>,
-    pub(super) pack_step: Option<u64>,
-    pub(super) pack_pause: Option<Duration>,
     pub(super) embedding: zoe_vectors::Settings,
     pub(super) vectors: zoe_vectors::index::IndexKeys,
     pub(super) qdrant: crate::qdrant::QdrantKeys,
@@ -104,13 +89,8 @@ impl StorageOptions {
             path: path.as_ref().to_path_buf(),
             blob_dir: None,
             read_only: defaults::READ_ONLY,
-            pack_gc: defaults::PACK_GC,
-            quota: None,
+            settings: StoreSettings::default(),
             encryption_key: None,
-            outbox_max_age: None,
-            pack_retention: None,
-            pack_step: None,
-            pack_pause: None,
             embedding: zoe_vectors::Settings::default(),
             vectors: zoe_vectors::index::IndexKeys::default(),
             qdrant: crate::qdrant::QdrantKeys::default(),
@@ -164,7 +144,7 @@ impl StorageOptions {
     /// `Options::quota`. Without this call, the store has no quota.
     #[must_use]
     pub fn quota(mut self, bytes: u64) -> Self {
-        self.quota = Some(bytes);
+        self.settings.quota = Some(bytes);
         self
     }
 
@@ -194,7 +174,7 @@ impl StorageOptions {
     /// this call, a pack collects garbage.
     #[must_use]
     pub fn pack_gc(mut self, pack_gc: bool) -> Self {
-        self.pack_gc = pack_gc;
+        self.settings.pack_gc = Some(pack_gc);
         self
     }
 
@@ -203,7 +183,7 @@ impl StorageOptions {
     /// this call, the store takes [`ServeOptions::outbox_max_age`].
     #[must_use]
     pub fn outbox_max_age(mut self, age: Duration) -> Self {
-        self.outbox_max_age = Some(age);
+        self.settings.outbox_max_age = Some(age);
         self
     }
 
@@ -213,7 +193,7 @@ impl StorageOptions {
     /// the store takes [`ServeOptions::pack_retention`].
     #[must_use]
     pub fn pack_retention(mut self, days: u64) -> Self {
-        self.pack_retention = Some(days);
+        self.settings.pack_retention = Some(days);
         self
     }
 
@@ -222,7 +202,7 @@ impl StorageOptions {
     /// call, the store takes [`ServeOptions::pack_step`].
     #[must_use]
     pub fn pack_step(mut self, rows: u64) -> Self {
-        self.pack_step = Some(rows);
+        self.settings.pack_step = Some(rows);
         self
     }
 
@@ -231,7 +211,7 @@ impl StorageOptions {
     /// [`ServeOptions::pack_pause`].
     #[must_use]
     pub fn pack_pause(mut self, pause: Duration) -> Self {
-        self.pack_pause = Some(pause);
+        self.settings.pack_pause = Some(pause);
         self
     }
 }
@@ -249,26 +229,13 @@ pub struct ServeOptions {
     pub(super) scrub_interval: Duration,
     pub(super) scrub_rate: NonZeroU64,
     pub(super) queues: Queues,
-    pub(super) lock_timeout: Option<Duration>,
-    pub(super) cache_size: Option<usize>,
-    pub(super) compression: Option<Compression>,
-    pub(super) max_record_size: Option<u64>,
-    pub(super) max_transaction_size: Option<u64>,
-    pub(super) max_blob_size: Option<u64>,
-    pub(super) staging_memory: Option<usize>,
-    pub(super) lock_warn: Option<Duration>,
-    pub(super) transaction_warn: Option<Duration>,
+    pub(crate) settings: StoreSettings,
     pub(super) max_frame_size: NonZeroU32,
     pub(super) shutdown_timeout: Duration,
     pub(super) idle_timeout: Duration,
     pub(super) transaction_timeout: Duration,
     pub(super) blocking_threads: Option<NonZeroUsize>,
     pub(super) read_only: bool,
-    pub(super) pack_gc: bool,
-    pub(super) outbox_max_age: Duration,
-    pub(super) pack_retention: u64,
-    pub(super) pack_step: u64,
-    pub(super) pack_pause: Duration,
     pub(super) shared_blob_dir: bool,
     pub(super) tls: Option<TlsOptions>,
     pub(super) structural_merges: StructuralMerges,
@@ -306,26 +273,13 @@ impl ServeOptions {
             scrub_interval: Duration::ZERO,
             scrub_rate: defaults::SCRUB_RATE,
             queues: Queues::DEFAULT,
-            lock_timeout: None,
-            cache_size: None,
-            compression: None,
-            max_record_size: None,
-            max_transaction_size: None,
-            max_blob_size: None,
-            staging_memory: None,
-            lock_warn: None,
-            transaction_warn: None,
+            settings: StoreSettings::default(),
             max_frame_size: DEFAULT_MAX_FRAME_SIZE,
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             transaction_timeout: Duration::ZERO,
             blocking_threads: None,
             read_only: defaults::READ_ONLY,
-            pack_gc: defaults::PACK_GC,
-            outbox_max_age: DEFAULT_OUTBOX_MAX_AGE,
-            pack_retention: 0,
-            pack_step: defaults::PACK_STEP,
-            pack_pause: Duration::from_millis(defaults::PACK_PAUSE),
             shared_blob_dir: false,
             tls: None,
             structural_merges: StructuralMerges::default(),
@@ -450,7 +404,7 @@ impl ServeOptions {
     /// default.
     #[must_use]
     pub fn lock_timeout(mut self, timeout: Duration) -> Self {
-        self.lock_timeout = Some(timeout);
+        self.settings.lock_timeout = Some(timeout);
         self
     }
 
@@ -459,7 +413,7 @@ impl ServeOptions {
     /// does not grow with the size of the store.
     #[must_use]
     pub fn cache_size(mut self, bytes: usize) -> Self {
-        self.cache_size = Some(bytes);
+        self.settings.cache_size = Some(bytes);
         self
     }
 
@@ -468,7 +422,7 @@ impl ServeOptions {
     /// every compression, whatever this setting.
     #[must_use]
     pub fn compression(mut self, compression: Compression) -> Self {
-        self.compression = Some(compression);
+        self.settings.compression = Some(compression);
         self
     }
 
@@ -476,7 +430,7 @@ impl ServeOptions {
     /// transaction, with `StorageError`. Without this call, no limit.
     #[must_use]
     pub fn max_record_size(mut self, bytes: u64) -> Self {
-        self.max_record_size = Some(bytes);
+        self.settings.max_record_size = Some(bytes);
         self
     }
 
@@ -485,7 +439,7 @@ impl ServeOptions {
     /// call, no limit.
     #[must_use]
     pub fn max_transaction_size(mut self, bytes: u64) -> Self {
-        self.max_transaction_size = Some(bytes);
+        self.settings.max_transaction_size = Some(bytes);
         self
     }
 
@@ -493,7 +447,7 @@ impl ServeOptions {
     /// transaction, with `StorageError`. Without this call, no limit.
     #[must_use]
     pub fn max_blob_size(mut self, bytes: u64) -> Self {
-        self.max_blob_size = Some(bytes);
+        self.settings.max_blob_size = Some(bytes);
         self
     }
 
@@ -502,7 +456,7 @@ impl ServeOptions {
     /// this call, each store keeps the default of the store, 16 MiB.
     #[must_use]
     pub fn staging_memory(mut self, bytes: usize) -> Self {
-        self.staging_memory = Some(bytes);
+        self.settings.staging_memory = Some(bytes);
         self
     }
 
@@ -511,7 +465,7 @@ impl ServeOptions {
     /// server logs no lock.
     #[must_use]
     pub fn lock_warn(mut self, threshold: Duration) -> Self {
-        self.lock_warn = Some(threshold);
+        self.settings.lock_warn = Some(threshold);
         self
     }
 
@@ -520,7 +474,7 @@ impl ServeOptions {
     /// no transaction.
     #[must_use]
     pub fn transaction_warn(mut self, threshold: Duration) -> Self {
-        self.transaction_warn = Some(threshold);
+        self.settings.transaction_warn = Some(threshold);
         self
     }
 
@@ -606,17 +560,16 @@ impl ServeOptions {
     /// packs with garbage collection only when both are true.
     #[must_use]
     pub fn pack_gc(mut self, pack_gc: bool) -> Self {
-        self.pack_gc = pack_gc;
+        self.settings.pack_gc = Some(pack_gc);
         self
     }
 
     /// Drop a consumer of the outbox that falls behind by more than `age`,
     /// in each store whose [`StorageOptions::outbox_max_age`] gives no
-    /// other time. Without this call, the time is
-    /// [`DEFAULT_OUTBOX_MAX_AGE`].
+    /// other time. Without this call, the time is 7 days.
     #[must_use]
     pub fn outbox_max_age(mut self, age: Duration) -> Self {
-        self.outbox_max_age = age;
+        self.settings.outbox_max_age = Some(age);
         self
     }
 
@@ -626,7 +579,7 @@ impl ServeOptions {
     /// window.
     #[must_use]
     pub fn pack_retention(mut self, days: u64) -> Self {
-        self.pack_retention = days;
+        self.settings.pack_retention = Some(days);
         self
     }
 
@@ -635,7 +588,7 @@ impl ServeOptions {
     /// gives no other number. Without this call, a step holds 100 rows.
     #[must_use]
     pub fn pack_step(mut self, rows: u64) -> Self {
-        self.pack_step = rows;
+        self.settings.pack_step = Some(rows);
         self
     }
 
@@ -644,7 +597,7 @@ impl ServeOptions {
     /// call, the pause is 2 ms.
     #[must_use]
     pub fn pack_pause(mut self, pause: Duration) -> Self {
-        self.pack_pause = pause;
+        self.settings.pack_pause = Some(pause);
         self
     }
 
@@ -773,30 +726,8 @@ impl ServeOptions {
 
     /// The options of the store of `storage`.
     pub(super) fn store_options(&self, storage: &StorageOptions) -> Options {
-        let mut options = Options::default();
-        if let Some(timeout) = self.lock_timeout {
-            options.lock_timeout = timeout;
-        }
-        options.cache_size = self.cache_size;
-        if let Some(compression) = self.compression {
-            options.compression = compression;
-        }
-        options.max_record_size = self.max_record_size;
-        options.max_transaction_size = self.max_transaction_size;
-        options.max_blob_size = self.max_blob_size;
-        if let Some(bytes) = self.staging_memory {
-            options.staging_memory = bytes;
-        }
-        options.lock_warn = self.lock_warn;
-        options.transaction_warn = self.transaction_warn;
+        let mut options = self.settings.options(&storage.settings);
         options.blob_dir.clone_from(&storage.blob_dir);
-        options.pack_gc = self.pack_gc && storage.pack_gc;
-        options.outbox_max_age = storage.outbox_max_age.unwrap_or(self.outbox_max_age);
-        options.pack_retention = storage.pack_retention.unwrap_or(self.pack_retention);
-        let step = storage.pack_step.unwrap_or(self.pack_step);
-        options.pack_step = usize::try_from(step).unwrap_or(usize::MAX);
-        options.pack_pause = storage.pack_pause.unwrap_or(self.pack_pause);
-        options.quota = storage.quota;
         options.encryption_key.clone_from(&storage.encryption_key);
         options.structural_merges = self.structural_merges.clone();
         options.structural_merges.resolution_log = self.resolution_log.is_some();

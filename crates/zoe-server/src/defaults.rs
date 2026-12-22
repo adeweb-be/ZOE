@@ -26,13 +26,7 @@ pub(crate) const PACK_GC: bool = true;
 pub(crate) const PACK_STEP: u64 = 100;
 
 /// The pause after each step of a pack, in milliseconds.
-pub(crate) const PACK_PAUSE: u64 = 2;
-
-/// The longest pause after a step of a pack, in milliseconds: the
-/// `MAX_PACK_PAUSE` of the core.
-pub(crate) const PACK_PAUSE_MAX: u64 = 1_000;
-
-const _: () = assert!(zoe_core::MAX_PACK_PAUSE.as_millis() == PACK_PAUSE_MAX as u128);
+pub(crate) const PACK_PAUSE: &str = "2";
 
 /// The longest time that a consumer of the outbox can fall behind before
 /// the sweep drops it, in whole seconds: 7 days.

@@ -323,6 +323,7 @@ impl Server {
                     options.conflict_log_size,
                     options.structural_merges.clone(),
                     options
+                        .settings
                         .staging_memory
                         .unwrap_or_else(|| zoe_core::Options::default().staging_memory),
                 )
