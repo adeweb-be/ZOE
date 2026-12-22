@@ -24,7 +24,8 @@
 //! report and the fork, takes no path inside the folder of the store or
 //! inside its blob directory, nor inside those of a base below a fork
 //! ([`check_target`]). So a panel that reads never writes over a file of
-//! the store or of its bases.
+//! the store or of its bases. A new dump takes no backup directory there:
+//! `zoe_convert::backup` makes the same check.
 //!
 //! A long call takes a progress function and stops where its library can:
 //! the integrity check after each transaction row and the records of each
@@ -600,7 +601,8 @@ impl From<Backup> for Dumped {
 ///
 /// The call needs expert mode and the word `dump` in `confirm`. It reads
 /// the store only, so a folder for reads runs it, and it writes only into
-/// `dir`.
+/// `dir`. A `dir` in the folder of the store or in its blob directory fails
+/// with `Tool`, and the call writes nothing.
 pub fn dump(folder: &Folder, dir: &Path, confirm: &str) -> Result<Dumped> {
     check(folder, Write::Dump, confirm)?;
     let backup = zoe_convert::backup(folder.store(), dir).map_err(tool_error)?;

@@ -47,6 +47,30 @@ Backed up the store var/zoe into backups/zoe
 
 The backup directory holds one file for each dump, named after its range of tids: `<after>-<last>.zoedump`. The command never changes a dump that it wrote. Copy the whole directory to your backup media. Keep the dumps of a chain together: a restore needs each dump from the full dump on.
 
+### The place of the backup directory
+
+Keep the backup directory outside the directory of the store and outside its blob directory. A dump there is lost with the store, and a dump in the blob directory can stop the next start of the instance. The command refuses such a path, also when it already holds dumps. It writes nothing and exits with 1:
+
+```text
+zoe backup: var/zoe/dumps: the path is in /srv/plone/var/zoe, a folder of the open store; pick a path outside it
+```
+
+To keep a chain that is already there, move its dumps, then back up into the new place. The chain stays valid, because a dump holds no path. When the dumps have a directory of their own, move that directory:
+
+```sh
+mkdir -p backups
+mv var/zoe/dumps backups/zoe
+```
+
+When the dumps lie between the files of the store, move only the files with the suffix `.zoedump`. The other files belong to the store:
+
+```sh
+mkdir -p backups/zoe
+mv var/zoe/*.zoedump backups/zoe/
+```
+
+`zoe backup` knows only the blob directory `blobs` in the directory of the store. When yours is in another place, keep the backup directory out of it.
+
 ### A pack and the chain of dumps
 
 A pack keeps the chain when its pack time is at or before the last backup. For example, a daily backup and a pack with `--days 7` keep the chain.

@@ -8,7 +8,7 @@ use zoe_core::{Store, Tid, ZoeError};
 use super::chain::{DumpFile, Kind, chain, dump_name, parse_name};
 use super::dump::{DumpReader, write_dump};
 use crate::Error;
-use crate::fsutil::{create_dirs, io_error, sibling, sync_dir, try_lock};
+use crate::fsutil::{create_dirs, io_error, outside_open_store, sibling, sync_dir, try_lock};
 
 /// The suffix of a dump file that a backup still writes.
 pub(super) const TEMP_SUFFIX: &str = ".tmp";
@@ -86,6 +86,11 @@ pub struct Backup {
 /// `dir` (ADR 0063, section 10): a dump of the overlay alone does not
 /// restore.
 ///
+/// `dir` is outside the directories of the store (`Store::directories`). A
+/// dump there is lost with the store, and a dump in a new blob directory
+/// makes the next open for writes fail. Such a `dir` fails with `InStore`
+/// before the call creates or reads anything in it.
+///
 /// The dump of an encrypted store is a sealed dump under the wrapping key
 /// that opened the store (ADR 0065, section 11). An encrypted store that
 /// opened without its key fails with `KeyRequired` before the call
@@ -107,6 +112,7 @@ pub fn backup(store: &Store, dir: &Path) -> Result<Backup, Error> {
     if store.is_encrypted() && store.wrapping_key().is_none() {
         return Err(Error::Store(ZoeError::KeyRequired));
     }
+    outside_open_store(store, dir)?;
     create_dirs(dir).map_err(|source| io_error(dir, source))?;
     let _lock = lock_dir(dir)?;
     remove_temp_files(dir)?;
