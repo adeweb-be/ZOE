@@ -240,14 +240,14 @@ The client logs the events of its connection as ZEO does, under the loggers `ZEO
 
 #### A client without a server
 
-A load that the client cache answers needs no server. The other calls of the server wait for one, at most `wait_timeout` seconds, then raise `ClientDisconnected`. `tpc_begin`, `prefetch`, `sync` and the `next()` of a `Sequence` do not wait: they raise at once.
+A load that the client cache answers needs no server. The other calls of the server wait for one, at most `wait_timeout` seconds, then raise `ClientDisconnected`. `tpc_begin` and `prefetch` do not wait: they raise at once.
 
 A transaction that began before the loss raises `ClientDisconnected` at its next step, and leaves no lock on the server. A call outside a transaction that loses its server raises it too, or runs once more:
 
 | Call | The client has no server | The client already has a server again, as after the move from a read-only server to a writable one |
 | --- | --- | --- |
-| `load`, `loadSerial`, `new_oid`, `kv_get`, `kv_scan`, `kv_generation`, `catalog_query`, `derivation_put`, `derivation_get`, `derivation_list`, `derivation_delete`, `outbox_subscribe`, `outbox_read`, `outbox_acknowledge`, `outbox_unsubscribe` | waits for a server and runs once more | runs once more |
-| `loadBefore`, `text_query`, `text_info`, `derivation_drop`, `lock_intent` | waits for a server and runs once more | raises |
+| `load`, `loadSerial`, `new_oid`, `sync` with `server_sync`, the `next()` of a `Sequence`, `kv_get`, `kv_scan`, `kv_generation`, `catalog_query`, `text_query`, `text_info`, `derivation_put`, `derivation_get`, `derivation_list`, `derivation_delete`, `outbox_subscribe`, `outbox_read`, `outbox_acknowledge`, `outbox_unsubscribe` | waits for a server and runs once more | runs once more |
+| `loadBefore`, `derivation_drop`, `lock_intent` | waits for a server and runs once more | raises |
 | the others, such as `history`, `undoLog`, `pack` and `loadBlob` | raises | raises |
 
 ## `zoe.kv`
