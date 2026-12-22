@@ -59,6 +59,8 @@ A client declares the extensions that it wants as a third argument of `register`
 
 `zoe.zeo.ClientStorage` declares `sequences`, `lock_intent` and `kv`, `trace_context` when the package `opentelemetry` is installed, and `server_writes`, `catalog_query`, `text`, `derivations`, `outbox` and `marks` with the native client.
 
+A `kv_scan` also stops after the pair that brings its keys and values to 1 MiB. So scan again from after the last key, until a reply is empty.
+
 ### `catalog_query`
 
 Each store keeps the mirrors of the catalogs that its durable namespace `zoe.catalog` lists, under its own bound `--catalog-memory`, for every client. The mirrors start at the open of a store with a registration key, or at the first `kv_set` of the namespace, and build in the background.
