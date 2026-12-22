@@ -10,6 +10,10 @@ path, is not found.
 An error of the store can hide a site from the search, and so can a closed
 database of the group. The search finds the other sites all the same. It
 logs once what it does not reach, and tells it to a caller that asks.
+
+Nothing goes because a database is closed: the registration keys, the
+catalog entries below its mount points and the operations of its queues
+stay.
 """
 
 import contextlib
