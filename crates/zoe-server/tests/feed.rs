@@ -17,12 +17,13 @@
 //!
 //! `zoe feed --admin HOST:PORT --storage-name NAME --after TID` prints the lines
 //! of the stream, and connects again from its last tid when the stream
-//! ends.
+//! ends. A 403 of the port, for the stream or for an acknowledgement, ends
+//! the command with its message.
 
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
-use std::process::{ChildStdout, Stdio};
+use std::process::{ChildStdout, Output, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -31,8 +32,8 @@ use serde_json::{Value as Json, json};
 mod common;
 
 use common::{
-    Conn, Server, Value, assert_exit, fresh_dir, new_oids, p64, s, spawn_until_output, u64_of, zoe,
-    zoe_command,
+    Conn, Server, Value, assert_exit, fresh_dir, new_oids, p64, s, spawn_lock, spawn_until_output,
+    u64_of, zoe, zoe_command,
 };
 
 /// The longest time that a test waits for a line of a feed.
@@ -997,4 +998,80 @@ fn zoe_feed_refuses_a_bad_start() {
     assert!(stderr.starts_with("zoe feed:"), "{stderr}");
     assert!(stderr.contains("unknown_storage"), "{stderr}");
     assert!(output.stdout.is_empty());
+}
+
+/// Run `zoe` with `args` to its end, and return its output. The test fails
+/// when the command still runs after `WAIT`.
+fn ended(args: &[&str]) -> Output {
+    let _spawn = spawn_lock();
+    let mut child = zoe_command(args, &[]).spawn().unwrap();
+    let deadline = Instant::now() + WAIT;
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            panic!("zoe {args:?} does not end: {output:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn zoe_feed_ends_with_the_message_of_a_403() {
+    let dir = fresh_dir("command-forbidden");
+    let server = serve(&dir);
+    // The port listens on 127.0.0.1. A connect to 0.0.0.0 reaches it, but
+    // the port refuses this address in `Host`.
+    let address = format!("0.0.0.0:{}", admin(&server).port());
+    let output = ended(&["feed", "--admin", &address, "--after", "0x00"]);
+    assert_exit(&output, 1, "zoe feed with a forbidden Host");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.starts_with("zoe feed:"), "{stderr}");
+    assert!(
+        stderr.contains("403 forbidden: the header Host"),
+        "{stderr}"
+    );
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn zoe_feed_ends_with_the_message_of_a_403_of_an_acknowledgement() {
+    const LINE: &str =
+        "{\"tid\":\"0x01\",\"user\":\"\",\"description\":\"\",\"extension\":{},\"objects\":[]}\n";
+
+    // A port that gives a stream with one line, which stays open, and
+    // refuses each other request.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        let mut open = Vec::new();
+        for stream in listener.incoming() {
+            let mut reader = BufReader::new(stream.unwrap());
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") && reader.read_line(&mut head).unwrap() > 0 {}
+            let mut stream = reader.into_inner();
+            if head.starts_with("GET /feed?storage=1&consumer=mirror ") {
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nZoe-Last-Tid: 0x01\r\n\r\n{LINE}"
+                )
+                .unwrap();
+                open.push(stream);
+                continue;
+            }
+            let body = "{\"error\":\"forbidden\",\"message\":\"not this name\"}";
+            write!(
+                stream,
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let output = ended(&["feed", "--admin", &address, "--consumer", "mirror"]);
+    assert_exit(&output, 1, "zoe feed with a forbidden acknowledgement");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("403 forbidden: not this name"), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), LINE);
 }

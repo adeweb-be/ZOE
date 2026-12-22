@@ -10,6 +10,10 @@
 //! never a value. A record that does not decode is skipped and counted,
 //! and the command then fails after it wrote the file.
 //!
+//! The command writes no file in the directory of the store or in its blob
+//! directory. `zoe_convert::outside_store` checks the path of the file
+//! before the export creates it.
+//!
 //! The console script of the wheel has no Parquet writer: its extension
 //! is built without the feature `parquet`. There, the command fails with
 //! 1 and names the `zoe` binary.
@@ -28,7 +32,8 @@ const KEYS: [&str; 2] = ["oid", "tid"];
 /// The options of `zoe export`.
 #[derive(Debug, Args)]
 pub(super) struct ExportArgs {
-    /// The Parquet file to write. The command replaces a file that exists.
+    /// The Parquet file to write, outside the directory of the store. The
+    /// command replaces a file that exists.
     #[arg(long, env = "ZOE_PARQUET", value_name = "FILE")]
     parquet: PathBuf,
 
@@ -111,14 +116,18 @@ pub(super) fn run(args: &ExportArgs, out: &mut dyn std::io::Write) -> Result<(),
         let _ = writeln!(stderr, "{}", repair_line(path));
         let _ = stderr.flush();
     }
-    let exported = zoe_convert::export_parquet(
-        &folder,
-        &args.parquet,
-        &args.class,
-        &args.attributes,
-        args.as_of,
-    )
-    .map_err(|error| Failure::Message(format!("{}: {error}", path.display())))?;
+    let blob_dir = folder.options().blob_dir.as_deref();
+    let exported = zoe_convert::outside_store(path, blob_dir, &args.parquet)
+        .and_then(|()| {
+            zoe_convert::export_parquet(
+                &folder,
+                &args.parquet,
+                &args.class,
+                &args.attributes,
+                args.as_of,
+            )
+        })
+        .map_err(|error| Failure::Message(format!("{}: {error}", path.display())))?;
     drop(folder);
 
     let written = (|| {
