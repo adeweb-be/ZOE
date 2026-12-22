@@ -32,17 +32,30 @@ const MARKER_LAYOUT: u8 = 1;
 /// The number of durable rows that one read of the walk gives.
 const ROW_CHUNK: usize = 1024;
 
-/// The classes of `zoe.plone` whose records a client without `zoedb`
-/// loads as broken objects (ADR 0046, section 9). The profile
-/// `zoe.plone:uninstall` gives the stock values back for each of them. A
-/// new class of this kind joins the list. The two tools of the versioning
-/// backend are `portal_repository` and `portal_archivist` of a site with
-/// the profile `zoe.plone:versioning` (ADR 0069).
-const PLONE_CLASSES: &[&str] = &[
-    "zoe.plone.properties.PrincipalProperties",
-    "zoe.plone.history.WorkflowHistory",
-    "zoe.plone.versioning.HistoryRepositoryTool",
-    "zoe.plone.versioning.HistoryArchivistTool",
+/// The start of the name of each class of `zoe.plone`. A client without
+/// `zoedb` loads the records of these classes as broken objects (ADR 0046,
+/// section 9), and no class of the package can stay in a `Data.fs` with no
+/// harm: a site then misses the properties of its members and groups, its
+/// workflow histories, its versioning tools (ADR 0069) or its searches
+/// (ADR 0060, ADR 0061).
+const PLONE_PACKAGE: &str = "zoe.plone.";
+
+/// The way back of each class of `zoe.plone`, in the order of the steps of
+/// an uninstall: the start of the name of a class, and its step. The first
+/// entry that fits a class gives its step.
+const WAYS_BACK: &[(&str, &str)] = &[
+    (
+        "zoe.plone.textindex.",
+        "import the profile zoe.plone:text-uninstall on each site",
+    ),
+    (
+        "zoe.plone.security.",
+        "call zoe.plone.security.uninstall() in an instance that has the backend security",
+    ),
+    (
+        PLONE_PACKAGE,
+        "import the profile zoe.plone:uninstall on each site",
+    ),
 ];
 
 /// The number of oids of each class that a message names.
@@ -77,11 +90,13 @@ impl MovedRegistry {
     }
 }
 
-/// The current records of one class of `PLONE_CLASSES` in a store.
+/// The current records of one class of `zoe.plone` in a store.
 #[derive(Debug, PartialEq, Eq)]
 struct PloneClass {
     /// The class, `module.name`.
     class: String,
+    /// Its place in `WAYS_BACK`.
+    step: usize,
     /// The number of its current records.
     count: usize,
     /// The first `NAMED_OIDS` oids of its records, in oid order.
@@ -89,24 +104,45 @@ struct PloneClass {
 }
 
 impl PloneClass {
-    /// Return the classes of `records`, in the order of `PLONE_CLASSES`.
+    /// Return the classes of `records`, in the order of their ways back,
+    /// then of their first records.
     fn of(records: &[ClassRecord]) -> Vec<Self> {
-        PLONE_CLASSES
-            .iter()
-            .filter_map(|class| {
-                let oids: Vec<u64> = records
-                    .iter()
-                    .filter(|record| record.class == *class)
-                    .map(|record| record.oid.0)
-                    .collect();
-                (!oids.is_empty()).then(|| Self {
-                    class: (*class).to_owned(),
-                    count: oids.len(),
-                    oids: oids.into_iter().take(NAMED_OIDS).collect(),
-                })
-            })
-            .collect()
+        let mut classes: Vec<Self> = Vec::new();
+        for ClassRecord { oid, class } in records {
+            let at = classes
+                .iter()
+                .position(|known| known.class == *class)
+                .unwrap_or_else(|| {
+                    classes.push(Self {
+                        class: class.clone(),
+                        step: step_of(class),
+                        count: 0,
+                        oids: Vec::new(),
+                    });
+                    classes.len() - 1
+                });
+            let known = &mut classes[at];
+            known.count += 1;
+            if known.oids.len() < NAMED_OIDS {
+                known.oids.push(oid.0);
+            }
+        }
+        classes.sort_by_key(|known| known.step);
+        classes
     }
+
+    /// Return the step that gives the stock value back.
+    fn way_back(&self) -> &'static str {
+        WAYS_BACK[self.step].1
+    }
+}
+
+/// Return the place in `WAYS_BACK` of the class `class` of `zoe.plone`.
+fn step_of(class: &str) -> usize {
+    WAYS_BACK
+        .iter()
+        .position(|(start, _)| class.starts_with(start))
+        .unwrap_or(WAYS_BACK.len() - 1)
 }
 
 impl std::fmt::Display for PloneClass {
@@ -208,8 +244,10 @@ pub(super) struct ConvertArgs {
     /// Data.fs holds no namespace, so the registry of the copy raises
     /// Unsupported on each request, and a client without zoedb loads the
     /// records of the classes of zoe.plone (the properties of the members
-    /// and groups, the workflow histories) as broken objects. Move each
-    /// registry back, and import the profile zoe.plone:uninstall, first.
+    /// and groups, the workflow histories, the versioning tools, the
+    /// security index and the text index of a catalog) as broken objects.
+    /// Move each registry back, and uninstall the backends and the
+    /// profiles of zoe.plone, first: the message names each step.
     /// With --force, the command converts and writes a warning that names
     /// each registry and each class. With --force=false the command refuses, also when the twin
     /// forces. With --from-data-fs it has no effect.
@@ -289,7 +327,7 @@ fn check_data_fs(data_fs: &Path) -> Result<(), Failure> {
 /// `data_fs` and the blob directory `data_fs_blobs`.
 ///
 /// A store that holds a moved registry, or current records of the classes
-/// of `PLONE_CLASSES`, fails before the conversion writes anything, unless
+/// of `zoe.plone`, fails before the conversion writes anything, unless
 /// `force` is true.
 fn to_data_fs(
     path: &Path,
@@ -307,7 +345,7 @@ fn to_data_fs(
     let store = open_with_blobs(path, options)?;
     // The guard runs before the conversion, so a refusal writes nothing.
     let moved = moved_registries(&store).map_err(|e| store_failure(path, e))?;
-    let classes = records_of_classes(&store, PLONE_CLASSES)
+    let classes = records_of_classes(&store, |class| class.starts_with(PLONE_PACKAGE))
         .map(|records| PloneClass::of(&records))
         .map_err(|e| store_failure(path, e))?;
     if !force {
@@ -401,21 +439,19 @@ fn class_refusal(path: &Path, classes: &[PloneClass]) -> String {
     let total: usize = classes.iter().map(|class| class.count).sum();
     let mut message = format!(
         "{}: the store holds {} of the classes of zoe.plone. A client without zoedb \
-         loads them as broken objects, so a site of the copy cannot read the \
-         properties of its members and groups, or its workflow histories:",
+         loads them as broken objects, so a site of the copy fails where it uses them:",
         path.display(),
         records(total)
     );
     for class in classes {
-        message.push_str("\n  ");
-        message.push_str(&class.to_string());
+        message.push_str(&format!("\n  {class}: {}", class.way_back()));
     }
     message.push_str(
-        "\nImport the profile zoe.plone:uninstall on each site of the store first: it \
-         gives the stock values back. Then pack the store with zoe pack, with its GC, \
-         at a time after the uninstall: the pack removes the records that no object \
-         references, such as those of a deleted member or of deleted content. Then \
-         convert. Or give --force (ZOE_FORCE) to convert anyway.",
+        "\nDo the step of each class first, in this order: it gives the stock values \
+         back. Then pack the store with zoe pack, with its GC, at a time after the \
+         last step: the pack removes the records that no object references, such as \
+         those of an index that a step replaced, of a deleted member or of deleted \
+         content. Then convert. Or give --force (ZOE_FORCE) to convert anyway.",
     );
     message
 }
@@ -427,12 +463,14 @@ fn forced_class_warning(classes: &[PloneClass]) -> String {
         .iter()
         .map(|class| format!("{} ({})", class.class, records(class.count)))
         .collect();
+    let mut steps: Vec<&str> = classes.iter().map(PloneClass::way_back).collect();
+    steps.dedup();
     format!(
         "warning: --force: the Data.fs holds records of the classes of zoe.plone: {}. \
-         A client without zoedb loads them as broken objects. Import the profile \
-         zoe.plone:uninstall on each site of the store, pack it with zoe pack, then \
-         convert again.",
-        named.join(", ")
+         A client without zoedb loads them as broken objects. To convert without them, \
+         {}, pack the store with zoe pack, then convert again.",
+        named.join(", "),
+        steps.join(", then ")
     )
 }
 
@@ -792,5 +830,54 @@ mod tests {
         );
         assert!(warning.contains("zoe.plone:uninstall"), "{warning}");
         assert!(PloneClass::of(&[]).is_empty());
+    }
+
+    #[test]
+    fn the_refusal_gives_the_way_back_of_each_class_in_the_order_of_the_steps() {
+        let class = |oid, class: &str| ClassRecord {
+            oid: Oid(oid),
+            class: class.to_owned(),
+        };
+        let classes = PloneClass::of(&[
+            class(1, "zoe.plone.versioning.HistoryArchivistTool"),
+            class(2, "zoe.plone.security.ZoeSecurityIndex"),
+            class(3, "zoe.plone.textindex.ZoeTextIndex"),
+            class(4, "zoe.plone.history.WorkflowHistory"),
+        ]);
+        let message = class_refusal(Path::new("store"), &classes);
+        let lines: Vec<&str> = message
+            .lines()
+            .filter_map(|line| line.strip_prefix("  "))
+            .collect();
+        let expected = [
+            (
+                "zoe.plone.textindex.ZoeTextIndex",
+                "zoe.plone:text-uninstall",
+            ),
+            (
+                "zoe.plone.security.ZoeSecurityIndex",
+                "zoe.plone.security.uninstall()",
+            ),
+            (
+                "zoe.plone.versioning.HistoryArchivistTool",
+                "zoe.plone:uninstall",
+            ),
+            ("zoe.plone.history.WorkflowHistory", "zoe.plone:uninstall"),
+        ];
+        assert_eq!(lines.len(), expected.len(), "{message}");
+        for (line, (class, back)) in lines.iter().zip(expected) {
+            assert!(line.starts_with(class), "{message}");
+            assert!(line.contains(back), "{message}");
+        }
+        // The warning names each step once, in the same order.
+        let warning = forced_class_warning(&classes);
+        let at = |step: &str| warning.find(step).expect("no step in the warning");
+        assert!(at("zoe.plone:text-uninstall") < at("zoe.plone.security.uninstall()"));
+        assert!(at("zoe.plone.security.uninstall()") < at("zoe.plone:uninstall"));
+        assert_eq!(
+            warning.matches("zoe.plone:uninstall").count(),
+            1,
+            "{warning}"
+        );
     }
 }

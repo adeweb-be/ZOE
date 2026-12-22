@@ -1,5 +1,6 @@
 //! The tests of a client over TLS that reads late: it gets each reply
-//! whole, with no other frame on the connection after it.
+//! whole, with no other frame on the connection after it. And of a client
+//! that reads nothing: a close of its connection does not wait for it.
 //!
 //! The TLS session is real: rustls encrypts on both sides, through
 //! tokio-rustls, as on the ZEO port. Under it, a stream in memory holds
@@ -18,6 +19,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use rmpv::Value;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -28,6 +30,7 @@ use rustls::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use zoe_core::{Oid, Store, Tid};
@@ -175,10 +178,19 @@ struct Client {
 impl Client {
     /// Serve `storages` to a new client, on the current runtime.
     async fn connect(storages: Arc<Storages>) -> Self {
+        Self::connect_with(storages, None).await.0
+    }
+
+    /// Serve `storages` to a new client, as `connect` does, with
+    /// `idle_timeout`. Also return the task of the connection.
+    async fn connect_with(
+        storages: Arc<Storages>,
+        idle_timeout: Option<Duration>,
+    ) -> (Self, JoinHandle<()>) {
         let (near, far) = tokio::io::duplex(SOCKET);
         let (full, watched) = watch::channel(false);
         let (acceptor, connector) = tls();
-        tokio::spawn(async move {
+        let served = tokio::spawn(async move {
             let socket = Socket { stream: far, full };
             let stream = acceptor.accept(socket).await.unwrap();
             let (reader, writer) = tokio::io::split(stream);
@@ -186,7 +198,7 @@ impl Client {
                 peer: "test".to_owned(),
                 runtime: Arc::new(Tokio),
                 max_frame_size: crate::serve::DEFAULT_MAX_FRAME_SIZE.get(),
-                idle_timeout: None,
+                idle_timeout,
                 read_only: false,
                 socket: None,
             };
@@ -202,7 +214,7 @@ impl Client {
         let register = vec![Value::from("1"), Value::Boolean(false)];
         client.send(1, "register", register).await;
         client.read().await;
-        client
+        (client, served)
     }
 
     async fn send(&mut self, id: i64, method: &str, args: Vec<Value>) {
@@ -247,15 +259,70 @@ fn large() -> Vec<u8> {
     (0..LARGE).map(|i| (i % 253) as u8).collect()
 }
 
+/// Commit `record` as the oid 1 of `store`. Return its tid.
+fn commit(store: &Store, record: &[u8]) -> Tid {
+    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
+    txn.store(Oid(1), Tid::ZERO, record).unwrap();
+    txn.vote().unwrap();
+    txn.finish().unwrap()
+}
+
+/// Load a large record for a client over TLS that reads nothing, then call
+/// `close` with the storage. Check that the task of the connection ends
+/// while the client keeps its side open. The connection has `idle_timeout`,
+/// and one message of the hub can wait for it.
+fn ends_without_its_client(
+    name: &str,
+    idle_timeout: Option<Duration>,
+    close: impl FnOnce(&NamedStorage),
+) {
+    let dir = fresh_dir(name);
+    let store = Arc::new(Store::open(&dir).unwrap());
+    commit(&store, &large());
+    let storage = Arc::new(NamedStorage::new("1", &dir, store, Queues::DEFAULT));
+    let storages = Arc::new(Storages::new(vec![Arc::clone(&storage)], 1));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let ended = runtime.block_on(async {
+        let (mut client, served) = Client::connect_with(storages, idle_timeout).await;
+        let args = vec![p64(1), p64(u64::MAX >> 1)];
+        client.send(2, "loadBefore", args).await;
+        client.wait_until_full().await;
+        close(&storage);
+        let ended = tokio::time::timeout(TIMEOUT, served).await;
+        drop(client);
+        ended
+    });
+    assert!(
+        matches!(ended, Ok(Ok(()))),
+        "the connection waits for a client that reads nothing: {ended:?}"
+    );
+}
+
+#[test]
+fn an_idle_close_over_tls_does_not_wait_for_a_client_that_reads_nothing() {
+    ends_without_its_client("idle-close", Some(Duration::from_secs(2)), |_| {});
+}
+
+#[test]
+fn a_close_of_the_hub_over_tls_does_not_wait_for_a_client_that_reads_nothing() {
+    ends_without_its_client("hub-close", None, |storage| {
+        // The first message fills the queue of the client. The second one
+        // closes its connection.
+        for _ in 0..2 {
+            storage.invalidations.send_to_all(vec![0; 8]);
+        }
+    });
+}
+
 #[test]
 fn a_client_over_tls_that_reads_late_gets_a_large_record_whole() {
     let dir = fresh_dir("late-load");
     let store = Store::open(&dir).unwrap();
     let record = large();
-    let mut txn = store.tpc_begin(b"", b"", b"").unwrap();
-    txn.store(Oid(1), Tid::ZERO, &record).unwrap();
-    txn.vote().unwrap();
-    let tid = txn.finish().unwrap();
+    let tid = commit(&store, &record);
 
     run(&dir, store, async |mut client: Client| {
         let args = vec![p64(1), p64(u64::MAX >> 1)];

@@ -579,3 +579,74 @@ async fn a_server_that_reads_late_gets_a_large_store_whole() {
     };
     assert!(args[2] == Value::Binary(record), "another record");
 }
+
+/// A runtime whose one connection is a `Socket`, with the timers of tokio.
+struct Timed(OneSocket);
+
+impl Runtime for Timed {
+    fn connect(&self, addr: SocketAddr) -> BoxFuture<io::Result<Box<dyn Stream>>> {
+        self.0.connect(addr)
+    }
+
+    fn spawn(&self, task: BoxFuture<()>) {
+        self.0.spawn(task);
+    }
+
+    fn sleep(&self, duration: Duration) -> BoxFuture<()> {
+        Box::pin(tokio::time::sleep(duration))
+    }
+}
+
+/// Open a client over TLS on a stream in memory. Return its server, the
+/// client, and the mark of a client that waits for the server to read.
+async fn opened() -> (Peer, Client, watch::Receiver<bool>) {
+    let ca = certs().join("server-ca.pem");
+    let tls = Tls::load(&TlsOptions::without_certificate(Some(&ca))).unwrap();
+    let (near, far) = tokio::io::duplex(SOCKET);
+    let (full, watched) = watch::channel(false);
+    let socket = Socket { stream: near, full };
+    let runtime = Arc::new(Timed(OneSocket(Mutex::new(Some(socket)))));
+    let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let endpoint = Endpoint::new(addr).tls(tls, "localhost").unwrap();
+    let server = async {
+        let mut peer = Peer::accept(far).await;
+        peer.write(b"M5").await;
+        assert_eq!(peer.read().await, b"M5");
+        peer.answer("register", bin8(0)).await;
+        peer.answer("get_info", Value::Map(vec![])).await;
+        peer
+    };
+    let options = Options::default();
+    let client = Client::open_endpoint(runtime, &endpoint, "1", &options);
+    let (peer, client) = tokio::join!(server, client);
+    (peer, client.unwrap(), watched)
+}
+
+/// The client stores a record of 4 MiB to a server that reads nothing. So
+/// rustls holds bytes that the stream does not take when the client closes.
+#[tokio::test]
+async fn a_close_does_not_wait_for_a_server_that_reads_nothing() {
+    let (_peer, client, mut watched) = opened().await;
+    let mut txn = client.begin(b"", b"", b"").await.unwrap();
+    txn.store(Oid(1), Tid(0), &vec![7; 4 << 20]).await.unwrap();
+    watched.wait_for(|full| *full).await.unwrap();
+    drop(txn);
+    let closed = tokio::time::timeout(Duration::from_secs(30), client.close()).await;
+    assert!(
+        closed.is_ok(),
+        "the close waits for a server that reads nothing"
+    );
+}
+
+/// The end of the TLS session goes out before the end of the stream, so
+/// the read of the server ends without an error.
+#[tokio::test]
+async fn a_close_ends_the_tls_session_of_a_server_that_reads() {
+    let (mut peer, client, _watched) = opened().await;
+    let mut rest = Vec::new();
+    let both = async { tokio::join!(client.close(), peer.0.read_to_end(&mut rest)) };
+    let ((), read) = tokio::time::timeout(Duration::from_secs(30), both)
+        .await
+        .expect("the close did not reach the server");
+    assert_eq!(read.unwrap(), 0);
+}

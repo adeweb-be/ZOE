@@ -355,6 +355,6 @@ A client without `zoedb` cannot read the classes of `zoe.plone`. It loads the pr
 4. Pack the store with garbage collection, at a time after the uninstall (see [Pack](pack.md)). The pack removes the old records of the classes of `zoe.plone`.
 5. Remove the backends from `ZOE_PLONE_BACKENDS`, and restart the instances. With `scales`, then call `zoe.plone.scales.update_image_scales(site)` for each site, in a script of one instance (see [The scales backend](#the-scales-backend)). Then remove the wheel.
 
-`zoe convert --to-data-fs` checks a part of these steps. It refuses a store that still holds a moved registry, or records of the properties, the workflow histories or the versioning tools of `zoe.plone`, and it writes nothing (see [Convert](convert.md#guards)). It does not check the catalogs: look in `portal_catalog` of each site that no index is a `ZoeSecurityIndex` or a `ZoeTextIndex`.
+`zoe convert --to-data-fs` checks a part of these steps. It refuses a store that still holds a moved registry, or a current record of a class of `zoe.plone`: the properties, the workflow histories, the versioning tools, a `ZoeSecurityIndex` or a `ZoeTextIndex`. It writes nothing, and its message names the way back of each class (see [Convert](convert.md#guards)).
 
 A copy of the store to a `Data.fs` leaves out the KV namespaces. So it leaves out the queue of queued indexing and the locks of edit forms. An empty queue loses nothing. The lock of an edit form lives for minutes. The lock of an open checkout is on the object, so the copy holds it.
