@@ -6,10 +6,11 @@
 //! dry run of `rename-class`. A pack through Loupe leaves the store that
 //! `zoe pack` leaves, and a revert gives the store back. The check of a
 //! chain of dumps counts the records that a revert gave back and the chain
-//! lacks. A fork that Loupe makes opens and reads as the base at its tid,
-//! and an export writes the file of `zoe export`. A writing panel without
-//! expert mode, or without its typed confirmation, is refused and writes
-//! nothing. The reading panels change no byte of the store.
+//! lacks, and gives each field of the report of the tool. A fork that Loupe
+//! makes opens and reads as the base at its tid, and an export writes the
+//! file of `zoe export`. A writing panel without expert mode, or without
+//! its typed confirmation, is refused and writes nothing. The reading
+//! panels change no byte of the store.
 //!
 //! The end-to-end test of the window, `apps/loupe/tests/e2e/operations.spec.ts`,
 //! runs `the_operations_fixture_store_opens` with `ZOE_LOUPE_FIXTURE` set
@@ -22,10 +23,10 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use zoe_convert::{ClassMap, IdForm, RenameReport};
+use zoe_convert::{BackupCheck, ClassMap, IdForm, RenameReport, Restored};
 use zoe_core::testing::{Key, read_frame, write_frame};
 use zoe_core::{Oid, Options, PackReport, Scrubbed, Store, Tid, TxnMeta, ZoeError};
-use zoe_loupe::operations::{self, Write};
+use zoe_loupe::operations::{self, BackupState, Write};
 use zoe_loupe::{Editor, Error, Folder, Progress, oid_repr, tid_repr};
 
 use common::{E2E_STORE, files, fresh_dir, write_store};
@@ -455,6 +456,53 @@ fn a_chain_that_a_revert_made_incomplete_is_not_the_same_as_the_store() {
     assert_eq!(reverted["differences"], json!([]), "{reverted}");
     assert_eq!(reverted["missing"], json!(tool.missing), "{reverted}");
     assert_eq!(reverted["same"], json!(false), "{reverted}");
+}
+
+#[test]
+fn the_check_of_the_dumps_gives_each_field_of_the_tool() {
+    // The two values name each field of the report of the tool. So a new
+    // field in that report does not compile here until this test has it.
+    let check = BackupCheck {
+        restored: Restored {
+            dumps: 1,
+            transactions: 2,
+            records: 3,
+            blobs: 4,
+            sequences: 5,
+            durable_rows: 6,
+            deltas: 7,
+            marks: 8,
+            kept: 9,
+            vectors: 10,
+            vectors_left_out: 11,
+            last_tid: Tid(12),
+        },
+        differences: vec!["a difference".to_owned()],
+        missing: 13,
+    };
+    let state = serde_json::to_value(BackupState::from(check)).unwrap();
+    // The keys are those of `zoe verify --backup --format json`, and
+    // `same`.
+    assert_eq!(
+        state,
+        json!({
+            "dumps": 1,
+            "last_tid": tid_repr(Tid(12)),
+            "transactions": 2,
+            "records": 3,
+            "blobs": 4,
+            "sequences": 5,
+            "durable_rows": 6,
+            "deltas": 7,
+            "marks": 8,
+            "kept": 9,
+            "vectors": 10,
+            "vectors_left_out": 11,
+            "differences": ["a difference"],
+            "missing": 13,
+            "same": false,
+        })
+    );
 }
 
 #[test]
