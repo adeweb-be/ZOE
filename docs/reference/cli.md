@@ -95,7 +95,7 @@ With `--to-data-fs`, the report lists only the blobs that the store does not rea
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. With `--from-data-fs`, the command creates the store when it does not exist. With `--to-data-fs`, the store must exist. |
-| `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store, as the key `blob-dir` of `<zoe>`. The store does not record it. With `--from-data-fs`, the blobs of the store go there. With `--to-data-fs`, a store with blobs whose blob directory has no layout file fails the command before it writes anything. |
+| `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store, as the key `blob-dir` of `<zoe>`. The store does not record it. With `--from-data-fs`, the blobs of the store go there. With `--to-data-fs`, a store with blobs whose blob directory has no layout file, or is the one of another store, fails the command before it writes anything. |
 | `--from-data-fs FILE` | `ZOE_FROM_DATA_FS` | none | Copy the transactions of this `Data.fs` into the store. |
 | `--to-data-fs FILE` | `ZOE_TO_DATA_FS` | none | Copy the transactions of the store into this `Data.fs`. It needs `--data-fs-blob-dir`. A path in the directory of the store or in its blob directory, or in those of a base below a fork, also through a symbolic link, fails the command with 1 before it writes. |
 | `--data-fs-blob-dir DIR` | `ZOE_DATA_FS_BLOB_DIR` | none | The blob directory of the `Data.fs`. A conversion from a `Data.fs` without it copies no blob, and its report counts the blob records as a problem. With `--from-data-fs`, the blob directory of the store, a directory in it or a directory that holds it fails the command with 1 before it creates the store. With `--to-data-fs`, the paths that `--to-data-fs` refuses fail it too. |
@@ -240,7 +240,7 @@ zoe mcp --server 127.0.0.1:8100 --storage 1
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `--path STORE` | `ZOE_PATH` | necessary without `--server` | The directory of the store. The command opens it for reads only, and holds the lock of the store. |
-| `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store. The tools `verify` and `space` read the blob files there. For a store with blobs whose blob directory has no layout file, `verify` is a tool error. It does not go with `--server`. |
+| `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store. The tools `verify` and `space` read the blob files there. For a store with blobs whose blob directory has no layout file, or is the one of another store, `verify` is a tool error. It does not go with `--server`. |
 | `--encryption-key-file PATH` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds the wrapping key of an encrypted store (see [Keys of an encrypted store](#keys-of-an-encrypted-store)). It does not go with `--server`: the server holds the key. |
 | `--encryption-key-command COMMAND` | `ZOE_ENCRYPTION_KEY_COMMAND` | none | A command that prints the wrapping key of the store. It does not go with `--encryption-key-file` or `--server`. |
 | `--server ADDRESS` | `ZOE_SERVER` | necessary without `--path` | The address of the server: `HOST:PORT`, or the path of a unix domain socket. A value with a `/` is a path. |
@@ -331,7 +331,7 @@ On a fork (ADR 0063), the check reads the overlay and the base as of the fork ti
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. |
-| `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store. A store with blobs whose blob directory has no layout file fails the command before the check. |
+| `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store. A store with blobs whose blob directory has no layout file, or is the one of another store, fails the command before the check. |
 | `--format FORMAT` | `ZOE_FORMAT` | `text` | The format of the report: `text`, lines for a person, or `json`, one JSON document for a program, with oids and tids as integers. The table below gives its keys. |
 | `--classes FILE` | `ZOE_CLASSES` | none | A file of the classes that the application provides, one `module.name` on each line. A class of the store that the file does not name is a finding. It does not go with `--backup`. |
 | `--backup DIR` | `ZOE_BACKUP` | none | Compare the dumps of this backup directory with the store, in place of the check of the store. The command restores the dumps into a copy, opens the store read-only, compares the copy with the store up to the last tid of the dumps, and removes the copy. A difference is a finding. The comparison covers the text deltas and the live text of each document at the last tid of the dumps; a delta that a pack removed at or before the pack watermark is no difference, and a difference of a delta names the catalog, the index, the rid and the tid, never the text. A store that lost the time of the last pack of the dumps is a finding; a later pack at or before the last tid of the dumps, or a revert of a pack, is not. The current records of the store that the dumps lack, because a revert of a pack gave them back, are no finding: the report counts them on a line of its own, and in the key `missing` of `--format json`, and says that the chain is incomplete. |
@@ -368,7 +368,7 @@ Walk every frame and every blob file of a store, check each checksum and each bl
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. |
-| `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store. A store with blobs whose blob directory has no layout file fails the command before the walk. |
+| `--blob-dir DIR` | `ZOE_BLOB_DIR` | `blobs` in the store directory | The blob directory of the store. A store with blobs whose blob directory has no layout file, or is the one of another store, fails the command before the walk. |
 | `--format FORMAT` | `ZOE_FORMAT` | `text` | The format of the report: `text`, lines for a person, or `json`, one JSON document for a program: `frames`, `bytes`, `blob_files`, `log_entries` and `faults`, a list of objects with `space`, the fields of the key (`oid`, `tid`, `name`, `namespace`, `key_hash`, `catalog`, `index`, `rid`, `model`, `number`, `topic`, `consumer`, `kind`, `part`, `owner`, `pack`, `row_space`), and `problem`. Oids and tids are integers. |
 
 ## `zoe rename-class`

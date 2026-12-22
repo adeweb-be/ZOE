@@ -166,6 +166,16 @@ pub trait Backend: Send + Sync {
     /// Tell if the store holds at least one blob record.
     fn has_blobs(&self) -> Result<bool>;
 
+    /// Return the oid and the tid of the first blob records of the store,
+    /// in key order, at most `limit`. The call reads the keys alone, so it
+    /// needs no key of an encrypted store. The open looks for the files of
+    /// these records in the blob directory. This default gives none, and
+    /// the open then takes any blob directory with a layout file.
+    fn first_blobs(&self, limit: usize) -> Result<Vec<(Oid, Tid)>> {
+        let _ = limit;
+        Ok(Vec::new())
+    }
+
     /// Return the tid of the last committed transaction.
     fn last_tid(&self) -> Tid;
 
