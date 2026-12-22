@@ -635,7 +635,8 @@ impl Backend for RedbBackend {
         let mut names = Vec::new();
         // redb decodes a `&str` key with `from_utf8(..).unwrap()`. A flipped
         // bit can make a stored name invalid UTF-8, and then the decode
-        // panics. The catch changes that panic into a corruption error.
+        // panics. The catch changes that panic into a corruption error. The
+        // default panic hook still prints the message to stderr.
         let scan = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
             for entry in sequences.iter().map_err(backend)? {
                 let (key, _) = entry.map_err(backend)?;

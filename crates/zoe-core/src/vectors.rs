@@ -598,8 +598,9 @@ impl Store {
     /// unless it is an unindex or a clear delta of the index comes after
     /// it. Then it reads the rows of that delta and the model. It reads in
     /// chunks of whole rids, each chunk in one snapshot of the deltas and
-    /// the vectors, so the rows of one text come from one put. The call
-    /// never reads past the last tid. A live delta that fails is
+    /// the vectors, so the rows of one text come from one put. A fork reads
+    /// the deltas of a chunk, then its vectors, in snapshots of their own.
+    /// The call never reads past the last tid. A live delta that fails is
     /// `CorruptText`, a damaged row `CorruptVector`.
     pub fn vectors_as_of(
         &self,

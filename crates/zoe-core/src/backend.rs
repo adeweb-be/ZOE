@@ -117,8 +117,9 @@ pub struct BatchPlan {
     pub(crate) pickle_bytes: u64,
     /// The bytes of the pickles of its large records.
     pub(crate) large_bytes: u64,
-    /// The size of the batch in the backlog of the log. It is never below
-    /// the size that the batch takes there.
+    /// The size of the batch in the backlog of the log. On a plain store,
+    /// it is never below the size that the batch takes there. It does not
+    /// count the bytes that the seals of an encrypted store add.
     pub(crate) estimate: u64,
     /// True when each member of the batch with a tid is a deferred
     /// restore.
