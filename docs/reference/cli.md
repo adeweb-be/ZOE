@@ -374,7 +374,9 @@ Walk every frame and every blob file of a store, check each checksum and each bl
 
 Rename classes in the current records of a store, from a map of old and new class names, with no Python and no unpickler (F25). It does what zodbupdate does with a map of renames, without the classes of the application.
 
-The map is a text file with one line for each old class: the old name and the new name, each as `module.name`, separated by spaces. Blank lines do not count. A line that does not give two such names, a class that is its own new class, and an old class that comes twice fail the command with 1 before it opens the store.
+The map is a text file with one line for each old class: the old name and the new name, each as `module.name`, separated by spaces. Blank lines do not count. A line that does not give two such names, a class that is its own new class, an old class that comes twice, and a new class that is also an old class of the map fail the command with 1 before it opens the store.
+
+The last refusal covers a chain, such as `app.A app.B` with `app.B app.C`, and a swap: a run after a stop, or a second run, would rename some records twice. Rename a chain with one map for each step, from its end: first `app.B app.C`, then `app.A app.B`. A swap needs a third name that nothing uses, and three runs: `app.A` to that name, `app.B` to `app.A`, then that name to `app.B`. Two old classes can have the same new class.
 
 ```text
 app.content.OldDocument app.content.Document
