@@ -131,6 +131,9 @@ impl<S: Deref<Target = Store>> Txn<S> {
         let (catalog, index) = (change.catalog, change.index.as_str());
         let rid = change.rid.expect("a text delta has a rid");
         let prefix = keys::text_prefix(catalog, index, rid);
+        // The snapshot comes before the read of the clear deltas. So the
+        // vote finds a clear delta that commits after this read.
+        let snapshot = store.text_snapshot(Tid::MAX);
         // A clear delta of the index after `tid`, committed or staged here,
         // empties the index. The undo never puts the document back.
         let clear = keys::clear_prefix(catalog, index);
@@ -162,11 +165,7 @@ impl<S: Deref<Target = Store>> Txn<S> {
                 let payload = self.staged.text_payload(staged)?;
                 (payload.map(|payload| payload.into_owned()), staged.before)
             }
-            None => {
-                let snapshot = store.text_snapshot(Tid::MAX);
-                let live = store.live_payload(catalog, index, rid, snapshot)?;
-                (live, snapshot)
-            }
+            None => (store.live_payload(catalog, index, rid, snapshot)?, snapshot),
         };
         if current != undone {
             return Err(refused(Some(catalog), undo::CHANGED_LATER));
