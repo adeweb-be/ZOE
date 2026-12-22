@@ -88,6 +88,7 @@ use zoe_wire::extension::TRACE_CONTEXT;
 use crate::derivation;
 use crate::errors::{self, p64, u64_of};
 use crate::kv;
+use crate::logs;
 use convert::{args_of, blob_error, bytes, client_error, to_python, to_value, zeo_error};
 pub(crate) use open::OtherProtocol;
 use open::{Opening, Secure, Servers, Target, TlsArgs, dropping_of, endpoints};
@@ -110,12 +111,13 @@ const POOL_BOUND: usize = 64;
 const BLOB_MODE: u32 = 0o400;
 
 /// The forks that led to this process from the first process that opened a
-/// client. The hook of `count_forks` adds one in each child of a fork.
+/// client or a store. The hook of `count_forks` adds one in each child of a
+/// fork.
 static FORKS: AtomicU64 = AtomicU64::new(0);
 
 /// Register the hook that counts the forks, once. The first open of a
-/// client registers it. A child of a fork keeps it.
-fn count_forks(py: Python<'_>) -> PyResult<()> {
+/// client or of a store registers it. A child of a fork keeps it.
+pub(crate) fn count_forks(py: Python<'_>) -> PyResult<()> {
     static COUNTER: PyOnceLock<()> = PyOnceLock::new();
     COUNTER.get_or_try_init(py, || {
         let kwargs = PyDict::new(py);
@@ -131,11 +133,14 @@ fn count_forks(py: Python<'_>) -> PyResult<()> {
 #[pyfunction]
 fn forked() {
     FORKS.fetch_add(1, AtomicOrdering::Relaxed);
+    // The child has one thread now, so no other thread makes its log queue
+    // at the time of its next fork.
+    logs::current();
 }
 
 /// Return the id of the process that runs. Each child of a fork gets a new
 /// id. The read makes no system call.
-fn this_process() -> u64 {
+pub(crate) fn this_process() -> u64 {
     FORKS.load(AtomicOrdering::Relaxed)
 }
 

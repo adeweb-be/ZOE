@@ -41,6 +41,7 @@ The calls of one connection run concurrently, so a reply can come before the rep
 | the invalidations that wait for the client | `--client-queue-size` messages for each connection | The connection closes. |
 | the open transactions, and the connections that hold early locks | 384 for the server | The transaction does not begin: its later calls do nothing, and its vote fails with `StorageError`. A `lock_intent` fails with it at once. |
 | the downloads (`sendBlob`) | 64 for the server | The download waits for its turn, in the order of arrival. The client gets no error. |
+| the packs (`pack`) | 1 for each storage | The pack waits for its turn, in the order of arrival. The client gets no error, except at a drain or a stop: then the pack does not run, and fails with `StorageError`. |
 
 Only the two limits with an option can change.
 
@@ -62,7 +63,7 @@ After a frame or a call that the protocol refuses, the server drops the bytes th
 
 At the end of a connection:
 
-- The calls that arrived run, those of the transaction in their order. A call that waits does not run after a call that closed the connection or after a reply that found no client. A `sendBlob` that waits for its turn never runs.
+- The calls that arrived run, those of the transaction in their order. A call that waits does not run after a call that closed the connection or after a reply that found no client. A `sendBlob` or a `pack` that waits for its turn never runs.
 - Then the open transaction aborts. Its locks, its upload file and the iterators of the connection go.
 - A vote that waits for a lock fails with `ConflictError`, and a `tpc_finish` behind it does not commit. At a drain or a stop, this vote goes on waiting.
 - The server sends the replies that remain to a client that still reads. After a timeout or a full queue of invalidations, it closes at once and sends none.
@@ -71,7 +72,7 @@ The server sets no TCP keepalive, so it does not see a host that dies without a 
 
 - until `--transaction-timeout` after its vote, or until `--idle-timeout` after its last frame or its last call, whichever comes first. With both at 0, nothing in the server ends that;
 - while its vote waits for a lock, `--lock-timeout` at most. A vote that gets its locks keeps them as above;
-- while its `pack` runs, for the pack and the idle timeout;
+- while its `pack` waits for its turn or runs, for that time and the idle timeout;
 - during a `sendBlob`, for the time that it waits for its turn, and for the idle timeout after the last byte that the socket took.
 
 ## Compatibility matrix
@@ -97,6 +98,7 @@ What the table leaves out:
 - **`getTid`** gives the serial of the record that the reads of the connection see. It fails with `POSKeyError` for an oid without a record or whose record is a deletion.
 - **`history`** gives the maps of FileStorage, newest first. A bad oid fails with `POSKeyError`, and a size that is not an int with `TypeError`.
 - **`record_iternext`** past the last object fails with `ValueError`.
+- **The extension of `tpc_begin`** is a msgpack map. The store keeps its pickle in protocol 3, or empty bytes for an empty map, as `zoe.Storage` stores it. Another value than a map or nil is an error of `tpc_begin`.
 - **An error of `tpc_begin`** fails the vote, and the connection stays open. A stock server closes the connection.
 - **A nil serial** in `storea` and `storeBlobEnd` is the serial of a new object. When the oid has a record, the vote fails with `ConflictError`.
 - **The second vote.** The transaction keeps its locks after a first vote that lists conflicts. A stock server releases its lock there. The second vote checks every serial again, and returns `[]` or fails.

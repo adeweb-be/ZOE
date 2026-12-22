@@ -7,6 +7,9 @@
 //! transactions after the last dump. With nothing new, the command writes
 //! nothing.
 //!
+//! A dump holds the blobs, so the command takes the blob directory of the
+//! store and checks it before it writes anything (`open_with_blobs`).
+//!
 //! An encrypted store opens with its key (`KeyArgs`), as in the other
 //! commands, and its dumps are sealed dumps under that key (ADR 0065,
 //! section 11). The plain dump never reaches a file in plain bytes.
@@ -16,8 +19,9 @@ use std::path::{Path, PathBuf};
 
 use clap::Args;
 use zoe_convert::Backup;
+use zoe_core::Options;
 
-use super::{Failure, KeyArgs, open_read_only, write_counts};
+use super::{Failure, KeyArgs, open_with_blobs, write_counts};
 
 /// The options of `zoe backup`.
 #[derive(Debug, Args)]
@@ -25,6 +29,15 @@ pub(super) struct BackupArgs {
     /// The directory of the store.
     #[arg(long, env = "ZOE_PATH", value_name = "STORE")]
     path: PathBuf,
+
+    /// The blob directory of the store, the key blob-dir of the <zoe>
+    /// section. The default is blobs in the store directory.
+    ///
+    /// The store does not record its blob directory. A store with blobs
+    /// whose blob directory has no layout file fails the command before
+    /// it writes anything.
+    #[arg(long, env = "ZOE_BLOB_DIR", value_name = "DIR")]
+    blob_dir: Option<PathBuf>,
 
     /// The backup directory.
     ///
@@ -41,9 +54,14 @@ pub(super) struct BackupArgs {
 /// Run `zoe backup` and write its report to `out`.
 pub(super) fn run(args: &BackupArgs, out: &mut dyn Write) -> Result<(), Failure> {
     let path = &args.path;
+    let options = Options {
+        blob_dir: args.blob_dir.clone(),
+        ..args.key.options()?
+    };
     // A read-only open changes no byte of a clean store, and fails on a
-    // directory without a store. An encrypted store needs its key.
-    let store = open_read_only(path, args.key.options()?)?;
+    // directory without a store. An encrypted store needs its key. A wrong
+    // blob directory fails here, before the backup writes anything.
+    let store = open_with_blobs(path, options)?;
     let report = zoe_convert::backup(&store, &args.to)
         .map_err(|error| Failure::Message(error.to_string()))?;
     drop(store);

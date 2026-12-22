@@ -24,6 +24,7 @@ use crate::protocol::iteration::{Iterators, Refused};
 use crate::protocol::message::{self, Call};
 use crate::protocol::method::{self, Op};
 use crate::protocol::negotiation;
+use crate::protocol::pipeline::Places;
 use crate::protocol::sending::{Parts, Sending};
 use crate::protocol::status::{Clients, Listed, Showing, Stats};
 use crate::protocol::{NamedStorage, Stopping};
@@ -1149,6 +1150,36 @@ impl Session {
     /// keeps what the pack did not remove, and the next pack marks again
     /// and removes it.
     fn pack(&self, args: Args<'_>) -> Result<Value, Fault> {
+        let tid = self.pack_tid(args)?;
+        // The store makes a commit durable before the hub publishes it, and
+        // a client reads only the published commits. A pack after the last
+        // published tid can remove a record that such a read needs.
+        let invalidations = &self.storage.invalidations;
+        let tid = tid.min(invalidations.published());
+        let stopping = &self.stopping;
+        let steps = &self.storage.metrics.pack_steps;
+        // The stop runs after each step of the pack: it counts the step.
+        self.store
+            .pack_until(tid, || {
+                steps.fetch_add(1, Ordering::Relaxed);
+                stopping.is_set()
+            })
+            .map_err(|error| match error {
+                ZoeError::Closed => self.pack_stopped(),
+                error => Fault::of_pack(&error),
+            })?;
+        // `info` gives the sizes of the store. Sizes that do not read leave it
+        // out, as for a commit.
+        if let Ok(sizes) = self.sizes() {
+            let info = message::notify("info", vec![Value::Map(sizes.into())]);
+            invalidations.send_to_all(info);
+        }
+        Ok(Value::Nil)
+    }
+
+    /// Return the tid of the time in `args`, the arguments of a `pack`.
+    /// Fail when the client may not pack, or when an argument is wrong.
+    fn pack_tid(&self, args: Args<'_>) -> Result<Tid, Fault> {
         // A pack deletes data. A read-only client may not pack. A
         // connection that registered read-only by its own choice packs, as
         // `zeopack` needs.
@@ -1165,35 +1196,31 @@ impl Session {
             Value::Integer(time) => time.as_f64().unwrap_or(f64::NAN),
             _ => return Err(Fault::type_error("the pack time is not a number")),
         };
-        let tid = clock::pack_tid(time)
-            .ok_or_else(|| Fault::value_error(format!("the pack time {time} has no tid")))?;
-        // The store makes a commit durable before the hub publishes it, and
-        // a client reads only the published commits. A pack after the last
-        // published tid can remove a record that such a read needs.
-        let invalidations = &self.storage.invalidations;
-        let tid = tid.min(invalidations.published());
-        let stopping = &self.stopping;
-        let steps = &self.storage.metrics.pack_steps;
-        // The stop runs after each step of the pack: it counts the step.
-        self.store
-            .pack_until(tid, || {
-                steps.fetch_add(1, Ordering::Relaxed);
-                stopping.is_set()
-            })
-            .map_err(|error| match error {
-                // A drain closed the connection, and the server goes on.
-                ZoeError::Closed if !self.storage.maintenance.serves() => {
-                    Fault::storage("pack stopped: the storage drains")
-                }
-                error => Fault::of_pack(&error),
-            })?;
-        // `info` gives the sizes of the store. Sizes that do not read leave it
-        // out, as for a commit.
-        if let Ok(sizes) = self.sizes() {
-            let info = message::notify("info", vec![Value::Map(sizes.into())]);
-            invalidations.send_to_all(info);
+        clock::pack_tid(time)
+            .ok_or_else(|| Fault::value_error(format!("the pack time {time} has no tid")))
+    }
+
+    /// Tell if the session refuses the pack `call` before it reaches the
+    /// store. Such a call fails at once, so it waits for no other pack.
+    pub(crate) fn refuses_pack(&self, call: &Call) -> bool {
+        self.pack_tid(Args::of(call)).is_err()
+    }
+
+    /// Return the place of the packs of the storage.
+    pub(crate) fn packs(&self) -> &Places {
+        &self.storage.packs
+    }
+
+    /// Return the error of a pack that a stop of the server or a drain of
+    /// the storage ended, in its wait or between two steps. It does not
+    /// wait, so a task can call it.
+    pub(crate) fn pack_stopped(&self) -> Fault {
+        if self.storage.maintenance.serves() {
+            Fault::of_pack(&ZoeError::Closed)
+        } else {
+            // A drain closed the connection, and the server goes on.
+            Fault::storage("pack stopped: the storage drains")
         }
-        Ok(Value::Nil)
     }
 }
 

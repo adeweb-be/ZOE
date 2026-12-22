@@ -714,12 +714,13 @@ fn qdrant(
 }
 
 /// Build the multi-thread runtime of a server with `options`. Its blocking
-/// pool has the threads that `protocol::blocking_threads` counts.
+/// pool has the threads that `protocol::server_threads` counts.
 fn new_runtime(options: &ServeOptions) -> Result<Runtime, Error> {
+    let threads = protocol::server_threads(options.pool_threads(), options.storages.len());
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("zoe-serve")
-        .max_blocking_threads(protocol::blocking_threads(options.pool_threads()))
+        .max_blocking_threads(threads)
         .build()
         .map_err(Error::Runtime)
 }

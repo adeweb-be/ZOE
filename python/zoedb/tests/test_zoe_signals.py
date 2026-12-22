@@ -41,6 +41,7 @@ READS_PROC = pytest.mark.skipif(
 # The start of each child: the functions that talk to the test and read the
 # actions of the signals.
 PRELUDE = """\
+import contextlib
 import os
 import signal
 import sys
@@ -74,7 +75,11 @@ def ignored(signum):
 def watchers():
     count = 0
     for task in os.listdir("/proc/self/task"):
-        with open(f"/proc/self/task/{task}/comm") as comm:
+        # A thread can end after the listing.
+        with (
+            contextlib.suppress(FileNotFoundError, ProcessLookupError),
+            open(f"/proc/self/task/{task}/comm") as comm,
+        ):
             count += comm.read().strip() == "zoe-signals"
     return count
 

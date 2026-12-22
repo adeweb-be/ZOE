@@ -27,6 +27,8 @@ signal-hook.workspace = true
 # The runtime of the native client. Its threads start when the first client
 # opens. ADR 0035 records the decision.
 tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+# The events of the core, which reach the `logging` module of Python.
+tracing.workspace = true
 # The catalog mirrors of `zoe.Storage` (ADR 0059), the text index of each
 # catalog (ADR 0060), the follower of its vectors (ADR 0071) and its
 # vector index (ADR 0073).
