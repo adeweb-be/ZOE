@@ -59,7 +59,8 @@ impl<S: Deref<Target = Store>> Txn<S> {
     ///
     /// The deletion replaces a pickle that the transaction staged for
     /// `oid`, and drops the staged blob of `oid`: a deleted object has no
-    /// blob. After a vote, `delete` fails with `Protocol`.
+    /// blob. It counts 0 bytes toward `max-transaction-size`. After a vote,
+    /// `delete` fails with `Protocol`.
     pub fn delete(&mut self, oid: Oid, serial: Tid) -> Result<()> {
         self.check_thread()?;
         if self.locked() {
