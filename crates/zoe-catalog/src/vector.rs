@@ -36,7 +36,7 @@ use zoe_vectors::index::{self, Hints, Hit, Holder, Prefilter, SearchError, live}
 use zoe_vectors::policy::{self, Policy};
 
 use crate::plan::Wire;
-use crate::query::{Columns, Plan, Reply, Trace, View};
+use crate::query::{Plan, Query, Reply, Trace, View};
 use crate::reason::{Fallback, Reason};
 use crate::text::clause::{MAX_BYTES, decode_staged, rid_of};
 use crate::text::settings::check_index;
@@ -128,13 +128,6 @@ pub struct Passage {
     pub score: Option<i32>,
     /// The slice of the text.
     pub text: String,
-}
-
-/// Tell if `wire` is a vector clause: a map whose `k` is `e`.
-pub fn is_vector(wire: &Wire) -> bool {
-    matches!(wire, Wire::Map(items) if items.iter().any(|(k, v)| {
-        matches!(k, Wire::Str(k) if k == "k") && matches!(v, Wire::Str(v) if v == "e")
-    }))
 }
 
 fn bad<T>(why: impl Into<String>) -> Result<T, String> {
@@ -320,8 +313,31 @@ pub fn encode_passages(passages: &[Vec<Passage>]) -> Wire {
     )
 }
 
-/// What the vector side reads: the store, the index holder and the
-/// providers of the store, and the catalog and the tid of the query.
+/// The passages of a reply off the wire. `None` for another form.
+pub fn decode_passages(value: &rmpv::Value) -> Option<Vec<Vec<Passage>>> {
+    let int = |v: &rmpv::Value| u32::try_from(v.as_u64()?).ok();
+    let passage = |p: &rmpv::Value| {
+        let [index, number, start, end, score, text] = p.as_array()?.as_slice() else {
+            return None;
+        };
+        Some(Passage {
+            index: index.as_str()?.to_owned(),
+            number: int(number)?,
+            start: int(start)?,
+            end: int(end)?,
+            score: match score {
+                rmpv::Value::Nil => None,
+                v => Some(i32::try_from(v.as_i64()?).ok()?),
+            },
+            text: text.as_str()?.to_owned(),
+        })
+    };
+    let list = |v: &rmpv::Value| v.as_array()?.iter().map(passage).collect();
+    value.as_array()?.iter().map(list).collect()
+}
+
+/// What the vector side reads beside the query: the store, its index holder
+/// and its providers.
 pub(crate) struct Sides<'a> {
     /// The store.
     pub store: &'a Store,
@@ -329,10 +345,6 @@ pub(crate) struct Sides<'a> {
     pub holder: Option<&'a Holder>,
     /// The providers of the store, one for each model id.
     pub models: &'a [Model],
-    /// The oid of the catalog.
-    pub catalog: u64,
-    /// The exclusive tid of the snapshot.
-    pub tid: u64,
 }
 
 /// A failure of the vector side, with the query vector when the side had
@@ -527,24 +539,20 @@ fn failed(f: Failure) -> Result<Reply, Fallback> {
     }
 }
 
-/// Answer `plan` with its vector clause `clause` and its text clause
-/// `text`, and the rows of `columns`, on `view`. `search` answers the text
-/// clause inside a filter.
+/// Answer `query` with its vector clause `clause` on `view`. `search`
+/// answers the text clause of the query inside a filter.
 pub(crate) fn answer(
     view: &View<'_>,
-    plan: &Plan,
-    columns: &Columns,
-    text: Option<&TextClause>,
+    query: &Query,
     clause: &VectorClause,
     sides: &Sides<'_>,
     search: &mut TextSearch<'_>,
 ) -> Result<Reply, Fallback> {
-    match (clause.mode, text) {
-        (Mode::Bm25, Some(text)) => bm25(view, plan, columns, text, clause, sides, search),
-        (Mode::Hybrid, Some(text)) => {
-            ranked(view, plan, columns, Some(text), clause, sides, search)
+    match (clause.mode, &query.text) {
+        (Mode::Bm25, Some(text)) => bm25(view, query, text, clause, sides, search),
+        (Mode::Hybrid, Some(_)) | (Mode::Vector, None) => {
+            ranked(view, query, clause, sides, search)
         }
-        (Mode::Vector, None) => ranked(view, plan, columns, None, clause, sides, search),
         _ => Err(Fallback::new(
             Reason::Plan,
             "a vector clause whose mode does not match the text clause of the plan",
@@ -557,18 +565,18 @@ pub(crate) fn answer(
 /// distinct words of the query that each holds, then by number.
 fn bm25(
     view: &View<'_>,
-    plan: &Plan,
-    columns: &Columns,
+    query: &Query,
     text: &TextClause,
     clause: &VectorClause,
     sides: &Sides<'_>,
     search: &mut TextSearch<'_>,
 ) -> Result<Reply, Fallback> {
-    let reply = view.query_text(plan, columns, search)?;
+    let columns = &query.columns;
+    let reply = view.query_text(&query.plan, columns, search)?;
     if reply.error.is_some() || clause.passages == 0 {
         return Ok(reply);
     }
-    let policy = read_policy(sides.store, sides.catalog).ok().flatten();
+    let policy = read_policy(sides.store, query.catalog).ok().flatten();
     let index = clause
         .index
         .clone()
@@ -586,7 +594,7 @@ fn bm25(
         }
         let live = match sides
             .store
-            .text_before(Oid(sides.catalog), &index, rid, Tid(sides.tid))
+            .text_before(Oid(query.catalog), &index, rid, Tid(query.tid))
         {
             Ok(live) => live,
             Err(e) => return failed(store_error(&e)),
@@ -643,16 +651,38 @@ fn give_passages(mut reply: Reply, passages: Vec<Vec<Passage>>) -> Result<Reply,
     Ok(reply)
 }
 
+/// What the vector side and the passages of a query in the modes `vector`
+/// and `hybrid` read.
+#[derive(Clone, Copy)]
+struct Ranked<'a> {
+    view: &'a View<'a>,
+    query: &'a Query,
+    clause: &'a VectorClause,
+    sides: &'a Sides<'a>,
+    /// The policy of the vectors of the catalog, as `read_policy` gives it.
+    policy: &'a Result<Option<Policy>, String>,
+    /// The text index of the passages.
+    index: &'a str,
+    /// The staged texts of the query for `index`.
+    staged: &'a StagedTexts<'a>,
+}
+
+impl<'a> Ranked<'a> {
+    /// The policy, when the catalog has one that parses.
+    fn valid_policy(&self) -> Option<&'a Policy> {
+        self.policy.as_ref().ok().and_then(Option::as_ref)
+    }
+}
+
 /// The modes `vector` and `hybrid`.
 fn ranked(
     view: &View<'_>,
-    plan: &Plan,
-    columns: &Columns,
-    text: Option<&TextClause>,
+    query: &Query,
     clause: &VectorClause,
     sides: &Sides<'_>,
     search: &mut TextSearch<'_>,
 ) -> Result<Reply, Fallback> {
+    let (plan, columns, text) = (&query.plan, &query.columns, query.text.as_ref());
     let hybrid = clause.mode == Mode::Hybrid;
     if !hybrid && sides.store.is_encrypted() {
         return Ok(error_reply(TextError::new(
@@ -690,7 +720,7 @@ fn ranked(
     for row in &rows {
         keys.insert(index::key(view.rid_of(row)));
     }
-    let policy = read_policy(sides.store, sides.catalog);
+    let policy = read_policy(sides.store, query.catalog);
     let index = clause
         .index
         .clone()
@@ -704,8 +734,16 @@ fn ranked(
         .or_else(|| text.map(|t| t.index.clone()))
         .unwrap_or_default();
     let staged = StagedTexts::of(&index, text, clause);
-    let side = vector_side(view, plan, clause, sides, &policy, &index, &keys, &staged);
-    let (vector_hits, pending, vx, query) = match side {
+    let on = Ranked {
+        view,
+        query,
+        clause,
+        sides,
+        policy: &policy,
+        index: &index,
+        staged: &staged,
+    };
+    let (vector_hits, pending, vx, vector) = match vector_side(&on, &keys) {
         Ok(side) => (side.hits, Some(side.pending), None, Some(side.query)),
         Err(e)
             if hybrid
@@ -778,24 +816,11 @@ fn ranked(
             r
         });
     }
-    let policy = policy.ok().flatten();
     let found: HashMap<i32, &Hit> = vector_hits.iter().map(|h| (h.rid, h)).collect();
     let n = columns.rn.min(reply.rids.len());
     let mut out = Vec::with_capacity(n);
     for &rid in &reply.rids[..n] {
-        let model = policy.as_ref().map(|p| p.models[0].as_str());
-        match rid_passages(
-            view,
-            sides,
-            clause,
-            policy.as_ref(),
-            model,
-            &index,
-            rid,
-            found.get(&rid).copied(),
-            query.as_deref(),
-            &staged,
-        ) {
+        match rid_passages(&on, rid, found.get(&rid).copied(), vector.as_deref()) {
             Ok(list) => out.push(list),
             Err(f) => return failed(f),
         }
@@ -805,31 +830,23 @@ fn ranked(
 
 /// The passages of `rid` in the modes `vector` and `hybrid`: those of its
 /// hit `hit`, sliced from its live text at the snapshot; else those that
-/// its vectors score against `query`; else, for a text with no vector or
+/// its vectors score against `vector`; else, for a text with no vector or
 /// with no query vector, the first passages of the cut of the policy, with
 /// no score. A rid whose text the transaction gives has none.
-#[allow(clippy::too_many_arguments)]
 fn rid_passages(
-    view: &View<'_>,
-    sides: &Sides<'_>,
-    clause: &VectorClause,
-    policy: Option<&Policy>,
-    model: Option<&str>,
-    index: &str,
+    on: &Ranked<'_>,
     rid: i32,
     hit: Option<&Hit>,
-    query: Option<&[f32]>,
-    staged: &StagedTexts<'_>,
+    vector: Option<&[f32]>,
 ) -> Result<Vec<Passage>, Failure> {
-    if staged.holds(rid) {
+    if on.staged.holds(rid) {
         return Ok(Vec::new());
     }
-    let keep = clause.passages;
-    let oid = Oid(sides.catalog);
+    let (store, index, keep) = (on.sides.store, on.index, on.clause.passages);
+    let (oid, tid) = (Oid(on.query.catalog), Tid(on.query.tid));
     if let Some(hit) = hit {
-        let live = sides
-            .store
-            .text_delta_before(oid, index, rid, Tid(sides.tid))
+        let live = store
+            .text_delta_before(oid, index, rid, tid)
             .map_err(|e| store_error(&e))?;
         if let Some((tid, live)) = live
             && tid.0 == hit.tid
@@ -850,22 +867,19 @@ fn rid_passages(
                 .collect());
         }
     }
-    let Some(model) = model else {
-        let live = sides
-            .store
-            .text_before(oid, index, rid, Tid(sides.tid))
+    let Some(policy) = on.valid_policy() else {
+        let live = store
+            .text_before(oid, index, rid, tid)
             .map_err(|e| store_error(&e))?;
-        return Ok(live.map_or_else(Vec::new, |l| {
-            cut_passages(view, policy, index, rid, &l.text, keep)
-        }));
+        return Ok(live.map_or_else(Vec::new, |l| cut_passages(on, rid, &l.text)));
     };
-    let live = live::read(sides.store, sides.catalog, index, model, rid, sides.tid)
+    let live = live::read(store, oid.0, index, &policy.models[0], rid, tid.0)
         .map_err(|e| store_error(&e))?;
     Ok(match live {
         live::Live::None => Vec::new(),
-        live::Live::Text { text, .. } => cut_passages(view, policy, index, rid, &text, keep),
+        live::Live::Text { text, .. } => cut_passages(on, rid, &text),
         live::Live::Vectors { tid, text, rows } => {
-            match query.and_then(|q| live::score(rid, tid, &rows, q, keep)) {
+            match vector.and_then(|q| live::score(rid, tid, &rows, q, keep)) {
                 Some(hit) => hit
                     .passages
                     .iter()
@@ -873,25 +887,19 @@ fn rid_passages(
                         passage(index, p.n, (p.start, p.end), Some(micro(p.score)), &text)
                     })
                     .collect(),
-                None => cut_passages(view, policy, index, rid, &text, keep),
+                None => cut_passages(on, rid, &text),
             }
         }
     })
 }
 
-/// The first `keep` passages of the cut of `text`, with no score.
-fn cut_passages(
-    view: &View<'_>,
-    policy: Option<&Policy>,
-    index: &str,
-    rid: i32,
-    text: &str,
-    keep: usize,
-) -> Vec<Passage> {
+/// The first passages of the cut of `text`, the text of `rid`, with no
+/// score: as many as the clause asks for.
+fn cut_passages(on: &Ranked<'_>, rid: i32, text: &str) -> Vec<Passage> {
     (0u32..)
-        .zip(cut(view, policy, rid, text))
-        .filter_map(|(number, span)| passage(index, number, span, None, text))
-        .take(keep)
+        .zip(cut(on.view, on.valid_policy(), rid, text))
+        .filter_map(|(number, span)| passage(on.index, number, span, None, text))
+        .take(on.clause.passages)
         .collect()
 }
 
@@ -899,21 +907,11 @@ fn cut_passages(
 /// inside `keys`, the keys of the rows of the plan, less the rids whose
 /// text the transaction gives and the seed. The pending count adds the
 /// staged texts that are pending.
-#[allow(clippy::too_many_arguments)]
-fn vector_side(
-    view: &View<'_>,
-    plan: &Plan,
-    clause: &VectorClause,
-    sides: &Sides<'_>,
-    policy: &Result<Option<Policy>, String>,
-    index: &str,
-    keys: &RoaringBitmap,
-    staged: &StagedTexts<'_>,
-) -> Result<Side, SideError> {
-    match vector_query(view, plan, clause, sides, policy, index, keys, staged) {
+fn vector_side(on: &Ranked<'_>, keys: &RoaringBitmap) -> Result<Side, SideError> {
+    match vector_query(on, keys) {
         Err(e) if e.query.is_none() => {
             // The holder counts the failures of its own searches.
-            if let Some(holder) = sides.holder {
+            if let Some(holder) = on.sides.holder {
                 holder.failed(e.error.kind.name());
             }
             Err(e)
@@ -924,18 +922,17 @@ fn vector_side(
 
 /// The vector side, as `vector_side` gives it, with no count of a
 /// failure before the search.
-#[allow(clippy::too_many_arguments)]
-fn vector_query(
-    view: &View<'_>,
-    plan: &Plan,
-    clause: &VectorClause,
-    sides: &Sides<'_>,
-    policy: &Result<Option<Policy>, String>,
-    index: &str,
-    keys: &RoaringBitmap,
-    staged: &StagedTexts<'_>,
-) -> Result<Side, SideError> {
+fn vector_query(on: &Ranked<'_>, keys: &RoaringBitmap) -> Result<Side, SideError> {
     use TextErrorKind::{NoVector, Unavailable};
+    let Ranked {
+        view,
+        query,
+        clause,
+        sides,
+        policy,
+        index,
+        staged,
+    } = *on;
     let store = sides.store;
     let policy = match policy {
         Ok(Some(p)) => p,
@@ -948,7 +945,7 @@ fn vector_query(
         Err(why) => return Err(SideError::new(Unavailable, why.clone())),
     };
     let model = policy.models[0].as_str();
-    match has_text_index(store, sides.catalog, index) {
+    match has_text_index(store, query.catalog, index) {
         Ok(true) => {}
         Ok(false) => {
             return Err(SideError::new(
@@ -961,7 +958,7 @@ fn vector_query(
     let Some(holder) = sides.holder else {
         return Err(SideError::new(Unavailable, "the store has no vector index"));
     };
-    let query = match (&clause.query, clause.seed) {
+    let vector = match (&clause.query, clause.seed) {
         (Some(text), _) => {
             let Some(found) = sides.models.iter().find(|m| m.provider.model() == model) else {
                 return Err(SideError::new(
@@ -973,7 +970,7 @@ fn vector_query(
                 .map_err(|why| SideError::new(Unavailable, why))?
         }
         (None, Some(seed)) => {
-            let live = live::read(store, sides.catalog, index, model, seed, sides.tid)
+            let live = live::read(store, query.catalog, index, model, seed, query.tid)
                 .map_err(|e| SideError::new(Unavailable, e.to_string()))?;
             let rows = match live {
                 live::Live::Vectors { rows, .. } => rows,
@@ -993,8 +990,8 @@ fn vector_query(
         }
         (None, None) => return Err(SideError::new(Unavailable, "a vector clause with no query")),
     };
-    let mut query = query;
-    if !index::normalize(&mut query) {
+    let mut vector = vector;
+    if !index::normalize(&mut vector) {
         return Err(SideError::new(
             Unavailable,
             "a query vector of length 0 or not finite",
@@ -1002,7 +999,7 @@ fn vector_query(
     }
     let with_query = |kind: TextErrorKind, why: String| SideError {
         error: TextError::new(kind, why),
-        query: Some(query.clone()),
+        query: Some(vector.clone()),
     };
     // The rids whose text the transaction gives leave the vector side.
     let mut prefilter = if staged.cleared {
@@ -1031,14 +1028,14 @@ fn vector_query(
     }
     let mut hits = Vec::new();
     if !prefilter.is_empty() {
-        let tokens = keys_of(plan, SECURITY_INDEX);
-        let types = keys_of(plan, TYPE_INDEX);
+        let tokens = keys_of(&query.plan, SECURITY_INDEX);
+        let types = keys_of(&query.plan, TYPE_INDEX);
         let answer = holder
             .search(&index::Query {
-                catalog: sides.catalog,
+                catalog: query.catalog,
                 index: Some(index),
                 model: Some(model),
-                vector: &query,
+                vector: &vector,
                 want: index::Want {
                     k: clause.depth,
                     passages: clause.passages,
@@ -1048,7 +1045,7 @@ fn vector_query(
                     tokens: tokens.as_deref(),
                     types: types.as_deref(),
                 },
-                before: sides.tid,
+                before: query.tid,
             })
             .map_err(|e| {
                 let kind = match &e {
@@ -1072,7 +1069,7 @@ fn vector_query(
     Ok(Side {
         hits,
         pending,
-        query,
+        query: vector,
     })
 }
 

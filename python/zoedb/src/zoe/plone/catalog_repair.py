@@ -43,8 +43,9 @@ transaction, and the caller commits:
   drops each forward entry without its reverse entry, and sets `_length`
   to `len(_index)`;
 - `half_catalogued`: it catalogs the object again with all indexes, or
-  uncatalogs the rid when its path does not traverse to an object with
-  that path;
+  uncatalogs the rid when the object is gone: a container on its path does
+  not hold the next id. A rid whose object does not load stays, and so does
+  one whose object has another physical path;
 - it sets `Length` to `len(data)`.
 
 The stock `unindex_object` of a UUIDIndex deletes `_index[uuid]` whichever
@@ -464,7 +465,9 @@ def _set_length(obj, name, value):
 
 def _repair_rows(catalog, inner, found, repaired, left):
     """Catalog each half-catalogued object again with all indexes, or drop
-    its rid when its path does not traverse."""
+    its rid when the object is gone. At an error, also that of a client
+    that is disconnected, keep the rid and go on with the next one. Only a
+    `ConflictError` goes to the caller."""
     from ZODB.POSException import ConflictError
 
     rows = [
@@ -478,15 +481,10 @@ def _repair_rows(catalog, inner, found, repaired, left):
         root = tool.getPhysicalRoot()
         for rid, names in rows:
             path = inner.paths[rid]
-            obj = _traverse(root, path)
-            if obj is None:
-                if inner.uids.get(path, _missing) == rid:
-                    del inner.uids[path]
-                _drop_rid(inner, rid)
-                repaired["half_catalogued"] += 1
-                continue
             try:
-                tool.catalog_object(obj, uid=path)
+                obj = _object_at(root, path)
+                if obj is not None:
+                    tool.catalog_object(obj, uid=path)
             except ConflictError:
                 raise
             except Exception as error:
@@ -496,6 +494,12 @@ def _repair_rows(catalog, inner, found, repaired, left):
                     path,
                     f"the reindex raised {type(error).__name__}: {error}",
                 )
+                continue
+            if obj is None:
+                if inner.uids.get(path, _missing) == rid:
+                    del inner.uids[path]
+                _drop_rid(inner, rid)
+                repaired["half_catalogued"] += 1
                 continue
             missing = [
                 name
@@ -514,17 +518,20 @@ def _repair_rows(catalog, inner, found, repaired, left):
                 repaired["half_catalogued"] += 1
 
 
-def _traverse(root, path):
-    """The object at `path` from the Zope root `root`, or None when the path
-    does not traverse to an object with that physical path."""
-    try:
-        obj = root.unrestrictedTraverse(path)
-    except (AttributeError, KeyError, LookupError, TypeError, ValueError):
-        return None
-    get = getattr(obj, "getPhysicalPath", None)
-    if get is None or "/".join(get()) != path:
-        # Acquisition found an object of another path.
-        return None
+def _object_at(root, path):
+    """The object at `path` from the Zope root `root`, or None when it is
+    gone: a container on the path does not hold the next id. An error of the
+    store goes to the caller. An object that its container holds, but whose
+    physical path is not `path`, raises `LookupError`."""
+    from zoe.plone.indexing import _held_object, _is_at, _traverse
+
+    obj = _traverse(root, path)
+    if _is_at(obj, path):
+        return obj
+    # Traversal found nothing, or an object of another path by acquisition.
+    obj = _held_object(root, path)
+    if obj is not None and not _is_at(obj, path):
+        raise LookupError("the physical path of the object is not the path of its row")
     return obj
 
 

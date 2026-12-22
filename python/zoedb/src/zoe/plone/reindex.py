@@ -72,7 +72,8 @@ from ZODB.POSException import POSKeyError, StorageError
 from ZODB.utils import oid_repr
 
 import zoe.kv
-from zoe.plone._sites import candidates, catalog_of
+from zoe.plone._bases import open_connection, open_storage
+from zoe.plone._sites import candidates, catalog_of, load_state, through_mount
 
 __all__ = [
     "MARKER",
@@ -180,17 +181,15 @@ def _root_database():
         except ImportError:
             return None
         root = getattr(Zope2, "DB", None)
-    if root is None or not hasattr(root, "storage"):
-        return None
-    return root
+    return None if open_storage(root) is None else root
 
 
 def _stores(root):
-    """Return the databases of the root database `root` whose storage has KV
-    namespaces and takes writes."""
+    """Return the open databases of the root database `root` whose storage
+    has KV namespaces and takes writes."""
     out = []
     for db in list(root.databases.values()):
-        storage = getattr(db, "storage", None)
+        storage = open_storage(db)
         if storage is None or storage.isReadOnly():
             continue
         if zoe.kv._has_namespaces(storage):
@@ -236,7 +235,10 @@ def _sites_at(app, paths, unreached):
     for path in paths:
         try:
             site = _held_object(app, path)
-            if getattr(aq_base(site), "portal_catalog", None) is None:
+            load_state(aq_base(site))
+            # The catalog can be in a database of its own.
+            tool = getattr(aq_base(site), "portal_catalog", None)
+            if through_mount(tool) is None:
                 continue
             catalog = catalog_of(site)
             if catalog is not None:
@@ -274,7 +276,7 @@ def _connection(db):
     own, and the machinery of Plone that reads `transaction.get()`, such as
     the indexing queue of CMFCore, joins them. At the end, abort the
     transaction and close the connection."""
-    connection = db.open()
+    connection = open_connection(db)
     try:
         yield connection
     finally:
@@ -403,8 +405,7 @@ class _Drain(threading.Thread):
 
     def run(self):
         failures = 0
-        # A closed database has no storage.
-        while not self._stopping.is_set() and hasattr(self.root, "storage"):
+        while not self._stopping.is_set() and open_storage(self.root) is not None:
             try:
                 self._pass()
             except Exception:
@@ -638,7 +639,7 @@ def install():
             registry.registerHandler(handler, required)
         _installed.update(registry=registry, event=event)
         root = _root.get("db")
-    if root is not None and hasattr(root, "storage"):
+    if open_storage(root) is not None:
         _start(root)
 
 
@@ -667,7 +668,7 @@ def uninstall():
             continue
         try:
             manager = transaction.TransactionManager()
-            connection = db.open(transaction_manager=manager)
+            connection = open_connection(db, manager)
             try:
                 txn = manager.begin()
                 txn.note(NOTE)

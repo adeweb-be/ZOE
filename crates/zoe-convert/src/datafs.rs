@@ -28,6 +28,7 @@ use zoe_core::{BlobFile, Oid, Store, Tid, TxnInfo, ZoeError};
 use crate::blobs::{BlobDir, is_blob_record};
 use crate::compare::{BLOB_SAMPLE_STRIDE, TxnJoin, TxnPair, check_blob, compare_txn, stop_problem};
 use crate::filestorage::{DataRecord, End, Reader, TxnHeader};
+use crate::fsutil::separate_blob_dirs;
 use crate::report::Problems;
 use crate::{Error, ProblemKind, Report};
 
@@ -47,7 +48,11 @@ const BLOB_CHUNK: usize = 1 << 20;
 ///
 /// `blob_dir` is the blob directory of the file, in the bushy or the lawn
 /// layout. Without it, the conversion copies no blob, and the report counts
-/// the blob records of the file as a problem.
+/// the blob records of the file as a problem. A `blob_dir` that is the blob
+/// directory of `target`, that lies in it or that holds it fails with
+/// `SharedBlobDir`, before the call copies anything. The open of `target`
+/// comes before this call, so a caller calls `separate_blob_dirs` before it
+/// opens the store.
 ///
 /// The conversion resumes after the last tid of `target`. That tid must be
 /// a tid of the file, else the call fails with `Diverged` before it copies
@@ -84,6 +89,11 @@ pub fn from_datafs(
     blob_dir: Option<&Path>,
     target: &Store,
 ) -> Result<Report, Error> {
+    // The blob directory of a store on disk is after its folder. The bases
+    // of a fork come later, and the conversion writes nothing there.
+    if let (Some(blob_dir), Some(store_blobs)) = (blob_dir, target.directories().get(1)) {
+        separate_blob_dirs(blob_dir, store_blobs)?;
+    }
     let mut reader = Reader::open(data_fs)?;
     let blobs = blob_dir.map(BlobDir::open).transpose()?;
     let copied = copy(&mut reader, blobs.as_ref(), target)?;
@@ -409,6 +419,8 @@ fn not_in_file(txn: Result<TxnInfo, ZoeError>) -> (ProblemKind, String) {
 mod tests {
     use std::io::Read;
 
+    use zoe_core::Options;
+    use zoe_core::crypt::WrappingKey;
     use zoe_core::vfs::MemVfs;
 
     use super::*;
@@ -524,6 +536,31 @@ mod tests {
             ]
         );
         assert_eq!(report.problem_count(), 4);
+    }
+
+    #[test]
+    fn a_blob_directory_that_the_store_shares_is_refused() {
+        for key in [None, Some(WrappingKey::from_bytes([7; 32]))] {
+            let mut file = FileBuilder::new();
+            file.txn(10, b' ', NO_META, &[(1, Data::Bytes(BLOB))]);
+            let path = file.write("blob-dir-shared");
+            let root = blob_dir(&path, &[(1, 10, b"a blob")]);
+            let options = Options {
+                blob_dir: Some(root.clone()),
+                encryption_key: key,
+                ..Options::default()
+            };
+            let store = Store::open_with(path.with_file_name("store"), options).unwrap();
+
+            let error = from_datafs(&path, Some(&root), &store).unwrap_err();
+            assert!(
+                matches!(&error, Error::SharedBlobDir { path, .. } if *path == root),
+                "{error:?}"
+            );
+            assert_eq!(store.last_transaction(), Tid::ZERO);
+            let blob = BlobDir::open(&root).unwrap().path(Oid(1), Tid(10));
+            assert_eq!(fs::read(blob).unwrap(), b"a blob");
+        }
     }
 
     #[test]

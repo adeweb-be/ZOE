@@ -15,6 +15,20 @@ use crate::format::{KeySpace, record_key, window};
 use crate::types::{Oid, Tid};
 use crate::vfs::parent;
 
+/// The blob records whose files the check of the owner looks for.
+pub(super) const OWNER_RECORDS: usize = 16;
+
+/// The directories of the blob tree that the check of the owner lists at
+/// most. A level of the tree holds at most 256 directories, and the last
+/// one holds the revisions of one blob.
+pub(super) const OWNER_DIRS: usize = 1024;
+
+/// The blob files without a record that end the check of the owner.
+const OWNER_FILES: usize = 64;
+
+/// The levels of the directory of an oid: one for each byte.
+const OID_LEVELS: usize = 8;
+
 impl BlobStore {
     /// Check the blob store when the store opens.
     ///
@@ -22,12 +36,15 @@ impl BlobStore {
     /// directory without a layout file in two cases. When `backend` has
     /// blob records, it is not the blob directory of the store:
     /// `MissingBlobDir`. When the directory holds files of another
-    /// program, the store must not take it: `NotBlobDir`.
+    /// program, the store must not take it: `NotBlobDir`. A writer also
+    /// refuses the blob directory of another store, with `ForeignBlobDir`
+    /// (`check_owner`).
     ///
     /// A writer takes the lock on the blob directory first, when the
     /// directory exists. A blob directory that another open store holds
     /// fails the open with `Locked`, before the open reads or removes
-    /// anything there.
+    /// anything there. The checks come next, so a refused open changes
+    /// nothing in the directory.
     ///
     /// Then a writer removes the leftovers of a crash in `blobs/tmp/`: the
     /// blob files that an intent file names and that `backend` has no blob
@@ -65,6 +82,7 @@ impl BlobStore {
             self.check_present(backend)?;
             return self.check_new();
         }
+        self.check_owner(backend)?;
         if self.dir.exists(TMP_DIR)? {
             self.recover(backend)?;
         }
@@ -82,6 +100,80 @@ impl BlobStore {
             });
         }
         Ok(())
+    }
+
+    /// Fail with `ForeignBlobDir` when `backend` has blob records and the
+    /// blob directory is the one of another store (`is_foreign`). The call
+    /// changes nothing.
+    ///
+    /// The check refuses a directory only on evidence. A read that fails
+    /// is none, so the store then opens.
+    pub(crate) fn check_owner(&self, backend: &dyn Backend) -> Result<()> {
+        if self.is_foreign(backend).unwrap_or(false) {
+            return Err(ZoeError::ForeignBlobDir {
+                path: self.dir.path(BLOB_DIR),
+            });
+        }
+        Ok(())
+    }
+
+    /// Tell if the blob directory is the one of another store.
+    ///
+    /// A durable blob record always has its file. So the first blob record
+    /// whose file is in its place ends the check: an open looks at one file
+    /// as a rule. When none of the first `OWNER_RECORDS` blob records has
+    /// its file, the call walks the blob tree. It answers true when it
+    /// finds a blob file that the store does not know, and none that the
+    /// store knows. So a store that lost its blob files still opens, with an
+    /// empty tree or with a part of its files. The walk lists at most
+    /// `OWNER_DIRS` directories, whatever the size of the tree. A pack
+    /// leaves empty directories, so it can end before it finds a file.
+    ///
+    /// Two cases pass, because only a store identity in the format would
+    /// tell them apart: a store without a blob record, and a copy of a store
+    /// that gets the directory of the original.
+    fn is_foreign(&self, backend: &dyn Backend) -> Result<bool> {
+        // The blob directory of a fork holds the files of its overlay only.
+        let rows = backend.overlay().unwrap_or(backend);
+        let records = rows.first_blobs(OWNER_RECORDS)?;
+        if records.is_empty() {
+            return Ok(false);
+        }
+        for (oid, tid) in records {
+            if self.dir.exists(&blob_name(oid, tid))? {
+                return Ok(false);
+            }
+        }
+        let windows = Windows::read(rows)?;
+        let mut unknown = 0;
+        // The directories to list, the next one last: the name, the bytes of
+        // the oid that it gives, and their number.
+        let mut dirs = vec![(BLOB_DIR.to_owned(), 0, 0)];
+        for _ in 0..OWNER_DIRS {
+            let Some((dir, oid, level)) = dirs.pop() else {
+                break;
+            };
+            if level < OID_LEVELS {
+                let names = self.dir.list_entries(&dir)?;
+                for (name, byte) in names.iter().rev().filter_map(|n| Some((n, oid_byte(n)?))) {
+                    dirs.push((format!("{dir}/{name}"), oid << 8 | byte, level + 1));
+                }
+                continue;
+            }
+            for file in self.dir.list_files(&dir)? {
+                let Some(tid) = blob_tid(Oid(oid), &file) else {
+                    continue;
+                };
+                if knows_blob(rows, &windows, Oid(oid), tid)? {
+                    return Ok(false);
+                }
+                unknown += 1;
+                if unknown == OWNER_FILES {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(unknown > 0)
     }
 
     /// Check that a blob directory without a layout file holds no file of
@@ -198,6 +290,31 @@ fn has_blob_record(backend: &dyn Backend, oid: Oid, tid: Tid) -> Result<bool> {
         Err(ZoeError::CorruptBlob { .. } | ZoeError::Format(_)) => Ok(true),
         Err(e) => Err(e),
     }
+}
+
+/// Return the byte of the oid that `name` gives, the name of a directory of
+/// the blob tree. Return `None` for another name, such as `tmp`.
+fn oid_byte(name: &str) -> Option<u64> {
+    let byte = u8::from_str_radix(name.strip_prefix("0x")?, 16).ok()?;
+    (name == format!("0x{byte:02x}")).then_some(byte.into())
+}
+
+/// Return the tid of `file`, a name in the directory of `oid`. Return `None`
+/// when `file` is not the name of a blob file.
+fn blob_tid(oid: Oid, file: &str) -> Option<Tid> {
+    let (digits, _) = file.strip_prefix("0x")?.split_once('.')?;
+    let tid = Tid(u64::from_str_radix(digits, 16).ok()?);
+    (blob_name(oid, tid) == format!("{}/{file}", oid_dir(oid))).then_some(tid)
+}
+
+/// Tell if the store of `rows`, whose retention windows are `windows`,
+/// knows the blob file of `oid` at `tid`: by a blob record, by a record, or
+/// by a row of a window. The record tells it also when the key of the blob
+/// record is damaged.
+fn knows_blob(rows: &dyn Backend, windows: &Windows<'_>, oid: Oid, tid: Tid) -> Result<bool> {
+    Ok(has_blob_record(rows, oid, tid)?
+        || rows.load_serial(oid, tid)?.is_some()
+        || windows.hold_blob(oid, tid)?)
 }
 
 /// The retention windows of a store that a revert can give back (ADR

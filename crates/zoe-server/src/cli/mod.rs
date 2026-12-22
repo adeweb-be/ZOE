@@ -330,9 +330,9 @@ fn repair_line(path: &Path) -> String {
 /// reads the blob files, as `open_read_only` does. The blob files are in
 /// `Options::blob_dir`, or in `blobs` in `path` when it is `None`.
 ///
-/// A store with blob records whose blob directory has no layout file
-/// fails: that directory is not the one of the store (ADR 0027). The
-/// message names the blob directory and `--blob-dir`.
+/// A store with blob records whose blob directory has no layout file, or
+/// is the one of another store, fails: that directory is not the one of the
+/// store (ADR 0027). The message names the blob directory and `--blob-dir`.
 fn open_with_blobs(path: &Path, options: Options) -> Result<Store, Failure> {
     let store = open_read_only(path, options)?;
     store
@@ -342,14 +342,19 @@ fn open_with_blobs(path: &Path, options: Options) -> Result<Store, Failure> {
 }
 
 /// Return the failure of the store in `path`, for a command that takes
-/// `--blob-dir`. The message of `MissingBlobDir` names the blob directory
-/// and `--blob-dir`.
+/// `--blob-dir`. The messages of `MissingBlobDir` and `ForeignBlobDir` name
+/// the blob directory and `--blob-dir`.
 fn blob_dir_failure(path: &Path, error: ZoeError) -> Failure {
     match error {
         ZoeError::MissingBlobDir { path: blobs } => Failure::Message(format!(
             "{}: {}",
             path.display(),
             zoe_convert::missing_blob_dir(&blobs)
+        )),
+        ZoeError::ForeignBlobDir { path: blobs } => Failure::Message(format!(
+            "{}: {}",
+            path.display(),
+            zoe_convert::foreign_blob_dir(&blobs)
         )),
         e => store_failure(path, e),
     }
@@ -593,6 +598,19 @@ mod tests {
 
         let other = blob_dir_failure(Path::new("store"), ZoeError::ReadOnly);
         assert!(matches!(other, Failure::Message(m) if !m.contains("--blob-dir")));
+    }
+
+    #[test]
+    fn the_blob_directory_of_another_store_names_the_option() {
+        let blobs = PathBuf::from("elsewhere");
+        let error = ZoeError::ForeignBlobDir { path: blobs };
+        let Failure::Message(message) = blob_dir_failure(Path::new("store"), error) else {
+            panic!("not a message");
+        };
+        assert!(message.starts_with("store: "), "{message}");
+        assert!(message.contains(" elsewhere "), "{message}");
+        assert!(message.contains("another store"), "{message}");
+        assert!(message.contains("--blob-dir (ZOE_BLOB_DIR)"), "{message}");
     }
 
     #[test]

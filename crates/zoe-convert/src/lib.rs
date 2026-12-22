@@ -3,7 +3,9 @@
 //!
 //! [`from_datafs`] converts a `Data.fs` and its blob directory into a ZOE
 //! store. It reads the file as a stream, restores each transaction under
-//! its own tid, and resumes after the last tid of the store.
+//! its own tid, and resumes after the last tid of the store. The caller
+//! calls [`separate_blob_dirs`] before it opens the store, which refuses a
+//! blob directory that the store and the `Data.fs` share.
 //!
 //! [`to_datafs`] converts a ZOE store into a `Data.fs` and a blob
 //! directory that ZODB's FileStorage opens. It writes the file under a
@@ -63,7 +65,7 @@ pub use classes::{ClassRecord, records_of_classes};
 pub use datafs::from_datafs;
 #[cfg(feature = "parquet")]
 pub use export::{ColumnType, ExportSource, Exported, export_parquet};
-pub use fsutil::{outside_open_store, outside_store};
+pub use fsutil::{outside_open_store, outside_store, separate_blob_dirs};
 pub use rename::{
     ClassCounts, ClassMap, RENAME_BATCH, RENAME_USER, RenameReport, UnchangedRecord,
     UnreadableRecord, rename_classes,
@@ -72,7 +74,7 @@ pub use report::{ProblemKind, Report};
 pub use to_datafs::to_datafs;
 pub use verify::{
     BlobProblem, CountProblem, Dangling, FrameProblem, IdForm, LogProblem, PickleProblem,
-    Verification, missing_blob_dir, verify, verify_with,
+    Verification, foreign_blob_dir, missing_blob_dir, verify, verify_with,
 };
 
 /// An error that stops a conversion.
@@ -330,6 +332,21 @@ pub enum Error {
         /// The store directory or the blob directory, with its symbolic
         /// links resolved.
         folder: PathBuf,
+    },
+
+    /// The blob directory of a `Data.fs` and the blob directory of the store
+    /// that a conversion writes are one directory, or one lies in the other.
+    #[error(
+        "{}: the blob directory of the Data.fs and the blob directory of the store, {}, \
+         are one directory, or one lies in the other; give the store a blob directory of its own",
+        path.display(),
+        store.display()
+    )]
+    SharedBlobDir {
+        /// The blob directory of the `Data.fs`, as the caller gave it.
+        path: PathBuf,
+        /// The blob directory of the store, as the caller gave it.
+        store: PathBuf,
     },
 
     /// The tid of an export is before the pack watermark of the store. A

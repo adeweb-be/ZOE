@@ -307,6 +307,20 @@ impl Backend for Logged {
         core.redb.has_blobs()
     }
 
+    fn first_blobs(&self, limit: usize) -> Result<Vec<(Oid, Tid)>> {
+        let core = &self.core;
+        // The backlog comes first: a slice of the fold can move its blob
+        // records into the tables between the two reads.
+        let mut keys = core
+            .view()
+            .map_or_else(Vec::new, |(p, table)| table.first_blobs(limit, p));
+        keys.extend(core.redb.first_blobs(limit)?);
+        keys.sort_unstable();
+        keys.dedup();
+        keys.truncate(limit);
+        Ok(keys)
+    }
+
     fn last_tid(&self) -> Tid {
         self.core.redb.last_tid().max(self.core.published())
     }

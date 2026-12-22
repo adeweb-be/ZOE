@@ -120,17 +120,8 @@ pub(crate) fn error_of_value(value: &rmpv::Value) -> Option<TextError> {
 
 /// The ints of `bytes`, each a signed 32-bit big-endian int.
 fn ints(bytes: &[u8]) -> PyResult<Vec<i32>> {
-    if !bytes.len().is_multiple_of(4) {
-        return Err(PyValueError::new_err(
-            "a text reply with ints that are not 4 bytes each",
-        ));
-    }
-    Ok(bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| i32::from_be_bytes(*c))
-        .collect())
+    zoe_catalog::text::clause::rids_of_bin(bytes)
+        .ok_or_else(|| PyValueError::new_err("a text reply with ints that are not 4 bytes each"))
 }
 
 /// The reply `value` of `text_query` over the wire, as `hits` gives the
@@ -198,22 +189,4 @@ pub(crate) fn info_of_value<'py>(
         text,
     };
     info(py, tid, &found)
-}
-
-/// The scores `sc` of a reply of `catalog_query` over the wire, or the
-/// exception of its error form.
-pub(crate) fn scores_of_value(py: Python<'_>, value: &rmpv::Value) -> PyResult<Option<Vec<i32>>> {
-    if let Some(e) = error_of_value(value) {
-        return Err(error(py, &e));
-    }
-    let rmpv::Value::Map(items) = value else {
-        return Ok(None);
-    };
-    match items.iter().find(|(k, _)| k.as_str() == Some("sc")) {
-        Some((_, rmpv::Value::Binary(sc))) => ints(sc).map(Some),
-        Some((_, rmpv::Value::Nil)) | None => Ok(None),
-        Some(_) => Err(PyValueError::new_err(
-            "a catalog reply with sc of another form",
-        )),
-    }
 }

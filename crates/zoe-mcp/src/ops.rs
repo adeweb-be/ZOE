@@ -89,8 +89,9 @@ pub(crate) enum ToolError {
     NoTransaction(String),
 
     /// The store has blob records, but the blob directory of the open has
-    /// no layout file. The blob directory of the store is elsewhere. The
-    /// text is the message of `zoe_convert::missing_blob_dir`.
+    /// no layout file, or is the one of another store. The blob directory of
+    /// the store is elsewhere. The text is the message of
+    /// `zoe_convert::missing_blob_dir` or `zoe_convert::foreign_blob_dir`.
     #[error("{0}")]
     BlobDir(String),
 
@@ -451,12 +452,15 @@ fn space_json(source: &dyn Source, args: &SpaceArgs) -> Result<Value, ToolError>
 }
 
 /// Check `store` with `zoe_convert::verify`. A store with blob records
-/// whose blob directory has no layout file is an error, as for
-/// `zoe verify`.
+/// whose blob directory has no layout file, or is the one of another store,
+/// is an error, as for `zoe verify`.
 fn verify_json(store: &Store) -> Result<Value, ToolError> {
     store.check_blob_dir().map_err(|error| match error {
         ZoeError::MissingBlobDir { path } => {
             ToolError::BlobDir(zoe_convert::missing_blob_dir(&path))
+        }
+        ZoeError::ForeignBlobDir { path } => {
+            ToolError::BlobDir(zoe_convert::foreign_blob_dir(&path))
         }
         error => zoe_loupe::Error::from(error).into(),
     })?;

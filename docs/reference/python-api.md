@@ -50,7 +50,7 @@ A ZODB storage in the directory `path`, in this process. The open creates the di
 | `path` | necessary | The directory of the store. |
 | `read_only` | `False` | Refuse each write with `ReadOnlyError`: `tpc_begin`, `new_oid`, `store`, `deleteObject`, `undo`, `pack`, `restore`, `storeBlob`, `restoreBlob`, `temporaryDirectory`, `lock_intent`, `next()` of a sequence, and each write of the KV namespaces, the text index, the derivations, the outbox and the marks. The open creates nothing: a missing store directory, or a missing parent directory of `blob_dir`, raises `FileNotFoundError`. It takes the exclusive lock of the store, as an open for writes does. |
 | `lock_timeout` | `None`, the default of the store: 10 seconds | The longest time, in seconds, that a vote waits for the lock of an object. A longer wait raises `ConflictError`. |
-| `blob_dir` | `None`, `blobs` in `path` | The directory of the blob files, in ZODB's BushyLayout. The store does not record it, so each open gives the same one. A store with blobs refuses a `blob_dir` without the layout file of its blobs with `StorageError`. A `blob_dir` without a layout file that holds other files, and one that another open store holds, raise `StorageError` and keep their files. A `blob_dir` that is not a directory raises `OSError`, and the open creates nothing. |
+| `blob_dir` | `None`, `blobs` in `path` | The directory of the blob files, in ZODB's BushyLayout. The store does not record it, so each open gives the same one. A store with blobs refuses a `blob_dir` without the layout file of its blobs, and the blob directory of another store, with `StorageError`. A `blob_dir` without a layout file that holds other files, and one that another open store holds, raise `StorageError` and keep their files. A `blob_dir` that is not a directory raises `OSError`, and the open creates nothing. |
 | `pack_gc` | `True` | With `False`, a pack removes old revisions only, as the `pack-gc` of FileStorage does. |
 | `pack_retention` | `0`, no window | The days of the retention window of each pack that the storage runs, an `int`, 0 or more. Above 0, a pack moves the rows that it removes into a window, which `zoe pack --revert` gives back, with the storage closed, until the window closes. No read sees the window. The storage closes each window that is due once a minute. A negative value raises `ValueError`. |
 | `pack_step` | `None`, the default of the store: 100 | The most rows that one step of a pack removes in one write, an `int`, 1 or more (ADR 0066, section 8). A commit waits for at most one step. The close of the retention windows takes the same steps. 0, a negative int and an int that 64 bits do not hold raise `ValueError`. |
@@ -352,6 +352,8 @@ The [resolution log](zope-conf.md#zoe) tells what these two switches do. A line 
 - Each update of a site that asks for a higher mode than another site logs one warning for each such mode. The warnings end when the other site raises its mode or is removed. An import of `zoe.plone:default` on that site raises it, unless a later profile of the site asks for less. An update drops the modes of a site that is gone (ADR 0052, section 6).
 - To set a mode for the whole database, put it in the overrides of a site. A mode that `zoe.policy.install` writes lasts until the next update, which puts the lowest mode of the sites back. When this raises a mode that no site asked for, the update logs a warning with the name and the replaced mode. When a site raised the lowest mode, it logs at INFO.
 
+The mode of tier 1 for a class is the `tier1` of its entry, else `structural-merge-class`, else the `structural_merges` of the policy, else `structural-merges`. A class whose entry has `"blocked": True` never merges in tier 2. A policy that does not read counts as no policy, with one warning for each serial of it. A policy that sets a shadow mode on a store without `resolution-log` gives one warning for that version.
+
 ## `zoe.zodb`
 
 | Name | What it is |
@@ -394,6 +396,39 @@ Test support. It needs the test extra of ZODB, and ZEO for the layers of the ser
 | `ZEO_LAYER`, `ZeoLayer` | A layer in which the test forker of ZEO starts `zoe serve` in place of a ZEO server. |
 | `native_client(address, **kw)` | Open a `zoe.zeo.ClientStorage` with the native client inside. |
 | `NATIVE_LAYER`, `NativeLayer` | A layer in which `ZEO.ClientStorage.ClientStorage` and `<zoeclient>` open the native client. |
+
+## The reasons of the Python path
+
+The backend `catalog` of `zoe.plone` gives a whole search to the stock `Catalog.search` of ZCatalog, the Python path, for one of the reasons below (ADR 0059, section 7). The client decides a reason from the query, before the call. The store decides a reason from the mirror, and its reply gives the reason with a text, `why`, which names indexes, oids and rids, never a value of the query. `zoe_catalog_fallbacks_total` counts the reasons of a server. `ZOE_PLONE_CATALOG_COUNTS` gives the reasons of a process, with both sides.
+
+| Reason | Side | When |
+| --- | --- | --- |
+| `unsupported` | both | The storage does not serve `catalog_query`: a stock ZEO client, `native false`, a test storage, an older server. Also a call that fails with `Unsupported` or another `StorageError`, and a text clause on an encrypted store. |
+| `not_registered` | store | The store has no registration key for the catalog. |
+| `refused` | store | The build refused the catalog, or the query panicked. |
+| `index` | client | An index of the query is of a class that the mirror does not serve, or the query has two text clauses. |
+| `option` | both | An option or a value that the plan does not carry: `usage`; a key that the conversion of the index refuses; `not` alone with the operator `and`; a range or `not` on a `ZoeSecurityIndex`; a bound or a key of `not` that the index does not order; on a path, a `depth` below -1, a negative `navtree_start` with `navtree`, or a level or a depth whose sum passes the ints of 64 bits. |
+| `and_range` | both | A range with the operator `and`. |
+| `sort` | both | A sort on an index that is not a FieldIndex, a DateIndex, a UUIDIndex or the `GopipIndex` alone; `merge=False`; a limit of 0; several sort indexes where ZCatalog iterates the first one, which only the size of the result decides. |
+| `transaction` | none | A reserved name. The client sends the changes of a transaction as the overlay, so nothing gives this reason. |
+| `too_large` | client | The plan and the overlay pass 50,000 msgpack values or 16 MiB. |
+| `plan` | store | The server does not know a key or a clause of the plan: the client is newer. |
+| `date_range_order` | store | A row of the result has no entry in a DateRangeIndex of the query, or the date is out of its range beside other clauses. The answer of ZCatalog then depends on the order of its plan. |
+| `index_unavailable` | store | The mirror refused the index; the `_length` of a UUIDIndex differs from its rows; the order of the folder does not read; or a path search reads `_index_items`: at the level 0, a depth of 0, `navtree` with a depth of 0, and `navtree` with a depth of 1 on an index with `multi_valued`. |
+| `overlay` | both | The client cannot pickle a changed object without a change to it. Or the mirror cannot use the overlay: a record does not decode, the transaction changed the `Catalog` object or the record of an index, a later commit changed the shape of the same tree, or the overlay does not fit in `catalog-memory`. |
+| `not_ready` | store | The mirror builds, or the store is closed. |
+| `dropped` | store | `catalog-memory` dropped the mirror. |
+| `stale` | store | A commit changed a structure that the query reads, and the rebuild did not end. |
+| `outside_window` | store | The snapshot is older than the mirror window, or older than a shadow rebuild of a structure that the query reads. |
+| `lag` | store | The mirror did not reach the snapshot in `catalog-wait`. |
+
+A native answer gives these brains and values:
+
+- The reply holds the rows of the first rids: `b_size` of them, and at most 50,000 cells in all. The brain of one of these rids loads no bucket of the catalog. Each other brain comes from `Catalog.__getitem__`. So does each brain of a search with an overlay, each brain whose row holds a value with no cell (a list, a `datetime`, a set, an instance), and each brain made after the Connection changed an object or moved to another snapshot.
+- Two cells never share a `DateTime`. The process keeps the parsed values of at most 16,384 states of `DateTime`, so an equal cell costs no parse.
+- A search that the hook sorts itself, a sort on the `GopipIndex` over several folders, counts as native, and once more as `client_sort`.
+
+On the Python path, a `ZoeSecurityIndex` resolves the rows of the query, and keeps the values of the two newest snapshots of each index in the process. A Connection with changes does not use these values. A query with `not`, a range or `usage` gets the answer of a `KeywordIndex` with the value of every entry, which is slower.
 
 ## `zoe.plone`
 

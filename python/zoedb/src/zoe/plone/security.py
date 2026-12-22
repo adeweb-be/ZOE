@@ -49,6 +49,7 @@ from Products.ZCatalog.Catalog import Catalog
 from ZODB.POSException import ConflictError, StorageError
 
 import zoe.kv
+from zoe.plone._bases import open_connection, open_storage
 from zoe.plone._sites import candidates, text_of
 
 __all__ = ["ZoeSecurityIndex", "install", "installed", "uninstall"]
@@ -923,7 +924,8 @@ def _restore_all(db):
     unreached = {}
     paths = _sites(db, unreached)
     left = ["/".join(path) for path in paths if not _swap(db, path, restore_index)]
-    left.extend(text_of(place) for place in unreached)
+    # The process does not have a closed database open: its place holds None.
+    left.extend(text_of(place) for place in unreached if place[1] is not None)
     if left:
         raise StorageError(
             f"security index: the stock index is not back in: {', '.join(left)}."
@@ -932,13 +934,13 @@ def _restore_all(db):
 
 
 def _root_db():
-    """The root database of the process: from the event of this module, or
-    from the events of the other backends."""
+    """The open root database of the process: from the event of this module,
+    or from the events of the other backends."""
     from zoe.plone import catalog, indexing
 
     for each in (_root, catalog._root, indexing._root):
         db = each.get("db")
-        if db is not None:
+        if open_storage(db) is not None:
             return db
     return None
 
@@ -994,7 +996,7 @@ def _sites(db, unreached=None):
     from Products.CMFCore.interfaces import ISiteRoot
 
     manager = transaction.TransactionManager()
-    connection = db.open(transaction_manager=manager)
+    connection = open_connection(db, manager)
     try:
         out = []
         app = connection.root()["Application"]
@@ -1017,7 +1019,8 @@ def _sites(db, unreached=None):
 def _writable(jar):
     """Tell if the connection `jar` is on a writable storage with KV
     namespaces."""
-    if jar is None or jar.db().storage.isReadOnly():
+    storage = None if jar is None else open_storage(jar.db())
+    if storage is None or storage.isReadOnly():
         return False
     return zoe.kv._supported(jar)
 
@@ -1040,7 +1043,7 @@ class _Lease:
 
     def _write(self, delete=False):
         manager = transaction.TransactionManager()
-        connection = self._db.open(transaction_manager=manager)
+        connection = open_connection(self._db, manager)
         try:
             manager.begin()
             lease = zoe.kv.Namespace(connection, "ephemeral", self._name)
@@ -1102,7 +1105,7 @@ def _swap(db, path, change):
     from zoe.plone.indexing import _Context
 
     manager = transaction.TransactionManager()
-    connection = db.open(transaction_manager=manager)
+    connection = open_connection(db, manager)
     context = _Context()
     lease = None
     try:
