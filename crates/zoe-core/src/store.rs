@@ -247,7 +247,9 @@ pub struct Options {
     ///
     /// The store does not record this directory: each open must give the
     /// same one. A writer open refuses a store with blob records whose
-    /// blob directory has no layout file, with `MissingBlobDir`.
+    /// blob directory has no layout file, with `MissingBlobDir`, and one
+    /// whose blob directory is the one of another store, with
+    /// `ForeignBlobDir`.
     pub blob_dir: Option<PathBuf>,
     /// The most bytes that the page cache of the database holds: the pages
     /// that reads keep, and the pages that a write buffers before it goes
@@ -1978,12 +1980,17 @@ impl Store {
     /// Fail with `MissingBlobDir` when the store has blob records and its
     /// blob directory has no layout file. Then the blob directory of the
     /// open is not the one of the store: the option is missing or wrong, or
-    /// the directory is not mounted. The call changes nothing.
+    /// the directory is not mounted. Fail with `ForeignBlobDir` when the
+    /// store has blob records and the directory is the one of another
+    /// store. The call changes nothing.
     ///
-    /// A writer open makes this check itself. A read-only open does not, so
-    /// a reader that needs the blob files calls it.
+    /// A writer open makes these checks itself. A read-only open does not,
+    /// so a reader that needs the blob files calls this. On a fork, the call
+    /// checks the blob directory of the overlay.
     pub fn check_blob_dir(&self) -> Result<()> {
-        self.blobs().check_present(&**self.backend)
+        let blobs = self.blobs();
+        blobs.check_present(&**self.backend)?;
+        blobs.check_owner(&**self.backend)
     }
 
     /// Tell if the store holds a blob record. A fork counts the blob

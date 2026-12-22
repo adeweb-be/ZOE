@@ -135,9 +135,10 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
     `blob_dir` is the directory of the blob files, in ZODB's BushyLayout;
     `None` is `path/blobs`. The store does not record it, so each open must
     give the same one. A store with blobs refuses a `blob_dir` without the
-    layout file of its blobs with `StorageError`: the option is missing or
-    wrong, or the directory is not mounted. A `blob_dir` that is not a
-    directory raises `OSError`, and the storage creates nothing.
+    layout file of its blobs, and the blob directory of another store, with
+    `StorageError`: the option is missing or wrong, or the directory is not
+    mounted. A `blob_dir` that is not a directory raises `OSError`, and the
+    storage creates nothing.
 
     `structural_merges` is the mode of the structural merges (tier 1) of
     BTree buckets, sets and `Length`: `"on"` (`None` keeps it), `"shadow"`

@@ -805,6 +805,11 @@ impl Backend for ForkBackend {
         self.overlay.has_blobs()
     }
 
+    /// The blob records of the overlay alone, as in `has_blobs`.
+    fn first_blobs(&self, limit: usize) -> Result<Vec<(Oid, Tid)>> {
+        self.overlay.first_blobs(limit)
+    }
+
     fn last_tid(&self) -> Tid {
         self.overlay.last_tid().max(self.tid)
     }

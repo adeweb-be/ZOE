@@ -72,7 +72,7 @@ pub use report::{ProblemKind, Report};
 pub use to_datafs::to_datafs;
 pub use verify::{
     BlobProblem, CountProblem, Dangling, FrameProblem, IdForm, LogProblem, PickleProblem,
-    Verification, missing_blob_dir, verify, verify_with,
+    Verification, foreign_blob_dir, missing_blob_dir, verify, verify_with,
 };
 
 /// An error that stops a conversion.
