@@ -179,7 +179,7 @@ The catalog of Plone keeps, for each object, who can see it. After a share or a 
 - An add-on that changes the roles or the permissions of the objects below a folder must reindex each object that it changes. A `reindexObjectSecurity` of the folder alone does not reach them.
 - On a stock `<zeoclient>` and on a read-only store, the backend puts no index in.
 
-To go back, call `zoe.plone.security.uninstall()` once, in a script of an instance that has the backend. It puts the stock index back into each catalog and indexes every entry again, in transactions of its own. Then take `security` out of every instance before it restarts: an instance that starts with the backend puts the index in again. Do this before you remove `zoedb`: without the class of the index, the catalog does not load, and every search fails.
+To go back, call `zoe.plone.security.uninstall()` once, in a script of an instance that has the backend. It puts the stock index back into each catalog and indexes every entry again, in transactions of its own. When a record of a site does not load, or an index does not change, it does the other sites, then raises `StorageError` with the names of what is left: repair the store, then call it again in the same process. Then take `security` out of every instance before it restarts: an instance that starts with the backend puts the index in again. Do this before you remove `zoedb`: without the class of the index, the catalog does not load, and every search fails.
 
 ### The scales backend
 
