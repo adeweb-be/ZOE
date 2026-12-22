@@ -352,6 +352,8 @@ The [resolution log](zope-conf.md#zoe) tells what these two switches do. A line 
 - Each update of a site that asks for a higher mode than another site logs one warning for each such mode. The warnings end when the other site raises its mode or is removed. An import of `zoe.plone:default` on that site raises it, unless a later profile of the site asks for less. An update drops the modes of a site that is gone (ADR 0052, section 6).
 - To set a mode for the whole database, put it in the overrides of a site. A mode that `zoe.policy.install` writes lasts until the next update, which puts the lowest mode of the sites back. When this raises a mode that no site asked for, the update logs a warning with the name and the replaced mode. When a site raised the lowest mode, it logs at INFO.
 
+The mode of tier 1 for a class is the `tier1` of its entry, else `structural-merge-class`, else the `structural_merges` of the policy, else `structural-merges`. A class whose entry has `"blocked": True` never merges in tier 2. A policy that does not read counts as no policy, with one warning for each serial of it. A policy that sets a shadow mode on a store without `resolution-log` gives one warning for that version.
+
 ## `zoe.zodb`
 
 | Name | What it is |
