@@ -68,7 +68,8 @@ pub trait Catalogs: Send + Sync + 'static {
     fn kv_get(&self, name: &str, key: &[u8]) -> Result<Option<Vec<u8>>, String>;
 
     /// Return at most `limit` pairs of the durable namespace `name`, in the
-    /// byte order of the keys, from `start` (included).
+    /// byte order of the keys, from `start` (included). A page with large
+    /// values holds fewer pairs, so only an empty page is the end.
     fn kv_scan(&self, name: &str, start: Option<&[u8]>, limit: u64) -> Result<Pairs, String>;
 
     /// Return the generation of the durable namespace `name`: the tid of
@@ -1219,28 +1220,22 @@ impl Call<'_> {
         for name in queue_names(catalog) {
             let mut start: Option<Vec<u8>> = None;
             loop {
-                let batch = self
+                let page = self
                     .catalogs
                     .kv_scan(&name, start.as_deref(), SCAN)
                     .map_err(|why| self.failed("queue", &why, CATALOG_FAILED))?;
-                keys += batch.len();
+                // A page can end before `SCAN` pairs with more keys after it.
+                let Some((last, _)) = page.last() else {
+                    break;
+                };
+                let mut after = last.clone();
+                after.push(0);
+                start = Some(after);
+                keys += page.len();
                 if keys > QUEUE_BOUND {
                     return Err(Fault::from(QUEUE_BEHIND));
                 }
-                let full = batch.len() as u64 == SCAN;
-                for (_, value) in &batch {
-                    if let Some(path) = operation_path(value) {
-                        paths.push(path);
-                    }
-                }
-                match batch.last() {
-                    Some((key, _)) if full => {
-                        let mut after = key.clone();
-                        after.push(0);
-                        start = Some(after);
-                    }
-                    _ => break,
-                }
+                paths.extend(page.iter().filter_map(|(_, value)| operation_path(value)));
             }
         }
         Ok(paths)
@@ -1787,6 +1782,19 @@ mod tests {
             });
         });
         assert_eq!(given, no_row());
+    }
+
+    #[test]
+    fn an_operation_after_a_page_that_ends_early_hides_its_row() {
+        for name in [WAITING, FAILED] {
+            let given = paths(&Site::new(&format!("pages-{name}")), |site| {
+                put(site, name);
+                let mut state = site.state();
+                state.put_before(name);
+                state.publish();
+            });
+            assert_eq!(given, no_row(), "the namespace {name}");
+        }
     }
 
     #[test]

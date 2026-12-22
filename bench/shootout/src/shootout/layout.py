@@ -1,8 +1,8 @@
 """The layouts of the results.
 
-The harness of zodbshootout writes its own tree, which `just bench gate`
-reads: a full run goes to `results/<machine>/<python>/<storage>/<run>.json`,
-and a quick run to the same path under `quick/`.
+The harness of zodbshootout writes its own tree: a full run goes to
+`results/<machine>/<python>/<storage>/<run>.json`, and a quick run to the
+same path under `quick/`.
 
 A checkout of the results repository holds every family (ADR 0054):
 
