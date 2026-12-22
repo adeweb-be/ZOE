@@ -1,35 +1,30 @@
 # zoe-server
 
-The `zoe` command: the binary `zoe`, its subcommands, and the `zoe serve` process, a tokio server that speaks the ZEO 6 msgpack protocol. Specification: "Server mode", the naming table, F8, F14, F25 and F26. ADR 0028 records the decisions of the command.
+The command `zoe`, and the server `zoe serve`, a tokio server that speaks the ZEO 6 msgpack protocol. The library part serves `zoe-py` too, without the server. Specification: "Server mode". ADR 0028 holds the decisions on the command.
+
+The docs of a module hold its mechanics. This file holds the rules that a change can break.
 
 ## Layout
 
-- `src/main.rs`: the binary `zoe`. It only calls `cli::main` and exits with its code.
-- `src/cli/`: `zoe_server::cli`, the command line. `mod.rs` parses and runs, `convert.rs` holds `zoe convert`, `pack.rs` holds `zoe pack`, `verify.rs` holds `zoe verify` and its `--backup`, `backup.rs` holds `zoe backup`, `restore.rs` holds `zoe restore`, `migrate.rs` holds `zoe migrate`, `rename_class.rs` holds `zoe rename-class`, `fork.rs` holds `zoe fork`, which calls `Store::create_fork_with` with the key of an encrypted base and prints the fork tid, `rekey.rs` holds `zoe rekey`, which calls `Store::rekey`, `catalog.rs` holds `zoe catalog rebuild-text`, which calls `zoe_catalog::text::rebuild` (with the feature `text` in every build, so the console script has it too), and `zoe catalog rebuild-vectors`, which calls `zoe_vectors::rebuild` with the provider of its `embed-*` options, or with `--index-only` the backend of its `vector-*` options; it takes the options of `serve.rs` (`EmbedArgs`, `VectorArgs`), and the backend `qdrant` only in a build with the feature `serve`.
-- `src/cli/replay.rs`: `zoe replay` (ADR 0068). It reads a record of the conflict log, or a committed transaction, makes a fork with `Store::create_fork_with`, stores the transaction on the fork, votes with `vote_resolving` and aborts. `PythonResolver` is the vote of `--python`: `cli::main_with` takes one, the console script gives `zoe-py`'s, and `cli::main`, the binary, gives none, so `--python` fails with 1 there.
-- `src/conflicts.rs`: `zoe_server::conflicts`, the conflict log (ADR 0068, sections 3 and 6): `ConflictLog`, the snapshot of a vote, the line of a record, its id and its read. It compiles without the feature `serve`, so `zoe-py` writes the same records as `zoe serve`, and `zoe replay` reads them in every build.
-- `src/extension.rs`: the transaction extension, a pickle in the store and a msgpack map on the wire, on the opcodes of `zoe_pickle::opcode`. It compiles without the feature `serve`, because `zoe replay` reads the read set from it in every build.
-- `src/cli/scrub.rs`: `zoe scrub`. It opens the store with `verify::open_checked`, as `zoe verify` does, and runs `Store::scrub`. `open_checked` opens with `Options::damaged_headers`, so a header of a retention window that does not read is a fault of the scrub and a finding of `zoe verify`, not a store that no tool opens (ADR 0066, amendment of ZOE-379).
-- `src/cli/export.rs`: `zoe export --parquet`. It opens the store with Loupe's `Folder::open` and calls `zoe_convert::export_parquet`. Without the feature `parquet` it fails with 1 and names the `zoe` binary. The feature `parquet` is on by default, and `zoe-py` turns it off, so the extension never links the Parquet writer.
-- `src/cli/feed.rs`: `zoe feed`, on the blocking client `zoe_client::admin`. With `--consumer`, it starts after the position of a named consumer of the feed, and acknowledges the tid of its last printed line on a connection of its own: the first line at once, then at most once a second (`ACK_EVERY`), and at the end of each stream, before it connects again. A reply 400, 403, 404 or 410 (`is_final`), to the request of the feed or to an acknowledgement, ends it with 1 and the message of the reply; another failure gives a new connect after a wait. The first connect that fails after the start or after a stream writes its reason to stderr as one line, the next tries write none, and the stream that then starts writes one line (`Notes`). An acknowledgement waits at most `HEAD_WAIT` (10 s) for its reply, and `ACK_EVERY` counts from its end, so a port that never replies does not stop the lines. Without the feature `serve` it fails with 1 and names the `zoe` binary.
-- `src/cli/admin.rs`: `zoe admin drain`, `resume`, `subscribe`, `acknowledge`, `unsubscribe`, `consumers`, `clients` and `locks`, on the blocking client `zoe_client::admin`. It shares `--admin` with `feed.rs`. `client::send` takes the wait for the reply: none for `zoe admin`, because a drain replies when the storage is quiet. It prints the JSON reply on stdout, and fails with 1 on another status than 200. Without the feature `serve` it fails with 1 and names the `zoe` binary.
-- `src/cli/serve.rs`: `zoe serve`. Without the feature `serve` it fails with 1 and names the `zoe` binary.
-- `src/cli/config.rs`: the TOML configuration file of `zoe serve`. It compiles only with the feature `serve`, so the extension never links the TOML parser.
-- `src/cli/mcp.rs`: `zoe mcp`, on a store folder (`--path`) or on a storage of a running server (`--server`, `--storage` and the TLS options `--tls-cert`, `--tls-key` and `--tls-ca`), never both. It calls `zoe-mcp`. With `--admin` (`ZOE_ADMIN`, the twin of `zoe feed` and `zoe admin`), which needs `--server`, it gives the tail resource of the storage: `src/cli/tail.rs` holds `Follower`, a thread that reads `GET /feed` of the admin port through the client of `feed.rs` (`feed::client::stream`), keeps the newest `zoe_mcp::TAIL_LINES` lines and moves a `watch` after each line. Its first fill reads the last published tid from the header `Zoe-Last-Tid` of a stream after the largest tid, then streams after windows of tids before it that double, until a window gives 100 lines or starts at 0; a 410 starts at 0. It then follows the stream of the last window, and connects again after the tid of its last line, after a wait that doubles from 1 s up to 30 s. A read before the first fill waits for it, at most 20 s, and gives the message of a reply 400, 403, 404 or 410. The options of a server conflict with `--path`, because clap drops the requirement of `--server` while `--path` is present. `ZOE_STORAGE`, `ZOE_TLS_CERT` and `ZOE_TLS_KEY` are twins of `zoe serve` too, with another meaning there. `--principal` (`ZOE_PRINCIPAL`), which needs `--server` and conflicts with `--path`, and its flags `--principal-inactive` and `--principal-history`, which need it, give the principal of the session (ADR 0074): `mcp::principal` checks the tokens with `zoe_mcp::Principal::parse` under the feature `serve`, so a bad list is a usage error. A session with a principal gives no tail, also with `--admin`. Without the feature `serve` it fails with 1 and names the `zoe` binary.
-- `src/qdrant/`: the backend `qdrant` of the vector indexes (ADR 0073, section 5). `mod.rs`: `QdrantKeys`, the keys `qdrant-url`, `qdrant-api-key-file` and `qdrant-prefix`, their syntax, their check for a backend and the read of the API key; it compiles in every build. `backend.rs`, with the feature `serve` only: `Client`, the gRPC client of Qdrant on the runtime of the server, and `Qdrant`, the index of one catalog, text index and model in its collection, which implements `VectorIndex` and `zoe_vectors::index::External`. The extension module links neither qdrant-client nor tonic.
-- `src/serve/`: `zoe_server::serve::{Server, ServeOptions, StorageOptions}`, the server as a library. The binary and the Rust tests run it. `mod.rs` holds `Server`, its start and its stop, `options.rs` the settings and their defaults, `listener.rs` the ZEO port: its socket, the accept loop, the TLS handshake and the count of the tasks (`Tasks`, `spawn_counted`). `mcp.rs` holds the MCP listener of `--mcp-listen`: the check of its address, its accept loop with the bound of the connections and the TLS handshake of the shared `Tls`, `Counts`, the `zoe_mcp::Observer` that counts the sessions, the calls and the refusals in the `Metrics` of the storages, and `Hosted`, the `zoe_mcp::Catalogs` of a storage: the mirrors of its hub (`Mirrors::answer_read`, the reply of `zoe_catalog::encode_reply`), `Store::text_before`, `Store::kv_get`, `Store::kv_scan` and `Store::kv_generation`, through the weak reference of `Exported`. `mask.rs` blocks and unblocks SIGTERM and SIGINT around the install of their handlers.
-- `src/defaults.rs`: the defaults that `zoe serve` and the command line share: the queue sizes, the shutdown and idle timeouts, and the defaults of a store. It compiles without the feature `serve`, so `cli/serve.rs` takes its defaults from it (`default_value_t`, `default_value`) and never copies them.
-- `src/settings.rs`: `StoreSettings`, the settings of a store that the core reads. `set` reads the text of a key: the parser and the range of each key stand there only. The options of `zoe serve` read them through `cli::serve::store_key`, and a `[storages.NAME]` table through `cli::config::storage`, which takes the keys of `TABLE_KEYS`. `ServeOptions` and `StorageOptions` hold one `StoreSettings` each, with a setter only for the keys that the Rust tests give (`lock_timeout`, `pack_gc`, `outbox_max_age`), and `StoreSettings::options` gives the `Options` of the core from the two: the value of the storage wins, `pack-gc` is true only when both say so, and the quota is the one of the storage. The module compiles without the feature `serve`.
-- `src/admin.rs`: the admin port, a small HTTP/1.1 server with `/healthz`, `/readyz`, `/metrics`, `/feed` and the admin calls `POST /admin/drain`, `POST /admin/resume`, and the calls of the named consumers of the feed (ADR 0064, section 5): `POST /admin/subscribe`, `POST /admin/acknowledge`, `POST /admin/unsubscribe` and `GET /admin/consumers`, and the reads of the table of the clients of a storage, `GET /admin/clients` and `GET /admin/locks` (ADR 0062, amendment of ZOE-357). `route` sends `/feed` to `feed::request`, each path under `/admin/` to `call`, and each other path to `respond`, which gives the reply of a probe: a new probe is one arm of `respond`, and a call of ADR 0062, section 12, one arm of `call` and one of `run`. `Calls` holds what the calls act on: the `Exported` of each storage, the read pool and the default timeout of a drain. A call of the consumers names one storage; its write runs on a blocking thread of the runtime, never on the read pool, because it waits for the writer of the store, and the list runs on the read pool. A read of the table of the clients runs on a blocking thread of the runtime too (`table`), never on the read pool, so the test hook of the feature `sim` (`table_hook`, re-exported at the root of the crate) can hold it in the middle of its walk. `serve` is the accept loop on tokio, and `connection` serves one connection on any stream of bytes and any `Runtime`. It compiles only with the feature `serve`.
-- `src/feed/`: the feed (ADR 0062). `mod.rs` holds `Feeds` (the storages, the read pool, the stop and the bound of the streams), the parse of a request (`request`), the start rule of a `from` before the pack watermark (`check_start`), the start after the position of a named consumer (`consumer`, in the place of `from`: 404 `unknown_consumer`, 410 `consumer_dropped`), the slices (`read_slice`) and a stream (`serve`, `Follow`). `message.rs` writes the JSON line of a transaction. `tail.rs` holds `Tails`, the `zoe_mcp::Tail` of the MCP listener: the newest `zoe_mcp::TAIL_LINES` lines up to the published tid of the hub, and the `watch` of the hub. A read takes the rows of the newest transactions after the last pack with `Store::undo_log`, newest first, then reads them with `Store::iterator`, so it costs the size of the tail. When the store has fewer transactions after its last pack, it reads with `Store::iterator` in windows of tids that double. It compiles only with the feature `serve`.
-- `src/protocol/`: the frames, the messages, the table of the methods (`method.rs`), the negotiation of the ZOE extensions (`negotiation.rs`), the stores that the server serves (`storage.rs`: `NamedStorage`, `Storages`, `Queues`), the session of a connection (`session/`: `session.rs` the calls that run on many threads, `transaction.rs` the calls of the transaction, `vote.rs` the vote, `conflicts.rs` the notes of a transaction for the conflict log, `fault.rs` the exceptions, `maintenance.rs` the maintenance mode of a storage, `outbox.rs` the calls of the extension `outbox` on a consumer, `args.rs` the readers of the arguments, `tests/` its tests by topic), the concurrent calls of a connection and the read pool (`pipeline.rs`), the compression pool of the staged pickles (`compress.rs`), the iterators of a connection (`iteration.rs`), the blob streaming (`blob.rs`), the status of a storage, the times of the protocol, the invalidations of a storage (`invalidation.rs`) and the two queues of each connection (`sending.rs`) and the metrics of each storage with their text format (`metrics.rs`), the catalog mirrors of each store, the call `catalog_query` and the metrics of the catalog (`catalog.rs`), the read of the send queue of a socket (`send_queue.rs`), and the progress of the bytes that go out to a client (`progress.rs`). The bytes and the names that the server shares with `zoe-client` come from `zoe-wire` (ADR 0055): the frame length, the heads of a msgpack bin and array, the constants of the protocol, the class names of the exceptions, the names of the extensions, and `p64` and `u64_of`. It compiles only with the feature `serve`.
-- `src/serve/failures.rs`: `AcceptFailures`, the wait and the bounded log line after an accept that fails, which the accept loops of `listener.rs`, `mcp.rs` and `src/admin.rs` share, and `Sparse`, a log line at most once in 5 seconds with the count of its events. `src/protocol/newcomer.rs`: `Newcomers` and `Newcomer`, the bounds of the connections that did not register. `src/cli/descriptors.rs`: the raise of the soft limit of open files, which only the command calls, never `Server::start`: a library must not change a limit of its process.
-- `src/telemetry.rs`: the traces: the span of a call (`request`), the OTLP exporter that `ZOE_OTLP_ENDPOINT` starts (`Telemetry`), the processor that gives each span `zoe.storage`, and the filters of the log lines and of the traces. It compiles only with the feature `serve`.
-- `src/tls.rs`: `TlsOptions` (re-exported by `serve`) and `Tls`, the TLS of the ZEO port: it reads the PEM files and runs the handshake of a connection. The PEM loader, `Pinned` and the DER reader are in `zoe_wire::tls` (ADR 0055). It compiles only with the feature `serve`.
-- `src/runtime.rs`: the trait `Runtime` (spawn, spawn_blocking, sleep, now), `Tokio`, its implementation for production, `block_on`, the wait of a blocking thread for a channel, and `Counting`, a runtime of the tests that counts the handoffs of a connection. It compiles only with the feature `serve`.
-- `src/sim/`: `zoe_server::sim`, the deterministic simulator (N18). `mod.rs` holds the API (`Simulation`, `Faults`, `Report`) and the driver, `world.rs` the shared state, the timers and the baton of the threads, `net.rs` the simulated network, `disk.rs` the clock, the waiter and the disk of the store, `server.rs` the runtime of the simulation and the accept of a connection, `client.rs` the clients on `zoe-client`, `pool.rs` the clients on `zoe_client::Pool` and the checks of their deliveries, `tree.rs` the BTree of the split writers and its check, `feed.rs` the consumer of the feed (`Simulation::feed`), `drain.rs` the actor of a drain (`Simulation::drain`), `rng.rs` the seeded numbers. It compiles only with the feature `sim`.
-- `src/protocol/fuzz.rs`: `zoe_server::fuzz`, the entry of the fuzz targets. It reads bytes as the server reads the bytes of a client. It compiles with the feature `fuzz`, and in the unit tests, so `just check` and `just test` cover it.
-- `fuzz/`: the cargo-fuzz targets `frame`, `handshake`, `merge` (tier 1 of the conflict resolution, `zoe_core::merge::tier1`), `fields` and `plan` (the decoders of the plan and of the overlay of a `catalog_query`), and their seeds in `fuzz/corpus/`: `fuzz/corpus/generate.py` writes those of `frame` and `handshake` from the wire traces, `fuzz/corpus/generate_merge.py` those of `merge` with ZODB, and `fuzz/corpus/generate_plan.py` those of `plan` with msgpack: a plan, then for the seeds `overlay*` an overlay. It is a workspace of its own with its own `Cargo.lock`. `just check` checks its format and type-checks its targets with its lock as it is. The target `handshake` keeps a `Server` in a static, so `Server` must stay `Sync`: `tests/server_sync.rs` fails to compile otherwise. `just fuzz` builds and runs the targets.
+In `crates/zoe-server/src/`. The parts marked (s) compile only with the feature `serve`.
+
+- `main.rs`: the binary. `cli/`: the command line, with a file for each subcommand. `cli/mod.rs` holds the parse, the exit codes, the key options and the read-only opens. `cli/config.rs` (s) reads the file of `zoe serve`, `cli/tail.rs` (s) follows the feed for `zoe mcp`, and `cli/descriptors.rs` (s) raises the limit of open files.
+- `settings.rs`: the settings of a store. `defaults.rs`: the default values that the command and the server share.
+- `serve/` (s): the server as a library. `mod.rs` holds `Server`, its start and its stop, `options.rs` its settings, `listener.rs` the ZEO port, `mcp.rs` the MCP listener, `mask.rs` the block of the stop signals, `failures.rs` the pause after a failed accept.
+- `protocol/` (s): the protocol.
+  - The bytes: `frame.rs`, `message.rs`, `method.rs` (the table of the methods), `negotiation.rs` (the extensions), `fuzz.rs` (the entry of the fuzz targets).
+  - A connection: `pipeline.rs` (the lanes and the end of the calls), `sending.rs`, `send_queue.rs`, `progress.rs`, `newcomer.rs`, `blob.rs`, `iteration.rs`, `compress.rs`.
+  - `session/`: the calls. `session.rs` holds those that run on many threads, `transaction.rs` those of the transaction, `vote.rs` the vote, `maintenance.rs` the drain, `fault.rs` the exceptions, `outbox.rs` and `derivations.rs` the calls of these extensions, `conflicts.rs` the notes for the conflict log.
+  - A storage: `storage.rs`, `invalidation.rs` (the hub), `status.rs`, `metrics.rs`, `catalog.rs` (the mirrors), `sweep.rs`, `scrub.rs`, `clock.rs`, `resolution.rs` (the resolution log).
+- `admin.rs` (s): the admin port. `feed/` (s): the change feed.
+- `conflicts.rs`: the conflict log. `extension.rs`: the extension of a transaction, on the wire and in the store.
+- `qdrant/`: the backend `qdrant` of the vector indexes. Only its settings compile without `serve`.
+- `runtime.rs` (s): the trait `Runtime`. `telemetry.rs` (s): the traces. `tls.rs` (s): the TLS of the ZEO port.
+- `sim/`: the simulator, with the feature `sim`.
+
+`fuzz/` holds the fuzz targets. It is a workspace of its own. `tests/common/` starts the servers and opens the stores of the tests.
+
+## Invariants
 
 ### The command
 
@@ -55,13 +50,6 @@ The `zoe` command: the binary `zoe`, its subcommands, and the `zoe serve` proces
 - The two guards of `zoe convert --to-data-fs` run before the conversion, so a refusal writes nothing. The guard of the classes of `zoe.plone` has no exception: a client without `zoedb` loads such a record as a broken object.
 - A new persistent class of `zoe.plone` joins a table of `test_zoe_convert_plone_classes.py`. It also gets an entry in `WAYS_BACK` when `zoe.plone:uninstall` does not give its stock value back.
 - A command takes the time of day from its `Clock`, so a test gives its own.
-
-### Lists that must stay equal: the command
-
-- The options and their twins, and their rows in `docs/reference/cli.md` and `environment.md`. `test_reference.py` compares them.
-- `REGISTRY_PREFIX`, `MARKER` and `MARKER_LAYOUT` of `cli/convert.rs`, and `PREFIX`, `MARKER` and `LAYOUT` of `zoe.plone.registry_rows`. With another prefix or key, the guard finds no moved registry, and the `Data.fs` loses its records.
-
-## Invariants of the server
 
 ### The runtime and its threads
 
@@ -115,20 +103,6 @@ The `zoe` command: the binary `zoe`, its subcommands, and the `zoe serve` proces
 - Work for a session runs inside `Session::span`, also the drop of its transaction. The span names the client and the storage.
 - No log line and no span attribute holds pickle bytes, a user or a description.
 - The core names no storage and no OpenTelemetry type. The context of the span `request` gives `zoe.storage` to the spans inside it.
-
-### Lists that must stay equal: runtime and connection
-
-- The lane of a method in `METHODS`, and the `dispatch` with its arm: of `Transaction` for the lane `Transaction`, else of `Session`.
-- `INTERFACES`, and the `__iro__` of `zoe.Storage`.
-- The keys of `Status::items`, and those of ZEO 6's server, in its order.
-
-### Known limits: runtime and connection
-
-- Nothing bounds the memory of many connections together.
-- The reader reads nothing while it waits for a slot. So when 4 downloads, packs or writes wait for a place and one more call arrived, the server sees late that the client is gone.
-- With `--idle-timeout 0`, clients that read nothing keep the places of the downloads, and the next downloads wait.
-
-- `--lock-warn` (`ZOE_LOCK_WARN`) and `--transaction-warn` (`ZOE_TRANSACTION_WARN`) are `lock-warn` and `transaction-warn` of the core, in whole seconds with the syntax of `--lock-timeout` (`StoreSettings::lock_warn`, `StoreSettings::transaction_warn`). Without them, or with 0, the core logs no lock and no transaction, and `zoe_long_locks_total` and `zoe_slow_transactions_total` stay at 0.
 
 ### The start of `zoe serve`
 
@@ -194,28 +168,6 @@ The `zoe` command: the binary `zoe`, its subcommands, and the `zoe serve` proces
 
 - Both hold a store only during a round or a walk. They check the stop between two steps, and start no walk after it.
 - A walk of the scrub runs on its own thread, never on the read pool or the blocking pool. Its log lines hold no payload.
-
-### Lists that must stay equal: options, admin port, hub and extensions
-
-- A metric: `metrics::render` or `catalog::render`, and the table of `docs/reference/metrics.md`.
-- A call of the admin port: `admin::call`, `cli/admin.rs`, and "The admin calls" of `docs/reference/protocol.md`.
-- An extension: `SERVED`, and "Extensions" of `docs/reference/protocol.md`.
-- The check of the MCP address: `mcp::check` and `cli/serve.rs`.
-- The cap of a call with a plan, `_CAP_VALUES` and `_CAP_BYTES` of `zoe.plone`, stays below `message::MAX_VALUES` and the default of `--max-frame-size`. A longer frame closes the connection.
-
-### Known limits: options, admin port, hub and extensions
-
-- 64 connections that send nothing hold the probes for up to 2 seconds. An admin call holds its place until its reply.
-- After its timeout, a drain closes the connections, then waits without a bound for the calls that run in them.
-- A panic inside `finish_after`, after its batch is durable, gives no tid. The hub then publishes no later commit of that store until a restart.
-
-### Tests: options, admin port, hub and extensions
-
-- A request to the admin port on a loopback address sends `Host: zoe`, a loopback name or no `Host`. Another name gets 403.
-- `admin::table_hook` stops a read of the table of the clients in its middle. Use it, not a sleep.
-- Give a new form of a plan, a clause or a filter to `fuzz::read_plan`.
-
-- A read-only storage refuses a transaction with `ReadOnlyError`, at the vote.
 
 ### TLS and the read-only clients
 
@@ -285,21 +237,32 @@ The `zoe` command: the binary `zoe`, its subcommands, and the `zoe serve` proces
 - Check each hit of Qdrant against the prefilter at the tid of the query, before the ranking, in each way of `search_way`. The labels in Qdrant can be old or absent, so its filter alone shows a client what it must not read. An error of Qdrant gives `unavailable`, never an unchecked result.
 - `Client::run` of Qdrant blocks its thread: never call it on a worker of the runtime.
 
-### Lists that must stay equal: transactions, blobs and stop
+## Lists that must stay equal
 
+- The options and their twins, and their rows in `docs/reference/cli.md` and `environment.md`. `test_reference.py` compares them.
+- `REGISTRY_PREFIX`, `MARKER` and `MARKER_LAYOUT` of `cli/convert.rs`, and `PREFIX`, `MARKER` and `LAYOUT` of `zoe.plone.registry_rows`. With another prefix or key, the guard finds no moved registry, and the `Data.fs` loses its records.
+- The lane of a method in `METHODS`, and the `dispatch` with its arm: of `Transaction` for the lane `Transaction`, else of `Session`.
+- `INTERFACES`, and the `__iro__` of `zoe.Storage`.
+- The keys of `Status::items`, and those of ZEO 6's server, in its order.
+- A metric: `metrics::render` or `catalog::render`, and the table of `docs/reference/metrics.md`.
+- A call of the admin port: `admin::call`, `cli/admin.rs`, and "The admin calls" of `docs/reference/protocol.md`.
+- An extension: `SERVED`, and "Extensions" of `docs/reference/protocol.md`.
+- The check of the MCP address: `mcp::check` and `cli/serve.rs`.
+- The cap of a call with a plan, `_CAP_VALUES` and `_CAP_BYTES` of `zoe.plone`, stays below `message::MAX_VALUES` and the default of `--max-frame-size`. A longer frame closes the connection.
 - The causes of an end, their bounds and what a dead host keeps: the code and "The end of a connection" of `docs/reference/protocol.md`.
 - The keys of a conflict record: `conflicts.rs`, `cli/replay.rs` and section 3 of ADR 0068.
 
-### Known limits: transactions, blobs and stop
+## Known limits
 
+- Nothing bounds the memory of many connections together.
+- The reader reads nothing while it waits for a slot. So when 4 downloads, packs or writes wait for a place and one more call arrived, the server sees late that the client is gone.
+- With `--idle-timeout 0`, clients that read nothing keep the places of the downloads, and the next downloads wait.
+- 64 connections that send nothing hold the probes for up to 2 seconds. An admin call holds its place until its reply.
+- After its timeout, a drain closes the connections, then waits without a bound for the calls that run in them.
+- A panic inside `finish_after`, after its batch is durable, gives no tid. The hub then publishes no later commit of that store until a restart.
 - A stop during the mark of a pack can pass `--shutdown-timeout`. The store then does not close cleanly, but loses nothing.
 - Without a socket, or when its send queue does not read, `linger` ends after 500 ms. A later byte can then reset the connection.
 - A client of a shared blob directory has the trust of the server: it can put a link in the place of its file after the check.
-
-### Tests: transactions, blobs and stop
-
-- Past `newcomer::MOST` silent connections, the server closes the oldest: a test with more registers them.
-- `BETWEEN_BLOB_READS` runs between the check and the stream of a blob, and `Server::stop_times` gives the times of a stop. Use them, not a sleep.
 
 ## Tests
 
@@ -317,3 +280,8 @@ The `zoe` command: the binary `zoe`, its subcommands, and the `zoe serve` proces
 - `just crash RUNS SEED` repeats the kill times, not the order of the threads. So a green repeat proves no correction.
 - `just fuzz` leaves the input of a crash in `target/fuzz/artifacts/<target>/`. To repeat it, run the binary of the target on that file. `ZOE_FUZZ_SEED` repeats a run of `fuzz_smoke.rs`.
 - The targets of `fuzz/Cargo.toml` and the default of the recipe `fuzz` stay equal: a target that the recipe does not name never runs.
+- A request to the admin port on a loopback address sends `Host: zoe`, a loopback name or no `Host`. Another name gets 403.
+- `admin::table_hook` stops a read of the table of the clients in its middle. Use it, not a sleep.
+- Give a new form of a plan, a clause or a filter to `fuzz::read_plan`.
+- Past `newcomer::MOST` silent connections, the server closes the oldest: a test with more registers them.
+- `BETWEEN_BLOB_READS` runs between the check and the stream of a blob, and `Server::stop_times` gives the times of a stop. Use them, not a sleep.
