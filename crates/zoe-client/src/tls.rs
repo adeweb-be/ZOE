@@ -318,7 +318,8 @@ impl ServerCertVerifier for ServerCa {
 /// Check that the pinned certificate `cert` is valid for `name`: by its
 /// subjectAltName, as webpki checks it. A certificate without a
 /// subjectAltName is valid for a DNS name that is one of its common names,
-/// without regard to case, as OpenSSL checks it.
+/// without regard to case, as OpenSSL checks it. A wildcard in a common name
+/// matches nothing.
 fn check_name(
     cert: &CertificateDer<'_>,
     parts: &Parts,

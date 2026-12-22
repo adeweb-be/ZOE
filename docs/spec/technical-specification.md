@@ -1044,7 +1044,7 @@ Async code uses persistent objects safely in one way: `await conn.aprefetch(oids
 
 Plone never calls `Connection.prefetch`, so the native client (F28) prefetches by itself. After each load that the server serves, it loads in the background the objects of the same database that the record refers to and that its cache does not hold. So a walk of a folder waits about once, not once for each child.
 
-It goes one level deep: a record that a prefetch brought starts none. It loads at most 256 objects for one record, enough for a node of a BTree, and scans no record of more than 16 KiB. What a `Connection` reads does not change. [`prefetch-references`](../reference/zope-conf.md#zoeclient) turns it off. `crates/zoe-client/CLAUDE.md` gives the rules; the workload `traverse` of B7 measures it.
+It goes one level deep: a record that a prefetch brought starts none. It loads at most 256 objects for one record, enough for a node of a BTree, and scans no record of more than 16 KiB. What a `Connection` reads does not change. [`prefetch-references`](../reference/zope-conf.md#zoeclient) turns it off. `crates/zoe-client/src/pool/references.rs` gives the rules; the workload `traverse` of B7 measures it.
 
 ### Transaction managers
 

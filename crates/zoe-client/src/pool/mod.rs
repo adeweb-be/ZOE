@@ -45,10 +45,11 @@
 //! tid to the cache before the consumer or the finish gets it: a tid of
 //! another client ends the current entry of each of its oids, and a tid of
 //! the pool also adds the data of its commit. A load stores its reply with
-//! the position of the connection that carried it. The close drops every
-//! entry, and the cache stores nothing more. So does a lost or lagged
-//! listener, unless the pool connects again: then the cache stays, and the
-//! verification keeps it, ends some of its entries, or drops them all.
+//! the position of the connection that carried it. After the close, the
+//! cache serves and stores nothing: a cache in memory drops every entry, and
+//! a cache file keeps them. A lost or lagged listener disables the cache
+//! too, unless the pool connects again: then the cache stays, and the
+//! verification keeps it, drops some of its entries, or drops them all.
 //!
 //! A pool with a cache can also prefetch the references of each record
 //! that a load fetches from the server (`set_prefetch_references`).
@@ -102,7 +103,9 @@ pub type Open = Arc<dyn Fn(bool) -> BoxFuture<Result<(Client, Connect), Error>> 
 /// entry of the cache, with the reason: empty when the server does not
 /// keep the commits after the cache, else the error of `getInvalidations`.
 /// The pool drops the entries when its future ends. So the caller sees the
-/// entries before the drop, as the `StaleCache` event of ZEO does.
+/// entries before the drop, as the `StaleCache` event of ZEO does. A cache
+/// file that is ahead of the server, whose last commit the server does not
+/// hold, or for which that check fails drops without this call.
 pub type Dropping = Arc<dyn Fn(String) -> BoxFuture<()> + Send + Sync>;
 
 /// The time between two attempts after the pool refused a server, as the
@@ -120,7 +123,8 @@ pub struct Reconnect {
     pub refused_poll: Duration,
     /// On a read-only server, try a writable server every `poll`.
     pub upgrade: bool,
-    /// Called before a verification drops every entry of the cache.
+    /// Called before a verification drops every entry of the cache (see
+    /// `Dropping`).
     pub dropping: Option<Dropping>,
 }
 
@@ -247,7 +251,8 @@ struct Shared {
     /// record.
     references: AtomicBool,
     /// The connections of the server. A load picks one of them. The lock is
-    /// held only to pick or to change one. A writer takes `state` first.
+    /// held only to pick or to change one. A writer that changes the
+    /// listener or adds a connection takes `state` first.
     server: RwLock<Server>,
     next_load: AtomicUsize,
     /// The loads in flight, by oid and tid. The lock is held only to add

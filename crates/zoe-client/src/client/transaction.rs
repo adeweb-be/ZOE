@@ -281,8 +281,8 @@ impl Transaction {
     /// keeps it: `keepRevision`, without a reply (ADR 0066, section 7).
     /// `None` as `tid` names the record that the transaction writes for
     /// `oid`. The server reports an error of the mark at the vote: a
-    /// revision that is not there fails it with `Error::NotFound`. It needs
-    /// the extension `marks`: without it, it fails with
+    /// revision that is not there fails it with the `POSKeyError` of the
+    /// server. It needs the extension `marks`: without it, it fails with
     /// `Error::Unsupported` and sends nothing. After a failed vote, it fails
     /// with `Error::Invalid` and sends nothing.
     pub async fn keep_revision(
