@@ -103,7 +103,7 @@ The Python of the command needs the `zoedb` wheel. The wheel has no server, so `
 | `--max-record-size BYTES`, `--max-transaction-size BYTES`, `--max-blob-size BYTES` | refuse a record, a transaction or a blob over this size, such as `16MB`: the vote fails with `StorageError`, which names the key. No limit by default |
 | `--staging-memory BYTES` | change how many bytes of pickles one transaction keeps in memory before a spill file, 16 MiB by default |
 | `--quota BYTES` | refuse the votes that store into the store of `--path` while it holds this many bytes or more, such as `50GB`; see [Quotas](#quotas). No quota by default |
-| `--shutdown-timeout SECONDS` | change the longest time of a stop, 30 seconds by default |
+| `--shutdown-timeout SECONDS` | change the longest wait of a stop for the calls and the connections, 30 seconds by default; the stores close after it |
 
 A boolean option alone means `true`. To give `false`, write it with `=`: `--pack-gc=false`. `--pack-gc false` is a usage error, and the command exits with 2.
 
@@ -201,6 +201,6 @@ SIGTERM and SIGINT stop the server. At a stop, the server:
 3. aborts the other transactions;
 4. closes the connections and the stores.
 
-The stop takes at most `--shutdown-timeout`, 30 seconds by default, and the command exits with 0. Give your supervisor a longer wait before it sends SIGKILL: the units of [Deploy on a host](deploy-host.md) wait 45 seconds.
+`--shutdown-timeout`, 30 seconds by default, bounds the wait for the calls and the connections, not the close of the stores after it. The command exits with 0. Give your supervisor a longer wait before it sends SIGKILL: the units of [Deploy on a host](deploy-host.md) wait 45 seconds.
 
 A SIGKILL loses no commit that a client saw complete: `tpc_finish` replies only after the commit is durable. The next start repairs the database file, and takes longer on a large store.

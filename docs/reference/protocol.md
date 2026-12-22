@@ -175,7 +175,7 @@ Zoe-Last-Tid: 0x03f1a2b3c4d5e6f7
 ### The message
 
 ```json
-{"tid":"0x03f1a2b3c4d5e6f7","user":"admin","description":"/site/front-page","extension":{"zoe.request_method":"POST"},"objects":[["0x00","persistent.mapping.PersistentMapping"],["0x1f",null]]}
+{"tid":"0x03f1a2b3c4d5e6f7","user":"admin","description":"/site/front-page","extension":{"zoe.request_method":"GET"},"objects":[["0x00","persistent.mapping.PersistentMapping"],["0x1f",null]]}
 ```
 
 | Key | Value |
