@@ -194,7 +194,7 @@ Serve stores with the ZEO 6 msgpack protocol until SIGTERM or SIGINT, each store
 | `--posting-dicts MODE` | `ZOE_POSTING_DICTS` | `off` | The mode of the posting-dict rule and the first-key rule of ADR 0042. A shadow mode needs `--resolution-log`. |
 | `--resolution-log FILE` | `ZOE_RESOLUTION_LOG` | none: no line | A file of JSON lines, one for each result of tier 1. The lines hold users, descriptions and keys of merged buckets, so the server creates the file with the mode 0600. A file that exists keeps its mode. The server opens it in append mode at its start, and never syncs it. |
 | `--conflict-log FILE` | `ZOE_CONFLICT_LOG` | none: no record | The conflict log: a file of JSON lines, one record for each conflict of a vote of every storage, with the staged pickles, the serials, the results of the tiers and the read set of the transaction (ADR 0068). [`zoe replay`](#zoe-replay) raises a recorded conflict again on a fork. A record holds pickles, so the file has the rights of the store: the server creates it with the mode 0600, opens it in append mode at its start, and never syncs it. An encrypted store refuses it with a usage error. |
-| `--conflict-log-size BYTES` | `ZOE_CONFLICT_LOG_SIZE` | `1GB` | The bound of the length of the conflict log, with the units of `--cache-size`, 1 or more. The server writes no record that would pass it, and logs one WARN line the first time that a record does not fit. |
+| `--conflict-log-size BYTES` | `ZOE_CONFLICT_LOG_SIZE` | `1GB` | The bound of the length of the conflict log, with the units of `--cache-size`, 1 or more. The server writes no record that would pass it, and logs one WARN line for the first such record since the last one that it wrote (see [The conflict log](#the-conflict-log)). |
 | `--shared-blob-dir[=BOOL]` | `ZOE_SHARED_BLOB_DIR` | `false` | Accept `storeBlobShared`: the server and its clients share the blob directory of each store, as with the option `shared-blob-dir` of a ZEO client. Run the clients as the user of the server. Without it, `storeBlobShared` fails the vote. |
 | `--tls-cert FILE` | `ZOE_TLS_CERT` | none: no TLS | The certificate chain of the server, as PEM, leaf first. It needs `--tls-key`. With both, the ZEO port and the MCP listener speak TLS. The admin port stays plain HTTP. The server reads the file at its start only. |
 | `--tls-key FILE` | `ZOE_TLS_KEY` | none | The private key of `--tls-cert`, as PEM. It needs `--tls-cert`. |
@@ -400,7 +400,7 @@ Columns:
 
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |
-| `--parquet FILE` | `ZOE_PARQUET` | necessary | The Parquet file to write. The command replaces a file that exists, and removes the file when the export fails. |
+| `--parquet FILE` | `ZOE_PARQUET` | necessary | The Parquet file to write. The command replaces a file that exists, and removes the file when the export fails. A path in the directory of the store or in its blob directory, also through a symbolic link, fails the command with 1 before it writes. The command has no option for the blob directory, so it does not know a blob directory in another place. |
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. The command opens it read-only. |
 | `--class CLASS` | `ZOE_CLASS` | necessary | The class of the records, as `module.name`. |
 | `--attribute NAME...` | `ZOE_ATTRIBUTE` | necessary | The attributes, one column each: several names after one option, the option several times, or names separated by commas. An empty name, a name that comes twice, and the names `oid` and `tid` are usage errors. |
@@ -458,7 +458,7 @@ Raise a recorded conflict again on a fork of a store, or replay a committed tran
 - **A committed transaction.** `TID` makes a fork at the transaction before `TID`, prints the read set of the transaction from its extension and its write set, stores its records again and votes: the vote passes unless the store is damaged.
 - **The list.** `--list --conflict-log FILE` prints one line for each record: its id, its side, the oid, the class and the exception class of its conflict, its fork tid and its time.
 
-The report holds oids, tids and class names, never pickle bytes. An id that the log does not hold, a merge policy of the fork that is not the policy of the record, and a store that a pack passed after the fork tid fail with 1. A replay does not raise again a `TextConflict`, a conflict on a blob, or a read of a namespace that the base wrote after the fork tid.
+The report holds oids, tids and class names, never pickle bytes. An id that the log does not hold, a merge policy of the fork that is not the policy of the record, and a store that a pack passed after the fork tid fail with 1. A replay does not raise again a conflict on a blob, or a read of a namespace that the base wrote after the fork tid. `--python` without `--conflict`, `--python-script` without `--python`, and `--oid` or `--since` without `--list` are usage errors, with 2.
 
 ```text
 $ zoe replay --list --conflict-log var/conflicts.log
@@ -482,6 +482,17 @@ $ zoe replay --path var/zoe --fork var/replay --conflict 0x03f6db4f3a1b2c00 --co
 | `--encryption-key-file PATH` | `ZOE_ENCRYPTION_KEY_FILE` | none | A file that holds the wrapping key of an encrypted store (see [Keys of an encrypted store](#keys-of-an-encrypted-store)). |
 | `--encryption-key-command COMMAND` | `ZOE_ENCRYPTION_KEY_COMMAND` | none | A command that prints the wrapping key of the store. It does not go with `--encryption-key-file`. |
 
+### The conflict log
+
+`--conflict-log` of `zoe serve` and `conflict-log` of [`<zoe>`](zope-conf.md#zoe) write one JSON line, a record, for each transaction whose vote ends in a conflict. [ADR 0068](../adr/0068-replay.md), section 3, gives the keys of a record and its two sides. These rules complete it:
+
+- Each oid and each tid of a record is `0x` and 16 hexadecimal digits. The key `storage` is the storage name in `zoe serve`, and the path of the store in `zoe.Storage`.
+- A `TextConflict` (ADR 0060), the `ConflictError` of a text delta on the oid of its catalog, gets no record.
+- The process copies the staged pickles of the transaction for its record. When they pass `staging-memory`, it writes no record and logs a warning with the storage, the oid and the bytes. With `staging-memory` 0, it writes no record and logs nothing.
+- The first record that does not fit in `conflict-log-size` since the last written one logs a warning, and so does the first write that fails. The transaction ends as it does without the log.
+- The warnings are WARN lines of `zoe serve`, or go to the logger `zoe.storage`. They hold no part of a record.
+- Rotation is the job of the operator. The process keeps the file open, so truncate it in place, as `copytruncate` of logrotate does.
+
 ## `zoe catalog`
 
 The tools of the catalogs of a store. `zoe catalog` takes one command.
@@ -492,7 +503,7 @@ Rebuild the text index of each registered catalog of a store from the live texts
 
 The command runs on a store folder that no process holds: it opens the store read-only, which takes the lock of the store, so a store that `zoe serve` or another process holds fails with 1 and nothing changes. It writes nothing in the tables: on a store that was closed cleanly, it changes no byte outside `text/`. On a store that a writer left open, it repairs the store first, as each tool that reads a store does.
 
-A catalog gets a new index when it is registered and its settings in `zoe.text` name a text index in the enhanced mode. For each such catalog, the command writes the new index in `text/<oid>.new` with 4 indexing threads, which share one memory budget of 256 MB, and syncs it; it runs no final merge, so the index keeps the segments that the merge policy of tantivy leaves. Then it renames `text/<oid>` to `text/<oid>.old`, renames `text/<oid>.new` to `text/<oid>`, syncs `text/` and the store directory, and removes `text/<oid>.old`. A failure of the second rename puts the old index back. So the old index stays until the new one is complete. A crash leaves the old index or the new one: the next open of the store removes a `.new` or `.old` directory, and rebuilds an index whose directory is missing. A store opens a new index as it is, and does not rebuild it.
+A catalog gets a new index when it is registered and its settings in `zoe.text` name a text index, in any mode. For each such catalog, the command writes the new index in `text/<oid>.new` with 4 indexing threads, which share one memory budget of 256 MB, and syncs it; it runs no final merge, so the index keeps the segments that the merge policy of tantivy leaves. Then it renames `text/<oid>` to `text/<oid>.old`, renames `text/<oid>.new` to `text/<oid>`, syncs `text/` and the store directory, and removes `text/<oid>.old`. A failure of the second rename puts the old index back. So the old index stays until the new one is complete. A crash leaves the old index or the new one: the next open of the store removes a `.new` or `.old` directory, and rebuilds an index whose directory is missing. A store opens a new index as it is, and does not rebuild it.
 
 The report gives the tid, then one line for each catalog: its oid, the documents of the new index and the time of its rebuild. It never holds a text. A store with no such catalog exits with 0 and changes nothing. A registered catalog with no delta gets an empty index. Settings of `zoe.text` that do not read fail the command with 1 before it writes anything.
 
@@ -504,7 +515,7 @@ The text indexes of the store var/zoe at tid 0x03f6db4f22222222:
 | Argument or option | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `STORE` | `ZOE_PATH` | necessary | The directory of the store. No process may hold it. |
-| `--catalog OID` | `ZOE_CATALOG` | every catalog with a text index | Rebuild the text index of this catalog only: the oid of its `Catalog` object, as `0x` and 1 to 16 hexadecimal digits. The other directories of `text/` stay as they are. A catalog that is not registered, or has no text index in the enhanced mode, fails the command with 1. An oid of another form is a usage error. |
+| `--catalog OID` | `ZOE_CATALOG` | every catalog with a text index | Rebuild the text index of this catalog only: the oid of its `Catalog` object, as `0x` and 1 to 16 hexadecimal digits. The other directories of `text/` stay as they are. A catalog that is not registered, or has no text index, fails the command with 1. An oid of another form is a usage error. |
 
 ### `zoe catalog rebuild-vectors`
 
