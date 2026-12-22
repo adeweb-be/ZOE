@@ -1,9 +1,10 @@
 // The backup panel: the dumps of a backup directory with their tids and
 // the check of their hashes, a new dump, and the check of the dumps
 // against the store, as `zoe verify --backup` does. The check also gives
-// the records that a revert of a pack gave back and the dumps lack. A new
-// dump needs expert mode and its typed confirmation. It only reads the
-// store.
+// the records that a revert of a pack gave back and the dumps lack. Its
+// result shows with the directory of the check, until the directory, the
+// dumps or the store change. A new dump needs expert mode and its typed
+// confirmation. It only reads the store.
 
 import { useState } from "react";
 
@@ -22,6 +23,8 @@ import { Confirm, Failed, useCall } from "./common";
 
 interface Props {
   expert: boolean;
+  /** The count of the writes of the other panels to the store. */
+  writes: number;
   onError: (failure: unknown) => void;
 }
 
@@ -30,20 +33,76 @@ function fileName(path: string): string {
   return path.split(/[\\/]/).pop() ?? path;
 }
 
-export function BackupPanel({ expert, onError }: Props) {
+/** Show the result of the check of the dumps in `dir`. */
+function Checked({ dir, state }: { dir: string; state: BackupState }) {
+  return (
+    <section data-testid="backup-checked" data-dir={dir}>
+      <p>
+        {t("ops.backup.checked", {
+          dir,
+          dumps: state.dumps,
+          tid: state.last_tid,
+          transactions: state.transactions,
+          records: state.records,
+          vectors: state.vectors,
+        })}
+      </p>
+      {state.vectors_left_out > 0 && (
+        <p data-testid="backup-vectors-left-out">
+          {t("ops.backup.vectorsLeftOut", { vectors: state.vectors_left_out })}
+        </p>
+      )}
+      {state.same && <p data-testid="backup-same">{t("ops.backup.same")}</p>}
+      {state.differences.length > 0 && (
+        <ul className="error">
+          {state.differences.map((difference, index) => (
+            <li key={index} data-testid="backup-difference">
+              {difference}
+            </li>
+          ))}
+        </ul>
+      )}
+      {state.missing > 0 && (
+        <p className="error" data-testid="backup-missing">
+          {t("ops.backup.missing", { missing: state.missing })}
+        </p>
+      )}
+    </section>
+  );
+}
+
+export function BackupPanel({ expert, writes, onError }: Props) {
   const [dir, setDir] = useState("");
+  // The changes of the field of the directory, and the dumps that ended.
+  const [changes, setChanges] = useState(0);
+  // The directory of the last check, and the version at its start.
+  const [check, setCheck] = useState<{ dir: string; version: number } | null>(null);
   const [asking, setAsking] = useState(false);
   const listed = useCall<Dump[]>(onError);
   const dumped = useCall<Dumped>(onError);
   const checked = useCall<BackupState>(onError);
   const picked = useCall<null>(onError);
   const target = dir.trim();
+  // Both counts only grow, so each change gives a new version. The result
+  // of a check shows while the version is the one at its start: a check
+  // that ends after a change shows no result.
+  const version = changes + writes;
+
+  const changeDir = (path: string) => {
+    setDir(path);
+    setChanges((count) => count + 1);
+  };
+
+  const verify = () => {
+    setCheck({ dir: target, version });
+    void checked.run(() => verifyBackup(target));
+  };
 
   const browse = () =>
     picked.run(async () => {
       const path = await pickFolder();
       if (path !== null) {
-        setDir(path);
+        changeDir(path);
         void listed.run(() => dumps(path));
       }
       return null;
@@ -52,6 +111,7 @@ export function BackupPanel({ expert, onError }: Props) {
   const runDump = async (typed: string) => {
     setAsking(false);
     const done = await dumped.run(() => dump(target, typed));
+    setChanges((count) => count + 1);
     if (done) {
       void listed.run(() => dumps(target));
     }
@@ -74,7 +134,7 @@ export function BackupPanel({ expert, onError }: Props) {
             type="text"
             value={dir}
             spellCheck={false}
-            onChange={(event) => setDir(event.target.value)}
+            onChange={(event) => changeDir(event.target.value)}
           />
         </label>
         <button type="button" onClick={() => void browse()}>
@@ -91,7 +151,7 @@ export function BackupPanel({ expert, onError }: Props) {
           type="button"
           data-testid="backup-verify"
           disabled={target === "" || checked.running}
-          onClick={() => void checked.run(() => verifyBackup(target))}
+          onClick={verify}
         >
           {t("ops.backup.verify")}
         </button>
@@ -162,33 +222,11 @@ export function BackupPanel({ expert, onError }: Props) {
         </p>
       )}
       {checked.running && <p className="note">{t("ops.running")}</p>}
-      <Failed failure={checked.failure} />
-      {checked.result && (
-        <section data-testid="backup-checked">
-          <p>
-            {t("ops.backup.checked", {
-              dumps: checked.result.dumps,
-              tid: checked.result.last_tid,
-              transactions: checked.result.transactions,
-              records: checked.result.records,
-            })}
-          </p>
-          {checked.result.same && <p data-testid="backup-same">{t("ops.backup.same")}</p>}
-          {checked.result.differences.length > 0 && (
-            <ul className="error">
-              {checked.result.differences.map((difference, index) => (
-                <li key={index} data-testid="backup-difference">
-                  {difference}
-                </li>
-              ))}
-            </ul>
-          )}
-          {checked.result.missing > 0 && (
-            <p className="error" data-testid="backup-missing">
-              {t("ops.backup.missing", { missing: checked.result.missing })}
-            </p>
-          )}
-        </section>
+      {check?.version === version && (
+        <>
+          <Failed failure={checked.failure} />
+          {checked.result && <Checked dir={check.dir} state={checked.result} />}
+        </>
       )}
       {asking && (
         <Confirm
