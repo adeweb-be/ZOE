@@ -14,8 +14,9 @@
 //! of `zoe verify`, and no client ever read a record older than one that
 //! it knew committed.
 //!
-//! `ZOE_SIM_SEEDS` sets the number of seeds (200 by default; the nightly
-//! job runs 10,000). `ZOE_SIM_SEED` runs one seed. A failing seed prints
+//! `ZOE_SIM_SEEDS` sets the number of seeds, 200 by default. `just test`
+//! runs 50, and the Dagger function `crash` 10,000 by default.
+//! `ZOE_SIM_SEED` runs one seed. A failing seed prints
 //! `ZOE_SIM_SEED=<seed>` and reproduces.
 
 use zoe_server::sim::{Faults, Simulation};
