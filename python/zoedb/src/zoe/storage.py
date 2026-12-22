@@ -578,7 +578,9 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
 
         Return a `BlobFile` of `blob` when `blob` is given, otherwise a
         binary file. Raise `POSKeyError` when `serial` wrote no blob for
-        `oid`. The call works after `close`, as `loadBlob` does.
+        `oid`. The call works after `close`, as `loadBlob` does. On a plain
+        store, it does not check the file against the hash of its blob
+        record.
         """
         path = self.loadBlob(oid, serial)
         if blob is None:

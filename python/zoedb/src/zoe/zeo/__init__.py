@@ -62,17 +62,17 @@ both modes of ZEO: a blob cache in `blob_dir`, or
 a blob directory that it shares with the server (`shared_blob_dir`). It
 resolves in the client the conflicts that a vote lists, as
 `ZEO.ClientStorage` does. When it loses its server, it connects again in
-the background and verifies its cache, as ZEO does. It declares
-`sequences` and `kv`, and `trace_context` when the package `opentelemetry`
-is installed. It sends the traceparent as the client of ZEO does. It has the
-rest of the storage API of `ZEO.ClientStorage`: the iterators, `history`,
-`record_iternext`, `pack`, `undoInfo` and `undoLog`, `server_status`,
-`deleteObject`, `restore`, `prefetch`, `sync` with `server_sync`,
-`new_addr` and `client_label`. It speaks only the msgpack protocol `M5`: a
-stock ZEO server needs `msgpack true`. When the caller gives no `native`
-and the open with `wait` finds a stock ZEO server that speaks only the
-pickle protocol `Z5`, the instance takes the asyncio client of ZEO inside
-and logs a warning.
+the background and verifies its cache, as ZEO does. It declares the
+extensions of `EXTENSIONS`, then `server_writes`, `catalog_query`, `text`,
+`derivations`, `outbox` and `marks`. It sends the traceparent as the client
+of ZEO does. It has the rest of the storage API of `ZEO.ClientStorage`: the
+iterators, `history`, `record_iternext`, `pack`, `undoInfo` and `undoLog`,
+`server_status`, `deleteObject`, `restore`, `prefetch`, `sync` with
+`server_sync`, `new_addr` and `client_label`. It speaks only the msgpack
+protocol `M5`: a stock ZEO server needs `msgpack true`. When the caller
+gives no `native` and the open with `wait` finds a stock ZEO server that
+speaks only the pickle protocol `Z5`, the instance takes the asyncio client
+of ZEO inside and logs a warning.
 
 The module `_asyncio` holds `ClientStorage` and the patches of the client
 of ZEO, and `_native` the native client. This package gives their names.
