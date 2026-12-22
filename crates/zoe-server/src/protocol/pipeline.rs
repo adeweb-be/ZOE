@@ -24,7 +24,9 @@
 //!   for the client or run for a long time. At most `DOWNLOADS` downloads
 //!   of all the connections hold a thread at once. The next ones wait for a
 //!   place in the order of arrival, on a task. A download keeps its slot
-//!   until it ends, and gives back its room after its first frame.
+//!   until it ends, and gives back its room after its first frame. One pack
+//!   of the clients of a storage holds a thread at once. The next ones wait
+//!   in the same way, because the store runs one pack at a time.
 //! - The other calls run on the read pool: at most `--blocking-threads`
 //!   calls of all the connections run at once. A call of the read pool
 //!   also takes a turn in the window of its connection (`sending::Turn`),
@@ -35,10 +37,10 @@
 //! before it starts, never on a thread of the read pool.
 //!
 //! A connection with no call that runs and no open transaction holds no
-//! thread. `blocking_threads` counts the threads that the server needs, so
-//! the open transactions and the downloads never take the threads of the
-//! read pool. The calls reach their tasks and their threads through the
-//! `Runtime` of the connection, and a thread waits only through
+//! thread. `server_threads` counts the threads that the server needs, so
+//! the open transactions, the downloads and the packs never take the
+//! threads of the read pool. The calls reach their tasks and their threads
+//! through the `Runtime` of the connection, and a thread waits only through
 //! `runtime::block_on`, so the simulator runs the same code.
 //!
 //! Each call runs in a `connection` span of its own, with the client and
@@ -60,7 +62,7 @@ use super::compress::Compressor;
 use super::message::Call;
 use super::method;
 use super::sending::{Room, Sending, Turn};
-use super::session::{self, Reply, Session, Transaction};
+use super::session::{self, Outcome, Reply, Session, Transaction};
 use super::{QUEUE, Stopping, Storages};
 use crate::runtime::{Runtime, block_on};
 
@@ -127,10 +129,10 @@ impl Pool {
 pub(crate) const TRANSACTIONS: usize = 384;
 
 /// The threads of the blocking pool for the work that is no transaction and
-/// runs on no pool: at most `DOWNLOADS` downloads, the packs and the other
-/// calls with a thread of their own, the calls of the transactions that did
-/// not begin, the calls of the MCP listener and of the admin port, the
-/// sweep, and the names that the server looks up.
+/// runs on no pool: at most `DOWNLOADS` downloads, the calls of the lane
+/// `method::Lane::Own`, the calls of the transactions that did not begin,
+/// the calls of the MCP listener and of the admin port, the sweep, and the
+/// names that the server looks up.
 const OTHERS: usize = 128;
 
 /// The most downloads that hold a thread at once, for all the connections
@@ -140,26 +142,37 @@ const OTHERS: usize = 128;
 pub(crate) const DOWNLOADS: usize = OTHERS / 2;
 
 /// Return the most blocking threads of the runtime of `zoe serve`, whose
-/// read pool has `reads` threads. It is the sum of four parts:
+/// read pool has `reads` threads, and which serves `storages` storages: one
+/// thread for the pack of each storage, and `blocking_threads` for the
+/// rest.
+pub(crate) fn server_threads(reads: NonZeroUsize, storages: usize) -> usize {
+    blocking_threads(reads)
+        .saturating_add(storages)
+        .min(Semaphore::MAX_PERMITS)
+}
+
+/// Return the most blocking threads for the work that is no pack, with a
+/// read pool of `reads` threads. It is the sum of four parts:
 /// `TRANSACTIONS`, the read pool, the compression pool and `OTHERS`.
-pub(crate) fn blocking_threads(reads: NonZeroUsize) -> usize {
+fn blocking_threads(reads: NonZeroUsize) -> usize {
     (TRANSACTIONS + OTHERS)
         .saturating_add(reads.get())
         .saturating_add(Pool::cores().get())
         .min(Semaphore::MAX_PERMITS)
 }
 
-/// The places of the transactions, or of the downloads, that hold a
-/// thread. All the connections share them. A transaction takes its place
-/// without a wait, or fails. A download waits for its place.
+/// The places of the transactions, of the downloads, or of the packs of one
+/// storage, that hold a thread. All the connections share them. A
+/// transaction takes its place without a wait, or fails. A download and a
+/// pack wait for their place.
 #[derive(Clone)]
 pub(crate) struct Places {
     free: Arc<Semaphore>,
     most: usize,
 }
 
-/// The place of the thread of one transaction or of one download. Its drop
-/// gives it back.
+/// The place of the thread of one transaction, of one download or of one
+/// pack. Its drop gives it back.
 pub(crate) struct Place {
     _permit: OwnedSemaphorePermit,
 }
@@ -618,9 +631,25 @@ struct Needs {
     runtime: Arc<dyn Runtime>,
 }
 
-/// Run a call that is not a call of the transaction, in the span of the
-/// connection, and put its reply. A panic ends the connection.
+/// Run a call that is not a call of the transaction, and put its reply. A
+/// panic ends the connection.
 fn run_call(session: &Session, call: &Call, ticket: Ticket, ended: &Ended, peer: &str) {
+    answer(session, call, ticket, ended, peer, |reply| {
+        session.call(call, reply)
+    });
+}
+
+/// Put the reply of `call`, whose outcome `run` gives, in the span of the
+/// connection. When the connection ended, do not call `run`. A panic ends
+/// the connection.
+fn answer(
+    session: &Session,
+    call: &Call,
+    ticket: Ticket,
+    ended: &Ended,
+    peer: &str,
+    run: impl FnOnce(&mut Reply) -> Outcome,
+) {
     let _guard = EndOnPanic(ended);
     let Ticket {
         slot: _slot,
@@ -633,7 +662,7 @@ fn run_call(session: &Session, call: &Call, ticket: Ticket, ended: &Ended, peer:
     let _entered = session.span(peer).entered();
     let _request = session.request(call).entered();
     let mut reply = Reply::new(room);
-    let outcome = session.call(call, &mut reply);
+    let outcome = run(&mut reply);
     if !reply.send(call, outcome, session.sending()) {
         ended.end();
     }
@@ -658,10 +687,10 @@ pub(crate) struct Calls {
     /// The client, as the log lines name it until it gives a label.
     peer: Arc<str>,
     /// The stop of the server, for the pack of the session and for the
-    /// downloads that wait for a place.
+    /// downloads and the packs that wait for a place.
     stopping: Stopping,
-    /// True when the reader gives no more calls. Then no download that
-    /// waits for a place starts.
+    /// True when the reader gives no more calls. Then no download and no
+    /// pack that waits for a place starts.
     over: watch::Sender<bool>,
     /// True when the client may register read-only only.
     read_only: bool,
@@ -680,8 +709,8 @@ impl Calls {
     /// `sending`. The calls run on `runtime`, and the calls that read on the
     /// read pool of `storages`. `peer` names the client in the log lines.
     /// When `stopping` tells that the server stops, a pack of the session
-    /// stops between two steps, and a download that waits for a place does
-    /// not start.
+    /// stops between two steps, and a download or a pack that waits for a
+    /// place does not start.
     pub(crate) fn new(
         storages: Arc<Storages>,
         sending: Sending,
@@ -867,6 +896,12 @@ impl Calls {
             return;
         }
         let mark = self.running.start();
+        let places = match lane {
+            method::Lane::Download => Some(&self.downloads),
+            // A pack that the session refuses waits for no other pack.
+            method::Lane::Pack if !session.refuses_pack(&call) => Some(session.packs()),
+            _ => None,
+        };
         if lane == method::Lane::Transaction {
             if self.lane.push(call, ticket) {
                 let lane = Arc::clone(&self.lane);
@@ -880,20 +915,35 @@ impl Calls {
                     run_lane(&session, &lane, &ended, &peer, needs);
                 }));
             }
-        } else if lane == method::Lane::Download {
-            let work = move |place: Place| {
+        } else if let Some(places) = places {
+            // The first poll takes a free place, or a turn behind the calls
+            // that wait. So the places go in the order of arrival.
+            let mut place = Box::pin(places.wait());
+            let first = poll_fn(|cx| Poll::Ready(place.as_mut().poll(cx))).await;
+            let packs = lane == method::Lane::Pack;
+            let stopping = self.stopping.clone();
+            let work = move |place: Option<Place>| {
                 let _mark = mark;
-                let _place = place;
-                run_call(&session, &call, ticket, &ended, &peer);
+                match place {
+                    Some(_place) => run_call(&session, &call, ticket, &ended, &peer),
+                    None if packs && stopping.is_set() => {
+                        answer(&session, &call, ticket, &ended, &peer, |_| {
+                            Outcome::Failed(session.pack_stopped())
+                        });
+                    }
+                    None => {}
+                }
             };
-            // The first poll takes a free place, or a turn behind the
-            // downloads that wait. So the places go in the order of arrival.
-            let mut place = Box::pin(self.downloads.wait());
-            match poll_fn(|cx| Poll::Ready(place.as_mut().poll(cx))).await {
-                Poll::Ready(place) => self.runtime.spawn_blocking(Box::new(move || work(place))),
+            match first {
+                // The mark of a pack does not stop, so no pack starts after
+                // a stop.
+                Poll::Ready(_) if packs && self.stopping.is_set() => work(None),
+                Poll::Ready(place) => self
+                    .runtime
+                    .spawn_blocking(Box::new(move || work(Some(place)))),
                 Poll::Pending => self.wait_for_place(place, work),
             }
-        } else if lane == method::Lane::Own {
+        } else if matches!(lane, method::Lane::Own | method::Lane::Pack) {
             self.runtime.spawn_blocking(Box::new(move || {
                 let _mark = mark;
                 run_call(&session, &call, ticket, &ended, &peer);
@@ -920,14 +970,14 @@ impl Calls {
         }
     }
 
-    /// Run `work`, a download, on a thread of its own when `place` gives its
-    /// place. A task waits, so the download holds no thread and the reader
-    /// goes on. The end of the connection and a stop end the wait: then the
-    /// download does not run, and its client gets no reply.
+    /// Run `work`, a download or a pack, on a thread of its own when `place`
+    /// gives its place. A task waits, so the call holds no thread and the
+    /// reader goes on. The end of the connection and a stop end the wait:
+    /// then `work` gets no place and runs on the task, so it must not wait.
     fn wait_for_place(
         &self,
         place: impl Future<Output = Place> + Send + 'static,
-        work: impl FnOnce(Place) + Send + 'static,
+        work: impl FnOnce(Option<Place>) + Send + 'static,
     ) {
         let runtime = Arc::clone(&self.runtime);
         let mut stopping = self.stopping.clone();
@@ -940,11 +990,14 @@ impl Calls {
             };
             let place = tokio::select! {
                 biased;
-                () = over => return,
-                () = stopping.wait() => return,
-                place = place => place,
+                () = over => None,
+                () = stopping.wait() => None,
+                place = place => Some(place),
             };
-            runtime.spawn_blocking(Box::new(move || work(place)));
+            match place {
+                Some(place) => runtime.spawn_blocking(Box::new(move || work(Some(place)))),
+                None => work(None),
+            }
         }));
     }
 
@@ -1009,7 +1062,8 @@ impl Calls {
 
     /// Wait until each call that started ends. The thread of the
     /// transaction runs the calls that wait, then ends, and that aborts the
-    /// open transaction. A download that waits for a place does not start.
+    /// open transaction. A download or a pack that waits for a place does
+    /// not start.
     pub(crate) async fn finish(mut self) {
         self.over.send_replace(true);
         self.lane.end();
@@ -1035,6 +1089,7 @@ impl Drop for Calls {
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
+    use std::pin::pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
@@ -1044,7 +1099,7 @@ mod tests {
 
     use super::*;
     use crate::protocol::sending::{Closing, Inbox, WAITING};
-    use crate::protocol::testing::{TIMEOUT, bytes, commit_blob, decode, never_stops};
+    use crate::protocol::testing::{TIMEOUT, bytes, commit_blob, decode, never_stops, poll};
     use crate::protocol::{NamedStorage, Queues};
     use crate::runtime::Tokio;
 
@@ -1497,28 +1552,50 @@ mod tests {
         /// Send a call of `method`. Return its result, or the class and the
         /// args of its error.
         async fn ask(&mut self, method: &str, args: Vec<Value>) -> Result<Value, (String, Value)> {
+            let id = self.begin(method, args).await;
+            self.reply(id).await.0
+        }
+
+        /// Start a call of `method`. Return its message id.
+        async fn begin(&mut self, method: &str, args: Vec<Value>) -> i64 {
             let id = self.next;
             self.next += 1;
             start(&mut self.calls, vec![call(id, method, args)]).await;
+            id
+        }
+
+        /// Wait for the reply of the call `id`. Return its result, or the
+        /// class and the args of its error, and the number of the `info`
+        /// messages that came before it.
+        async fn reply(&mut self, id: i64) -> (Result<Value, (String, Value)>, usize) {
+            let mut infos = 0;
             loop {
                 let frame = tokio::time::timeout(TIMEOUT, self.inbox.recv())
                     .await
                     .expect("no reply")
                     .expect("the connection ended");
-                let (got, flags, _, args) = decode(&frame.to_vec());
+                let (got, flags, method, args) = decode(&frame.to_vec());
                 frame.sent();
                 if got != Value::from(id) {
+                    infos += usize::from(method == "info");
                     continue;
                 }
                 if flags == Value::from(0) {
-                    return Ok(args);
+                    return (Ok(args), infos);
                 }
                 let Value::Array(mut error) = args else {
                     panic!("not an error: {args:?}");
                 };
                 let args = error.pop().unwrap();
-                return Err((error[0].as_str().unwrap().to_owned(), args));
+                let class = error[0].as_str().unwrap().to_owned();
+                return (Err((class, args)), infos);
             }
+        }
+
+        /// Start a pack at the last published tid. Return its message id.
+        async fn pack(&mut self) -> i64 {
+            let args = vec![Value::F64(4_102_444_799.0), Value::Boolean(true)];
+            self.begin("pack", args).await
         }
 
         /// Vote the transaction `txn`. Return the class of its error.
@@ -1818,6 +1895,192 @@ mod tests {
         });
     }
 
+    /// The record of a root object that refers to nothing.
+    const ROOT: &[u8] = b"\x80\x03X\x12\x00\x00\x00persistent.mappingq\x00\
+        X\x11\x00\x00\x00PersistentMappingq\x01\x86q\x02N\x86q\x03.\x80\x03}q\x00.";
+
+    /// Return the storages of a new store for the test `name`, and its
+    /// store. A pack removes one record of the store, the old one of the
+    /// root object.
+    fn storages_to_pack(name: &str) -> (Arc<Storages>, Arc<Store>) {
+        let (dir, store) = new_store(name);
+        let old = zoe_core::testing::commit(&store, zoe_core::Oid(0), Tid::ZERO, ROOT);
+        zoe_core::testing::commit(&store, zoe_core::Oid(0), old, ROOT);
+        (Arc::new(storages_of(&dir, &store)), store)
+    }
+
+    /// Start a pack of `store` on a thread of the test, and hold it after
+    /// its first step. Return the function that lets it run to its end. Its
+    /// drop lets the pack run too.
+    fn hold_pack(store: &Arc<Store>) -> impl FnOnce() + use<> {
+        let (held, is_held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let store = Arc::clone(store);
+        let pack = std::thread::spawn(move || {
+            store.pack_until(store.last_transaction(), || {
+                let _ = held.send(());
+                // The drop of `release` ends this wait and each later one.
+                let _ = released.recv();
+                false
+            })
+        });
+        is_held
+            .recv_timeout(TIMEOUT)
+            .expect("the pack takes no step");
+        move || {
+            drop(release);
+            pack.join().unwrap().unwrap();
+        }
+    }
+
+    /// Fail when `reply` is not the error of a pack that `why` stopped.
+    #[track_caller]
+    fn assert_stopped(reply: &Result<Value, (String, Value)>, why: &str) {
+        let Err((class, args)) = reply else {
+            panic!("the pack ran: {reply:?}");
+        };
+        assert_eq!(class, "ZODB.POSException.StorageError");
+        let text = args.to_string();
+        assert!(text.contains(&format!("pack stopped: {why}")), "{text}");
+    }
+
+    #[test]
+    fn the_packs_that_wait_leave_a_thread_to_the_calls_that_read() {
+        // The threads: the pack that has the place, and the read pool.
+        const THREADS: usize = 2;
+        let (storages, store) = storages_to_pack("packs-threads");
+        let release = hold_pack(&store);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .max_blocking_threads(THREADS)
+            .build()
+            .unwrap();
+        run(&runtime, "the packs hold every thread", async {
+            let mut other = Peer::connect(&storages, true).await;
+            let mut packers = Vec::new();
+            for _ in 0..2 * THREADS {
+                packers.push(Peer::connect(&storages, true).await);
+            }
+            // The first pack takes the place, and waits in the store for
+            // the pack of the test. The next ones wait for the place.
+            let mut packs = Vec::new();
+            for packer in &mut packers {
+                packs.push(packer.pack().await);
+            }
+            let load = vec![p64(0), p64(u64::MAX >> 1)];
+            let load = other.ask("loadBefore", load).await;
+            assert!(load.is_ok(), "{load:?}");
+            // A pack that the session refuses waits for no other pack.
+            let refused = other.ask("pack", vec![Value::from("now")]).await;
+            assert_eq!(refused.unwrap_err().0, "builtins.TypeError");
+            // A connection whose pack waits is not idle.
+            let idle = packers[1].calls.idle(Some(Duration::ZERO));
+            assert!(poll(&mut pin!(idle)).is_pending());
+            // The packs run one after the other, in the order of arrival.
+            // Each one sends an `info` to each client before its reply.
+            release();
+            for (before, (packer, id)) in packers.iter_mut().zip(packs).enumerate() {
+                assert_eq!(packer.reply(id).await, (Ok(Value::Nil), before + 1));
+            }
+            packers[1].calls.idle(Some(Duration::ZERO)).await;
+        });
+    }
+
+    #[test]
+    fn the_end_of_a_connection_ends_the_wait_of_its_pack() {
+        let (storages, store) = storages_to_pack("packs-end");
+        let release = hold_pack(&store);
+        run(
+            &runtime(),
+            "the pack still waits after the end of its connection",
+            async {
+                let mut last = Peer::connect(&storages, true).await;
+                let mut first = Peer::connect(&storages, true).await;
+                let id = first.pack().await;
+                // The task of this connection drops.
+                let mut dropped = Peer::connect(&storages, true).await;
+                dropped.pack().await;
+                drop(dropped);
+                // This connection ends its calls. Its client gets no reply.
+                let mut second = Peer::connect(&storages, true).await;
+                second.pack().await;
+                second.calls.finish().await;
+                assert!(second.inbox.recv().await.is_none());
+                release();
+                assert_eq!(first.reply(id).await, (Ok(Value::Nil), 1));
+                // Two packs sent an `info`: the first one and this one.
+                let id = last.pack().await;
+                assert_eq!(last.reply(id).await, (Ok(Value::Nil), 2));
+            },
+        );
+    }
+
+    #[test]
+    fn a_stop_ends_the_packs_that_wait_and_the_store_closes() {
+        let (storages, store) = storages_to_pack("packs-stop");
+        let dir = storages.get("1").unwrap().path.clone();
+        let release = hold_pack(&store);
+        let runtime = runtime();
+        run(&runtime, "the packs still wait after a stop", async {
+            let (stop, stopping) = Stopping::new();
+            let connect = || Peer::connect_with(&storages, true, 100, stopping.clone());
+            let (mut first, mut second) = (connect().await, connect().await);
+            let (mut full, mut late) = (connect().await, connect().await);
+            first.pack().await;
+            let id = second.pack().await;
+            for _ in 0..QUEUE {
+                full.pack().await;
+            }
+            // The packs hold each slot, so the next call waits.
+            let next = tokio::spawn(full.calls.ticket(&call(30, "ping", Vec::new())));
+            stop.send(true).unwrap();
+            assert_stopped(&second.reply(id).await.0, "the server stops");
+            second.calls.finish().await;
+            drop(next.await.unwrap());
+            full.calls.finish().await;
+            release();
+            first.calls.finish().await;
+            // The place is free, and no pack starts after the stop.
+            let id = late.pack().await;
+            assert_stopped(&late.reply(id).await.0, "the server stops");
+            late.calls.finish().await;
+        });
+        // No task and no thread holds the store.
+        drop(runtime);
+        drop(storages);
+        drop(Arc::into_inner(store).expect("a pack holds the store"));
+        Store::open_read_only(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_drain_ends_the_packs_that_wait() {
+        let (storages, store) = storages_to_pack("packs-drain");
+        let release = hold_pack(&store);
+        run(&runtime(), "the pack still waits after a drain", async {
+            let mut first =
+                Peer::connect_with(&storages, true, 100, never_stops().connection()).await;
+            let mut second =
+                Peer::connect_with(&storages, true, 100, never_stops().connection()).await;
+            first.pack().await;
+            let id = second.pack().await;
+            let maintenance = &storages.get("1").unwrap().maintenance;
+            let drain = maintenance.enter(Duration::ZERO, Duration::ZERO);
+            let weak = Arc::downgrade(&store);
+            let (_server, mut stop) = watch::channel(false);
+            let clients = async {
+                assert_stopped(&second.reply(id).await.0, "the storage drains");
+                second.calls.finish().await;
+                release();
+                first.calls.finish().await;
+            };
+            let (report, ()) = tokio::join!(
+                maintenance.settle(&drain, &weak, &storages.pool, &Tokio, &mut stop),
+                clients
+            );
+            assert_eq!(report.unwrap().last_tid, store.last_transaction());
+        });
+    }
+
     #[test]
     fn a_transaction_that_an_error_ended_waits_for_its_vote_without_a_thread() {
         let (storages, store) = storages_with("failed-parks", 1);
@@ -1907,5 +2170,16 @@ mod tests {
         }
         // Tokio adds its worker threads to the number.
         assert!(blocking_threads(NonZeroUsize::MAX) < usize::MAX / 2);
+    }
+
+    #[test]
+    fn the_blocking_pool_has_a_thread_for_the_pack_of_each_storage() {
+        let reads = NonZeroUsize::new(8).unwrap();
+        for storages in [1, 2, 2 * OTHERS] {
+            let threads = server_threads(reads, storages);
+            assert_eq!(threads, blocking_threads(reads) + storages);
+        }
+        // Tokio adds its worker threads to the number.
+        assert!(server_threads(NonZeroUsize::MAX, 2) < usize::MAX / 2);
     }
 }

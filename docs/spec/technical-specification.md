@@ -747,9 +747,9 @@ The calls of one connection run concurrently, and each reply goes out when its c
 
 - The calls that read share the read pool, `--blocking-threads` threads for all the connections. No call there waits for a client or for the lock of an object.
 - The calls of a transaction run in their order on one thread, which drives the core transaction to its end. Past a bound of open transactions, one does not begin, and its vote fails with `StorageError`.
-- A download, a pack and a write outside the transaction each run on a thread of their own. Past a bound, a download waits without a thread.
+- A download, a pack and a write outside the transaction each run on a thread of their own. Past a bound, a download waits without a thread. A pack waits in the same way while another pack of a client runs on its storage.
 
-So open transactions, and downloads that a client does not read, never take the threads of the loads.
+So open transactions, downloads that a client does not read, and packs that wait never take the threads of the loads.
 
 A shared pool compresses the pickles in memory before the first vote takes a lock.
 
