@@ -7,14 +7,26 @@
 //! policies, and runs the drops of ADR 0071, section 7. Then, for each
 //! registered catalog with a valid policy and each model of the policy
 //! that has a provider, it steps from the position of the consumer of the
-//! current fingerprints to L, or runs a pass when that consumer has no
-//! live row.
+//! current fingerprints to L, when that consumer is live and is the only
+//! row of the follower for the catalog and the model. Else it runs a pass.
+//!
+//! Before its first write of vectors, a pass writes a mark for each provider
+//! whose vectors the store can hold: those that the rows of the follower
+//! name, and its own (`marks`). Then it unsubscribes its own consumer, so a
+//! live consumer tells that its pass ended. The marks go after the subscribe
+//! at the end of the pass, that of the pass last. So a pass that stops
+//! leaves the marks. The next pass skips the texts whose vectors match their
+//! cut only when the rows of the follower name its own provider alone.
 //!
 //! The texts of a step or of a pass go in chunks: the follower reads the
-//! live texts of a chunk, cuts them, copies the vector of each passage
-//! that the previous delta of its key holds with the same bytes, embeds
-//! the other passages in calls of `max_batch` passages, and puts the
-//! vectors of a text after the call that gives its last passage. A failed
+//! live texts of a chunk, cuts them, embeds the passages in calls of
+//! `max_batch` passages, and puts the vectors of a text after the call that
+//! gives its last passage. A step copies the vector of each passage that the
+//! previous delta of its key holds with the same bytes, and embeds only the
+//! others. A pass copies none: it embeds the live texts only, so an earlier
+//! delta can hold the vectors of another provider. The previous delta of a
+//! step was live at the position of its consumer, where a pass or a step of
+//! the same provider followed it, or came after that position. A failed
 //! call of the provider ends the step with no acknowledgement and waits:
 //! 1 s, doubled after each failed step, at most 60 s. The wait of a model
 //! goes with the last policy that lists it, and the wait of a lane goes
@@ -30,7 +42,8 @@ use zoe_core::{
     ConsumerState, Flavour, Oid, Passage, Store, TextChange, Tid, VectorEncoding, ZoeError,
 };
 
-use super::{Config, LaneStatus, Level, Model, Name, PREFIX, Put, Status, Unready};
+use super::marks::{self, MARKS};
+use super::{Config, LaneStatus, Level, Model, Name, Put, Status, Unready};
 use crate::chunk;
 use crate::policy::{NAMESPACE, Policy};
 use crate::provider::{EmbedError, Role, Stop};
@@ -116,6 +129,38 @@ struct Job {
     vectors: Vec<Option<Vec<f32>>>,
     missing: usize,
     refused: Option<String>,
+}
+
+/// How a step or a pass writes the vectors of its texts.
+struct Walk {
+    /// Skip a text whose rows match its cut.
+    skip: bool,
+    /// Copy the vectors of the passages that the previous delta of a key
+    /// holds. Only a step does: an earlier delta can hold the vectors of
+    /// another provider after a pass.
+    copy: bool,
+    /// The marks that a pass writes before its first write of vectors.
+    /// Empty after it, and for a step.
+    marks: Vec<String>,
+    /// The name of the consumer of the lane.
+    consumer: String,
+}
+
+impl Walk {
+    /// Write the marks of a pass before its first write of vectors, then
+    /// unsubscribe its consumer. Each one is a write with a sync, so the
+    /// marks are durable before the vectors.
+    fn begin(&mut self, store: &Store) -> Result<(), ZoeError> {
+        if self.marks.is_empty() {
+            return Ok(());
+        }
+        for mark in &self.marks {
+            store.outbox_subscribe(MARKS, mark)?;
+        }
+        store.feed_unsubscribe(&self.consumer)?;
+        self.marks.clear();
+        Ok(())
+    }
 }
 
 /// The policy of a catalog, as a round reads it.
@@ -384,10 +429,11 @@ impl Engine {
     /// vectors of each catalog that holds text deltas and has no key in
     /// `zoe.vectors`.
     fn check(&mut self, store: &Store, policies: &BTreeMap<u64, Read>) -> Result<(), ZoeError> {
-        let names = consumers(store)?;
-        let mut keyless: BTreeSet<u64> = names
+        let consumers = store.outbox_consumers()?;
+        let rows = marks::rows(&consumers);
+        let mut keyless: BTreeSet<u64> = rows
             .iter()
-            .map(|(n, _)| n.catalog)
+            .map(|r| r.catalog)
             .filter(|c| !policies.contains_key(c))
             .collect();
         if self.checked.is_none() && store.has_vectors()? {
@@ -398,16 +444,16 @@ impl Engine {
             );
         }
         for catalog in keyless {
-            let rows = drop_catalog(store, catalog, &[], &[])?;
-            for (name, _) in names.iter().filter(|(n, _)| n.catalog == catalog) {
-                store.feed_unsubscribe(&name.text())?;
+            let vectors = drop_catalog(store, catalog, &[], &[])?;
+            for row in rows.iter().filter(|r| r.catalog == catalog) {
+                row.remove(store)?;
             }
-            if rows > 0 {
+            if vectors > 0 {
                 self.config.line(
                     Level::Info,
                     &format!(
                         "the catalog {catalog:#018x} has no policy of the vectors: the \
-                         follower removed {rows} vectors"
+                         follower removed {vectors} vectors"
                     ),
                 );
             }
@@ -416,47 +462,25 @@ impl Engine {
             let Ok(policy) = &read.policy else {
                 continue;
             };
-            let mine: Vec<&(Name, ConsumerState)> = names
+            let gone: Vec<&marks::Row> = rows
                 .iter()
-                .filter(|(n, _)| n.catalog == *catalog)
+                .filter(|r| r.catalog == *catalog && !policy.models.contains(&r.model))
                 .collect();
-            let gone: Vec<&Name> = mine
-                .iter()
-                .map(|(n, _)| n)
-                .filter(|n| !policy.models.contains(&n.model))
-                .collect();
-            if !gone.is_empty() {
-                let models: Vec<&str> = policy.distinct_models();
-                let indexes: Vec<&str> = policy.distinct_indexes();
-                drop_catalog(store, *catalog, &models, &indexes)?;
-                for name in gone {
-                    store.feed_unsubscribe(&name.text())?;
-                }
+            if gone.is_empty() {
+                continue;
             }
-            // A crash after the subscribe of a pass leaves the consumers of
-            // the old fingerprints beside the new one.
-            for model in policy.distinct_models() {
-                let Some(current) = self.name(*catalog, policy, model) else {
-                    continue;
-                };
-                let live = mine
-                    .iter()
-                    .any(|(n, s)| *n == current && *s == ConsumerState::Live);
-                if !live {
-                    continue;
-                }
-                for (name, _) in mine
-                    .iter()
-                    .filter(|(n, _)| n.model == model && *n != current)
-                {
-                    store.feed_unsubscribe(&name.text())?;
-                }
+            let models: Vec<&str> = policy.distinct_models();
+            let indexes: Vec<&str> = policy.distinct_indexes();
+            drop_catalog(store, *catalog, &models, &indexes)?;
+            for row in gone {
+                row.remove(store)?;
             }
         }
         Ok(())
     }
 
-    /// Run the lane of `catalog` and `model`: a step, or a pass.
+    /// Run the lane of `catalog` and `model`: a step when its consumer is
+    /// live and is the only row of the follower for them, else a pass.
     fn lane(&mut self, store: &Store, catalog: u64, policy: &Policy, model: &str, last: Tid) {
         let key = (catalog, model.to_owned());
         let Some(name) = self.name(catalog, policy, model) else {
@@ -476,31 +500,33 @@ impl Engine {
         }
         let text = name.text();
         self.show(&key, |lane| lane.counts.consumer = Some(text.clone()));
-        let result = match store.feed_position(&text) {
-            Ok(position) => {
+        let consumers = match store.outbox_consumers() {
+            Ok(consumers) => consumers,
+            Err(error) => return self.settle(&key, Err(Halt::Store(error))),
+        };
+        let rows = marks::rows_of(&consumers, catalog, model);
+        let own = rows.iter().find(|r| !r.is_mark() && r.row.name == text);
+        let result = match own.map(|r| (r.row.state, r.row.position)) {
+            Some((ConsumerState::Live, position)) if rows.len() == 1 => {
                 self.show(&key, |lane| {
                     lane.counts.state = "following";
                     lane.waiting = None;
                 });
                 self.step(store, catalog, policy, model, &text, position, last)
             }
-            Err(ZoeError::UnknownConsumer { .. }) => {
+            own => {
+                let dropped = own.is_some_and(|(state, _)| state == ConsumerState::Dropped);
+                if dropped && !self.passing.contains(&text) {
+                    self.config.line(
+                        Level::Warn,
+                        &format!(
+                            "the sweep dropped the consumer {text}: the follower runs a pass of \
+                             the catalog {catalog:#018x} for the model {model}"
+                        ),
+                    );
+                }
                 self.pass(store, catalog, policy, model, &name, last, false)
             }
-            Err(ZoeError::ConsumerDropped { .. }) => {
-                self.config.line(
-                    Level::Warn,
-                    &format!(
-                        "the sweep dropped the consumer {text}: the follower runs a pass of the \
-                         catalog {catalog:#018x} for the model {model}"
-                    ),
-                );
-                match store.feed_unsubscribe(&text) {
-                    Ok(_) => self.pass(store, catalog, policy, model, &name, last, false),
-                    Err(e) => Err(Halt::Store(e)),
-                }
-            }
-            Err(error) => Err(Halt::Store(error)),
         };
         self.settle(&key, result);
     }
@@ -655,8 +681,14 @@ impl Engine {
             true
         })?;
         let at = Tid(last.0.saturating_add(1));
+        let mut walk = Walk {
+            skip: true,
+            copy: true,
+            marks: Vec::new(),
+            consumer: name.to_owned(),
+        };
         for chunk in keys.chunks(CHUNK) {
-            self.follow(store, catalog, policy, model, chunk, at, true)?;
+            self.follow(store, catalog, policy, model, chunk, at, &mut walk)?;
         }
         match store.feed_acknowledge(name, last) {
             Ok(_) | Err(ZoeError::UnknownConsumer { .. } | ZoeError::ConsumerDropped { .. }) => {
@@ -668,10 +700,10 @@ impl Engine {
 
     /// Run a pass of the lane: embed every live text of the policy at
     /// `last`, drop the vectors that the policy does not list, subscribe
-    /// the consumer `name` at `last`, and unsubscribe the consumers of the
-    /// other fingerprints of the catalog and the model. With `fresh`, embed
-    /// each text again, with no skip and no copy, and make the new vectors
-    /// durable before the drop.
+    /// the consumer `name` at `last`, and remove the other rows of the
+    /// follower for the catalog and the model. With `fresh`, embed each text
+    /// again, with no skip, and make the new vectors durable before the
+    /// drop.
     #[allow(clippy::too_many_arguments)]
     fn pass(
         &mut self,
@@ -699,14 +731,22 @@ impl Engine {
                 ),
             );
         }
-        // The rows of another provider of the model come from another
-        // model: the pass embeds every text again, with no skip and no
-        // copy.
-        let others = consumers(store)?;
-        let reuse = !fresh
-            && !others.iter().any(|(n, _)| {
-                n.catalog == catalog && n.model == model && n.provider != name.provider
-            });
+        // The vectors of another provider come from another model, and a
+        // vector does not tell its provider: the pass embeds every text
+        // again, with no skip. The mark of the pass comes last, so it never
+        // stands without those of the other providers.
+        let mut providers = marks::providers(&store.outbox_consumers()?, catalog, model);
+        providers.remove(&name.provider);
+        let mut walk = Walk {
+            skip: !fresh && providers.is_empty(),
+            copy: false,
+            marks: providers
+                .into_iter()
+                .chain([name.provider])
+                .map(|provider| marks::mark(catalog, model, provider))
+                .collect(),
+            consumer: text.clone(),
+        };
         let indexes = policy.distinct_indexes();
         let at = Tid(last.0.saturating_add(1));
         let before = self.texts(&key);
@@ -746,7 +786,7 @@ impl Engine {
                 }
                 let n = chunk.len().min(CHUNK);
                 let part: Vec<(String, i32)> = chunk.drain(..n).collect();
-                self.follow(store, catalog, policy, model, &part, at, reuse)?;
+                self.follow(store, catalog, policy, model, &part, at, &mut walk)?;
             }
             if done {
                 break;
@@ -764,11 +804,14 @@ impl Engine {
             Err(ZoeError::FeedPacked { .. }) => return Err(Halt::Later),
             Err(error) => return Err(Halt::Store(error)),
         }
-        for (other, _) in consumers(store)?
-            .iter()
-            .filter(|(n, _)| n.catalog == catalog && n.model == model && *n != *name)
-        {
-            store.feed_unsubscribe(&other.text())?;
+        // The mark of the pass goes last. While another row stands, the next
+        // start runs a pass.
+        let consumers = store.outbox_consumers()?;
+        let mut rows = marks::rows_of(&consumers, catalog, model);
+        rows.retain(|r| r.is_mark() || r.row.name != text);
+        rows.sort_by_key(|r| r.is_mark() && r.provider == name.provider);
+        for row in rows {
+            row.remove(store)?;
         }
         self.passing.remove(&text);
         let texts = self.texts(&key) - before;
@@ -787,15 +830,16 @@ impl Engine {
     }
 
     /// Embed every live text of the policy of `catalog` at `last` again
-    /// for `model`, with no skip and no copy: `zoe catalog
+    /// for `model`, with no skip: `zoe catalog
     /// rebuild-vectors` (ADR 0071; ADR 0073, section 3). The caller holds
     /// the lock of the store, and the policy lists the model.
     ///
     /// The work ends as a pass ends. The new vectors are durable before
     /// the drop of the vectors of the models and of the indexes that the
     /// policy does not list. Then the consumer of the current fingerprints
-    /// stands at `last`, and the other consumers of the catalog for the
-    /// model, and those of the models that the policy does not list, go.
+    /// stands at `last`, and the other rows of the follower for the catalog
+    /// and the model, and those of the models that the policy does not list,
+    /// go.
     /// So the follower of the store steps from `last`. Return the counts of
     /// the lane, or why the work stopped.
     pub fn rebuild(
@@ -823,14 +867,12 @@ impl Engine {
         store
             .feed_acknowledge(&text, last)
             .map_err(|e| e.to_string())?;
-        let gone = consumers(store).map_err(|e| e.to_string())?;
-        for (other, _) in gone
+        let consumers = store.outbox_consumers().map_err(|e| e.to_string())?;
+        for row in marks::rows(&consumers)
             .iter()
-            .filter(|(n, _)| n.catalog == catalog && !policy.models.contains(&n.model))
+            .filter(|r| r.catalog == catalog && !policy.models.contains(&r.model))
         {
-            store
-                .feed_unsubscribe(&other.text())
-                .map_err(|e| e.to_string())?;
+            row.remove(store).map_err(|e| e.to_string())?;
         }
         let key = (catalog, model.to_owned());
         let status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
@@ -865,9 +907,11 @@ impl Engine {
     }
 
     /// Embed and put the live texts at `at` of the keys of `chunk`. With
-    /// `reuse`, skip a text whose rows have the offsets of its cut and the
-    /// encoding of the policy, and copy the vector of each passage that the
-    /// previous delta of its key holds with the same bytes.
+    /// `walk.skip`, skip a text whose rows have the offsets of its cut and
+    /// the encoding of the policy. Without it, a refused text loses its
+    /// rows, which can come from another provider. With `walk.copy`, copy
+    /// the vector of each passage that the previous delta of its key holds
+    /// with the same bytes.
     #[allow(clippy::too_many_arguments)]
     fn follow(
         &mut self,
@@ -877,7 +921,7 @@ impl Engine {
         model: &str,
         chunk: &[(String, i32)],
         at: Tid,
-        reuse: bool,
+        walk: &mut Walk,
     ) -> Result<(), Halt> {
         let key = (catalog, model.to_owned());
         let encoding = encoding_of(&policy.encoding);
@@ -906,11 +950,11 @@ impl Engine {
                         && row.end as usize == p.end
                         && row.components.encoding() == encoding
                 });
-            if same && (reuse || passages.is_empty()) {
+            if same && (walk.skip || passages.is_empty()) {
                 continue;
             }
             let mut vectors = vec![None; passages.len()];
-            if reuse && !passages.is_empty() {
+            if walk.copy && !passages.is_empty() {
                 let earlier = store.text_delta_before(Oid(catalog), index, *rid, tid)?;
                 if let Some((before, old)) = earlier {
                     let rows = store
@@ -948,7 +992,7 @@ impl Engine {
         // The texts with every vector go first: a copy or a put with no
         // passage needs no call.
         for job in jobs.iter().filter(|job| job.missing == 0) {
-            self.put(store, catalog, model, encoding, job)?;
+            self.put(store, catalog, model, encoding, job, walk)?;
         }
         let wanted: Vec<(usize, usize)> = jobs
             .iter()
@@ -1016,9 +1060,10 @@ impl Engine {
                         ),
                     );
                     self.tally(&key, Tally::Refused);
+                    clear(store, catalog, model, encoding, job, walk)?;
                     continue;
                 }
-                self.put(store, catalog, model, encoding, &jobs[j])?;
+                self.put(store, catalog, model, encoding, &jobs[j], walk)?;
             }
         }
         Ok(())
@@ -1059,6 +1104,7 @@ impl Engine {
         model: &str,
         encoding: VectorEncoding,
         job: &Job,
+        walk: &mut Walk,
     ) -> Result<(), Halt> {
         let key = (catalog, model.to_owned());
         let provider = self.model(model).map_or(0, Model::fingerprint);
@@ -1072,6 +1118,7 @@ impl Engine {
                 vector: v.as_deref().unwrap_or_default(),
             })
             .collect();
+        walk.begin(store)?;
         let put = store.vector_put(
             Oid(catalog),
             &job.index,
@@ -1109,6 +1156,7 @@ impl Engine {
                     ),
                 );
                 self.tally(&key, Tally::Refused);
+                clear(store, catalog, model, encoding, job, walk)?;
             }
             Err(error) => return Err(Halt::Store(error)),
         }
@@ -1131,6 +1179,34 @@ fn fail(config: &Config, backoff: &mut Backoff, level: Level, what: &str) {
         .retry
         .saturating_mul(1u32 << (backoff.failures - 1).min(16));
     backoff.until = Some(Instant::now() + doubled.min(config.retry_most));
+}
+
+/// Remove the vectors of the delta of `job` in a pass with no skip, whose
+/// text has no new vectors: the old ones can come from another provider.
+fn clear(
+    store: &Store,
+    catalog: u64,
+    model: &str,
+    encoding: VectorEncoding,
+    job: &Job,
+    walk: &mut Walk,
+) -> Result<(), Halt> {
+    if walk.skip {
+        return Ok(());
+    }
+    walk.begin(store)?;
+    match store.vector_put(
+        Oid(catalog),
+        &job.index,
+        job.rid,
+        job.tid,
+        model,
+        &[],
+        encoding,
+    ) {
+        Ok(()) | Err(ZoeError::NoDelta { .. }) => Ok(()),
+        Err(error) => Err(Halt::Store(error)),
+    }
 }
 
 /// The encoding of the components of `name`: `f32`, `f16` or `i8`.
@@ -1159,16 +1235,6 @@ pub(crate) fn scan(store: &Store, name: &str) -> Result<Vec<Pair>, ZoeError> {
         out.extend(page);
         start = Some(next);
     }
-}
-
-/// The consumers of the feed that the follower wrote, with their state.
-fn consumers(store: &Store) -> Result<Vec<(Name, ConsumerState)>, ZoeError> {
-    Ok(store
-        .outbox_consumers()?
-        .into_iter()
-        .filter(|c| c.topic.is_empty() && c.name.starts_with(PREFIX))
-        .filter_map(|c| Some((Name::parse(&c.name)?, c.state)))
-        .collect())
 }
 
 /// A key of `text_deltas` just before each key of `catalog`: a clear delta

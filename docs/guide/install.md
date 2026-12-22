@@ -12,7 +12,7 @@ No release of ZOE is published yet. The `zoedb` wheel is not on PyPI, and the se
 
 A stock ZEO client of `zoe serve` needs no part of ZOE. It needs the Python package `msgpack`, version 1 or later (see [Connect clients](clients.md)).
 
-The console script `zoe` of the wheel runs the same code as the binary, without `serve` and `mcp`. In the wheel, `zoe serve` and `zoe mcp` fail with exit code 1, and the message names the `zoe` binary.
+The console script `zoe` of the wheel runs the same code as the binary, without `serve`, `mcp`, `feed`, `admin` and `export` (the Parquet export). In the wheel, each of these five commands fails with exit code 1, and the message names the `zoe` binary. `zoe catalog rebuild-vectors` with `--vector-backend qdrant` needs the binary too.
 
 ## Get the source and the shell
 
