@@ -1,6 +1,6 @@
 # zoe-bench
 
-A load generator that speaks the ZEO protocol. It measures what `zodbshootout` cannot: contention and server saturation. Specification: "Performance and testing harness", B2 and N3.
+A load generator that speaks the ZEO protocol. It measures what `zodbshootout` cannot: contention and server saturation. Test plan: `docs/spec/testing.md`, B2 and N3.
 
 ## Layout
 
