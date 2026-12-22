@@ -11,11 +11,12 @@
 //! setting of the store. It refuses every other byte as a frame of a newer
 //! format.
 //!
-//! The reader checks the length that a zstd frame states before it
-//! allocates. The length must be at least 1, not more than `MAX_DATA_LEN`,
-//! and not more than `ZSTD_MAX_EXPANSION` times the stored length. The reader then
-//! decodes into a buffer of that length. A payload that decodes to another
-//! length is an error.
+//! A zstd payload is exactly one standard zstd frame, and the reader checks
+//! its magic number. The reader checks the length that the frame states
+//! before it allocates. The length must be at least 1, not more than
+//! `MAX_DATA_LEN`, and not more than `ZSTD_MAX_EXPANSION` times the stored
+//! length. The reader then decodes into a buffer of that length. A payload
+//! that decodes to another length is an error.
 
 use std::borrow::Cow;
 use std::cell::RefCell;

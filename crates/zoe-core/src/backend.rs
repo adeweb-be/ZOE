@@ -83,7 +83,8 @@ pub struct RecordEncoding {
 /// The state of a transaction in the transaction log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxnStatus {
-    /// The finish record of the transaction is not written yet.
+    /// The finish record of the transaction is not written yet. The format
+    /// declares this status, and nothing writes it.
     Committing,
     /// The transaction is complete and durable.
     Committed,

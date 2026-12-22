@@ -34,7 +34,7 @@ One namespace for every registry, as views of the two trees, fails in three ways
 
 Both flavours keep one row per key and no history, and a crash loses no acknowledged write. Pack never reads them. An ephemeral key has a TTL; a durable key stays until a delete. Dumps carry only the durable flavour (section A7).
 
-The key spaces `kv_ephemeral` (tag 7), `kv_expiry` and `kv_durable` (tag 8): specification, "Storage core", "Data model". Their invariants: `crates/zoe-core/CLAUDE.md`. The reasons:
+The key spaces `kv_ephemeral` (tag 7), `kv_expiry` and `kv_durable` (tag 8): the module docs of `crates/zoe-core/src/format/mod.rs`. Their invariants: `crates/zoe-core/CLAUDE.md`. The reasons:
 
 - The keys are bytes: redb decodes a `&str` key with `unwrap`, so a flipped bit could make a lookup panic.
 - UTF-8 byte order is the code point order of a Python `str`, so a scan of str keys gives the order of an `OOBTree`.
@@ -53,7 +53,7 @@ The staging, the finish, the namespace-only commit and the reads: specification,
 
 #### A3. Expiry without a pack
 
-The sweep step and when it runs: specification, "Storage core", the row `kv_expiry` and "KV namespaces (F31, ADR 0043)". A write and a delete leave the old index key, so a write reads no row in the commit path. The sweep has no option. A read-only or halted store runs no step. `close` of `zoe.Storage` waits for its sweep thread without the GIL. redb has one writer, so a commit waits for at most one step. A crash can lose a step: it then gives back only expired rows, which reads hide and the next step removes.
+The sweep step and when it runs: specification, "Storage core", "KV namespaces (F31, ADR 0043)". A write and a delete leave the old index key, so a write reads no row in the commit path. The sweep has no option. A read-only or halted store runs no step. `close` of `zoe.Storage` waits for its sweep thread without the GIL. redb has one writer, so a commit waits for at most one step. A crash can lose a step: it then gives back only expired rows, which reads hide and the next step removes.
 
 #### A4. The protocol extension `kv`
 

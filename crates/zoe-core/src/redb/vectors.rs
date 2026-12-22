@@ -8,6 +8,10 @@
 //! sequencer: the next durable commit of the store makes them durable.
 //! They do not mark the tables unsynced, so the next commit batch still
 //! goes to the log.
+//!
+//! redb has one writer. A commit batch that goes to the log does not take
+//! it, so it does not wait for a put. A direct batch, a slice of the fold
+//! and a pack batch wait for the end of the put that runs.
 
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
 

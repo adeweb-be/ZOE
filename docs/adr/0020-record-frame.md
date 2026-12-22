@@ -14,7 +14,7 @@ zstd costs about 60 µs to decompress a 100 KB record, of about 140 µs for a co
 
 ### 1. The frame
 
-Every record, transaction row, blob record, intent file, sequence row and KV namespace row is a frame: a 32-byte little-endian header, the typed-field slots, then the payload. The fields of the header: specification, "Storage core", "Record framing: checksums, compression, encryption". The branch id is in the header, not in the key, so keys stay `(oid, tid)` big-endian and sort in numeric order.
+Every record, transaction row, blob record, intent file, sequence row and KV namespace row is a frame: a 32-byte little-endian header, the typed-field slots, then the payload. The fields of the header: the module docs of `crates/zoe-core/src/format/mod.rs`. The branch id is in the header, not in the key, so keys stay `(oid, tid)` big-endian and sort in numeric order.
 
 ### 2. Format room in every record
 
@@ -66,7 +66,7 @@ Amendment (ZOE-502): the rule of the records also holds for the frames of `text_
 
 ### 7. Decompression is bounded
 
-The rules of a valid zstd payload: specification, "Storage core", "Record framing: checksums, compression, encryption". The reader allocates the stated length fallibly. A payload that breaks a rule, or a failed allocation, gives `CorruptRecord`, never an abort.
+The rules of a valid zstd payload: the module docs of `crates/zoe-core/src/format/codec.rs`. The reader allocates the stated length fallibly. A payload that breaks a rule, or a failed allocation, gives the corruption error of its key space, such as `CorruptRecord`, never an abort.
 
 ## Consequences
 

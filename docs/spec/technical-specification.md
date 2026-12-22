@@ -217,51 +217,20 @@ The core is a synchronous Rust library, `zoe-core`, with no Python and no tokio 
 
 ### Data model
 
-Each key space is a table of redb. Numbers are big-endian in a key, so its bytes sort as its numbers, and little-endian in a value. An oid and a tid are `u64`; a time is a `u64` of milliseconds since the Unix epoch. A *name* is its length (1 byte), then 1 to 255 bytes of UTF-8. A value with a checksum tag is the payload of a frame, which "Record framing" describes. A payload marked *z* has the codec of `compression`; the others have the codec 0. The previous serial is 0 where the table does not give it.
+Each table of a store is a *key space*, with its own keys and one kind of value.
 
-| Key space | Tag | Key | Value | Holds |
-| --- | --- | --- | --- | --- |
-| `records` | 1 | oid, tid | *z*: the pickle; previous serial: that of the previous record | the object versions; an empty payload marks a deletion by `deleteObject` |
-| `txn_oids` | none | tid, oid | empty | the transaction index, one key per record (ADR 0026) |
-| `txns` | 3 | tid | the status byte (1 committed; 0 committing is declared and never written), the oid count `u64`, then user, description and extension, each after its length `u32` | the transaction log |
-| `blobs` | 2 | oid, tid | the BLAKE3 hash of the blob file (32 bytes), its size `u64` | the blob revisions (ADR 0023); a store without the table has no blobs |
-| `sequences` | 5 | the sequence name, UTF-8 text | the first value that the store has not reserved, `u64` | the sequences (ADR 0024) |
-| `kv_ephemeral` | 7 | the namespace (a name), then the key (1 to 1,024 bytes) | the expiry (a time), then the value | the ephemeral namespaces of F31 (ADR 0043); in a fork, the empty key marks a namespace that the overlay holds |
-| `kv_expiry` | none | the expiry, then the key of the `kv_ephemeral` row | empty | the index of the expiries, for a sweep step |
-| `kv_durable` | 8 | as for `kv_ephemeral` | the value; under the empty key, the tid of the last commit that wrote the namespace | the durable namespaces of F31 (ADR 0043) |
-| `text_deltas` | 9 | a text delta: the oid of the catalog, the index id (a name), the rid (4 bytes, sign bit flipped), the tid; a clear delta: the oid, the byte 0, the index id, the tid | *z*: the length of the language (1 byte), the language (0 to 35 bytes of ASCII), the text (UTF-8); empty for an unindex and a clear delta; previous serial: the tid of the previous delta of the same key | the text deltas of F18 (ADR 0060) |
-| `text_txn` | none | the tid, then the key of the delta without its tid | empty | the index of the deltas by tid |
-| `outbox` | 10 | the topic (a name), the tid, its index in the transaction `u32` | *z*: the message, 0 to 1 MiB | the outbox of F34 (ADR 0064) |
-| `outbox_consumers` | 11 | the topic (a name, or the byte 0 for the feed), the consumer (1 to 255 bytes of UTF-8) | the position, a tid, then the state (1 byte: 0 live, 1 dropped) | the consumers (ADR 0064) |
-| `derivations` | 12 | oid, tid, the kind (a name), the name (a name, or the byte 0 for none), the part `u32` | *z*: 32,000 bytes of the value, the last part its rest; part 0 starts with the length of the value `u64`, at most 16 MiB | the derivations of F34 (ADR 0064) |
-| `pack_window` | 13 | a header: the byte 0, the pack tid; a row: the tag of its key space (1, 3, 9, 14 or 15), the pack tid, its key there | a header: the time of the pack, the watermark that a revert sets, the state (1 byte: 0 open, 1 reverting), the close time; a row: its stored frame, for a record with the frame of its blob record | the retention window (ADR 0066) |
-| `pack_marks` | 14 | oid, tid, the owner (a name) | the tid of the commit that set the mark | the marks (ADR 0066) |
-| `pack_kept` | 15 | oid, tid | the pack tid, the record frame after its length `u32`, then the frame of its blob record or nothing | the marked revisions that a pack moved (ADR 0066) |
-| `vectors` | 6 | the key of the text delta, the model id (a name), the number of the passage `u32` | the encoding (1 byte: 1 float32, 2 float16, 3 int8), the dimension `u16`, the start and the end of the passage `u32`, the components | the vectors (ADR 0071) |
+- **Objects.** `records` holds each version of each object, a pickle under its oid and its tid. `txns` is the transaction log, and `txn_oids` the oids of each transaction (ADR 0026).
+- **Beside the objects.** `blobs` holds the hash and the size of each blob file (ADR 0023), and `sequences` the end of the reserved values of each sequence (ADR 0024). `kv_ephemeral` and `kv_durable` hold the KV namespaces (F31, ADR 0043), and `kv_expiry` the ephemeral keys by expiry.
+- **Texts.** `text_deltas` holds each change of an indexed text (F18, ADR 0060), and `text_txn` the changes of each transaction. `vectors` holds the embeddings (ADR 0071).
+- **Work after the commit** (F34, ADR 0064). `outbox` holds the messages, `outbox_consumers` the position of each consumer, and `derivations` the values computed from records.
+- **Pack** (ADR 0066). `pack_window` holds the retention window, `pack_marks` the marks, and `pack_kept` the marked revisions that a pack moved.
+- **The store itself.** `meta` holds the format name, the last tid and the next oid of the tables, the pack watermark, the object count (ADR 0033), the wrapped data key (ADR 0065) and the base of a fork (ADR 0063).
 
-Intent files have the tag 4. The first use creates the tables of the KV namespaces, F34, pack and the vectors; a new store has the others.
+**Why this layout.** The versions of one object are neighbours, in tid order. So `loadBefore` is one scan back from a tid, `loadSerial` is one lookup, and MVCC and `history()` need no structure of their own.
 
-The table `meta` has text keys. Its values are not frames and have no tag; a number is a big-endian `u64`.
+**The log.** The directory `wal/` holds the commits that the tables do not hold yet (see "The write-ahead log").
 
-| Row of `meta` | Value |
-| --- | --- |
-| `format` | `ZOE format 6` |
-| `last_tid` | the folded tid: the tables hold each commit up to it, the log the commits after it |
-| `next_oid` | the next oid to give |
-| `pack_watermark` | the tid of the last pack; no row before the first one |
-| `object_count` | the number of oids with a record, a deletion included (ADR 0033) |
-| `encryption` | the wrapped data key, 70 bytes, in an encrypted store only (ADR 0065) |
-| `fork_base` | in a fork only, as the next rows: the path of its base (ADR 0063) |
-| `fork_tid` | the tid at which the fork reads its base |
-| `fork_base_txn` | the hash of its transaction row at that tid |
-| `fork_branch` | the branch id in the frames of the fork |
-| `fork_base_blob_dir` | optional: the blob directory of the base |
-
-`loadBefore(oid, tid)` is a reverse range scan of `records` from `(oid, tid - 1)`, `load(oid)` is `loadBefore(oid, MAX)`, and `loadSerial` is a point read: the RelStorage history-preserving layout, which makes MVCC and `history()` free.
-
-The directory `wal/` holds the write-ahead log. An entry is one commit batch, each frame byte for byte as in the tables. ADR 0056 gives the bytes of a segment, an entry and the ops 1 to 8, ADR 0060 the op 9, ADR 0067 the ops 10 to 12.
-
-A change of a key space, a key, a value, a tag, an op, a flag or a row of `meta` is a new format name, with a step of `zoe migrate`. An open takes `ZOE format 6` only: any other name fails with `Format`. [`zoe migrate`](../reference/cli.md#zoe-migrate) moves a store of format 5, 4 or 3. ADR 0067 and ADR 0071 declare the formats 5 and 6.
+**The format name.** A change of these tables or of their bytes takes a new format name. An open takes `ZOE format 6` only: any other name fails with `Format`. [`zoe migrate`](../reference/cli.md#zoe-migrate) moves a store of format 5, 4 or 3. ADR 0067 and ADR 0071 declare the formats 5 and 6, and the module docs of `crates/zoe-core/src/format/` give the bytes.
 
 ### KV namespaces (F31, ADR 0043)
 
@@ -284,17 +253,13 @@ A derivation is a value that a worker computes from one record, such as a scale 
 
 ### Vectors (F21, F34, ADR 0071)
 
-A vector is the embedding of one passage of one text delta by one model. A passage is two byte offsets into the UTF-8 text of the delta. The vectors live in `vectors` (tag 6), one row for each passage of each text delta and each model, under the key of the delta, then the model and the number of the passage (see "Data model"). So the rows of one delta are one range, and the rows of one delta and one model a range inside it. The calls are calls of the core: the faces on the wire and in Python come with the follower and the search.
+A vector is the embedding of one passage of a text by one model. A passage is two byte offsets into a text delta, so the store keeps no second copy of the text. The follower computes the vectors after the commit (see "Retrieval, `zoe-vectors`"). Only the core has calls to put and read them, which `crates/zoe-core/src/vectors.rs` documents.
 
-- `Store::vector_put(catalog, index, rid, tid, model, passages, encoding)` puts the vectors of one text delta for one model: the start, the end and the vector of each passage, in order, in the encoding float32, float16 or int8 with a scale. It is one backend write of its own, with no sync, outside the commit sequencer, as `derivation_put`: it writes no record and no transaction row, takes no per-OID lock, raises no conflict, sends no invalidation, and never makes a vote fail. In the same write it reads the delta from `text_deltas`, else from the backlog of the write-ahead log, under the read lock of the backlog inside the write of redb. No delta under the key is `NoDelta`; a delta that does not read is `CorruptText`; an unindex is `InvalidVector`. A clear delta has another key, so a put never names one. It checks each passage against the text of the delta: the start before the end, the end at most the length of the text, both on characters, and each start after the start before it. It checks one dimension for every passage, from 1 to 65,535, a finite value for each component in its encoding (float16 holds at most 65,504), and the model id, 1 to 255 bytes of UTF-8. Else it fails with `InvalidVector` and writes nothing. It removes every row of the delta and the model, then writes the new rows with the numbers 0 to n − 1, so a put replaces the vectors of a text whole; a put with no passage removes them. The int8 encoding takes the largest absolute component as the scale s, and stores round(x × 127 / s) for each component x.
-- A read-only store refuses a put with `ReadOnly`, and an encrypted store with `Unsupported`, before any read. A put checks the quota (`Options::quota`) as the vote does, before any read, and fails with `QuotaExceeded`. A put marks the store, as a put of a derivation does: the next sweep step, or any other synced write, makes it durable. A crash before that loses the put whole, never a part. A commit batch on the log path never waits for a put; a direct batch, a slice of the fold or a pack batch waits for at most one put, because redb has one writer. The first put with a passage creates the table, so a store that never takes one has none.
-- `Store::vectors(catalog, index, rid, tid, model)` reads the rows of one delta and one model in one snapshot, in the order of their numbers. A frame that fails its checksum, a payload that does not decode, a component that is not finite, a missing number and a key out of its range raise `CorruptVector` with the catalog, the index, the rid, the tid, the model and the number, never an absent vector. An encoding, a codec or a flag that format 6 does not declare is `Format`.
-- `Store::vectors_as_of(catalog, index, model, before, each)` reads a whole index as of a tid: for each rid, the live delta before `before` by the rules of the deltas (the newest delta, not an unindex, not before the newest clear delta), with its text and the vectors of the model. A rid whose live delta has no vectors of the model gives nothing. It reads in chunks of whole rids, and the deltas and the vectors of a chunk in one snapshot, so a reader sees the old passages of a text or the new ones, never a mix. The reads never look past the last published tid.
-- `Store::vector_drop(catalog, models, indexes, after, limit)` scans the range of the catalog after the key `after`, and removes at most `limit` rows whose model is not in `models` or whose index is not in `indexes`, in one backend write with no sync. Empty lists remove every row of the catalog. It gives the rows that it removed and the key of the last row that it read, the `after` of the next call, or none at the end of the range.
-- Pack removes the vectors of each delta that it removes, in the write that removes the delta (see "Pack"). Undo moves no vector: the delta of an undo gets its own vectors.
-- A fork reads the vectors of its base (see "Forks"). An encrypted store holds no vector (ADR 0071, section 9).
-- A dump holds the vectors of the text deltas of each of its transactions, the entry `V`, and `zoe restore` puts them back byte for byte (see "`zoe backup` and `zoe restore`"; ADR 0071, section 10). `Store::delta_vectors(catalog, index, rid, tid)` reads the rows of one delta for each model, in key order and in one snapshot, each with its offsets, its encoding and its payload byte for byte, with the checks of `Store::vectors`. `Store::vector_restore(catalog, index, rid, tid, model, payloads)` is the put with stored payloads: it writes each payload byte for byte, checks it as a read does, and checks one encoding, one dimension and starts that increase for the rows; every other rule of the put holds. `zoe convert --to-data-fs` leaves the vectors out, since a `Data.fs` holds no vector, and its report and its warning count them; `--from-data-fs` makes none.
-- `zoe verify` reads every row: the frame, with the codec 0 and the previous serial 0; the key; the payload, with finite components; the delta, which exists and is a text delta with a text; the offsets in that text; the numbers 0 to n − 1, with starts that increase, one encoding and one dimension, for each delta and model; one dimension for each model in the store. A finding names the catalog, the index, the rid, the tid, the model and the number, never the text or a component, and the key `vectors` of the report gives the texts, the passages, the bytes, the dimension and the encoding of each catalog and model. The scrub checks every row with the tag 6, and the link of each row to its delta in `text_deltas`.
+- **A vector lives with its text.** Its key starts with the key of the text delta. So a read as of a tid gives only vectors of texts live at that tid, a pack removes a delta with its vectors, and the new delta of an undo gets its own.
+- **A put replaces all the vectors of one text and one model.** A reader never sees old and new passages together.
+- **A put is outside the transaction**, as for a derivation: it never fails a commit. A crash can lose a put whole, and the follower makes it again. A store at its quota refuses a put.
+- **No wrong value.** A damaged vector is `CorruptVector`, never an absent vector.
+- **The copies.** A dump holds the vectors, and a fork reads those of its base. A `Data.fs` holds none. An encrypted store refuses a put with `Unsupported`.
 
 ### The outbox (F34, ADR 0064)
 
@@ -456,24 +421,22 @@ Every `(oid, tid)` record stays until a pack, so the undo of a transaction T (F1
 
 ### Record framing: checksums, compression, encryption
 
-The value of each row that has a checksum tag in "Data model" is a frame. Intent files are frames, and the entries of the write-ahead log hold frames. A frame is a 32-byte little-endian header, then the typed-field slots, then the payload. The header holds the frame version (byte 0), the flags (1), the codec (2), a reserved byte (3), the branch id as a `u32` (4 to 7), the previous serial (8 to 15), the payload length as a `u32` (16 to 19), the length of the typed-field slots as a `u16` (20 and 21), two reserved bytes (22 and 23) and the checksum (24 to 31). The flags byte is `0x01` in an encrypted store and 0 in a plain one. The branch id is 0, or in a fork the branch id of its overlay (ADR 0063, section 6).
+Each value outside `meta` and the indexes is a *frame*: a header of 32 bytes, then the data. The log and the intent files of the blobs hold frames too.
 
-**The checksum (N13).** It is xxh3-64 over the tag of the key space, the key of the row, bytes 0 to 23, the slots and the stored payload (ADR 0020, section 3). The tag is not stored: a reader takes the tag of the table or the file that it reads. ADR 0067, section 5, lists the tags, and ADR 0071 declares the tag 6. Each read verifies the checksum and the branch id. So a flipped bit in a frame, or a frame under another key, in another key space or of another branch, never reads as data. The read fails with the corruption error of its key space, such as `CorruptRecord` or `CorruptText`, never with a `POSKeyError` and never as an absent value. `crates/zoe-core/CLAUDE.md` lists these errors.
+**The checksum (N13)** covers the header, the data, the key and the key space (ADR 0020). Each read verifies it. A flipped bit or a frame in the wrong place never reads as data: the read fails with the corruption error of its key space, such as `CorruptRecord`, never with a `POSKeyError` or an absent value. `crates/zoe-core/CLAUDE.md` lists these errors.
 
-The checksum does not protect the pages of redb around the frames, and redb does not check them on a read. A flip there can hide a row, give a stale read or fail the open (ADR 0020, "Consequences").
+The checksum does not cover the pages of redb around the frames, and redb does not check them on a read. A flip there can hide a row, give an older one, fail the open or stop the process (ADR 0020, "Consequences").
 
-**Compression (N14).** The codec 0 is the data as it is, and the codec 1 is one zstd frame. The setting `compression` is `none` by default: a cold read of a large record is faster without zstd (ADR 0020, "Context"). With `zstd`, the store keeps a compressed payload only when it is smaller. Transaction rows, blob records and intent files take the codec 0. A store reads every codec whatever its own setting. A zstd payload is valid only when it is exactly one standard zstd frame (its magic number is checked), the length that it states is at least 1 and at most `u32::MAX` and 32,768 times the stored length, and it decodes to exactly that length; any other payload is a `CorruptRecord`. A later codec adds a dictionary trained on a sample of the store's own records, kept in the store header and versioned.
+**Compression (N14).** `compression` is `none` by default: a cold read of a large record is faster without zstd (ADR 0020, "Context"). `zstd` compresses the records, text deltas, messages and derivations that it makes smaller. A store reads both forms whatever its setting.
 
 **Encryption (N14, ADR 0065).** An encrypted store seals its frames, blob files, spill files and dumps with AES-256-GCM. This protects a copy of the files, not a running process.
 
-- The wrapping key is 32 bytes that the operator keeps outside the store, in a file, behind a command or in `ZOE_ENCRYPTION_KEY` (see [Give the key to a store](../guide/encryption.md#give-the-key-to-a-store)). It wraps the data key, which the row `encryption` of `meta` holds. A store is encrypted from its creation: no tool encrypts or decrypts it in place. `zoe rekey` changes the wrapping key and no frame.
-- The store compresses, seals, then computes the checksum. The seal binds the payload to its key space, key and header. A nonce never comes from the key of a frame (sections 3 and 4).
-- A fork of an encrypted base has its own data key (section 5).
-- An encrypted store has no text index and no vectors, and refuses a shared blob directory and a conflict log (sections 8, 10 and 15; ADR 0071, section 9).
-- ZODB opens a blob by its path, so an encrypted `zoe.Storage` gives it plain copies outside the store folder (see [Blobs in the process](../guide/encryption.md#blobs-in-the-process)).
-- These stay plain in the store folder: the keys of every table, the transaction index, the expiries, the frame headers, the other rows of `meta`, the names and sizes of the blob files, and the headers of the log. Section 14 and [What stays plain](../guide/encryption.md#what-stays-plain) also list the plain files outside it.
+- A store is encrypted from its creation: no tool encrypts or decrypts it in place. The operator [keeps the wrapping key](../guide/encryption.md#give-the-key-to-a-store) outside the store. `zoe rekey` changes it, and no frame.
+- An encrypted store has no text index and no vectors, and refuses a shared blob directory and a conflict log.
+- ZODB opens a blob by its path, so an encrypted `zoe.Storage` gives it [plain copies](../guide/encryption.md#blobs-in-the-process) outside the store folder.
+- The keys of the tables, the frame headers and the sizes of the blob files are among [what stays plain](../guide/encryption.md#what-stays-plain).
 
-**The scrub (N13).** `Store::scrub` is one walk of every frame, every blob file and the links between the tables. It lists each fault once, with its key space and key, and never stops at a fault. It writes nothing, runs beside writers and packs, and needs no key: it checks the stored bytes and opens no seal. [`zoe scrub`](../reference/cli.md#zoe-scrub) runs it on a closed store, and `zoe serve --scrub-interval` on a schedule, with [metrics](../reference/metrics.md#metrics). `crates/zoe-core/CLAUDE.md` holds its rules.
+**The scrub (N13).** `Store::scrub` checks every checksum, every blob file and the links between the tables. It lists each fault once, stops at none, writes nothing, runs beside writers and packs, and needs no key. [`zoe scrub`](../reference/cli.md#zoe-scrub) runs it on a closed store, and `zoe serve --scrub-interval` on a schedule, with [metrics](../reference/metrics.md#metrics).
 
 ### Forks
 
