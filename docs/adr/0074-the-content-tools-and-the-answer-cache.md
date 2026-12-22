@@ -241,3 +241,23 @@ One function, `Call::at` of `zoe-mcp`, holds the rule, and each content tool, `a
 
 - A retraction through queued indexing takes effect at once, also while the indexer commits.
 - A call costs two more reads of a key, and a retry only when a commit of the queue meets it.
+
+## Amendment (ZOE-530): a queued row leaves the plan before the ranking
+
+Status: accepted. It changes no on-disk format, no wire protocol, no public Python API and no tool. Section 4 ("The indexing queue") changes as below for `search` and `similar`. The rest of the record does not change.
+
+A ranked tool dropped the rows of the queue from the reply. The mirror had counted and ranked them: `pending` counted a queued row whose text has no vector, and a page with fewer than `k` results told that a queued row ranks among the first `k`.
+
+1. **The queued rows.** While the queue holds operations, the tool first sends a plan with the clauses of the principal, the filters and a clause `p` on `path` with the paths of the operations, depth -1, and the column `UID`. Both plans of the call read at its tid. Without such a row, the ranked plan stays as it is.
+2. **The exclusion.** With such rows, the ranked plan gets the clause `{"k": "v", "i": "UID", "q": [], "and": false, "r": null, "not": UIDS}` after the filters. The mirror runs it before the text clause and the vector clause, so the ranking, `count`, `pending` and the page never see these rows. The clause keeps a visible row without a UID. The plan that computed `count` goes away.
+3. **The bound.** A queued row without a UID, or more than 10,000 queued rows, fails the call with "the indexing queue is behind". The bound keeps the plan below the 100,000 values of a frame of the server.
+4. **The second guard.** The tool still drops each queued row of the reply. A call as of an older tid excludes the queued rows too, and keeps its rules: `count` null and no `pending`.
+
+`list_children` and `get_document` drop the queued rows before they count and before they cut the page, so they do not change.
+
+### Consequences of the amendment
+
+- A call of `search` or `similar` costs one more plan while the queue holds operations, and no other plan for `count`.
+- An operation on a folder hides each row below it. When more than 10,000 of these rows match the principal and the filters, `search` and `similar` fail until the indexer applies the operation. A filter that leaves the folder out avoids it.
+- The error tells that queued rows exist, and nothing else about them.
+- The exclusion needs the index `UID` of the catalog, as the check at `L` does. A catalog whose index `UID` the mirror does not serve fails a call that meets a queued row.

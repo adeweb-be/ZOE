@@ -242,6 +242,11 @@ fn write_revert(out: &mut dyn Write, path: &Path, revert: &PackRevert) -> io::Re
     writeln!(out, "  deltas   {}", revert.text_deltas)?;
     writeln!(out, "  kept     {}", revert.kept)?;
     writeln!(out, "  marks    {}", revert.marks)?;
+    writeln!(
+        out,
+        "A chain of dumps that started after that pack does not hold these rows: \
+         its next zoe backup needs a new directory."
+    )?;
     Ok(())
 }
 
@@ -252,6 +257,26 @@ mod tests {
     /// The time `secs` seconds after the Unix epoch.
     fn at(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn the_report_of_a_revert_says_when_the_next_backup_needs_a_new_directory() {
+        let revert = PackRevert {
+            pack: Tid(0x10),
+            records: 3,
+            txns: 2,
+            text_deltas: 0,
+            kept: 0,
+            marks: 0,
+        };
+        let mut out = Vec::new();
+        write_revert(&mut out, Path::new("store"), &revert).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("  records  3\n  txns     2\n"), "{text}");
+        assert!(
+            text.ends_with("its next zoe backup needs a new directory.\n"),
+            "{text}"
+        );
     }
 
     #[test]
