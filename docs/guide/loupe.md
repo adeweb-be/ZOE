@@ -68,6 +68,8 @@ When the instances of the site run the backend `reindex` of `zoe.plone` (see [Pl
 
 To revert an object, press "Revert" in a row of its history. The commit dialog shows the change back to the record of that row. The commit stores that record as a new revision: the history keeps the revisions between.
 
+The record of that row can refer to an object that was deleted since, or that a pack removed. The dialog then lists the oids of these objects with a warning: Plone raises `POSKeyError` when it follows such a reference. The commit stays possible. When Loupe cannot read the references, the dialog says that it cannot tell.
+
 The types are `none`, `bool`, `int`, `float`, `str`, `bytes` (hex digits), `date` (`2024-01-31`, or `2024-01-31T12:00:00` for a `datetime`), `reference` (an oid), and `list`, `tuple` and `dict`, which take JSON: a list of typed values such as `[{"type": "str", "value": "a"}]`, or a list of pairs for a dict. Each value that the edit does not touch keeps its bytes. The editor refuses a value inside a part of the record that zoe-pickle does not read, and a value that the record uses in another place too.
 
 Each commit is one transaction. Its user is `loupe:` and your user name, its description is the one that you typed, and its extension is `{"tool": "loupe", "version": ...}`, so the history shows which changes came from Loupe. When another transaction changed the object since the pane read it, the commit writes nothing and the dialog says so. Close the dialog: the pane shows the new state, and you make the edit again.
