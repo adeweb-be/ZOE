@@ -21,6 +21,7 @@ serve = [
     "dep:tokio-rustls",
     "dep:rustls",
     "dep:toml",
+    "dep:zoe-client",
     "dep:zoe-mcp",
     "dep:tracing",
     "dep:tracing-subscriber",
@@ -39,7 +40,7 @@ onnx = ["zoe-vectors/onnx"]
 fuzz = ["serve"]
 # The deterministic simulator `zoe_server::sim`. Only the dev-dependency
 # below turns it on, so only test builds have it.
-sim = ["serve", "dep:redb", "dep:zoe-client"]
+sim = ["serve", "dep:redb"]
 
 [[bin]]
 name = "zoe"
