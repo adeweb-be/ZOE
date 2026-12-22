@@ -258,7 +258,7 @@ pub(crate) struct Sending {
     order: Arc<Mutex<()>>,
     /// The count of the frames of the session that wait.
     flow: Arc<Flow>,
-    closing: Arc<watch::Sender<bool>>,
+    closing: Closer,
 }
 
 /// What a push into the hub queue did.
@@ -289,7 +289,7 @@ impl Sending {
             next: Arc::new(AtomicU64::new(0)),
             order: Arc::new(Mutex::new(())),
             flow: Flow::new(),
-            closing: Arc::new(closing),
+            closing: Closer(Arc::new(closing)),
         };
         let inbox = Inbox {
             session: from_session,
@@ -398,7 +398,12 @@ impl Sending {
     /// Close the connection. Its writer task sends no more frames, and its
     /// reader stops.
     pub(crate) fn close(&self) {
-        self.closing.send_replace(true);
+        self.closing.close();
+    }
+
+    /// Return what closes the connection and keeps no queue open.
+    pub(crate) fn closer(&self) -> Closer {
+        self.closing.clone()
     }
 
     /// Put `slot` at the next place, with the room `permit`. Return false
@@ -589,13 +594,40 @@ impl Inbox {
     }
 }
 
+/// Closes a connection. It is not a sender of its queues, so the writer
+/// task, which ends when every sender is gone, can hold it.
+#[derive(Clone)]
+pub(crate) struct Closer(Arc<watch::Sender<bool>>);
+
+impl Closer {
+    /// Close the connection, as `Sending::close` does.
+    pub(crate) fn close(&self) {
+        self.0.send_replace(true);
+    }
+
+    /// Close the connection when the value that this returns drops.
+    pub(crate) fn on_drop(self) -> CloseOnDrop {
+        CloseOnDrop(self)
+    }
+}
+
+/// Closes its connection when it drops.
+pub(crate) struct CloseOnDrop(Closer);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 /// The signal that a connection closes.
 #[derive(Clone)]
 pub(crate) struct Closing(watch::Receiver<bool>);
 
 impl Closing {
-    /// Wait until the connection closes. When every clone of the `Sending` of the
-    /// connection drops and none closed it, wait forever.
+    /// Wait until the connection closes. When every clone of the `Sending`
+    /// and of the `Closer` of the connection drops and none closed it, wait
+    /// forever.
     pub(crate) async fn wait(&mut self) {
         if self.0.wait_for(|closing| *closing).await.is_err() {
             std::future::pending::<()>().await;

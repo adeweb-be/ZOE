@@ -5,9 +5,9 @@
 //! 0062): the registered connections (`GET /admin/clients`), the locks of
 //! the voted transactions (`GET /admin/locks`), the state of the
 //! maintenance mode (`GET /readyz`), and the bytes, the quota and the last
-//! scrub of the store (`GET /metrics`). Each read is one request of a
-//! blocking HTTP client on `std::net`, as the live tail sends it. It gives
-//! the reply of the server unchanged, with the ids in ZODB form.
+//! scrub of the store (`GET /metrics`). Each read is one request of
+//! [`zoe_client::admin`]. It gives the reply of the server unchanged, with
+//! the ids in ZODB form.
 //!
 //! The calls that write need a connection that is not read-only, expert
 //! mode, and the word of the operation typed by the operator ([`check`]):
@@ -17,15 +17,14 @@
 //! itself before it sends anything: the server lets a connection that
 //! registered read-only by its own choice pack, as `zeopack` needs.
 
-use std::io::{BufReader, Read, Write as _};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Deserializer, Serialize};
+use zoe_client::admin::{self, Request, form_encode};
 use zoe_core::Oid;
 
 use crate::ids::serialize_oid;
 use crate::operations::Write;
-use crate::tail::{connect, form_encode, read_head};
 use crate::{Error, Result, Server, parse_oid};
 
 /// The longest wait for the reply of a read of the admin port.
@@ -44,8 +43,10 @@ pub(crate) const EXCLUSIVE: &str = "exclusive";
 /// storage is quiet, at most the timeout of the drain on the server.
 const DRAIN_WAIT: Duration = Duration::from_secs(600);
 
-/// The most bytes of a reply body that a read takes.
-const MAX_BODY: u64 = 64 * 1024 * 1024;
+/// The value of the header `Host` of each request, whatever the admin
+/// address. The admin port takes it on a loopback address too (ADR 0062,
+/// the third amendment), so any name of that address works.
+const HOST: &str = "zoe";
 
 /// The seconds of a day, for the time of a pack.
 const DAY: f64 = 86_400.0;
@@ -286,25 +287,22 @@ impl Admin {
     /// Send one request without a body, and return the status and the body
     /// of its reply. The reply may take `wait`.
     fn request(&self, method: &str, target: &str, wait: Duration) -> Result<(u16, String)> {
-        let mut stream = connect(&self.address).map_err(|message| Error::Connect {
-            address: self.address.clone(),
-            message,
-        })?;
-        let io = |error: std::io::Error| self.failed(error.to_string());
-        stream.set_read_timeout(Some(wait)).map_err(io)?;
-        write!(
-            stream,
-            "{method} {target} HTTP/1.1\r\nHost: zoe\r\nConnection: close\r\n\r\n"
-        )
-        .map_err(io)?;
-        let mut reader = BufReader::new(stream);
-        let head = read_head(&mut reader).map_err(|message| self.failed(message))?;
-        let mut body = Vec::new();
-        reader
-            .take(head.length.unwrap_or(MAX_BODY).min(MAX_BODY))
-            .read_to_end(&mut body)
-            .map_err(io)?;
-        Ok((head.status, String::from_utf8_lossy(&body).into_owned()))
+        let request = Request {
+            method,
+            target,
+            host: HOST,
+            wait: Some(wait),
+        };
+        match admin::call(&self.address, &request) {
+            Ok((status, body)) => Ok((status, String::from_utf8_lossy(&body).into_owned())),
+            Err(admin::Error::Connect { message, .. }) => Err(Error::Connect {
+                address: self.address.clone(),
+                message,
+            }),
+            // The text of the failed write, without the words of the module.
+            Err(admin::Error::Send(error)) => Err(self.failed(error.to_string())),
+            Err(error) => Err(self.failed(error.to_string())),
+        }
     }
 
     /// Return the error of a failed request: `Server`, with the admin
@@ -399,7 +397,7 @@ pub fn resume(server: &Server, admin: &Admin, confirm: &str) -> Result<serde_jso
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, Write as _};
     use std::net::TcpListener;
     use std::thread;
     use std::time::Instant;
