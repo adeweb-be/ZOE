@@ -11,11 +11,16 @@ import unittest
 import transaction
 from Acquisition import aq_base
 from plone.app.testing import PLONE_FUNCTIONAL_TESTING, TEST_USER_ID, setRoles
-from plone.locking.interfaces import ILockable
+from plone.locking.interfaces import MAX_TIMEOUT, ILockable, LockType
 from zope.annotation.interfaces import IAnnotations
 
 import zoe.kv
 from zoe.plone import locking
+
+# A type of lock with the settings of `ITERATE_LOCK` of plone.app.iterate.
+CHECKOUT = LockType(
+    "iterate.lock", stealable=False, user_unlockable=False, timeout=MAX_TIMEOUT
+)
 
 
 class TestLocking(unittest.TestCase):
@@ -113,3 +118,25 @@ class TestLocking(unittest.TestCase):
         ILockable(self.doc).locked()
         transaction.commit()
         self.assertEqual(self.row(), stored)
+
+    def test_the_lock_of_a_checkout_goes_to_the_object(self):
+        lockable = ILockable(self.doc)
+        lockable.clear_locks()
+        lockable.lock(CHECKOUT, children=True)
+        transaction.commit()
+        self.assertIsNone(self.row())
+        (info,) = ILockable(self.doc).lock_info()
+        self.assertEqual(info["type"].__name__, "iterate.lock")
+        # The stock methods find the lock too.
+        locks = locking._stock["wl_lockmapping"](self.doc)
+        self.assertEqual(list(locks), [info["token"]])
+        # An edit form takes no lock, and cannot steal this one.
+        ILockable(self.doc).lock()
+        ILockable(self.doc).unlock()
+        self.assertTrue(ILockable(self.doc).locked())
+        ILockable(self.doc).unlock(CHECKOUT)
+        transaction.commit()
+        self.assertFalse(ILockable(self.doc).locked())
+        self.assertFalse(locking._stock["wl_lockmapping"](self.doc))
+        self.assertFalse(IAnnotations(self.doc)["plone.locking"])
+        self.assertIsNone(self.row())

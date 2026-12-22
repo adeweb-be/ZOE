@@ -610,8 +610,8 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
         transaction at the time of this call. Each transaction gives its
         records in oid order. A record has the pickle as `data`, or `None`
         for a deletion. Its `data_txn` is `None`, because the store keeps
-        every pickle whole. The store keeps no transaction status, so the
-        status is always `" "`.
+        every pickle whole. The status is `"p"` for a transaction at or
+        before the last pack, as FileStorage gives it, and `" "` after it.
 
         The iterator holds one transaction and a slice of tids at a time,
         whatever the length of the range.
@@ -627,11 +627,21 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
         blob record whose file `other` does not have is copied without its
         blob, as ZODB's own copy does. An error aborts the transaction that
         it stops, and the transactions before it stay.
+
+        The last pack of `other` is kept: the storage refuses the undo of
+        each transaction up to the last one that has the status `"p"`. The
+        time of that pack is written once, at the end of the copy or after
+        an error. Do not pack this storage during the copy.
         """
+        packed = None
         transactions = other.iterator()
         try:
             for txn in transactions:
-                self.tpc_begin(txn, txn.tid, txn.status)
+                # `tpc_finish` of a transaction with the status "p" makes a
+                # durable write of its own. One write at the end does the
+                # work of all of them.
+                is_packed = txn.status in ("p", b"p")
+                self.tpc_begin(txn, txn.tid, " " if is_packed else txn.status)
                 try:
                     for record in txn:
                         self._copy_record(other, record, txn)
@@ -640,10 +650,16 @@ class Storage(_zoe.Storage, zodb._IntentOwners, ConflictResolvingStorage):
                 except BaseException:
                     self.tpc_abort(txn)
                     raise
+                if is_packed:
+                    packed = txn.tid
         finally:
-            close = getattr(transactions, "close", None)
-            if close is not None:
-                close()
+            try:
+                if packed is not None:
+                    self._restore_pack_watermark(packed)
+            finally:
+                close = getattr(transactions, "close", None)
+                if close is not None:
+                    close()
 
     def _copy_record(self, other, record, transaction):
         """Restore `record` of the storage `other` into `transaction`.
@@ -879,8 +895,8 @@ class _Transaction(TransactionRecord):
     `data_txn`.
     """
 
-    def __init__(self, tid, user, description, extension, records):
-        super().__init__(tid, " ", user, description, extension)
+    def __init__(self, tid, status, user, description, extension, records):
+        super().__init__(tid, status, user, description, extension)
         self._records = records
 
     def __iter__(self):
@@ -891,4 +907,5 @@ class _Transaction(TransactionRecord):
 def _transactions(rows):
     """Give a `_Transaction` for each row of `Storage._iterator`."""
     for tid, user, description, extension, records in rows:
-        yield _Transaction(tid, user, description, extension, records)
+        status = "p" if rows.packed(tid) else " "
+        yield _Transaction(tid, status, user, description, extension, records)

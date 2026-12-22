@@ -15,6 +15,13 @@ durable namespace `QUEUE` followed by the oid of the catalog in hex, in
 the store of the catalog. It writes no object of the catalog. Else it
 calls the stock processor.
 
+A security reindex of an object also reindexes the entries below it that
+a batch adds meanwhile, so the queue must keep it. The merge of the
+operations in CMFCore can hide it. So `install()` also replaces
+`IndexQueue.optimize` of CMFCore by a method that notes the paths with a
+security reindex, then calls the stock method. For such a path, the
+processor writes a security reindex of its own.
+
 `Indexer(site)` applies the queue of the catalog of `site`. `run()`
 applies batches until the queue is empty. Each batch reads the objects in
 a snapshot that holds the saves of its keys, applies one entry for each
@@ -49,8 +56,10 @@ import urllib.parse
 import transaction
 from transaction.interfaces import TransientError
 from ZODB.DemoStorage import DemoStorage
+from ZODB.utils import z64
 
 import zoe.kv
+from zoe.plone._sites import candidates
 
 __all__ = [
     "BATCH_SIZE",
@@ -183,9 +192,9 @@ class Entry:
 
     `full` is true when one operation asks for all indexes: an index, an
     unindex, or a reindex with no index. Else `idxs` holds the union of
-    the indexes. `security` is true when one operation asks only for the
-    security indexes: the indexer then reindexes the subtree of the path
-    too.
+    the indexes. `security` is true when one operation names a security
+    index: the indexer then reindexes the security of the subtree of the
+    path too. No other operation of the path makes it false.
     """
 
     __slots__ = ("full", "idxs", "keys", "metadata", "security")
@@ -203,7 +212,7 @@ class Entry:
             self.full = True
         else:
             self.idxs |= idxs
-            if idxs <= SECURITY:
+            if idxs & SECURITY:
                 self.security = True
         if op in ("index", "unindex") or metadata:
             self.metadata = True
@@ -233,15 +242,16 @@ def highest(paths):
 
 
 # The processor while the backend is installed: the registry, the stock
-# utility, whether the registry held the stock utility itself, and the
-# processor.
+# utility, whether the registry held the stock utility itself, the
+# processor, the class of the queue of CMFCore and its stock `optimize`.
 _installed = {}
 # The lock of `install()` and `uninstall()`.
 _install_lock = threading.Lock()
 
 # The state of the processing of the queue in each thread: the random part
-# of the keys, the number of the next operation, and the transaction that
-# wakes the threads after its commit, with the sites of each database.
+# of the keys, the number of the next operation, the paths with a security
+# reindex before the merge of CMFCore, and the transaction that wakes the
+# threads after its commit, with the sites of each database.
 _local = threading.local()
 
 # The storages without namespaces that the processor warned about.
@@ -261,9 +271,9 @@ def installed():
 
 def install():
     """Put the processor of this module in the place of the utility
-    `portal-catalog` of the global registry. Start no thread. A second
-    call does nothing."""
-    from Products.CMFCore.indexing import PortalCatalogProcessor
+    `portal-catalog` of the global registry, and wrap the merge of the
+    queue of CMFCore. Start no thread. A second call does nothing."""
+    from Products.CMFCore.indexing import IndexQueue, PortalCatalogProcessor
     from Products.CMFCore.interfaces import IPortalCatalogQueueProcessor
     from zope.component import getGlobalSiteManager
     from zope.interface import classImplements
@@ -282,14 +292,23 @@ def install():
             for registration in registry.registeredUtilities()
         )
         processor = QueueProcessor(stock)
+        optimize = IndexQueue.optimize
+        IndexQueue.optimize = _noting(optimize)
         registry.registerUtility(processor, IPortalCatalogQueueProcessor, UTILITY)
-        _installed.update(registry=registry, stock=stock, own=own, processor=processor)
+        _installed.update(
+            registry=registry,
+            stock=stock,
+            own=own,
+            processor=processor,
+            queue=IndexQueue,
+            optimize=optimize,
+        )
 
 
 def uninstall():
-    """Put the stock utility back. A second call does nothing. The
-    processor keeps the stock utility, so a call into it that runs
-    meanwhile ends with the stock utility."""
+    """Put the stock utility and the stock merge back. A second call does
+    nothing. The processor keeps the stock utility, so a call into it that
+    runs meanwhile ends with the stock utility."""
     from Products.CMFCore.interfaces import IPortalCatalogQueueProcessor
 
     with _install_lock:
@@ -303,7 +322,49 @@ def uninstall():
             registry.registerUtility(
                 _installed["stock"], IPortalCatalogQueueProcessor, UTILITY
             )
+        _installed["queue"].optimize = _installed["optimize"]
         _installed.clear()
+
+
+def _noting(stock):
+    """Return the method that `install()` puts in the place of `stock`, the
+    method `optimize` of the queue of CMFCore.
+
+    `stock` merges the operations of each object into one. A security
+    reindex and a reindex of all indexes give an operation that names no
+    index. So the method notes each path with a security reindex first."""
+
+    def optimize(self):
+        _local.security = {
+            "/".join(obj.getPhysicalPath())
+            for _op, obj, idxs, _metadata in self.getState()
+            if idxs and SECURITY.intersection(idxs)
+        }
+        return stock(self)
+
+    return optimize
+
+
+def _hides_security(op, obj, path, idxs, catalog):
+    """Tell if `obj` needs a security reindex that the operation `op` with
+    the indexes `idxs` does not name.
+
+    The merge of the queue can hide a security reindex (see `_noting`). And
+    `reindexObjectSecurity` queues nothing for an object that the catalog
+    does not hold yet. A batch in progress can then add the object, and the
+    objects below it, with their security of before the save. An object
+    that the save creates needs none: no batch read it before."""
+    from Acquisition import aq_base
+
+    if op == "unindex" or SECURITY.intersection(idxs):
+        return False
+    if path in getattr(_local, "security", ()):
+        return True
+    # `path` came from the object, so the object is loaded: a ghost has the
+    # serial of a new object.
+    if op == "index" or getattr(aq_base(obj), "_p_serial", None) in (None, z64):
+        return False
+    return catalog._catalog.uids.get(path) is None
 
 
 def _warn(jar):
@@ -331,8 +392,9 @@ class QueueProcessor:
     """The queue processor of `zoe.plone`.
 
     It writes each operation to the queue of the catalog of the object, in
-    the store of the catalog and in the current transaction. When that
-    storage has no namespaces, it calls the stock processor.
+    the store of the catalog and in the current transaction. It writes a
+    security reindex too when the operation hides one. When that storage
+    has no namespaces, it calls the stock processor.
     """
 
     def __init__(self, stock):
@@ -377,16 +439,19 @@ class QueueProcessor:
         if jar is None or oid is None or not zoe.kv._supported(jar):
             _warn(jar)
             return False
-        salt = getattr(_local, "salt", None)
-        if salt is None:
+        if getattr(_local, "salt", None) is None:
             self.begin()
-            salt = _local.salt
-        number = _local.number
-        _local.number = number + 1
-        key = make_key(int(time.time() * 1_000_000), salt, number)
         path = "/".join(obj.getPhysicalPath())
-        value = encode(op, path, [str(name) for name in idxs], metadata)
-        zoe.kv.Namespace(jar, "durable", queue_name(oid)).set(key, value)
+        idxs = [str(name) for name in idxs]
+        values = [encode(op, path, idxs, metadata)]
+        if _hides_security(op, obj, path, idxs, base):
+            values.append(encode("reindex", path, sorted(SECURITY), False))
+        queue = zoe.kv.Namespace(jar, "durable", queue_name(oid))
+        micros = int(time.time() * 1_000_000)
+        for value in values:
+            key = make_key(micros, _local.salt, _local.number)
+            _local.number += 1
+            queue.set(key, value)
         _written(jar, catalog, oid, key)
         return True
 
@@ -755,19 +820,18 @@ class Indexer:
 
     def _expand_security(self, catalog, entries):
         """Add to `entries` each path that the catalog holds below a path
-        whose operations reindex only the security indexes, with those
-        indexes. Search only below the highest such paths. A search that
-        fails is a failure of its highest path, so the keys of that path
-        stay in the queue and count the failure. A catalog with a
-        `ZoeSecurityIndex` needs no subtree: its entries resolve through
-        the entries of their containers (ADR 0061)."""
+        with a security reindex, with the security indexes. Search only
+        below the highest such paths. A search that fails is a failure of
+        its highest path, so the keys of that path stay in the queue and
+        count the failure. A catalog with a `ZoeSecurityIndex` needs no
+        subtree: its entries resolve through the entries of their
+        containers (ADR 0061)."""
         from zoe.plone.security import security_index
 
         if security_index(catalog) is not None:
             return
         tops = highest(path for path, entry in entries.items() if entry.security)
         for top in tops:
-            idxs = set(entries[top].idxs & SECURITY) or set(SECURITY)
             found = self._guarded(
                 top,
                 lambda top=top: [
@@ -781,9 +845,8 @@ class Indexer:
                 entry = entries.get(path)
                 if entry is None:
                     entry = entries[path] = Entry()
-                    entry.idxs = set(idxs)
-                elif not entry.full:
-                    entry.idxs |= idxs
+                if not entry.full:
+                    entry.idxs |= SECURITY
 
     def _guarded(self, path, call, *args, **kwargs):
         """Return `call(*args, **kwargs)`, which works on `path`. A
@@ -1299,10 +1362,12 @@ class _Service(threading.Thread):
                     self._failures.pop(path, None)
 
     def _find_sites(self):
-        """Search the sites of the database of the thread: at the top of
-        the Zope root for the root database, at or just below each mount
-        point of the database for a mounted database. Give each site to
-        the thread of the database of its catalog."""
+        """Search the sites of the database of the thread
+        (`zoe.plone._sites`): at the top of the Zope root for the root
+        database, at or just below each mount point of the database for a
+        mounted database, and the site of each registered catalog of the
+        database. Give each site to the thread of the database of its
+        catalog."""
         from Acquisition import aq_base
         from Products.CMFCore.interfaces import ISiteRoot
 
@@ -1310,21 +1375,7 @@ class _Service(threading.Thread):
         connection = self._root.open(transaction_manager=tm)
         try:
             app = connection.root()["Application"]
-            candidates = []
-            if self._db is self._root:
-                candidates.extend(app.objectValues())
-            for path, name in _mount_paths():
-                if name != self._db.database_name:
-                    continue
-                try:
-                    mounted = app.unrestrictedTraverse(path)
-                except (KeyError, AttributeError):
-                    continue
-                candidates.append(mounted)
-                values = getattr(mounted, "objectValues", None)
-                if values is not None:
-                    candidates.extend(values())
-            for obj in candidates:
+            for obj in candidates(app, self._db.database_name):
                 base = aq_base(obj)
                 if not ISiteRoot.providedBy(base) or not hasattr(
                     base, "portal_catalog"

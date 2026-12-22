@@ -21,6 +21,7 @@
 - An oid or a tid is 8 bytes. A serial can also be a str whose UTF-8 bytes are 8 bytes, as ZEO's tests send it.
 - An unknown method, a call before `register`, a frame that is cut or is not a message, and a frame longer than `--max-frame-size` close the connection.
 - The server ignores the heartbeat, id -1, except that it is a frame for `--idle-timeout`.
+- A connection has 10 seconds from its accept to send `register`, the TLS handshake included. Heartbeats do not extend them. A `register` that fails starts the 10 seconds again. Until it registers, its frames have at most 16 KiB. When more than 768 connections did not register, the server closes the oldest of them. No option sets these bounds. A client that registered has none of them.
 
 ## Compatibility matrix
 
@@ -32,7 +33,7 @@ The methods that the `ZEOStorage` of ZEO 6 exposes, and the ZOE extensions:
 | reads | `loadBefore`, `loadSerial`, `getTid`, `getInvalidations`, `history`, `record_iternext` | as ZEO | `getInvalidations(tid)` reads the transaction index, so a restart keeps the answer. It gives nil past `--invalidation-queue-size` transactions, unless the tid is younger than `--invalidation-age`. `get_size_info`, which a stock server lacks, gives `{length, size}`. |
 | commit | `tpc_begin`, `storea`, `vote`, `tpc_finish`, `tpc_abort`, `checkCurrentSerialInTransaction`, `deleteObject`, `new_oids` | as ZEO | `vote` returns the oid of each conflict that the server resolved (tiers 1 and 2), and a map `{oid, serials, data}` for each conflict that the client resolves (tier 3). The client votes again with the resolved states. A stale read-current serial fails the vote with `ReadConflictError`. `tpc_finish` replies only after the commit is durable. |
 | blobs | `storeBlobStart`, `storeBlobChunk`, `storeBlobEnd`, `storeBlobShared`, `sendBlob` | as ZEO | `storeBlobShared` needs `--shared-blob-dir`. `sendBlob` checks the size and the hash of the blob before it sends it, in chunks of 64 KiB. |
-| copy and backup | `restorea`, `iterator_start`, `iterator_next`, `iterator_record_start`, `iterator_record_next`, `iterator_gc` | as ZEO | For `zodbconvert`, backups and `zodbverify`. A connection keeps at most 1,000 open iterators. |
+| copy and backup | `restorea`, `iterator_start`, `iterator_next`, `iterator_record_start`, `iterator_record_next`, `iterator_gc` | as ZEO | For `zodbconvert`, backups and `zodbverify`. `iterator_next` gives the status `p` for a transaction at or before the last pack of the store, and `" "` after it. The commit of a transaction that `tpc_begin` began with a tid and the status `p` raises the time of the last pack of the store to that tid. A connection keeps at most 1,000 open iterators. |
 | maintenance | `pack` | as ZEO | Online: the other calls go on while it runs. A read-only connection packs, as in ZEO, and a read-only store refuses. |
 | undo | `undo`, `undoa`, `undoInfo`, `undoLog` | as ZEO | An undo that no tier merges fails the vote with `MultipleUndoErrors`. |
 | extensions | `sequence_next`, `kv_get`, `kv_scan`, `kv_generation`, `kv_set`, `kv_delete`, `lock_intent`, `unlock_intent`, `catalog_query`, `text_set`, `text_unindex`, `text_clear`, `text_query`, `text_info`, `derivation_put`, `derivation_get`, `derivation_list`, `derivation_delete`, `derivation_drop`, `outbox_put`, `outbox_subscribe`, `outbox_read`, `outbox_acknowledge`, `outbox_unsubscribe`, `keepRevision`, `releaseRevision` | ZOE only | Only after the client declared the extension in `register`. Another connection gets `ValueError`, and stays open. |
@@ -195,6 +196,7 @@ An error comes before the head of a stream, as one reply with `Content-Type: app
 | Status | `error` | When | Other keys |
 | --- | --- | --- | --- |
 | 400 | `bad_request` | a missing or bad `storage` or `from`, an unknown or a repeated parameter, a request with a body | |
+| 403 | `forbidden` | the request has the header `Origin`, as a request of a web page; or the port listens on a loopback address, and `Host` does not name one | |
 | 404 | `unknown_storage` | `storage` names no storage of the server | |
 | 405 | `method_not_allowed` | a method other than `GET`; the head has `Allow: GET` | |
 | 404 | `unknown_consumer` | `consumer` names no named consumer of the feed of the storage | |
@@ -209,7 +211,7 @@ An error comes before the head of a stream, as one reply with `Content-Type: app
 
 ## The admin calls
 
-The admin port also takes calls that change the state of the server, by the rule of ADR 0062, section 12. A call is `POST /admin/NAME`, or `GET /admin/NAME` for a call that reads; another method gets 405 with `Allow`. Its parameters go in the query, with the form encoding of HTML forms; a request has no body, and an unknown or a repeated parameter gets 400 `bad_request`. `storage=NAME` names one storage; without it, a drain and a resume act on every storage of the server, in the order of the configuration, and a call of the consumers, `GET /admin/clients` and `GET /admin/locks` get 400. A reply is one JSON object with `Content-Type: application/json`. An error has the form of the errors of the feed: 400 `bad_request`, 404 `unknown_storage`, 409 `conflict` for a call that the state of a storage refuses, 503 `starting` before the stores open, and 503 `stopping` from the stop signal on. `zoe admin` calls each of them from the command line (see [The zoe command](cli.md#zoe-admin)): `zoe admin clients` calls `GET /admin/clients`, and `zoe admin locks` calls `GET /admin/locks`.
+The admin port also takes calls that change the state of the server, by the rule of ADR 0062, section 12. A call is `POST /admin/NAME`, or `GET /admin/NAME` for a call that reads; another method gets 405 with `Allow`. Its parameters go in the query, with the form encoding of HTML forms; a request has no body, and an unknown or a repeated parameter gets 400 `bad_request`. `storage=NAME` names one storage; without it, a drain and a resume act on every storage of the server, in the order of the configuration, and a call of the consumers, `GET /admin/clients` and `GET /admin/locks` get 400. A reply is one JSON object with `Content-Type: application/json`. An error has the form of the errors of the feed: 400 `bad_request`, 403 `forbidden` for a request with the header `Origin` or, on a loopback address, with a `Host` that does not name one, 404 `unknown_storage`, 409 `conflict` for a call that the state of a storage refuses, 503 `starting` before the stores open, and 503 `stopping` from the stop signal on. `zoe admin` calls each of them from the command line (see [The zoe command](cli.md#zoe-admin)): `zoe admin clients` calls `GET /admin/clients`, and `zoe admin locks` calls `GET /admin/locks`.
 
 ```text
 POST /admin/drain?storage=NAME&timeout=SECONDS HTTP/1.1

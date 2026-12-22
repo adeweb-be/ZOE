@@ -851,18 +851,26 @@ def _release(obj, entry):
     """Release the marks of the committed version `entry` of `obj`: the
     record of the object and the records of the objects that the version
     owns, from a walk of the version in a historical connection at its
-    tid. A walk can miss a mark of an owned object that another
-    transaction wrote between the read and the commit of the save; that
-    mark stays and keeps one record."""
-    manager = _marks(obj)
-    if manager is None:
+    tid, which closes when the walk ends. A walk can miss a mark of an
+    owned object that another transaction wrote between the read and the
+    commit of the save; that mark stays and keeps one record."""
+    marks = _marks(obj)
+    if marks is None:
         return
     owner = OWNER_PREFIX + entry.token
-    manager.release(entry.oid, entry.tid, owner)
-    found = aq_base(_historical(obj, entry))
-    for value in _owned(found):
-        if value._p_oid is not None:
-            manager.release(value._p_oid, value._p_serial, owner)
+    marks.release(entry.oid, entry.tid, owner)
+    connection, manager = _open(obj, entry)
+    try:
+        for value in _owned(aq_base(connection.get(entry.oid))):
+            if value._p_oid is not None:
+                marks.release(value._p_oid, value._p_serial, owner)
+    finally:
+        # A connection that joined a transaction does not close, so abort
+        # its own transaction first. The DB keeps the closed connection of
+        # each tid with its cache. This version goes, so free the cache.
+        manager.abort()
+        connection.cacheMinimize()
+        connection.close()
 
 
 @zope.interface.implementer(transaction.interfaces.IDataManager)
@@ -914,16 +922,28 @@ class _NoSavepoint:
         pass
 
 
+def _open(obj, version):
+    """Open a historical connection at the tid of the committed `version` of
+    `obj`, with a transaction manager of its own. Return the two."""
+    db = aq_base(obj)._p_jar.db()
+    manager = transaction.TransactionManager()
+    connection = db.open(transaction_manager=manager, before=p64(u64(version.tid) + 1))
+    storage = connection._normal_storage
+    # The DB gives a closed connection back for the same tid, with its
+    # wrapper. The wrapper holds that tid and the storage of the DB, and
+    # nothing of the use before.
+    if not isinstance(storage, _KeptAware):
+        connection._storage = connection._normal_storage = _KeptAware(
+            storage, db.storage
+        )
+    return connection, manager
+
+
 def _historical(obj, version):
     """Return the object of the committed `version` of `obj`, through a
     historical connection at its tid that stays open until the end of the
     current transaction."""
-    db = aq_base(obj)._p_jar.db()
-    manager = transaction.TransactionManager()
-    connection = db.open(transaction_manager=manager, before=p64(u64(version.tid) + 1))
-    connection._storage = connection._normal_storage = _KeptAware(
-        connection._normal_storage, db.storage
-    )
+    connection, manager = _open(obj, version)
     readers = _data(obj, _READERS, _Readers)
     readers.connections.append((connection, manager))
     return connection.get(version.oid)

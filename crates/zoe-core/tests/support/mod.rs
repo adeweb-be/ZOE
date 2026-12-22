@@ -4,6 +4,7 @@
 
 #![allow(dead_code)]
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
@@ -17,14 +18,24 @@ pub fn fresh_dir(name: &str) -> TempDir {
     zoe_core::testing::fresh_dir(&format!("{}-{name}", env!("CARGO_CRATE_NAME")))
 }
 
+thread_local! {
+    /// True on a thread that a `CountingClock` started.
+    static STARTED: Cell<bool> = const { Cell::new(false) };
+}
+
 /// A clock of the system that counts the waiters that it gives and the
 /// waits on them. Each wait of the core gets its waiter from the clock of
 /// the store, so the counts tell when a vote waits.
+///
+/// The fold of the store waits between its slices, at a time that no test
+/// controls. So the clock does not count the waits of the threads that it
+/// starts.
 #[derive(Clone, Default)]
 pub struct CountingClock {
     /// The number of waiters that the clock gave.
     pub waiters: Arc<AtomicUsize>,
-    /// The number of waits on these waiters.
+    /// The number of waits on these waiters, without those of the threads
+    /// that the clock started.
     pub waits: Arc<AtomicUsize>,
 }
 
@@ -40,6 +51,14 @@ impl Clock for CountingClock {
             waits: Arc::clone(&self.waits),
         })
     }
+
+    fn spawn(&self, name: &str, work: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+        let work = move || {
+            STARTED.set(true);
+            work();
+        };
+        SystemClock.spawn(name, Box::new(work))
+    }
 }
 
 /// A waiter of `CountingClock`.
@@ -50,7 +69,9 @@ struct Counted {
 
 impl Waiter for Counted {
     fn wait(&self, timeout: Duration) {
-        self.waits.fetch_add(1, Ordering::SeqCst);
+        if !STARTED.get() {
+            self.waits.fetch_add(1, Ordering::SeqCst);
+        }
         self.inner.wait(timeout);
     }
 
@@ -85,8 +106,9 @@ impl Rng {
 
 /// A `MemVfs` that counts the bytes and the syncs of the store files. It
 /// can hold the syncs of the database file or of the log at a gate, fail
-/// each write of the database file, and fail each read of the log. The
-/// clones share the files, the counts and the switches.
+/// each write of the database file, fail each read of the log, and fail one
+/// step of the preparation of a spare segment of the log. The clones share
+/// the files, the counts and the switches.
 ///
 /// It counts the growth syncs of the database file apart, and its gate
 /// does not hold them. A growth sync is the first sync of the database
@@ -152,6 +174,36 @@ pub struct Meter {
     pub fail_database_writes: std::sync::atomic::AtomicBool,
     /// True while each read of a file of the log fails.
     pub fail_log_reads: std::sync::atomic::AtomicBool,
+    /// The step of the preparation of a spare that fails, and its error.
+    spare_fault: std::sync::Mutex<Option<(SpareStep, &'static str)>>,
+    /// The steps that `spare_fault` failed.
+    spare_failures: AtomicUsize,
+}
+
+/// A step of the preparation of a spare segment of the log, in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpareStep {
+    /// The creation of the `.new` file.
+    Create,
+    /// The sync of the `.new` file.
+    Sync,
+    /// The rename to the `.wal` file.
+    Rename,
+    /// The sync of `wal/`.
+    SyncDir,
+    /// The open of the `.wal` file. A store that is open opens a `.wal` file
+    /// only there.
+    Open,
+}
+
+impl SpareStep {
+    pub const ALL: [Self; 5] = [
+        Self::Create,
+        Self::Sync,
+        Self::Rename,
+        Self::SyncDir,
+        Self::Open,
+    ];
 }
 
 impl std::fmt::Debug for Meter {
@@ -203,6 +255,33 @@ impl Meter {
         Held(&self.database_gate)
     }
 
+    /// Fail the step `step` of each preparation of a spare with the text
+    /// `error`, until `repair_spares`.
+    pub fn fail_spares(&self, step: SpareStep, error: &'static str) {
+        *self.spare_fault.lock().unwrap() = Some((step, error));
+    }
+
+    /// Let the preparations of the spares pass.
+    pub fn repair_spares(&self) {
+        *self.spare_fault.lock().unwrap() = None;
+    }
+
+    /// Return the number of the preparations of a spare that failed.
+    pub fn spare_failures(&self) -> usize {
+        self.spare_failures.load(Ordering::SeqCst)
+    }
+
+    /// Fail when the switch says that `step` fails.
+    fn spare_step(&self, step: SpareStep) -> std::io::Result<()> {
+        match *self.spare_fault.lock().unwrap() {
+            Some((failing, error)) if failing == step => {
+                self.spare_failures.fetch_add(1, Ordering::SeqCst);
+                Err(std::io::Error::other(error))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Hold the syncs of the files of the log until the returned guard
     /// drops.
     pub fn hold_log(&self) -> Held<'_> {
@@ -238,11 +317,18 @@ fn kind_of(name: &str) -> FileKind {
     }
 }
 
+/// Tell if `name` is the name of a spare of the log that is not ready.
+fn is_new_spare(name: &str) -> bool {
+    kind_of(name) == FileKind::Log && name.ends_with(".new")
+}
+
 /// A file of a `MeteredVfs`.
 #[derive(Debug)]
 pub struct MeteredFile {
     file: zoe_core::vfs::MemFile,
     kind: FileKind,
+    /// The file is a spare of the log that is not ready.
+    new_spare: bool,
     meter: Arc<Meter>,
 }
 
@@ -274,6 +360,9 @@ impl redb::StorageBackend for MeteredFile {
                 self.meter.database_syncs.fetch_add(1, Ordering::SeqCst);
             }
             FileKind::Log => {
+                if self.new_spare {
+                    self.meter.spare_step(SpareStep::Sync)?;
+                }
                 self.meter.log_gate.pass();
                 self.meter.log_syncs.fetch_add(1, Ordering::SeqCst);
             }
@@ -367,6 +456,7 @@ impl MeteredVfs {
         MeteredFile {
             file,
             kind: kind_of(name),
+            new_spare: is_new_spare(name),
             meter: Arc::clone(&self.meter),
         }
     }
@@ -387,7 +477,19 @@ impl zoe_core::vfs::Vfs for MeteredVfs {
         Ok(self.metered(name, self.vfs.create_new(name)?))
     }
 
+    fn open_log(&self, name: &str) -> std::io::Result<MeteredFile> {
+        self.meter.spare_step(if is_new_spare(name) {
+            SpareStep::Create
+        } else {
+            SpareStep::Open
+        })?;
+        self.open(name)
+    }
+
     fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
+        if is_new_spare(from) {
+            self.meter.spare_step(SpareStep::Rename)?;
+        }
         self.vfs.rename(from, to)
     }
 
@@ -404,6 +506,9 @@ impl zoe_core::vfs::Vfs for MeteredVfs {
     }
 
     fn sync_dir_at(&self, dir: &str) -> std::io::Result<()> {
+        if dir == "wal" {
+            self.meter.spare_step(SpareStep::SyncDir)?;
+        }
         self.vfs.sync_dir_at(dir)
     }
 
