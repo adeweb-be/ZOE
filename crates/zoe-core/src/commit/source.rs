@@ -30,13 +30,40 @@ impl<'t, S: Deref<Target = Store>> TxnSource<'t, S> {
         }
     }
 
-    /// Release the locks that the rules took after the first `kept`.
-    pub(super) fn release_from(&self, kept: usize) {
+    /// Return a guard of the locks that the rules take from now on.
+    pub(super) fn guard(&self) -> Guard<'_, 't, S> {
+        Guard {
+            source: self,
+            first: self.locked.borrow().len(),
+        }
+    }
+
+    /// Release the locks from the one at `first` on.
+    fn release_from(&self, first: usize) {
         let mut locked = self.locked.borrow_mut();
-        if locked.len() > kept {
-            let released = locked.split_off(kept);
+        if locked.len() > first {
+            let released = locked.split_off(first);
             self.txn.store.locks.release(self.txn.holder, &released);
         }
+    }
+}
+
+/// Releases at its drop the locks that the rules took after it was made.
+pub(super) struct Guard<'s, 't, S: Deref<Target = Store>> {
+    source: &'s TxnSource<'t, S>,
+    first: usize,
+}
+
+impl<S: Deref<Target = Store>> Guard<'_, '_, S> {
+    /// Leave the locks to the source.
+    pub(super) fn keep(mut self) {
+        self.first = usize::MAX;
+    }
+}
+
+impl<S: Deref<Target = Store>> Drop for Guard<'_, '_, S> {
+    fn drop(&mut self) {
+        self.source.release_from(self.first);
     }
 }
 
