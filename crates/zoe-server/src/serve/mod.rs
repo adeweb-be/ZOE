@@ -771,8 +771,8 @@ impl Signals {
 /// one WARN line that names the storage and holds `repaired the store`. A
 /// failed repair fails the start with `RepairFailed`. A read-only open does
 /// not check the blob directory, so this call checks it, as `zoe verify`
-/// does: a store with blobs whose blob directory has no layout file fails,
-/// and the error names that directory.
+/// does: a store with blobs whose blob directory has no layout file, or is
+/// the one of another store, fails, and the error names that directory.
 fn open_read_only(name: &str, path: &Path, options: Options) -> Result<Arc<Store>, Error> {
     let failed = |error| Error::Store(path.to_path_buf(), error);
     let store = Store::open_read_only_repairing(path, options).map_err(failed)?;

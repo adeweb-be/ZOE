@@ -489,26 +489,30 @@ pub fn too_large(wire: &Wire) -> bool {
 /// Read a filter of `text_query`: nil, or bin of signed 32-bit big-endian
 /// ints. The filter comes back sorted, each rid once.
 pub fn decode_filter(wire: &Wire) -> Result<Option<Vec<i32>>, String> {
-    match wire {
-        Wire::Nil => Ok(None),
-        Wire::Bin(bytes) if bytes.len().is_multiple_of(4) => {
-            let mut rids: Vec<i32> = bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| i32::from_be_bytes(*c))
-                .collect();
-            rids.sort_unstable();
-            rids.dedup();
-            Ok(Some(rids))
-        }
-        _ => malformed("a filter is not nil or bin of 4-byte rids"),
-    }
+    let rids = match wire {
+        Wire::Nil => return Ok(None),
+        Wire::Bin(bytes) => rids_of_bin(bytes),
+        _ => None,
+    };
+    let Some(mut rids) = rids else {
+        return malformed("a filter is not nil or bin of 4-byte rids");
+    };
+    rids.sort_unstable();
+    rids.dedup();
+    Ok(Some(rids))
 }
 
 /// The bin of `rids`, each a signed 32-bit big-endian int.
 pub fn rids_bin(rids: impl IntoIterator<Item = i32>) -> Wire {
     Wire::Bin(rids.into_iter().flat_map(i32::to_be_bytes).collect())
+}
+
+/// The rids of the bin `bytes` of `rids_bin`. `None` for bytes that are not
+/// 4 for each rid.
+pub fn rids_of_bin(bytes: &[u8]) -> Option<Vec<i32>> {
+    let (rids, rest) = bytes.as_chunks::<4>();
+    rest.is_empty()
+        .then(|| rids.iter().map(|c| i32::from_be_bytes(*c)).collect())
 }
 
 fn tid_item(tid: u64) -> (Wire, Wire) {

@@ -15,7 +15,7 @@ use super::catalog::Catalog;
 use super::compress::Compressor;
 use super::invalidation::Invalidations;
 use super::metrics::{Exported, Metrics};
-use super::pipeline::{Places, Pool, TRANSACTIONS};
+use super::pipeline::{DOWNLOADS, Places, Pool, TRANSACTIONS};
 use super::resolution::ResolutionLog;
 use super::session;
 use super::session::maintenance::Maintenance;
@@ -295,13 +295,16 @@ pub(crate) struct Storages {
     /// The places of the transactions of all the connections that hold a
     /// thread.
     pub(super) places: Places,
+    /// The places of the downloads of all the connections.
+    pub(super) downloads: Places,
 }
 
 impl Storages {
     /// Serve `storages`, whose names must differ. At most `client_queue`
     /// invalidations wait for one client. The read pool and the
     /// compression pool each have as many threads as the machine has
-    /// cores. At most `TRANSACTIONS` transactions hold a thread.
+    /// cores. At most `TRANSACTIONS` transactions and `DOWNLOADS` downloads
+    /// hold a thread.
     pub(crate) fn new(storages: Vec<Arc<NamedStorage>>, client_queue: usize) -> Self {
         Self {
             storages,
@@ -309,6 +312,7 @@ impl Storages {
             pool: Pool::new(Pool::cores()),
             compressor: Compressor::new(Pool::cores()),
             places: Places::new(TRANSACTIONS),
+            downloads: Places::new(DOWNLOADS),
         }
     }
 
@@ -316,6 +320,13 @@ impl Storages {
     #[cfg(test)]
     pub(crate) fn with_places(mut self, places: Places) -> Self {
         self.places = places;
+        self
+    }
+
+    /// Give the downloads `places`.
+    #[cfg(test)]
+    pub(crate) fn with_downloads(mut self, places: Places) -> Self {
+        self.downloads = places;
         self
     }
 

@@ -18,13 +18,16 @@
 //! `zoe feed --admin HOST:PORT --storage-name NAME --after TID` prints the lines
 //! of the stream, and connects again from its last tid when the stream
 //! ends. A 403 of the port, for the stream or for an acknowledgement, ends
-//! the command with its message.
+//! the command with its message. The first connect that fails writes one
+//! line to stderr, and so does the stream that then starts. An
+//! acknowledgement without a reply does not stop the lines.
 
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
-use std::process::{ChildStdout, Output, Stdio};
-use std::sync::mpsc;
+use std::process::{Child, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value as Json, json};
@@ -916,15 +919,15 @@ fn a_kill_a_restart_and_a_feed_from_the_last_tid_give_the_missing_transactions_a
     stream.assert_quiet();
 }
 
-/// Read the lines of the stdout of a child on a thread, and send each to
-/// the channel.
-fn lines_of(stdout: BufReader<ChildStdout>) -> mpsc::Receiver<Vec<u8>> {
+/// Read the lines of a stream of a child on a thread, and send each to the
+/// channel.
+fn lines_of(stream: impl BufRead + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
     let (send, lines) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut stdout = stdout;
+        let mut stream = stream;
         loop {
             let mut line = Vec::new();
-            match stdout.read_until(b'\n', &mut line) {
+            match stream.read_until(b'\n', &mut line) {
                 Ok(0) | Err(_) => return,
                 Ok(_) => {
                     if send.send(line).is_err() {
@@ -1035,43 +1038,181 @@ fn zoe_feed_ends_with_the_message_of_a_403() {
     assert!(output.stdout.is_empty());
 }
 
-#[test]
-fn zoe_feed_ends_with_the_message_of_a_403_of_an_acknowledgement() {
-    const LINE: &str =
-        "{\"tid\":\"0x01\",\"user\":\"\",\"description\":\"\",\"extension\":{},\"objects\":[]}\n";
-
-    // A port that gives a stream with one line, which stays open, and
-    // refuses each other request.
+/// Listen as an admin port on a thread. Give the head of each request and
+/// its stream to `reply`. Return the address.
+fn scripted(mut reply: impl FnMut(&str, TcpStream) + Send + 'static) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap().to_string();
     std::thread::spawn(move || {
-        let mut open = Vec::new();
         for stream in listener.incoming() {
             let mut reader = BufReader::new(stream.unwrap());
             let mut head = String::new();
             while !head.ends_with("\r\n\r\n") && reader.read_line(&mut head).unwrap() > 0 {}
-            let mut stream = reader.into_inner();
-            if head.starts_with("GET /feed?storage=1&consumer=mirror ") {
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nZoe-Last-Tid: 0x01\r\n\r\n{LINE}"
-                )
-                .unwrap();
-                open.push(stream);
-                continue;
-            }
-            let body = "{\"error\":\"forbidden\",\"message\":\"not this name\"}";
+            reply(&head, reader.into_inner());
+        }
+    });
+    address
+}
+
+/// Write the reply `status` with the JSON object `body`.
+fn refuse(mut stream: TcpStream, status: &str, body: &str) {
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+}
+
+/// Return the line of a message with the tid `tid` and no object.
+fn empty_message(tid: u64) -> String {
+    format!(
+        "{{\"tid\":\"{}\",\"user\":\"\",\"description\":\"\",\"extension\":{{}},\"objects\":[]}}\n",
+        repr(tid)
+    )
+}
+
+#[test]
+fn zoe_feed_ends_with_the_message_of_a_403_of_an_acknowledgement() {
+    // A port that gives a stream with one line, which stays open, and
+    // refuses each other request.
+    let refused = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&refused);
+    let mut open = Vec::new();
+    let address = scripted(move |head, mut stream| {
+        if head.starts_with("GET /feed?storage=1&consumer=mirror ") {
+            let line = empty_message(1);
             write!(
                 stream,
-                "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
+                "HTTP/1.1 200 OK\r\nZoe-Last-Tid: 0x01\r\n\r\n{line}"
             )
             .unwrap();
+            open.push(stream);
+            return;
         }
+        count.fetch_add(1, Ordering::SeqCst);
+        let body = "{\"error\":\"forbidden\",\"message\":\"not this name\"}";
+        refuse(stream, "403 Forbidden", body);
     });
     let output = ended(&["feed", "--admin", &address, "--consumer", "mirror"]);
     assert_exit(&output, 1, "zoe feed with a forbidden acknowledgement");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("403 forbidden: not this name"), "{stderr}");
-    assert_eq!(String::from_utf8_lossy(&output.stdout), LINE);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), empty_message(1));
+    // The end of the command does not send the refused tid again.
+    assert_eq!(refused.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn an_acknowledgement_without_a_reply_does_not_stop_the_lines_of_zoe_feed() {
+    // A port that gives a stream with two lines, which stays open, and
+    // takes each other request without a reply.
+    let mut open = Vec::new();
+    let address = scripted(move |head, mut stream| {
+        if head.starts_with("GET /feed?") {
+            let lines = [empty_message(1), empty_message(2)].concat();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nZoe-Last-Tid: 0x02\r\n\r\n{lines}"
+            )
+            .unwrap();
+        }
+        open.push(stream);
+    });
+    let mut command = zoe_command(&["feed", "--admin", &address, "--consumer", "mirror"], &[]);
+    command.stderr(Stdio::inherit());
+    let (mut child, stdout) = spawn_until_output(&mut command);
+    let printed = lines_of(stdout);
+    let lines = [printed.recv_timeout(WAIT), printed.recv_timeout(WAIT)];
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(
+        lines,
+        [1, 2].map(|tid| Ok(empty_message(tid).into_bytes())),
+        "the command waits for the reply of the acknowledgement"
+    );
+}
+
+/// A `zoe feed` after its first line on stderr.
+struct Noted {
+    child: Child,
+    /// The first line of stderr.
+    first: String,
+    /// The lines of stdout.
+    printed: mpsc::Receiver<Vec<u8>>,
+    /// The next lines of stderr.
+    noted: mpsc::Receiver<Vec<u8>>,
+}
+
+impl Noted {
+    /// Start `zoe feed` on the admin port `admin` after the tid 0, and wait
+    /// for its first line on stderr.
+    fn start(admin: &str) -> Noted {
+        let _spawn = spawn_lock();
+        let mut child = zoe_command(&["feed", "--admin", admin, "--after", "0x00"], &[])
+            .spawn()
+            .unwrap();
+        let printed = lines_of(BufReader::new(child.stdout.take().unwrap()));
+        let noted = lines_of(BufReader::new(child.stderr.take().unwrap()));
+        let first = noted.recv_timeout(WAIT);
+        let mut feed = Noted {
+            child,
+            first: String::new(),
+            printed,
+            noted,
+        };
+        feed.first = String::from_utf8(first.expect("no line on stderr")).unwrap();
+        feed
+    }
+}
+
+impl Drop for Noted {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn zoe_feed_names_a_failed_connect_once_and_the_stream_that_then_starts() {
+    let dir = fresh_dir("command-refused");
+    let mut server = serve(&dir);
+    let address = admin(&server).to_string();
+    let mut conn = client(&server, "1");
+    let oid = new_oids(&mut conn, 1)[0];
+    let tids = commits(&mut conn, oid, 0, 2);
+    server.kill();
+
+    // Nobody listens on the port.
+    let feed = Noted::start(&address);
+    let first = &feed.first;
+    assert!(first.starts_with("zoe feed: "), "{first}");
+    assert!(first.contains(&address), "{first}");
+    // The next try comes after a second, and writes no line.
+    let next = feed.noted.recv_timeout(Duration::from_secs(2));
+    assert!(next.is_err(), "{next:?}");
+
+    server.restart();
+    for tid in tids {
+        let line = feed.printed.recv_timeout(WAIT).unwrap();
+        assert_eq!(Message::parse(&line).tid, tid);
+    }
+    let started = String::from_utf8(feed.noted.recv_timeout(WAIT).unwrap()).unwrap();
+    assert!(started.starts_with("zoe feed: "), "{started}");
+    assert!(started.contains("starts"), "{started}");
+    let next = feed.noted.recv_timeout(QUIET);
+    assert!(next.is_err(), "{next:?}");
+}
+
+#[test]
+fn zoe_feed_names_the_message_of_a_503() {
+    let address = scripted(|_, stream| {
+        let body = "{\"error\":\"busy\",\"message\":\"no place for a stream\"}";
+        refuse(stream, "503 Service Unavailable", body);
+    });
+    let feed = Noted::start(&address);
+    let first = &feed.first;
+    assert!(first.starts_with("zoe feed: "), "{first}");
+    assert!(first.contains("503 busy: no place for a stream"), "{first}");
+    assert!(feed.printed.try_recv().is_err());
 }

@@ -46,6 +46,16 @@ In-process, the open raises a `StorageError` that ends with `open the store with
 
 **Fix.** Give the blob directory of the store: the key `blob-dir` of `<zoe>`, or the option `--blob-dir` of `zoe` and `zoe serve`. Without the option, it is `blobs` in the store directory.
 
+### `the store has blobs, but the blob directory ... holds the blob files of another store`
+
+```text
+zoe verify: var/zoe: the store has blobs, but the blob directory /srv/other/blobs holds the blob files of another store: give the blob directory of the store with --blob-dir (ZOE_BLOB_DIR)
+```
+
+**Cause.** The open found none of the blob files that it looked for, and it found blob files that the store has no record of. The blob directory is the one of another store. The open changes nothing there.
+
+**Fix.** Give the blob directory of the store, as for the message above. When the directory is the right one, its blob files are lost: restore the blob directory from a backup.
+
 ### `the blob directory ... has no layout file and holds other files`
 
 **Cause.** The blob directory has no layout file, and it holds files of another program. The open refuses it, so it removes none of these files.

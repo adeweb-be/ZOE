@@ -20,7 +20,7 @@ use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyT
 use zoe_catalog::cell::{self, EXT_DATE_TIME, EXT_MESSAGE, EXT_MISSING};
 use zoe_catalog::counts::{Counts, LATENCY_BUCKETS};
 use zoe_catalog::overlay::Records;
-use zoe_catalog::{Fallback, Reply, Status, Wire};
+use zoe_catalog::{Answer, Fallback, Reply, Status, Wire};
 
 /// The deepest plan that `wire` reads.
 const DEPTH: usize = 64;
@@ -376,11 +376,27 @@ impl Rows {
 pub(crate) fn reply<'py>(
     py: Python<'py>,
     tid: &[u8],
-    answer: &Result<Reply, Fallback>,
+    answer: Result<Reply, Fallback>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    render(py, tid, answer.map_err(|f| (f.reason.name().into(), f.why)))
+}
+
+/// The reply `value` of `catalog_query` over the wire, as `reply` gives the
+/// reply of the mirrors of the process. A reply of another form raises
+/// `ValueError`.
+pub(crate) fn reply_of_value<'py>(
+    py: Python<'py>,
+    value: &rmpv::Value,
+) -> PyResult<Bound<'py, PyDict>> {
+    let (tid, answer) = zoe_catalog::decode_reply(value).map_err(PyValueError::new_err)?;
+    render(py, &tid.to_be_bytes(), answer)
+}
+
+/// The dict of the reply `answer`, as `reply` describes it.
+fn render<'py>(py: Python<'py>, tid: &[u8], answer: Answer) -> PyResult<Bound<'py, PyDict>> {
     if let Ok(Reply {
         error: Some(error), ..
-    }) = answer
+    }) = &answer
     {
         return Err(crate::text::error(py, error));
     }
@@ -394,10 +410,10 @@ pub(crate) fn reply<'py>(
             }
             out.set_item("n", reply.len)?;
             out.set_item("a", reply.actual)?;
-            match (&reply.rows, &reply.paths) {
+            match (reply.rows, reply.paths) {
                 (Some(rows), Some(paths)) => {
                     let made = Rows {
-                        rows: rows.clone(),
+                        rows,
                         decoded: AtomicUsize::new(0),
                     };
                     out.set_item("rows", Bound::new(py, made)?)?;
@@ -433,9 +449,9 @@ pub(crate) fn reply<'py>(
                 out.set_item("vx", vx)?;
             }
         }
-        Err(fallback) => {
-            out.set_item("f", fallback.reason.name())?;
-            out.set_item("why", &fallback.why)?;
+        Err((reason, why)) => {
+            out.set_item("f", reason)?;
+            out.set_item("why", why)?;
         }
     }
     Ok(out)
@@ -497,165 +513,6 @@ pub(crate) fn value_of_overlay(records: Option<Records>) -> rmpv::Value {
                 .collect(),
         ),
     }
-}
-
-/// The reply `value` of `catalog_query` over the wire, as `reply` gives
-/// the reply of the mirrors of the process: the same keys and the same
-/// types. Each row keeps its msgpack bytes, and `CatalogRows` makes its
-/// Python values only when the row is read. A key that this version does
-/// not know is left out. A known key of another form raises `ValueError`.
-pub(crate) fn reply_of_value<'py>(
-    py: Python<'py>,
-    value: rmpv::Value,
-) -> PyResult<Bound<'py, PyDict>> {
-    use rmpv::Value;
-    let bad = |what: &str| PyValueError::new_err(format!("a catalog reply with {what}"));
-    // The scores of a text clause, or the exception of its error form.
-    let scores = crate::text::scores_of_value(py, &value)?;
-    let Value::Map(items) = value else {
-        return Err(bad("another form"));
-    };
-    let out = PyDict::new(py);
-    let mut rows = py.None().into_bound(py);
-    let mut paths = py.None().into_bound(py);
-    let mut answered = false;
-    for (key, item) in items {
-        let Some(key) = key.as_str() else {
-            return Err(bad("a key that is not a str"));
-        };
-        match (key, item) {
-            ("tid", Value::Binary(tid)) => out.set_item("tid", PyBytes::new(py, &tid))?,
-            ("r", Value::Binary(rids)) => {
-                if rids.len() % 4 != 0 {
-                    return Err(bad("rids that are not 4 bytes each"));
-                }
-                let rids: Vec<i32> = rids
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| i32::from_be_bytes(*c))
-                    .collect();
-                out.set_item("r", PyList::new(py, rids)?)?;
-                answered = true;
-            }
-            ("n" | "a", Value::Integer(n)) => {
-                out.set_item(key, n.as_i64().ok_or_else(|| bad("a count past 64 bits"))?)?;
-            }
-            ("rows", Value::Array(items)) => {
-                let mut made = Vec::with_capacity(items.len());
-                for item in items {
-                    made.push(match item {
-                        Value::Nil => None,
-                        row @ Value::Array(_) => {
-                            let mut bytes = Vec::new();
-                            rmpv::encode::write_value(&mut bytes, &row)
-                                .map_err(|_| bad("a row that does not encode"))?;
-                            Some(bytes)
-                        }
-                        _ => return Err(bad("a row that is not an array or nil")),
-                    });
-                }
-                rows = Bound::new(
-                    py,
-                    Rows {
-                        rows: made,
-                        decoded: AtomicUsize::new(0),
-                    },
-                )?
-                .into_any();
-            }
-            ("paths", Value::Array(items)) => {
-                let list = PyList::empty(py);
-                for item in items {
-                    match item {
-                        Value::Nil => list.append(py.None())?,
-                        Value::String(s) => {
-                            list.append(s.as_str().ok_or_else(|| bad("a path that is not UTF-8"))?)?
-                        }
-                        _ => return Err(bad("a path that is not a str or nil")),
-                    }
-                }
-                paths = list.into_any();
-            }
-            ("rows" | "paths", Value::Nil) => {}
-            ("f" | "why" | "vx", Value::String(s)) => {
-                out.set_item(
-                    key,
-                    s.as_str().ok_or_else(|| bad("a text that is not UTF-8"))?,
-                )?;
-            }
-            ("pd", Value::Integer(n)) => {
-                out.set_item(
-                    key,
-                    n.as_u64()
-                        .ok_or_else(|| bad("a pending count that is not a u64"))?,
-                )?;
-            }
-            ("ps", Value::Array(items)) => out.set_item("ps", passages_of_value(py, items)?)?,
-            ("tid" | "r" | "n" | "a" | "rows" | "paths" | "f" | "why" | "vx" | "pd" | "ps", _) => {
-                return Err(bad(&format!("the key {key:?} of another form")));
-            }
-            // A newer server can add a key: an older client reads past it.
-            _ => {}
-        }
-    }
-    if answered {
-        out.set_item("rows", rows)?;
-        out.set_item("paths", paths)?;
-        if let Some(scores) = scores {
-            out.set_item("sc", PyList::new(py, scores)?)?;
-        }
-    }
-    Ok(out)
-}
-
-/// The passages `items` of a reply over the wire: a list for each rid, of
-/// the tuple `(index, number, start, end, score or None, text)` of each
-/// passage, as `reply` gives them.
-fn passages_of_value<'py>(
-    py: Python<'py>,
-    items: Vec<rmpv::Value>,
-) -> PyResult<Bound<'py, PyList>> {
-    use rmpv::Value;
-    let bad = || PyValueError::new_err("a catalog reply with a passage of another form");
-    let int = |v: &Value| {
-        v.as_u64()
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(bad)
-    };
-    let list = PyList::empty(py);
-    for found in items {
-        let Value::Array(found) = found else {
-            return Err(bad());
-        };
-        let out = PyList::empty(py);
-        for p in found {
-            let Value::Array(p) = p else {
-                return Err(bad());
-            };
-            let [index, number, start, end, score, text] = p.as_slice() else {
-                return Err(bad());
-            };
-            let score = match score {
-                Value::Nil => None,
-                v => Some(
-                    v.as_i64()
-                        .and_then(|n| i32::try_from(n).ok())
-                        .ok_or_else(bad)?,
-                ),
-            };
-            out.append((
-                index.as_str().ok_or_else(bad)?,
-                int(number)?,
-                int(start)?,
-                int(end)?,
-                score,
-                text.as_str().ok_or_else(bad)?,
-            ))?;
-        }
-        list.append(out)?;
-    }
-    Ok(list)
 }
 
 /// The state of a mirror as a dict, or `None`.
@@ -836,7 +693,7 @@ pub(crate) fn _catalog_throwaway<'py>(
         Ok(decoded) => decoded,
         Err(PlanError::Malformed(why)) => return Err(PyValueError::new_err(why)),
         Err(PlanError::Unknown(why)) => {
-            return reply(py, tid, &Err(Fallback::new(Reason::Plan, why)));
+            return reply(py, tid, Err(Fallback::new(Reason::Plan, why)));
         }
     };
     // The version holds each commit before `tid`.
@@ -887,5 +744,5 @@ pub(crate) fn _catalog_throwaway<'py>(
         }))
         .unwrap_or_else(|_| Err(Fallback::new(Reason::Refused, "the query panicked")))
     });
-    reply(py, tid, &answer)
+    reply(py, tid, answer)
 }

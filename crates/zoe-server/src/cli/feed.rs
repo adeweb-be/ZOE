@@ -10,14 +10,19 @@
 //! connect that fails or gets 503, up to `LONGEST_WAIT`. A message resets
 //! the wait.
 //!
+//! The first connect that fails, after the start or after a stream, writes
+//! one line to stderr with the reason. The next tries write none. The
+//! stream that then starts writes one line too.
+//!
 //! With `--consumer NAME` in the place of `--after`, the command reads the
 //! feed of a named consumer (ADR 0064, section 5): each stream starts at
 //! the position that the server stores for it. The command acknowledges
 //! the tid of the last line that it printed with
 //! `POST /admin/acknowledge`, at most once a second (`ACK_EVERY`) and at
 //! the end of each stream. An acknowledgement that the server refuses
-//! with 400, 403, 404 or 410 ends the command with 1. One that does not
-//! connect is sent again with the next one.
+//! with 400, 403, 404 or 410 ends the command with 1. After one that does
+//! not connect, or gets no reply for `HEAD_WAIT`, the tid waits for the
+//! next one.
 //!
 //! A reply 400, 403, 404 or 410 ends the command with 1, and its message
 //! names the error and its keys. A reader that closes stdout ends the command
@@ -107,7 +112,7 @@ pub(super) mod client {
     use std::time::{Duration, Instant};
 
     use serde_json::Value as Json;
-    use zoe_client::admin::{Connection, HEAD_WAIT, Lines, Request, form_encode};
+    use zoe_client::admin::{Connection, Error, HEAD_WAIT, Lines, Request, form_encode};
     use zoe_core::Tid;
 
     use super::super::Failure;
@@ -136,25 +141,27 @@ pub(super) mod client {
     struct Acks {
         /// The path of the call without its tid.
         path: String,
-        /// The last tid that the server took.
-        acked: Option<Tid>,
-        /// The time of the last call.
-        sent: Option<Instant>,
+        /// The last tid that the server took, or refused for good. It needs
+        /// no other call.
+        answered: Option<Tid>,
+        /// The end of the last call. A call that waits for its reply does
+        /// not count in `ACK_EVERY`, so the lines go on after it.
+        ended: Option<Instant>,
     }
 
     impl Acks {
         /// Acknowledge `tid` when `ACK_EVERY` passed since the last call.
         fn tick(&mut self, admin: &str, tid: Tid) -> Result<(), Failure> {
-            if self.sent.is_some_and(|sent| sent.elapsed() < ACK_EVERY) {
+            if self.ended.is_some_and(|ended| ended.elapsed() < ACK_EVERY) {
                 return Ok(());
             }
             self.send(admin, tid)
         }
 
-        /// Acknowledge `after` when the server did not take it yet.
+        /// Acknowledge `after` when the server did not answer for it yet.
         fn flush(&mut self, admin: &str, after: Option<Tid>) -> Result<(), Failure> {
             match after {
-                Some(tid) if self.acked != Some(tid) => self.send(admin, tid),
+                Some(tid) if self.answered != Some(tid) => self.send(admin, tid),
                 _ => Ok(()),
             }
         }
@@ -162,17 +169,52 @@ pub(super) mod client {
         /// Acknowledge `tid`. A final refusal fails; any other failure
         /// leaves the tid for the next call.
         fn send(&mut self, admin: &str, tid: Tid) -> Result<(), Failure> {
-            self.sent = Some(Instant::now());
-            match send(admin, "POST", &format!("{}&tid={}", self.path, tid.repr())) {
+            let path = format!("{}&tid={}", self.path, tid.repr());
+            let called = send(admin, "POST", &path, Some(HEAD_WAIT));
+            self.ended = Some(Instant::now());
+            match called {
                 Called::Done(_) => {
-                    self.acked = Some(tid);
+                    self.answered = Some(tid);
                     Ok(())
                 }
                 Called::Refused(status, message) if is_final(status) => {
+                    self.answered = Some(tid);
                     Err(Failure::Message(message))
                 }
                 Called::Refused(..) | Called::Failed(_) => Ok(()),
             }
+        }
+    }
+
+    /// The lines of the command on stderr about its connects.
+    #[derive(Default)]
+    struct Notes {
+        /// True from a failed connect to the start of the next stream.
+        failing: bool,
+    }
+
+    impl Notes {
+        /// Write the first line of `reason`, why a connect failed. A reply
+        /// that does not come from `zoe serve` can hold more lines. A
+        /// connect that fails after another one writes nothing.
+        fn failed(&mut self, reason: &str) {
+            if !self.failing {
+                self.failing = true;
+                Self::write(reason.lines().next().unwrap_or_default());
+            }
+        }
+
+        /// Write that a stream of `admin` starts, after a failed connect.
+        fn started(&mut self, admin: &str) {
+            if self.failing {
+                self.failing = false;
+                Self::write(&format!("{admin}: the stream of the feed starts"));
+            }
+        }
+
+        /// Write `line` to stderr. A closed stderr does not end the command.
+        fn write(line: &str) {
+            let _ = writeln!(std::io::stderr().lock(), "zoe feed: {line}");
         }
     }
 
@@ -186,15 +228,16 @@ pub(super) mod client {
                 form_encode(&args.storage_name),
                 form_encode(consumer)
             ),
-            acked: None,
-            sent: None,
+            answered: None,
+            ended: None,
         });
+        let mut notes = Notes::default();
         let mut wait = None;
         loop {
             if let Some(wait) = wait {
                 std::thread::sleep(wait);
             }
-            let connected = connect(args, &mut after, acks.as_mut(), out);
+            let connected = connect(args, &mut after, acks.as_mut(), &mut notes, out);
             // The end of each stream acknowledges the last line, also when
             // stdout closed.
             let acked = acks
@@ -243,8 +286,8 @@ pub(super) mod client {
         /// of the refusal.
         Refused(u16, String),
         /// The connect failed, the head did not come whole, or the server
-        /// is busy, starting or stopping.
-        Failed,
+        /// is busy, starting or stopping: the reason.
+        Failed(String),
     }
 
     /// Ask `admin` for the feed of `query`.
@@ -256,19 +299,30 @@ pub(super) mod client {
             wait: Some(HEAD_WAIT),
         };
         let sent = Connection::open(admin).and_then(|connection| connection.send(&request));
-        let Ok(reply) = sent else {
-            return Asked::Failed;
+        let reply = match sent {
+            Ok(reply) => reply,
+            // Its message names the admin address.
+            Err(Error::Connect { message, .. }) => return Asked::Failed(message),
+            Err(error) => return Asked::Failed(format!("{admin}: {error}")),
         };
         match reply.status {
             200 => {
                 let last = reply.header("Zoe-Last-Tid").and_then(Tid::parse);
                 match reply.lines() {
                     Ok(lines) => Asked::Lines(last, lines),
-                    Err(_) => Asked::Failed,
+                    Err(error) => {
+                        Asked::Failed(format!("{admin}: the stream does not open: {error}"))
+                    }
                 }
             }
-            status if is_final(status) => Asked::Refused(status, refusal(status, &reply.refusal())),
-            _ => Asked::Failed,
+            status => {
+                let message = refusal(status, &reply.refusal());
+                if is_final(status) {
+                    Asked::Refused(status, message)
+                } else {
+                    Asked::Failed(message)
+                }
+            }
         }
     }
 
@@ -276,11 +330,12 @@ pub(super) mod client {
     /// `after` to the tid of each line that it prints, and acknowledge it
     /// with `acks` for a named consumer. A stream of a named consumer
     /// starts at its stored position, so the last line is acknowledged
-    /// before the next connect.
+    /// before the next connect. Tell `notes` how the connect went.
     fn connect(
         args: &FeedArgs,
         after: &mut Option<Tid>,
         mut acks: Option<&mut Acks>,
+        notes: &mut Notes,
         out: &mut dyn Write,
     ) -> Result<Connect, Failure> {
         let query = match (&args.consumer, *after) {
@@ -291,8 +346,12 @@ pub(super) mod client {
         let mut lines = match ask(&args.admin, &query) {
             Asked::Lines(_, lines) => lines,
             Asked::Refused(_, message) => return Err(Failure::Message(message)),
-            Asked::Failed => return Ok(Connect::Failed),
+            Asked::Failed(reason) => {
+                notes.failed(&reason);
+                return Ok(Connect::Failed);
+            }
         };
+        notes.started(&args.admin);
         let mut messages = 0;
         loop {
             // The end of the stream, a line that the end cut, a time
@@ -340,7 +399,7 @@ pub(super) mod client {
         match ask(admin, &query(storage, after)) {
             Asked::Lines(Some(last), lines) => Opened::Stream(Stream { last, lines }),
             Asked::Refused(status, message) => Opened::Refused(status, message),
-            Asked::Lines(None, _) | Asked::Failed => Opened::Failed,
+            Asked::Lines(None, _) | Asked::Failed(_) => Opened::Failed,
         }
     }
 
