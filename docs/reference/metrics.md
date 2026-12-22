@@ -53,7 +53,7 @@ Each metric but `zoe_mcp_sessions` has the label `storage`, the storage name. A 
 | `zoe_intent_locks_total` | counter | `storage` | The early write-intent locks that the sessions took (ADR 0044, part B). |
 | `zoe_intent_lock_wait_seconds` | histogram | `storage` | The time of each `lock_intent` call to take its locks, a wait past the lock timeout included. |
 | `zoe_conflicts_resolved_total` | counter | `storage`, `path` | The oids in conflict that a vote passed after their resolution. `path="native"`: tier 1 or tier 2 merged them on the server. `path="python"`: the client resolved them, and a second vote passed. |
-| `zoe_structural_merges_total` | counter | `storage`, `tier`, `mode`, `outcome` | The results of tier 1 and tier 2 in the votes. `tier` is `1` or `2`, `mode` is `on` or `shadow`, `outcome` is `merged`, `refused` or `undecided`. |
+| `zoe_structural_merges_total` | counter | `storage`, `tier`, `mode`, `outcome` | The results of tier 1 and tier 2 in the votes. `tier` is `1` or `2`, `mode` is `on` or `shadow`, `outcome` is `merged`, `refused` or `undecided`. A `passed` line of the resolution log counts as `merged`. |
 | `zoe_shadow_verifications_total` | counter | `storage`, `tier`, `same` | The merges of shadow mode that a second vote compared with the record of the client. `same` is `true` when the two records are the same. |
 | `zoe_conflicts_raised_total` | counter | `storage` | The transactions that raised a conflict: a vote that failed with a conflict, or a transaction that ended between the two votes, so that the client raised `ConflictError`. |
 | `zoe_writes_on_get_total` | counter | `storage`, `class` | The records that the transactions of GET and HEAD requests committed, by class, the records of new objects included. `zoe.plone` marks such a transaction with the key `zoe.request_method` of its extension, also through a stock `ZEO.ClientStorage`. A deletion, a pickle whose class does not decode and a write of a KV namespace count nothing. The metric has no sample before the first such record. |
@@ -128,6 +128,7 @@ Some lines that an operator looks for:
 | ERROR | `the open cut the damaged last entry of the write-ahead log: the commits after previous_tid up to last_tid are lost` | `storage`, `previous_tid`, `last_tid` |
 | WARN | `the fold could not prepare a spare segment of the write-ahead log: the commits go on while the current segment has room`; the store halts when the segment is full and a new one still cannot be created | `error`, `retry_seconds` (the time to the next try) |
 | ERROR | `transaction timeout after the vote: closing the connection` | `seconds` |
+| WARN | `released the intent locks that a client held without tpc_begin`, 60 seconds after its `lock_intent` | `oids` (their count), `first` (the first oid), `held_ms` |
 | INFO | `no frame within the idle timeout: closing the connection` | `client` |
 | INFO | `the limit of open files`, or `the limit of open files: raised`, once at the start | `limit`, and `before` when the server raised it |
 | WARN | `cannot raise the limit of open files:` and the error | `limit`, `wanted` |
@@ -159,6 +160,28 @@ Some lines that an operator looks for:
 | ERROR | `a text delta fails its checksum: the text index of the catalog stops`; its queries fail with `corrupt` | `catalog`, `index`, `rid`, `tid` |
 | INFO | `the graph of the vector index is built`; never a text, a vector or a token | `catalog`, `index`, `model`, `rows`, `graph_rows`, `seconds` |
 
+### The resolution log
+
+The key `resolution-log` names this file. It is not a part of the server log, and it holds text of the site: users, descriptions and keys. Each line is one JSON object, for one result of tier 1 or tier 2 in a vote or in an undo:
+
+| Field | Value |
+| --- | --- |
+| `time`, `storage` | The time, in seconds, and the storage name. In-process, `storage` is `null`. |
+| `oid`, `class`, `tier`, `mode` | The object, its class, `1` or `2`, and `on` or `shadow`. |
+| `policy` | The version of the merge policy, or `null`. |
+| `outcome`, `code`, `reason` | `merged`, `refused`, `undecided` or `passed`. `code` is the reason number of BTrees. `passed` is a node that rule 1 of the split merge lets through (ADR 0048). |
+| `shadow` | The outcome that a rule in shadow mode gives, with its `code` and `reason`, or `null`. |
+| `split` | The rule of the split merge, `1`, `2` or `3`. Only a line of the split merge has it. |
+| `order` | `list` or `pos`, the order or the positions of a folder (ADR 0052). Only a line of the order merge has it. |
+| `applied` | True when the vote or the undo took the outcome. It is false in shadow mode. |
+| `undo` | True for the merge of an undo. |
+| `keys`, `changed` | At most 20 of the keys that the new record changed, and the count of them all. In tier 2, they are the fields, or the keys of a field of the strategy `keys`. |
+| `fields` | The field or the coupled group whose strategy refused, in tier 2. |
+| `committed`, `read` | The serial of the committed record, and the serial that the transaction read. |
+| `user`, `description`, `committed_user`, `committed_description` | The user and the description of both transactions. |
+
+When a client resolves a conflict that shadow mode merged, the second vote writes one more line. Its `outcome` is `verified`, and `same` tells if the record of the client is the merged record, byte for byte.
+
 ## Traces
 
 `zoe serve` exports its spans over OTLP when `ZOE_OTLP_ENDPOINT` is set and not empty. The variable has no option and no key of the configuration file.
@@ -166,7 +189,8 @@ Some lines that an operator looks for:
 - `OTEL_EXPORTER_OTLP_PROTOCOL` picks the protocol: `grpc`, to the endpoint; `http/protobuf`, the default, or `http/json`, to `<endpoint>/v1/traces`. Another value fails the start with 1. The exporter has no TLS.
 - `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` and `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` change nothing. The exporter still reads the headers, `OTEL_EXPORTER_OTLP_TRACES_HEADERS` else `OTEL_EXPORTER_OTLP_HEADERS`, and the timeout, `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT` else `OTEL_EXPORTER_OTLP_TIMEOUT`. So a header that the host sets for another collector, such as a token, also goes to `ZOE_OTLP_ENDPOINT`.
 - The service name is `zoe`, unless `OTEL_SERVICE_NAME` gives one.
-- Each call of a session is a span named after its method. A lock wait is a span `lock_wait`, with `oid`. The write and sync of a commit batch is a span `fsync`, with `commits`. Each batch of a pack is a span `pack_batch`, with `records`. Each span has the attribute `zoe.storage`.
-- A call of a client that negotiated the extension `trace_context` joins the trace of that client (see [Protocol](protocol.md)). Any other call is the root of its trace.
+- Each call of a session is a span named after its method. A lock wait is a span `lock_wait`, with `oid`. The write and sync of a commit batch is a span `fsync`, with `commits`. Each batch of a pack is a span `pack_batch`, with `records` and `deltas`. Each of these spans is inside the span of the call that caused it, and has the attribute `zoe.storage`.
+- Each slice of the fold of the write-ahead log is a span `fold`, with `commits`. No call causes it, so it is the root of its trace and has no `zoe.storage`.
+- A call of a client that negotiated the extension `trace_context` joins the trace of that client (see [Protocol](protocol.md)). Any other call is the root of its trace. By default, the server samples a call as the client sampled its trace. `zoe.zeo.ClientStorage` sends the traceparent of the current span with each call and exports no span: the application configures OpenTelemetry.
 - The traces take the spans of the ZOE crates only, and no event. No attribute holds pickle bytes, a user or a description.
 - The server flushes its spans when it stops.
