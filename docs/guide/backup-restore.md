@@ -45,7 +45,7 @@ Backed up the store var/zoe into backups/zoe
   vectors       0
 ```
 
-The backup directory holds one file for each dump, named after its range of tids: `<after>-<last>.zoedump`. The command never changes a dump that it wrote. Copy the whole directory to your backup media. Keep the dumps of a chain together: a restore needs each dump from the full dump on.
+The backup directory holds one file for each dump, named after its range of tids: `<after>-<last>.zoedump`. The command never changes a dump that it wrote. Copy the whole directory to your backup media. Keep the dumps of a chain together: a restore needs each dump from the full dump on. The dumps are not compressed, and they keep the history that a later pack removes, so a backup directory only grows.
 
 ### The place of the backup directory
 
@@ -96,6 +96,12 @@ The pack watermark is the time of the last pack. Start a new chain, as after a p
 - The backup cannot tell whether the pack removed something. So it also refuses after the revert of a pack that removed nothing.
 - Another pack after the revert, before the next backup, can hide the revert from `zoe backup`. `zoe verify --backup` still finds what the chain lacks (see [Check a backup](#check-a-backup)). So write a new full dump right after a revert.
 
+### The vectors and the chain of dumps
+
+A dump holds the vectors that the store holds at the time of the backup, for the transactions of that dump only. A change of the policy of the vectors or of a model makes the follower embed the old texts again, and `zoe catalog rebuild-vectors` does so too. The new vectors belong to old transactions, so no later dump of the chain holds them. A restore then gives the old vectors, or none, and the follower embeds the texts again, with the calls to the provider.
+
+So write a new full dump into a new directory after such a pass of the follower. During the pass, the gauge `zoe_vectors_lag_tids` shows 10,000 (see [Metrics](../reference/metrics.md#metrics)).
+
 ## Check a backup
 
 `zoe verify --backup` restores the dumps into a scratch copy and compares the copy with the store:
@@ -121,6 +127,15 @@ Differences: 0
 ```
 
 The scratch copy goes to the temporary directory, or to `--scratch DIR`. It needs room for the whole store. The command removes it at the end. A difference fails the command with 1.
+
+The check proves that the dumps restore, and that they agree with the store up to their last tid:
+
+- It compares the transactions, the records, the size and the hash of each blob, the text deltas, the live texts, the vectors, the ends of the sequences and the time of the last pack.
+- It compares the rows of the durable KV namespaces only when the store has no commit after the last dump. So run it right after a backup.
+- It does not compare the marks and the kept revisions. The report counts those of the last dump.
+- It does not read the blob files of the store: `zoe verify` without `--backup` does.
+- It does not tell that commits followed the last dump, or that the newest dump is missing. Compare the `last tid` of the report with the one of your last backup.
+- What a pack removed from the store after the backup is no difference: the dumps keep it. The vectors that the follower embedded again are none either.
 
 After a revert of a pack, a chain that started after that pack can lack current records of the store. The report then counts them on a line of its own:
 
@@ -157,6 +172,22 @@ Restored the store var/zoe-restored from backups/zoe
 - The blobs of the new store go to `blobs` in the store directory. Point `blob-dir` or `--blob-dir` there, or move the directory.
 
 Then check the new store with `zoe verify` (see [Verify and repair](verify-repair.md)), and start the instance or the server on it.
+
+### What a restore does not give back
+
+- The commits after the last dump. A missing dump in the middle of the chain fails the restore, but a missing newest dump does not: the restore gives the older state. Compare the `last tid` of the report with the one of your last backup.
+- The values that a sequence gave after the last dump. The new store can give them again.
+- The ephemeral KV namespaces.
+- The messages and the consumers of the outbox. Each consumer subscribes again.
+- The derivations. They are computed again.
+- The retention windows. `zoe pack --revert` cannot give back in the new store what a pack removed from the old one.
+- The history that a pack removed before the full dump.
+- The files of the text indexes. The next open builds them from the text deltas.
+- The vectors that the store got after the dump of their transaction (see [The vectors and the chain of dumps](#the-vectors-and-the-chain-of-dumps)).
+
+### Restore an earlier point
+
+A restore gives the state at the last tid of the last dump in the directory. For an earlier point, copy the full dump and the dumps up to that point into a new directory, and restore from it. The names of the files give the tids. The new store does not continue the whole chain: write its first backup into a new directory.
 
 ## An encrypted store
 

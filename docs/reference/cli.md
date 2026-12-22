@@ -307,6 +307,15 @@ The check reads every row of every retention window too (ADR 0066, section 10), 
 
 On a fork (ADR 0063), the check reads the overlay and the base as of the fork tid, through the fork: it checks the frames of both, and a reference of the overlay to an object of the base does not dangle. The open of the fork checks its link to the base first, so a base that is missing, packed after the fork tid or not the base fails the command with 1. The text report gives the line `fork of BASE at TID, branch N`, and the JSON report the key `fork`, `{base, tid, branch, base_blob_dir}`, or null for a store that is not a fork.
 
+With `--backup`, the JSON report has these keys. The text report gives the same, without `vectors_left_out`:
+
+- `dumps`, `last_tid`: the number of dumps, and the last tid of the last one. The check says nothing about a commit after that tid;
+- `transactions`, `records`, `blobs`, `sequences`, `deltas`, `vectors`: what the restore into the copy wrote, from every dump;
+- `durable_rows`, `marks`, `kept`: what it wrote from the last dump. The check counts the marks and the kept revisions, and does not compare them with the store;
+- `vectors_left_out`: the vectors that a copy with a key left out, because an encrypted store holds none. The check then compares no vector;
+- `differences`: the findings, one text each. After 100 texts, a last one counts the others. A text names a row of a durable KV namespace by the namespace and the xxh3-64 hash of its key, a text delta by the catalog, the index, the rid and the tid, and a vector by its delta and its model. It never holds a key or a value of a namespace, a text or a component;
+- `missing`: the current records of the store that the dumps lack, because a revert of a pack gave them back.
+
 | Option | Twin | Default | Value |
 | --- | --- | --- | --- |
 | `--path STORE` | `ZOE_PATH` | necessary | The directory of the store. |
