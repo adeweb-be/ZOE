@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::backend::{
     Back, Backend, BatchPlan, BeforeSync, BlobRecord, Bytes, DerivationWrite, Framed, NewPayload,
@@ -181,19 +181,60 @@ pub(crate) struct ForkLink {
     pub(crate) _cap: Option<PackCap>,
 }
 
+impl ForkLink {
+    /// Tell if a write of the fork to the namespace `name` of `flavour`
+    /// copies rows of the base: `overlay`, the overlay of the fork, does
+    /// not hold the namespace, and the base has a row of it. The call reads
+    /// one row of each at most, and counts no rows.
+    pub(crate) fn copies(
+        &self,
+        overlay: &dyn Backend,
+        flavour: Flavour,
+        name: &[u8],
+    ) -> Result<bool> {
+        if holds_namespace(overlay, flavour, name)? {
+            return Ok(false);
+        }
+        let start = format::kv_key(name, b"");
+        let end = kv::namespace_end(name);
+        let rows = self
+            .base
+            .kv_rows(flavour, Excluded(&start), as_slice(&end), 1)?;
+        Ok(!rows.is_empty())
+    }
+}
+
 /// The backend of a fork: the overlay, and the base as of the fork tid.
 pub(crate) struct ForkBackend {
     overlay: Box<dyn Backend>,
     base: Arc<Opened>,
     /// The fork tid F.
     tid: Tid,
+    /// The namespaces that a write found in the overlay, by the tag of
+    /// their key space and their name. The overlay never loses a namespace,
+    /// so the writes look for each of them there once.
+    held: Mutex<BTreeSet<(u8, Vec<u8>)>>,
+}
+
+/// Tell if `overlay`, the overlay of a fork, holds the namespace `name` of
+/// `flavour`: it has the generation row of a durable namespace, or the
+/// ephemeral marker of an ephemeral one. Both are the row with the empty
+/// key.
+fn holds_namespace(overlay: &dyn Backend, flavour: Flavour, name: &[u8]) -> Result<bool> {
+    let row = format::kv_key(name, b"");
+    Ok(overlay.kv_row(flavour, &row)?.is_some())
 }
 
 impl ForkBackend {
     /// Return the backend of the fork whose overlay is `overlay`, whose base
     /// is `base` and whose fork tid is `tid`.
     pub(crate) fn new(overlay: Box<dyn Backend>, base: Arc<Opened>, tid: Tid) -> Self {
-        Self { overlay, base, tid }
+        Self {
+            overlay,
+            base,
+            tid,
+            held: Mutex::default(),
+        }
     }
 
     fn base(&self) -> &dyn Backend {
@@ -217,12 +258,13 @@ impl ForkBackend {
         format::rebranch(space, key, &frame, from, to).unwrap_or(frame)
     }
 
-    /// Tell if the overlay holds the namespace `name` of `flavour`: it has
-    /// the generation row of a durable namespace, or the ephemeral marker
-    /// of an ephemeral one. Both are the row with the empty key.
+    /// Tell if the overlay holds the namespace `name` of `flavour`.
     fn owns(&self, flavour: Flavour, name: &[u8]) -> Result<bool> {
-        let row = format::kv_key(name, b"");
-        Ok(self.overlay.kv_row(flavour, &row)?.is_some())
+        holds_namespace(&*self.overlay, flavour, name)
+    }
+
+    fn held(&self) -> MutexGuard<'_, BTreeSet<(u8, Vec<u8>)>> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Fail with `Fork` when the base wrote the durable namespace `name`
@@ -451,9 +493,9 @@ fn to_owned(bound: Bound<&[u8]>) -> Bound<Vec<u8>> {
 struct ForkWrite<'a> {
     inner: Box<dyn WriteTxn + 'a>,
     fork: &'a ForkBackend,
-    /// The namespaces that this write copied or found in the overlay, by
-    /// the tag of their key space and their name.
-    owned: BTreeSet<(u8, Vec<u8>)>,
+    /// The namespaces that this write copied, by the tag of their key space
+    /// and their name.
+    copied: BTreeSet<(u8, Vec<u8>)>,
 }
 
 impl ForkWrite<'_> {
@@ -464,13 +506,15 @@ impl ForkWrite<'_> {
             return Ok(());
         };
         let key = (flavour.space().tag(), name.to_vec());
-        if self.owned.contains(&key) {
+        if self.copied.contains(&key) || self.fork.held().contains(&key) {
             return Ok(());
         }
-        if !self.fork.owns(flavour, name)? {
+        if self.fork.owns(flavour, name)? {
+            self.fork.held().insert(key);
+        } else {
             self.fork.copy_namespace(&mut *self.inner, flavour, name)?;
+            self.copied.insert(key);
         }
-        self.owned.insert(key);
         Ok(())
     }
 }
@@ -698,7 +742,7 @@ impl Backend for ForkBackend {
         Ok(Box::new(ForkWrite {
             inner: self.overlay.begin_write()?,
             fork: self,
-            owned: BTreeSet::new(),
+            copied: BTreeSet::new(),
         }))
     }
 
@@ -706,7 +750,7 @@ impl Backend for ForkBackend {
         Ok(Box::new(ForkWrite {
             inner: self.overlay.begin_batch(plan)?,
             fork: self,
-            owned: BTreeSet::new(),
+            copied: BTreeSet::new(),
         }))
     }
 

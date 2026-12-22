@@ -15,8 +15,10 @@ use std::time::Duration;
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UnixListener, UnixStream};
 
 use super::Address;
+use super::failures::AcceptFailures;
+use crate::protocol::newcomer::{self, Newcomer, Newcomers};
 use crate::protocol::{self, Connection, Stopping, Storages};
-use crate::runtime::Tokio;
+use crate::runtime::{Runtime, Tokio};
 use crate::tls::Tls;
 
 /// The listening socket of the ZEO port.
@@ -169,7 +171,9 @@ pub(super) fn bind_tcp(addr: SocketAddr) -> io::Result<TcpListener> {
 /// `max_frame_size` bytes, closes after `idle_timeout` without a frame and
 /// without a call that runs, and
 /// counts in `tasks` while it runs. With `tls`, each connection on TCP
-/// starts with the TLS handshake.
+/// starts with the TLS handshake. `protocol::newcomer` bounds the
+/// connections that did not register. After an accept that fails, the loop
+/// waits (`AcceptFailures`), and a stop ends the wait.
 pub(super) async fn accept(
     listener: Listener,
     storages: Arc<Storages>,
@@ -179,45 +183,68 @@ pub(super) async fn accept(
     tasks: Arc<Tasks>,
     tls: Option<Arc<Tls>>,
 ) {
+    let newcomers = Arc::new(Newcomers::default());
+    let mut failures = AcceptFailures::new("zeo");
     loop {
         let accepted = tokio::select! {
             biased;
             () = stopping.wait() => break,
             accepted = listener.accept() => accepted,
         };
+        let accepted = match accepted {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                tokio::select! {
+                    biased;
+                    () = stopping.wait() => break,
+                    () = failures.failed(&error) => {}
+                }
+                continue;
+            }
+        };
+        failures.passed();
         // Each connection gets a signal of its own: the stop of the server,
         // or the close of the connection by a drain of its storage.
+        let stopping = stopping.connection();
+        let newcomer = newcomers.accept(Tokio.now(), stopping.clone());
+        let storages = Arc::clone(&storages);
         match accepted {
-            Ok(Accepted::Unix(stream, path)) => {
-                let stopping = stopping.connection();
+            Accepted::Unix(stream, path) => {
                 let connection = protocol::serve_unix_connection(
                     stream,
                     path,
-                    Arc::clone(&storages),
+                    storages,
                     max_frame_size,
                     idle_timeout,
+                    newcomer,
                     stopping.clone(),
                 );
                 spawn_counted(&tasks, stopping, connection);
             }
-            Ok(Accepted::Tcp(stream, peer)) => {
+            Accepted::Tcp(stream, peer) => {
                 let _ = stream.set_nodelay(true);
-                let storages = Arc::clone(&storages);
-                let stopping = stopping.connection();
                 match &tls {
-                    Some(tls) => spawn_counted(
-                        &tasks,
-                        stopping.clone(),
-                        serve_tls(
-                            stream,
+                    Some(tls) => {
+                        let socket = stream.as_raw_fd();
+                        let connection = Connection::tokio(
                             peer.to_string(),
-                            Arc::clone(tls),
-                            storages,
+                            socket,
                             max_frame_size,
                             idle_timeout,
-                            stopping,
-                        ),
-                    ),
+                        );
+                        spawn_counted(
+                            &tasks,
+                            stopping.clone(),
+                            serve_tls(
+                                stream,
+                                Arc::clone(tls),
+                                connection,
+                                newcomer,
+                                storages,
+                                stopping,
+                            ),
+                        );
+                    }
                     None => spawn_counted(
                         &tasks,
                         stopping.clone(),
@@ -226,14 +253,11 @@ pub(super) async fn accept(
                             storages,
                             max_frame_size,
                             idle_timeout,
+                            newcomer,
                             stopping,
                         ),
                     ),
                 }
-            }
-            Err(error) => {
-                tracing::warn!("accept failed: {error}");
-                tokio::task::yield_now().await;
             }
         }
     }
@@ -259,40 +283,43 @@ fn spawn_counted(
     });
 }
 
-/// Run the TLS handshake of `tls` on `stream`, then serve the client
-/// `peer` as `protocol::serve_connection` does. The handshake must end
-/// within `idle_timeout`, as the protocol of a plain client must. A stop
-/// ends it at once. A failed handshake closes only this connection.
+/// Run the TLS handshake of `tls` on `stream`, the socket of `connection`,
+/// then serve the client as `protocol::serve_connection` does. The handshake
+/// must end within the idle timeout, as the protocol of a plain client must,
+/// and within the time of `newcomer`. A stop ends it at once. A failed
+/// handshake closes only this connection.
 async fn serve_tls(
     stream: TcpStream,
-    peer: String,
     tls: Arc<Tls>,
+    connection: Connection,
+    newcomer: Newcomer,
     storages: Arc<Storages>,
-    max_frame_size: u32,
-    idle_timeout: Option<Duration>,
     mut stopping: Stopping,
 ) {
+    let peer = connection.peer.as_str();
     let handshake = tokio::select! {
         biased;
         () = stopping.wait() => return,
         handshake = tls.accept(stream) => handshake,
-        () = protocol::idle(&Tokio, idle_timeout) => {
-            tracing::info!(client = peer.as_str(), "no TLS handshake within the idle timeout: closing the connection");
+        () = protocol::idle(&Tokio, connection.idle_timeout) => {
+            tracing::info!(client = peer, "no TLS handshake within the idle timeout: closing the connection");
+            return;
+        }
+        () = newcomer.late(&Tokio) => {
+            newcomer::log_late(peer);
             return;
         }
     };
     let (stream, read_only) = match handshake {
         Ok(accepted) => accepted,
         Err(error) => {
-            tracing::warn!(client = peer.as_str(), "the TLS handshake failed: {error}");
+            tracing::warn!(client = peer, "the TLS handshake failed: {error}");
             return;
         }
     };
-    let socket = stream.get_ref().0.as_raw_fd();
-    let connection =
-        Connection::tokio(peer, socket, max_frame_size, idle_timeout).read_only(read_only);
+    let connection = connection.read_only(read_only);
     let (reader, writer) = tokio::io::split(stream);
-    protocol::serve_stream(reader, writer, connection, storages, stopping).await;
+    protocol::serve_newcomer(reader, writer, connection, newcomer, storages, stopping).await;
 }
 
 /// The count of the tasks that serve: the accept loop and one task for
