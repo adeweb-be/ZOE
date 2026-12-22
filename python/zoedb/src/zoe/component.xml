@@ -1222,7 +1222,8 @@
     </key>
     <key name="shutdown-timeout" datatype="string">
       <description>
-        The longest time that a stop on SIGTERM takes, in whole seconds.
+        The longest wait of a stop on SIGTERM for the calls and the
+        connections, in whole seconds. The stores close after it.
       </description>
     </key>
     <key name="idle-timeout" datatype="string">

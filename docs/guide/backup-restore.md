@@ -1,6 +1,6 @@
 # Back up and restore
 
-`zoe backup` writes the store into dump files in a backup directory. `zoe restore` builds a new store from them. A dump holds the transactions with their records, blobs, text deltas and vectors, the sequences, the durable KV namespaces, and the marks and the kept revisions of a pack (see [Pack](pack.md)). So a restore gives the same tids, oids, pickles and blob files, the deltas of the text indexes, the vectors, the data of `zoe.plone`, and the revisions that the marks keep. A dump has the version 5. A backup directory that holds a dump of version 2, 3 or 4 needs a new full dump in a new directory. The dumps of an encrypted store are sealed (see [An encrypted store](#an-encrypted-store)).
+`zoe backup` writes the store into dump files in a backup directory. `zoe restore` builds a new store from them. A dump holds the time of the last pack, the transactions with their records, blobs, text deltas and vectors, the sequences, the durable KV namespaces, and the marks and the kept revisions of a pack (see [Pack](pack.md)). So a restore gives the same tids, oids, pickles and blob files, the deltas of the text indexes, the vectors, the data of `zoe.plone`, and the revisions that the marks keep. A dump has the version 6. A backup directory that holds a dump of version 2, 3, 4 or 5 needs a new full dump in a new directory. The dumps of an encrypted store are sealed (see [An encrypted store](#an-encrypted-store)).
 
 ## When to back up
 
@@ -108,6 +108,7 @@ Restored the store var/zoe-restored from backups/zoe
 
 - The target must not exist, or must be an empty directory. The command refuses a directory that holds a store, with `zoe restore: var/zoe-restored: holds a store; a restore never writes into a store`. To restore in place, move the damaged store away first.
 - The command checks every dump before it writes anything. A damaged dump fails the restore, and the target stays empty.
+- The new store keeps the last pack of the dumps: it refuses the undo of a transaction at or before that pack, and its undo log does not list one, as the store that you backed up.
 - The blobs of the new store go to `blobs` in the store directory. Point `blob-dir` or `--blob-dir` there, or move the directory.
 
 Then check the new store with `zoe verify` (see [Verify and repair](verify-repair.md)), and start the instance or the server on it.
