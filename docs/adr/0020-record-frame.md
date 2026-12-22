@@ -37,6 +37,8 @@ The checksum is xxh3-64 with seed 0 over the one-byte tag of the key space, the 
 | `0x08` | `kv_durable` (ADR 0043) | name length, name, key |
 | `0x09` to `0xff` | free | |
 
+Amendment (ZOE-502): the tags in use go from `0x01` to `0x0f`. `0x06` is `vectors` (ADR 0071). `0x09` is `text_deltas` (ADR 0060). `0x0a` is `outbox`, `0x0b` is `outbox_consumers` and `0x0c` is `derivations` (ADR 0064). `0x0d` is `pack_window`, `0x0e` is `pack_marks` and `0x0f` is `pack_kept` (ADR 0066). The tags from `0x10` are free.
+
 A reader gives the tag of the table or file that it reads, never a stored byte. So a frame from another key space fails the checksum with the error of the key space read: `CorruptRecord`, `CorruptBlob`, `CorruptTxn` or `CorruptSequence`. An intent file that fails it names nothing.
 
 The rules of the tags:
@@ -59,6 +61,8 @@ Codec 0 is the data as it is. Codec 1 is one zstd frame that states the data len
 The setting `compression` takes `none`, `zstd` (level 3) or `zstd:LEVEL`. The default is `none` (`Compression::None` in `Options::default()`). It is `--compression` of `zoe serve`, `ZOE_COMPRESSION`, the key `compression` of the configuration file, `<zoe-server>`, `<zoe>` and `zoe://`, and the argument `compression` of `zoe.Storage`. One parser, `FromStr` for `Compression` in `zoe-core`, reads them all.
 
 With zstd, a record keeps its zstd payload only when it is smaller, else it gets codec 0. The other frames use codec 0. A store reads every codec, so the setting can change between opens.
+
+Amendment (ZOE-502): the rule of the records also holds for the frames of `text_deltas` (ADR 0060), `outbox` and `derivations` (ADR 0064). The other frames use codec 0. A row of `pack_window` or of `pack_kept` (ADR 0066) is one of these, and the frame of the record inside it keeps its codec.
 
 ### 7. Decompression is bounded
 

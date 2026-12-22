@@ -14,7 +14,7 @@ N4 sets the phase 3 gate: `zoe serve` through the native client against ZEO 6 th
 
 ## Decision
 
-The gate as built: specification, "Performance and testing harness", "B. Performance", item 1, and the native gate row of "Acceptance thresholds".
+The gate as built: `bench/README.md`, "The gate", and the native gate row of the [acceptance thresholds](../spec/testing.md#acceptance-thresholds).
 
 **The bar.** `zoe serve` through the native client (`zoe-native`) is faster than ZEO 6 through `ZEO.ClientStorage` (`zeo`) in every cell of the gate set, on evidence. No floor storage, no noise exception.
 

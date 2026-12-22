@@ -6,13 +6,23 @@ application of the store holds a site: an OFS folder with a
 `portal_catalog`, whose `Catalog` of Products.ZCatalog holds the index
 `title`, and a folder that keeps its items in a tree. The tests write the
 keys of the queue themselves.
+
+The tests of the waits between the tries do not start the thread of the
+database. They call its `_serve`, as its loop does, and set the clock of the
+waits.
 """
 
+import atexit
 import collections
+import itertools
+import json
+import types
 
 import Acquisition
 import pytest
+import transaction
 import ZODB
+import Zope2
 from BTrees.OOBTree import OOBTree
 from OFS.Application import Application
 from OFS.Folder import Folder
@@ -29,6 +39,13 @@ import zoe.kv
 from zoe.plone import indexing
 
 DOC = "/site/folder/doc"
+OTHER = "/site/folder/other"
+
+# The time of the clock of the waits at the start of a test.
+START = 1_000_000.0
+
+# The times in the keys of the queue: each key is new.
+TIMES = itertools.count(1)
 
 
 class Catalog(SimpleItem):
@@ -192,11 +209,13 @@ def namespace(connection, name_of=indexing.queue_name):
 
 
 def queue(db, op, *paths):
-    """Commit one operation for each path to the queue."""
+    """Commit one operation for each path to the queue. Return the last
+    key."""
     with db.transaction() as conn:
-        for number, path in enumerate(paths):
-            key = indexing.make_key(1, b"\x00" * 8, number)
+        for path in paths:
+            key = indexing.make_key(next(TIMES), b"\x00" * 8, 0)
             namespace(conn).set(key, indexing.encode(op, path, (), True))
+    return key
 
 
 def values(db, name_of=indexing.queue_name):
@@ -357,3 +376,162 @@ def test_the_entries_of_gone_objects_go_and_load_each_container_once(db, monkeyp
     assert [loads[oid] for oid in containers] == [1, 1, 1]
     assert values(db) == []
     assert entries(db) == {DOC: "old"}
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """The clock of the waits: a list with the time, which a test changes."""
+    now = [START]
+    monkeypatch.setattr(indexing, "_now", lambda: now[0])
+    return now
+
+
+@pytest.fixture
+def service(db):
+    """The thread of the database, which does not start."""
+    service = indexing._Service(db, db)
+    yield service
+    service.stop()
+    atexit.unregister(service.stop)
+
+
+def serve(service, clock, seconds=1):
+    """Serve the site once a second."""
+    for _second in range(seconds):
+        service._serve(("", "site"))
+        clock[0] += 1
+
+
+def edit(db, name, title):
+    """Give a document of the folder a title, and queue its reindex."""
+    with db.transaction() as conn:
+        site_of(conn)["folder"][name].title = title
+    return queue(db, "reindex", f"/site/folder/{name}")
+
+
+def fail_until(monkeypatch, clock, seconds):
+    """Make each reindex of `DOC` fail until `seconds` after the start.
+    Return the list of the times of its tries, from the start."""
+    tries = []
+    stock = Catalog._reindexObject
+
+    def reindex(self, obj, idxs=(), update_metadata=1):
+        if path_of(obj) == DOC:
+            tries.append(clock[0] - START)
+            if tries[-1] < seconds:
+                raise ValueError("a service does not answer")
+        stock(self, obj, idxs, update_metadata)
+
+    monkeypatch.setattr(Catalog, "_reindexObject", reindex)
+    return tries
+
+
+def test_an_operation_waits_longer_after_each_failure(db, service, clock, monkeypatch):
+    tries = fail_until(monkeypatch, clock, 5)
+    edit(db, "doc", "new")
+    serve(service, clock, 20)
+    assert tries == [0, 2, 10]
+    assert values(db) == []
+    assert values(db, indexing.failed_name) == []
+    assert entries(db) == {DOC: "new"}
+
+
+def test_retry_failed_puts_an_operation_back(db, service, clock, monkeypatch):
+    tries = fail_until(monkeypatch, clock, 200)
+    edit(db, "doc", "new")
+    [queued] = values(db)
+    serve(service, clock, 200)
+    assert tries == [0, 2, 10, 42, 170]
+    assert values(db) == []
+    [failed] = values(db, indexing.failed_name)
+    assert failed["failures"] == indexing.FAILURES
+    assert failed["error"] == "ValueError: a service does not answer"
+    assert entries(db) == {DOC: "old"}
+    with db.transaction() as conn:
+        assert indexing.retry_failed(site_of(conn)) == 1
+    assert values(db) == [queued]
+    assert values(db, indexing.failed_name) == []
+    serve(service, clock)
+    assert values(db) == []
+    assert entries(db) == {DOC: "new"}
+
+
+def test_retry_failed_leaves_a_value_that_is_not_an_operation(db):
+    record = {"error": "ValueError: the value is not JSON", "value": "00"}
+    with db.transaction() as conn:
+        key = indexing.make_key(next(TIMES), b"\x00" * 8, 0)
+        failed = namespace(conn, indexing.failed_name)
+        failed.set(key, json.dumps(record).encode())
+    with db.transaction() as conn:
+        assert indexing.retry_failed(site_of(conn)) == 0
+    assert values(db) == []
+    assert values(db, indexing.failed_name) == [record]
+
+
+def test_the_other_operations_do_not_wait(db, service, clock, monkeypatch):
+    with db.transaction() as conn:
+        add(site_of(conn), "other")
+    tries = fail_until(monkeypatch, clock, 5)
+    edit(db, "doc", "new")
+    service._serve(("", "site"))
+    # Nothing is due: the thread does not serve the site again at once.
+    assert not service._event.is_set()
+    edit(db, "other", "new")
+    service._serve(("", "site"))
+    assert tries == [0]
+    assert entries(db) == {DOC: "old", OTHER: "new"}
+    [value] = values(db)
+    assert (value["path"], value["failures"]) == (DOC, 1)
+
+
+def test_a_run_without_a_lease_does_not_wait(db, clock, monkeypatch):
+    tries = fail_until(monkeypatch, clock, 5)
+    edit(db, "doc", "new")
+    run(db)
+    run(db)
+    assert tries == [0, 0]
+
+
+@pytest.mark.parametrize("retry", [None, START - 1, START + 1_000])
+def test_a_failed_operation_without_a_wait_is_due(db, service, clock, retry):
+    # No time of a next try, a time in the past, and one that is further
+    # away than each wait.
+    with db.transaction() as conn:
+        site_of(conn)["folder"]["doc"].title = "new"
+        key = indexing.make_key(next(TIMES), b"\x00" * 8, 0)
+        value = indexing.encode("reindex", DOC, (), True, 2, "ValueError: x", retry)
+        namespace(conn).set(key, value)
+    serve(service, clock)
+    assert values(db) == []
+    assert entries(db) == {DOC: "new"}
+
+
+def test_a_request_does_not_wait_for_an_operation_that_waits(
+    db, service, clock, monkeypatch
+):
+    fail_until(monkeypatch, clock, 5)
+    key = edit(db, "doc", "new")
+    serve(service, clock)
+    assert len(values(db)) == 1
+    with db.transaction() as conn:
+        oid = site_of(conn).portal_catalog._p_oid
+    name = db.database_name.encode().hex()
+    cookie = f"{oid.hex()}-{key.hex()}-{name}-/site"
+    expired = []
+    response = types.SimpleNamespace(
+        expireCookie=lambda name, path: expired.append((name, path))
+    )
+    request = types.SimpleNamespace(
+        cookies={indexing.COOKIE: cookie}, response=response, method="GET"
+    )
+
+    def sleep(seconds):
+        raise AssertionError("the request waits")
+
+    monkeypatch.setitem(indexing._installed, "test", True)
+    monkeypatch.setattr(Zope2, "DB", db)
+    with monkeypatch.context() as patch:
+        patch.setattr(indexing.time, "sleep", sleep)
+        indexing.request_started(types.SimpleNamespace(request=request))
+    transaction.abort()
+    assert expired == [(indexing.COOKIE, "/site")]
