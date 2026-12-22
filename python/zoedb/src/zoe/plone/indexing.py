@@ -36,15 +36,26 @@ catalog is in that database, while it holds the lease of the site: a key
 of the ephemeral namespace `LEASE` in that database. `Indexer.run()`
 itself takes no lease.
 
+An operation that fails stays in the queue, with the count of its failures
+and the time of its next try. The threads leave it out until that time, and
+apply the other operations. After `FAILURES` failures it goes to the
+namespace `FAILED` followed by the oid. `retry_failed(site)` puts the
+failed operations back into the queue. A path that fails and has no
+operation in the batch, such as an entry below a folder with a security
+reindex, gets an operation of its own before the batch goes on without it.
+
 The response of a request that queued operations sets the cookie
 `COOKIE`. A later request with the cookie waits at `PubStart` until the
-indexer applied those operations, then begins its transaction again.
+indexer applied those operations, then begins its transaction again. It
+does not wait for an operation that waits for its next try.
 
 Only `install()` and the functions that Plone calls import Plone.
 """
 
 import atexit
 import collections
+import hashlib
+import itertools
 import json
 import logging
 import os
@@ -70,6 +81,7 @@ __all__ = [
     "Indexer",
     "install",
     "installed",
+    "retry_failed",
     "status",
     "uninstall",
 ]
@@ -121,13 +133,16 @@ TRIES = 5
 PAUSES = (0.1, 0.2, 0.4, 0.8)
 # The failures after which an operation leaves the queue.
 FAILURES = 5
+# The waits of an operation after its first failures, in seconds.
+RETRIES = (2.0, 8.0, 32.0, 128.0)
 # The most delays that the process keeps for the status.
 DELAYS = 100_000
 
 # The key of an operation: the time in microseconds since the Unix epoch,
 # 8 random bytes of the processing of the queue, and the number of the
 # operation in that processing. Big-endian, so the byte order of the keys
-# is their order in time.
+# is their order in time. `derived_key` gives the key of an operation that
+# the indexer writes.
 _KEY = struct.Struct(">Q8sI")
 
 
@@ -141,6 +156,16 @@ def key_time(key):
     return _KEY.unpack(key)[0] / 1_000_000
 
 
+def derived_key(key, path):
+    """Return the key of the operation that `path` gets when it fails in a
+    batch that holds `key`: the time and the number of `key`, and 8 bytes
+    of a digest in the place of the random ones. So a second failure of the
+    path for `key` gives the same key."""
+    micros, _salt, number = _KEY.unpack(key)
+    digest = hashlib.sha256(key + path.encode("utf-8")).digest()
+    return make_key(micros, digest[:8], number)
+
+
 def queue_name(oid):
     """Return the name of the queue of the catalog whose oid is `oid`."""
     return QUEUE + oid.hex()
@@ -151,12 +176,16 @@ def failed_name(oid):
     return FAILED + oid.hex()
 
 
-def encode(op, path, idxs, metadata, failures=0, error=None):
-    """Return the value of an operation: JSON in UTF-8."""
+def encode(op, path, idxs, metadata, failures=0, error=None, retry=None):
+    """Return the value of an operation: JSON in UTF-8. `retry` is the time
+    of the next try of an operation that failed, in seconds since the Unix
+    epoch."""
     value = {"op": op, "path": path, "idxs": list(idxs), "metadata": bool(metadata)}
     if failures:
         value["failures"] = failures
         value["error"] = error
+    if retry is not None:
+        value["retry"] = retry
     return json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
@@ -185,6 +214,38 @@ def parse(data):
     if not isinstance(operation.get("metadata"), bool):
         raise ValueError("the metadata flag is not a bool")
     return operation
+
+
+def _now():
+    """Return the time of the clock of the waits between the tries, in
+    seconds since the Unix epoch."""
+    return time.time()
+
+
+def _waits(data, now):
+    """Tell if the operation of the value `data` waits for its next try at
+    the time `now`. The time of a next try that is further away than the
+    longest wait does not count: a clock went back."""
+    try:
+        retry = parse(data).get("retry")
+    except ValueError:
+        return False
+    return isinstance(retry, int | float) and 0 < retry - now <= max(RETRIES)
+
+
+def _due(scan, stop=None):
+    """Yield the pairs of a queue up to the key `stop`, without the
+    operations that wait for their next try. `scan` is that of
+    `zoe.kv.scan_all`."""
+    now = _now()
+    for key, value in zoe.kv.scan_all(scan, stop=stop):
+        if not _waits(value, now):
+            yield key, value
+
+
+def _any_due(scan, stop=None):
+    """Tell if `_due` gives a pair."""
+    return next(_due(scan, stop), None) is not None
 
 
 class Entry:
@@ -230,6 +291,18 @@ def coalesce(pairs):
         entry.keys.append(key)
         entry.add(operation["op"], operation.get("idxs") or (), operation["metadata"])
     return entries
+
+
+def security_keys(entries, path):
+    """Return the keys of the security reindexes of `entries` at or above
+    `path`."""
+    keys = set()
+    while path:
+        entry = entries.get(path)
+        if entry is not None and entry.security:
+            keys.update(entry.keys)
+        path = path.rpartition("/")[0]
+    return keys
 
 
 def highest(paths):
@@ -549,10 +622,14 @@ class Indexer:
         # The token of the thread that holds the lease of the site, or
         # None. The transaction of each batch then writes the lease again.
         self._lease = None
-        # The keys that failed in this run, and the paths without keys
-        # whose application failed in this run.
+        # The keys that failed in this run.
         self._skipped = set()
-        self._broken = set()
+        # The paths that failed in this run without a key in their batch,
+        # and that have an operation of their own since then. The value
+        # holds the keys of the security reindexes that brought the path
+        # into the batch. The other batches leave the path to its
+        # operation, but a later security reindex tries it again.
+        self._broken = {}
         # The most batches of one run, or None.
         self._max_batches = None
 
@@ -611,17 +688,13 @@ class Indexer:
         return 0
 
     def _scan(self, jar):
-        """Return the pairs of the next batch, without the skipped keys."""
+        """Return the pairs of the next batch, without the skipped keys. The
+        run of a thread also leaves out the operations that wait for their
+        next try. A run without a lease tries them at once."""
         queue = zoe.kv.Namespace(jar, "durable", self.name)
-        pairs = []
-        start = None
-        while len(pairs) < self.batch_size:
-            page = queue.scan(start=start, limit=1000)
-            if not page:
-                break
-            pairs.extend(pair for pair in page if pair[0] not in self._skipped)
-            start = page[-1][0] + b"\x00"
-        return pairs[: self.batch_size]
+        scan = zoe.kv.scan_all if self._lease is None else _due
+        pairs = (pair for pair in scan(queue.scan) if pair[0] not in self._skipped)
+        return list(itertools.islice(pairs, self.batch_size))
 
     def _wait_for(self, generation):
         """Wait until the storage of the catalog saw the commit
@@ -674,19 +747,22 @@ class Indexer:
         except _PathFailure as failure:
             tm.abort()
             entry = entries.get(failure.path)
+            if entry is None or not entry.keys:
+                self._give_key(jar, tm, entries, failure)
+                return 1
             self._fail(jar, tm, entry, failure)
-            return len(entry.keys) if entry is not None and entry.keys else 1
+            return len(entry.keys)
         keys = [key for entry in entries.values() for key in entry.keys]
         queue = zoe.kv.Namespace(jar, "durable", self.name)
         for key in keys:
             queue.delete(key)
-        if self._lease is not None:
-            lease = zoe.kv.Namespace(jar, "ephemeral", LEASE)
-            lease.set(self._oid, self._lease, ttl=LEASE_TTL)
+        self._keep_lease(jar)
         txn = tm.get()
         txn.note(NOTE)
         txn.setUser("System Processes", "")
         tm.commit()
+        for path in entries:
+            self._broken.pop(path, None)
         now = time.time()
         delays = [now - key_time(key) for key in keys]
         with _delays_lock:
@@ -700,6 +776,13 @@ class Indexer:
         )
         self.after_batch(self, keys)
         return len(keys)
+
+    def _keep_lease(self, jar):
+        """Write the lease of the thread again, in the current
+        transaction."""
+        if self._lease is not None:
+            lease = zoe.kv.Namespace(jar, "ephemeral", LEASE)
+            lease.set(self._oid, self._lease, ttl=LEASE_TTL)
 
     def _apply(self, app, site, entries):
         """Apply the entries to the catalog: the removals first, then the
@@ -722,8 +805,6 @@ class Indexer:
         # The paths of the batch that traversal does not find.
         gone = []
         for path, entry in entries.items():
-            if not entry.keys and path in self._broken:
-                continue
             obj = self._guarded(path, _resolve, app, path)
             rid = uids.get(path)
             if obj is None:
@@ -743,11 +824,12 @@ class Indexer:
                 other = uid_index._index.get(uid)
                 if other is not None and other != rid:
                     stale = inner.paths.get(other)
-                    if (
-                        stale is not None
-                        and stale != path
-                        and stale not in self._broken
-                    ):
+                    if stale in self._broken and stale != path:
+                        # The operation of the stale path removes its entry
+                        # later. The UID index holds one entry for a UID,
+                        # so the stale entry gives the UID up now.
+                        self._guarded(path, uid_index.unindex_object, other)
+                    elif stale is not None and stale != path:
                         found = self._guarded(stale, _resolve, app, stale)
                         if found is None or _uid(found) != uid:
                             removals.append(stale)
@@ -783,7 +865,7 @@ class Indexer:
         def missing(path):
             if path in listed:
                 return True
-            if uids.get(path) is None:
+            if uids.get(path) is None or path in self._broken:
                 return False
             if path not in found:
                 found[path] = self._guarded(path, _missing, app, path)
@@ -823,9 +905,10 @@ class Indexer:
         with a security reindex, with the security indexes. Search only
         below the highest such paths. A search that fails is a failure of
         its highest path, so the keys of that path stay in the queue and
-        count the failure. A catalog with a `ZoeSecurityIndex` needs no
-        subtree: its entries resolve through the entries of their
-        containers (ADR 0061)."""
+        count the failure. A path that failed for the same security
+        reindexes stays out: its own operation reads their change. A
+        catalog with a `ZoeSecurityIndex` needs no subtree: its entries
+        resolve through the entries of their containers (ADR 0061)."""
         from zoe.plone.security import security_index
 
         if security_index(catalog) is not None:
@@ -840,7 +923,10 @@ class Indexer:
                 ],
             )
             for path in found:
-                if path == top or path in self._broken:
+                if path == top:
+                    continue
+                known = self._broken.get(path)
+                if known is not None and security_keys(entries, path) <= known:
                     continue
                 entry = entries.get(path)
                 if entry is None:
@@ -882,21 +968,50 @@ class Indexer:
         except TransientError:
             tm.abort()
 
+    def _give_key(self, jar, tm, entries, failure):
+        """Write an operation of its own for a path that failed and has no
+        key in the batch, in a transaction of its own, with its first
+        failure and the time of its next try. A path below a security
+        reindex gets a reindex of the security indexes. Another path, as a
+        stale path of the UID index, gets an unindex, which removes its
+        entry only when no object is there.
+
+        The batch goes on without the path only after this commit, so the
+        operation always reads the change that brought the path into the
+        batch. A `TransientError` goes to the caller."""
+        path, text = failure.path, _text(failure.error)
+        known = security_keys(entries, path)
+        last = max(known or [key for entry in entries.values() for key in entry.keys])
+        key = derived_key(last, path)
+        if path in entries:
+            operation = ("reindex", path, sorted(SECURITY), False)
+        else:
+            operation = ("unindex", path, (), True)
+        queue = zoe.kv.Namespace(jar, "durable", self.name)
+        tm.begin()
+        # The path keeps the operation that it has for the same change.
+        if queue.get(key) is None:
+            queue.set(key, encode(*operation, 1, text, _now() + RETRIES[0]))
+        self._keep_lease(jar)
+        tm.get().note(NOTE)
+        tm.commit()
+        self._broken[path] = known
+        if self._max_batches is not None:
+            # The next run does not know the path. So this run goes on until
+            # it applied the batch without it.
+            self._max_batches += 1
+        logger.error(
+            "queued indexing: %s failed and has an operation of its own now: %s",
+            path,
+            text,
+        )
+
     def _fail(self, jar, tm, entry, failure):
         """Count a failure for each key of the path that failed, in a
-        transaction of its own. A key with `FAILURES` failures goes to the
-        failed namespace. The run skips the keys of the path. A path
-        without keys, as a stale path of the UID index or a path of a
-        security subtree, logs an ERROR event, and the run skips it."""
+        transaction of its own, and give the key the time of its next try. A
+        key with `FAILURES` failures goes to the failed namespace. The run
+        skips the keys of the path."""
         text = _text(failure.error)
-        if entry is None or not entry.keys:
-            self._broken.add(failure.path)
-            logger.error(
-                "queued indexing: %s failed and the run skips it: %s",
-                failure.path,
-                text,
-            )
-            return
         self._skipped.update(entry.keys)
         queue = zoe.kv.Namespace(jar, "durable", self.name)
         failed = zoe.kv.Namespace(jar, "durable", failed_name(self._oid))
@@ -908,6 +1023,9 @@ class Indexer:
                     continue
                 operation = decode(data)
                 failures = operation.get("failures", 0) + 1
+                retry = None
+                if failures < FAILURES:
+                    retry = _now() + RETRIES[min(failures, len(RETRIES)) - 1]
                 value = encode(
                     operation["op"],
                     operation["path"],
@@ -915,6 +1033,7 @@ class Indexer:
                     operation["metadata"],
                     failures,
                     text,
+                    retry,
                 )
                 if failures >= FAILURES:
                     failed.set(key, value)
@@ -1149,6 +1268,34 @@ def _count(storage, name):
     return count, first
 
 
+def retry_failed(site):
+    """Put the failed operations of `site` back into its queue, without
+    their failures. Return the number of operations. The caller commits.
+    A value that is not an operation stays in the failed namespace."""
+    from Acquisition import aq_base
+
+    catalog = aq_base(aq_base(site).portal_catalog)
+    jar, oid = catalog._p_jar, catalog._p_oid
+    queue = zoe.kv.Namespace(jar, "durable", queue_name(oid))
+    failed = zoe.kv.Namespace(jar, "durable", failed_name(oid))
+    count = 0
+    for key, data in list(zoe.kv.scan_all(failed.scan)):
+        try:
+            operation = parse(data)
+        except ValueError:
+            continue
+        value = encode(
+            operation["op"],
+            operation["path"],
+            operation["idxs"],
+            operation["metadata"],
+        )
+        queue.set(key, value)
+        failed.delete(key)
+        count += 1
+    return count
+
+
 def _summary(delays):
     """Return the count, p50, p95 and maximum of sorted `delays`."""
     if not delays:
@@ -1213,8 +1360,9 @@ def request_started(event):
     """Wait, at the start of a request with the cookie of the user, until
     the indexer applied the operations of the save of the user. Then
     begin the transaction of the request again, so that its snapshot holds
-    them. The wait lasts at most `WAIT`. The request expires the cookie,
-    also after a wait that ran out."""
+    them. The wait lasts at most `WAIT`, and an operation that waits for its
+    next try does not count. The request expires the cookie, also after a
+    wait that ran out."""
     if not _installed:
         return
     request = event.request
@@ -1240,10 +1388,14 @@ def request_started(event):
         request.response.expireCookie(COOKIE, path=path)
         return
     queue = queue_name(oid)
-    stop = key + b"\x00"
+
+    def scan(start, stop, limit):
+        # As a rule, the first key of the queue is enough.
+        return storage.kv_scan("durable", queue, start, stop, min(limit, BATCH_SIZE))
+
     deadline = time.monotonic() + WAIT
     late = False
-    while storage.kv_scan("durable", queue, None, stop, 1):
+    while _any_due(scan, key + b"\x00"):
         if time.monotonic() > deadline:
             late = True
             break
@@ -1426,8 +1578,9 @@ class _Service(threading.Thread):
             connection.close()
 
     def _serve(self, path):
-        """Run the indexer of the site at `path` when its queue holds keys
-        and the thread holds the lease."""
+        """Run the indexer of the site at `path` when its queue holds an
+        operation that does not wait for its next try, and the thread holds
+        the lease."""
         from Acquisition import aq_base
 
         tm = transaction.TransactionManager()
@@ -1445,7 +1598,7 @@ class _Service(threading.Thread):
                 return
             oid = catalog._p_oid
             queue = zoe.kv.Namespace(jar, "durable", queue_name(oid))
-            if not queue.scan(limit=1):
+            if not _any_due(queue.scan):
                 return
             if not self._take(jar, tm, oid):
                 return
@@ -1453,8 +1606,8 @@ class _Service(threading.Thread):
             indexer._lease = self._token
             indexer._max_batches = THREAD_BATCHES
             indexer.run()
-            if queue.scan(limit=1):
-                # The site has more keys: serve it again at once.
+            if _any_due(queue.scan):
+                # The site has more operations: serve it again at once.
                 self._event.set()
         finally:
             tm.abort()

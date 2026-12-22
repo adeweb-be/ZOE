@@ -552,10 +552,12 @@ impl ServeOptions {
     /// protocol of the client. Then it counts from the later of two times:
     /// the last frame that the server read, a heartbeat included, and the
     /// end of the last call of the connection. A call runs until it puts
-    /// its reply, and a download until it ends. The close stops
-    /// the writer at once, as a close of the hub does. The calls that
-    /// arrived run, up to the first reply that cannot be queued, then the
-    /// open transaction aborts. A timeout of 0 closes no connection.
+    /// its reply, and a download until it ends. Also close a connection
+    /// when a frame waits for the client and its socket takes no byte for
+    /// `timeout`, whether a call runs or not. The close stops the writer at
+    /// once, as a close of the hub does. The calls that arrived run, up to
+    /// the first reply that cannot be queued, then the open transaction
+    /// aborts. A timeout of 0 closes no connection.
     #[must_use]
     pub fn idle_timeout(mut self, timeout: Duration) -> Self {
         self.idle_timeout = timeout;

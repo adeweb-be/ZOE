@@ -22,8 +22,9 @@
 //!
 //! A panel that writes a file or a folder, the export, the save of a
 //! report and the fork, takes no path inside the folder of the store or
-//! inside its blob directory ([`check_target`]). So a panel that reads
-//! never writes over a file of the store.
+//! inside its blob directory, nor inside those of a base below a fork
+//! ([`check_target`]). So a panel that reads never writes over a file of
+//! the store or of its bases.
 //!
 //! A long call takes a progress function and stops where its library can:
 //! the integrity check after each transaction row and the records of each
@@ -34,7 +35,7 @@
 use std::collections::HashSet;
 use std::io;
 use std::ops::ControlFlow;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -42,7 +43,7 @@ use serde::Serialize;
 use serde_json::Value;
 use zoe_convert::{
     Backup, BackupCheck, ClassMap, DumpInfo, ExportSource, Exported, IdForm, RenameReport,
-    Verification,
+    Verification, outside_open_store, outside_store,
 };
 use zoe_core::{
     Oid, Options, PackReport, PackRevert, PackWindow, Row, ScrubReport, Scrubbed, Store, Tid,
@@ -690,10 +691,12 @@ pub fn verify_backup(folder: &Folder, dir: &Path, scratch: &Path) -> Result<Back
 /// The core opens the base read-only under a shared lock, so no folder
 /// may hold the base. The call writes only `target`, which must be
 /// missing or an empty folder, outside the folder of the base and its blob
-/// directory ([`check_fork_target`]), and no byte of the base.
+/// directory, and no byte of the base. The base is not open here, so the
+/// check does not know the bases below it: [`check_fork_target`] does.
 pub fn fork(base: &Path, options: &Options, target: &Path, at: Tid) -> Result<Tid> {
     let blob_dir = options.blob_dir.as_deref();
-    fork_target(base, blob_dir, target)?;
+    outside_store(base, blob_dir, target).map_err(tool_error)?;
+    missing_or_empty(target)?;
     let key = options.encryption_key.as_ref();
     Ok(Store::create_fork_with(
         base,
@@ -938,25 +941,25 @@ fn check_attributes(attributes: &[String]) -> Result<()> {
 }
 
 /// Check that `target`, a file or a folder that a panel writes, is outside
-/// the folder of the store of `folder` and outside its blob directory,
-/// else fail with `Tool`. The check resolves the symbolic links of the
-/// part of the path that exists.
+/// the folder of the store of `folder` and outside its blob directory, and
+/// outside those of each base below a fork, else fail with `Tool`. The
+/// check resolves the symbolic links of the part of the path that exists.
 pub fn check_target(folder: &Folder, target: &Path) -> Result<()> {
-    outside_store(folder.path(), folder.options().blob_dir.as_deref(), target)
+    outside_open_store(folder.store(), target).map_err(tool_error)
 }
 
-/// Check the target of a fork of the store of `folder`, as [`fork`] does:
-/// a path outside the folder of the store and its blob directory, which
-/// is missing or an empty folder. Else fail with `Tool`. A caller that
-/// closes the folder before the fork checks the target first.
+/// Check the target of a fork of the store of `folder`: a path that
+/// [`check_target`] takes, which is missing or an empty folder. Else fail
+/// with `Tool`. A caller that closes the folder before the fork checks the
+/// target first.
 pub fn check_fork_target(folder: &Folder, target: &Path) -> Result<()> {
-    fork_target(folder.path(), folder.options().blob_dir.as_deref(), target)
+    check_target(folder, target)?;
+    missing_or_empty(target)
 }
 
-/// Check the target `target` of a fork of the store in `base`, whose blob
-/// directory is `blob_dir`, or `blobs` in `base` for `None`.
-fn fork_target(base: &Path, blob_dir: Option<&Path>, target: &Path) -> Result<()> {
-    outside_store(base, blob_dir, target)?;
+/// Check that `target`, the target of a fork, is missing or an empty
+/// folder, else fail with `Tool`.
+fn missing_or_empty(target: &Path) -> Result<()> {
     let refuse = |why: &str| {
         Err(Error::Tool {
             message: format!("{}: {why}", target.display()),
@@ -974,46 +977,6 @@ fn fork_target(base: &Path, blob_dir: Option<&Path>, target: &Path) -> Result<()
             refuse("the path is not a folder, and a fork needs a missing or empty folder")
         }
         Err(error) => refuse(&error.to_string()),
-    }
-}
-
-/// Check that `target` is outside the folder `store` and outside the blob
-/// directory `blob_dir`, else fail with `Tool`.
-fn outside_store(store: &Path, blob_dir: Option<&Path>, target: &Path) -> Result<()> {
-    let target = resolved(target);
-    let mut folders = vec![resolved(store)];
-    folders.extend(blob_dir.map(resolved));
-    match folders.iter().find(|folder| target.starts_with(folder)) {
-        Some(folder) => Err(Error::Tool {
-            message: format!(
-                "{}: the path is in {}, a folder of the open store; pick a path outside it",
-                target.display(),
-                folder.display()
-            ),
-        }),
-        None => Ok(()),
-    }
-}
-
-/// Return `path` as an absolute path, with the symbolic links of its
-/// longest part that exists resolved, and the rest of the path after it.
-fn resolved(path: &Path) -> PathBuf {
-    let Ok(path) = std::path::absolute(path) else {
-        return path.to_path_buf();
-    };
-    let mut rest = Vec::new();
-    let mut part = path.as_path();
-    loop {
-        if let Ok(found) = std::fs::canonicalize(part) {
-            return rest.iter().rev().fold(found, |path, name| path.join(name));
-        }
-        match (part.parent(), part.file_name()) {
-            (Some(parent), Some(name)) => {
-                rest.push(name);
-                part = parent;
-            }
-            _ => return path.clone(),
-        }
     }
 }
 

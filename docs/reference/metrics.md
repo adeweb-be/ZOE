@@ -91,7 +91,7 @@ Each metric but `zoe_mcp_sessions` has the label `storage`, the storage name. A 
 | `zoe_catalog_mirror_build_seconds` | gauge | `storage`, `catalog` | The time of the last build or shadow rebuild of the catalog mirror, in seconds. |
 | `zoe_catalog_mirror_lag_tids` | gauge | `storage`, `catalog` | The published commits that the catalog mirror did not apply yet. |
 | `zoe_catalog_mirror_bytes` | gauge | `storage`, `catalog` | The memory of the catalog mirror, in bytes, the copy of a shadow rebuild included. |
-| `zoe_text_commit_lag_seconds` | gauge | `storage`, `catalog` | The age of the oldest committed text delta that the text index of the catalog does not hold yet, in seconds, and 0 when it holds all (ADR 0060). A catalog that no text index serves, because its settings in `zoe.text` name no index in the enhanced mode or do not parse, has the lag 0. A store whose mirrors did not start has no sample. |
+| `zoe_text_commit_lag_seconds` | gauge | `storage`, `catalog` | The age of the oldest committed text delta that the text index of the catalog does not hold yet, in seconds, and 0 when it holds all (ADR 0060). A catalog that no text index serves, because its settings in `zoe.text` name no text index or do not parse, has the lag 0. A store whose mirrors did not start has no sample. |
 | `zoe_embed_latency_seconds` | histogram | `storage`, `provider`, `model`, `role` | The time of each call of the embedding provider of the store, retries and waits included (ADR 0072). `provider` is `endpoint`, `onnx` or `stub`, `model` the model id, `role` `query` or `passage`. A store without a provider has no sample. |
 | `zoe_vectors_remote_bytes_total` | counter | `storage`, `provider`, `model`, `remote` | The bytes of the bodies of the requests that the embedding provider of the store sent to its endpoint, retries, halves and probes included. `remote` is `true` for a host off the loopback (`embed-remote`). A store without a provider has no sample. |
 | `zoe_vectors_lag_tids` | gauge | `storage`, `catalog`, `model` | The published transactions after the position of the consumer of the follower of the vectors of the catalog (its oid in 16 hexadecimal digits) for the model, as `zoe_outbox_behind` counts them, up to 10,000. During a pass, and while the consumer has no row, it shows 10,000 (ADR 0071, section 11). A store without a provider has no sample. |
@@ -105,6 +105,8 @@ Each metric but `zoe_mcp_sessions` has the label `storage`, the storage name. A 
 The buckets of a histogram in seconds have the upper bounds 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10 and `+Inf`. The buckets of `zoe_fsync_batch_size` have the upper bounds 1, 2, 4, 8, 16, 32, 64, 128 and `+Inf`. The buckets of `zoe_catalog_query_latency_seconds` have the upper bounds 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 1 and `+Inf`. The buckets of `zoe_embed_latency_seconds` have the upper bounds 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30 and `+Inf`.
 
 `deploy/grafana/zoe.json` is a Grafana dashboard of these metrics.
+
+`zoe_pack_steps_total` counts the steps of the close of the retention windows at the start of a pack too.
 
 ## Logs
 
@@ -126,6 +128,7 @@ Some lines that an operator looks for:
 | ERROR | `the open cut the damaged last entry of the write-ahead log: the commits after previous_tid up to last_tid are lost` | `storage`, `previous_tid`, `last_tid` |
 | WARN | `the fold could not prepare a spare segment of the write-ahead log: the commits go on while the current segment has room`; the store halts when the segment is full and a new one still cannot be created | `error`, `retry_seconds` (the time to the next try) |
 | ERROR | `transaction timeout after the vote: closing the connection` | `seconds` |
+| WARN | `released the intent locks that a client held without tpc_begin`, 60 seconds after its `lock_intent` | `oids` (their count), `first` (the first oid), `held_ms` |
 | INFO | `no frame within the idle timeout: closing the connection` | `client` |
 | INFO | `the limit of open files`, or `the limit of open files: raised`, once at the start | `limit`, and `before` when the server raised it |
 | WARN | `cannot raise the limit of open files:` and the error | `limit`, `wanted` |
@@ -135,6 +138,8 @@ Some lines that an operator looks for:
 | INFO | `a stream of the feed starts` | `storage`, `client`, `from` |
 | INFO | `a stream of the feed ends:` and the reason | `storage`, `client`, `from`, `last_tid`, `messages` |
 | WARN | `the feed cannot read the store:` and the error | `storage` |
+| WARN | `a sweep step dropped a consumer of the outbox: it fell behind by more than outbox-max-age`, once for each consumer | `storage`, `topic` (empty for a named consumer of the feed), `consumer` |
+| WARN | `a subscribe made a dropped consumer of the outbox live again` | `storage`, `topic`, `consumer` |
 | INFO | `the storage drains` | `storage`, `timeout_s` |
 | INFO | `the storage is drained` | `storage`, `connections_closed`, `transactions_finished`, `transactions_aborted`, `last_tid` |
 | WARN | `the drain cannot check the store:` and the error | `storage` |
@@ -164,7 +169,8 @@ Some lines that an operator looks for:
 - `OTEL_EXPORTER_OTLP_PROTOCOL` picks the protocol: `grpc`, to the endpoint; `http/protobuf`, the default, or `http/json`, to `<endpoint>/v1/traces`. Another value fails the start with 1. The exporter has no TLS.
 - `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` and `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` change nothing. The exporter still reads the headers, `OTEL_EXPORTER_OTLP_TRACES_HEADERS` else `OTEL_EXPORTER_OTLP_HEADERS`, and the timeout, `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT` else `OTEL_EXPORTER_OTLP_TIMEOUT`. So a header that the host sets for another collector, such as a token, also goes to `ZOE_OTLP_ENDPOINT`.
 - The service name is `zoe`, unless `OTEL_SERVICE_NAME` gives one.
-- Each call of a session is a span named after its method. A lock wait is a span `lock_wait`, with `oid`. The write and sync of a commit batch is a span `fsync`, with `commits`. Each batch of a pack is a span `pack_batch`, with `records`. Each span has the attribute `zoe.storage`.
-- A call of a client that negotiated the extension `trace_context` joins the trace of that client (see [Protocol](protocol.md)). Any other call is the root of its trace.
+- Each call of a session is a span named after its method. A lock wait is a span `lock_wait`, with `oid`. The write and sync of a commit batch is a span `fsync`, with `commits`. Each batch of a pack is a span `pack_batch`, with `records` and `deltas`. Each of these spans is inside the span of the call that caused it, and has the attribute `zoe.storage`.
+- Each slice of the fold of the write-ahead log is a span `fold`, with `commits`. No call causes it, so it is the root of its trace and has no `zoe.storage`.
+- A call of a client that negotiated the extension `trace_context` joins the trace of that client (see [Protocol](protocol.md)). Any other call is the root of its trace. By default, the server samples a call as the client sampled its trace. `zoe.zeo.ClientStorage` sends the traceparent of the current span with each call and exports no span: the application configures OpenTelemetry.
 - The traces take the spans of the ZOE crates only, and no event. No attribute holds pickle bytes, a user or a description.
 - The server flushes its spans when it stops.
