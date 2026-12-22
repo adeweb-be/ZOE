@@ -3,6 +3,8 @@
 // and shows its report. A panel that writes needs expert mode and a typed
 // confirmation. A panel that reads changes no byte of the store.
 
+import { useState } from "react";
+
 import { folderState } from "../api";
 import type { MessageKey } from "../i18n";
 import { BackupPanel } from "./Backup";
@@ -52,16 +54,22 @@ export function OperationsScreen({
   onFork,
   onError,
 }: Props) {
+  // The writes of the panels that change the store.
+  const [writes, setWrites] = useState(0);
+
   /**
-   * Read the mode and the last tid of the folder after a panel that
-   * writes, whatever its outcome, and show them. A pack that stopped, or
-   * a failure after the open for writes, can leave a folder that writes
-   * and a store that changed. A folder that is gone shows nothing.
+   * Count the write of a panel that changes the store, whatever its
+   * outcome, then read the mode and the last tid of the folder and show
+   * them. A pack that stopped, or a failure after the open for writes, can
+   * leave a folder that writes and a store that changed. A folder that is
+   * gone shows nothing.
    */
-  const refresh = () =>
+  const refresh = () => {
+    setWrites((count) => count + 1);
     void folderState()
       .then((state) => onWritten(state.lastTid, state.writer))
       .catch(() => undefined);
+  };
 
   /** Return the content of the panel `name`. */
   const content = (name: Panel) => {
@@ -75,7 +83,7 @@ export function OperationsScreen({
           <PackPanel asOf={asOf} expert={expert} onWritten={refresh} onError={onError} />
         );
       case "backup":
-        return <BackupPanel expert={expert} onError={onError} />;
+        return <BackupPanel expert={expert} writes={writes} onError={onError} />;
       case "fork":
         return <ForkPanel asOf={asOf} lastTid={lastTid} onFork={onFork} onError={onError} />;
       case "rename":
