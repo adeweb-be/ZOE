@@ -60,6 +60,16 @@
 //! pass it stops the index at its tid: it drops its cap, and its queries
 //! take the texts after its tid from the store.
 //!
+//! A load of the index of the first model of a policy that would pass it
+//! first evicts the indexes of the other models of the catalog: each one
+//! drops its vectors and its cap, and its queries fail with `unavailable`.
+//! A search that found such an index before scores the live vectors of the
+//! store, as for a dropped index. An evicted index has no next try and does
+//! not step, so two indexes never evict each other in turn. It loads again
+//! after a commit that changes the order of the models of the policy, after
+//! a change of the provider, in the memory that is left then, and at the
+//! next start.
+//!
 //! **A failure and a panic.** The thread does the work on each index under
 //! a guard, so a failure or a panic stops one index and not the others. An
 //! index that a call or a read stops keeps its tid and its answers, and
@@ -212,6 +222,8 @@ pub struct HolderHooks {
     /// In a step of an index, after its upserts and its deletes, before the
     /// index takes its new tid.
     pub before_advance: Option<Fails>,
+    /// In a search, after it found its index and before it reads it.
+    pub before_search: Option<Hook>,
 }
 
 /// The settings of a holder: the keys `vector-memory`, `vector-graph-rows`
@@ -456,9 +468,9 @@ struct Life {
     /// The fingerprint of the provider of the vectors of the index. `None`
     /// when no row of the follower told it before the load.
     provider: Option<u32>,
-    /// True after a put of another provider, and after a failure or a panic
-    /// that made the thread empty the index: the index holds no vector
-    /// until it loads again from the store.
+    /// True after a put of another provider, after an eviction, and after a
+    /// failure or a panic that made the thread empty the index: the index
+    /// holds no vector until it loads again from the store.
     dropped: bool,
 }
 
@@ -780,6 +792,9 @@ impl Holder {
             ));
         }
         let entry = self.entry_for(q)?;
+        if let Some(hook) = &shared.config.hooks.before_search {
+            hook(&entry.id);
+        }
         let watermark = store.pack_watermark().map_err(unavailable)?.0;
         if watermark > 0 && q.before <= watermark {
             return Err(SearchError::Packed(format!(
@@ -1650,9 +1665,14 @@ fn resume(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) {
     );
 }
 
-/// Drop the indexes of the other models of the catalog of `entry`, whose
-/// model answers the queries, to free their memory. Tell if it dropped
+/// Evict the indexes of the other models of the catalog of `entry`, whose
+/// model answers the queries, to free their memory. Tell if it evicted
 /// one.
+///
+/// A search holds the pair of its index while it reads the vectors, so they
+/// go after it ends. A search that takes the pair later finds the mark
+/// `dropped`, and scores the live vectors of the store. The file of an
+/// evicted index stays, for the next start.
 fn evict(shared: &Shared, entry: &Entry) -> bool {
     let others: Vec<Arc<Entry>> = shared
         .lock()
@@ -1661,24 +1681,32 @@ fn evict(shared: &Shared, entry: &Entry) -> bool {
         .filter(|e| e.id.catalog == entry.id.catalog && e.id.model != entry.id.model)
         .cloned()
         .collect();
-    let mut dropped = false;
+    let mut evicted = false;
     for other in others {
-        if rank(&other).0 == 0 || other.index.bytes() == 0 {
+        let Some(index) = other.index.builtin() else {
+            continue;
+        };
+        if rank(&other).0 == 0 || index.bytes() == 0 {
             continue;
         }
-        if let Some(index) = other.index.builtin() {
-            let _ = index.rebuild(&mut std::iter::empty(), 0, 0);
+        let _pair = other.pair.write().unwrap_or_else(PoisonError::into_inner);
+        {
+            let mut life = other.life();
+            life.state = IndexState::Unavailable(
+                "vector-memory holds the index of the model that answers the queries".to_owned(),
+            );
+            life.stopped = None;
+            life.cap = None;
+            life.pending.clear();
+            life.save_due = false;
+            // A new try would take the memory again.
+            life.retry = Retry::default();
+            life.dropped = true;
         }
-        let mut life = other.life();
-        life.state = IndexState::Unavailable(
-            "vector-memory holds the index of the model that answers the queries".to_owned(),
-        );
-        life.cap = None;
-        life.pending.clear();
-        life.retry = Retry::default();
-        dropped = true;
+        let _ = index.rebuild(&mut std::iter::empty(), 0, 0);
+        evicted = true;
     }
-    dropped
+    evicted
 }
 
 /// The path of the file of `id` in the store directory of the holder.
@@ -1779,7 +1807,7 @@ fn open(shared: &Arc<Shared>, store: &Store, entry: &Entry, target: u64) -> Resu
         }
     };
     let mut loaded = None;
-    // A dropped index holds vectors of another provider in its file.
+    // The file of a dropped index can hold vectors of another provider.
     if !dropped && let Some(path) = own_path(config, id) {
         match file::load(&path, accept(u64::MAX)) {
             Ok(found) => loaded = Some(found),
@@ -2582,14 +2610,7 @@ fn drop_index(shared: &Shared, entry: &Entry) {
              vectors of the store"
         );
     }
-    if entry.index.builtin().is_some()
-        && !shared.config.read_only
-        && let Some(path) = own_path(&shared.config, &entry.id)
-        && let Err(e) = std::fs::remove_file(&path)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::warn!(path = %path.display(), "the file of the vector index does not go: {e}");
-    }
+    remove_file(shared, entry);
     if let Err(e) = entry.index.get().rebuild(&mut std::iter::empty(), 0, 0) {
         tracing::warn!(
             catalog = format!("{:#x}", entry.id.catalog),
@@ -2597,6 +2618,19 @@ fn drop_index(shared: &Shared, entry: &Entry) {
             model = entry.id.model.as_str(),
             "the vector index does not drop its vectors in its backend: {e}"
         );
+    }
+}
+
+/// Remove the file of the index of `entry` in `builtin`, whose vectors can
+/// be of another provider.
+fn remove_file(shared: &Shared, entry: &Entry) {
+    if entry.index.builtin().is_some()
+        && !shared.config.read_only
+        && let Some(path) = own_path(&shared.config, &entry.id)
+        && let Err(e) = std::fs::remove_file(&path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(path = %path.display(), "the file of the vector index does not go: {e}");
     }
 }
 
@@ -2649,7 +2683,11 @@ fn follow_provider(
         "the pass of the follower ended, and the store holds the vectors of one provider: the \
          vector index loads again from the store"
     );
-    if !entry.life().dropped {
+    if entry.life().dropped {
+        // An eviction or a failure keeps the file, with the vectors of the
+        // provider that the index records.
+        remove_file(shared, entry);
+    } else {
         drop_index(shared, entry);
     }
     {
