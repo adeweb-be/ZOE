@@ -938,7 +938,10 @@ impl Calls {
                         });
                     }
                     // A download or a write gets no reply. After a stop, the
-                    // connection closes, so its client does not wait.
+                    // connection closes, so its client does not wait. An
+                    // error would reach the caller of the write. After the
+                    // close, the native client calls again when it has a
+                    // server.
                     None => {}
                 }
             };

@@ -1,9 +1,12 @@
 //! The tasks, the threads and the time of the server.
 //!
 //! The code of a connection reaches its tasks, its blocking threads and
-//! the time only through the trait `Runtime`. `Tokio` is the runtime of
+//! its timers only through the trait `Runtime`. `Tokio` is the runtime of
 //! production. The simulator gives its own runtime, so the same connection
-//! code runs on simulated tasks, threads and time.
+//! code runs on simulated tasks, threads and time. Some values read the
+//! clock of the system: the latencies of the metrics, the times of the
+//! table of the clients and of the resolution log, and the age of a tid in
+//! `getInvalidations`. No wait depends on them.
 //!
 //! A thread of `spawn_blocking` waits for a channel only through
 //! [`block_on`]. It waits on the waiter of its thread: a waiter of the

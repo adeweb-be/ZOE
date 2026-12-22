@@ -96,7 +96,9 @@ impl Fault {
     /// holds `most` open transactions: `StorageError`, as for a storage in
     /// maintenance mode. The client aborts the transaction and keeps its
     /// connection. The class is not a conflict, so no client drops a record
-    /// of its cache for it.
+    /// of its cache for it. `lock_intent` fails with it too: a
+    /// `StorageTransactionError` would tell the client to take its locks
+    /// again.
     pub(super) fn too_many_transactions(most: usize) -> Self {
         Self::storage(format!(
             "the server has {most} open transactions, the most that it takes: \

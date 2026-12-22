@@ -14,7 +14,9 @@ use zoe_wire::{ERROR, HEARTBEAT, REPLY, TRACEPARENT, msgpack};
 /// The decode budget for one frame. rmpv spends about two steps on each
 /// level of arrays or maps, so this allows about 60 levels. A deeper frame
 /// is not a call. The bound keeps the decode far from the end of the stack
-/// of a runtime thread.
+/// of a runtime thread. A stock server takes deeper frames. A ZEO message
+/// nests at most about 3 levels, and the extension of a transaction as deep
+/// as its dict.
 const MAX_DEPTH: usize = 128;
 
 /// The most msgpack values in one frame, the message itself included. rmpv
@@ -234,8 +236,8 @@ fn encode(value: Value) -> Vec<u8> {
 /// Check that the first msgpack value of `frame` has at most `max` values,
 /// itself included, before rmpv builds them. The scan reads only the
 /// markers and the lengths, and it allocates nothing. It counts each value
-/// that an array or a map announces, so a false count fails at once. A
-/// frame that ends too early passes, and rmpv refuses it.
+/// that an array or a map announces, so a false count over `max` fails at
+/// once. A frame that ends too early passes, and rmpv refuses it.
 fn check_values(frame: &[u8], max: usize) -> Result<(), String> {
     let too_many = || format!("a message has more than {max} values");
     let max = max as u64;

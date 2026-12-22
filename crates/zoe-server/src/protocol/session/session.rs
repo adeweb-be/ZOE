@@ -470,8 +470,8 @@ impl Session {
     /// for a connection that declared the extension `sequences`. The value
     /// is not part of a transaction: an abort does not give it back. A
     /// read-only connection fails with `ReadOnlyError`, as `zoe.Storage`
-    /// does. Every 100 values of a name, the call waits for one write of
-    /// the backend.
+    /// does. The calls for one name run one after the other. Every 100
+    /// values of a name, the call waits for one write of the backend.
     fn sequence_next(&self, args: Args<'_>) -> Result<Value, Fault> {
         let [name] = args.exactly::<1>()?;
         let name = str_of(name, "name of a sequence")?;
@@ -655,7 +655,9 @@ impl Session {
     /// while more than `sending::WAITING` bytes of frames of the session
     /// wait, then for room in the session queue, without holding room. So
     /// many downloads of one connection never wait for each other in a
-    /// circle.
+    /// circle. A download that waits for its place keeps its room, but at
+    /// most 3 of them wait beside this one. So one room stays for its
+    /// frames.
     fn send_blob(&self, args: Args<'_>, reply: &mut Reply) -> Outcome {
         let download = args.exactly::<2>().and_then(|[oid, serial]| {
             let (oid, serial) = (Oid(u64_of(oid)?), Tid(u64_of(serial)?));
@@ -824,7 +826,8 @@ impl Session {
     }
 
     /// Return the maps of the undo log from the index `first` up to `last`,
-    /// with only the maps that hold each item of `specification`.
+    /// with only the maps that hold each item of `specification`. The
+    /// indexes count only these maps.
     fn undo_entries(
         &self,
         first: i64,
@@ -956,7 +959,7 @@ impl Session {
     /// the connection see it: the record before the last published tid
     /// plus 1, as `loadBefore` reads. An oid without a record there, and an
     /// oid whose record there is a deletion, fail with `POSKeyError`, as in
-    /// FileStorage.
+    /// FileStorage. A stock server reads the latest record of the storage.
     ///
     /// The reply takes its place after the read, so it comes after the
     /// invalidation of the commit whose tid it gives. The client keeps no

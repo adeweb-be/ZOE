@@ -45,7 +45,8 @@
 //! replies open it also for a client that does not read. Limit: a client
 //! that got small replies and then stops reading can hold one large reply
 //! for each call of its window, up to `QUEUE`, once, until the window
-//! closes.
+//! closes. The reply of `register` is small too. So a new client that sends
+//! loads of large records and reads nothing holds about 2 large replies.
 //!
 //! The waits on the count end when the writer is gone. A frame that a call
 //! puts after that can stay counted, so only the end of the writer ends
