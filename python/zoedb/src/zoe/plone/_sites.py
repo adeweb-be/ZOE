@@ -165,15 +165,21 @@ def _mounted(app, path):
     from zoe.plone.indexing import _held_object
 
     mounted = _held_object(app, path)
-    if mounted is not None:
-        mounted = _through_mount(mounted)
     if mounted is None:
         return []
     values = getattr(mounted, "objectValues", None)
     return [mounted, *(values() if values is not None else ())]
 
 
-def _through_mount(obj):
+def is_mount_point(obj):
+    """Tell if `obj` is a mount point of Products.ZODBMountPoint in the
+    place of its object: its database gives no object."""
+    from Acquisition import aq_base
+
+    return getattr(type(aq_base(obj)), "_isMountedObject", False)
+
+
+def through_mount(obj):
     """Return `obj`, an item of a container. When its database gives no
     object, a mount point of Products.ZODBMountPoint hides the error, and
     is itself the item. Then return None when the database holds no object
@@ -181,9 +187,9 @@ def _through_mount(obj):
     from Acquisition import aq_base
     from zExceptions import NotFound
 
-    base = aq_base(obj)
-    if not getattr(type(base), "_isMountedObject", False):
+    if not is_mount_point(obj):
         return obj
+    base = aq_base(obj)
     _type, error, _traceback = base._v_connect_error or (None, None, None)
     missing = isinstance(error, (KeyError, AttributeError, NotFound))
     if missing and not isinstance(error, POSKeyError):
@@ -233,7 +239,7 @@ def _site_of(app, catalog):
         if has is None or not has(name):
             return None
         # `_getOb` takes no object by acquisition.
-        found = _through_mount(found._getOb(name))
+        found = through_mount(found._getOb(name))
         if found is None:
             return None
         if catalog_of(found) is catalog:

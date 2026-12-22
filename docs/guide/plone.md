@@ -137,6 +137,8 @@ transaction.commit()
 
 A direct call of the catalog, such as `clearFindAndRebuild` or an upgrade step, still writes the catalog in its own transaction.
 
+A site can hold a mount point of another database. While that database gives no object, the catalog keeps the entries of the mounted folder and of the objects below it. Their operations fail and are tried again, and after 5 failures they count in `failed`. The indexer applies the other operations of the site.
+
 ### The registry backend
 
 `registry` only allows the move. Run the move in a script of the instance, and commit:
