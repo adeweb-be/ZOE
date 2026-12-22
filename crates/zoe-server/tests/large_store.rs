@@ -64,6 +64,7 @@ fn record(seed: u64, size: usize) -> Vec<u8> {
 const RECORD: usize = 16 << 10;
 
 /// Write a store of about `mb` megabytes. Return its number of objects.
+/// The store closes cleanly: the first open after a kill reads every page.
 fn generate(dir: &std::path::Path, mb: u64) -> u64 {
     let objects = mb * (1 << 20) / RECORD as u64;
     let store = {

@@ -1,6 +1,7 @@
 # The cargo-fuzz targets of `zoe serve`. `just fuzz` builds them with
-# libFuzzer and runs them. This package is a workspace of its own, so the
-# builds and the lints of the repository do not see it.
+# libFuzzer and runs them. This package is a workspace of its own, so
+# clippy and the tests of the repository do not see it. `just check` checks
+# its format and its types.
 #
 # The seeds of frame and handshake in corpus/ are the client streams of the
 # wire traces in docs/spikes/zeo-wire, each one up to 4 KiB: the protocol of

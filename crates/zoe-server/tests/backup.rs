@@ -21,7 +21,7 @@
 //! directory and compares them with the store up to the last tid of the
 //! dumps. It exits with 1 when they differ or when a dump is damaged.
 //!
-//! The layout of a dump is ADR 0030, written by the card that builds it.
+//! ADR 0030 gives the layout of a dump.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
